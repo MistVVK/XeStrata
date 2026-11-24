@@ -27,7 +27,7 @@ inline constexpr int kBlockBytes = 16;    ///< code bytes a block
 
 /// Where a block's 32 values sit in its 16 bytes.
 enum class Nibbles : uint8_t {
-    even_low,     ///< byte i: value 2i in bits 0-3, value 2i+1 in bits 4-7 (ModelOpt's NVFP4 safetensors, sk_codecs' SF4)
+    even_low,     ///< byte i: value 2i in bits 0-3, value 2i+1 in bits 4-7 (ModelOpt's NVFP4 files, sk_codecs' SF4)
     even_high,    ///< byte i: value 2i in bits 4-7, value 2i+1 in bits 0-3
     split_half,   ///< byte j: value j in bits 0-3, value j+16 in bits 4-7 (ggml's block_mxfp4)
 };

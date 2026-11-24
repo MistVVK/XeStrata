@@ -28,13 +28,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -54,6 +54,17 @@ int g_fail = 0;
             if (++g_fail > 20) std::exit(1);                                                                           \
         }                                                                                                              \
     } while (0)
+
+/// A fixed sequence (xorshift32): the same inputs on every run, so a failure is repeatable.
+struct Rng {
+    uint32_t s;
+    uint32_t operator()() {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    }
+};
 
 bool same_bits(float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); }
 
@@ -102,13 +113,13 @@ void check_tables() {
 }
 
 void check_mxfp4_rows() {
-    std::mt19937 rng(20261124);
+    Rng rng{20261124u};
     const int64_t k = 2048, nb = k / 32;
     std::vector<int> codes(k);
     std::vector<uint8_t> scales(nb);
     for (auto& c : codes) c = (int) (rng() & 15);
-    for (int64_t b = 0; b < nb; ++b) scales[b] = (uint8_t) (b < 8 ? std::vector<int>{0, 1, 2, 100, 127, 128, 200, 254}[b]
-                                                                  : 110 + (int) (rng() % 30));
+    const int ends[8] = {0, 1, 2, 100, 127, 128, 200, 254};   // the smallest and largest finite scales among them
+    for (int64_t b = 0; b < nb; ++b) scales[b] = (uint8_t) (b < 8 ? ends[b] : 110 + (int) (rng() % 30));
     for (Nibbles order : mx::kAllNibbles) {
         std::vector<uint8_t> packed(k / 2);
         for (int64_t b = 0; b < nb; ++b) pack(&codes[b * 32], order, &packed[b * 16]);
@@ -145,7 +156,7 @@ void check_mxfp4_rows() {
 }
 
 void check_fp8_blocks() {
-    std::mt19937 rng(7);
+    Rng rng{7u};
     f8::Shape g{300, 260};   // neither a multiple of 128: the last block row and column are partial
     std::vector<uint8_t> w((size_t) (g.n * g.k));
     for (auto& b : w) b = (uint8_t) (rng() & 0xFF);
@@ -173,14 +184,15 @@ void check_fp8_blocks() {
 void write_shard(const std::string& path, const std::string& header, const std::vector<uint8_t>& data) {
     std::ofstream o(path, std::ios::binary);
     const uint64_t n = header.size();
-    o.write((const char*) &n, 8);
+    o.write(reinterpret_cast<const char*>(&n), 8);
     o.write(header.data(), (std::streamsize) n);
-    o.write((const char*) data.data(), (std::streamsize) data.size());
+    o.write(reinterpret_cast<const char*>(data.data()), (std::streamsize) data.size());
 }
 
 void check_dir() {
     namespace fs = std::filesystem;
-    const fs::path d = fs::temp_directory_path() / ("mx_formats_parity_" + std::to_string((long long) std::rand()));
+    const auto now = (long long) std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path d = fs::temp_directory_path() / ("mx_formats_parity_" + std::to_string(now));
     fs::create_directories(d / "sub");
     std::vector<uint8_t> a(64 + 4), b(8);
     for (size_t i = 0; i < a.size(); ++i) a[i] = (uint8_t) i;
@@ -359,8 +371,8 @@ int model_case(const std::string& dir, int layer, int n_experts) {
     int lo = 255, hi = 0;
     for (int i = 0; i < 256; ++i)
         if (exp_hist[i]) lo = std::min(lo, i), hi = std::max(hi, i);
-    std::printf("routed experts 0..%d of layer %d: E8M0 exponents %d..%d (2^%d..2^%d), none NaN\n", n_experts - 1, layer,
-                lo, hi, lo - 127, hi - 127);
+    std::printf("routed experts 0..%d of layer %d: E8M0 exponents %d..%d (2^%d..2^%d), none NaN\n", n_experts - 1,
+                layer, lo, hi, lo - 127, hi - 127);
     for (int o = 0; o < 3; ++o)
         std::printf("  order %-10s unit alignment r = %+.4f\n", mx::nibbles_name(mx::kAllNibbles[o]), per_order[o].r());
     std::printf("(a statistic, not a match: the order stays unconfirmed until a reference decode agrees)\n");
@@ -369,7 +381,7 @@ int model_case(const std::string& dir, int layer, int n_experts) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     std::string model;
     int layer = 1, experts = 16;
     bool model_case_wanted = false;
@@ -378,8 +390,8 @@ int main(int argc, char** argv) {
         if (a == "--model") {
             model_case_wanted = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') model = argv[++i];
-        } else if (a == "--layer" && i + 1 < argc) layer = std::atoi(argv[++i]);
-        else if (a == "--experts" && i + 1 < argc) experts = std::atoi(argv[++i]);
+        } else if (a == "--layer" && i + 1 < argc) layer = (int) std::strtol(argv[++i], nullptr, 10);
+        else if (a == "--experts" && i + 1 < argc) experts = (int) std::strtol(argv[++i], nullptr, 10);
         else {
             std::fprintf(stderr, "usage: %s [--model [DIR]] [--layer L] [--experts N]\n", argv[0]);
             return 2;
@@ -401,4 +413,13 @@ int main(int argc, char** argv) {
     if (g_fail) return 1;
     std::printf("mx_formats_parity: all checks passed\n");
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
 }

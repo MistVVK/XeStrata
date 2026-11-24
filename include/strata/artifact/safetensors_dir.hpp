@@ -20,10 +20,19 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::artifact {
+
+/// The parts joined (a message built inside a loop, one buffer).
+inline std::string safetensors_msg(std::initializer_list<std::string_view> parts) {
+    std::string s;
+    for (std::string_view p : parts) s += p;
+    return s;
+}
 
 /// Bytes an element of a safetensors dtype takes, or 0 for one this reader does not know.
 inline int safetensors_dtype_bytes(const std::string& d) {
@@ -60,11 +69,13 @@ public:
             const size_t s = shards_.size();
             shards_.push_back(Shard{f, std::make_unique<image::SafeTensors>(f), nullptr});
             for (const auto& [name, t] : shards_[s].header->tensors()) {
-                if (!where_.emplace(name, s).second) throw std::runtime_error(f + ": " + name + " is in two shards");
+                if (!where_.emplace(name, s).second)
+                    throw std::runtime_error(safetensors_msg({f, ": ", name, " is in two shards"}));
                 const int eb = safetensors_dtype_bytes(t.dtype);
-                if (eb == 0) throw std::runtime_error(f + ": " + name + ": dtype " + t.dtype);
+                if (eb == 0) throw std::runtime_error(safetensors_msg({f, ": ", name, ": dtype ", t.dtype}));
                 if (t.end < t.begin || t.end - t.begin != (uint64_t) t.elements() * (uint64_t) eb)
-                    throw std::runtime_error(f + ": " + name + ": data_offsets do not match its shape and dtype");
+                    throw std::runtime_error(
+                        safetensors_msg({f, ": ", name, ": data_offsets do not match its shape and dtype"}));
             }
         }
     }
