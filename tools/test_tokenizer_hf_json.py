@@ -178,5 +178,69 @@ class RealHunyuanImage3(unittest.TestCase):
         self.assertEqual(ids, [128000, 128037, 128060, 128017, 130082, 130107, 128006, 128006, 128001])
 
 
+def ernie5_doc():
+    """fixture_doc with ERNIE 5.5's pre-tokenizer chain."""
+    doc = fixture_doc()
+    doc["pre_tokenizer"] = ST._ernie5_hf_pre_tokenizer()
+    doc["model"]["ignore_merges"] = False
+    return doc
+
+
+# Pieces Hugging Face tokenizers (0.23.3) gave for ERNIE 5.5's file, 2026-11-24 (`pre_tokenize_str`).
+ERNIE5_PIECES = {
+    "1234567": ["1", "234", "567"],
+    "abc 1234567 \u65e5\u672c\u8a9e\u30c6\u30ad\u30b9\u30c8abc 12":
+        ["abc", " ", "1", "234", "567", " ", "\u65e5\u672c\u8a9e\u30c6\u30ad\u30b9\u30c8", "abc", " ", "12"],
+    "\uff111": ["\uff111"],
+    "12\u066134": ["12", "\u066134"],
+    "1234\u0661": ["12", "34\u0661"],
+}
+
+# ids of the real file (Hugging Face tokenizers 0.23.3 with the file's added tokens, 2026-11-24)
+ERNIE5_IDS = {
+    "Hello \u4e16\u754c 12345678 \uff83\uff7d\uff84 <|ernie:im_start|>user\n  x=3.14159;":
+        [25748, 1423, 4985, 1423, 1880, 17636, 24637, 1423, 22973, 1428, 5508, 1337, 186191, 1423, 7, 4244, 1401,
+         1423, 2043, 1244, 1234, 1229, 2179, 15165, 1242],
+}
+
+
+class Ernie5(unittest.TestCase):
+    def test_the_chain_is_recognized_and_every_added_token_is_a_literal(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tokenizer.json").write_text(json.dumps(ernie5_doc()), encoding="utf-8")
+            tok = ST.Tokenizer.from_hf(d)
+        self.assertEqual(tok.pre, "ernie5")
+        # the non-special <not_special> too, and only with parse_special
+        self.assertEqual(sorted(tok.special_tokens), ["<boi>", "<img>", "<not_special>"])
+        self.assertEqual(tok.encode("<not_special>", parse_special=True), [261])
+        self.assertNotEqual(tok.encode("<not_special>"), [261])
+
+    def test_a_changed_step_is_not_ernie5(self):
+        doc = ernie5_doc()
+        doc["pre_tokenizer"]["pretokenizers"][0]["individual_digits"] = True
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tokenizer.json").write_text(json.dumps(doc), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ST.Tokenizer.from_hf(d)
+
+    def test_the_pieces(self):
+        seq = ST._PreSequence(ST.ERNIE5_SEQUENCE)
+        for text, want in ERNIE5_PIECES.items():
+            self.assertEqual(seq.findall(text), want, text)
+
+
+ERNIE = os.environ.get("XESTRATA_ERNIE_DIR")
+
+
+@unittest.skipUnless(ERNIE and Path(ERNIE).is_dir(), "set $XESTRATA_ERNIE_DIR to ERNIE 5.5 Flash Preview's folder")
+class RealErnie5(unittest.TestCase):
+    def test_the_embedded_ids(self):
+        tok = ST.Tokenizer.from_hf(ERNIE)
+        self.assertEqual(tok.pre, "ernie5")
+        self.assertEqual((len(tok.tokens), len(tok.special_tokens)), (201216, 1216))
+        for text, want in ERNIE5_IDS.items():
+            self.assertEqual(tok.encode(text, parse_special=True), want, text)
+
+
 if __name__ == "__main__":
     unittest.main()

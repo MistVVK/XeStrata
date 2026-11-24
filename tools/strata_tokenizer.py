@@ -117,6 +117,83 @@ INKLING2_PATTERN = (
     r"|\s+"
 )
 
+# `ernie5` (ERNIE 5.5 Flash Preview): not one regex but the chain of Hugging Face pre-tokenizers its `tokenizer.json`
+# carries, each applied to every piece the one before it left (`Sequence`): `Digits` (runs of numeric characters apart
+# from the rest: Rust's `char::is_numeric`, the categories Nd, Nl and No, so "１1" and "١1" stay one run), five `Split`s
+# with behavior `Isolated` (a match is a piece of its own, and so is the text between two), then `ByteLevel` without its
+# regex (the byte mapping alone, which _encode_plain does).  Numbers end up in groups of three counted from the right
+# ("1234567" -> "1", "234", "567"), and runs of kana and the common kanji are pieces of their own.  `\A`, `\z` and `\G`
+# are the piece's start, its end and where the search resumed (Oniguruma's, as the `regex` module reads them).
+# Transcribed from the file and compared with it whole (`from_hf`), never classified by probes: a step left out still
+# round-trips.
+#
+# ONE SPELLING DIFFERS BETWEEN THE TWO ENGINES.  In Oniguruma's Ruby syntax (Hugging Face's) `\p{Nd}{3}+` repeats the
+# group of three; in the `regex` module `{3}+` is possessive, exactly three.  Read as the module reads it, "1234567"
+# keeps "1" with "23" and splits 123 / 456 / 7 instead of 1 / 234 / 567 (the oracle check saw it).  _ONIG_SPELLING
+# rewrites it before compiling; the file's text stays what `from_hf` compares.
+ERNIE5_SEQUENCE = (
+    ("digits", ""),
+    ("split", r"\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510}"),
+    ("split", r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)"),
+    ("split", r"\A\p{Nd}{3}|\G\p{Nd}{3}"),
+    ("split", "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"),
+    ("split", "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+              "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"),
+)
+
+
+def _ernie5_hf_pre_tokenizer() -> dict:
+    """ERNIE5_SEQUENCE as a tokenizer.json writes it (what `from_hf` compares the file's `pre_tokenizer` with)."""
+    steps: list[dict] = []
+    for kind, pattern in ERNIE5_SEQUENCE:
+        if kind == "digits":
+            steps.append({"type": "Digits", "individual_digits": False})
+        else:
+            steps.append({"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False})
+    steps.append({"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False})
+    return {"type": "Sequence", "pretokenizers": steps}
+
+
+_ONIG_SPELLING = {r"\p{Nd}{3}+": r"(?:\p{Nd}{3})+"}
+
+
+class _PreSequence:
+    """A chain of pre-tokenizer steps with the one method the tokenizer asks of a compiled regex: `findall`."""
+
+    _DIGIT_RUNS = regex.compile(r"\p{N}+|\P{N}+")
+
+    def __init__(self, steps):
+        self.steps = [(kind, regex.compile(self._module_spelling(pattern)) if kind == "split" else None)
+                      for kind, pattern in steps]
+
+    @staticmethod
+    def _module_spelling(pattern: str) -> str:
+        for onig, module in _ONIG_SPELLING.items():
+            pattern = pattern.replace(onig, module)
+        return pattern
+
+    def findall(self, text: str) -> list[str]:
+        pieces = [text] if text else []
+        for kind, pat in self.steps:
+            out: list[str] = []
+            for p in pieces:
+                if kind == "digits":
+                    out.extend(self._DIGIT_RUNS.findall(p))
+                    continue
+                pos = 0
+                for m in pat.finditer(p):
+                    if m.end() == m.start():
+                        continue
+                    if m.start() > pos:
+                        out.append(p[pos:m.start()])
+                    out.append(m.group(0))
+                    pos = m.end()
+                if pos < len(p):
+                    out.append(p[pos:])
+            pieces = out
+        return pieces
+
+
 # The GGUF's `tokenizer.ggml.pre` -> (pattern, ignore_merges, where the pattern was transcribed from).  A `pre` not
 # listed is refused: tokenizing it with another type's pattern gives plausible tokens the model was not trained on.
 PRE_TYPES = {
@@ -127,6 +204,7 @@ PRE_TYPES = {
     HUNYUANIMAGE3_PRE: (QWEN2_PATTERN, True, "tencent/HunyuanImage-3.0*'s tokenizer.json, 2026-10-24"),
     "gpt2": (GPT2_PATTERN, False, "Hugging Face tokenizers' ByteLevel pre-tokenizer (byte_level.rs), GPT-2's"),
     "inkling2": (INKLING2_PATTERN, True, "strata-engine/Inkling-2-Mini-Strata's tokenizer.json (04996a1e), 2026-11-23"),
+    "ernie5": (ERNIE5_SEQUENCE, False, "baidu/ERNIE-5.5-Flash-Preview's tokenizer.json (ace1100d), 2026-11-24"),
 }
 
 # The strings a file's pre-tokenizer regex is compared against another shape's on: enough of the classes
@@ -166,7 +244,7 @@ class Tokenizer:
         if pre not in PRE_TYPES:
             raise ValueError("pre-tokenizer %r is not supported (%s)" % (pre, ", ".join(sorted(PRE_TYPES))))
         pattern, self.ignore_merges, _ = PRE_TYPES[pre]
-        self._re = regex.compile(pattern)
+        self._re = regex.compile(pattern) if isinstance(pattern, str) else _PreSequence(pattern)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -250,7 +328,7 @@ class Tokenizer:
             raise ValueError("tokenizer.json's pre-tokenizer regex does not compile: %s" % e)
         hits = []
         for name, (pattern, im, _where) in PRE_TYPES.items():
-            if im != ignore_merges:
+            if im != ignore_merges or not isinstance(pattern, str):
                 continue
             if all(theirs.findall(s) == regex.compile(pattern).findall(s) for s in _PRE_PROBES):
                 hits.append(name)
@@ -289,7 +367,15 @@ class Tokenizer:
         raw_merges = model.get("merges") or []
         merges = [m if isinstance(m, str) else " ".join(m) for m in raw_merges]
         pt = j.get("pre_tokenizer") or {}
-        if pt.get("type") == "ByteLevel":   # GPT-2's own regex inside the byte layer (Florence-2's, RoBERTa's)
+        if pt == _ernie5_hf_pre_tokenizer():
+            pre = "ernie5"
+            # ErnieChatTokenizer's rule (the model folder's tokenization_ernie.py): in the text its renderer marks
+            # trusted every added token is a literal, special or not (`<ernie:think>` and `<ernie:tool_call>` are not
+            # "special"), and in ordinary text none is.  That is parse_special exactly, so every added token is a
+            # CONTROL here.
+            added_ids = set(special_ids.values())
+            types = [3 if t in added_ids else 1 for t in range(n)]
+        elif pt.get("type") == "ByteLevel":   # GPT-2's own regex inside the byte layer (Florence-2's, RoBERTa's)
             if pt.get("add_prefix_space") or pt.get("use_regex") is False or model.get("ignore_merges"):
                 raise ValueError("%s: a ByteLevel pre-tokenizer with a prefix space or without its regex" % f)
             pre = "gpt2"
