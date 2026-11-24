@@ -2207,6 +2207,15 @@ if(STRATA_BUILD_TESTS)
   # inside a group as alone.  `--bench` is the micro-benchmark and `--numpy DIR` adds the check against a foreign
   # float64 sum (EmbeddingGemma 2's record `s2/numpy`; without the files the case exits 77).  The second run caps the
   # engine's own choice to scalar (XESTRATA_BF16_GEMM_ISA=scalar), which is the path a CPU without AVX2 takes.
+  # ERNIE 5.5's checkpoint formats (kernels/mxfp4.hpp, kernels/fp8_block.hpp, artifact/safetensors_dir.hpp): every code
+  # against an independent decode, each MXFP4 nibble order against its packer, the BF16 rows exact, the folder reader
+  # on shards it writes.  `_model` reads the real checkpoint (XESTRATA_ERNIE_DIR, read when the test runs; unset, the
+  # case exits 77) and prints the nibble-order statistic.
+  add_executable(mx_formats_parity tests/kernels/mx_formats_parity.cpp)
+  target_link_libraries(mx_formats_parity PRIVATE strata_kernels_cpu)
+  add_test(NAME mx_formats_parity COMMAND mx_formats_parity)
+  add_test(NAME mx_formats_parity_model COMMAND mx_formats_parity --model)
+  set_tests_properties(mx_formats_parity_model PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   add_executable(bf16_gemm_parity tests/kernels/bf16_gemm_parity.cpp)
   target_link_libraries(bf16_gemm_parity PRIVATE strata_kernels_cpu)
   add_test(NAME bf16_gemm_parity COMMAND bf16_gemm_parity)
