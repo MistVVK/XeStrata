@@ -571,6 +571,33 @@ class Tokenizer:
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
 
+    def segments_prompt(self, segments) -> tuple[str, list[tuple[int, int]]]:
+        """A prompt a renderer gives as segments - (text, trusted) pairs, ERNIE 5.5's `EncodeSegment` - as the text and
+        the `plain` spans encode(text, parse_special=True, plain=...) takes: every untrusted segment's span.  That is
+        ErnieChatTokenizer.encode_segments' rule (the literals matched only inside a trusted segment, the ordinary text
+        between two literals encoded as one run across segments) wherever no literal crosses a segment boundary, which
+        the renderer never writes; one that does is refused, not encoded another way."""
+        text: list[str] = []
+        plain: list[tuple[int, int]] = []
+        bounds: list[int] = []
+        pos = 0
+        for seg_text, trusted in segments:
+            if not seg_text:
+                continue
+            if not trusted:
+                plain.append((pos, pos + len(seg_text)))
+            text.append(seg_text)
+            pos += len(seg_text)
+            bounds.append(pos)
+        joined = "".join(text)
+        if self._special_re is not None:
+            cuts = bounds[:-1]
+            for m in self._special_re.finditer(joined):
+                k = bisect.bisect_right(cuts, m.start())
+                if k < len(cuts) and cuts[k] < m.end():
+                    raise ValueError("the literal %r at %d crosses a segment boundary" % (m.group(0), m.start()))
+        return joined, plain
+
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
         cache = self._bytes_cache

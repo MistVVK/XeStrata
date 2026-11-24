@@ -223,6 +223,18 @@ class Ernie5(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ST.Tokenizer.from_hf(d)
 
+    def test_segments_become_plain_spans(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "tokenizer.json").write_text(json.dumps(ernie5_doc()), encoding="utf-8")
+            tok = ST.Tokenizer.from_hf(d)
+        text, plain = tok.segments_prompt([("<boi>", True), ("<img> ab", False), ("<img>", True), ("", False)])
+        self.assertEqual((text, plain), ("<boi><img> ab<img>", [(5, 13)]))
+        self.assertEqual(tok.encode(text, parse_special=True, plain=plain)[:1] + tok.encode(text, True, plain)[-1:],
+                         [259, 260])
+        self.assertNotIn(260, tok.encode(text, parse_special=True, plain=plain)[1:-1])
+        with self.assertRaises(ValueError):   # a literal across two segments is not what the renderer writes
+            tok.segments_prompt([("<bo", True), ("i>", True)])
+
     def test_the_pieces(self):
         seq = ST._PreSequence(ST.ERNIE5_SEQUENCE)
         for text, want in ERNIE5_PIECES.items():
