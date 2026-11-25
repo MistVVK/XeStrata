@@ -112,7 +112,7 @@ function showTab(name) {
   if (tab === "monitor") loadMcp();
   if (tab === "about") { loadConfig(); loadUpdate(); showAboutSub(); }
   if (tab === "video") vidJobs();
-  if (tab === "translate") { trnLoad(); $("trn-input").focus(); }
+  if (tab === "translate") { trnLoad(); trnSetupLoad(); $("trn-input").focus(); }
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-header .st-tab")) b.onclick = () => showTab(b.dataset.tab);
@@ -5795,7 +5795,7 @@ async function chatVideo(f) {
 // The translation model's (health.translation): the text translated through /v1/chat/completions, its settings in
 // chat_template_kwargs, the translation streamed into the right pane.  The languages are the model's (/v1/models),
 // named in the page's language by the browser (Intl.DisplayNames).
-let trnModel = null, trnAbort = null, trnStarted = null;
+let trnModel = null, trnAbort = null, trnStarted = null, trnSetup = null;
 const trnTag = (code) => ({"zh-hans": "zh-Hans", "zh-hant": "zh-Hant"})[code] || code;
 function trnName(code) {
   try { return new Intl.DisplayNames([StrataI18n.lang], {type: "language"}).of(trnTag(code)) || code; } catch (e) { return code; }
@@ -5825,6 +5825,83 @@ async function trnLoad() {
   $("trn-form").value = store.get("trn_form", "");
   trnFormShown();
 }
+// The model and the place it runs on (GET / POST /v1/xestrata/translate): the server switches between requests
+// (a running translation finishes first) and writes the choice back to the run config.  The models offered are the
+// ones downloaded beside the current GGUF; the places are auto / same / cpu and this machine's GPUs.
+function trnPlaceLabel(gpu) {
+  if (gpu === "auto") return tr("trn.placeAuto", "Auto (the image jobs' GPU, else the text model's)");
+  if (gpu === "same") return tr("trn.placeSame", "The text model's GPU");
+  if (gpu === "cpu") return tr("trn.placeCpu", "CPU");
+  const g = ((trnSetup && trnSetup.gpus) || []).find((x) => x.pci === gpu);
+  return g ? `${g.name} (${g.pci})` : gpu;
+}
+function trnSetupStatus() {
+  if (!trnSetup) return;
+  const m = (trnSetup.models || []).find((x) => x.id === trnSetup.model);
+  const state = trnSetup.loaded ? tr("trn.loaded", "loaded") : tr("trn.notLoaded", "not loaded");
+  $("trn-setup-status").textContent = `${m ? m.name : trnSetup.model} · ${trnPlaceLabel(trnSetup.gpu)} · ${state}`
+    + (trnSetup.error ? ` · ${trnSetup.error}` : "");
+}
+function trnSetupPaint() {
+  if (!trnSetup) return;
+  $("trn-model").replaceChildren(...(trnSetup.models || []).map((m) => {
+    const o = document.createElement("option");
+    o.value = m.id;
+    o.textContent = m.present ? m.name : `${m.name} (${tr("trn.notDownloaded", "not downloaded")})`;
+    o.disabled = !m.present;
+    o.selected = m.id === trnSetup.model;
+    return o;
+  }));
+  const places = [["auto", tr("trn.placeAuto", "Auto (the image jobs' GPU, else the text model's)")],
+                  ["same", tr("trn.placeSame", "The text model's GPU")],
+                  ["cpu", tr("trn.placeCpu", "CPU")],
+                  ...((trnSetup.gpus || []).map((g) => [g.pci, `${g.name} (${g.pci})`]))];
+  $("trn-place").replaceChildren(...places.map(([v, n]) => {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = n; o.selected = v === trnSetup.gpu;
+    return o;
+  }));
+  trnSetupStatus();
+}
+async function trnSetupLoad() {
+  if (!health.translation) return;
+  try {
+    const r = await fetch("v1/xestrata/translate", {headers: headers()});
+    if (!r.ok) return;
+    trnSetup = await r.json();
+    trnModel = trnSetup.model;             // the panel's requests name the model now served
+    trnSetupPaint();
+  } catch (e) { /* tried again when the tab is opened again */ }
+}
+// After a translation: the loaded state only (the selects keep an edit not applied yet; an Apply in flight wins)
+let trnApplying = false;
+function trnSetupRefresh() {
+  if (trnApplying) return;
+  fetch("v1/xestrata/translate", {headers: headers()}).then((r) => (r.ok ? r.json() : null)).then((j) => {
+    if (j && !trnApplying) { trnSetup = j; trnModel = j.model; trnSetupStatus(); }
+  }).catch(() => {});
+}
+$("trn-apply").onclick = async () => {
+  const model = $("trn-model").value, gpu = $("trn-place").value;
+  trnApplying = true;
+  $("trn-apply").disabled = true;
+  $("trn-setup-status").textContent = tr("trn.switching", "Switching… (a running translation finishes first)");
+  try {
+    const r = await fetch("v1/xestrata/translate", {method: "POST", headers: headers(true),
+      body: JSON.stringify({model, gpu})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j.error && (j.error.message || j.error)) || `HTTP ${r.status}`);
+    trnSetup = j;
+    trnModel = j.model;
+    trnSetupPaint();
+    const m = (j.models || []).find((x) => x.id === j.model);
+    toast("success", tr("trn.switched", "Translation model switched"),
+          `${m ? m.name : j.model} · ${trnPlaceLabel(j.gpu)}`);
+  } catch (e) {
+    toast("error", tr("trn.switchFailed", "Could not switch the translation model"), String(e.message || e));
+    trnSetupLoad();
+  } finally { trnApplying = false; $("trn-apply").disabled = false; }
+};
 function trnFormShown() { $("trn-form-field").hidden = $("trn-target").value !== "ja"; }
 $("trn-target").onchange = () => { store.set("trn_target", $("trn-target").value); trnFormShown(); };
 $("trn-source").onchange = () => store.set("trn_source", $("trn-source").value);
@@ -5915,6 +5992,7 @@ async function trnRun() {
     trnBusy(false);
     trnAbort = null;
     $("trn-copy").disabled = !got;
+    trnSetupRefresh();
   }
 }
 $("tr-form").onsubmit = (ev) => {
