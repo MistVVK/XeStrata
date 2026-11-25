@@ -34,6 +34,7 @@
 #include "strata/kernels/xmx_gemm.hpp"
 #include "mma_gemm.hpp"
 #include "amd_wmma.hpp"
+#include "qsa_prompt_attn_esimd.hpp"
 #include "nv_mma.hpp"
 #include "device_target.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_flash_attn
@@ -2740,7 +2741,20 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
         // --kv k8v4 (INT8 K, Q4_0 V) stays on the FP32 kernel: this one ran it at 0.84x (B70, 32K cells, 2,048 queries;
         // Q4_0 V doubles the p' planes of each chunk)
         if (pools.v_q4 != nullptr) return false;
-        if (!pools.v_q || !pools.k_scale || !pools.v_scale || slm < local_bytes<kI8, kI8, CHUNK>()) return false;
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        // Xe2's int8 DPAS (qsa_prompt_attn_esimd.cpp, upstream's Battlemage kernel); STRATA_PROMPT_ATTN_ESIMD=0: the
+        // XMX FP16 kernel below (A/B)
+        static const bool esimd_on = [] {
+            const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
+            return v == nullptr || v[0] != '0';
+        }();
+        static core::PerDevice<bool> dpas16;
+        const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
+        if (esimd_on && d16 && xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+            if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+            return true;
+        }
+        if (slm < local_bytes<kI8, kI8, CHUNK>()) return false;
         e = launch<kI8, kI8, CHUNK>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
     } else {
         if (!pools.k_pool || !pools.v_pool || slm < local_bytes<kF16, kF16, CHUNK>()) return false;
