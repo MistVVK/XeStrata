@@ -193,18 +193,23 @@ QiNeed QiPipeline::need(int64_t n_text, int64_t width, int64_t height,
     const QiVae& vae = *vae_size_;
     const int64_t h = height / 16, w = width / 16;
     int64_t T = n_text + h * w, te_T = n_text + 16;   // the encoder's tokens: the system turn's too
-    uint64_t edit = 0;   // an edit's reference work before the sampling: the vision encoder and the VAE's encoder
+    uint64_t edit = 0, edit_full = 0;   // an edit's reference work before the sampling: the vision encoder and the
+    // VAE's encoder (least: the encode in tiles, as the decode's; full: the whole reference in one piece)
     for (const auto& [rw0, rh0] : refs) {
         int64_t rw = 0, rh = 0;
         qi_ref_size(rw0, rh0, rw, rh);
         T += (rh / 16) * (rw / 16) - 1;   // the pad's place: the reference's latent tokens
         te_T += (rh / 32) * (rw / 32) - 1;   // and in the encoder its image tokens
         const uint64_t v = vision_size_ ? vision_size_->weight_bytes() + vision_size_->scratch_bytes((rh / 16) * (rw / 16)) : 0;
-        edit = std::max(edit, v + vae.encode_scratch_bytes(rh, rw) + (uint64_t) (4 * rh * rw) * 4);
+        edit = std::max(edit, v + vae.encode_scratch_min() + (uint64_t) (4 * rh * rw) * 4);
+        edit_full = std::max(edit_full, v + vae.encode_scratch_bytes(rh, rw) + (uint64_t) (4 * rh * rw) * 4);
     }
     // a base image (img2img's or a mask's): encoded at the image's size; its latent, and a mask's noise and positions,
     // kept through the sampling
-    if (mask) edit = std::max(edit, vae.encode_scratch_bytes(height, width) + (uint64_t) (4 * height * width) * 4);
+    if (mask) {
+        edit = std::max(edit, vae.encode_scratch_min() + (uint64_t) (4 * height * width) * 4);
+        edit_full = std::max(edit_full, vae.encode_scratch_bytes(height, width) + (uint64_t) (4 * height * width) * 4);
+    }
     const uint64_t inpaint = mask ? LatentStart::bytes(dit.channels() * h * w, h * w, true) : 0;
     // guidance: the negative prompt's prefix beside the first (the same references), and its sequence
     // its activations: both sequences side by side after the first step (forward_pair)
@@ -221,11 +226,12 @@ QiNeed QiPipeline::need(int64_t n_text, int64_t width, int64_t height,
     if (n_neg > 0) te_T = std::max(te_T, te_T - n_text + n_neg);
     T = T_act;
     edit = std::max(edit, te.activation_bytes(te_T));   // the encoder's own buffers, before the DiT's
+    edit_full = std::max(edit_full, te.activation_bytes(te_T));
     n.least = fixed + std::max({dit.activation_bytes(T, 512), vae.scratch_min(), edit}) + dit.block_min() +
               te.layer_min();
     // the DiT's blocks resident (used 8 times an image), the encoder streamed (once a prompt), the VAE in one piece
     n.full = fixed + kv_all + dit.block_bytes() + te.layer_min() +
-             std::max({dit.activation_bytes(T), vae.scratch_bytes(h, w), edit});
+             std::max({dit.activation_bytes(T), vae.scratch_bytes(h, w), edit_full});
     vram_into(n);
     const uint64_t room = n.cap > n.least ? n.cap - n.least : 0;
     n.host = kv == 0 ? 0 : kv_all - std::min<uint64_t>(room / kv, (uint64_t) dit.blocks()) * kv;
@@ -371,14 +377,10 @@ void QiPipeline::edit_refs(const QiRequest& r, std::vector<int32_t>& ids, std::v
     const int32_t pad = te_size_->image_pad();   // the <|image_pad|> token, from the text encoder's vocabulary
     if (std::count(r.ids.begin(), r.ids.end(), pad) != (int64_t) r.refs.size())
         throw std::invalid_argument("image engine: the prompt's image pads and the reference images differ in number");
-    // room for the vision encoder and the VAE's encoder: the cache gives way when the budget is short of them
-    std::vector<std::pair<int64_t, int64_t>> sizes;
-    sizes.reserve(r.refs.size());
-    for (const QiRef& f : r.refs) sizes.emplace_back(f.width, f.height);
-    const bool base = base_image(r) != nullptr;
-    const QiNeed nd = need(0, r.width, r.height, sizes, base);
-    const uint64_t edit = nd.least - need(0, r.width, r.height).least;
-    if (held() + edit > budget()) release(false);
+    // the reference encode is the peak-VRAM phase: give it the streamed parts' room (the blocks, the encoder's
+    // layers, the activations; the kept text states stay), the sampling plan grows them back.  On a small card this
+    // is what lets the encode's tiles be large enough to blend well.
+    release(false);
     ensure_open();
     std::string err;
     if (vision) {
@@ -433,7 +435,12 @@ void QiPipeline::edit_refs(const QiRequest& r, std::vector<int32_t>& ids, std::v
         if (!gpu::alloc_device(&d, rgba.size() * 4))
             throw std::runtime_error(std::string("image engine: GPU memory: ") + gpu::last_error());
         gpu::copy(d, rgba.data(), rgba.size() * 4);
-        vae_->encode(d, rh, rw, z);
+        // the encode's room: the free VRAM now (the weights, the vision encoder and this reference's pixels and
+        // latent are already in it), less a margin for the allocator.  The encode's scratch goes before the sampling
+        // plan, so it takes the free room, not the plan's budget; the encode tiles when the whole image does not fit.
+        vae_->drop_scratch();
+        const uint64_t free = free_vram();
+        vae_->encode(d, rh, rw, z, nullptr, free > 64 * kMiB ? free - 64 * kMiB : 0);
         gpu::free(d);
     }
     vision_.reset();   // its weights go: an edit opens it again
@@ -696,10 +703,7 @@ std::vector<uint8_t> QiPipeline::generate(const QiRequest& r, QiTimes* times, Qi
 }
 
 void QiPipeline::encode_base(const QiRequest& r, const QiRef& base, LatentStart& ls) {
-    if (r.refs.empty()) {   // the VAE encoder's room: the cache gives way when the budget is short of it (an edit's
-        const uint64_t more = need(0, r.width, r.height, {}, true).least - need(0, r.width, r.height).least;
-        if (held() + more > budget()) release(false);   // references made it in edit_refs already)
-    }
+    if (r.refs.empty()) release(false);   // the base encode is the peak-VRAM phase (an edit's references released already)
     ensure_open();
     if (!vae_->has_encoder()) throw std::invalid_argument("image engine: the VAE file has no encoder for a base image");
     const int64_t n = dit_->channels() * (r.height / 16) * (r.width / 16);
@@ -727,7 +731,11 @@ void QiPipeline::encode_px(const std::vector<uint8_t>& px, int64_t w, int64_t h,
     if (!gpu::alloc_device(&d, rgba.size() * 4))
         throw std::runtime_error(std::string("image engine: GPU memory: ") + gpu::last_error());
     gpu::copy(d, rgba.data(), rgba.size() * 4);
-    const bool ok = vae_->encode(d, h, w, z);
+    // the encode's room: the free VRAM now, less a margin for the allocator (the encode's scratch goes before the
+    // sampling plan); the encode tiles when the whole image does not fit (the base image's, a control picture's)
+    vae_->drop_scratch();
+    const uint64_t free = free_vram();
+    const bool ok = vae_->encode(d, h, w, z, nullptr, free > 64 * kMiB ? free - 64 * kMiB : 0);
     gpu::free(d);
     vae_->drop_scratch();
     if (!ok) throw std::runtime_error(std::string("image engine: the VAE's encoder failed on ") + what);

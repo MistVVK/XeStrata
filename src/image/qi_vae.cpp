@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 
 namespace strata::image {
@@ -550,10 +551,76 @@ uint64_t QiVae::encode_scratch_bytes(int64_t H, int64_t W) const {
     return (uint64_t) n.big16 * 2 + (uint64_t) n.big32 * 4 * 3 + (uint64_t) n.keep * 4 + (uint64_t) n.col * 2;
 }
 
-bool QiVae::encode(const float* rgba, int64_t H, int64_t W, float* z, float* zstd) {
+bool QiVae::encode(const float* rgba, int64_t H, int64_t W, float* z, float* zstd, uint64_t max_scratch) {
     if (!has_encoder_) return false;
     if (H % 16 != 0 || W % 16 != 0 || H <= 0 || W <= 0)
         throw std::invalid_argument("image engine (VAE): the sides must be multiples of 16");
+    if (encode_scratch_bytes(H, W) <= max_scratch) {
+        encode_piece(rgba, H, W, z, zstd);
+        return true;
+    }
+    // the decode's tiling over the image instead of the latent: tiles of whole pixels (each side a multiple of the
+    // scale, so a tile's latent is whole cells), overlapping by a quarter of the largest square whose encode fits,
+    // their latents blended where they meet (tile_sides.hpp).  The buffers beside a tile's working memory: the pixels
+    // cut out, the latent piece (and its deviation), and the blend's weights over the whole latent.
+    const int64_t S = scale_, h = H / S, w = W / S, C = pq_.in;
+    const auto tile_bytes = [&](int64_t a, int64_t b) {
+        return encode_scratch_bytes(a * S, b * S) +
+               (uint64_t) (4 * S * S * a * b + C * a * b * (zstd != nullptr ? 2 : 1) +
+                           h * w * (zstd != nullptr ? 2 : 1)) * 4;
+    };
+    int64_t t = std::min(h, w);
+    while (t > 8 && tile_bytes(t, t) > max_scratch) --t;
+    if (tile_bytes(t, t) > max_scratch)
+        throw std::runtime_error("image engine (VAE): not enough GPU memory for a tile of the image");
+    const int64_t ov = std::max<int64_t>(2, t / 4);
+    auto [th, tw] = tile_sides(h, w, ov, 2 * ov,
+                               [&](int64_t a, int64_t b) { return tile_bytes(a, b) <= max_scratch; });
+    if (th == 0) {
+        th = std::min(t, h);
+        tw = std::min(t, w);
+    }
+    if ((h > th && th <= ov) || (w > tw && tw <= ov))
+        throw std::runtime_error("image engine (VAE): not enough GPU memory for a tile of the image");
+    float *sub = nullptr, *piece = nullptr, *pstd = nullptr, *wsum = nullptr, *wsum2 = nullptr;
+    if (!gpu::alloc_device(&sub, (size_t) (4 * S * S * th * tw) * 4) ||
+        !gpu::alloc_device(&piece, (size_t) (C * th * tw) * 4) ||
+        (zstd != nullptr && !gpu::alloc_device(&pstd, (size_t) (C * th * tw) * 4)) ||
+        !gpu::alloc_device(&wsum, (size_t) (h * w) * 4) ||
+        (zstd != nullptr && !gpu::alloc_device(&wsum2, (size_t) (h * w) * 4)))
+        throw std::runtime_error(std::string("image engine (VAE): GPU memory: ") + gpu::last_error());
+    gpu::memset_async(z, 0, (size_t) (C * h * w) * 4, s_);
+    gpu::memset_async(wsum, 0, (size_t) (h * w) * 4, s_);
+    if (zstd != nullptr) {
+        gpu::memset_async(zstd, 0, (size_t) (C * h * w) * 4, s_);
+        gpu::memset_async(wsum2, 0, (size_t) (h * w) * 4, s_);
+    }
+    const auto ys = tile_positions(h, th, ov), xs = tile_positions(w, tw, ov);
+    const long long TW = tw * S, TH = th * S, OV = ov * S;
+    std::fprintf(stderr, "image engine (VAE): encode %lldx%lld in %lldx%lld tiles (overlap %lld, %zu tiles)\n",
+                 (long long) W, (long long) H, TW, TH, OV, ys.size() * xs.size());
+    for (const int64_t yy : ys)
+        for (const int64_t xx : xs) {
+            tile_crop(rgba, 4, TilePlanes::Planes, H, W, yy * S, xx * S, th * S, tw * S, sub, s_);
+            encode_piece(sub, th * S, tw * S, piece, pstd);
+            tile_blend(piece, C, TilePlanes::Planes, th, tw, yy, xx, h, w, ov, TileRamp::Step,
+                       yy > 0, yy + th < h, xx > 0, xx + tw < w, z, wsum, s_);
+            if (zstd != nullptr)   // the same weights again: a buffer of their own (tile_blend adds to wsum)
+                tile_blend(pstd, C, TilePlanes::Planes, th, tw, yy, xx, h, w, ov, TileRamp::Step,
+                           yy > 0, yy + th < h, xx > 0, xx + tw < w, zstd, wsum2, s_);
+        }
+    tile_finish(z, C, TilePlanes::Planes, h * w, wsum, z, s_);
+    if (zstd != nullptr) tile_finish(zstd, C, TilePlanes::Planes, h * w, wsum2, zstd, s_);
+    gpu::stream_sync(s_);
+    gpu::free(sub);
+    gpu::free(piece);
+    gpu::free(pstd);
+    gpu::free(wsum);
+    gpu::free(wsum2);
+    return true;
+}
+
+void QiVae::encode_piece(const float* rgba, int64_t H, int64_t W, float* z, float* zstd) {
     const Need nd = encode_need(H, W);
     grow(nd.big16, nd.big32, nd.col);
     rgba_tokens16(rgba, H * W, ein_.in, rgb_in_, a16_, s_);
@@ -614,7 +681,6 @@ bool QiVae::encode(const float* rgba, int64_t H, int64_t W, float* z, float* zst
         });
     }
     gpu::stream_sync(s_);
-    return true;
 }
 
 }  // namespace strata::image

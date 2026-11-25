@@ -41,10 +41,16 @@ public:
     /// VAE file has no encoder.  zstd (null: not taken) gets the posterior's standard deviation in the same normalized
     /// units, exp(logvar / 2) / the latent's sd, logvar clamped to [-30, 20] as diffusers' DiagonalGaussianDistribution
     /// does: a training step draws z + zstd eps from them, as ai-toolkit's latent_dist.sample() does.
-    bool encode(const float* rgba, int64_t H, int64_t W, float* z, float* zstd = nullptr);
+    /// When the whole image's working memory (encode_scratch_bytes) passes `max_scratch`, the image is encoded in
+    /// overlapping tiles (the decode's way: the largest that fit, a quarter of a tile apart) whose latents are blended
+    /// where they meet.
+    bool encode(const float* rgba, int64_t H, int64_t W, float* z, float* zstd = nullptr,
+                uint64_t max_scratch = UINT64_MAX);
     bool has_encoder() const { return has_encoder_; }
-    /// The GPU memory an encode of an H x W image works in.
+    /// The GPU memory an encode of an H x W image works in (one piece, no tiling).
     uint64_t encode_scratch_bytes(int64_t H, int64_t W) const;
+    /// The least an encode takes: an 8 x 8 latent tile's (the decode's scratch_min's counterpart).
+    uint64_t encode_scratch_min() const { return encode_scratch_bytes(8 * (int64_t) scale_, 8 * (int64_t) scale_); }
 
     /// The GPU memory a decode of one h x w piece works in (its buffers, besides the weights).
     uint64_t scratch_bytes(int64_t h, int64_t w) const;
@@ -65,6 +71,7 @@ private:
     };
     Need need(int64_t h, int64_t w) const;
     void decode_piece(const float* z, int64_t h, int64_t w, float* rgba);
+    void encode_piece(const float* rgba, int64_t H, int64_t W, float* z, float* zstd);
     struct Conv {
         int64_t out = 0, in = 0, k = 1;
         const uint16_t* w = nullptr;   // [out][k][k][in] FP16
