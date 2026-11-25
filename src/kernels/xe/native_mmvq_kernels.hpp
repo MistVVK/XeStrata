@@ -37,6 +37,7 @@
 
 #include "strata/kernels/verify_kernels.hpp"
 #include "cuda_intrinsics.hpp"
+#include "iq_bits.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -338,7 +339,10 @@ struct Q4KTraits {
     }
 };
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.  The weight block is only 2-byte
-// aligned, so qs is loaded as int16_t, unlike the naturally 4-byte aligned activation codes.
+// aligned, so qs is loaded as uint16_t, unlike the naturally 4-byte aligned activation codes.  The codes are spread
+// to bytes by iq_bits.hpp's q2_0_bytes (the same bytes as the pinned __byte_perm table 0x020100ff): on Xe a
+// __byte_perm is about 30 integer instructions, and the B70's decode of Q2_0 rows was 15% slower than iq_kernels.cpp's
+// body with q2_0_bytes (KERNEL-STAGE1, DUEL.md).
 struct Q20Traits {
     using Block = Q20Block;
     static constexpr int DIV = 64, T = 2, KBY = 2, BPI = WARPS * WARP / 2;
@@ -347,13 +351,11 @@ struct Q20Traits {
     static W load(const Block* w, int iqs) {
         W r;
         r.d2 = (float) w->d;
-        const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + (size_t) iqs * 4;
-        for (int j = 0; j < 4; ++j) {
-            const int q = qs[j];
-            const uint32_t qe = (uint32_t) byte_perm(0x020100ff, 0x020100ff, (uint32_t) (q >> 0));
-            const uint32_t qo = (uint32_t) byte_perm(0x020100ff, 0x020100ff, (uint32_t) (q >> 2));
-            r.qx[j] = byte_perm(qe, qo, 0x5140);
-            r.qy[j] = byte_perm(qe, qo, 0x7362);
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
+        for (int j = 0; j < 4; ++j) {   // eight codes, the lowest bits first: codes 0..3 to qx, 4..7 to qy
+            const uint32_t q = qs[j];
+            r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
+            r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
         }
         return r;
     }
