@@ -430,4 +430,110 @@ void ernie5_5_multimax(float* logits, int64_t n, const float* ranges, const floa
     sync_if_needed(stream, event, "ernie5_5_multimax");
 }
 
+void ernie5_5_topk(const float* scores, const int32_t* steps, int64_t n_tokens, int64_t stride, int top_k,
+                   int32_t* ids, void* stream) {
+    constexpr int WG = 256;
+    if (n_tokens <= 0) return;
+    if (top_k <= 0 || stride <= 0) throw core::DeviceError("ernie5_5_topk: top_k " + std::to_string(top_k));
+    const auto event = queue_for(stream).parallel_for(
+        sycl::nd_range<1>((size_t) n_tokens * WG, WG), [=](sycl::nd_item<1> it) {
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const auto g = it.get_group();
+            const int64_t n = steps[t * kStepCount + kStepNBid];
+            const int k = (int) (n < top_k ? n : (int64_t) top_k);
+            const float* s = scores + t * stride;
+            int32_t* out = ids + t * top_k;
+            // the scores as unsigned keys in the floats' order
+            auto key = [&](int64_t i) {
+                const uint32_t u = sycl::bit_cast<uint32_t>(s[i]);
+                return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            };
+            // the k-th largest key, one bit at a time from the top: the largest K with count(key >= K) >= k
+            uint32_t kth = 0;
+            if (k > 0 && k < n) {
+                for (int bit = 31; bit >= 0; --bit) {
+                    const uint32_t cand = kth | (1u << bit);
+                    int c = 0;
+                    for (int64_t i = lid; i < n; i += WG) c += key(i) >= cand;
+                    c = sycl::reduce_over_group(g, c, sycl::plus<int>());
+                    if (c >= k) kth = cand;
+                }
+            }
+            // each work-item a run of cells: the ones above the k-th, then the ties at it from the lowest cell,
+            // written in ascending cell order
+            const int64_t per = (n + WG - 1) / WG, b0 = std::min<int64_t>(lid * per, n),
+                          b1 = std::min<int64_t>(b0 + per, n);
+            int above = 0, ties = 0;
+            if (k > 0)
+                for (int64_t i = b0; i < b1; ++i) {
+                    const uint32_t kk = key(i);
+                    above += kk > kth || k == n;
+                    ties += kk == kth && k < n;
+                }
+            const int above_all = sycl::reduce_over_group(g, above, sycl::plus<int>());
+            const int ties_before = sycl::exclusive_scan_over_group(g, ties, sycl::plus<int>());
+            const int budget = k - above_all;
+            const int take = sycl::clamp(budget - ties_before, 0, ties);
+            int at = sycl::exclusive_scan_over_group(g, above + take, sycl::plus<int>());
+            if (k > 0) {
+                int taken = 0;
+                for (int64_t i = b0; i < b1; ++i) {
+                    const uint32_t kk = key(i);
+                    const bool tie = kk == kth && k < n;
+                    if (kk > kth || k == n || (tie && taken++ < take)) out[at++] = (int32_t) i;
+                }
+            }
+            for (int64_t j = k + lid; j < top_k; j += WG) out[j] = -1;
+        });
+    sync_if_needed(stream, event, "ernie5_5_topk");
+}
+
+void ernie5_5_gather_rows(const float* src, const int32_t* rows, int64_t n, int64_t width, float* dst,
+                          void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], r = i / width;
+        dst[i] = src[(int64_t) rows[r] * width + i % width];
+    });
+    sync_if_needed(stream, event, "ernie5_5_gather_rows");
+}
+
+void ernie5_5_moe_combine(const float* y, const int32_t* slot, const float* w, int64_t n_tokens, int k,
+                          int64_t width, float* out, void* stream) {
+    if (n_tokens <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * width)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], t = i / width, c = i % width;
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) acc += w[t * k + j] * y[(int64_t) slot[t * k + j] * width + c];
+        out[i] = acc;
+    });
+    sync_if_needed(stream, event, "ernie5_5_moe_combine");
+}
+
+void ernie5_5_sigmoid_mul(float* x, const float* gate, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        x[id[0]] *= sigmoid(gate[id[0]]);
+    });
+    sync_if_needed(stream, event, "ernie5_5_sigmoid_mul");
+}
+
+void ernie5_5_mxfp4_bf16(const uint8_t* codes, const uint8_t* scales, int64_t rows, int64_t k, uint16_t* out,
+                         void* stream) {
+    if (rows <= 0) return;
+    if (k <= 0 || k % 32 != 0) throw core::DeviceError("ernie5_5_mxfp4_bf16: k " + std::to_string(k));
+    // two values a byte (even_low: value 2i in the low nibble), the block's E8M0 scale; exact in BF16 (mxfp4.hpp)
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (rows * k / 2)), [=](sycl::id<1> id) {
+        const int64_t b = (int64_t) id[0], r = b / (k / 2), c = 2 * (b % (k / 2));
+        const uint8_t q = codes[b], e = scales[r * (k / 32) + c / 32];
+        const float sc = e == 0 ? sycl::bit_cast<float>(0x00400000u) : sycl::bit_cast<float>((uint32_t) e << 23);
+        constexpr float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        auto val = [&](uint8_t code) { return (code & 8 ? -lut[code & 7] : lut[code & 7]) * sc; };
+        out[r * k + c] = (uint16_t) (sycl::bit_cast<uint32_t>(val(q & 15)) >> 16);
+        out[r * k + c + 1] = (uint16_t) (sycl::bit_cast<uint32_t>(val(q >> 4)) >> 16);
+    });
+    sync_if_needed(stream, event, "ernie5_5_mxfp4_bf16");
+}
+
 }  // namespace strata::kernels

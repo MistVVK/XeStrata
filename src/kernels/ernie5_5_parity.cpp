@@ -9,6 +9,7 @@
 // (head 512, rope 64 at the end, ratio 128, window 128, 512 experts top 10); fewer heads and tokens.
 #include "strata/kernels/ernie5_5.hpp"
 #include "strata/kernels/glm5.hpp"
+#include "strata/kernels/mxfp4.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include "parity_device.hpp"
@@ -512,6 +513,78 @@ int test_hc_pre_outside() {
            compare("hc_pre eps outside: comb", down(dc, comb.size()), wc, 1e-4);
 }
 
+/// The engine's glue: the token-level top-k (ties to the lower cell, ascending ids), the experts' gather and
+/// weighted sum, the gate, MXFP4 to BF16 against mxfp4.hpp's host reading
+int test_glue() {
+    strata::parity::Device dev;
+    // top-k over rows of 0, 5, 300 and 3000 candidates, scores with many exact ties and negatives
+    const int TOPK = 64;
+    const std::vector<int32_t> n = {0, 5, 300, 3000};
+    const int T = (int) n.size(), STRIDE = 3001;
+    std::vector<float> sc((size_t) T * STRIDE);
+    for (auto& v : sc) v = (float) ((int) (rng()() % 41) - 20) * 0.25f;
+    std::vector<int32_t> steps((size_t) T * k::kStepCount, 0), ids((size_t) T * TOPK, 7);
+    for (int t = 0; t < T; ++t) steps[(size_t) t * k::kStepCount + k::kStepNBid] = n[(size_t) t];
+    float* dsc = dev.upload(sc);
+    int32_t *dst = dev.upload(steps), *dids = dev.upload(ids);
+    k::ernie5_5_topk(dsc, dst, T, STRIDE, TOPK, dids, nullptr);
+    ids = down(dids, ids.size());
+    int bad = 0;
+    for (int t = 0; t < T; ++t) {
+        std::vector<int32_t> order((size_t) n[(size_t) t]);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return sc[(size_t) t * STRIDE + a] > sc[(size_t) t * STRIDE + b];
+        });
+        order.resize(std::min<size_t>(order.size(), TOPK));
+        std::sort(order.begin(), order.end());
+        for (int j = 0; j < TOPK; ++j)
+            bad += ids[(size_t) t * TOPK + j] != (j < (int) order.size() ? order[(size_t) j] : -1);
+    }
+    std::printf("  %-40s %s\n", "token top-k (ties to the lower cell)", bad ? "*** FAIL ***" : "ok");
+    int fails = bad ? 1 : 0;
+    // the gather and the weighted sum of k picks a token
+    const int TT = 5, K = 3, W = 40;
+    std::vector<float> src = randn((size_t) TT * W), w = randn((size_t) TT * K), y = randn((size_t) TT * K * W);
+    std::vector<int32_t> rows((size_t) TT * K), slot((size_t) TT * K);
+    for (int i = 0; i < TT * K; ++i) rows[(size_t) i] = (int32_t) (rng()() % TT), slot[(size_t) i] = TT * K - 1 - i;
+    std::vector<float> g((size_t) TT * K * W), out((size_t) TT * W);
+    float *dsrc = dev.upload(src), *dg = dev.upload(g), *dy = dev.upload(y), *dw = dev.upload(w),
+          *dout = dev.upload(out);
+    int32_t *drows = dev.upload(rows), *dslot = dev.upload(slot);
+    k::ernie5_5_gather_rows(dsrc, drows, (int64_t) TT * K, W, dg, nullptr);
+    k::ernie5_5_moe_combine(dy, dslot, dw, TT, K, W, dout, nullptr);
+    std::vector<double> wg(g.size()), wo(out.size(), 0.0);
+    for (int i = 0; i < TT * K; ++i)
+        for (int c = 0; c < W; ++c) wg[(size_t) i * W + c] = src[(size_t) rows[(size_t) i] * W + c];
+    for (int t = 0; t < TT; ++t)
+        for (int j = 0; j < K; ++j)
+            for (int c = 0; c < W; ++c)
+                wo[(size_t) t * W + c] += (double) w[(size_t) t * K + j] * y[(size_t) slot[(size_t) t * K + j] * W + c];
+    fails += compare("gather rows", down(dg, g.size()), wg, 0);
+    fails += compare("experts' weighted sum", down(dout, out.size()), wo, 1e-6);
+    std::vector<float> gate = randn(64, 3.0f), x = randn(64);
+    float *dx = dev.upload(x), *dgate = dev.upload(gate);
+    k::ernie5_5_sigmoid_mul(dx, dgate, 64, nullptr);
+    std::vector<double> wx(64);
+    for (int i = 0; i < 64; ++i) wx[(size_t) i] = x[(size_t) i] * sigm(gate[(size_t) i]);
+    fails += compare("sigmoid gate", down(dx, 64), wx, 1e-6);
+    // MXFP4: every code in every position, scales across the range (0 the subnormal 2^-127)
+    const int R = 6, KK = 128;
+    std::vector<uint8_t> codes((size_t) R * KK / 2), scales((size_t) R * KK / 32);
+    for (auto& c : codes) c = (uint8_t) (rng()() & 0xFF);
+    for (size_t i = 0; i < scales.size(); ++i) scales[i] = (uint8_t) (i == 0 ? 0 : 100 + rng()() % 60);
+    std::vector<uint16_t> want((size_t) R * KK), got(want.size());
+    strata::kernels::mxfp4::dequant_bf16(codes.data(), scales.data(), R, KK, want.data());
+    uint8_t *dc = dev.upload(codes), *ds = dev.upload(scales);
+    uint16_t* dgot = dev.upload(got);
+    k::ernie5_5_mxfp4_bf16(dc, ds, R, KK, dgot, nullptr);
+    got = down(dgot, got.size());
+    const bool same = got == want;
+    std::printf("  %-40s %s\n", "MXFP4 to BF16 (bit for bit)", same ? "ok" : "*** FAIL ***");
+    return fails + (same ? 0 : 1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -530,6 +603,7 @@ int main(int argc, char** argv) {
         bad += test_router();
         bad += test_situ_head_multimax();
         bad += test_hc_pre_outside();
+        bad += test_glue();
         std::printf(bad ? "ernie5_5_parity: %d FAILED\n" : "ernie5_5_parity: all passed\n", bad);
         return bad ? 1 : 0;
     } catch (const std::exception& e) {

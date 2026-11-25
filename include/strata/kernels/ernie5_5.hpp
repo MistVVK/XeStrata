@@ -116,4 +116,29 @@ void ernie5_5_hc_head(const float* x, const float* mixes, float scale, const flo
 /// that order.  ranges, ts: DEVICE [4] (FP32; the file's BF16 widened).
 void ernie5_5_multimax(float* logits, int64_t n, const float* ranges, const float* ts, void* stream);
 
+// ---- the engine's glue (src/ernie5_5/)
+
+/// The indexer's token-level top-k: row t takes the k = min(n, top_k) cells of the largest scores[t][0 .. n), n =
+/// steps[t][kStepNBid] (ernie5_5_idx_steps' candidates), ties to the lower cell, written to ids[t] in ascending cell
+/// order and -1 after them.  scores [T][stride]; ids [T][top_k].
+void ernie5_5_topk(const float* scores, const int32_t* steps, int64_t n_tokens, int64_t stride, int top_k,
+                   int32_t* ids, void* stream);
+
+/// dst[i] = src[rows[i]] for n rows of `width` floats (the routed experts' rows, grouped by expert).
+void ernie5_5_gather_rows(const float* src, const int32_t* rows, int64_t n, int64_t width, float* dst,
+                          void* stream);
+
+/// The routed experts' sum: out[t] = sum_j w[t][j] y[slot[t][j]] over j = 0 .. k-1 in order.  y [rows][width];
+/// slot, w [T][k]; out [T][width].
+void ernie5_5_moe_combine(const float* y, const int32_t* slot, const float* w, int64_t n_tokens, int k,
+                          int64_t width, float* out, void* stream);
+
+/// x[i] *= sigmoid(gate[i]) (the attentions' output gate).
+void ernie5_5_sigmoid_mul(float* x, const float* gate, int64_t n, void* stream);
+
+/// An MXFP4 matrix [rows][k] (codes [rows][k / 2] in the checkpoint's even_low order, E8M0 scales [rows][k / 32]) to
+/// BF16 [rows][k] on the device, exact (mxfp4.hpp's dequant_bf16).
+void ernie5_5_mxfp4_bf16(const uint8_t* codes, const uint8_t* scales, int64_t rows, int64_t k, uint16_t* out,
+                         void* stream);
+
 }  // namespace strata::kernels
