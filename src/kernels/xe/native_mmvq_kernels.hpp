@@ -209,19 +209,19 @@ inline float q6_q8_dot_impl(int vl, int vh, const int* u, const int8_t* scales, 
 // activations' own int8 codes, as iq_kernels.cpp's vec_dot_q4_0_q8_1 / vec_dot_q5_0_q8_1 and ggml-cpu do: each call's
 // sum is exact.  llama.cpp's CUDA chain (uncentred codes minus the offset times the q8_1 block's fp16 sum of the
 // float inputs, `ds.y`) was 1.3e-2 / 2.0e-2 against the product of the quantized activations on the B70 and the
-// RTX 4070, the integer form 9e-8 (KERNEL-STAGE1, mmvq_duel --parity).
-inline int q4_0_centred(int v) {   // per byte 0..15 -> (q - 8) as a signed byte; unsigned, so nothing overflows
-    const uint32_t b = (uint32_t) v ^ 0x08080808u;
-    return (int) (b | ((b & 0x08080808u) * 0x1Eu));
-}
+// RTX 4070, the integer form 9e-8 (KERNEL-STAGE1, mmvq_duel --parity).  Q4_0 takes sum((q - 8) u) as
+// sum(q u) - 8 sum(u), the activations' sum a dp4a with ones: the same integer as iq_kernels.cpp's centred codes, and
+// on the B70 as fast as the CUDA chain at one column (centring each word was 2.5% slower there, -1.6% in the decode).
 inline float small_q8_dot(const Q40Block* w, const Q81Block* x, int iqs) {
-    int sumi = 0;
+    int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
         const int v = load_int_b2(w->qs, iqs + i);
-        sumi = dp4a(q4_0_centred((v >> 0) & 0x0f0f0f0f), load_int(x->qs, iqs + i), sumi);
-        sumi = dp4a(q4_0_centred((v >> 4) & 0x0f0f0f0f), load_int(x->qs, iqs + i + 4), sumi);
+        const int u0 = load_int(x->qs, iqs + i), u1 = load_int(x->qs, iqs + i + 4);
+        sumi = dp4a((v >> 0) & 0x0f0f0f0f, u0, sumi);
+        sumi = dp4a((v >> 4) & 0x0f0f0f0f, u1, sumi);
+        sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
     }
-    return (float) w->d * low(x->ds) * (float) sumi;
+    return (float) w->d * low(x->ds) * (float) (sumi - 8 * sumu);
 }
 inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
     int sumi = 0, sumu = 0;
