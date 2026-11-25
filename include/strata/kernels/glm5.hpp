@@ -27,9 +27,12 @@ namespace strata::kernels {
 /// With streams = 2 (SenseNova-Loop), mixes [T][8] are pre[2], post[2], row-major comb[2][2]; base [8] is
 /// added after RMS normalization, scale and hc_eps are unused, and pre is sigmoid times pre_scale. The comb is
 /// normalized in log space, rows then columns for each iteration, and exponentiated at the end.
+/// `rms`: where rms_eps sits in the RMS factor of the 4-stream read: 1 / sqrt(mean + eps) (GLM-5.3-Flash, vLLM's
+/// mhc_pre) or 1 / (sqrt(mean) + eps) (ERNIE 5.5's mHC; vLLM-ERNIE's test_mhc pins the difference).
+enum class HcRms : uint8_t { eps_inside_sqrt, eps_outside_sqrt };
 void glm5_hc_pre(const float* x, const float* mixes, const float* scale, const float* base, float rms_eps, float hc_eps,
                  int iters, float* y, float* post, float* comb, int64_t n_embd, int64_t n_tokens, void* stream,
-                 int streams = 4, float pre_scale = 1.0f);
+                 int streams = 4, float pre_scale = 1.0f, HcRms rms = HcRms::eps_inside_sqrt);
 
 /// The streams before the first block: every stream the token's embedding, hs[t][s] = x[t] (llama.cpp's hc_init).
 void glm5_hc_init(const float* x, float* hs, int64_t n_embd, int64_t n_tokens, void* stream, int streams = 4);

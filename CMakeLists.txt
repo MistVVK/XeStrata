@@ -555,6 +555,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/i8_gemm.cpp src/kernels/xe/rows_i8.cpp
                                     src/kernels/xe/sdpa_aotriton.cpp
                                     src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
+                                    src/kernels/xe/ernie5_5.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram)
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/main/ggml)
@@ -1683,6 +1684,9 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(glm5_parity PRIVATE strata_kernels)
     target_include_directories(glm5_parity PRIVATE third_party/main/ggml)   # IQ1_S's block and grid (ggml-common.h)
     add_test(NAME glm5_parity COMMAND glm5_parity --selftest)
+    add_executable(ernie5_5_parity src/kernels/ernie5_5_parity.cpp)
+    target_link_libraries(ernie5_5_parity PRIVATE strata_kernels)
+    add_test(NAME ernie5_5_parity COMMAND ernie5_5_parity)
     # the reads IGC 2.27 to 2.30 miscompile for Xe2 GPUs, through the runtime's workaround (AGENTS.md)
     add_executable(igc_gep_probe src/kernels/igc_gep_probe.cpp)
     target_link_libraries(igc_gep_probe PRIVATE strata_kernels)
