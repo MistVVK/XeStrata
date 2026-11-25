@@ -17,6 +17,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import vram_ledger  # noqa: E402
+from serve import private_dir  # noqa: E402
 
 
 def sleeper() -> subprocess.Popen:
@@ -228,7 +229,7 @@ class LedgerFiles(unittest.TestCase):
     def test_files_live_in_a_private_folder_and_temporary_names_are_unique(self):
         led = vram_ledger.Ledger("gpu0", folder=str(self.folder))
         led.reserve(100, "translate", 8000, pid=os.getpid())
-        root = self.folder / f"xestrata-vram-{vram_ledger._user()}"
+        root = self.folder / f"xestrata-vram-{private_dir.user()}"
         self.assertTrue(root.is_dir())
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
         self.assertTrue((root / "gpu0.json").is_file())
@@ -247,7 +248,7 @@ class LedgerFiles(unittest.TestCase):
         self.assertTrue(seen[0].startswith("gpu0.json.") and seen[0].endswith(".tmp"))
 
     def test_a_planted_folder_is_refused(self):
-        root = self.folder / f"xestrata-vram-{vram_ledger._user()}"
+        root = self.folder / f"xestrata-vram-{private_dir.user()}"
         (self.folder / "someone-else").mkdir()
         root.symlink_to(self.folder / "someone-else")
         with self.assertRaises(PermissionError):

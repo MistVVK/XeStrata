@@ -16,16 +16,14 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
-import stat
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Callable
 
-from serve import file_lock, idle_watch, image_aux, places
+from serve import file_lock, idle_watch, image_aux, places, private_dir
 
 G = 1 << 30
 SAMPLE_S = 15.0
@@ -62,17 +60,10 @@ def severity(line: str) -> str:
     return "WARNING"
 
 
-def _user() -> str:
-    return str(os.getuid()) if hasattr(os, "getuid") else re.sub(r"\W", "", os.environ.get("USERNAME", "user"))
-
-
 def state_paths() -> tuple[Path, Path]:
-    """The shared state and its lock, in a directory only this user can enter."""
-    root = Path(tempfile.gettempdir()) / f"xestrata-disk-{_user()}"
-    root.mkdir(mode=0o700, exist_ok=True)
-    own = root.lstat()                          # not is_dir(): a planted link is not ours
-    if not stat.S_ISDIR(own.st_mode) or (hasattr(os, "getuid") and own.st_uid != os.getuid()):
-        raise PermissionError(f"{root} is not this user's directory")
+    """The shared state and its lock, in a directory only this user can enter (private_dir.folder: on Windows under
+    the user's state folder; records/2026-11-26-laptop-serve-fix §2.5)."""
+    root = private_dir.folder("disk")
     return root / "state.json", root / "state.lock"
 
 
