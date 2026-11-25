@@ -17,8 +17,9 @@
 //  * P.V: A = P (8 heads x 32 cells, PL int8 levels of p * v_scale[cell][group t], scaled to 127 by the step's largest
 //    for each head), B = the thread's 64 dims of 32 V rows packed four cells to a dword (a 4x4 byte transpose), D = 8
 //    heads x 16 dims into float accumulators held in registers (12 heads in two 8-row tiles x 4 dim tiles).
-//  * Not bitwise the FP32 kernel: Q and P are QL / PL-level int8 numbers, the sums are exact int32, the scales and
-//    the softmax are FP32.  qsa_prompt_attn_parity bounds the difference against FP64.
+//  * Not bitwise the FP32 kernel: Q and P are QL / PL-level int8 numbers (three here by default, upstream two), the
+//    sums are exact int32, the scales and the softmax are FP32.  qsa_prompt_attn_parity bounds the difference against
+//    FP64.
 // The other GPUs' device compiles take an empty body (their compilers have no ESIMD; AMD's cannot even read the
 // headers), and the run-time check (int8_dpas16) never launches it there.
 #include "qsa_prompt_attn_esimd.hpp"
@@ -456,10 +457,13 @@ bool int8_dpas16(const sycl::device& d) {
 bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* ids,
                        const int32_t* steps, int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
                        sycl::event& e) {
-    // STRATA_ESIMD_LV: the levels of q and p (2, as upstream's default; 3 for both, 32 or 23 for q 3 / p 2, q 2 / p 3)
+    // STRATA_ESIMD_LV: the levels of q and p.  3 by default, not upstream's 2: two levels (15 bits) were off FP64 by
+    // 3.1e-4 of 3.6 in qsa_prompt_attn_parity (the FP32 kernel 2.2e-6; upstream's own build the same, B70), three
+    // 3.3e-6, at 9.3 ms a 32K chunk against two's 6.6 and the XMX FP16 kernel's 19.1.  2, 32 or 23: q 2 / p 2,
+    // q 3 / p 2, q 2 / p 3 (A/B)
     static const int lv = [] {
         const char* v = strata::env_get("ESIMD_LV");
-        return v ? std::atoi(v) : 2;
+        return v ? std::atoi(v) : 3;
     }();
     if (n_q <= 0 || page_size <= 0 || (page_size & (page_size - 1)) != 0) return false;
     int sh = 0;
@@ -473,8 +477,8 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
         b.ids = ids + q0 * cap;
         b.steps = steps + q0 * kStepCount;
         b.attn = attn + q0 * n_kv * G * HD;
-        e = lv == 3 ? launch<3, 3>(q, b, nb) : lv == 32 ? launch<3, 2>(q, b, nb) : lv == 23 ? launch<2, 3>(q, b, nb)
-                                                                                          : launch<2, 2>(q, b, nb);
+        e = lv == 2 ? launch<2, 2>(q, b, nb) : lv == 32 ? launch<3, 2>(q, b, nb) : lv == 23 ? launch<2, 3>(q, b, nb)
+                                                                                         : launch<3, 3>(q, b, nb);
     }
     return true;
 }
