@@ -266,7 +266,7 @@ struct GdnChunkScan {
     sycl::local_accessor<float, 1> lf;
 
     // Intel's instances take the large register file: the state's S / TM accumulator tiles stay in registers
-    auto get(syclex::properties_tag) const {
+    auto get(syclex::properties_tag) const requires(P != 3) {
         if constexpr (P == 0 || P == 1)
             return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
                                       syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
@@ -357,7 +357,13 @@ struct GdnChunkScan {
             lf[O_SE + (size_t) p] = pre.s[p / NT];
     }
 
-    void operator()(sycl::nd_item<1> it) const {
+    void operator()(sycl::nd_item<1> it) const requires(P != 3) { body(it); }
+    // RDNA's WMMA instance takes its work-group as an attribute (a kernel takes attributes or properties, not both):
+    // without it the compiler sizes a wave's registers for 1,024 work-items, 192 VGPRs on gfx12, and the state spilled
+    [[sycl::reqd_work_group_size(NT), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const requires(P == 3) { body(it); }
+
+    void body(sycl::nd_item<1> it) const {
 #if defined(__SYCL_DEVICE_ONLY__)
         if constexpr (!attn::built(P)) {
             return;   // another GPU's instance: never launched on this target
