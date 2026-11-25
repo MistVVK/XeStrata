@@ -690,7 +690,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp
                                    src/core/auto_pick.cpp
                                    src/artifact/strata_reader.cpp
-                                   src/quant/sk_codecs.cpp)
+                                   src/quant/sk_codecs.cpp src/ernie5_5/model.cpp src/ernie5_5/main.cpp)
   target_include_directories(strata_engine PUBLIC include)
   # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free), and CPU experts read the AVX2 forms
   # of the S_K codecs
