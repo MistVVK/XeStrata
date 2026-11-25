@@ -65,6 +65,26 @@ class AutoCards(unittest.TestCase):
         self.assertEqual([c["pci"] for c in got], ["0000:0a:00.0"])
         self.assertEqual(got[0]["free_mib"], 8192)
 
+    def test_the_images_own_card_is_not_free_where_gpu_roles_names_no_address(self):
+        # one GPU and no "gpu_pci": the images share the text model's card, gpu_roles has no address for it, and
+        # "auto" must not take that card for a second engine (records/2026-11-26-laptop-serve-fix §3.4)
+        gen = Gen()
+        gen.engine.env = {"XESTRATA_GPU_PCI": "0000:01:00.0"}
+        models = models_with()
+        models.gens = {"default": gen}
+        svc = SimpleNamespace(gpu_roles=[{"pci": None, "roles": ["text", "image"]}], gpu_pci=None, split_pci=None,
+                              images=models)
+        free = {"0000:01:00.0": 3000, "0000:0a:00.0": 9000}
+        rows = [{"pci": p, "backend": "CUDA", "selector_index": i}
+                for i, p in enumerate(["0000:01:00.0", "0000:0a:00.0"])]
+        with mock.patch.object(gpu_select, "selectors", return_value=rows), \
+                mock.patch.object(telemetry, "free_vram_mib", side_effect=lambda pci: free[pci]):
+            got = images.auto_cards(svc, gen)
+        self.assertEqual([c["pci"] for c in got], ["0000:0a:00.0"])   # the other card is still offered
+        with mock.patch.object(gpu_select, "selectors", return_value=rows[:1]), \
+                mock.patch.object(telemetry, "free_vram_mib", side_effect=lambda pci: free[pci]):
+            self.assertEqual(images.auto_cards(svc, gen), [])         # one card: none is free
+
     def test_no_device_list_means_no_card_and_no_error(self):
         with mock.patch.object(gpu_select, "selectors", return_value=[]):
             self.assertEqual(images.auto_cards(SimpleNamespace(), Gen()), [])

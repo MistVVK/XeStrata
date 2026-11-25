@@ -1775,6 +1775,11 @@ def auto_cards(svc, gen: ImageGen) -> list[dict]:
     models = getattr(svc, "images", None)
     if isinstance(models, ImageModels):
         used.add(str(models.gpu_pci or "").lower())
+        # the card the images' own engines run on (the text model's, where the jobs share it): an engine of this
+        # server's there makes it no free card for an "auto" job, even where gpu_roles names no address for it (one
+        # GPU and no "gpu_pci": records/2026-11-26-laptop-serve-fix §3.4)
+        for g in models.gens.values():
+            used.add(str(envvars.get("GPU_PCI", env=g.engine.env) or "").lower())
     used.discard("")
     seen, out = set(), []
     for row in rows:
