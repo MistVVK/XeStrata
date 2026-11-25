@@ -255,5 +255,47 @@ class LedgerFiles(unittest.TestCase):
             vram_ledger.Ledger("gpu0", folder=str(self.folder))
 
 
+class OtherHolders(unittest.TestCase):
+    """The error of an engine that did not start names the other engines the GPU's ledger holds."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.procs: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        for p in self.procs:
+            p.kill()
+            p.wait()
+
+    def live(self) -> int:
+        p = sleeper()
+        self.procs.append(p)
+        return p.pid
+
+    def test_the_live_entries_are_named_biggest_first(self):
+        led = vram_ledger.Ledger("gpu0", folder=str(self.folder))
+        self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)), "")
+        text, image = self.live(), self.live()
+        led.hold("text", 2748, text, in_base=True)
+        led.hold("image", 1640, image)
+        self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)),
+                         f"; another engine holds the GPU's VRAM: text 2748 MiB (pid {text}), "
+                         f"image 1640 MiB (pid {image})")
+
+    def test_a_dead_holder_is_not_named(self):
+        led = vram_ledger.Ledger("gpu0", folder=str(self.folder))
+        p = sleeper()
+        led.hold("image", 1640, p.pid)
+        p.kill()
+        p.wait()
+        self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)), "")
+
+    def test_a_ledger_that_cannot_be_read_is_no_clause(self):
+        with mock.patch.object(vram_ledger, "Ledger", side_effect=PermissionError("not this user's")):
+            self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)), "")
+
+
 if __name__ == "__main__":
     unittest.main()
