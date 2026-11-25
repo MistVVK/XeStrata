@@ -1755,7 +1755,7 @@
   },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2748"
+    "src/kernels/xe/flash_attn.cpp:2753"
    ]
   },
   "PROMPT_ATTN_FLASH": {
@@ -1765,7 +1765,7 @@
   },
   "PROMPT_ATTN_IMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2698"
+    "src/kernels/xe/flash_attn.cpp:2702"
    ]
   },
   "PROMPT_ATTN_MMA": {
@@ -1782,17 +1782,17 @@
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2693"
+    "src/kernels/xe/flash_attn.cpp:2697"
    ]
   },
   "PROMPT_ATTN_Q4": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2732"
+    "src/kernels/xe/flash_attn.cpp:2737"
    ]
   },
   "PROMPT_ATTN_WMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2703"
+    "src/kernels/xe/flash_attn.cpp:2707"
    ]
   },
   "PROMPT_PROFILE": {

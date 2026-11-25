@@ -2641,6 +2641,10 @@ sycl::event launch_ptx(sycl::queue& q, const float* qv, QsaAttnPools p, const in
 
 // 16 cells a chunk: 32 kept twice the local memory and ran at half the speed (B70, also with the large register file)
 constexpr int CHUNK = 16;
+// The int8 matrix forms (PromptAttnWmma, PromptAttnPtx3, the ESIMD kernel) take a prompt's calls only, from 64 queries
+// on (upstream's STRATA_HIP_WMMA_MIN_Q): a decode's verify window of a few queries kept on the ESIMD kernel cost the
+// B70 9% of its decode (32K, 93 -> 85 tokens/s), and keeps here the kernels it had
+constexpr int64_t MIN_Q_I8 = 64;
 static_assert(CHUNK == 16, "the p split gives each lane of a 16-wide sub-group one cell");
 
 
@@ -2709,11 +2713,12 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
             if (!pools.k_scale) return false;
             if (pools.v_q4 != nullptr)
                 e = launch_mma<kI8, kQ4>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
-            else if (pools.v_q && pools.v_scale && ptx_on && imma_on && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue))
+            else if (pools.v_q && pools.v_scale && ptx_on && imma_on && n_q >= MIN_Q_I8 && slm >= sizeof(pv3::Smem) &&
+                     ptx_attn_built(queue))
                 e = launch_ptx<PromptAttnPtx3, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale && ptx_on && slm >= sizeof(pv2::Smem) && ptx_attn_built(queue))
                 e = launch_ptx<PromptAttnPtx, pv2::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
-            else if (pools.v_q && pools.v_scale && wmma_on && has_form(queue.get_device(), MatrixForm::wmma) &&
+            else if (pools.v_q && pools.v_scale && wmma_on && n_q >= MIN_Q_I8 && has_form(queue.get_device(), MatrixForm::wmma) &&
                      slm >= wmma_local_bytes())
                 e = launch_wmma(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale)
@@ -2750,7 +2755,7 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
         }();
         static core::PerDevice<bool> dpas16;
         const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
-        if (esimd_on && d16 && xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+        if (esimd_on && d16 && n_q >= MIN_Q_I8 && xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
             if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
             return true;
         }
