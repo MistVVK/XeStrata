@@ -196,6 +196,7 @@ SPDX-FileCopyrightText = ["2011 Marco Lui", "2021 Adrien Barbaresi"]
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
+[[annotations]]
 path = ["third_party/main/gguf-radar/**"]
 SPDX-FileCopyrightText = "2026 @Root0ne"
 SPDX-License-Identifier = "MIT"
@@ -209,3 +210,9 @@ SPDX-License-Identifier = "MIT"
 path = ["notices/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt"]
 SPDX-FileCopyrightText = ["Inco AI and z-lab", "2026 Niko1221 and the Strata contributors"]
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["third_party/main/ernie-5.5/encoding_ernie.py", "third_party/main/ernie-5.5/decoding_ernie.py",
+        "third_party/main/ernie-5.5/LICENSE"]
+SPDX-FileCopyrightText = "2026 Baidu (https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview)"
+SPDX-License-Identifier = "Apache-2.0"
