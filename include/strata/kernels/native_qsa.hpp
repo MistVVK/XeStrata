@@ -30,7 +30,7 @@ void rms_norm_rows(const float* input, const float* gamma, int groups, float* ou
                    int n_rows, float epsilon, void* stream, bool pinned = false);
 
 // The same, writing the output also as q8_1 blocks (n_cols a multiple of 32) into x_q8_1, bit for bit
-// native_quantize_q8_1 of the output: one launch for the norm and the quantization of the next products.
+// quantize_q8_1 (Decode) of the output: one launch for the norm and the quantization of the next products.
 void native_qsa_rms_norm_weighted_q8_1(const float* input, const float* gamma, float* output, void* x_q8_1,
                                        int n_cols, int n_rows, float epsilon, void* stream);
 

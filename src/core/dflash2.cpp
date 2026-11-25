@@ -623,7 +623,8 @@ bool Dflash2Drafter::record_block(std::string& err) {
         df2_conv_rms_quant(mlp_, dyn_ + dyn_w / 2, dyn_w, base_m + (ptrdiff_t) 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_,
                            group_, eps_, xqp_, xdp_, cs_);
     }
-    native_quantize_q8_1_rows(fn_ + N_, xq_, N_, drafts, cs_);   // rows 1..ndraft, the head's format (fp32: fn_ + N_)
+    // rows 1..ndraft, the head's format (fp32: fn_ + N_)
+    quantize_q8_1(fn_ + N_, xq_, N_, drafts, Q81Rule::Decode, cs_);
     df2_quant_rows(fn_ + N_, N_, drafts, xqp_, xdp_, cs_);   // and the selector projection's
     if (!gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, drafts, xqp_, xdp_, err)) return false;
     for (int r = 0; r < drafts; r += 8)

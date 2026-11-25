@@ -15,6 +15,7 @@
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -402,7 +403,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                                                strata::kernels::hadamard_device_signs(fmt.gu_signs, (int) h_), s);
                 xin = d_x_;
             }
-            strata::kernels::quantize_q8_1_rows(xin, n_tok, h_, d_q8_, s);
+            strata::kernels::quantize_q8_1(xin, d_q8_, h_, n_tok, strata::kernels::Q81Rule::Canon, s);
             // APR: and the down weights the rotated h
             const float* d_signs = fmt.had_d ? strata::kernels::hadamard_device_signs(fmt.d_signs, (int) fmt.n_ff)
                                              : nullptr;

@@ -58,7 +58,7 @@ inline float warp_sum(const sycl::sub_group& sg, float v) {
     for (int o = 16; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
     return v;
 }
-// The q8_1 block of a sub-group's 32 values, lane l's value xi (native_quantize_q8_1's quantizer, the same bytes)
+// The q8_1 block of a sub-group's 32 values, lane l's value xi (quantize_q8_1's (Decode) quantizer, the same bytes)
 inline void q8_1_store(const sycl::sub_group& sg, const float xi, uint8_t* block, const int lane) {
     q8act::q8_1_block(sg, xi, block, lane);
 }

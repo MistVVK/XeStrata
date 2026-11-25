@@ -149,7 +149,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     } else if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, st);
     } else if (native_key) {
-        native_quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, st);
+        quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, Q81Rule::Decode, st);
         native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1, d_key, n_embd, hc_dim, 1, st);
     } else {
         quantize_q8_0(emb, d_act, n_embd, st);

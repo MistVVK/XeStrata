@@ -3265,7 +3265,7 @@ static void latent_cpu_run(ExpertDispatch& d, const int32_t* ids, int64_t n_tok,
         jobs.push_back(jb);
     }
     d.pool->run_split_multi_native(f_nr, jobs.data(), (int) jobs.size());
-    // h -> q8_1 (the engine's rule, the same bits the GPU's quantize_q8_1_rows writes)
+    // h -> q8_1 (the engine's rule, the same bits the GPU's quantize_q8_1 (Canon) writes)
     static thread_local std::vector<uint8_t> hq;
     hq.resize(ent_t.size() * hq_row);
     for (size_t j = 0; j < ent_t.size(); ++j)

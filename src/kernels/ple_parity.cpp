@@ -893,7 +893,8 @@ int main(int argc, char** argv) {
             std::vector<float> projected(hcd), normalized(hcd), actual_key(hcd), actual_result(hcd), replay(hcd);
             for (int p = 0; p < std::min(cap.nt, 2); ++p) {
                 ck(cudaMemcpy(d_emb, cap.emb.data() + (size_t) p * nd, nd * 4, cudaMemcpyHostToDevice), "native PLE key input");
-                k::native_q2_0_f32(native_data, d_emb, native_q, raw_projection, k::NG_N_EMBD, k::NG_HC_DIM, 1, stream);
+                k::quantize_q8_1(d_emb, native_q, k::NG_N_EMBD, 1, k::Q81Rule::Decode, stream);
+                k::native_mmvq(42, native_data, native_q, raw_projection, k::NG_N_EMBD, k::NG_HC_DIM, 1, stream);
                 ck(cudaStreamSynchronize(stream), "native PLE raw key sync");
                 ck(cudaMemcpy(projected.data(), raw_projection, hcd * 4, cudaMemcpyDeviceToHost), "native PLE raw key read");
                 for (int c = 0; c < k::NG_HC; ++c) {

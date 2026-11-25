@@ -103,7 +103,7 @@ int main(int argc, char** argv) try {
         void* xq = dev.alloc<uint8_t>((size_t) 2 * cols / 32 * 36);
         float* dy = dev.alloc<float>((size_t) 2 * rows * 4);
         upload(dx, x.data(), x.size() * 4);
-        strata::kernels::quantize_q8_1_rows(dx, 2, cols, xq, s);
+        strata::kernels::quantize_q8_1(dx, xq, cols, 2, strata::kernels::Q81Rule::Canon, s);
         try {
             strata::kernels::native_mmvq(type, dw, xq, dy, cols, rows, 2, s);
         } catch (const std::exception& e) { std::printf("%-8s mmvq: %s\n", nm, e.what()); ++failures; continue; }
@@ -129,7 +129,7 @@ int main(int argc, char** argv) try {
             void* xqw = dev.alloc<uint8_t>((size_t) W * cols / 32 * 36);
             float *dya = dev.alloc<float>((size_t) W * rows * 4), *dyb = dev.alloc<float>((size_t) W * rows * 4);
             upload(dxw, xw.data(), xw.size() * 4);
-            strata::kernels::quantize_q8_1_rows(dxw, W, cols, xqw, s);
+            strata::kernels::quantize_q8_1(dxw, xqw, cols, W, strata::kernels::Q81Rule::Canon, s);
             const size_t col_bytes = (size_t) cols / 32 * 36;
             try {
                 strata::kernels::native_mmvq(type, dw, xqw, dya, cols, rows, W, s);

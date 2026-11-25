@@ -8,23 +8,24 @@
 
 namespace strata::kernels {
 
-// Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
-// and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
-// 3cf03257f219afbe7334045ff7c6a06ac68c627d, sm_120 generic MMVQ.
+// The decode's quantized matrix-vector products (MMVQ): native_mmvq is the one entry for every GGUF type below, each
+// type with one body.  Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS: this file's kernels,
+// from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d's sm_120 generic MMVQ (Q4_0 and Q5_0 take their offset
+// from the activations' int8 codes, not from the q8_1 block's float sum).  Q4_1, Q5_1 and the i-quants (IQ1_S, IQ1_M,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S): iq_kernels.cpp's dot products (src/kernels/xe/iq_gemv.hpp).
 // All pointers are device pointers, at least 4-byte aligned, with no overlap.
-// All calls enqueue on the explicit non-null CUDA stream; no allocation or wait.
-// The translation unit must use --use_fast_math, as the pinned CUDA oracle does.
+// All calls enqueue on the explicit non-null stream; no allocation or wait.
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
-// the weight row count, and ncols is the activation column/token count, 1..8
-// (plan v0.3 P3). Columns are contiguous: activation column j is x + j * n_in
+// the weight row count, and ncols is the activation column/token count, 1 or more
+// (16 at a time past 16). Columns are contiguous: activation column j is x + j * n_in
 // (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
 // native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
-// n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
+// n_in must be a positive multiple of 32 for quantization/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL,
 // 64 for Q2_0, or 256 for the other formats. n_out must be positive. Weights remain
 // unmodified row-major GGUF blocks: Q3_K=110, Q4_K=144, Q5_K=176, Q6_K=210 and
 // IQ4_XS=136 bytes per 256 elements; Q2_0 is 18 bytes per 64 elements.
-// Q4_0/IQ4_NL=18, Q5_0=22, Q8_0=34 bytes per 32 elements.
+// Q4_0/IQ4_NL=18, Q4_1=20, Q5_0=22, Q5_1=24, Q8_0=34 bytes per 32 elements.
 // Q8_1 scratch has 36 bytes per 32 elements, with no extra row padding here.
 // Input floats must be finite, and their block scales/sums representable in FP16.
 std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
@@ -39,92 +40,28 @@ bool native_mmvq_multi_exact();
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
 // not reconstruct that sum from the quantized integers.
-void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
-                          void* stream);
-/// native_quantize_q8_1's layout for any number of rows (one a token per head, the MLA's per-head products): the
-/// bytes of `rows` rows (0 and more: the offset of row `rows`), and their quantization (rows >= 1).  The products
-/// then read up to 8 of them at a time.
+/// native_q8_1_bytes's layout for any number of rows (one a token per head, the MLA's per-head products): the bytes of
+/// `rows` rows (0 and more: the offset of row `rows`).  The products then read up to 16 of them at a time.
 std::size_t native_q8_1_rows_bytes(int n_in, int64_t rows);
-void native_quantize_q8_1_rows(const float* x, void* x_q8_1, int n_in, int64_t rows, void* stream);
-/// native_quantize_q8_1 of gate / (1 + exp(-gate)) * up (the shared expert's SwiGLU) in one launch, the same bytes as
-/// the SwiGLU's stored result quantized (upstream be7889ed).
+/// The q8_1 rounding rules (q8_act.hpp), a contract with what reads the blocks.  Decode: q8act::Ggml, a scale for
+/// each 32 (the decode's products, from llama.cpp's quantize_q8_1).  Canon: canon_math.hpp's scale and value, one
+/// scale for each 256 where n_in is a multiple of 256 (stored in each of its eight blocks: an i-quant's calls of a
+/// block share it, the CPU's canon_expert.cpp rows quantize alike), else one for each 32 (the experts' activations).
+enum class Q81Rule { Decode, Canon };
+/// `rows` (0 or more) rows of n_in floats (a multiple of 32) to q8_1 blocks by `rule`.
+void quantize_q8_1(const float* x, void* x_q8_1, int64_t n_in, int64_t rows, Q81Rule rule, void* stream);
+/// quantize_q8_1 (Q81Rule::Decode) of gate / (1 + exp(-gate)) * up (the shared expert's SwiGLU) in one launch, the
+/// same bytes as the SwiGLU's stored result quantized (upstream be7889ed).
 void native_swiglu_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream);
 /// out = gate / (1 + exp(-gate)) * up in FP32, native_swiglu_q8_1's expression unquantized (a BF16 down projection
 /// reads floats); `out` may be `gate`.
 void native_swiglu_f32(const float* gate, const float* up, float* out, int n_in, int ncols, void* stream);
 
-void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
-                      int n_in, int n_out, int ncols, void* stream);
-
-// Convenience composition: caller owns scratch sized by native_q8_1_bytes.
-void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
-                      int n_in, int n_out, int ncols, void* stream);
-
-void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q2_k_mmvq(const void* weights, const void* x_q8_1, float* y,
-                      int n_in, int n_out, int ncols, void* stream);
-
-void native_q2_k_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
-                      int n_in, int n_out, int ncols, void* stream);
-
-void native_q3_k_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
-                       int n_in, int n_out, int ncols, void* stream);
-
-void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
-                      int n_in, int n_out, int ncols, void* stream);
-
-void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
-                      int n_in, int n_out, int ncols, void* stream);
-
-void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
-                     float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
-                       int n_in, int n_out, int ncols, void* stream);
-
-void native_q4_0_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
-                       int n_in, int n_out, int ncols, void* stream);
-
-void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
-                       int n_in, int n_out, int ncols, void* stream);
-
-void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
-                       int n_in, int n_out, int ncols, void* stream);
-
-void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
-                      float* y, int n_in, int n_out, int ncols, void* stream);
-
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
-// dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q3_K=11, Q4_K=12, Q5_K=13,
-// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
-// and launch helpers; only the
-// capability query returns false.
+// dependency in the engine: Q4_0=2, Q4_1=3, Q5_0=6, Q5_1=7, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13,
+// Q6_K=14, IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ1_S=19, IQ4_NL=20, IQ3_S=21, IQ2_S=22, IQ4_XS=23,
+// IQ1_M=29, Q2_0=42, and the engine's kNativeQ6KRows / kNativeQ8Rows (below). Unsupported IDs throw
+// in the byte-count and launch helpers; only the capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

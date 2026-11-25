@@ -10,7 +10,7 @@
 
 namespace strata::kernels::cpu {
 
-/// The engine's q8_1 rule on the host (canon_math.hpp, the same bits the GPU's quantize_q8_1_rows writes):
+/// The engine's q8_1 rule on the host (canon_math.hpp, the same bits the GPU's quantize_q8_1 (Canon) writes):
 /// `rows` rows of `n` values -> 36-byte blocks (fp16 d, fp16 sum, 32 int8).  A row of whole 256s shares one
 /// scale across its eight blocks, as the GPU's does.
 void latent_quant_q8_1_rows(const float* x, int64_t rows, int64_t n, uint8_t* y);

@@ -42,6 +42,7 @@
 #include "strata/core/runtime.hpp"
 #include "cuda_intrinsics.hpp"
 #include "native_mmvq_kernels.hpp"
+#include "iq_gemv.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_native_mmvq
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
@@ -241,7 +242,7 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
-    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 16");
+    if (ncols < 1) throw std::invalid_argument("native MMVQ requires ncols >= 1");
 }
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
@@ -262,6 +263,13 @@ void mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out
     validate_pointer(x_q8_1);
     validate_pointer(y);
     auto& q = validate_stream(stream);
+    if (ncols > MAX_NCOLS) {   // a prompt's rows (the latent D stage): MAX_NCOLS at a time, each column as in one call
+        const std::size_t col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS)
+            mmvq<F>(weights, static_cast<const uint8_t*>(x_q8_1) + std::size_t(c0) * col_bytes,
+                    y + std::size_t(c0) * n_out, n_in, n_out, std::min(MAX_NCOLS, ncols - c0), stream);
+        return;
+    }
     const bool row = row_layout<F>(q, stream, weights, x_q8_1, y, n_in, n_out);
     switch (ncols) {
         case 1: launch_n<F, 1>(q, weights, x_q8_1, y, n_in, n_out, row); break;
@@ -330,21 +338,17 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     return true;
 }
 
-template<typename F>
-void mmvq_f32(const void* weights, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
-              void* stream) {
-    // Validate all outputs before enqueueing the first operation.
-    validate_shape(n_in, ncols, F::DIV);
+// the i-quants', Q4_1's and Q5_1's bodies (iq_kernels.cpp), the arguments checked as the native bodies check theirs
+template<int TY>
+void iq_body(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, TY == 3 || TY == 7 ? 32 : 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
-    validate_pointer(x);
-    validate_pointer(scratch_q8_1);
+    validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    mmvq<F>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    iq_gemv<TY>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
-
 
 const char* format_name(const std::type_index& t) {
     const std::pair<std::type_index, const char*> names[] = {
@@ -384,27 +388,26 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
-void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
-    native_quantize_q8_1_rows(x, x_q8_1, n_in, ncols, stream);
-}
-
 std::size_t native_q8_1_rows_bytes(int n_in, int64_t rows) {
     if (n_in <= 0 || n_in % Q8K != 0 || rows < 0)
         throw std::invalid_argument("native Q8_1 rows require n_in > 0 and divisible by 32, and rows >= 0");
     return std::size_t(rows) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
-void native_quantize_q8_1_rows(const float* x, void* x_q8_1, int n_in, int64_t rows, void* stream) {
-    if (n_in <= 0 || n_in % Q8K != 0 || rows < 1 || (int64_t) n_in * rows > INT32_MAX)
-        throw std::invalid_argument("native Q8_1 rows require n_in > 0 and divisible by 32, and 1 <= rows");
+void quantize_q8_1(const float* x, void* x_q8_1, int64_t n_in, int64_t rows, Q81Rule rule, void* stream) {
+    if (n_in <= 0 || n_in % Q8K != 0 || rows < 0)
+        throw std::invalid_argument("q8_1 rows require n_in > 0 and divisible by 32, and rows >= 0");
+    if (rows == 0) return;
     validate_pointer(x);
     validate_pointer(x_q8_1);
     auto& q = validate_stream(stream);
-    // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
-    // ncols * n_in elements: every 32-element block stays inside one column.
-    q8act::quantize<1, q8act::Ggml>(q, (int64_t) n_in * rows / Q8K, 0, q8act::Flat{x},
-                                    q8act::Q8_1{static_cast<uint8_t*>(x_q8_1)});
+    // Rows are contiguous and n_in is a multiple of 32 (of 256 for the canon rule's shared scale), so the rows
+    // quantize as one vector of n_in * rows elements: every block (every 256) stays inside one row.
+    const int64_t blocks = n_in * rows / Q8K;
+    const q8act::Q8_1 out{static_cast<uint8_t*>(x_q8_1)};
+    if (rule == Q81Rule::Decode) q8act::quantize<1, q8act::Ggml>(q, blocks, 0, q8act::Flat{x}, out);
+    else if (n_in % 256 == 0) q8act::quantize<8, q8act::Canon<256>>(q, blocks, 0, q8act::Flat{x}, out);
+    else q8act::quantize<1, q8act::Canon<32>>(q, blocks, 0, q8act::Flat{x}, out);
 }
 
 void native_swiglu_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream) {
@@ -431,28 +434,6 @@ void native_swiglu_f32(const float* gate, const float* up, float* out, int n_in,
     });
 }
 
-void native_q5_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q5KTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q5_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q5KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q2_0_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q20Traits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q2_0_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q20Traits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q2_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q2KTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q2_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q2KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q3_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q3KTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q3_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q3KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_iq4_xs_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<IQ4XSTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_iq4_xs_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<IQ4XSTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q4_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q4KTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q4_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q4KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q6_k_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q6KTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q6_k_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q6KTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q4_0_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q40Traits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q4_0_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q40Traits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q5_0_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q50Traits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q5_0_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q50Traits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_q8_0_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<Q80Traits>(w, x, y, n_in, n_out, ncols, s); }
-void native_q8_0_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<Q80Traits>(w, x, xq, y, n_in, n_out, ncols, s); }
-void native_iq4_nl_mmvq(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* s) { mmvq<IQ4NLTraits>(w, x, y, n_in, n_out, ncols, s); }
-void native_iq4_nl_f32(const void* w, const float* x, void* xq, float* y, int n_in, int n_out, int ncols, void* s) { mmvq_f32<IQ4NLTraits>(w, x, xq, y, n_in, n_out, ncols, s); }
 
 bool native_q6_k_rows_ok(int n_in) noexcept { return n_in > 0 && n_in % 512 == 0; }
 bool native_q8_0_rows_ok(int n_in) noexcept { return n_in > 0 && n_in % 64 == 0; }
@@ -514,7 +495,8 @@ void native_q6_k_to_rows(void* weights, int n_in, int n_out, void* stream) {
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == kNativeQ6KRows || ggml_type == kNativeQ8Rows || ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 ||
+    return ggml_type == kNativeQ6KRows || ggml_type == kNativeQ8Rows || ggml_type == 2 || ggml_type == 3 ||
+           ggml_type == 6 || ggml_type == 7 || ggml_type == 8 ||
            ggml_type == 10 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
@@ -525,6 +507,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
+    case 3: block_elems = 32; block_bytes = 20; break;   // Q4_1 (a few down projections of llama-quantize's Q4_0)
     case 6: block_elems = 32; block_bytes = 22; break;
     case 7: block_elems = 32; block_bytes = 24; break;   // Q5_1 (OrcaRouter Q4_K_S, upstream d652cd6)
     case 8: block_elems = 32; block_bytes = 34; break;
@@ -571,15 +554,15 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
-    case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 10: native_q2_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 12: native_q4_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 13: native_q5_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 2: mmvq<Q40Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 6: mmvq<Q50Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 8: mmvq<Q80Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 20: mmvq<IQ4NLTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 10: mmvq<Q2KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 11: mmvq<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 12: mmvq<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 13: mmvq<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 14: mmvq<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case kNativeQ6KRows:
         if (!native_q6_k_rows_ok(n_in)) throw std::invalid_argument("Q6_K rows need an even number of blocks per row");
         mmvq<Q6KRowTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -588,11 +571,19 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         if (!native_q8_0_rows_ok(n_in)) throw std::invalid_argument("Q8_0 rows need an even number of blocks per row");
         mmvq<Q80RowTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         break;
-    case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 7: case 16: case 17: case 18: case 19: case 21: case 22: case 29:
-        iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    default: throw std::invalid_argument("unsupported native MMVQ GGML type");
+    case 23: mmvq<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 42: mmvq<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    // Q4_1, Q5_1 and the i-quants: their dot products are iq_kernels.cpp's (iq_gemv.hpp)
+    case 3: iq_body<3>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 7: iq_body<7>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 16: iq_body<16>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 17: iq_body<17>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 18: iq_body<18>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 19: iq_body<19>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 21: iq_body<21>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 22: iq_body<22>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 29: iq_body<29>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    default: throw std::invalid_argument("unsupported native MMVQ GGML type " + std::to_string(ggml_type));
     }
 }
 
@@ -617,7 +608,7 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
         break;
     case 23: mmvq_tune<IQ4XSTraits>(weights, n_in, n_out, stream, r); break;
     case 42: mmvq_tune<Q20Traits>(weights, n_in, n_out, stream, r); break;
-    default: break;   // the i-quants' own kernels (iq_mmvq), BF16: one layout
+    default: break;   // the i-quants', Q4_1's and Q5_1's bodies (iq_body): one layout
     }
 }
 

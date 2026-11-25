@@ -27,6 +27,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "ggml-cpu.h"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include "strata/kernels/iq_mmq.hpp"
@@ -392,7 +393,7 @@ static int check_blob(const char* label, int l, const std::vector<uint8_t>& blob
                 std::printf("          gpu hadamard_rows_f16 vs cpu float rotation: rel %.2e\n", rel(xf, xr));
                 if (!(rel(xf, xr) < 2e-3)) ++failures;
             }
-            strata::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
+            strata::kernels::quantize_q8_1((const float*) dx, dxq, H, NT, strata::kernels::Q81Rule::Canon, s);
             strata::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
         }
         par::sync();

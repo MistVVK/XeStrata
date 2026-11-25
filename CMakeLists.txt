@@ -1572,6 +1572,12 @@ if(STRATA_ENABLE_XE)
     # it is built but not registered, as in the CUDA build.
     add_executable(iq_parity src/kernels/iq_parity.cpp)
     target_link_libraries(iq_parity PRIVATE strata_kernels)
+    # native_mmvq, the decode's one quantized GEMV entry: every type it takes against ggml's to_float, and the types
+    # it does not take throw (synthetic)
+    add_executable(mmvq_parity src/kernels/mmvq_parity.cpp)
+    target_include_directories(mmvq_parity PRIVATE third_party/main/ggml)
+    target_link_libraries(mmvq_parity PRIVATE strata_kernels strata_kernels_cpu)
+    add_test(NAME mmvq_parity COMMAND mmvq_parity)
     # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
     # dp4a), against ggml's dequantizers on synthetic weights
     add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
