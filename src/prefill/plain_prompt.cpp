@@ -1289,7 +1289,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::f32_gemv_fp32_mmvf_multi(P.hn, head_.n_in, static_cast<const float*>(head_.data), logits_,
                                                 head_.n_out, head_.n_in, head_.n_out, 1, cs);
                 } else {
-                    k::native_quantize_q8_1(P.hn, xq_, head_.n_in, 1, cs);
+                    k::quantize_q8_1(P.hn, xq_, head_.n_in, 1, k::Q81Rule::Decode, cs);
                     k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, 1, cs);
                 }
                 pick(logits_, 1, p0 + T - 1, m_out_, cs);   // the last token's position, as forward counts

@@ -10,6 +10,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/latent.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -510,7 +511,7 @@ void MoeWindow::expert_input(int tb, int n, const float* x, strata::gpu::Stream 
     using namespace strata::kernels;
     const int64_t N = sh_.n_embd;
     if (cpu::expert_layout().native) {
-        if (!q8_ready) quantize_q8_1_rows(x, n, N, nat_xq(tb), cs);
+        if (!q8_ready) quantize_q8_1(x, nat_xq(tb), N, n, Q81Rule::Canon, cs);
     } else {
         quantize_q8_0_scaled(x, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N,
                              cs);
@@ -629,13 +630,14 @@ bool MoeWindow::latent_d_stage(int64_t layer, int tb, int n, const float* x, str
     const size_t lq_row = (size_t) (ELL / 32) * 36;
     // the input's q8_1 rows (the same bytes expert_input writes; the window's first group runs this before the
     // router, so the pool's D rows have the router + plan + doorbell stretch of head start)
-    quantize_q8_1_rows(x, n, N, nat_xq(tb), cs);
-    iq_mmvq(lat_fmt_ == 4 ? 2 : 8, lat_d_at(layer, d_bytes), nat_xq(tb), lat_xl_ + (size_t) tb * G * ELL,
+    quantize_q8_1(x, nat_xq(tb), N, n, Q81Rule::Canon, cs);
+    native_mmvq(lat_fmt_ == 4 ? 2 : 8, lat_d_at(layer, d_bytes), nat_xq(tb), lat_xl_ + (size_t) tb * G * ELL,
             (int) N, (int) (G * ELL), n, cs);
     // the Q3_K pack's shared column scales: the D rows take 1/s once, before every consumer reads them
     latent_colscale_rows(lat_xl_ + (size_t) tb * G * ELL, (int64_t) n * G, (int) ELL,
                          latent_colscale_dev((int) layer, (int) ELL), cs);
-    quantize_q8_1_rows(lat_xl_ + (size_t) tb * G * ELL, (int64_t) n * G, ELL, lat_xlq_ + (size_t) tb * G * lq_row, cs);
+    quantize_q8_1(lat_xl_ + (size_t) tb * G * ELL, lat_xlq_ + (size_t) tb * G * lq_row, ELL, (int64_t) n * G,
+                  Q81Rule::Canon, cs);
     quantize_q8_0(lat_xl_ + (size_t) tb * G * ELL, lat_act0_ + (size_t) tb * G * (ELL / 32) * 34,
                   (int64_t) n * G * ELL, cs);
     // the f32 rows and their Q8_0 image to the pool's mapped memory, then the doorbell (layer + 1)
@@ -807,7 +809,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                 up.total_rows = cap; up.max_rows = cap; up.rows = cap; up.dst = hit_out; up.ld_dst = N;
                 lat_mmq_ctx_->run(up, cs);
             } else {
-                quantize_q8_1_rows(yl, cap, ELL, ylq, cs);
+                quantize_q8_1(yl, ylq, ELL, cap, Q81Rule::Canon, cs);
                 latent_u_grouped(lat_u_at(layer, u_bytes), ylq, ids, labels, lay.n_expert, cap, (int) ELL, (int) N,
                                  hit_out, cs, lat_fmt_);
             }

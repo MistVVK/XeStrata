@@ -278,7 +278,7 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
             }
             if constexpr (COLS == 32) {
                 // upstream 0a379a1f's 32-column up: the work-group owns its columns' q8_1 group, so mixed's q8_1
-                // block is written here, a sub-group a token: native_quantize_q8_1's arithmetic on the same values
+                // block is written here, a sub-group a token: quantize_q8_1's (Decode) arithmetic on the same values
                 if (m.a[0].q8_mixed != nullptr) {
                     sycl::group_barrier(it.get_group());
                     if (warp < T)
@@ -799,7 +799,7 @@ void fused_gr_time_q8(const FusedGrArgs& w, int n_tok, int reps, void* stream, d
         }
         auto once = [&] {
             fused_gr_read_multi(a, n_tok, xn, stream);
-            if (form < 2) native_quantize_q8_1(mixed, xq, N, n_tok, stream);
+            if (form < 2) quantize_q8_1(mixed, xq, N, n_tok, Q81Rule::Decode, stream);
         };
         for (int i = 0; i < 3; ++i) once();
         q.wait();

@@ -37,6 +37,7 @@
 #include "bih3.hpp"
 #include "strata/kernels/exact.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "iq_gemv.hpp"
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/nvfp4.hpp"
@@ -1196,7 +1197,7 @@ inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, cons
     }
 }
 
-// S256: the activation's scale is one for each 256 values (the gate/up rows' x, quantize_q8_1_rows); a down row's h
+// S256: the activation's scale is one for each 256 values (the gate/up rows' x, quantize_q8_1 (Canon)); a down row's h
 // has one for each 32, where a format's calls of a block (kGroup > 1) do not share it: the plain loop
 // fx: the fixed-point sums (exact.hpp) for a format that has them, the same on every lane of the launch
 template<int TY, int LPR, int NE, class G = void, bool S256 = true>
@@ -2558,24 +2559,6 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     }
 }
 
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
-    const long long n = (long long) n_rows * n_cols;
-    if (n <= 0) return;
-    require(n_cols % 32 == 0, "quantize_q8_1_rows");
-    // the experts' activations with canon_math.hpp's scale, one scale for each 256 values (stored in each of their
-    // eight q8_1 blocks) where the rows are whole 256s: the i-quants' calls of a 256-value block then share it, and a
-    // row's products add their integer sums before the scale (seg_dot_canon; the CPU's canon_expert.cpp quantizes
-    // its rows the same way).  A row of another width: a scale for each 32.  The sum of each 32 (the K-quants' min
-    // term) as before.
-    if (n_cols % 256 == 0) {   // 8 values a lane, the 256 a sub-group's
-        sync_if_needed(stream, q8act::quantize<8, q8act::Canon<256>>(queue_for(stream), n / 32, 0, q8act::Flat{x},
-                                                                     q8act::Q8_1{(uint8_t*) y}),
-                       "quantize_q8_1_rows");
-        return;
-    }
-    sync_if_needed(stream, launch_quantize_q8_1_canon(queue_for(stream), x, (block_q8_1*) y, n), "quantize_q8_1_rows");
-}
-
 namespace {
 // APR (prism.hadamard): y = H_block (signs * x) per block of each row, a work-group a block.  Each butterfly is the
 // CPU's (hadamard.cpp: a + c, a - c in the same order, then the scale), so the rotated values are the same floats; a
@@ -3373,40 +3356,20 @@ void bih3_r1q2_prompt_mmq(const Bih3R1q2Layer& L, int n, const unsigned long lon
     if (!stream) q.wait_and_throw();
 }
 
-void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    auto& q = queue_for(stream);
-    const size_t rb = iq_row_bytes(t, n_in);
-    const auto* W = (const uint8_t*) w;
-    const auto* X = (const block_q8_1*) x_q8_1;
-    sycl::event e;
-    switch (t) {
-        case 16: e = launch_mmvq<16>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 17: e = launch_mmvq<17>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 18: e = launch_mmvq<18>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 20: e = launch_mmvq<20>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 21: e = launch_mmvq<21>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 22: e = launch_mmvq<22>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 23: e = launch_mmvq<23>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 29: e = launch_mmvq<29>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 19: e = launch_mmvq<19>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 42: e = launch_mmvq<42>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 12: e = launch_mmvq<12>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 13: e = launch_mmvq<13>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 7: e = launch_mmvq<7>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 8: e = launch_mmvq<8>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 6: e = launch_mmvq<6>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 2: e = launch_mmvq<2>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 3: e = launch_mmvq<3>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 144: e = launch_mmvq<144>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 145: e = launch_mmvq<145>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 146: e = launch_mmvq<146>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 147: e = launch_mmvq<147>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 148: e = launch_mmvq<148>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        case 149: e = launch_mmvq<149>(q, W, rb, X, y, n_in, n_out, ncols); break;
-        default: throw core::DeviceError("iq_mmvq: type " + std::to_string(t) + " is not supported");
-    }
-    sync_if_needed(stream, e, "iq_mmvq");
+template<int TY>
+void iq_gemv(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    sync_if_needed(stream, launch_mmvq<TY>(queue_for(stream), (const uint8_t*) w, iq_row_bytes(TY, n_in),
+                                           (const block_q8_1*) x_q8_1, y, n_in, n_out, ncols), "iq_gemv");
 }
+// the types native_mmvq hands here (native_mmvq.cpp's dispatch)
+template void iq_gemv<7>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<16>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<17>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<18>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<19>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<21>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<22>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<29>(const void*, const void*, float*, int, int, int, void*);
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
     require(n % 256 == 0 && is_iq(t), "iq_dequant_f16");

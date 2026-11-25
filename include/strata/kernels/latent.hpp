@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
 // include/strata/kernels/latent.hpp - the latent MoE's own kernels (Edge0-145B / Edge0-120B).
 //
-// The A stage (the experts at the latent width) is the engine's native_expert_grouped, the D stage its iq_mmvq;
+// The A stage (the experts at the latent width) is the engine's native_expert_grouped, the D stage its native_mmvq;
 // these three cover what is left of the layer's data movement:
 //   * latent_plan_rows: the GPU plan entries' activation rows, so A reads the q8_1 rows of xl
 //     (row = token*G + label[expert]) instead of the plain token rows;

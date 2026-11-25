@@ -285,7 +285,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             }
             if (last() && c0 + T >= n) {   // the last token's logits, by the decode's head
                 const float* last = P.hn + (rows - 1) * N;
-                k::native_quantize_q8_1(last, xq_, head_.n_in, 1, cs);
+                k::quantize_q8_1(last, xq_, head_.n_in, 1, k::Q81Rule::Decode, cs);
                 k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, 1, cs);
                 pick(logits_, 1, p0 + T - 1, m_out_, cs);
                 if (mtp_chunk && !strata::gpu::copy_async(mtp_h_, last, (size_t) N * 4, cs)) {

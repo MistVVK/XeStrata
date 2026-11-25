@@ -77,6 +77,6 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, bool gate_later = false, bool g_ready = false,
                          const void* x_q8_1 = nullptr);
-/// (`x_q8_1`: `x`'s q8_1 image as native_quantize_q8_1 writes it, made by the caller; gate and up read it.)
+/// (`x_q8_1`: `x`'s q8_1 image as quantize_q8_1 (Decode) writes it, made by the caller; gate and up read it.)
 
 }  // namespace strata::kernels

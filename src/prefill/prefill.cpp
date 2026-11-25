@@ -27,6 +27,7 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/canon_expert.hpp"
 #include "strata/core/latent.hpp"
@@ -1664,11 +1665,11 @@ bool Prefill::latent_experts(int64_t l, int64_t T, int64_t K, Impl& m, std::stri
         err = "prefill: the latent D/U copy of layer " + std::to_string(l) + ": " + strata::gpu::last_error();
         return false;
     }
-    quantize_q8_1_rows(m.mixed, T, N, m.lat_xq_, m.cs);
-    iq_mmvq(m.lat_fmt_ == 4 ? 2 : 8, m.lat_d_at(l, d_bytes), m.lat_xq_, m.lat_xl_, (int) N, (int) (G * ELL),
+    quantize_q8_1(m.mixed, m.lat_xq_, N, T, Q81Rule::Canon, m.cs);
+    native_mmvq(m.lat_fmt_ == 4 ? 2 : 8, m.lat_d_at(l, d_bytes), m.lat_xq_, m.lat_xl_, (int) N, (int) (G * ELL),
             (int) T, m.cs);
     latent_colscale_rows(m.lat_xl_, T * G, (int) ELL, latent_colscale_dev((int) l, (int) ELL), m.cs);
-    quantize_q8_1_rows(m.lat_xl_, T * G, ELL, m.lat_xlq_, m.cs);
+    quantize_q8_1(m.lat_xl_, m.lat_xlq_, ELL, T * G, Q81Rule::Canon, m.cs);
     // the routes of each expert (routing order), and the experts this layer routes to
     std::vector<std::vector<int32_t>> routes((size_t) E);
     for (int64_t i = 0; i < T * K; ++i) routes[(size_t) m.ids_host[(size_t) i]].push_back((int32_t) i);
@@ -1771,7 +1772,7 @@ bool Prefill::latent_experts(int64_t l, int64_t T, int64_t K, Impl& m, std::stri
         strata::gpu::event_record(m.used[0], m.cs);   // the batch's blobs read: the next batch may reuse them
     }
     // U: each route's latent output back to the shell's width, then the combine (the rows are in routing order)
-    quantize_q8_1_rows(m.lat_yl_, T * K, ELL, m.lat_ylq_, m.cs);
+    quantize_q8_1(m.lat_yl_, m.lat_ylq_, ELL, T * K, Q81Rule::Canon, m.cs);
     latent_u_grouped(m.lat_u_at(l, u_bytes), m.lat_ylq_, m.ids, m.lat_labels_dev_ + (size_t) l * E, E, T * K,
                      (int) ELL, (int) N, m.Dm, m.cs, m.lat_fmt_);
     for (int64_t i = 0; i < T * K; ++i) m.slot_host[(size_t) i] = (int32_t) i;   // the identity: the rows are in routing order
@@ -3921,7 +3922,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::kernels::hadamard_rows(x, m.bih3_rotated, T, N, had_block, had_sx, m.cs);
                                 x = m.bih3_rotated;
                             }
-                            strata::kernels::quantize_q8_1_rows(x, T, N, m.bih3_xq, m.cs);
+                            strata::kernels::quantize_q8_1(x, m.bih3_xq, N, T, strata::kernels::Q81Rule::Canon, m.cs);
                         } else if (use_mmq) {
                             // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed`
                             if (m.latent_)   // the D stage's rows, each route's of its expert's group, column-scaled

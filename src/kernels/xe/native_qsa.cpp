@@ -45,7 +45,7 @@ static_assert(sizeof(Q81) == 36, "a q8_1 block is 36 bytes");
 
 // gamma: `groups` rows of n_cols, row r takes gamma row r % groups (1: one gamma for every row)
 // q8 (n_cols a multiple of 32): the output also as q8_1 blocks, each the 32 columns one sub-group writes in a pass,
-// with native_quantize_q8_1's reductions over the stored values, so the blocks are that kernel's bit for bit
+// with quantize_q8_1's (Decode) reductions over the stored values, so the blocks are that kernel's bit for bit
 // gamma null: no weight; out16: the output as FP16 instead of `output` (null then)
 // Threads (BlockSize by default): the work-items a row takes.  Fewer than BlockSize (256 for a block of 1024) give each
 // work-item BlockSize / Threads of the block's lanes, their sums kept apart and reduced as the block's own sub-groups

@@ -37,7 +37,7 @@ struct Blobs final : strata::core::ExpertSource {
     }
 };
 
-// A row's activations as quantize_q8_1_rows gives them to a GPU's experts (q8act::Canon<256>), in the Q8_0 blocks
+// A row's activations as quantize_q8_1 (Canon) gives them to a GPU's experts (q8act::Canon<256>), in the Q8_0 blocks
 // the CPU's R1Q2 rows read: an fp16 scale and 32 int8 values a block, the scale one for the 256 values.
 void gpu_quant_act(const float* x, uint8_t* dst) {
     namespace canon = strata::kernels::canon;

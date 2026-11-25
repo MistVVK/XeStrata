@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT AND Apache-2.0
 // src/kernels/latent_parity.cpp - the latent MoE layer (Edge0's D -> A -> U -> combine) on the engine's kernels,
 // against the references of latent_ref.hpp, at both published latent widths (1792 and 1280) and both D/U formats
-// (Q8_0 and Q4_0): iq_mmvq (D), latent_colscale_rows, quantize_q8_1_rows, native_expert_grouped (A, Q3_K gate/up
+// (Q8_0 and Q4_0): native_mmvq (D), latent_colscale_rows, quantize_q8_1 (Canon), native_expert_grouped (A, Q3_K gate/up
 // and IQ4_NL down at the latent width), latent_u_grouped (U), the host combine.  latent_plan_rows is checked entry
 // by entry against the host rule.  No GPU: skipped (77).  The references alone: latent_ref_test (no GPU needed).
 //
@@ -15,6 +15,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "latent_ref.hpp"
 #include "parity_device.hpp"
 
@@ -78,8 +79,8 @@ std::vector<float> layer_gpu(const lr::Fixture& f, void* s) {
     uint8_t* dxq = dev.alloc<uint8_t>((size_t) (T * (H / 32) * 36));
     uint8_t* dxlq = dev.alloc<uint8_t>((size_t) T * G * (ELL / 32) * 36);
     float* dxl = dev.alloc<float>((size_t) T * G * ELL);
-    k::quantize_q8_1_rows(dx, T, H, dxq, s);
-    k::iq_mmvq(f.fmt == 4 ? 2 : 8, dD, dxq, dxl, (int) H, (int) (G * ELL), T, s);
+    k::quantize_q8_1(dx, dxq, H, T, k::Q81Rule::Canon, s);
+    k::native_mmvq(f.fmt == 4 ? 2 : 8, dD, dxq, dxl, (int) H, (int) (G * ELL), T, s);
     k::latent_colscale_rows(dxl, (int64_t) T * G, (int) ELL, dinv, s);
     {   // the column scales on a fresh vector: the same float multiply, bit for bit
         std::vector<float> probe((size_t) T * G * ELL);
@@ -97,13 +98,13 @@ std::vector<float> layer_gpu(const lr::Fixture& f, void* s) {
         std::printf("  %-72s %s\n", "latent_colscale_rows: bit for bit", same ? "ok" : "FAIL");
         if (!same) ++g_fail;
     }
-    k::quantize_q8_1_rows(dxl, (int64_t) T * G, ELL, dxlq, s);
+    k::quantize_q8_1(dxl, dxlq, ELL, (int64_t) T * G, k::Q81Rule::Canon, s);
     const auto L = k::native_expert_layout(11, 20, ELL, I);
     uint8_t* dscr = dev.alloc<uint8_t>(k::native_expert_scratch_bytes(f.cap, I));
     float* dyl = dev.alloc<float>((size_t) (f.cap * ELL));
     k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, f.E, f.cap, dxlq, dscr, dyl, s);
     uint8_t* dylq = dev.alloc<uint8_t>((size_t) (f.cap * (ELL / 32) * 36));
-    k::quantize_q8_1_rows(dyl, f.cap, ELL, dylq, s);
+    k::quantize_q8_1(dyl, dylq, ELL, f.cap, k::Q81Rule::Canon, s);
     float* dy = dev.alloc<float>((size_t) (f.cap * H));
     k::latent_u_grouped(dU, dylq, dids, dlabels, f.E, f.cap, (int) ELL, (int) H, dy, s, f.fmt);
     par::sync();
