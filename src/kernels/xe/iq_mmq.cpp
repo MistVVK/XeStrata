@@ -679,7 +679,6 @@ template<> struct Dec<kStrataSkPaired + 6> : DecSkPaired<6> {};
 template<> struct Dec<kStrataSkPaired + 8> : DecSkPaired<8> {};
 // Q8_ROW: a row's int8 values, then its FP32 scale: (b)'s row scale, every block's the row's
 template<> struct Dec<kStrataQ8Row> {
-    static constexpr int QK = 32, BSZ = 32;
     static size_t row_bytes(int64_t cols) { return (size_t) cols + 4; }
     static Sub get(const uint8_t* row, int sb, size_t rb) {
         const uint8_t* qs = row + (size_t) sb * 32;
