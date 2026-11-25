@@ -271,11 +271,11 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 .cc-note { margin: 0; }
 .cc-note:empty { display: none; }
 .mcp-card { display: flex; flex-direction: column; gap: var(--st-s-3); }
-.cfg-form { display: grid; grid-template-columns: minmax(min(180px, 100%), max-content) minmax(0, 1fr); gap: var(--st-s-3) var(--st-s-4);
+.cfg-form { display: grid; grid-template-columns: minmax(min(220px, 100%), 1fr) minmax(260px, 420px); gap: var(--st-s-3) var(--st-s-4);
             align-items: center; }
 .cfg-form label { overflow-wrap: anywhere; font-size: var(--st-fs-sm); font-weight: var(--st-fw-medium); }
 .cfg-form label code { font: 400 var(--st-fs-xs) var(--st-font-mono); color: var(--st-ink-muted); display: block; }
-.cfg-form .st-input { height: 38px; width: 100%; max-width: 360px; min-width: 0; }
+.cfg-form .st-input { width: 100%; max-width: 420px; min-width: 0; }
 .cfg-actions { display: flex; align-items: center; gap: var(--st-s-3); }
 .tab-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--st-accent); }
 .tab-dot[hidden] { display: none; }
@@ -322,7 +322,7 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 .skill-editor .msg-error { margin: 0 14px 8px; }
 
 /* ---------------------------------------------------------------- about */
-.about { max-width: min(100%, 1100px); }
+.about { max-width: min(100%, 1440px); }
 .about-head { padding-bottom: 0; }
 .about-tabs { align-self: flex-start; max-width: 100%; overflow-x: auto; flex-wrap: nowrap; }
 .about-tabs .st-tab { flex: none; height: auto; min-height: 36px; padding: 6px 12px; }
