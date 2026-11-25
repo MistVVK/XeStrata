@@ -682,6 +682,14 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
        streamed; shown where /health says a translation model is set up -->
   <section class="view view--translate" id="view-translate" role="tabpanel" aria-labelledby="tab-btn-translate" hidden>
     <form class="tr-page" id="tr-form">
+      <div class="st-card tr-bar tr-setup">
+        <label class="st-field"><span data-i18n="trn.model">Model</span>
+          <select class="st-input" id="trn-model"></select></label>
+        <label class="st-field"><span data-i18n="trn.place">Run on</span>
+          <select class="st-input" id="trn-place"></select></label>
+        <button type="button" class="st-btn" id="trn-apply" data-i18n="trn.apply">Apply</button>
+        <span class="composer-hint" id="trn-setup-status"></span>
+      </div>
       <div class="st-card tr-bar">
         <label class="st-field"><span data-i18n="trn.from">From</span>
           <select class="st-input" id="trn-source"><option value="" data-i18n="trn.detect">Detect the language</option></select></label>

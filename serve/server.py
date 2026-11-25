@@ -3670,6 +3670,36 @@ class Translation:
         return {"model": self.model.id, "loaded": self.engine is not None and self.engine.alive(),
                 "gpu": self.gpu, "partial": self.partial, "error": self.error}
 
+    def choices(self) -> dict:
+        """The Translate panel's choices with the current state (status()): the models whose GGUF is beside this
+        one (setup downloads them into one folder, TRANSLATE_DIR), and the machine's GPUs (the device tool's
+        unfiltered list, as the image jobs' auto_cards reads it)."""
+        from serve import gpu_select
+        folder = Path(self.path).parent
+        models = [{"id": m.id, "name": m.name, "present": os.path.isfile(folder / m.file)}
+                  for m in translate_mod.MODELS.values()]
+        gpus, seen = [], set()
+        for row in gpu_select.selectors(self.exe, self._env()):
+            pci = str(row.get("pci") or "").lower()
+            if pci in seen or pci in ("", "?") or row.get("backend") not in gpu_select.BACKENDS:
+                continue
+            seen.add(pci)
+            gpus.append({"pci": pci, "name": str(row.get("name") or pci)})
+        return {**self.status(), "models": models, "gpus": gpus}
+
+    def switch(self, model: translate_mod.TranslationModel, path: str, gpu: str, env: dict, helper_card: str) -> None:
+        """The model and the place replaced between requests: the lock waits for a translation running now to end,
+        then the engine is stopped (its ledger entry and the helper card given back) and the next translation starts
+        the new model on the new place.  Nothing starts here; the caller writes the config back first."""
+        with self.lock:
+            self._stop()
+            self.model, self.path, self.gpu = model, path, gpu
+            self.env, self.helper_card = env, helper_card
+            self.tok, self.eos = None, set()
+            self.ledger, self.error = None, None
+            self.rates = {"whole": None, "part": None}
+            self.last_used = 0.0
+
     def need_mib(self) -> int:
         """The VRAM the whole model takes on a GPU: its weights, a reserve for its K/V, buffers and the runtime."""
         return self.model.file_mib + 1024
@@ -8787,6 +8817,10 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._config_get()
                 return
+            if path == "/v1/xestrata/translate":             # the Translate panel's model and place choices
+                if self._authorized():
+                    self._translate_settings_get()
+                return
             if path == "/switcher":
                 if self._authorized():
                     self._json(200, model_switcher(svc))
@@ -9260,6 +9294,9 @@ def make_handler(svc: Service):
                 return
             if path == "/config":
                 self._config_post()
+                return
+            if path == "/v1/xestrata/translate":
+                self._translate_settings_post()
                 return
             if path == "/skills":
                 self._skills_post()
@@ -10571,6 +10608,77 @@ def make_handler(svc: Service):
                 print(f"[xestrata] the Settings view changed {', '.join(changed)} in {where}; used from the next start",
                       flush=True)
             self._json(200, {**runconfig.view(new, svc.config_path, settings, svc.settings_path), "changed": changed})
+
+        def _translate_settings_get(self):
+            if svc.translation is None:
+                self._json(404, {"error": {"message": "no translation model is set up (xestrata --setup --translate)"}})
+                return
+            self._json(200, svc.translation.choices())
+
+        def _translate_settings_post(self):
+            """The Translate panel's model and place: switched between requests (Translation.switch waits for a
+            running translation to end) and written back to the run config's "translate" section, as the Settings
+            view's keys are (#564).  The model's GGUF must be beside the current one (setup --translate <size>
+            downloads it); auto's resolution stays setup's, the panel names a concrete model."""
+            body = self._body()
+            if not self._own_page("the translation model can be switched"):
+                return
+            tr = svc.translation
+            if tr is None:
+                self._json(404, {"error": {"message": "no translation model is set up (xestrata --setup --translate)"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("send a JSON object")
+                model = tr.model
+                if req.get("model") is not None:
+                    model = translate_mod.model_for(req["model"])
+                    if model is None:
+                        raise ValueError(f"model: one of {', '.join(translate_mod.MODELS)}")
+                gpu = tr.gpu
+                if req.get("gpu") is not None:
+                    gpu = str(req["gpu"]).strip().lower()
+                    if gpu not in ("auto", "same", "cpu"):
+                        gpus = sorted(g["pci"] for g in tr.choices()["gpus"])
+                        if gpu not in gpus:
+                            raise ValueError("gpu: auto, same, cpu, or a GPU of this machine"
+                                             + (f" ({', '.join(gpus)})" if gpus else " (none is listed)"))
+                path = str(Path(tr.path).parent / model.file)
+                if not os.path.isfile(path):
+                    raise ValueError(f"{model.name} is not downloaded ({path}); setup --translate {model.size} "
+                                     "fetches it")
+                changed = [k for k, a, b in (("model", tr.model.id, model.id), ("gpu", tr.gpu, gpu)) if a != b]
+                if not changed:
+                    self._json(200, {**tr.choices(), "changed": []})
+                    return
+                if not svc.config_path:
+                    raise ValueError("this server was started without a run config: the switch cannot be saved")
+                with svc.config_lock:
+                    cfg = runconfig.load(svc.config_path)
+                    tcfg = cfg.get("translate")
+                    if not isinstance(tcfg, dict):
+                        raise ValueError("the run config has no translate section to change")
+                    env, helper, said = translation_env(cfg, gpu)
+                    tcfg = {**tcfg, "model": model.id, "path": path, "gpu": gpu}
+                    if model is not tr.model:
+                        tcfg["choice"] = model.size    # setup's carried-over answer follows the panel's choice
+                        tcfg.pop("lowered", None)
+                    cfg["translate"] = tcfg
+                    runconfig.save(svc.config_path, cfg)
+                tr.switch(model, path, gpu, env, helper)
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except OSError as e:
+                self._json(500, {"error": {"type": "server_error",
+                                           "message": f"the run config cannot be written: {e}"}})
+                return
+            if said:
+                print(f"[xestrata] {said}", flush=True)
+            print(f"[xestrata] translation: switched to {model.name} ({gpu}); it starts with the next translation",
+                  flush=True)
+            self._json(200, {**tr.choices(), "changed": changed})
 
         def _foreign_origin(self) -> bool:
             """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
