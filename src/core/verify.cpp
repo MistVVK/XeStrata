@@ -930,7 +930,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                         bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
                                                   NG_HC_DIM, N, NG_HC_DIM, n, cs);
                     } else {
-                        native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
+                        quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, Q81Rule::Decode, cs);
                         native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
                                     (int) N, NG_HC_DIM, n, cs);
                     }
@@ -1028,7 +1028,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
-                if (!mixed_q8) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
+                if (!mixed_q8) quantize_q8_1(xm, xq_, (int) N, n, Q81Rule::Decode, cs);
                 if (br) {   // a/b and z beside q/k/v and the conv: they read only this layer's input (xm, xq_)
                     if (!fork(0)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
@@ -1097,7 +1097,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, qfuse ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                if (!qfuse) native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
+                if (!qfuse) quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, Q81Rule::Decode, cs);
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
             } else {
                 // ======================= QSA =======================
@@ -1135,7 +1135,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && (!st.kv_q4 || qb_q4);
-                if (!mixed_q8) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
+                if (!mixed_q8) quantize_q8_1(xm, xq_, (int) N, n, Q81Rule::Decode, cs);
                 // the query side on branches (upstream 2e4ddf6e): q with its split, norm, RoPE and rotation on side 0, the
                 // indexer query on side 1, beside the K/V side; side 1 joins before the block scores, side 0 before
                 // attention (xq_ and mixed_ are not rewritten before then)
@@ -1368,7 +1368,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
                                           (int) NH, (int) HD, cs);
                 stamp(l, 14, grp);
-                native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
+                quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, Q81Rule::Decode, cs);
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
             }
         } catch (const std::exception& e) {
@@ -1499,7 +1499,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // stream, after the shared expert has read it).
         if (const auto& lay = strata::kernels::cpu::expert_layout(); lay.native && lay.fmt[(size_t) l].had_gu) {
             hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, lay.fmt[(size_t) l].had_block, had_sx_, cs);
-            quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, win_.nat_xq(tb), cs);
+            quantize_q8_1(nat_xr_ + (size_t) tb * N, win_.nat_xq(tb), N, n, Q81Rule::Canon, cs);
         } else if (!qdedup) {
             win_.expert_input(tb, n, xm, cs);
         }
@@ -1630,7 +1630,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }
         if (head_ != nullptr && head_->loaded()) {
             try {
-                native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
+                quantize_q8_1(head_mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
                 native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();

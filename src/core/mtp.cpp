@@ -732,7 +732,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             return false;
         }
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
-        native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+        quantize_q8_1(en_, xq_, (int) N, T, Q81Rule::Decode, cs);
         native_mmvq(q8_type("fc_embedding.weight"), q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
@@ -740,7 +740,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
-            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
+            quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, Q81Rule::Decode, cs);
             native_mmvq(q8_type("fc_hidden.weight"), q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
@@ -759,7 +759,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             fused_gr_read_multi(fa, T, xn_, cs);
         }
         // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
-        native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+        quantize_q8_1(mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
         native_mmvq(q8_type("self_attn.k_proj.weight"), q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
         native_mmvq(q8_type("self_attn.v_proj.weight"), q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         // the T tokens' K norm, rotation and K/V append each run once over all T rows (the rope keeps each token's
@@ -813,7 +813,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         for (int t = 0; t < T; ++t)
             native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
-        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, Q81Rule::Decode, cs);
         native_mmvq(q8_type("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         {
@@ -904,7 +904,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
                     bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
                     bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
                     sample_ + t * N, dummy_inj_, cs);
-        native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        quantize_q8_1(sample_, xq_, (int) N, T, Q81Rule::Decode, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         if (int2_ != nullptr && T == 1) {   // the head at 2 bits, its best rows taken again from the head
@@ -997,7 +997,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     ok = record_forward(T, -1, cs_, err);
     if (ok && T > 1) {
         copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, g_->n_embd, cs_);
-        native_quantize_q8_1(mixed_, xq_, (int) g_->n_embd, 1, cs_);
+        quantize_q8_1(mixed_, xq_, (int) g_->n_embd, 1, Q81Rule::Decode, cs_);
     }
     if (ok) {
         coupled_rec_ = coupled;

@@ -6,7 +6,7 @@
 // (tests/kernels/latent_ref_test.cpp) and the GPU parity (src/kernels/latent_parity.cpp).  Host code only.
 //
 //   (a) the float reference: ggml's own dequantizers, the engine's q8_1 rule (canon_math.hpp, the 256-value scale
-//       of quantize_q8_1_rows where the row is whole 256s), double accumulation;
+//       of quantize_q8_1 (Canon) where the row is whole 256s), double accumulation;
 //   (b) the CPU reference: the same pipeline, the D/U products as scalar integer block chains (exact 32-value
 //       integer sums, (dx * dw) * sumi a block) - the arithmetic the U kernel uses.
 //
@@ -39,7 +39,7 @@ inline double rel(const std::vector<float>& a, const std::vector<float>& b) {
     return n / (d + 1e-30);
 }
 
-// ---- the engine's q8_1 rule on the host (canon_math.hpp; quantize_q8_1_rows' 256-value scale where the row is
+// ---- the engine's q8_1 rule on the host (canon_math.hpp; quantize_q8_1's (Canon) 256-value scale where the row is
 // whole 256s, else a scale a 32).  The sum word is the 32 values' own sum, as the kernel stores it.
 inline void q8_1_quant(const float* x, int64_t rows, int64_t n, uint8_t* y) {
     const int64_t group = n % 256 == 0 ? 256 : 32;

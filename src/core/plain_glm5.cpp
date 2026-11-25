@@ -411,7 +411,7 @@ bool PlainModel::reset_glm5(std::string& err) {
 }
 
 void PlainModel::gproj(const W& w, const float* x, float* y, int T, bool quantized, strata::gpu::Stream cs) {
-    if (!quantized) k::native_quantize_q8_1(x, g_xq_, w.n_in, T, cs);
+    if (!quantized) k::quantize_q8_1(x, g_xq_, w.n_in, T, k::Q81Rule::Decode, cs);
     k::native_mmvq(w.type, w.data, g_xq_, y, w.n_in, w.n_out, T, cs);
 }
 
@@ -423,7 +423,7 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
     const int iters = (int) s.hc_sinkhorn_iters;
     // hc_pre: the mixes of the four streams as they are (their RMS is applied in glm5_hc_pre), then the block's row
     auto hc_read = [&](const W& fn, const float* scale, const float* base, const float* norm) {
-        k::native_quantize_q8_1(g_hs_, g_xq_, (int) (kHC * N), T, cs);
+        k::quantize_q8_1(g_hs_, g_xq_, (int) (kHC * N), T, k::Q81Rule::Decode, cs);
         k::native_mmvq(fn.type, fn.data, g_xq_, g_mixes_, fn.n_in, fn.n_out, T, cs);
         k::glm5_hc_pre(g_hs_, g_mixes_, scale, base, eps, hc_eps, iters, g_y_, g_post_, g_comb_, N, T, cs);
         k::native_qsa_rms_norm_weighted_q8_1(g_y_, norm, hn_, g_xq_, (int) N, T, eps, cs);   // hn_ and its q8_1
@@ -528,7 +528,7 @@ void PlainModel::record_dsa(const GBlock& b, int T, strata::gpu::Stream cs) {
         const size_t kb = k::native_mmvq_weight_bytes(file_type(b.k_b.type), (int) QK, (int) KVR);
         const size_t vb = k::native_mmvq_weight_bytes(file_type(b.v_b.type), (int) KVR, (int) VD);
         k::glm5_transpose_abd(g_qb_, g_qbT_, T, H, QK, cs);
-        k::native_quantize_q8_1_rows(g_qbT_, g_xq_, (int) QK, H * T, cs);
+        k::quantize_q8_1(g_qbT_, g_xq_, (int) QK, H * T, k::Q81Rule::Decode, cs);
         for (int64_t h = 0; h < H; ++h)
             k::native_mmvq(b.k_b.type, (const uint8_t*) b.k_b.data + h * kb,
                            g_xq_ + k::native_q8_1_rows_bytes((int) QK, h * T), g_absT_ + h * T * KVR, (int) QK,
@@ -545,7 +545,7 @@ void PlainModel::record_dsa(const GBlock& b, int T, strata::gpu::Stream cs) {
                              1.0f / std::sqrt((float) QK), T, g_lat_, cs, tail);
         }
         k::glm5_transpose_abd(g_lat_, g_latT_, T, H, KVR, cs);
-        k::native_quantize_q8_1_rows(g_latT_, g_xq_, (int) KVR, H * T, cs);
+        k::quantize_q8_1(g_latT_, g_xq_, (int) KVR, H * T, k::Q81Rule::Decode, cs);
         for (int64_t h = 0; h < H; ++h)
             k::native_mmvq(b.v_b.type, (const uint8_t*) b.v_b.data + h * vb,
                            g_xq_ + k::native_q8_1_rows_bytes((int) KVR, h * T), g_voT_ + h * T * VD, (int) KVR,

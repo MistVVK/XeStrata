@@ -1976,8 +1976,8 @@ def family_repos(family: str, model: str | None = None) -> list[tuple[str, str]]
             ("model", "hiru2005/Sync-shared"), ("mmproj", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")]
     if fam.get("plain"):
         for m, d in fam.get("models", {}).items():
-            if model is None or m == model:
-                out.append(("model", d["repo"]))
+            if (model is None or m == model) and (repo := d.get("repo")):
+                out.append(("model", repo))
         if fam.get("mmproj"):
             out.append(("mmproj", fam["mmproj"]["repo"]))
     else:
@@ -5100,7 +5100,8 @@ def register_custom(info: dict) -> str:
                         "name": info["arch"], "max_context": info["max_context"], "plain": True, "custom": True,
                         "arch": info["arch"], "profile": info.get("profile"), "dense": info.get("dense", False),
                         "kv_bytes": info.get("kv_bytes", 0),
-                        "models": {mid: {"file": first.name, "size": sum(f["size"] for f in info["files"]),
+                        "models": {mid: {"repo": None, "file": first.name,
+                                         "size": sum(f["size"] for f in info["files"]),
                                          "parts": [{"path": Path(f["path"]).name, "size": f["size"], "sha256": None}
                                                    for f in info["files"]],
                                          "about": about, "tested": True, "custom": True}}}

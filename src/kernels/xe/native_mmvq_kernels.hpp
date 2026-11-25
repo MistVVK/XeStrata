@@ -37,6 +37,7 @@
 
 #include "strata/kernels/verify_kernels.hpp"
 #include "cuda_intrinsics.hpp"
+#include "iq_bits.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -204,23 +205,26 @@ inline float q6_q8_dot_impl(int vl, int vh, const int* u, const int8_t* scales, 
     return d * sumf;
 }
 
-// The four 32-element formats use native two-byte loads and VDR=2. The affine
-// Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
-// as the pinned CUDA dot does; a signed-integer code substitution would differ.
+// The four 32-element formats use native two-byte loads and VDR=2.  Q4_0 and Q5_0 take their offset (8, 16) from the
+// activations' own int8 codes, as iq_kernels.cpp's vec_dot_q4_0_q8_1 / vec_dot_q5_0_q8_1 and ggml-cpu do: each call's
+// sum is exact.  llama.cpp's CUDA chain (uncentred codes minus the offset times the q8_1 block's fp16 sum of the
+// float inputs, `ds.y`) was 1.3e-2 / 2.0e-2 against the product of the quantized activations on the B70 and the
+// RTX 4070, the integer form 9e-8 (KERNEL-STAGE1, mmvq_duel --parity).  Q4_0 takes sum((q - 8) u) as
+// sum(q u) - 8 sum(u), the activations' sum a dp4a with ones: the same integer as iq_kernels.cpp's centred codes, and
+// on the B70 as fast as the CUDA chain at one column (centring each word was 2.5% slower there, -1.6% in the decode).
 inline float small_q8_dot(const Q40Block* w, const Q81Block* x, int iqs) {
-    int sumi = 0;
+    int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
         const int v = load_int_b2(w->qs, iqs + i);
-        const int vi0 = (v >> 0) & 0x0f0f0f0f;
-        const int vi1 = (v >> 4) & 0x0f0f0f0f;
-        sumi = dp4a(vi0, load_int(x->qs, iqs + i), sumi);
-        sumi = dp4a(vi1, load_int(x->qs, iqs + i + 4), sumi);
+        const int u0 = load_int(x->qs, iqs + i), u1 = load_int(x->qs, iqs + i + 4);
+        sumi = dp4a((v >> 0) & 0x0f0f0f0f, u0, sumi);
+        sumi = dp4a((v >> 4) & 0x0f0f0f0f, u1, sumi);
+        sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
     }
-    const float d = (float) w->d;
-    return d * ((float) sumi * low(x->ds) - 4 * high(x->ds));
+    return (float) w->d * low(x->ds) * (float) (sumi - 8 * sumu);
 }
 inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
-    int sumi = 0;
+    int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
         const int vl = load_int_b2(w->qs, iqs + i);
         const int vh = load_int_b2(w->qh, 0) >> (4 * (iqs + i));
@@ -236,9 +240,9 @@ inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
         vi1 |= (vh << 2) & 0x00100000;
         vi1 |= (vh << 9) & 0x10000000;
         sumi = dp4a(vi1, load_int(x->qs, iqs + i + 4), sumi);
+        sumu = dp4a(0x01010101, load_int(x->qs, iqs + i + 4), dp4a(0x01010101, load_int(x->qs, iqs + i), sumu));
     }
-    const float d = (float) w->d;
-    return d * ((float) sumi * low(x->ds) - 8 * high(x->ds));
+    return (float) w->d * low(x->ds) * (float) (sumi - 16 * sumu);
 }
 inline float small_q8_dot(const Q80Block* w, const Q81Block* x, int iqs) {
     int sumi = 0;
@@ -335,7 +339,10 @@ struct Q4KTraits {
     }
 };
 // Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.  The weight block is only 2-byte
-// aligned, so qs is loaded as int16_t, unlike the naturally 4-byte aligned activation codes.
+// aligned, so qs is loaded as uint16_t, unlike the naturally 4-byte aligned activation codes.  The codes are spread
+// to bytes by iq_bits.hpp's q2_0_bytes (the same bytes as the pinned __byte_perm table 0x020100ff): on Xe a
+// __byte_perm is about 30 integer instructions, and the B70's decode of Q2_0 rows was 15% slower than iq_kernels.cpp's
+// body with q2_0_bytes (KERNEL-STAGE1, DUEL.md).
 struct Q20Traits {
     using Block = Q20Block;
     static constexpr int DIV = 64, T = 2, KBY = 2, BPI = WARPS * WARP / 2;
@@ -344,13 +351,11 @@ struct Q20Traits {
     static W load(const Block* w, int iqs) {
         W r;
         r.d2 = (float) w->d;
-        const int16_t* qs = reinterpret_cast<const int16_t*>(w->qs) + (size_t) iqs * 4;
-        for (int j = 0; j < 4; ++j) {
-            const int q = qs[j];
-            const uint32_t qe = (uint32_t) byte_perm(0x020100ff, 0x020100ff, (uint32_t) (q >> 0));
-            const uint32_t qo = (uint32_t) byte_perm(0x020100ff, 0x020100ff, (uint32_t) (q >> 2));
-            r.qx[j] = byte_perm(qe, qo, 0x5140);
-            r.qy[j] = byte_perm(qe, qo, 0x7362);
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
+        for (int j = 0; j < 4; ++j) {   // eight codes, the lowest bits first: codes 0..3 to qx, 4..7 to qy
+            const uint32_t q = qs[j];
+            r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
+            r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
         }
         return r;
     }

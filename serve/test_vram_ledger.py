@@ -17,6 +17,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import vram_ledger  # noqa: E402
+from serve import private_dir  # noqa: E402
 
 
 def sleeper() -> subprocess.Popen:
@@ -228,7 +229,7 @@ class LedgerFiles(unittest.TestCase):
     def test_files_live_in_a_private_folder_and_temporary_names_are_unique(self):
         led = vram_ledger.Ledger("gpu0", folder=str(self.folder))
         led.reserve(100, "translate", 8000, pid=os.getpid())
-        root = self.folder / f"xestrata-vram-{vram_ledger._user()}"
+        root = self.folder / f"xestrata-vram-{private_dir.user()}"
         self.assertTrue(root.is_dir())
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
         self.assertTrue((root / "gpu0.json").is_file())
@@ -247,11 +248,53 @@ class LedgerFiles(unittest.TestCase):
         self.assertTrue(seen[0].startswith("gpu0.json.") and seen[0].endswith(".tmp"))
 
     def test_a_planted_folder_is_refused(self):
-        root = self.folder / f"xestrata-vram-{vram_ledger._user()}"
+        root = self.folder / f"xestrata-vram-{private_dir.user()}"
         (self.folder / "someone-else").mkdir()
         root.symlink_to(self.folder / "someone-else")
         with self.assertRaises(PermissionError):
             vram_ledger.Ledger("gpu0", folder=str(self.folder))
+
+
+class OtherHolders(unittest.TestCase):
+    """The error of an engine that did not start names the other engines the GPU's ledger holds."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.procs: list[subprocess.Popen] = []
+
+    def tearDown(self):
+        for p in self.procs:
+            p.kill()
+            p.wait()
+
+    def live(self) -> int:
+        p = sleeper()
+        self.procs.append(p)
+        return p.pid
+
+    def test_the_live_entries_are_named_biggest_first(self):
+        led = vram_ledger.Ledger("gpu0", folder=str(self.folder))
+        self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)), "")
+        text, image = self.live(), self.live()
+        led.hold("text", 2748, text, in_base=True)
+        led.hold("image", 1640, image)
+        self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)),
+                         f"; another engine holds the GPU's VRAM: text 2748 MiB (pid {text}), "
+                         f"image 1640 MiB (pid {image})")
+
+    def test_a_dead_holder_is_not_named(self):
+        led = vram_ledger.Ledger("gpu0", folder=str(self.folder))
+        p = sleeper()
+        led.hold("image", 1640, p.pid)
+        p.kill()
+        p.wait()
+        self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)), "")
+
+    def test_a_ledger_that_cannot_be_read_is_no_clause(self):
+        with mock.patch.object(vram_ledger, "Ledger", side_effect=PermissionError("not this user's")):
+            self.assertEqual(vram_ledger.other_holders("gpu0", folder=str(self.folder)), "")
 
 
 if __name__ == "__main__":

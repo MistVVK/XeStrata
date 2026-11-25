@@ -4062,7 +4062,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                         ncols, cs);
             return;
         }
-        if (quantize) k::native_quantize_q8_1(x, xq_, w.n_in, ncols, cs);
+        if (quantize) k::quantize_q8_1(x, xq_, w.n_in, ncols, k::Q81Rule::Decode, cs);
         k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
     };
     const bool mhc = b.hc_attn_fn.data != nullptr;
@@ -4622,7 +4622,7 @@ void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
                                     head_.n_in, head_.n_out, T, cs);
         return;
     }
-    k::native_quantize_q8_1(x, xq_, head_.n_in, T, cs);
+    k::quantize_q8_1(x, xq_, head_.n_in, T, k::Q81Rule::Decode, cs);
     k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, T, cs);
 }
 
@@ -4643,7 +4643,7 @@ bool PlainModel::record_mtp(int T, strata::gpu::Stream cs, std::string& err) {
     } else if (mtp_eh_.type == kF32) {
         k::f32_gemv_fp32_mmvf_multi(qfull_, 2 * N, static_cast<const float*>(mtp_eh_.data), x_, N, 2 * N, N, T, cs);
     } else {
-        k::native_quantize_q8_1(qfull_, xq_, (int) (2 * N), T, cs);
+        k::quantize_q8_1(qfull_, xq_, (int) (2 * N), T, k::Q81Rule::Decode, cs);
         k::native_mmvq(mtp_eh_.type, mtp_eh_.data, xq_, x_, (int) (2 * N), (int) N, T, cs);
     }
     uint32_t ring = 0;
@@ -4673,7 +4673,7 @@ bool PlainModel::record_mtp_slots(int T, strata::gpu::Stream cs, std::string& er
     } else if (mtp_eh_.type == kF32) {
         k::f32_gemv_fp32_mmvf_multi(qfull_, 2 * N, static_cast<const float*>(mtp_eh_.data), x_, N, 2 * N, N, T, cs);
     } else {
-        k::native_quantize_q8_1(qfull_, xq_, (int) (2 * N), T, cs);
+        k::quantize_q8_1(qfull_, xq_, (int) (2 * N), T, k::Q81Rule::Decode, cs);
         k::native_mmvq(mtp_eh_.type, mtp_eh_.data, xq_, x_, (int) (2 * N), (int) N, T, cs);
     }
     uint32_t ring = 0;
@@ -4702,7 +4702,7 @@ void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
     };
     const void* rows = dhead_ != nullptr ? dhead_ : head_.data;   // the subset's rows: logits_[i] is token dvocab_[i]'s
     const int n = (int) (dhead_ != nullptr ? n_dvocab_ : head_.n_out);
-    if (q8_in(head_)) k::native_quantize_q8_1(hn_, xq_, n_in, 1, cs);
+    if (q8_in(head_)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
     if (int2_ != nullptr)
         int2_->logits(hn_, static_cast<const uint8_t*>(rows),
                       [&](const uint8_t* r, int m, float* y, void* s) { exact(r, m, y, s); }, logits_, cs, pos);

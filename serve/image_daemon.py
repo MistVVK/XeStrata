@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from serve import line_process  # noqa: E402
 from serve import idle_watch  # noqa: E402
 from serve import disk_watch  # noqa: E402
+from serve import vram_ledger  # noqa: E402
 
 ANSWERS = {"IMG": ("IMAGE",), "NEED": ("NEED",), "FREE": ("FREE",), "W8": ("W8",), "FIT": ("BUDGET",),
            "BUDGET": ("BUDGET",), "RELEASE": ("RELEASE",), "RATIO": ("RATIO",), "DETECT": ("DETECT",),
@@ -55,8 +56,9 @@ SILENCE_S = 900
 
 
 class Daemon:
-    def __init__(self, cmd: list[str], idle: float, log, silence: float = SILENCE_S):
+    def __init__(self, cmd: list[str], idle: float, log, silence: float = SILENCE_S, gpu_key: str = ""):
         self.cmd, self.idle, self.log, self.silence = cmd, idle, log, silence
+        self.gpu_key = gpu_key                       # the GPU's VRAM ledger, for an engine that did not start
         self.srv: socket.socket | None = None
         self.addr: str | None = None
         self.ino: int | None = None              # the address file's, so that the daemon removes its own alone
@@ -88,7 +90,8 @@ class Daemon:
             except queue.Empty:
                 raise RuntimeError(f"the image engine did not start in {START_TIMEOUT_S} s") from None
             if line is None:
-                raise RuntimeError(f"the image engine ended (exit code {self.proc.poll()})")
+                held = vram_ledger.other_holders(self.gpu_key) if self.gpu_key else ""
+                raise RuntimeError(f"the image engine ended (exit code {self.proc.poll()}){held}")
             if line.startswith("READY"):
                 # the engine's pid: a server enters the engine's VRAM in the GPU's ledger under it (vram_ledger.py), so
                 # the entry lasts while the engine holds the memory, whichever server asked for it
@@ -266,13 +269,15 @@ def main() -> int:
     ap.add_argument("--socket", required=True)
     ap.add_argument("--idle", type=float, default=1800)
     ap.add_argument("--silence", type=float, default=SILENCE_S)
+    ap.add_argument("--gpu-key", default="", help="the GPU's VRAM ledger (vram_ledger.gpu_key), for an error of the "
+                                                  "engine's start")
     ap.add_argument("--log")
     ap.add_argument("--disk-paths", default="[]", help="JSON [[label, path], ...] from the image engine's config")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     log = open(a.log, "a", encoding="utf-8", errors="replace") if a.log else sys.stderr
-    d = Daemon(cmd, a.idle, log, a.silence)
+    d = Daemon(cmd, a.idle, log, a.silence, a.gpu_key)
     try:
         given = json.loads(a.disk_paths)
         disk_paths = [(str(label), Path(p)) for label, p in given if isinstance(p, str)]

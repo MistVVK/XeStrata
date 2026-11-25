@@ -1775,6 +1775,11 @@ def auto_cards(svc, gen: ImageGen) -> list[dict]:
     models = getattr(svc, "images", None)
     if isinstance(models, ImageModels):
         used.add(str(models.gpu_pci or "").lower())
+        # the card the images' own engines run on (the text model's, where the jobs share it): an engine of this
+        # server's there makes it no free card for an "auto" job, even where gpu_roles names no address for it (one
+        # GPU and no "gpu_pci": records/2026-11-26-laptop-serve-fix §3.4)
+        for g in models.gens.values():
+            used.add(str(envvars.get("GPU_PCI", env=g.engine.env) or "").lower())
     used.discard("")
     seen, out = set(), []
     for row in rows:
@@ -3073,6 +3078,7 @@ class ImageEngine:
         cmd = [sys.executable, str(Path(__file__).resolve().parent / "image_daemon.py"), "--socket", addr,
                "--idle", str(float(self.cfg.get("daemon_idle_s") or 1800)),
                "--silence", str(float(self.cfg.get("silence_s", SILENCE_S))), "--log", str(self.log_path),
+               "--gpu-key", gpu_key(self.env),
                "--disk-paths", json.dumps([[label, str(p)] for label, p in
                                            disk_watch.image_paths(self.cfg, self.log_path)]), "--",
                *self.command()]
@@ -3116,7 +3122,8 @@ class ImageEngine:
             elif proc.poll() is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(lock)
-                raise ImageJobFailed(f"the image engine did not start; its log: {self.log_path}")
+                raise ImageJobFailed(f"the image engine did not start"
+                                     f"{vram_ledger.other_holders(gpu_key(self.env))}; its log: {self.log_path}")
             if time.monotonic() - t0 > START_TIMEOUT_S:
                 raise ImageJobFailed(f"the image engine did not start in {START_TIMEOUT_S} s; its log: {self.log_path}")
             time.sleep(0.25)

@@ -49,12 +49,11 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
 
-from serve import file_lock
+from serve import file_lock, private_dir
 
 RESERVED, ALLOCATED, RELEASING = "reserved", "allocated", "releasing"
 
@@ -153,20 +152,14 @@ def process_memory_mib(pid: int, pci: str, source: str | None) -> tuple[int, str
     return None
 
 
-def _user() -> str:
-    return str(os.getuid()) if hasattr(os, "getuid") else re.sub(r"\W", "", os.environ.get("USERNAME", "user"))
-
-
 class Ledger:
     def __init__(self, key: str, margin_mib: int | None = None, settle_s: float = SETTLE_S,
                  folder: str | None = None, total_mib: int = 0, engine_total: bool = False):
         # The system's temp folder is writable by everyone.  Work in a directory only this user can enter: another
-        # user cannot plant its .lock, its .json or a link at its .tmp, and lstat below refuses a planted directory.
-        root = Path(folder or tempfile.gettempdir()) / f"xestrata-vram-{_user()}"
-        root.mkdir(mode=0o700, exist_ok=True)
-        own = root.lstat()                          # not is_dir(): a link to someone else's folder is not ours
-        if not stat.S_ISDIR(own.st_mode) or (hasattr(os, "getuid") and own.st_uid != os.getuid()):
-            raise PermissionError(f"{root} is not this user's directory")
+        # user cannot plant its .lock, its .json or a link at its .tmp, and that folder's lstat refuses a planted
+        # directory (private_dir.folder: on Windows under the user's state folder, where an elevated process's folder
+        # does not lock the normal one out; records/2026-11-26-laptop-serve-fix §2.5).
+        root = private_dir.folder("vram", folder)
         base = root / re.sub(r'[^A-Za-z0-9_.-]', '_', key)
         self.path, self.lock_path = Path(str(base) + ".json"), Path(str(base) + ".lock")
         self.margin_mib = margin_mib
@@ -391,3 +384,20 @@ class Ledger:
         with self._locked() as state:
             self._purge(state, now)
             return [dict(e) for e in state["entries"]]
+
+
+def other_holders(key: str, folder: str | None = None) -> str:
+    """A clause for the error of an engine that did not start: the live entries of the GPU's ledger, the other
+    engines holding its VRAM (another server's image engine's, the text engine's, a translation's); "" when the
+    ledger has none, or cannot be read.  An engine that ends before READY may have found the card with no room
+    beside another server's engine, which its end had just been told to give back
+    (records/2026-11-26-laptop-serve-fix §3.4)."""
+    try:
+        got = Ledger(key, folder=folder).entries()
+    except (OSError, ValueError):
+        return ""
+    if not got:
+        return ""
+    parts = ", ".join(f"{e.get('purpose') or '?'} {int(e.get('mib') or 0)} MiB (pid {e.get('pid')})"
+                      for e in sorted(got, key=lambda e: -int(e.get("mib") or 0)))
+    return f"; another engine holds the GPU's VRAM: {parts}"

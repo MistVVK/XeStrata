@@ -74,7 +74,7 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     auto& q = queue_for(stream);
     const void* xq = x_q8_1;
     if (xq == nullptr) {
-        native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+        quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, Q81Rule::Decode, stream);
         xq = nw.q8_1;
     }
     // gate and up in one launch where the layout allows (upstream b08cf3e1; STRATA_LFUSE_PAIR=0: two)
@@ -97,7 +97,7 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_swiglu_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
-        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, Q81Rule::Decode, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     static const bool batch = [] { const char* v = strata::env_get("DEC_BATCH"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }();
@@ -169,7 +169,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
         else s_gemv_q8_0_split(act80, codes, scales, off, y, nin, nout, f, s);
     };
 
-    if (native_gate || native_up) native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, s);
+    if (native_gate || native_up) quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, Q81Rule::Decode, s);
     if (native_gate)
         native_mmvq(native->gate_type, native->gate_data, native->q8_1, gate, (int) n_embd, (int) n_ff, 1, s);
     else
@@ -182,7 +182,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 
     // down, with the intermediate quantized to the down weight's own activation contract
     if (native_down) {
-        native_quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, s);
+        quantize_q8_1(gate, native->q8_1, (int) n_ff, 1, Q81Rule::Decode, s);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, s);
     } else if (down_form.act_kind == 1) {
         quantize_q8_K(gate, h_q8k, n_ff, s);

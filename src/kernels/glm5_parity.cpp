@@ -571,7 +571,7 @@ int test_iq1_s() {
     float* dx = dev.upload(x);
     uint8_t* xq = dev.alloc<uint8_t>(strata::kernels::native_q8_1_bytes(cols, 2));
     float* dy = dev.alloc<float>((size_t) 2 * rows);
-    strata::kernels::quantize_q8_1_rows(dx, 2, cols, xq, strata::parity::stream());
+    strata::kernels::quantize_q8_1(dx, xq, cols, 2, strata::kernels::Q81Rule::Canon, strata::parity::stream());
     strata::kernels::native_mmvq(19, dw, xq, dy, cols, rows, 2, strata::parity::stream());
     std::vector<float> y((size_t) 2 * rows);
     strata::parity::copy_out(y.data(), dy, y.size());

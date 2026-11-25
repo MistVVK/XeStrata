@@ -44,7 +44,7 @@ struct FusedGrArgs {
     const uint8_t* q8_down = nullptr;  ///< [hc_lr][hc*n_embd]
     const uint8_t* q8_up = nullptr;    ///< [hc*n_embd][hc_lr]
     /// with the Q8_0 read: this token's mixed is also written as q8_1 blocks here (n_embd / 32 of 36 bytes, bitwise
-    /// native_quantize_q8_1's) by a 32-column up (upstream 0a379a1f); every token's or none
+    /// quantize_q8_1's (Decode)) by a 32-column up (upstream 0a379a1f); every token's or none
     void* q8_mixed = nullptr;
 };
 

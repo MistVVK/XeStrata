@@ -8,7 +8,9 @@ import subprocess
 import threading
 from pathlib import Path
 
-from serve import envvars
+from serve import envvars, places
+
+DEVICE = "xestrata-device.exe" if places.WIN else "xestrata-device"   # the engine's device tool, beside it
 
 FILTERS = ("ONEAPI_DEVICE_SELECTOR", "SYCL_DEVICE_FILTER", "SYCL_DEVICE_ALLOWLIST", "CUDA_VISIBLE_DEVICES",
            "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "ZE_AFFINITY_MASK")
@@ -22,7 +24,7 @@ _LOCK = threading.Lock()
 
 
 def _list(exe: str, env: dict, flag: str) -> list[dict]:
-    tool = str(Path(exe).parent / "xestrata-device")
+    tool = str(Path(exe).parent / DEVICE)
     try:
         run = subprocess.run([tool, flag], env=env, capture_output=True, text=True, timeout=60, check=True)
         return [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
@@ -57,7 +59,7 @@ def selectors(exe: str, env: dict) -> list[dict]:
     even when `env` selects one card for an engine.  An empty list when the device tool is not here, so a caller that
     only asks about other cards can leave them alone."""
     raw = unfiltered(env)
-    tool = Path(exe).parent / "xestrata-device"
+    tool = Path(exe).parent / DEVICE
     try:
         cache_key = (str(tool.resolve()), tool.stat().st_mtime_ns, raw.get("LD_LIBRARY_PATH", ""),
                      raw.get("CUDA_DEVICE_ORDER", ""), raw.get("ZE_FLAT_DEVICE_HIERARCHY", ""))
@@ -87,7 +89,7 @@ def scope(exe: str, env: dict, pci: str) -> dict:
         return out
     rows = selectors(exe, env)
     if not rows:
-        tool = Path(exe).parent / "xestrata-device"
+        tool = Path(exe).parent / DEVICE
         raise ValueError(f"cannot find the GPU device tool {tool}")
     found = [d for d in rows if str(d.get("pci") or "").lower() == pci]
     if len(found) != 1 or found[0].get("backend") not in BACKENDS:
