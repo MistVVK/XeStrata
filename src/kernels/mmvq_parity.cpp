@@ -32,7 +32,7 @@ namespace K = strata::kernels;
 namespace P = strata::parity;
 
 // every type native_mmvq takes, by ggml id
-const int kTypes[] = {2, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42};
+const int kTypes[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42};
 // the body's arithmetic against double on the same int8 activations (measured 1.6e-7 at most, B70 and RTX 4070)
 constexpr double kTol = 1e-5;
 // IQ1_S (ggml-cuda's vec_dot_iq1_s_q8_1) takes its delta term from the q8_1 block's fp16 sum of the FLOAT inputs, so

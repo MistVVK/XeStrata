@@ -3362,6 +3362,7 @@ void iq_gemv(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, i
                                            (const block_q8_1*) x_q8_1, y, n_in, n_out, ncols), "iq_gemv");
 }
 // the types native_mmvq hands here (native_mmvq.cpp's dispatch)
+template void iq_gemv<3>(const void*, const void*, float*, int, int, int, void*);
 template void iq_gemv<7>(const void*, const void*, float*, int, int, int, void*);
 template void iq_gemv<16>(const void*, const void*, float*, int, int, int, void*);
 template void iq_gemv<17>(const void*, const void*, float*, int, int, int, void*);

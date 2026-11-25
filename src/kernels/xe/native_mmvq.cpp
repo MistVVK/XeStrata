@@ -338,10 +338,10 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     return true;
 }
 
-// the i-quants' and Q5_1's bodies (iq_kernels.cpp), with the arguments checked as the native bodies check theirs
+// the i-quants', Q4_1's and Q5_1's bodies (iq_kernels.cpp), the arguments checked as the native bodies check theirs
 template<int TY>
 void iq_body(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, TY == 7 ? 32 : 256);
+    validate_shape(n_in, ncols, TY == 3 || TY == 7 ? 32 : 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
@@ -495,7 +495,8 @@ void native_q6_k_to_rows(void* weights, int n_in, int n_out, void* stream) {
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == kNativeQ6KRows || ggml_type == kNativeQ8Rows || ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 ||
+    return ggml_type == kNativeQ6KRows || ggml_type == kNativeQ8Rows || ggml_type == 2 || ggml_type == 3 ||
+           ggml_type == 6 || ggml_type == 7 || ggml_type == 8 ||
            ggml_type == 10 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
@@ -506,6 +507,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
+    case 3: block_elems = 32; block_bytes = 20; break;   // Q4_1 (a few down projections of llama-quantize's Q4_0)
     case 6: block_elems = 32; block_bytes = 22; break;
     case 7: block_elems = 32; block_bytes = 24; break;   // Q5_1 (OrcaRouter Q4_K_S, upstream d652cd6)
     case 8: block_elems = 32; block_bytes = 34; break;
@@ -571,7 +573,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         break;
     case 23: mmvq<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: mmvq<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    // the i-quants and Q5_1: their dot products are iq_kernels.cpp's (iq_gemv.hpp)
+    // Q4_1, Q5_1 and the i-quants: their dot products are iq_kernels.cpp's (iq_gemv.hpp)
+    case 3: iq_body<3>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 7: iq_body<7>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: iq_body<16>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 17: iq_body<17>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -605,7 +608,7 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
         break;
     case 23: mmvq_tune<IQ4XSTraits>(weights, n_in, n_out, stream, r); break;
     case 42: mmvq_tune<Q20Traits>(weights, n_in, n_out, stream, r); break;
-    default: break;   // the i-quants' and Q5_1's bodies (iq_body): one layout
+    default: break;   // the i-quants', Q4_1's and Q5_1's bodies (iq_body): one layout
     }
 }
 

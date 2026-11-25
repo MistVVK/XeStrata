@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/kernels/xe/iq_gemv.hpp - the decode GEMV bodies of the formats whose dot products live in iq_kernels.cpp (the
-// i-quants and Q5_1).  Not an entry: native_mmvq (native_mmvq.hpp) is the one entry and dispatches here by type.
+// i-quants, Q4_1 and Q5_1).  Not an entry: native_mmvq (native_mmvq.hpp) is the one entry and dispatches here by type.
 #pragma once
 
 namespace strata::kernels {
