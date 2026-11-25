@@ -1748,6 +1748,15 @@ struct PromptAttnWmma {
         const int lane = (int) sg.get_local_linear_id(), col = lane & 15, hf = lane >> 4;
         const int dim0 = g * 64;
         const int64_t n_head = n_kv * G;
+        // FP16 hi + lo and the FP16 scales through the conversion instructions: PromptAttn::split's integer round
+        // trip (for Intel's compiler, which took x - half(x) for zero) and f32_from_f16 were branches and loops here
+        // (qsa_prompt_attn_parity sees a lo that came out zero: the products would keep FP16's 11 bits)
+        const auto split = [](float x, MA& hi, MA& lo, int e) {
+            const _Float16 h = (_Float16) x;
+            hi.v[e] = h;
+            lo.v[e] = (_Float16) (x - (float) h);
+        };
+        const auto h2f = [](uint16_t b) { return (float) sycl::bit_cast<_Float16>(b); };
         const float* qp = qv + qi * n_head * HD + kvh * G * HD;
         float* out = attn + qi * n_head * HD + kvh * G * HD;
         const int32_t* sel = ids + qi * cap;
@@ -1763,10 +1772,7 @@ struct PromptAttnWmma {
         for (int kk = 0; kk < 4; ++kk)
             for (int e = 0; e < KN; ++e) {
                 const float x = col < G ? qp[(size_t) col * HD + dim0 + kk * 16 + hf * KOFF + e] * qup : 0.0f;
-                half hi, lo;
-                PromptAttn<kF16, kF16, 16>::split(x, hi, lo);
-                qa[kk].v[e] = sycl::bit_cast<_Float16>(hi);
-                qb[kk].v[e] = sycl::bit_cast<_Float16>(lo);
+                split(x, qa[kk], qb[kk], e);
             }
         if (t < G) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
         W::C acc[4];
@@ -1790,26 +1796,25 @@ struct PromptAttnWmma {
             float vsc, ksc[2];
             uint32_t kx[2][4][KN / 4];
         };
+        // without branches: a cell without a row reads the pool's row 0 and takes a zero scale (and no weight: its
+        // score is -inf), so its codes, finite, add nothing
         const auto fetch = [&](long long row, Reads& d) {
             d.row = row;
-            for (int i = 0; i < 4; ++i) d.v[i] = u32x4{0, 0, 0, 0};
-            d.vsc = 0.0f;
-            if (row >= 0) {
-                const u32x4* src = reinterpret_cast<const u32x4*>(p.v_q + row * HD + dim0);
-                for (int i = 0; i < 4; ++i) d.v[i] = src[i];
-                d.vsc = f32_from_f16(p.v_scale[row * (HD / KV_Q8_GROUP) + g]);
-            }
+            const long long rv = row >= 0 ? row : 0;
+            const u32x4* src = reinterpret_cast<const u32x4*>(p.v_q + rv * HD + dim0);
+            for (int i = 0; i < 4; ++i) d.v[i] = src[i];
+            d.vsc = row >= 0 ? h2f(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]) : 0.0f;
             for (int nt = 0; nt < 2; ++nt) {
-                const long long rr = sycl::select_from_group(sg, row, nt * 16 + col);
-                d.ksc[nt] = rr >= 0 ? f32_from_f16(p.k_scale[rr * (HD / KV_Q8_GROUP) + g]) : 0.0f;
+                const long long rr = sycl::select_from_group(sg, row, nt * 16 + col), rk = rr >= 0 ? rr : 0;
+                d.ksc[nt] = rr >= 0 ? h2f(p.k_scale[rk * (HD / KV_Q8_GROUP) + g]) : 0.0f;
                 for (int kk = 0; kk < 4; ++kk) {
-                    const uint32_t* src = reinterpret_cast<const uint32_t*>(p.k_q + rr * HD + dim0 + kk * 16 + hf * KOFF);
+                    const int8_t* src = p.k_q + rk * HD + dim0 + kk * 16 + hf * KOFF;
                     if constexpr (KN == 8) {
-                        const u32x2 w = rr >= 0 ? *reinterpret_cast<const u32x2*>(src) : u32x2{0, 0};
+                        const u32x2 w = *reinterpret_cast<const u32x2*>(src);
                         d.kx[nt][kk][0] = w[0];
                         d.kx[nt][kk][1] = w[1];
                     } else {
-                        const u32x4 w = rr >= 0 ? *reinterpret_cast<const u32x4*>(src) : u32x4{0, 0, 0, 0};
+                        const u32x4 w = *reinterpret_cast<const u32x4*>(src);
                         for (int i = 0; i < KN / 4; ++i) d.kx[nt][kk][i] = w[i];
                     }
                 }
@@ -1882,10 +1887,7 @@ struct PromptAttnWmma {
                 MA ph, pl;
                 for (int e = 0; e < KN; ++e) {
                     const float w = col < G ? pr[(size_t) col * PR + cb + e] * (vs[g * CH + cb + e] * vup) : 0.0f;
-                    half hi, lo;
-                    PromptAttn<kF16, kF16, 16>::split(w, hi, lo);
-                    ph.v[e] = sycl::bit_cast<_Float16>(hi);
-                    pl.v[e] = sycl::bit_cast<_Float16>(lo);
+                    split(w, ph, pl, e);
                 }
                 for (int j = 0; j < 4; ++j) {
                     MB b;   // V's column j * 16 + col, cells cb onwards
