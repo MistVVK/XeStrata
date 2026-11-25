@@ -9,11 +9,16 @@
 // the product is exact in FP32 and in BF16 (same exponent range, 7 fraction bits) for every code and every finite
 // scale, subnormals included: the BF16 value is the FP32 value's top half, with no rounding.
 //
-// THE NIBBLE ORDER IS A PARAMETER, NOT A CONSTANT.  The 32 values of a block are 16 bytes in every order below, so a
-// wrong order permutes values only inside a block: no shape, range or row statistic sees it.  ERNIE's order is not
-// confirmed (2026-11-24): vLLM-ERNIE hands the bytes, viewed as uint8, to vLLM 0.32.0's Mxfp4MoEMethod, whose decode
-// was not read (not fetched), and no BF16 tensor was fetched to compare with.  Until one of those settles it, every
-// caller names the order it assumes, and the model's loader takes it from one place.
+// The nibble order of ERNIE's checkpoint is `even_low` (kCheckpoint below; confirmed 2026-11-25).  The 32 values of a
+// block are 16 bytes in every order below, so a wrong order permutes values only inside a block: no shape, range or
+// row statistic sees it.  Two references settle it.  vLLM 0.32.0, which vLLM-ERNIE hands the bytes to unchanged,
+// decodes them so (fused_moe/flashinfer_moe_ep.py `_dequant_mxfp4_ue8m0_gran32`: values[:, ::2] the low nibble,
+// values[:, 1::2] the high one, the E8M0 scale multiplied over 32 values of a row) and packs them so in its own
+// quantizer (mxfp4_utils.py: `evens | (odds << 4)`).  And against the same experts of
+// baidu/ERNIE-5.5-Flash-Preview-BF16 (1,008 matrices of one shard, every layer): even_low decodes at cosine
+// 0.9924..0.9932 and 0.117 relative error (the 4-bit grid's), and the BF16 value rounded to nearest on the file's scale
+// is the file's code for 99.5 % of the values; even_high and split_half are at cosine 0.00 and 0.06.  The other orders
+// stay for other files and for the tests.
 #pragma once
 
 #include <bit>
@@ -32,6 +37,8 @@ enum class Nibbles : uint8_t {
     split_half,   ///< byte j: value j in bits 0-3, value j+16 in bits 4-7 (ggml's block_mxfp4)
 };
 inline constexpr Nibbles kAllNibbles[] = {Nibbles::even_low, Nibbles::even_high, Nibbles::split_half};
+/// The order of the checkpoints this reading is for (ERNIE 5.5 Flash Preview; vLLM's MXFP4 MoE weights).
+inline constexpr Nibbles kCheckpoint = Nibbles::even_low;
 
 constexpr const char* nibbles_name(Nibbles n) {
     return n == Nibbles::even_low ? "even_low" : n == Nibbles::even_high ? "even_high" : "split_half";
@@ -60,7 +67,8 @@ constexpr uint8_t code_at(const uint8_t* block, int i, Nibbles order) {
 }
 
 /// One row of `k` values (k a multiple of 32): `codes` k / 2 bytes, `scales` k / 32 E8M0 bytes.
-inline void dequant_row_f32(const uint8_t* codes, const uint8_t* scales, int64_t k, Nibbles order, float* out) {
+inline void dequant_row_f32(const uint8_t* codes, const uint8_t* scales, int64_t k, float* out,
+                            Nibbles order = kCheckpoint) {
     for (int64_t b = 0; b < k / kBlock; ++b) {
         const float s = e8m0(scales[b]);
         const uint8_t* q = codes + b * kBlockBytes;
@@ -69,7 +77,8 @@ inline void dequant_row_f32(const uint8_t* codes, const uint8_t* scales, int64_t
 }
 
 /// The same row as BF16 bits (the FP32 value's top half: exact, see above).
-inline void dequant_row_bf16(const uint8_t* codes, const uint8_t* scales, int64_t k, Nibbles order, uint16_t* out) {
+inline void dequant_row_bf16(const uint8_t* codes, const uint8_t* scales, int64_t k, uint16_t* out,
+                             Nibbles order = kCheckpoint) {
     for (int64_t b = 0; b < k / kBlock; ++b) {
         const float s = e8m0(scales[b]);
         const uint8_t* q = codes + b * kBlockBytes;
@@ -79,14 +88,15 @@ inline void dequant_row_bf16(const uint8_t* codes, const uint8_t* scales, int64_
 }
 
 /// A matrix [n, k] (row-major, a row's codes then the next's; scales [n, k / 32]).
-inline void dequant_f32(const uint8_t* codes, const uint8_t* scales, int64_t n, int64_t k, Nibbles order, float* out) {
+inline void dequant_f32(const uint8_t* codes, const uint8_t* scales, int64_t n, int64_t k, float* out,
+                        Nibbles order = kCheckpoint) {
     for (int64_t r = 0; r < n; ++r)
-        dequant_row_f32(codes + r * (k / 2), scales + r * (k / kBlock), k, order, out + r * k);
+        dequant_row_f32(codes + r * (k / 2), scales + r * (k / kBlock), k, out + r * k, order);
 }
-inline void dequant_bf16(const uint8_t* codes, const uint8_t* scales, int64_t n, int64_t k, Nibbles order,
-                         uint16_t* out) {
+inline void dequant_bf16(const uint8_t* codes, const uint8_t* scales, int64_t n, int64_t k, uint16_t* out,
+                         Nibbles order = kCheckpoint) {
     for (int64_t r = 0; r < n; ++r)
-        dequant_row_bf16(codes + r * (k / 2), scales + r * (k / kBlock), k, order, out + r * k);
+        dequant_row_bf16(codes + r * (k / 2), scales + r * (k / kBlock), k, out + r * k, order);
 }
 
 }  // namespace strata::kernels::mxfp4
