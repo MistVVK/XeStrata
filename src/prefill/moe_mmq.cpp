@@ -90,6 +90,34 @@ void Context::run(const Product& p, void* stream) {
                             p.rows > 0 ? p.rows : p.total_rows);
 }
 
+bool Context::run_swiglu(const Product& gu, void* hq, int d_type, int64_t h_rows, int64_t h_row0, bool interleaved,
+                         void* stream) {
+    if (gu.n <= 0 || gu.max_rows <= 0) return false;
+    const int64_t ff = gu.w_rows / 2, cols = kernels::iq_mmq_type_dup(gu.type) ? 2 * gu.w_cols : gu.w_cols;
+    const bool dup = kernels::iq_mmq_type_dup(d_type);
+    kernels::IqMmqSwiglu e;
+    e.oc = dup ? 2 * ff : ff;
+    e.rep = dup ? 2 : 1;
+    e.sums = kernels::iq_mmq_type_sums(d_type);
+    e.x8 = static_cast<int8_t*>(hq);
+    e.xs = reinterpret_cast<float*>(e.x8 + h_rows * e.oc);
+    e.xu = e.xs + h_rows * (e.oc / 32);
+    e.ff = ff;
+    e.interleaved = interleaved;
+    e.h_row0 = h_row0;
+    e.lim = kernels::expert_swiglu_limit();
+    const bool took = kernels::iq_mmq_grouped_swiglu(Q(stream), gu.type, gu.w, gu.expert_bytes, gu.w_rows, cols, gu.n,
+                                                     gu.xq, gu.total_rows, gu.bounds, gu.max_rows, gu.ids, gu.wtab,
+                                                     gu.woff, gu.rows > 0 ? gu.rows : gu.total_rows, e);
+    static std::once_flag said;
+    if (took)
+        std::call_once(said, [] {
+            std::fprintf(stderr, "xestrata: the experts' gate/up products take the SwiGLU and the down's int8 rows in "
+                                 "their kernel (XESTRATA_IQ_MMQ_FUSE=0: three steps)\n");
+        });
+    return took;
+}
+
 void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,
                    void* gu_dst, void* d_dst, void* stream) {
     sycl::queue& q = Q(stream);

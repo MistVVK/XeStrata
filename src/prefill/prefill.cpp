@@ -3807,18 +3807,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     hs.ctx->run(gu, q);
                                     gu.type = up_type; gu.xq = up_xq2 ? hs.xq2 : hs.xq; gu.dst = hs.gu + ff; gu.woff = hf.up_off;
                                 }
-                                hs.ctx->run(gu, q);
+                                // NVFP4: the experts' tail scales (s_gate / s_up into the SwiGLU, s_down on the down
+                                // rows), as the main path's: without them the helper's rows combine unscaled
+                                const bool nv_tail = hf.tail_off != 0;
+                                const bool fused = !up_mixed && !nv_tail &&
+                                                   hs.ctx->run_swiglu(gu, hs.hq, hf.d_type, rows_help, 0, false, q);
+                                if (!fused) hs.ctx->run(gu, q);
                                 mmq::Product dn;
                                 dn.type = hf.d_type; dn.w_rows = N; dn.w_cols = ff; dn.n = (int) ne; dn.xq = hs.hq;
                                 dn.bounds = d_bounds; dn.ids = d_ident; dn.total_rows = rows_help; dn.max_rows = maxr;
                                 dn.rows = rows_help; dn.dst = hs.d; dn.ld_dst = N; dn.wtab = hs.wtab; dn.woff = hf.down_off;
-                                // NVFP4: the experts' tail scales (s_gate / s_up into the SwiGLU, s_down on the down
-                                // rows), as the main path's: without them the helper's rows combine unscaled
-                                const bool nv_tail = hf.tail_off != 0;
                                 const mmq::TailAt tails = mmq::tails_of(dn, mmq::matrix_bytes(hf.d_type, N, ff));
                                 if (nv_tail) mmq::swiglu_tails(hs.gu, hs.hh, rows_help, ff, d_bounds, (int) ne, tails, q);
-                                else mmq::swiglu(hs.gu, hs.hh, rows_help, ff, /*interleaved=*/false, q);
-                                mmq::quantize(hs.hh, nullptr, hs.hq, hf.d_type, ff, ff, rows_help, q);
+                                else if (!fused) mmq::swiglu(hs.gu, hs.hh, rows_help, ff, /*interleaved=*/false, q);
+                                if (!fused) mmq::quantize(hs.hh, nullptr, hs.hq, hf.d_type, ff, ff, rows_help, q);
                                 hs.ctx->run(dn, q);
                                 if (nv_tail) mmq::scale_rows_tails(hs.d, N, N, rows_help, d_bounds, (int) ne, tails, q);
                                 if (!strata::gpu::copy_async(hs.d_ex, hs.d, (size_t) rows_help * N * sizeof(float), q)) {
@@ -4255,7 +4257,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 gu.total_rows = T * K; gu.max_rows = maxr; gu.rows = nr; gu.dst = m.GU; gu.ld_dst = 1280;
                                 const auto* tabs = reinterpret_cast<const uint8_t* const*>(m.tab_dev);
                                 if (mtab) { gu.wtab = tabs + j0; gu.woff = 0; }
-                                m.mmq_ctx->run(gu, m.cs);
+                                // the SwiGLU and the down's int8 rows in the gate/up kernel where it takes them
+                                const bool fused = !nv_tail && !canon_l &&
+                                                   m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, nr, 0, !lay.native, m.cs);
+                                if (!fused) m.mmq_ctx->run(gu, m.cs);
                                 mmq::Product dn;
                                 dn.w = mmq_direct ? ring0 + f.down_off : m.grp_d; dn.type = mmq_dt; dn.w_rows = ew; dn.w_cols = 640;
                                 dn.expert_bytes = mmq_direct ? MMQ_SLOT() : mmq_db;
@@ -4267,9 +4272,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // each expert's down matrix in every slot form: mmq::TailAt)
                                 const mmq::TailAt tails = mmq::tails_of(dn, mmq_dmat);
                                 if (nv_tail) mmq::swiglu_tails(m.GU, m.H, nr, 640, gu.bounds, ngx, tails, m.cs);
-                                else mmq::swiglu(m.GU, m.H, nr, 640, !lay.native, m.cs, canon_l);
+                                else if (!fused) mmq::swiglu(m.GU, m.H, nr, 640, !lay.native, m.cs, canon_l);
                                 pt.mark(kPfGemmD, cs);
-                                mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs, canon_l ? 32 : 0);
+                                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs, canon_l ? 32 : 0);
                                 grp_rows_last = nr;
                                 m.mmq_ctx->run(dn, m.cs);
                                 if (nv_tail) mmq::scale_rows_tails(dn.dst, ew, ew, nr, dn.bounds, ngx, tails, m.cs);
@@ -5554,10 +5559,13 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 gu.w = grp_gu; gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
                 gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.rows = gp.nr; gu.dst = m.GU; gu.ld_dst = 1280;
-                m.mmq_ctx->run(gu, cs);
-                mmq::swiglu(m.GU, m.H, gp.nr, 640, !lay.native, cs);
+                const bool fused = m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, gp.nr, 0, !lay.native, cs);
+                if (!fused) {
+                    m.mmq_ctx->run(gu, cs);
+                    mmq::swiglu(m.GU, m.H, gp.nr, 640, !lay.native, cs);
+                }
                 pt.mark(kPfGemmD, cs);
-                mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, gp.nr, cs);
+                if (!fused) mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, gp.nr, cs);
                 mmq::Product dn;
                 dn.w = grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = 640; dn.expert_bytes = mmq_db;
                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = d_bounds + gp.b_at; dn.ids = m.ids_identity;

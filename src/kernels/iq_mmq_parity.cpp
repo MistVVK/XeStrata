@@ -23,6 +23,7 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_mmq.hpp"
+#include "strata/kernels/swiglu_clamp.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include "parity_device.hpp"
 
@@ -444,6 +445,88 @@ int split_parts(ggml_type t, int64_t N, int64_t K, int32_t rows) {
     return check(t, N, K, {rows});
 }
 
+// The gate/up product with its SwiGLU and rounding in the kernel (iq_mmq_grouped_swiglu) against the three steps
+// (iq_mmq_grouped into FP32 rows, the SwiGLU by mmq::swiglu's formula, iq_mmq_quantize for the down's type), every
+// byte of the down's activations: the gate/up pairs interleaved and split, the rows reached through a reversed ids
+// table less h_row0, a down type with sums (Q4_K) and one with every block twice (Q2_K), and the clamp.
+int check_swiglu(ggml_type gt, ggml_type dt, int64_t ff, int64_t K, const std::vector<int32_t>& counts,
+                 bool interleaved, float lim) {
+    namespace k = strata::kernels;
+    sycl::queue& q = strata::core::Runtime::get().compute();
+    const int n = (int) counts.size(), N = (int) (2 * ff);
+    std::vector<int32_t> bounds(1, 0);
+    int64_t max_rows = 0;
+    for (int32_t c : counts) {
+        bounds.push_back(bounds.back() + c);
+        max_rows = std::max<int64_t>(max_rows, c);
+    }
+    const int64_t R = bounds.back(), h0 = 3;   // h's rows: ids[row] - h0
+    std::vector<uint8_t> all;
+    for (int e = 0; e < n; ++e) {
+        const auto w = weights(gt, N, K);
+        all.insert(all.end(), w.begin(), w.end());
+    }
+    std::vector<float> x((size_t) (R * K));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& v : x) v = nd(rng());
+    std::vector<int32_t> ids((size_t) R);
+    for (int64_t i = 0; i < R; ++i) ids[(size_t) i] = (int32_t) (h0 + R - 1 - i);
+    const bool sums = k::iq_mmq_type_sums((int) dt), dup = k::iq_mmq_type_dup((int) dt);
+    const int64_t oc = dup ? 2 * ff : ff;
+    const size_t hq_bytes = k::iq_mmq_act_bytes(R, oc);
+
+    P::Device dev;
+    float* dx = dev.upload(x);
+    uint8_t* dw = dev.upload(all);
+    int32_t* db = dev.upload(bounds);
+    int32_t* di = dev.upload(ids);
+    uint8_t* dxq = dev.alloc<uint8_t>(k::iq_mmq_act_bytes(R, K));
+    float* dy = dev.alloc<float>((size_t) ((h0 + R) * N));
+    float* dh = dev.alloc<float>((size_t) (R * ff));
+    uint8_t* ref = dev.alloc<uint8_t>(hq_bytes);
+    uint8_t* fused = dev.alloc<uint8_t>(hq_bytes);
+    q.memset(ref, 0, hq_bytes);
+    q.memset(fused, 0, hq_bytes).wait();
+    k::iq_mmq_quantize(q, dx, nullptr, dxq, K, K, R, k::iq_mmq_type_sums((int) gt)).wait();
+    const size_t eb = all.size() / (size_t) n;
+    k::IqMmqSwiglu e;
+    e.x8 = reinterpret_cast<int8_t*>(fused);
+    e.xs = reinterpret_cast<float*>(fused + R * oc);
+    e.xu = e.xs + R * (oc / 32);
+    e.oc = oc;
+    e.rep = dup ? 2 : 1;
+    e.sums = sums;
+    e.ff = ff;
+    e.interleaved = interleaved;
+    e.h_row0 = h0;
+    e.lim = lim;
+    const bool took = k::iq_mmq_grouped_swiglu(q, (int) gt, dw, eb, N, K, n, dxq, R, db, max_rows, di, nullptr, 0, R, e);
+    q.wait();
+    const char* form = interleaved ? "interleaved" : "split";
+    if (!took) {
+        std::printf("  SwiGLU %-8s -> %-5s %-11s: the kernel declined (skipped)\n", ggml_type_name(gt), ggml_type_name(dt), form);
+        return 0;
+    }
+    k::iq_mmq_grouped(q, (int) gt, dw, eb, N, K, n, dxq, R, db, max_rows, di, dy, N).wait();
+    q.parallel_for(sycl::range<1>((size_t) (R * ff)), [=](sycl::id<1> id) {   // mmq::swiglu's
+        const int64_t i = (int64_t) id[0], r = i / ff, c = i % ff;
+        const float* row = dy + (h0 + r) * N;
+        float g = interleaved ? row[2 * c] : row[c], u = interleaved ? row[2 * c + 1] : row[ff + c];
+        k::swiglu_clamp(g, u, lim);
+        dh[i] = g / (1.0f + sycl::exp(-g)) * u;
+    }).wait();
+    k::iq_mmq_quantize(q, dh, nullptr, ref, ff, ff, R, sums, dup).wait();
+    std::vector<uint8_t> a(hq_bytes), b(hq_bytes);
+    P::copy_out(a.data(), ref, hq_bytes);
+    P::copy_out(b.data(), fused, hq_bytes);
+    size_t bad = 0;
+    for (size_t i = 0; i < hq_bytes; ++i) bad += a[i] != b[i];
+    std::printf("  SwiGLU %-8s -> %-5s %-11s ff %4lld, %d experts of up to %3lld rows: %zu of %zu bytes differ  %s\n",
+                ggml_type_name(gt), ggml_type_name(dt), form, (long long) ff, n, (long long) max_rows, bad, hq_bytes,
+                bad ? "*** FAIL ***" : "ok");
+    return bad ? 1 : 0;
+}
+
 // --bench: a layer's experts as PlainModel's prompt takes them, 16 experts of r rows each, in the two forms the
 // prompt chooses between: int8 (gate and up products, down product: iq_mmq_grouped) and FP16 (the weights
 // dequantized, then grouped products: dequant_f16, xmx_gemm_grouped).  The steps both forms share (the routed rows'
@@ -623,6 +706,13 @@ int main(int argc, char** argv) try {
     // the latent D/U shapes (Q4_0): U is [N, ELL] a group, D is [G*ELL, N] — large, unlike the small checks above
     bad += check(GGML_TYPE_Q4_0, 2560, 1280, one);
     bad += check(GGML_TYPE_Q4_0, 10240, 2560, one);
+    for (const auto& c : {three, one, std::vector<int32_t>{300, 9}})
+        for (const bool il : {false, true}) {
+            bad += check_swiglu(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 128, 512, c, il, 0.0f);
+            bad += check_swiglu(GGML_TYPE_IQ2_XS, GGML_TYPE_Q4_K, 192, 512, c, il, 0.0f);
+            bad += check_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, 128, 256, c, il, 0.0f);
+            bad += check_swiglu(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 160, c, il, 2.0f);
+        }
     // last: the parts' buffer it reserves stays with the queue
     for (const int32_t rows : {16, 64}) {
         bad += split_parts(GGML_TYPE_Q8_0, 256, 2048, rows);

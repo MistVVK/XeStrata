@@ -86,6 +86,12 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// The gate/up product `gu` (w_rows 2 ff) with swiglu() and quantize() for the down's `d_type` as its kernel's
+    /// last step (kernels::iq_mmq_grouped_swiglu): h's row ids[row] - h_row0 straight into `hq`, quantize()'s rows for
+    /// `h_rows` rows, no FP32 rows in between - the same bytes.  False, and nothing run, where the kernel does not
+    /// take it: then run(gu), swiglu() and quantize() as before.  Not for the canonical rows nor NVFP4's tails.
+    bool run_swiglu(const Product& gu, void* hq, int d_type, int64_t h_rows, int64_t h_row0, bool interleaved,
+                    void* stream);
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's

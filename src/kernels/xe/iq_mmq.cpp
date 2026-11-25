@@ -26,6 +26,7 @@
 #include "strata/kernels/nvfp4.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_act.hpp"
+#include "strata/kernels/swiglu_clamp.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "device_target.hpp"
 #include "amd_wmma.hpp"
@@ -711,7 +712,12 @@ constexpr int up128(int b) { return (b + 127) / 128 * 128; }
 // on its own (intel_sub_group_first chooses between the two forms).  The idea is arcint's
 // (github.com/marfrit/arcint, Apache-2.0: its int8 expert products on the Arc B60 lost 46-59% with the decoded weights
 // shared through local memory, and kept them in each lane's registers).
-template<int TY, int SGM, int NSGM, bool DP4A = false, bool TAIL = false, int IS = 0, bool REG = false>
+//
+// EP: the gate/up product's last step in the kernel (iq_mmq_grouped_swiglu, emit and swiglu_out): the tile's 128
+// outputs are 64 gate/up pairs, read side by side (the Strata pack) or, for split rows (GGUF), 64 gate rows and the
+// 64 up rows ff further (wrow); the tile goes to local memory over the step's tiles (a barrier before the bodies' last
+// step), its rows' h then rounded into the down product's activations.
+template<int TY, int SGM, int NSGM, bool DP4A = false, bool TAIL = false, int IS = 0, bool REG = false, bool EP = false>
 struct Kernel {
     static constexpr int SGN = 2, NSGN = 4, NSG = NSGM * NSGN;
     static constexpr int WM = NSGM * SGM * TM, WN = NSGN * SGN * TN;
@@ -744,8 +750,14 @@ struct Kernel {
                          // FX: the rows' and the outputs' tops (fx_tops) past what the body uses (FXH: the d's
                          // in the min's slot)
                          FX_OFF = FXH ? up128(WM_OFF + NB * WN * 4) : XU_OFF,
-                         LOCAL = REG ? WN / ISG * SG_LOCAL : MIN ? up128(WM_OFF + NB * WN * 4)
-                                 : FX ? up128(FX_OFF + (WM + WN) * 4) : XU_OFF;
+                         BODY_LOCAL = REG ? WN / ISG * SG_LOCAL : MIN ? up128(WM_OFF + NB * WN * 4)
+                                      : FX ? up128(FX_OFF + (WM + WN) * 4) : XU_OFF,
+                         // EP: the tile's FP32 outputs over the start of local memory
+                         LOCAL = EP ? std::max(BODY_LOCAL, WM * WN * 4) : BODY_LOCAL;
+    static_assert(!EP || !FX, "the fixed-point sums take no last step in the kernel");
+    static_assert(!EP || WN == 128, "EP: 64 gate/up pairs a tile (wrow, split_up)");
+    // the joint_matrix body stages its tiles out at ST_OFF, past the EP tile
+    static_assert(!EP || IS != 0 || DP4A || WM * WN * 4 <= ST_OFF, "the EP tile below the staging tiles");
     const uint8_t* w;
     const uint8_t* const* wtab;   // expert e's weights at wtab[e] + woff when set, else at w + e expert_bytes
     size_t woff, expert_bytes, row_bytes;
@@ -763,6 +775,7 @@ struct Kernel {
     int64_t ksplit = 1, kspan = 0;
     float* part = nullptr;
     int64_t total_rows = 0, n_out = 0;
+    IqMmqSwiglu ep{};   // EP's
 
     void out(int64_t ks, int64_t row, int64_t col, float v) const {
         if (part == nullptr) dst[(int64_t) ids[row] * ld_dst + col] = v;
@@ -772,11 +785,67 @@ struct Kernel {
     // matrix engine, the tile's shape the one the device reports: shape_reported, intel_shape_of, xe::amd_wmma).
     // The weights' reader: Dec<TY> (a block's int8 values and its scales, the format's own code only there), at
     // the weights' row wrow(n0, cc) for output cc of the tile whose first output is n0.
-    int64_t wrow(int64_t n0, int cc) const { return n0 + cc; }
+    int64_t wrow(int64_t n0, int cc) const {
+        if constexpr (EP)   // split rows: the tile's first half gate rows n0 / 2 on, its second the up rows ff further
+            return (ep.interleaved ? n0 : n0 / 2) + cc + (cc >= WN / 2 ? ep.split_up : 0);
+        return n0 + cc;
+    }
     // The last step: the tile's element (rr, cc), row m0 + rr of the expert whose first row is row0 and output n0 + cc,
-    // into its row of dst (or its part of K's).
+    // into its row of dst (or its part of K's); EP: into the tile in local memory, for swiglu_out.
     void emit(int64_t ks, int64_t row0, int64_t m0, int rr, int64_t n0, int cc, float v) const {
-        out(ks, row0 + m0 + rr, n0 + cc, v);
+        if constexpr (EP) local_as<float>(lm.template get_multi_ptr<sycl::access::decorated::no>())[rr * WN + cc] = v;
+        else out(ks, row0 + m0 + rr, n0 + cc, v);
+    }
+    // EP: every sub-group past its last read of the step's tiles, before the tile goes over them
+    void ep_barrier(sycl::nd_item<1> it) const {
+        if constexpr (EP) sycl::group_barrier(it.get_group());
+        else (void) it;
+    }
+    // EP: each row's h = silu(gate) * up of the tile's pairs (mmq::swiglu's) in place of its gate (h's value k of row
+    // rr at t[rr WN + hs k]), then each block of 32 rounded by q8act's Mul and stored as its Rows (iq_mmq_quantize's
+    // bytes) at the down's row ids[row] - h_row0
+    void swiglu_out(sycl::nd_item<1> it) const {
+        const int64_t g = (int64_t) it.get_group(0), per = tiles_m * tiles_n, e = g / per, r = g % per;
+        const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+        const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
+        if (m0 >= rows) return;   // the whole work-group, as the bodies
+        constexpr int HN = WN / 2, NBH = HN / 32;
+        const int lid = (int) it.get_local_id(0), live = (int) sycl::min<int64_t>(WM, rows - m0);
+        const int hs = ep.interleaved ? 2 : 1, us = ep.interleaved ? 1 : HN;   // h's (the gate's) step, the up's offset
+        float* t = local_as<float>(lm.template get_multi_ptr<sycl::access::decorated::no>()).get();
+        sycl::group_barrier(it.get_group());   // the tile written
+        for (int v = lid; v < live * HN; v += LANES) {
+            float* p = t + v / HN * WN + v % HN * hs;
+            float gt = p[0], up = p[us];
+            swiglu_clamp(gt, up, ep.lim);
+            p[0] = gt / (1.0f + sycl::exp(-gt)) * up;
+        }
+        sycl::group_barrier(it.get_group());
+        for (int v = lid; v < live * NBH; v += LANES) {
+            const int rr = v / NBH, c = v % NBH;
+            const int64_t row = ids[row0 + m0 + rr] - ep.h_row0, cb = n0 / 64 + c;   // h's block (n0 / 2 + 32 c) / 32
+            const float* h = t + rr * WN + c * 32 * hs;
+            if (ep.sums) put_block(q8act::Rows<true>{ep.x8, ep.xs, ep.xu, ep.oc, ep.oc / 32, ep.rep}, h, hs, row, cb);
+            else put_block(q8act::Rows<false>{ep.x8, ep.xs, ep.xu, ep.oc, ep.oc / 32, ep.rep}, h, hs, row, cb);
+        }
+    }
+    // a block of 32 h values (`hs` apart) as iq_mmq_quantize's Blocks<8, Mul, ...> writes it, 8 values at a time
+    template<class O>
+    static void put_block(const O& o, const float* h, int hs, int64_t row, int64_t c) {
+        using R = q8act::Mul;
+        float a = 0.0f;
+        for (int j = 0; j < 32; ++j) a = sycl::fmax(a, sycl::fabs(h[j * hs]));
+        const float d = R::scale(a), id = R::inv(d);
+        int qs = 0;
+        for (int j0 = 0; j0 < 32; j0 += 8) {
+            int8_t q[8];
+            for (int j = 0; j < 8; ++j) {
+                q[j] = R::value(h[(j0 + j) * hs], d, id, a);
+                qs += q[j];
+            }
+            o.template put<8>(0, row, c, j0, q);
+        }
+        o.head(0, row, c, d, 0.0f, qs);
     }
 
     // FX: the tile's rows' tops (the largest exponent of their scales, one each FXG blocks) into ta, its outputs' (of
@@ -903,6 +972,7 @@ struct Kernel {
                 }
             }
         }
+        ep_barrier(it);
         for (int i = 0; i < RPT; ++i) {
             const int rr = rbase + i * RSTEP;
             const int64_t row = m0 + rr;
@@ -1048,6 +1118,7 @@ struct Kernel {
                 }
             }
         }
+        ep_barrier(it);
         for (int t = 0; t < TPS; ++t)
             for (int i = 0; i < IM; ++i) {
                 const int64_t row = m0 + rs + (int64_t) t * IM + i;
@@ -1200,6 +1271,7 @@ struct Kernel {
                         }
                     }
         }
+        ep_barrier(it);
         for (int t = 0; t < TPS; ++t)
             for (int i = 0; i < IM; ++i) {
                 const int64_t row = m0 + (int64_t) t * IM + i;
@@ -1226,8 +1298,14 @@ struct Kernel {
     // and run a little slower on the RX 9060 XT (Ornith-1.5-35B-A3B GSQ-RCO 3bit's 1K prompt 1519 -> 1472 tok/s,
     // 2026-11-13): the loop's registers, not its work, had made them faster
     void body(sycl::nd_item<1> it) const {
-        if (ksplit == 1) part_body(it, 0);
-        else part_body(it, (int64_t) it.get_group(0) % ksplit);
+        if constexpr (EP) {   // K whole (iq_mmq_grouped_swiglu)
+            part_body(it, 0);
+            swiglu_out(it);
+        } else if (ksplit == 1) {
+            part_body(it, 0);
+        } else {
+            part_body(it, (int64_t) it.get_group(0) % ksplit);
+        }
     }
 
     // Inlined at both of body's calls: with two calls NVIDIA's compiler kept it a function of its own, every kernel
@@ -1411,6 +1489,7 @@ struct Kernel {
                 return;
             }
             // out through local memory, the rows past the expert's last not written
+            ep_barrier(it);
             for (int i = 0; i < SGM; ++i)
                 for (int j = 0; j < SGN; ++j) {
                     mx::joint_matrix_store(sg, acc[i][j], stp, TN, mx::layout::row_major);
@@ -1564,6 +1643,7 @@ struct Kernel {
                 }
             }
             // straight out, the rows past the expert's last not written
+            ep_barrier(it);
             for (int i = 0; i < SGM; ++i)
                 for (int j = 0; j < SGN; ++j) {
                     for (int el = 0; el < 8; ++el) {
@@ -1621,11 +1701,14 @@ float* part_buffer(sycl::queue& q, size_t floats) {
     return b.n >= floats ? b.p : nullptr;
 }
 
-template<int TY, int SGM, int NSGM, bool DP4A, bool TAIL, int IS, bool REG = false>
+// EP (ep set): the product with its SwiGLU and rounding (iq_mmq_grouped_swiglu), declined (*declined, nothing
+// launched) where the kernel would take K in parts or the GPU lacks the local memory for its tile.
+template<int TY, int SGM, int NSGM, bool DP4A, bool TAIL, int IS, bool REG = false, bool EP = false>
 sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
                    int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
-                   int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, const float* xs_in = nullptr) {
-    using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG>;
+                   int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, const float* xs_in = nullptr,
+                   const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
+    using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG, EP>;
     const int64_t tiles_m = (max_rows + KT::WM - 1) / KT::WM, tiles_n = w_rows / KT::WN;
     const size_t row_bytes = (size_t) (w_cols / Dec<TY>::QK) * (size_t) Dec<TY>::BSZ;
     const auto* x8 = static_cast<const int8_t*>(xq);
@@ -1662,6 +1745,11 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
             kspan = span;
         }
     }
+    if constexpr (EP)
+        if (part != nullptr || (uint64_t) KT::LOCAL > q.get_device().get_info<sycl::info::device::local_mem_size>()) {
+            *declined = true;
+            return {};
+        }
     sycl::event e = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>((size_t) KT::LOCAL), h);
         const size_t wg = (size_t) KT::LANES;
@@ -1672,6 +1760,7 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
         k.part = part;
         k.total_rows = total_rows;
         k.n_out = w_rows;
+        if constexpr (EP) k.ep = *ep;
         h.parallel_for(sycl::nd_range<1>((size_t) n * (size_t) (tiles_m * tiles_n * ksplit) * wg, wg), k);
     });
     if (part == nullptr) return e;
@@ -1898,20 +1987,23 @@ bool fx_split() {
     return on;
 }
 
-template<int TY>
+// EP: launch's (ep and declined), the FP16 form declined too
+template<int TY, bool EP = false>
 sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
                     int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
-                    int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, int64_t rows) {
+                    int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, int64_t rows,
+                    const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
 #define STRATA_MMQ_LAUNCH(SGM, NSGM, DP4A, TAIL, IS)                                                                 \
-    launch<TY, SGM, NSGM, DP4A, TAIL, IS>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, \
-                                          max_rows, ids, dst, ld_dst)
+    launch<TY, SGM, NSGM, DP4A, TAIL, IS, false, EP>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,         \
+                                                     total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, ep,   \
+                                                     declined)
 #define STRATA_MMQ_ROWS(DP4A, TAIL, IS)                                                        \
     do {                                                                                        \
         if (max_rows <= 16) return STRATA_MMQ_LAUNCH(1, 1, DP4A, TAIL, IS);                     \
         if constexpr (fx_form<TY>())                                                            \
             if (fx_split()) {                                                                   \
                 if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(1, 2, DP4A, TAIL, IS); \
-                if (takes_work_group<Kernel<TY, 1, 4, DP4A, TAIL, (IS)>>(q))                      \
+                if (takes_work_group<Kernel<TY, 1, 4, DP4A, TAIL, (IS), false, EP>>(q))                    \
                     return STRATA_MMQ_LAUNCH(1, 4, DP4A, TAIL, IS);                             \
             }                                                                                   \
         if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(2, 1, DP4A, TAIL, IS);  \
@@ -1939,7 +2031,7 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
 #define STRATA_MMQ_ROWS_INTEL(TAIL, IS)                                                     \
     do {                                                                                    \
         if (max_rows <= 16) return STRATA_MMQ_LAUNCH(1, 1, false, TAIL, IS);                \
-        if ((IS) == 1 && mean_rows > 64 && takes_work_group<Kernel<TY, 2, 4, false, (TAIL), (IS)>>(q)) \
+        if ((IS) == 1 && mean_rows > 64 && takes_work_group<Kernel<TY, 2, 4, false, (TAIL), (IS), false, EP>>(q)) \
             return STRATA_MMQ_LAUNCH(2, 4, false, TAIL, IS);                                \
         return STRATA_MMQ_LAUNCH(2, 2, false, TAIL, IS);                                    \
     } while (0)
@@ -1950,8 +2042,9 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
         return STRATA_MMQ_LAUNCH_SG(2, 2, IS);                                                         \
     } while (0)
 #define STRATA_MMQ_LAUNCH_SG(SGM, NSGM, IS)                                                                          \
-    launch<TY, SGM, NSGM, false, false, IS, true>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, \
-                                                  bounds, max_rows, ids, dst, ld_dst)
+    launch<TY, SGM, NSGM, false, false, IS, true, EP>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,         \
+                                                      total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, ep,   \
+                                                      declined)
     // the sub-group form needs no K tail of its own (it walks the blocks of 32, not the steps), nor more local memory
     // than a few KiB
     if (const int is = intel_shape_of(q); is != 0) {
@@ -1982,7 +2075,14 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
             if (tail) STRATA_MMQ_ROWS(false, true, 0);
             STRATA_MMQ_ROWS(false, false, 0);
         };
-        return f16_first(q, TY, mean_rows, n, w_rows, w_cols, f16, i8) ? f16() : i8();
+        if (f16_first(q, TY, mean_rows, n, w_rows, w_cols, f16, i8)) {
+            if constexpr (EP) {
+                *declined = true;
+                return {};
+            }
+            return f16();
+        }
+        return i8();
     }
     if (tail) STRATA_MMQ_ROWS(false, true, 0);
     STRATA_MMQ_ROWS(false, false, 0);
@@ -2227,6 +2327,56 @@ sycl::event iq_mmq_grouped(sycl::queue& q, int t, const void* w, size_t expert_b
         STRATA_MMQ_CASE(42);
         STRATA_MMQ_CASE(40);
         default: return {};
+    }
+#undef STRATA_MMQ_CASE
+}
+
+bool iq_mmq_grouped_swiglu(sycl::queue& q, int t, const void* w, size_t expert_bytes, int64_t w_rows, int64_t w_cols,
+                           int n, const void* xq, int64_t total_rows, const int32_t* bounds, int64_t max_rows,
+                           const int32_t* ids, const uint8_t* const* wtab, size_t woff, int64_t rows,
+                           const IqMmqSwiglu& epi) {
+    static const bool on = [] {
+        const char* v = strata::env_get("IQ_MMQ_FUSE");
+        return v == nullptr || v[0] != '0';
+    }();
+    // a tile's 64 pairs: ff a multiple of 64 (the split rows' halves), whole blocks of 32 of h
+    if (!on || epi.ff % 64 != 0 || w_rows != 2 * epi.ff || n <= 0 || max_rows <= 0 ||
+        !(iq_mmq_usable(q) || iq_mmq_dp4a_usable(q)))
+        return false;
+    bool declined = false;
+    IqMmqSwiglu e = epi;
+    e.split_up = e.interleaved ? 0 : e.ff - 64;
+#define STRATA_MMQ_CASE(TY)                                                                                           \
+    case TY:                                                                                                          \
+        by_rows<TY, true>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids,   \
+                          nullptr, 0, rows > 0 ? rows : total_rows, &e, &declined);                                      \
+        return !declined
+    switch (t) {   // iq_mmq_grouped's types but the fixed-point forms
+        STRATA_MMQ_CASE(2);
+        STRATA_MMQ_CASE(6);
+        STRATA_MMQ_CASE(7);
+        STRATA_MMQ_CASE(8);
+        STRATA_MMQ_CASE(10);
+        STRATA_MMQ_CASE(11);
+        STRATA_MMQ_CASE(12);
+        STRATA_MMQ_CASE(13);
+        STRATA_MMQ_CASE(14);
+        STRATA_MMQ_CASE(kNativeQ6KRows);
+        STRATA_MMQ_CASE(kNativeQ8Rows);
+        STRATA_MMQ_CASE(kBih3Planes);
+        STRATA_MMQ_CASE(kBih3Code);
+        STRATA_MMQ_CASE(16);
+        STRATA_MMQ_CASE(17);
+        STRATA_MMQ_CASE(18);
+        STRATA_MMQ_CASE(20);
+        STRATA_MMQ_CASE(21);
+        STRATA_MMQ_CASE(22);
+        STRATA_MMQ_CASE(23);
+        STRATA_MMQ_CASE(29);
+        STRATA_MMQ_CASE(19);
+        STRATA_MMQ_CASE(42);
+        STRATA_MMQ_CASE(40);
+        default: return false;
     }
 #undef STRATA_MMQ_CASE
 }
