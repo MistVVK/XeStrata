@@ -6,6 +6,7 @@
 //
 //     build/iq_mmq_parity --selftest
 //     build/iq_mmq_parity --bench      the int8 and the FP16 form of a layer's experts, timed (not in CTest)
+//     build/iq_mmq_parity --forms      the products alone: int8 and RDNA's FP16 form, the SwiGLU in the kernel or not
 //
 // A type for each way the products read scales: a scale per 32 (Q8_0, at a K with a tail past the step; IQ3_XXS), a
 // scale per 16 (IQ2_XS) and a min term (Q4_K); each over three experts of 5, 40 and 17 rows and one of 70 (the tile
@@ -671,6 +672,104 @@ int bench() {
     return 0;
 }
 
+// --forms: a layer's experts (16 of r rows, gate and up one matrix), the products alone, in the forms the prompt
+// may take: the int8 kernel (XESTRATA_IQ_MMQ_F16=0 for the run), RDNA's FP16 form (iq_mmq_f16_grouped, where it runs),
+// and the gate/up's last step: the three steps (the product into FP32 rows, mmq::swiglu's formula, iq_mmq_quantize)
+// against the kernel's own (iq_mmq_grouped_swiglu).  Not in CTest.
+int forms() {
+    namespace k = strata::kernels;
+    sycl::queue& q = strata::core::Runtime::get().compute();
+    std::printf("iq_mmq_parity --forms: int8 %s (%s)\n", k::iq_mmq_usable(q) ? "on the matrix engines" : "by dp4a",
+                k::iq_mmq_path(q) != nullptr ? k::iq_mmq_path(q) : "-");
+    const Combo combos[] = {{"qwen-iq3_xxs", GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 2560, 640},
+                            {"qwen-iq2_xs", GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS, 2560, 640},
+                            {"q36-q4_k", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 2048, 512}};
+    constexpr int G = 16;
+    for (const Combo& c : combos) {
+        const int64_t N = c.N, FF = c.FF;
+        const size_t gub = ggml_row_size(c.gate, N) * (size_t) (2 * FF), db = ggml_row_size(c.down, FF) * (size_t) N;
+        P::Device dev;
+        uint8_t* wg = dev.alloc<uint8_t>(gub * G);
+        uint8_t* wd = dev.alloc<uint8_t>(db * G);
+        {   // real blocks, so that the activations' blocks and h are not all zeros
+            const auto a = weights(c.gate, 2 * FF, N), b = weights(c.down, N, FF);
+            for (int e = 0; e < G; ++e) {
+                q.memcpy(wg + (size_t) e * gub, a.data(), gub);
+                q.memcpy(wd + (size_t) e * db, b.data(), db);
+            }
+            q.wait();
+        }
+        const bool sums = k::iq_mmq_type_sums((int) c.down), dup = k::iq_mmq_type_dup((int) c.down);
+        const int64_t oc = dup ? 2 * FF : FF;
+        for (int64_t r : {64, 256, 512, 1024}) {
+            const int64_t R = G * r;
+            std::vector<int32_t> bounds(G + 1), ids((size_t) R);
+            for (int e = 0; e <= G; ++e) bounds[(size_t) e] = (int32_t) (e * r);
+            for (int64_t i = 0; i < R; ++i) ids[(size_t) i] = (int32_t) i;
+            std::vector<float> x((size_t) (R * N));
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            for (float& v : x) v = nd(rng());
+            P::Device io;
+            int32_t* db_ = io.upload(bounds);
+            int32_t* di = io.upload(ids);
+            float* dx = io.upload(x);
+            uint8_t* xq = io.alloc<uint8_t>(k::iq_mmq_act_bytes(R, N));
+            uint8_t* hq = io.alloc<uint8_t>(k::iq_mmq_act_bytes(R, oc));
+            float* gu = io.alloc<float>((size_t) (R * 2 * FF));
+            float* h = io.alloc<float>((size_t) (R * FF));
+            float* dn = io.alloc<float>((size_t) (R * N));
+            k::iq_mmq_quantize(q, dx, nullptr, xq, N, N, R, k::iq_mmq_type_sums((int) c.gate)).wait();
+            k::IqMmqSwiglu e;
+            e.x8 = reinterpret_cast<int8_t*>(hq);
+            e.xs = reinterpret_cast<float*>(hq + R * oc);
+            e.xu = e.xs + R * (oc / 32);
+            e.oc = oc;
+            e.rep = dup ? 2 : 1;
+            e.sums = sums;
+            e.ff = FF;
+            const auto three = [&] {
+                k::iq_mmq_grouped(q, (int) c.gate, wg, gub, 2 * FF, N, G, xq, R, db_, r, di, gu, 2 * FF);
+                const int64_t ff = FF;
+                q.parallel_for(sycl::range<1>((size_t) (R * FF)), [=](sycl::id<1> id) {
+                    const int64_t i = (int64_t) id[0], rr = i / ff, cc = i % ff;
+                    const float g = gu[rr * 2 * ff + cc], u = gu[rr * 2 * ff + ff + cc];
+                    h[i] = g / (1.0f + sycl::exp(-g)) * u;
+                });
+                k::iq_mmq_quantize(q, h, nullptr, hq, FF, FF, R, sums, dup);
+            };
+            three();
+            q.wait();
+            const double t3 = time_us(q, three);
+            bool took = true;
+            const double tf = time_us(q, [&] {
+                took = took && k::iq_mmq_grouped_swiglu(q, (int) c.gate, wg, gub, 2 * FF, N, G, xq, R, db_, r, di,
+                                                        nullptr, 0, R, e);
+            });
+            const double g8 = time_us(q, [&] {
+                k::iq_mmq_grouped(q, (int) c.gate, wg, gub, 2 * FF, N, G, xq, R, db_, r, di, gu, 2 * FF);
+            });
+            const double d8 = time_us(q, [&] {
+                k::iq_mmq_grouped(q, (int) c.down, wd, db, N, dup ? 2 * FF : FF, G, hq, R, db_, r, di, dn, N);
+            });
+            double g16 = -1.0, d16 = -1.0;
+            if (k::iq_mmq_f16_ok(q, (int) c.gate, 2 * FF, N))
+                g16 = time_us(q, [&] {
+                    k::iq_mmq_f16_grouped(q, (int) c.gate, wg, gub, 2 * FF, N, G, xq, R, db_, r, di, gu, 2 * FF,
+                                          nullptr, 0);
+                });
+            if (!dup && k::iq_mmq_f16_ok(q, (int) c.down, N, FF))
+                d16 = time_us(q, [&] {
+                    k::iq_mmq_f16_grouped(q, (int) c.down, wd, db, N, FF, G, hq, R, db_, r, di, dn, N, nullptr, 0);
+                });
+            std::printf("  %-12s %4lld rows: gate/up int8 %8.1f FP16 %8.1f | down int8 %8.1f FP16 %8.1f | gate/up+SwiGLU+"
+                        "rounding 3 steps %8.1f, in the kernel %8.1f us (%+.1f%%)%s\n",
+                        c.name, (long long) r, g8, g16, d8, d16, t3, tf, (tf / t3 - 1.0) * 100.0,
+                        took ? "" : " (declined)");
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -681,6 +780,14 @@ int main(int argc, char** argv) try {
     setenv("XESTRATA_EXACT", "1", 1);
 #endif
     if (argc > 1 && std::string(argv[1]) == "--bench") return bench();
+    if (argc > 1 && std::string(argv[1]) == "--forms") {
+#if defined(_WIN32)
+        _putenv_s("XESTRATA_IQ_MMQ_F16", "0");
+#else
+        setenv("XESTRATA_IQ_MMQ_F16", "0", 1);
+#endif
+        return forms();
+    }
     sycl::queue& q = strata::core::Runtime::get().compute();
     const bool matrix = strata::kernels::iq_mmq_usable(q), dp4a = strata::kernels::iq_mmq_dp4a_usable(q);
     std::printf("iq_mmq_parity: the int8 expert products %s\n",

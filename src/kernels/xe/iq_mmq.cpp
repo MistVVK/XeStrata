@@ -1298,14 +1298,11 @@ struct Kernel {
     // and run a little slower on the RX 9060 XT (Ornith-1.5-35B-A3B GSQ-RCO 3bit's 1K prompt 1519 -> 1472 tok/s,
     // 2026-11-13): the loop's registers, not its work, had made them faster
     void body(sycl::nd_item<1> it) const {
-        if constexpr (EP) {   // K whole (iq_mmq_grouped_swiglu)
-            part_body(it, 0);
-            swiglu_out(it);
-        } else if (ksplit == 1) {
-            part_body(it, 0);
-        } else {
-            part_body(it, (int64_t) it.get_group(0) % ksplit);
-        }
+        if (ksplit == 1) part_body(it, 0);
+        else part_body(it, (int64_t) it.get_group(0) % ksplit);
+        // EP: K whole (launch), the same two calls all the same: with the one call alone the Q4_K, Q5_K and Q5_1 WMMA
+        // bodies of 32 and 64 rows took 256 VGPRs and spilled 59-65 on the RX 9060 XT, 136 and none with both
+        if constexpr (EP) swiglu_out(it);
     }
 
     // Inlined at both of body's calls: with two calls NVIDIA's compiler kept it a function of its own, every kernel
@@ -2351,7 +2348,9 @@ bool iq_mmq_grouped_swiglu(sycl::queue& q, int t, const void* w, size_t expert_b
         by_rows<TY, true>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids,   \
                           nullptr, 0, rows > 0 ? rows : total_rows, &e, &declined);                                      \
         return !declined
-    switch (t) {   // iq_mmq_grouped's types but the fixed-point forms
+    // iq_mmq_grouped's types but the fixed-point forms and IQ1_S (its WMMA body with a K tail spilled 64 VGPRs on
+    // the RX 9060 XT with the last step in it)
+    switch (t) {
         STRATA_MMQ_CASE(2);
         STRATA_MMQ_CASE(6);
         STRATA_MMQ_CASE(7);
@@ -2373,7 +2372,6 @@ bool iq_mmq_grouped_swiglu(sycl::queue& q, int t, const void* w, size_t expert_b
         STRATA_MMQ_CASE(22);
         STRATA_MMQ_CASE(23);
         STRATA_MMQ_CASE(29);
-        STRATA_MMQ_CASE(19);
         STRATA_MMQ_CASE(42);
         STRATA_MMQ_CASE(40);
         default: return false;
