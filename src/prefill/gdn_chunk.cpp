@@ -363,7 +363,8 @@ struct GdnChunkScan {
     [[sycl::reqd_work_group_size(NT), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
     void operator()(sycl::nd_item<1> it) const requires(P == 3) { body(it); }
 
-    void body(sycl::nd_item<1> it) const {
+    // inlined: as a call, the NVIDIA instances kept more on the stack (sm_89, form 0 with the norm: 176 -> 208 bytes)
+    [[clang::always_inline]] void body(sycl::nd_item<1> it) const {
 #if defined(__SYCL_DEVICE_ONLY__)
         if constexpr (!attn::built(P)) {
             return;   // another GPU's instance: never launched on this target
