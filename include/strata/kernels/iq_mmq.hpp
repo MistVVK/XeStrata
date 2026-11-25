@@ -34,11 +34,21 @@ inline constexpr int kBih3Planes = 0x58530003;
 /// Internal gathered bih3 R1Q2 codes: a row's 128-value blocks of 64 bytes each (the block's 4K code bytes, its FP32
 /// scale at 56, K at 60), read as kBih3Planes' three planes (w_cols three times the values), decoded in the tile.
 inline constexpr int kBih3Code = 0x58530004;
+/// .strata's S_K rows (U6): kStrataSk + the S_K code (2 to 6, 8: S2_K .. S6_K, S8_K; quant/sk_codecs.hpp), a row's
+/// 256-value super-blocks as the file has them, read as int8 (2 q - (2^bits - 1), or S8_K's q) with half the
+/// sub-group's scale (S8_K: all of it).
+inline constexpr int kStrataSk = 0x58530100;
+/// The same codes for rows in pairs (Inkling-2-Mini's w2: K % 256 == 128): rows 2r and 2r + 1 one stream of 2 K values
+/// in 2 K / 256 super-blocks, row 2r + 1 from value K on; a pair's bytes are the rows' stride twice (iq_mmq_row_bytes).
+inline constexpr int kStrataSkPaired = 0x58530200;
+/// .strata's Q8_ROW rows: a row's K int8 values, then its FP32 scale (the file's matrix-wide scales moved beside
+/// their rows when loaded; the values as they are): the row's one scale as each block's.
+inline constexpr int kStrataQ8Row = 0x58530300;
 /// The type iq_mmq_grouped takes for the fixed-point products of ggml_type (the gate/up's IQ2_XXS, IQ2_XS, IQ3_XXS,
 /// IQ3_S and IQ2_S, the down's IQ4_NL), or 0 where it has none.
 int iq_mmq_fx(int ggml_type);
-/// The ggml types whose weights these products decode (the i-quants but IQ1_S, Q2_0, Q8_0, Q5_0, Q2_K to Q6_K), and
-/// the fixed-point forms (iq_mmq_fx).
+/// The ggml types whose weights these products decode (the i-quants but IQ1_S, Q2_0, Q8_0, Q5_0, Q2_K to Q6_K), the
+/// fixed-point forms (iq_mmq_fx) and .strata's rows (kStrataSk, kStrataSkPaired, kStrataQ8Row).
 bool iq_mmq_type_ok(int ggml_type);
 /// Bytes of a weight row of `cols` values in ggml_type (iq_mmq_type_ok).
 size_t iq_mmq_row_bytes(int ggml_type, int64_t cols);
@@ -91,6 +101,7 @@ struct IqMmqSwiglu {
     bool interleaved = false;  ///< gate 2k and up 2k + 1 (the Strata pack), else gate k and up ff + k (GGUF)
     int64_t h_row0 = 0;        ///< h's row: the product's output row (ids) less this
     float lim = 0.0f;          ///< the clamp (kernels::expert_swiglu_limit; 0: none)
+    int act = 0;               ///< expert_act.hpp's kActSwiglu or kActSitu (the clamp is SwiGLU's)
     int64_t split_up = 0;      ///< set by iq_mmq_grouped_swiglu: split rows' up row past the tile's gate rows (ff - 64)
 };
 /// iq_mmq_grouped with the SwiGLU and the rounding as its kernel's last step: false, and nothing launched, where the

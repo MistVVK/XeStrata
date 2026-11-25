@@ -90,8 +90,9 @@ public:
     /// last step (kernels::iq_mmq_grouped_swiglu): h's row ids[row] - h_row0 straight into `hq`, quantize()'s rows for
     /// `h_rows` rows, no FP32 rows in between - the same bytes.  False, and nothing run, where the kernel does not
     /// take it: then run(gu), swiglu() and quantize() as before.  Not for the canonical rows nor NVFP4's tails.
+    /// `act`: swiglu()'s.
     bool run_swiglu(const Product& gu, void* hq, int d_type, int64_t h_rows, int64_t h_row0, bool interleaved,
-                    void* stream);
+                    void* stream, int act = 0);
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's
@@ -111,8 +112,9 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
                          void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Strata pack) or split
 /// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).  `canon`: canon_math.hpp's
-/// SwiGLU (the CPU's canonical rows' and the decode's, bit for bit).
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon = false);
+/// SwiGLU (the CPU's canonical rows' and the decode's, bit for bit).  `act`: expert_act.hpp's kActSitu for SiTU instead.
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon = false,
+            int act = 0);
 
 /// NVFP4 (kernels/nvfp4.hpp): where a group's expert q keeps its {s_gate, s_up, s_down, 0} - right after its down
 /// matrix, which the down Product reads at wtab[q] + woff or w + q * expert_bytes (the gathers copy the tail with the

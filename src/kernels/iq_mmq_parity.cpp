@@ -25,6 +25,8 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/swiglu_clamp.hpp"
+#include "strata/kernels/expert_act.hpp"
+#include "strata/quant/sk_codecs.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include "parity_device.hpp"
 
@@ -88,7 +90,18 @@ std::vector<uint8_t> weights(ggml_type t, int64_t rows, int64_t cols) {
     return w;
 }
 
-int check(ggml_type t, int64_t N, int64_t K, const std::vector<int32_t>& counts) {
+// A reader of other weights (.strata's): its type `mt`, an expert's bytes (`make`) and their values on the host (`deq`,
+// N x K floats), `name` for the line.
+struct Reader {
+    int mt = -1;
+    std::function<std::vector<uint8_t>()> make;
+    std::function<void(const uint8_t*, float*)> deq;
+    const char* name = nullptr;
+};
+
+int check(ggml_type t, int64_t N, int64_t K, const std::vector<int32_t>& counts, const Reader& rd = {}) {
+    const int mt = rd.mt >= 0 ? rd.mt : (int) t;
+    const char* name = rd.name != nullptr ? rd.name : ggml_type_name(t);
     sycl::queue& q = strata::core::Runtime::get().compute();
     const int n = (int) counts.size();
     std::vector<int32_t> bounds(1, 0);
@@ -101,7 +114,7 @@ int check(ggml_type t, int64_t N, int64_t K, const std::vector<int32_t>& counts)
     std::vector<std::vector<uint8_t>> w;
     std::vector<uint8_t> all;
     for (int e = 0; e < n; ++e) {
-        w.push_back(weights(t, N, K));
+        w.push_back(rd.make ? rd.make() : weights(t, N, K));
         all.insert(all.end(), w.back().begin(), w.back().end());
     }
     std::vector<float> x((size_t) (R * K));
@@ -118,8 +131,8 @@ int check(ggml_type t, int64_t N, int64_t K, const std::vector<int32_t>& counts)
     int32_t* di = dev.upload(ids);
     uint8_t* dxq = dev.alloc<uint8_t>(xq_bytes);
     float* dy = dev.alloc<float>((size_t) (R * N));
-    strata::kernels::iq_mmq_quantize(q, dx, nullptr, dxq, K, K, R, strata::kernels::iq_mmq_type_sums((int) t)).wait();
-    strata::kernels::iq_mmq_grouped(q, (int) t, dw, w[0].size(), N, K, n, dxq, R, db, max_rows, di, dy, N).wait();
+    strata::kernels::iq_mmq_quantize(q, dx, nullptr, dxq, K, K, R, strata::kernels::iq_mmq_type_sums(mt)).wait();
+    strata::kernels::iq_mmq_grouped(q, mt, dw, w[0].size(), N, K, n, dxq, R, db, max_rows, di, dy, N).wait();
     std::vector<uint8_t> xq(xq_bytes);
     std::vector<float> y((size_t) (R * N));
     P::copy_out(xq.data(), dxq, xq_bytes);
@@ -142,7 +155,7 @@ int check(ggml_type t, int64_t N, int64_t K, const std::vector<int32_t>& counts)
             }
         }
     if (qbad) {
-        std::printf("  %-8s K %4lld: Mul int8 values: %lld differ  *** FAIL ***\n", ggml_type_name(t),
+        std::printf("  %-8s K %4lld: Mul int8 values: %lld differ  *** FAIL ***\n", name,
                     (long long) K, qbad);
         return 1;
     }
@@ -152,7 +165,9 @@ int check(ggml_type t, int64_t N, int64_t K, const std::vector<int32_t>& counts)
     std::vector<float> wf((size_t) (N * K));
     double worst = 0.0, scale = 0.0;
     for (int e = 0; e < n; ++e) {
-        for (int64_t o = 0; o < N; ++o) tr->to_float(w[(size_t) e].data() + (size_t) o * ggml_row_size(t, K), &wf[(size_t) (o * K)], K);
+        if (rd.deq) rd.deq(w[(size_t) e].data(), wf.data());
+        else
+            for (int64_t o = 0; o < N; ++o) tr->to_float(w[(size_t) e].data() + (size_t) o * ggml_row_size(t, K), &wf[(size_t) (o * K)], K);
         for (int64_t r = bounds[(size_t) e]; r < bounds[(size_t) e + 1]; ++r)
             for (int64_t o = 0; o < N; ++o) {
                 double s = 0.0;
@@ -164,7 +179,7 @@ int check(ggml_type t, int64_t N, int64_t K, const std::vector<int32_t>& counts)
     }
     const double rel = worst / std::max(scale, 1e-30);
     const bool ok = rel < 1e-4 && std::isfinite(rel);
-    std::printf("  %-8s K %4lld, %d experts of up to %3lld rows: rel %.2e  %s\n", ggml_type_name(t), (long long) K, n,
+    std::printf("  %-8s K %4lld, %d experts of up to %3lld rows: rel %.2e  %s\n", name, (long long) K, n,
                 (long long) max_rows, rel, ok ? "ok" : "*** FAIL ***");
     return ok ? 0 : 1;
 }
@@ -446,12 +461,71 @@ int split_parts(ggml_type t, int64_t N, int64_t K, int32_t rows) {
     return check(t, N, K, {rows});
 }
 
+// .strata's readers (U6) against quant/sk_codecs.cpp's host decode: S_K rows (random codes, D and the sub-groups' u
+// set), the same in pairs (K % 256 == 128, rows 2r and 2r + 1 one stream), and Q8_ROW rows (random int8, a scale each).
+int check_strata(int code, bool paired, int64_t N, int64_t K, const std::vector<int32_t>& counts) {
+    namespace sk = strata::quant::sk;
+    namespace k = strata::kernels;
+    const auto c = (sk::SkCode) code;
+    const size_t sbb = sk::superblock_bytes(c), bytes = (size_t) N * K / 256 * sbb;
+    Reader rd;
+    rd.mt = (paired ? k::kStrataSkPaired : k::kStrataSk) + code;
+    static char name[32];
+    std::snprintf(name, sizeof name, "S%d_K%s", code, paired ? " pairs" : "");
+    rd.name = name;
+    rd.make = [=] {
+        std::vector<uint8_t> w(bytes);
+        std::uniform_int_distribution<int> byte(0, 255);
+        std::uniform_real_distribution<float> d(0.002f, 0.02f);
+        for (uint8_t& b : w) b = (uint8_t) byte(rng());
+        for (size_t at = 0; at < w.size(); at += sbb) {
+            const ggml_fp16_t h = ggml_fp32_to_fp16(d(rng()));
+            std::memcpy(&w[at], &h, 2);
+        }
+        return w;
+    };
+    rd.deq = [=](const uint8_t* w, float* out) {
+        const size_t rb = (size_t) K / 256 * sbb, pb = (size_t) (2 * K / 256) * sbb;   // a row's bytes, a pair's
+        for (int64_t r = 0; r < N; r += paired ? 2 : 1) {
+            if (paired) sk::dequant_paired2_sk_rows(w + (size_t) r / 2 * pb, c, out + r * K, out + (r + 1) * K, (size_t) K);
+            else sk::dequant_sk_row(w + (size_t) r * rb, c, out + r * K, (size_t) K);
+        }
+    };
+    return check(GGML_TYPE_Q8_0, N, K, counts, rd);
+}
+int check_q8row(int64_t N, int64_t K, const std::vector<int32_t>& counts) {
+    Reader rd;
+    rd.mt = strata::kernels::kStrataQ8Row;
+    rd.name = "Q8_ROW";
+    rd.make = [=] {
+        std::vector<uint8_t> w((size_t) N * (K + 4));
+        std::uniform_int_distribution<int> v(-127, 127);
+        std::uniform_real_distribution<float> d(0.002f, 0.02f);
+        for (int64_t r = 0; r < N; ++r) {
+            uint8_t* row = &w[(size_t) r * (K + 4)];
+            for (int64_t j = 0; j < K; ++j) row[j] = (uint8_t) (int8_t) v(rng());
+            const float sc = d(rng());
+            std::memcpy(row + K, &sc, 4);
+        }
+        return w;
+    };
+    rd.deq = [=](const uint8_t* w, float* out) {
+        for (int64_t r = 0; r < N; ++r) {
+            const uint8_t* row = w + (size_t) r * (K + 4);
+            float sc;
+            std::memcpy(&sc, row + K, 4);
+            for (int64_t j = 0; j < K; ++j) out[r * K + j] = (float) (int8_t) row[j] * sc;
+        }
+    };
+    return check(GGML_TYPE_Q8_0, N, K, counts, rd);
+}
+
 // The gate/up product with its SwiGLU and rounding in the kernel (iq_mmq_grouped_swiglu) against the three steps
 // (iq_mmq_grouped into FP32 rows, the SwiGLU by mmq::swiglu's formula, iq_mmq_quantize for the down's type), every
 // byte of the down's activations: the gate/up pairs interleaved and split, the rows reached through a reversed ids
 // table less h_row0, a down type with sums (Q4_K) and one with every block twice (Q2_K), and the clamp.
 int check_swiglu(ggml_type gt, ggml_type dt, int64_t ff, int64_t K, const std::vector<int32_t>& counts,
-                 bool interleaved, float lim) {
+                 bool interleaved, float lim, int act = 0) {
     namespace k = strata::kernels;
     sycl::queue& q = strata::core::Runtime::get().compute();
     const int n = (int) counts.size(), N = (int) (2 * ff);
@@ -501,9 +575,10 @@ int check_swiglu(ggml_type gt, ggml_type dt, int64_t ff, int64_t K, const std::v
     e.interleaved = interleaved;
     e.h_row0 = h0;
     e.lim = lim;
+    e.act = act;
     const bool took = k::iq_mmq_grouped_swiglu(q, (int) gt, dw, eb, N, K, n, dxq, R, db, max_rows, di, nullptr, 0, R, e);
     q.wait();
-    const char* form = interleaved ? "interleaved" : "split";
+    const char* form = act == k::kActSitu ? (interleaved ? "SiTU il." : "SiTU split") : interleaved ? "interleaved" : "split";
     if (!took) {
         std::printf("  SwiGLU %-8s -> %-5s %-11s: the kernel declined (skipped)\n", ggml_type_name(gt), ggml_type_name(dt), form);
         return 0;
@@ -513,6 +588,10 @@ int check_swiglu(ggml_type gt, ggml_type dt, int64_t ff, int64_t K, const std::v
         const int64_t i = (int64_t) id[0], r = i / ff, c = i % ff;
         const float* row = dy + (h0 + r) * N;
         float g = interleaved ? row[2 * c] : row[c], u = interleaved ? row[2 * c + 1] : row[ff + c];
+        if (act == k::kActSitu) {
+            dh[i] = k::situ(g, u);
+            return;
+        }
         k::swiglu_clamp(g, u, lim);
         dh[i] = g / (1.0f + sycl::exp(-g)) * u;
     }).wait();
@@ -701,6 +780,8 @@ int forms() {
         }
         const bool sums = k::iq_mmq_type_sums((int) c.down), dup = k::iq_mmq_type_dup((int) c.down);
         const int64_t oc = dup ? 2 * FF : FF;
+        k::iq_mmq_choose_forms(q, (int) c.gate, 2 * FF, N, G);   // the forms the engine's warming chooses
+        k::iq_mmq_choose_forms(q, (int) c.down, N, FF, G);
         for (int64_t r : {64, 256, 512, 1024}) {
             const int64_t R = G * r;
             std::vector<int32_t> bounds(G + 1), ids((size_t) R);
@@ -819,7 +900,17 @@ int main(int argc, char** argv) try {
             bad += check_swiglu(GGML_TYPE_IQ2_XS, GGML_TYPE_Q4_K, 192, 512, c, il, 0.0f);
             bad += check_swiglu(GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, 128, 256, c, il, 0.0f);
             bad += check_swiglu(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 160, c, il, 2.0f);
+            bad += check_swiglu(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, 128, 512, c, il, 0.0f, strata::kernels::kActSitu);
         }
+    // .strata's readers (U6): S_K rows of 256s, the same in pairs (Inkling-2-Mini's w2: K 1152), Q8_ROW (K with a tail)
+    for (const auto& c : {three, one}) {
+        for (const int code : {2, 3, 4, 5, 6, 8}) {
+            bad += check_strata(code, false, 128, 512, c);
+            bad += check_strata(code, true, 128, 1152, c);
+        }
+        bad += check_q8row(128, 160, c);
+        bad += check_q8row(128, 512, c);
+    }
     // last: the parts' buffer it reserves stays with the queue
     for (const int32_t rows : {16, 64}) {
         bad += split_parts(GGML_TYPE_Q8_0, 256, 2048, rows);

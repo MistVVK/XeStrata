@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// include/strata/kernels/expert_act.hpp - the routed experts' activations of gate and up besides SwiGLU, for the
+// shared products' last step (iq_mmq_grouped_swiglu) and the prompt's SwiGLU step (prefill::mmq::swiglu).
+//
+// SiTU (Inkling-2-Mini's experts): beta tanh(g / beta) sigmoid(g) times lb tanh(u / lb), beta 4 and lb 25, the
+// tanh arguments held to +-15 (inkling2's situ_act, ink_sy_common.h).
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+namespace strata::kernels {
+
+enum ExpertAct : int { kActSwiglu = 0, kActSitu = 1 };
+
+inline float situ(float g, float u) {
+    const float sig = 1.0f / (1.0f + sycl::exp(-g));
+    const float ga = 4.0f * sycl::tanh(sycl::clamp(g * 0.25f, -15.0f, 15.0f)) * sig;
+    const float ua = 25.0f * sycl::tanh(sycl::clamp(u * 0.04f, -15.0f, 15.0f));
+    return ga * ua;
+}
+
+}  // namespace strata::kernels
