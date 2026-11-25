@@ -204,23 +204,26 @@ inline float q6_q8_dot_impl(int vl, int vh, const int* u, const int8_t* scales, 
     return d * sumf;
 }
 
-// The four 32-element formats use native two-byte loads and VDR=2. The affine
-// Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
-// as the pinned CUDA dot does; a signed-integer code substitution would differ.
+// The four 32-element formats use native two-byte loads and VDR=2.  Q4_0 and Q5_0 take their offset (8, 16) from the
+// activations' own int8 codes, as iq_kernels.cpp's vec_dot_q4_0_q8_1 / vec_dot_q5_0_q8_1 and ggml-cpu do: each call's
+// sum is exact.  llama.cpp's CUDA chain (uncentred codes minus the offset times the q8_1 block's fp16 sum of the
+// float inputs, `ds.y`) was 1.3e-2 / 2.0e-2 against the product of the quantized activations on the B70 and the
+// RTX 4070, the integer form 9e-8 (KERNEL-STAGE1, mmvq_duel --parity).
+inline int q4_0_centred(int v) {   // per byte 0..15 -> (q - 8) as a signed byte; unsigned, so nothing overflows
+    const uint32_t b = (uint32_t) v ^ 0x08080808u;
+    return (int) (b | ((b & 0x08080808u) * 0x1Eu));
+}
 inline float small_q8_dot(const Q40Block* w, const Q81Block* x, int iqs) {
     int sumi = 0;
     for (int i = 0; i < 2; ++i) {
         const int v = load_int_b2(w->qs, iqs + i);
-        const int vi0 = (v >> 0) & 0x0f0f0f0f;
-        const int vi1 = (v >> 4) & 0x0f0f0f0f;
-        sumi = dp4a(vi0, load_int(x->qs, iqs + i), sumi);
-        sumi = dp4a(vi1, load_int(x->qs, iqs + i + 4), sumi);
+        sumi = dp4a(q4_0_centred((v >> 0) & 0x0f0f0f0f), load_int(x->qs, iqs + i), sumi);
+        sumi = dp4a(q4_0_centred((v >> 4) & 0x0f0f0f0f), load_int(x->qs, iqs + i + 4), sumi);
     }
-    const float d = (float) w->d;
-    return d * ((float) sumi * low(x->ds) - 4 * high(x->ds));
+    return (float) w->d * low(x->ds) * (float) sumi;
 }
 inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
-    int sumi = 0;
+    int sumi = 0, sumu = 0;
     for (int i = 0; i < 2; ++i) {
         const int vl = load_int_b2(w->qs, iqs + i);
         const int vh = load_int_b2(w->qh, 0) >> (4 * (iqs + i));
@@ -236,9 +239,9 @@ inline float small_q8_dot(const Q50Block* w, const Q81Block* x, int iqs) {
         vi1 |= (vh << 2) & 0x00100000;
         vi1 |= (vh << 9) & 0x10000000;
         sumi = dp4a(vi1, load_int(x->qs, iqs + i + 4), sumi);
+        sumu = dp4a(0x01010101, load_int(x->qs, iqs + i + 4), dp4a(0x01010101, load_int(x->qs, iqs + i), sumu));
     }
-    const float d = (float) w->d;
-    return d * ((float) sumi * low(x->ds) - 8 * high(x->ds));
+    return (float) w->d * low(x->ds) * (float) (sumi - 16 * sumu);
 }
 inline float small_q8_dot(const Q80Block* w, const Q81Block* x, int iqs) {
     int sumi = 0;

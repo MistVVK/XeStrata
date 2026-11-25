@@ -8,7 +8,7 @@ output gradient.  The block's output, its input's gradient and every LoRA factor
 passes where the engine is at least as close to the FP32 reference as ai-toolkit's own block run in bf16 (what its
 training computes in) is: the engine's products read FP16 rows, finer than bf16's.
 
-ai-toolkit's checkout is AITK (default ~/.mainplane/refs/ai-toolkit); the engine's side is the training probe's
+ai-toolkit's checkout is AITK (default ~/ai-toolkit); the engine's side is the training probe's
 `qiblock` command.  Exits 77 (skipped) without torch, CUDA or the checkout.
 """
 import argparse
@@ -54,7 +54,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--probe", required=True)
     ap.add_argument("--dir", default="/tmp/qi-block")
-    ap.add_argument("--aitk", default=os.environ.get("AITK", str(Path.home() / ".mainplane/refs/ai-toolkit")))
+    ap.add_argument("--aitk", default=os.environ.get("AITK", str(Path.home() / "ai-toolkit")))
     ap.add_argument("--heads", type=int, default=2)
     ap.add_argument("--text", type=int, default=20, help="text rows")
     ap.add_argument("--h", type=int, default=8, help="the image's rows of tokens")

@@ -7,7 +7,7 @@
 # tools/package/container.sh (the deb/rpm scripts): NVIDIA's public redistributable archive,
 # 9.27.0.42, with only include/* unpacked (the same shape as /opt/cudnn in the packages).
 # No root is needed: the files go under $HOME, never /opt.  The default CUDA major is 13, the
-# toolkit belfast's contrib build selects; pass 12 for a CUDA 12 toolkit.
+# toolkit the contrib build selects; pass 12 for a CUDA 12 toolkit.
 #
 #   tools/lint/cudnn-headers.sh                       # fetch and unpack, print the root
 #   R=$(tools/lint/cudnn-headers.sh --path)           # just print the root, no download

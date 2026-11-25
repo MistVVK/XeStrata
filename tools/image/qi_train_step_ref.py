@@ -144,7 +144,7 @@ def main() -> int:
     ap.add_argument("--exe", required=True, help="xestrata-image-qi-train")
     ap.add_argument("--dit", required=True, help="qwen-image-2.1-F16.gguf")
     ap.add_argument("--dir", default="/tmp/qi-step")
-    ap.add_argument("--aitk", default=os.environ.get("AITK", str(Path.home() / ".mainplane/refs/ai-toolkit")))
+    ap.add_argument("--aitk", default=os.environ.get("AITK", str(Path.home() / "ai-toolkit")))
     ap.add_argument("--text", type=int, default=24)
     ap.add_argument("--h", type=int, default=16)
     ap.add_argument("--w", type=int, default=16)
