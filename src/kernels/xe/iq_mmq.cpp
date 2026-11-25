@@ -768,6 +768,16 @@ struct Kernel {
         if (part == nullptr) dst[(int64_t) ids[row] * ld_dst + col] = v;
         else part[(ks * total_rows + row) * n_out + col] = v;
     }
+    // The kernel's two receptacles around its tile product (the bodies below are the tile product on each kind of
+    // matrix engine, the tile's shape the one the device reports: shape_reported, intel_shape_of, xe::amd_wmma).
+    // The weights' reader: Dec<TY> (a block's int8 values and its scales, the format's own code only there), at
+    // the weights' row wrow(n0, cc) for output cc of the tile whose first output is n0.
+    int64_t wrow(int64_t n0, int cc) const { return n0 + cc; }
+    // The last step: the tile's element (rr, cc), row m0 + rr of the expert whose first row is row0 and output n0 + cc,
+    // into its row of dst (or its part of K's).
+    void emit(int64_t ks, int64_t row0, int64_t m0, int rr, int64_t n0, int cc, float v) const {
+        out(ks, row0 + m0 + rr, n0 + cc, v);
+    }
 
     // FX: the tile's rows' tops (the largest exponent of their scales, one each FXG blocks) into ta, its outputs' (of
     // their blocks' d) into tw, over the whole of K: canon_math.hpp's top of row and output is ta + tw.  The step
@@ -858,7 +868,7 @@ struct Kernel {
             }
             for (int v = lid; v < WN * NB; v += lanes) {
                 const int nn = v / NB, b = v % NB;
-                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) (n0 + nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
+                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) wrow(n0, nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
                                                 : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
                 u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<ptrdiff_t>(nn) * LDB + static_cast<ptrdiff_t>(b) * 32);
                 o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
@@ -898,7 +908,7 @@ struct Kernel {
             const int64_t row = m0 + rr;
             float v = acc[i];
             if constexpr (FX) v = fx_out(acc64[i], ta[rr] + twn);
-            if (row < rows) out(ks, row0 + row, n0 + n, v);
+            if (row < rows) emit(ks, row0, m0, rr, n0, n, v);
         }
     }
 
@@ -984,7 +994,7 @@ struct Kernel {
                 // 8-lane 16-row tile 6-23% slower
                 constexpr bool by_block = IS == 1 && WN * NB >= 4 * lanes;
                 const int nn = by_block ? v / NB : v % WN, b = by_block ? v % NB : v / WN;
-                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) (n0 + nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
+                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) wrow(n0, nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
                                                 : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
                 for (int j = 0; j < 8; ++j) bw[(b * 8 + j) * WN + nn] = d.v[j];
                 wsl[(2 * b) * WN + nn] = d.s0;
@@ -1043,7 +1053,7 @@ struct Kernel {
                 const int64_t row = m0 + rs + (int64_t) t * IM + i;
                 float v = acc[t][i];
                 if constexpr (FX) v = fx_out(acc64[t][i], ta[rs + t * IM + i] + tw[cs + lane]);
-                if (row < rows) out(ks, row0 + row, n0 + cs + lane, v);
+                if (row < rows) emit(ks, row0, m0, rs + t * IM + i, n0, cs + lane, v);
             }
 #else
         (void) it;
@@ -1067,8 +1077,8 @@ struct Kernel {
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const auto sg = it.get_sub_group();
         const int sgid = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-        const int64_t col = n0 + (int64_t) sgid * IN + lane;
-        const uint8_t* wx = (wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes) + (size_t) col * row_bytes;
+        const uint8_t* wx = (wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes) +
+                             (size_t) wrow(n0, sgid * IN + lane) * row_bytes;
         constexpr int NH = HALF ? 2 : 1;   // B tiles a block
         // the sub-group's local memory: its B tiles, then its rows' A tiles of the block (SG_LOCAL bytes)
         const auto mine = lm.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<int>(sgid * SG_LOCAL);
@@ -1198,7 +1208,7 @@ struct Kernel {
                     const int rr = t * IM + i;
                     v = fx_out(acc64[t][i], sycl::select_from_group(sg, ta_r[rr / IN], rr % IN) + twl);
                 }
-                if (row < rows) out(ks, row0 + row, col, v);
+                if (row < rows) emit(ks, row0, m0, t * IM + i, n0, sgid * IN + lane, v);
             }
 #else
         (void) it;
@@ -1304,7 +1314,7 @@ struct Kernel {
                 }
                 for (int v = lid; v < WN * NB; v += lanes) {
                     const int nn = v / NB, b = v % NB;
-                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) (n0 + nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
+                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) wrow(n0, nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
                                                 : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<int>(nn * LDB + b * 32));
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
@@ -1396,7 +1406,7 @@ struct Kernel {
                             const int q = lane + SG * k, rr = ms + i * TM + q / TN, nn = ns + j * TN + q % TN;
                             float v;
                             v = fx_out(acc64[i][j][k], ta[rr] + tw[nn]);
-                            if (m0 + rr < rows) out(ks, row0 + m0 + rr, n0 + nn, v);
+                            if (m0 + rr < rows) emit(ks, row0, m0, rr, n0, nn, v);
                         }
                 return;
             }
@@ -1405,10 +1415,10 @@ struct Kernel {
                 for (int j = 0; j < SGN; ++j) {
                     mx::joint_matrix_store(sg, acc[i][j], stp, TN, mx::layout::row_major);
                     sycl::group_barrier(sg);
-                    const int64_t rb = m0 + ms + (int64_t) i * TM, cb = n0 + ns + (int64_t) j * TN;
+                    const int64_t rb = m0 + ms + (int64_t) i * TM;
                     for (int q = lane; q < TM * TN; q += SG) {
                         const int64_t row = rb + q / TN;
-                        if (row < rows) out(ks, row0 + row, cb + q % TN, stp[q]);
+                        if (row < rows) emit(ks, row0, m0, ms + i * TM + q / TN, n0, ns + j * TN + q % TN, stp[q]);
                     }
                     sycl::group_barrier(sg);
                 }
@@ -1478,7 +1488,7 @@ struct Kernel {
                 }
                 for (int v = lid; v < WN * NB; v += lanes) {
                     const int nn = v / NB, b = v % NB;
-                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) (n0 + nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
+                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(wx + (size_t) wrow(n0, nn) * row_bytes, (int) (k0 / 32) + b, row_bytes)
                                                 : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + nn * LDB + b * 32);
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
@@ -1556,13 +1566,12 @@ struct Kernel {
             // straight out, the rows past the expert's last not written
             for (int i = 0; i < SGM; ++i)
                 for (int j = 0; j < SGN; ++j) {
-                    const int64_t cb = n0 + ns + (int64_t) j * TN + lo;
                     for (int el = 0; el < 8; ++el) {
                         const int64_t row = m0 + ms + (int64_t) i * TM + row_of(el);
                         float v = acc[i][j][el];
                         if constexpr (FX)
                             v = fx_out(acc64[i][j][el], ta[ms + i * TM + row_of(el)] + tw[ns + j * TN + lo]);
-                        if (row < rows) out(ks, row0 + row, cb, v);
+                        if (row < rows) emit(ks, row0, m0, ms + i * TM + row_of(el), n0, ns + j * TN + lo, v);
                     }
                 }
 #endif
