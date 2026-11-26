@@ -876,9 +876,13 @@ struct Kernel {
     // The last step: the tile's element (rr, cc), row m0 + rr of the expert whose first row is row0 and output n0 + cc,
     // into its row of dst (or its part of K's); EP: into the tile in local memory, for swiglu_out.
     void emit(int64_t ks, int64_t row0, int64_t m0, int rr, int64_t n0, int cc, float v) const {
-        if constexpr (EP) local_as<float>(lm.template get_multi_ptr<sycl::access::decorated::no>())[rr * WN + cc] = v;
+        if constexpr (EP) local_as<float>(lm.template get_multi_ptr<sycl::access::decorated::no>())[tpos(rr, cc)] = v;
         else out(ks, row0 + m0 + rr, n0 + cc, v);
     }
+    // EP: element (rr, cc) of the tile in local memory, each row turned by its index (swiglu_out's lanes, a block of a
+    // row each, read rows WN apart: unturned, every lane of a sub-group in one bank; the RTX 4070's gate/up with its
+    // last step, 16 experts of 512 rows, IQ2_XS's 1463 -> 1391 us, Q4_K's 909 -> 863)
+    static int tpos(int rr, int cc) { return rr * WN + ((cc + rr) & (WN - 1)); }
     // EP: every sub-group past its last read of the step's tiles, before the tile goes over them
     void ep_barrier(sycl::nd_item<1> it) const {
         if constexpr (EP) sycl::group_barrier(it.get_group());
@@ -898,36 +902,36 @@ struct Kernel {
         float* t = local_as<float>(lm.template get_multi_ptr<sycl::access::decorated::no>()).get();
         sycl::group_barrier(it.get_group());   // the tile written
         for (int v = lid; v < live * HN; v += LANES) {
-            float* p = t + v / HN * WN + v % HN * hs;
-            float gt = p[0], up = p[us];
+            const int rr = v / HN, cg = v % HN * hs;
+            float gt = t[tpos(rr, cg)], up = t[tpos(rr, cg + us)];
             if (ep.act == kActSitu) {
-                p[0] = situ(gt, up);
+                t[tpos(rr, cg)] = situ(gt, up);
             } else {
                 swiglu_clamp(gt, up, ep.lim);
-                p[0] = gt / (1.0f + sycl::exp(-gt)) * up;
+                t[tpos(rr, cg)] = gt / (1.0f + sycl::exp(-gt)) * up;
             }
         }
         sycl::group_barrier(it.get_group());
         for (int v = lid; v < live * NBH; v += LANES) {
             const int rr = v / NBH, c = v % NBH;
             const int64_t row = ids[row0 + m0 + rr] - ep.h_row0, cb = n0 / 64 + c;   // h's block (n0 / 2 + 32 c) / 32
-            const float* h = t + rr * WN + c * 32 * hs;
-            if (ep.sums) put_block(q8act::Rows<true>{ep.x8, ep.xs, ep.xu, ep.oc, ep.oc / 32, ep.rep}, h, hs, row, cb);
-            else put_block(q8act::Rows<false>{ep.x8, ep.xs, ep.xu, ep.oc, ep.oc / 32, ep.rep}, h, hs, row, cb);
+            if (ep.sums) put_block(q8act::Rows<true>{ep.x8, ep.xs, ep.xu, ep.oc, ep.oc / 32, ep.rep}, t, rr, c * 32 * hs, hs, row, cb);
+            else put_block(q8act::Rows<false>{ep.x8, ep.xs, ep.xu, ep.oc, ep.oc / 32, ep.rep}, t, rr, c * 32 * hs, hs, row, cb);
         }
     }
     // a block of 32 h values (`hs` apart) as iq_mmq_quantize's Blocks<8, Mul, ...> writes it, 8 values at a time
     template<class O>
-    static void put_block(const O& o, const float* h, int hs, int64_t row, int64_t c) {
+    static void put_block(const O& o, const float* t, int rr, int c0, int hs, int64_t row, int64_t c) {
         using R = q8act::Mul;
+        const auto h = [&](int j) { return t[tpos(rr, c0 + j * hs)]; };
         float a = 0.0f;
-        for (int j = 0; j < 32; ++j) a = sycl::fmax(a, sycl::fabs(h[j * hs]));
+        for (int j = 0; j < 32; ++j) a = sycl::fmax(a, sycl::fabs(h(j)));
         const float d = R::scale(a), id = R::inv(d);
         int qs = 0;
         for (int j0 = 0; j0 < 32; j0 += 8) {
             int8_t q[8];
             for (int j = 0; j < 8; ++j) {
-                q[j] = R::value(h[(j0 + j) * hs], d, id, a);
+                q[j] = R::value(h(j0 + j), d, id, a);
                 qs += q[j];
             }
             o.template put<8>(0, row, c, j0, q);
@@ -2115,6 +2119,15 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
             }                                                                                   \
         return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS);                                         \
     } while (0)
+    // EP: not on Intel's XMX forms, where the kernel's own last step was the slower (B70, 2026-11-26, 16 experts, us at
+    // 256 / 512 / 1024 rows with the step against the three steps: the 1280 x 2560 IQ3_XXS gate/up 755 / 1512 / 3005
+    // against 684 / 1383 / 2733, IQ2_XS 986 / 1983 / 3947 against 894 / 1780 / 3528; Q4_K's 4096 x 2048 alike); the
+    // RX 9060 XT's and the RTX 4070's were 6-14% faster with it
+    if constexpr (EP)
+        if (intel_shape_of(q) != 0) {
+            *declined = true;
+            return {};
+        }
     // the tile's rows by the group's largest, but 32 where the experts average no more: a 64-row tile's work-groups
     // then multiply mostly empty rows, and the extra tiles of the few larger experts cost less (Ornith GSQ-RCO 3bit's
     // 515-token prompt, 16 rows an expert: RX 9060 XT +8%; its 4K prompt, 111 rows, keeps the 64-row tile)
