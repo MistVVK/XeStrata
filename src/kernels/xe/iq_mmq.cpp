@@ -1407,6 +1407,12 @@ struct Kernel {
             intel_reg_body(it, ks);
         } else if constexpr (IS != 0) {
             intel_body(it, ks);
+        } else if constexpr (IS == 0 && (NSGM > 2 || EP) && STRATA_IQ_MMQ_INTEL) {
+            // in Intel's device image, the joint_matrix bodies of the 128-row tile (WMMA's alone) and of the last step
+            // (declined on Intel's XMX): never launched, left out (the A380's IGC 2.28.4 failed to build the image
+            // with them)
+            (void) it;
+            (void) ks;
         } else if constexpr (!built<TY>()) {
             (void) it;
             (void) ks;
@@ -2166,6 +2172,8 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
                                                       declined)
     // the sub-group form needs no K tail of its own (it walks the blocks of 32, not the steps), nor more local memory
     // than a few KiB
+    // (EP declined on Intel's XMX above: none of its kernels built, the device image as it was)
+    if constexpr (!EP)
     if (const int is = intel_shape_of(q); is != 0) {
         const auto wg = [&]() -> sycl::event {
             if (is == 1) {
