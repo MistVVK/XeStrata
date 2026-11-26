@@ -1219,12 +1219,15 @@ inline size_t MMQ_SLOT() { return ((size_t) MAXBLOB() + 255) & ~(size_t) 255; }
 // The int8 products' launch takes its tile from the group's rows (iq_mmq's by_rows: 16 rows where no expert has more,
 // 64, or 128 where they average more than 64), and each of an expert's row tiles decodes its weights again; a group of
 // experts in id order mixes a 300-row expert with 20-row ones, whose work-groups past their rows are empty.  So a
-// layer with streamed experts takes its resident ones first, in falling row count (as a layer with none streamed
-// already did: MMQ_GROUP_SORT), and the streamed walk takes the stream a window at a time (stream_window_on).  Each
-// row's bits are the same whatever its group (no stream-k split).  B70, Qwen3.8-Flash-Next IQ3_XXS, a 3,560-token
-// chunk (13.4K of its 24.3K routed experts resident), read ms: 2,115 in id order, 2,018 with the resident ones sorted;
-// 14,243 tokens (the FP16 products) 6,008 / 6,009.  RTX 4070 (staged, the CPU share) 1K 1,851 / 1,863, 3.6K 4,006 /
-// 4,081 (within the runs' spread), 8K streamed 6,861 / 6,871.  XESTRATA_MMQ_GROUP_SORT_MIXED=0: id order.
+// layer of the streamed walk takes its resident ones first, in falling row count (as a layer with none streamed
+// already did: MMQ_GROUP_SORT), and takes the stream a window at a time (stream_window_on).  Each row's bits are the
+// same whatever its group (no stream-k split).  B70, Qwen3.8-Flash-Next IQ3_XXS, a 3,560-token chunk (13.4K of its
+// 24.3K routed experts resident), read ms: 2,115 in id order, 2,018 with the resident ones sorted; 14,243 tokens (the
+// FP16 products) 6,008 / 6,009; RTX 4070 8K streamed 6,861 / 6,871.  Not the staged walk: its missed experts come
+// through the STAGE ring a few ahead of the launches, and with the resident ones first they all wait at the layer's
+// end, copy after copy, where in id order their copies ran beside the resident ones' products.  Staged, id order /
+// sorted: RX 9060 XT 1K 719.5 / 664.1 tok/s (3 runs' medians, 2026-11-26), RTX 4070 1K 1,851 / 1,863 ms, 3.6K
+// 4,006 / 4,081 ms, B70 1K 1,261 / 1,255 tok/s.  XESTRATA_MMQ_GROUP_SORT_MIXED=0: id order.
 // Both only where the layer's experts average kSortMeanRows rows or fewer: the tiles are 64 and 128 rows, so larger
 // experts waste little of them, and a window's slots go back together, which holds the copy stream back where the
 // link is the limit (RTX 4070, read ms in id order / sorted and by windows: 7,999 tokens, 156 rows an expert, 6,865 /
@@ -3657,9 +3660,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         for (const int32_t e : order) order_rows += m.cnt[(size_t) e];
                         const bool few_rows = order_rows <= kSortMeanRows * (int64_t) order.size();
                         if (group_sort && use_mmq && nf == 0 && m.host_res && m.cache && order.size() > (size_t) MMQ_GROUP &&
-                            ((group_sort_mixed() && few_rows) || std::all_of(order.begin(), order.end(), [&](int32_t e) {
-                                return m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
-                            }))) {
+                            ((group_sort_mixed() && few_rows && stream_all) ||
+                             std::all_of(order.begin(), order.end(), [&](int32_t e) {
+                                 return m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+                             }))) {
                             const auto streamed_from = std::stable_partition(order.begin(), order.end(), [&](int32_t e) {
                                 return m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                             });
