@@ -230,8 +230,14 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, bool> g_o
 // class near the two paths' speed changed sides from start to start, taking the answer's last bits with it (2026-11-14:
 // the same binary and settings split a 64K greedy answer at token 18).  The library's own fast and slow states gave the
 // same bits.  A run whose answer must be the same every time takes the own kernels throughout: XESTRATA_NO_BLAS=1.
-bool own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure, const std::function<void()>& own,
-               const std::function<void()>& lib) {
+//
+// Timed on at most kRepRows rows (QSAGDN-G3, 2026-11-26): a product of more rows takes the choice of the kRepRows class,
+// measured on the first kRepRows rows of X and Y (the full product follows and writes them again).  Measured on all its
+// rows, a 32K prompt's first products spent 953 ms of the RX 9060 XT's prefill in the trials (each shape three times
+// each way, rocBLAS the faster every time): the GDN and QSA projections' whole gap to upstream's.
+constexpr int kRepClass = 12;   // 4096 rows
+bool own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure,
+               const std::function<void(int64_t)>& own, const std::function<void(int64_t)>& lib) {
     static const bool library = env_on("BLAS");
     const XmxType t = k == Own::bf16 ? XmxType::bf16 : XmxType::f16;
     if (library || !strata::kernels::mma_products(t, k == Own::kn)) return false;
@@ -241,6 +247,8 @@ bool own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     if (!b.blas || (k == Own::bf16 && !b.bf16)) return true;
     int rows = 0;
     while (((int64_t) 1 << rows) < T) ++rows;
+    rows = std::min(rows, kRepClass);
+    const int64_t trial_rows = std::min<int64_t>(T, (int64_t) 1 << kRepClass);
     const auto key = std::make_tuple((int) k, rows, N, K);
     if (const auto found = g_own.get(dev, key)) return *found;
     namespace sx = sycl::ext::oneapi::experimental;
@@ -250,7 +258,8 @@ bool own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     // Mage-Flow's 1024 x 384 x 384: the library 13.9 or 20.0 TFLOPS from start to start, 2026-11-11)
     double own_s = 0, lib_s = 0;
     try {
-        const auto measured = core::timed_choice({{[&] { own(); return true; }}, {[&] { lib(); return true; }}},
+        const auto measured = core::timed_choice({{[&] { own(trial_rows); return true; }},
+                                                  {[&] { lib(trial_rows); return true; }}},
                                                  [&] { q.wait_and_throw(); });
         own_s = measured.seconds[0];
         lib_s = measured.seconds[1];
@@ -267,10 +276,10 @@ bool own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
         const char* name = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
                            : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
                                                                   : "oneMKL";
-        const double flop = 2.0 * (double) T * (double) N * (double) K;
+        const double flop = 2.0 * (double) trial_rows * (double) N * (double) K;
         static const char* const kName[3] = {"FP16", "BF16", "FP16 (W as it is)"};
         std::fprintf(stderr, "xestrata: dense %s products, measured a shape at a time (%lld x %lld x %lld: XeStrata's "
-                     "own kernels %.1f TFLOPS, %s %.1f)\n", kName[(int) k], (long long) T, (long long) N,
+                     "own kernels %.1f TFLOPS, %s %.1f)\n", kName[(int) k], (long long) trial_rows, (long long) N,
                      (long long) K, flop / own_s / 1e12, name, flop / lib_s / 1e12);
     }
     return pick;
@@ -561,9 +570,9 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #if STRATA_ONEMATH
     const bool own = strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy) &&
                      own_first(stream_, Own::bf16, T, N, K, !accumulate,
-                               [&] { strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_); },
-                               [&] {
-                                   product<oneapi::math::bfloat16>(core::Runtime::get().stream(stream_), X, W, Y, T,
+                               [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, t, N, K, ldy, stream_); },
+                               [&](int64_t t) {
+                                   product<oneapi::math::bfloat16>(core::Runtime::get().stream(stream_), X, W, Y, t,
                                                                    N, K, ldy, false);
                                });
     if (!own && blas<oneapi::math::bfloat16>(X, W, Y, T, N, K, ldy, accumulate, stream_)) {
@@ -585,9 +594,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #if STRATA_ONEMATH
     const bool own = strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy) &&
                      own_first(stream_, Own::f16, T, N, K, !accumulate,
-                               [&] { strata::kernels::xmx_gemm(XmxType::f16, X, W, Y, T, N, K, ldy, stream_); },
-                               [&] {
-                                   product<sycl::half>(core::Runtime::get().stream(stream_), X, W, Y, T, N, K, ldy,
+                               [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::f16, X, W, Y, t, N, K, ldy, stream_); },
+                               [&](int64_t t) {
+                                   product<sycl::half>(core::Runtime::get().stream(stream_), X, W, Y, t, N, K, ldy,
                                                        false);
                                });
     // the FP32 copies and the half-sum path leave Y unread (or write it whole): an accumulating product keeps the
@@ -659,14 +668,14 @@ bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* 
     // they are the faster (own_first)
     if (!x_t && !w_nk && batch == 1 && beta == 0.0f && ldx == K &&
         own_first(stream_, Own::kn, T, N, K, true,
-                  [&] {
-                      if (!strata::kernels::gemm_kn(X, W, ldw, Y, T, N, K, ldy, stream_))
+                  [&](int64_t t) {
+                      if (!strata::kernels::gemm_kn(X, W, ldw, Y, t, N, K, ldy, stream_))
                           throw std::runtime_error("gemm_kn does not take this shape");
                   },
-                  [&] {
+                  [&](int64_t t) {
                       namespace om = oneapi::math;
                       om::blas::column_major::gemm(core::Runtime::get().stream(stream_), om::transpose::nontrans,
-                                                   om::transpose::nontrans, N, T, K, 1.0f,
+                                                   om::transpose::nontrans, N, t, K, 1.0f,
                                                    reinterpret_cast<const sycl::half*>(W), ldw,
                                                    reinterpret_cast<const sycl::half*>(X), K, 0.0f, Y, ldy);
                   }) &&
