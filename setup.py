@@ -132,6 +132,8 @@ HF_REVISIONS = {
     "tamanekokoro/Inkling-2-Mini-QSA-Indexer": "389228e3d8c78fda6455f023939d11d29e48555e",          # 2026-11-23
     # 2026-11-24: Unsloth's GGUF of Inkling-2-Mini (its Mainline_Support folder), the engine's .gguf path beside .strata
     "unsloth/Inkling-2-Mini-GGUF": "ea0c79b2ecd73669e774c8519b79bfabfddbc027",                      # 2026-11-21
+    # 2026-11-26: SC117's abliterated Inkling-2-Mini (.strata v1.1 transplanted from strata-engine's packs)
+    "SC117/Inkling-2-Mini-abliterated-Strata": "ae324ac3676b97a3f67b475ffc2534c7521ff7c4",        # 2026-11-22
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": "0a41c68809d375475f954be12ba7c40efa56c2a9",  # 2026-10-26
     "AtomicChat/Qwen3.8-Flash-Next-GGUF": "f5b0b790eebb89033c48091c26abf74c1b385940",               # 2026-11-03
     "hiru2005/Sync-XS": "7caf39170ffd473ec37ffc15e853ba9b79f55648",
@@ -216,6 +218,11 @@ MODEL_TERMS: dict[str, dict] = {
         "texts": [],
     },
     "unsloth/Inkling-2-Mini-GGUF": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [],
+    },
+    "SC117/Inkling-2-Mini-abliterated-Strata": {
         "license": "Apache-2.0",
         "card": "apache-2.0",
         "texts": [],
@@ -1577,6 +1584,37 @@ def inkling_models(qsa: bool) -> dict:
 INKLING_ABOUT = {"SQ-20": "NVFP4 and MXFP8 experts as published, the largest",
                  "SQ-15": "4- and 5-bit experts, the middle", "SQ-10": "2- and 3-bit experts, the smallest",
                  "UD-Q4_K_XL": "Unsloth's GGUF: NVFP4 and Q8_0 experts, no DSpark drafter"}
+# SC117's abliterated copy of Inkling-2-Mini: the refusal direction removed from the attention output projections of
+# layers 4..23 (20 tensors), every other weight - all 3,072 experts, the DSpark drafter, the routers and norms -
+# byte-identical to strata-engine's packs.  The .strata v1.1 files are strata-engine's SQ-20 / SQ-15 / SQ-10 with those
+# 20 tensors transplanted and the Section 1 digest recomputed, so the engine reads them on the same .strata path and
+# they take the same VRAM (INKLING_CARD_GB).  The tokenizer and chat template are strata-engine's, byte for byte (the
+# same SHA-256, INKLING_SIDE).  A choice by hand, never one the first install offers (not in FIRST_CHOICE).  Sizes and
+# SHA-256 are the Hub's LFS pointers at the revision pinned in HF_REVISIONS (2026-11-26), also in SHA256SUMS.txt.
+_INKLING_ABLIT = "SC117/Inkling-2-Mini-abliterated-Strata"
+INKLING_ABLIT_FILES = {
+    "Inkling-2-Mini-SQ-20-abliterated.strata":
+        (19346685952, "4633e0420168ebf0913b6d834397c297e330885bcd45f1501462ed350c50a0a2"),
+    "Inkling-2-Mini-SQ-15-abliterated.strata":
+        (14348316672, "b52a4827f9fef6a1bb2fc58bf55a2eff376646a6382447020ed54bf0d047925d"),
+    "Inkling-2-Mini-SQ-10-abliterated.strata":
+        (10471526400, "876a4586eeff14a6d0bfbb567109a02abe2207c6e9659ff2592073bfe6790fac"),
+}
+INKLING_ABLIT_SIZES = ("SQ-20", "SQ-15", "SQ-10")
+
+
+def inkling_ablit_models() -> dict:
+    """SC117's abliterated Inkling-2-Mini sizes: the .strata file and strata-engine's tokenizer and template"""
+    out = {}
+    for m in INKLING_ABLIT_SIZES:
+        f = f"Inkling-2-Mini-{m}-abliterated.strata"
+        out[m] = {"repo": _INKLING_ABLIT, "file": f, "size": INKLING_ABLIT_FILES[f][0],
+                  "sha256": INKLING_ABLIT_FILES[f][1],
+                  "parts": [{"path": f, "size": INKLING_ABLIT_FILES[f][0], "sha256": INKLING_ABLIT_FILES[f][1]},
+                            *({"repo": r, "path": p, "size": n, "sha256": h} for r, p, n, h in INKLING_SIDE)],
+                  "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
+    return out
+
 
 PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
     # Inkling-2-Mini: the text model, on the engine's .strata path (src/inkling2): 1..64 slots and DSpark drafts
@@ -1596,6 +1634,15 @@ PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
                     "tag": "inkling-qsa-", "files_tag": "inkling-", "name": "inkling-2-mini-qsa",
                     "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
                     "vision": False, "mmproj": None, "models": inkling_models(True), "license": "Apache-2.0"},
+    # SC117's abliterated copy: the same .strata sizes with the refusals removed (the attention output projections of
+    # layers 4..23); a choice by hand, never the first install's (not in FIRST_CHOICE)
+    "inkling-ablit": {"title": "Inkling-2-Mini (abliterated)",
+                      "by": "Thinking Machines (Apache-2.0), abliterated by SC117; .strata files after strata-engine's",
+                      "about": "Inkling-2-Mini with its refusals removed (abliteration): far fewer refusals, and its "
+                               "safety filtering is reduced, so check what it writes; text only",
+                      "tag": "inkling-ablit-", "name": "inkling-2-mini-abliterated",
+                      "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
+                      "vision": False, "mmproj": None, "models": inkling_ablit_models(), "license": "Apache-2.0"},
     "ornith": {"title": "Ornith-1.5-35B-A3B", "by": "Ornith AI (MIT)",
                "about": "35B, 3B active; a Qwen3.5 MoE that reads images: Q4_K_M to BF16, and community GSQ-RCO 3 "
                         "and 3.5 bits",
@@ -1875,6 +1922,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "qwen35-0.8b": ("qwen3.5-0.8b", "original", "unsloth"),
     "inkling": ("inkling2-mini", "original", "inkling-sq"),
     "inkling-qsa": ("inkling2-mini", "original", "inkling-qsa"),
+    "inkling-ablit": ("inkling2-mini", "sc117", "inkling-sq"),
     "sensenova-loop-qsa": ("sensenova-loop-9b", "original", "qsa"),
 }
 # a model's line in setup's first question where its original family's "about" does not say what the model is
