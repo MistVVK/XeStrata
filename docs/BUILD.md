@@ -387,7 +387,7 @@ tools/package/build.sh fedora45 cuda13.5
   with the HIP target, and the CUDA target for the cuda variants), the CPU image encoder and the engine (with the GPU picture reader), and CPack makes the packages
   (`tools/package/container.sh`, `cmake/packaging.cmake`).
   The container is removed at the end. intel/llvm is built every time, so a build takes a while.
-  Kept between builds: the compiler cache (ccache, `build/pkg-ccache/<distro>/`, at most `XESTRATA_CCACHE_MAX`, default 30G),
+  Kept between builds: the compiler cache (ccache, `build/pkg-ccache/<distro>/`, at most `XESTRATA_CCACHE_MAX`, default 40G),
   from which a second package of the same distribution takes most of intel/llvm's and the engine's objects.
   `build/pkg-cache/<distro>/` also keeps the packages apt and dnf fetched and the finished intel/llvm toolchains (used while the version, the patches, the base image and the CUDA and ROCm packages stay the same).
   `XESTRATA_PKG_CLEAN=1` leaves those two out: the build tools are fetched and intel/llvm is built again (a release's builds do this).
