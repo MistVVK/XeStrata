@@ -89,6 +89,26 @@ inline void each(sycl::sub_group, kernels::xe::wmma::C& c, F&& f) {
 }
 #endif
 
+// GFX12's accumulator holds column lane % 16, rows 8 (lane / 16) + e, as its B operand holds column lane % 16, K rows
+// 8 (lane / 16) + e (amd_wmma.hpp): an accumulator becomes a B tile in the lane's own registers.  The scan's RDNA4
+// instance takes its state, Y, D and f D to the next products so, not through local memory (upstream's gdn_wmma12
+// keeps the state in the accumulators as well); the same values, the same products
+#if STRATA_AMD_WMMA && defined(__GFX12__)
+#define STRATA_GDN_REG_B 1
+template<typename F>
+inline void to_b(const kernels::xe::wmma::C& c, kernels::xe::wmma::Br<sycl::half>& hi, kernels::xe::wmma::Br<sycl::half>* lo,
+                 F&& f) {   // f(value, element) -> the value to split
+    for (int e = 0; e < 8; ++e) {
+        const float v = f(c.v[e], e);
+        const _Float16 h = (_Float16) v;
+        hi.v[e] = h;
+        if (lo) lo->v[e] = (_Float16) (v - (float) h);
+    }
+}
+#else
+#define STRATA_GDN_REG_B 0
+#endif
+
 [[maybe_unused]] inline float sigm(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }   // the device pass only
 
 // The coordinate probe: one sub-group loads an accumulator tile whose element (row, col) is row * TN + col and writes
@@ -388,8 +408,8 @@ struct GdnChunkScan {
             Ops::zero(sg, sacc[j]);
             each(sg, sacc[j], [&](float& x, int i) { x = scol[(size_t) (j * TM + cr[i]) * RS + (size_t) cc[i]]; });
         }
-        const size_t o_sg = H_WG + (size_t) g * H_SG, o_y0 = o_sg + 2 * (size_t) TK * SP;
-        const size_t o_y1 = o_y0 + (size_t) CK * SP;
+        [[maybe_unused]] const size_t o_sg = H_WG + (size_t) g * H_SG, o_y0 = o_sg + 2 * (size_t) TK * SP;
+        [[maybe_unused]] const size_t o_y1 = o_y0 + (size_t) CK * SP;
         const float osc = sycl::rsqrt((float) S);
         Pre pre;
         fetch(pre, tid, vh, cg, t0, 0);
@@ -410,6 +430,11 @@ struct GdnChunkScan {
             }
 #pragma unroll
             for (int kk = 0; kk < KT; ++kk) {
+                typename Ops::Br bhi, blo;
+#if STRATA_GDN_REG_B
+                static_assert(TK == TM, "a k-step of the state is one accumulator tile");
+                to_b(sacc[kk], bhi, &blo, [](float v, int) { return v; });
+#else
                 const size_t o_s = o_sg;
 #pragma unroll
                 for (int jj = 0; jj < TK / TM; ++jj)
@@ -419,9 +444,9 @@ struct GdnChunkScan {
                         lh[o_s + (size_t) (TK * SP) + (size_t) ((jj * TM + cr[i]) * SP + cc[i])] = half(v - (float) hi);
                     });
                 sycl::group_barrier(sg);
-                typename Ops::Br bhi, blo;
                 Ops::load(sg, bhi, at(lh, o_s), SP);
                 Ops::load(sg, blo, at(lh, o_s + (size_t) (TK * SP)), SP);
+#endif
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     typename Ops::A a;
@@ -433,6 +458,24 @@ struct GdnChunkScan {
                 }
             }
             // (b) Y = beta (V - e X) as an FP16 hi/lo pair (D feeds the state)
+            typename Ops::C d[MT];
+#if STRATA_GDN_REG_B
+            static_assert(MT == 1, "a chunk is one accumulator tile's rows");
+            {
+                typename Ops::Br bhi, blo;
+                to_b(x[0], bhi, &blo, [&](float v, int i) {
+                    const int t = cr[i];
+                    return lf[O_SB + (size_t) t] * (lf[O_SV + (size_t) (t * VP + g * TN + cc[i])] - lf[O_SE + (size_t) t] * v);
+                });
+                Ops::zero(sg, d[0]);
+                typename Ops::A ahi, a_lo;
+                Ops::load(sg, ahi, at(lh, O_ST), KTP);
+                Ops::load(sg, a_lo, at(lh, O_STL), KTP);
+                Ops::mad(sg, d[0], ahi, bhi);
+                Ops::mad(sg, d[0], ahi, blo);
+                Ops::mad(sg, d[0], a_lo, bhi);
+            }
+#else
 #pragma unroll
             for (int m = 0; m < MT; ++m)
                 each(sg, x[m], [&](float& v, int i) {
@@ -445,7 +488,6 @@ struct GdnChunkScan {
                 });
             sycl::group_barrier(sg);
             // (c) D = T Y = T hi Y hi + T hi Y lo + T lo Y hi (lo.lo ~ 2^-22 dropped)
-            typename Ops::C d[MT];
             {
                 typename Ops::Br bhi, blo;
                 Ops::load(sg, bhi, at(lh, o_y0), SP);
@@ -461,7 +503,33 @@ struct GdnChunkScan {
                     Ops::mad(sg, d[m], a_lo, bhi);
                 }
             }
+#endif
             // (d) D as FP16 (the outputs' P D), e Q S0
+#if STRATA_GDN_REG_B
+            each(sg, qs[0], [&](float& v, int i) { v *= lf[O_SE + (size_t) cr[i]]; });
+            {   // (e) O = e Q S0 + P D
+                typename Ops::Br b;
+                to_b(d[0], b, nullptr, [](float v, int) { return v; });
+                typename Ops::A a;
+                Ops::load(sg, a, at(lh, O_SP), KTP);
+                Ops::mad(sg, qs[0], a, b);
+            }
+            {   // (f) f D as an FP16 hi/lo pair, (g) S = e_L S + K^T (f D)
+                typename Ops::Br bhi, blo;
+                to_b(d[0], bhi, &blo, [&](float v, int i) { return v * lf[O_SF + (size_t) cr[i]]; });
+                const float el = lf[O_SE + CK - 1];
+#pragma unroll
+                for (int j = 0; j < RT; ++j) {
+                    each(sg, sacc[j], [&](float& v, int) { v *= el; });
+                    typename Ops::A ahi, a_lo;
+                    Ops::load(sg, ahi, at(lh, O_SKT + (size_t) (j * TM * KTP)), KTP);
+                    Ops::load(sg, a_lo, at(lh, O_SKTL + (size_t) (j * TM * KTP)), KTP);
+                    Ops::mad(sg, sacc[j], ahi, bhi);
+                    Ops::mad(sg, sacc[j], ahi, blo);
+                    Ops::mad(sg, sacc[j], a_lo, bhi);
+                }
+            }
+#else
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 each(sg, d[m], [&](float& v, int i) { lh[o_y0 + (size_t) ((m * TM + cr[i]) * SP + cc[i])] = half(v); });
@@ -507,6 +575,7 @@ struct GdnChunkScan {
                     Ops::mad(sg, sacc[j], a_lo, bhi);
                 }
             }
+#endif
             // (h) the outputs
 #pragma unroll
             for (int m = 0; m < MT; ++m)

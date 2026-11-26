@@ -12,6 +12,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/rope.hpp"
@@ -913,10 +914,15 @@ struct Gdn {
     static bool chunked(sycl::queue& q, int64_t T, bool with_out, Seq&& seq, Norm&& launch_norm, const float* state,
                         const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
                         float eps, bool silu) {
-        // Opt-in for now (2026-11-14): the FP16-operand scan's state error (~5e-4) is over the contract's 1e-4
-        // floor (gdn_chunk_parity on the B70 and the RX 9060 XT; GDN_CONTRACT.md's tiers keep the floor for the mixed
-        // precision too).  The token-by-token kernels keep the default until GDN settles the state update's precision.
-        static const int mode = [] { const int m = strata::env_auto("GDN_CHUNKED"); return m < 0 ? 0 : m; }();
+        // Timed on RDNA's WMMA (2026-11-26): the state's products on FP16 hi/lo pairs keep it within the contract's
+        // 1e-4 floor (gdn_chunk_parity), so the faster of the two runs: the first call of 512 tokens or more times both
+        // and keeps the scan from the length where it wins by 3%.  The RX 9060 XT's scan (accumulators into B tiles in
+        // registers) ran a 32K prompt's recurrence in 866 ms against the token-by-token kernel's 1,464.  The other
+        // GPUs keep token by token untimed: their scans ran slower (B70 3,010 against 1,402 ms, RTX 4070 1,441 against
+        // 976: QSAGDN-STAGEA; timed, 5,418 against 2,477 us and 2,551 against 1,750 for 2,048 tokens), and on the B70
+        // the timing itself (the scan's first build) cost a 4K prompt 110 ms, 5% of it.
+        // STRATA_GDN_CHUNKED=0: token by token; =1: the scan from 64 tokens, untimed, on any GPU it builds on
+        static const int mode = [] { const int m = strata::env_auto("GDN_CHUNKED"); return m < 0 ? 2 : m; }();
         if (mode == 0 || T < 64) return false;
         ChunkPick& cp = chunk_pick(q);
         if (!cp.decided && mode == 1) {
@@ -927,6 +933,7 @@ struct Gdn {
                 cp.min_t = 64;
             }
         }
+        if (!cp.decided && mode == 2 && !kernels::has_form(q.get_device(), kernels::MatrixForm::wmma)) cp.decided = true;
         if (!cp.decided && T >= kChunkTimeMin) {
             const auto& forms = gdn_chunk_forms(q, HK, HV);
             if (forms.empty()) {
