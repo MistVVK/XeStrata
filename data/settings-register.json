@@ -170,7 +170,7 @@
   },
   "BF16_TC": {
    "reads": [
-    "src/prefill/gemm.cpp:527"
+    "src/prefill/gemm.cpp:536"
    ]
   },
   "BIG_CHUNK": {
@@ -191,7 +191,7 @@
   "BLAS": {
    "reads": [
     "src/image/train_control.cpp:139",
-    "src/prefill/gemm.cpp:235"
+    "src/prefill/gemm.cpp:241"
    ]
   },
   "BLOCKING_CONSOLE": {
@@ -329,7 +329,7 @@
   },
   "DENSE_F32": {
    "reads": [
-    "src/prefill/gemm.cpp:361"
+    "src/prefill/gemm.cpp:370"
    ]
   },
   "DENSE_HOST": {
@@ -1077,7 +1077,7 @@
   },
   "LLM_W8A8": {
    "reads": [
-    "src/prefill/gemm.cpp:893"
+    "src/prefill/gemm.cpp:902"
    ]
   },
   "LM_PREFETCH": {
@@ -2261,7 +2261,7 @@
   "TRACE": {
    "reads": [
     "src/core/device.cpp:833",
-    "src/prefill/gemm.cpp:265",
+    "src/prefill/gemm.cpp:274",
     "src/prefill/prefill.cpp:2765",
     "src/program/generate.cpp:1243",
     "src/program/generate.cpp:9698"
@@ -2381,7 +2381,7 @@
   },
   "W8_FUSED": {
    "reads": [
-    "src/prefill/gemm.cpp:798"
+    "src/prefill/gemm.cpp:807"
    ]
   },
   "WATCHDOG_IO_S": {

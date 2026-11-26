@@ -946,16 +946,22 @@ struct Gdn {
             float* yy = sycl::malloc_device<float>(ny, q);
             uint16_t* yo = with_out ? sycl::malloc_device<uint16_t>(ny, q) : nullptr;
             if (st != nullptr && yy != nullptr && (yo != nullptr || !with_out)) {
-                auto time = [&](auto&& launch, int64_t n) {   // the second run: the first may compile the kernels
-                    double us = 0;
-                    for (int r = 0; r < 2; ++r) {
+                // the fastest of three runs after one that may compile the kernels: inside a prompt the engine's other
+                // streams (the experts' and PLE's copies) still run, and one run each moved the RX 9060 XT's choice
+                // from start to start once the dense products' trials got short (token by token 2,596 or 5,555 us on
+                // 2,048 tokens, the scan's form 0 or 1: QSAGDN-G3).  Every stream drained first
+                core::Runtime::get().finish();
+                auto time = [&](auto&& launch, int64_t n) {
+                    double best = 0;
+                    for (int r = 0; r < 4; ++r) {
                         q.copy(state, st, ns).wait();
                         const auto t0 = std::chrono::steady_clock::now();
                         launch(n);
                         q.wait();
-                        us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                        if (r == 1 || (r > 1 && us < best)) best = us;
                     }
-                    return us;
+                    return best;
                 };
                 auto tok = [&](int64_t n) {
                     seq(st, yy, n);
