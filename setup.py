@@ -134,6 +134,7 @@ HF_REVISIONS = {
     "unsloth/Inkling-2-Mini-GGUF": "ea0c79b2ecd73669e774c8519b79bfabfddbc027",                      # 2026-11-21
     # 2026-11-26: SC117's abliterated Inkling-2-Mini (.strata v1.1 transplanted from strata-engine's packs)
     "SC117/Inkling-2-Mini-abliterated-Strata": "ae324ac3676b97a3f67b475ffc2534c7521ff7c4",        # 2026-11-22
+    "SC117/Inkling-2-Mini-abliterated-FIT-GGUF": "12b8f12608d061f7dea2af897053a65f04a39ef3",    # 2026-11-22
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": "0a41c68809d375475f954be12ba7c40efa56c2a9",  # 2026-10-26
     "AtomicChat/Qwen3.8-Flash-Next-GGUF": "f5b0b790eebb89033c48091c26abf74c1b385940",               # 2026-11-03
     "hiru2005/Sync-XS": "7caf39170ffd473ec37ffc15e853ba9b79f55648",
@@ -223,6 +224,11 @@ MODEL_TERMS: dict[str, dict] = {
         "texts": [],
     },
     "SC117/Inkling-2-Mini-abliterated-Strata": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [],
+    },
+    "SC117/Inkling-2-Mini-abliterated-FIT-GGUF": {
         "license": "Apache-2.0",
         "card": "apache-2.0",
         "texts": [],
@@ -1620,6 +1626,42 @@ def inkling_ablit_models(qsa: bool) -> dict:
     return out
 
 
+# SC117's abliterated Inkling-2-Mini as FIT GGUFs (the llama.cpp master layout, fused gate_up experts): BALANCED
+# (IQ2_XXS), QUALITY (IQ3_XXS) and REFERENCE (IQ3_S), each a per-tensor type mix made with FIT-GGUF on llama.cpp
+# b523f5b2, no DSpark drafter in the file.  The engine's .gguf path (src/inkling2/ink_gguf_loader.h) reads them, but
+# requantizes every i-quant expert to Q8_0 and the dense weights to BF16, so EVERY tier takes the same device memory
+# whatever its file size: FIT-BALANCED measured 28.75 GiB at 32K on the Arc Pro B70 (24.21 GiB of Q8_0 experts,
+# 2026-11-27), so card_gb is that plus the ~3 GiB left free, as INKLING_CARD_GB.  A small file is NOT a small VRAM
+# load here (unlike llama.cpp, which reads the i-quants as they are).  The tokenizer and template are strata-engine's
+# (INKLING_SIDE, byte-identical); the +QSA family adds tamanekokoro's indexer beside them, as inkling-ablit-qsa does.
+_INKLING_ABLIT_GGUF = "SC117/Inkling-2-Mini-abliterated-FIT-GGUF"
+INKLING_ABLIT_GGUF_FILES = {
+    "FIT-BALANCED": ("Inkling-2-Mini-abliterated-FIT-BALANCED-9G-IQ2_XXS.gguf", 9787253088,
+                     "120dc685200961df9e5a626755322059a1f4be129023e046a7fd65b4b68e9bb9"),
+    "FIT-QUALITY": ("Inkling-2-Mini-abliterated-FIT-QUALITY-11G-IQ3_XXS.gguf", 11519243616,
+                    "24e91bf18e867b03e02b009b5ce3d13207524fbceba98d6fe8146ea0c2f55f3e"),
+    "FIT-REFERENCE": ("Inkling-2-Mini-abliterated-FIT-REFERENCE-13G-IQ3_S.gguf", 13696206432,
+                      "5e6fbb4c9340d7e284655dc80b5d0ffaf392a80c3231fc03655bb3b0e6c088b8"),
+}
+INKLING_ABLIT_GGUF_CARD_GB = 31.8
+INKLING_ABLIT_GGUF_ABOUT = {"FIT-BALANCED": "IQ2_XXS experts, the smallest file (9.1 GiB)",
+                            "FIT-QUALITY": "IQ3_XXS experts, the middle (10.7 GiB)",
+                            "FIT-REFERENCE": "IQ3_S experts, near-lossless (12.8 GiB)"}
+
+
+def inkling_ablit_gguf_models(qsa: bool) -> dict:
+    """SC117's abliterated FIT GGUF sizes: the file, strata-engine's tokenizer and template, and with `qsa` the indexer.
+    Chosen by hand (by_hand), as the plain entry's UD-Q4_K_XL GGUF is"""
+    side = INKLING_SIDE + [INKLING_QSA_SIDE] if qsa else INKLING_SIDE
+    out = {}
+    for m, (f, n, h) in INKLING_ABLIT_GGUF_FILES.items():
+        out[m] = {"repo": _INKLING_ABLIT_GGUF, "file": f, "size": n, "sha256": h, "quantizer": "fit", "by_hand": True,
+                  "parts": [{"path": f, "size": n, "sha256": h},
+                            *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
+                  "about": INKLING_ABLIT_GGUF_ABOUT[m], "card_gb": INKLING_ABLIT_GGUF_CARD_GB}
+    return out
+
+
 PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
     # Inkling-2-Mini: the text model, on the engine's .strata path (src/inkling2): 1..64 slots and DSpark drafts
     "inkling": {"title": "Inkling-2-Mini", "by": "Thinking Machines (Apache-2.0), .strata files by strata-engine",
@@ -1660,6 +1702,29 @@ PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
                           "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
                           "vision": False, "mmproj": None, "models": inkling_ablit_models(True),
                           "license": "Apache-2.0"},
+    # SC117's abliterated FIT GGUFs (the llama.cpp layout): the engine requantizes their experts to Q8_0, so every tier
+    # takes ~32 GiB of VRAM whatever its file size; a choice by hand
+    "inkling-ablit-gguf": {"title": "Inkling-2-Mini (abliterated, FIT GGUF)",
+                           "by": "Thinking Machines (Apache-2.0), abliterated by SC117; FIT GGUFs by SC117",
+                           "about": "SC117's abliterated Inkling-2-Mini as FIT GGUFs: the engine reads their i-quant "
+                                    "experts as Q8_0, so every tier needs a ~32 GiB card whatever its file size; far "
+                                    "fewer refusals, so check what it writes; text only",
+                           "tag": "inkling-ablit-gguf-", "name": "inkling-2-mini-abliterated-gguf",
+                           "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
+                           "vision": False, "mmproj": None, "models": inkling_ablit_gguf_models(False),
+                           "license": "Apache-2.0"},
+    # the same FIT GGUFs with the QSA indexer beside them (as inkling-ablit-qsa is to inkling-ablit)
+    "inkling-ablit-gguf-qsa": {"title": "Inkling-2-Mini (abliterated, FIT GGUF, QSA)",
+                               "by": "Thinking Machines (Apache-2.0), abliterated by SC117; FIT GGUFs by SC117; QSA "
+                               "indexer by tamanekokoro (MIT)",
+                               "about": "SC117's abliterated FIT GGUFs with a QSA indexer: the engine reads their "
+                                        "experts as Q8_0 (~32 GiB card whatever the file size); faster on long chats, "
+                                        "though it may miss details far back; far fewer refusals; text only",
+                               "tag": "inkling-ablit-gguf-qsa-", "files_tag": "inkling-ablit-gguf-",
+                               "name": "inkling-2-mini-abliterated-gguf-qsa",
+                               "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True,
+                               "kv_bytes": 8192, "vision": False, "mmproj": None,
+                               "models": inkling_ablit_gguf_models(True), "license": "Apache-2.0"},
     "ornith": {"title": "Ornith-1.5-35B-A3B", "by": "Ornith AI (MIT)",
                "about": "35B, 3B active; a Qwen3.5 MoE that reads images: Q4_K_M to BF16, and community GSQ-RCO 3 "
                         "and 3.5 bits",
@@ -1911,6 +1976,7 @@ QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
               "hauhaucs": "GGUFs by HauhauCS", "inkling-sq": "SQ files by strata-engine",
               "inkling-qsa": "SQ files by strata-engine, with a QSA indexer",
+              "fit": "FIT GGUFs by SC117", "fit-qsa": "FIT GGUFs by SC117, with a QSA indexer",
               "qsa": "SenseNova QSA indexers",
               "own": "your own files"}
 TIERS = {  # family: (model, version, quantization), in the order each level lists them
@@ -1941,6 +2007,8 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "inkling-qsa": ("inkling2-mini", "original", "inkling-qsa"),
     "inkling-ablit": ("inkling2-mini", "sc117", "inkling-sq"),
     "inkling-ablit-qsa": ("inkling2-mini", "sc117", "inkling-qsa"),
+    "inkling-ablit-gguf": ("inkling2-mini", "sc117", "fit"),
+    "inkling-ablit-gguf-qsa": ("inkling2-mini", "sc117", "fit-qsa"),
     "sensenova-loop-qsa": ("sensenova-loop-9b", "original", "qsa"),
 }
 # a model's line in setup's first question where its original family's "about" does not say what the model is

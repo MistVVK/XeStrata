@@ -197,6 +197,16 @@ FALLBACK_FAMILIES = {
                                    "chats, though it may miss details far back; far fewer refusals, so check what it "
                                    "writes; text only",
                           "tag": "inkling-ablit-qsa-", "vision": False},
+    "inkling-ablit-gguf": {"title": "Inkling-2-Mini (abliterated, FIT GGUF)",
+                           "about": "SC117's abliterated Inkling-2-Mini as FIT GGUFs: the engine reads their i-quant "
+                                    "experts as Q8_0, so every tier needs a ~32 GiB card whatever its file size; far "
+                                    "fewer refusals, so check what it writes; text only",
+                           "tag": "inkling-ablit-gguf-", "vision": False},
+    "inkling-ablit-gguf-qsa": {"title": "Inkling-2-Mini (abliterated, FIT GGUF, QSA)",
+                               "about": "SC117's abliterated FIT GGUFs with a QSA indexer: the engine reads their "
+                                        "experts as Q8_0 (~32 GiB card whatever the file size); faster on long chats, "
+                                        "though it may miss details far back; far fewer refusals; text only",
+                               "tag": "inkling-ablit-gguf-qsa-", "vision": False},
     "ornith": {"title": "Ornith-1.5-35B-A3B", "about": "35B, 3B active; a Qwen3.5 MoE: Q4_K_M to BF16, and community "
                                                        "GSQ-RCO 3 and 3.5 bits", "tag": "ornith-"},
     "ornith-uncensored": {"title": "Ornith-1.5-35B-A3B (uncensored)",
