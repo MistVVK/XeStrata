@@ -1790,6 +1790,11 @@
     "src/kernels/xe/flash_attn.cpp:2737"
    ]
   },
+  "PROMPT_ATTN_SELECT": {
+   "reads": [
+    "src/kernels/xe/flash_attn.cpp:2854"
+   ]
+  },
   "PROMPT_ATTN_WMMA": {
    "reads": [
     "src/kernels/xe/flash_attn.cpp:2707"

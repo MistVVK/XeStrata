@@ -2848,6 +2848,13 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
                        const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch,
                        size_t scratch_bytes) {
     if (n_q <= 0) return true;
+    // STRATA_PROMPT_ATTN_SELECT=0: none of these kernels, the caller's FP32 one (qsa_decode_attn_batch; A/B and the
+    // reference arm of the prompt attention's KL)
+    static const bool select_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_SELECT");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!select_on) return false;
     if (s.n_head == 4 * s.n_head_kv)
         return sel::batch_gqa4(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     FlashAttnArgs a;
