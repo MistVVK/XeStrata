@@ -192,6 +192,11 @@ FALLBACK_FAMILIES = {
                       "about": "Inkling-2-Mini with its refusals removed (abliteration): far fewer refusals, and its "
                                "safety filtering is reduced, so check what it writes; text only",
                       "tag": "inkling-ablit-", "vision": False},
+    "inkling-ablit-qsa": {"title": "Inkling-2-Mini (abliterated, QSA)",
+                          "about": "SC117's abliterated Inkling-2-Mini with a block-sparse QSA indexer: faster on long "
+                                   "chats, though it may miss details far back; far fewer refusals, so check what it "
+                                   "writes; text only",
+                          "tag": "inkling-ablit-qsa-", "vision": False},
     "ornith": {"title": "Ornith-1.5-35B-A3B", "about": "35B, 3B active; a Qwen3.5 MoE: Q4_K_M to BF16, and community "
                                                        "GSQ-RCO 3 and 3.5 bits", "tag": "ornith-"},
     "ornith-uncensored": {"title": "Ornith-1.5-35B-A3B (uncensored)",
