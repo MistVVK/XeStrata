@@ -573,7 +573,9 @@ struct Gdn {
         int64_t T;
         sycl::local_accessor<float, 1> sq, sk, sv, sgb, rkv, ro;   // [2][TB][S] x2, [2][TB][VPK][CB], [2][2][TB][VPK], ...
 
-        void operator()(sycl::nd_item<1> it) const {
+        // the work-group as an attribute: without it an AMD GPU's compiler sizes a wave's registers for 1,024 work-items
+        // (192 VGPRs on gfx12), and with three value heads a work-item's state spilled
+        [[sycl::reqd_work_group_size(NT)]] void operator()(sycl::nd_item<1> it) const {
             const int qh = (int) it.get_group(0) / NCB, cb = (int) it.get_group(0) % NCB;
             const int tid = (int) it.get_local_id(0), c = tid % CB, rg = tid / CB, col = cb * CB + c;
             float s[VPK][RPG];

@@ -100,7 +100,7 @@
   },
   "ATTN_FWD_FORM": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:666"
+    "src/kernels/xe/flash_attn.cpp:667"
    ]
   },
   "ATTN_MERGE_PREFETCH": {
@@ -477,6 +477,11 @@
     "serve/server.py:1124"
    ]
   },
+  "ESIMD_LV": {
+   "reads": [
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:465"
+   ]
+  },
   "EVENT_MARK": {
    "reads": [
     "src/core/device.cpp:650"
@@ -572,7 +577,7 @@
   },
   "GDN_CHUNKED": {
    "reads": [
-    "src/prefill/kernels.cpp:917"
+    "src/prefill/kernels.cpp:919"
    ]
   },
   "GDN_COMMIT_SPLIT": {
@@ -588,17 +593,17 @@
   },
   "GDN_KEYHEAD": {
    "reads": [
-    "src/prefill/kernels.cpp:741"
+    "src/prefill/kernels.cpp:743"
    ]
   },
   "GDN_PIPELINE": {
    "reads": [
-    "src/prefill/kernels.cpp:734"
+    "src/prefill/kernels.cpp:736"
    ]
   },
   "GDN_REC_LANE": {
    "reads": [
-    "src/prefill/kernels.cpp:704"
+    "src/prefill/kernels.cpp:706"
    ]
   },
   "GDN_STEP": {
@@ -615,8 +620,9 @@
   },
   "GPU_PCI": {
    "reads": [
-    "serve/images.py:2887",
-    "serve/images.py:6504",
+    "serve/images.py:1782",
+    "serve/images.py:2892",
+    "serve/images.py:6511",
     "serve/lora_train.py:400",
     "serve/server.py:12647",
     "serve/server.py:12799",
@@ -1747,9 +1753,19 @@
     "src/upscale/seedvr2_probe.cpp:237"
    ]
   },
+  "PROMPT_ATTN_ESIMD": {
+   "reads": [
+    "src/kernels/xe/flash_attn.cpp:2753"
+   ]
+  },
   "PROMPT_ATTN_FLASH": {
    "reads": [
     "src/kernels/xe/prompt_attn.cpp:129"
+   ]
+  },
+  "PROMPT_ATTN_IMMA": {
+   "reads": [
+    "src/kernels/xe/flash_attn.cpp:2702"
    ]
   },
   "PROMPT_ATTN_MMA": {
@@ -1766,12 +1782,22 @@
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2125"
+    "src/kernels/xe/flash_attn.cpp:2697"
    ]
   },
   "PROMPT_ATTN_Q4": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2149"
+    "src/kernels/xe/flash_attn.cpp:2737"
+   ]
+  },
+  "PROMPT_ATTN_SELECT": {
+   "reads": [
+    "src/kernels/xe/flash_attn.cpp:2854"
+   ]
+  },
+  "PROMPT_ATTN_WMMA": {
+   "reads": [
+    "src/kernels/xe/flash_attn.cpp:2707"
    ]
   },
   "PROMPT_PROFILE": {
@@ -1845,7 +1871,7 @@
   },
   "RAM_RESERVE_MIB": {
    "reads": [
-    "serve/images.py:6869",
+    "serve/images.py:6876",
     "src/core/expert_source.cpp:470"
    ]
   },

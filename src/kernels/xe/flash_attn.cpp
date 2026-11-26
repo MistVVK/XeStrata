@@ -34,6 +34,7 @@
 #include "strata/kernels/xmx_gemm.hpp"
 #include "mma_gemm.hpp"
 #include "amd_wmma.hpp"
+#include "qsa_prompt_attn_esimd.hpp"
 #include "nv_mma.hpp"
 #include "device_target.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_flash_attn
@@ -1697,6 +1698,257 @@ sycl::event launch_mma(sycl::queue& q, const float* qv, QsaAttnPools p, const in
     });
 }
 
+// RDNA3 and RDNA4 (the WMMA instructions, amd_wmma.hpp), INT8 K and V: upstream's gfx12 kernel (qsa_prompt_attn.cu,
+// prompt_attn_wmma_kernel) in the scheme above.  PromptAttnMma's portable form gathered a chunk's whole K and V rows
+// into local memory as FP16, took its output through local memory a tile at a time, and passed 8 barriers each 32
+// cells; it ran the RX 9060 XT's 32K prompt's attention 3.2 times as long as upstream's (QSAGDN-STAGEA).  Here:
+//   * 32 cells a chunk (two 16-cell tiles), a lane a cell for the selection and page-table reads; sub-group g owns
+//     dims [64g, 64g + 64) (int8 scale group g) for q.k and p.v;
+//   * K goes from the pool straight into the B fragments (a lane its column's KN codes, exact as FP16), never through
+//     local memory; V goes to local memory as int8, each sub-group its own 64 bytes of a row;
+//   * the output stays in the accumulators, whose rows amd_wmma.hpp's row_of gives: each chunk's p.v starts from
+//     zero, and the output is scaled by the softmax's correction and the chunk's unit as it adds it;
+//   * the next chunk's rows, codes and scales are read before this chunk computes; 2 barriers a chunk;
+//   * the padding rows 12-15 never reach local memory (18 KB a work-group).
+// The arithmetic is PromptAttnMma's: q and p' as FP16 hi + lo, the four groups' q.k partials times their K scales in
+// a fixed order, the lazy softmax reference (TAU), p' relative to the chunk's largest V scale.
+namespace pw {
+constexpr int SG = 32, NSG = NG, WG = NSG * SG, CH = 32, PR = CH + 1, VR = 72 / 4;   // VR: words a staged V row
+}
+struct PromptAttnWmma {
+    const float* qv;
+    QsaAttnPools p;
+    const int32_t* ids;
+    const int32_t* steps;
+    int64_t cap, n_kv, page_size;
+    float scale_log2;
+    float* attn;
+    sycl::local_accessor<float, 1> part;    // [NG][G][PR]: q.k per 64-dim group
+    sycl::local_accessor<float, 1> pr;      // [G][PR]: p
+    sycl::local_accessor<float, 1> vs;      // [NG][CH]: V's scales
+    sycl::local_accessor<int, 1> valid;     // [CH]: the cell has a pool row
+    sycl::local_accessor<uint32_t, 1> vq;   // [NG][CH][VR]: a sub-group's V codes of its group, a row a cell
+    sycl::local_accessor<float, 1> mrow, lsum, alpha;
+
+    [[sycl::reqd_work_group_size(1, pw::WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(pw::SG))]]
+    void operator()(sycl::nd_item<2> it) const {
+#if !STRATA_AMD_WMMA
+        (void) it;   // only RDNA3 and RDNA4 launch it (has_form(wmma))
+#else
+        namespace W = xe::wmma;
+        using W::KN;
+        using W::KOFF;
+        using MA = W::A<half>;
+        using MB = W::Bc<half>;
+        using pw::CH;
+        using pw::PR;
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int64_t qi = (int64_t) it.get_group(0), kvh = (int64_t) it.get_group(1);
+        const int t = (int) it.get_local_id(1), g = (int) sg.get_group_linear_id();
+        const int lane = (int) sg.get_local_linear_id(), col = lane & 15, hf = lane >> 4;
+        const int dim0 = g * 64;
+        const int64_t n_head = n_kv * G;
+        // FP16 hi + lo and the FP16 scales through the conversion instructions: PromptAttn::split's integer round
+        // trip (for Intel's compiler, which took x - half(x) for zero) and f32_from_f16 were branches and loops here
+        // (qsa_prompt_attn_parity sees a lo that came out zero: the products would keep FP16's 11 bits)
+        const auto split = [](float x, MA& hi, MA& lo, int e) {
+            const _Float16 h = (_Float16) x;
+            hi.v[e] = h;
+            lo.v[e] = (_Float16) (x - (float) h);
+        };
+        const auto h2f = [](uint16_t b) { return (float) sycl::bit_cast<_Float16>(b); };
+        const float* qp = qv + qi * n_head * HD + kvh * G * HD;
+        float* out = attn + qi * n_head * HD + kvh * G * HD;
+        const int32_t* sel = ids + qi * cap;
+        const int n = steps[qi * kStepCount + kStepWidth];
+
+        float qm = 0.0f;
+        for (int i = t; i < G * HD; i += pw::WG) qm = sycl::fmax(qm, sycl::fabs(qp[i]));
+        qm = sycl::reduce_over_group(grp, qm, sycl::maximum<float>());
+        const int qe = qm > 0.0f ? (int) ((sycl::bit_cast<uint32_t>(qm) >> 23) & 0xFF) - 126 : 0;
+        const float qup = sycl::ldexp(1.0f, 14 - qe), qdown = sycl::ldexp(scale_log2, qe - 14);
+        // q's A fragments of this sub-group's 64 dims: row col (heads 12-15 zero), its KN dims of each 16
+        MA qa[4], qb[4];
+        for (int kk = 0; kk < 4; ++kk)
+            for (int e = 0; e < KN; ++e) {
+                const float x = col < G ? qp[(size_t) col * HD + dim0 + kk * 16 + hf * KOFF + e] * qup : 0.0f;
+                split(x, qa[kk], qb[kk], e);
+            }
+        if (t < G) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
+        W::C acc[4];
+        for (int j = 0; j < 4; ++j) W::fill(sg, acc[j], 0.0f);
+
+        // chunk c0's pool row for this lane's cell, or -1 (past the selection, or a page the KV streaming left out)
+        const auto row_at = [&](int c0) {
+            long long r = -1;
+            if (c0 + lane < n) {
+                const int cell = sel[c0 + lane];
+                const long long page = (long long) p.page_table[cell / page_size];
+                if (page >= 0) r = (page * n_kv + kvh) * page_size + cell % page_size;
+            }
+            return r;
+        };
+        // a chunk's reads: this sub-group's V slice of the lane's row and its scale; for each 16-cell tile, the K codes
+        // of the lane's column (KN a 16 dims) and its K scale
+        struct Reads {
+            long long row;
+            u32x4 v[4];
+            float vsc, ksc[2];
+            uint32_t kx[2][4][KN / 4];
+        };
+        // without branches: a cell without a row reads the pool's row 0 and takes a zero scale (and no weight: its
+        // score is -inf), so its codes, finite, add nothing
+        const auto fetch = [&](long long row, Reads& d) {
+            d.row = row;
+            const long long rv = row >= 0 ? row : 0;
+            const u32x4* src = reinterpret_cast<const u32x4*>(p.v_q + rv * HD + dim0);
+            for (int i = 0; i < 4; ++i) d.v[i] = src[i];
+            d.vsc = row >= 0 ? h2f(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]) : 0.0f;
+            for (int nt = 0; nt < 2; ++nt) {
+                const long long rr = sycl::select_from_group(sg, row, nt * 16 + col), rk = rr >= 0 ? rr : 0;
+                d.ksc[nt] = rr >= 0 ? h2f(p.k_scale[rk * (HD / KV_Q8_GROUP) + g]) : 0.0f;
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int8_t* src = p.k_q + rk * HD + dim0 + kk * 16 + hf * KOFF;
+                    if constexpr (KN == 8) {
+                        const u32x2 w = *reinterpret_cast<const u32x2*>(src);
+                        d.kx[nt][kk][0] = w[0];
+                        d.kx[nt][kk][1] = w[1];
+                    } else {
+                        const u32x4 w = *reinterpret_cast<const u32x4*>(src);
+                        for (int i = 0; i < KN / 4; ++i) d.kx[nt][kk][i] = w[i];
+                    }
+                }
+            }
+        };
+        const auto code = [](uint32_t w, int i) { return (_Float16) (int) (int8_t) (w >> (8 * i)); };   // exact
+        const auto compute = [&](const Reads& d) {
+            // stage this sub-group's V slice and scales (its own: no other sub-group reads them)
+            uint32_t* vrow = &vq[((size_t) g * CH + lane) * pw::VR];
+            for (int i = 0; i < 4; ++i)
+                for (int k = 0; k < 4; ++k) vrow[4 * i + k] = d.v[i][k];
+            vs[g * CH + lane] = d.vsc;
+            if (g == 0) valid[lane] = d.row >= 0;
+            // q.k of the 12 rows and this sub-group's 64 dims for both tiles, times the cell's K scale
+            for (int nt = 0; nt < 2; ++nt) {
+                W::C s;
+                W::fill(sg, s, 0.0f);
+                for (int kk = 0; kk < 4; ++kk) {
+                    MB b;
+                    for (int e = 0; e < KN; ++e) b.v[e] = code(d.kx[nt][kk][e / 4], e % 4);
+                    W::mad(sg, s, qa[kk], b, s);
+                    W::mad(sg, s, qb[kk], b, s);
+                }
+                for (int e = 0; e < 8; ++e) {
+                    const int r = W::row_of(hf, e);
+                    if (r < G) part[((size_t) g * G + r) * PR + nt * 16 + col] = s.v[e] * d.ksc[nt];
+                }
+            }
+            sycl::group_barrier(grp);
+            // online softmax as PromptAttnMma's: row t / 8, 4 cells each, 8 neighbouring lanes a row; the padding rows'
+            // sub-group (t >= 96) skips whole
+            if (t < G * 8) {
+                constexpr int PER = CH / 8;
+                const int r = t / 8, sub = t % 8;
+                float x[PER], mxv = NEG_INF;
+                for (int j = 0; j < PER; ++j) {
+                    const int c = sub * PER + j;
+                    const auto pt = [&](int gg) { return part[((size_t) gg * G + r) * PR + c]; };
+                    const float sc = ((pt(0) + pt(1)) + pt(2)) + pt(3);
+                    x[j] = valid[c] ? sc * qdown : NEG_INF;
+                    mxv = sycl::fmax(mxv, x[j]);
+                }
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                const float m_old = mrow[r];
+                const float m_new = m_old == NEG_INF || mxv > m_old + TAU ? mxv : m_old;
+                float sum = 0.0f;
+                for (int j = 0; j < PER; ++j) {
+                    const float e = x[j] == NEG_INF ? 0.0f : sycl::exp2(x[j] - m_new);
+                    pr[(size_t) r * PR + (size_t) (sub * PER + j)] = e;
+                    sum += e;
+                }
+                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                if (sub == 0) {
+                    const float a = m_old == m_new ? 1.0f : m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
+                    alpha[r] = a;
+                    lsum[r] = sycl::fma(lsum[r], a, sum);
+                    mrow[r] = m_new;
+                }
+            }
+            sycl::group_barrier(grp);
+            // p.v of the 12 rows and this sub-group's 64 dims: p' = p * vscale / unit as hi + lo, the chunk's unit its
+            // largest V scale of the group / PSCALE; two k-steps of 16 cells, four tiles of 16 dims
+            const float vm = sycl::reduce_over_group(sg, sycl::fabs(d.vsc), sycl::maximum<float>());
+            const float unit = vm * (1.0f / PSCALE), vup = vm > 0.0f ? PSCALE / vm : 0.0f;
+            W::C tmp[4];
+            for (int j = 0; j < 4; ++j) W::fill(sg, tmp[j], 0.0f);
+            const int8_t* vb = reinterpret_cast<const int8_t*>(&vq[(size_t) g * CH * pw::VR]);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int cb = ks * 16 + hf * KOFF;   // this lane's KN cells
+                MA ph, pl;
+                for (int e = 0; e < KN; ++e) {
+                    const float w = col < G ? pr[(size_t) col * PR + cb + e] * (vs[g * CH + cb + e] * vup) : 0.0f;
+                    split(w, ph, pl, e);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    MB b;   // V's column j * 16 + col, cells cb onwards
+                    for (int e = 0; e < KN; ++e) b.v[e] = (_Float16) (int) vb[(size_t) (cb + e) * (pw::VR * 4) + j * 16 + col];
+                    W::mad(sg, tmp[j], ph, b, tmp[j]);
+                    W::mad(sg, tmp[j], pl, b, tmp[j]);
+                }
+            }
+            float a[8];
+            for (int e = 0; e < 8; ++e) {
+                const int r = W::row_of(hf, e);
+                a[e] = r < G ? alpha[r] : 0.0f;
+            }
+            for (int j = 0; j < 4; ++j)
+                for (int e = 0; e < 8; ++e) acc[j].v[e] = sycl::fma(acc[j].v[e], a[e], tmp[j].v[e] * unit);
+            // no barrier: vq and vs are this sub-group's own, and part, pr, alpha and valid change only after the next
+            // chunk's first barrier, which every sub-group reaches after this p.v
+        };
+        const int nch = (n + CH - 1) / CH;
+        long long next = nch > 0 ? row_at(0) : -1;
+        for (int ci = 0; ci < nch; ++ci) {
+            Reads d;
+            fetch(next, d);
+            if (ci + 1 < nch) next = row_at((ci + 1) * CH);
+            compute(d);
+        }
+        sycl::group_barrier(grp);   // lsum's start where the selection is empty (else the last chunk's barrier did)
+        for (int e = 0; e < 8; ++e) {
+            const int r = W::row_of(hf, e);
+            if (r >= G) continue;
+            const float l = lsum[r], inv = l > 0.0f ? 1.0f / l : 0.0f;
+            for (int j = 0; j < 4; ++j) out[(size_t) r * HD + dim0 + j * 16 + col] = acc[j].v[e] * inv;
+        }
+#endif
+    }
+};
+
+// the work-group's local memory, as launch_wmma allocates it
+constexpr size_t wmma_local_bytes() {
+    return ((size_t) NG * G * pw::PR + (size_t) G * pw::PR + (size_t) NG * pw::CH + 3 * 16) * 4 + (size_t) pw::CH * 4 +
+           (size_t) NG * pw::CH * pw::VR * 4;
+}
+
+sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
+                        int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q) {
+    const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
+    return q.submit([&](sycl::handler& h) {
+        PromptAttnWmma k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
+                         sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * G * pw::PR), h),
+                         sycl::local_accessor<float, 1>(sycl::range<1>((size_t) G * pw::PR), h),
+                         sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * pw::CH), h),
+                         sycl::local_accessor<int, 1>(sycl::range<1>(pw::CH), h),
+                         sycl::local_accessor<uint32_t, 1>(sycl::range<1>((size_t) NG * pw::CH * pw::VR), h),
+                         sycl::local_accessor<float, 1>(sycl::range<1>(16), h),
+                         sycl::local_accessor<float, 1>(sycl::range<1>(16), h),
+                         sycl::local_accessor<float, 1>(sycl::range<1>(16), h)};
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_q, (size_t) (n_kv * pw::WG)}, {1, pw::WG}), k);
+    });
+}
+
 // The union of each QG neighbouring queries' selections (ids [n_q, cap], ascending, steps' widths): for group gq the
 // cells ascending in uids [gq, ucap], bit j of umasks [gq, ucap] set where query gq * QG + j selected the cell, the
 // count in ucount [gq].  A work-group a group: a cell is its first list's (no earlier list has it), and its place in
@@ -2045,6 +2297,321 @@ struct PromptAttnPtx {
     auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(pm::SG)>}; }
 };
 
+// NVIDIA from sm_80 on, INT8 K and V, both products on the INT8 tensor cores: upstream's v3 (qsa_prompt_attn.cu,
+// prompt_attn_i8v3_kernel, its default there since 0.2.7) on PromptAttnPtx's parts.  K and V enter the mma.sync
+// m16n8k32 s8 as the int8 codes they are; q (per row and 64-dim group) and p * v_scale (per row and chunk) are scaled
+// to 127 and taken as X = rint(x * 65536), split exactly into a signed h, a signed l and an unsigned m byte: three
+// INT8 products a step whose int32 sums are exact, joined in FP32 as h + (l * 256 + m) / 65536 (24 bits, against the
+// FP16 hi + lo pair's 22).  One stage of K and one of V a warp: K(c + 1) is gathered while the block runs softmax(c)
+// and p.v(c), V(c + 1) during q.k(c + 1); only the 12 real rows of the partial sums and p.  25.5 KB a work-group.
+// STRATA_PROMPT_ATTN_IMMA=0: PromptAttnPtx.
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__)   // as flash_attn_i8.cpp's (the other compiles warn)
+#define STRATA_PA_MINWG(n) [[intel::min_work_groups_per_cu(n)]]
+#else
+#define STRATA_PA_MINWG(n)
+#endif
+namespace pv3 {
+constexpr int CH = 32;
+struct Smem {
+    int8_t kv[4][2][CH][64];   // warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by the cell (pv2::swz)
+    float sc[4][2][CH];        // warp, K/V scale of the cell for the warp's group
+    float part[4][G][CH + 1];  // q.k per dim group, the 12 head rows
+    float p[G][CH + 1];
+    float alpha[16];
+    float lsum[16];
+    float mrow[16];
+};
+// x (|x| <= 127) as X = rint(x * 65536) = h * 65536 + l * 256 + m exactly: h and l signed bytes, m an unsigned one
+[[maybe_unused]] inline void split3(float x, int& h, int& l, int& m) {
+    const int X = (int) sycl::rint(x * 65536.0f);
+    h = (X + 32768) >> 16;
+    const int r = X - (h << 16);
+    l = r >> 8;
+    m = r & 255;
+}
+[[maybe_unused]] inline uint32_t pack4(int a, int b, int c, int d) {
+    return (uint32_t) (a & 0xff) | ((uint32_t) (b & 0xff) << 8) | ((uint32_t) (c & 0xff) << 16) |
+           ((uint32_t) (d & 0xff) << 24);
+}
+[[maybe_unused]] inline float join3(int h, int l, int m) {   // the parts' exact sums: h + (l * 256 + m) / 65536
+    return (float) h + (float) ((l << 8) + m) * (1.0f / 65536.0f);
+}
+// four words of four bytes (word i a cell) to four words of one byte position across the cells
+[[maybe_unused]] inline void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t* o) {
+    for (int k = 0; k < 4; ++k)
+        o[k] = ((w0 >> (8 * k)) & 0xffu) | (((w1 >> (8 * k)) & 0xffu) << 8) | (((w2 >> (8 * k)) & 0xffu) << 16) |
+               (((w3 >> (8 * k)) & 0xffu) << 24);
+}
+}  // namespace pv3
+
+struct PromptAttnPtx3 {
+    [[maybe_unused]] static constexpr int CH = pv3::CH, THREADS = pm::WG;
+    const float* q;
+    QsaAttnPools p;
+    const int32_t* ids;
+    const int32_t* steps;
+    int64_t cap, n_kv, page_size;
+    float scale_log2;
+    float* attn;
+    sycl::local_accessor<uint8_t, 1> smem;   // pv3::Smem
+
+    // three work-groups an SM, as upstream's __launch_bounds__(128, 3): registers to 168 (one work-group an SM ran
+    // upstream's 1.54x as long as two: the kernel waits on latency, not on its products)
+    [[sycl::reqd_work_group_size(1, pm::WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(pm::SG))]]
+    STRATA_PA_MINWG(3)
+    void operator()(sycl::nd_item<2> it) const {
+#if !STRATA_PA_PTX
+        (void) it;
+#else
+        using pv2::swz;
+        using pv3::join3;
+        using pv3::pack4;
+        using pv3::split3;
+        using LocalSmem = __attribute__((opencl_local)) pv3::Smem;
+        LocalSmem& S = *reinterpret_cast<LocalSmem*>(smem.template get_multi_ptr<sycl::access::decorated::yes>().get_decorated());
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int qi = (int) it.get_group(0), kvh = (int) it.get_group(1);
+        const int n_head = (int) n_kv * G;
+        const float* qp = q + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        float* out = attn + (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        const int32_t* sel = ids + (size_t) qi * cap;
+        const int n = steps[(size_t) qi * kStepCount + kStepWidth];
+        const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
+        const int gid = lane >> 2, tig = lane & 3;
+        const int dim0 = warp * 64;
+        if (t < 16) { S.mrow[t] = NEG_INF; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
+
+        // q: rows gid and gid + 8 (heads; 12-15 padding), this warp's 64 dims as the A fragments of two k-steps of
+        // 32, three byte parts with a scale a (row, 64-dim group)
+        uint32_t qa[3][2][4];
+        float qinv[2];
+        {
+            float x[2][2][2][4];   // [row half][k-step][k half][4 dims]
+            float mx[2] = {0.0f, 0.0f};
+            #pragma unroll
+            for (int rh = 0; rh < 2; ++rh) {
+                const int row = gid + rh * 8;
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks)
+                    #pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        sycl::float4 v(0.0f);
+                        if (row < G) v = *reinterpret_cast<const sycl::float4*>(qp + (size_t) row * HD + dim0 + ks * 32 + kh * 16 + tig * 4);
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            x[rh][ks][kh][e] = v[e];
+                            mx[rh] = sycl::fmax(mx[rh], sycl::fabs(v[e]));
+                        }
+                    }
+                #pragma unroll
+                for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+            }
+            float up[2];
+            #pragma unroll
+            for (int rh = 0; rh < 2; ++rh) {
+                up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
+                qinv[rh] = mx[rh] * (1.0f / 127.0f);
+            }
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks)
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {   // a0: row gid, k 0-15's quarter; a1: row gid + 8; a2, a3: k 16-31's
+                    const int rh = r & 1, kh = r >> 1;
+                    int hh[4], ll[4], mm[4];
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
+                    qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                }
+        }
+
+        const int n_chunks = (n + CH - 1) / CH;
+        auto cell_of = [&](int c) -> int { return c < n ? sel[c] : -1; };
+        auto row_of = [&](int cell) -> long long {   // as PromptAttnPtx
+            if (cell < 0) return -1;
+            const long long page = (long long) p.page_table[cell / page_size];
+            return (page * n_kv + kvh) * page_size + (cell % page_size);
+        };
+        // this warp's 64-dim slice of K (kv 0) or V (1) of the chunk whose rows the lanes hold, and its scales
+        auto issue = [&](long long r, int kv) {
+            const int8_t* pool = kv == 0 ? p.k_q : p.v_q;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+                const long long rr = sycl::select_from_group(sg, r, cell);
+                const bool ok = rr >= 0;
+                const size_t off = ok ? (size_t) rr * HD + (size_t) dim0 + (size_t) pc * 16 : 0;
+                pv2::cp_async_cg((int8_t*) &S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
+            }
+            const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
+            S.sc[warp][kv][lane] = r >= 0 ? f32_from_f16(sc[r * (HD / KV_Q8_GROUP) + warp]) : 0.0f;
+        };
+        long long r_nxt = row_of(cell_of(lane));   // chunk 0
+        issue(r_nxt, 0);
+        pv2::cp_async_commit();
+        issue(r_nxt, 1);
+        pv2::cp_async_commit();
+        r_nxt = row_of(cell_of(CH + lane));        // chunk 1
+        int cell_nn = cell_of(2 * CH + lane);      // chunk 2
+        sycl::group_barrier(grp);
+
+        float acc[8][4];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
+        const __attribute__((opencl_local)) int8_t* K = &S.kv[warp][0][0][0];
+        const __attribute__((opencl_local)) int8_t* V = &S.kv[warp][1][0][0];
+
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            const int c0 = ci * CH;
+            const bool more = ci + 1 < n_chunks;
+            pv2::nv::cp_async_wait<1>();   // K(ci) is in (pending: V(ci))
+            sycl::group_barrier(sg);
+            // q.k over this warp's 64 dims: n-tile nt holds cells nt * 8 to nt * 8 + 7
+            #pragma unroll
+            for (int nt = 0; nt < CH / 8; ++nt) {
+                int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                const int cell = nt * 8 + gid;
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const uint32_t b0 = *reinterpret_cast<const __attribute__((opencl_local)) uint32_t*>(K + swz(cell, ks * 32 + tig * 4));
+                    const uint32_t b1 = *reinterpret_cast<const __attribute__((opencl_local)) uint32_t*>(K + swz(cell, ks * 32 + 16 + tig * 4));
+                    pv2::nv::mma_s8(ch, qa[0][ks], b0, b1);
+                    pv2::nv::mma_s8(cl, qa[1][ks], b0, b1);
+                    pv2::nv::mma_u8s8(cm, qa[2][ks], b0, b1);
+                }
+                const int c = nt * 8 + 2 * tig;
+                const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
+                S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
+                S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
+                if (gid + 8 < G) {
+                    S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
+                    S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
+                }
+            }
+            sycl::group_barrier(sg);   // every lane has read K(ci) and its scales
+            if (more) issue(r_nxt, 0);
+            pv2::cp_async_commit();
+            sycl::group_barrier(grp);
+            // online softmax over the four groups' sum (fixed order): rows 0-11, 8 work-items a row (warp 3 idles)
+            if (t < G * 8) {
+                const int r = t >> 3, sub = t & 7;
+                float x[4], mxv = NEG_INF;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = sub * 4 + j;
+                    x[j] = c0 + c < n ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * scale_log2
+                                      : NEG_INF;
+                    mxv = sycl::fmax(mxv, x[j]);
+                }
+                #pragma unroll
+                for (int o = 1; o < 8; o <<= 1) mxv = sycl::fmax(mxv, sycl::permute_group_by_xor(sg, mxv, o));
+                const float m_old = S.mrow[r];
+                const float m_new = sycl::fmax(m_old, mxv);
+                float sum = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float e = x[j] == NEG_INF ? 0.0f : sycl::exp2(x[j] - m_new);
+                    S.p[r][sub * 4 + j] = e;
+                    sum += e;
+                }
+                #pragma unroll
+                for (int o = 1; o < 8; o <<= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                if (sub == 0) {
+                    const float a = m_old == NEG_INF ? 0.0f : sycl::exp2(m_old - m_new);
+                    S.alpha[r] = a;
+                    S.lsum[r] = sycl::fma(S.lsum[r], a, sum);
+                    S.mrow[r] = m_new;
+                }
+            }
+            sycl::group_barrier(grp);
+            pv2::nv::cp_async_wait<1>();   // V(ci) is in (pending: K(ci + 1))
+            sycl::group_barrier(sg);
+            // p.v over this warp's 64 dims: A = p * v_scale (rows gid and gid + 8, k the chunk's 32 cells) in three
+            // parts scaled a row; B = V (k cells, n-tile j's column n dim n * 8 + j)
+            {
+                uint32_t pa[3][4];
+                float pinv[2];
+                {
+                    float a[4][4], mx[2] = {0.0f, 0.0f};
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int row = gid + (r & 1) * 8, cb = (r >> 1) * 16 + tig * 4;
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            a[r][e] = row < G ? S.p[row][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
+                            mx[r & 1] = sycl::fmax(mx[r & 1], a[r][e]);
+                        }
+                    }
+                    float up[2];
+                    #pragma unroll
+                    for (int rh = 0; rh < 2; ++rh) {
+                        #pragma unroll
+                        for (int o = 1; o < 4; o <<= 1) mx[rh] = sycl::fmax(mx[rh], sycl::permute_group_by_xor(sg, mx[rh], o));
+                        up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
+                        pinv[rh] = mx[rh] * (1.0f / 127.0f);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        int hh[4], ll[4], mm[4];
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    }
+                }
+                // B: this work-item's 8 dims (gid * 8 on) of cells tig * 4 on (b0) and 16 + tig * 4 on (b1)
+                uint32_t bv[2][8];   // [k half][dim j]
+                #pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    uint32_t lo[4], hi[4];
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const u32x2 w = *reinterpret_cast<const __attribute__((opencl_local)) u32x2*>(V + swz(kh * 16 + tig * 4 + e, gid * 8));
+                        lo[e] = w[0];
+                        hi[e] = w[1];
+                    }
+                    pv3::tr4x4(lo[0], lo[1], lo[2], lo[3], &bv[kh][0]);
+                    pv3::tr4x4(hi[0], hi[1], hi[2], hi[3], &bv[kh][4]);
+                }
+                sycl::group_barrier(sg);   // every lane has read V(ci) and its scales
+                if (more) issue(r_nxt, 1);
+                pv2::cp_async_commit();
+                const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                    pv2::nv::mma_s8(ch, pa[0], bv[0][j], bv[1][j]);
+                    pv2::nv::mma_s8(cl, pa[1], bv[0][j], bv[1][j]);
+                    pv2::nv::mma_u8s8(cm, pa[2], bv[0][j], bv[1][j]);
+                    acc[j][0] = sycl::fma(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
+                    acc[j][1] = sycl::fma(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
+                    acc[j][2] = sycl::fma(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
+                    acc[j][3] = sycl::fma(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                }
+            }
+            r_nxt = row_of(cell_nn);
+            cell_nn = cell_of((ci + 3) * CH + lane);
+        }
+        sycl::group_barrier(grp);
+        const float l0 = S.lsum[gid], l1 = gid + 8 < G ? S.lsum[gid + 8] : 0.0f;
+        const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {   // column 2 tig is dim 16 tig + j, column 2 tig + 1 dim 16 tig + 8 + j
+            const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
+            out[(size_t) gid * HD + d0] = acc[j][0] * i0;
+            out[(size_t) gid * HD + d1] = acc[j][1] * i0;
+            if (gid + 8 < G) {
+                out[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                out[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+            }
+        }
+#endif
+    }
+};
+
 // Whether this device's compile carries PromptAttnPtx's body (NVIDIA from sm_80 on): asked of the device once.
 bool ptx_attn_built(sycl::queue& queue) {
     static core::PerDevice<bool> per_device;
@@ -2061,18 +2628,23 @@ bool ptx_attn_built(sycl::queue& queue) {
     });
 }
 
+template<typename K, typename Smem>
 sycl::event launch_ptx(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
                        int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q) {
     const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
     return q.submit([&](sycl::handler& h) {
-        PromptAttnPtx k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
-                        sycl::local_accessor<uint8_t, 1>(sycl::range<1>(sizeof(pv2::Smem)), h)};
+        K k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
+            sycl::local_accessor<uint8_t, 1>(sycl::range<1>(sizeof(Smem)), h)};
         h.parallel_for(sycl::nd_range<2>({(size_t) n_q, (size_t) (n_kv * pm::WG)}, {1, pm::WG}), k);
     });
 }
 
 // 16 cells a chunk: 32 kept twice the local memory and ran at half the speed (B70, also with the large register file)
 constexpr int CHUNK = 16;
+// The int8 matrix forms (PromptAttnWmma, PromptAttnPtx3, the ESIMD kernel) take a prompt's calls only, from 64 queries
+// on (upstream's STRATA_HIP_WMMA_MIN_Q): a decode's verify window of a few queries kept on the ESIMD kernel cost the
+// B70 9% of its decode (32K, 93 -> 85 tokens/s), and keeps here the kernels it had
+constexpr int64_t MIN_Q_I8 = 64;
 static_assert(CHUNK == 16, "the p split gives each lane of a 16-wide sub-group one cell");
 
 
@@ -2125,14 +2697,30 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
             const char* v = strata::env_get("PROMPT_ATTN_PTX");
             return v == nullptr || v[0] != '0';
         }();
+        // STRATA_PROMPT_ATTN_IMMA=0: INT8 K and V on NVIDIA from sm_80 on to PromptAttnPtx (FP16 products, A/B)
+        static const bool imma_on = [] {
+            const char* v = strata::env_get("PROMPT_ATTN_IMMA");
+            return v == nullptr || v[0] != '0';
+        }();
+        // STRATA_PROMPT_ATTN_WMMA=0: INT8 K and V on RDNA3 and RDNA4 to PromptAttnMma (A/B)
+        static const bool wmma_on = [] {
+            const char* v = strata::env_get("PROMPT_ATTN_WMMA");
+            return v == nullptr || v[0] != '0';
+        }();
         const int64_t nkv = s.n_head_kv, ps = s.page_size;
         sycl::event e;
         if (pools.k_q != nullptr) {
             if (!pools.k_scale) return false;
             if (pools.v_q4 != nullptr)
                 e = launch_mma<kI8, kQ4>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+            else if (pools.v_q && pools.v_scale && ptx_on && imma_on && n_q >= MIN_Q_I8 && slm >= sizeof(pv3::Smem) &&
+                     ptx_attn_built(queue))
+                e = launch_ptx<PromptAttnPtx3, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale && ptx_on && slm >= sizeof(pv2::Smem) && ptx_attn_built(queue))
-                e = launch_ptx(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+                e = launch_ptx<PromptAttnPtx, pv2::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+            else if (pools.v_q && pools.v_scale && wmma_on && n_q >= MIN_Q_I8 && has_form(queue.get_device(), MatrixForm::wmma) &&
+                     slm >= wmma_local_bytes())
+                e = launch_wmma(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale)
                 e = launch_mma<kI8, kI8>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else
@@ -2158,7 +2746,20 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
         // --kv k8v4 (INT8 K, Q4_0 V) stays on the FP32 kernel: this one ran it at 0.84x (B70, 32K cells, 2,048 queries;
         // Q4_0 V doubles the p' planes of each chunk)
         if (pools.v_q4 != nullptr) return false;
-        if (!pools.v_q || !pools.k_scale || !pools.v_scale || slm < local_bytes<kI8, kI8, CHUNK>()) return false;
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        // Xe2's int8 DPAS (qsa_prompt_attn_esimd.cpp, upstream's Battlemage kernel); STRATA_PROMPT_ATTN_ESIMD=0: the
+        // XMX FP16 kernel below (A/B)
+        static const bool esimd_on = [] {
+            const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
+            return v == nullptr || v[0] != '0';
+        }();
+        static core::PerDevice<bool> dpas16;
+        const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
+        if (esimd_on && d16 && n_q >= MIN_Q_I8 && xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+            if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+            return true;
+        }
+        if (slm < local_bytes<kI8, kI8, CHUNK>()) return false;
         e = launch<kI8, kI8, CHUNK>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
     } else {
         if (!pools.k_pool || !pools.v_pool || slm < local_bytes<kF16, kF16, CHUNK>()) return false;
@@ -2247,6 +2848,13 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
                        const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch,
                        size_t scratch_bytes) {
     if (n_q <= 0) return true;
+    // STRATA_PROMPT_ATTN_SELECT=0: none of these kernels, the caller's FP32 one (qsa_decode_attn_batch; A/B and the
+    // reference arm of the prompt attention's KL)
+    static const bool select_on = [] {
+        const char* v = strata::env_get("PROMPT_ATTN_SELECT");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!select_on) return false;
     if (s.n_head == 4 * s.n_head_kv)
         return sel::batch_gqa4(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     FlashAttnArgs a;
