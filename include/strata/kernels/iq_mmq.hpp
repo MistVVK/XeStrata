@@ -34,11 +34,21 @@ inline constexpr int kBih3Planes = 0x58530003;
 /// Internal gathered bih3 R1Q2 codes: a row's 128-value blocks of 64 bytes each (the block's 4K code bytes, its FP32
 /// scale at 56, K at 60), read as kBih3Planes' three planes (w_cols three times the values), decoded in the tile.
 inline constexpr int kBih3Code = 0x58530004;
+/// .strata's S_K rows (U6): kStrataSk + the S_K code (2 to 6, 8: S2_K .. S6_K, S8_K; quant/sk_codecs.hpp), a row's
+/// 256-value super-blocks as the file has them, read as int8 (2 q - (2^bits - 1), or S8_K's q) with half the
+/// sub-group's scale (S8_K: all of it).
+inline constexpr int kStrataSk = 0x58530100;
+/// The same codes for rows in pairs (Inkling-2-Mini's w2: K % 256 == 128): rows 2r and 2r + 1 one stream of 2 K values
+/// in 2 K / 256 super-blocks, row 2r + 1 from value K on; a pair's bytes are the rows' stride twice (iq_mmq_row_bytes).
+inline constexpr int kStrataSkPaired = 0x58530200;
+/// .strata's Q8_ROW rows: a row's K int8 values, then its FP32 scale (the file's matrix-wide scales moved beside
+/// their rows when loaded; the values as they are): the row's one scale as each block's.
+inline constexpr int kStrataQ8Row = 0x58530300;
 /// The type iq_mmq_grouped takes for the fixed-point products of ggml_type (the gate/up's IQ2_XXS, IQ2_XS, IQ3_XXS,
 /// IQ3_S and IQ2_S, the down's IQ4_NL), or 0 where it has none.
 int iq_mmq_fx(int ggml_type);
-/// The ggml types whose weights these products decode (the i-quants but IQ1_S, Q2_0, Q8_0, Q5_0, Q2_K to Q6_K), and
-/// the fixed-point forms (iq_mmq_fx).
+/// The ggml types whose weights these products decode (the i-quants but IQ1_S, Q2_0, Q8_0, Q5_0, Q2_K to Q6_K), the
+/// fixed-point forms (iq_mmq_fx) and .strata's rows (kStrataSk, kStrataSkPaired, kStrataQ8Row).
 bool iq_mmq_type_ok(int ggml_type);
 /// Bytes of a weight row of `cols` values in ggml_type (iq_mmq_type_ok).
 size_t iq_mmq_row_bytes(int ggml_type, int64_t cols);
@@ -75,6 +85,32 @@ sycl::event iq_mmq_grouped(sycl::queue& q, int ggml_type, const void* w, size_t 
                            int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
                            int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst,
                            const uint8_t* const* wtab = nullptr, size_t woff = 0, int64_t rows = 0);
+
+/// The last step of a gate/up product taken into its kernel (iq_mmq_grouped_swiglu): each row's h = silu(gate) * up
+/// (after the clamp, kernels::swiglu_clamp) rounded to the down product's int8 activations, the bytes that
+/// iq_mmq_grouped into FP32 rows, prefill::mmq::swiglu and iq_mmq_quantize(h, ..., sums, dup) write, with no FP32 rows
+/// in between.
+struct IqMmqSwiglu {
+    int8_t* x8 = nullptr;      ///< the down's activations for `rows` rows (iq_mmq_quantize's layout): oc int8 values a
+    float* xs = nullptr;       ///< row, then a scale a block of 32,
+    float* xu = nullptr;       ///< then with `sums` the scale times the block's int8 sum
+    int64_t oc = 0;            ///< int8 values a row (ff; with dup each block twice, 2 ff)
+    int rep = 1;               ///< each block written rep times (dup: 2)
+    bool sums = false;
+    int64_t ff = 0;            ///< h's values a row: the product's w_rows is 2 ff
+    bool interleaved = false;  ///< gate 2k and up 2k + 1 (the Strata pack), else gate k and up ff + k (GGUF)
+    int64_t h_row0 = 0;        ///< h's row: the product's output row (ids) less this
+    float lim = 0.0f;          ///< the clamp (kernels::expert_swiglu_limit; 0: none)
+    int act = 0;               ///< expert_act.hpp's kActSwiglu or kActSitu (the clamp is SwiGLU's)
+    int64_t split_up = 0;      ///< set by iq_mmq_grouped_swiglu: split rows' up row past the tile's gate rows (ff - 64)
+};
+/// iq_mmq_grouped with the SwiGLU and the rounding as its kernel's last step: false, and nothing launched, where the
+/// kernel does not take them (a fixed-point type, K in parts, the FP16 form, ff not a multiple of 64, the GPU's form
+/// without the local memory for the tile): the caller then runs the three steps.  XESTRATA_IQ_MMQ_FUSE=0: never.
+bool iq_mmq_grouped_swiglu(sycl::queue& q, int ggml_type, const void* w, size_t expert_bytes, int64_t w_rows,
+                           int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
+                           int64_t max_rows, const int32_t* ids, const uint8_t* const* wtab, size_t woff, int64_t rows,
+                           const IqMmqSwiglu& epi);
 
 /// iq_mmq_grouped's product on RDNA3's and RDNA4's WMMA in FP16 (iq_kernels.cpp): each weight block dequantized in
 /// local memory to the values iq_dequant_f16 writes, each activation value its int8 times its block's scale.  The

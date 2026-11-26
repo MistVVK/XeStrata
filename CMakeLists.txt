@@ -1580,8 +1580,8 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(mmvq_parity PRIVATE strata_kernels strata_kernels_cpu)
     add_test(NAME mmvq_parity COMMAND mmvq_parity)
     # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
-    # dp4a), against ggml's dequantizers on synthetic weights
-    add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
+    # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
+    add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp src/quant/sk_codecs.cpp)
     target_include_directories(iq_mmq_parity PRIVATE third_party/main/ggml)
     target_link_libraries(iq_mmq_parity PRIVATE strata_kernels strata_kernels_cpu)
     add_test(NAME iq_mmq_parity COMMAND iq_mmq_parity --selftest)

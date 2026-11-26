@@ -4,6 +4,7 @@
 // strata::kernels' int8 products (iq_mmq.hpp).
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/swiglu_clamp.hpp"
+#include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/canon_math.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/per_device.hpp"
@@ -90,6 +91,35 @@ void Context::run(const Product& p, void* stream) {
                             p.rows > 0 ? p.rows : p.total_rows);
 }
 
+bool Context::run_swiglu(const Product& gu, void* hq, int d_type, int64_t h_rows, int64_t h_row0, bool interleaved,
+                         void* stream, int act) {
+    if (gu.n <= 0 || gu.max_rows <= 0) return false;
+    const int64_t ff = gu.w_rows / 2, cols = kernels::iq_mmq_type_dup(gu.type) ? 2 * gu.w_cols : gu.w_cols;
+    const bool dup = kernels::iq_mmq_type_dup(d_type);
+    kernels::IqMmqSwiglu e;
+    e.oc = dup ? 2 * ff : ff;
+    e.rep = dup ? 2 : 1;
+    e.sums = kernels::iq_mmq_type_sums(d_type);
+    e.x8 = static_cast<int8_t*>(hq);
+    e.xs = reinterpret_cast<float*>(e.x8 + h_rows * e.oc);
+    e.xu = e.xs + h_rows * (e.oc / 32);
+    e.ff = ff;
+    e.interleaved = interleaved;
+    e.h_row0 = h_row0;
+    e.lim = kernels::expert_swiglu_limit();
+    e.act = act;
+    const bool took = kernels::iq_mmq_grouped_swiglu(Q(stream), gu.type, gu.w, gu.expert_bytes, gu.w_rows, cols, gu.n,
+                                                     gu.xq, gu.total_rows, gu.bounds, gu.max_rows, gu.ids, gu.wtab,
+                                                     gu.woff, gu.rows > 0 ? gu.rows : gu.total_rows, e);
+    static std::once_flag said;
+    if (took)
+        std::call_once(said, [] {
+            std::fprintf(stderr, "xestrata: the experts' gate/up products take the SwiGLU and the down's int8 rows in "
+                                 "their kernel (XESTRATA_IQ_MMQ_FUSE=0: three steps)\n");
+        });
+    return took;
+}
+
 void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,
                    void* gu_dst, void* d_dst, void* stream) {
     sycl::queue& q = Q(stream);
@@ -158,13 +188,17 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
     return true;
 }
 
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon) {
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon, int act) {
     if (rows <= 0) return;
     const float lim = kernels::expert_swiglu_limit();   // GLM-5.3-Flash's clamp (0: none)
     Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0], r = i / n_ff, k = i % n_ff;
         const float* row = gu + r * 2 * n_ff;
         float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
+        if (act == kernels::kActSitu) {
+            h[i] = kernels::situ(g, u);
+            return;
+        }
         kernels::swiglu_clamp(g, u, lim);
         h[i] = canon ? kernels::canon::silu_mul(g, u) : g / (1.0f + sycl::exp(-g)) * u;
     });

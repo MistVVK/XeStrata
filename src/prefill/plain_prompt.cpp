@@ -795,10 +795,13 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             pg.mmq.run(gu, cs);
             gu.type = up_type; gu.xq = up_xq2 ? P.xq2 : P.xq; gu.dst = P.gu + FF; gu.woff = f.up_off;
         }
-        pg.mmq.run(gu, cs);
-        prefill::mmq::swiglu(P.gu + (int64_t) r0 * 2 * FF, P.hh + (int64_t) r0 * FF, nr, FF,
-                             /*interleaved=*/false, cs);
-        prefill::mmq::quantize(P.hh + (int64_t) r0 * FF, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
+        // the SwiGLU and the down's int8 rows in the gate/up kernel where it takes them (not gate and up apart)
+        if (k::cpu::native_mixed_gu(f) || !pg.mmq.run_swiglu(gu, P.hq, f.d_type, nr, r0, /*interleaved=*/false, cs)) {
+            pg.mmq.run(gu, cs);
+            prefill::mmq::swiglu(P.gu + (int64_t) r0 * 2 * FF, P.hh + (int64_t) r0 * FF, nr, FF,
+                                 /*interleaved=*/false, cs);
+            prefill::mmq::quantize(P.hh + (int64_t) r0 * FF, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
+        }
         prefill::mmq::Product dn;
         dn.type = f.d_type; dn.w_rows = N; dn.w_cols = FF; dn.n = G; dn.xq = P.hq;
         dn.bounds = P.rbounds + g0 + gi; dn.ids = P.entry + r0; dn.total_rows = nr; dn.max_rows = mr;
