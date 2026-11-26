@@ -385,7 +385,7 @@ tools/package/build.sh fedora45 cuda13.5
   コンテナの中でビルドの道具とディストリビューションの ROCm を入れ、intel/llvm（`tools/intel_llvm_build.py`、HIP のターゲット付き、cuda の版では CUDA のターゲットも）、
   画像のエンコーダー（CPU）とエンジン（GPU の読み手も一緒）をビルドし、CPack でパッケージにします（`tools/package/container.sh`、`cmake/packaging.cmake`）。
   コンテナは終わると消えます。intel/llvm を毎回ビルドするので時間がかかります。
-  ビルドの間には、コンパイラのキャッシュ（ccache、`build/pkg-ccache/<distro>/`、上限は `XESTRATA_CCACHE_MAX`、既定 30G）を残し、
+  ビルドの間には、コンパイラのキャッシュ（ccache、`build/pkg-ccache/<distro>/`、上限は `XESTRATA_CCACHE_MAX`、既定 40G）を残し、
   同じディストリビューションの 2 つ目からは intel/llvm とエンジンのほとんどをそこから取ります。
   `build/pkg-cache/<distro>/` には、apt と dnf が取ったパッケージと、できあがった intel/llvm も残します（版・パッチ・ベースのイメージ・CUDA と ROCm の版が同じ間だけ使います）。
   `XESTRATA_PKG_CLEAN=1` を付けると後の 2 つを使わず、ビルドの道具を取り直して intel/llvm も作り直します（リリースのビルドはこれです）。
