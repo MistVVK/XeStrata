@@ -405,11 +405,43 @@ if(STRATA_ENABLE_XE)
   # the kernels' code again: a contrib-llvm build with the tests spent most of its 15 minutes there, and a change to
   # one kernel file linked them all again.  The parts' images are separate (no SYCL_EXTERNAL, device_global or
   # specialization constant crosses them); a kernel two parts instantiate is in both, which the runtime takes.
-  # The compiler is let run the targets side by side (a contrib package's strata took 10-15 minutes one at a time).
+  # One -fsycl-link runs its targets one after another (each its own chain of llvm-link, sycl-post-link and the
+  # backend; only a target's images run side by side): a contrib package's strata_kernels took 2,194 s for its 18
+  # targets, NVIDIA's 126-158 s each, AMD's 102-131 s, SPIR-V's 12 s (28 threads, fedora45 cuda13.5, 2026-11-27).  So
+  # with several targets each is linked on its own (sycl-device/<target>.<sycl target>.o), the links side by side in
+  # the job pool strata_device_link; the runtime picks a device's image among all those the program registered, as
+  # it did within one link's.
   cmake_host_system_information(RESULT _strata_link_jobs QUERY NUMBER_OF_LOGICAL_CORES)
-  set(_strata_sycl_device_link -fsycl ${_strata_sycl_targets} -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
-      -fsycl-max-parallel-link-jobs=${_strata_link_jobs} ${_strata_spirv_translator}
-      --spirv-ext=+SPV_KHR_integer_dot_product)
+  set(_strata_sycl_device_link -fsycl -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+  set(_strata_spirv_link ${_strata_spirv_translator} --spirv-ext=+SPV_KHR_integer_dot_product)
+  set(_strata_device_split "")
+  if(_strata_sycl_targets)
+    string(REPLACE "," ";" _strata_device_split "${_strata_sycl_list}")
+  endif()
+  list(LENGTH _strata_device_split _strata_device_n)
+  if(_strata_device_n GREATER 1)
+    # Links at once: one per 5 threads, each with 5 of them for its images, and no more than one per 8 GiB of memory
+    # or one per target.  The links are CPU-bound side by side: strata_kernels' 18 on a 28-thread host (123 GiB,
+    # 2026-11-27) took 1,105 s with 6 at once and 5 jobs each (12.6 GiB at the peak), 1,114 s with 9 and 3, 1,121 s
+    # with 18 and 2 (22.9 GiB), 1,244 s with 15 and 2 (the last ones waited for a place, then ran on 2 threads),
+    # against 2,194 s in one link.
+    cmake_host_system_information(RESULT _strata_mem QUERY TOTAL_PHYSICAL_MEMORY)
+    math(EXPR _strata_link_pool "(${_strata_link_jobs} + 4) / 5")
+    math(EXPR _strata_mem_pool "${_strata_mem} / 8192")
+    if(_strata_link_pool GREATER _strata_mem_pool)
+      set(_strata_link_pool ${_strata_mem_pool})
+    endif()
+    if(_strata_link_pool LESS 1)
+      set(_strata_link_pool 1)
+    elseif(_strata_link_pool GREATER _strata_device_n)
+      set(_strata_link_pool ${_strata_device_n})
+    endif()
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS strata_device_link=${_strata_link_pool})
+    math(EXPR _strata_link_jobs "(${_strata_link_jobs} + ${_strata_link_pool} - 1) / ${_strata_link_pool}")
+  else()
+    list(APPEND _strata_sycl_device_link ${_strata_sycl_targets})
+  endif()
+  list(APPEND _strata_sycl_device_link -fsycl-max-parallel-link-jobs=${_strata_link_jobs})
   if(CMAKE_CXX_COMPILER_TARGET)
     list(APPEND _strata_sycl_device_link --target=${CMAKE_CXX_COMPILER_TARGET})
   endif()
@@ -2316,11 +2348,29 @@ if(STRATA_ENABLE_XE)
       if(NOT WIN32 AND type MATCHES "^(SHARED|MODULE)_LIBRARY$")
         set(pic -fPIC)
       endif()
-      add_custom_command(OUTPUT ${out}
-        COMMAND ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} ${pic} -fsycl-link "$<TARGET_OBJECTS:${tgt}>"
-                -o ${out}
-        DEPENDS "$<TARGET_OBJECTS:${tgt}>"
-        COMMENT "SYCL device code of ${tgt}" COMMAND_EXPAND_LISTS VERBATIM)
+      if(_strata_device_n GREATER 1)
+        set(outs "")
+        foreach(sycl_target IN LISTS _strata_device_split)
+          set(one ${CMAKE_BINARY_DIR}/sycl-device/${tgt}.${sycl_target}${CMAKE_CXX_OUTPUT_EXTENSION})
+          set(spirv "")
+          if(sycl_target STREQUAL "spir64")
+            set(spirv ${_strata_spirv_link})
+          endif()
+          add_custom_command(OUTPUT ${one}
+            COMMAND ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} -fsycl-targets=${sycl_target} ${_strata_sycl_opts}
+                    ${spirv} ${pic} -fsycl-link "$<TARGET_OBJECTS:${tgt}>" -o ${one}
+            DEPENDS "$<TARGET_OBJECTS:${tgt}>" JOB_POOL strata_device_link
+            COMMENT "SYCL device code of ${tgt} for ${sycl_target}" COMMAND_EXPAND_LISTS VERBATIM)
+          list(APPEND outs ${one})
+        endforeach()
+        set(out ${outs})
+      else()
+        add_custom_command(OUTPUT ${out}
+          COMMAND ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} ${_strata_spirv_link} ${pic} -fsycl-link
+                  "$<TARGET_OBJECTS:${tgt}>" -o ${out}
+          DEPENDS "$<TARGET_OBJECTS:${tgt}>"
+          COMMENT "SYCL device code of ${tgt}" COMMAND_EXPAND_LISTS VERBATIM)
+      endif()
       add_custom_target(${tgt}_sycl_device DEPENDS ${out} COMMENT "SYCL device code of ${tgt}")
       if(type STREQUAL "STATIC_LIBRARY")
         target_link_libraries(${tgt} INTERFACE ${out})
