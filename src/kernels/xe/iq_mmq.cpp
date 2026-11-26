@@ -624,18 +624,25 @@ template<> struct Dec<kNativeQ8Rows> {   // Q8_0 split by row (native_mmvq.hpp):
 template<int C> struct DecSk {
     static constexpr int QK = 256;
     static constexpr int BSZ = C == 2 ? 70 : C == 3 ? 102 : C == 4 ? 134 : C == 5 ? 166 : C == 6 ? 198 : 262;
-    static int q(const uint8_t* pl, int j) {   // code j of the super-block's payload
-        if constexpr (C == 2 || C == 3) {
-            int v = (pl[j >> 2] >> ((j & 3) * 2)) & 3;
-            if constexpr (C == 3) v |= ((pl[64 + (j >> 3)] >> (j & 7)) & 1) << 2;
-            return 2 * v - (C == 2 ? 3 : 7);
-        } else if constexpr (C == 8) {
-            return (int8_t) pl[j];
+    // the four bytes of value pairs' bits spread one to a byte: 2 bits of b (S2's) or 4 of x (S4's) at a time
+    static uint32_t spread2(uint32_t b) { return (b & 3u) | (b >> 2 & 3u) << 8 | (b >> 4 & 3u) << 16 | (b >> 6 & 3u) << 24; }
+    static uint32_t spread4(uint32_t x) { return (x & 15u) | (x >> 4 & 15u) << 8 | (x >> 8 & 15u) << 16 | (x >> 12 & 15u) << 24; }
+    static uint32_t spread1(uint32_t h) { return (h & 1u) | (h & 2u) << 7 | (h & 4u) << 14 | (h & 8u) << 21; }
+    // word w (values 4w .. 4w + 3) of the block of 32 from value j0 of the payload pl: the codes q, then 2 q - (2^bits - 1)
+    // a byte each (no byte's 2 q reaches 128: the borrowless subtraction)
+    static uint32_t word(const uint8_t* pl, int j0, int w) {
+        const int j = j0 + 4 * w;
+        if constexpr (C == 8) {
+            return (uint32_t) pl[j] | (uint32_t) pl[j + 1] << 8 | (uint32_t) pl[j + 2] << 16 | (uint32_t) pl[j + 3] << 24;
         } else {
-            int v = (pl[j >> 1] >> ((j & 1) * 4)) & 15;
-            if constexpr (C == 5) v |= ((pl[128 + (j >> 3)] >> (j & 7)) & 1) << 4;
-            if constexpr (C == 6) v |= ((pl[128 + (j >> 2)] >> ((j & 3) * 2)) & 3) << 4;
-            return 2 * v - (C == 4 ? 15 : C == 5 ? 31 : 63);
+            uint32_t v;
+            if constexpr (C == 2 || C == 3) v = spread2(pl[j >> 2]);
+            else v = spread4((uint32_t) pl[j >> 1] | (uint32_t) pl[(j >> 1) + 1] << 8);
+            if constexpr (C == 3) v |= spread1(pl[64 + (j >> 3)] >> (j & 4) & 15u) << 2;
+            if constexpr (C == 5) v |= spread1(pl[128 + (j >> 3)] >> (j & 4) & 15u) << 4;
+            if constexpr (C == 6) v |= spread2(pl[128 + (j >> 2)]) << 4;
+            constexpr uint32_t half = C == 2 ? 3u : C == 3 ? 7u : C == 4 ? 15u : C == 5 ? 31u : 63u;
+            return (((v << 1) | 0x80808080u) - half * 0x01010101u) ^ 0x80808080u;
         }
     }
     // the 32 values from value v0 (a multiple of 32) of the stream at s
@@ -645,11 +652,7 @@ template<int C> struct DecSk {
         const float u = (float) blk[2 + g];
         const float eff = (float) *reinterpret_cast<const sycl::half*>(blk) * (u / 255.0f);
         Sub r;
-        for (int w = 0; w < 8; ++w) {
-            uint32_t x = 0;
-            for (int b = 0; b < 4; ++b) x |= (uint32_t) (uint8_t) q(blk + 6, j0 + 4 * w + b) << (8 * b);
-            r.v[w] = x;
-        }
+        for (int w = 0; w < 8; ++w) r.v[w] = word(blk + 6, j0, w);
         r.s0 = r.s1 = C == 8 ? eff : eff * 0.5f;
         return r;
     }
