@@ -132,6 +132,9 @@ HF_REVISIONS = {
     "tamanekokoro/Inkling-2-Mini-QSA-Indexer": "389228e3d8c78fda6455f023939d11d29e48555e",          # 2026-11-23
     # 2026-11-24: Unsloth's GGUF of Inkling-2-Mini (its Mainline_Support folder), the engine's .gguf path beside .strata
     "unsloth/Inkling-2-Mini-GGUF": "ea0c79b2ecd73669e774c8519b79bfabfddbc027",                      # 2026-11-21
+    # 2026-11-26: SC117's abliterated Inkling-2-Mini (.strata v1.1 transplanted from strata-engine's packs)
+    "SC117/Inkling-2-Mini-abliterated-Strata": "ae324ac3676b97a3f67b475ffc2534c7521ff7c4",        # 2026-11-22
+    "SC117/Inkling-2-Mini-abliterated-FIT-GGUF": "12b8f12608d061f7dea2af897053a65f04a39ef3",    # 2026-11-22
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": "0a41c68809d375475f954be12ba7c40efa56c2a9",  # 2026-10-26
     "AtomicChat/Qwen3.8-Flash-Next-GGUF": "f5b0b790eebb89033c48091c26abf74c1b385940",               # 2026-11-03
     "hiru2005/Sync-XS": "7caf39170ffd473ec37ffc15e853ba9b79f55648",
@@ -216,6 +219,16 @@ MODEL_TERMS: dict[str, dict] = {
         "texts": [],
     },
     "unsloth/Inkling-2-Mini-GGUF": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [],
+    },
+    "SC117/Inkling-2-Mini-abliterated-Strata": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [],
+    },
+    "SC117/Inkling-2-Mini-abliterated-FIT-GGUF": {
         "license": "Apache-2.0",
         "card": "apache-2.0",
         "texts": [],
@@ -1577,6 +1590,77 @@ def inkling_models(qsa: bool) -> dict:
 INKLING_ABOUT = {"SQ-20": "NVFP4 and MXFP8 experts as published, the largest",
                  "SQ-15": "4- and 5-bit experts, the middle", "SQ-10": "2- and 3-bit experts, the smallest",
                  "UD-Q4_K_XL": "Unsloth's GGUF: NVFP4 and Q8_0 experts, no DSpark drafter"}
+# SC117's abliterated copy of Inkling-2-Mini: the refusal direction removed from the attention output projections of
+# layers 4..23 (20 tensors), every other weight - all 3,072 experts, the DSpark drafter, the routers and norms -
+# byte-identical to strata-engine's packs.  The .strata v1.1 files are strata-engine's SQ-20 / SQ-15 / SQ-10 with those
+# 20 tensors transplanted and the Section 1 digest recomputed, so the engine reads them on the same .strata path and
+# they take the same VRAM (INKLING_CARD_GB).  The tokenizer and chat template are strata-engine's, byte for byte (the
+# same SHA-256, INKLING_SIDE).  As inkling / inkling-qsa, the +QSA family is the same files with tamanekokoro's indexer
+# beside them (INKLING_QSA_SIDE); the abliterated .strata + QSA is the rung the first install offers (FIRST_CHOICE, the
+# user's decision of 2026-11-26).  Sizes and SHA-256 are the Hub's LFS pointers at the revision pinned in HF_REVISIONS
+# (2026-11-26), also in SHA256SUMS.txt.
+_INKLING_ABLIT = "SC117/Inkling-2-Mini-abliterated-Strata"
+INKLING_ABLIT_FILES = {
+    "Inkling-2-Mini-SQ-20-abliterated.strata":
+        (19346685952, "4633e0420168ebf0913b6d834397c297e330885bcd45f1501462ed350c50a0a2"),
+    "Inkling-2-Mini-SQ-15-abliterated.strata":
+        (14348316672, "b52a4827f9fef6a1bb2fc58bf55a2eff376646a6382447020ed54bf0d047925d"),
+    "Inkling-2-Mini-SQ-10-abliterated.strata":
+        (10471526400, "876a4586eeff14a6d0bfbb567109a02abe2207c6e9659ff2592073bfe6790fac"),
+}
+INKLING_ABLIT_SIZES = ("SQ-20", "SQ-15", "SQ-10")
+
+
+def inkling_ablit_models(qsa: bool) -> dict:
+    """SC117's abliterated Inkling-2-Mini .strata sizes: the file, strata-engine's tokenizer and template, and with
+    `qsa` tamanekokoro's indexer beside them (the same one inkling-qsa uses)"""
+    side = INKLING_SIDE + [INKLING_QSA_SIDE] if qsa else INKLING_SIDE
+    out = {}
+    for m in INKLING_ABLIT_SIZES:
+        f = f"Inkling-2-Mini-{m}-abliterated.strata"
+        out[m] = {"repo": _INKLING_ABLIT, "file": f, "size": INKLING_ABLIT_FILES[f][0],
+                  "sha256": INKLING_ABLIT_FILES[f][1],
+                  "parts": [{"path": f, "size": INKLING_ABLIT_FILES[f][0], "sha256": INKLING_ABLIT_FILES[f][1]},
+                            *({"repo": r, "path": p, "size": n, "sha256": h} for r, p, n, h in side)],
+                  "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
+    return out
+
+
+# SC117's abliterated Inkling-2-Mini as FIT GGUFs (the llama.cpp master layout, fused gate_up experts): BALANCED
+# (IQ2_XXS), QUALITY (IQ3_XXS) and REFERENCE (IQ3_S), each a per-tensor type mix made with FIT-GGUF on llama.cpp
+# b523f5b2, no DSpark drafter in the file.  The engine's .gguf path (src/inkling2/ink_gguf_loader.h) reads them, but
+# requantizes every i-quant expert to Q8_0 and the dense weights to BF16, so EVERY tier takes the same device memory
+# whatever its file size: FIT-BALANCED measured 28.75 GiB at 32K on the Arc Pro B70 (24.21 GiB of Q8_0 experts,
+# 2026-11-27), so card_gb is that plus the ~3 GiB left free, as INKLING_CARD_GB.  A small file is NOT a small VRAM
+# load here (unlike llama.cpp, which reads the i-quants as they are).  The tokenizer and template are strata-engine's
+# (INKLING_SIDE, byte-identical); the +QSA family adds tamanekokoro's indexer beside them, as inkling-ablit-qsa does.
+_INKLING_ABLIT_GGUF = "SC117/Inkling-2-Mini-abliterated-FIT-GGUF"
+INKLING_ABLIT_GGUF_FILES = {
+    "FIT-BALANCED": ("Inkling-2-Mini-abliterated-FIT-BALANCED-9G-IQ2_XXS.gguf", 9787253088,
+                     "120dc685200961df9e5a626755322059a1f4be129023e046a7fd65b4b68e9bb9"),
+    "FIT-QUALITY": ("Inkling-2-Mini-abliterated-FIT-QUALITY-11G-IQ3_XXS.gguf", 11519243616,
+                    "24e91bf18e867b03e02b009b5ce3d13207524fbceba98d6fe8146ea0c2f55f3e"),
+    "FIT-REFERENCE": ("Inkling-2-Mini-abliterated-FIT-REFERENCE-13G-IQ3_S.gguf", 13696206432,
+                      "5e6fbb4c9340d7e284655dc80b5d0ffaf392a80c3231fc03655bb3b0e6c088b8"),
+}
+INKLING_ABLIT_GGUF_CARD_GB = 31.8
+INKLING_ABLIT_GGUF_ABOUT = {"FIT-BALANCED": "IQ2_XXS experts, the smallest file (9.1 GiB)",
+                            "FIT-QUALITY": "IQ3_XXS experts, the middle (10.7 GiB)",
+                            "FIT-REFERENCE": "IQ3_S experts, near-lossless (12.8 GiB)"}
+
+
+def inkling_ablit_gguf_models(qsa: bool) -> dict:
+    """SC117's abliterated FIT GGUF sizes: the file, strata-engine's tokenizer and template, and with `qsa` the indexer.
+    Chosen by hand (by_hand), as the plain entry's UD-Q4_K_XL GGUF is"""
+    side = INKLING_SIDE + [INKLING_QSA_SIDE] if qsa else INKLING_SIDE
+    out = {}
+    for m, (f, n, h) in INKLING_ABLIT_GGUF_FILES.items():
+        out[m] = {"repo": _INKLING_ABLIT_GGUF, "file": f, "size": n, "sha256": h, "quantizer": "fit", "by_hand": True,
+                  "parts": [{"path": f, "size": n, "sha256": h},
+                            *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
+                  "about": INKLING_ABLIT_GGUF_ABOUT[m], "card_gb": INKLING_ABLIT_GGUF_CARD_GB}
+    return out
+
 
 PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
     # Inkling-2-Mini: the text model, on the engine's .strata path (src/inkling2): 1..64 slots and DSpark drafts
@@ -1596,6 +1680,51 @@ PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
                     "tag": "inkling-qsa-", "files_tag": "inkling-", "name": "inkling-2-mini-qsa",
                     "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
                     "vision": False, "mmproj": None, "models": inkling_models(True), "license": "Apache-2.0"},
+    # SC117's abliterated copy: the same .strata sizes with the refusals removed (the attention output projections of
+    # layers 4..23); a choice by hand
+    "inkling-ablit": {"title": "Inkling-2-Mini (abliterated)",
+                      "by": "Thinking Machines (Apache-2.0), abliterated by SC117; .strata files after strata-engine's",
+                      "about": "Inkling-2-Mini with its refusals removed (abliteration): far fewer refusals, and its "
+                               "safety filtering is reduced, so check what it writes; text only",
+                      "tag": "inkling-ablit-", "name": "inkling-2-mini-abliterated",
+                      "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
+                      "vision": False, "mmproj": None, "models": inkling_ablit_models(False), "license": "Apache-2.0"},
+    # the same abliterated .strata files with the QSA indexer on (as inkling-qsa is to inkling): the rung the first
+    # install offers (FIRST_CHOICE, the user's decision of 2026-11-26)
+    "inkling-ablit-qsa": {"title": "Inkling-2-Mini (abliterated, QSA)",
+                          "by": "Thinking Machines (Apache-2.0), abliterated by SC117; .strata files after "
+                          "strata-engine's; QSA indexer by tamanekokoro (MIT)",
+                          "about": "SC117's abliterated Inkling-2-Mini with a block-sparse QSA indexer: faster on long "
+                                   "chats, though it may miss details far back; far fewer refusals, so check what it "
+                                   "writes; text only",
+                          "tag": "inkling-ablit-qsa-", "files_tag": "inkling-ablit-",
+                          "name": "inkling-2-mini-abliterated-qsa",
+                          "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
+                          "vision": False, "mmproj": None, "models": inkling_ablit_models(True),
+                          "license": "Apache-2.0"},
+    # SC117's abliterated FIT GGUFs (the llama.cpp layout): the engine requantizes their experts to Q8_0, so every tier
+    # takes ~32 GiB of VRAM whatever its file size; a choice by hand
+    "inkling-ablit-gguf": {"title": "Inkling-2-Mini (abliterated, FIT GGUF)",
+                           "by": "Thinking Machines (Apache-2.0), abliterated by SC117; FIT GGUFs by SC117",
+                           "about": "SC117's abliterated Inkling-2-Mini as FIT GGUFs: the engine reads their i-quant "
+                                    "experts as Q8_0, so every tier needs a ~32 GiB card whatever its file size; far "
+                                    "fewer refusals, so check what it writes; text only",
+                           "tag": "inkling-ablit-gguf-", "name": "inkling-2-mini-abliterated-gguf",
+                           "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
+                           "vision": False, "mmproj": None, "models": inkling_ablit_gguf_models(False),
+                           "license": "Apache-2.0"},
+    # the same FIT GGUFs with the QSA indexer beside them (as inkling-ablit-qsa is to inkling-ablit)
+    "inkling-ablit-gguf-qsa": {"title": "Inkling-2-Mini (abliterated, FIT GGUF, QSA)",
+                               "by": "Thinking Machines (Apache-2.0), abliterated by SC117; FIT GGUFs by SC117; QSA "
+                               "indexer by tamanekokoro (MIT)",
+                               "about": "SC117's abliterated FIT GGUFs with a QSA indexer: the engine reads their "
+                                        "experts as Q8_0 (~32 GiB card whatever the file size); faster on long chats, "
+                                        "though it may miss details far back; far fewer refusals; text only",
+                               "tag": "inkling-ablit-gguf-qsa-", "files_tag": "inkling-ablit-gguf-",
+                               "name": "inkling-2-mini-abliterated-gguf-qsa",
+                               "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True,
+                               "kv_bytes": 8192, "vision": False, "mmproj": None,
+                               "models": inkling_ablit_gguf_models(True), "license": "Apache-2.0"},
     "ornith": {"title": "Ornith-1.5-35B-A3B", "by": "Ornith AI (MIT)",
                "about": "35B, 3B active; a Qwen3.5 MoE that reads images: Q4_K_M to BF16, and community GSQ-RCO 3 "
                         "and 3.5 bits",
@@ -1847,6 +1976,7 @@ QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
               "hauhaucs": "GGUFs by HauhauCS", "inkling-sq": "SQ files by strata-engine",
               "inkling-qsa": "SQ files by strata-engine, with a QSA indexer",
+              "fit": "FIT GGUFs by SC117", "fit-qsa": "FIT GGUFs by SC117, with a QSA indexer",
               "qsa": "SenseNova QSA indexers",
               "own": "your own files"}
 TIERS = {  # family: (model, version, quantization), in the order each level lists them
@@ -1875,6 +2005,10 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "qwen35-0.8b": ("qwen3.5-0.8b", "original", "unsloth"),
     "inkling": ("inkling2-mini", "original", "inkling-sq"),
     "inkling-qsa": ("inkling2-mini", "original", "inkling-qsa"),
+    "inkling-ablit": ("inkling2-mini", "sc117", "inkling-sq"),
+    "inkling-ablit-qsa": ("inkling2-mini", "sc117", "inkling-qsa"),
+    "inkling-ablit-gguf": ("inkling2-mini", "sc117", "fit"),
+    "inkling-ablit-gguf-qsa": ("inkling2-mini", "sc117", "fit-qsa"),
     "sensenova-loop-qsa": ("sensenova-loop-9b", "original", "qsa"),
 }
 # a model's line in setup's first question where its original family's "about" does not say what the model is
@@ -1888,10 +2022,11 @@ SIGNAL2_PEAK_RAM_GB = 64.4
 # the size's experts must be in the GPUs' cache, gpu_holds_most).  Swift 1.5's SC117 copy, IQ3_S where it runs with
 # most of its experts on the GPUs, else IQ3_XXS so (VRAM about 31.2 and 27.5 GB: a 32 GB card); else Signal-2 where
 # the RAM holds its peak (74.4 GiB: a 64 GB PC, 62.7 as ram_gb reads it, does not; a 96 GB one does); else Sync (XS,
-# S or M); else SenseNova-Loop-9B (QSA); else Qwen3.5-2B (LAST_CHOICE), offered when nothing else runs.  A family that
-# is not in FAMILIES is passed over.
+# S or M); else Inkling-2-Mini (SC117's abliterated .strata with the QSA indexer, the user's decision of 2026-11-26
+# replacing the plain QSA entry); else SenseNova-Loop-9B (QSA); else Qwen3.5-2B (LAST_CHOICE), offered when nothing
+# else runs.  A family that is not in FAMILIES is passed over.
 FIRST_CHOICE = (("sc117-swift", ("IQ3_S", "IQ3_XXS"), None, True), ("signal2", None, SIGNAL2_PEAK_RAM_GB, False),
-                ("sync", None, None, False), ("inkling-qsa", None, None, False),
+                ("sync", None, None, False), ("inkling-ablit-qsa", None, None, False),
                 ("sensenova-loop-qsa", None, None, False),
                 ("qwen35-2b", None, None, False))
 LAST_CHOICE = "qwen35-2b"
