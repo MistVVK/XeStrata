@@ -641,8 +641,9 @@ template<int C> struct DecSk {
     // the 32 values from value v0 (a multiple of 32) of the stream at s
     static Sub at_value(const uint8_t* s, int64_t v0) {
         const uint8_t* blk = s + (size_t) (v0 / 256) * BSZ;
-        const int j0 = (int) (v0 % 256);
-        const float eff = (float) *reinterpret_cast<const sycl::half*>(blk) * ((float) blk[2 + j0 / 64] / 255.0f);
+        const int j0 = (int) (v0 % 256), g = j0 / 64;   // the value, its sub-group
+        const float u = (float) blk[2 + g];
+        const float eff = (float) *reinterpret_cast<const sycl::half*>(blk) * (u / 255.0f);
         Sub r;
         for (int w = 0; w < 8; ++w) {
             uint32_t x = 0;
@@ -662,7 +663,7 @@ template<> struct Dec<kStrataSk + 6> : DecSk<6> {};
 template<> struct Dec<kStrataSk + 8> : DecSk<8> {};
 // Rows in pairs: row_bytes is a pair's bytes (row_bytes(cols)); at() gives row 2p + h as the pair's start with h in
 // the address's lowest bit (a super-block's bytes are even, so the pairs' starts are), get() the values from h K on
-template<int C> struct DecSkPaired : DecSk<C> {
+template<int C> struct DecSkPaired {
     static size_t row_bytes(int64_t cols) { return (size_t) (2 * cols / 256) * DecSk<C>::BSZ; }
     static const uint8_t* at(const uint8_t* w, int64_t r, size_t rb) { return w + (size_t) (r >> 1) * rb + (r & 1); }
     static Sub get(const uint8_t* row, int sb, size_t rb) {
@@ -683,8 +684,7 @@ template<> struct Dec<kStrataQ8Row> {
     static Sub get(const uint8_t* row, int sb, size_t rb) {
         const uint8_t* qs = row + (size_t) sb * 32;
         Sub r;
-        for (int j = 0; j < 8; ++j) r.v[j] = (uint32_t) qs[4 * j] | (uint32_t) qs[4 * j + 1] << 8 |
-                                            (uint32_t) qs[4 * j + 2] << 16 | (uint32_t) qs[4 * j + 3] << 24;
+        for (int j = 0; j < 8; ++j) r.v[j] = (uint32_t) get_int_b4(qs, j);   // the row's start and its 32s: 4-aligned
         r.s0 = r.s1 = *reinterpret_cast<const float*>(row + rb - 4);
         return r;
     }
@@ -1407,13 +1407,9 @@ struct Kernel {
             intel_reg_body(it, ks);
         } else if constexpr (IS != 0) {
             intel_body(it, ks);
-        } else if constexpr (IS == 0 && (NSGM > 2 || EP) && STRATA_IQ_MMQ_INTEL) {
-            // in Intel's device image, the joint_matrix bodies of the 128-row tile (WMMA's alone) and of the last step
-            // (declined on Intel's XMX): never launched, left out (the A380's IGC 2.28.4 failed to build the image
-            // with them)
-            (void) it;
-            (void) ks;
-        } else if constexpr (!built<TY>()) {
+        } else if constexpr (!built<TY>() || (IS == 0 && (NSGM > 2 || EP) && STRATA_IQ_MMQ_INTEL)) {
+            // (in Intel's device image, the joint_matrix bodies of the 128-row tile, WMMA's alone, and of the last
+            // step, declined on Intel's XMX: never launched, left out)
             (void) it;
             (void) ks;
         } else {
