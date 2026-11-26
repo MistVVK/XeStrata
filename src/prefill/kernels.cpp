@@ -913,10 +913,13 @@ struct Gdn {
     static bool chunked(sycl::queue& q, int64_t T, bool with_out, Seq&& seq, Norm&& launch_norm, const float* state,
                         const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
                         float eps, bool silu) {
-        // Opt-in for now (2026-11-14): the FP16-operand scan's state error (~5e-4) is over the contract's 1e-4
-        // floor (gdn_chunk_parity on the B70 and the RX 9060 XT; GDN_CONTRACT.md's tiers keep the floor for the mixed
-        // precision too).  The token-by-token kernels keep the default until GDN settles the state update's precision.
-        static const int mode = [] { const int m = strata::env_auto("GDN_CHUNKED"); return m < 0 ? 0 : m; }();
+        // Timed a device (2026-11-26): the state's products on FP16 hi/lo pairs keep it within the contract's 1e-4
+        // floor (gdn_chunk_parity), so the faster of the two runs: the first call of 512 tokens or more times both and
+        // keeps the scan from the length where it wins by 3%.  The RX 9060 XT's scan (accumulators into B tiles in
+        // registers) ran a 32K prompt's recurrence in 866 ms against the token-by-token kernel's 1,464; the B70's and
+        // the RTX 4070's ran it slower (3,010 against 1,402 ms, 1,441 against 976: QSAGDN-STAGEA).
+        // STRATA_GDN_CHUNKED=0: token by token; =1: the scan from 64 tokens, untimed
+        static const int mode = [] { const int m = strata::env_auto("GDN_CHUNKED"); return m < 0 ? 2 : m; }();
         if (mode == 0 || T < 64) return false;
         ChunkPick& cp = chunk_pick(q);
         if (!cp.decided && mode == 1) {
