@@ -52,6 +52,22 @@ set(_pkg_engine_abs ${CMAKE_INSTALL_FULL_LIBDIR}/xestrata/engine)
 # ---- the engine
 set_target_properties(strata strata-image strata-vision PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
 install(TARGETS strata strata-image strata-vision RUNTIME DESTINATION ${_pkg_engine})
+# The bundler adds a .tgtsym section to each program's device images: the kernel names of every target, for
+# clang-offload-deps.  Nothing reads it at run time - the SYCL runtime finds a kernel through the wrapper's descriptor
+# - or in the package (tools/package/check_device_code.py extracts the images through .tgtimg): it is 98,032,640 B of
+# the three programs together, and the installed ones do not carry it (the size audit's D: .tgtsym tidy).
+if(NOT CMAKE_OBJCOPY)
+  message(FATAL_ERROR "STRATA_PACKAGE: no objcopy (CMAKE_OBJCOPY) to remove the programs' .tgtsym")
+endif()
+foreach(program strata strata-image strata-vision)
+  install(CODE "
+    execute_process(COMMAND \"${CMAKE_OBJCOPY}\" --remove-section=.tgtsym
+                    \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_pkg_engine}/$<TARGET_FILE_NAME:${program}>\"
+                    RESULT_VARIABLE _tgtsym_result)
+    if(NOT _tgtsym_result EQUAL 0)
+      message(FATAL_ERROR \"objcopy could not remove .tgtsym from $<TARGET_FILE_NAME:${program}>\")
+    endif()")
+endforeach()
 # the SYCL runtime the engine was built with: what libsycl loads for Level Zero and HIP (and CUDA in the contrib mode).
 # (tools/intel_llvm_build.py builds no libsycl-jit: libsycl opens it only to compile kernels from source.)
 get_filename_component(_pkg_sycl_lib "${CMAKE_CXX_COMPILER}" DIRECTORY)
