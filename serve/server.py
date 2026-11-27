@@ -5551,18 +5551,69 @@ class Service:
         except Exception as e:  # noqa: BLE001 - the log must not fail a request
             rec["prompts"].append({"tokens": len(ids), "error": f"{type(e).__name__}: {e}"})
 
+    @staticmethod
+    def image_request_row(r: dict, detail: bool = False) -> dict:
+        """One ended image job (serve/images.py ImageGen.end) as the API monitor's request row: its own model, id and
+        endpoint beside the text requests', its state in their words.  The image bytes are not kept; the prompt and
+        the stage timings are (detail)."""
+        state = {"stop": "completed", "cancel": "cancelled"}.get(r.get("finish") or "", "error")
+        row = {"kind": "image", "id": r.get("id"), "model": r.get("model"), "path": r.get("path"),
+               "state": state, "started_at": r.get("time"), "wallclock_s": r.get("duration_s"),
+               "stream": False, "http_status": 200 if state == "completed" else None,
+               "size": r.get("size"), "n": r.get("n"), "steps": r.get("steps"), "refs": r.get("refs"),
+               "edit": r.get("edit"), "error": {"message": r["error"]} if r.get("error") else None}
+        return {**{k: v for k, v in r.items() if k != "error"}, **row} if detail else row
+
     def request_records(self, request_id=None):
+        """The API monitor's requests: the text requests and every image model's jobs in one list, newest first,
+        each row its own model's (no single "current model" frame)."""
         with self.status_lock:
             records = list(self.api_requests)
-            if request_id:
-                record = next((r for r in records if r["id"] == request_id), None)
-                if record is None:
-                    return None
+        images = self.images.recent() if self.images is not None else []
+        if request_id:
+            record = next((r for r in records if r["id"] == request_id), None)
+            if record is not None:
                 return {k: v for k, v in record.items() if not k.startswith("_")}
-            return [{k: v for k, v in r.items()
-                     if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
-                    | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
-                    for r in reversed(records)]
+            row = next((r for r in images if r.get("id") == request_id), None)
+            return None if row is None else self.image_request_row(row, detail=True)
+        rows = [{k: v for k, v in r.items()
+                 if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
+                | {"kind": "text", "wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
+                for r in records]
+        rows += [self.image_request_row(r) for r in images]
+        rows.sort(key=lambda r: r.get("started_at") or 0, reverse=True)
+        return rows
+
+    def monitor_models(self) -> list[dict]:
+        """The API monitor's model cards: every model this server serves, each its own state, request counts and
+        errors - the text engine's model and each image model (its engine, its running job, its totals), so models
+        running at the same time sit side by side instead of overwriting one frame."""
+        with self.status_lock:
+            s = dict(self.status)
+            running = len(self.live_reqs)
+            totals = dict(self.totals)
+        # an image job on the shared card holds the service's busy flag too; it is not the text model's request
+        text_busy = bool(s.get("busy")) and s.get("phase") not in ("generating an image",
+                                                                   "waiting for another server's image job")
+        out = [{"kind": "text", "id": self.model, "aliases": list(self.aliases),
+                "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
+                "loading": s.get("loading"), "in_flight": running or int(text_busy),
+                "queued": int(s.get("queued") or 0),
+                "slots": max(1, int(getattr(self.engine, "batch", 0) or 0)),
+                "context": self.reported_ctx(), "totals": totals, "error": self.engine_failure}]
+        if self.images is not None:
+            live = {j["model"]: j for j in self.images.live_all()}
+            for g in self.images.gens.values():
+                st = g.status()
+                out.append({"kind": "image", "id": g.model, "default": g is self.images.default,
+                            "current": g is self.images.current, "running": st.get("running"),
+                            "busy": g.job is not None, "live": live.get(g.model),
+                            "totals": {k: st.get(k) for k in ("images", "jobs", "seconds", "failed")},
+                            "stalls": st.get("stalls"), "last_stall": st.get("last_stall"),
+                            "error": st.get("error"), "note": st.get("note"),
+                            "quant": st.get("quant"), "gpu_policy": st.get("gpu_policy"),
+                            "edits": images_api.can_edit(g.cfg)})
+        return out
 
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
@@ -8805,7 +8856,8 @@ def make_handler(svc: Service):
                     records = svc.request_records(request_id)
                     self._json(404 if records is None else 200,
                                {"error": {"message": "request no longer retained"}} if records is None else
-                               records if request_id else {"requests": records, "retention": 100, "persistent": False,
+                               records if request_id else {"requests": records, "models": svc.monitor_models(),
+                                                           "retention": 100, "persistent": False,
                                                            "loaded": svc.loaded(),
                                                            "auto_load": hasattr(svc.engine, "restart")})
                 return
@@ -10188,6 +10240,7 @@ def make_handler(svc: Service):
             JSON body, or with `stream` its events (_image_stream).  `moved`: images_api.place's word of the card,
             the figures' "gpu"."""
             svc.last_request_at = time.time()
+            job["monitor_path"] = urlsplit(self.path).path   # the API monitor's row names the endpoint it came from
             cancel = threading.Event()
             self._watch_client(cancel)
             print(f"[xestrata] image: {job['width']}x{job['height']}, n={job['n']}, {job['steps']} steps, "

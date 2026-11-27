@@ -399,5 +399,159 @@ class ConversationCacheCard(unittest.TestCase):
         self.assertEqual(text.count("# TYPE strata:conversation_cache_refused_total"), 1)
 
 
+class FakeImageGen:
+    """One image model's recorder, the interface serve.server reads (status, live, recent, job, cfg)."""
+
+    def __init__(self, model):
+        self.model = model
+        self.cfg = {"family": "qwen-image", "vision": "mmproj.gguf"}
+        self.job = None
+        self.ended = []
+
+    def status(self):
+        return {"model": self.model, "running": self.job is not None, "quant": "Q8_0", "gpu_policy": "auto",
+                "stalls": 0, "images": len(self.ended), "jobs": len(self.ended), "seconds": 1.0, "failed": 0}
+
+    def live(self):
+        return None if self.job is None else {"model": self.model, "stage": "sampling", "step": 2, "steps": 8,
+                                              "image": 1, "images": 1, "size": "64x64", "progress": 0.3}
+
+    def recent(self):
+        return list(self.ended)
+
+
+class FakeImages:
+    def __init__(self, *gens):
+        self.gens = {g.model: g for g in gens}
+        self.default = self.current = gens[0]
+
+    def recent(self):
+        return sorted((r for g in self.gens.values() for r in g.recent()), key=lambda r: r["time"])
+
+    def live_all(self):
+        return [g.live() for g in self.gens.values() if g.job is not None]
+
+
+class ImageRequests(unittest.TestCase):
+    """The image side of the API monitor: every model's jobs keep their own rows (model, id, endpoint, prompt),
+    sit beside the text requests in one list, and the model cards show every model at once."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.svc = Service(MockEngine(self.tok, "Hello.", max_context=4096), self.tok,
+                           ChatTemplate(Path(__file__).parent / "test_chat_template.jinja"))
+        self.a, self.b = FakeImageGen("image-turbo"), FakeImageGen("image-base")
+        self.svc.images = FakeImages(self.a, self.b)
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=10) as r:
+            return json.loads(r.read())
+
+    def job_row(self, gen, when, finish="stop", error=None, path="/v1/images/generations"):
+        row = {"kind": "image", "time": when, "duration_s": 2.5, "finish": finish, "error": error,
+               "model": gen.model, "id": f"{gen.model}-{when}", "path": path, "prompt": "a cat",
+               "size": "64x64", "n": 1, "steps": 8, "refs": 0, "edit": False,
+               "seconds": 2.4, "text_encode_ms": 100.0, "sampling_s": 2.0, "vae_decode_s": 0.3}
+        gen.ended.append(row)
+        return row
+
+    def test_the_recorder_keeps_model_id_endpoint_and_prompt(self):
+        from serve import images as images_api
+        gen = object.__new__(images_api.ImageGen)
+        gen.model, gen.job, gen.last = "image-turbo", None, None
+        import collections
+        gen.ended = collections.deque(maxlen=100)
+        gen.begin({"n": 1, "width": 64, "height": 64, "steps": 8, "prompt": "a cat",
+                   "monitor_path": "/v1/images/generations"})
+        job_id = gen.job["id"]
+        self.assertIsNotNone(job_id)
+        gen.end(None)
+        row = gen.ended[0]
+        self.assertEqual(row["model"], "image-turbo")
+        self.assertEqual(row["path"], "/v1/images/generations")
+        self.assertEqual(row["prompt"], "a cat")
+        self.assertEqual(row["id"], job_id)
+        self.assertEqual(row["finish"], "stop")
+
+    def test_every_models_rows_in_one_list_and_detail(self):
+        self.job_row(self.a, 100.0)
+        self.job_row(self.b, 200.0, finish="error", error="out of memory", path="/v1/images/edits")
+        self.job_row(self.a, 300.0, finish="cancel")
+        history = self.get("/api/requests")
+        rows = history["requests"]
+        self.assertEqual([r["id"] for r in rows], ["image-turbo-300.0", "image-base-200.0", "image-turbo-100.0"])
+        self.assertEqual([r["state"] for r in rows], ["cancelled", "error", "completed"])
+        self.assertEqual({r["model"] for r in rows}, {"image-turbo", "image-base"})
+        self.assertTrue(all(r["kind"] == "image" for r in rows))
+        detail = self.get("/api/requests?id=image-base-200.0")
+        self.assertEqual(detail["model"], "image-base")
+        self.assertEqual(detail["prompt"], "a cat")
+        self.assertEqual(detail["error"], {"message": "out of memory"})
+        self.assertEqual(detail["sampling_s"], 2.0)
+        self.assertEqual(self.get("/api/requests?id=image-turbo-100.0")["path"], "/v1/images/generations")
+
+    def test_text_and_image_requests_share_the_list(self):
+        self.svc.begin_request("/v1/chat/completions", {"messages": [], "model": "text-model"})
+        self.job_row(self.a, time.time() + 10)   # newer than the text request just begun
+        rows = self.get("/api/requests")["requests"]
+        self.assertEqual({r["kind"] for r in rows}, {"text", "image"})
+        self.assertEqual(rows[0]["kind"], "image")   # the newer one first, whichever model's
+        self.assertEqual(rows[1]["model"], "text-model")
+
+    def test_model_cards_are_per_model_not_one_frame(self):
+        self.job_row(self.a, 100.0)
+        self.b.job = {"stage": "sampling"}
+        models = self.get("/api/requests")["models"]
+        by_id = {m["id"]: m for m in models}
+        self.assertEqual(set(by_id), {self.svc.model, "image-turbo", "image-base"})
+        self.assertEqual(by_id[self.svc.model]["kind"], "text")
+        self.assertEqual(by_id["image-turbo"]["totals"]["jobs"], 1)
+        self.assertEqual(by_id["image-base"]["totals"]["jobs"], 0)
+        self.assertTrue(by_id["image-base"]["busy"])
+        self.assertEqual(by_id["image-base"]["live"]["stage"], "sampling")
+        self.assertIsNone(by_id["image-turbo"]["live"])
+        self.assertTrue(by_id["image-turbo"]["default"])
+        self.assertFalse(by_id["image-base"]["default"])
+        self.assertTrue(by_id["image-turbo"]["edits"])
+
+    def test_missing_id_is_404(self):
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.get("/api/requests?id=nope")
+        self.assertEqual(e.exception.code, 404)
+        e.exception.close()
+
+
+class MonitorI18n(unittest.TestCase):
+    """The page rides the locales mechanism: its source is Japanese, every catalog has its keys, and the
+    untranslated ones wait as pending pairs (key + ja text), not invented translations."""
+
+    def test_page_marks_japanese_source_and_loads_i18n(self):
+        web = Path(__file__).parent / "web"
+        html = (web / "monitor.html").read_text(encoding="utf-8")
+        self.assertIn('data-i18n-source="ja"', html)
+        self.assertIn('src="/web/i18n.js"', html)
+        js = (web / "monitor.js").read_text(encoding="utf-8")
+        self.assertIn("// i18n-source: ja", js)
+
+    def test_catalogs_carry_the_keys_ja_complete_others_pending(self):
+        web = Path(__file__).parent / "web"
+        ja = json.loads((web / "locales" / "ja.json").read_text(encoding="utf-8"))
+        keys = [k for k in ja if k.startswith("monitor.")]
+        self.assertGreater(len(keys), 50)
+        for code in ("en", "de", "es", "fr", "ko", "pt", "ru", "zh"):
+            catalog = json.loads((web / "locales" / f"{code}.json").read_text(encoding="utf-8"))
+            for key in keys:
+                self.assertIn(key, catalog, f"{code}: {key}")
+                self.assertEqual(catalog[key], {"pending": ja[key]}, f"{code}: {key}")
+        for key in keys:
+            self.assertIsInstance(ja[key], str)
+
+
 if __name__ == "__main__":
     unittest.main()
