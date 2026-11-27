@@ -846,23 +846,23 @@
   },
   "IQ_MMQ_F16": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:276"
+    "src/kernels/xe/iq_mmq.cpp:2039"
    ]
   },
   "IQ_MMQ_FUSE": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:518"
+    "src/kernels/xe/iq_mmq.cpp:2494"
    ]
   },
   "IQ_MMQ_FX_SPLIT": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:309"
+    "src/kernels/xe/iq_mmq.cpp:2092"
    ]
   },
   "IQ_MMQ_SUB_GROUP": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:260",
-    "src/kernels/xe/iq_mmq.cpp:537"
+    "src/kernels/xe/iq_mmq.cpp:2022",
+    "src/kernels/xe/iq_mmq.cpp:2557"
    ]
   },
   "IQ_MT_MIN": {
