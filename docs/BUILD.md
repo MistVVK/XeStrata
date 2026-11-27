@@ -390,7 +390,8 @@ tools/package/build.sh fedora45 cuda13.5
   Kept between builds: the compiler cache (ccache, `build/pkg-ccache/<distro>/`, at most `XESTRATA_CCACHE_MAX`, default 40G),
   from which a second package of the same distribution takes most of intel/llvm's and the engine's objects.
   `build/pkg-cache/<distro>/` also keeps the packages apt and dnf fetched and the finished intel/llvm toolchains (used while the version, the patches, the base image and the CUDA and ROCm packages stay the same).
-  `XESTRATA_PKG_CLEAN=1` leaves those two out: the build tools are fetched and intel/llvm is built again (a release's builds do this).
+  The engine's device links' outputs are kept in `build/pkg-cache/<distro>/devlink/<variant>/` too, and a link whose objects, command and toolchain (CUDA's and ROCm's included) are the same as before is not run again (`cmake/StrataDeviceLinkCache.cmake`).
+  `XESTRATA_PKG_CLEAN=1` leaves what `build/pkg-cache/<distro>/` keeps out: the build tools are fetched and intel/llvm is built again (a release's builds do this).
   Deleting a folder makes the next build start without it.
   The packages are compressed on every thread (the deb with zstd, the rpm with zstd 19).
   `XESTRATA_JOBS=16 tools/package/build.sh …` sets how many files compile at once (default: the threads; intel/llvm links as many at once as the free RAM allows).
