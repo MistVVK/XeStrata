@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """Request inspection through HTTP; no native model or GPU is required."""
 import json
+import re
 import tempfile
 import threading
 import time
@@ -528,8 +529,8 @@ class ImageRequests(unittest.TestCase):
 
 
 class MonitorI18n(unittest.TestCase):
-    """The page rides the locales mechanism: its source is Japanese, every catalog has its keys, and the
-    untranslated ones wait as pending pairs (key + ja text), not invented translations."""
+    """The page rides the locales mechanism: its source is Japanese, every catalog has its keys; en and zh
+    are translated (placeholders kept), the rest wait as pending pairs (key + ja text), not invented translations."""
 
     def test_page_marks_japanese_source_and_loads_i18n(self):
         web = Path(__file__).parent / "web"
@@ -539,12 +540,22 @@ class MonitorI18n(unittest.TestCase):
         js = (web / "monitor.js").read_text(encoding="utf-8")
         self.assertIn("// i18n-source: ja", js)
 
-    def test_catalogs_carry_the_keys_ja_complete_others_pending(self):
+    def test_catalogs_carry_the_keys_ja_complete_en_zh_translated_rest_pending(self):
         web = Path(__file__).parent / "web"
         ja = json.loads((web / "locales" / "ja.json").read_text(encoding="utf-8"))
         keys = [k for k in ja if k.startswith("monitor.")]
         self.assertGreater(len(keys), 50)
-        for code in ("en", "de", "es", "fr", "ko", "pt", "ru", "zh"):
+
+        def ph(s):
+            return set(re.findall(r"\{(\w+)\}", s))
+        for code in ("en", "zh"):
+            catalog = json.loads((web / "locales" / f"{code}.json").read_text(encoding="utf-8"))
+            for key in keys:
+                self.assertIn(key, catalog, f"{code}: {key}")
+                self.assertIsInstance(catalog[key], str, f"{code}: {key}")
+                self.assertTrue(catalog[key].strip(), f"{code}: {key}")
+                self.assertEqual(ph(catalog[key]), ph(ja[key]), f"{code}: {key}")
+        for code in ("de", "es", "fr", "ko", "pt", "ru"):
             catalog = json.loads((web / "locales" / f"{code}.json").read_text(encoding="utf-8"))
             for key in keys:
                 self.assertIn(key, catalog, f"{code}: {key}")
