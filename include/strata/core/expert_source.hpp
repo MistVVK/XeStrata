@@ -572,18 +572,30 @@ bool pcie_min1_worth(ExpertDispatch& d, int64_t n_layers, std::string& why);
 /// earlier than the CPU taking all `f` (the times are measured alone and on few experts: a split by a thin margin
 /// lost on the B70 with the VRAM of a small card); else 0.
 int pcie_split_m(const PcieSplitTimes& t, bool overlap, int f, int h);
-/// The prompt's CPU share measured on its own layers: the CPU's ms per expert and the GPU's per streamed expert of the
-/// layers that shared, each a running mean (weight 0.25 of the newest), and the share g / (c + g) they give, in
-/// [0.05, 0.9] (0.5 before any reading).
+/// The prompt's CPU share measured on its own layers: balances the CPU side's wall time against the GPU side's
+/// elapsed expert time (resident + streamed) so min(max(cpu_ms, gpu_ms)) is approached at cpu_ms == gpu_ms, in
+/// [0.05, 0.9] (0.5 before any reading).  A layer whose CPU count was capped by the candidate list (`capped`) may
+/// pull the share down if the CPU was already slower, never extrapolate it upward; a 5% deadband holds steady once
+/// balanced, and per-layer steps are bounded (+0.06 up, -0.10 down) so a single GPU stall cannot push the share into
+/// CPU overload while overload sheds quickly.
 struct CpuShareMeter {
     double c_ms = 0.0, g_ms = 0.0, share = 0.5;
-    void add(double cpu_ms, int64_t n_cpu, double gpu_ms, int64_t n_gpu) {
-        if (n_cpu <= 0 || n_gpu <= 0) return;
+    void add(double cpu_ms, int64_t n_cpu, double gpu_ms, int64_t n_gpu, bool capped = false) {
+        if (n_cpu <= 0 || n_gpu <= 0 || cpu_ms <= 0.0 || gpu_ms <= 0.0) return;
         constexpr double a = 0.25;
         const double c = cpu_ms / (double) n_cpu, g = gpu_ms / (double) n_gpu;
         c_ms = c_ms > 0 ? c_ms + a * (c - c_ms) : c;
         g_ms = g_ms > 0 ? g_ms + a * (g - g_ms) : g;
-        share = std::clamp(g_ms / (c_ms + g_ms), 0.05, 0.9);
+        const double s_used = (double) n_cpu / (double) (n_cpu + n_gpu);
+        const double denom = s_used * gpu_ms + (1.0 - s_used) * cpu_ms;
+        if (denom <= 0.0) return;
+        const double target = std::clamp((s_used * gpu_ms) / denom, 0.05, 0.9);
+        const double hi = std::max(cpu_ms, gpu_ms);
+        if (std::abs(gpu_ms - cpu_ms) <= 0.05 * hi) return;
+        if (capped && target > share) return;
+        const double step = a * (target - share);
+        const double bounded = step > 0.0 ? std::min(step, 0.06) : std::max(step, -0.10);
+        share = std::clamp(share + bounded, 0.05, 0.9);
     }
 };
 

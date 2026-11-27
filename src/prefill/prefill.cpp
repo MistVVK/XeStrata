@@ -424,6 +424,9 @@ struct Stager {
         device = strata::core::current_device();
         for (int t = 0; t < nthreads; ++t)
             threads.emplace_back([this] {
+                // The host thread is pinned to one logical CPU; widen first so copy threads never inherit that single
+                // CPU when --aux-cpus is off (and so aux_cpus::restore() puts back the wide mask).
+                strata::aux_cpus::leave_host_cpu(false);
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read)
                 static const bool keep = [] { const char* v = strata::env_get("AUX_STAGER"); return v != nullptr && std::strtol(v, nullptr, 10) == 0; }();
@@ -855,7 +858,7 @@ struct Prefill::Impl {
     // the measured share: running means of the CPU's ms per expert and the GPU's per streamed expert
     strata::core::CpuShareMeter cpu_meter;
     strata::gpu::Event* cpu_ev[2] = {};   // the GPU's expert work of the last CPU-sharing layer
-    bool cpu_pend = false;
+    bool cpu_pend = false, pend_cpu_capped = false;
     double pend_cpu_ms = 0;
     int64_t pend_n_cpu = 0, pend_n_gpu = 0;
     // the staged 3K share's own schedule: an eligible layer's wall time per non-resident expert, from before its
@@ -3497,7 +3500,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.cpu_pend = false;
                         float g_ms = 0;
                         if (strata::gpu::event_elapsed_ms(&g_ms, m.cpu_ev[0], m.cpu_ev[1]))
-                            m.cpu_meter.add(m.pend_cpu_ms, m.pend_n_cpu, g_ms, m.pend_n_gpu);
+                            m.cpu_meter.add(m.pend_cpu_ms, m.pend_n_cpu, g_ms, m.pend_n_gpu, m.pend_cpu_capped);
                     }
                     if (cpu_maybe) {   // the rows buffer, once, at its largest for this chunk
                         const size_t cap = (size_t) (strata::core::cpu_share_batched(T, true) ? T * K :
@@ -3577,6 +3580,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         std::vector<char> on_cpu;
                         std::vector<const uint8_t*> cpu_blob;   // their blobs, taken here (the CPU thread calls no ExpertSource)
                         int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
+                        bool cpu_capped = false;
                         if (cpu_maybe) {
                             // the candidates (core/expert_tier, as the other models' prompt path takes them)
                             const strata::core::CpuShareCandidates cc = strata::core::cpu_share_candidates(
@@ -3589,11 +3593,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             n_stream = cc.missed;
                             // how many: core's rule (the share measured on this prompt's layers; the gate's arm without
                             // the share takes none)
-                            const int64_t take = std::min<int64_t>(
-                                (int64_t) cand.size(),
-                                !cpu_arm
-                                    ? 0
-                                    : strata::core::cpu_share_count(n_stream, 0, cpu_share_env(), &m.cpu_meter, nullptr));
+                            const int64_t want = !cpu_arm
+                                                     ? 0
+                                                     : strata::core::cpu_share_count(n_stream, 0, cpu_share_env(), &m.cpu_meter, nullptr);
+                            cpu_capped = want > (int64_t) cand.size();
+                            const int64_t take = std::min<int64_t>((int64_t) cand.size(), want);
                             // the MoE input for the CPU's experts, only when it takes some (a layer whose experts all have
                             // more rows than the CPU takes, MAXT, copied the whole input for nothing: 323 MB at 32K tokens)
                             if (take > 0 && (!strata::gpu::copy_async(m.cpu_x, m.mixed, (size_t) T * N * sizeof(float), m.cs) ||
@@ -3867,6 +3871,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::gpu::event_record(m.cpu_ev[0], m.cs);
                             }
                             cpu_fut = std::async(std::launch::async, [&m, &cf, &cpu_ms, T, rows_gpu, rows_cpu, pool = cpu_pool_]() -> bool {
+                                // Move off the host's pinned CPU onto a spare logical CPU (its SMT sibling or a core
+                                // with no pool worker) so participating in the pool never preempts the host's GPU
+                                // submission loop on that single CPU.
+                                strata::aux_cpus::leave_host_cpu(true);
                                 const auto t0 = std::chrono::steady_clock::now();
                                 if (m.cpu_nact.size() < (size_t) T) m.cpu_nact.resize((size_t) T);
                                 std::vector<char> need((size_t) T, 0);   // the tokens the CPU's experts read
@@ -4556,6 +4564,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (!cpu_fut.get()) { err = "prefill: the CPU experts failed"; return false; }
                             if (cpu_share_env() < 0.0 && n_stream > n_cpu) {
                                 m.cpu_pend = true;
+                                m.pend_cpu_capped = cpu_capped;
                                 m.pend_cpu_ms = cpu_ms;
                                 m.pend_n_cpu = n_cpu;
                                 m.pend_n_gpu = n_stream - n_cpu;

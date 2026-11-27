@@ -264,6 +264,31 @@ inline void pin_current_thread() {
     if (s.owned.find(tid) == s.owned.end()) detail::move_locked(s, tid);
 }
 
+/// First thing a worker thread created by the pinned host thread does on Linux: a child thread inherits the host's
+/// single-CPU mask, so without this it takes turns with the host on that one CPU even while `--aux-cpus` is off.
+/// With `prefer_plan`, places the thread on the derived aux set (the host core's SMT sibling or any core with no pool
+/// worker) when one exists, else widens to the process's allowed CPUs; without `prefer_plan`, widens to the allowed
+/// CPUs (call before `pin_current_thread()` so `--aux-cpus` still applies and `restore()` keeps the wide mask).
+inline void leave_host_cpu(bool prefer_plan = false) {
+    detail::State& s = detail::state();
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    bool have = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (prefer_plan && !s.plan.empty()) {
+            mask = s.target;
+            have = true;
+        } else if (!s.allowed.empty()) {
+            for (int c : s.allowed) CPU_SET(c, &mask);
+            have = true;
+        }
+    }
+    if (!have)
+        for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &mask);
+    (void) sched_setaffinity(0, sizeof mask, &mask);
+}
+
 /// Puts back the placement every moved thread had.  Returns how many were restored.
 inline int restore() {
     detail::State& s = detail::state();
@@ -358,6 +383,7 @@ inline bool configure(const std::string& spec, std::string& err) {
 inline void note_owned_thread() {}
 inline int sweep() { return 0; }
 inline void pin_current_thread() {}
+inline void leave_host_cpu(bool = false) {}
 inline int restore() { return 0; }
 inline void set_enabled(bool) {}
 inline bool enabled() { return false; }
