@@ -1,0 +1,9 @@
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+#if defined(_WIN32)
+#define XESTRATA_EXPORT __declspec(dllexport)
+#else
+#define XESTRATA_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" XESTRATA_EXPORT const char @anchor@[] = "@device_lib@ @device_target@ @hash@";

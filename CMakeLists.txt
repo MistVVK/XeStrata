@@ -2318,8 +2318,8 @@ if(STRATA_PACKAGE)
 endif()
 
 # Each library's and program's device code, made once from its own objects (see strata_sycl): every target that
-# compiles with strata_sycl, in this directory and below.  A library's code object is linked into the programs
-# that take the library (an archive member nothing refers to would not be), a program's into the program.
+# compiles with strata_sycl, in this directory and below. Static libraries put their device code in shared
+# libraries so programs that take them share the same images. A program's own device code stays in the program.
 if(STRATA_ENABLE_XE)
   # whether target compiles with strata_sycl, through what it links
   function(strata_uses_sycl target out)
@@ -2361,7 +2361,113 @@ if(STRATA_ENABLE_XE)
     set(${out} ${uses} PARENT_SCOPE)
   endfunction()
 
-  # the device code objects of the targets in dir and below
+  # One shared library per static library and SYCL target, with no host code except the wrapper and anchor.
+  function(strata_sycl_device_library name part device_target device_object out_symbol)
+    set(target xestrata_dev_${name}${part})
+    set(stem "${CMAKE_BINARY_DIR}/sycl-device/${target}")
+    set(script "${CMAKE_SOURCE_DIR}/cmake/sycl_device_anchor.cmake")
+    add_custom_command(OUTPUT "${stem}.cpp" "${stem}.symbol"
+      COMMAND ${CMAKE_COMMAND} "-Ddevice_object=${device_object}" "-Ddevice_lib=${name}"
+              "-Ddevice_target=${device_target}" "-Dsource=${stem}.cpp" "-Dsymbol_file=${stem}.symbol" -P "${script}"
+      DEPENDS "${device_object}" "${script}" "${CMAKE_SOURCE_DIR}/cmake/sycl_device_anchor.cpp.in"
+      COMMENT "SYCL anchor for ${target}" VERBATIM)
+    set_source_files_properties("${device_object}" PROPERTIES EXTERNAL_OBJECT TRUE)
+    add_library(${target} SHARED "${stem}.cpp" "${device_object}")
+    if(WIN32)
+      target_link_libraries(${target} PRIVATE sycl9)
+    else()
+      target_link_libraries(${target} PRIVATE "${_strata_sycl_lib}/libsycl.so")
+      target_link_options(${target} PRIVATE "LINKER:-z,defs" "LINKER:-rpath-link,${_strata_sycl_lib}")
+    endif()
+    set_property(GLOBAL APPEND PROPERTY STRATA_DEVICE_LIBRARIES ${target})
+    set(${out_symbol} "${stem}.symbol" PARENT_SCOPE)
+  endfunction()
+
+  # Link one of a target's device objects, with the same cache and job pool as the unsplit build.
+  function(strata_sycl_device_object tgt part device_target type out)
+    set(pic "")
+    set(pic_suffix "")
+    if(NOT WIN32 AND NOT type STREQUAL "EXECUTABLE")
+      set(pic -fPIC)  # a wrapper puts pointers in its read-only data without PIC
+      if(type STREQUAL "STATIC_LIBRARY")
+        set(pic_suffix .pic)
+      endif()
+    endif()
+    set(flags ${_strata_spirv_link})
+    set(pool "")
+    if(part)
+      set(flags -fsycl-targets=${device_target} ${_strata_sycl_opts})
+      if(device_target STREQUAL "spir64")
+        list(APPEND flags ${_strata_spirv_link})
+      endif()
+      set(pool JOB_POOL strata_device_link)
+    endif()
+    set(stem "${tgt}${part}${pic_suffix}")
+    set(one "${CMAKE_BINARY_DIR}/sycl-device/${stem}${CMAKE_CXX_OUTPUT_EXTENSION}")
+    set(cache "")
+    if(_strata_device_link_cache)
+      set(cache ${_strata_device_link_cache} "-DNAME=${stem}" "-DOUT=${one}"
+                -P "${CMAKE_SOURCE_DIR}/cmake/StrataDeviceLinkCache.cmake" --)
+    endif()
+    add_custom_command(OUTPUT "${one}"
+      COMMAND ${cache} ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} ${flags} ${pic} -fsycl-link
+              "$<TARGET_OBJECTS:${tgt}>" -o "${one}"
+      DEPENDS "$<TARGET_OBJECTS:${tgt}>" ${pool}
+      COMMENT "SYCL device code of ${tgt} for ${device_target}" COMMAND_EXPAND_LISTS VERBATIM)
+    set(${out} "${one}" PARENT_SCOPE)
+  endfunction()
+
+  # Keep the refs outside the archive so the consumer always imports every anchor, even under --as-needed.
+  function(strata_sycl_device_refs tgt symbols links)
+    string(MAKE_C_IDENTIFIER "${tgt}" library_id)
+    set(refs "${CMAKE_BINARY_DIR}/sycl-device/${tgt}.refs.cpp")
+    set(script "${CMAKE_SOURCE_DIR}/cmake/sycl_device_anchor.cmake")
+    add_custom_command(OUTPUT "${refs}"
+      COMMAND ${CMAKE_COMMAND} "-Dsymbols=${symbols}" "-Dsource=${refs}" "-Dlibrary_id=${library_id}" -P "${script}"
+      DEPENDS ${symbols} "${script}" "${CMAKE_SOURCE_DIR}/cmake/sycl_device_refs.cpp.in"
+      COMMENT "SYCL anchor references for ${tgt}" VERBATIM)
+    add_library(${tgt}_dev_refs OBJECT "${refs}")
+    target_link_libraries(${tgt} INTERFACE "$<TARGET_OBJECTS:${tgt}_dev_refs>" ${links})
+    if(WIN32)
+      target_link_options(${tgt} INTERFACE "LINKER:/include:xestrata_dev_refs_${library_id}")
+    endif()
+  endfunction()
+
+  # Collect a target's wrappers or shared device libraries and attach them to its consumers.
+  function(strata_sycl_device_target tgt type)
+    string(REGEX REPLACE "^strata_" "" name "${tgt}")
+    set(links "")
+    set(symbols "")
+    set(targets_to_build ${_strata_device_split})
+    if(NOT targets_to_build)
+      set(targets_to_build spir64)
+    endif()
+    foreach(device_target IN LISTS targets_to_build)
+      set(part "")
+      if(_strata_device_n GREATER 1)
+        set(part .${device_target})
+      endif()
+      strata_sycl_device_object(${tgt} "${part}" "${device_target}" "${type}" one)
+      if(type STREQUAL "STATIC_LIBRARY")
+        strata_sycl_device_library("${name}" "${part}" "${device_target}" "${one}" symbol)
+        list(APPEND links xestrata_dev_${name}${part})
+        list(APPEND symbols "${symbol}")
+      else()
+        list(APPEND links "${one}")
+      endif()
+    endforeach()
+    if(type STREQUAL "STATIC_LIBRARY")
+      strata_sycl_device_refs(${tgt} "${symbols}" "${links}")
+    else()
+      add_custom_target(${tgt}_sycl_device DEPENDS ${links} COMMENT "SYCL device code of ${tgt}")
+      target_link_libraries(${tgt} PRIVATE ${links})
+      if(type STREQUAL "EXECUTABLE" AND NOT WIN32)
+        set_property(TARGET ${tgt} APPEND PROPERTY BUILD_RPATH "$ORIGIN")
+      endif()
+    endif()
+  endfunction()
+
+  # Take a snapshot of each directory's targets before adding device-only libraries.
   function(strata_sycl_device_links dir)
     get_property(targets DIRECTORY ${dir} PROPERTY BUILDSYSTEM_TARGETS)
     foreach(tgt IN LISTS targets)
@@ -2371,54 +2477,8 @@ if(STRATA_ENABLE_XE)
         continue()
       endif()
       strata_uses_sycl(${tgt} uses)
-      if(NOT uses)
-        continue()
-      endif()
-      set(out ${CMAKE_BINARY_DIR}/sycl-device/${tgt}${CMAKE_CXX_OUTPUT_EXTENSION})
-      # a shared library's device code is position-independent too: the HIP image's wrapper puts pointers in its
-      # read-only data, which ld refuses in a shared object without it (libxestrata_sdpa_aotriton.so)
-      set(pic "")
-      if(NOT WIN32 AND type MATCHES "^(SHARED|MODULE)_LIBRARY$")
-        set(pic -fPIC)
-      endif()
-      if(_strata_device_n GREATER 1)
-        set(outs "")
-        foreach(sycl_target IN LISTS _strata_device_split)
-          set(one ${CMAKE_BINARY_DIR}/sycl-device/${tgt}.${sycl_target}${CMAKE_CXX_OUTPUT_EXTENSION})
-          set(spirv "")
-          if(sycl_target STREQUAL "spir64")
-            set(spirv ${_strata_spirv_link})
-          endif()
-          set(cache "")
-          if(_strata_device_link_cache)
-            set(cache ${_strata_device_link_cache} -DNAME=${tgt}.${sycl_target} -DOUT=${one}
-                      -P ${CMAKE_SOURCE_DIR}/cmake/StrataDeviceLinkCache.cmake --)
-          endif()
-          add_custom_command(OUTPUT ${one}
-            COMMAND ${cache} ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} -fsycl-targets=${sycl_target}
-                    ${_strata_sycl_opts} ${spirv} ${pic} -fsycl-link "$<TARGET_OBJECTS:${tgt}>" -o ${one}
-            DEPENDS "$<TARGET_OBJECTS:${tgt}>" JOB_POOL strata_device_link
-            COMMENT "SYCL device code of ${tgt} for ${sycl_target}" COMMAND_EXPAND_LISTS VERBATIM)
-          list(APPEND outs ${one})
-        endforeach()
-        set(out ${outs})
-      else()
-        set(cache "")
-        if(_strata_device_link_cache)
-          set(cache ${_strata_device_link_cache} -DNAME=${tgt} -DOUT=${out}
-                    -P ${CMAKE_SOURCE_DIR}/cmake/StrataDeviceLinkCache.cmake --)
-        endif()
-        add_custom_command(OUTPUT ${out}
-          COMMAND ${cache} ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} ${_strata_spirv_link} ${pic} -fsycl-link
-                  "$<TARGET_OBJECTS:${tgt}>" -o ${out}
-          DEPENDS "$<TARGET_OBJECTS:${tgt}>"
-          COMMENT "SYCL device code of ${tgt}" COMMAND_EXPAND_LISTS VERBATIM)
-      endif()
-      add_custom_target(${tgt}_sycl_device DEPENDS ${out} COMMENT "SYCL device code of ${tgt}")
-      if(type STREQUAL "STATIC_LIBRARY")
-        target_link_libraries(${tgt} INTERFACE ${out})
-      else()
-        target_link_libraries(${tgt} PRIVATE ${out})
+      if(uses)
+        strata_sycl_device_target(${tgt} ${type})
       endif()
     endforeach()
     get_property(subdirs DIRECTORY ${dir} PROPERTY SUBDIRECTORIES)

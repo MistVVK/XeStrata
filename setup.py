@@ -5303,7 +5303,10 @@ def engine_check(exe: Path, lib_dirs: list, gguf: Path) -> dict | None:
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise OSError((r.stderr.strip() or f"exit code {r.returncode}")[-600:]) from None
+        detail = (r.stderr.strip() or f"exit code {r.returncode}")[-600:]
+        if "undefined symbol: xestrata_dev_" in detail:
+            detail += ". The engine and its GPU libraries are from different builds; reinstall them together."
+        raise OSError(detail) from None
 
 
 def check_model(exe: Path, lib_dirs: list, gguf: Path) -> dict:
