@@ -251,6 +251,10 @@ set(CPACK_STRIP_FILES ON)
 # compressed on every thread: the engine's files are a few GB (the deb's zstd; the rpm's payload above, at level 19)
 set(CPACK_THREADS 0)
 set(CPACK_DEBIAN_COMPRESSION_TYPE zstd)
+# The Debian generator compresses at libarchive's zstd default (level 3) and CPack has no variable for the level: a
+# CPACK_DEBIAN_COMPRESSION_LEVEL and the like do nothing (measured with cmake 4.2.3, 2026-11-27).  The rpm's payload
+# is zstd-19 above, so the deb is built again at 19 after the generator writes it (cmake/deb_zstd_level.cmake).
+set(CPACK_POST_BUILD_SCRIPTS "${CMAKE_CURRENT_LIST_DIR}/deb_zstd_level.cmake")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_NAME ${STRATA_PACKAGE_NAME})
 set(CPACK_DEBIAN_PACKAGE_RELEASE ${XESTRATA_REVISION})
