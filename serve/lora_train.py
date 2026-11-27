@@ -54,7 +54,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from serve import envvars
+from serve import envvars, gpu_select, places
 from serve import loras as lora_api
 from serve.model_terms import _qimage
 from serve.train_defaults import CAPTION_DROPOUT
@@ -116,6 +116,8 @@ SAMPLE_SIZE = (1024, 1024)
 # The trainers' entry points. elastic: the trainer takes --vram-budget/--vram-control.
 # ckpt: how a version's file name carries its
 # step ("_N" = <prefix>_<step>.safetensors, ".N" = <prefix>.<step>.safetensors and <prefix>.final.safetensors).
+# Beside the engine they are .exe files on Windows (setup.py's EXE names them the same way).
+EXE_SUFFIX = ".exe" if places.WIN else ""
 TRAINERS: dict[str, dict] = {
     "qwen-image": {"exe": "xestrata-image-qi-train", "save_flag": "--save-every", "ckpt": "_N", "cache": "qi",
                    "elastic": True},
@@ -181,7 +183,6 @@ def budget_mod():
 
 def data_root() -> Path:
     """The data folder setup uses (its settings' data_dir; the skills' default beside it)."""
-    from serve import places
     try:
         data = json.loads(places.settings_path().read_text(encoding="utf-8")).get("data_dir")
     except (OSError, ValueError):
@@ -205,7 +206,7 @@ def cache_tag(gen) -> str:
 
 
 def trainer_exe(gen) -> Path:
-    return Path(gen.cfg["exe"]).parent / TRAINERS[gen.family]["exe"]
+    return Path(gen.cfg["exe"]).parent / (TRAINERS[gen.family]["exe"] + EXE_SUFFIX)
 
 
 def train_base(gen) -> tuple[Path | None, str]:
@@ -361,13 +362,12 @@ def devices(svc, *, fresh: bool = False) -> list[dict]:
     images = getattr(svc, "images", None)
     if images is None:
         return []
-    exe = str(Path(images.default.cfg["exe"]).parent / "xestrata-device")
+    exe = str(Path(images.default.cfg["exe"]).parent / gpu_select.DEVICE)
     got = _DEV_CACHE.get(exe)
     if not fresh and got is not None and time.monotonic() - got[0] < DEVICES_CACHE_S:
         return got[1]
     out: list[dict] = []
     env = dict(os.environ)
-    from serve import gpu_select
     if gpu_select.without_level_zero(images.default.engine.env or {}):   # issue #41: the run config's selector
         env["ONEAPI_DEVICE_SELECTOR"] = gpu_select.L0_OFF
     if Path(exe).is_file():
@@ -421,7 +421,6 @@ def text_placement(svc) -> tuple[set[str], str, dict[str, int]]:
 
 def card_env(svc, pci: str) -> dict:
     """The trainer's environment on `pci`, with only that device exposed to SYCL."""
-    from serve import gpu_select
     env = dict(os.environ)
     env.update(svc.images.default.engine.env or {})
     return gpu_select.scope(svc.images.default.cfg["exe"], env, pci)
@@ -1026,7 +1025,7 @@ class TrainJobs:
         tag = cache_tag(gen)
         pre = [sys.executable, str(tool / "mf_pre.py"), "--cache", tag, "--dir", str(d / "images"),
                "--vae", str(gen.cfg["vae"]), "--text", str(gen.cfg["llm"]),
-               "--pre", str(Path(gen.cfg["exe"]).parent / "xestrata-image-mf-pre"),
+               "--pre", str(Path(gen.cfg["exe"]).parent / ("xestrata-image-mf-pre" + EXE_SUFFIX)),
                "--budget", ",".join(str(n) for n in (512, 768, 1024) if n <= rec["settings"]["max_size"])]
         if rec["family"] == "qwen-image":
             pre += ["--out", str(d / "cache"), "--trigger", rec["trigger"]]
