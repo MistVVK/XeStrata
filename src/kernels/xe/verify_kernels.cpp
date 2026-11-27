@@ -462,7 +462,8 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
             red(sycl::range<1>((size_t) RG * S), hd), wsum(sycl::range<1>(S * RG / WARP), hd);
         // one work-group per head; work-item tid = rg * 128 + col, as CUDA's (col, rg) block linearises
-        // the q8_1 image takes registers: CUDA needs the work-group size bound for that kernel only
+        // CUDA needs the work-group size bound on both instantiations: without it ptxas gives sm_75/sm_80
+        // 168 registers, and 168 x 512 work-items > the 65,536 registers a block has (the launch fails)
         const auto body = [=](const sycl::nd_item<1>& it) {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0), tid = (int) it.get_local_id(0), col = tid % S, rg = tid / S;
@@ -527,7 +528,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
         if constexpr (Q8)
             hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, (size_t) S * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
         else
-            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, (size_t) S * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] { body(it); });
+            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, (size_t) S * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
     });
 }
 
@@ -543,7 +544,8 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
         constexpr size_t two_s = 2 * (size_t) S, rg_s = (size_t) RG * S;
         sycl::local_accessor<float, 1> sk(sycl::range<1>(two_s), hd), sq(sycl::range<1>(two_s), hd),
             red_kv(sycl::range<1>(rg_s), hd), red_o(sycl::range<1>(rg_s), hd), wsum(sycl::range<1>(S / WARP), hd);
-        // the q8_1 image takes registers: CUDA needs the work-group size bound for that kernel only
+        // CUDA needs the work-group size bound on both instantiations: without it ptxas gives sm_75/sm_80
+        // 168 registers, and 168 x 512 work-items > the 65,536 registers a block has (the launch fails)
         const auto body = [=](const sycl::nd_item<1>& it) {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0), tid = (int) it.get_local_id(0), col = tid % S, rg = tid / S;
@@ -617,7 +619,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
         if constexpr (Q8)
             hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rg_s, rg_s), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
         else
-            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rg_s, rg_s), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] { body(it); });
+            hd.parallel_for(sycl::nd_range<1>((size_t) h_v * rg_s, rg_s), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP), sycl::reqd_work_group_size(S * RG)]] { body(it); });
     });
 }
 
