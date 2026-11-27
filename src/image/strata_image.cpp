@@ -2194,6 +2194,12 @@ int main(int argc, char** argv) {
         setenv("ONEMATH_HIPBLASLT_TUNE", "1", 0);
 #endif
     }
+    // the products' library trial (Gemm::prepare) done before main returns, as the LLM engine's TrialsDone: the exit
+    // handlers take the GPU runtime down, and a trial still loading its library then crashed (an input the engine
+    // cannot take, before the first image)
+    struct TrialsDone {
+        ~TrialsDone() { strata::prefill::Gemm::finish(); }
+    } trials_done;
     try {
         if (argc >= 2 && std::string(argv[1]) == "--upscale") return upscale_main(argc, argv);
         // --detect <weights> <picture> [<threshold> [<masks>]]: the detector alone, no image model (tools and checks)
