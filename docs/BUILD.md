@@ -406,10 +406,10 @@ tools/package/build.sh fedora45 cuda13.5
 | Variant | Distribution | CUDA toolkit | NVIDIA code |
 | --- | --- | --- | --- |
 | free | Ubuntu 26.04, Fedora 44 and 45 | — | — |
-| cuda13.1 | Ubuntu 26.04 | `cuda-toolkit-13-1` from multiverse | sm_75, sm_80, sm_86, sm_89, sm_90 |
-| cuda13.4 | Fedora 44 | `cuda-toolkit-13-4` from NVIDIA's repository | sm_75, sm_80, sm_86, sm_89, sm_90 |
-| cuda13.5 | Fedora 45 | `cuda-toolkit-13-5` from NVIDIA's repository | sm_75, sm_80, sm_86, sm_89, sm_90 |
-| cuda12.4 | Ubuntu 26.04 | `nvidia-cuda-toolkit` | sm_60, sm_61, sm_70, sm_75, sm_80, sm_86, sm_89, sm_90 |
+| cuda13.1 | Ubuntu 26.04 | `cuda-toolkit-13-1` from multiverse | sm_75, sm_80, sm_90 |
+| cuda13.4 | Fedora 44 | `cuda-toolkit-13-4` from NVIDIA's repository | sm_75, sm_80, sm_90 |
+| cuda13.5 | Fedora 45 | `cuda-toolkit-13-5` from NVIDIA's repository | sm_75, sm_80, sm_90 |
+| cuda12.4 | Ubuntu 26.04 | `nvidia-cuda-toolkit` | sm_60, sm_61, sm_70, sm_75, sm_80, sm_90 |
 
 Every variant has AMD code for the GPUs the distribution's rocBLAS (ROCm 7.1; Fedora 45's is 7.2) has code for (but gfx1152 and gfx1153, which intel/llvm 7.2.0 has no target for).
 
@@ -423,7 +423,7 @@ Every variant has AMD code for the GPUs the distribution's rocBLAS (ROCm 7.1; Fe
   NVIDIA has no repository of Fedora 45's own, so Fedora 45 uses fedora44's (switch when NVIDIA publishes one; on 2026-11-18 its fedora45
   repository holds DCGM only). Fedora has no CUDA 12 either, so cuda12.4 is Ubuntu's only.
 - CUDA 13 builds no Pascal (sm_60, sm_61) or Volta (sm_70) code: a P100, P40 or V100 takes cuda12.4.
-- intel/llvm 7.2.0's SYCL has no name above sm_90: newer GPUs (an RTX 50) run sm_90's PTX, which their driver compiles.
+- A GPU takes the code of the highest architecture in the table at or below its own: a cubin of its major version where there is one (sm_80's for the RTX 30 and 40 series), else the PTX, which its driver compiles (sm_90's for newer GPUs such as an RTX 50). The table holds the oldest, one for each line the device code branches on (dp4a's sm_61, sm_70, the int8 tensor cores' sm_75, sm_80's mma) and the newest, sm_90; sm_80 is CUTLASS's int8 product's code too. A source build for this PC (`STRATA_CUDA_ARCHS=auto`) builds this PC's GPUs' architectures.
 - The PTX is the toolkit's version, so the driver must support that CUDA version.
 
 ### The Windows 7z

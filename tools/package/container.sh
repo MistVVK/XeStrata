@@ -16,11 +16,17 @@ esac
 cuda_ver=${variant#cuda}
 pkgname=xestrata-$variant
 [ "$license" = free ] || pkgname=xestrata-contrib-$variant
-# the NVIDIA architectures SYCL names (intel/llvm 7.1.1's nvidia_gpu_sm_*; a newer GPU runs the newest one's PTX,
-# which its driver compiles): what each CUDA version builds, from Pascal on (CUDA 13 dropped Pascal and Volta)
+# the NVIDIA architectures SYCL names (intel/llvm's nvidia_gpu_sm_*): what each CUDA version builds, from Pascal on
+# (CUDA 13 dropped Pascal and Volta).  A GPU takes the code of the highest one at or below its own (the CUDA adapter's
+# cuda-select-binary-2): a cubin of its major version (an sm_80 cubin runs on an sm_86 or sm_89 GPU), else the PTX,
+# which its driver compiles.  So the list keeps the oldest, one for each line the device code branches on
+# (STRATA_NV_ARCH: dp4a from 610, 700, the int8 tensor cores from 720, sm_80's mma from 800; src/kernels/xe), sm_80 for
+# CUTLASS's int8 product (its cubin serves major 8) and sm_90, the newest, whose PTX the newer GPUs compile: the RTX 30
+# and 40 series run sm_80's cubin, which ran the RTX 4070's answers and speeds as its own sm_89 code did (2026-11-27).
+# A source build for this PC (STRATA_CUDA_ARCHS=auto, setup.py) still builds this PC's own architecture.
 case "$cuda_ver" in
-  12.4) archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_86;sm_89;sm_90" ;;
-  13.*) archs="sm_75;sm_80;sm_86;sm_89;sm_90" ;;
+  12.4) archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_90" ;;
+  13.*) archs="sm_75;sm_80;sm_90" ;;
 esac
 
 # the rpm's Release carries its Fedora's dist tag (fc44, fc45): nothing else tells a fedora44 rpm from a fedora45 one

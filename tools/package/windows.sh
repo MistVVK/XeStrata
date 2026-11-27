@@ -14,7 +14,7 @@ src=/src
 variant=$XESTRATA_VARIANT
 cuda_ver=${variant#cuda}
 # as the cuda12.4 deb (tools/package/container.sh): from Pascal on
-archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_86;sm_89;sm_90"
+archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_90"
 # as the Ubuntu debs (the RDNA2 and later GPUs their rocBLAS has code for)
 hip_archs="gfx1030;gfx1031;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201"
 xwin_ver=0.10.0

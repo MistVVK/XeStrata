@@ -404,10 +404,10 @@ tools/package/build.sh fedora45 cuda13.5
 | 版 | ディストリビューション | CUDA ツールキット | NVIDIA のコード |
 | --- | --- | --- | --- |
 | free | Ubuntu 26.04、Fedora 44・45 | — | — |
-| cuda13.1 | Ubuntu 26.04 | multiverse の `cuda-toolkit-13-1` | sm_75、sm_80、sm_86、sm_89、sm_90 |
-| cuda13.4 | Fedora 44 | NVIDIA のリポジトリの `cuda-toolkit-13-4` | sm_75、sm_80、sm_86、sm_89、sm_90 |
-| cuda13.5 | Fedora 45 | NVIDIA のリポジトリの `cuda-toolkit-13-5` | sm_75、sm_80、sm_86、sm_89、sm_90 |
-| cuda12.4 | Ubuntu 26.04 | `nvidia-cuda-toolkit` | sm_60、sm_61、sm_70、sm_75、sm_80、sm_86、sm_89、sm_90 |
+| cuda13.1 | Ubuntu 26.04 | multiverse の `cuda-toolkit-13-1` | sm_75、sm_80、sm_90 |
+| cuda13.4 | Fedora 44 | NVIDIA のリポジトリの `cuda-toolkit-13-4` | sm_75、sm_80、sm_90 |
+| cuda13.5 | Fedora 45 | NVIDIA のリポジトリの `cuda-toolkit-13-5` | sm_75、sm_80、sm_90 |
+| cuda12.4 | Ubuntu 26.04 | `nvidia-cuda-toolkit` | sm_60、sm_61、sm_70、sm_75、sm_80、sm_90 |
 
 AMD のコードは、どの版にも、そのディストリビューションの rocBLAS（Ubuntu は 7.1、Fedora 44 は 7.1、45 は 7.2）がコードを持つ GPU の分を入れます（intel/llvm 7.2.0 にターゲットのない gfx1152 と gfx1153 を除きます）。
 
@@ -421,7 +421,7 @@ AMD のコードは、どの版にも、そのディストリビューション�
   NVIDIA のリポジトリは fedora44 用しかないので、Fedora 45 でもそれを使います（NVIDIA が fedora45 用の置き場を出したら切り替えます。2026-11-18 時点で fedora45 用には DCGM しかありません）。
   Fedora に CUDA 12 は無いので、cuda12.4 は Ubuntu だけです。
 - CUDA 13 は Pascal（sm_60・sm_61）と Volta（sm_70）のコードを作らないので、P100、P40、V100 などは cuda12.4 を使います。
-- intel/llvm 7.2.0 の SYCL には sm_90 より上の名前がないので、RTX 50 などの新しい GPU は sm_90 の PTX をドライバーがコンパイルして動かします。
+- GPU は、表のうち自分のアーキテクチャ以下で最も高いもののコードを使います。同じ世代（major）の cubin があればそれを（RTX 30・40 は sm_80 の cubin）、無ければ PTX をドライバーがコンパイルします（RTX 50 などの新しい GPU は sm_90 の PTX）。表には最も古いものと、装置のコードが分かれる境目（dp4a の sm_61、sm_70、int8 の Tensor Core の sm_75、sm_80 の mma）ごとに1つ、最も新しい sm_90 を入れます。sm_80 は CUTLASS の int8 の積のコードも兼ねます。ソースからこの PC 向けに作るとき（`STRATA_CUDA_ARCHS=auto`）は、この PC の GPU のアーキテクチャを作ります。
 - PTX はツールキットの版なので、ドライバーはその CUDA の版に対応している必要があります。
 
 ### Windows の 7z
