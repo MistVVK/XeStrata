@@ -1,0 +1,52 @@
+SPDX-FileCopyrightText: The LLVM project contributors
+SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+windows-unregister-at-exit: keep device DLL shutdown out of the GPU drivers.
+
+The CRT calls the device DLL's unregister callback under the loader lock.
+When the process exits, other threads have already been stopped. Skip the
+release in that case; the OS reclaims the images. FreeLibrary during normal
+operation still unregisters them. The Linux path is unchanged.
+---
+--- a/sycl/source/detail/program_manager/program_manager.cpp
++++ b/sycl/source/detail/program_manager/program_manager.cpp
+@@ -7,6 +7,7 @@
+ // Modified 2026 by MistVVK and the XeStrata contributors: CUDA image list.
+ // Modified 2026 by MistVVK and the XeStrata contributors: CUDA fatbin images.
+ // Modified 2026 by MistVVK and the XeStrata contributors: HIP image input.
++// Modified 2026 by MistVVK and the XeStrata contributors: Windows exit.
+ //
+ //===----------------------------------------------------------------------===//
+ 
+@@ -47,6 +48,10 @@
+ #include <sstream>
+ #include <string>
+ #include <variant>
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ 
+ namespace sycl {
+ inline namespace _V1 {
+@@ -3632,5 +3637,19 @@
+ 
+ // Executed as a part of current module's (.exe, .dll) static initialization
+ extern "C" void __sycl_unregister_lib(sycl_device_binaries desc) {
++#ifdef _WIN32
++  // A device DLL's CRT runs this callback under the loader lock at process
++  // detach. Its GPU driver's threads may already have been stopped. The OS
++  // reclaims the images and driver modules; do not release them here.
++  using ShutdownInProgress = BOOLEAN(WINAPI *)();
++  const HMODULE Ntdll = GetModuleHandleW(L"ntdll.dll");
++  if (Ntdll) {
++    const auto IsShuttingDown = reinterpret_cast<ShutdownInProgress>(
++        GetProcAddress(Ntdll, "RtlDllShutdownInProgress"));
++    if (IsShuttingDown && IsShuttingDown())
++      return;
++  }
++  // FreeLibrary during normal operation still removes the unloaded images.
++#endif
+   sycl::detail::ProgramManager::getInstance().removeImages(desc);
+ }

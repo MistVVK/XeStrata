@@ -36,6 +36,7 @@ import launcher_notices
 # not use).  ze_loader.dll comes with Intel's driver, nvcuda.dll and nvml.dll with NVIDIA's, amdhip64_7.dll with AMD's.
 SYCL_DLLS = ("sycl9.dll", "ur_win_proxy_loader.dll", "ur_adapter_cuda.dll", "ur_adapter_hip.dll",
              "ur_adapter_level_zero.dll", "ur_adapter_level_zero_v2.dll", "xptifw.dll")
+DEVICE_DLLS = "xestrata_dev_*.dll"
 ENGINE_EXES = ("xestrata-engine.exe", "xestrata-device.exe", "xestrata-image.exe", "xestrata-vision.exe")
 # oneMath and its oneMKL backend (the engine's build folder's bin/), which loads oneMKL where the user installed it
 ONEMATH_DLLS = ("onemath.dll", "onemath_blas_mklgpu.dll", "onemath_blas_cublas.dll", "onemath_blas_rocblas.dll")
@@ -66,7 +67,7 @@ ENGINE_ROWS = engine_notices.rows_for(WIN_PARTS, linux=False)
 COMPONENTS = [
     ("XeStrata", "version", "LGPL-3.0-or-later (with MIT parts: NOTICE)", "https://github.com/MistVVK/XeStrata",
      [], [*launcher_notices.own_files("win-x64"), *(f"app/engine/{e}" for e in ENGINE_EXES),
-          f"app/engine/{AOTRITON_DLLS[0]}"]),
+          f"app/engine/{DEVICE_DLLS}", f"app/engine/{AOTRITON_DLLS[0]}"]),
     *((r["name"], r["version"], r["license"], r["source"], r["texts"],
        r.get("win", []) + ([f"app/engine/{d}" for d in SYCL_DLLS] if r["version"] == "intel-llvm" else []))
       for r in ENGINE_ROWS if r.get("bundled", True)),
@@ -166,6 +167,12 @@ def main() -> None:
     eng.mkdir()
     for e in ENGINE_EXES:
         shutil.copy2(a.engine / e, eng / e)
+    devices = (a.engine / "device-libraries.txt").read_text().splitlines()
+    if not devices or len(set(devices)) != len(devices) or any(
+            not re.fullmatch(r"xestrata_dev_[A-Za-z0-9_.-]+\.dll", d) for d in devices):
+        fail("invalid device DLL inventory in the engine build")
+    for d in devices:
+        shutil.copy2(a.engine / d, eng / d)
     for d in SYCL_DLLS:
         shutil.copy2(a.sycl / "bin" / d, eng / d)
     for d in ONEMATH_DLLS:

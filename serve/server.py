@@ -679,7 +679,8 @@ def exit_text(rc: int | None) -> str:
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474 (upstream f2aaba1): what to change when the engine stopped at the start because the MTP draft head did not
     fit the VRAM left: the engine's own `xestrata mtp:` lines after that failure (what it needs, what is free, the
-    smaller subsets), else the same advice in words.  "" for any other failure: the log says why."""
+    smaller subsets), else the same advice in words. Also recognizes a mismatched engine and device library.
+    "" for any other failure: the log says why."""
     if not log:
         return ""
     try:
@@ -688,6 +689,8 @@ def start_failure_hint(log: str | None, offset: int) -> str:
             text = f.read().decode("utf-8", "replace")
     except (OSError, ValueError):
         return ""
+    if "undefined symbol: xestrata_dev_" in text:
+        return ". The engine and its GPU libraries are from different builds; reinstall them together."
     if DRAFT_HEAD_FAIL not in text:
         return ""
     said = [x.strip()[len("xestrata mtp: "):] for x in text.splitlines()

@@ -5303,7 +5303,10 @@ def engine_check(exe: Path, lib_dirs: list, gguf: Path) -> dict | None:
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
-        raise OSError((r.stderr.strip() or f"exit code {r.returncode}")[-600:]) from None
+        detail = (r.stderr.strip() or f"exit code {r.returncode}")[-600:]
+        if "undefined symbol: xestrata_dev_" in detail:
+            detail += ". The engine and its GPU libraries are from different builds; reinstall them together."
+        raise OSError(detail) from None
 
 
 def check_model(exe: Path, lib_dirs: list, gguf: Path) -> dict:
@@ -6064,6 +6067,16 @@ def engine_is_xe(meta: dict) -> bool:
     return meta.get("source") == "local" and meta.get("backend") == "xe"
 
 
+DEVICE_LIB_NAME = re.compile(r"libxestrata_dev_[A-Za-z0-9_.-]+\.so")
+
+
+def engine_has_device_libs(eng: Path, meta: dict) -> bool:
+    """A source-built engine needs every device library recorded with it."""
+    libs = meta.get("device_libs")
+    return isinstance(libs, list) and bool(libs) and all(
+        isinstance(name, str) and DEVICE_LIB_NAME.fullmatch(name) and (eng / name).is_file() for name in libs)
+
+
 def engine_cmake_args() -> list:
     """--cmake-arg KEY=VALUE: CMake options of the user's for the engine's build (a ROCm or toolkit in a place CMake
     does not look, for example; a user could not hand setup one and changed setup.py), kept in the settings so that
@@ -6098,7 +6111,7 @@ def build_engine(llama, comp: dict, data: Path) -> Path:
     if comp["license"] == "contrib" and comp["cuda_archs"] and (cudnn / "include" / "cudnn.h").exists():
         used["cudnn_root"] = str(cudnn)
     engine_ok = (xe and (eng / EXE).exists() and (eng / IMAGE_EXE).exists() and (eng / VISION_EXE).exists()
-                 and meta.get("src") == src and meta.get("compiler") == used)
+                 and meta.get("src") == src and meta.get("compiler") == used and engine_has_device_libs(eng, meta))
     if engine_ok:
         ok("engine already built for this PC")
         return eng
@@ -6124,11 +6137,24 @@ def build_engine(llama, comp: dict, data: Path) -> Path:
                  "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_PORTABLE=ON",
                  f"-DSTRATA_GGML_DIR={llama}", *(f"-D{x}" for x in used.get("cmake_args", [])),
                  *([f"-DSTRATA_CUDNN_ROOT={used['cudnn_root']}"] if "cudnn_root" in used else [])], comp["env"])
-    install_binary(bdir / EXE, eng / EXE)
-    install_binary(bdir / IMAGE_EXE, eng / IMAGE_EXE)
-    install_binary(bdir / VISION_EXE, eng / VISION_EXE)
-    stamp.write_text(json.dumps({"source": "local", "backend": "xe", "version": source_version(), "compiler": used,
-                                 "lib_dirs": comp["lib_dirs"], "src": src}, indent=1))
+    libs = (bdir / "device-libraries.txt").read_text(encoding="utf-8").splitlines()
+    if not engine_has_device_libs(bdir, {"device_libs": libs}) or len(libs) != len(set(libs)):
+        raise OSError("incomplete or invalid device library inventory in the engine build")
+    # Invalidate the record before replacing any files, so an interrupted copy is retried on the next start.
+    # An executable can only start with libraries carrying its own anchors.
+    with tempfile.TemporaryDirectory(dir=eng) as d:
+        pending = Path(d) / stamp.name
+        pending.write_text(json.dumps({**meta, "src": ""}, indent=1), encoding="utf-8")
+        os.replace(pending, stamp)
+        for name in libs + [EXE, IMAGE_EXE, VISION_EXE]:
+            install_binary(bdir / name, eng / name)
+        for entry in eng.iterdir():
+            if DEVICE_LIB_NAME.fullmatch(entry.name) and entry.name not in libs:
+                entry.unlink()
+        pending.write_text(json.dumps({"source": "local", "backend": "xe", "version": source_version(),
+                                       "compiler": used, "lib_dirs": comp["lib_dirs"], "src": src,
+                                       "device_libs": libs}, indent=1), encoding="utf-8")
+        os.replace(pending, stamp)
     ok(f"engine compiled: {eng / EXE}")
     return eng
 
@@ -6175,7 +6201,8 @@ def update_installed_engine() -> None:
     # an engine compiled before the programs took XeStrata's names has none of EXE's name, one before the picture
     # reader was one binary none of VISION_EXE's: it is compiled again
     have = (eng / EXE).exists() and (eng / VISION_EXE).exists()
-    if have and engine_is_xe(meta) and meta.get("src") == source_hash(ENGINE_SOURCES):
+    if (have and engine_is_xe(meta) and engine_has_device_libs(eng, meta)
+            and meta.get("src") == source_hash(ENGINE_SOURCES)):
         return
 
     try:

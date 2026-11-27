@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+#if defined(_WIN32)
+#define XESTRATA_IMPORT __declspec(dllimport)
+#define XESTRATA_KEEP
+#else
+#define XESTRATA_IMPORT
+#define XESTRATA_KEEP [[gnu::used, gnu::retain]]
+#endif
+@decls@
+extern "C" {
+XESTRATA_KEEP extern const char* const xestrata_dev_refs_@library_id@[] = {
+@entries@};
+}
