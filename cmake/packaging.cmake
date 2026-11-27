@@ -52,6 +52,14 @@ set(_pkg_engine_abs ${CMAKE_INSTALL_FULL_LIBDIR}/xestrata/engine)
 # ---- the engine
 set_target_properties(strata strata-image strata-vision PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
 install(TARGETS strata strata-image strata-vision RUNTIME DESTINATION ${_pkg_engine})
+# The device targets are declared after this file is included. Give them their installed RUNPATH here,
+# as this deferred rule runs after the other libraries' patchelf install rule.
+function(strata_install_device_libraries)
+  get_property(libraries GLOBAL PROPERTY STRATA_DEVICE_LIBRARIES)
+  set_target_properties(${libraries} PROPERTIES INSTALL_RPATH "$ORIGIN")
+  install(TARGETS ${libraries} LIBRARY DESTINATION ${_pkg_engine}/lib)
+endfunction()
+cmake_language(DEFER CALL strata_install_device_libraries)
 # The bundler adds a .tgtsym section to each program's device images: the kernel names of every target, for
 # clang-offload-deps.  Nothing reads it at run time - the SYCL runtime finds a kernel through the wrapper's descriptor
 # - or in the package (tools/package/check_device_code.py extracts the images through .tgtimg): it is 98,032,640 B of
@@ -284,7 +292,7 @@ set(CPACK_RPM_PACKAGE_AUTOREQPROV ON)
 # The bundled libraries are found through the engine's own RUNPATH: they neither need nor give the system anything,
 # and the GPU makers' libraries they open are suggested, not required.  No /usr/lib/.build-id links, which every
 # package would own.
-set(_pkg_not_required libsycl libur_ libumf libonemath libdnnl libaotriton  # bundled
+set(_pkg_not_required libxestrata_dev libsycl libur_ libumf libonemath libdnnl libaotriton  # bundled
                       libcudnn                                              # NVIDIA's, the user's
                       libcuda libnvidia-ml libcublas                        # NVIDIA's
                       libmkl_                                               # Intel's oneMKL
