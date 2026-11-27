@@ -151,6 +151,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, cast
 from urllib.parse import urlsplit
@@ -4246,10 +4247,14 @@ class ImageGen:
         if self.job is not None:
             self.job["stage"] = "waiting"
             return
+        # the API monitor's request row (request_records): the job's own id, endpoint and prompt, and the model it
+        # runs on - every model's jobs keep their own rows, not one "current model" frame
         self.job = {"started": time.time(), "t0": time.monotonic(), "stage": "waiting", "image": 1, "images": job["n"],
                     "step": 0, "steps": job.get("steps_run", job["steps"]), "size": f"{job['width']}x{job['height']}",
                     "refs": len(job.get("refs") or ()), "edit": bool(job.get("refs")), "sampling_at": None,
-                    "part": 0.0, "piece": 0, "pieces": 0, "piece_kind": None, "client": CLIENT_JOB.get()}
+                    "part": 0.0, "piece": 0, "pieces": 0, "piece_kind": None, "client": CLIENT_JOB.get(),
+                    "id": job.get("monitor_id") or uuid.uuid4().hex[:12], "path": job.get("monitor_path"),
+                    "prompt": str(job.get("prompt") or "")[:16384], "model": self.model}
 
     def _live(self, **kw) -> None:
         if self.job is not None:
@@ -4303,7 +4308,7 @@ class ImageGen:
         return {"stage": stage, "label": self.STAGE_LABELS.get(stage, stage), "step": done, "steps": j["steps"],
                 "image": j["image"], "images": j["images"], "size": j["size"], "refs": j["refs"], "edit": j["edit"],
                 "piece": j.get("piece", 0), "pieces": pieces, "piece_kind": j.get("piece_kind"),
-                "client": j.get("client"),
+                "client": j.get("client"), "model": self.model, "id": j.get("id"),
                 "elapsed_s": round(now - j["t0"], 1), "step_s": step_s, "progress": round(min(1.0, frac), 3)}
 
     def end(self, error: str | None, cancelled: bool = False) -> None:
@@ -4316,6 +4321,7 @@ class ImageGen:
         self.ended.append({"kind": "image", "time": j["started"], "duration_s": round(time.monotonic() - j["t0"], 1),
                            "finish": "stop" if error is None else "cancel" if cancelled else "error",
                            "error": None if cancelled else error,
+                           "model": self.model, "id": j.get("id"), "path": j.get("path"), "prompt": j.get("prompt"),
                            "size": j["size"], "n": j["images"], "steps": j["steps"], "refs": j["refs"],
                            "edit": j["edit"],
                            "seconds": last.get("seconds"), "text_encode_ms": last.get("text_encode_ms"),
@@ -4400,6 +4406,21 @@ class ImageModels:
                 if got is not None:
                     return {**got, "on_text": True}
         return self.current.live()
+
+    def live_all(self) -> list[dict]:
+        """Every model's running job at once (the API monitor's per-model cards): this GPU's models, the text GPU's
+        lent ones (on_text) and the auto cards'.  One frame per model, not the current model's alone."""
+        out = []
+        groups = [(self.gens, False)]
+        if self._lent is not None:
+            groups.append((self._lent.gens, True))
+        groups += [(cards.gens, False) for cards in self._auto_cards.values()]
+        for gens, on_text in groups:
+            for g in gens.values():
+                got = g.live()
+                if got is not None:
+                    out.append({**got, "on_text": on_text})
+        return out
 
     def lent(self) -> "ImageModels":
         """The models' engines on the text model's GPU (made once): their jobs take the GPU's turn there as on a

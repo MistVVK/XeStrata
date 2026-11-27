@@ -102,12 +102,13 @@ class MonitorPage(unittest.TestCase):
         self.assertEqual(self.average([{"timings": {"predicted_n": 100, "predicted_ms": 2000}}, {}]), 50)
 
     def test_the_card_says_what_it_shows(self):
+        # the page's source is Japanese now (data-i18n-source), and the speed is per model's card, not one frame
         html = (WEB / "monitor.html").read_text(encoding="utf-8")
-        self.assertIn("Average decode speed", html)
-        self.assertIn("Run average", html)
-        self.assertNotIn("Last decode speed", html)
+        self.assertIn('data-i18n-source="ja"', html)
         js = (WEB / "monitor.js").read_text(encoding="utf-8")
-        self.assertIn('text("speed", speed(averageDecodeSpeed(records.filter(r => !active(r)))))', js)
+        self.assertIn('tr("monitor.textStats", "直近 {wall} · 平均 {speed} tok/s"', js)
+        self.assertIn("averageDecodeSpeed(rows.filter(r => !active(r)))", js)
+        self.assertNotIn("Last decode speed", js)
 
 
 class AddedCodeIsDisplayOnly(unittest.TestCase):
