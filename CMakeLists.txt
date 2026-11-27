@@ -442,6 +442,39 @@ if(STRATA_ENABLE_XE)
     list(APPEND _strata_sycl_device_link ${_strata_sycl_targets})
   endif()
   list(APPEND _strata_sycl_device_link -fsycl-max-parallel-link-jobs=${_strata_link_jobs})
+  # STRATA_DEVICE_LINK_CACHE (the packages' builds, tools/package/container.sh): each device link runs through
+  # cmake/StrataDeviceLinkCache.cmake, which takes its output from that folder where everything that decides it is
+  # the same as an earlier build's (the objects, the command, the toolchain's programs and device libraries, CUDA's and
+  # ROCm's), else links and keeps it there.  The toolchain's key is taken here, once a configure.
+  set(STRATA_DEVICE_LINK_CACHE "" CACHE PATH
+      "A folder keeping the SYCL device links' outputs for the next build (the packages'); empty: none")
+  set(_strata_device_link_cache "")
+  if(STRATA_DEVICE_LINK_CACHE)
+    get_filename_component(_strata_tool_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    file(GLOB_RECURSE _strata_tool_files LIST_DIRECTORIES false "${_strata_tool_bin}/*"
+         "${_strata_tool_bin}/../lib/*.bc")
+    foreach(opt IN LISTS _strata_sycl_opts)
+      if(opt MATCHES "^--cuda-path=(.*)$")
+        file(GLOB_RECURSE _strata_cuda_files LIST_DIRECTORIES false "${CMAKE_MATCH_1}/bin/ptxas*"
+             "${CMAKE_MATCH_1}/bin/fatbinary*" "${CMAKE_MATCH_1}/nvvm/libdevice/*.bc")
+        list(APPEND _strata_tool_files ${_strata_cuda_files})
+      elseif(opt MATCHES "^--rocm-device-lib-path=(.*)$")
+        file(GLOB_RECURSE _strata_rocm_files LIST_DIRECTORIES false "${CMAKE_MATCH_1}/*.bc")
+        list(APPEND _strata_tool_files ${_strata_rocm_files})
+      endif()
+    endforeach()
+    list(SORT _strata_tool_files)
+    set(_strata_tool_text "")
+    foreach(tool_file IN LISTS _strata_tool_files)
+      file(SHA256 "${tool_file}" _strata_tool_hash)
+      string(APPEND _strata_tool_text "${tool_file} ${_strata_tool_hash}\n")
+    endforeach()
+    string(SHA256 _strata_tool_key "${_strata_tool_text}")
+    list(LENGTH _strata_tool_files _strata_tool_n)
+    message(STATUS "SYCL device links kept in ${STRATA_DEVICE_LINK_CACHE} (the toolchain's ${_strata_tool_n} files: "
+                   "${_strata_tool_key})")
+    set(_strata_device_link_cache ${CMAKE_COMMAND} -DDIR=${STRATA_DEVICE_LINK_CACHE} -DTOOLKEY=${_strata_tool_key})
+  endif()
   if(CMAKE_CXX_COMPILER_TARGET)
     list(APPEND _strata_sycl_device_link --target=${CMAKE_CXX_COMPILER_TARGET})
   endif()
@@ -2356,17 +2389,27 @@ if(STRATA_ENABLE_XE)
           if(sycl_target STREQUAL "spir64")
             set(spirv ${_strata_spirv_link})
           endif()
+          set(cache "")
+          if(_strata_device_link_cache)
+            set(cache ${_strata_device_link_cache} -DNAME=${tgt}.${sycl_target} -DOUT=${one}
+                      -P ${CMAKE_SOURCE_DIR}/cmake/StrataDeviceLinkCache.cmake --)
+          endif()
           add_custom_command(OUTPUT ${one}
-            COMMAND ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} -fsycl-targets=${sycl_target} ${_strata_sycl_opts}
-                    ${spirv} ${pic} -fsycl-link "$<TARGET_OBJECTS:${tgt}>" -o ${one}
+            COMMAND ${cache} ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} -fsycl-targets=${sycl_target}
+                    ${_strata_sycl_opts} ${spirv} ${pic} -fsycl-link "$<TARGET_OBJECTS:${tgt}>" -o ${one}
             DEPENDS "$<TARGET_OBJECTS:${tgt}>" JOB_POOL strata_device_link
             COMMENT "SYCL device code of ${tgt} for ${sycl_target}" COMMAND_EXPAND_LISTS VERBATIM)
           list(APPEND outs ${one})
         endforeach()
         set(out ${outs})
       else()
+        set(cache "")
+        if(_strata_device_link_cache)
+          set(cache ${_strata_device_link_cache} -DNAME=${tgt} -DOUT=${out}
+                    -P ${CMAKE_SOURCE_DIR}/cmake/StrataDeviceLinkCache.cmake --)
+        endif()
         add_custom_command(OUTPUT ${out}
-          COMMAND ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} ${_strata_spirv_link} ${pic} -fsycl-link
+          COMMAND ${cache} ${CMAKE_CXX_COMPILER} ${_strata_sycl_device_link} ${_strata_spirv_link} ${pic} -fsycl-link
                   "$<TARGET_OBJECTS:${tgt}>" -o ${out}
           DEPENDS "$<TARGET_OBJECTS:${tgt}>"
           COMMENT "SYCL device code of ${tgt}" COMMAND_EXPAND_LISTS VERBATIM)

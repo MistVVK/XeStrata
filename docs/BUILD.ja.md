@@ -388,7 +388,8 @@ tools/package/build.sh fedora45 cuda13.5
   ビルドの間には、コンパイラのキャッシュ（ccache、`build/pkg-ccache/<distro>/`、上限は `XESTRATA_CCACHE_MAX`、既定 40G）を残し、
   同じディストリビューションの 2 つ目からは intel/llvm とエンジンのほとんどをそこから取ります。
   `build/pkg-cache/<distro>/` には、apt と dnf が取ったパッケージと、できあがった intel/llvm も残します（版・パッチ・ベースのイメージ・CUDA と ROCm の版が同じ間だけ使います）。
-  `XESTRATA_PKG_CLEAN=1` を付けると後の 2 つを使わず、ビルドの道具を取り直して intel/llvm も作り直します（リリースのビルドはこれです）。
+  エンジンの装置コードのリンクの出力も `build/pkg-cache/<distro>/devlink/<variant>/` に残し、入力のオブジェクト・コマンド・toolchain（CUDA と ROCm の物を含む）が前と同じリンクはやり直しません（`cmake/StrataDeviceLinkCache.cmake`）。
+  `XESTRATA_PKG_CLEAN=1` を付けると `build/pkg-cache/<distro>/` の物を使わず、ビルドの道具を取り直して intel/llvm も作り直します（リリースのビルドはこれです）。
   フォルダを消すと、次はそれなしで始めます。
   パッケージは全部のスレッドで圧縮します（deb は zstd、rpm は zstd 19）。
   `XESTRATA_JOBS=16 tools/package/build.sh …` のように、同時にコンパイルするファイルの数を決められます（既定はスレッドの数。intel/llvm のリンクは、空いている RAM に収まる数まで）。
