@@ -57,6 +57,11 @@ void gpu_quant_act(const float* x, uint8_t* dst) {
 }  // namespace
 
 int main() {
+    if (!strata::core::remote_fp16_auto_choose(7.2) || strata::core::remote_fp16_auto_choose(24.0) ||
+        strata::core::remote_fp16_auto_choose(0.0)) {
+        std::puts("remote_experts_test: remote_fp16_auto_choose threshold failed");
+        return 1;
+    }
     int helper = -1;
     try {
         for (int d = 1; d < strata::core::Runtime::count() && helper < 0; ++d)
@@ -179,9 +184,11 @@ int main() {
             d += std::fabs((double) want[i]);
         }
         const double rel = n / (d + 1e-30);
-        std::printf("remote experts, mixed R1Q2, layer %d on GPU %d: rel %.9g\n", l, helper, rel);
+        std::printf("remote experts, mixed R1Q2, layer %d on GPU %d (fp16_wire=%d, returned=%llu B): rel %.9g\n",
+                    l, helper, (int) remote.fp16_wire(), (unsigned long long) remote.returned_bytes(), rel);
         if (!(rel == rel) || rel > worst) worst = rel == rel ? rel : 1.0;
     }
+    const double tol = remote.fp16_wire() ? 1e-2 : 1e-6;
     remote.close();
-    return worst <= 1e-6 ? 0 : 1;
+    return worst <= tol ? 0 : 1;
 }
