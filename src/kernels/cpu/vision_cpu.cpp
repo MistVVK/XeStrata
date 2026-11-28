@@ -21,7 +21,7 @@ namespace strata::kernels::cpu {
     void add_span(float* x, const float* v, int64_t n);                                                               \
     float softmax_row(float* x, int64_t n);                                                                           \
     void qkv_rope_rows(const float* qkv, int64_t t0, int64_t t1, int64_t T, int64_t heads, int64_t hd,                \
-                       const float* cos, const float* sin, float q_scale, float* q, float* k, float* vt);
+                       const float* cos, const float* sin, float q_scale, float* q, float* k, float* vt, bool neox);
 namespace vision_detail::avx2 {
 STRATA_VISION_ROWS
 }
@@ -87,7 +87,7 @@ struct Rows {
     void (*add_span)(float*, const float*, int64_t);
     float (*softmax_row)(float*, int64_t);
     void (*qkv_rope_rows)(const float*, int64_t, int64_t, int64_t, int64_t, int64_t, const float*, const float*, float,
-                          float*, float*, float*);
+                          float*, float*, float*, bool);
 };
 
 // The row loops as wide as the BF16 product's kernel: sixteen floats where it takes its AVX-512 one (so
@@ -141,6 +141,17 @@ void vision_add(ExpertPool& pool, float* x, const float* v, int64_t n) {
     spans(pool, n, kSpan, [&](int64_t i0, int64_t i1) { rows().add_span(x + i0, v + i0, i1 - i0); });
 }
 
+void vision_add_scale(ExpertPool& pool, float* x, const float* v, const float* scale, int64_t T, int64_t C) {
+    const int64_t per = std::max<int64_t>(1, kSpan / std::max<int64_t>(1, C));
+    spans(pool, T, per, [&](int64_t t0, int64_t t1) {
+        for (int64_t t = t0; t < t1; ++t) {
+            float* xr = x + t * C;
+            const float* vr = v + t * C;
+            for (int64_t c = 0; c < C; ++c) xr[c] += scale[c] * vr[c];
+        }
+    });
+}
+
 void vision_rope_table(const int32_t* yx, int64_t T, int64_t hd, float theta, std::vector<float>& cos,
                        std::vector<float>& sin) {
     const int64_t half = hd / 2, quarter = hd / 4;
@@ -159,7 +170,7 @@ void vision_rope_table(const int32_t* yx, int64_t T, int64_t hd, float theta, st
 
 void VisionAttention::run(ExpertPool& pool, const float* qkv, int64_t T, int64_t heads, int64_t hd,
                           const std::vector<float>& cos, const std::vector<float>& sin, float* out,
-                          const I8GemmIsa* i8) {
+                          const I8GemmIsa* i8, bool neox) {
     const int64_t C = heads * hd;
     const float q_scale = 1.f / std::sqrt((float) hd);
     const Bf16GemmIsa isa = bf16_gemm_isa();
@@ -169,7 +180,7 @@ void VisionAttention::run(ExpertPool& pool, const float* qkv, int64_t T, int64_t
     // the heads out of the rows, q and k turned: [heads][T][hd], the values transposed [heads][hd][T]
     spans(pool, T, 64, [&](int64_t t0, int64_t t1) {
         rows().qkv_rope_rows(qkv, t0, t1, T, heads, hd, cos.data(), sin.data(), q_scale, q_.data(), k_.data(),
-                             vt_.data());
+                             vt_.data(), neox);
     });
     if (i8 != nullptr) {
         run_i8(pool, *i8, T, heads, hd, out);

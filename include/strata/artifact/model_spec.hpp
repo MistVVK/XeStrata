@@ -27,6 +27,7 @@
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/visit_schedule.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -166,6 +167,47 @@ struct ModelSpec {
     /// The 0-based index of trunk layer `l` among the layers that route, -1 when it does not route.  An expert's
     /// number in the cache is `moe_index(l) * n_expert + e`, which is `l * n_expert + e` when every layer routes.
     int64_t moe_index(int64_t l) const { return layer_routes(l) ? l - n_dense_lead : -1; }
+
+    /// Builds the model-agnostic physical-layer -> visit schedule purely from run-time metadata (`n_layer`,
+    /// `loop_start`, `loop_end`, `loop_count`, `swa`, `recurrent`).
+    bool build_visit_schedule(core::VisitSchedule& out, std::string& err) const {
+        if (n_layer <= 0) {
+            err = "ModelSpec::build_visit_schedule: invalid n_layer";
+            return false;
+        }
+        std::vector<int32_t> lphys;
+        std::vector<uint8_t> pfull;
+        int32_t n_phys = (int32_t) n_layer;
+        if (arch == ModelArch::Inkling2Loop && loop_count > 1 && loop_end > loop_start) {
+            lphys.reserve((size_t) n_slot());
+            for (int64_t i = 0; i < loop_start; ++i) lphys.push_back((int32_t) i);
+            for (int64_t rep = 0; rep < loop_count; ++rep)
+                for (int64_t i = loop_start; i < loop_end; ++i) lphys.push_back((int32_t) i);
+            for (int64_t i = loop_end; i < n_layer; ++i) lphys.push_back((int32_t) i);
+            pfull.resize((size_t) n_phys, 0);
+            for (int64_t p = 0; p < n_layer; ++p)
+                pfull[(size_t) p] = (!layer_swa(p) && (p >= (int64_t) recurrent.size() || !recurrent[(size_t) p])) ? 1 : 0;
+        } else if (arch == ModelArch::SenseNovaLoop && loop_count > 1 && loop_end > loop_start) {
+            const int64_t extra = (loop_count - 1) * (loop_end - loop_start);
+            n_phys = (int32_t) (n_layer - extra);
+            lphys.reserve((size_t) n_layer);
+            for (int64_t v = 0; v < n_layer; ++v) lphys.push_back((int32_t) physical_layer(v));
+            pfull.assign((size_t) n_phys, 0);
+            for (int64_t v = 0; v < n_layer; ++v) {
+                const int64_t p = physical_layer(v);
+                if (p >= 0 && p < n_phys)
+                    pfull[(size_t) p] = (!layer_swa(v) && (v >= (int64_t) recurrent.size() || !recurrent[(size_t) v])) ? 1 : 0;
+            }
+        } else {
+            lphys.reserve((size_t) n_layer);
+            pfull.resize((size_t) n_layer, 0);
+            for (int64_t i = 0; i < n_layer; ++i) {
+                lphys.push_back((int32_t) i);
+                pfull[(size_t) i] = (!layer_swa(i) && (i >= (int64_t) recurrent.size() || !recurrent[(size_t) i])) ? 1 : 0;
+            }
+        }
+        return out.build(n_phys, lphys, pfull, err);
+    }
 };
 
 namespace detail {

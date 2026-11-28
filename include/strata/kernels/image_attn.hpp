@@ -89,6 +89,12 @@ void qi_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream);
 /// x += a * v, n elements.
 void qi_axpy(float* x, const float* v, float a, int64_t n, void* stream);
 
+/// x[t, c] += scale[c] * v[t, c], T rows of C (LayerScale residual add).
+void qi_axpy_scale(float* x, const float* v, const float* scale, int64_t T, int64_t C, void* stream);
+
+/// y16[i] = FP16(x[i]), n elements.
+void qi_f32_to_f16(const float* x, int64_t n, uint16_t* y16, void* stream);
+
 /// y[t, :N] += b (+ add[t, :], null: none), T rows of N, a row ldy apart (0: N); b null: nothing.  The image engine's
 /// one bias add (the DiTs', the VAEs', the vision readers').
 void qi_bias_add(float* y, const float* b, int64_t T, int64_t N, void* stream, const float* add = nullptr,
@@ -98,14 +104,18 @@ void qi_bias_add(float* y, const float* b, int64_t T, int64_t N, void* stream, c
 void qi_layer_norm16(const float* x, const float* w, const float* b, int64_t T, int64_t C, float eps, uint16_t* y16,
                      void* stream);
 
+/// y = LayerNorm(x) * w + b per row of C (eps), FP32 out (may alias x for in-place).
+void qi_layer_norm_f32(const float* x, const float* w, const float* b, int64_t T, int64_t C, float eps, float* y,
+                       void* stream);
+
 /// y16 = GELU(x), the exact (erf) form, n elements.
 void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream);
 
 /// qkv [T][3 * heads * hd] (biased) -> q16, k16, v16 [rows][heads][128]: each head's hd channels, the rest zero (the
-/// attention takes 128); q and k rotated in 2D (channel j paired with j + hd / 2; the first hd / 4 pairs by the
-/// token's row yx[2t], the next by its column yx[2t + 1], each at theta^(-4j / hd)); q times q_scale.
+/// attention takes 128); q and k rotated in 2D (`neox`: channel j paired with j + hd / 2; else interleaved 2j, 2j + 1;
+/// the first hd / 4 pairs by yx[2t], the next by yx[2t + 1], each at theta^(-4j / hd)); q times q_scale.
 void qi_vit_qkv_rope16(const float* qkv, const int32_t* yx, int64_t T, int64_t heads, int64_t hd, float theta,
-                       float q_scale, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* stream);
+                       float q_scale, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* stream, bool neox = true);
 
 /// out16 [T][heads * hd] = the first hd channels of each head of in16 [T][heads][128].
 void qi_unpad_heads16(const uint16_t* in16, int64_t T, int64_t heads, int64_t hd, uint16_t* out16, void* stream);

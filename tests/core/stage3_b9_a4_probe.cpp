@@ -4,6 +4,7 @@
 //   1. A4: 24 physical layers -> 48 visits (and generic 12 -> 20) schedule & per-visit state/rollback isolation.
 //   2. B9: shared parameterized relpos_sink_gqa_attn vs exact FP64 host reference for SWA, full dense, and QSA-selected
 //      attention on both {24,8,128,16,1024} and a non-Inkling shape {16,4,64,8,512}.
+#include "strata/artifact/model_spec.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/visit_schedule.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -78,6 +79,35 @@ void test_a4_schedule() {
     C::VisitSchedule sched2;
     check(sched2.build(12, lphys2, pfull2, err) && sched2.n_visits() == 20 && sched2.n_full_visits == 5,
           "A4 generic 12->20 schedule works with zero baked constants");
+
+    // Stage 3b: ModelSpec::build_visit_schedule() from metadata (Inkling2Loop 24->48 & non-looped 8->8)
+    strata::ModelSpec spec;
+    spec.arch = strata::ModelArch::Inkling2Loop;
+    spec.n_layer = 24;
+    spec.loop_start = 6;
+    spec.loop_end = 18;
+    spec.loop_count = 3;
+    spec.swa_window = 1024;
+    spec.swa.assign(24, true);
+    spec.swa[5] = spec.swa[11] = spec.swa[17] = spec.swa[23] = false;
+    C::VisitSchedule sched_spec;
+    check(spec.build_visit_schedule(sched_spec, err), "ModelSpec::build_visit_schedule Inkling2Loop succeeds");
+    check(sched_spec.n_visits() == 48 && sched_spec.n_full_visits == 8 && sched_spec.n_swa_visits() == 40,
+          "ModelSpec::build_visit_schedule 24->48 counts match");
+    std::vector<int32_t> spec_full;
+    for (const auto& e : sched_spec.visits)
+        if (e.full_attn) spec_full.push_back(e.visit);
+    check(spec_full == std::vector<int32_t>({5, 11, 17, 23, 29, 35, 41, 47}),
+          "ModelSpec::build_visit_schedule full visits match [5,11,17,23,29,35,41,47]");
+
+    strata::ModelSpec plain_spec;
+    plain_spec.arch = strata::ModelArch::Qwen3;
+    plain_spec.n_layer = 8;
+    plain_spec.swa.assign(8, false);
+    C::VisitSchedule sched_plain;
+    check(plain_spec.build_visit_schedule(sched_plain, err) && sched_plain.n_visits() == 8 &&
+              sched_plain.n_full_visits == 8,
+          "ModelSpec::build_visit_schedule non-looped 8->8 matches");
 }
 
 void ref_relpos_attn(const std::vector<float>& q, const std::vector<float>& r, const std::vector<float>& rel_proj,
