@@ -22,18 +22,21 @@ const char* drafter_name(Drafter d) {
         case Drafter::None: return "none";
         case Drafter::Mtp: return "mtp";
         case Drafter::Df2: return "dflash2";
+        case Drafter::Dspark: return "dspark";
     }
     return "?";
 }
 
 std::vector<ProbeArm> DraftProbe::arms(bool mtp, bool df2, bool none_ok, int spec, bool spec_auto, int df2_spec,
-                                       bool static_available, int wide_mode, bool static_forced) {
+                                       bool static_available, int wide_mode, bool static_forced, bool dspark,
+                                       int dspark_spec) {
     std::vector<ProbeArm> a;
     if (mtp) {
         a.push_back({Drafter::Mtp, spec});
         // the smallest window with a draft: on a machine where a verify row costs much it can beat the larger one
         if (spec_auto && spec > 2) a.push_back({Drafter::Mtp, 2});
     }
+    if (dspark) a.push_back({Drafter::Dspark, std::max(2, dspark_spec)});
     if (df2) {
         const int first = wide_mode == 1 && df2_spec >= kernels::kWindowMaxT ? 1 : 0;
         const int last = wide_mode == 2 && df2_spec >= kernels::kWindowMaxT ? 2 : first;
@@ -43,7 +46,7 @@ std::vector<ProbeArm> DraftProbe::arms(bool mtp, bool df2, bool none_ok, int spe
             if (static_available || static_forced) a.push_back({Drafter::Df2, cap, true, block});
         }
     }
-    if (none_ok && (mtp || df2)) a.push_back({Drafter::None, 1});
+    if (none_ok && (mtp || dspark || df2)) a.push_back({Drafter::None, 1});
     if (a.size() < 2) a.clear();
     return a;
 }

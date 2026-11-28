@@ -537,7 +537,8 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/native_ple_postops.cpp src/kernels/xe/native_qsa.cpp
                                     src/kernels/xe/native_qsa_score.cpp src/kernels/xe/native_qsa_indexer.cpp
                                     src/kernels/xe/native_flash_attn.cpp src/kernels/xe/qsa_select.cpp
-                                    src/kernels/xe/loop_ops.cpp
+                                    src/kernels/xe/dspark_ops.cpp
+                                   src/kernels/xe/loop_ops.cpp
                                    src/kernels/xe/relpos_attn.cpp
                                     src/kernels/xe/latent.cpp
                                     src/kernels/xe/dequant_bf16.cpp src/kernels/xe/ple.cpp
@@ -676,7 +677,8 @@ if(STRATA_ENABLE_XE)
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/pcie_split.cpp
-                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/conversation_snapshot.cpp
+                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
+                                   src/core/conversation_snapshot.cpp
                                    src/core/conversation_state.cpp
                                    src/core/draft_ring_log.cpp
                                    src/core/conversation_memory.cpp src/core/conversation_disk.cpp
@@ -1708,6 +1710,11 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(stage3_3c_kernels_test PRIVATE strata_kernels)
     add_test(NAME stage3_3c_kernels_test COMMAND stage3_3c_kernels_test)
     set_tests_properties(stage3_3c_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(stage3_3d_drafter_test tests/core/stage3_3d_drafter_test.cpp)
+    target_link_libraries(stage3_3d_drafter_test PRIVATE strata_engine strata_prefill strata_vision strata_spec)
+    add_test(NAME stage3_3d_drafter_test COMMAND stage3_3d_drafter_test)
+    set_tests_properties(stage3_3d_drafter_test PROPERTIES SKIP_RETURN_CODE 77)
     # the decode attention over every cell (Ornith-1.5's, Qwen3.5-9B's and llm-jp-4.1's full attention) against FP64
     # (synthetic)
     add_executable(qsa_dense_attn_parity src/kernels/qsa_dense_attn_parity.cpp)
