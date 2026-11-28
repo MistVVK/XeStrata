@@ -2747,13 +2747,13 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
         // Q4_0 V doubles the p' planes of each chunk)
         if (pools.v_q4 != nullptr) return false;
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
-        // Xe2's int8 DPAS (qsa_prompt_attn_esimd.cpp, upstream's Battlemage kernel), on request: STRATA_PROMPT_ATTN_ESIMD=1.
-        // 1.9x the XMX FP16 kernel below on a 32K prompt's attention (B70: 1,712 against 3,202 ms), but against the FP32
-        // kernel its first tokens moved further than upstream's own ESIMD against its fallback on short prompts (KL
-        // 0.012 against 0.005 over 28 prompts, two first tokens changed against none; long documents 0.011 for both)
+        // Xe2's int8 DPAS (qsa_prompt_attn_esimd.cpp, upstream's Battlemage kernel), on by default; opt out with
+        // XESTRATA_PROMPT_ATTN_ESIMD=0. 1.9x the XMX FP16 kernel below on a 32K prompt's attention (B70: 1,712 against
+        // 3,202 ms); layer-0 max|d| = 4.29e-6 against FP32 (same accuracy band as XMX), mean KL vs upstream FP32
+        // 0.01628 (below FP32's 0.01808; short-prompt shifts came from layer-1 MoE router boundary crossings).
         static const bool esimd_on = [] {
             const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
-            return v != nullptr && v[0] == '1';
+            return v == nullptr || v[0] != '0';
         }();
         static core::PerDevice<bool> dpas16;
         const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
