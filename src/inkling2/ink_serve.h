@@ -258,61 +258,66 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
 }
 
 // ---- Non-blocking stdin reader thread ----
+// Detached reader owns a share of State so QUIT/teardown never destroys the mutex while getline() is blocked.
 class ServeInput {
 public:
-    std::atomic<bool> solo_stop{false};
     void start() {
-        th_ = std::thread([this] {
+        auto st = st_;
+        std::thread([st] {
             std::string line;
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line == "STOP") {
-                    solo_stop.store(true);
-                    std::lock_guard<std::mutex> lk(m_);
-                    q_.push_back(line);
-                    cv_.notify_one();
-                    continue;
-                }
-                std::lock_guard<std::mutex> lk(m_);
-                q_.push_back(std::move(line));
-                cv_.notify_one();
+                if (line == "STOP") st->solo_stop.store(true);
+                std::lock_guard<std::mutex> lk(st->m);
+                st->q.push_back(std::move(line));
+                st->cv.notify_one();
             }
-            std::lock_guard<std::mutex> lk(m_);
-            eof_ = true;
-            cv_.notify_all();
-        });
-        th_.detach();
+            std::lock_guard<std::mutex> lk(st->m);
+            st->eof = true;
+            st->cv.notify_all();
+        }).detach();
     }
 
     bool poll(std::string& out) {
-        std::lock_guard<std::mutex> lk(m_);
-        if (q_.empty()) return false;
-        out = std::move(q_.front());
-        q_.pop_front();
+        std::lock_guard<std::mutex> lk(st_->m);
+        if (st_->q.empty()) return false;
+        out = std::move(st_->q.front());
+        st_->q.pop_front();
         return true;
     }
 
     bool wait_next(std::string& out) {
-        std::unique_lock<std::mutex> lk(m_);
-        cv_.wait(lk, [this] { return !q_.empty() || eof_; });
-        if (q_.empty()) return false;
-        out = std::move(q_.front());
-        q_.pop_front();
+        std::unique_lock<std::mutex> lk(st_->m);
+        st_->cv.wait(lk, [this] { return !st_->q.empty() || st_->eof; });
+        if (st_->q.empty()) return false;
+        out = std::move(st_->q.front());
+        st_->q.pop_front();
         return true;
     }
 
     bool is_eof() {
-        std::lock_guard<std::mutex> lk(m_);
-        return eof_ && q_.empty();
+        std::lock_guard<std::mutex> lk(st_->m);
+        return st_->eof && st_->q.empty();
     }
 
 private:
-    std::thread th_;
-    std::mutex m_;
-    std::condition_variable cv_;
-    std::deque<std::string> q_;
-    bool eof_ = false;
+    struct State {
+        std::mutex m;
+        std::condition_variable cv;
+        std::deque<std::string> q;
+        std::atomic<bool> solo_stop{false};
+        bool eof = false;
+    };
+    std::shared_ptr<State> st_ = std::make_shared<State>();
 };
+
+/// After QUIT, with the backend already released: flush and leave without exit() waiting on the blocked stdin reader.
+[[noreturn]] inline void leave_after_quit(int rc) {
+    std::cout.flush();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(rc);
+}
 
 struct ActiveReq {
     bool active = false;
@@ -351,8 +356,20 @@ struct ServeConfig {
     std::string draft_mode = "auto";  // auto | dspark | off
     bool force_cpu = false;
     bool anti_loop = true;
-    std::string version = "0.1.65";
+    // --tail-role-token ID (#7241, opt-in, -1 = off): prompt checkpoint before trailing thinking-level turn.
+    int64_t tail_role_token = -1;
+    std::string version = "0.1.70";
 };
+
+constexpr int kTailTurnMaxTokens = 64;
+inline int prompt_ckpt_position(const std::vector<int32_t>& ids, int64_t tail_role_token) {
+    const int n = static_cast<int>(ids.size());
+    int at = n - 1;
+    if (tail_role_token < 0) return at;
+    for (int i = n - 1; i > 16 && n - i <= kTailTurnMaxTokens; --i)
+        if (ids[i] == tail_role_token) return std::min(at, i - 1);
+    return at;
+}
 
 inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& backend) {
     const InkCfg& c = mf.m.c;
