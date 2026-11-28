@@ -127,11 +127,13 @@ HF_REVISIONS = {
     "unsloth/Qwen3.5-9B-GGUF": "3885219b6810b007914f3a7950a8d1b469d598a5",                          # 2026-10-26
     "unsloth/Qwen3.5-2B-GGUF": "f6d5376be1edb4d416d56da11e5397a961aca8ae",                          # 2026-11-08
     "unsloth/Qwen3.5-0.8B-GGUF": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",                        # 2026-11-08
-    # 2026-11-23: Inkling-2-Mini's .strata v1.1 files (upstream inkling2's) and the QSA indexer beside them
-    "strata-engine/Inkling-2-Mini-Strata": "04996a1e2c45009b6a04f2af126cb6bdb2ba3587",              # 2026-11-23
+    # 2026-11-26: Inkling-2-Mini's .strata v1.1 files (SQv2-20 16 KiB + Vision-v2 + v0.2.22 files) and DFlash 2 sidecar
+    "strata-engine/Inkling-2-Mini-Strata": "5623ceb47d7a01db827460ce1c23e7818a75661b",              # 2026-11-26
+    "strata-engine/Inkling-2-Mini-DFlash2": "04ecd36faef74e696f0a7b6b3c119264442a6234",             # 2026-11-27
+    "incoai/Inkling-2-Mini-DFlash2": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",                    # 2026-11-26
     "tamanekokoro/Inkling-2-Mini-QSA-Indexer": "389228e3d8c78fda6455f023939d11d29e48555e",          # 2026-11-23
-    # 2026-11-24: Unsloth's GGUF of Inkling-2-Mini (its Mainline_Support folder), the engine's .gguf path beside .strata
-    "unsloth/Inkling-2-Mini-GGUF": "ea0c79b2ecd73669e774c8519b79bfabfddbc027",                      # 2026-11-21
+    # 2026-11-26: Unsloth's GGUF of Inkling-2-Mini (refreshed UD-Q4_K_XL)
+    "unsloth/Inkling-2-Mini-GGUF": "8078d149286eec7193795413b9e0643da6d11fa1",                      # 2026-11-26
     # 2026-11-26: SC117's abliterated Inkling-2-Mini (.strata v1.1 transplanted from strata-engine's packs)
     "SC117/Inkling-2-Mini-abliterated-Strata": "ae324ac3676b97a3f67b475ffc2534c7521ff7c4",        # 2026-11-22
     "SC117/Inkling-2-Mini-abliterated-FIT-GGUF": "12b8f12608d061f7dea2af897053a65f04a39ef3",    # 2026-11-22
@@ -1540,11 +1542,30 @@ _GLM53_IQ4 = _glm53_parts("UD-IQ4_XS", [
 # Sizes and SHA-256 are the Hub's LFS pointers at the revisions pinned in HF_REVISIONS (2026-11-23); SQ-15 and the
 # indexer were also checked after download.
 _INKLING = "strata-engine/Inkling-2-Mini-Strata"
+_INKLING_DFLASH2 = "strata-engine/Inkling-2-Mini-DFlash2"
+_INKLING_DFLASH2_ORIG = "incoai/Inkling-2-Mini-DFlash2"
 _INKLING_QSA = "tamanekokoro/Inkling-2-Mini-QSA-Indexer"
+INKLING_BUILD_FILE = {
+    "SQ-20": "Inkling-2-Mini-SQv2-20.strata",
+    "SQ-15": "Inkling-2-Mini-SQ-15.strata",
+    "SQ-10": "Inkling-2-Mini-SQ-10.strata",
+}
+INKLING_VISION_FILE = "Inkling-2-Mini-Vision-v2.strata"
+INKLING_VISION_V1 = "Inkling-2-Mini-Vision.strata"
+INKLING_DFLASH2_FILE = "dflash2.safetensors"
+INKLING_DFLASH2_MIX_PATH = "Inkling-2-Mini-DFlash2-mix.safetensors"
+INKLING_DFLASH2_MIX_PIN = (551600700, "cf7dbb08560dfd99544af0cdbab2915406fc571f516b19aff0fe113b9458d387")
+INKLING_DFLASH2_ORIG_PIN = (989975616, "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee")
+INKLING_DFLASH2_PINS = (INKLING_DFLASH2_MIX_PIN, INKLING_DFLASH2_ORIG_PIN)
 INKLING_FILES = {
-    "Inkling-2-Mini-SQ-20.strata": (19346685952, "0bbfd52344f0dd4779a7807b5f73554a812f24c035e6877b63cd0d499f7e1b97"),
+    "Inkling-2-Mini-SQv2-20.strata": (19374768128, "429671f8eb5b50e593856e6eb82ebb7da9d1f07e99b553438b196f72cc86a6d6"),
     "Inkling-2-Mini-SQ-15.strata": (14348316672, "2ea32eed533afba257e2cbee7b073dc2c3da80fe55d1d2d794779b5498e30737"),
     "Inkling-2-Mini-SQ-10.strata": (10471526400, "ac4d452ad03e4930abd9d46f9c5eec22b2f75a1da45a1e49bd24ccd58b065934"),
+    INKLING_VISION_FILE: (636551168, "34a176505276729b58744fc9ee40a5005bbff9a590d8e1f7dbe82baf33ef07d5"),
+}
+INKLING_LEGACY_FILES = {
+    "Inkling-2-Mini-SQ-20.strata": (19346685952, "0bbfd52344f0dd4779a7807b5f73554a812f24c035e6877b63cd0d499f7e1b97"),
+    INKLING_VISION_V1: (636526592, "6589eff47f9c20bc3a032faa3d449f10bf4f04a84cc6b2ee8a44d51d2b6fc677"),
 }
 INKLING_SIDE = [   # the files beside every size: (repository, path, bytes, sha256)
     (_INKLING, "tokenizer.json", 26178678, "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
@@ -1572,7 +1593,7 @@ def inkling_models(qsa: bool) -> dict:
     side = INKLING_SIDE + [INKLING_QSA_SIDE] if qsa else INKLING_SIDE
     out = {}
     for m in INKLING_SIZES:
-        f = f"Inkling-2-Mini-{m}.strata"
+        f = INKLING_BUILD_FILE[m]
         out[m] = {"repo": _INKLING, "file": f, "size": INKLING_FILES[f][0], "sha256": INKLING_FILES[f][1],
                   "parts": [{"path": f, "size": INKLING_FILES[f][0], "sha256": INKLING_FILES[f][1]},
                             *({"repo": r, "path": p, "size": n, "sha256": h} for r, p, n, h in side)],
@@ -1585,6 +1606,49 @@ def inkling_models(qsa: bool) -> dict:
                             *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
                   "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
     return out
+
+
+def inkling_dflash2_ok(path: Path) -> bool:
+    """Verify an Inkling-2-Mini dflash2.safetensors sidecar against either accepted pin (pre-quantized mix or BF16)."""
+    if not path.is_file():
+        return False
+    try:
+        sz = path.stat().st_size
+    except OSError:
+        return False
+    for pin_sz, pin_sha in INKLING_DFLASH2_PINS:
+        if sz == pin_sz and download_core.sha256_file(path) == pin_sha:
+            return True
+    return False
+
+
+def inkling_fetch_dflash2(models_dir: Path, own: bool = False) -> Path | None:
+    """Fetch and verify dflash2.safetensors beside an Inkling-2-Mini model; embedded DSpark stays as fallback."""
+    dst = models_dir / INKLING_DFLASH2_FILE
+    if dst.exists():
+        if inkling_dflash2_ok(dst):
+            ok(f"drafter sidecar: DFlash 2 ({dst.name}) already verified")
+            return dst
+        warn(f"{dst.name} failed size/SHA-256 verification; keeping embedded DSpark")
+        return None
+    if own:
+        return None
+    say(f"  drafter sidecar: DFlash 2 ({dst.name}, {INKLING_DFLASH2_MIX_PIN[0] / 1e6:.0f} MB): "
+        "embedded DSpark stays as fallback when missing")
+    try:
+        download(hf(_INKLING_DFLASH2) + INKLING_DFLASH2_MIX_PATH, dst, "Inkling DFlash 2 sidecar")
+        if inkling_dflash2_ok(dst):
+            ok(f"drafter sidecar: DFlash 2 ({dst.name}) verified")
+            return dst
+        warn(f"{dst.name} did not match its pinned SHA-256; removing and keeping embedded DSpark")
+    except (SystemExit, OSError, Exception) as e:  # noqa: BLE001
+        warn(f"{dst.name} could not be fetched ({e}); keeping embedded DSpark")
+    for junk in (dst, dst.with_name(dst.name + ".part")):
+        try:
+            junk.unlink()
+        except OSError:
+            pass
+    return None
 
 
 INKLING_ABOUT = {"SQ-20": "NVFP4 and MXFP8 experts as published, the largest",
@@ -7798,7 +7862,10 @@ def model_config_files(folder: Path) -> list:
 
 def write_private(path: Path, text: str) -> None:
     """`text` into `path`, written whole (a temporary file moved over the old one) and readable by this user only
-    (#33: a run config holds the server's api_key, and the umask's 0644 let every local account read it)."""
+    (#33: a run config holds the server's api_key, and the umask's 0644 let every local account read it).
+    #7012: create parent directory first."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
         f.write(text)
@@ -9328,6 +9395,7 @@ def write_run_script(model, cfg_path, port, open_browser=True):
     serve = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "xestrata", "--config", str(cfg_path),
              "--port", str(port)] + (["--open"] if open_browser else [])
     script = ROOT / f"run-{model.lower()}.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text("#!/bin/sh\ncd \"" + str(ROOT) + "\"\nexec " + " ".join(f'"{x}"' for x in serve) + "\n",
                       encoding="utf-8")
     script.chmod(0o755)
@@ -9795,6 +9863,9 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
                 drafting = "mtp"
     elif drafting == "dflash2":
         drafting = "auto"   # no drafter for this model: the MTP layer, measured against none
+    if (fam.get("name", "").startswith("inkling-2-mini") and drafting in ("auto", "dflash2")
+            and not on_cpu):
+        inkling_fetch_dflash2(models_dir, own=bool(a.gguf_dir))
     if not on_cpu:
         if drafting == "off":
             args += ["--draft", "off"]
