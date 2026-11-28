@@ -55,6 +55,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -704,6 +705,9 @@ private:
         const void* data = nullptr;
         int type = -1;
         int n_in = 0, n_out = 0;
+        int hdmd_block = 0;                ///< > 0: apply prism.hadamard signs + normalized Sylvester WHT to input
+        const float* hdmd_signs = nullptr; ///< device sign vector of length n_in (nullptr for identity sign mode)
+        bool hdmd_gdn_v_perm = false;      ///< true: permute GDN V heads [hd, nk, rep] -> [hd, rep, nk] before rotate
     };
     /// Whether w's products read the q8_1 rows the norms and kernels write (not BF16 or F32)
     static bool q8_in(const W& w);
@@ -1432,6 +1436,16 @@ private:
           *moe_out_ = nullptr, *logits_ = nullptr;
     int32_t* ids_ = nullptr;
     int64_t attn_scratch_floats_ = 0;
+    // prism.hadamard metadata and device sign vectors (populated from GGUF metadata, never from model names)
+    bool load_hadamard(std::string& err);
+    int hdmd_block_ = 0;
+    bool hdmd_gdn_v_grouped_ = false;
+    std::set<std::string> hdmd_weights_;
+    std::set<std::string> hdmd_inv_weights_;
+    std::map<int, std::vector<float>> hdmd_host_signs_;
+    std::map<int, const float*> hdmd_dev_signs_;
+    const float* emb_inv_signs_ = nullptr;
+    float* hdmd_buf_ = nullptr;
 };
 
 }  // namespace strata::core

@@ -486,6 +486,32 @@ public:
         }
         return {};
     }
+    /// The whole int32 array `key` (prism.hadamard.sign_widths / sign_values), read from the header again; empty when
+    /// absent or of another element type.
+    std::vector<int32_t> int32_array(const std::string& key) const {
+        Cursor c(base_, size_);
+        c.read<uint32_t>();
+        c.read<uint32_t>();
+        c.read<uint64_t>();
+        const uint64_t n_kv = c.read<uint64_t>();
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            const std::string k = c.str();
+            const MetaType t = (MetaType)c.read<uint32_t>();
+            if (k != key || t != MetaType::ARRAY) {
+                read_value(c, t);
+                continue;
+            }
+            const MetaType e = (MetaType)c.read<uint32_t>();
+            const uint64_t n = c.read<uint64_t>();
+            if (e != MetaType::I32) return {};
+            if (n > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+            std::vector<int32_t> out;
+            out.reserve((size_t)n);
+            for (uint64_t j = 0; j < n; ++j) out.push_back(c.read<int32_t>());
+            return out;
+        }
+        return {};
+    }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:

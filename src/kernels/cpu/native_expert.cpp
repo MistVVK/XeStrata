@@ -5,6 +5,7 @@
 // src/kernels/cpu/native_expert.cpp - plan v0.3 P6: native (GGUF-form) experts on the CPU through ggml-cpu.
 // See the header.  Nothing here is Strata arithmetic: the activation quantizers and the row dot products are
 // ggml-cpu's, so an IQ expert computes what llama.cpp's CPU backend computes for it.
+#include "strata/artifact/dequant.hpp"
 #include "strata/kernels/cpu/canon_expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -80,6 +81,7 @@ bool iq256_supported(int type) noexcept {
 bool kq256_supported(int type) noexcept { return type == 10 || type == 11 || type == 12 || type == 13 || type == 14; }
 
 size_t native_row_bytes(int type, int64_t n) {
+    if (type == 142) return (n > 0 && n % 128 == 0) ? (size_t) (n / 128) * 34 : 0;
     if (type < 0 || type >= GGML_TYPE_COUNT || n <= 0 || n % ggml_blck_size((ggml_type) type)) return 0;
     return ggml_row_size((ggml_type) type, n);
 }
@@ -107,6 +109,11 @@ void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n,
 
 bool native_row_to_float(int type, const void* src, float* dst, int64_t n) {
     if (native_row_bytes(type, n) == 0) return false;
+    if (type == 142) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        for (int64_t b = 0; b < n / 128; ++b) strata::dequantize_pq2_0(p + (size_t) b * 34, dst + b * 128);
+        return true;
+    }
     if (type == GGML_TYPE_F32) {   // ggml has no to_float for F32: its rows are the floats
         std::memcpy(dst, src, (size_t) n * 4);
         return true;

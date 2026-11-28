@@ -198,6 +198,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 /// hadamard_rotate.  The f16 form rotates FP16 rows in place, computing in float.
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs, void* stream);
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, const float* signs, void* stream);
+/// Permute each row from tiled GDN value-head order [hd, nk, rep] to grouped order [hd, rep, nk]
+/// (prism.hadamard.gdn_v_grouped): out[(k * rep + r) * hd + d] = in[(r * nk + k) * hd + d].
+void gdn_v_tiled_to_grouped(const float* in, float* out, int64_t rows, int hd, int nk, int rep, void* stream);
+void gdn_v_tiled_to_grouped_f16(const uint16_t* in, uint16_t* out, int64_t rows, int hd, int nk, int rep, void* stream);
 /// The current engine device's copy of a host sign vector (hadamard_signs), made once and kept; nullptr for nullptr.
 const float* hadamard_device_signs(const float* host, int width);
 /// The same for BF16 experts (gate/up and down both BF16: qwen35moe's and qwen3moe's BF16 files), against the tokens'
