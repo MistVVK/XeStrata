@@ -77,6 +77,7 @@ using half2 = sycl::half2;
 struct Q5KBlock { half2 dm; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
 struct Q81Block { half2 ds; int8_t qs[32]; };
 struct Q20Block { half d; uint8_t qs[16]; };
+struct PQ20Block { half d; uint8_t qs[32]; };
 struct Q3KBlock { uint8_t hmask[32]; uint8_t qs[64]; uint8_t scales[12]; half d; };
 struct Q2KBlock { uint8_t scales[16]; uint8_t qs[64]; half2 dm; };
 struct IQ4XSBlock { half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; };
@@ -89,6 +90,7 @@ struct IQ4NLBlock { half d; uint8_t qs[16]; };
 static_assert(sizeof(Q5KBlock) == 176 && alignof(Q5KBlock) == 4);
 static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
 static_assert(sizeof(Q20Block) == 18 && alignof(Q20Block) == 2 && offsetof(Q20Block, qs) == 2);
+static_assert(sizeof(PQ20Block) == 34 && alignof(PQ20Block) == 2 && offsetof(PQ20Block, qs) == 2);
 static_assert(sizeof(Q3KBlock) == 110 && alignof(Q3KBlock) == 2 && offsetof(Q3KBlock, qs) == 32 &&
               offsetof(Q3KBlock, scales) == 96 && offsetof(Q3KBlock, d) == 108);
 static_assert(sizeof(Q2KBlock) == 84 && alignof(Q2KBlock) == 4 && offsetof(Q2KBlock, qs) == 16 &&
@@ -357,6 +359,34 @@ struct Q20Traits {
         r.d2 = (float) w->d;
         const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
         for (int j = 0; j < 4; ++j) {   // eight codes, the lowest bits first: codes 0..3 to qx, 4..7 to qy
+            const uint32_t q = qs[j];
+            r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
+            r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
+        }
+        return r;
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) {
+        const Q81Block* chunk = x + iqs;
+        int sumi = 0;
+        for (int j = 0; j < 4; ++j) {
+            sumi = dp4a(load_int(chunk->qs, j * 2), r.qx[j], sumi);
+            sumi = dp4a(load_int(chunk->qs, j * 2 + 1), r.qy[j], sumi);
+        }
+        return r.d2 * low(chunk->ds) * (float) sumi;
+    }
+};
+// Prism PQ2_0 (GGML type 142, group size 128): same 2-bit encoding as Q2_0 (code - 1), 4 lanes per 128-element block
+// (each lane handles one 32-element chunk against one Q8_1 block).
+struct PQ20Traits {
+    using Block = PQ20Block;
+    static constexpr int DIV = 128, T = 4, KBY = 4, BPI = WARPS * WARP / 4;
+    static int kqs(int tid) { return tid % 4; }
+    struct W { int qx[4], qy[4]; float d2; };
+    static W load(const Block* w, int iqs) {
+        W r;
+        r.d2 = (float) w->d;
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(w->qs) + (size_t) iqs * 4;
+        for (int j = 0; j < 4; ++j) {
             const uint32_t q = qs[j];
             r.qx[j] = (int) iq_bits::q2_0_bytes(q & 0xFFu);
             r.qy[j] = (int) iq_bits::q2_0_bytes(q >> 8);
@@ -673,6 +703,7 @@ template <> inline constexpr int kWideFmt<Q50Traits> = 9;
 template <> inline constexpr int kWideFmt<Q80Traits> = 10;
 template <> inline constexpr int kWideFmt<Q80RowTraits> = 11;
 template <> inline constexpr int kWideFmt<IQ4NLTraits> = 12;
+template <> inline constexpr int kWideFmt<PQ20Traits> = 13;
 
 }  // namespace
 }  // namespace strata::kernels

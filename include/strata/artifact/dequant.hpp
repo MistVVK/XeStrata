@@ -80,6 +80,22 @@ inline void dequantize_q2_0(const uint8_t* block, float* out) {
     }
 }
 
+// ---- PQ2_0 (Prism group-128 Q2_0, type 142): 128 elements from a 34-byte block.
+// Mirrors dequantize_row_pq2_0 (PrismML-Eng/llama.cpp prism branch):
+//   block = { fp16 d; uint8 qs[32] } = 128 elements, 34 bytes
+//   code {0,1,2,3} -> symbol {-1,0,+1,+2}; v = (code - 1) * d
+//   4 codes per byte, LSB-first: byte j/4, bits (j%4)*2
+inline void dequantize_pq2_0(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const uint8_t* qs = block + 2;
+    for (int j = 0; j < 128; ++j) {
+        const int byte_index = j / 4;
+        const int bit_offset = (j % 4) * 2;
+        const int code = (qs[byte_index] >> bit_offset) & 0x03;
+        out[j] = (float)(code - 1) * d;
+    }
+}
+
 // ---- Q8_0: 32 elements from a 34-byte block.
 inline void dequantize_q8_0(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));
