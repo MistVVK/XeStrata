@@ -492,6 +492,8 @@ struct ExpertDispatch {
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;
     int64_t tail_experts = 0;
+    int64_t total_layers = 0;      ///< total MoE layers (for edge-layer protection in route tail skip)
+    const float* route_w = nullptr;///< current verify window's router weights (n_tok * k, mapped host memory)
     /// #588: routed (token, expert) entries the GPU computed from outside its cache in verify windows: read over PCIe
     /// (--pcie-frac, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;
@@ -624,12 +626,27 @@ bool setup_pcie_split(ExpertDispatch& d, int64_t n_layers, PcieSplitTimes& t, bo
 /// 64K prompt the reading came out up to 3x low on the RX 9060 XT's machine).
 void read_memory_rate_before(const ExpertDispatch& d, int64_t n_layers);
 
-/// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset in the environment: 0 (off, upstream 9624759956); "auto": 0 until the
-/// serve start-up sets rank 7 where its rule allows (tail_skip_auto).
+/// STRATA_ROUTE_TAIL_SKIP rank (0: off).  Unset or "auto": 0 here until the serve start-up activates the auto policy
+/// (kAutoTailSkipRank / kAutoTailSkipPolicy) where its rule allows (tail_skip_auto).  "0" / "off": off; "1".."9": that
+/// rank without the auto weight/layer caps.
 int tail_skip_rank();
 void set_tail_skip_rank(int r);
-/// STRATA_ROUTE_TAIL_SKIP=auto: the serve start-up's rule picks the rank (7, or off with every expert in VRAM, 90% or
-/// more cached, or --batch slots)
+/// Weight/layer quality guardrails for route tail skip: max per-entry weight (<= 0: unlimited), max cumulative skipped
+/// weight per token (<= 0: unlimited), and number of first/last layers kept unskipped (0: none).
+struct TailSkipPolicy {
+    float max_w = 0.0f;
+    float max_sum = 0.0f;
+    int edge_layers = 0;
+};
+// Auto policy measured on Arc Pro B70 (Qwen3.8-Flash-Next IQ3_S, 24 GiB 72% cache hit and 12 GiB 46% cache hit):
+// rank 8 + 4 protected edge layers + 0.15 cumulative weight cap cuts net KL vs off by ~50-68% compared to raw rank 7
+// (24 GiB: KL 0.0080 vs 0.0164 at +5.0% decode; 12 GiB: KL 0.0078 vs 0.0130 at +10.5..13.7% decode).
+inline constexpr int kAutoTailSkipRank = 8;
+inline constexpr TailSkipPolicy kAutoTailSkipPolicy{0.0f, 0.15f, 4};
+TailSkipPolicy tail_skip_policy();
+void set_tail_skip_policy(const TailSkipPolicy& p);
+/// STRATA_ROUTE_TAIL_SKIP unset or "auto": the serve start-up's rule enables kAutoTailSkipRank / kAutoTailSkipPolicy
+/// except with every expert in VRAM, 90% or more cached, or --batch slots.
 bool tail_skip_auto();
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);

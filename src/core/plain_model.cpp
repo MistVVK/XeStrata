@@ -2346,6 +2346,7 @@ bool PlainModel::open_experts(std::string& err) {
     disp_.pool = pool_;
     disp_.src = src_;
     disp_.n_expert = E;
+    disp_.total_layers = L;
     disp_.cache = &cache_;
     disp_.cache_base = tier.cache_base;
     disp_.cache_blob = (int64_t) lay.max_blob;
@@ -4024,8 +4025,8 @@ bool PlainModel::reset(std::string& err) {
     return ok;
 }
 
-void PlainModel::pool_fn(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                         int64_t tb, int64_t layer) {
+void PlainModel::pool_fn(void* user, const float* x_f, const int32_t* ids, const float* w, int64_t n_tok, int64_t k,
+                         float* out, int64_t tb, int64_t layer) {
     PlainModel* m = (PlainModel*) user;
     // --batch-groups: the stages' threads take the pool (and its dispatch's buffers and helpers) one at a time
     std::unique_lock<std::mutex> turn(m->root_->pool_mu_, std::defer_lock);
@@ -4036,6 +4037,7 @@ void PlainModel::pool_fn(void* user, const float* x_f, const int32_t* ids, int64
     m->dump_routes(layer, ids, n_tok, k);
     m->disp_.layers = layer;
     m->disp_.lat_tb = tb;
+    m->disp_.route_w = w;
     expert_pool_dispatch_multi(m->disp_, x_f, ids, n_tok, k, out);
 }
 

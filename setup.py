@@ -10660,8 +10660,9 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
                            "log": str(STATE / f"xestrata-{tag.lower()}.log"),
                            "lib_dirs": lib_dirs, "port": port, "model_gb": MODELS[model]["download_gb"],
                            "experts_gb": MODELS[model]["arena_gb"], "draft_vocab": draft_vocab}
-    # the route tail skip stays off, as the engine's default (R7 KL against off on B70 at 12 GiB: XS 0.008904,
-    # S 0.010352, M 0.011171; above the 0.0058 reference); --route-tail-skip turns it on
+    # R7 KL against off on B70 at 12 GiB: XS 0.008904, S 0.010352, M 0.011171; above the 0.0058 reference.
+    # Leave Sync off unless the user passes --route-tail-skip, without changing other models' engine defaults.
+    cfg["route_tail_skip_default"] = 0
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:
         cfg["gpu_pci"] = gpu["pci"]
     replicas_config(a, cfg)
