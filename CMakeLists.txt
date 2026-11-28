@@ -1423,8 +1423,11 @@ if(STRATA_ENABLE_XE)
       # reporting their own fields (cudnn-frontend's uninitialized INode::tag) as findings in this source.
       target_include_directories(strata_kernels SYSTEM PRIVATE
                    ${strata_cudnn_fe_SOURCE_DIR}/include ${_strata_cudnn_inc})
-      set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
-                   ${_strata_cudnn_cuda_inc})
+      # -isystem (not -I): intel/llvm's -fsycl --cuda-path adds the toolkit's include as a late -internal-isystem
+      # after /usr/include, so a plain -I gets deduplicated there and picks up /usr/include/cuda_runtime_api.h
+      # (e.g. CUDA 12.4) on the host pass instead of the chosen toolkit's, compiling the wrong CUDART_VERSION.
+      set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_OPTIONS
+                   "-isystem${_strata_cudnn_cuda_inc}")
       set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                    CUDNN_FRONTEND_SKIP_JSON_LIB)
       if(WIN32)

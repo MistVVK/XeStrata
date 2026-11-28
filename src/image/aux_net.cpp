@@ -343,7 +343,9 @@ void AuxNet::product16(const uint16_t* x16, const Lin& l, uint16_t* y16, int64_t
         if (conv::onednn(q, x16, 1, T, l.k, l.w, l.n, 1, 1, 0, 0, 0, 0, b, false, y16, f)) return true;
 #endif
 #if STRATA_CUDNN
-        if (conv::cudnn(q, x16, 1, T, l.k, l.w, l.n, 1, b, false, y16, f)) return true;
+        if (q.get_device().get_backend() == sycl::backend::ext_oneapi_cuda &&
+            conv::cudnn(q, x16, 1, T, l.k, l.w, l.n, 1, b, false, y16, f))
+            return true;
 #endif
         return false;
     };

@@ -3676,20 +3676,30 @@ def linux_nvidia_libs(makers: set, data: Path, names: list) -> None:
     nvidia_libs_dir: into nvidia_libs_dir, which the engine's library path holds (nvidia_lib_dirs), with --target
     (Ubuntu's Python refuses --user, PEP 668), --upgrade (a target folder's packages are otherwise kept as they are)
     and --no-deps (what the distribution has, it gives)."""
-    import ctypes.util
     import importlib.util
     import shlex
     if WIN or "nvidia" not in makers or not names:
         return
     dirs = [Path(d) for d in nvidia_lib_dirs(data)]
+    ldcache = ldconfig_print()
+    major = next((m.group(1) or m.group(2) for n in names
+                  if (m := re.search(r"-cu(\d+)\b|==(\d+)\.", n))), None)
 
-    def found(lib: str) -> bool:
-        return bool(ctypes.util.find_library(lib)) or any(next(d.glob(f"lib{lib}.so.*"), None) for d in dirs
-                                                          if d.is_dir())
-    missing = [what for what, lib, want in (("cuBLAS for the matrix products", "cublas",
-                                             any(n.startswith("nvidia-cublas") for n in names)),
-                                            ("cuDNN for the image engine's attention", "cudnn", True))
-               if want and not found(lib)]
+    def found(soname: str) -> bool:
+        if re.search(rf"\b{re.escape(soname)}(?:\.\d+|\s)", ldcache):
+            return True
+        if soname.endswith("."):
+            return any(next(d.glob(f"{soname}*"), None) for d in dirs if d.is_dir())
+        return any((d / soname).exists() or next(d.glob(f"{soname}.*"), None)
+                   for d in dirs if d.is_dir())
+
+    cudart_so = f"libcudart.so.{major}" if major else "libcudart.so."
+    cublas_so = f"libcublas.so.{major}" if major else "libcublas.so."
+    missing = [what for what, so, want in (
+        ("cuBLAS for the matrix products", cublas_so, any(n.startswith("nvidia-cublas") for n in names)),
+        ("cuDNN for the image engine's attention", "libcudnn.so.9", any(n.startswith("nvidia-cudnn") for n in names)),
+        ("CUDA runtime for cuDNN", cudart_so, any(n.startswith("nvidia-cuda-runtime") for n in names)))
+               if want and not found(so)]
     if not missing:
         return
     warn(f"faster with NVIDIA's {' and '.join(missing)} (not free software; without them XeStrata's own kernels do "
@@ -11390,8 +11400,9 @@ def main() -> int:
         if PACKAGED:                                       # the GPU makers' packages the package only suggests
             check_runtime(makers, amd_gfx, data, a.yes, a.old_driver, install=not a.check)
         elif not WIN:
-            check_build_packages(makers, license_mode(a))
-            if majors := [v for t in cuda_toolkits() if (v := cuda_major(t))]:       # a contrib build: its CUDA
+            mode = license_mode(a)
+            check_build_packages(makers, mode)
+            if mode == "contrib" and (majors := [v for t in cuda_toolkits() if (v := cuda_major(t))]):
                 linux_nvidia_libs(makers, data, nvidia_pip_names(max(majors)))
         if not WIN and (gpu["render"] is None or not os.access(gpu["render"], os.R_OK | os.W_OK)):
             fail(f"no access to the GPU ({gpu['render'] or 'no render node'})",
