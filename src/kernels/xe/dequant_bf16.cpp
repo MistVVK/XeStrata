@@ -67,6 +67,15 @@ inline void group32(const uint8_t* row_blocks, int gi_in_row, int groups_per_row
                 put(out, out_off + j + 8, d * (float) kv_nvfp4_dbl[q >> 4]);
             }
         }
+    } else if constexpr (TYPE == 142) {                            // PQ2_0: 128 per block of 34 B
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 4) * 34;
+        const float d = h2f(b);
+        const int e0 = (gi_in_row % 4) * 32;
+        for (int j = 0; j < 32; ++j) {
+            const int e = e0 + j;
+            const int q = (b[2 + e / 4] >> ((e % 4) * 2)) & 3;
+            put(out, j, (float) (q - 1) * d);
+        }
     } else if constexpr (TYPE == 2) {                              // Q4_0
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
         const float d = h2f(b);
@@ -273,6 +282,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 23: block_elems = 256; block_bytes = 136; return true;
     case 40: block_elems = 64; block_bytes = 36; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
+    case 142: block_elems = 128; block_bytes = 34; return true;
     case 30: case 1: block_elems = 32; block_bytes = 64; return true;   // BF16 or F16, in 32-value pieces
     default: return false;
     }
@@ -306,6 +316,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case 23: STRATA_DQ(23);
     case 40: STRATA_DQ(40);
     case 42: STRATA_DQ(42);
+    case 142: STRATA_DQ(142);
     case 30: STRATA_DQ(30);
     case 1: STRATA_DQ(1);
     default: throw core::DeviceError("dequant: missing dispatch for type " + std::to_string(type));

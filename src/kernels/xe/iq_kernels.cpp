@@ -2616,6 +2616,38 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, cons
                    "hadamard_rows_f16");
 }
 
+namespace {
+template<typename T>
+sycl::event launch_gdn_v_tiled_to_grouped(sycl::queue& q, const T* in, T* out, int64_t rows, int hd, int nk, int rep) {
+    const int64_t width = (int64_t) hd * nk * rep;
+    const size_t total = (size_t) (rows * width);
+    return q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+        const int64_t idx = (int64_t) id[0];
+        const int64_t row = idx / width;
+        const int64_t col = idx % width;
+        const int d = (int) (col % hd);
+        const int h = (int) (col / hd);
+        const int k = h % nk;
+        const int r = h / nk;
+        const int64_t dst_col = (int64_t) (k * rep + r) * hd + d;
+        out[row * width + dst_col] = in[idx];
+    });
+}
+}  // namespace
+
+void gdn_v_tiled_to_grouped(const float* in, float* out, int64_t rows, int hd, int nk, int rep, void* stream) {
+    if (rows <= 0) return;
+    sync_if_needed(stream, launch_gdn_v_tiled_to_grouped<float>(queue_for(stream), in, out, rows, hd, nk, rep),
+                   "gdn_v_tiled_to_grouped");
+}
+
+void gdn_v_tiled_to_grouped_f16(const uint16_t* in, uint16_t* out, int64_t rows, int hd, int nk, int rep,
+                                void* stream) {
+    if (rows <= 0) return;
+    sync_if_needed(stream, launch_gdn_v_tiled_to_grouped<uint16_t>(queue_for(stream), in, out, rows, hd, nk, rep),
+                   "gdn_v_tiled_to_grouped_f16");
+}
+
 const float* hadamard_device_signs(const float* host, int width) {
     if (host == nullptr || width <= 0) return nullptr;
     static std::mutex mu;
