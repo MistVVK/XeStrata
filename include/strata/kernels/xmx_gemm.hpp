@@ -34,8 +34,9 @@ bool mma_products(XmxType t, bool kn = false);
 bool gemm_kn(const uint16_t* X, const uint16_t* W, int64_t ldw, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
              void* stream);
 
-/// The path xmx_gemm takes for inputs of type `t` on the compute device, for the startup report: "XMX", "joint_matrix"
-/// (mma_gemm, the matrix engines a GPU without the XMX kernels reports) or "DP4a".
+/// The path xmx_gemm takes for inputs of type `t` on the compute device, for the startup report: "XMX 8x16x16/16",
+/// "joint_matrix <m>x<n>x<k>/<sg>" / "WMMA <m>x<n>x<k>/<sg>" (mma_gemm, the tile shape and sub-group size reported by
+/// a GPU without the XMX kernels), or "DP4a".
 const char* gemm_path(XmxType t);
 
 /// Whether xmx_gemm takes the product: N a multiple of 16, K of 32, ldy of 16, and X, W, Y 64-byte aligned (the 2D

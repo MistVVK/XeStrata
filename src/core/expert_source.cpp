@@ -3138,9 +3138,11 @@ void refine_split(ExpertDispatch& d, bool both, int experts, double ms) {
 }
 
 // STRATA_ROUTE_TAIL_SKIP: the rank from which a missed expert that every token of the window routes that low is
-// skipped (upstream b4e3407b).  The environment value is read once: unset, 0 or anything but 1-9 is off (upstream
-// 9624759956); "auto" is off here too, and the serve start-up (generate.cpp) sets rank 7 where the rule allows.
+// skipped (upstream b4e3407b).  Unset or "auto" is 0 here until the serve start-up (generate.cpp) activates
+// kAutoTailSkipRank + kAutoTailSkipPolicy where the rule allows; "0" or "off" leaves it off; "1".."9" sets that rank.
 std::atomic<int> g_tail_skip_rank{-1};   // -1: not resolved yet
+std::mutex g_tail_policy_mu;
+TailSkipPolicy g_tail_policy;
 }  // namespace
 int tail_skip_rank() {
     int r = g_tail_skip_rank.load(std::memory_order_relaxed);
@@ -3153,9 +3155,17 @@ int tail_skip_rank() {
     return r;
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
+TailSkipPolicy tail_skip_policy() {
+    std::lock_guard<std::mutex> lock(g_tail_policy_mu);
+    return g_tail_policy;
+}
+void set_tail_skip_policy(const TailSkipPolicy& p) {
+    std::lock_guard<std::mutex> lock(g_tail_policy_mu);
+    g_tail_policy = p;
+}
 bool tail_skip_auto() {
     const char* v = strata::env_get("ROUTE_TAIL_SKIP");
-    return v != nullptr && std::strcmp(v, "auto") == 0;
+    return v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0;
 }
 
 void expert_pool_count(ExpertDispatch& d, const int32_t* ids, int64_t n_tok, int64_t k) {
@@ -3407,23 +3417,45 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return v != nullptr ? std::max(0, (int) std::strtol(v, nullptr, 10)) : 0;
         }();
         bool skip_d[kMaxWindowEntries];
+        bool entry_skip[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
+        for (int64_t i = 0; i < n; ++i) entry_skip[i] = false;
         if ((tail_rank > 0 && tail_rank < k) || (disk_rank > 0 && disk_rank < k)) {
-            int minr[kMaxWindowEntries];
-            for (int q = 0; q < nd; ++q) minr[q] = 99;
-            for (int64_t i = 0; i < n; ++i) {
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
+            const TailSkipPolicy pol = tail_skip_policy();
+            const bool tail_layer_ok = tail_rank > 0 && tail_rank < k &&
+                !(pol.edge_layers > 0 && d.total_layers > (int64_t) 2 * pol.edge_layers &&
+                  (d.layers < pol.edge_layers || d.layers >= d.total_layers - pol.edge_layers));
+            for (int64_t t = 0; t < n_tok; ++t) {
+                float skipped_w = 0.0f;
+                for (int64_t r = k - 1; r >= 0; --r) {
+                    const int64_t i = t * k + r;
+                    const int32_t e = ids[i];
+                    if (e < 0 || e >= d.n_expert) continue;
+                    if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
+                    if (helper_holds(e)) continue;
+                    const bool disk = disk_rank > 0 && r >= disk_rank && d.src->transient(d.layers, e);
+                    bool tail = false;
+                    if (tail_layer_ok && r >= tail_rank) {
+                        const float w = d.route_w != nullptr ? d.route_w[i] : 0.0f;
+                        if ((pol.max_w <= 0.0f || w <= pol.max_w) &&
+                            (pol.max_sum <= 0.0f || skipped_w + w <= pol.max_sum)) {
+                            tail = true;
+                            skipped_w += w;
+                        }
+                    }
+                    if (tail || disk) entry_skip[i] = true;
+                }
             }
             for (int q = 0; q < nd; ++q) {
-                const int32_t e = ids[distinct[q]];
+                const int64_t i0 = distinct[q];
+                const int32_t e = ids[i0];
                 if (e < 0 || e >= d.n_expert) continue;
-                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // resident
+                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
                 if (helper_holds(e)) continue;
-                const bool tail = tail_rank > 0 && minr[q] >= tail_rank;
-                const bool disk = disk_rank > 0 && minr[q] >= disk_rank && d.src->transient(d.layers, e);
-                if (!tail && !disk) continue;
+                bool all_skipped = true;
+                for (int64_t i = i0; i < n; ++i)
+                    if (first_of[i] == i0 && !entry_skip[i]) { all_skipped = false; break; }
+                if (!all_skipped) continue;
                 skip_d[q] = true;
                 --nmiss;
                 ++d.tail_experts;
@@ -3494,13 +3526,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
             }
             // a tail entry of a missed expert (above); STRATA_DISK_SKIP_FROM's of one read from the file, per entry too
-            const bool on_disk = kd != 0 && disk_rank > 0 && d.src->transient(d.layers, e);
-            const bool held_by_helper = kd != 0 && e >= 0 && e < d.n_expert && helper_holds(e);
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0)
-                    kind[i] = kd != 0 && !held_by_helper &&
-                                      ((tail_rank > 0 && i % k >= tail_rank) || (on_disk && i % k >= disk_rank))
-                                  ? -2 : kd;
+                    kind[i] = entry_skip[i] ? -2 : kd;
             if (kd != 0) continue;                 // the VRAM groups first; the PCIe groups below
             P.ptr[groups] = ptr;
             P.start[groups] = entries;

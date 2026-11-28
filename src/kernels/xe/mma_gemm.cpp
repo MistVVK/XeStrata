@@ -71,12 +71,14 @@ struct Shape {
     int m, n, k, sg;
     Layout dense, grouped;
     bool packed;
+    const char* path_name;
 };
-constexpr Shape kShapes[] = {{8, 16, 16, 16, {2, 2, 2, 2, false}, {2, 2, 2, 2, false}, true},
-                             {8, 8, 16, 8, {4, 8, 4, 4, true}, {2, 8, 2, 2, false}, true},
-                             {16, 16, 16, 32, {2, 2, 2, 2, false}, {2, 2, 2, 2, false}, false},
-                             {16, 16, 16, 32, {2, 4, 4, 2, false}, {2, 2, 2, 2, false}, false},
-                             {16, 16, 16, 32, {2, 4, 2, 2, false}, {2, 2, 2, 2, false}, false}};
+constexpr Shape kShapes[] = {
+    {8, 16, 16, 16, {2, 2, 2, 2, false}, {2, 2, 2, 2, false}, true, "joint_matrix 8x16x16/16"},
+    {8, 8, 16, 8, {4, 8, 4, 4, true}, {2, 8, 2, 2, false}, true, "joint_matrix 8x8x16/8"},
+    {16, 16, 16, 32, {2, 2, 2, 2, false}, {2, 2, 2, 2, false}, false, "joint_matrix 16x16x16/32"},
+    {16, 16, 16, 32, {2, 4, 4, 2, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"},
+    {16, 16, 16, 32, {2, 4, 2, 2, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"}};
 constexpr int KC = 32;            // K a step (64 was no faster on the A380)
 
 // NVIDIA's shape from sm_80 on: the tiles read from local memory with ldmatrix and multiplied with mma.sync
@@ -642,6 +644,42 @@ sycl::event by_shape(int s, sycl::queue& q, const uint16_t* X, const uint16_t* W
     return run<4, E>(q, X, W, w_stride, Y, ldy, bounds, G, T, N, K, accumulate);
 }
 
+// Per-device launch state for JIT-failure fallback (#84 R3): bit 0 = fp16, bit 1 = bf16, bit 2 = kn.
+// Only a failure before the first successful launch disables the path and falls back to DP4a; later failures are
+// runtime errors (e.g. DEVICE_LOST) and propagate untouched.
+struct LaunchState {
+    int launched = 0;
+    int failed = 0;
+};
+std::mutex g_launch_mu;
+std::unordered_map<sycl::device, LaunchState> g_launch_state;
+
+bool is_failed(const sycl::device& d, int bit) {
+    std::lock_guard<std::mutex> lock(g_launch_mu);
+    const auto it = g_launch_state.find(d);
+    return it != g_launch_state.end() && (it->second.failed & bit) != 0;
+}
+
+void mark_launched(const sycl::device& d, int bit) {
+    std::lock_guard<std::mutex> lock(g_launch_mu);
+    g_launch_state[d].launched |= bit;
+}
+
+bool mark_first_launch_failed(const sycl::device& d, int bit, const char* label, const char* what) {
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(g_launch_mu);
+        LaunchState& st = g_launch_state[d];
+        if ((st.launched & bit) != 0) return false;
+        notify = (st.failed & bit) == 0;
+        st.failed |= bit;
+    }
+    if (notify)
+        std::fprintf(stderr, "xestrata: mma_gemm (%s) failed to build or launch (%s): taking the DP4a path\n",
+                     label, what != nullptr ? what : "unknown error");
+    return true;
+}
+
 }  // namespace
 
 bool mma_forced() {
@@ -651,7 +689,7 @@ bool mma_forced() {
 
 bool mma_usable(const sycl::queue& q, bool bf16) {
     static const bool off = no_xmx() && !mma_forced();
-    return !off && shape(q, bf16) >= 0;
+    return !off && !is_failed(q.get_device(), bf16 ? 2 : 1) && shape(q, bf16) >= 0;
 }
 
 bool mma_shape_is(const sycl::queue& q, int m, int n, int k, int sg) {
@@ -660,20 +698,38 @@ bool mma_shape_is(const sycl::queue& q, int m, int n, int k, int sg) {
     return s.m == m && s.n == n && s.k == k && s.sg == sg;
 }
 
+const char* mma_path_name(const sycl::queue& q, bool bf16) {
+    if (!mma_usable(q, bf16)) return nullptr;
+    return kShapes[shape(q, bf16)].path_name;
+}
+
+bool mma_on_launch_error(const sycl::device& d, bool bf16, const char* what) {
+    return mark_first_launch_failed(d, bf16 ? 2 : 1, bf16 ? "bf16" : "fp16", what);
+}
+
+bool mma_kn_on_launch_error(const sycl::device& d, const char* what) {
+    return mark_first_launch_failed(d, 4, "fp16 kn", what);
+}
+
 sycl::event mma_gemm(sycl::queue& q, bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
                      int64_t K, int64_t ldy, bool accumulate) {
     const int s = shape(q, bf16);
-    if (bf16) return by_shape<bf16_t>(s, q, X, W, 0, Y, ldy, nullptr, 1, T, N, K, accumulate);
-    return by_shape<sycl::half>(s, q, X, W, 0, Y, ldy, nullptr, 1, T, N, K, accumulate);
+    sycl::event e = bf16 ? by_shape<bf16_t>(s, q, X, W, 0, Y, ldy, nullptr, 1, T, N, K, accumulate)
+                         : by_shape<sycl::half>(s, q, X, W, 0, Y, ldy, nullptr, 1, T, N, K, accumulate);
+    mark_launched(q.get_device(), bf16 ? 2 : 1);
+    return e;
 }
 
 sycl::event mma_gemm_grouped(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
                              const int32_t* bounds, int G, int64_t max_rows, int64_t N, int64_t K) {
-    return by_shape<sycl::half>(shape(q, false), q, X, W, w_stride, Y, N, bounds, G, max_rows, N, K, false);
+    sycl::event e = by_shape<sycl::half>(shape(q, false), q, X, W, w_stride, Y, N, bounds, G, max_rows, N, K, false);
+    mark_launched(q.get_device(), 1);
+    return e;
 }
 
 bool mma_gemm_kn_usable(const sycl::queue& q) {
-    if (!has_form(q.get_device(), MatrixForm::f16_kn) || !mma_usable(q, false)) return false;
+    if (is_failed(q.get_device(), 4) || !has_form(q.get_device(), MatrixForm::f16_kn) || !mma_usable(q, false))
+        return false;
     const int s = shape(q, false);
     return (s == 3 && layout_fits<3, false>(q)) || (s == 4 && layout_fits<4, false>(q));
 }
@@ -700,7 +756,9 @@ sycl::event launch_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, int6
 
 sycl::event mma_gemm_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                         int64_t N, int64_t K, int64_t ldy) {
-    if (shape(q, false) == 4) return launch_kn<4>(q, X, W, ldw, Y, T, N, K, ldy);
-    return launch_kn<3>(q, X, W, ldw, Y, T, N, K, ldy);
+    sycl::event e = shape(q, false) == 4 ? launch_kn<4>(q, X, W, ldw, Y, T, N, K, ldy)
+                                         : launch_kn<3>(q, X, W, ldw, Y, T, N, K, ldy);
+    mark_launched(q.get_device(), 4);
+    return e;
 }
 }  // namespace strata::kernels::xe

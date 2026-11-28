@@ -995,11 +995,12 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
 }
 
 /// Plan v0.3 P6: the pool for a verify window.
-void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t tb, int64_t layer) {
+void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, const float* w, int64_t n_tok, int64_t k,
+                      float* out, int64_t tb, int64_t layer) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
     t->d.lat_tb = tb;
+    t->d.route_w = w;
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
@@ -1036,8 +1037,8 @@ struct SplitDrive {
     const uint32_t* lat_xlseq[kMax] = {};         ///< its doorbell
     const uint8_t* lat_act0[kMax] = {};           ///< its q8_0 activation rows
 };
-void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t tb, int64_t layer) {
+void drive_pool_split(void* user, const float* x_f, const int32_t* ids, const float* w, int64_t n_tok, int64_t k,
+                      float* out, int64_t tb, int64_t layer) {
     SplitDrive* s = (SplitDrive*) user;
     int st = 0;
     while (st + 1 < s->n && layer >= s->end[st]) ++st;
@@ -1049,7 +1050,7 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
     d.d.lat_xl = s->lat_xl[st];
     d.d.lat_xlseq = s->lat_xlseq[st];
     d.d.lat_act0 = s->lat_act0[st];
-    drive_pool_multi(s->base, x_f, ids, n_tok, k, out, tb, layer);
+    drive_pool_multi(s->base, x_f, ids, w, n_tok, k, out, tb, layer);
 }
 
 /// Layer split across GPUs: a later stage on its own device, with its own copy of the dense weights, a session, an
@@ -3718,12 +3719,12 @@ int main(int argc, char** argv) {
                        ? copy_ms[(size_t) d] + hand_bytes / (link_gbps[(size_t) d] * 1e6) : 0.05;
         };
         const bool drafts = !o.mtp.empty();
-        // the CPU's share of the misses left by the route tail skip (STRATA_ROUTE_TAIL_SKIP, off by default; =auto is rank 7
+        // the CPU's share of the misses left by the route tail skip (STRATA_ROUTE_TAIL_SKIP, default auto = rank 8
         // without --batch, below): the entries at rank >= R of the Ka routed are neither read nor computed, taken as that share
         // of the missed bytes (#53: one RTX 4070 Ti skipped about 36% of its misses, the ranks 7 to 9 being 30% of the
         // routes, and the misses leaning to the low ranks).  Every placement skips, a helper GPU's experts excepted.
         const int tail_r = [&] {
-            if (strata::core::tail_skip_auto()) return o.batch <= 0 ? 7 : 0;
+            if (strata::core::tail_skip_auto()) return o.batch <= 0 ? strata::core::kAutoTailSkipRank : 0;
             return strata::core::tail_skip_rank();
         }();
         const double tail_keep = tail_r > 0 && tail_r < Ka ? (double) tail_r / (double) Ka : 1.0;
@@ -6491,6 +6492,7 @@ int main(int argc, char** argv) {
     drive.d.pool = &pool;
     drive.d.src = srcp;
     drive.d.n_expert = g.n_expert;
+    drive.d.total_layers = g.n_layers;
     drive.d.latent = lat_tab.latent;
     drive.d.lat_H = lat_tab.lat_H;
     drive.d.lat_ELL = lat_tab.lat_ELL;
@@ -9091,12 +9093,12 @@ int main(int argc, char** argv) {
         strata::core::PcieSplitTimes* const pcie_split_ptr = drive.d.pcie_split;
         bool pcie_move_decided = false;   // the arena's move into host USM: decided once, after a prompt is read
         std::vector<int64_t> routed_seen;   // the prompts' routings already given to the adaptive tier's counts
-        {   // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT (upstream 9624759956, owner 11-19; XeStrata's Q6 measurement 2026-11-23,
-            // RX 9060 XT, SC117 IQ3_XXS, serve's expert cache: rank 7 against 0 teacher-forced KL 0.0777 and top-1 90.1%
-            // against a repeat floor of 0.0190 and 95.3%, decode +12.4%).  A missed expert that every token of a verify
-            // window routes at the rank or lower is neither copied nor computed (answers differ slightly).  =7 turns it
-            // on, 1-9 pick a rank, =auto is the rule of before: rank 7 unless every expert is in VRAM, 90% or more are
-            // cached, or --batch slots mix requests in a window (one request's skip would depend on another's tokens).
+        {   // STRATA_ROUTE_TAIL_SKIP: ON BY DEFAULT via the quality-gated auto policy (unset or =auto).
+            // Raw rank 7 moved answers too far on low-cache GPUs (Q6 2026-11-23 RX 9060 XT: KL 0.0777 vs 0.0190 floor);
+            // auto now uses kAutoTailSkipRank (8) + kAutoTailSkipPolicy (max_sum 0.15, 4 protected edge layers), which
+            // halved net KL on Arc Pro B70 IQ3_S at both 24 GiB (KL 0.0080 vs 0.0164, +5.0% decode) and 12 GiB (KL
+            // 0.0078 vs 0.0130, +10.5..13.7% decode).  =0 or =off disables it; 1-9 pick a raw rank.  Auto stays off
+            // when every expert is in VRAM, 90% or more are cached, or --batch slots mix requests in a window.
             // A layer split is fine: each stage skips by itself; so is a helper GPU, whose experts are computed there and
             // only the misses it does not hold are skipped (#53).
             const bool tail_auto = strata::core::tail_skip_auto();
@@ -9104,7 +9106,7 @@ int main(int argc, char** argv) {
                 std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
             // #1884 (upstream 6ab541f6): with nearly every expert in the GPU cache the few misses are cheap and the skip
             // costs more draft acceptance than it saves (upstream: V100 32 GB, Coder IQ1_M, 94.8% cached, -1..2% decode).
-            // STRATA_TAIL_SKIP_MAX_CACHED=<percent> (default 90) moves the line of =auto; 101 = never.
+            // STRATA_TAIL_SKIP_MAX_CACHED=<percent> (default 90) moves the line of auto; 101 = never.
             size_t cached_experts = 0;
             for (int32_t r : host_res) cached_experts += r >= 0 ? 1 : 0;
             const char* mcs = strata::env_get("TAIL_SKIP_MAX_CACHED");
@@ -9114,15 +9116,27 @@ int main(int argc, char** argv) {
             if (tail_auto && nearly_all_cached && o.batch <= 0)
                 std::fprintf(stderr, "xestrata serve: XESTRATA_ROUTE_TAIL_SKIP=auto leaves it off: %.1f%% of the experts are "
                                      "in the GPU cache, so few are missed and skipping them costs more draft acceptance "
-                                     "than it saves; XESTRATA_ROUTE_TAIL_SKIP=7 turns it on\n",
-                             100.0 * (double) cached_experts / (double) host_res.size());
-            if (tail_auto && !all_experts_resident && !nearly_all_cached && o.batch <= 0)
-                strata::core::set_tail_skip_rank(7);
-            if (strata::core::tail_skip_rank() > 0 && !all_experts_resident)
-                std::fprintf(stderr, "xestrata serve: XESTRATA_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert a token routes at rank "
-                                     "%d or lower contributes zero to it (answers differ slightly); it is off when "
-                                     "XESTRATA_ROUTE_TAIL_SKIP is not set or is 0\n", strata::core::tail_skip_rank(),
-                             tail_auto ? " (auto)" : "", strata::core::tail_skip_rank());
+                                     "than it saves; XESTRATA_ROUTE_TAIL_SKIP=%d turns it on\n",
+                             100.0 * (double) cached_experts / (double) host_res.size(),
+                             strata::core::kAutoTailSkipRank);
+            if (tail_auto && !all_experts_resident && !nearly_all_cached && o.batch <= 0) {
+                strata::core::set_tail_skip_rank(strata::core::kAutoTailSkipRank);
+                strata::core::set_tail_skip_policy(strata::core::kAutoTailSkipPolicy);
+            }
+            if (strata::core::tail_skip_rank() > 0 && !all_experts_resident) {
+                const auto pol = strata::core::tail_skip_policy();
+                if (tail_auto && (pol.max_sum > 0.0f || pol.edge_layers > 0))
+                    std::fprintf(stderr, "xestrata serve: XESTRATA_ROUTE_TAIL_SKIP=%d is ON (auto: max_sum=%.2f, edge=%d layers): "
+                                         "a missed expert a token routes at rank %d or lower contributes zero within the "
+                                         "weight cap (answers differ slightly); XESTRATA_ROUTE_TAIL_SKIP=0 turns it off\n",
+                                 strata::core::tail_skip_rank(), (double) pol.max_sum, pol.edge_layers,
+                                 strata::core::tail_skip_rank());
+                else
+                    std::fprintf(stderr, "xestrata serve: XESTRATA_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert a token routes at rank "
+                                         "%d or lower contributes zero to it (answers differ slightly); "
+                                         "XESTRATA_ROUTE_TAIL_SKIP=0 turns it off\n", strata::core::tail_skip_rank(),
+                                 tail_auto ? " (auto)" : "", strata::core::tail_skip_rank());
+            }
             // ranks below 7 skip experts with larger weights: the answers drift further (rank 4 against 7,
             // IQ3_XXS, 2026-10-31: KL 0.0226 against 0.0066 on an RTX 4070, 0.0293 against 0.0072 on a B70 at 12 GiB)
             if (strata::core::tail_skip_rank() > 0 && strata::core::tail_skip_rank() < 7 && !all_experts_resident)
@@ -9829,12 +9843,13 @@ int main(int argc, char** argv) {
                 M.budget("pool_workers", pool.workers());
                 M.budget("conversation_cache_mib", o.conversation_cache_mib);
                 M.budget("batch_slots", o.batch);
-                // upstream 9624759956: an unset XESTRATA_ROUTE_TAIL_SKIP is off; =auto skips only where the configuration allows
+                // default auto activates the quality-gated policy where the configuration allows; =0 or =off disables
                 const int tail = strata::core::tail_skip_rank();
                 M.path("experts", "route_tail_skip", tail > 0,
-                       tail > 0 ? "XESTRATA_ROUTE_TAIL_SKIP=" + std::to_string(tail) + (strata::core::tail_skip_auto() ? " (auto)" : "")
+                       tail > 0 ? "XESTRATA_ROUTE_TAIL_SKIP=" + std::to_string(tail) +
+                                      (strata::core::tail_skip_auto() ? " (auto: max_sum 0.15, edge 4)" : "")
                                 : strata::core::tail_skip_auto() ? "XESTRATA_ROUTE_TAIL_SKIP=auto: off in this configuration"
-                                                                 : "XESTRATA_ROUTE_TAIL_SKIP is unset or 0: off (the default)");
+                                                                 : "XESTRATA_ROUTE_TAIL_SKIP=0: off");
                 M.write("ready");
             }
             std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
