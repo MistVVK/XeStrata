@@ -312,7 +312,7 @@ async function poll() {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
     if (r.status === 401) {
       setPill("error", tr("pill.keyNeeded", "API key needed"));
-      if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings."), 6000); }
+      if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key)."), 6000); }
     } else if (r.ok) {
       const m = await r.json();
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
@@ -512,7 +512,7 @@ $("unload-btn").onclick = async () => {
     try { body = await r.json(); } catch (e) { /* the connection dropped */ }
     const status = body.status || "";
     const msg = (body.error && body.error.message) ||
-                (r.status === 401 ? tr("toast.keyAbout2", "API key needed: add it under About > Settings.") : tr("toast.httpAnswer", "The server answered HTTP {code}.", {code: r.status}));
+                (r.status === 401 ? tr("toast.keyAbout2", "API key needed: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key).") : tr("toast.httpAnswer", "The server answered HTTP {code}.", {code: r.status}));
     const failTitle = loadingNow ? tr("model.loadFailed", "Load failed") : tr("model.unloadFailed", "Unload failed");
     if (loadingNow) {
       if (r.ok && status === "loaded") {
@@ -2488,7 +2488,7 @@ async function generateReply(opts = {}) {
       if (!r.ok) {
         let msg = `HTTP ${r.status}`;
         try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-        if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.");
+        if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key).");
         overflow = r.status === 400 && /exceeds the context window/.test(msg);
         throw new Error(msg);
       }

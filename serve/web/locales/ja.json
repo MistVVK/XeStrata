@@ -223,7 +223,9 @@
   "chat.stopped": "停止しました",
   "chat.stoppedLower": "停止",
   "chat.tokens": "{n} トークン",
-  "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},
+  "chat.toolCalls": {
+    "other": "ツール呼び出し {n} 回"
+  },
   "chat.toolLimit": "ツールのラウンド上限 {n} 回に到達 (mcp.max_rounds)",
   "chat.untitled": "新しいチャット",
   "chat.you": "あなた",
@@ -369,15 +371,21 @@
   "hist.editAnswerTitle": "回答の文章を直します。リクエストは送られません。",
   "hist.editLabel": "回答を編集",
   "hist.editNote": "回答のこれまでの思考とツール呼び出しは削除されます。リクエストは送られません。",
-  "hist.editRemoves": {"other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"},
+  "hist.editRemoves": {
+    "other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"
+  },
   "hist.edited": "編集済み",
-  "hist.editedHidden": {"other": "回答を編集しました。{n} 件のメッセージを非表示"},
+  "hist.editedHidden": {
+    "other": "回答を編集しました。{n} 件のメッセージを非表示"
+  },
   "hist.editedOnly": "回答を編集しました",
   "hist.empty": "回答が空です",
   "hist.emptyText": "保存する前に何か入力してください。",
   "hist.finishFirst": "先に開いているものを終えてください",
   "hist.finishFirstText": "保存するか、キャンセルを押してください。",
-  "hist.hidden": {"other": "{n} 件のメッセージを非表示"},
+  "hist.hidden": {
+    "other": "{n} 件のメッセージを非表示"
+  },
   "hist.lostText": "このブラウザーには名前だけが残り、内容は残っていません。新しいチャットを始めて、もう一度添付してください。",
   "hist.lostText2": "このブラウザーには名前だけが残り、内容は残っていません。もう一度添付してください。",
   "hist.lostTitle": "添付をもう一度追加してください",
@@ -623,8 +631,12 @@
   "img.promptLabel": "プロンプト",
   "img.quality": "品質",
   "img.qualityLabel": "品質、0〜100",
-  "img.refs": {"other": "参照 {n} 枚"},
-  "img.rowCount": {"other": "{n} 枚"},
+  "img.refs": {
+    "other": "参照 {n} 枚"
+  },
+  "img.rowCount": {
+    "other": "{n} 枚"
+  },
   "img.rowEdit": "編集 {size}",
   "img.rowImage": "画像 {size}",
   "img.sampler": "サンプラー",
@@ -659,7 +671,9 @@
   "img.enhanceOff": "オフ",
   "img.enhanceTitle": "画像を作る前に、チャットのモデルが短いプロンプトを書き広げます",
   "img.enhancedCaption": "チャットのモデルが書いたプロンプト: {prompt}",
-  "img.enhancedLayout": {"other": "チャットのモデルが {n} 個の枠で配置しました。"},
+  "img.enhancedLayout": {
+    "other": "チャットのモデルが {n} 個の枠で配置しました。"
+  },
   "img.layoutClear": "枠をすべて消す",
   "img.layoutEdit": "この配置を直す",
   "img.layoutHint": "キャンバスの上でドラッグすると枠を描けます。枠をドラッグすると動き、角をドラッグすると大きさが変わります。枠を選んで、そこに入れるものを書きます。",
@@ -868,7 +882,9 @@
   "sidebar.delete": "このチャットを削除",
   "sidebar.deleteShort": "削除",
   "sidebar.expand": "チャット一覧を開く",
-  "sidebar.foot": {"other": "{n} 件のチャット · このブラウザーに保存"},
+  "sidebar.foot": {
+    "other": "{n} 件のチャット · このブラウザーに保存"
+  },
   "sidebar.nameFor": "このチャットの名前",
   "sidebar.noMatch": "一致するチャットはありません",
   "sidebar.none": "チャットはまだありません",
@@ -904,6 +920,7 @@
   "toast.httpAnswer": "サーバーが HTTP {code} で応答しました。",
   "toast.keyAbout": "このサーバーにはキーが必要です。「情報」>「設定」で入力してください。",
   "toast.keyAbout2": "API キーが必要です。「情報」>「設定」で入力してください。",
+  "toast.keyFrom": "サーバーの起動時に設定したキーです（--api-key、XESTRATA_API_KEY、または実行設定の api_key）。",
   "toast.keyNeeded": "このサーバーには API キーが必要です。「情報」>「設定」で入力してください。",
   "toast.requestFailed": "リクエストに失敗しました",
   "tool.arguments": "引数",

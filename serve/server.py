@@ -624,6 +624,10 @@ class GpuBusy(RuntimeError):
         self.retry_after = retry_after
 
 
+class QueueWaitExpired(GpuBusy):
+    """The inference queue or api_keys wait deadline expired."""
+
+
 # The page's only CSP directive: its preview frames (srcdoc) may not load any address. Other directives are left out
 # on purpose: a frame made from srcdoc inherits the page's policy, and the opt-in "run scripts" preview needs its own
 # inline script.
@@ -1497,7 +1501,7 @@ class StrataEngine:
                         "github.com/MistVVK/XeStrata/issues.")
         proc = self.proc                                 # None while a restart has not started the next one yet
         rc = proc.poll() if proc is not None else None
-        if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
+        if rc is not None and rc >= 0 and not engine_crashed(rc) and self.last_err:
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/MistVVK/XeStrata/issues with the log.")
         last = next((x.strip() for x in reversed(tail.splitlines())
@@ -1506,7 +1510,7 @@ class StrataEngine:
             return (f"The engine crashed ({exit_text(rc)}). " + (f"It reported: {self.last_err}" if self.last_err
                     else f"Its last log line: {last}" if last else "It wrote nothing about it") +
                     " - please report it with the log.")
-        if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
+        if rc is not None and rc >= 0 and not engine_crashed(rc) and last:
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
                     "report it at github.com/MistVVK/XeStrata/issues with the log.")
         rt_note = rttime_limit_note() if rc == -9 else ""
@@ -1514,6 +1518,21 @@ class StrataEngine:
             return ("The engine was ended by signal 9. " + rt_note + " If dmesg (sudo dmesg | grep -i -E "
                     "'killed process|out of memory') shows an out-of-memory kill instead, close other programs or use "
                     "a smaller model (Q2_0 / IQ2_XS).")
+        # #7245: a crash reported by the OS is a fault in the engine, not RAM
+        ram_in_log = re.search(r"bad_alloc|cannot allocate memory|not enough memory|out of memory", tail, re.I)
+        windows = sys.platform == "win32"
+        if rc != -9 and not ram_in_log and engine_crashed(rc):
+            return (f"The engine crashed ({engine_exit_words(rc)}). That is a fault in the engine itself, not a lack "
+                    "of memory: closing other programs or choosing a smaller model will not help. Please report it at "
+                    "github.com/MistVVK/XeStrata/issues with the engine log"
+                    + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the "
+                       "faulting module and offset)." if windows else "."))
+        if windows and not ram_in_log:
+            return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to "
+                    "be a memory problem: Windows slows down when it runs short of memory, it does not end programs. "
+                    "If it repeats, please report it at github.com/MistVVK/XeStrata/issues with the engine log and "
+                    "the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting "
+                    "module and offset).")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'). Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -3196,7 +3215,8 @@ class Vision:
         self.proc: subprocess.Popen | None = None
         self.dead: str | None = None
         self.stopped = True                             # until _start: a lazy encoder starts with the model
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.cache_batches = 0
         self.cache: dict[str, tuple[Path, int]] = {}
         # the vision section's "elastic" (vision_elastic_on: by default with a GPU encoder and an elastic expert cache):
         # the encoder starts with the first picture and stops after elastic_idle_s without one; while it runs, the
@@ -3572,8 +3592,24 @@ class Vision:
         except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
             return False
 
+    @contextlib.contextmanager
+    def batch(self):
+        """Hold the cache against eviction across one request's encode_all()."""
+        with self.lock:
+            self.cache_batches += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.cache_batches = max(0, self.cache_batches - 1)
+                if not self.cache_batches:
+                    for old in list(self.cache):
+                        if len(self.cache) <= 64:
+                            break
+                        self.cache.pop(old)[0].unlink(missing_ok=True)
+
     @staticmethod
-    def normalize(data: bytes, keep_alpha: bool = False) -> bytes:
+    def normalize(data: bytes, keep_alpha: bool = False, force: bool = False) -> bytes:
         """The formats xestrata-vision's decoder (stb_image) reads pass through; anything else is converted to PNG (JPEG
         XL by libjxl's djxl, the rest by Pillow).
         A JPEG with an EXIF Orientation other than 1 is turned upright first (needs Pillow).  `keep_alpha` (an image
@@ -3581,8 +3617,8 @@ class Vision:
         if images_api.is_jxl(data):                       # JPEG XL (this server's jxl output sent back): djxl's PNG
             data = images_api.decode_jxl(data)
         jpeg = data[:3] == b"\xff\xd8\xff"
-        if (jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a"):
+        if not force and ((jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n"
+                          or data[:2] == b"BM" or data[:6] in (b"GIF87a", b"GIF89a")):
             return data
         try:
             import io
@@ -3667,6 +3703,13 @@ class Vision:
                 self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
                 self.proc.stdin.flush()
                 line = self._line(VISION_ENCODE_S)
+                if line is not None and line.strip().startswith("ERR cannot read the image"):
+                    converted = self.normalize(data, force=True)
+                    if converted != data:
+                        img.write_bytes(converted)
+                        self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
+                        self.proc.stdin.flush()
+                        line = self._line(VISION_ENCODE_S)
             except OSError:                         # its stdin is closed: it exited
                 line = None
             finally:                                # #352: also when the encoder's pipe is gone
@@ -3680,12 +3723,13 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else line))
             self.cache[key] = (out, int(line.split()[1]))
             self.warn_if_over_limit(self.cache[key][1])
-            held = {str(p) for p in keep} | {str(out)}
-            for old in list(self.cache):                               # oldest first, but never one still in use
-                if len(self.cache) <= 64:
-                    break
-                if str(self.cache[old][0]) not in held:
-                    self.cache.pop(old)[0].unlink(missing_ok=True)
+            if not getattr(self, "cache_batches", 0):
+                held = {str(p) for p in keep} | {str(out)}
+                for old in list(self.cache):                           # oldest first, but never one still in use
+                    if len(self.cache) <= 64:
+                        break
+                    if str(self.cache[old][0]) not in held:
+                        self.cache.pop(old)[0].unlink(missing_ok=True)
             return self.cache[key]
 
     def warn_if_over_limit(self, tokens: int) -> None:
@@ -3700,8 +3744,12 @@ class Vision:
                   flush=True)
 
     def _end(self):
-        line_process.shutdown(self.proc, 10, 10)
+        proc = self.proc
+        line_process.shutdown(proc, 10, 10)
         self._close_stdin()
+        if proc is not None and proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
 
     def close(self):
         if self.proc is not None:
@@ -4858,7 +4906,9 @@ class Service:
         self.vram_reserve: int | None = None           # #533: the last POST /v1/vram reserve (None: the start's)
         self.slot_save_path: str | None = None        # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
-        self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
+        self.api_key: str | list[str] = ""             # when set, /v1/* needs it (Bearer or x-api-key)
+        self.key_limits: KeyLimits | None = None       # #5004 (the config's "api_keys"): per-key admission limits
+        self.queue_timeout_s: float | None = None      # optional queue/api_keys wait deadline in seconds
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
         # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
         self.effort_end = False
@@ -5096,6 +5146,15 @@ class Service:
         prompt from it would send nothing, #351).  Reporting only: requests are checked in prepare()."""
         return int(getattr(self.engine, "max_context", 0) or getattr(self.engine, "known_ctx", 0) or 0)
 
+    def output_cap(self) -> int:
+        """The answer token cap published on /v1/models (PR #6703)."""
+        cap = int(self.shared.get("max_tokens") or 0)
+        return cap if cap > 0 else self.reported_ctx()
+
+    def has_vision(self) -> bool:
+        """Whether this server can read images: separate vision encoder or in-process engine reporting images=1."""
+        return self.vision is not None or str((getattr(self.engine, "info", None) or {}).get("images")) == "1"
+
     tokenizer_dir: str | None = None     # the model's tokenizer folder (main): the engine's grammars read it
 
     def attach_grammar(self, req: dict, grammar) -> bool:
@@ -5299,6 +5358,69 @@ class Service:
         except Exception:
             return None
 
+    CRASH_LOOP_MAX = 3           # deaths of the engine within CRASH_LOOP_WINDOW_S: stop restarting for a while (#6896)
+    CRASH_LOOP_WINDOW_S = 600.0
+    LAYER0_WORDS = ("layer 0 never rang", "operation not supported on global/shared address space")
+
+    def _engine_last_words(self) -> str:
+        """The last error line the engine left: its own ERR line, else the end of its log; '' when there is none."""
+        eng = self.engine
+        why = str(getattr(eng, "last_err", None) or "").strip()
+        if not why:
+            log = getattr(eng, "log_path", None)
+            if log:
+                try:
+                    with open(log, "rb") as f:
+                        f.seek(0, 2)
+                        f.seek(max(0, f.tell() - 4096))
+                        why = f.read().decode("utf-8", "replace").strip()
+                except (OSError, TypeError, ValueError):
+                    why = ""
+        lines = [x.strip() for x in why.splitlines() if x.strip()]
+        return lines[-1][:300] if lines else ""
+
+    def _crash_loop_text(self, count: int, why: str) -> str:
+        eng = self.engine
+        log = getattr(eng, "log_path", None)
+        window = f"{self.CRASH_LOOP_WINDOW_S / 60:g} minutes"
+        text = (f"The engine stopped {count} times in {window}, so it is not started again for now (restarting does "
+                f"not help when the same fault repeats). The last thing it said: {why or 'nothing (see the log)'}. ")
+        if log:
+            text += f"Its log: {log}. "
+        seen = why
+        if log:
+            try:
+                with open(log, "rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - 16384))
+                    seen += " " + f.read().decode("utf-8", "replace")
+            except (OSError, TypeError, ValueError):
+                pass
+        if any(w in seen for w in self.LAYER0_WORDS):
+            text += ('Put XESTRATA_HC_Q8_TC=0 and XESTRATA_HC_Q8_BF16TC=0 in the model run config "env" and start '
+                     "the model again. ")
+        text += f"A request after {window} tries again; restarting the model from XeStrata does too."
+        return text
+
+    def _note_crash_loop(self, code) -> None:
+        """#6896: stop restarting an engine process that keeps dying (missing binary with pid None is left alone)."""
+        pid = getattr(getattr(self.engine, "proc", None), "pid", None)
+        seen = self.__dict__.setdefault("_crash_pids", set())
+        times = self.__dict__.setdefault("_crash_times", [])
+        now = time.time()
+        times[:] = [t for t in times if now - t < self.CRASH_LOOP_WINDOW_S]
+        if pid is None:
+            return
+        if pid not in seen:
+            seen.add(pid)
+            times.append(now)
+        if len(times) >= self.CRASH_LOOP_MAX:
+            why = self._engine_last_words()
+            print(f"[xestrata] the engine stopped {len(times)} times in {self.CRASH_LOOP_WINDOW_S / 60:g} minutes "
+                  f"({exit_text(code)}); not starting it again for now. The last thing it said: {why or 'nothing'}",
+                  flush=True)
+            raise EngineDied(self._crash_loop_text(len(times), why))
+
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
@@ -5374,6 +5496,7 @@ class Service:
             print("[xestrata] loading the model again (it was unloaded) ...", flush=True)
         else:
             code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+            self._note_crash_loop(code)
             print(f"[xestrata] the engine had stopped ({exit_text(code)}); starting it again "
                   "(a minute or two) ...", flush=True)
         # what the web app's chat says while a request waits for it (/metrics live.loading): after an image job
@@ -6206,7 +6329,8 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
-            with self._turn(cancel):
+            with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch")
+                                      else contextlib.nullcontext()):
                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
                     self._vision_up()
                 try:
@@ -6526,6 +6650,20 @@ class Service:
                                               deferred),
                                      strict)
             return
+        gate = self.key_limits
+        counted = False
+        try:
+            if gate is not None:
+                gate.acquire(getattr(cancel, "_xestrata_key", None), cancel=cancel,
+                             deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
+                counted = True
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+        finally:
+            if counted and gate is not None:
+                gate.release(getattr(cancel, "_xestrata_key", None))
+
+    def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         card = {} if self.mtp_greedy and not request_asks_sampling(sampling, self.shared, self.sampling_defaults) else \
@@ -8873,6 +9011,7 @@ def make_handler(svc: Service):
             was done.  Every 0.5 s: the socket readable with nothing to read (EOF) means the client closed it.  A
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
             done = self.watch_done = threading.Event()
+            setattr(cancel, "_xestrata_key", getattr(self, "key_id", None))  # #5004: per-key limits in Service.run()
             sock = self.connection
 
             def watch():
@@ -9003,11 +9142,16 @@ def make_handler(svc: Service):
 
         def _has_key(self) -> bool:
             """Whether this request carries the server's key, without answering a 401 (an open /health)."""
+            self.key_id = None
             if not svc.api_key:
                 return True
             auth = self.headers.get("Authorization", "")
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            return key_matches(given, svc.api_key)
+            hit = matched_key(given, svc.api_key)
+            if hit is not None:
+                self.key_id = hit
+                return True
+            return False
 
         def _authorized(self) -> bool:
             if self._has_key():
@@ -9271,6 +9415,8 @@ def make_handler(svc: Service):
                 training = lora_train_api.status_row(svc)
                 if training is not None:
                     s["training"] = training
+                if svc.key_limits is not None:      # #5004: per-key inflight counts and limits (names, never keys)
+                    s["api_keys"] = svc.key_limits.snapshot()
                 self._json(200, s)
             elif path in self.TRANSLATE_GET:
                 self._translate_get(path, parse_qs(urlsplit(self.path).query))
@@ -9325,10 +9471,19 @@ def make_handler(svc: Service):
             status = "loaded" if svc.loaded() else "unloaded" \
                 if svc.idle_unload_s or getattr(svc.engine, "unloaded", False) else "loading"
             common = {"object": "model", "created": int(svc.started_at), "owned_by": "xestrata"}
-            model = {"id": svc.model, **common, "status": {"value": status},
-                     "meta": {"n_ctx": svc.reported_ctx()},
-                     "architecture": {"input_modalities": (["text", "image"] if svc.vision is not None else ["text"]),
-                                      "output_modalities": ["text"]}}
+            ctx = svc.reported_ctx()
+            out_cap = svc.output_cap()
+            meta: dict[str, Any] = {"n_ctx": ctx}
+            if out_cap:
+                meta["llamaswap"] = {"max_output_tokens": out_cap}
+            model: dict[str, Any] = {
+                "id": svc.model, **common, "status": {"value": status},
+                "meta": meta,
+                "architecture": {"input_modalities": (["text", "image"] if svc.has_vision() else ["text"]),
+                                 "output_modalities": ["text"]},
+            }
+            if ctx or out_cap:
+                model["limit"] = {**({"context": ctx} if ctx else {}), **({"output": out_cap} if out_cap else {})}
             if svc.aliases:
                 model["aliases"] = list(svc.aliases)
             data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
@@ -11493,6 +11648,7 @@ def make_handler(svc: Service):
                     asm.spell = lambda text: lp.spell(svc.engine, text)
                 yield from asm.start()
                 done = None
+                quiet = time.monotonic()                     # #7132: last time a byte went out
                 if hub is not None:   # the image and search tools run here: image_generation_call, web_search_call
                     messages, kw = self.prepared
                     source = run_with_mcp(svc, hub, messages, tools, kw, ids, thinking, max_new,
@@ -11506,10 +11662,18 @@ def make_handler(svc: Service):
                                      or tool_choice_of(req.get("tool_choice"))[0] == "none")
                 for kind, x in source:
                     if kind == "ping":
+                        quiet = time.monotonic()
                         yield None
                     elif kind == "event":
-                        yield from asm.feed(x)
+                        out = asm.feed(x)
+                        if out:
+                            quiet = time.monotonic()
+                            yield from out
+                        elif time.monotonic() - quiet >= KEEPALIVE_S:   # #7132: custom tool input held until its end
+                            quiet = time.monotonic()
+                            yield None
                     elif kind == "mcp":
+                        quiet = time.monotonic()
                         x = cast(dict, x)
                         held = asm.hosted.get(x.get("id")) if x.get("event") != "call" else None
                         if held is not None:
@@ -12189,20 +12353,117 @@ def api_key_of(value):
     return key.strip()
 
 
-def key_matches(given: str, key) -> bool:
-    """given: a header's value as http.server read it, each byte one character.  A key with characters outside ASCII
-    arrives as UTF-8 from most clients and as Latin-1 from some; the right key passes in both forms (#725: the
-    bytes were re-encoded before, so a UTF-8 key never matched).  Constant-time (#213).  #1344: `key` may name several
-    keys (see key_list); the given one must match any, and every key is compared whatever the outcome."""
+def matched_key(given: str, key) -> str | None:
+    """The configured key that matches `given` (constant-time over all keys, #213/#1344/#5004), or None."""
     raw = given.encode("latin-1", "replace")
-    ok = False
+    hit: str | None = None
     for k in key_list(key):
-        ok |= hmac.compare_digest(raw, k.encode())
+        ok = hmac.compare_digest(raw, k.encode())
         try:
             ok |= hmac.compare_digest(raw, k.encode("latin-1"))
         except UnicodeEncodeError:
             pass
-    return ok
+        if ok and hit is None:
+            hit = k
+    return hit
+
+
+def key_matches(given: str, key) -> bool:
+    """given: a header's value as http.server read it, each byte one character.  Constant-time (#213/#1344)."""
+    return matched_key(given, key) is not None
+
+
+class KeyLimits:
+    """#5004 (the config's "api_keys"): per-key max_concurrent and reserved_capacity admission gate."""
+
+    OTHER = "(other keys)"
+
+    def __init__(self, policies, slots):
+        self.policies = policies
+        self.by_key = {p["key"]: p for p in policies}
+        self.reserved_all = sum(p["reserved_capacity"] for p in policies)
+        self.slots = slots
+        self.held: collections.Counter = collections.Counter()
+        self.cv = threading.Condition()
+
+    def _row(self, key):
+        pol = self.by_key.get(key) if key is not None else None
+        return pol, self.OTHER if pol is None else pol["name"]
+
+    def _reach(self, pol) -> int:
+        return max(0, self.slots() - (self.reserved_all - (pol["reserved_capacity"] if pol else 0)))
+
+    def _room(self, pol, name) -> bool:
+        reach = self._reach(pol)
+        if pol is not None and pol["max_concurrent"] is not None:
+            reach = min(reach, pol["max_concurrent"])
+        return self.held[name] < reach
+
+    def acquire(self, key, cancel=None, deadline=None) -> None:
+        pol, name = self._row(key)
+        with self.cv:
+            while not self._room(pol, name):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone(f"the client disconnected while {name} waited for its api_keys limit to free")
+                left = deadline - time.monotonic() if deadline is not None else None
+                if left is not None and left <= 0:
+                    raise QueueWaitExpired(f"the inference queue wait deadline expired while {name} was at its "
+                                           "api_keys limit; retry later")
+                self.cv.wait(0.25 if left is None else min(0.25, left))
+            self.held[name] += 1
+
+    def release(self, key) -> None:
+        pol, name = self._row(key)
+        with self.cv:
+            self.held[name] -= 1
+            self.cv.notify_all()
+
+    def snapshot(self) -> dict:
+        return {"slots": self.slots(),
+                "keys": [{"name": p["name"], "inflight": self.held[p["name"]],
+                          "max_concurrent": p["max_concurrent"], "reserved_capacity": p["reserved_capacity"]}
+                         for p in self.policies],
+                "unlisted": {"inflight": self.held[self.OTHER], "max": self._reach(None)}}
+
+
+def api_key_limits_of(value, slots: int) -> list[dict]:
+    """#5004: parse config "api_keys" into [{"key", "name", "max_concurrent", "reserved_capacity"}]."""
+    if value is None or value == "" or value == {}:
+        return []
+    if not isinstance(value, dict):
+        raise ValueError('api_keys must be an object: {"the-key": {"max_concurrent": ..., "reserved_capacity": ...}}')
+    out: list[dict[str, Any]] = []
+    for i, (key, pol) in enumerate(value.items(), 1):
+        key = str(key).strip()
+        if not key or key.lower() == "none":
+            raise ValueError(f'api_keys entry {i} is not a usable key (empty, or "none")')
+        pol = {} if pol is None else pol
+        if not isinstance(pol, dict):
+            raise ValueError(f"api_keys entry {i} must be an object (or null)")
+        unknown = sorted(set(pol) - {"name", "max_concurrent", "reserved_capacity"})
+        if unknown:
+            raise ValueError(f'api_keys entry {i} says {", ".join(map(repr, unknown))}, '
+                             "which is not a limit (the fields are name, max_concurrent, reserved_capacity)")
+        name = str(pol.get("name") or f"key {i}").strip() or f"key {i}"
+        if name == KeyLimits.OTHER:
+            raise ValueError(f'api_keys entry {i} may not be named "{KeyLimits.OTHER}"')
+        mc = pol.get("max_concurrent")
+        if mc is not None and (isinstance(mc, bool) or not isinstance(mc, int) or mc < 1):
+            raise ValueError(f"api_keys entry {i}: max_concurrent must be a whole number of requests, at least 1")
+        rc = pol.get("reserved_capacity")
+        if rc is None:
+            rc = 0
+        if isinstance(rc, bool) or not isinstance(rc, int) or rc < 0:
+            raise ValueError(f"api_keys entry {i}: reserved_capacity must be a whole number of slots, 0 or more")
+        out.append({"key": key, "name": name, "max_concurrent": mc, "reserved_capacity": rc})
+    if len({p["name"] for p in out}) != len(out):
+        raise ValueError("api_keys: two entries share the same name")
+    reserved = sum(p["reserved_capacity"] for p in out)
+    if reserved > slots:
+        raise ValueError(f"api_keys: reserved_capacity totals {reserved}, more than the {slots} parallel slot(s)")
+    if any(slots - (reserved - p["reserved_capacity"]) < 1 for p in out):
+        raise ValueError("api_keys: reserved_capacity leaves a key with no slot")
+    return out
 
 
 def origin_allowed(origin: str, host, names, origins=()) -> bool:
@@ -13033,8 +13294,11 @@ def _main() -> int:
                       '(the engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:                                        # the GPU reader, or the processor's when it does not start
+                v_env = vcfg.get("env")
+                venv = ({**env, **{str(k): str(v) for k, v in v_env.items()}}
+                        if isinstance(v_env, dict) else env)
                 vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                                env=env, lazy=lazy)
+                                env=venv, lazy=lazy)
             except (OSError, RuntimeError) as e:        # the model still serves text
                 vision_error = f"{vision_label(vcfg)}: {e}"
                 print(f"[xestrata] images are off: {vision_error}", flush=True)
@@ -13227,6 +13491,15 @@ def _main() -> int:
     if not svc.api_key and "api_key" in cfg and not no_key_chosen:
         print("[xestrata] the api_key in the config is empty: this server has no API key (anyone who can reach it can "
               "use it); set one, or leave api_key out", file=sys.stderr, flush=True)
+    try:
+        key_pols = api_key_limits_of(cfg.get("api_keys"), max(1, getattr(engine, "batch", 0) or 1))
+    except ValueError as e:
+        print(f"[xestrata] config {e}", file=sys.stderr)
+        return 2
+    if key_pols:
+        all_keys = list(dict.fromkeys([*key_list(svc.api_key), *(p["key"] for p in key_pols)]))
+        svc.api_key = all_keys
+        svc.key_limits = KeyLimits(key_pols, lambda: max(1, getattr(svc.engine, "batch", 0) or 1))
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
     try:

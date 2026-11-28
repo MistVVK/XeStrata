@@ -940,6 +940,7 @@
   "toast.httpAnswer": "The server answered HTTP {code}.",
   "toast.keyAbout": "This server needs a key: add it under About > Settings.",
   "toast.keyAbout2": "API key needed: add it under About > Settings.",
+  "toast.keyFrom": "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key).",
   "toast.keyNeeded": "This server needs an API key: add it under About > Settings.",
   "toast.requestFailed": "The request failed",
   "tool.aboutFix": "Finds faces, hands or people and draws each again, finer. The image keeps its size.",
