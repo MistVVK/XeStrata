@@ -91,7 +91,7 @@ ReplayResult replay(const std::vector<std::vector<int32_t>>& trace, int32_t n_ex
 
 int main() {
     constexpr int32_t E = 64, SLOTS = 16, K = 4;
-    std::mt19937 rng(20261128);
+    std::mt19937 rng(20261128);  // NOLINT(bugprone-random-generator-seed): reproducible trace
 
     // Workload A: Stationary Zipfian (hot core 0..15 gets 85% of traffic, tail 16..63 gets 15%)
     std::vector<std::vector<int32_t>> zipf(400);
