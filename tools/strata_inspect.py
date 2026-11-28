@@ -27,7 +27,11 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+TOOLS_DIR = str(ROOT / "tools")
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
 sys.path.insert(0, str(ROOT / "third_party" / "main" / "quantscope"))   # MIT OR Apache-2.0, see its folder
+import gguf_security  # noqa: E402
 import quantscope as qs  # noqa: E402
 
 FINGERPRINTS = ROOT / "data" / "gguf_fingerprints.json"
@@ -66,13 +70,22 @@ KNOWN = [
 HF_ONLY = {"AtomicChat/Qwen3.8-Flash-Next-GGUF", "unsloth/Qwen3.8-Flash-Next-GGUF"}
 
 
-def read_headers(files: list) -> tuple[str | None, list[dict]]:
-    """The architecture and every tensor of a model's shards (headers only)."""
-    arch, tensors = None, []
+def _read_headers_and_templates(files: list) -> tuple[str | None, list[dict], list[tuple[str, str]]]:
+    """The architecture, every tensor, and any chat templates of a model's shards (headers only)."""
+    arch, tensors, templates = None, [], []
     for f in files:
         meta, ts = qs.read_gguf(f)
         arch = arch or meta.get("general.architecture")
         tensors += ts
+        tmpl = meta.get("tokenizer.chat_template")
+        if isinstance(tmpl, str):
+            templates.append((f.name, tmpl))
+    return arch, tensors, templates
+
+
+def read_headers(files: list) -> tuple[str | None, list[dict]]:
+    """The architecture and every tensor of a model's shards (headers only)."""
+    arch, tensors, _ = _read_headers_and_templates(files)
     return arch, tensors
 
 
@@ -190,12 +203,22 @@ def main() -> None:
         sys.exit(f"no variant matches {a.variant!r}")
     name, fs = next(iter(chosen.items()))
     fs = sorted(fs, key=lambda f: f.name)
-    arch, tensors = read_headers(fs)
+    arch, tensors, templates = _read_headers_and_templates(fs)
     qs.summarize(name, tensors)
     fp = fingerprint(arch, tensors)
     kind, sentence = verdict(fp, load_fingerprints())
     print(f"\nStrata: {sentence}")
-    sys.exit(0 if kind in ("known", "layout") else 2 if kind == "no" else 0)
+    if all(getattr(f, "path", None) for f in fs):
+        reports = gguf_security.scan_local_shards([Path(f.path) for f in fs])
+    elif templates:
+        reports = [gguf_security.scan_template_text(fname, tpl) for fname, tpl in templates]
+    else:
+        reports = [gguf_security.scan_template_text(name, None)]
+    for line in gguf_security.format_lines(reports):
+        print(line)
+    sec = gguf_security.combined_verdict(reports)
+    code = 3 if sec == "MALICIOUS" else (0 if kind in ("known", "layout") else 2 if kind == "no" else 0)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

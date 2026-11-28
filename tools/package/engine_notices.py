@@ -92,6 +92,8 @@ ROWS: list[dict[str, Any]] = [
      "texts": ["src:third_party/main/quantscope/LICENSE-MIT", "src:third_party/main/quantscope/LICENSE-APACHE"]},
     {"name": "py3langid (the translation APIs' language detection)", "version": "0.4.0", "license": "BSD-3-Clause",
      "source": "https://github.com/adbar/py3langid", "texts": ["src:third_party/main/py3langid/LICENSE"]},
+    {"name": "gguf-radar (GGUF and chat template security checks)", "version": "0.1.3", "license": "MIT",
+     "source": "https://github.com/Root0ne/gguf-radar", "texts": ["src:third_party/main/gguf-radar/LICENSE"]},
     # what the contrib mode's engine opens where the user installed it: never carried, not free software
     {"name": "Intel oneMKL (Intel GPUs' dense products)", "version": "the one installed",
      "license": "Intel Simplified Software License", "source": "https://www.intel.com/content/www/us/en/developer/"

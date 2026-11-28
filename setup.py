@@ -5157,6 +5157,41 @@ def check_shards(shards):
                  f"delete {s.name} and its .done mark and run setup again")
 
 
+def check_gguf_security(shards: list[Path], yes: bool) -> None:
+    """Run lightweight static security checks (gguf-radar) on user-supplied GGUF shards before preparing them."""
+    ggufs = [Path(s) for s in shards if Path(s).suffix.lower() == ".gguf" and Path(s).is_file()]
+    if not ggufs:
+        return
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import gguf_security
+    reports = gguf_security.scan_local_shards(ggufs)
+    verdict = gguf_security.combined_verdict(reports)
+    if verdict == "CLEAN":
+        return
+    if verdict == "SKIPPED":
+        reason = next((r.error for r in reports if r.error), "unavailable")
+        warn(f"GGUF security check skipped ({reason})")
+        return
+    if verdict == "ERROR":
+        err = next((r.error for r in reports if r.error), "error")
+        warn(f"GGUF security check could not read a shard ({err})")
+        return
+    if verdict in ("MALICIOUS", "SUSPICIOUS"):
+        details = "\n  ".join(gguf_security.format_lines(reports))
+        msg = f"GGUF security check reported {verdict}:\n  {details}"
+        confirm_risk(
+            msg,
+            explicit=False,
+            yes=yes,
+            stop=f"stopped because the GGUF security check reported {verdict}",
+            hint=f"inspect the files with {SETUP_CMD} --inspect {ggufs[0]} (your files were left as they are)",
+            question="  Use these model files anyway?",
+            default="n",
+        )
+
+
 def published_pin(name: str, fam: dict | None = None, model: str | None = None) -> tuple | None:
     """The pinned (bytes, SHA-256) of a published model file by its name.  With the family and the size, only the
     repositories that choice downloads from are looked at: swift and huihui-swift publish a file of the same name
@@ -5367,9 +5402,9 @@ def inspect_with_engine(src: Path, code: int) -> int:
     if got.get("ok"):
         print(f"The engine: it runs these types ({got.get('arch')}). {SETUP_CMD} --setup --gguf {src} --name <a name> "
               "installs it from these files")
-        return 0
+        return 3 if code == 3 else 0
     print("The engine: it cannot run this model:\n  " + "\n  ".join(got.get("problems") or ["no reason given"]))
-    return 2
+    return 3 if code == 3 else 2
 
 
 def custom_of(cfg_path: Path) -> dict | None:
@@ -9796,6 +9831,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         if not ((models_dir / n).exists() and (done(models_dir / n) or own)):
             download(hf(x.get("repo", d["repo"])) + x["path"], models_dir / n)
         verify_sha256(models_dir / n, x["size"], x["sha256"], own=own)
+    if own and fam.get("file_format") != ".strata":
+        check_gguf_security([models_dir / n for n in names_of], yes=a.yes)
     more = f" and {len(parts) - 1} more beside it" if len(parts) > 1 else ""
     ok(f"model file present: {gguf}{more}")
     if mm is not None and mmproj is not None:
@@ -11759,6 +11796,8 @@ def main() -> int:
         if s.name in fam.get("sha256", {}):
             pin_size, pin_sha = fam["sha256"][s.name]
             verify_sha256(s, pin_size, pin_sha, own=own)
+    if own:
+        check_gguf_security(shards, yes=a.yes)
     ok("model files present")
     mmproj = Path(a.models_dir) / fam["mmproj"]
     if not mmproj.exists():

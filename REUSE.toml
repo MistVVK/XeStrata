@@ -196,6 +196,11 @@ SPDX-FileCopyrightText = ["2011 Marco Lui", "2021 Adrien Barbaresi"]
 SPDX-License-Identifier = "BSD-3-Clause"
 
 [[annotations]]
+path = ["third_party/main/gguf-radar/**"]
+SPDX-FileCopyrightText = "2026 @Root0ne"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
 path = ["notices/DFLASH2-TJM8874-MIT.txt"]
 SPDX-FileCopyrightText = "2026 Jesús Gulfo"
 SPDX-License-Identifier = "MIT"
