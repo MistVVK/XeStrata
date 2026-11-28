@@ -65,6 +65,33 @@ class EngineStart(unittest.TestCase):
         self.assertIn(f"the image engine did not start{NOTE}; its log: {log}", str(cm.exception))
         holders.assert_called_once()
 
+    def test_a_daemon_that_ends_before_ready_says_a_device_library_that_is_not_there(self):
+        """§7 line 20: the daemon's log holds ld.so's line (the engine's stderr); the error says where the library
+        goes. An earlier start's line in the same log is not this start's."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log = Path(tmp.name) / "xestrata-image.log"
+        addr = str(Path(tmp.name) / "image.port")
+        ld_so = ("/opt/xestrata/engine/xestrata-image: error while loading shared libraries: "
+                 "libxestrata_dev_image.spir64.so: cannot open shared object file: No such file or directory\n")
+        log.write_text(ld_so, encoding="utf-8")                 # an earlier start's
+        eng = images.ImageEngine(CFG, {"XESTRATA_GPU_PCI": "0000:01:00.0"}, log, lambda text: None)
+
+        def spawn(_addr):
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("the image engine did not start: the image engine ended (exit code 127)\n" + ld_so)
+            return ended(127)
+
+        with mock.patch.object(images, "daemon_address", return_value=addr), \
+                mock.patch.object(eng, "_connect", return_value=False), \
+                mock.patch.object(eng, "_spawn", side_effect=spawn), \
+                mock.patch.object(images.vram_ledger, "other_holders", return_value=""):
+            with self.assertRaises(images.ImageJobFailed) as cm:
+                eng.start()
+        self.assertIn("cannot find its GPU libraries (libxestrata_dev_*)", str(cm.exception))
+        self.assertIn("same folder", str(cm.exception))
+        self.assertIn(f"its log: {log}", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
