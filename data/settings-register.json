@@ -105,7 +105,7 @@
   },
   "ATTN_MERGE_PREFETCH": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn.cpp:813"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:827"
    ]
   },
   "ATTN_TRAIN_FWD": {
@@ -846,23 +846,23 @@
   },
   "IQ_MMQ_F16": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:2039"
+    "src/kernels/xe/iq_mmq.cpp:276"
    ]
   },
   "IQ_MMQ_FUSE": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:2494"
+    "src/kernels/xe/iq_mmq.cpp:518"
    ]
   },
   "IQ_MMQ_FX_SPLIT": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:2092"
+    "src/kernels/xe/iq_mmq.cpp:309"
    ]
   },
   "IQ_MMQ_SUB_GROUP": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:2022",
-    "src/kernels/xe/iq_mmq.cpp:2557"
+    "src/kernels/xe/iq_mmq.cpp:260",
+    "src/kernels/xe/iq_mmq.cpp:537"
    ]
   },
   "IQ_MT_MIN": {
@@ -1840,17 +1840,17 @@
   },
   "QSA_MIN_CHUNK": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn.cpp:619"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:633"
    ]
   },
   "QSA_NC": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn.cpp:611"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:625"
    ]
   },
   "QSA_PERCELL": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn.cpp:796"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:810"
    ]
   },
   "QSA_ROWS": {
@@ -1860,7 +1860,7 @@
   },
   "QSA_SPLIT": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn.cpp:615"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:629"
    ]
   },
   "QUANT_GATHER": {

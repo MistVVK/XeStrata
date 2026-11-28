@@ -3,7 +3,8 @@
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/kernels/xe/native_mmvq_kernels.hpp - the native MMVQ's kernels and its formats' dot-product traits, shared
-// by native_mmvq.cpp (1..8 columns) and native_mmvq_wide.cpp (9..16), the Xe port of Strata's native_mmvq.cu.
+// by native_mmvq.cpp (1..8 columns) and native_mmvq_wide.cpp and native_mmvq_wide2.cpp (9..16), the Xe port of
+// Strata's native_mmvq.cu.
 //
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}
@@ -49,6 +50,9 @@ namespace strata::kernels::mmvq_xe {
 /// (`row`: a sub-group a row; `exact`: the exact layouts, native_mmvq_set_multi_exact): native_mmvq_wide.cpp.
 void mmvq_wide(int fmt, sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                int ncols, bool row, bool exact);
+/// The formats mmvq_wide hands on: native_mmvq_wide2.cpp.
+void mmvq_wide2(int fmt, sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                int ncols, bool row, bool exact);
 }  // namespace strata::kernels::mmvq_xe
 
 // Internal to each source that includes this (as they were in native_mmvq.cpp alone): the device compiler keeps a

@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/kernels/xe/native_mmvq_wide.cpp - the native MMVQ's 9..16 columns (a window of 9..16 rows), a source of their
-// own so their device code is an image loaded only when a wide window first runs (native_mmvq_kernels.hpp).
+// own so their device code is an image loaded only when a wide window first runs (native_mmvq_kernels.hpp); half the
+// formats here, the other half in native_mmvq_wide2.cpp (one source's compile for every target was a contrib
+// package's second longest, 1,017 s).
 #include "native_mmvq_kernels.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_native_mmvq_wide
 #include "strata/kernels/device_arch_tag.hpp"
@@ -51,13 +53,7 @@ void mmvq_wide(int fmt, sycl::queue& q, const void* weights, const void* x_q8_1,
         case kWideFmt<Q2KTraits>: wide<Q2KTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         case kWideFmt<Q6KTraits>: wide<Q6KTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         case kWideFmt<Q6KRowTraits>: wide<Q6KRowTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
-        case kWideFmt<IQ4XSTraits>: wide<IQ4XSTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
-        case kWideFmt<Q40Traits>: wide<Q40Traits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
-        case kWideFmt<Q50Traits>: wide<Q50Traits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
-        case kWideFmt<Q80Traits>: wide<Q80Traits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
-        case kWideFmt<Q80RowTraits>: wide<Q80RowTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
-        case kWideFmt<IQ4NLTraits>: wide<IQ4NLTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
-        default: throw std::invalid_argument("native MMVQ: a format without wide products");
+        default: mmvq_wide2(fmt, q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
     }
 }
 }  // namespace strata::kernels::mmvq_xe

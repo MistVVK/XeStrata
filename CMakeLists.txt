@@ -519,11 +519,14 @@ if(STRATA_ENABLE_XE)
 
   add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/iq_kernels.cpp
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
+                                    src/kernels/xe/native_mmvq_wide2.cpp
                                     src/kernels/xe/rope.cpp
                                     src/kernels/xe/router.cpp src/kernels/xe/bf16_gemv.cpp
                                     src/kernels/xe/quantize_act.cpp src/kernels/xe/qsa.cpp
                                     src/kernels/xe/kv_q8.cpp src/kernels/xe/kv_q4.cpp src/kernels/xe/kv_tcq.cpp
                                     src/kernels/xe/qsa_decode_attn.cpp src/kernels/xe/kv_stream.cpp
+                                    src/kernels/xe/qsa_decode_attn_part1.cpp src/kernels/xe/qsa_decode_attn_part2.cpp
+                                    src/kernels/xe/qsa_decode_attn_part3.cpp
                                     src/kernels/xe/gdn.cpp src/kernels/xe/gr.cpp src/kernels/xe/fused_gr.cpp
                                     src/kernels/xe/cvec.cpp src/kernels/xe/verify_kernels.cpp
                                     src/kernels/xe/s_gemv.cpp src/kernels/xe/s2_gemv.cpp
@@ -539,6 +542,9 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/s2_expert_grouped.cpp
                                     src/kernels/xe/xmx_gemm.cpp src/kernels/xe/dp4a_gemm.cpp
                                     src/kernels/xe/mma_gemm.cpp src/kernels/xe/iq_mmq.cpp src/kernels/xe/prompt_attn.cpp
+                                    src/kernels/xe/iq_mmq_part1.cpp src/kernels/xe/iq_mmq_part2.cpp
+                                    src/kernels/xe/iq_mmq_part3.cpp src/kernels/xe/iq_mmq_part4.cpp
+                                    src/kernels/xe/iq_mmq_part5.cpp
                                     src/kernels/xe/flash_attn.cpp src/kernels/xe/flash_attn_bwd.cpp
                                     src/kernels/xe/qsa_prompt_attn_esimd.cpp
                                     src/kernels/xe/flash_attn_i8.cpp
