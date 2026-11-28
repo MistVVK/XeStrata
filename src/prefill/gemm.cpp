@@ -250,11 +250,13 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, Choice> g
 // trial failed, or XESTRATA_NO_BLAS=1) the products take the own kernels anyway.
 //
 // On an Intel GPU in a build with oneDNN, oneDNN's matmul (`dnn`, false where it does not take the shape) is timed in
-// the same trial and taken where it is 5% faster or more than the path that would be taken without it: the free mode's
-// one library for these products (none before it: its products took the own kernels throughout), and beside oneMath's
-// library from 256 rows (kDnnLibClass) both where the own kernels are timed (mma_gemm's GPUs: three-way) and where they
-// are not (Intel's XMX GPUs with oneMKL: two-way oneMKL vs oneDNN).  XESTRATA_BLAS=1 takes oneDNN's in the free mode
-// and oneMath's where oneMath is present; XESTRATA_NO_BLAS=1 takes neither library.
+// the same trial at every row size: the free mode's one library for these products (none before it: its products took
+// the own kernels throughout), and beside oneMath's library both where the own kernels are timed (mma_gemm's GPUs:
+// three-way) and where they are not (Intel's XMX GPUs with oneMKL: two-way oneMKL vs oneDNN).  On ties (within 5%),
+// oneDNN is preferred over oneMath; oneMath wins when 5% faster or more, and the own kernels win when 5% faster or more
+// than the best library.  Before timing after an idle gap, the trial warms up the GPU clock so cold P-states do not
+// bias or jitter the measurement.  XESTRATA_BLAS=1 takes oneDNN's in the free mode and oneMath's where oneMath is
+// present; XESTRATA_NO_BLAS=1 takes neither library.
 //
 // The choice is made per start, and the library's speed moves between starts: on the RX 9060 XT the same BF16 product
 // (4096 x 320 x 10240) measured 13.1 to 25.5 TFLOPS through rocBLAS while XeStrata's kernels held at 16.8-21.3, and a
@@ -267,9 +269,6 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, Choice> g
 // rows, a 32K prompt's first products spent 953 ms of the RX 9060 XT's prefill in the trials (each shape three times
 // each way, rocBLAS the faster every time): the GDN and QSA projections' whole gap to upstream's.
 constexpr int kRepClass = 12;   // 4096 rows
-// Beside oneMath's library oneDNN's is a candidate from 256 rows: below, the two run the same product (the A380's 16 x
-// 10240 x 2560 at 0.55 or 0.66 ms each, one or the other from start to start, 2026-11-28) and a trial only picked noise
-constexpr int kDnnLibClass = 8;
 Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure,
                const std::function<void(int64_t)>& own, const std::function<void(int64_t)>& lib,
                const std::function<bool(int64_t)>& dnn) {
@@ -285,8 +284,7 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     int rows = 0;
     while (((int64_t) 1 << rows) < T) ++rows;
     rows = std::min(rows, kRepClass);
-    const bool dnn_ok = k != Own::kn && !recording && (!lib_ok || rows >= kDnnLibClass) &&
-                        dnn_candidate(stream);
+    const bool dnn_ok = k != Own::kn && !recording && dnn_candidate(stream);
     if (library) return dnn_ok ? Pick::dnn : Pick::lib;
     if (!own_ok && !dnn_ok) return Pick::lib;
     if (!lib_ok && !dnn_ok) return Pick::own;
@@ -295,17 +293,22 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     if (const auto found = g_own.get(dev, key))
         return found->pick == Pick::dnn && !dnn_ok ? found->without_dnn : found->pick;
     if (!measure || recording) return lib_ok ? Pick::lib : Pick::own;
-    // each once first (its kernels' build, the library's load), then the two (or three) in turn, the fastest of each
-    // kept: the mean of three runs, one after the other, moved a shape from run to run, and the image with it (the RTX
-    // 4070, Mage-Flow's 1024 x 384 x 384: the library 13.9 or 20.0 TFLOPS from start to start, 2026-11-11)
+    // each once first (its kernels' build, the library's load), then a short clock warm-up if the GPU has been idle,
+    // then the two (or three) in turn, the fastest of each kept: without the warm-up an idle GPU clocks up mid-trial
+    // (B70 4096 x 10240 x 2560 at 67 TFLOPS vs 156 steady-state; A380 small shapes oscillating between two P-states).
     std::vector<core::TimedCandidate> runs;
     int own_i = -1, lib_i = -1, dnn_i = -1;
     if (own_ok) { own_i = (int) runs.size(); runs.push_back({[&] { own(trial_rows); return true; }}); }
     if (lib_ok) { lib_i = (int) runs.size(); runs.push_back({[&] { lib(trial_rows); return true; }}); }
     if (dnn_ok) { dnn_i = (int) runs.size(); runs.push_back({[&] { return dnn(trial_rows); }}); }
+    static std::atomic<int64_t> last_trial_ns{0};
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t prev_ns = last_trial_ns.load(std::memory_order_relaxed);
+    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 50'000'000LL) ? 0.10 : 0.015;
     double own_s = 0, lib_s = 0, dnn_s = 0;
     try {
-        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); });
+        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, 5, 1.05, warm_s);
         if (own_i >= 0) own_s = measured.seconds[(size_t) own_i];
         if (lib_i >= 0) lib_s = measured.seconds[(size_t) lib_i];
         if (dnn_i >= 0) dnn_s = measured.seconds[(size_t) dnn_i];
@@ -313,13 +316,22 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
         std::fprintf(stderr, "xestrata: measuring a dense product: %s\n", e.what());
         own_s = lib_s = dnn_s = 0;
     }
+    last_trial_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count(),
+                        std::memory_order_relaxed);
     // the own kernels only where they are 5% faster or more: a near tie stays with the library, so that the noise of a
-    // trial does not flip a shape from run to run (as the image engine's W8A8 and FP16 forms are chosen); oneDNN's
-    // only where 5% faster than that pick
+    // trial does not flip a shape from run to run (as the image engine's W8A8 and FP16 forms are chosen); between
+    // oneDNN and oneMath, oneDNN is preferred on ties and oneMath wins only when 5% faster or more
     Choice c;
     c.without_dnn = !lib_ok || (own_ok && own_s > 0 && lib_s > 0 && own_s * 1.05 < lib_s) ? Pick::own : Pick::lib;
-    const double base_s = c.without_dnn == Pick::own ? own_s : lib_s;
-    c.pick = dnn_s > 0 && base_s > 0 && dnn_s * 1.05 < base_s ? Pick::dnn : c.without_dnn;
+    if (dnn_s > 0) {
+        const bool lib_wins = lib_ok && lib_s > 0 && lib_s * 1.05 < dnn_s;
+        const Pick best_lib = lib_wins ? Pick::lib : Pick::dnn;
+        const double best_lib_s = lib_wins ? lib_s : dnn_s;
+        c.pick = own_ok && own_s > 0 && own_s * 1.05 < best_lib_s ? Pick::own : best_lib;
+    } else {
+        c.pick = c.without_dnn;
+    }
     const auto [kept, first] =
         g_own.put_first(dev, key, c, [&](const auto& shape) { return std::get<0>(shape) == (int) k; });
     const bool traced = own_ok ? (own_s > 0 && (lib_s > 0 || dnn_s > 0)) : (lib_s > 0 && dnn_s > 0);
