@@ -110,7 +110,13 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
                 const sycl::half* kp = k_slot + kv_off;
                 float dt = 0.0f;
 #pragma unroll
-                for (int u = 0; u < DPL; ++u) dt = sycl::fma(qv[u], (float) kp[u], dt);
+                for (int u = 0; u < DPL; u += 4) {
+                    const auto kv4 = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(kp + u);
+                    dt = sycl::fma(qv[u + 0], (float) kv4[0], dt);
+                    dt = sycl::fma(qv[u + 1], (float) kv4[1], dt);
+                    dt = sycl::fma(qv[u + 2], (float) kv4[2], dt);
+                    dt = sycl::fma(qv[u + 3], (float) kv4[3], dt);
+                }
                 float sc = lane16_sum(sg, dt);
 
                 const int dist = sycl::min(sycl::max(0, qpos - k), rel_extent);
@@ -131,7 +137,13 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
                     m_max = mn;
                     const sycl::half* vp = v_slot + kv_off;
 #pragma unroll
-                    for (int u = 0; u < DPL; ++u) o_acc[u] = sycl::fma(p, (float) vp[u], o_acc[u] * corr);
+                    for (int u = 0; u < DPL; u += 4) {
+                        const auto vv4 = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(vp + u);
+                        o_acc[u + 0] = sycl::fma(p, (float) vv4[0], o_acc[u + 0] * corr);
+                        o_acc[u + 1] = sycl::fma(p, (float) vv4[1], o_acc[u + 1] * corr);
+                        o_acc[u + 2] = sycl::fma(p, (float) vv4[2], o_acc[u + 2] * corr);
+                        o_acc[u + 3] = sycl::fma(p, (float) vv4[3], o_acc[u + 3] * corr);
+                    }
                 }
             }
 

@@ -13,11 +13,13 @@ namespace strata::kernels {
 
 enum ExpertAct : int { kActSwiglu = 0, kActSitu = 1 };
 
-inline float situ(float g, float u) {
-    const float sig = 1.0f / (1.0f + sycl::exp(-g));
-    const float ga = 4.0f * sycl::tanh(sycl::clamp(g * 0.25f, -15.0f, 15.0f)) * sig;
-    const float ua = 25.0f * sycl::tanh(sycl::clamp(u * 0.04f, -15.0f, 15.0f));
+inline float situ(float g, float u, float beta, float linear_beta) {
+    const float sig = 1.0f / (1.0f + sycl::native::exp(-g));
+    const float ga = beta * sycl::tanh(sycl::clamp(g / beta, -15.0f, 15.0f)) * sig;
+    const float ua = linear_beta * sycl::tanh(sycl::clamp(u / linear_beta, -15.0f, 15.0f));
     return ga * ua;
 }
+
+inline float situ(float g, float u) { return situ(g, u, 4.0f, 25.0f); }
 
 }  // namespace strata::kernels
