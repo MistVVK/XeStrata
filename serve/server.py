@@ -81,7 +81,7 @@ from serve import places  # noqa: E402
 from serve import downgrades  # noqa: E402
 from serve import model_terms  # noqa: E402
 from serve import notices  # noqa: E402
-from serve import envvars, inkling_kind  # noqa: E402
+from serve import envvars, inkling_dialect, inkling_kind  # noqa: E402
 from serve import autotune  # noqa: E402
 from serve import search as search_api  # noqa: E402
 from serve import skills as skills_api  # noqa: E402
@@ -196,6 +196,18 @@ def fit_floor(ctx: int) -> int:
 
 # #984: the tokens kept for the answer when a thinking budget is cut down to fit max_tokens
 ANSWER_RESERVE_MIN = 512
+# Inkling-2-Mini default thinking budget by level (upstream 39b8407c43, #6612) and re-wrap cap (#7084)
+INKLING_BUDGET_BY_EFFORT = {
+    "none": 1024, "minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 16384,
+}
+INKLING_ROOM_MIN_CAP = 16
+NO_ANSWER_LENGTH = (
+    "[No answer: the model used all of the reply's token limit while thinking. Ask again with a higher max_tokens "
+    "or a lower thinking budget (reasoning_budget_tokens).]"
+)
+NO_ANSWER_STOP = "[No answer: the model ended its reply without writing one. Ask again, or rephrase.]"
+INKLING_REWRAP_BUDGET = 512
+INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"
 # #123: what closes the thinking when it reaches reasoning_budget_tokens (the model's own end-of-thinking tag after it)
 # #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
@@ -3954,6 +3966,17 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
             known = b"--tail-role-token" in f.read()
     except OSError:
         known = False
+    if inkling_kind.is_inkling(cfg):
+        role = tok.encode(inkling_dialect.TAIL_ROLE_TEXT, parse_special=True)
+        if not known or len(role) != 1:
+            print("[xestrata] effort_position \"end\" for Inkling-2-Mini needs an engine that keeps a checkpoint "
+                  "in front of the trailing level turn (--tail-role-token); this engine has none, so the thinking "
+                  "level stays at the top of the prompt", flush=True)
+            return None
+        print("[xestrata] effort_position end: the thinking level of a request that is not the default goes right "
+              "before the answer, so changing it keeps the cached conversation (the level then blends with the "
+              "default one: it is not the same answer as at the top)", flush=True)
+        return ["--tail-role-token", str(role[0])]
     role = tok.encode("system", parse_special=True)
     if not known or len(role) != 1:
         print("[xestrata] effort_position \"end\" needs an engine that knows --tail-role-token (build it again): the "
@@ -4819,7 +4842,19 @@ class Service:
         self.script_guard: dict | str | None = None
         self.script_guard_counts = {"requests": 0, "rewinds": 0, "passed": 0}
         self.script_guard_unsupported = False            # said once: this engine takes no logit_bias
+        self.inkling = bool(getattr(template, "inkling", False))
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
+        self.reasoning_budget_configured = False
+        try:
+            env_budget = (envvars.get("INKLING_THINKING_BUDGET") or "").strip()
+            self.inkling_thinking_budget: int | None = max(0, int(env_budget)) if env_budget else None
+        except ValueError:
+            self.inkling_thinking_budget = None
+        # #7133: hold Claude Code's default thinking budget (31999 on /v1/messages) to the Inkling level's default
+        self.inkling_budget_cap = (envvars.get("INKLING_BUDGET_CAP") or "").strip().lower() not in (
+            "0", "false", "no", "off",
+        )
+        self.inkling_budget_cap_said = False
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply
         self.anthropic_think_unasked = False              # #278: "anthropic_thinking": "model" -> True
         # on unless the config's "tool_call_recovery" is false: tool calls in forms next to the template's
@@ -4978,20 +5013,52 @@ class Service:
         if schemas:
             req["strata_strict_tools"] = schemas
 
-    def reasoning_budget(self, req) -> int | None:
-        """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or, as
-        llama.cpp reads it, `thinking_budget_tokens`), else the config's.  0 (or less) means no budget, so a request can
-        turn a configured one off.  ValueError (a 400) for anything that is not a whole number."""
+    def inkling_default_budget(self, effort) -> int:
+        """Inkling's default thinking budget at a level (XESTRATA_INKLING_THINKING_BUDGET / inkling_thinking_budget,
+        else INKLING_BUDGET_BY_EFFORT)."""
+        if self.inkling_thinking_budget is not None:
+            return self.inkling_thinking_budget
+        word = effort if isinstance(effort, str) and effort in INKLING_BUDGET_BY_EFFORT else None
+        if word is None and effort is not None:
+            try:
+                x = float(effort)
+                word = next(k for k, v in inkling_dialect.EFFORT_LEVEL.items() if v >= x)
+            except (TypeError, ValueError, StopIteration):
+                word = None
+        return INKLING_BUDGET_BY_EFFORT.get(word or inkling_dialect.normalize_effort(None),
+                                            INKLING_BUDGET_BY_EFFORT["low"])
+
+    def reasoning_budget(self, req, announce: bool = False) -> int | None:
+        """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or aliases
+        `thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), else the config's (or Inkling's level
+        default).  0 (or less) means no budget, so a request can turn a configured one off."""
         req = req if isinstance(req, dict) else {}
         value = req.get("reasoning_budget_tokens")
-        if value is None:                                # a null does not hide the other name
-            value = req.get("thinking_budget_tokens")
+        for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
+            if value is None:                                # a null does not hide the other names
+                value = req.get(alias)
+        from_client = value is not None
         if value is None:
             value = self.reasoning_budget_tokens
+            if (not value and not getattr(self, "reasoning_budget_configured", False)
+                    and getattr(self, "inkling", False)):
+                value = self.inkling_default_budget(req.get("xestrata_effort"))
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(f"reasoning_budget_tokens={value!r}: expected a whole number of tokens (0: no budget)")
+        if (from_client and value > 0 and req.get("xestrata_default_thinking_budget") is True
+                and getattr(self, "inkling", False) and getattr(self, "inkling_budget_cap", True)):
+            # #7133 (option B): hold only Claude Code's default thinking budget (31999 on /v1/messages) to the
+            # level's default; every other budget a client sends goes through as asked.
+            cap = self.inkling_default_budget(req.get("xestrata_effort"))
+            if cap and value > cap:
+                if announce and not self.inkling_budget_cap_said:
+                    self.inkling_budget_cap_said = True
+                    print(f"[xestrata] the client's default thinking budget of {value} tokens is held to {cap} for "
+                          "Inkling at this level (inkling_budget_cap false in the run config, or "
+                          "XESTRATA_INKLING_BUDGET_CAP=0, keeps the full budget)", flush=True)
+                value = cap
         return value if value > 0 else None
 
     def _vision_down(self) -> bool:
@@ -5828,11 +5895,24 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def render_prompt(self, messages, tools, kwargs) -> str:
+    def render_prompt(self, messages, tools, kwargs, *, forced: bool = False) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
+        if getattr(self, "inkling", False):
+            tk = inkling_dialect.template_kwargs(kwargs)
+            on = bool(tk["enable_thinking"])
+            tail = ""
+            if getattr(self, "effort_end", False) and not (
+                    messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant"):
+                # #7241 (opt-in, "effort_position": "end"): history at constant level, request level as trailing turn
+                head, tail = inkling_dialect.effort_tail(kwargs)
+                if tail:
+                    tk = {**tk, "reasoning_effort": head,
+                          "enable_thinking": inkling_dialect.effort_of({"reasoning_effort": head})[1] > 0.0}
+            return self.template.render(messages, tools=tools, _inkling_tail=tail, _inkling_forced=forced,
+                                        _inkling_think=on, **tk)
         # thinking unless asked off, as the server counts it (encode_prompt): said to the template, since Unsloth's
         # Qwen3.5-9B template thinks only when enable_thinking is given true (the others think unless it is false)
         kwargs = {"enable_thinking": True, **kwargs}
@@ -5849,14 +5929,14 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, store: bool = True, *, forced: bool = False) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        prompt = self.render_prompt(marked, marked_tools, kwargs, forced=forced)
         plain: list[tuple[int, int]] | tuple[()] = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -5953,10 +6033,11 @@ class Service:
         return out
 
     def forced_ids(self, force, kwargs) -> list[int]:
-        """The tokens of a forced call's opening (forced_call) that end the prompt: without thinking the reply starts
-        with it (see run); with thinking it is written after the thinking, as part of the reply."""
-        return self.tok.encode(force, parse_special=True) if force and kwargs.get("enable_thinking", True) is False \
-            else []
+        """The tokens of a forced call's opening (forced_call) that end the prompt: without thinking (or on Inkling,
+        where the call opens the reply) the reply starts with it (see run); with thinking it is written after the
+        thinking, as part of the reply."""
+        return self.tok.encode(force, parse_special=True) \
+            if force and (kwargs.get("enable_thinking", True) is False or self.inkling) else []
 
     def prompt_ids(self, messages, tools, kwargs, force=None, cancel=None, store=True, wake=False):
         """The prompt the engine reads for these messages, as prepare() and Anthropic's count_tokens make it -> (the
@@ -5993,7 +6074,7 @@ class Service:
         if wake and images_of(messages) and self._vision_down():
             self.load()                 # its admission (before_load, the free VRAM) and the encoder's restart
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store)
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store, forced=bool(force))
         ids = ids + self.forced_ids(force, kwargs)
         encoded: list = []
         images = images_of(messages)
@@ -6120,6 +6201,11 @@ class Service:
         self.debug_prompt(ids, getattr(self.embeddings, "keys", None))
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+        if getattr(self, "inkling", False):
+            word, level = inkling_dialect.effort_of(kwargs)
+            if isinstance(req, dict):
+                req["xestrata_effort"] = word
+            return ids, level > 0.0 and not force, max_new
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"   # where a message's shared part ends in the rendered prompt
@@ -6160,7 +6246,8 @@ class Service:
             effort = kwargs.get("reasoning_effort")
             off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+                  if self.effort_end and (getattr(self, "inkling", False) or off
+                                          or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
             kw["add_generation_prompt"] = False
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
@@ -6337,8 +6424,11 @@ class Service:
         # the Harmony format writes its reasoning in a channel: the budget's and the loop recovery's closing text is
         # Qwen's <think> form, so neither applies to it
         harmony = getattr(self.template, "harmony", False)
-        budget = self.reasoning_budget(sampling) if thinking and not harmony else None
-        if thinking and not harmony and not budget and self.answer_room and max_new and max_new >= ANSWER_ROOM_MIN_CAP:
+        inkling = getattr(self, "inkling", False) or getattr(self.template, "inkling", False)
+        think_budget = (thinking or inkling) and not harmony
+        budget = self.reasoning_budget(sampling, announce=True) if think_budget else None
+        room_cap = INKLING_ROOM_MIN_CAP if inkling else ANSWER_ROOM_MIN_CAP
+        if think_budget and not budget and self.answer_room and max_new and max_new >= room_cap:
             # 0.1.45 (upstream d0e990ba): max_tokens counts the thinking too.  A client that caps the reply at 8192
             # (the desktop agent's harness sends max_completion_tokens: 8192 on every request) and a task the model
             # thinks long about got the cut-off in the middle of the thinking and NO answer.  So thinking is closed
@@ -6346,7 +6436,7 @@ class Service:
             # </think>, the answer).  A request with a budget of its own, or max_tokens below ANSWER_ROOM_MIN_CAP, is
             # left as it was.
             budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-            if max_new <= 32768:
+            if max_new <= 32768 and not inkling:
                 print(f"[xestrata] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
                       "(\"answer_room\": false in the config turns this off)", flush=True)
         if budget and max_new and max_new > 0:
@@ -6354,8 +6444,9 @@ class Service:
             # it has no answer.  Close the thinking early enough to leave room for one.
             reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
             if budget > max_new - reserve:
-                print(f"[xestrata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
-                      f"the answer (budget {budget})", flush=True)
+                if not inkling:
+                    print(f"[xestrata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room "
+                          f"for the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
         reader = GlmOutputParser if getattr(self.template, "call_form", "qwen") == "glm" else OutputParser
         # the Inkling reader wraps the parser and forwards its attributes; it shares no type with these two readers
@@ -6500,7 +6591,7 @@ class Service:
                         rate.clear()                    # the previous request's samples must not leak into this one
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
-                    prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
+                    prompt, thought, wraps = ids, 0, 0  # thought: reasoning tokens so far; wraps: wrap-ups done
                     for ev in opening:
                         yield "event", ev
                     while True:
@@ -6571,7 +6662,10 @@ class Service:
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
-                                thinking_n += parser.state in ("reasoning", "rcall")
+                                thinking_n += (
+                                    parser.state in ("reasoning", "rcall")
+                                    or getattr(parser, "reasoning_now", False)
+                                )
                                 run_len = run_len + 1 if t == run_tok else 1
                                 run_tok = t
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
@@ -6629,7 +6723,7 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
-                                if budget and parser.state == "reasoning":
+                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
                                     if thought >= budget and not parser.buf and not detok.pending():
@@ -6727,7 +6821,10 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     g.follow(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
+                                    thinking_n += (
+                                        parser.state in ("reasoning", "rcall")
+                                        or getattr(parser, "reasoning_now", False)
+                                    )
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
@@ -6772,6 +6869,34 @@ class Service:
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
+                        if (inkling and finish == "stop" and not close_retried and not answered and not wrap
+                                and not opens and not repeated and not looped
+                                and (stops is None or stops.hit is None) and not cancel.is_set()
+                                and max_new - n > 8):
+                            # #6612 / #6620: Inkling ended on its stop token with no visible answer or tool call.
+                            # Close thinking if open, open the text turn, and continue once.
+                            close_retried = True
+                            in_think = getattr(parser, "reasoning_now", False)
+                            extra = self.tok.encode(
+                                ("<|end_message|>" if in_think else "") + INKLING_ANSWER_OPENER, parse_special=True)
+                            if max_new - n - len(extra) >= 1:
+                                print("[xestrata] the reply ended with no answer"
+                                      + (" inside its thinking" if in_think else "")
+                                      + ": opening the answer and continuing once", flush=True)
+                                for t in extra:
+                                    n += 1
+                                    raw_ids.append(t)
+                                    thinking_n += (
+                                        parser.state in ("reasoning", "rcall")
+                                        or getattr(parser, "reasoning_now", False)
+                                    )
+                                    evs = cut(parser.feed(detok.push(t)))
+                                    self._note(n, evs, st, rate)
+                                    for ev in evs:
+                                        yield "event", ev
+                                prompt = self._next_pass(ids, prompt + seg + extra, raw_ids)
+                                finish = "length"
+                                continue
                         if (self.reasoning_close_retry and thinking and not harmony and finish == "stop"
                                 and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
@@ -6787,7 +6912,10 @@ class Service:
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
+                                    thinking_n += (
+                                        parser.state in ("reasoning", "rcall")
+                                        or getattr(parser, "reasoning_now", False)
+                                    )
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
@@ -6803,16 +6931,31 @@ class Service:
                         # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
-                            budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            wraps += 1
+                            reached, opener = thought, ""
+                            if inkling and INKLING_REWRAP_BUDGET > 0 and budget:
+                                # #7084: keep Inkling's thinking budget armed if it opens a second thinking turn
+                                budget = min(budget, INKLING_REWRAP_BUDGET)
+                                st["thinking_budget"] = budget
+                                thought = 0
+                                if wraps >= 2 and not force:
+                                    opener = INKLING_ANSWER_OPENER
+                            else:
+                                budget = st["thinking_budget"] = None
+                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP) + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
+                        short = getattr(parser, "wrap_up_short", None)
+                        if wrap and short and max_new - n - len(extra) < max(8, (max_new - n) // 2):
+                            extra = self.tok.encode(short + opener + (force or ""), parse_special=True)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
-                            print(f"[xestrata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                            print(f"[xestrata] thinking budget reached ({reached} tokens): wrapping up the thinking"
+                                  + (" (a thinking turn the model opened again: the answer is opened too)"
+                                     if opener else ""),
                                   flush=True)
                         for t in extra:
                             n += 1
@@ -6939,11 +7082,20 @@ class Service:
             if emb:
                 Path(emb).unlink(missing_ok=True)
         for ev in cut(parser.finish(finish)):
+            if ev.kind in ("content", "tool_start", "tool_call") and (
+                    ev.kind != "content" or bool((ev.text or "").strip())):
+                answered = True
             if one_call and ev.kind in ("tool_start", "tool_args", "tool_call"):
                 if one_done:
                     continue                            # calls read from the thinking at the end: the first only
                 one_done = ev.kind == "tool_call"
             yield "event", ev
+        if (inkling and not answered and finish in ("stop", "length") and max_new and max_new > INKLING_ROOM_MIN_CAP
+                and not cancel.is_set()):
+            note = NO_ANSWER_LENGTH if finish == "length" else NO_ANSWER_STOP
+            print(f"[xestrata] no answer could be produced ({finish}, {n} tokens, {thinking_n} of them thinking): "
+                  "the reply says so", flush=True)
+            yield "event", Event("content", note)
         if parser.rescued or parser.refused:
             self.totals["tool_calls_from_reasoning"] = self.totals.get("tool_calls_from_reasoning", 0) + parser.rescued
             print(f"[xestrata] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept "
@@ -12491,17 +12643,29 @@ MODEL_CARD_SAMPLING = {
                   "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}},
     # GLM-5.3-Flash: its generation_config.json
     "glm5": {"thinking": {"temperature": 1.0, "top_p": 0.95}, "instruct": {"temperature": 1.0, "top_p": 0.95}},
+    # Inkling-2-Mini (#7092, upstream 09d8afb1ab): generation_config.json specifies temperature 1.0
+    "inkling2_loop": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
+    "inkling2": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
+    "inkling2_loop_text": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
 }
+
+
+# #7070 (upstream 1e5070f739): families whose MTP drafts require greedy requests
+GREEDY_FOR_DRAFTS = ("qwen35moe",)
 
 
 def card_family(cfg: dict) -> str | None:
     """Which MODEL_CARD_SAMPLING set a config's model takes: Qwen3.8-Flash-Next and its variants (Swift, Gyro: upstream
     gives every qwen4exp file the set, "qwen4exp"), Qwen3.6-35B-A3B and Qwen3.5-9B ("qwen35moe"), HauhauCS's Qwen3.5-9B
-    ("hauhaucs"), Ornith-1.5 ("ornith"), dealignai's Ornith-1.5 ("dealignai"), GLM-5.3-Flash ("glm5"); None for
-    llm-jp (its card names no sampling), which stays greedy unless the request or the config's `sampling` block says
-    otherwise.  By the model's name (setup's served_name, or its name before 2026-11-09), as the architecture alone
-    does not tell Qwen3.6 from Ornith."""
+    ("hauhaucs"), Ornith-1.5 ("ornith"), dealignai's Ornith-1.5 ("dealignai"), GLM-5.3-Flash ("glm5"),
+    Inkling-2-Mini ("inkling2_loop"); None for llm-jp (its card names no sampling), which stays greedy unless the
+    request or the config's `sampling` block says otherwise.  By the model's name (setup's served_name, or its name
+    before 2026-11-09), as the architecture alone does not tell Qwen3.6 from Ornith."""
+    if inkling_kind.is_inkling(cfg):
+        return "inkling2_loop"
     name = str(cfg.get("model_name") or "qwen3.8-flash-next").lower()
+    if "inkling" in name:
+        return "inkling2_loop"
     if name.startswith(("qwen3.8", "swift")) or "gyro" in name:
         return "qwen4exp"
     if name.startswith("qwen3.5") and ("uncensored" in name or "-hauhaucs-" in name):
@@ -12983,6 +13147,7 @@ def _main() -> int:
         raise SystemExit(f"[xestrata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
+    _frontend.set_family("inkling2" if svc.inkling else None)
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[xestrata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
@@ -12994,12 +13159,24 @@ def _main() -> int:
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         try:
             svc.reasoning_budget_tokens = cfg["reasoning_budget_tokens"]
+            svc.reasoning_budget_configured = True
             budget = svc.reasoning_budget({})
         except ValueError as e:
             raise SystemExit(f"[xestrata] config {e}")
         if budget:
             print(f"[xestrata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
+    if cfg.get("inkling_thinking_budget") is not None:  # upstream 39b8407c43: default budget for all Inkling levels
+        v = cfg["inkling_thinking_budget"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise SystemExit("[xestrata] config \"inkling_thinking_budget\" must be a whole number of tokens "
+                             f"(0: none), not {v!r}")
+        svc.inkling_thinking_budget = v
+    if cfg.get("inkling_budget_cap") is not None:       # #7133: false keeps Claude Code's 31,999 default uncapped
+        if not isinstance(cfg["inkling_budget_cap"], bool):
+            raise SystemExit("[xestrata] config \"inkling_budget_cap\" must be true or false, not "
+                             f"{cfg['inkling_budget_cap']!r}")
+        svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
     if recovery is True:
         recovery = "recover"
