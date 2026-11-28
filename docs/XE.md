@@ -554,6 +554,7 @@ What the engine requires of the GPU and the host, and the rules it keeps.
   The registration needs no memlock limit (the B70 registered a 47.46 GiB arena under an 8 MiB limit).
   Level Zero's registration (an xe or i915 userptr) follows the pages instead of pinning them, so when memory compaction moves one page, the driver maps the whole registration again for the GPU at the next copy (#42).
   The filled arena is therefore locked with `mlock` (`locked_bytes`) where `vm.compact_unevictable_allowed` is 0, else pinned with io_uring's fixed buffers.
+  Because the default seccomp profiles of Docker (`EPERM`) and plain `podman run` (`ENOSYS`) block io_uring, in containers use the official Podman compose setup (which applies the bundled `seccomp-io_uring.json`) or Incus/LXC (allowed by default), or set `vm.compact_unevictable_allowed=0` on the host with `--ulimit memlock=-1` (the engine and setup warn without stopping when blocked).
   A shared arena (memfd) is moved even when pinned, so only `mlock` with `vm.compact_unevictable_allowed=0` holds it. Both need a memlock limit as large as the arena.
 - **Following the device**: kernels take what the device reports.
   A work-group of 1024 work-items only where the device takes one (the UHD 770 takes 512).

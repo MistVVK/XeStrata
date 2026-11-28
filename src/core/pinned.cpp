@@ -844,13 +844,23 @@ int compact_unevictable_allowed() {
     return read && (line[0] == '0' || line[0] == '1') ? line[0] - '0' : -1;
 }
 
+// Whether this process runs inside an OCI container (Podman or Docker).
+bool in_container() {
+    return access("/run/.containerenv", F_OK) == 0 || access("/.dockerenv", F_OK) == 0;
+}
+
 // [p, p + bytes) pinned for the long term as io_uring's fixed buffers (pin_user_pages with FOLL_LONGTERM, as an RDMA or
 // CUDA registration pins them): compaction does not take such anonymous pages.  The ring holds the pins until closed;
 // -1 and `why` when the kernel or a container's seccomp refuses io_uring, or RLIMIT_MEMLOCK is too low for the pins.
-int pin_with_io_uring(void* p, uint64_t bytes, std::string& why) {
+int pin_with_io_uring(void* p, uint64_t bytes, std::string& why, int& setup_errno) {
+    setup_errno = 0;
     io_uring_params prm{};
     const int fd = (int) syscall(__NR_io_uring_setup, 1, &prm);
-    if (fd < 0) { why = std::string("io_uring: ") + std::strerror(errno); return -1; }
+    if (fd < 0) {
+        setup_errno = errno;
+        why = std::string("io_uring: ") + std::strerror(setup_errno);
+        return -1;
+    }
     constexpr uint64_t kBuffer = 1ull << 30;   // a fixed buffer holds 1 GiB at most
     std::vector<iovec> v;
     for (uint64_t off = 0; off < bytes; off += kBuffer)
@@ -890,9 +900,10 @@ void PinnedArena::hold_in_place(bool say) {
         }
         why = std::string("mlock: ") + std::strerror(errno);
     }
+    int setup_errno = 0;
     if (!shared()) {
         std::string pin_why;
-        pin_ring_ = pin_with_io_uring(base, capacity, pin_why);
+        pin_ring_ = pin_with_io_uring(base, capacity, pin_why, setup_errno);
         if (pin_ring_ >= 0) {
             if (say) note += "; pinned with io_uring's fixed buffers, which compaction leaves in place";
             return;
@@ -901,9 +912,18 @@ void PinnedArena::hold_in_place(bool say) {
     } else if (cua != 0) {
         why = "a shared mapping is moved even when pinned";
     }
-    if (say)
+    if (say) {
+        if ((setup_errno == EPERM || setup_errno == ENOSYS) && in_container())
+            std::fprintf(stderr,
+                         "xestrata: warning: io_uring is blocked in this container (%s), so expert arena pinning is "
+                         "not active for the Intel GPU (memory compaction can move it and stall or fault GPU copies, "
+                         "#34/#42). Install using the release Podman compose setup (container/compose.yaml with its "
+                         "seccomp profile), or Incus/LXC, or set vm.compact_unevictable_allowed=0 on the host with "
+                         "--ulimit memlock=-1\n",
+                         std::strerror(setup_errno));
         note += "; memory compaction can move it, and the GPU's driver then maps all of it again (" + why +
                 "; vm.compact_unevictable_allowed=0 with RLIMIT_MEMLOCK for it locks it in place, #42)";
+    }
 #endif
 }
 

@@ -536,6 +536,7 @@ nonfree のビルドの 4 トークンの窓は Intel のランタイムの中�
   登録に memlock の上限は要りません（B70 で、上限 8 MiB のまま 47.46 GiB のアリーナを登録できました）。
   Level Zero の登録（xe や i915 の userptr）はページを固定せずに追いかけるので、メモリの compaction がページを 1 つ動かすと、ドライバーは次のコピーで登録全体を GPU に写し直します（#42）。
   そのため詰め終えたアリーナは、`vm.compact_unevictable_allowed` が 0 なら `mlock` し（`locked_bytes`）、そうでなければ io_uring の固定バッファで固定します。
+  Docker（`EPERM`）や素の `podman run`（`ENOSYS`）の既定 seccomp プロファイルは io_uring を禁じるため、コンテナでは公式の Podman compose 手順（同梱の `seccomp-io_uring.json` を適用）または Incus（LXC、既定で許可）を使うか、ホスト側で `vm.compact_unevictable_allowed=0` と `--ulimit memlock=-1` を設定してください（塞がれているときは警告を出して起動を続けます）。
   共有のアリーナ（memfd）は固定しても動かされるので、`mlock` と `vm.compact_unevictable_allowed=0` でだけ守れます。どちらも memlock の上限がアリーナの分要ります。
 - **デバイスの能力に合わせる**: カーネルはデバイスの報告に従います。
   1024 個のワークアイテムのワークグループは、それを受け付けるデバイスでだけ使います（UHD 770 は 512 まで）。

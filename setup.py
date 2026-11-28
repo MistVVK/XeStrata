@@ -3335,6 +3335,28 @@ def check_iommu(pcis: list) -> None:
     say("  and restart the PC")
 
 
+def io_uring_blocked_errno() -> int:
+    """On Linux, probe io_uring_setup(1, ...) and return EPERM or ENOSYS when blocked (e.g. a container's default
+    seccomp profile), or 0 otherwise.  Closes the fd immediately when allowed."""
+    if WIN:
+        return 0
+    import ctypes
+    import errno as _errno
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # __NR_io_uring_setup is 425 across Linux architectures (x86_64, arm64, riscv64); sizeof(io_uring_params) == 120
+        params = ctypes.create_string_buffer(120)
+        ctypes.set_errno(0)
+        fd = int(libc.syscall(ctypes.c_long(425), ctypes.c_uint(1), params))
+        if fd >= 0:
+            os.close(fd)
+            return 0
+        err = ctypes.get_errno()
+        return err if err in (_errno.EPERM, _errno.ENOSYS) else 0
+    except OSError:
+        return 0
+
+
 def check_compaction(makers: set) -> None:
     """#42: says, without stopping, what keeps an Intel GPU's view of the expert arena in place.  The arena is ordinary
     memory registered for the GPU's copies, which the xe or i915 driver follows rather than pins: when memory
@@ -3350,6 +3372,15 @@ def check_compaction(makers: set) -> None:
         cua = Path("/proc/sys/vm/compact_unevictable_allowed").read_text().strip()
     except OSError:
         cua = ""
+    low_memlock = memlock_gib() < 4                    # the arena's lock the engine asks for (as in check_ram)
+    if in_container and (cua != "0" or low_memlock):
+        blocked = io_uring_blocked_errno()
+        if blocked:
+            warn(f"io_uring is blocked in this container ({os.strerror(blocked)}), so expert arena pinning is not "
+                 "active for the Intel GPU (Docker and plain 'podman run' block io_uring by default; memory "
+                 "compaction can move the arena and stall or fault GPU copies). Install with the release Podman "
+                 "compose setup (container/compose.yaml with its seccomp profile), or use Incus/LXC (allows "
+                 "io_uring by default), or set vm.compact_unevictable_allowed=0 on the host with --ulimit memlock=-1")
     if cua == "1":
         warn("memory compaction may move the expert arena under the Intel GPU (vm.compact_unevictable_allowed is 1), "
              "and each move makes its driver map all of it again: with the IOMMU translating that can stall or fault "
@@ -3357,11 +3388,11 @@ def check_compaction(makers: set) -> None:
              (", on the host (a container shares the host's setting):" if in_container else ":"))
         say("  echo 'vm.compact_unevictable_allowed = 0' | sudo tee /etc/sysctl.d/90-xestrata.conf")
         say("  sudo sysctl --system")
-    if memlock_gib() < 4:                              # the arena's lock the engine asks for (as in check_ram)
+    if low_memlock:
         warn(f"this user may lock only {memlock_gib():.2f} GiB of RAM (ulimit -l), too little to keep the expert arena "
              "in place for the Intel GPU: raise the memlock limit for your user (memlock in /etc/security/limits.conf, "
              "or DefaultLimitMEMLOCK in systemd's user.conf) and log in again" +
-             (", on the host" if in_container else ""))
+             (", on the host (and pass --ulimit memlock=-1 to the container)" if in_container else ""))
 
 
 def check_level_zero(makers: set, yes: bool = False, explicit: bool = False) -> None:
@@ -10274,22 +10305,22 @@ OPTIONS = [
                      ["ram", "The whole table in RAM (faster new prompts, ~29 GB more RAM)"],
                      ["direct", "Read from the SSD as needed"]],
             default=""),
-    # the route tail skip (XESTRATA_ROUTE_TAIL_SKIP, the config's route_tail_skip_default): off by default (upstream
-    # 9624759956, owner 11-19; Q6 2026-11-23 on the RX 9060 XT: rank 7 moved the answers by KL 0.078 against a 0.019
-    # floor for +12% decode); the choice of upstream 98ebfb3e1c kept: auto (rank 7 where the engine's rule allows),
-    # off, 1-9
+    # the route tail skip (XESTRATA_ROUTE_TAIL_SKIP, the config's route_tail_skip_default): auto by default (rank 8 with
+    # cumulative skipped weight <= 0.15 and 4 protected edge layers, measured on Arc Pro B70 IQ3_S at 24 and 12 GiB);
+    # off disables it, 1-9 sets a raw rank
     _option("route-tail-skip", "Skip rarely used parts of the model (faster answers that can change slightly)",
             "the route tail skip: an expert not in VRAM that every token of a verify window routes at the rank or "
-            "lower is neither read nor computed: off (default), auto = rank 7 except where nearly every expert is in "
-            "VRAM or with --parallel, 1-9 = that rank (lower skips more: faster, the answers change more; only 7 is "
-            "measured)",
+            "lower is neither read nor computed: auto (default: rank 8 with a 0.15 weight cap and 4 protected edge "
+            "layers, off where nearly every expert is in VRAM or with --parallel), off = disabled, 1-9 = that "
+            "rank directly (lower skips more: faster, the answers change more)",
             place="start",
-            choices=[["", "As set up (off the first time)"],
-                     ["off", "Off (recommended)"],
-                     ["auto", "Automatic: on where it helps (rank 7)"],
-                     ["7", "On: rank 7 (the measured one)"],
+            choices=[["", "As set up (automatic the first time)"],
+                     ["auto", "Automatic (recommended): on where it helps (rank 8, weight-capped)"],
+                     ["off", "Off"],
+                     ["7", "On: rank 7 (faster, more drift)"],
                      *[[str(r), str(r)] for r in (1, 2, 3, 4, 5, 6, 8, 9)]],
-            about="Lower numbers skip more parts: faster, and the answers change more. Only 7 has been measured.",
+            about="Lower numbers skip more parts: faster, and the answers change more. Automatic uses rank 8 with a "
+                  "weight cap and protected edge layers.",
             default=""),
     _option("old-driver", "Start although the Intel GPU's driver is older than the one setup asks for",
             "start although the Level Zero driver predates the fix setup stops on (see its message)",

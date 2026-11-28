@@ -552,5 +552,5 @@ services:
 
 - **SELinux**（Fedora など）: ホストのフォルダーのラベルを書き換えないよう、コンテナは `label=disable` で動かします。ビルドのときだけ、`container/` を読めるようにラベルを付けます（`relabel=shared`）。
 - **memlock**: rootless のコンテナは、ホストのユーザーの上限を超えられません。setup が上限が足りないと言ったら、ホストで上げます。
-- **seccomp**: Podman の既定の seccomp のプロファイルは io_uring を禁じています。compose は、それに io_uring の 3 つのシステムコールを許す項目を足したプロファイル（`third_party/main/containers-common/seccomp-io_uring.json`）でコンテナを動かします。エンジンは、Intel の GPU のためにエキスパートのアリーナを io_uring で固定します（#42）。プロファイルのパスは `container/` から見たものなので、`podman compose` は `container/` で実行します。
+- **seccomp**: エンジンは Intel の GPU のためにエキスパートのアリーナを io_uring で固定します（#42）。Podman の既定の seccomp プロファイル（素の `podman run`）は io_uring を `ENOSYS` で塞ぎ、Docker の既定プロファイルも `EPERM` で禁じています。公式の Podman 手順（`container/compose.yaml`）は io_uring の 3 つのシステムコールを許す同梱プロファイル（`third_party/main/containers-common/seccomp-io_uring.json`）を当てるためそのまま固定できます（プロファイルのパスは `container/` から見たものなので、`podman compose` は `container/` で実行します）。Docker や素の `podman run` で動かす場合は seccomp で io_uring を許すか、代替としてホストで `vm.compact_unevictable_allowed=0` を設定してコンテナに `--ulimit memlock=-1` を渡してください。Incus（LXC）は既定で io_uring を通します。コンテナ内で io_uring が塞がれている場合、setup とエンジンは警告を出しますが起動は止めません。
 - **止め方**: `podman compose down` です。`init` の PID 1 が止める合図を setup とサーバーに渡し、エンジンが止まるのを最大 60 秒待ちます。
