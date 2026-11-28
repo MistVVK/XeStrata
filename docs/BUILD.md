@@ -240,7 +240,7 @@ The same executable runs on Intel GPUs too.
    After the image models, choose whether to prepare the bases for LoRA training too. On the command line, use `--images qwen-image-turbo --image-lora-training`. Omit the second option for inference alone.
 1. It chooses the SYCL compiler ([below](#the-sycl-compiler)) and compiles the engine in `build-xe`.
 
-The engine goes to `engine/` with `BUILD.json` (`"backend": "xe"` and the compiler it was built with).
+The engine and the shared libraries of its device code (`libxestrata_dev_*`) go to `engine/` with `BUILD.json` (`"backend": "xe"` and the compiler it was built with).
 An engine without that record is taken for upstream's CUDA build and compiled over.
 An engine whose compiler changed is compiled again.
 The config setup writes lists the runtime's library folders under `lib_dirs`:

@@ -239,7 +239,7 @@ AMD の GPU は `STRATA_HIP_ARCHS` に並べます（RX 6800 は `gfx1030`、RX 
    画像モデルを選んだ後、LoRA 学習の土台も用意するか選べます。コマンドでは `--images qwen-image-turbo --image-lora-training` のように指定します。推論だけなら後者は不要です。
 1. SYCL のコンパイラを選び（[下](#sycl-のコンパイラ)）、エンジンを `build-xe` でコンパイルします。
 
-エンジンは `engine/` に置き、`BUILD.json`（`"backend": "xe"` と、使ったコンパイラ）を添えます。
+エンジンと装置コードの共有ライブラリ（`libxestrata_dev_*`）は `engine/` に置き、`BUILD.json`（`"backend": "xe"` と、使ったコンパイラ）を添えます。
 この記録のないエンジンは upstream の CUDA のビルドとみなして、上からコンパイルし直します。
 コンパイラが変わったときも、コンパイルし直します。
 setup が書く設定ファイルは、ランタイムのライブラリのフォルダーを `lib_dirs` に並べます。

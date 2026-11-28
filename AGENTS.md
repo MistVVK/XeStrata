@@ -145,6 +145,7 @@ A model's name is written in full in code and text: `HunyuanImage 3.0` in prose,
 
 - XeStrata's own measurements (benchmarks, A/B runs, probes, upstream-sync and release records) go into the data folder's `records/` (`<data>: LOCAL.md`), never into git. `bench/XeStrataBenchResults` holds only measurements others sent; upstream's records are not brought in. Commit messages and documents give the numbers, not a link to a record.
 - Do not measure what is already known: a run that gives the same result each time (greedy, same binary, settings, text and machine state) is read from its record. Measure again only what can differ: a changed binary or setting, a run at temperature, a cell suspected of noise (once).
+- An A/B run copies the programs and their device libraries (`libxestrata_dev_*`, `xestrata_dev_*.dll` on Windows) into the same folder: a program looks for them in its own folder first.
 
 ## Lints
 
