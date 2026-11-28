@@ -276,6 +276,21 @@ struct TensorInfo {
     const char* type_name() const { return ggml_type_name(type); }
 };
 
+// Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
+// blocks, or the count overflows.
+inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
+    int be = 0, bb = 0;
+    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    uint64_t elements = 1;
+    for (uint64_t d : t.shape) {
+        if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
+        elements *= d;
+    }
+    const uint64_t blocks = elements / (uint64_t) be;
+    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
+    return blocks * (uint64_t) bb;
+}
+
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
 class Cursor {
@@ -396,6 +411,8 @@ public:
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
     uint64_t alignment() const { return alignment_; }
+    /// Where the tensor data ends (the largest offset + payload bytes, from the file's start; at most the file size).
+    uint64_t data_end() const { return data_end_; }
     uint64_t file_size() const { return size_; }
     const std::string& path() const { return path_; }
 
@@ -510,11 +527,40 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        check_tail();
+    }
+
+    // The file must end where its tensor data ends.  Malicious GGUFs (the Mir2k campaign, 2026-11) carry a payload
+    // after the last tensor, where a reader that follows the offsets never looks, so the bytes there are bounded at
+    // open: at most alignment - 1 (the padding that aligns the data's end), else the file is refused.  The end is
+    // the largest offset + payload bytes; the tensor at the largest offset must have a known size, or the end
+    // cannot be found.  A truncated file (the data ends past EOF) still opens: in_bounds() refuses its tensors.
+    void check_tail() {
+        const TensorInfo* last = nullptr;
+        uint64_t end = 0;
+        for (const auto& t : tensors_) {
+            if (!last || t.offset > last->offset) last = &t;
+            const uint64_t bytes = tensor_payload_bytes(t);
+            end = (std::max)(end, bytes > (std::numeric_limits<uint64_t>::max)() - t.offset
+                                      ? (std::numeric_limits<uint64_t>::max)() : t.offset + bytes);
+        }
+        if (last && tensor_payload_bytes(*last) == 0)
+            throw std::runtime_error("GGUF: " + path_ + ": the size of its last tensor " + last->name + " (type " +
+                                     std::to_string(last->type) + " " + last->type_name() +
+                                     ") is unknown, so the end of its data cannot be checked");
+        const uint64_t payload = size_ - data_start_;
+        if (end <= payload && payload - end >= alignment_)
+            throw std::runtime_error("GGUF: " + path_ + " has " + std::to_string(payload - end) +
+                                     " bytes after its tensor data (which ends at byte " +
+                                     std::to_string(data_start_ + end) + " of " + std::to_string(size_) +
+                                     "); at most " + std::to_string(alignment_ - 1) +
+                                     " bytes of alignment padding may follow it, so the file is refused");
+        data_end_ = data_start_ + (std::min)(end, payload);
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    uint64_t size_ = 0, data_start_ = 0, data_end_ = 0, alignment_ = 32;
     uint32_t version_ = 0;
     platform::MappedFile file_;
     std::vector<TensorInfo> tensors_;
@@ -552,21 +598,6 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
             return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
     }
     return {}; // empty == ok
-}
-
-// Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
-// blocks, or the count overflows.
-inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
-    int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
-    uint64_t elements = 1;
-    for (uint64_t d : t.shape) {
-        if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
-        elements *= d;
-    }
-    const uint64_t blocks = elements / (uint64_t) be;
-    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
-    return blocks * (uint64_t) bb;
 }
 
 // The shards of one model (strata::gguf_split_paths), opened together; tensors are looked up across all of them.

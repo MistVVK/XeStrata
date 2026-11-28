@@ -13,6 +13,10 @@
 //      end unpadded (unsloth's UD-Q5_K_XL shard 1 ends 6 bytes before its aligned data start; llama.cpp's
 //      gguf-py reads it); nothing is ever read from its data section.
 //   4. one tensor, and the file ends at its header: still refused at open ("data section starts past EOF").
+//   5. the end of the tensor data (the GGUF-TAIL-CHECK): a file may end up to alignment - 1 bytes after its last
+//      tensor (the padding that aligns the end) and opens; 1 MiB, or just `alignment` bytes, after it is refused,
+//      and so is 1 MiB after a file with no tensors (a metadata-only shard) and a last tensor of an unknown type
+//      (its end cannot be found).  Malicious GGUFs carry their payload after the last tensor.
 //
 // The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
 // alignment), so the test needs neither gguf-py nor a shard. The file is closed before it is removed.
@@ -45,7 +49,9 @@ void put_str(std::vector<uint8_t>& b, const std::string& s) {
 
 // A GGUF v3 file of F32[8] tensors named `names`, laid out 32 bytes apart from a 32-byte-aligned data start.
 // `header_only`: the file ends right after the tensor directory - no alignment padding, no data.
-std::filesystem::path write_gguf(const std::vector<std::string>& names, bool header_only = false) {
+// `tail`: bytes appended after the last tensor's data; `type`: the tensors' ggml type (0 = F32).
+std::filesystem::path write_gguf(const std::vector<std::string>& names, bool header_only = false, size_t tail = 0,
+                                 uint32_t type = 0) {
     std::vector<uint8_t> b;
     put<uint32_t>(b, 0x46554747u);   // "GGUF"
     put<uint32_t>(b, 3);
@@ -55,10 +61,10 @@ std::filesystem::path write_gguf(const std::vector<std::string>& names, bool hea
         put_str(b, names[i]);
         put<uint32_t>(b, 1);         // n_dims
         put<uint64_t>(b, 8);
-        put<uint32_t>(b, 0);         // F32
+        put<uint32_t>(b, type);      // F32 unless the test says otherwise
         put<uint64_t>(b, 32 * i);    // offset from data_start
     }
-    if (!header_only) b.resize((b.size() + 31) / 32 * 32 + 32 * names.size(), 0);
+    if (!header_only) b.resize((b.size() + 31) / 32 * 32 + 32 * names.size() + tail, 0);
     const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
     return path;
@@ -126,6 +132,36 @@ int main() {
         check(err.find("data section starts past EOF") != std::string::npos,
               "one tensor, ends before the aligned data start: refused at open");
     }
+    // The two F32[8] tensors' data ends at the file's end; then `tail` more bytes.
+    auto open_error = [](const std::vector<std::string>& names, size_t tail, uint32_t type = 0) {
+        const auto path = write_gguf(names, false, tail, type);
+        std::string err;
+        try {
+            strata::GgufFile g(path.string());
+            if (g.data_end() + tail != g.file_size()) err = "data_end() is not the end of the last tensor";
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(path);
+        return err;
+    };
+    const std::vector<std::string> two = {"blk.0.attn_q.weight", "blk.0.attn_k.weight"};
+    check(open_error(two, 0).empty(), "no byte after the tensor data: opens, data_end() is the file size");
+    check(open_error(two, 31).empty(), "31 bytes after it (alignment 32 - 1, the end's padding): opens");
+    {
+        const std::string err = open_error(two, 32);
+        check(err.find("32 bytes after its tensor data") != std::string::npos, "32 bytes after it: refused");
+    }
+    {
+        const std::string err = open_error(two, 1 << 20);
+        check(err.find("1048576 bytes after its tensor data") != std::string::npos, "1 MiB after it: refused");
+        check(err.find("strata_gguf_reader_test.gguf") != std::string::npos, "  the error names the file");
+        if (!err.empty()) std::printf("  (%s)\n", err.c_str());
+    }
+    check(open_error({}, 1 << 20).find("1048576 bytes after its tensor data") != std::string::npos,
+          "no tensors and 1 MiB after the header: refused");
+    check(open_error(two, 0, 4).find("is unknown, so the end of its data cannot be checked") != std::string::npos,
+          "a last tensor of an unknown type: refused (its end cannot be found)");
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
