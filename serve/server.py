@@ -3747,9 +3747,10 @@ class Vision:
         proc = self.proc
         line_process.shutdown(proc, 10, 10)
         self._close_stdin()
-        if proc is not None and proc.stdout is not None:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
             with contextlib.suppress(OSError):
-                proc.stdout.close()
+                stdout.close()
 
     def close(self):
         if self.proc is not None:
