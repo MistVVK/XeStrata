@@ -231,6 +231,24 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
     return kept;
 }
 
+int split_lend_reserve_percent(const char* env, std::string* why) {
+    auto say = [&](const std::string& s) { if (why != nullptr) *why = s; };
+    if (env != nullptr && env[0] != '\0') {
+        const std::string v(env);
+        if (v == "full") { say("XESTRATA_SPLIT_LEND_RESERVE=full"); return 100; }
+        if (v != "auto") {
+            char* end = nullptr;
+            const long n = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0' && n >= 0 && n <= 100) {
+                say(std::string("XESTRATA_SPLIT_LEND_RESERVE=") + v);
+                return (int) n;
+            }
+        }
+    }
+    say("the whole reservation (#6583), the default");
+    return 100;
+}
+
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
     if (in == out || in >= offsets.size() || out >= offsets.size() || offsets[in] == kNoCacheComplement ||
         offsets[out] != kNoCacheComplement) return false;
@@ -2103,20 +2121,38 @@ bool FileExpertSource::pin_complement(
     int64_t stage_lent = 0;
     uint64_t stage_lent_bytes = 0;
     if (!stage_lend_regions_.empty()) {
-        if (budget == std::numeric_limits<uint64_t>::max()) {   // #403: the one reading, taken now
-            if (physical == 0 && !available_memory_bytes(physical)) {
-                err = "FileExpertSource: cannot determine available RAM for the stage lend regions";
-                return false;
+        std::string lend_why;
+        const int lend_percent = detail::split_lend_reserve_percent(strata::env_get("SPLIT_LEND_RESERVE"), &lend_why);
+        if (lend_percent != 100)
+            std::fprintf(stderr, "FileExpertSource: the stage lend reservation takes %d%% of the lend regions: %s\n",
+                         lend_percent, lend_why.c_str());
+        if (lend_percent > 0) {
+            if (budget == std::numeric_limits<uint64_t>::max()) {   // #403: the one reading, taken now
+                if (physical == 0 && !available_memory_bytes(physical)) {
+                    err = "FileExpertSource: cannot determine available RAM for the stage lend regions";
+                    return false;
+                }
+                budget = physical > headroom_bytes ? physical - headroom_bytes : 0;
             }
-            budget = physical > headroom_bytes ? physical - headroom_bytes : 0;
+            uint64_t cap = budget;   // a RAM budget (--resident-budget-gib) caps the whole copy, regions included
+            if (budget_bytes > 0 && budget_bytes != kResidentWhatFits && budget_bytes < cap) cap = budget_bytes;
+            const uint64_t before = bytes;
+            if (lend_percent < 100) {
+                std::vector<std::vector<std::pair<int32_t, int32_t>>> first(stage_lend_regions_.size());
+                for (size_t r = 0; r < stage_lend_regions_.size(); ++r) {
+                    const auto& region = stage_lend_regions_[r];
+                    const size_t cut = std::min((region.size() * (size_t) lend_percent + 99) / 100, region.size());
+                    first[r].assign(region.begin(), region.begin() + (std::ptrdiff_t) cut);
+                }
+                stage_lent = detail::append_stage_lend_regions(n_layers_, n_expert_, blob_sizes, offsets, bytes, cap,
+                                                               first, err);
+            } else {
+                stage_lent = detail::append_stage_lend_regions(n_layers_, n_expert_, blob_sizes, offsets, bytes, cap,
+                                                               stage_lend_regions_, err);
+            }
+            if (stage_lent < 0) return false;
+            stage_lent_bytes = bytes - before;
         }
-        uint64_t cap = budget;   // a RAM budget (--resident-budget-gib) caps the whole copy, regions included
-        if (budget_bytes > 0 && budget_bytes != kResidentWhatFits && budget_bytes < cap) cap = budget_bytes;
-        const uint64_t before = bytes;
-        stage_lent = detail::append_stage_lend_regions(n_layers_, n_expert_, blob_sizes, offsets, bytes, cap,
-                                                       stage_lend_regions_, err);
-        if (stage_lent < 0) return false;
-        stage_lent_bytes = bytes - before;
     }
     // #11: page-locked only when the RAM beside the copy holds what is still read from the files - the experts neither
     // on a GPU nor in the copy, and the prompt's lent slots' experts the copy does not keep
