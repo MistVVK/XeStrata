@@ -15,6 +15,7 @@
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -63,6 +64,61 @@ void kv_append_cells(const KvAppend& a, const QsaShapes& s, void* stream) {
     const bool wide = !q4 && wide_env && (f16 ? host.k_pool != nullptr || stage.k_pool != nullptr
                                        : host.k_q != nullptr || stage.k_q != nullptr);
     const KvAppend p = a;
+    // Batched vectorized FP16 append (plain & FN shared): 16-byte float4 loads, 8-byte uint64_t stores (device +
+    // pinned host/staging), zero SLM and zero barriers, K and V sharing one page-table lookup.  Bitwise identical to
+    // the scalar path.  XESTRATA_KV_F16_WIDE=0 falls back to the scalar/SLM path.
+    static const bool f16_wide_env = [] {
+        const char* v = strata::env_get("KV_F16_WIDE");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    auto aligned = [](const void* ptr, size_t bytes) {
+        return ptr == nullptr || (reinterpret_cast<uintptr_t>(ptr) % bytes) == 0;
+    };
+    if (f16 && !q4 && f16_wide_env && cur_stride % 4 == 0 &&
+        aligned(p.k, 16) && aligned(p.v, 16) &&
+        aligned(p.k_pool, 8) && aligned(p.v_pool, 8) &&
+        aligned(host.k_pool, 8) && aligned(host.v_pool, 8) &&
+        aligned(stage.k_pool, 8) && aligned(stage.v_pool, 8)) {
+        const int per4 = head_dim / 4;
+        const int64_t total = (int64_t) p.n_tok * kv_heads * per4;
+        constexpr int WG = 256;
+        const size_t global = (size_t) ((total + WG - 1) / WG) * WG;
+        const auto e = queue_for(stream).parallel_for(sycl::nd_range<1>(global, WG), [=](sycl::nd_item<1> it) {
+            const int64_t i = (int64_t) it.get_global_id(0);
+            if (i >= total) return;
+            const int64_t j = i / ((int64_t) kv_heads * per4);
+            const int rem = (int) (i % ((int64_t) kv_heads * per4));
+            const int h = rem / per4, q4_i = rem - h * per4;
+            const int d4 = q4_i * 4;
+            const long long pos = p.step ? (long long) p.step[j * p.step_stride + kStepPos] : (long long) (p.pos0 + j);
+            const long long page = (long long) p.page_table[pos / page_size];
+            const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+            const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+            auto pack4 = [](const float* src) -> uint64_t {
+                const sycl::float4 v = *reinterpret_cast<const sycl::float4*>(src);
+                const uint64_t h0 = f16_gpu::f16_from_f32(v.x());
+                const uint64_t h1 = f16_gpu::f16_from_f32(v.y());
+                const uint64_t h2 = f16_gpu::f16_from_f32(v.z());
+                const uint64_t h3 = f16_gpu::f16_from_f32(v.w());
+                return h0 | (h1 << 16) | (h2 << 32) | (h3 << 48);
+            };
+            const int64_t in_off = j * cur_stride + (int64_t) h * head_dim + d4;
+            const long long dev_off = (long long) row * head_dim + d4;
+            const long long id_off = (long long) row_id * head_dim + d4;
+            const uint64_t pk = pack4(p.k + in_off);
+            if (page >= 0) *reinterpret_cast<uint64_t*>(p.k_pool + dev_off) = pk;
+            if (host.k_pool != nullptr) *reinterpret_cast<uint64_t*>(host.k_pool + id_off) = pk;
+            if (stage.k_pool != nullptr) *reinterpret_cast<uint64_t*>(stage.k_pool + id_off) = pk;
+            if (planes == 2) {
+                const uint64_t pv = pack4(p.v + in_off);
+                if (page >= 0) *reinterpret_cast<uint64_t*>(p.v_pool + dev_off) = pv;
+                if (host.v_pool != nullptr) *reinterpret_cast<uint64_t*>(host.v_pool + id_off) = pv;
+                if (stage.v_pool != nullptr) *reinterpret_cast<uint64_t*>(stage.v_pool + id_off) = pv;
+            }
+        });
+        if (!stream) core::Runtime::get().wait(e, "kv_append_cells");
+        return;
+    }
     const auto e = queue_for(stream).submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> warp_max(sycl::range<1>(2), hd);
         sycl::local_accessor<uint32_t, 1> lane(sycl::range<1>(KV_Q8_GROUP), hd);   // the group's values, wide stores
