@@ -22,9 +22,9 @@ namespace strata::kernels {
 // (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
 // native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
 // n_in must be a positive multiple of 32 for quantization/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL,
-// 64 for Q2_0, or 256 for the other formats. n_out must be positive. Weights remain
+// 64 for Q2_0, 128 for PQ2_0, or 256 for the other formats. n_out must be positive. Weights remain
 // unmodified row-major GGUF blocks: Q3_K=110, Q4_K=144, Q5_K=176, Q6_K=210 and
-// IQ4_XS=136 bytes per 256 elements; Q2_0 is 18 bytes per 64 elements.
+// IQ4_XS=136 bytes per 256 elements; Q2_0 is 18 bytes per 64 elements; PQ2_0 is 34 bytes per 128 elements.
 // Q4_0/IQ4_NL=18, Q4_1=20, Q5_0=22, Q5_1=24, Q8_0=34 bytes per 32 elements.
 // Q8_1 scratch has 36 bytes per 32 elements, with no extra row padding here.
 // Input floats must be finite, and their block scales/sums representable in FP16.
@@ -60,7 +60,7 @@ void native_swiglu_f32(const float* gate, const float* up, float* out, int n_in,
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q4_1=3, Q5_0=6, Q5_1=7, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13,
 // Q6_K=14, IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ1_S=19, IQ4_NL=20, IQ3_S=21, IQ2_S=22, IQ4_XS=23,
-// IQ1_M=29, Q2_0=42, and the engine's kNativeQ6KRows / kNativeQ8Rows (below). Unsupported IDs throw
+// IQ1_M=29, Q2_0=42, PQ2_0=142, and the engine's kNativeQ6KRows / kNativeQ8Rows (below). Unsupported IDs throw
 // in the byte-count and launch helpers; only the capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);

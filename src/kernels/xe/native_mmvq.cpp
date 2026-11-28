@@ -353,6 +353,7 @@ void iq_body(const void* weights, const void* x_q8_1, float* y, int n_in, int n_
 const char* format_name(const std::type_index& t) {
     const std::pair<std::type_index, const char*> names[] = {
         {typeid(Q5KTraits), "Q5_K"}, {typeid(Q4KTraits), "Q4_K"}, {typeid(Q20Traits), "Q2_0"},
+        {typeid(PQ20Traits), "PQ2_0"},
         {typeid(Q3KTraits), "Q3_K"}, {typeid(Q2KTraits), "Q2_K"}, {typeid(Q6KTraits), "Q6_K"},
         {typeid(Q6KRowTraits), "Q6_K"}, {typeid(IQ4XSTraits), "IQ4_XS"}, {typeid(Q40Traits), "Q4_0"},
         {typeid(Q50Traits), "Q5_0"}, {typeid(Q80Traits), "Q8_0"}, {typeid(Q80RowTraits), "Q8_0"},
@@ -499,7 +500,7 @@ bool native_mmvq_supported(int ggml_type) noexcept {
            ggml_type == 6 || ggml_type == 7 || ggml_type == 8 ||
            ggml_type == 10 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
+           ggml_type == 23 || ggml_type == 42 || ggml_type == 142 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 19;
 }
 
@@ -521,6 +522,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case kNativeQ8Rows: block_elems = 64; block_bytes = 68; break;
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
+    case 142: block_elems = 128; block_bytes = 34; break;
     case 16: case 17: case 18: case 19: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -547,6 +549,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     case kNativeQ8Rows:
         return native_q8_0_rows_ok(n_in) && mmvq_pair<Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     case 23: return mmvq_pair<IQ4XSTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
+    case 142: return mmvq_pair<PQ20Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream);
     default: return false;   // the K-quants' and i-quants' own kernels: two launches
     }
 }
@@ -573,6 +576,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         break;
     case 23: mmvq<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: mmvq<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 142: mmvq<PQ20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     // Q4_1, Q5_1 and the i-quants: their dot products are iq_kernels.cpp's (iq_gemv.hpp)
     case 3: iq_body<3>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 7: iq_body<7>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -608,6 +612,7 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
         break;
     case 23: mmvq_tune<IQ4XSTraits>(weights, n_in, n_out, stream, r); break;
     case 42: mmvq_tune<Q20Traits>(weights, n_in, n_out, stream, r); break;
+    case 142: mmvq_tune<PQ20Traits>(weights, n_in, n_out, stream, r); break;
     default: break;   // the i-quants', Q4_1's and Q5_1's bodies (iq_body): one layout
     }
 }
