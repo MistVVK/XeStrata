@@ -2903,6 +2903,39 @@ class DraftHeadHint(unittest.TestCase):
         self.assertEqual(start_failure_hint(str(Path(tempfile.mkdtemp()) / "missing.log"), 0), "")
 
 
+class StartFailureDeviceLibs(unittest.TestCase):
+    """§7 line 20: a start that stopped because the engine's GPU libraries are not beside it says where they go."""
+
+    def log(self, text, before=""):
+        d = tempfile.mkdtemp()
+        p = Path(d) / "engine.log"
+        p.write_text(before + text, encoding="utf-8")
+        return str(p), len(before.encode())
+
+    def test_a_library_that_is_not_there_is_read(self):
+        p, off = self.log("/opt/xestrata/engine/xestrata-engine: error while loading shared libraries: "
+                          "libxestrata_dev_engine.spir64.so: cannot open shared object file: "
+                          "No such file or directory\n")
+        h = start_failure_hint(p, off)
+        self.assertIn("libxestrata_dev_*", h)
+        self.assertIn("same folder", h)
+
+    def test_a_mismatched_library_is_named_as_before(self):
+        p, off = self.log("xestrata-engine: undefined symbol: xestrata_dev_engine_init\n")
+        self.assertIn("from different builds; reinstall them together", start_failure_hint(p, off))
+
+    def test_an_earlier_starts_line_and_another_library_add_nothing(self):
+        # an earlier start's failure (before this start's offset) is not this one's
+        p, off = self.log("xestrata serve: cannot open the pack\n",
+                          before="/opt/xestrata/engine/xestrata-engine: error while loading shared libraries: "
+                                 "libxestrata_dev_engine.spir64.so: cannot open shared object file: "
+                                 "No such file or directory\n")
+        self.assertEqual(start_failure_hint(p, off), "")
+        p, off = self.log("/opt/xestrata/engine/xestrata-engine: error while loading shared libraries: libsycl.so.9: "
+                          "cannot open shared object file: No such file or directory\n")
+        self.assertEqual(start_failure_hint(p, off), "")
+
+
 class StartFailureLog(unittest.TestCase):
     """#496: whatever stopped the engine before READY, the error carries this start's last log lines."""
 

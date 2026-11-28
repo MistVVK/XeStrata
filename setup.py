@@ -76,6 +76,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
+from serve import device_libs
 from serve import download as download_core
 from serve import envvars, gpu_select, hardware, kernel_check, model_terms, places, release_check, settings
 from serve import sync_models
@@ -5335,8 +5336,7 @@ def engine_check(exe: Path, lib_dirs: list, gguf: Path) -> dict | None:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         detail = (r.stderr.strip() or f"exit code {r.returncode}")[-600:]
-        if "undefined symbol: xestrata_dev_" in detail:
-            detail += ". The engine and its GPU libraries are from different builds; reinstall them together."
+        detail += device_libs.hint(detail)
         raise OSError(detail) from None
 
 

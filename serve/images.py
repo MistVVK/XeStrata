@@ -156,6 +156,7 @@ from pathlib import Path
 from typing import Any, Callable, cast
 from urllib.parse import urlsplit
 
+from serve import device_libs
 from serve import file_lock, option_values
 from serve import downgrades
 from serve import image_aux
@@ -3106,6 +3107,7 @@ class ImageEngine:
                                  f"its log: {self.log_path}")
         addr = daemon_address(self.command(), self.env)
         t0 = time.monotonic()
+        log_start = device_libs.log_position(self.log_path)   # the engine's lines from here are this start's
         proc = None
         lock = addr + ".lock"
         while not self._connect(addr):
@@ -3124,7 +3126,8 @@ class ImageEngine:
                 with contextlib.suppress(OSError):
                     os.unlink(lock)
                 raise ImageJobFailed(f"the image engine did not start"
-                                     f"{vram_ledger.other_holders(gpu_key(self.env))}; its log: {self.log_path}")
+                                     f"{vram_ledger.other_holders(gpu_key(self.env))}; its log: {self.log_path}"
+                                     f"{device_libs.hint_of_log(self.log_path, log_start)}")
             if time.monotonic() - t0 > START_TIMEOUT_S:
                 raise ImageJobFailed(f"the image engine did not start in {START_TIMEOUT_S} s; its log: {self.log_path}")
             time.sleep(0.25)
