@@ -253,8 +253,8 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, Choice> g
 // the same trial, a third way, and taken where it is 5% faster or more than the one of the two above that would be
 // taken: the free mode's one library for these products (none before it: its products took the own kernels
 // throughout), and where the own kernels and oneMath's are timed (mma_gemm's GPUs; Intel's with the XMX kernels take
-// oneMath's without a trial, as before) a third to beat them.  XESTRATA_BLAS=1 takes oneDNN's in the free mode,
-// XESTRATA_NO_BLAS=1 neither library.
+// oneMath's without a trial, as before) a third to beat them, from 256 rows (kDnnLibClass).  XESTRATA_BLAS=1 takes
+// oneDNN's in the free mode, XESTRATA_NO_BLAS=1 neither library.
 //
 // The choice is made per start, and the library's speed moves between starts: on the RX 9060 XT the same BF16 product
 // (4096 x 320 x 10240) measured 13.1 to 25.5 TFLOPS through rocBLAS while XeStrata's kernels held at 16.8-21.3, and a
@@ -267,6 +267,9 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, Choice> g
 // rows, a 32K prompt's first products spent 953 ms of the RX 9060 XT's prefill in the trials (each shape three times
 // each way, rocBLAS the faster every time): the GDN and QSA projections' whole gap to upstream's.
 constexpr int kRepClass = 12;   // 4096 rows
+// Beside oneMath's library oneDNN's is a candidate from 256 rows: below, the two run the same product (the A380's 16 x
+// 10240 x 2560 at 0.55 or 0.66 ms each, one or the other from start to start, 2026-11-28) and a trial only picked noise
+constexpr int kDnnLibClass = 8;
 Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure,
                const std::function<void(int64_t)>& own, const std::function<void(int64_t)>& lib,
                const std::function<bool(int64_t)>& dnn) {
@@ -278,12 +281,13 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
     const bool lib_ok = lib_takes(dev, k), mma = strata::kernels::mma_products(t, k == Own::kn);
     if (lib_ok && (library || !mma)) return Pick::lib;
-    const bool dnn_ok = k != Own::kn && !recording && dnn_candidate(stream);
-    if (library) return dnn_ok ? Pick::dnn : Pick::lib;
-    if (!lib_ok && !dnn_ok) return Pick::own;
     int rows = 0;
     while (((int64_t) 1 << rows) < T) ++rows;
     rows = std::min(rows, kRepClass);
+    const bool dnn_ok = k != Own::kn && !recording && (!lib_ok || rows >= kDnnLibClass) &&
+                        dnn_candidate(stream);
+    if (library) return dnn_ok ? Pick::dnn : Pick::lib;
+    if (!lib_ok && !dnn_ok) return Pick::own;
     const int64_t trial_rows = std::min<int64_t>(T, (int64_t) 1 << kRepClass);
     const auto key = std::make_tuple((int) k, rows, N, K);
     if (const auto found = g_own.get(dev, key))
@@ -523,20 +527,25 @@ const char* Gemm::path() {
     // the products oneMath does not (the experts' grouped ones), so that form is said beside oneMath
     static thread_local std::string text;
     const std::string own = std::string("XeStrata's own kernels (") + strata::kernels::gemm_path(XmxType::f16) + ")";
-    const bool dnn = dnn_candidate(nullptr);
-    text = dnn ? own + " or oneDNN, the faster a product's shape" : own;
+    // oneDNN's said where own_first can take it (asked only there: the question makes its engine)
+    const auto or_dnn = [] { return dnn_candidate(nullptr) ? std::string(" or oneDNN") : std::string(); };
+    text = own;
 #if STRATA_ONEMATH
     const sycl::device dev = core::Runtime::get().device();
     if (backend(dev).blas && strata::kernels::mma_products(XmxType::f16)) {
         const char* lib = dev.get_backend() == sycl::backend::ext_oneapi_hip ? "rocBLAS" : "the library";
-        text = own + " or oneMath (" + lib + ")" + (dnn ? " or oneDNN" : "") + ", the faster a product's shape";
-    } else if (backend(dev).blas) {
+        text = own + " or oneMath (" + lib + ")" + or_dnn() + ", the faster a product's shape";
+    } else if (!backend(dev).blas) {
+        if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
+    } else {
         const sycl::backend be = dev.get_backend();
         const char* lib = be == sycl::backend::ext_oneapi_hip ? "rocBLAS"
                           : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
                                                                  : "oneMKL";
         text = std::string("oneMath (") + lib + "), " + own + " for the rest";
     }
+#else
+    if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
 #endif
     return text.c_str();
 }
