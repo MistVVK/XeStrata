@@ -24,6 +24,18 @@ The prefill path's matrix products use a kernel of their own on Xe2's XMX (xmx_g
 The experts' products in int8 (their quantized blocks as they are, iq_mmq) run on Intel's XMX (Xe2, Xe-HPG), NVIDIA's tensor cores (Turing on) and the WMMA of RDNA3 and RDNA4, and take DP4a only on a GPU without matrix engines.
 Volta, whose matrix engines have no int8, takes the FP16 path.
 Qwen3.8's prompt keeps the FP16 path on a GPU that runs xmx_gemm (faster there on the B70).
+The startup log reports the chosen path together with its tile shape (`XMX 8x16x16/16`, `joint_matrix 8x8x16/8`, `WMMA 16x16x16/32`, `DP4a`, etc.).
+
+Dense matrix product timings on Arc A series (Alchemist / DG2: Arc A380, 128 CU, compute-runtime 26.05, IGC 2.28.4; reports `joint_matrix 8x8x16/8` for both FP16 and BF16):
+
+| Shape (T × N × K) | Type | DP4a (`XESTRATA_NO_XMX=1`) | Own `mma_gemm` (`joint_matrix 8x8x16/8`, free) | oneMKL (contrib default) |
+| --- | --- | --- | --- | --- |
+| 4096 × 2560 × 2560 | FP16 | 20.08 ms (2.67 TFLOPS) | 12.23 ms (4.39 TFLOPS) | 5.20 ms (10.33 TFLOPS) |
+| 4096 × 2560 × 2560 | BF16 | 20.91 ms (2.57 TFLOPS) | 12.23 ms (4.39 TFLOPS) | 5.16 ms (10.40 TFLOPS) |
+| 4096 × 10240 × 2560 | FP16 | 84.32 ms (2.55 TFLOPS) | 48.37 ms (4.44 TFLOPS) | 13.77 ms (15.60 TFLOPS) |
+| 4096 × 10240 × 2560 | BF16 | 88.23 ms (2.43 TFLOPS) | 48.36 ms (4.44 TFLOPS) | 13.72 ms (15.65 TFLOPS) |
+
+In `iq_mmq_parity --bench` (16 experts × 256 rows), `llmjp-q4_k_m` ran at 24.21 ms on int8 XMX vs 40.22 ms on DP4a and 30.79 ms on FP16 `joint_matrix 8x8x16/8` vs 33.38 ms on DP4a; `ornith-q4_k_m` ran at 13.23 ms on int8 XMX vs 18.55 ms on DP4a.
 
 A smaller card is checked by making the B70 look like one.
 `XESTRATA_VRAM_LIMIT_MIB` caps the VRAM the engine sees, `XESTRATA_MAX_ALLOC_MIB` the largest allocation it assumes, and

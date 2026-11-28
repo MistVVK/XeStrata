@@ -27,6 +27,18 @@ bool mma_forced();
 /// such as the prompt attention's portable one, asks this).
 bool mma_shape_is(const sycl::queue& q, int m, int n, int k, int sg);
 
+/// Human-readable path and tile shape for the startup report (e.g. "joint_matrix 8x8x16/8", "WMMA 16x16x16/32"), or
+/// nullptr when mma_usable(q, bf16) is false.
+const char* mma_path_name(const sycl::queue& q, bool bf16);
+
+/// Called when mma_gemm / mma_gemm_grouped throws sycl::exception during launch (e.g. a JIT ICE on the reported
+/// matrix shape).  Returns true and disables mma_gemm for `(d, bf16)` so the caller can fall back to DP4a only if no
+/// launch has succeeded yet on that device; once a launch has succeeded, returns false so runtime errors are rethrown.
+bool mma_on_launch_error(const sycl::device& d, bool bf16, const char* what);
+
+/// Same as mma_on_launch_error, for mma_gemm_kn.
+bool mma_kn_on_launch_error(const sycl::device& d, const char* what);
+
 /// Y[T, N] (row stride ldy) = X[T, K] . W[N, K]^T (`accumulate`: Y +=), N a multiple of 16, K of 32.
 sycl::event mma_gemm(sycl::queue& q, bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
                      int64_t K, int64_t ldy, bool accumulate);

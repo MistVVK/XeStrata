@@ -276,15 +276,22 @@ bool gemm_kn(const uint16_t* X, const uint16_t* W, int64_t ldw, float* Y, int64_
         return false;
     auto& q = core::Runtime::get().stream(stream);
     if (!xe::mma_gemm_kn_usable(q)) return false;
-    finish(stream, xe::mma_gemm_kn(q, X, W, ldw, Y, T, N, K, ldy), "gemm_kn");
+    sycl::event e;
+    try {
+        e = xe::mma_gemm_kn(q, X, W, ldw, Y, T, N, K, ldy);
+    } catch (const sycl::exception& ex) {
+        if (!xe::mma_kn_on_launch_error(q.get_device(), ex.what())) throw;
+        return false;
+    }
+    finish(stream, e, "gemm_kn");
     return true;
 }
 
 const char* gemm_path(XmxType t) {
     sycl::queue& q = core::Runtime::get().compute();
-    if (xe::mma_usable(q, t == XmxType::bf16) && (xe::mma_forced() || !use_xmx(t)))
-        return xe::amd_wmma(q.get_device()) ? "WMMA" : "joint_matrix";   // RDNA3 and RDNA4: the instructions, written out
-    return use_xmx(t) ? "XMX" : "DP4a";
+    if (const bool bf16 = t == XmxType::bf16; xe::mma_usable(q, bf16) && (xe::mma_forced() || !use_xmx(t)))
+        if (const char* name = xe::mma_path_name(q, bf16)) return name;
+    return use_xmx(t) ? "XMX 8x16x16/16" : "DP4a";
 }
 
 bool xmx_gemm_ok(const void* X, const void* W, const float* Y, int64_t N, int64_t K, int64_t ldy) noexcept {
@@ -299,8 +306,18 @@ void xmx_gemm(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t
         throw core::DeviceError("xmx_gemm: shape " + std::to_string(N) + " x " + std::to_string(K) + " not supported");
     auto& q = core::Runtime::get().stream(stream);
     if (const bool bf16 = t == XmxType::bf16; xe::mma_usable(q, bf16) && (xe::mma_forced() || !use_xmx(t))) {
-        finish(stream, xe::mma_gemm(q, bf16, X, W, Y, T, N, K, ldy, accumulate), "xmx_gemm");
-        return;
+        sycl::event e;
+        bool launched = false;
+        try {
+            e = xe::mma_gemm(q, bf16, X, W, Y, T, N, K, ldy, accumulate);
+            launched = true;
+        } catch (const sycl::exception& ex) {
+            if (use_xmx(t) || !xe::mma_on_launch_error(q.get_device(), bf16, ex.what())) throw;
+        }
+        if (launched) {
+            finish(stream, e, "xmx_gemm");
+            return;
+        }
     }
     if (!use_xmx(t)) {
         // the remainder products go to gemm_rows: an accumulating DP4a kernel beside the others moved the last bits
@@ -339,8 +356,18 @@ void xmx_gemm_grouped(const uint16_t* X, const uint16_t* W, int64_t w_stride, fl
     // gate/up and down shapes against oneMKL's 45 and 44, one call per expert)
     if (auto& q = core::Runtime::get().stream(stream); xe::mma_usable(q, false) &&
                                                         (xe::mma_forced() || !use_xmx(XmxType::f16))) {
-        finish(stream, xe::mma_gemm_grouped(q, X, W, w_stride, Y, bounds, G, max_rows, N, K), "xmx_gemm_grouped");
-        return;
+        sycl::event e;
+        bool launched = false;
+        try {
+            e = xe::mma_gemm_grouped(q, X, W, w_stride, Y, bounds, G, max_rows, N, K);
+            launched = true;
+        } catch (const sycl::exception& ex) {
+            if (use_xmx(XmxType::f16) || !xe::mma_on_launch_error(q.get_device(), false, ex.what())) throw;
+        }
+        if (launched) {
+            finish(stream, e, "xmx_gemm_grouped");
+            return;
+        }
     }
     if (!use_xmx(XmxType::f16)) {
         finish(stream, xe::dp4a_gemm_grouped(core::Runtime::get().stream(stream), X, W, w_stride, Y, bounds, G,

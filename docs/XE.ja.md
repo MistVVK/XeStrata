@@ -26,6 +26,18 @@ CUDA のソースは upstream の Strata（`3ce2523`）に残っていて、Xe �
 量子化したまま int8 で積むエキスパートの積（iq_mmq）は、Intel の XMX（Xe2・Xe-HPG）、NVIDIA の Tensor Core（Turing 以降）、RDNA3・RDNA4 の WMMA で動き、DP4a で積むのは行列エンジンのない GPU だけです。
 int8 の行列エンジンのない Volta は、FP16 の経路を使います。
 Qwen3.8 の prompt は、xmx_gemm が動く GPU では FP16 の経路のままにします（B70 ではそちらが速い）。
+起動時のログは選ばれた経路とタイルの形（`XMX 8x16x16/16`、`joint_matrix 8x8x16/8`、`WMMA 16x16x16/32`、`DP4a` 等）を併記します。
+
+Arc A シリーズ（Alchemist / DG2）での密な積の実測（Arc A380、128 CU、compute-runtime 26.05、IGC 2.28.4、FP16 / BF16 とも `joint_matrix 8x8x16/8` を報告）:
+
+| 形状（T × N × K） | 型 | DP4a（`XESTRATA_NO_XMX=1`） | 自前 `mma_gemm`（`joint_matrix 8x8x16/8`、free 相当） | oneMKL（contrib 既定） |
+| --- | --- | --- | --- | --- |
+| 4096 × 2560 × 2560 | FP16 | 20.08 ms（2.67 TFLOPS） | 12.23 ms（4.39 TFLOPS） | 5.20 ms（10.33 TFLOPS） |
+| 4096 × 2560 × 2560 | BF16 | 20.91 ms（2.57 TFLOPS） | 12.23 ms（4.39 TFLOPS） | 5.16 ms（10.40 TFLOPS） |
+| 4096 × 10240 × 2560 | FP16 | 84.32 ms（2.55 TFLOPS） | 48.37 ms（4.44 TFLOPS） | 13.77 ms（15.60 TFLOPS） |
+| 4096 × 10240 × 2560 | BF16 | 88.23 ms（2.43 TFLOPS） | 48.36 ms（4.44 TFLOPS） | 13.72 ms（15.65 TFLOPS） |
+
+`iq_mmq_parity --bench`（16 エキスパート × 256 行）では、`llmjp-q4_k_m` が int8 XMX 24.21 ms 対 DP4a 40.22 ms、FP16 `joint_matrix 8x8x16/8` 30.79 ms 対 DP4a 33.38 ms、`ornith-q4_k_m` が int8 XMX 13.23 ms 対 DP4a 18.55 ms でした。
 
 小さい GPU は、B70 を小さく見せて確かめます。
 `XESTRATA_VRAM_LIMIT_MIB` はエンジンから見える VRAM を、`XESTRATA_MAX_ALLOC_MIB` は想定する最大の確保量を制限し、
