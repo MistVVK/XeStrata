@@ -7,7 +7,8 @@
 // The layout is Unsloth's UD-Q4_K_XL in miniature: shard 1 holds the metadata and no tensor, shards 2-4 the
 // tensors, and layer 11's down sits in shard 2 while its gate and up are in shard 3.  Then the ways a real
 // download goes wrong: a shard missing, a shard of another model (split keys that disagree), a tensor in two
-// shards, a directory that does not add up to split.tensors.count, a truncated shard, and shard 1 opened alone.
+// shards, a directory that does not add up to split.tensors.count, a truncated shard, shard 1 opened alone, and a
+// shard with bytes after its tensor data (each shard's end is checked).
 #include "gguf_fixture.hpp"
 
 #include "strata/artifact/gguf_split.hpp"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -216,6 +218,15 @@ int main(int argc, char** argv) try {
             first_ok = g && m.in_bounds(*g, 2);
         } catch (...) { truncated = false; first_ok = false; }
         check(truncated && first_ok, "a truncated shard: its last tensor is out of bounds, the others are not");
+    }
+    {
+        TempDir d;
+        const auto paths = write_model(d.path, same);
+        std::ofstream(paths[2], std::ios::binary | std::ios::app) << std::string(1 << 20, '\0');
+        const std::string err = error_of(paths);
+        check(err.find("1048576 bytes after its tensor data") != std::string::npos &&
+                  err.find(shard_name(3, 4)) != std::string::npos,
+              "1 MiB after a later shard's tensor data: refused, naming the shard");
     }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

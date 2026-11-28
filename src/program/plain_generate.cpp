@@ -106,15 +106,12 @@ bool parse_ids(const std::string& text, std::vector<int32_t>& out) {
     return true;
 }
 
-// The model's architecture, from its first shard's metadata only; empty when it cannot be read.
+// The model's architecture, from its first shard's metadata only; empty when it has none.  Throws when the file
+// cannot be opened (missing, unreadable, or refused by the reader, as a GGUF with bytes after its tensor data).
 std::string architecture(const std::string& path) {
-    try {
-        const GgufModel m = GgufModel::open(path);
-        const MetaValue* a = m.meta().get("general.architecture");
-        return a != nullptr && a->type == MetaType::STRING ? a->s : std::string();
-    } catch (const std::exception&) {
-        return std::string();
-    }
+    const GgufModel m = GgufModel::open(path);
+    const MetaValue* a = m.meta().get("general.architecture");
+    return a != nullptr && a->type == MetaType::STRING ? a->s : std::string();
 }
 
 // Whether the model has no experts (a dense model): its structure, read from the GGUF's expert_count before the
@@ -2687,7 +2684,13 @@ int plain_main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--native") == 0) gguf = argv[i + 1];
     if (gguf.empty()) return -1;
-    const std::string arch = architecture(gguf);
+    std::string arch;
+    try {   // before any option is parsed: a refused file says why, whatever the options
+        arch = architecture(gguf);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: %s\n", e.what());
+        return 2;
+    }
     if (arch.empty() || arch == "qwen4exp") return -1;
     if (arch == "inkling2_loop") {   // Inkling-2-Mini runs from its .strata files (src/inkling2), not from a GGUF
         std::fprintf(stderr, "xestrata (inkling2_loop): %s is a GGUF of Inkling-2-Mini; the engine reads its .strata "

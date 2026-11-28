@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/artifact/gguf_reader.cpp - the `strata-gguf` CLI.  The reader itself is header-only in
 // include/strata/artifact/gguf_reader.hpp; this file is just the entry point, so it cannot drift
 // from the library it exercises.
@@ -15,9 +16,9 @@ int main(int argc, char** argv) {
     try {
         strata::GgufFile g(argv[1]);
         std::printf("%s\n", argv[1]);
-        std::printf("  version %u   tensors %zu   metadata %zu   data_start %llu   size %llu\n", g.version(),
-                    g.tensors().size(), g.metadata().size(), (unsigned long long)g.data_start(),
-                    (unsigned long long)g.file_size());
+        std::printf("  version %u   tensors %zu   metadata %zu   data_start %llu   data_end %llu   size %llu\n",
+                    g.version(), g.tensors().size(), g.metadata().size(), (unsigned long long)g.data_start(),
+                    (unsigned long long)g.data_end(), (unsigned long long)g.file_size());
 
         if (check) {
             // Independent expectations, all established by earlier phases.
