@@ -277,7 +277,7 @@ case "$distro" in
 esac
 cmake -DSTRATA_PACKAGE_DEPENDS="$depends" -DSTRATA_PACKAGE_RECOMMENDS="$recommends" \
   -DSTRATA_PACKAGE_SUGGESTS="$suggests" -DSTRATA_PACKAGE_RUNTIME="$runtime" \
-  -DSTRATA_PACKAGE_RELEASE_SUFFIX="$rel_suffix" /build/engine
+  -DSTRATA_PACKAGE_RELEASE_SUFFIX="$rel_suffix" -DSTRATA_PACKAGE_COMMIT="${XESTRATA_COMMIT:-}" /build/engine
 cd /build/engine
 cpack -G "$generator"
 find . -maxdepth 1 \( -name '*.deb' -o -name '*.rpm' \) -exec cp {} /out/ \;

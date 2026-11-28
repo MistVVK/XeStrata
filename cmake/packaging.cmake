@@ -25,6 +25,8 @@ set(STRATA_PACKAGE_RUNTIME "{}" CACHE STRING
     "the GPU makers' packages by maker, as a JSON object, for setup to tell what a PC lacks (BUILD.json's runtime)")
 set(STRATA_PACKAGE_RELEASE_SUFFIX "" CACHE STRING
     "the rpm Release's dist tag (fc44, fc45): it tells the two Fedoras' gui and free packages apart in a release")
+set(STRATA_PACKAGE_COMMIT "" CACHE STRING
+    "the git commit the package is built from (recorded in BUILD.json's commit)")
 if(NOT STRATA_PACKAGE_NAME)
   message(FATAL_ERROR "STRATA_PACKAGE needs STRATA_PACKAGE_NAME (tools/package/build.sh sets it)")
 endif()
@@ -145,6 +147,7 @@ file(WRITE ${CMAKE_BINARY_DIR}/package/BUILD.json
  \"backend\": \"xe\",
  \"package\": \"${STRATA_PACKAGE_NAME}\",
  \"version\": \"${XESTRATA_VERSION}\",
+ \"commit\": \"${STRATA_PACKAGE_COMMIT}\",
  \"license\": \"${STRATA_LICENSE}\",
  \"cuda_archs\": [${_pkg_archs}],
  \"hip_archs\": [${_pkg_hip_archs}],

@@ -133,6 +133,7 @@ def main() -> None:
         ap.add_argument(f"--{name}", type=Path, required=True)
     ap.add_argument("--python-zip", type=Path, required=True)
     ap.add_argument("--version", required=True)
+    ap.add_argument("--commit", default="", help="the git commit the archive is built from (BUILD.json's commit)")
     ap.add_argument("--cuda-archs", required=True, help="the engine's NVIDIA architectures, sm_60;sm_61;...")
     ap.add_argument("--hip-archs", required=True, help="the engine's AMD architectures, gfx1030;gfx1100;...")
     ap.add_argument("--mkl-version", required=True, help="the oneMKL the engine was built with, 2026.2.0")
@@ -187,7 +188,8 @@ def main() -> None:
     shutil.copytree(aot / "lib" / "aotriton.images", eng / "aotriton.images")
     archs = [x for x in a.cuda_archs.split(";") if x]
     (eng / "BUILD.json").write_text(json.dumps({
-        "source": "package", "backend": "xe", "package": top_name, "version": a.version, "license": "contrib",
+        "source": "package", "backend": "xe", "package": top_name, "version": a.version, "commit": a.commit,
+        "license": "contrib",
         "cuda_archs": archs, "hip_archs": [x for x in a.hip_archs.split(";") if x],
         # oneMKL's pip packages for the Python the 7z carries (setup names them), the version the engine was built with,
         # without the SYCL runtime they depend on (the 7z's)
