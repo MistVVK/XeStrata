@@ -16,6 +16,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #if STRATA_CUTLASS
@@ -306,6 +307,9 @@ struct Dnnl {
     bool failed = false;
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>, dnnl::matmul> prims;
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, dnnl::matmul> prims_s32;   // int32 out, no scales
+    // the dense FP16 / BF16 products (onednn_dense): (bf16, T, N, K, ldy, accumulate) -> the primitive, none where
+    // oneDNN refused the shape
+    std::map<std::tuple<bool, int64_t, int64_t, int64_t, int64_t, bool>, std::optional<dnnl::matmul>> dense;
 };
 
 // oneDNN's stream on a queue: the queue's own belonging (Runtime::queue_item), gone when its stream is destroyed -
@@ -404,6 +408,55 @@ bool onednn_gemm_s32(sycl::queue& q, const int8_t* X, const int8_t* W, int32_t* 
         return false;
     }
 }
+
+// The dense FP16 or BF16 product with FP32 sums out (prefill::Gemm's, where own_first takes oneDNN's): X [T][K], W
+// [N][K] row-major, `accumulate` adding into Y (oneDNN's sum post-op).  A shape oneDNN takes only with its reference
+// kernels (slow, and compiled a shape at a time) is refused, as a failure: none of its errors leave here.
+bool onednn_dense_gemm(sycl::queue& q, bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
+                       int64_t K, int64_t ldy, bool accumulate) {
+    using namespace dnnl;
+    if (!onednn_ok(q)) return false;
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[q.get_device()];
+    const auto dt = bf16 ? memory::data_type::bf16 : memory::data_type::f16;
+    const memory::desc a_md({T, K}, dt, memory::format_tag::ab);
+    const memory::desc w_md({K, N}, dt, memory::format_tag::ba);   // W [N][K] row-major
+    const memory::desc y_md({T, N}, memory::data_type::f32, memory::dims{ldy, 1});
+    const auto key = std::make_tuple(bf16, T, N, K, ldy, accumulate);
+    auto it = d.dense.find(key);
+    if (it == d.dense.end()) {
+        if (d.dense.size() >= 256) d.dense.clear();   // a prompt's last chunks each a row count of their own
+        std::optional<matmul> prim;
+        try {
+            primitive_attr attr;
+            if (accumulate) {
+                post_ops po;
+                po.append_sum(1.0f);
+                attr.set_post_ops(po);
+            }
+            const matmul::primitive_desc pd(*d.eng, a_md, w_md, y_md, attr);
+            if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) prim.emplace(pd);
+        } catch (const std::exception&) {
+            prim.reset();   // refused: none for the shape
+        }
+        it = d.dense.emplace(key, std::move(prim)).first;
+    }
+    if (!it->second) return false;
+    try {
+        DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        const auto usm = sycl_interop::memory_kind::usm;
+        auto mem = [&](const memory::desc& md, const void* p) {
+            return sycl_interop::make_memory(md, *d.eng, usm, const_cast<void*>(p));
+        };
+        it->second->execute(*ds.s, {{DNNL_ARG_SRC, mem(a_md, X)}, {DNNL_ARG_WEIGHTS, mem(w_md, W)},
+                                    {DNNL_ARG_DST, mem(y_md, Y)}});
+        return true;
+    } catch (const std::exception&) {
+        it->second.reset();
+        return false;
+    }
+}
 #endif
 
 }  // namespace
@@ -482,6 +535,30 @@ bool i8_gemm_s32([[maybe_unused]] const int8_t* X, [[maybe_unused]] const int8_t
 #else
     (void) ldy;
     (void) stream;
+    return false;
+#endif
+}
+
+bool onednn_dense_ok([[maybe_unused]] void* stream) {
+#if STRATA_ONEDNN_I8
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    const sycl::device dev = q.get_device();
+    return dev.is_gpu() && dev.get_info<sycl::info::device::vendor_id>() == 0x8086 && onednn_ok(q);
+#else
+    return false;
+#endif
+}
+
+bool onednn_dense([[maybe_unused]] bool bf16, [[maybe_unused]] const uint16_t* X, [[maybe_unused]] const uint16_t* W,
+                  [[maybe_unused]] float* Y, int64_t T, int64_t N, [[maybe_unused]] int64_t K,
+                  [[maybe_unused]] int64_t ldy, [[maybe_unused]] bool accumulate, [[maybe_unused]] void* stream) {
+    if (T <= 0 || N <= 0) return true;
+#if STRATA_ONEDNN_I8
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    if (!onednn_dense_gemm(q, bf16, X, W, Y, T, N, K, ldy > 0 ? ldy : N, accumulate)) return false;
+    if (!stream) q.wait();
+    return true;
+#else
     return false;
 #endif
 }
