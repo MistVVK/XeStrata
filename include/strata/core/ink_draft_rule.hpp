@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 // The ONE drafter on/off rule of the Inkling engine (every backend states the same two principles; host-only, unit-tested, no GPU dependency).
 //
 // 1. RESIDENCY FIRST (load time). A default drafter is not loaded when its weights and rings would move the model from full residency (every expert in VRAM) to a hybrid load, or

@@ -493,3 +493,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+DFlash 2 Drafter (tjm8874 / Inco AI & z-lab)
+--------------------------------------------
+
+DFlash 2 drafter kernels contributed by tjm8874 are under the MIT License
+(Copyright (c) 2026 Jesús Gulfo); see notices/DFLASH2-TJM8874-MIT.txt.
+Inkling-2-Mini-DFlash2 drafter weights are derived from incoai/Inkling-2-Mini-DFlash2
+by Inco AI and z-lab under the Apache License 2.0; see
+notices/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt.

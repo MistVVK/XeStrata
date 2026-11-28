@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 // engine/src/inkling2/ink_vision_policy.h - which picture reader Inkling-2-Mini uses (GPU encoder or the CPU reference), one rule for every backend
 // MIT License - Copyright (c) 2026 Strata contributors
 //

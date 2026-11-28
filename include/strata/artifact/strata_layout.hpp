@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 // include/strata/artifact/strata_layout.hpp - the two header layouts of a .strata v1.x file, and the one place that tells them apart.
 //
 //   4 KiB layout  (every file shipped up to 0.2.22): section table at 0x10, engram sha at 0x190, sections 4 KiB aligned.

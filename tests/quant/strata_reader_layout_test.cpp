@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 // tests/quant/strata_reader_layout_test.cpp - the .strata header layouts: the 4 KiB layout of every file up to 0.2.22 and
 // the 16 KiB layout of the re-adjusted Inkling SQ-20 (section table at 0x20, 16 KiB aligned sections, padded Section 3).
 // Synthetic files, no model and no GPU; the three golden header frames are copies of the real 0.2.22 files.

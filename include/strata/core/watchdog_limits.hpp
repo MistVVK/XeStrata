@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 // strata/core/watchdog_limits.hpp - the serve watchdog's two time limits, parsed without undefined behaviour (header-only, no GPU).
 //
 // STRATA_WATCHDOG_S (default 60, 0 = the watchdog is off) and STRATA_WATCHDOG_IO_S (default 10 x the first, 0 = no allowance while the file

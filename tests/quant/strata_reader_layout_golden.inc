@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 // Generated from the header frames (first 0x1B0 bytes, the rest of the 4 KiB frame is zero) of the 0.2.22 files.
 // Read-only copy of 432 bytes each; the model files are not needed to run the test.
 static const uint8_t kGoldenSq20[0x1B0] = {

@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
-// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
+// SPDX-License-Identifier: MIT
 // Unit test of the ONE drafter on/off rule (strata/core/ink_draft_rule.hpp): residency first at load time, plain steps by context on hybrid cards.
 #include <cstdio>
 #include <cstring>
