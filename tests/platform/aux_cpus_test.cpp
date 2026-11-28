@@ -117,6 +117,21 @@ void test_derive() {
         CHECK(derive(a, 0, V{1}) == V{4});
     }
     CHECK(derive(std::vector<LogicalCpu>{}, 0, V{1}).empty());
+
+    // derive_io_smt: SMT siblings of host and worker cores; fallback to free cores when no SMT siblings exist
+    {
+        const auto a = smt(4, 8);
+        CHECK(derive_io_smt(a, 0, V{1, 2, 3}) == (V{4, 5, 6, 7}));
+    }
+    {
+        const auto a = cpus({{0, 0, 0}, {1, 0, 0}, {2, 0, 1}, {3, 0, 1}, {4, 0, 2}, {5, 0, 3}});
+        CHECK(derive_io_smt(a, 0, V{2, 4}) == (V{1, 3}));
+    }
+    {
+        const auto a = cpus({{0, 0, 0}, {1, 0, 1}, {2, 0, 2}, {3, 0, 3}});
+        CHECK(derive_io_smt(a, 0, V{1, 2}) == V{3});
+        CHECK(derive_io_smt(a, 0, V{1, 2, 3}).empty());
+    }
 }
 
 #if defined(__linux__)
@@ -196,6 +211,26 @@ void test_live() {
     CHECK(mask_of(tid_pinned) == V{worker});
     CHECK(mask_of(tid_floater) == aux);
     set_enabled(false);
+
+    // pin_io_thread: when --aux-cpus is off, an I/O thread spawned from a single-CPU host mask leaves that CPU
+    {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(host, &one);
+        if (sched_setaffinity(0, sizeof one, &one) == 0) {
+            V io_mask;
+            std::thread io_t([&] {
+                pin_io_thread();
+                io_mask = mask_of(0);
+            });
+            io_t.join();
+            cpu_set_t orig;
+            CPU_ZERO(&orig);
+            for (int c : allowed) CPU_SET(c, &orig);
+            (void) sched_setaffinity(0, sizeof orig, &orig);
+            CHECK(io_mask.size() > 1 || (!io_plan().empty() && io_mask == io_plan()));
+        }
+    }
 
     stop = true;
     floater.join();
