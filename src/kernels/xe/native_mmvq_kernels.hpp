@@ -195,16 +195,16 @@ inline float q2_q8_dot_impl(int v, const int* u, const uint8_t* scales, const ha
     return low(dm2) * sumf_d - high(dm2) * sumf_m;
 }
 
-// Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
+// Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales (cached in registers across columns),
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
-inline float q6_q8_dot_impl(int vl, int vh, const int* u, const int8_t* scales, float d, const float* d8) {
+inline float q6_q8_dot_impl(int vl, int vh, const int* u, const int8_t sc[2], float d, const float* d8) {
     float sumf = 0.0f;
     for (int i = 0; i < 2; ++i) {
-        const int sc = scales[(size_t) 4 * i];  // NOLINT(bugprone-signed-char-misuse): Q6_K scales are signed
+        const int s = sc[i];  // NOLINT(bugprone-signed-char-misuse): Q6_K scales are signed
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (float) (dp4a(vi, u[i], 0) * sc);
+        sumf += d8[i] * (float) (dp4a(vi, u[i], 0) * s);
     }
     return d * sumf;
 }
@@ -434,7 +434,7 @@ struct Q6KTraits {
     using Block = Q6KBlock;
     static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
     static int kqs(int tid) { return tid % 32; }
-    struct W { int vl, vh; float d; const int8_t* scales; int bq8_offset; };
+    struct W { int vl, vh; float d; int8_t sc[2]; int bq8_offset; };
     static W load(const Block* w, int iqs) {
         W r;
         r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
@@ -442,7 +442,9 @@ struct Q6KTraits {
         const int vh_shift = 2 * ((iqs % 16) / 8);
         r.vl = load_int_b2(w->ql, iqs);
         r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
-        r.scales = w->scales + scale_offset;
+        const int8_t* sp = w->scales + scale_offset;
+        r.sc[0] = sp[0];
+        r.sc[1] = sp[4];
         r.d = (float) w->d;
         return r;
     }
@@ -453,7 +455,7 @@ struct Q6KTraits {
             u[i] = load_int(x[r.bq8_offset + 2 * i].qs, iqs % 8);
             d8[i] = low(x[r.bq8_offset + 2 * i].ds);
         }
-        return q6_q8_dot_impl(r.vl, r.vh, u, r.scales, r.d, d8);
+        return q6_q8_dot_impl(r.vl, r.vh, u, r.sc, r.d, d8);
     }
 };
 // kNativeQ6KRows: Q6KTraits' loads from the row's split arrays, every 32-bit load aligned; the same values reach
@@ -469,7 +471,9 @@ struct Q6KRowTraits : Q6KTraits {
         const int vh_shift = 2 * ((iqs % 16) / 8);
         r.vl = load_int(ql, iqs);
         r.vh = load_int(qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
-        r.scales = reinterpret_cast<const int8_t*>(base + std::size_t(bpr) * 192 + std::size_t(kbx) * 16) + scale_offset;
+        const int8_t* sp = reinterpret_cast<const int8_t*>(base + std::size_t(bpr) * 192 + std::size_t(kbx) * 16) + scale_offset;
+        r.sc[0] = sp[0];
+        r.sc[1] = sp[4];
         r.d = (float) *reinterpret_cast<const half*>(base + std::size_t(bpr) * 208 + std::size_t(kbx) * 2);
         return r;
     }
