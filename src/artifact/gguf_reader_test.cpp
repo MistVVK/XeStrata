@@ -20,6 +20,7 @@
 //
 // The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
 // alignment), so the test needs neither gguf-py nor a shard. The file is closed before it is removed.
+#include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cstdint>
@@ -162,6 +163,77 @@ int main() {
           "no tensors and 1 MiB after the header: refused");
     check(open_error(two, 0, 4).find("is unknown, so the end of its data cannot be checked") != std::string::npos,
           "a last tensor of an unknown type: refused (its end cannot be found)");
+    {
+        // PQ2_0 (type 142): 128 elements per 34-byte block, synthetic GGUF v3 + CPU reference dequant
+        int el = 0, by = 0;
+        const bool geom_ok = strata::block_geometry(142, el, by) && el == 128 && by == 34 &&
+                             std::string(strata::ggml_type_name(142)) == "PQ2_0";
+        check(geom_ok, "PQ2_0 (type 142): name and block_geometry (128 elems, 34 B)");
+
+        std::vector<uint8_t> b;
+        put<uint32_t>(b, 0x46554747u);
+        put<uint32_t>(b, 3);
+        put<uint64_t>(b, 1);         // n_tensors
+        put<uint64_t>(b, 0);         // n_kv
+        put_str(b, "blk.0.ffn_gate.weight");
+        put<uint32_t>(b, 2);         // n_dims
+        put<uint64_t>(b, 256);       // ne0 (2 PQ2_0 blocks)
+        put<uint64_t>(b, 4);         // ne1 (4 rows -> 8 blocks = 272 bytes)
+        put<uint32_t>(b, 142);       // PQ2_0
+        put<uint64_t>(b, 0);         // offset
+        const size_t data_off = (b.size() + 31) / 32 * 32;
+        b.resize(data_off + 288, 0); // 272 bytes rounded to 32B
+        const auto path = std::filesystem::temp_directory_path() / "strata_gguf_pq2_0_test.gguf";
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+        bool opened_ok = false;
+        try {
+            strata::GgufFile g(path.string());
+            const auto* t = g.find("blk.0.ffn_gate.weight");
+            opened_ok = t && t->type == 142 && t->elements() == 1024 &&
+                        (t->elements() / (uint64_t) el * (uint64_t) by) == 272 && g.count_type("PQ2_0") == 1;
+        } catch (const std::exception&) {
+            opened_ok = false;
+        }
+        std::filesystem::remove(path);
+        check(opened_ok, "PQ2_0 synthetic GGUF v3: tensor_bytes == 272 and count_type == 1");
+
+        // CPU reference dequantize_pq2_0: d = 1.0 (0x3C00), each byte 0xE4 = codes (0,1,2,3) -> (-1,0,+1,+2)
+        uint8_t blk[34];
+        blk[0] = 0x00;
+        blk[1] = 0x3C; // fp16 1.0
+        for (int i = 0; i < 32; ++i) blk[2 + i] = 0xE4u;
+        float out[128];
+        strata::dequantize_pq2_0(blk, out);
+        bool dq_ok = true;
+        const float expected[4] = {-1.0f, 0.0f, 1.0f, 2.0f};
+        for (int j = 0; j < 128; ++j) dq_ok = dq_ok && (out[j] == expected[j % 4]);
+        check(dq_ok, "dequantize_pq2_0: exact {-1, 0, +1, +2} across 128 elements");
+        // Verify int32_array reads full arrays past the 64-item MetaValue sample cap.
+        std::vector<uint8_t> buf;
+        auto push_u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) buf.push_back((uint8_t) (v >> (8 * i))); };
+        auto push_i32 = [&](int32_t v) { push_u32((uint32_t) v); };
+        auto push_u64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) buf.push_back((uint8_t) (v >> (8 * i))); };
+        auto push_str = [&](const std::string& s) { push_u64(s.size()); buf.insert(buf.end(), s.begin(), s.end()); };
+        push_u32(0x46554747u); push_u32(3u); push_u64(0u); push_u64(1u);
+        push_str("prism.hadamard.sign_values");
+        push_u32((uint32_t) strata::MetaType::ARRAY);
+        push_u32((uint32_t) strata::MetaType::I32);
+        push_u64(128u);
+        for (int32_t i = 0; i < 128; ++i) push_i32((i & 1) ? -1 : 1);
+        const std::string p = "/tmp/xestrata_gguf_i32_arr_test.gguf";
+        { std::ofstream f(p, std::ios::binary); f.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize) buf.size()); }
+        bool arr_ok = false;
+        try {
+            strata::GgufFile gf(p);
+            const std::vector<int32_t> arr = gf.int32_array("prism.hadamard.sign_values");
+            arr_ok = arr.size() == 128;
+            for (size_t i = 0; arr_ok && i < arr.size(); ++i) arr_ok = arr[i] == ((i & 1) ? -1 : 1);
+        } catch (const std::exception&) {
+            arr_ok = false;
+        }
+        check(arr_ok, "int32_array: reads all 128 values past the 64-item sample cap");
+        std::remove(p.c_str());
+    }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

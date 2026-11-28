@@ -50,6 +50,7 @@ void mmvq_wide2(int fmt, sycl::queue& q, const void* weights, const void* x_q8_1
         case kWideFmt<Q80Traits>: wide<Q80Traits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         case kWideFmt<Q80RowTraits>: wide<Q80RowTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         case kWideFmt<IQ4NLTraits>: wide<IQ4NLTraits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
+        case kWideFmt<PQ20Traits>: wide<PQ20Traits>(q, weights, x_q8_1, y, n_in, n_out, ncols, row, exact); break;
         default: throw std::invalid_argument("native MMVQ: a format without wide products");
     }
 }

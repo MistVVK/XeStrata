@@ -1149,14 +1149,28 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     const k::QsaShapes qs = attn_shapes();
     strata::gpu::Stream cs = cs_;
     prefill::Gemm& gm = prompt_gemm().gemm;
-    auto f16 = [&](const float* x, int64_t rows, int64_t cols) { kernels::f32_to_f16_bulk(x, P.x16, rows * cols, cs); };
+    bool x16_rotated = false;
+    auto f16 = [&](const float* x, int64_t rows, int64_t cols) {
+        kernels::f32_to_f16_bulk(x, P.x16, rows * cols, cs);
+        x16_rotated = false;
+    };
+    auto prep_x16 = [&](const W& w, const float* primal, int64_t rows) {
+        if (w.hdmd_block > 0) {
+            if (!x16_rotated) {
+                k::hadamard_rows_f16(P.x16, rows, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
+                x16_rotated = true;
+            }
+        } else if (x16_rotated) {
+            f16(primal, rows, w.n_in);
+        }
+    };
     // a dense product from float rows x (ldx a row) in int8 below dense_native_rows_ rows where the weight is the int8
     // products'; false: the caller takes Gemm::native from the FP16 copy
     const bool dense_on = dense_int8_env() && prefill::mmq::chosen();   // as for the experts: PlainModel::prompt_int8
     // an encoder's adapters (set_product_hook): the products from their FP16 inputs, each followed by the hook
     const bool hooked = hook_ != nullptr && enc_out_ != nullptr;
     auto dense = [&](const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy = 0) {
-        return !hooked && T < dense_native_rows_ && prompt_dense_int8(w, x, ldx, y, T, ldy);
+        return !hooked && w.hdmd_block == 0 && T < dense_native_rows_ && prompt_dense_int8(w, x, ldx, y, T, ldy);
     };
     auto proj = [&](const W& w, float* y, int64_t T, int64_t ldy = 0, bool half_sums = false) {
         gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
@@ -1270,7 +1284,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             // from the normed rows: int8 where it can, else FP16 (x16, written once a layer if any product needs it),
             // its sums in FP16 where that was measured faster (a norm's rows keep them in FP16's range)
             auto proj_hn = [&](const W& w, float* y, int64_t ldy = 0) {
-                if (!dense(w, P.hn, N, y, T, ldy)) proj(w, y, T, ldy, dense_half_sums_);
+                if (!dense(w, P.hn, N, y, T, ldy)) {
+                    prep_x16(w, P.hn, T);
+                    proj(w, y, T, ldy, dense_half_sums_);
+                }
             };
             // the products whose sums are read once, by the residual's add or the SwiGLU, in FP16 as they come where
             // their FP16 sums are taken (not widened into FP32 first: a pass over every sum, the RTX 4070's Qwen3.5-9B
@@ -1285,16 +1302,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             auto last_logits = [&] {
                 if (c0 + T < n || enc_out_ != nullptr) return;
                 k::native_qsa_rms_norm_weighted(P.x + (T - 1) * N, out_norm_, P.hn, (int) N, 1, eps, cs);
-                if (head_.type == 30) {   // a BF16 head, as the decode reads it
-                    k::bf16_gemv_fp32_mmvf_multi(P.hn, head_.n_in, static_cast<const uint16_t*>(head_.data), logits_,
-                                                 head_.n_out, head_.n_in, head_.n_out, 1, cs);
-                } else if (head_.type == 0) {
-                    k::f32_gemv_fp32_mmvf_multi(P.hn, head_.n_in, static_cast<const float*>(head_.data), logits_,
-                                                head_.n_out, head_.n_in, head_.n_out, 1, cs);
-                } else {
-                    k::quantize_q8_1(P.hn, xq_, head_.n_in, 1, k::Q81Rule::Decode, cs);
-                    k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, 1, cs);
-                }
+                head_logits(P.hn, 1, cs);
                 pick(logits_, 1, p0 + T - 1, m_out_, cs);   // the last token's position, as forward counts
             };
             // the MTP layer after the trunk, its K/V a cell ahead: row t pairs the trunk's normed row t with the token
@@ -1375,8 +1383,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (w->type == 0)   // F32 (Qwen3.6), from the FP32 rows as the router
                             k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w->data), y, 2 * HV, w->n_in,
                                              w->n_out, T, cs);
-                        else
+                        else {
+                            prep_x16(*w, P.hn, T);
                             proj(*w, y, T, 2 * HV);
+                        }
                         hook(w == &b.alpha ? ProductHook::kAlpha : ProductHook::kBeta, *w, P.x16, y, 2 * HV);
                     }
                     part(6);
@@ -1388,13 +1398,25 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     part(8);
                     // (y16, the normed and gated output, exists only in FP16: no float rows to round to int8; normed,
                     // its sums in FP16 as proj_hn's)
+                    const uint16_t* ssm_in = P.y16;
+                    if (b.ssm_out.hdmd_block > 0) {
+                        if (b.ssm_out.hdmd_gdn_v_perm) {
+                            k::gdn_v_tiled_to_grouped_f16(P.y16, P.x16, T, (int) (b.ssm_out.n_in / HV), (int) HK,
+                                                          (int) (HV / HK), cs);
+                            k::hadamard_rows_f16(P.x16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block, b.ssm_out.hdmd_signs, cs);
+                            ssm_in = P.x16;
+                            x16_rotated = true;
+                        } else {
+                            k::hadamard_rows_f16(P.y16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block, b.ssm_out.hdmd_signs, cs);
+                        }
+                    }
                     if (half_rows) {
-                        gm.native_half(P.y16, b.ssm_out.type, b.ssm_out.data, reinterpret_cast<uint16_t*>(P.mix), T,
+                        gm.native_half(ssm_in, b.ssm_out.type, b.ssm_out.data, reinterpret_cast<uint16_t*>(P.mix), T,
                                        b.ssm_out.n_out, b.ssm_out.n_in);
                     } else {
-                        gm.native(P.y16, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in, 0,
+                        gm.native(ssm_in, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in, 0,
                                   dense_half_sums_);
-                        hook(ProductHook::kSsmOut, b.ssm_out, P.y16, P.mix);
+                        hook(ProductHook::kSsmOut, b.ssm_out, ssm_in, P.mix);
                     }
                     part(9);
                 } else {
@@ -1519,9 +1541,11 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     }
                     if (half_rows) {
                         f16(ao, T, NH * HD);
+                        prep_x16(b.o, ao, T);
                         proj_h(b.o, P.mix);
                     } else if (!dense(b.o, ao, NH * HD, P.mix, T)) {
                         f16(ao, T, NH * HD);
+                        prep_x16(b.o, ao, T);
                         proj(b.o, P.mix, T, 0, dense_half_sums_);   // averages of V's rows: in FP16's range as well
                         hook(ProductHook::kO, b.o, P.x16, P.mix);
                     }
@@ -1543,10 +1567,17 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
                     f16(P.hn, T, N);
                     if (half_rows) {   // gate, up, the SwiGLU and down's sums for the residual all in FP16
+                        prep_x16(b.sh_gate, P.hn, T);
                         proj_h(b.sh_gate, P.sh_gate);
+                        prep_x16(b.sh_up, P.hn, T);
                         proj_h(b.sh_up, P.sh_up);
                         prefill::swiglu_pair_h(reinterpret_cast<const uint16_t*>(P.sh_gate),
                                                reinterpret_cast<const uint16_t*>(P.sh_up), P.x16, T, cs, FS);
+                        x16_rotated = false;
+                        if (b.sh_down.hdmd_block > 0) {
+                            k::hadamard_rows_f16(P.x16, T, FS, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
+                            x16_rotated = true;
+                        }
                         proj_h(b.sh_down, P.moe_out);
                         prefill::add_h(P.x, reinterpret_cast<const uint16_t*>(P.moe_out), T * N, cs);
                         steer(b, T, P.x, cs);
@@ -1559,13 +1590,18 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     proj_hn(b.sh_up, P.sh_up);
                     hook(ProductHook::kGate, b.sh_gate, P.x16, P.sh_gate);
                     hook(ProductHook::kUp, b.sh_up, P.x16, P.sh_up);
-                    if (!hooked && T < dense_native_rows_ && dense_int8_ok(b.sh_down)) {
+                    if (!hooked && b.sh_down.hdmd_block == 0 && T < dense_native_rows_ && dense_int8_ok(b.sh_down)) {
                         // the SwiGLU in FP32 rows for the int8 product: the chunk as one row (the kernel is
                         // element-wise, and takes at most 8 rows)
                         k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (FS * T), 1, cs);
                         dense(b.sh_down, P.sh_gate, FS, P.moe_out, T);
                     } else {   // into FP16 (x16 is free again) for Gemm::native
                         prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
+                        x16_rotated = false;
+                        if (b.sh_down.hdmd_block > 0) {
+                            k::hadamard_rows_f16(P.x16, T, FS, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
+                            x16_rotated = true;
+                        }
                         // its sums in FP16 too where they were measured faster, as llama.cpp's cuBLAS products of FP16
                         // weights take every product's (its default precision): the SwiGLU's rows are in FP16 already
                         proj(b.sh_down, P.moe_out, T, 0, dense_half_sums_);

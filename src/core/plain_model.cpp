@@ -44,6 +44,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gdn.hpp"
@@ -190,6 +191,33 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
     }
     w.type = (int) t->type;
     w.n_in = (int) t->shape[0];
+    w.hdmd_block = 0;
+    w.hdmd_signs = nullptr;
+    w.hdmd_gdn_v_perm = false;
+    if (hdmd_block_ > 0 && hdmd_weights_.count(name) != 0) {
+        if (w.n_in % hdmd_block_ != 0) {
+            err = "plain model: prism.hadamard block size does not divide input width of " + name;
+            return false;
+        }
+        w.hdmd_block = hdmd_block_;
+        if (!hdmd_dev_signs_.empty()) {
+            const auto it = hdmd_dev_signs_.find(w.n_in);
+            if (it == hdmd_dev_signs_.end()) {
+                err = "plain model: prism.hadamard has no sign vector for width " + std::to_string(w.n_in) + " (" +
+                      name + ")";
+                return false;
+            }
+            w.hdmd_signs = it->second;
+        }
+        if (hdmd_gdn_v_grouped_ && name.find(".ssm_out.") != std::string::npos) {
+            if (spec_.ssm_n_group <= 0 || spec_.ssm_dt_rank <= 0 || spec_.ssm_dt_rank % spec_.ssm_n_group != 0 ||
+                w.n_in % spec_.ssm_dt_rank != 0) {
+                err = "plain model: prism.hadamard.gdn_v_grouped head geometry mismatch for " + name;
+                return false;
+            }
+            w.hdmd_gdn_v_perm = (spec_.ssm_dt_rank / spec_.ssm_n_group) > 1;
+        }
+    }
     uint64_t rows = 1;
     for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
     w.n_out = (int) rows;
@@ -1164,6 +1192,7 @@ bool PlainModel::load_qwen(std::string& err) {
     k::gdn_set_silu_gate(q35);
 
     const GgufModel& m = *model_;
+    if (!load_hadamard(err)) return false;
     if (!load_embedding(err)) return false;
     if (last() || cpu_tail_ != nullptr) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here)
         if ((!opt_.encoder && !upload(m, head_name(), head_, err)) ||
@@ -1753,6 +1782,7 @@ bool PlainModel::load_qwen(std::string& err) {
     };
     if (!dev(&step_, T * k::kStepCount * 4) || !dev(&pos_, T * (NH + NKV) * 4) || !dev(&x_, T * N * 4) ||
         !dev(&hn_, T * N * 4) || !dev(&mix_, T * N * 4) || !dev(&xq_, k::native_q8_1_bytes((int) max_in, (int) T)) ||
+        (hdmd_block_ > 0 && !dev(&hdmd_buf_, T * max_in * 4)) ||
         !dev(&qkv_, T * (uint64_t) C * 4) || !dev(&hc_, T * (uint64_t) C * 4) || !dev(&z_, T * ZV * 4) ||
         !dev(&beta_, T * HV * 4) || !dev(&gate_, T * HV * 4) || !dev(&y_, T * ZV * 4) || !dev(&counts_, (T + 1) * 4) ||
         !dev(&qfull_, T * std::max(NH * 2 * HD, 2 * N) * 4) ||
@@ -3382,6 +3412,122 @@ bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err)
     return true;
 }
 
+bool PlainModel::load_hadamard(std::string& err) {
+    const GgufFile& f = model_->shard(0);
+    const MetaValue* ver = f.get("prism.hadamard.version");
+    const MetaValue* tied_kv = f.get("prism.hadamard.tied_output");
+    const bool tied_output = tied_kv != nullptr && tied_kv->u != 0;
+    if (ver == nullptr) {
+        if (tied_output) {
+            err = "plain model: prism.hadamard.tied_output requires prism.hadamard.version = 2";
+            return false;
+        }
+        return true;
+    }
+    if (ver->u != 1 && ver->u != 2) {
+        err = "plain model: unsupported prism.hadamard.version " + std::to_string(ver->u);
+        return false;
+    }
+    if ((ver->u == 2) != tied_output) {
+        err = "plain model: prism.hadamard version 2 requires tied_output=true; version 1 forbids it";
+        return false;
+    }
+    const MetaValue* bs = f.get("prism.hadamard.block_size");
+    const MetaValue* tf = f.get("prism.hadamard.transform");
+    const MetaValue* ax = f.get("prism.hadamard.axis");
+    const MetaValue* sm = f.get("prism.hadamard.sign_mode");
+    if (bs == nullptr || tf == nullptr || ax == nullptr || sm == nullptr) {
+        err = "plain model: incomplete prism.hadamard metadata";
+        return false;
+    }
+    const uint64_t block = bs->u;
+    if (block < 2 || block > 4096 || (block & (block - 1)) != 0) {
+        err = "plain model: invalid prism.hadamard.block_size " + std::to_string(block);
+        return false;
+    }
+    if (tf->s != "normalized-sylvester-walsh-hadamard") {
+        err = "plain model: unsupported prism.hadamard.transform " + tf->s;
+        return false;
+    }
+    if (ax->s != "input-last-dimension") {
+        err = "plain model: unsupported prism.hadamard.axis " + ax->s;
+        return false;
+    }
+    if (sm->s != "identity" && sm->s != "explicit") {
+        err = "plain model: unsupported prism.hadamard.sign_mode " + sm->s;
+        return false;
+    }
+    const std::vector<std::string> wnames = f.string_array("prism.hadamard.weight_names");
+    if (wnames.empty()) {
+        err = "plain model: prism.hadamard.weight_names is empty";
+        return false;
+    }
+    hdmd_block_ = (int) block;
+    const MetaValue* gv = f.get("prism.hadamard.gdn_v_grouped");
+    hdmd_gdn_v_grouped_ = gv != nullptr && gv->u != 0;
+    for (const std::string& w : wnames) hdmd_weights_.insert(w);
+    for (const std::string& w : f.string_array("prism.hadamard.inverse_weight_names")) hdmd_inv_weights_.insert(w);
+    if (tied_output) hdmd_weights_.insert("token_embd.weight");
+
+    if (sm->s == "explicit") {
+        const std::vector<int32_t> widths = f.int32_array("prism.hadamard.sign_widths");
+        const std::vector<int32_t> values = f.int32_array("prism.hadamard.sign_values");
+        if (widths.empty()) {
+            err = "plain model: prism.hadamard.sign_mode is explicit but sign_widths is empty";
+            return false;
+        }
+        size_t off = 0;
+        for (const int32_t width : widths) {
+            if (width <= 0 || width % hdmd_block_ != 0 || off + (size_t) width > values.size() ||
+                hdmd_host_signs_.count(width) != 0) {
+                err = "plain model: invalid prism.hadamard sign width " + std::to_string(width);
+                return false;
+            }
+            std::vector<float> vec((size_t) width);
+            for (int32_t i = 0; i < width; ++i) {
+                const int32_t v = values[off + (size_t) i];
+                if (v != 1 && v != -1) {
+                    err = "plain model: prism.hadamard sign values must be +/-1";
+                    return false;
+                }
+                vec[(size_t) i] = (float) v;
+            }
+            off += (size_t) width;
+            void* d = nullptr;
+            if (!strata::gpu::alloc_device(&d, (size_t) width * sizeof(float))) {
+                err = "plain model: no VRAM for prism.hadamard sign vector";
+                return false;
+            }
+            allocs_.push_back(d);
+            if (!strata::gpu::copy(d, vec.data(), (size_t) width * sizeof(float))) {
+                err = "plain model: uploading prism.hadamard sign vector failed";
+                return false;
+            }
+            hdmd_dev_signs_.emplace(width, static_cast<const float*>(d));
+            hdmd_host_signs_.emplace(width, std::move(vec));
+        }
+        if (off != values.size()) {
+            err = "plain model: prism.hadamard.sign_values length mismatch";
+            return false;
+        }
+    }
+    if (hdmd_inv_weights_.count("token_embd.weight") != 0) {
+        if (spec_.n_embd % hdmd_block_ != 0) {
+            err = "plain model: prism.hadamard block size does not divide n_embd for token_embd.weight";
+            return false;
+        }
+        if (!hdmd_host_signs_.empty()) {
+            const auto it = hdmd_host_signs_.find((int) spec_.n_embd);
+            if (it == hdmd_host_signs_.end()) {
+                err = "plain model: prism.hadamard has no sign vector for token_embd.weight";
+                return false;
+            }
+            emb_inv_signs_ = it->second.data();
+        }
+    }
+    return true;
+}
+
 bool PlainModel::load_embedding(std::string& err) {
     // the embedding stays in the mapping: a token's row is dequantized on the host (embed)
     const GgufModel& m = *model_;
@@ -3409,7 +3555,13 @@ bool PlainModel::embed(int32_t tok, int64_t pos, float* dst) const {
         std::memcpy(dst, (*emb_rows_)[(size_t) pos], (size_t) spec_.n_embd * 4);
         return true;
     }
-    return k::cpu::native_row_to_float(emb_type_, emb_ + (size_t) tok * emb_row_, dst, spec_.n_embd);
+    if (!k::cpu::native_row_to_float(emb_type_, emb_ + (size_t) tok * emb_row_, dst, spec_.n_embd)) return false;
+    if (hdmd_block_ > 0 && hdmd_inv_weights_.count("token_embd.weight") != 0) {
+        k::cpu::hadamard_rotate(dst, (int) spec_.n_embd, hdmd_block_, nullptr);
+        if (emb_inv_signs_ != nullptr)
+            for (int64_t i = 0; i < spec_.n_embd; ++i) dst[i] *= emb_inv_signs_[i];
+    }
+    return true;
 }
 
 // The rows' pages read ahead (platform::advise_willneed: the system's read-ahead, every row's asked at once, read in
@@ -4053,7 +4205,34 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const k::RopeScaling& rs = rope_of(b);
     const int32_t* pos_q = pos_;
     const int32_t* pos_k = pos_ + (size_t) opt_.max_t * NH;
+    bool xq_is_rot = false;
     auto proj = [&](const W& w, const float* x, float* y, int ncols, bool quantize) {
+        if (w.hdmd_block > 0) {
+            if (!quantize && xq_is_rot && !w.hdmd_gdn_v_perm && x == hn_ && w.type != kBF16 && w.type != kF32) {
+                k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
+                return;
+            }
+            if (w.hdmd_gdn_v_perm) {
+                k::gdn_v_tiled_to_grouped(x, hdmd_buf_, ncols, (int) (w.n_in / HV), (int) HK, (int) (HV / HK), cs);
+                k::hadamard_rows(hdmd_buf_, hdmd_buf_, ncols, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
+            } else {
+                k::hadamard_rows(x, hdmd_buf_, ncols, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
+            }
+            if (w.type == kBF16) {
+                k::bf16_gemv_fp32_mmvf_multi(hdmd_buf_, w.n_in, static_cast<const uint16_t*>(w.data), y, w.n_out,
+                                             w.n_in, w.n_out, ncols, cs);
+                return;
+            }
+            if (w.type == kF32) {
+                k::f32_gemv_fp32_mmvf_multi(hdmd_buf_, w.n_in, static_cast<const float*>(w.data), y, w.n_out, w.n_in,
+                                            w.n_out, ncols, cs);
+                return;
+            }
+            k::quantize_q8_1(hdmd_buf_, xq_, w.n_in, ncols, k::Q81Rule::Decode, cs);
+            k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
+            xq_is_rot = !w.hdmd_gdn_v_perm && x == hn_;
+            return;
+        }
         if (w.type == kBF16) {   // from the FP32 rows x (row stride n_in), as llama.cpp's float products
             k::bf16_gemv_fp32_mmvf_multi(x, w.n_in, static_cast<const uint16_t*>(w.data), y, w.n_out, w.n_in, w.n_out,
                                          ncols, cs);
@@ -4064,7 +4243,10 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                         ncols, cs);
             return;
         }
-        if (quantize) k::quantize_q8_1(x, xq_, w.n_in, ncols, k::Q81Rule::Decode, cs);
+        if (quantize || xq_is_rot) {
+            k::quantize_q8_1(x, xq_, w.n_in, ncols, k::Q81Rule::Decode, cs);
+            xq_is_rot = false;
+        }
         k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
     };
     const bool mhc = b.hc_attn_fn.data != nullptr;
@@ -4092,7 +4274,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         // gates in one; the conv, SiLU and q/k norms of every row in one; the recurrence and the output norm in one,
         // writing ssm_out's q8_1 input as well.  The conv history and the state go on over the rows (counts_[n]: the
         // kernels' count of rows kept), and the drafts' rows to go back to are written beside (spec_step).
-        const bool q8_out = q8_in(b.ssm_out);
+        const bool q8_out = q8_in(b.ssm_out) && b.ssm_out.hdmd_block == 0;
         const size_t q8_row = (size_t) (ZV / 32) * 36;
         const W& wa = b.alpha_f.type >= 0 ? b.alpha_f : b.alpha;
         const W& wb = b.alpha_f.type >= 0 ? b.beta_f : b.beta;
@@ -4145,7 +4327,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 run(hist, state, t0, n, conv_snaps, st_snaps);
             }
         if (q8_out) k::native_mmvq(b.ssm_out.type, b.ssm_out.data, xq_, mix_, (int) ZV, (int) N, T, cs);
-        else proj(b.ssm_out, y_, mix_, T, false);
+        else proj(b.ssm_out, y_, mix_, T, b.ssm_out.hdmd_block > 0);
     } else {
         const int64_t a = b.attn;
         // plamo3's fused Q, K and V: one product for one row (its Q, K and V side by side in qfull_, which holds twice
@@ -4242,8 +4424,24 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     }
 
     if (dense_) {   // qwen35's FFN: the shared expert's products, from the norm's q8_1 rows where the weights take them
-        const bool q8 = q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down);
-        if (!q8) {
+        const bool hdmd_ffn = b.sh_gate.hdmd_block > 0 && b.sh_gate.hdmd_block == b.sh_up.hdmd_block &&
+                              b.sh_gate.hdmd_signs == b.sh_up.hdmd_signs && q8_in(b.sh_gate) && q8_in(b.sh_up) &&
+                              q8_in(b.sh_down);
+        const bool q8 = q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down) && b.sh_gate.hdmd_block == 0 &&
+                        b.sh_up.hdmd_block == 0 && b.sh_down.hdmd_block == 0;
+        if (hdmd_ffn) {
+            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
+            k::hadamard_rows(hn_, hdmd_buf_, T, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
+            k::quantize_q8_1(hdmd_buf_, xq_, (int) N, T, k::Q81Rule::Decode, cs);
+            if (b.sh_gate.type != b.sh_up.type ||
+                !k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_, (int) N,
+                                     (int) FS, T, cs)) {
+                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
+                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+            }
+            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
+            proj(b.sh_down, sh_gate_, moe_out_, T, true);
+        } else if (!q8) {
             k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
             proj(b.sh_gate, hn_, sh_gate_, T, true);   // (each quantizes hn_ again: a file may mix the types)
             proj(b.sh_up, hn_, sh_up_, T, true);
@@ -4614,6 +4812,10 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
 }
 
 void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
+    if (head_.hdmd_block > 0) {
+        k::hadamard_rows(x, hdmd_buf_, T, head_.n_in, head_.hdmd_block, head_.hdmd_signs, cs);
+        x = hdmd_buf_;
+    }
     if (head_.type == kBF16) {
         k::bf16_gemv_fp32_mmvf_multi(x, head_.n_in, static_cast<const uint16_t*>(head_.data), logits_, head_.n_out,
                                      head_.n_in, head_.n_out, T, cs);
