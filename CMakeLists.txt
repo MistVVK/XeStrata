@@ -537,6 +537,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/native_ple_postops.cpp src/kernels/xe/native_qsa.cpp
                                     src/kernels/xe/native_qsa_score.cpp src/kernels/xe/native_qsa_indexer.cpp
                                     src/kernels/xe/native_flash_attn.cpp src/kernels/xe/qsa_select.cpp
+                                    src/kernels/xe/relpos_attn.cpp
                                     src/kernels/xe/latent.cpp
                                     src/kernels/xe/dequant_bf16.cpp src/kernels/xe/ple.cpp
                                     src/kernels/xe/s2_expert_grouped.cpp
@@ -1696,6 +1697,11 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(qsa_gqa4_attn_parity PRIVATE strata_kernels)
     add_test(NAME qsa_gqa4_attn_parity COMMAND qsa_gqa4_attn_parity)
     set_tests_properties(qsa_gqa4_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # Stage 3a B9+A4 standalone probe (visit schedule + parameterized relpos/sink/gate GQA attention)
+    add_executable(stage3_b9_a4_probe tests/core/stage3_b9_a4_probe.cpp)
+    target_link_libraries(stage3_b9_a4_probe PRIVATE strata_kernels)
+    add_test(NAME stage3_b9_a4_probe COMMAND stage3_b9_a4_probe)
+    set_tests_properties(stage3_b9_a4_probe PROPERTIES SKIP_RETURN_CODE 77)
     # the decode attention over every cell (Ornith-1.5's, Qwen3.5-9B's and llm-jp-4.1's full attention) against FP64
     # (synthetic)
     add_executable(qsa_dense_attn_parity src/kernels/qsa_dense_attn_parity.cpp)
