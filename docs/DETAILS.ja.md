@@ -849,6 +849,7 @@ setup の手順 5 は、ファイルを置く場所（`XeStrata-data/models/<大
 元の名前のままそこに置くか、`--gguf-dir` で setup に場所を教えます。
 使ったりダウンロードしたりする前に、ファイルが本当は何かを見るには `./setup.sh --inspect <ファイル>` を使います（upstream #911）。
 ヘッダーだけ（数 MB、ネットワーク越しでも）を読み、重みの部分ごとの実際のビット数と型、setup が入れるファイルのどれか（名前によらない）、そのどれかと同じ形で保存されているか、XeStrata で動かないもの（別のアーキテクチャ、どのカーネルも読まない形式のエキスパート）かを示します。
+あわせて [gguf-radar](https://github.com/Root0ne/gguf-radar) でヘッダー・パディング・末尾データ（ローカルのファイル）や `tokenizer.chat_template` の安全性を検査し、`--gguf` / `--gguf-dir` で手元のファイルを組み込むときも同じ軽量検査を行います。
 ファイル、フォルダー、URL、`ms:owner/repo`（ModelScope）、`hf:owner/repo` を渡せ、後ろに大きさの名前を足せます。
 名前はあてになりません。Unsloth の `UD-IQ3_XXS`（Dynamic v3.1）はエキスパートを 1 重みあたり 3.33 ビット、`UD-Q4_K_XL` は 5.10 ビット、元の `Q2_0` は 2.25 ビット、`IQ3_S` は 3.33 ビットで保存しています。
 Hugging Face のミラーから取るなら、`HF_ENDPOINT` を設定します（例: `HF_ENDPOINT=https://hf-mirror.com ./setup.sh`）。
@@ -2338,6 +2339,7 @@ Web の「情報」の「モデルの規約」のタブには、今動かして�
   そのとき当てる XeStrata の修正は `third_party/main/intel-llvm/patches/` にあり、intel/llvm と同じライセンスです。`third_party/main/intel-llvm/LICENSE.TXT` を参照。
 - **画像のエンジンの部品**: 注意の計算に [oneDNN](https://github.com/uxlfoundation/oneDNN)（Apache-2.0、Intel の GPU）、[AOTriton](https://github.com/ROCm/aotriton)（MIT、AMD の GPU。中のカーネルは aiter（MIT）、FlyDSL（Apache-2.0）、Triton（MIT）の一部を含むことがあります）、[cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend)（Apache-2.0、一部 MIT、contrib-llvm の NVIDIA の GPU）、contrib-llvm の NVIDIA の GPU の int8 の積に [CUTLASS](https://github.com/NVIDIA/cutlass)（BSD-3-Clause）、AMD の GPU の int8 の積に [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen)（Apache-2.0）、参照画像の読み込みに [stb_image](https://github.com/nothings/stb)（MIT か Unlicense）。Windows では AOTriton に [XZ Utils](https://tukaani.org/xz/) の liblzma（0BSD）をリンクします。
 - **[quantscope](https://github.com/1872183316/quantscope)**（MIT か Apache-2.0）: `setup.py --inspect` が GGUF の中身を確かめるのに使います。
+- **[gguf-radar](https://github.com/Root0ne/gguf-radar)**（MIT）: `setup.py --inspect` と `--gguf` / `--gguf-dir` が GGUF の構造とチャットテンプレートを実行せずに検査するのに使います。
 - **[Project Maya](https://github.com/mw00/project-maya)**（MIT、Peasant Smith と Project Maya の貢献者）: server のループ対策（`serve/loop_guard.py`）を写しました。
 - **[ROCm のデバイスライブラリ](https://github.com/ROCm/llvm-project/tree/f30ae3e6b680ad23dcf522e668c6d4c5c90838d0/amd/device-libs)**（University of Illinois/NCSA、AMD）: ocml・ockl などの、AMD の GPU 向けのコードがリンクするライブラリ。
   リポジトリには含めず、`tools/intel_llvm_build.py` が ROCm の llvm-project のリリースから取ってきて、intel/llvm と一緒にビルドします。`third_party/main/rocm-device-libs/LICENSE.TXT` を参照。

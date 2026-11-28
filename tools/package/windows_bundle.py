@@ -83,7 +83,8 @@ COMPONENTS = [
 # the program's files from the source tree (as cmake/packaging.cmake installs them on Linux)
 APP_FILES = ("setup.py", "chat.py", "requirements.txt")
 APP_DIRS = ("serve", "tools", "ref", "data", "third_party/main/outfit", "third_party/main/katex",
-            "third_party/main/mermaid", "third_party/main/quantscope", "third_party/main/py3langid")
+            "third_party/main/mermaid", "third_party/main/quantscope", "third_party/main/py3langid",
+            "third_party/main/gguf-radar")
 APP_SKIP = ("__pycache__", "test_*", "mcp_fake_server.py", "lint", "vision", "package")
 
 
@@ -223,6 +224,7 @@ def main() -> None:
     lic.mkdir()
     versions = {"version": a.version, "dotnet": "10", "llama.cpp": "the commit setup.py pins",
                 "outfit": "third_party/main/outfit", "quantscope": "bfdf205", "py3langid": "0.4.0",
+                "gguf-radar": "0.1.3",
                 "python": a.python_zip.stem.split("-")[1],
                 "jxl": a.jxl.parent.name.removeprefix("jxl-"),   # windows.sh's jxl-<version>/x64-windows-static
                 "rocm": "ROCm 7.1 (Ubuntu 26.04's)"}             # tools/package/win_rocm.sh's
