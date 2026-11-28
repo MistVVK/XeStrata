@@ -60,6 +60,7 @@ struct GenKeyFields {
     std::string* draft = nullptr;         ///< draft=mtp|dflash2|auto|off: this request's drafter (--draft auto)
     int* spec_cap = nullptr;              ///< spec=N: the largest window this request checks (N >= 1)
     int* probe = nullptr;                 ///< probe=K: the start's measurement's run K (its own lines only)
+    int* qsa = nullptr;                   ///< qsa=0|1: per-request QSA indexer toggle (Inkling2Loop)
     std::vector<int32_t>* allowed = nullptr;
     std::vector<uint64_t>* img_keys = nullptr;
 };
@@ -130,6 +131,7 @@ inline void parse_gen_keys(char*& endp, const GenKeyFields& f, bool geni = false
             else if (key == "draft" && f.draft) *f.draft = val;
             else if (key == "spec" && f.spec_cap) *f.spec_cap = std::max(1, (int) std::strtol(v, nullptr, 10));
             else if (key == "probe" && f.probe) *f.probe = (int) std::strtol(v, nullptr, 10);
+            else if (key == "qsa" && f.qsa) *f.qsa = std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
             else if (key == "allowed" && f.allowed) {
                 f.allowed->clear();
                 for (const char* q = v; *q != '\0';) {

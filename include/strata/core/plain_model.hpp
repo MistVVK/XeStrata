@@ -268,6 +268,17 @@ struct PlainOptions {
     bool split_auto = false;
     /// The engine's GPUs the later stages take (--split-device), in order; empty: the other cards
     std::vector<int> split_devices;
+    /// Inkling2Loop / external QSA indexer (QSAW v1): path, default on/off, budget/local/sink token counts
+    std::string qsa_indexer;
+    bool qsa_default = false;
+    int qsa_budget = 2048;
+    int qsa_local = 256;
+    int qsa_sink = 16;
+    /// Explicit VRAM/RAM expert budget overrides in GiB (< 0: automatic from free VRAM / RAM)
+    double vram_experts_gb = -1.0;
+    double ram_experts_gb = -1.0;
+    /// Optional explicit vision shard / mmproj path (--vision FILE)
+    std::string vision_path;
 };
 
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): one object, its members grouped by what they serve
@@ -492,7 +503,7 @@ public:
     int64_t prompt_int8_below() const;
 
     /// Drafts a window can check (0: no speculative decoding): spec - 1 when the model has its MTP layer.
-    int drafts() const { return tail().has_mtp_ ? tail().n_mtp_ : 0; }
+    int drafts() const { return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0); }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
     /// startup summary reads it.  A GLM-5.3-Flash (nope MLA) keeps the identity (its rotation is none).
     const strata::kernels::RopeScaling& rope_full() const { return tail().rope_full_; }
@@ -534,11 +545,12 @@ public:
     uint64_t release_mtp(bool keep_head);
     /// The most drafts a window can check (spec_step's `ext`): the recurrent states' copies, else a window less one
     int window_drafts() const {
+        if (loop_) return loop_window_drafts();
         const PlainModel& t = tail();
         return recurrent() || t.glm_ ? t.n_snap_ : t.opt_.max_t - 1;
     }
     /// The MTP layer's drafts after the pending token (spec_step checks them next)
-    const std::vector<int32_t>& pending_drafts() const { return tail().drafts_; }
+    const std::vector<int32_t>& pending_drafts() const { return loop_ ? loop_pending_drafts() : tail().drafts_; }
     /// After prompt() (or the windows of a prompt): `first`, the token picked after it, at position `pos`, the next
     /// window's first token; the MTP layer reads it and drafts the tokens after it.
     /// `no_mtp`: an outside drafter (DFlash2) drafts this request: the MTP layer makes no draft.
@@ -553,7 +565,7 @@ public:
     /// made on its windows (a start without it makes them on the first request's)
     void set_frozen(bool on) { root_->frozen_ = on; }
     /// A token's embedding row on the host (n_embd floats; DFlash2's anchor and mask rows)
-    bool embed_token(int32_t tok, float* dst) const { return embed(tok, -1, dst); }
+    bool embed_token(int32_t tok, float* dst) const { return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst); }
     /// --pipeline-windows 2: a guessed window the first stage computed for a next window that will not come (the
     /// request ended) is given back, so the state holds the accepted tokens only.  Before the next use of the state.
     bool spec_end(std::string& err);
@@ -576,14 +588,14 @@ public:
     /// normed rows.  Opens the file on the first call; a no-op when --window-hashes was not given.
     bool write_window_hash(int64_t index, int64_t pos, int T, const int32_t* argmax, std::string& err);
     /// The position of the pending token (spec_start's, then each window's).
-    int64_t pending_pos() const { return tail().cur_pos_; }
+    int64_t pending_pos() const { return loop_ ? loop_pending_pos() : tail().cur_pos_; }
     /// The windows and the drafts they checked and accepted since the load, for the report.
-    int64_t spec_windows() const { return tail().spec_windows_; }
-    int64_t spec_drafted() const { return tail().spec_drafted_; }
-    int64_t spec_accepted() const { return tail().spec_accepted_; }
+    int64_t spec_windows() const { return loop_ ? loop_spec_windows() : tail().spec_windows_; }
+    int64_t spec_drafted() const { return loop_ ? loop_spec_drafted() : tail().spec_drafted_; }
+    int64_t spec_accepted() const { return loop_ ? loop_spec_accepted() : tail().spec_accepted_; }
     /// The time spent in the windows that checked drafts, and in making the drafts (ms, since the load).
-    double spec_ms_check() const { return tail().spec_ms_check_; }
-    double spec_ms_draft() const { return tail().spec_ms_draft_; }
+    double spec_ms_check() const { return loop_ ? loop_spec_ms_check() : tail().spec_ms_check_; }
+    double spec_ms_draft() const { return loop_ ? loop_spec_ms_draft() : tail().spec_ms_draft_; }
     /// --pipeline-windows 2: the guessed windows started and held
     const strata::spec::GuessGate& pl_gate() const { return tail().pl_gate_; }
 
@@ -639,7 +651,62 @@ public:
     /// counted since the load, then by the profile it started from), for the next load's `profile`.
     bool save_profile(const std::string& path, std::string& err) const;
 
+    /// Inkling2Loop: per-request QSA indexer toggle (no reload), embedded DSpark query, and selfcheck.
+    struct LoopState;
+    bool is_loop() const noexcept { return loop_ != nullptr; }
+    bool has_qsa() const noexcept;
+    void set_qsa_enabled(bool on, int slot = -1);
+    bool has_dspark() const noexcept;
+    bool loop_selfcheck(std::string& err);
+    std::string loop_build() const;
+    std::vector<int32_t> loop_eos_tokens() const;
+
 private:
+    static void loop_free(LoopState*);
+    std::unique_ptr<LoopState, void (*)(LoopState*)> loop_{nullptr, &loop_free};
+    bool load_loop(std::string& err);
+    bool loop_reset(std::string& err);
+    bool loop_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err,
+                      bool defer);
+    bool loop_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool loop_forward_slots(const int32_t* tokens, const int* slot, const int64_t* pos,
+                            const strata::kernels::SamplerParams* sp, int T, int32_t* out, std::string& err);
+    bool loop_spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp);
+    bool loop_spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
+                        std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, int match,
+                        bool no_mtp);
+    bool loop_save_state(int64_t tokens, Snapshot& snap, std::string& err, int slot = -1);
+    bool loop_restore_state(const Snapshot& snap, std::string& err);
+    bool loop_copy_session(int from, int to, int64_t tokens, bool recurrent_only, std::string& err);
+    size_t loop_state_bytes(int64_t tokens) const;
+    int loop_batch_slot_count() const;
+    int loop_drafts() const;
+    int loop_window_drafts() const;
+    bool loop_embed_token(int32_t tok, float* dst) const;
+    bool loop_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool loop_set_allowed(const uint32_t* row, std::string& err);
+    bool loop_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
+    bool loop_set_history(const int32_t* tokens, int n, std::string& err);
+    void loop_set_slot_history(int slot, const int32_t* tail, int64_t n);
+    bool loop_set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
+    void loop_set_sampler(const strata::kernels::SamplerParams& sp);
+    bool loop_prompt_warm(std::string& err);
+    int64_t loop_slots() const;
+    int64_t loop_resident() const;
+    int64_t loop_hits() const;
+    int64_t loop_misses() const;
+    int64_t loop_swaps() const;
+    int64_t loop_offloaded() const;
+    int64_t loop_ram_reads() const;
+    int64_t loop_file_reads() const;
+    uint64_t loop_file_read_bytes() const;
+    int64_t loop_spec_windows() const;
+    int64_t loop_spec_drafted() const;
+    int64_t loop_spec_accepted() const;
+    double loop_spec_ms_check() const;
+    double loop_spec_ms_draft() const;
+    int64_t loop_pending_pos() const;
+    const std::vector<int32_t>& loop_pending_drafts() const;
     // The layer split: this stage runs blocks [lb_, le_) on the engine's GPU dev_ (-1: the current one).  The first
     // stage (root_) owns the later ones (next_), the experts' RAM tier and the CPU pool, which they share; the public
     // calls go through it.  A stage hands its rows to the next through mapped memory: x (n_embd a row), or GLM's four

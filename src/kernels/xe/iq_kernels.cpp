@@ -37,6 +37,7 @@
 #include "bih3.hpp"
 #include "strata/kernels/exact.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/expert_act.hpp"
 #include "iq_gemv.hpp"
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -1525,9 +1526,15 @@ sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsi
                     // the SwiGLU (after GLM-5.3-Flash's clamp; none elsewhere) and the int8 scale of canon_math.hpp,
                     // as native_expert_grouped's pass
                     float gv = res[warp * kM8Rows + lane], uv = res[warp * kM8Rows + 32 + lane];
-                    swiglu_clamp(gv, uv, lim);
+                    float hv;
+                    if (L.act == kActSitu) {
+                        hv = situ(gv, uv, L.situ_beta, L.situ_linear_beta);
+                    } else {
+                        swiglu_clamp(gv, uv, lim);
+                        hv = canon::silu_mul(gv, uv);
+                    }
                     auto* y = reinterpret_cast<uint8_t*>(hq + (size_t) (c0 + warp) * hb + it.get_group(1));
-                    q8act::q8_1_block<q8act::Canon<32>>(sg, canon::silu_mul(gv, uv), y, lane);
+                    q8act::q8_1_block<q8act::Canon<32>>(sg, hv, y, lane);
                 }
             }
         });
@@ -3719,8 +3726,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (had) {
         q.parallel_for(sycl::range<1>((size_t) nh), [=](sycl::id<1> i) {
             float g = gate[i], u = up[i];
-            swiglu_clamp(g, u, lim);
-            h[i] = canon::silu_mul(g, u);
+            if (L.act == kActSitu) {
+                h[i] = situ(g, u, L.situ_beta, L.situ_linear_beta);
+            } else {
+                swiglu_clamp(g, u, lim);
+                h[i] = canon::silu_mul(g, u);
+            }
         });
         launch_hadamard_rows<float>(q, h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, "native_expert_grouped");
         launch_quantize_q8_1_canon(q, h, hq, nh);
@@ -3738,9 +3749,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             // the SwiGLU (after GLM-5.3-Flash's clamp; none elsewhere) and the int8 scale of canon_math.hpp: the CPU's
             // rows of the same expert are the same bits
             float g = gate[i], u = up[i];
-            swiglu_clamp(g, u, lim);
-            q8act::q8_1_block<q8act::Canon<32>>(sg, canon::silu_mul(g, u), reinterpret_cast<uint8_t*>(hq + i / 32),
-                                                (int) (i % 32));
+            float hv;
+            if (L.act == kActSitu) {
+                hv = situ(g, u, L.situ_beta, L.situ_linear_beta);
+            } else {
+                swiglu_clamp(g, u, lim);
+                hv = canon::silu_mul(g, u);
+            }
+            q8act::q8_1_block<q8act::Canon<32>>(sg, hv, reinterpret_cast<uint8_t*>(hq + i / 32), (int) (i % 32));
         });
     }
     }
@@ -3848,8 +3864,12 @@ void native_expert_grouped_bf16(const NativeExpertLayout& L, const unsigned long
         const int64_t i = (int64_t) id[0], e = i / FF;
         if (e < grp_start[0] || e >= grp_start[*n_groups]) return;
         float g = gate[i], u = up[i];
-        swiglu_clamp(g, u, lim);
-        h[i] = (g / (1.0f + sycl::exp(-g))) * u;
+        if (L.act == kActSitu) {
+            h[i] = situ(g, u, L.situ_beta, L.situ_linear_beta);
+        } else {
+            swiglu_clamp(g, u, lim);
+            h[i] = (g / (1.0f + sycl::exp(-g))) * u;
+        }
     });
     // down: row r of the output for each entry, written to row ent_dst[e]
     const sycl::event e = q.parallel_for(

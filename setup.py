@@ -134,6 +134,8 @@ HF_REVISIONS = {
     "tamanekokoro/Inkling-2-Mini-QSA-Indexer": "389228e3d8c78fda6455f023939d11d29e48555e",          # 2026-11-23
     # 2026-11-26: Unsloth's GGUF of Inkling-2-Mini (refreshed UD-Q4_K_XL)
     "unsloth/Inkling-2-Mini-GGUF": "8078d149286eec7193795413b9e0643da6d11fa1",                      # 2026-11-26
+    # 2026-11-28: ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Inkling-2-Mini
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF": "357051619a8805c032e58a9976cea9bddb0832cd",          # 2026-11-28
     # 2026-11-26: SC117's abliterated Inkling-2-Mini (.strata v1.1 transplanted from strata-engine's packs)
     "SC117/Inkling-2-Mini-abliterated-Strata": "ae324ac3676b97a3f67b475ffc2534c7521ff7c4",        # 2026-11-22
     "SC117/Inkling-2-Mini-abliterated-FIT-GGUF": "12b8f12608d061f7dea2af897053a65f04a39ef3",    # 2026-11-22
@@ -221,6 +223,11 @@ MODEL_TERMS: dict[str, dict] = {
         "texts": [],
     },
     "unsloth/Inkling-2-Mini-GGUF": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [],
+    },
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF": {
         "license": "Apache-2.0",
         "card": "apache-2.0",
         "texts": [],
@@ -1579,13 +1586,21 @@ INKLING_SIZES = ("SQ-20", "SQ-15", "SQ-10")
 # under XESTRATA_VRAM_LIMIT_MIB: SQ-20 19.49, SQ-15 14.84, SQ-10 11.23, UD-Q4_K_XL 17.98 GiB) and the ~3 GiB it leaves
 # free (core::vram_room).  Below it the rest of the experts run from host memory: decode fell from 26 to 28 tok/s (all
 # in VRAM) to 14 to 21 on a 16 GiB card and to 10 to 13 on a 12 GiB one, so setup offers a size only where it fits.
-INKLING_CARD_GB = {"SQ-20": 22.5, "SQ-15": 17.9, "SQ-10": 14.3, "UD-Q4_K_XL": 21.0}
+INKLING_CARD_GB = {"SQ-20": 22.5, "SQ-15": 17.9, "SQ-10": 14.3, "UD-Q4_K_XL": 21.0, "GSQ-RCO-IQ3_S": 15.0}
 # Unsloth's UD-Q4_K_XL in the mainline layout (Mainline_Support's `.gguf_file`, installed under its `.gguf` name): the
 # engine reads it as it is (NVFP4 experts in layers 0..19, Q8_0 in 20..23 and in the dense weights; 2026-11-24, B70:
 # the same speed as SQ-15, about 4 GB more VRAM, no DSpark drafter in the file).  Chosen by hand, never by setup
 # ("by_hand"); the tokenizer and template are strata-engine's, the same 200,058 tokens.
 _INKLING_GGUF = "unsloth/Inkling-2-Mini-GGUF"
 INKLING_GGUF = {"UD-Q4_K_XL": (17629760736, "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3")}
+_INKLING_GSQ_RCO = "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
+INKLING_GSQ_RCO = {
+    "GSQ-RCO-IQ3_S": (
+        "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+        11425259648,
+        "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb",
+    ),
+}
 
 
 def inkling_models(qsa: bool) -> dict:
@@ -1603,6 +1618,11 @@ def inkling_models(qsa: bool) -> dict:
         out[m] = {"repo": _INKLING_GGUF, "file": f, "size": n, "sha256": h, "quantizer": "unsloth", "by_hand": True,
                   "parts": [{"path": f"Mainline_Support/Inkling-2-Mini-{m}.gguf_file", "local": f, "size": n,
                              "sha256": h},
+                            *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
+                  "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
+    for m, (f, n, h) in INKLING_GSQ_RCO.items():
+        out[m] = {"repo": _INKLING_GSQ_RCO, "file": f, "size": n, "sha256": h, "quantizer": "gsq-rco", "by_hand": True,
+                  "parts": [{"path": f, "size": n, "sha256": h},
                             *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
                   "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
     return out
@@ -1653,7 +1673,8 @@ def inkling_fetch_dflash2(models_dir: Path, own: bool = False) -> Path | None:
 
 INKLING_ABOUT = {"SQ-20": "NVFP4 and MXFP8 experts as published, the largest",
                  "SQ-15": "4- and 5-bit experts, the middle", "SQ-10": "2- and 3-bit experts, the smallest",
-                 "UD-Q4_K_XL": "Unsloth's GGUF: NVFP4 and Q8_0 experts, no DSpark drafter"}
+                 "UD-Q4_K_XL": "Unsloth's GGUF: NVFP4 and Q8_0 experts, no DSpark drafter",
+                 "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF (10.6 GiB), no DSpark drafter"}
 # SC117's abliterated copy of Inkling-2-Mini: the refusal direction removed from the attention output projections of
 # layers 4..23 (20 tensors), every other weight - all 3,072 experts, the DSpark drafter, the routers and norms -
 # byte-identical to strata-engine's packs.  The .strata v1.1 files are strata-engine's SQ-20 / SQ-15 / SQ-10 with those

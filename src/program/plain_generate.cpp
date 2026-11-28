@@ -21,6 +21,7 @@
 #include "strata/program/shared_options.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/strata_manifest.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/kv_grow_hold.hpp"
@@ -106,12 +107,21 @@ bool parse_ids(const std::string& text, std::vector<int32_t>& out) {
     return true;
 }
 
-// The model's architecture, from its first shard's metadata only; empty when it cannot be read.
+// The model's architecture, from its first shard's metadata (or .strata v1.1 manifest); empty when it cannot be read.
 std::string architecture(const std::string& path) {
+    if (strata::artifact::is_strata_file(path)) {
+        strata::artifact::StrataFileReader rd;
+        strata::artifact::StrataManifest man;
+        std::string err;
+        if (!rd.open(path, err) || !strata::artifact::parse_strata_manifest(rd.manifest_json(), man, err)) return "inkling2_loop";
+        if (man.arch.empty() || man.arch == "inkling2") return "inkling2_loop";
+        return man.arch;
+    }
     try {
         const GgufModel m = GgufModel::open(path);
         const MetaValue* a = m.meta().get("general.architecture");
-        return a != nullptr && a->type == MetaType::STRING ? a->s : std::string();
+        if (a == nullptr || a->type != MetaType::STRING) return std::string();
+        return a->s == "inkling2" ? std::string("inkling2_loop") : a->s;
     } catch (const std::exception&) {
         return std::string();
     }
@@ -121,10 +131,11 @@ std::string architecture(const std::string& path) {
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
-    if (arch.empty()) return false;
+    if (arch.empty() || strata::artifact::is_strata_file(path)) return false;
     try {
         const GgufModel m = GgufModel::open(path);
         const MetaValue* e = m.meta().get(arch + ".expert_count");
+        if (e == nullptr && arch == "inkling2_loop") e = m.meta().get("inkling2.expert_count");
         return e == nullptr || (e->is_num() && e->u == 0);
     } catch (const std::exception&) {
         return false;
@@ -134,6 +145,16 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
 // The tokens that end a generation: the GGUF's end-of-sequence, end-of-turn and end-of-message tokens it names
 std::vector<int32_t> eos_tokens(const std::string& path) {
     std::vector<int32_t> ids;
+    if (strata::artifact::is_strata_file(path)) {
+        strata::artifact::StrataFileReader rd;
+        strata::artifact::StrataManifest man;
+        std::string err;
+        if (rd.open(path, err) && strata::artifact::parse_strata_manifest(rd.manifest_json(), man, err)) {
+            if (man.eos_token_id >= 0) ids.push_back(man.eos_token_id);
+            if (man.eot_token_id >= 0 && man.eot_token_id != man.eos_token_id) ids.push_back(man.eot_token_id);
+        }
+        return ids;
+    }
     try {
         const GgufModel m = GgufModel::open(path);
         for (const char* key :
@@ -151,6 +172,7 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
 
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
+    if (strata::artifact::is_strata_file(path)) return -1;
     try {
         return (int32_t) GgufModel::open(path).meta().string_index("tokenizer.ggml.tokens", text);
     } catch (const std::exception&) {
@@ -728,7 +750,15 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     int64_t live_prompt = 0;     // how many of them the last request sent (its prompt)
     // --vision: the pictures' rows (img_rows, row_ptr by position), the cells' M-RoPE positions (pos3, the identity
     // while no request has pictures)
-    const int32_t image_pad = opt.vision ? token_id(opt.gguf, "<|image_pad|>") : -1;
+    int32_t image_pad = -1;
+    if (opt.vision) {
+        if (arch == "inkling2_loop") {
+            image_pad = token_id(opt.gguf, "<|unused_200054|>");
+            if (image_pad < 0) image_pad = 200054;
+        } else {
+            image_pad = token_id(opt.gguf, "<|image_pad|>");
+        }
+    }
     // --prompt-cache: the live conversation's checkpoints, each a prefix of `live` (Checkpoint)
     std::vector<Checkpoint> checks;
     uint64_t check_clock = 0;
@@ -1049,8 +1079,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             const std::string igc = strata::core::compiler_workaround();
             // Ubuntu's 7.0.0 ABI 40 and later: the kernel whose xe-driver SVM the runtime turned off, "none" otherwise
             const std::string svm = strata::core::svm_workaround();
-            strata::program::InfoLine()
-                .add("logit_bias", 1)
+            auto info = strata::program::InfoLine();
+            info.add("logit_bias", 1)
                 .add("context", (long long) ctx)
                 .add("kv", kv_name(model.options()))
                 .add("kv_resident", (long long) model.kv_resident())
@@ -1073,8 +1103,14 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("svm_workaround", svm.empty() ? "none" : svm)
                 .add("grammar", strata::core::grammar_built() ? 1 : 0)
                 .add("script_table", 1)
-                .add("cvec", cvecs.summary)
-                .print();
+                .add("cvec", cvecs.summary);
+            if (model.has_qsa()) info.add("qsa", 1);
+            if (model.is_loop()) {
+                const char* dr_name = model.has_dspark() ? "dspark" : dr.loaded ? "dflash2" : "none";
+                const char* dr_state = drafting_off ? "off" : model.has_dspark() ? "dspark" : dr.loaded ? "dflash2" : "off";
+                info.add("drafter", dr_name).add("drafting", dr_state);
+            }
+            info.print();
         }
         strata::core::start_serve_watchdog();   // the same watchdog as Qwen3.8-Flash-Next's serve (watchdog.hpp)
         strata::core::progress_at("idle");
@@ -1202,7 +1238,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 static_mode == 1);
         }
         std::vector<int32_t> prompt;
-        if (probe_arms.size() >= 2) {
+        if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf)) {
             try {
                 const strata::GgufFile vf(opt.gguf);
                 prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
@@ -1484,7 +1520,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         double req_spec_min_p = -1.0, req_pcie_frac = -1.0;
         std::string req_draft;   // draft=mtp|dflash2|off: this request's drafter (both kept: else the learned choice)
         // spec=N: the largest window (the start's measurement's arm); probe=K: the measurement's run K (-1: warm-up)
-        int req_spec_cap = 0, req_probe = -2;
+        int req_spec_cap = 0, req_probe = -2, req_qsa = -1;
         bool req_cvec = true;             // cvec=0|1: a loaded control vector for this request (on when absent)
         // prefill=1 with max_new 0 (split serving, upstream 690172c46): the prompt read but its last token, as the
         // session a next turn that continues it needs (a SAVE after it hands it to another engine), and no token
@@ -1512,6 +1548,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             kf.draft = &req_draft;
             kf.spec_cap = &req_spec_cap;
             if (probe_running) kf.probe = &req_probe;   // (only the start's own lines carry it)
+            kf.qsa = &req_qsa;
             kf.allowed = &req_allowed; kf.img_keys = &img_keys;
             strata::program::parse_gen_keys(endp, kf, geni, &emb_path);
         }
@@ -2046,6 +2083,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::printf("RESUME %lld\n", (long long) resume);
         std::fflush(stdout);
         model.set_sampler(sp);
+        if (model.has_qsa()) model.set_qsa_enabled(req_qsa >= 0 ? (req_qsa != 0) : opt.qsa_default);
         const Clock::time_point t0 = Clock::now();
         const int64_t hits0 = model.hits(), look0 = model.hits() + model.misses();
         const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted();
@@ -2689,16 +2727,12 @@ int plain_main(int argc, char** argv) {
     if (gguf.empty()) return -1;
     const std::string arch = architecture(gguf);
     if (arch.empty() || arch == "qwen4exp") return -1;
-    if (arch == "inkling2_loop") {   // Inkling-2-Mini runs from its .strata files (src/inkling2), not from a GGUF
-        std::fprintf(stderr, "xestrata (inkling2_loop): %s is a GGUF of Inkling-2-Mini; the engine reads its .strata "
-                             "v1.1 files (setup installs them)\n", gguf.c_str());
-        return 2;
-    }
     linkless_gpu_adapter();
 
     strata::core::PlainOptions opt;
     // The official Q4_K_M MTP accepted 52.8% of 123 drafts on the B70; keep it available with --spec.
     if (arch == "sensenova_loop") opt.spec = 0;
+    if (arch == "inkling2_loop") { opt.spec = 0; opt.draft = "off"; }
     opt.coupled_draft = strata::core::coupled_draft_env();   // STRATA_SPEC_COUPLED=1, as Qwen3.8-Flash-Next's
     // XESTRATA_BATCH_MTP: auto (the default) keeps the option (on by default where the slots allow it); 0 and 1 turn
     // it off and on, as --no-batch-mtp / --batch-mtp do.
@@ -2713,6 +2747,7 @@ int plain_main(int argc, char** argv) {
     strata::kernels::SamplerParams sp;   // greedy unless --seed
     sp.greedy = true;
     bool stop_eos = false, serve = false, device_given = false, max_t_given = false;
+    bool print_info = false, verify_hash = false, selfcheck = false;
     std::vector<int32_t> eos;
     std::string dump_path, profile_save;
     std::vector<int32_t> follow;   // --spec-follow: the continuation emitted instead of the picks (benchmarks)
@@ -2858,6 +2893,11 @@ int plain_main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", what); std::exit(2); }
             return argv[++i];
         };
+        if (a == "--vision") {
+            opt.vision = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') opt.vision_path = argv[++i];
+            continue;
+        }
         if (const int r = strata::program::parse_shared_option(a, next, shared); r != 0) {
             if (r < 0) return 2;
             if (a == "--conversation-save") folder.dir = conversation_save_dir;
@@ -2934,10 +2974,29 @@ int plain_main(int argc, char** argv) {
         else if (a == "--draft-model") opt.draft_model = next("--draft-model");
         else if (a == "--draft-conf") opt.draft_conf = std::strtod(next("--draft-conf"), nullptr);
         else if (a == "--draft-rule") opt.draft_rule = next("--draft-rule");
-        else if (a == "--prompt-chunk") {
-            opt.prompt_chunk = std::strtoll(next("--prompt-chunk"), nullptr, 10);
+        else if (a == "--prompt-chunk" || a == "--chunk") {
+            opt.prompt_chunk = std::strtoll(next(a.c_str()), nullptr, 10);
             opt.prompt_chunk_given = true;
         }
+        else if (a == "--vram-experts-gb") opt.vram_experts_gb = std::strtod(next("--vram-experts-gb"), nullptr);
+        else if (a == "--ram-experts-gb") opt.ram_experts_gb = std::strtod(next("--ram-experts-gb"), nullptr);
+        else if (a == "--threads") opt.pool_workers = std::max(0, (int) std::strtol(next("--threads"), nullptr, 10));
+        else if (a == "--slots" || a == "--parallel")
+            opt.batch_slots = std::max(0, (int) std::strtol(next(a.c_str()), nullptr, 10));
+        else if (a == "--qsa-indexer") opt.qsa_indexer = next("--qsa-indexer");
+        else if (a == "--qsa") {
+            const std::string v = next("--qsa");
+            opt.qsa_default = (v == "on" || v == "1" || v == "true");
+        }
+        else if (a == "--qsa-budget") opt.qsa_budget = std::max(1, (int) std::strtol(next("--qsa-budget"), nullptr, 10));
+        else if (a == "--qsa-local") opt.qsa_local = std::max(0, (int) std::strtol(next("--qsa-local"), nullptr, 10));
+        else if (a == "--qsa-sink") opt.qsa_sink = std::max(0, (int) std::strtol(next("--qsa-sink"), nullptr, 10));
+        else if (a == "--draft-beam") (void) next("--draft-beam");
+        else if (a == "--draft-adapt") {}
+        else if (a == "--vision-reader") (void) next("--vision-reader");
+        else if (a == "--info") print_info = true;
+        else if (a == "--verify-hash") verify_hash = true;
+        else if (a == "--selfcheck") selfcheck = true;
         else if (a == "--layer-split") {
             const std::string v = next("--layer-split");
             opt.split_auto = v == "auto";
@@ -3022,7 +3081,35 @@ int plain_main(int argc, char** argv) {
                              "libblosc2-dev and build again)\n", arch.c_str());
         return 2;
     }
-    if (!serve && (prompt.empty() || n_new < 1)) {
+    if (print_info || verify_hash) {
+        if (!strata::artifact::is_strata_file(gguf)) {
+            std::fprintf(stderr, "xestrata (%s): %s is a GGUF file (arch=%s)\n", arch.c_str(), gguf.c_str(), arch.c_str());
+            return 0;
+        }
+        strata::artifact::StrataFileReader rd;
+        strata::artifact::StrataManifest man;
+        std::string serr;
+        if (!rd.open(gguf, serr) || !strata::artifact::parse_strata_manifest(rd.manifest_json(), man, serr)) {
+            std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), serr.c_str());
+            return 1;
+        }
+        if (verify_hash) {
+            if (!strata::artifact::verify_strata_sections(rd, serr)) {
+                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), serr.c_str());
+                return 1;
+            }
+            std::printf("OK %s: all section SHA-256 hashes verified\n", gguf.c_str());
+        }
+        if (print_info) {
+            std::printf("format: %s\nbuild: %s\narch: %s\nlayers: %lld\nd_model: %lld\nexperts: %lld (top-%lld)\n"
+                        "dspark: %s\n",
+                        man.format.c_str(), man.build.c_str(), arch.c_str(), (long long) man.spec.n_layer,
+                        (long long) man.spec.n_embd, (long long) man.spec.n_expert, (long long) man.spec.n_expert_used,
+                        man.has_dspark ? "yes" : "no");
+        }
+        return 0;
+    }
+    if (!serve && !selfcheck && (prompt.empty() || n_new < 1)) {
         std::fprintf(stderr, "xestrata (%s): needs --tokens and --max-new >= 1\n", arch.c_str());
         return 2;
     }
@@ -3038,8 +3125,8 @@ int plain_main(int argc, char** argv) {
 
     if (sp.greedy) sp.temperature = 0.0f;
     if (stop_eos && eos.empty()) eos = eos_tokens(gguf);
-    if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop") {   // the M-RoPE table: the Qwen3.5 rotation's
-        std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe and sensenova_loop\n", arch.c_str());
+    if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" && arch != "inkling2_loop") {
+        std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop and inkling2_loop\n", arch.c_str());
         opt.vision = false;
     }
     // the CPU: asked for, or a dense model (Qwen3.5, PLaMo 3) on a PC whose SYCL runtime lists no GPU it can use
@@ -3199,6 +3286,14 @@ int plain_main(int argc, char** argv) {
         }
     }
     if (!model.load(opt, err) || !model.prompt_warm(err)) return start_failed(err);
+    if (selfcheck) {
+        if (!model.loop_selfcheck(err)) {
+            std::fprintf(stderr, "xestrata (%s): selfcheck failed: %s\n", arch.c_str(), err.c_str());
+            return 1;
+        }
+        std::printf("OK selfcheck\n");
+        return 0;
+    }
     if (const auto& rs = model.rope_full(); rs.type != strata::kernels::RopeScalingType::None) {
         std::fprintf(stderr, "xestrata (%s): rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
                              "--max-context %lld against a trained context of %.0f\n",
@@ -3294,6 +3389,7 @@ int plain_main(int argc, char** argv) {
         return true;
     };
     float* lg = dump != nullptr ? logits.data() : nullptr;
+    if (model.has_qsa()) model.set_qsa_enabled(opt.qsa_default);
     const Clock::time_point t1 = Clock::now();
     int64_t pos = 0;
     // the prompt through the batched products (all but nothing left for the windows), else in windows

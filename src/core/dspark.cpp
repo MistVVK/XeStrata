@@ -3,14 +3,16 @@
 // src/core/dspark.cpp - shared DSpark Block-N recurrent Markov drafter (Stage 3d, U3/U5(a)).
 #include "strata/core/dspark.hpp"
 
+#include "strata/artifact/strata_manifest.hpp"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/dspark_ops.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
-#include "strata/kernels/image_attn.hpp"
 #include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/quant/sk_codecs.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -21,62 +23,6 @@
 namespace strata::core {
 
 namespace {
-
-// Minimal JSON cursor for .strata Section 0 drafter metadata (same pattern as src/core/vision.cpp).
-struct JsonScan {
-    const std::string& s;
-    size_t p = 0;
-    void ws() { while (p < s.size() && std::isspace((unsigned char) s[p])) ++p; }
-    bool eat(char c) { ws(); if (p < s.size() && s[p] == c) { ++p; return true; } return false; }
-    std::string str() {
-        ws();
-        if (p >= s.size() || s[p] != '"') throw std::runtime_error("dspark: expected JSON string");
-        ++p;
-        std::string out;
-        while (p < s.size() && s[p] != '"') {
-            if (s[p] == '\\' && p + 1 < s.size()) ++p;
-            out.push_back(s[p++]);
-        }
-        if (p >= s.size()) throw std::runtime_error("dspark: unterminated JSON string");
-        ++p;
-        return out;
-    }
-    double num() {
-        ws();
-        char* end = nullptr;
-        const double v = std::strtod(s.c_str() + p, &end);
-        if (end == s.c_str() + p) throw std::runtime_error("dspark: expected JSON number");
-        p = (size_t) (end - s.c_str());
-        return v;
-    }
-    void skip() {
-        ws();
-        if (p >= s.size()) return;
-        const char c = s[p];
-        if (c == '"') { (void) str(); return; }
-        if (c == '{') {
-            ++p;
-            if (eat('}')) return;
-            do { (void) str(); eat(':'); skip(); } while (eat(','));
-            eat('}');
-            return;
-        }
-        if (c == '[') {
-            ++p;
-            if (eat(']')) return;
-            do { skip(); } while (eat(','));
-            eat(']');
-            return;
-        }
-        while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ']' && !std::isspace((unsigned char) s[p])) ++p;
-    }
-};
-
-struct RawTensor {
-    std::string dtype;
-    std::vector<int64_t> shape;
-    uint64_t off = 0, bytes = 0;
-};
 
 template <typename T> T* dalloc(std::vector<void*>& allocs, uint64_t& bytes_acc, size_t n) {
     T* p = nullptr;
@@ -245,91 +191,103 @@ bool DsparkDrafter::load_from_strata(const std::string& path, int max_slots, int
     release();
     artifact::StrataFileReader rd;
     if (!rd.open(path, err)) return false;
-    if (rd.header().sections[2].byte_length == 0) {
-        err = "dspark: no embedded drafter section in " + path;
+    artifact::StrataManifest man;
+    if (!artifact::parse_strata_manifest(rd.manifest_json(), man, err)) return false;
+    if (!man.has_dspark || man.dspark.empty()) {
+        err = "dspark: no embedded drafter tensors in " + path;
+        return false;
+    }
+    const auto& sec1 = rd.header().sections[1];
+    if (sec1.byte_length == 0) {
+        err = "dspark: missing Section 1 in " + path;
         return false;
     }
     try {
         DsparkConfig cfg;
-        std::unordered_map<std::string, RawTensor> rmap;
-        JsonScan js{rd.manifest_json()};
-        if (!js.eat('{')) throw std::runtime_error("dspark: invalid manifest JSON");
-        if (!js.eat('}')) {
-            do {
-                const std::string k = js.str();
-                js.eat(':');
-                if (k == "hidden_size") cfg.hidden = (int) js.num();
-                else if (k == "num_attention_heads") cfg.n_head = (int) js.num();
-                else if (k == "num_key_value_heads") cfg.n_head_kv = (int) js.num();
-                else if (k == "head_dim") cfg.head_dim = (int) js.num();
-                else if (k == "vocab_size_unpadded") cfg.vocab_unpadded = (int) js.num();
-                else if (k == "dspark_intermediate_size") cfg.inter = (int) js.num();
-                else if (k == "dspark_num_layers") cfg.n_layers = (int) js.num();
-                else if (k == "dspark_rope_theta") cfg.rope_theta = (float) js.num();
-                else if (k == "dspark_swa_window") cfg.swa_win = (int) js.num();
-                else if (k == "drafter_tensors" && js.eat('[')) {
-                    if (!js.eat(']')) {
-                        do {
-                            if (!js.eat('{')) throw std::runtime_error("dspark: bad drafter tensor entry");
-                            std::string tname;
-                            RawTensor rt;
-                            if (!js.eat('}')) {
-                                do {
-                                    const std::string tk = js.str();
-                                    js.eat(':');
-                                    if (tk == "name") tname = js.str();
-                                    else if (tk == "dtype") rt.dtype = js.str();
-                                    else if (tk == "shape" && js.eat('[')) {
-                                        if (!js.eat(']')) {
-                                            do { rt.shape.push_back((int64_t) js.num()); } while (js.eat(','));
-                                            js.eat(']');
-                                        }
-                                    } else if (tk == "offset") rt.off = (uint64_t) js.num();
-                                    else if (tk == "bytes") rt.bytes = (uint64_t) js.num();
-                                    else js.skip();
-                                } while (js.eat(','));
-                                js.eat('}');
-                            }
-                            if (!tname.empty()) rmap[tname] = std::move(rt);
-                        } while (js.eat(','));
-                        js.eat(']');
+        cfg.vocab_unpadded = (int) man.spec.vocab_unpadded;
+        // Parse config.mtp_config from manifest JSON
+        artifact::manifest_detail::JsonParser jp{rd.manifest_json().data(), rd.manifest_json().size(), 0};
+        const auto root = jp.parse_val();
+        if (const auto* jcfg = root.get("config")) {
+            if (const auto* mtp = jcfg->get("mtp_config")) {
+                if (const auto* v = mtp->get("hidden_size")) cfg.hidden = (int) v->as_i64(cfg.hidden);
+                if (const auto* v = mtp->get("num_hidden_layers")) cfg.n_layers = (int) v->as_i64(cfg.n_layers);
+                if (const auto* v = mtp->get("num_attention_heads")) cfg.n_head = (int) v->as_i64(cfg.n_head);
+                if (const auto* v = mtp->get("num_key_value_heads")) cfg.n_head_kv = (int) v->as_i64(cfg.n_head_kv);
+                if (const auto* v = mtp->get("head_dim")) cfg.head_dim = (int) v->as_i64(cfg.head_dim);
+                if (const auto* v = mtp->get("intermediate_size")) cfg.inter = (int) v->as_i64(cfg.inter);
+                if (const auto* v = mtp->get("block_size")) cfg.block_rows = (int) v->as_i64(cfg.block_rows);
+                if (const auto* v = mtp->get("markov_rank")) cfg.rank = (int) v->as_i64(cfg.rank);
+                if (const auto* v = mtp->get("sliding_window_size")) cfg.swa_win = (int) v->as_i64(1024) + 1;
+                if (const auto* v = mtp->get("rms_norm_eps")) cfg.eps = (float) v->as_f64(cfg.eps);
+                if (const auto* v = mtp->get("rope_theta")) cfg.rope_theta = (float) v->as_f64(cfg.rope_theta);
+                if (const auto* loc = mtp->get("local_layer_ids");
+                    loc && loc->kind == artifact::manifest_detail::JsonVal::Arr) {
+                    cfg.is_swa.assign((size_t) cfg.n_layers, 0);
+                    for (const auto& x : loc->av) {
+                        const int id = (int) x.as_i64(-1);
+                        if (id >= 0 && id < cfg.n_layers) cfg.is_swa[(size_t) id] = 1;
                     }
-                } else {
-                    js.skip();
                 }
-            } while (js.eat(','));
-            js.eat('}');
+                if (const auto* tv = mtp->get("target_layer_ids");
+                    tv && tv->kind == artifact::manifest_detail::JsonVal::Arr) {
+                    cfg.tap_visits.clear();
+                    for (const auto& x : tv->av) cfg.tap_visits.push_back((int) x.as_i64(0));
+                    cfg.n_taps = (int) cfg.tap_visits.size();
+                }
+            }
         }
-        std::vector<uint8_t> s2;
-        if (!rd.read_section(2, s2, err)) return false;
+
+        auto fmt_to_sk = [](int32_t fmt, quant::sk::SkCode& code) -> bool {
+            switch (fmt) {
+                case kernels::kStrataFmtS2: code = quant::sk::SkCode::S2_K; return true;
+                case kernels::kStrataFmtS3: code = quant::sk::SkCode::S3_K; return true;
+                case kernels::kStrataFmtS4: code = quant::sk::SkCode::S4_K; return true;
+                case kernels::kStrataFmtS5: code = quant::sk::SkCode::S5_K; return true;
+                case kernels::kStrataFmtS6: code = quant::sk::SkCode::S6_K; return true;
+                case kernels::kStrataFmtS8: code = quant::sk::SkCode::S8_K; return true;
+                default: return false;
+            }
+        };
+
         std::unordered_map<std::string, std::vector<float>> f32_map;
-        for (const auto& kv : rmap) {
-            const RawTensor& rt = kv.second;
+        std::vector<uint8_t> raw;
+        for (const auto& kv : man.dspark) {
+            const auto& ti = kv.second;
             size_t n = 1;
-            for (int64_t d : rt.shape) n *= (size_t) d;
-            if (rt.off + rt.bytes > s2.size()) throw std::runtime_error("dspark: tensor out of range: " + kv.first);
+            for (int64_t d : ti.shape) n *= (size_t) d;
+            if (ti.off + ti.bytes > sec1.byte_length)
+                throw std::runtime_error("dspark: tensor out of Section 1 range: " + kv.first);
+            raw.resize((size_t) ti.bytes);
+            if (!rd.read_at(sec1.file_offset + ti.off, raw.data(), (size_t) ti.bytes, err))
+                throw std::runtime_error(err);
             std::vector<float> w(n);
-            const uint8_t* src = s2.data() + rt.off;
-            if (rt.dtype == "bf16" || rt.dtype == "BF16") {
-                const auto* p = reinterpret_cast<const uint16_t*>(src);
+            quant::sk::SkCode skc = quant::sk::SkCode::S4_K;
+            if (ti.fmt == kernels::kStrataFmtF32) {
+                std::memcpy(w.data(), raw.data(), n * sizeof(float));
+            } else if (ti.fmt == kernels::kStrataFmtBf16) {
+                const auto* p = reinterpret_cast<const uint16_t*>(raw.data());
                 for (size_t i = 0; i < n; ++i) w[i] = kernels::f32_from_bf16(p[i]);
-            } else if (rt.dtype == "f16" || rt.dtype == "F16" || rt.dtype == "fp16") {
-                const auto* p = reinterpret_cast<const uint16_t*>(src);
-                for (size_t i = 0; i < n; ++i) w[i] = kernels::f32_from_f16(p[i]);
-            } else if (rt.dtype == "f32" || rt.dtype == "F32" || rt.dtype == "fp32") {
-                std::memcpy(w.data(), src, n * sizeof(float));
-            } else if (rt.dtype == "q8_row" || rt.dtype == "Q8_ROW") {
-                const int64_t rows = rt.shape.empty() ? 1 : rt.shape[0];
+            } else if (ti.fmt == kernels::kStrataFmtQ8Row) {
+                const int64_t rows = ti.rows();
                 const int64_t cols = rows > 0 ? (int64_t) (n / (size_t) rows) : 0;
-                const auto* scales = reinterpret_cast<const float*>(src);
-                const auto* qs = reinterpret_cast<const int8_t*>(src + (size_t) rows * 4);
+                const auto* scales = reinterpret_cast<const float*>(raw.data());
+                const auto* qs = reinterpret_cast<const int8_t*>(raw.data() + (size_t) rows * 4);
                 for (int64_t r = 0; r < rows; ++r)
                     for (int64_t c = 0; c < cols; ++c)
                         w[(size_t) r * (size_t) cols + (size_t) c] = (float) qs[(size_t) r * (size_t) cols + (size_t) c] * scales[r];
+            } else if (fmt_to_sk(ti.fmt, skc)) {
+                const int64_t rows = ti.rows();
+                const int64_t cols = ti.cols();
+                const size_t rb = (size_t) (cols / 256) * quant::sk::superblock_bytes(skc);
+                for (int64_t r = 0; r < rows; ++r)
+                    quant::sk::dequant_sk_row(raw.data() + (size_t) r * rb, skc, w.data() + (size_t) r * (size_t) cols,
+                                              (size_t) cols);
             } else {
-                throw std::runtime_error("dspark: unsupported dtype " + rt.dtype + " for " + kv.first);
+                throw std::runtime_error("dspark: unsupported format " + std::to_string(ti.fmt) + " for " + kv.first);
             }
-            f32_map[kv.first] = std::move(w);
+            const std::string key = kv.first.rfind("dspark.", 0) == 0 ? kv.first : ("dspark." + kv.first);
+            f32_map[key] = std::move(w);
         }
         return init_synthetic(cfg, f32_map, max_slots, max_ctx, max_batch, stream, err);
     } catch (const std::exception& e) {
@@ -345,7 +303,7 @@ void DsparkDrafter::bind_target(AnchorEmbedFn embed_anchor, UnembedFn unembed) {
 }
 
 void DsparkDrafter::linear(const Mat16& m, const float* x_f32, float* y_f32, int rows) {
-    image::qi_f32_to_f16(x_f32, (int64_t) rows * (int64_t) m.n_in, x16_, stream_);
+    kernels::f32_to_f16_bulk(x_f32, x16_, (int64_t) rows * (int64_t) m.n_in, stream_);
     gemm_.f16(x16_, m.w, y_f32, rows, m.n_out, m.n_in);
 }
 

@@ -113,7 +113,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                    float sum = 0.0f;
                                    for (int s = 0; s < S; ++s) {
                                        const float p =
-                                           sycl::native::exp(probs[(size_t) qi * (size_t) S + (size_t) s] - mx);
+                                           sycl::exp(probs[(size_t) qi * (size_t) S + (size_t) s] - mx);
                                        probs[(size_t) qi * (size_t) S + (size_t) s] = p;
                                        sum += p;
                                    }
@@ -389,7 +389,7 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                            const int m = (int) it.get_group(0), tid = (int) it.get_local_id(0);
                            const float* row = r_logits + (size_t) m * (size_t) n_experts;
                            for (int e = tid; e < n_experts; e += kWg) {
-                               const float p = 1.0f / (1.0f + sycl::native::exp(-row[e]));
+                               const float p = 1.0f / (1.0f + sycl::exp(-row[e]));
                                sh_p[e] = p;
                                sh_s[e] = r_bias != nullptr ? (p + r_bias[e]) : p;
                            }

@@ -131,8 +131,8 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
 
                 if (live) {
                     const float mn = sycl::fmax(m_max, sc);
-                    const float corr = sycl::native::exp(m_max - mn);
-                    const float p = sycl::native::exp(sc - mn);
+                    const float corr = sycl::exp(m_max - mn);
+                    const float p = sycl::exp(sc - mn);
                     l_sum = sycl::fma(l_sum, corr, p);
                     m_max = mn;
                     const sycl::half* vp = v_slot + kv_off;
@@ -160,7 +160,7 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
                 for (int s = 0; s < 8; ++s) gm = sycl::fmax(gm, sh_m[s]);
                 float gl = 0.0f, go[DPL] = {};
                 for (int s = 0; s < 8; ++s) {
-                    const float w = sycl::native::exp(sh_m[s] - gm);
+                    const float w = sycl::exp(sh_m[s] - gm);
                     gl = sycl::fma(sh_l[s], w, gl);
 #pragma unroll
                     for (int u = 0; u < DPL; ++u) go[u] = sycl::fma(sh_o[(size_t) s * HD + lane_off + u], w, go[u]);
@@ -169,7 +169,7 @@ void launch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf, 
                 const float* gp = gate_buf + ((size_t) m * n_head + head) * HD + lane_off;
                 float* op = attn_out + ((size_t) m * n_head + head) * HD + lane_off;
 #pragma unroll
-                for (int u = 0; u < DPL; ++u) op[u] = (go[u] * il) / (1.0f + sycl::native::exp(-gp[u]));
+                for (int u = 0; u < DPL; ++u) op[u] = (go[u] * il) / (1.0f + sycl::exp(-gp[u]));
             }
         });
     });
