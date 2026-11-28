@@ -250,11 +250,11 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, Choice> g
 // trial failed, or XESTRATA_NO_BLAS=1) the products take the own kernels anyway.
 //
 // On an Intel GPU in a build with oneDNN, oneDNN's matmul (`dnn`, false where it does not take the shape) is timed in
-// the same trial, a third way, and taken where it is 5% faster or more than the one of the two above that would be
-// taken: the free mode's one library for these products (none before it: its products took the own kernels
-// throughout), and where the own kernels and oneMath's are timed (mma_gemm's GPUs; Intel's with the XMX kernels take
-// oneMath's without a trial, as before) a third to beat them, from 256 rows (kDnnLibClass).  XESTRATA_BLAS=1 takes
-// oneDNN's in the free mode, XESTRATA_NO_BLAS=1 neither library.
+// the same trial and taken where it is 5% faster or more than the path that would be taken without it: the free mode's
+// one library for these products (none before it: its products took the own kernels throughout), and beside oneMath's
+// library from 256 rows (kDnnLibClass) both where the own kernels are timed (mma_gemm's GPUs: three-way) and where they
+// are not (Intel's XMX GPUs with oneMKL: two-way oneMKL vs oneDNN).  XESTRATA_BLAS=1 takes oneDNN's in the free mode
+// and oneMath's where oneMath is present; XESTRATA_NO_BLAS=1 takes neither library.
 //
 // The choice is made per start, and the library's speed moves between starts: on the RX 9060 XT the same BF16 product
 // (4096 x 320 x 10240) measured 13.1 to 25.5 TFLOPS through rocBLAS while XeStrata's kernels held at 16.8-21.3, and a
@@ -280,13 +280,15 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     namespace sx = sycl::ext::oneapi::experimental;
     const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
     const bool lib_ok = lib_takes(dev, k), mma = strata::kernels::mma_products(t, k == Own::kn);
-    if (lib_ok && (library || !mma)) return Pick::lib;
+    const bool own_ok = !lib_ok || mma;
+    if (lib_ok && library) return Pick::lib;
     int rows = 0;
     while (((int64_t) 1 << rows) < T) ++rows;
     rows = std::min(rows, kRepClass);
     const bool dnn_ok = k != Own::kn && !recording && (!lib_ok || rows >= kDnnLibClass) &&
                         dnn_candidate(stream);
     if (library) return dnn_ok ? Pick::dnn : Pick::lib;
+    if (!own_ok && !dnn_ok) return Pick::lib;
     if (!lib_ok && !dnn_ok) return Pick::own;
     const int64_t trial_rows = std::min<int64_t>(T, (int64_t) 1 << kRepClass);
     const auto key = std::make_tuple((int) k, rows, N, K);
@@ -296,15 +298,17 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     // each once first (its kernels' build, the library's load), then the two (or three) in turn, the fastest of each
     // kept: the mean of three runs, one after the other, moved a shape from run to run, and the image with it (the RTX
     // 4070, Mage-Flow's 1024 x 384 x 384: the library 13.9 or 20.0 TFLOPS from start to start, 2026-11-11)
-    std::vector<core::TimedCandidate> runs{{[&] { own(trial_rows); return true; }}};
-    if (lib_ok) runs.push_back({[&] { lib(trial_rows); return true; }});
-    if (dnn_ok) runs.push_back({[&] { return dnn(trial_rows); }});
+    std::vector<core::TimedCandidate> runs;
+    int own_i = -1, lib_i = -1, dnn_i = -1;
+    if (own_ok) { own_i = (int) runs.size(); runs.push_back({[&] { own(trial_rows); return true; }}); }
+    if (lib_ok) { lib_i = (int) runs.size(); runs.push_back({[&] { lib(trial_rows); return true; }}); }
+    if (dnn_ok) { dnn_i = (int) runs.size(); runs.push_back({[&] { return dnn(trial_rows); }}); }
     double own_s = 0, lib_s = 0, dnn_s = 0;
     try {
         const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); });
-        own_s = measured.seconds[0];
-        if (lib_ok) lib_s = measured.seconds[1];
-        if (dnn_ok) dnn_s = measured.seconds.back();
+        if (own_i >= 0) own_s = measured.seconds[(size_t) own_i];
+        if (lib_i >= 0) lib_s = measured.seconds[(size_t) lib_i];
+        if (dnn_i >= 0) dnn_s = measured.seconds[(size_t) dnn_i];
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xestrata: measuring a dense product: %s\n", e.what());
         own_s = lib_s = dnn_s = 0;
@@ -313,12 +317,13 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     // trial does not flip a shape from run to run (as the image engine's W8A8 and FP16 forms are chosen); oneDNN's
     // only where 5% faster than that pick
     Choice c;
-    c.without_dnn = !lib_ok || (own_s > 0 && lib_s > 0 && own_s * 1.05 < lib_s) ? Pick::own : Pick::lib;
+    c.without_dnn = !lib_ok || (own_ok && own_s > 0 && lib_s > 0 && own_s * 1.05 < lib_s) ? Pick::own : Pick::lib;
     const double base_s = c.without_dnn == Pick::own ? own_s : lib_s;
     c.pick = dnn_s > 0 && base_s > 0 && dnn_s * 1.05 < base_s ? Pick::dnn : c.without_dnn;
     const auto [kept, first] =
         g_own.put_first(dev, key, c, [&](const auto& shape) { return std::get<0>(shape) == (int) k; });
-    if (own_s > 0 && (lib_s > 0 || dnn_s > 0) && (first || strata::env_get("TRACE") != nullptr)) {
+    const bool traced = own_ok ? (own_s > 0 && (lib_s > 0 || dnn_s > 0)) : (lib_s > 0 && dnn_s > 0);
+    if (traced && (first || strata::env_get("TRACE") != nullptr)) {
         const sycl::backend be = dev.get_backend();
         const char* name = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
                            : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
@@ -326,12 +331,17 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
         const double flop = 2.0 * (double) trial_rows * (double) N * (double) K;
         static const char* const kName[3] = {"FP16", "BF16", "FP16 (W as it is)"};
         static const char* const kPick[3] = {"XeStrata's own kernels", "oneMath", "oneDNN"};
-        char libs[64] = "";
-        const int n = lib_s > 0 ? std::snprintf(libs, sizeof libs, ", %s %.1f", name, flop / lib_s / 1e12) : 0;
-        if (dnn_s > 0) std::snprintf(libs + n, sizeof libs - (size_t) n, ", oneDNN %.1f", flop / dnn_s / 1e12);
-        std::fprintf(stderr, "xestrata: dense %s products, measured a shape at a time (%lld x %lld x %lld: XeStrata's "
-                     "own kernels %.1f TFLOPS%s: %s)\n", kName[(int) k], (long long) trial_rows, (long long) N,
-                     (long long) K, flop / own_s / 1e12, libs, kPick[(int) kept.pick]);
+        char detail[128] = "";
+        int n = 0;
+        if (own_s > 0) n += std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                          "XeStrata's own kernels %.1f TFLOPS", flop / own_s / 1e12);
+        if (lib_s > 0) n += std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                          "%s%s %.1f%s", n ? ", " : "", name, flop / lib_s / 1e12, n ? "" : " TFLOPS");
+        if (dnn_s > 0) std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                     "%soneDNN %.1f", n ? ", " : "", flop / dnn_s / 1e12);
+        std::fprintf(stderr, "xestrata: dense %s products, measured a shape at a time (%lld x %lld x %lld: %s: %s)\n",
+                     kName[(int) k], (long long) trial_rows, (long long) N, (long long) K, detail,
+                     kPick[(int) kept.pick]);
     }
     return kept.pick;
 }
@@ -542,7 +552,10 @@ const char* Gemm::path() {
         const char* lib = be == sycl::backend::ext_oneapi_hip ? "rocBLAS"
                           : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
                                                                  : "oneMKL";
-        text = std::string("oneMath (") + lib + "), " + own + " for the rest";
+        const std::string d = or_dnn();
+        text = d.empty()
+                   ? std::string("oneMath (") + lib + "), " + own + " for the rest"
+                   : std::string("oneMath (") + lib + ")" + d + ", the faster a product's shape; " + own + " for the rest";
     }
 #else
     if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
