@@ -14,6 +14,8 @@
 #include "strata/core/runtime.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -49,6 +51,10 @@ std::string failed(int device, const char* what) {
     return "GPU" + std::to_string(device) + " experts: " + what + ": " + gpu::last_error();
 }
 }  // namespace
+
+bool remote_fp16_auto_choose(double link_gbs) {
+    return link_gbs > 0.0 && link_gbs < 12.0;
+}
 
 RemoteExperts::~RemoteExperts() { close(); }
 
@@ -144,9 +150,11 @@ void RemoteExperts::close() {
         if (stream_) gpu::stream_sync(stream_);
         if (read_stream_) gpu::stream_sync(read_stream_);
         cache_.close();
-        for (const void* p : {(const void*) d_x_, (const void*) d_out_, (const void*) d_q8_, (const void*) d_scales_,
+        for (const void* p : {(const void*) d_x_, (const void*) d_out_, (const void*) d_x16_, (const void*) d_out16_,
+                              (const void*) d_q8_, (const void*) d_scales_,
                               (const void*) d_scratch_, (const void*) d_meta_, (const void*) d_types_,
-                              (const void*) h_x_, (const void*) h_out_, (const void*) h_meta_})
+                              (const void*) h_x_, (const void*) h_out_, (const void*) h_x16_, (const void*) h_out16_,
+                              (const void*) h_meta_})
             gpu::free(p);
         if (stream_) gpu::stream_destroy(stream_);
         if (read_stream_) gpu::stream_destroy(read_stream_);
@@ -157,6 +165,7 @@ void RemoteExperts::close() {
     stream_ = nullptr;
     read_stream_ = nullptr;
     h_x_ = h_out_ = d_x_ = d_out_ = nullptr;
+    h_x16_ = h_out16_ = d_x16_ = d_out16_ = nullptr;
     h_meta_ = d_meta_ = nullptr;
     d_q8_ = nullptr;
     d_scales_ = nullptr;
@@ -165,6 +174,8 @@ void RemoteExperts::close() {
     d_start_ = d_dst_ = d_tok_ = d_count_ = nullptr;
     d_ptr_ = nullptr;
     zero_copy_ = false;
+    fp16_wire_ = false;
+    link_gbs_ = 0.0;
     original_row_.clear();
     layers_present_.clear();
 }
@@ -299,6 +310,43 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         // - two copies fewer a layer, each a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
         const char* zc = strata::env_get("REMOTE_ZEROCOPY");
         zero_copy_ = !(zc && zc[0] == '0') && gpu::kernels_read_host(h_x_) && gpu::kernels_read_host(h_out_);
+        // Candidate 3: FP16 activation/result wire transfer for slow helper links (OCuLink / USB4 / PCIe x4).
+        // XESTRATA_REMOTE_FP16=1 forces FP16, =0 forces FP32, unset/auto probes host<->helper round-trip BW.
+        const char* fp16_env = strata::env_get("REMOTE_FP16");
+        link_gbs_ = 0.0;
+        if (fp16_env != nullptr && fp16_env[0] == '1') {
+            fp16_wire_ = true;
+        } else if (fp16_env != nullptr && fp16_env[0] == '0') {
+            fp16_wire_ = false;
+        } else if (rows > 0) {
+            (void) gpu::copy_async(d_x_, h_x_, rows, stream_);
+            (void) gpu::copy_async(h_out_, d_out_, rows, stream_);
+            (void) gpu::stream_sync(stream_);
+            constexpr int kReps = 4;
+            const auto t0 = std::chrono::steady_clock::now();
+            bool ok_probe = true;
+            for (int r = 0; r < kReps && ok_probe; ++r)
+                ok_probe = gpu::copy_async(d_x_, h_x_, rows, stream_) &&
+                           gpu::copy_async(h_out_, d_out_, rows, stream_);
+            if (ok_probe && gpu::stream_sync(stream_)) {
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (sec > 1e-9) link_gbs_ = (double) (2ull * rows * kReps) / (sec * 1e9);
+            }
+            fp16_wire_ = remote_fp16_auto_choose(link_gbs_);
+        }
+        if (fp16_wire_) {
+            const size_t rows16 = (size_t) CAP * h_ * sizeof(uint16_t);
+            const char* step16 = !gpu::alloc_host(&h_x16_, rows16)      ? "fp16 input staging"
+                               : !gpu::alloc_host(&h_out16_, rows16)    ? "fp16 result staging"
+                               : !gpu::alloc_device(&d_x16_, rows16)    ? "fp16 input"
+                               : !gpu::alloc_device(&d_out16_, rows16)  ? "fp16 result"
+                                                                        : nullptr;
+            if (step16 != nullptr) { err = failed(device, step16); close(); return false; }
+            zero_copy_ = zero_copy_ && gpu::kernels_read_host(h_x16_) && gpu::kernels_read_host(h_out16_);
+            std::fprintf(stderr,
+                         "xestrata: GPU%d experts: FP16 wire transfer ON (link %.1f GB/s; XESTRATA_REMOTE_FP16=0 disables)\n",
+                         device, link_gbs_);
+        }
         auto* meta = (RemoteMeta*) d_meta_;
         d_ptr_ = meta->ptr;
         d_start_ = meta->start;
@@ -375,7 +423,12 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     }
     start_.push_back((int32_t) dst_.size());
     // Buffers of this helper's own live until its GPU has read them: the CPU pool writes other rows meanwhile.
-    std::memcpy(h_x_, x, (size_t) n_tok * h_ * sizeof(float));
+    if (fp16_wire_) {
+        const int64_t n_in = n_tok * h_;
+        for (int64_t j = 0; j < n_in; ++j) h_x16_[j] = strata::kernels::f16_from_f32(x[j]);
+    } else {
+        std::memcpy(h_x_, x, (size_t) n_tok * h_ * sizeof(float));
+    }
     auto* meta = (RemoteMeta*) h_meta_;
     std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
     std::memcpy(meta->start, start_.data(), start_.size() * sizeof(start_[0]));
@@ -384,17 +437,24 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     for (size_t j = 0; j < original_row_.size(); ++j) meta->ids[j] = ids[original_row_[j]];
     meta->count = (int32_t) group_id_.size();
     groups_ = (int32_t) group_id_.size();
-    const uint64_t compact_bytes = (uint64_t) dst_.size() * h_ * sizeof(float);
+    const uint64_t compact_bytes = (uint64_t) dst_.size() * h_ * (fp16_wire_ ? sizeof(uint16_t) : sizeof(float));
     try {
         const OnDevice on(device_);
         void* s = stream_;
-        if ((!zero_copy_ && !gpu::copy_async(d_x_, h_x_, (size_t) n_tok * h_ * sizeof(float), s)) ||
-            !gpu::copy_async(d_meta_, h_meta_, sizeof(RemoteMeta), s)) {
+        if (fp16_wire_) {
+            if ((!zero_copy_ && !gpu::copy_async(d_x16_, h_x16_, (size_t) n_tok * h_ * sizeof(uint16_t), s)) ||
+                !gpu::copy_async(d_meta_, h_meta_, sizeof(RemoteMeta), s)) {
+                err = failed(device_, "copy input");
+                return false;
+            }
+            strata::kernels::f16_to_f32_bulk(zero_copy_ ? h_x16_ : d_x16_, d_x_, n_tok * h_, s);
+        } else if ((!zero_copy_ && !gpu::copy_async(d_x_, h_x_, (size_t) n_tok * h_ * sizeof(float), s)) ||
+                   !gpu::copy_async(d_meta_, h_meta_, sizeof(RemoteMeta), s)) {
             err = failed(device_, "copy input");
             return false;
         }
-        const float* xin = zero_copy_ ? h_x_ : d_x_;
-        float* out = zero_copy_ ? h_out_ : d_out_;
+        const float* xin = (fp16_wire_ || !zero_copy_) ? d_x_ : h_x_;
+        float* out = (fp16_wire_ || !zero_copy_) ? d_out_ : h_out_;
         const auto& lay = strata::kernels::cpu::expert_layout();
         if (lay.native) {
             const auto& fmt = lay.fmt[(size_t) layer];
@@ -436,7 +496,13 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                                                    (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, out, s,
                                                    (int) n_tok);
         }
-        if (!zero_copy_ && !gpu::copy_async(h_out_, d_out_, (size_t) compact_bytes, s)) {
+        if (fp16_wire_) {
+            strata::kernels::f32_to_f16_bulk(d_out_, zero_copy_ ? h_out16_ : d_out16_, (int64_t) dst_.size() * h_, s);
+            if (!zero_copy_ && !gpu::copy_async(h_out16_, d_out16_, (size_t) compact_bytes, s)) {
+                err = failed(device_, "copy results");
+                return false;
+            }
+        } else if (!zero_copy_ && !gpu::copy_async(h_out_, d_out_, (size_t) compact_bytes, s)) {
             err = failed(device_, "copy results");
             return false;
         }
@@ -485,8 +551,16 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     ms_wait_ += std::chrono::duration<double, std::milli>(w1 - w0).count();
     const double run = std::chrono::duration<double, std::milli>(w1 - launched_at_).count();
     run_avg_ms_ = run_avg_ms_ > 0 ? 0.9 * run_avg_ms_ + 0.1 * run : run;
-    for (size_t i = 0; i < original_row_.size(); ++i)
-        std::memcpy(out + (size_t) original_row_[i] * h_, h_out_ + i * h_, (size_t) h_ * sizeof(float));
+    if (fp16_wire_) {
+        for (size_t i = 0; i < original_row_.size(); ++i) {
+            float* dst_row = out + (size_t) original_row_[i] * h_;
+            const uint16_t* src_row = h_out16_ + i * h_;
+            for (int64_t j = 0; j < h_; ++j) dst_row[j] = strata::kernels::f32_from_f16(src_row[j]);
+        }
+    } else {
+        for (size_t i = 0; i < original_row_.size(); ++i)
+            std::memcpy(out + (size_t) original_row_[i] * h_, h_out_ + i * h_, (size_t) h_ * sizeof(float));
+    }
     return true;
 }
 

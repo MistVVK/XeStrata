@@ -496,5 +496,28 @@ int main() {
         check(cache.drop_superseded(slot_ids, {}, slot_chain, true) == 1 && cache.size() == 0,
               "the slot's chain supersedes the richer copy");
     }
+    {   // Candidate 8: dedicated protected head snapshot (tools + system prompt) outside normal LRU slots
+        const size_t head_b = image({100, 101, 102}).bytes();
+        const size_t one_b = image({100, 101, 102, 1, 2}).bytes();
+        ConversationCache cache(head_b + one_b * 2 + 256, 2);
+        check(cache.put_head(image({100, 101, 102})), "put_head stores dedicated head snapshot");
+        check(cache.has_head() && cache.size() == 0 && cache.bytes() == head_b,
+              "head snapshot does not consume normal slots but counts toward RAM budget");
+        // Rotate 5 distinct conversations through a 2-slot cache: head must survive every eviction
+        for (int c = 1; c <= 5; ++c) {
+            check(cache.put(image({100, 101, 102, c * 10, c * 10 + 1})), "rotate normal conversation");
+        }
+        check(cache.size() == 2 && cache.has_head() && cache.evictions() == 3,
+              "LRU rotation evicts only normal entries and never evicts protected head");
+        // A brand-new conversation sharing only the head hits & borrows head_entry_
+        const auto hm = cache.best(std::vector<int64_t>{100, 101, 102, 999}, {}, true);
+        check(hm.tokens == 3 && hm.index == ConversationCache::kHeadIndex && cache.borrows(hm),
+              "new conversation borrows protected head snapshot");
+        check(cache.find(hm.serial) == cache.head(), "find(serial) resolves protected head");
+        check(cache.holds({100, 101, 102}, {}, true), "holds() sees protected head");
+        // #879 poison safety: clear() drops head too
+        check(cache.clear() == 3 && !cache.has_head() && cache.bytes() == 0,
+              "clear() drops normal entries and protected head");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

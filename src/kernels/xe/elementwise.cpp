@@ -42,6 +42,14 @@ void f32_to_f16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
     sync_if_needed(stream, event);
 }
 
+void f16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        y[i] = f32_from_f16(x[i]);
+    });
+    sync_if_needed(stream, event);
+}
+
 void add_inplace(float* dst, const float* src, int64_t n, void* stream, float a) {
     if (n <= 0) return;
     // a src is exact for a = 1, so the residual's plain sum keeps its bits

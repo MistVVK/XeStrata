@@ -32,6 +32,10 @@ std::array<std::vector<std::pair<int32_t, int32_t>>, 3>
 remote_placement(const std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
                  const std::array<int, 3>& caps, bool by_layer, const std::function<bool(int32_t, int32_t)>& held);
 
+/// Auto-selection threshold for FP16 wire transfer on slow helper links (OCuLink / USB4 / PCIe x4): turns on when
+/// measured host<->helper round-trip bandwidth is below 12 GB/s, keeping FP32 on fast PCIe x16 links.
+bool remote_fp16_auto_choose(double link_gbs);
+
 /// A static, profile-filled expert tier on another GPU. GPU 0 keeps all
 /// dense weights and state; results return through the existing pinned CPU rows.
 class RemoteExperts {
@@ -89,6 +93,8 @@ public:
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
     double ms_begin() const { return ms_begin_; }
     double ms_wait() const { return ms_wait_; }
+    bool fp16_wire() const { return fp16_wire_; }
+    double link_gbs() const { return link_gbs_; }
 
 private:
     int device_ = -1;
@@ -108,10 +114,16 @@ private:
     std::mutex read_mu_;            ///< one cache reader at a time (the stager is threaded)
     float* h_x_ = nullptr;     ///< host USM of this GPU's runtime: its kernels read it in place (zero copy)
     float* h_out_ = nullptr;   ///< the same, written in place
+    uint16_t* h_x16_ = nullptr;
+    uint16_t* h_out16_ = nullptr;
     void* h_meta_ = nullptr;
     bool zero_copy_ = false;
+    bool fp16_wire_ = false;
+    double link_gbs_ = 0.0;
     float* d_x_ = nullptr;
     float* d_out_ = nullptr;
+    uint16_t* d_x16_ = nullptr;
+    uint16_t* d_out16_ = nullptr;
     uint8_t* d_q8_ = nullptr;
     float* d_scales_ = nullptr;
     void* d_scratch_ = nullptr;

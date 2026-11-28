@@ -12,6 +12,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/runtime.hpp"
 #include "device_target.hpp"
+#include "cuda_intrinsics.hpp"
 #include "strata/kernels/q8_act.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_fused_gr
 #include "strata/kernels/device_arch_tag.hpp"
@@ -181,11 +182,25 @@ private:
     sycl::local_accessor<FusedGrArgs, 1> tab_;
 };
 
-template <int T, int COLS>
+// Candidate 4a (Tamanekokko RDNA4 reference): quantize `lo` in SLM per 32-element block and run gr_up_q8's dot
+// through xe::dp4a (v_dot4_i32_iu8 on RDNA4) instead of FP32 dequantize+FMA.  Opt-in (XESTRATA_GR_UP_DP4A=1):
+// measured 2026-11-28 on B70 (T=1: 25.73 -> 24.06 us, T=8: 80.94 -> 71.90 us) and RTX 4070 (T=1: 19.02 -> 19.86 us,
+// T=8: 55.12 -> 59.67 us, slower on NVIDIA; rel_l1 5.35e-3 vs FP32 lo; RX 9060 XT unverified).
+bool gr_up_dp4a() {
+    static const bool on = [] {
+        const char* v = strata::env_get("GR_UP_DP4A");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+template <int T, int COLS, bool DP4A = false>
 sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
     static_assert(COLS == 16 || COLS == 32, "a work-group's columns");
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float4, 1> lo(sycl::range<1>((size_t) kFusedGrMaxT * LR / 4), h);
+        sycl::local_accessor<uint32_t, 1> lo_q(sycl::range<1>(DP4A ? (size_t) kFusedGrMaxT * LR / 4 : 1), h);
+        sycl::local_accessor<float, 1> lo_d(sycl::range<1>(DP4A ? (size_t) kFusedGrMaxT * (LR / 32) : 1), h);
         sycl::local_accessor<float, 1> rs_s(sycl::range<1>((size_t) kFusedGrMaxT * HC), h);
         sycl::local_accessor<float, 1> g(sycl::range<1>((size_t) kFusedGrMaxT * HC * COLS), h);
         sycl::local_accessor<float, 1> mx(sycl::range<1>((size_t) kFusedGrMaxT * COLS), h);
@@ -224,16 +239,47 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                 }
             }
             sycl::group_barrier(it.get_group());
+            if constexpr (DP4A) {
+                const float* lo_f = reinterpret_cast<const float*>(&lo[0]);
+                constexpr int NB = LR / 32;
+                for (int b = warp; b < T * NB; b += WARPS) {
+                    const float x = lo_f[b * 32 + lane];
+                    float am = sycl::fabs(x);
+                    for (int o = 16; o > 0; o >>= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, o));
+                    const float d = am / 127.0f;
+                    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                    int qv = d > 0.0f ? (int) sycl::rint(x * id) : 0;
+                    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                    const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) qv;
+                    const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 1);
+                    const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 2);
+                    const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) sycl::shift_group_left(sg, qv, 3);
+                    if ((lane & 3) == 0) lo_q[(size_t) b * 8 + (size_t) (lane >> 2)] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    if (lane == 0) lo_d[b] = d;
+                }
+                sycl::group_barrier(it.get_group());
+            }
             const auto& my = tok(m, lane < T ? lane : 0);   // this lane's token, for its epilogue
             for (int r = warp; r < HC * COLS; r += WARPS) {
                 const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
                 const uint8_t* qrow = m.a[0].q8_up + (size_t) i * Q8_ROW_U;
                 const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
                 float4 w[3];
+                uint32_t qw[3];
+                float dw[3];
+                if constexpr (DP4A) {
 #pragma unroll
-                for (int st = 0; st < 3; ++st) {   // lane: values 4 lane + 128 st (the third step: lanes 0-15)
-                    const int v = 4 * lane + 128 * st;
-                    w[st] = v < LR ? q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]) : float4(0.0f);
+                    for (int st = 0; st < 3; ++st) {
+                        const int v = 4 * lane + 128 * st;
+                        qw[st] = v < LR ? *reinterpret_cast<const uint32_t*>(qrow + v) : 0u;
+                        dw[st] = v < LR ? (float) sycl::bit_cast<sycl::half>(drow[v / 32]) : 0.0f;
+                    }
+                } else {
+#pragma unroll
+                    for (int st = 0; st < 3; ++st) {   // lane: values 4 lane + 128 st (the third step: lanes 0-15)
+                        const int v = 4 * lane + 128 * st;
+                        w[st] = v < LR ? q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]) : float4(0.0f);
+                    }
                 }
                 float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
                 bool apply = false;
@@ -247,13 +293,24 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
                     float acc = 0.0f;
+                    if constexpr (DP4A) {
 #pragma unroll
-                    for (int st = 0; st < 3; ++st) {
-                        const int v = 4 * lane + 128 * st;
-                        if (v < LR) {
-                            const float4 x = lo[k * LR / 4 + v / 4];
-                            acc = sycl::fma(w[st].x(), x.x(), acc); acc = sycl::fma(w[st].y(), x.y(), acc);
-                            acc = sycl::fma(w[st].z(), x.z(), acc); acc = sycl::fma(w[st].w(), x.w(), acc);
+                        for (int st = 0; st < 3; ++st) {
+                            const int v = 4 * lane + 128 * st;
+                            if (v < LR) {
+                                const int dot = xe::dp4a((int) qw[st], (int) lo_q[k * (LR / 4) + v / 4], 0);
+                                acc = sycl::fma((float) dot, dw[st] * lo_d[k * (LR / 32) + v / 32], acc);
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int st = 0; st < 3; ++st) {
+                            const int v = 4 * lane + 128 * st;
+                            if (v < LR) {
+                                const float4 x = lo[k * LR / 4 + v / 4];
+                                acc = sycl::fma(w[st].x(), x.x(), acc); acc = sycl::fma(w[st].y(), x.y(), acc);
+                                acc = sycl::fma(w[st].z(), x.z(), acc); acc = sycl::fma(w[st].w(), x.w(), acc);
+                            }
                         }
                     }
                     acc = warp_sum(sg, acc);
@@ -393,7 +450,11 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
         gpu_stamp(stamp_buf, stamp_i0, &q);
         gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
     }
-    return m.a[0].q8_mixed != nullptr ? gr_up_q8<T, 32>(q, m, part, ssg) : gr_up_q8<T, 16>(q, m, part, ssg);
+    if (gr_up_dp4a())
+        return m.a[0].q8_mixed != nullptr ? gr_up_q8<T, 32, true>(q, m, part, ssg)
+                                          : gr_up_q8<T, 16, true>(q, m, part, ssg);
+    return m.a[0].q8_mixed != nullptr ? gr_up_q8<T, 32, false>(q, m, part, ssg)
+                                      : gr_up_q8<T, 16, false>(q, m, part, ssg);
 }
 
 // Upstream's latency-hidden up projection (gr_fast): 8 lanes a row instead of a sub-group.  Lane j holds the default

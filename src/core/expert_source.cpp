@@ -11,6 +11,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/thread_name.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -782,6 +783,7 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
 // cached into a scratch buffer, so its pages are cached when the kernels read the mapping.
 void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("xs-io");
+    strata::aux_cpus::pin_io_thread();
     for (;;) {
         int32_t layer, expert;
         bool ahead;
@@ -1727,6 +1729,7 @@ void RouterLookahead::submit(int64_t layer, const float* x, int64_t n_tok, const
 }
 
 void RouterLookahead::run() {
+    strata::aux_cpus::pin_io_thread();
     std::vector<float> logits((size_t) (8 * n_expert_));
     std::vector<int32_t> order((size_t) n_expert_);
     std::vector<int64_t> want;

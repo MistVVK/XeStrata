@@ -22,6 +22,8 @@
 // do not link each other.  No output of the engine depends on where a thread runs.
 #pragma once
 
+#include "strata/platform/env.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -118,6 +120,41 @@ inline std::vector<int> derive(const std::vector<LogicalCpu>& allowed, int host_
     return siblings;
 }
 
+/// The CPUs `derive_io_smt` gives to I/O threads: the SMT sibling logical CPUs of the host core and the worker cores
+/// (excluding the host CPU and the worker CPUs themselves), sorted; if the machine has no SMT siblings on those cores,
+/// falls back to free cores that have no worker and are not the host's.  Pure topology, no vendor checks.
+inline std::vector<int> derive_io_smt(const std::vector<LogicalCpu>& allowed, int host_cpu,
+                                      const std::vector<int>& worker_cpus) {
+    using Key = std::pair<long, long>;
+    auto key_of = [&](int cpu, Key& k) {
+        for (const LogicalCpu& c : allowed)
+            if (c.cpu == cpu) { k = {c.pkg, c.core}; return c.pkg >= 0 && c.core >= 0; }
+        return false;
+    };
+    std::vector<Key> busy_keys;
+    if (host_cpu >= 0) {
+        Key hk;
+        if (key_of(host_cpu, hk)) busy_keys.push_back(hk);
+    }
+    for (int w : worker_cpus) {
+        Key k;
+        if (key_of(w, k)) busy_keys.push_back(k);
+    }
+    std::vector<int> smt_siblings, free_cores;
+    for (const LogicalCpu& c : allowed) {
+        if (c.cpu == host_cpu || c.pkg < 0 || c.core < 0) continue;
+        if (std::find(worker_cpus.begin(), worker_cpus.end(), c.cpu) != worker_cpus.end()) continue;
+        const Key k{c.pkg, c.core};
+        if (std::find(busy_keys.begin(), busy_keys.end(), k) != busy_keys.end())
+            smt_siblings.push_back(c.cpu);
+        else
+            free_cores.push_back(c.cpu);
+    }
+    std::sort(smt_siblings.begin(), smt_siblings.end());
+    std::sort(free_cores.begin(), free_cores.end());
+    return !smt_siblings.empty() ? smt_siblings : free_cores;
+}
+
 /// An explicit list, restricted to CPUs the process may use, without the host's CPU and the workers' CPUs.
 inline std::vector<int> restrict_list(const std::vector<int>& list, const std::vector<LogicalCpu>& allowed, int host_cpu,
                                       const std::vector<int>& worker_cpus) {
@@ -160,13 +197,16 @@ struct State {
     Config cfg;
     std::atomic<bool> enabled{false};
     std::atomic<bool> have_plan{false};
+    std::atomic<bool> have_io_plan{false};
     std::vector<int> allowed;                     ///< the process's CPUs, snapshotted before any thread is pinned
     std::vector<int> plan;                        ///< the aux CPUs (empty: nothing to do)
+    std::vector<int> io_plan;                     ///< SMT siblings for I/O threads (derive_io_smt)
     std::vector<int> workers;                     ///< the pool's CPUs: their threads are never touched
     cpu_set_t target;
+    cpu_set_t io_target;
     std::set<int> owned;                          ///< tids of pool workers and host threads
     std::map<int, cpu_set_t> original;            ///< tid -> the mask it had before this module moved it
-    State() { CPU_ZERO(&target); }
+    State() { CPU_ZERO(&target); CPU_ZERO(&io_target); }
 };
 
 inline State& state() {
@@ -289,6 +329,28 @@ inline void leave_host_cpu(bool prefer_plan = false) {
     (void) sched_setaffinity(0, sizeof mask, &mask);
 }
 
+/// First thing an I/O worker thread (DirectFile, cold-store expert reader, PLE reader) calls:
+///   * always leaves the pinned host CPU so it never shares CPU 0 with the host when `--aux-cpus` is off;
+///   * when XESTRATA_AUX_IO_SMT=1 and SMT sibling CPUs exist (derive_io_smt), pins the thread to that I/O set and
+///     marks it owned so `sweep()` preserves its placement;
+///   * otherwise delegates to `pin_current_thread()` so `--aux-cpus` applies as usual.
+inline void pin_io_thread() {
+    leave_host_cpu(false);
+    static const bool io_smt = [] {
+        const char* v = strata::env_get("AUX_IO_SMT");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    detail::State& s = detail::state();
+    if (io_smt && s.have_io_plan.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.io_plan.empty() && sched_setaffinity(0, sizeof s.io_target, &s.io_target) == 0) {
+            s.owned.insert(detail::self_tid());
+            return;
+        }
+    }
+    pin_current_thread();
+}
+
 /// Puts back the placement every moved thread had.  Returns how many were restored.
 inline int restore() {
     detail::State& s = detail::state();
@@ -320,6 +382,13 @@ inline std::vector<int> plan() {
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lk(s.mu);
     return s.plan;
+}
+
+/// The I/O SMT CPUs of the plan ({} when there is none).
+inline std::vector<int> io_plan() {
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.io_plan;
 }
 
 /// Reads sysfs for the cores of the process's CPUs.  `cpus` empty: every CPU `configure` saw.
@@ -356,10 +425,14 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
         plan = s.cfg.use_list ? restrict_list(s.cfg.list, allowed, host_cpu, worker_cpus)
                               : derive(allowed, host_cpu, worker_cpus);
         s.plan = plan;
+        s.io_plan = derive_io_smt(allowed, host_cpu, worker_cpus);
         s.workers = worker_cpus;
         CPU_ZERO(&s.target);
         for (int c : plan) CPU_SET(c, &s.target);
+        CPU_ZERO(&s.io_target);
+        for (int c : s.io_plan) CPU_SET(c, &s.io_target);
         s.have_plan.store(!plan.empty(), std::memory_order_release);
+        s.have_io_plan.store(!s.io_plan.empty(), std::memory_order_release);
         for (size_t i = 0; i < plan.size(); ++i) note += (i ? "," : "") + std::to_string(plan[i]);
     }
     if (plan.empty()) note = "none spare (every CPU is the host's, a worker's or shares a core with a worker or has no known core)";
@@ -384,10 +457,12 @@ inline void note_owned_thread() {}
 inline int sweep() { return 0; }
 inline void pin_current_thread() {}
 inline void leave_host_cpu(bool = false) {}
+inline void pin_io_thread() {}
 inline int restore() { return 0; }
 inline void set_enabled(bool) {}
 inline bool enabled() { return false; }
 inline std::vector<int> plan() { return {}; }
+inline std::vector<int> io_plan() { return {}; }
 inline std::string set_topology(int, const std::vector<int>&) { return "xestrata aux cpus: not available on this system"; }
 
 #endif
