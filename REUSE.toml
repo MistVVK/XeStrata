@@ -194,3 +194,13 @@ SPDX-License-Identifier = "Apache-2.0"
 path = ["third_party/main/py3langid/**"]
 SPDX-FileCopyrightText = ["2011 Marco Lui", "2021 Adrien Barbaresi"]
 SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = ["notices/DFLASH2-TJM8874-MIT.txt"]
+SPDX-FileCopyrightText = "2026 Jesús Gulfo"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["notices/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt"]
+SPDX-FileCopyrightText = ["Inco AI and z-lab", "2026 Niko1221 and the Strata contributors"]
+SPDX-License-Identifier = "MIT"

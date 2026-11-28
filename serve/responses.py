@@ -32,8 +32,8 @@ import uuid
 from typing import Any
 from urllib.parse import unquote
 
-from serve.frontend import (cut_arguments, declared_parameters, Event, _late_system_to_user, _parts_of,
-                            effort_kwargs, file_item)
+from serve.frontend import (cut_arguments, declared_parameters, Event, _late_system_to_user, _name_tool_results,
+                            _parts_of, effort_kwargs, file_item)
 from serve.structured import jsonschema_modules
 from serve import search as search_api
 
@@ -327,9 +327,8 @@ def drop_oldest(messages: list[dict]) -> list[dict] | None:
 def _order_tool_results(messages):
     """The template places tool results by position: each run of tool messages is put in the order of the calls of
     the model's turn before it (a client may send the results in the order they finished), then the private call
-    ids are dropped.  The turn is every assistant message right before the run: a reasoning or a message between two
-    calls starts a new one.  As on Chat (_order_chat_tool_results), only a run whose results all name one of those
-    calls, each once, is reordered; anything else keeps the order received."""
+    ids are dropped (Inkling: after each result has been given the name of its call, #7051)."""
+    _name_tool_results(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -977,7 +976,7 @@ class Assembler:
             raw = x.get("arguments")
             args: dict = raw if isinstance(raw, dict) else {}
             item: dict = {"id": new_id("ig"), "type": "image_generation_call", "status": "in_progress", "result": None,
-                    "revised_prompt": args.get("prompt")}
+                          "revised_prompt": args.get("prompt")}
             out += self._open(item)
             at = self.index
             if x.get("id") is not None:

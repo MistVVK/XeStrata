@@ -193,7 +193,8 @@ int main() {
         check(cache.best(std::vector<int64_t>{1}, {}, true).tokens == 0, "short prompt cannot match");
         check(cache.best(std::vector<int64_t>{}, {}, true).tokens == 0, "empty prompt cannot match");
         cache.put(image({1, 2, 3}));
-        check(cache.best(a, {}, true).index == 1, "ties prefer most recently parked");
+        check(cache.best(a, {}, true).index == 0 && cache.size() == 1,
+              "an equal snapshot replaces the older one (the newest serves)");
     }
     {
         auto s = image({1, 2, 3});
@@ -308,8 +309,9 @@ int main() {
         check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, chain, true) == 5,
               "an appended tail keeps the reported depth at the parked one");
         SavedConversation no_cp = image({1, 2, 3, 9});
-        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 0,
-              "an entry without checkpoints is never reported");
+        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 4 &&
+              cache.parked_prefix_tokens({1, 2, 3, 8}, {}, {}, true) == 0,
+              "an entry without checkpoints is reported by its live length, only when the state extends it");
     }
     {
         // borrowing: a NEW conversation that starts with a checkpoint inside a parked one (a sibling subagent with

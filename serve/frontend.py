@@ -97,7 +97,7 @@ class ChatTemplate:
         # </tool_call>`, read through GlmCallRewriter; the thinking always opened, its effort low, high or max
         self.call_form = "glm" if "<arg_key>" in self.source else "qwen"
         # Inkling-2-Mini's template: its replies are channel tokens (serve/inkling_dialect.py reads them), its calls'
-        # arguments parsed objects, and no thinking (upstream inkling2's no-thinking mode)
+        # arguments parsed objects, and its thinking level a number in [0, 0.99] (#6612, upstream 39b8407c43)
         self.inkling = "<|content_invoke_tool_json|>" in self.source
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
@@ -105,10 +105,12 @@ class ChatTemplate:
     def _thinking_levels(self) -> dict:
         """The thinking levels this template takes, by their own names, and the one a request that names none gets
         (/health's "thinking", the web page's buttons): GLM-5.3-Flash's low, high and max; Harmony's (llm-jp-4.1's)
-        low, medium and high, medium its default; Qwen3.8-Flash-Next's low, medium and high (xhigh); a template that
-        only turns its thinking on and off, on; none at all, no levels."""
+        low, medium and high, medium its default; Qwen3.8-Flash-Next's low, medium and high (xhigh); Inkling-2-Mini's
+        none, low, medium and high with low default; a template that only turns its thinking on and off, on; none at
+        all, no levels."""
         if self.inkling:
-            return {"levels": [], "default": None}
+            from serve import inkling_dialect
+            return {"levels": ["none", "low", "medium", "high"], "default": inkling_dialect.normalize_effort(None)}
         if self.call_form == "glm":
             return {"levels": ["none", "low", "high", "max"], "default": "max"}
         if self.harmony:
@@ -139,9 +141,15 @@ class ChatTemplate:
                         m.pop("content", None)
                 adjusted.append(m)
             messages = adjusted
+        inkling_tail = kwargs.pop("_inkling_tail", "")
+        inkling_forced = bool(kwargs.pop("_inkling_forced", False))
+        inkling_think_opt = kwargs.pop("_inkling_think", None)
+        inkling_think = False
         if self.inkling:
             from serve import inkling_dialect
-            messages, kwargs = inkling_dialect.prepare_messages(messages), inkling_dialect.template_kwargs(kwargs)
+            kwargs = inkling_dialect.template_kwargs(kwargs)
+            inkling_think = bool(kwargs["enable_thinking"]) if inkling_think_opt is None else bool(inkling_think_opt)
+            messages = inkling_dialect.prepare_messages(messages, has_tools=bool(tools), thinking=inkling_think)
         if tools and self.wrapped_tools:   # the template reads OpenAI's form, `tool.function` (llm-jp-4.1's)
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools]
         if self.call_form == "glm":        # its efforts: low, high and max (the default), taken by name
@@ -151,6 +159,12 @@ class ChatTemplate:
             kwargs = {**kwargs, "reasoning_effort": "high"}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **{**TEMPLATE_DEFAULTS, **kwargs})
+        if self.inkling:
+            from serve import inkling_dialect
+            text = inkling_dialect.finish_prompt(
+                text + inkling_tail, has_tools=bool(tools),
+                forced=(inkling_forced or not add_generation_prompt), thinking=inkling_think,
+            )
         if (self.call_form == "glm" and add_generation_prompt and kwargs.get("enable_thinking", True) is False
                 and text.endswith("<think>")):   # GLM's template always opens the thinking: closed at once
             text += THINK_END
@@ -237,17 +251,34 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
+_FAMILY: str | None = None
+
+
+def set_family(family: str | None) -> None:
+    """Set the active model family (e.g. 'inkling2') for frontend dialect rules (#7051, #6612)."""
+    global _FAMILY
+    _FAMILY = family
+
+
 def effort_kwargs(value) -> dict:
     """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
     if value is None or value == "":
         return {}
     if value is False:
         return {"enable_thinking": False}
+    if _FAMILY == "inkling2":
+        from serve import inkling_dialect
+        level = inkling_dialect.normalize_effort(value)
+        return {"enable_thinking": False} if level == "none" else {"reasoning_effort": level}
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+
+
+#: Default thinking budget on /v1/messages (32,000 - 1); only this exact number marks a client default (#7133).
+CLIENT_DEFAULT_THINKING_BUDGET = 31999
 
 
 def budget_effort(tokens) -> dict:
@@ -667,11 +698,32 @@ def require_messages(messages: list) -> None:
         raise ValueError("messages must be a non-empty list: send at least one message")
 
 
+def _name_tool_results(messages: list[dict]) -> None:
+    """Give each tool result the name of the function whose call it answers (#7051), while call ids are present.
+    Only Inkling's template reads message.name on tool turns; other families stay untouched."""
+    if _FAMILY != "inkling2":
+        return
+    for i, m in enumerate(messages):
+        if m["role"] != "tool" or m.get("name"):
+            continue
+        j = i
+        while j and messages[j - 1]["role"] == "tool":
+            j -= 1
+        prev = messages[j - 1] if j else {}
+        if prev.get("role") != "assistant" or not m.get("_call_id"):
+            continue
+        named = [(c.get("function") or {}).get("name") for c in prev.get("tool_calls") or []
+                 if c.get("_call_id") == m["_call_id"]]
+        if len(named) == 1 and isinstance(named[0], str) and named[0]:
+            m["name"] = named[0]
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """The template pairs tool results with the calls by position, so a run of results the client returned in another
     order is put back in the order of the calls while their ids are still there (upstream 11237f831, #3395).  Only a
     complete, unambiguous run is reordered: the calls' and the results' ids non-empty unique strings, the same set.
     Anything else keeps the order received.  The ids are private to this conversion and never reach the template."""
+    _name_tool_results(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -1070,6 +1122,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     bt = thinking.get("budget_tokens") if isinstance(thinking, dict) and thinking.get("type") != "disabled" else None
     if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0 and req.get("reasoning_budget_tokens") is None:
         req["reasoning_budget_tokens"] = bt
+        if bt == CLIENT_DEFAULT_THINKING_BUDGET:
+            req["xestrata_default_thinking_budget"] = True     # #7133: client's default, capped at Inkling's level
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs["enable_thinking"] = False
     elif effort:

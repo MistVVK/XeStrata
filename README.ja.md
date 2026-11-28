@@ -17,7 +17,7 @@ GPU は Intel Arc、AMD Radeon（RDNA2 以降）、NVIDIA から 1 枚以上、O
 `xestrata --setup` を 1 回実行すると、モデル、ブラウザの画面、API がそろいます。
 Ubuntu 26.04 と Fedora 44・45 には deb と rpm のパッケージ、Windows には 7z があり、Podman でも動きます。
 自由ソフトウェアで、Intel と AMD の GPU なら自由ソフトウェアだけでもビルドして動かせます。
-上流の [Strata](https://github.com/Niko1221/Strata) 0.2.20 までの変更を取り込んでいます（記録コミット `369a0151217a`）。
+上流の [Strata](https://github.com/Niko1221/Strata) 0.2.23 までの変更を取り込んでいます。
 
 > **目次:** [All in One](#all-in-one) · [XeStrata とは](#xestrata-とは) · [必要なもの](#必要なもの) ·
 > [モデルの選び方](#モデルの選び方) · [モデルの一覧](docs/MODELS.ja.md) ·
@@ -356,7 +356,7 @@ GPL 第 7 条の追加の許可、取り込む変更の条件、報告の仕方�
 - **速さの測り方**: `xestrata --bench`、upstream 追従の計測、リリースの表は [docs/BENCH.ja.md](docs/BENCH.ja.md) にあります。
 - **守ること**: 機器に依存しないこと、リント（`tools/lint/run.sh`）、試験、ライセンスの表示は [AGENTS.md](AGENTS.md) にあります。
   プルリクエストには、ビルドした方式と動かした GPU・CPU を書き、確かめていないことには `unverified` と付けてください。
-- **upstream の取り込み**: Strata 0.2.20 までの変更を移しています（記録コミット `369a0151217a`）。
+- **upstream の取り込み**: Strata 0.2.23 までの変更を移しています。
   速くするための経路は、B70・RTX 4070・RX 9060 XT で測って速くなったものを移します
   （[docs/XE.ja.md](docs/XE.ja.md#strata-0220-の取り込み)）。
 - **README と docs**: 日本語版（README.ja.md、docs/*.ja.md）を先に書き、英語版はその訳です。

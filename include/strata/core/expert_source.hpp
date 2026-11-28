@@ -156,6 +156,10 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
                                   const std::vector<std::vector<std::pair<int32_t, int32_t>>>& regions,
                                   std::string& err);
 
+/// #7089 (PR #7091): how much of the stages' lend regions (percent, 0..100, default 100) the RAM budget reserves
+/// before filling the coldest tail of the complement.  `env` is XESTRATA_SPLIT_LEND_RESERVE.
+int split_lend_reserve_percent(const char* env, std::string* why = nullptr);
+
 /// The sentence appended to a "not enough RAM" start failure: how much of the RAM is file cache (Cached + Buffers of
 /// `meminfo_text`, a /proc/meminfo text, mapped pages included) and what to do about it; "" when under 1 GiB of cache
 /// (nothing to say).  upstream 8c80a3ba.

@@ -16,8 +16,7 @@ It uses one or more Intel Arc, AMD Radeon (RDNA2 or later) or NVIDIA GPUs, on Li
 One run of `xestrata --setup` gives you the models, the browser app and the API.
 Ubuntu 26.04 and Fedora 44 and 45 have deb and rpm packages, Windows a 7z, and it runs in Podman as well.
 It is free software, and on an Intel or AMD GPU it also builds and runs with free software only.
-The changes of upstream [Strata](https://github.com/Niko1221/Strata) up to 0.2.20 are carried over
-(record commit `369a0151217a`).
+The changes of upstream [Strata](https://github.com/Niko1221/Strata) up to 0.2.23 are carried over.
 
 > **Contents:** [All in One](#all-in-one) · [About XeStrata](#about-xestrata) · [What you need](#what-you-need) ·
 > [Choosing a model](#choosing-a-model) · [The models in full](docs/MODELS.md) ·
@@ -381,7 +380,7 @@ number, the licenses, the additional permission under GPL section 7, what goes i
 - **Rules:** [AGENTS.md](AGENTS.md) covers hardware independence, the lints (`tools/lint/run.sh`), the tests and
   the license notices. A pull request says which modes it was built in and on which GPUs and CPUs it ran,
   and marks what was not checked `unverified`.
-- **Upstream integration:** the changes of Strata up to 0.2.20 are carried over (record commit `369a0151217a`).
+- **Upstream integration:** the changes of Strata up to 0.2.23 are carried over.
   Of the paths meant to be faster, those measured faster on the B70, the RTX 4070 or the RX 9060 XT are carried
   ([docs/XE.md](docs/XE.md#integration-through-strata-0220)).
 - **The README and docs:** the Japanese ones (README.ja.md, docs/*.ja.md) are written first, and the English ones
