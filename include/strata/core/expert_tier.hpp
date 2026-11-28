@@ -19,9 +19,11 @@
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,7 @@ namespace strata::core {
 struct TierSwap {
     float gain;
     int32_t layer, in, out;
+    bool by_lru = false;   ///< Candidate 7 (LeCaR): true when recency ranked the victim colder than frequency
 };
 
 /// The adaptive tier's rule.  In each layer the missing experts routed at least twice since the last round (their
@@ -472,6 +475,174 @@ bool resident_stage_swaps(FileExpertSource& src, const std::vector<int32_t>& hos
     }
     swaps.swap(kept);
     return true;
+}
+
+/// Candidate 7 (LeCaR adaptive eviction): opt-in via XESTRATA_EXPERT_EVICT=lecar (default "lfu" until live model A/B
+/// confirms gain across the three makers' GPUs).
+inline bool expert_evict_lecar() {
+    static const bool on = [] {
+        const char* v = strata::env_get("EXPERT_EVICT");
+        return v != nullptr && std::strcmp(v, "lecar") == 0;
+    }();
+    return on;
+}
+
+/// Per-layer LeCaR (Learning Cache Replacement) adaptive mixer between recency (LRU) and decayed frequency (LFU).
+/// Keeps bounded ghost histories for recently evicted experts and updates (w_lru, w_lfu) via multiplicative weights
+/// on ghost hits, while keeping victim selection 100% deterministic for reproducible decode output.
+struct LecarState {
+    struct Ghost {
+        int32_t expert = -1;
+        uint64_t evicted_step = 0;
+    };
+    struct Layer {
+        float w_lru = 0.5f;   ///< weight on recency in [0.05, 0.95]; w_lfu = 1 - w_lru
+        std::deque<Ghost> ghost_lru;
+        std::deque<Ghost> ghost_lfu;
+    };
+
+    int64_t n_layers = 0;
+    int64_t n_expert = 0;
+    size_t ghost_cap = 32;
+    float learning_rate = 0.45f;
+    float discount = 0.99f;
+    std::vector<uint64_t> last_step;
+    std::vector<Layer> layers;
+
+    void init(int64_t nl, int64_t ne, size_t cap = 32) {
+        n_layers = nl > 0 ? nl : 0;
+        n_expert = ne > 0 ? ne : 0;
+        ghost_cap = cap > 0 ? cap : 16;
+        last_step.assign((size_t) (n_layers * n_expert), 0);
+        layers.assign((size_t) n_layers, Layer{});
+    }
+
+    void observe_route(int64_t layer, int32_t expert, uint64_t step, bool resident) {
+        if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return;
+        last_step[(size_t) (layer * n_expert + expert)] = step;
+        if (resident) return;
+        Layer& L = layers[(size_t) layer];
+        auto pop_ghost = [&](std::deque<Ghost>& q, uint64_t& ev_step) -> bool {
+            for (auto it = q.begin(); it != q.end(); ++it) {
+                if (it->expert == expert) {
+                    ev_step = it->evicted_step;
+                    q.erase(it);
+                    return true;
+                }
+            }
+            return false;
+        };
+        uint64_t ev_step = 0;
+        if (pop_ghost(L.ghost_lru, ev_step)) {
+            const double age = step > ev_step ? (double) (step - ev_step) : 1.0;
+            const double reward = std::pow((double) discount, age);
+            const double wlru = (double) L.w_lru * std::exp(-(double) learning_rate * reward);
+            const double wlfu = 1.0 - (double) L.w_lru;
+            L.w_lru = std::clamp((float) (wlru / (wlru + wlfu)), 0.05f, 0.95f);
+        } else if (pop_ghost(L.ghost_lfu, ev_step)) {
+            const double age = step > ev_step ? (double) (step - ev_step) : 1.0;
+            const double reward = std::pow((double) discount, age);
+            const double wlru = (double) L.w_lru;
+            const double wlfu = (1.0 - (double) L.w_lru) * std::exp(-(double) learning_rate * reward);
+            L.w_lru = std::clamp((float) (wlru / (wlru + wlfu)), 0.05f, 0.95f);
+        }
+    }
+
+    void record_eviction(int64_t layer, int32_t expert, bool by_lru, uint64_t step) {
+        if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return;
+        Layer& L = layers[(size_t) layer];
+        auto erase_ex = [&](std::deque<Ghost>& q) {
+            q.erase(std::remove_if(q.begin(), q.end(), [&](const Ghost& g) { return g.expert == expert; }), q.end());
+        };
+        erase_ex(L.ghost_lru);
+        erase_ex(L.ghost_lfu);
+        std::deque<Ghost>& dst = by_lru ? L.ghost_lru : L.ghost_lfu;
+        dst.push_back({expert, step});
+        while (dst.size() > ghost_cap) dst.pop_front();
+    }
+};
+
+/// Deterministic LeCaR swap selector: pairs the hottest missing experts with the coldest resident victims ranked by
+/// `w_lru * recency_rank + (1 - w_lru) * freq_rank`.  Sets `TierSwap::by_lru` so the caller can feed `record_eviction`.
+template <class FreeSlots, class Skip>
+std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res, const LecarState& st, int64_t layers,
+                                         int64_t n_expert, float min_gain, FreeSlots free_slots, Skip skip) {
+    constexpr float kRouted = 2.0f;
+    std::vector<TierSwap> swaps;
+    std::vector<std::pair<float, int32_t>> cand;
+    struct Vict {
+        float score = 0.0f;
+        float usage = 0.0f;
+        uint64_t last = 0;
+        int32_t expert = -1;
+        bool by_lru = false;
+    };
+    std::vector<Vict> vict;
+    for (int64_t l = 0; l < layers; ++l) {
+        cand.clear();
+        vict.clear();
+        const float* u = usage + l * n_expert;
+        const int32_t* r = res + l * n_expert;
+        const uint64_t* ls = st.last_step.data() + l * n_expert;
+        const float w_lru = (l < (int64_t) st.layers.size()) ? st.layers[(size_t) l].w_lru : 0.5f;
+        const float w_lfu = 1.0f - w_lru;
+        std::vector<int32_t> res_ex;
+        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+            if (r[e] < 0) {
+                if (u[e] > 0.0f && !skip(l, e)) cand.emplace_back(u[e], e);
+            } else {
+                res_ex.push_back(e);
+            }
+        }
+        const size_t n_free = (size_t) free_slots(l);
+        if (cand.empty() || (res_ex.empty() && n_free == 0)) continue;
+
+        // Rank resident experts by recency (oldest = 0) and frequency (coldest = 0)
+        const size_t m = res_ex.size();
+        std::vector<size_t> by_rec(m), by_freq(m);
+        for (size_t i = 0; i < m; ++i) by_rec[i] = by_freq[i] = i;
+        std::sort(by_rec.begin(), by_rec.end(), [&](size_t a, size_t b) {
+            const int32_t ea = res_ex[a], eb = res_ex[b];
+            if (ls[ea] != ls[eb]) return ls[ea] < ls[eb];
+            return ea < eb;
+        });
+        std::sort(by_freq.begin(), by_freq.end(), [&](size_t a, size_t b) {
+            const int32_t ea = res_ex[a], eb = res_ex[b];
+            if (u[ea] != u[eb]) return u[ea] < u[eb];
+            return ea < eb;
+        });
+        std::vector<float> rec_rank(m, 0.0f), freq_rank(m, 0.0f);
+        const float denom = m > 1 ? (float) (m - 1) : 1.0f;
+        for (size_t i = 0; i < m; ++i) {
+            rec_rank[by_rec[i]] = (float) i / denom;
+            freq_rank[by_freq[i]] = (float) i / denom;
+        }
+        for (size_t i = 0; i < n_free; ++i) vict.push_back({-1.0f, -1.0f, 0, -1, false});
+        for (size_t i = 0; i < m; ++i) {
+            const int32_t e = res_ex[i];
+            const float sc = w_lru * rec_rank[i] + w_lfu * freq_rank[i];
+            vict.push_back({sc, u[e], ls[e], e, rec_rank[i] < freq_rank[i]});
+        }
+        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        size_t keep = 0;
+        while (keep < cand.size() && (keep < n_free || cand[keep].first >= kRouted)) ++keep;
+        cand.resize(keep);
+        const size_t nc = std::min(cand.size(), vict.size());
+        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [](const Vict& a, const Vict& b) {
+            if (a.score != b.score) return a.score < b.score;
+            if (a.usage != b.usage) return a.usage < b.usage;
+            if (a.last != b.last) return a.last < b.last;
+            return a.expert < b.expert;
+        });
+        for (size_t i = 0; i < nc; ++i) {
+            const bool recency_override = vict[i].expert >= 0 && w_lru >= 0.6f && ls[cand[i].second] > vict[i].last;
+            if (!recency_override && cand[i].first < vict[i].usage + min_gain) continue;
+            const float gain = std::max(cand[i].first - vict[i].usage, 0.01f);
+            swaps.push_back({gain, (int32_t) l, cand[i].second, vict[i].expert, vict[i].by_lru});
+        }
+    }
+    std::sort(swaps.begin(), swaps.end(), [](const TierSwap& a, const TierSwap& b) { return a.gain > b.gain; });
+    return swaps;
 }
 
 }  // namespace strata::core
