@@ -33,8 +33,8 @@ public:
     void set_probe_shead(bool use) { weights_.set_probe_shead(use); }
     bool has_shead() const { return weights_.has_shead(); }
     bool uses_shead() const { return weights_.uses_shead(); }
-    // The caller first selects SHEAD. This runner uses eager launches, so draining the stream releases every
-    // reference to the full-head scratch; a future graph owner must destroy those graphs before this call.
+    // The caller first selects SHEAD. Destroys any captured full-head graph and drains the stream before freeing
+    // the full-head scratch.
     bool release_full_head(std::string& err);
     // These update only committed positions. q and scales receive the exact rows to put into the shared ring log.
     bool context(const float* taps, int rows, int64_t pos0, std::vector<int8_t>& q, std::vector<float>& scales,
@@ -78,7 +78,12 @@ public:
     bool epoch(int32_t value, std::string& err);
 
 private:
-    bool stage_positions(const int32_t* positions, int rows, std::string& err);
+    bool stage_positions(const int32_t* positions, int rows, int32_t* h_pos, float* h_rope, int32_t* d_pos,
+                         float* d_rope, std::string& err);
+    void destroy_graph(int idx);
+    void destroy_context_graphs();
+    void ensure_block_graph(int gi);
+    void ensure_context_graph(const float* taps, int rows);
     Bdraft2Weights weights_;
     DraftRingHistory history_;
     Bdraft2Weights::HeadMode mode_ = Bdraft2Weights::HeadMode::Auto;
@@ -91,11 +96,24 @@ private:
     int device_ = -1;
     uint64_t bytes_ = 0;
     std::vector<void*> allocations_;
+    std::vector<void*> host_allocs_;
     float* keys_[5] = {};
     float* values_[5] = {};
-    int32_t *positions_ = nullptr, *anchor_ = nullptr, *epoch_ = nullptr, *out_ = nullptr;
+    int32_t *positions_ = nullptr, *ctx_positions_ = nullptr, *anchor_ = nullptr, *epoch_ = nullptr, *out_ = nullptr;
     int64_t* tags_ = nullptr;
-    float *rope_ = nullptr, *anchor_embedding_ = nullptr, *mask_embedding_ = nullptr, *probabilities_ = nullptr;
+    float *rope_ = nullptr, *ctx_rope_ = nullptr, *anchor_embedding_ = nullptr, *mask_embedding_ = nullptr,
+          *probabilities_ = nullptr;
+    int32_t *h_pos_ = nullptr, *h_ctx_pos_ = nullptr, *h_anchor_ = nullptr, *h_epoch_ = nullptr, *h_out_ = nullptr;
+    float *h_rope_ = nullptr, *h_ctx_rope_ = nullptr, *h_emb_ = nullptr, *h_prob_ = nullptr, *h_log_scales_ = nullptr;
+    int8_t* h_log_q_ = nullptr;
+    int32_t last_epoch_ = -1;
+    gpu::Graph* block_graph_[2] = {};
+    bool block_warm_[2] = {};
+    bool block_graph_failed_[2] = {};
+    const float* ctx_graph_taps_ = nullptr;
+    gpu::Graph* context_graph_[8] = {};
+    bool ctx_warm_[8] = {};
+    bool ctx_graph_failed_[8] = {};
 };
 
 }  // namespace strata::core
