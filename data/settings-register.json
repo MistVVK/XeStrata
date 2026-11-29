@@ -100,12 +100,12 @@
   },
   "ATTN_FWD_FORM": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:667"
+    "src/kernels/xe/flash_attn.cpp:828"
    ]
   },
   "ATTN_MERGE_PREFETCH": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:827"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:893"
    ]
   },
   "ATTN_TRAIN_FWD": {
@@ -354,7 +354,7 @@
   },
   "DF2_ATTN_256": {
    "reads": [
-    "src/kernels/xe/dflash2.cpp:489"
+    "src/kernels/xe/dflash2.cpp:496"
    ]
   },
   "DF2_BLOCK_LOG": {
@@ -366,7 +366,7 @@
   "DF2_GEMM_PAIR16": {
    "reads": [
     "src/core/dflash2.cpp:688",
-    "src/kernels/xe/dflash2.cpp:653"
+    "src/kernels/xe/dflash2.cpp:660"
    ]
   },
   "DF2_LOG_MIB": {
@@ -735,7 +735,7 @@
   },
   "I8_ATTN_KITCHEN": {
    "reads": [
-    "src/kernels/xe/flash_attn_i8.cpp:1637"
+    "src/kernels/xe/flash_attn_i8.cpp:1655"
    ]
   },
   "I8_GEMM_ISA": {
@@ -1801,7 +1801,7 @@
   },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2755"
+    "src/kernels/xe/flash_attn.cpp:2951"
    ]
   },
   "PROMPT_ATTN_FLASH": {
@@ -1811,7 +1811,7 @@
   },
   "PROMPT_ATTN_IMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2702"
+    "src/kernels/xe/flash_attn.cpp:2898"
    ]
   },
   "PROMPT_ATTN_MMA": {
@@ -1828,22 +1828,22 @@
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2697"
+    "src/kernels/xe/flash_attn.cpp:2893"
    ]
   },
   "PROMPT_ATTN_Q4": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2737"
+    "src/kernels/xe/flash_attn.cpp:2933"
    ]
   },
   "PROMPT_ATTN_SELECT": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2856"
+    "src/kernels/xe/flash_attn.cpp:3052"
    ]
   },
   "PROMPT_ATTN_WMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2707"
+    "src/kernels/xe/flash_attn.cpp:2903"
    ]
   },
   "PROMPT_PROFILE": {
@@ -1881,17 +1881,17 @@
   },
   "QSA_MIN_CHUNK": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:633"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:699"
    ]
   },
   "QSA_NC": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:625"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:691"
    ]
   },
   "QSA_PERCELL": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:810"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:876"
    ]
   },
   "QSA_ROWS": {
@@ -1901,7 +1901,7 @@
   },
   "QSA_SPLIT": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:629"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:695"
    ]
   },
   "QUANT_GATHER": {
