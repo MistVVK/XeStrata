@@ -1169,6 +1169,15 @@ print(r.choices[0].message.content)
   Web のチャット設定では、最初は表示言語が日本語なら「日本語」、韓国語なら「韓国語」、中国語なら「中国語（簡体）」、それ以外なら「英語など（CJKV 以外）」が選ばれています。止める字の言語で書かせるときはオフにします。
   logit_bias を受け付けないエンジン（古いエンジン）と、`"parallel"` のバッチの枠（この守りは 1 度に 1 つの要求の分しか持ちません）では効かず、server のウィンドウにそう 1 行出します。
   `GET /props` の `script_guard` が指定のない要求に効く値を、`/metrics` の `script_guard`（Prometheus では `strata:script_guard_*_total`）が効かせた要求、書き直した字、通した字の数を示します。
+- **API 要求の大きなツール出力を圧縮する（BETA、任意）**: 要求の `"context_compress"` に `"lossless"` または `"tool"` を指定すると、プロンプトに組み込む前にツール結果の長いテキストを決定論的に圧縮します（既定はオフ）。
+  `"lossless"` は ANSI エスケープコードと `\r` の上書き進捗行の除去、連続空行と 4 回以上連続する同じ行の畳み込み、均一な JSON 配列の TSV 表形式化と JSON のコンパクト化を行います。
+  `"tool"` はそれに加えて、長いビルド・テストログ（先頭 25 行・末尾 35 行とエラー行の前後 3 行を残す）、大きな git diff、HTML（本文のテキスト抽出）、grep 出力（ファイル別にまとめる）、長文ツール出力を縮めます（12,000 文字以下でエラー表現や非ゼロの `exit N` で始まるエラー出力と、`Read` / `read_file` / `Edit` / `Write` / `patch` / `skill` / `board` 等のファイル読み書き・状態管理ツールは除外し、元の内容を保ちます）。
+  どの変換もメッセージの位置や直近ターン数に依らず、ツール結果ごとの内容とツール名だけで同じ結果を返すため、後続ターンで会話が再送されても先頭プレフィックスが変わらず、KV キャッシュ（`slot_cache` / `conversation_cache`）の再利用を保ちます。
+  本文に項目を足せないクライアントは、ヘッダー `X-XeStrata-Context-Compress: tool`（または `lossless` / `off`）で同じ指定ができます（本文の `context_compress` が優先します）。
+  指定のない要求には、Web のチャット設定の「他のアプリにも使う」、環境変数 `XESTRATA_CONTEXT_COMPRESS=tool`、`xestrata-<model>.json` の `"context_compress": "tool"`、全モデル共通の設定（`settings.json`）の `"context_compress"` の順に効きます。設定ファイルの 2 つは Web の Settings でも変えられます。どれもなければオフで、要求の `"context_compress": "off"` でその要求だけ切れます。
+  setup は、対話で動かした最初の 1 回と `--setup` のときに使うかを尋ねて `settings.json` に書き、F# ランチャーの起動設定にも同じ選択を出します（`--context-compress off|lossless|tool` で尋ねずに決められます）。勧める答えは `off`（使わない）です。
+  XeStrata の計測（`xestrata --setup --bench`、`tools/` の計測の道具、リリースと upstream の追従の比べ）は、どの要求にも `"context_compress": "off"` を付けるので、この設定に左右されません。
+  `GET /props` の `context_compress` が指定のない要求に効く値を、`/metrics` の `context_compress`（Prometheus では `strata:context_compress_*_total`）が検査した要求数、圧縮が効いた要求数、削った文字数、fail-open で元に戻したエラー数を示します。
 - **1 つのトークンを繰り返す返答は打ち切ります**: 返答が同じトークンを 256 回続けたら、server はそこで `finish_reason` を `"length"` にして終え、ウィンドウにそう表示します。
   ループに入ったモデルや、1 つのトークンを出し続ける壊れた状態のためです（upstream の #606 では `!` が 36,689 個続きました）。
   `xestrata-<model>.json` の `"repeat_stop_tokens": N` で回数を決め、`0` で止めません（本当に同じトークンを何度も求める要求のため）。

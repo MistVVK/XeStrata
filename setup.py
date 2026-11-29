@@ -7808,6 +7808,22 @@ def script_guard_setup(a) -> None:
        " (every model; the server reads it when it starts)")
 
 
+def context_compress_setup(a) -> None:
+    """Opt-in BETA tool-output compression (serve/context_compress.py) for every model, by --context-compress or
+    the question, written to settings.json (context_compress); a model's config, the web page and a request's own
+    "context_compress" go over it.  Asked interactively the first time or with --setup; default is off."""
+    settings = load_settings()
+    want = a.context_compress
+    busy = a.update or a.bench or a.bench_verbose or a.bench_original_compat is not None or a.calibrate
+    if want is None and not busy and not a.yes and not JSON_OUT and sys.stdin.isatty() and \
+            ("context_compress" not in settings or a.setup):
+        want = ask_option("context-compress", False)
+    if want is None:
+        return
+    save_settings({**load_settings(), "context_compress": want})
+    ok(f"context compression (BETA): {want} (every model; the server reads it when it starts)")
+
+
 # the search APIs setup offers: name -> (who, the settings' key, the launcher's variable, the terms)
 WEB_SEARCH_APIS = {
     OV.SEARCH_DEEPSEEK: ("DeepSeek", "deepseek_api_key", "XESTRATA_DEEPSEEK_API_KEY", "billed by DeepSeek per search"),
@@ -10403,6 +10419,19 @@ OPTIONS = [
                      [OV.GUARD_LANGS[4], "Chinese (Traditional): no kana, Hangul or Japanese-only characters"],
                      [OV.GUARD_OFF, "Off: answers as the model writes them"]],
             default=OV.GUARD_OFF, keep=True, question="Keep other languages' characters out?"),
+    _option("context-compress", "Compress large tool outputs in API requests (BETA), for every model",
+            "opt-in BETA tool-output compression (serve/context_compress.py): off = requests as the client sends "
+            "them (recommended), lossless = strip ANSI codes, collapse repeated lines and compact JSON, "
+            "tool = lossless plus smart trimming of large logs, diffs and long tool outputs (file read/edit tools "
+            "stay untouched). Deterministic per tool result so KV-cache prefixes stay reusable. The web page and a "
+            "request's own \"context_compress\" go over it. Without it setup asks the first time, and with --setup",
+            place="start",
+            choices=[[OV.COMPRESS_OFF, "Off: requests as the client sends them (recommended)"],
+                     [OV.COMPRESS_MODES[0], "Lossless (BETA): strip ANSI codes, collapse repeated lines, compact JSON"],
+                     [OV.COMPRESS_MODES[1],
+                      "Tool outputs (BETA): lossless plus smart trimming of large logs, diffs and long tool outputs "
+                      "(file read/edit tools untouched)"]],
+            default=OV.COMPRESS_OFF, keep=True, question="Compress large tool outputs in API requests (BETA)?"),
     _option("ple-io", "Qwen3.8-Flash-Next's n-gram table",
             "how the engine reads Qwen3.8-Flash-Next's n-gram table, kept for the model: ram = the whole table in RAM "
             "(faster new prompts, ~29 GB more RAM), direct = read from the SSD as needed, auto = setup chooses by the "
@@ -10486,6 +10515,11 @@ def option_default(name: str):
         if settings.get("script_guard") in modes:
             return settings["script_guard"]
         return OV.GUARD_OFF          # off until the user chooses a language
+    if name == "context-compress":
+        modes = [v for v, _ in OPTION[name]["choices"]]
+        if settings.get("context_compress") in modes:
+            return settings["context_compress"]
+        return OV.COMPRESS_OFF       # opt-in BETA: off by default
     if name == "data-dir":
         return str(data_folder_path(None, settings))
     o = OPTION[name]
@@ -11150,6 +11184,7 @@ def main() -> int:
         move_checkout_configs()
         web_search_setup(a)
         script_guard_setup(a)
+        context_compress_setup(a)
     have = installed_configs()
     if a.update:                                       # #475: update.sh - never starts the model
         return update_install(have)

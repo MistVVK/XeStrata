@@ -3347,6 +3347,28 @@
    "keep": true
   },
   {
+   "name": "context-compress",
+   "label": "Compress large tool outputs in API requests (BETA), for every model",
+   "kind": "choice",
+   "place": "start",
+   "choices": [
+    [
+     "off",
+     "Off: requests as the client sends them (recommended)"
+    ],
+    [
+     "lossless",
+     "Lossless (BETA): strip ANSI codes, collapse repeated lines, compact JSON"
+    ],
+    [
+     "tool",
+     "Tool outputs (BETA): lossless plus smart trimming of large logs, diffs and long tool outputs (file read/edit tools untouched)"
+    ]
+   ],
+   "default": "off",
+   "keep": true
+  },
+  {
    "name": "ple-io",
    "label": "Qwen3.8-Flash-Next's n-gram table",
    "kind": "choice",

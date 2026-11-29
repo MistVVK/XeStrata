@@ -200,7 +200,7 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
     """One streamed chat request -> {first, total, text, usage, timings, err}.  `first` is the seconds to the first
     non-empty content or reasoning piece (keep-alive pings and empty deltas ignored)."""
     body = {"model": "xestrata", "stream": True, "max_tokens": max_tokens, "temperature": 0, "messages": messages,
-            "script_guard": "off"}  # never the script guard in a measurement
+            "script_guard": "off", "context_compress": "off"}  # never the guards/compression in a measurement
     if tools:
         body["tools"] = tools
     if not think:

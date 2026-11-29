@@ -94,6 +94,7 @@ from serve import release_check  # noqa: E402
 from serve import loop_guard  # noqa: E402
 from serve import debuglog  # noqa: E402
 from serve import script_guard  # noqa: E402
+from serve import context_compress  # noqa: E402
 from serve.structured import (StructuredOutputError, answer_grammar, checked_calls, constrained_tools,  # noqa: E402
                               call_names_grammar, extract_json, prepare_format, strict_schemas, tool_grammar,
                               validated_json)
@@ -4996,6 +4997,9 @@ class Service:
         self.script_guard: dict | str | None = None
         self.script_guard_counts = {"requests": 0, "rewinds": 0, "passed": 0}
         self.script_guard_unsupported = False            # said once: this engine takes no logit_bias
+        # context compression (serve/context_compress.py, BETA): opt-in deterministic tool-output compression
+        self.context_compress: dict | str | None = None
+        self.context_compress_counts = {"requests": 0, "compressed": 0, "chars_saved": 0, "errors": 0}
         self.inkling = bool(getattr(template, "inkling", False))
         if self.inkling and engine is not None:
             setattr(engine, "inkling_engine", True)
@@ -6010,6 +6014,8 @@ class Service:
                 "requests_kept": len(rows), "totals": totals, "hardware": tel["now"],
                 "loop_guard": dict(self.loop_guard_counts, on=bool(self.loop_guard)),
                 "script_guard": dict(self.script_guard_counts, default=script_guard_name(self.script_guard)),
+                "context_compress": dict(self.context_compress_counts,
+                                         default=context_compress.name(self.context_compress)),
                 # the image tools' weights downloading (or failed): the page waits on them and asks again once done
                 "image_aux": image_aux.every(),
                 "hardware_static":
@@ -6268,7 +6274,28 @@ class Service:
         return self.tok.encode(force, parse_special=True) \
             if force and (kwargs.get("enable_thinking", True) is False or self.inkling) else []
 
-    def prompt_ids(self, messages, tools, kwargs, force=None, cancel=None, store=True, wake=False):
+    def _context_compress(self, messages, req, count_stats=True):
+        """Compress tool outputs for this request (serve/context_compress.py, BETA) according to request,
+        shared Chat settings, or server default."""
+        want = (req or {}).get("context_compress")
+        if want is None:
+            want = self.shared.get("context_compress")
+        if want is None:
+            want = self.context_compress
+        if not isinstance(want, dict):
+            return messages
+        out, st = context_compress.compress_messages(messages, want)
+        if count_stats:
+            with self.status_lock:
+                self.context_compress_counts["requests"] += 1
+                if st.get("error"):
+                    self.context_compress_counts["errors"] += 1
+                elif st["compressed"] > 0:
+                    self.context_compress_counts["compressed"] += 1
+                    self.context_compress_counts["chars_saved"] += st["chars_before"] - st["chars_after"]
+        return out
+
+    def prompt_ids(self, messages, tools, kwargs, force=None, cancel=None, store=True, wake=False, req=None):
         """The prompt the engine reads for these messages, as prepare() and Anthropic's count_tokens make it -> (the
         messages as read: files expanded, tool pictures resolved; the prompt's ids, each picture's marker expanded to
         its image tokens and the forced call's opening (forced_ids) at the end; the rendered text's ids; each
@@ -6278,6 +6305,7 @@ class Service:
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         messages = self.expand_files(messages, cancel)
+        messages = self._context_compress(messages, req, count_stats=store)
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -6375,7 +6403,7 @@ class Service:
             raise EngineClosing("the server is stopping; retry against another instance")
         self.embeddings.path = None
         self.embeddings.keys = None
-        messages, ids, encoded_ids, encoded = self.prompt_ids(messages, tools, kwargs, force, cancel)
+        messages, ids, encoded_ids, encoded = self.prompt_ids(messages, tools, kwargs, force, cancel, req=req)
         images = encoded
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -7806,8 +7834,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             whole = {t["name"]: t for t in more}
             tools = [whole.pop(t["name"], t) if isinstance(t, dict) else t for t in tools or []] + list(whole.values())
             mcp_names.update(t["name"] for t in more)
+        mcp_req = ({"context_compress": sampling["context_compress"]}
+                   if isinstance(sampling, dict) and sampling.get("context_compress") is not None else None)
         try:
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, req=mcp_req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
@@ -9942,6 +9972,11 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/messages/count_tokens"):
+                    # context compression (BETA) for clients that cannot add a body field; body wins
+                    cc_header = self.headers.get("X-XeStrata-Context-Compress")
+                    if cc_header and isinstance(req, dict) and req.get("context_compress") is None:
+                        req["context_compress"] = context_compress.parse(cc_header, "X-XeStrata-Context-Compress")
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     # the script guard for a client that cannot add a field to the body; the body's own field wins
                     sg_header = self.headers.get("X-XeStrata-Script-Guard")
@@ -10835,7 +10870,10 @@ def make_handler(svc: Service):
                      "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded(),
                      # XeStrata's: the script guard of a request that names none (serve/script_guard.py)
-                     "script_guard": script_guard_name(svc.shared.get("script_guard") or svc.script_guard)}
+                     "script_guard": script_guard_name(svc.shared.get("script_guard") or svc.script_guard),
+                     "context_compress": context_compress.name(
+                         svc.shared.get("context_compress")
+                         if svc.shared.get("context_compress") is not None else svc.context_compress)}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
@@ -11958,7 +11996,7 @@ def make_handler(svc: Service):
             # the prompt /v1/messages would read: a document's text and pages, each picture's image tokens (encoded
             # here, in the FIFO's turn, unless the cache has it; an encoder an idle unload stopped is loaded back, as
             # the request would) and a forced call's opening
-            _, ids, _, _ = svc.prompt_ids(messages, tools, kw, force, cancel, store=False, wake=True)
+            _, ids, _, _ = svc.prompt_ids(messages, tools, kw, force, cancel, store=False, wake=True, req=req)
             self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
@@ -12521,7 +12559,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
 
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection", "script_guard")
+               "experimental_speed_projection", "script_guard", "context_compress")
 
 
 def script_guard_name(value) -> str:
@@ -12567,6 +12605,8 @@ def clean_shared_defaults(d) -> dict:
                 raise ValueError("experimental_speed_projection: true or false")
         elif key == "script_guard":
             value = script_guard.parse(value)
+        elif key == "context_compress":
+            value = context_compress.parse(value)
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p") else value
@@ -12775,6 +12815,8 @@ def check_request_sampling(req) -> None:
             raise ValueError("loop_guard: true or false")
     if (req or {}).get("script_guard") is not None:  # the script guard for this request (serve/script_guard.py)
         req["script_guard"] = script_guard.parse(req["script_guard"])
+    if (req or {}).get("context_compress") is not None:
+        req["context_compress"] = context_compress.parse(req["context_compress"])
 
 
 def start_replicas(cfg: dict, groups: list[list[str]], exe: str, effort_end: list[str], lazy: bool):
@@ -13617,6 +13659,15 @@ def _main() -> int:
     if isinstance(svc.script_guard, dict):
         print(f"[xestrata] script guard: {script_guard_name(svc.script_guard)} for every request that names none "
               "(a request's \"script_guard\": \"off\" turns it off for that request)", flush=True)
+    try:                                                # context compression (context_compress.py, BETA)
+        svc.context_compress = context_compress.setting(
+            {"context_compress": runconfig.effective(cfg, user_settings, "context_compress")}, os.environ)
+    except ValueError as e:
+        raise SystemExit(f"[xestrata] {e}") from None
+    if isinstance(svc.context_compress, dict):
+        print(f"[xestrata] context compress (BETA): {context_compress.name(svc.context_compress)} for every "
+              "request that names none (a request's \"context_compress\": \"off\" turns it off for that request)",
+              flush=True)
     try:                                                # the debug chat log (debuglog.py): model over settings
         on = a.debug_chat_log or runconfig.check(
             "debug_chat_log", runconfig.effective(cfg, user_settings, "debug_chat_log"), cfg)
