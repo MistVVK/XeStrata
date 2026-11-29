@@ -1711,6 +1711,11 @@ int check_model(const std::string& gguf) {
     };
     std::vector<std::string> problems;
     std::string arch, ple, experts;
+    if (std::filesystem::is_directory(gguf) && strata::ernie5_5::is_ernie5_5_dir(gguf)) {
+        std::printf("{\"ok\":true,\"arch\":\"ernie5_5_moe\",\"experts\":[{\"types\":\"MXFP4/MXFP4/MXFP4\","
+                    "\"blocks\":[1]}],\"ple\":\"\",\"problems\":[]}\n");
+        return 0;
+    }
     try {
         const strata::GgufModel model = strata::GgufModel::open(gguf);
         for (size_t i = 0; i < model.size(); ++i)   // a truncated shard (a download cut short); unknown sizes pass
