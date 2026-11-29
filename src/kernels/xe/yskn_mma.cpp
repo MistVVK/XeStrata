@@ -3,20 +3,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
 // src/kernels/xe/yskn_mma.cpp - the decode's .yskn product on the int8 matrix units (yskn_mma.hpp,
 // strata/kernels/yskn.hpp), written anew in SYCL from YASAKANI's lnord.cu and a8_prologue.cuh as the DP4a form
-// (src/kernels/xe/yskn.cpp) is, on the matrix parts the engine already shares: joint_matrix's int8 tiles (NVIDIA's
-// tensor cores, the shape from the device's report as mma_gemm.cpp takes it), Intel's XMX (the VNNI-packed B of
-// iq_mmq's intel_body), RDNA3's and RDNA4's int8 WMMA (amd_wmma.hpp, the layouts iq_mmq's and attn_parts.hpp write
-// out).  The same integer sums as the DP4a form, the same bits: a work-group decodes its 64 output rows' codes through
-// the int8 table into local memory, the matrix units take the exact int32 dot of each 512-group, and the group's
-// fixed-point scale (yskn_sum.hpp) adds it in int64 - the form changes the multiply, not the sums.
-//
-// A work-group: 64 output rows (WN) by all the window's rows (up to kYsknMmaRows = 16, zero past the last), the
-// columns divided among n_workers as the DP4a form's (a work-group a (row tile, worker) pair, its int64 partial sums
-// to part[worker][row][output]).  K advances a unit (256 values) at a time, two a 512-group: lanes 0..63 decode the
-// first half of each row's unit and lanes 64..127 the second half (coalesced 64-row 16-byte loads; for even K in
-// {4, 6, 8, 10}, each lane reads only its K/2 chunks and receives the single carry word via local memory, halving DRAM
-// traffic and registers).  C aliases B in local memory after the group finishes reading B, keeping total SLM under
-// 32 KiB so 64 KiB-SLM GPUs run two work-groups per compute unit.
+// (src/kernels/xe/yskn.cpp) is, on the matrix parts the engine already shares: RDNA3's and RDNA4's int8 WMMA
+// (amd_wmma.hpp), Intel's XMX (the VNNI-packed B of iq_mmq's intel_reg_body), and joint_matrix's 16x16x16 int8 tiles
+// (NVIDIA's tensor cores, shape from the device's report).  The same integer sums as the DP4a form, the same bits:
+// each sub-group runs independently over its 512-groups with ZERO work-group barriers inside the K-loop (only one
+// barrier after loading the 8 KiB int8 table and 64 B row factors into SLM):
+// - AMD WMMA (8.1 KiB SLM): register-direct decode via two sub-group XOR shuffles, zero B/A/C SLM staging.
+// - Intel XMX (12.1 KiB Xe2 / 16.1 KiB Xe-HPG): per-sub-group 32-col VNNI micro-tile, skips rows 8..15 when T <= 8.
+// - joint_matrix 16x16x16 (12.1 KiB SLM): per-warp 16x32 micro-tiles with aliased C tile (4x SM occupancy vs 30 KiB).
 #include "yskn_mma.hpp"
 
 #include "amd_wmma.hpp"
@@ -62,24 +56,19 @@ using u32x4 = uint32_t __attribute__((ext_vector_type(4)));   // one 16-byte acc
 
 constexpr int kGroup = 512;
 constexpr int kStates = 4096;
-constexpr int WN = 64;                 // output rows a work-group (the device order's rows are a multiple of 64)
-constexpr int LANES = 128;             // the work-group's work-items
-constexpr int KH = 256;                // K a half: one unit
-constexpr int LDA = KH + 16;           // the activations' local row stride (16-byte multiples, rows apart in the banks)
-constexpr int LDB_MAX = KH + 16;       // widest column-major B stride (JmOps: 16-byte; WmOps: KH + 8 = 264, zero conflict)
-constexpr int ACC_N = kYsknMmaRows * WN / LANES;   // a lane's int64 accumulators (8)
+constexpr int WN = 64;             // output rows a work-group (the device order's rows are a multiple of 64)
+constexpr int LANES_32 = 128;      // 4 sub-groups of 32 lanes (AMD WMMA, NVIDIA/joint_matrix 16x16x16)
+constexpr int LANES_IS = 64;       // 64 / IN sub-groups of IN lanes (Intel XMX: 4x16 Xe2, 8x8 Xe-HPG)
+constexpr int KH = 256;            // K a half: one unit
 constexpr int up128(int b) { return (b + 127) / 128 * 128; }
-// local memory (< 32 KiB): int8 table, activations (16 rows), 16 row factors (avoids 16 VGPRs/lane), 64 carry words
-// for half-unit decode, and weights B; the int32 tiles C (4 KiB) alias B after both halves of a 512-group finish.
+
+// Shared SLM layout per work-group: int8 codebook (8 KiB), row factors (64 B), optional per-sub-group scratch.
 constexpr int LUT_OFF = 0;
-constexpr int A_OFF = up128(LUT_OFF + kStates * 2);
-constexpr int FAC_OFF = up128(A_OFF + kYsknMmaRows * LDA);
-constexpr int PREV_OFF = up128(FAC_OFF + kYsknMmaRows * 4);
-constexpr int B_OFF = up128(PREV_OFF + WN * 4);
-constexpr int C_OFF = B_OFF;
-constexpr int LOCAL = up128(B_OFF + WN * LDB_MAX);
-static_assert(kYsknMmaRows * WN * 4 <= WN * LDB_MAX, "C tile must fit inside aliased B buffer");
-static_assert(LOCAL <= 32768, "yskn_mma local memory must stay within 32 KiB for 2-WG/CU occupancy");
+constexpr int FAC_OFF = up128(LUT_OFF + kStates * 2);
+constexpr int SG_OFF = up128(FAC_OFF + kYsknMmaRows * 4);
+constexpr int LOCAL_WM = SG_OFF;                         // 8,320 B (register-direct WMMA: zero B/A/C SLM)
+constexpr int LOCAL_JM = SG_OFF + 4 * 1024;              // 12,416 B (4 warps x 1 KiB aliased al+bl / cp)
+template<int IN> constexpr int LOCAL_IS = SG_OFF + (WN / IN) * 1024;   // 12,416 B (Xe2) / 16,512 B (Xe-HPG)
 
 template<typename T>
 inline auto local_as(sycl::multi_ptr<uint8_t, sycl::access::address_space::local_space, sycl::access::decorated::no> p) {
@@ -101,22 +90,12 @@ struct Fields {
     sycl::local_accessor<uint8_t, 1> lm;
 };
 
-// The shared skeleton: the table and the rows' factors, then each 512-group's two halves (the codes decoded and the
-// activations copied into local memory, the matrix units multiplying), the tiles out through local memory and the
-// int64 tail.  Ops: the form's tiles (zero, half, store), its VNNI saying how the decoded weights are laid out
-template<class Ops, int K>
-inline void gemv_body(sycl::nd_item<1> it, const Fields& f, Ops& ops) {
+// Shared prologue: load the 8 KiB int8 table and compute the T fixed-point row factors once per work-group.
+template<int LANES>
+inline void load_lut_fac(sycl::nd_item<1> it, const Fields& f,
+                         sycl::multi_ptr<uint16_t, sycl::access::address_space::local_space, sycl::access::decorated::no> lut,
+                         sycl::multi_ptr<float, sycl::access::address_space::local_space, sycl::access::decorated::no> fac) {
     const int lid = (int) it.get_local_id(0);
-    const auto sg = it.get_sub_group();
-    const int gid = (int) it.get_group(0), tile = gid / f.nw, wk = gid % f.nw, r0 = tile * WN;
-    const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
-    auto lut = local_as<uint16_t>(base + LUT_OFF);
-    auto al = local_as<int8_t>(base + A_OFF);
-    auto fac = local_as<float>(base + FAC_OFF);
-    auto prev = local_as<uint32_t>(base + PREV_OFF);
-    auto bl = local_as<int8_t>(base + B_OFF);
-    [[maybe_unused]] auto bw = local_as<uint32_t>(base + B_OFF);   // the VNNI layout's words (the XMX form only)
-    auto cp = local_as<int32_t>(base + C_OFF);
     for (int i = lid; i < kStates; i += LANES) lut[i] = f.lut8[i];
     const int G = f.cols / kGroup;
     if (lid < kYsknMmaRows) {
@@ -125,104 +104,320 @@ inline void gemv_body(sycl::nd_item<1> it, const Fields& f, Ops& ops) {
             for (int g = 0; g < G; ++g) m = sycl::fmax(m, f.alpha[lid * G + g]);
         fac[lid] = ys::fixed_factor(m);
     }
-    int64_t acc[ACC_N] = {};
-    const int gpw = G / f.nw;
-    const int half = lid / WN, n = lid % WN, r = r0 + n;
-    constexpr int kLdb = Ops::LDB;
-    for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
-        ops.zero(sg);
-        for (int h = 0; h < 2; ++h) {
-            sycl::group_barrier(it.get_group());   // the last half's tiles / previous cp are read, the table & fac loaded
-            // the unit's codes: lanes 0..63 decode the first half (j=0..31) and lanes 64..127 the second (j=32..63)
-            // so each sub-group reads consecutive rows from device_order.  Compile-time half branches keep every
-            // bit-stream word index constant in registers (zero dynamic array indexing / lower VGPRs for 2x occupancy);
-            // K=4 and K=8 stream one 16-byte chunk at a time (5 word registers instead of 9..17).
-            const int s = 2 * g + h;
-            auto store_w = [&](int j, uint32_t wv) {
-                if constexpr (Ops::VNNI) bw[(size_t) j * WN + n] = wv;   // [K / 4][output]
-                else *reinterpret_cast<uint32_t*>(bl.get() + (size_t) n * kLdb + 4 * j) = wv;   // [output][K]
-            };
-            if constexpr (K == 4 || K == 8) {
-                constexpr int CH = K / 2;
-                constexpr int J_PER_C = 32 / CH;   // 16 for K=4, 8 for K=8
-                u32x4 first_v = *reinterpret_cast<const u32x4*>(
-                    f.words + (((size_t) s * K + (size_t) (half * CH)) * f.rows + r) * 4);
-                // Pass word 2K-1 (last word of half 0) to half 1 via prev[n] before half 1 decodes chunk 0.
-                u32x4 carry_v = first_v;
-                if constexpr (CH > 1) {
-                    if (half == 0)
-                        carry_v = *reinterpret_cast<const u32x4*>(
-                            f.words + (((size_t) s * K + (size_t) (CH - 1)) * f.rows + r) * 4);
-                }
-                if (half == 0) prev[n] = carry_v[3];
-                sycl::group_barrier(it.get_group());
-                uint32_t pword = half != 0 ? prev[n] : 0u;
-                if (half == 0) {
+    sycl::group_barrier(it.get_group());
+}
+
+// ---------------------------------------------------------------- AMD RDNA3 / RDNA4 register-direct WMMA (8.1 KiB SLM)
+template<int K>
+struct KernelWm {
+    static constexpr int kLanes = LANES_32;
+    static constexpr int kLocal = LOCAL_WM;
+    Fields f;
+    [[sycl::reqd_work_group_size(LANES_32), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<1> it) const {
+#if YSKN_MMA_WMMA
+        const auto sg = it.get_sub_group();
+        const int sgid = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        const int gid = (int) it.get_group(0), tile = gid / f.nw, wk = gid % f.nw;
+        const int lo = lane & 15, hi = lane >> 4;
+        const int r = tile * WN + sgid * 16 + lo;
+        const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
+        auto lut = local_as<uint16_t>(base + LUT_OFF);
+        auto fac = local_as<float>(base + FAC_OFF);
+        load_lut_fac<LANES_32>(it, f, lut, fac);
+
+        const int G = f.cols / kGroup, gpw = G / f.nw;
+        int64_t acc[8] = {};
+        using s8f = xe::wmma::s8f;
+        auto pair_w = [&](uint32_t s0, uint32_t s1) -> uint32_t {
+            return (uint32_t) lut[s0] | ((uint32_t) lut[s1] << 16);
+        };
+        auto mma_step = [&](int kbase, int p, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, xe::wmma::iv8& ci) {
+#if defined(__GFX12__)
+            const uint32_t s0 = sycl::permute_group_by_xor(sg, hi == 0 ? w2 : w0, 16);
+            const uint32_t s1 = sycl::permute_group_by_xor(sg, hi == 0 ? w3 : w1, 16);
+            const s8f b0 = hi == 0 ? s8f{(int) w0, (int) w1} : s8f{(int) s0, (int) s1};
+            const s8f b1 = hi == 0 ? s8f{(int) s0, (int) s1} : s8f{(int) w2, (int) w3};
+            const s8f a0 = lo < f.T ? *reinterpret_cast<const s8f*>(f.xq + (size_t) lo * f.cols + kbase + 16 * p + hi * 8)
+                                    : s8f{0, 0};
+            ci = xe::wmma::mad_s8(a0, b0, ci);
+            const s8f a1 = lo < f.T ? *reinterpret_cast<const s8f*>(f.xq + (size_t) lo * f.cols + kbase + 128 + 16 * p + hi * 8)
+                                    : s8f{0, 0};
+            ci = xe::wmma::mad_s8(a1, b1, ci);
+#else
+            const uint32_t w0_p = sycl::permute_group_by_xor(sg, w0, 16);
+            const uint32_t w1_p = sycl::permute_group_by_xor(sg, w1, 16);
+            const uint32_t w2_p = sycl::permute_group_by_xor(sg, w2, 16);
+            const uint32_t w3_p = sycl::permute_group_by_xor(sg, w3, 16);
+            const s8f b0 = hi == 0 ? s8f{(int) w0, (int) w1, (int) w2, (int) w3}
+                                   : s8f{(int) w0_p, (int) w1_p, (int) w2_p, (int) w3_p};
+            const s8f b1 = hi != 0 ? s8f{(int) w0, (int) w1, (int) w2, (int) w3}
+                                   : s8f{(int) w0_p, (int) w1_p, (int) w2_p, (int) w3_p};
+            const s8f a0 = lo < f.T ? *reinterpret_cast<const s8f*>(f.xq + (size_t) lo * f.cols + kbase + 16 * p)
+                                    : s8f{0, 0, 0, 0};
+            ci = xe::wmma::mad_s8(a0, b0, ci);
+            const s8f a1 = lo < f.T ? *reinterpret_cast<const s8f*>(f.xq + (size_t) lo * f.cols + kbase + 128 + 16 * p)
+                                    : s8f{0, 0, 0, 0};
+            ci = xe::wmma::mad_s8(a1, b1, ci);
+#endif
+        };
+
+        for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
+            xe::wmma::iv8 ci{0, 0, 0, 0, 0, 0, 0, 0};
+            for (int h = 0; h < 2; ++h) {
+                const int s = 2 * g + h, kbase = g * kGroup + h * KH;
+                if constexpr (K % 2 == 0) {
+                    constexpr int CH = K / 2;
+                    uint32_t u[2 * K + 1];
 #pragma unroll
                     for (int c = 0; c < CH; ++c) {
-                        const u32x4 v = (c == 0) ? first_v
-                                      : (c == CH - 1) ? carry_v
-                                      : *reinterpret_cast<const u32x4*>(
-                                            f.words + (((size_t) s * K + (size_t) c) * f.rows + r) * 4);
-                        const uint32_t w5[5] = {pword, v[0], v[1], v[2], v[3]};
-                        pword = v[3];
+                        const u32x4 v = *reinterpret_cast<const u32x4*>(
+                            f.words + (((size_t) s * K + (size_t) (hi * CH + c)) * f.rows + r) * 4);
+                        u[1 + 4 * c] = v[0];
+                        u[1 + 4 * c + 1] = v[1];
+                        u[1 + 4 * c + 2] = v[2];
+                        u[1 + 4 * c + 3] = v[3];
+                    }
+                    const uint32_t carry = sycl::permute_group_by_xor(sg, u[2 * K], 16);
+                    u[0] = hi != 0 ? carry : 0u;
 #pragma unroll
-                        for (int dj = 0; dj < J_PER_C; ++dj) {
-                            const int j = c * J_PER_C + dj;
-                            const uint32_t wv = (uint32_t) lut[state_half<K>(w5, 2 * j, 4 * c)] |
-                                                ((uint32_t) lut[state_half<K>(w5, 2 * j + 1, 4 * c)] << 16);
-                            store_w(j, wv);
+                    for (int p = 0; p < 8; ++p) {
+                        uint32_t w0, w1, w2, w3;
+                        if (hi == 0) {
+                            w0 = pair_w(state_half<K>(u, 8 * p + 0, 0), state_half<K>(u, 8 * p + 1, 0));
+                            w1 = pair_w(state_half<K>(u, 8 * p + 2, 0), state_half<K>(u, 8 * p + 3, 0));
+                            w2 = pair_w(state_half<K>(u, 8 * p + 4, 0), state_half<K>(u, 8 * p + 5, 0));
+                            w3 = pair_w(state_half<K>(u, 8 * p + 6, 0), state_half<K>(u, 8 * p + 7, 0));
+                        } else {
+                            w0 = pair_w(state_half<K>(u, 64 + 8 * p + 0, 2 * K), state_half<K>(u, 64 + 8 * p + 1, 2 * K));
+                            w1 = pair_w(state_half<K>(u, 64 + 8 * p + 2, 2 * K), state_half<K>(u, 64 + 8 * p + 3, 2 * K));
+                            w2 = pair_w(state_half<K>(u, 64 + 8 * p + 4, 2 * K), state_half<K>(u, 64 + 8 * p + 5, 2 * K));
+                            w3 = pair_w(state_half<K>(u, 64 + 8 * p + 6, 2 * K), state_half<K>(u, 64 + 8 * p + 7, 2 * K));
                         }
+                        mma_step(kbase, p, w0, w1, w2, w3, ci);
                     }
                 } else {
+                    uint32_t u[4 * K];
+#pragma unroll
+                    for (int c = 0; c < K; ++c) {
+                        const u32x4 v = *reinterpret_cast<const u32x4*>(
+                            f.words + (((size_t) s * K + c) * f.rows + r) * 4);
+                        u[4 * c] = v[0];
+                        u[4 * c + 1] = v[1];
+                        u[4 * c + 2] = v[2];
+                        u[4 * c + 3] = v[3];
+                    }
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) {
+                        uint32_t w0, w1, w2, w3;
+                        if (hi == 0) {
+                            w0 = pair_w(state_of<K>(u, 8 * p + 0), state_of<K>(u, 8 * p + 1));
+                            w1 = pair_w(state_of<K>(u, 8 * p + 2), state_of<K>(u, 8 * p + 3));
+                            w2 = pair_w(state_of<K>(u, 8 * p + 4), state_of<K>(u, 8 * p + 5));
+                            w3 = pair_w(state_of<K>(u, 8 * p + 6), state_of<K>(u, 8 * p + 7));
+                        } else {
+                            w0 = pair_w(state_of<K>(u, 64 + 8 * p + 0), state_of<K>(u, 64 + 8 * p + 1));
+                            w1 = pair_w(state_of<K>(u, 64 + 8 * p + 2), state_of<K>(u, 64 + 8 * p + 3));
+                            w2 = pair_w(state_of<K>(u, 64 + 8 * p + 4), state_of<K>(u, 64 + 8 * p + 5));
+                            w3 = pair_w(state_of<K>(u, 64 + 8 * p + 6), state_of<K>(u, 64 + 8 * p + 7));
+                        }
+                        mma_step(kbase, p, w0, w1, w2, w3, ci);
+                    }
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = xe::wmma::row_of(hi, e);
+                if (t < f.T) acc[e] += ys::group_term(ci[e], ys::fixed_scale(f.alpha[t * G + g], fac[t]));
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int t = xe::wmma::row_of(hi, e);
+            if (t < f.T) f.part[((size_t) wk * f.T + t) * f.rows + r] = acc[e];
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
+// ---------------------------------------------------------------- joint_matrix 16x16x16 per-warp micro-SLM (12.1 KiB)
+template<int K>
+struct KernelJm {
+    static constexpr int kLanes = LANES_32;
+    static constexpr int kLocal = LOCAL_JM;
+    Fields f;
+    [[sycl::reqd_work_group_size(LANES_32), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<1> it) const {
+#if YSKN_MMA_JOINT
+        const auto sg = it.get_sub_group();
+        const int sgid = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        const int gid = (int) it.get_group(0), tile = gid / f.nw, wk = gid % f.nw;
+        const int lo = lane & 15, hi = lane >> 4;
+        const int r_sg = tile * WN + sgid * 16, r = r_sg + lo;
+        const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
+        auto lut = local_as<uint16_t>(base + LUT_OFF);
+        auto fac = local_as<float>(base + FAC_OFF);
+        auto sg_mem = base + SG_OFF + sgid * 1024;
+        auto al = local_as<int8_t>(sg_mem);             // 16 x 32 (512 B): two 16x16 tiles side by side
+        auto bl = local_as<int8_t>(sg_mem + 512);       // 16 x 32 (512 B): two 16x16 col-major tiles side by side
+        auto cp = local_as<int32_t>(sg_mem);            // 16 x 16 (1024 B): aliases al + bl after both halves finish
+        load_lut_fac<LANES_32>(it, f, lut, fac);
+
+        const int G = f.cols / kGroup, gpw = G / f.nw;
+        int64_t acc[8] = {};
+        auto pair_w = [&](uint32_t s0, uint32_t s1) -> uint32_t {
+            return (uint32_t) lut[s0] | ((uint32_t) lut[s1] << 16);
+        };
+        auto mma_step = [&](int kbase, int p, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+                            mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16>& ci) {
+            *reinterpret_cast<u32x4*>(bl.get() + (size_t) lo * 32 + hi * 16) = u32x4{w0, w1, w2, w3};
+            const u32x4 av = lo < f.T
+                ? *reinterpret_cast<const u32x4*>(f.xq + (size_t) lo * f.cols + kbase + hi * 128 + 16 * p)
+                : u32x4{0u, 0u, 0u, 0u};
+            *reinterpret_cast<u32x4*>(al.get() + (size_t) lo * 32 + hi * 16) = av;
+            sycl::group_barrier(sg);
+            mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 16, 16, mx::layout::row_major> a;
+            mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, 16, 16, mx::layout::col_major> b;
+            mx::joint_matrix_load(sg, a, al, 32);
+            mx::joint_matrix_load(sg, b, bl, 32);
+            mx::joint_matrix_mad(sg, ci, a, b, ci);
+            mx::joint_matrix_load(sg, a, al + 16, 32);
+            mx::joint_matrix_load(sg, b, bl + 16, 32);
+            mx::joint_matrix_mad(sg, ci, a, b, ci);
+            sycl::group_barrier(sg);
+        };
+
+        for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
+            mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16> ci;
+            mx::joint_matrix_fill(sg, ci, 0);
+            for (int h = 0; h < 2; ++h) {
+                const int s = 2 * g + h, kbase = g * kGroup + h * KH;
+                if constexpr (K % 2 == 0) {
+                    constexpr int CH = K / 2;
+                    uint32_t u[2 * K + 1];
 #pragma unroll
                     for (int c = 0; c < CH; ++c) {
-                        const u32x4 v = (c == 0) ? first_v
-                                      : *reinterpret_cast<const u32x4*>(
-                                            f.words + (((size_t) s * K + (size_t) (CH + c)) * f.rows + r) * 4);
-                        const uint32_t w5[5] = {pword, v[0], v[1], v[2], v[3]};
-                        pword = v[3];
-#pragma unroll
-                        for (int dj = 0; dj < J_PER_C; ++dj) {
-                            const int j = 32 + c * J_PER_C + dj;
-                            const uint32_t wv = (uint32_t) lut[state_half<K>(w5, 2 * j, 4 * (CH + c))] |
-                                                ((uint32_t) lut[state_half<K>(w5, 2 * j + 1, 4 * (CH + c))] << 16);
-                            store_w(j, wv);
-                        }
+                        const u32x4 v = *reinterpret_cast<const u32x4*>(
+                            f.words + (((size_t) s * K + (size_t) (hi * CH + c)) * f.rows + r) * 4);
+                        u[1 + 4 * c] = v[0];
+                        u[1 + 4 * c + 1] = v[1];
+                        u[1 + 4 * c + 2] = v[2];
+                        u[1 + 4 * c + 3] = v[3];
                     }
-                }
-            } else if constexpr (K % 2 == 0) {
-                constexpr int CH = K / 2;
-                uint32_t u[2 * K + 1];
+                    const uint32_t carry = sycl::permute_group_by_xor(sg, u[2 * K], 16);
+                    u[0] = hi != 0 ? carry : 0u;
 #pragma unroll
-                for (int c = 0; c < CH; ++c) {
-                    const u32x4 v = *reinterpret_cast<const u32x4*>(
-                        f.words + (((size_t) s * K + (size_t) (half * CH + c)) * f.rows + r) * 4);
-                    u[1 + 4 * c] = v[0];
-                    u[1 + 4 * c + 1] = v[1];
-                    u[1 + 4 * c + 2] = v[2];
-                    u[1 + 4 * c + 3] = v[3];
-                }
-                if (half == 0) prev[n] = u[2 * K];
-                sycl::group_barrier(it.get_group());
-                u[0] = half != 0 ? prev[n] : 0u;
-                if (half == 0) {
-#pragma unroll
-                    for (int jj = 0; jj < 32; ++jj) {
-                        const uint32_t wv = (uint32_t) lut[state_half<K>(u, 2 * jj, 0)] |
-                                            ((uint32_t) lut[state_half<K>(u, 2 * jj + 1, 0)] << 16);
-                        store_w(jj, wv);
+                    for (int p = 0; p < 8; ++p) {
+                        uint32_t w0, w1, w2, w3;
+                        if (hi == 0) {
+                            w0 = pair_w(state_half<K>(u, 8 * p + 0, 0), state_half<K>(u, 8 * p + 1, 0));
+                            w1 = pair_w(state_half<K>(u, 8 * p + 2, 0), state_half<K>(u, 8 * p + 3, 0));
+                            w2 = pair_w(state_half<K>(u, 8 * p + 4, 0), state_half<K>(u, 8 * p + 5, 0));
+                            w3 = pair_w(state_half<K>(u, 8 * p + 6, 0), state_half<K>(u, 8 * p + 7, 0));
+                        } else {
+                            w0 = pair_w(state_half<K>(u, 64 + 8 * p + 0, 2 * K), state_half<K>(u, 64 + 8 * p + 1, 2 * K));
+                            w1 = pair_w(state_half<K>(u, 64 + 8 * p + 2, 2 * K), state_half<K>(u, 64 + 8 * p + 3, 2 * K));
+                            w2 = pair_w(state_half<K>(u, 64 + 8 * p + 4, 2 * K), state_half<K>(u, 64 + 8 * p + 5, 2 * K));
+                            w3 = pair_w(state_half<K>(u, 64 + 8 * p + 6, 2 * K), state_half<K>(u, 64 + 8 * p + 7, 2 * K));
+                        }
+                        mma_step(kbase, p, w0, w1, w2, w3, ci);
                     }
                 } else {
+                    uint32_t u[4 * K];
 #pragma unroll
-                    for (int jj = 0; jj < 32; ++jj) {
-                        const int j = 32 + jj;
-                        const uint32_t wv = (uint32_t) lut[state_half<K>(u, 2 * j, 2 * K)] |
-                                            ((uint32_t) lut[state_half<K>(u, 2 * j + 1, 2 * K)] << 16);
-                        store_w(j, wv);
+                    for (int c = 0; c < K; ++c) {
+                        const u32x4 v = *reinterpret_cast<const u32x4*>(
+                            f.words + (((size_t) s * K + c) * f.rows + r) * 4);
+                        u[4 * c] = v[0];
+                        u[4 * c + 1] = v[1];
+                        u[4 * c + 2] = v[2];
+                        u[4 * c + 3] = v[3];
+                    }
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) {
+                        uint32_t w0, w1, w2, w3;
+                        if (hi == 0) {
+                            w0 = pair_w(state_of<K>(u, 8 * p + 0), state_of<K>(u, 8 * p + 1));
+                            w1 = pair_w(state_of<K>(u, 8 * p + 2), state_of<K>(u, 8 * p + 3));
+                            w2 = pair_w(state_of<K>(u, 8 * p + 4), state_of<K>(u, 8 * p + 5));
+                            w3 = pair_w(state_of<K>(u, 8 * p + 6), state_of<K>(u, 8 * p + 7));
+                        } else {
+                            w0 = pair_w(state_of<K>(u, 64 + 8 * p + 0), state_of<K>(u, 64 + 8 * p + 1));
+                            w1 = pair_w(state_of<K>(u, 64 + 8 * p + 2), state_of<K>(u, 64 + 8 * p + 3));
+                            w2 = pair_w(state_of<K>(u, 64 + 8 * p + 4), state_of<K>(u, 64 + 8 * p + 5));
+                            w3 = pair_w(state_of<K>(u, 64 + 8 * p + 6), state_of<K>(u, 64 + 8 * p + 7));
+                        }
+                        mma_step(kbase, p, w0, w1, w2, w3, ci);
                     }
                 }
-            } else {
+            }
+            mx::joint_matrix_store(sg, ci, cp, 16, mx::layout::row_major);
+            sycl::group_barrier(sg);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = lane + i * 32, t = idx >> 4;
+                if (t < f.T) acc[i] += ys::group_term(cp[idx], ys::fixed_scale(f.alpha[t * G + g], fac[t]));
+            }
+            sycl::group_barrier(sg);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = lane + i * 32, t = idx >> 4, nn = idx & 15;
+            if (t < f.T) f.part[((size_t) wk * f.T + t) * f.rows + r_sg + nn] = acc[i];
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
+// ---------------------------------------------------------------- Intel XMX per-sub-group VNNI micro-SLM (12.1 KiB)
+template<int IN, int K>
+struct KernelIs {
+    static constexpr int kLanes = LANES_IS;
+    static constexpr int kLocal = LOCAL_IS<IN>;
+    Fields f;
+    void operator()(sycl::nd_item<1> it) const {
+#if YSKN_MMA_INTEL
+        constexpr int IM = 8, IK = 32;
+        const auto sg = it.get_sub_group();
+        const int sgid = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        const int gid = (int) it.get_group(0), tile = gid / f.nw, wk = gid % f.nw;
+        const int r = tile * WN + sgid * IN + lane;
+        const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
+        auto lut = local_as<uint16_t>(base + LUT_OFF);
+        auto fac = local_as<float>(base + FAC_OFF);
+        auto sg_mem = base + SG_OFF + sgid * 1024;
+        auto bl = local_as<int8_t>(sg_mem);              // 32 x IN VNNI (512 B Xe2 / 256 B Xe-HPG)
+        auto bw = local_as<uint32_t>(sg_mem);
+        auto al0 = local_as<int8_t>(sg_mem + 512);       // 8 x 32 activations for rows 0..7 (256 B)
+        auto al1 = local_as<int8_t>(sg_mem + 768);       // 8 x 32 activations for rows 8..15 (256 B)
+        auto cp = local_as<int32_t>(sg_mem);             // 8 x IN accumulators (512 B Xe2 / 256 B Xe-HPG, aliases bl)
+        load_lut_fac<LANES_IS>(it, f, lut, fac);
+
+        const int G = f.cols / kGroup, gpw = G / f.nw;
+        const bool two_rt = f.T > IM;
+        int64_t acc0[IM] = {}, acc1[IM] = {};
+        auto load_a = [&](auto dst, int t0, int kbase, int p) {
+            constexpr int VECS = (IM * IK) / 16;   // 16 u32x4 vectors (256 B)
+#pragma unroll
+            for (int v = lane; v < VECS; v += IN) {
+                const int rr = v >> 1, cc = (v & 1) * 16, tr = t0 + rr;
+                const u32x4 val = tr < f.T
+                    ? *reinterpret_cast<const u32x4*>(f.xq + (size_t) tr * f.cols + kbase + p * IK + cc)
+                    : u32x4{0u, 0u, 0u, 0u};
+                *reinterpret_cast<u32x4*>(dst.get() + (size_t) rr * IK + cc) = val;
+            }
+        };
+
+        for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
+            mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci0, ci1;
+            mx::joint_matrix_fill(sg, ci0, 0);
+            if (two_rt) mx::joint_matrix_fill(sg, ci1, 0);
+            for (int h = 0; h < 2; ++h) {
+                const int s = 2 * g + h, kbase = g * kGroup + h * KH;
                 uint32_t u[4 * K];
 #pragma unroll
                 for (int c = 0; c < K; ++c) {
@@ -233,178 +428,59 @@ inline void gemv_body(sycl::nd_item<1> it, const Fields& f, Ops& ops) {
                     u[4 * c + 2] = v[2];
                     u[4 * c + 3] = v[3];
                 }
-                if (half == 0) {
 #pragma unroll
-                    for (int jj = 0; jj < 32; ++jj) {
-                        const uint32_t wv = (uint32_t) lut[state_of<K>(u, 2 * jj)] |
-                                            ((uint32_t) lut[state_of<K>(u, 2 * jj + 1)] << 16);
-                        store_w(jj, wv);
-                    }
-                } else {
+                for (int p = 0; p < 8; ++p) {
 #pragma unroll
-                    for (int jj = 0; jj < 32; ++jj) {
-                        const int j = 32 + jj;
-                        const uint32_t wv = (uint32_t) lut[state_of<K>(u, 2 * j)] |
-                                            ((uint32_t) lut[state_of<K>(u, 2 * j + 1)] << 16);
-                        store_w(j, wv);
+                    for (int dj = 0; dj < 8; ++dj) {
+                        const int j = 8 * p + dj;
+                        bw[(size_t) dj * IN + lane] = (uint32_t) lut[state_of<K>(u, 2 * j)] |
+                                                      ((uint32_t) lut[state_of<K>(u, 2 * j + 1)] << 16);
                     }
+                    load_a(al0, 0, kbase, p);
+                    if (two_rt) load_a(al1, IM, kbase, p);
+                    sycl::group_barrier(sg);
+                    mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> a;
+                    mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, IN, mx::layout::ext_intel_packed> b;
+                    mx::joint_matrix_load(sg, b, bl, IN * 4);
+                    mx::joint_matrix_load(sg, a, al0, IK);
+                    mx::joint_matrix_mad(sg, ci0, a, b, ci0);
+                    if (two_rt) {
+                        mx::joint_matrix_load(sg, a, al1, IK);
+                        mx::joint_matrix_mad(sg, ci1, a, b, ci1);
+                    }
+                    sycl::group_barrier(sg);
                 }
             }
-            // the activations: the window's rows, zero past the last (the matrix tiles' rows past T multiply zeros)
-            for (int v = lid; v < kYsknMmaRows * (KH / 16); v += LANES) {
-                const int rr = v / (KH / 16), c = v % (KH / 16) * 16;
-                u32x4 val = {0u, 0u, 0u, 0u};
-                if (rr < f.T)
-                    val = *reinterpret_cast<const u32x4*>(f.xq + (size_t) rr * f.cols + (size_t) g * kGroup + h * KH + c);
-                *reinterpret_cast<u32x4*>(al.get() + (size_t) rr * LDA + c) = val;
+            mx::joint_matrix_store(sg, ci0, cp, IN, mx::layout::row_major);
+            sycl::group_barrier(sg);
+#pragma unroll
+            for (int t = 0; t < IM; ++t)
+                if (t < f.T) acc0[t] += ys::group_term(cp[(size_t) t * IN + lane], ys::fixed_scale(f.alpha[t * G + g], fac[t]));
+            if (two_rt) {
+                sycl::group_barrier(sg);
+                mx::joint_matrix_store(sg, ci1, cp, IN, mx::layout::row_major);
+                sycl::group_barrier(sg);
+#pragma unroll
+                for (int t = 0; t < IM; ++t)
+                    if (IM + t < f.T)
+                        acc1[t] += ys::group_term(cp[(size_t) t * IN + lane],
+                                                  ys::fixed_scale(f.alpha[(IM + t) * G + g], fac[IM + t]));
             }
-            sycl::group_barrier(it.get_group());
-            ops.half(sg, al, bl);
+            sycl::group_barrier(sg);
         }
-        sycl::group_barrier(it.get_group());   // C aliases B: wait until every sub-group finished reading B
-        ops.store(sg, cp);
-        sycl::group_barrier(it.get_group());
-        // the group's int32 dots scaled and added in int64 (yskn_sum.hpp, the DP4a form's own): a lane its (row,
-        // output) elements by index, the accumulator layouts out of it
-        for (int i = 0; i < ACC_N; ++i) {
-            const int idx = lid + i * LANES;
-            if (idx >= f.T * WN) break;
-            const int t = idx / WN, nn = idx % WN;
-            acc[i] += ys::group_term(cp[(size_t) t * WN + nn], ys::fixed_scale(f.alpha[t * G + g], fac[t]));
-        }
-    }
-    for (int i = 0; i < ACC_N; ++i) {
-        const int idx = lid + i * LANES;
-        if (idx >= f.T * WN) break;
-        const int t = idx / WN, nn = idx % WN;
-        f.part[((size_t) wk * f.T + t) * f.rows + r0 + nn] = acc[i];
-    }
-}
-
-// ---------------------------------------------------------------- the forms' tiles
-#if YSKN_MMA_INTEL
-// Intel's XMX: 8 x IN x 32 on IN lanes (IN 16 Xe2, 8 Xe-HPG), B VNNI-packed ([K / 4][output], a word 4 K values of one
-// output), the sub-group a 8 x IN tile of the 16 x WN (a row tile rt, a column tile ct).  The accumulator stores row by
-// row, so its layout is not read.
-template<int IN>
-struct IsOps {
-    [[maybe_unused]] static constexpr bool VNNI = true;
-    static constexpr int LDB = LDB_MAX;
-    static constexpr int IM = 8, IK = 32;
-    mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci;
-    int rt, ct;
-    explicit IsOps(int sgid) : rt(sgid / (WN / IN)), ct(sgid % (WN / IN)) {}
-    void zero(sycl::sub_group sg) { mx::joint_matrix_fill(sg, ci, 0); }
-    template<class P> void half(sycl::sub_group sg, P al, P bl) {
 #pragma unroll
-        for (int kk = 0; kk < KH; kk += IK) {
-            mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> a;
-            mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, IN, mx::layout::ext_intel_packed> b;
-            mx::joint_matrix_load(sg, a, al + (size_t) rt * IM * LDA + kk, LDA);
-            mx::joint_matrix_load(sg, b, bl + (size_t) (kk / 4) * WN * 4 + ct * IN * 4, WN * 4);
-            mx::joint_matrix_mad(sg, ci, a, b, ci);
-        }
-    }
-    void store(sycl::sub_group sg, sycl::multi_ptr<int32_t, sycl::access::address_space::local_space,
-                                                  sycl::access::decorated::no> cp) {
-        mx::joint_matrix_store(sg, ci, cp + (size_t) rt * IM * WN + ct * IN, WN, mx::layout::row_major);
-    }
-};
-#endif
-
-#if YSKN_MMA_JOINT
-// joint_matrix's 16 x 16 x 16 on 32 lanes (NVIDIA's tensor cores from sm_72; a device reporting the shape): B
-// column-major ([output][K]), the sub-group a 16 x 16 tile (a column tile ct, all 16 rows)
-struct JmOps {
-    [[maybe_unused]] static constexpr bool VNNI = false;
-    static constexpr int LDB = LDB_MAX;
-    mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16> ci;
-    int ct;
-    explicit JmOps(int sgid) : ct(sgid) {}
-    void zero(sycl::sub_group sg) { mx::joint_matrix_fill(sg, ci, 0); }
-    template<class P> void half(sycl::sub_group sg, P al, P bl) {
+        for (int t = 0; t < IM; ++t)
+            if (t < f.T) f.part[((size_t) wk * f.T + t) * f.rows + r] = acc0[t];
+        if (two_rt) {
 #pragma unroll
-        for (int kk = 0; kk < KH; kk += 16) {
-            mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 16, 16, mx::layout::row_major> a;
-            mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, 16, 16, mx::layout::col_major> b;
-            mx::joint_matrix_load(sg, a, al + kk, LDA);
-            mx::joint_matrix_load(sg, b, bl + (size_t) ct * 16 * LDB + kk, LDB);
-            mx::joint_matrix_mad(sg, ci, a, b, ci);
+            for (int t = 0; t < IM; ++t)
+                if (IM + t < f.T) f.part[((size_t) wk * f.T + (IM + t)) * f.rows + r] = acc1[t];
         }
-    }
-    void store(sycl::sub_group sg, sycl::multi_ptr<int32_t, sycl::access::address_space::local_space,
-                                                  sycl::access::decorated::no> cp) {
-        mx::joint_matrix_store(sg, ci, cp + (size_t) ct * 16, WN, mx::layout::row_major);
-    }
-};
-#endif
-
-#if YSKN_MMA_WMMA
-// RDNA3's and RDNA4's int8 WMMA, 16 x 16 x 16 on 32 lanes (amd_wmma.hpp): lane l row l % 16 of A, column l % 16 of B
-// and of the accumulator, its rows row_of(l / 16, e); the same tiles as JmOps in the instructions' own layouts
-struct WmOps {
-    [[maybe_unused]] static constexpr bool VNNI = false;
-    static constexpr int LDB = KH + (int) sizeof(xe::wmma::s8f);
-    xe::wmma::iv8 ci;
-    int ct, lo, hi;
-    WmOps(int sgid, int lane) : ct(sgid), lo(lane & 15), hi(lane >> 4) {}
-    void zero(sycl::sub_group) { ci = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0}; }
-    template<class P> void half(sycl::sub_group, P al, P bl) {
-        using frag = xe::wmma::s8f;
-        constexpr int KOFF = xe::wmma::KOFF;
-#pragma unroll
-        for (int kk = 0; kk < KH; kk += 16) {
-            const frag a = *reinterpret_cast<const frag*>(al.get() + (size_t) lo * LDA + kk + hi * KOFF);
-            const frag b = *reinterpret_cast<const frag*>(bl.get() + (size_t) (ct * 16 + lo) * LDB + kk + hi * KOFF);
-            ci = xe::wmma::mad_s8(a, b, ci);
-        }
-    }
-    void store(sycl::sub_group, sycl::multi_ptr<int32_t, sycl::access::address_space::local_space,
-                                              sycl::access::decorated::no> cp) {
-        for (int e = 0; e < 8; ++e) cp[(size_t) xe::wmma::row_of(hi, e) * WN + ct * 16 + lo] = ci[e];
-    }
-};
-#endif
-
-// ---------------------------------------------------------------- the kernels (a form and the codes' K)
-template<int IN, int K>
-struct KernelIs {
-    Fields f;
-    void operator()(sycl::nd_item<1> it) const {
-#if YSKN_MMA_INTEL
-        IsOps<IN> ops((int) it.get_sub_group().get_group_linear_id());
-        gemv_body<IsOps<IN>, K>(it, f, ops);
 #else
         (void) it;
 #endif
     }
     auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(IN)>}; }
-};
-template<int K>
-struct KernelJm {
-    Fields f;
-    [[sycl::reqd_work_group_size(LANES), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
-    void operator()(sycl::nd_item<1> it) const {
-#if YSKN_MMA_JOINT
-        JmOps ops((int) it.get_sub_group().get_group_linear_id());
-        gemv_body<JmOps, K>(it, f, ops);
-#else
-        (void) it;
-#endif
-    }
-};
-template<int K>
-struct KernelWm {
-    Fields f;
-    [[sycl::reqd_work_group_size(LANES), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
-    void operator()(sycl::nd_item<1> it) const {
-#if YSKN_MMA_WMMA
-        WmOps ops((int) it.get_sub_group().get_group_linear_id(), (int) it.get_sub_group().get_local_linear_id());
-        gemv_body<WmOps, K>(it, f, ops);
-#else
-        (void) it;
-#endif
-    }
 };
 
 template<int K> using KernelIs16 = KernelIs<16, K>;
@@ -415,11 +491,11 @@ sycl::queue& queue_for(void* stream) { return core::Runtime::get().stream(stream
 template<class KT>
 sycl::event launch(sycl::queue& q, const Fields& f) {
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>((size_t) LOCAL), h);
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>((size_t) KT::kLocal), h);
         Fields ff = f;
         ff.lm = lm;
         const size_t groups = (size_t) (f.rows / WN) * f.nw;
-        h.parallel_for(sycl::nd_range<1>(groups * LANES, LANES), KT{ff});
+        h.parallel_for(sycl::nd_range<1>(groups * (size_t) KT::kLanes, (size_t) KT::kLanes), KT{ff});
     });
 }
 
@@ -487,15 +563,21 @@ int yskn_mma_shape(sycl::queue& q) {
     return per_device.get(q.get_device(), [&q] {
         if (no_xmx()) return 0;
         const sycl::device d = q.get_device();
-        if (d.get_info<sycl::info::device::local_mem_size>() < (size_t) LOCAL ||
-            d.get_info<sycl::info::device::max_work_group_size>() < (size_t) LANES)
-            return 0;
-        if (xe::amd_wmma(d)) return builds<KernelWm<6>>(q) ? 3 : 0;   // RDNA3's and RDNA4's int8 WMMA
+        const size_t lmem = d.get_info<sycl::info::device::local_mem_size>();
+        const size_t wgm = d.get_info<sycl::info::device::max_work_group_size>();
+        if (xe::amd_wmma(d))
+            return lmem >= (size_t) LOCAL_WM && wgm >= (size_t) LANES_32 && builds<KernelWm<6>>(q) ? 3 : 0;
         const auto combos = matrix_combinations(d);
         // Intel's XMX (the fast shapes there), then the 16 x 16 x 16 a device reports (NVIDIA's tensor cores)
-        if (xe::has_sub_group(d, 16) && reported(combos, 8, 16, 32) && builds<KernelIs16<6>>(q)) return 1;
-        if (xe::has_sub_group(d, 8) && reported(combos, 8, 8, 32) && builds<KernelIs8<6>>(q)) return 2;
-        if (xe::has_sub_group(d, 32) && reported(combos, 16, 16, 16) && builds<KernelJm<6>>(q)) return 3;
+        if (lmem >= (size_t) LOCAL_IS<16> && wgm >= (size_t) LANES_IS && xe::has_sub_group(d, 16) &&
+            reported(combos, 8, 16, 32) && builds<KernelIs16<6>>(q))
+            return 1;
+        if (lmem >= (size_t) LOCAL_IS<8> && wgm >= (size_t) LANES_IS && xe::has_sub_group(d, 8) &&
+            reported(combos, 8, 8, 32) && builds<KernelIs8<6>>(q))
+            return 2;
+        if (lmem >= (size_t) LOCAL_JM && wgm >= (size_t) LANES_32 && xe::has_sub_group(d, 32) &&
+            reported(combos, 16, 16, 16) && builds<KernelJm<6>>(q))
+            return 3;
         return 0;
     });
 }
