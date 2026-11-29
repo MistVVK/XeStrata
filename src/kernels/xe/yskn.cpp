@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -125,8 +124,9 @@ sycl::event gemv_by_t(sycl::queue& q, const YsknDev& w, const int8_t* xq, const 
 
 // High-bandwidth SLM-LUT + coalesced-tile FP16 dequantization for prefill::Gemm:
 // 128 lanes (half=0..1, n=0..63) per (64-row tile, unit s).  lut16 (16 KiB, L2-resident) is loaded into SLM as 4096
-// uint32 pairs; compile-time half and pass dispatch (std::integral_constant) keeps every bit-stream word in registers
-// with zero scratch spill and zero unroll warnings.  Total SLM: 25,088 B (< 25 KiB).
+// uint32 pairs; each lane reads its unit words once with coalesced 16-byte loads from device_order (half the chunks
+// for even K via state_half + 64-word carry in SLM), decodes 4 compact passes of 16 steps into a bank-conflict-free
+// 64x33 SLM tile (8.45 KiB), and writes coalesced 16-byte u32x4 stores along cols.  Total SLM: 25,088 B (< 25 KiB).
 constexpr size_t kDequantSlmBytes = kStates * 4 + kRowsWg * 33 * 4 + kRowsWg * 4;
 
 template<int K>
@@ -152,19 +152,6 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
                 const uint16_t h1 = f16_from_f32(f32_from_f16((uint16_t) (p >> 16)) * sc);
                 return (uint32_t) h0 | ((uint32_t) h1 << 16);
             };
-            auto store_pass = [&](int pass) {
-                sycl::group_barrier(it.get_group());
-                for (int i = 0; i < 2; ++i) {
-                    const int idx = lid + i * 128, rr = idx >> 2, cc = idx & 3;
-                    const size_t base = ((size_t) (r0 + rr) * cols + (size_t) s * 256) / 8 +
-                                        (size_t) pass * 4 + (size_t) cc;
-                    const int o0 = rr * 33 + cc * 4;
-                    out_u4[base] = u32x4{tile[o0], tile[o0 + 1], tile[o0 + 2], tile[o0 + 3]};
-                    const int o1 = o0 + 16;
-                    out_u4[base + 16] = u32x4{tile[o1], tile[o1 + 1], tile[o1 + 2], tile[o1 + 3]};
-                }
-                sycl::group_barrier(it.get_group());
-            };
             const int tbase = n * 33 + half * 16;
             if constexpr (K % 2 == 0) {
                 constexpr int CH = K / 2;
@@ -181,23 +168,24 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
                 if (half == 0) prev[n] = u[2 * K];
                 sycl::group_barrier(it.get_group());
                 u[0] = half != 0 ? prev[n] : 0u;
-                auto run_pass = [&](auto pass_ic) {
-                    constexpr int pass = pass_ic.value;
-                    if (half == 0) {
+                const int bw0 = half * (2 * K);
+                for (int pass = 0; pass < 4; ++pass) {
+                    const int jbase = half * 64 + pass * 16;
 #pragma unroll
-                        for (int jj = 0; jj < 16; ++jj)
-                            tile[tbase + jj] = pack(state_half<K>(u, pass * 16 + jj, 0));
-                    } else {
-#pragma unroll
-                        for (int jj = 0; jj < 16; ++jj)
-                            tile[tbase + jj] = pack(state_half<K>(u, 64 + pass * 16 + jj, 2 * K));
+                    for (int jj = 0; jj < 16; ++jj)
+                        tile[tbase + jj] = pack(state_half<K>(u, jbase + jj, bw0));
+                    sycl::group_barrier(it.get_group());
+                    for (int i = 0; i < 2; ++i) {
+                        const int idx = lid + i * 128, rr = idx >> 2, cc = idx & 3;
+                        const size_t base = ((size_t) (r0 + rr) * cols + (size_t) s * 256) / 8 +
+                                            (size_t) pass * 4 + (size_t) cc;
+                        const int o0 = rr * 33 + cc * 4;
+                        out_u4[base] = u32x4{tile[o0], tile[o0 + 1], tile[o0 + 2], tile[o0 + 3]};
+                        const int o1 = o0 + 16;
+                        out_u4[base + 16] = u32x4{tile[o1], tile[o1 + 1], tile[o1 + 2], tile[o1 + 3]};
                     }
-                    store_pass(pass);
-                };
-                run_pass(std::integral_constant<int, 0>{});
-                run_pass(std::integral_constant<int, 1>{});
-                run_pass(std::integral_constant<int, 2>{});
-                run_pass(std::integral_constant<int, 3>{});
+                    sycl::group_barrier(it.get_group());
+                }
             } else {
                 uint32_t u[4 * K];
 #pragma unroll
@@ -209,21 +197,22 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
                     u[4 * c + 3] = v[3];
                 }
                 sycl::group_barrier(it.get_group());
-                auto run_pass = [&](auto pass_ic) {
-                    constexpr int pass = pass_ic.value;
-                    if (half == 0) {
+                for (int pass = 0; pass < 4; ++pass) {
+                    const int jbase = half * 64 + pass * 16;
 #pragma unroll
-                        for (int jj = 0; jj < 16; ++jj) tile[tbase + jj] = pack(state_of<K>(u, pass * 16 + jj));
-                    } else {
-#pragma unroll
-                        for (int jj = 0; jj < 16; ++jj) tile[tbase + jj] = pack(state_of<K>(u, 64 + pass * 16 + jj));
+                    for (int jj = 0; jj < 16; ++jj) tile[tbase + jj] = pack(state_of<K>(u, jbase + jj));
+                    sycl::group_barrier(it.get_group());
+                    for (int i = 0; i < 2; ++i) {
+                        const int idx = lid + i * 128, rr = idx >> 2, cc = idx & 3;
+                        const size_t base = ((size_t) (r0 + rr) * cols + (size_t) s * 256) / 8 +
+                                            (size_t) pass * 4 + (size_t) cc;
+                        const int o0 = rr * 33 + cc * 4;
+                        out_u4[base] = u32x4{tile[o0], tile[o0 + 1], tile[o0 + 2], tile[o0 + 3]};
+                        const int o1 = o0 + 16;
+                        out_u4[base + 16] = u32x4{tile[o1], tile[o1 + 1], tile[o1 + 2], tile[o1 + 3]};
                     }
-                    store_pass(pass);
-                };
-                run_pass(std::integral_constant<int, 0>{});
-                run_pass(std::integral_constant<int, 1>{});
-                run_pass(std::integral_constant<int, 2>{});
-                run_pass(std::integral_constant<int, 3>{});
+                    sycl::group_barrier(it.get_group());
+                }
             }
         });
     });
