@@ -4505,6 +4505,8 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries
         env[str(k)] = str(v)
+    # Raise NVIDIA's 256 MiB PTX JIT cache limit to 4 GiB unless already set (matches src/core/device.cpp).
+    env.setdefault("CUDA_CACHE_MAXSIZE", "4294967296")
     if cfg.get("route_tail_skip_default") is not None:
         envvars.put_default(env, "ROUTE_TAIL_SKIP", str(cfg["route_tail_skip_default"]))
     args = cfg.get("args")
