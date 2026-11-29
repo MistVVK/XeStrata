@@ -968,6 +968,37 @@ void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, c
         }
     if (rotate) strata::kernels::fwht256_inplace_cuda(out, n * 24, stream);
 }
+
+// Temporary 1-layer VRAM staging buffer for Twindex prompt prefill: copies active pooled blocks from host USM once
+// per (chunk, layer) so native tiled GEMM selection runs at full VRAM speed with bit-exact prefill KV state.
+struct TwIdxStage {
+    float* p = nullptr;
+    int64_t blocks = 0;
+    bool tried = false;
+    strata::gpu::Stream s = nullptr;
+
+    ~TwIdxStage() {
+        if (p != nullptr) {
+            if (s != nullptr) strata::gpu::stream_sync(s);
+            strata::gpu::free(p);
+        }
+    }
+
+    const float* stage(const float* host_pooled, int64_t need_blocks, int64_t alloc_blocks, strata::gpu::Stream cs) {
+        if (need_blocks <= 0 || host_pooled == nullptr) return nullptr;
+        if (!tried) {
+            tried = true;
+            const int64_t cap = std::max(need_blocks, alloc_blocks);
+            if (cap > 0 && strata::gpu::alloc_device((void**) &p, (size_t) cap * 128 * sizeof(float))) {
+                blocks = cap;
+                s = cs;
+            }
+        }
+        if (p == nullptr || need_blocks > blocks) return nullptr;
+        if (!strata::gpu::copy_async(p, host_pooled, (size_t) need_blocks * 128 * sizeof(float), cs)) return nullptr;
+        return p;
+    }
+};
 }  // namespace
 
 // set_helper: a helper GPU's share of a small chunk's experts.  Per MoE layer this GPU gathers the rows of the tokens
@@ -2671,6 +2702,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const core::WatchedStream watched("the prompt path's compute stream", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    TwIdxStage tw_stage;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
     // XESTRATA_PREFILL_EQUAL: the chunks this prompt is read in (equal_step); m.T stays the buffers' size
@@ -3313,6 +3345,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         break;
                     }
                     pt.mark(kPfQsaSel, cs);
+                    const bool use_tw = st.twindex != nullptr && st.twindex_layer >= 0;
+                    const int64_t chunk_active = std::min<int64_t>(
+                        (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                         strata::kernels::kStepNBid)] + 1,
+                        m.max_blocks);
+                    const float* tw_pooled =
+                        use_tw ? tw_stage.stage(st.idx_pooled, chunk_active,
+                                                std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), m.cs)
+                               : nullptr;
+                    const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
@@ -3321,14 +3363,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                                 strata::kernels::kStepNBid)] + 1;
                         // the scores on tensor cores (3xTF32: FP32-level, not bitwise); the warp kernel where that form
                         // cannot run
-                        if (st.twindex != nullptr && st.twindex_layer >= 0) {
+                        if (use_tw && score_pooled == nullptr) {
                             st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                            m.cap, s, m.sel_ids + t0 * m.cap, m.cs, active);
                         } else {
-                            if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                            if (!strata::kernels::qsa_block_scores_tc(score_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                       steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                       m.cs, active))
-                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                                strata::kernels::qsa_block_scores(score_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                                   m.max_blocks, s, m.sel_scores, m.cs, active);
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + t0 * m.cap, m.cs);
@@ -5189,6 +5231,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     const core::WatchedStream watched("the prompt path's compute stream", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    TwIdxStage tw_stage;
     const auto t_start = Clock::now();
     const strata::gpu::Stream cs = m.cs;
     Impl::LmBufs& lb = m.lm;
@@ -5944,19 +5987,29 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                 st.twindex->compress_prompt_chunk(st.twindex_layer, p0, T, cs);
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
+                        const bool use_tw = st.twindex != nullptr && st.twindex_layer >= 0;
+                        const int64_t chunk_active = std::min<int64_t>(
+                            (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                             strata::kernels::kStepNBid)] + 1,
+                            m.max_blocks);
+                        const float* tw_pooled =
+                            use_tw ? tw_stage.stage(st.idx_pooled, chunk_active,
+                                                    std::min<int64_t>((pos0 + n) / 4 + 1, m.max_blocks), cs)
+                                   : nullptr;
+                        const float* score_pooled = use_tw ? tw_pooled : st.idx_pooled;
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
-                            if (st.twindex != nullptr && st.twindex_layer >= 0) {
+                            if (use_tw && score_pooled == nullptr) {
                                 st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                m.cap, s, m.sel_ids + q0 * m.cap, cs, active);
                             } else {
-                                if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                                if (!strata::kernels::qsa_block_scores_tc(score_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                           steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                           cs, active))
-                                    strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                    strata::kernels::qsa_block_scores(score_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                       m.max_blocks, s, m.sel_scores, cs, active);
                                 strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                                 m.sel_ids + q0 * m.cap, cs);

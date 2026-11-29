@@ -1287,6 +1287,28 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             }
             bool wait() { return !set || strata::gpu::event_sync(e); }
         } staged;
+        // Twindex keeps pooled indexer keys in host USM for VRAM savings; during prompt prefill (high query count)
+        // stage one layer's active blocks into a single temporary VRAM buffer so tiled GEMM selection runs at native
+        // prefill speed with bit-exact KV construction, falling back to twindex_->select only if VRAM is full.
+        struct TwStage {
+            float* p = nullptr;
+            int64_t blocks = 0;
+            strata::gpu::Stream s = nullptr;
+            ~TwStage() {
+                if (p != nullptr) {
+                    if (s != nullptr) strata::gpu::stream_sync(s);
+                    strata::gpu::free(p);
+                }
+            }
+        } tw_stage;
+        if (sparse_qsa_ && twindex_ && twindex_->ready()) {
+            const int64_t max_blk = opt_.max_cells / 4 + 1;
+            const int64_t need_blk = std::min<int64_t>((pos + c_last) / 4 + 1, max_blk);
+            if (need_blk > 0 && strata::gpu::alloc_device((void**) &tw_stage.p, (size_t) need_blk * 128 * sizeof(float))) {
+                tw_stage.blocks = need_blk;
+                tw_stage.s = cs;
+            }
+        }
         if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
@@ -1565,21 +1587,25 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                            opt_.max_cells, rope_of(b), cs, w.block_norm, true);
                         if (use_tw) twindex_->compress_prompt_chunk(qsa_ord_of_[(size_t) a], pa, T, cs, &tw_rp);
                         const int64_t blocks = opt_.max_cells / 4 + 1;
+                        const int64_t active_blk = std::min<int64_t>((pa + T) / 4 + 1, blocks);
+                        const bool staged_tw = use_tw && tw_stage.p != nullptr && active_blk <= tw_stage.blocks &&
+                                               strata::gpu::copy_async(tw_stage.p, ib.pooled,
+                                                                       (size_t) active_blk * 128 * sizeof(float), cs);
+                        const float* score_pooled = staged_tw ? tw_stage.p : ib.pooled;
                         const int64_t scratch = (int64_t) k::qsa_decode_attn_scratch_floats(2052, qs);
                         const int64_t per = std::max<int64_t>(1, std::min<int64_t>(64, opt_.max_t * attn_scratch_floats_ / scratch));
                         for (int64_t t = 0; t < T; t += per) {
                             const int64_t nq = std::min<int64_t>(per, T - t);
                             int32_t* steps = P.steps + t * k::kStepCount;
-                            if (use_tw) {
-                                const int64_t active = (pa + t + nq) / 4 + 1;
+                            if (use_tw && !staged_tw) {
                                 twindex_->select(qsa_ord_of_[(size_t) a], ib.dead, P.qsa_query + t * 512, steps, nq,
-                                                 2052, true, qs, P.qsa_ids, cs, active, &tw_rp);
+                                                 2052, true, qs, P.qsa_ids, cs, active_blk, &tw_rp);
                             } else {
                                 // the tiled FP32 scorer (the RX 9060 XT, a 32K prompt: 3% faster)
-                                if (!k::qsa_block_scores_tc(ib.pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks,
-                                                            qs, P.qsa_scores, cs, 0))
-                                    k::qsa_block_scores(ib.pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks, qs,
-                                                        P.qsa_scores, cs);
+                                if (!k::qsa_block_scores_tc(score_pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks,
+                                                            qs, P.qsa_scores, cs, active_blk))
+                                    k::qsa_block_scores(score_pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks, qs,
+                                                        P.qsa_scores, cs, active_blk);
                                 k::qsa_block_topk_with_current(P.qsa_scores, steps, nq, blocks, 2052, qs, P.qsa_ids, cs);
                             }
                             if (twindex_capture_enabled()) {
