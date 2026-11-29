@@ -22,10 +22,12 @@ void done(void* stream, const sycl::event& e, const char* what) {
 }
 
 constexpr int kTopWG = 256, kTopPer = 16, kTopChunk = kTopWG * kTopPer;   // topk_stage's work-group and chunk
+constexpr int kWideTile = 1024;                                         // topk_wide's SLM bitonic tile (k > 64)
 
 // One stage of topk: each work-group the k largest of its kTopChunk of the `n` values (their indices `ids_in[i]`, or
 // i without), into out_v / out_i at k a group.  Each work-item holds kTopPer of them; the group's reductions pick one
 // a turn, so no local memory and no barrier of its own.
+template <bool Stable>
 sycl::event topk_stage(sycl::queue& q, const float* v, const int32_t* ids_in, int64_t n, int k, float* out_v,
                        int32_t* out_i) {
     const int64_t groups = (n + kTopChunk - 1) / kTopChunk;
@@ -45,19 +47,38 @@ sycl::event topk_stage(sycl::queue& q, const float* v, const int32_t* ids_in, in
             float best = kNone;
             int slot = -1;
 #pragma unroll
-            for (int i = 0; i < kTopPer; ++i)
-                if (id[i] >= 0 && (slot < 0 || val[i] > best)) { best = val[i]; slot = i; }
+            for (int i = 0; i < kTopPer; ++i) {
+                if (id[i] < 0) continue;
+                if (slot < 0 || val[i] > best || (Stable && val[i] == best && id[i] < id[slot])) {
+                    best = val[i];
+                    slot = i;
+                }
+            }
             const float top = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
-            // the lowest work-item holding it gives it up, so one value leaves the chunk each turn
-            const int who = sycl::reduce_over_group(it.get_group(), slot >= 0 && best == top ? t : kTopWG,
-                                                    sycl::minimum<int>());
-            if (t == who) {
-                out_v[g * k + j] = top;
-                out_i[g * k + j] = id[slot];
-                id[slot] = -1;
-            } else if (who == kTopWG && t == 0) {   // fewer than k values in the chunk
-                out_v[g * k + j] = kNone;
-                out_i[g * k + j] = -1;
+            if constexpr (Stable) {
+                const int winner = sycl::reduce_over_group(it.get_group(),
+                                                           slot >= 0 && best == top ? id[slot] : INT32_MAX,
+                                                           sycl::minimum<int>());
+                if (slot >= 0 && id[slot] == winner) {
+                    out_v[g * k + j] = top;
+                    out_i[g * k + j] = winner;
+                    id[slot] = -1;
+                } else if (winner == INT32_MAX && t == 0) {
+                    out_v[g * k + j] = kNone;
+                    out_i[g * k + j] = -1;
+                }
+            } else {
+                // the lowest work-item holding it gives it up, so one value leaves the chunk each turn
+                const int who = sycl::reduce_over_group(it.get_group(), slot >= 0 && best == top ? t : kTopWG,
+                                                        sycl::minimum<int>());
+                if (t == who) {
+                    out_v[g * k + j] = top;
+                    out_i[g * k + j] = id[slot];
+                    id[slot] = -1;
+                } else if (who == kTopWG && t == 0) {   // fewer than k values in the chunk
+                    out_v[g * k + j] = kNone;
+                    out_i[g * k + j] = -1;
+                }
             }
         }
     });
@@ -102,6 +123,91 @@ sycl::event topk_stage_small(sycl::queue& q, const float* v, const int32_t* ids_
                 sycl::group_barrier(group);
             }
         });
+    });
+}
+
+// Wide selection (k > 64, e.g. SHEAD top-512): SLM bitonic sort of 1024-value tiles followed by parallel binary-search
+// merges.  Breaks ties by lower mapped ID (or index when map is null).
+sycl::event topk_wide(sycl::queue& q, const float* v, const int32_t* map, int64_t n, int k, int32_t* ids,
+                      float* values, void* scratch, int wg) {
+    const int chunks = (int) ((n - 1) / kWideTile + 1);
+    auto* src = static_cast<int32_t*>(scratch);
+    int32_t* dst = src + (size_t) chunks * (size_t) k;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> score(kWideTile, h);
+        sycl::local_accessor<int32_t, 1> index(kWideTile, h);
+        h.parallel_for(sycl::nd_range<1>((size_t) chunks * (size_t) wg, (size_t) wg), [=](sycl::nd_item<1> it) {
+            const int chunk = (int) it.get_group(0), t = (int) it.get_local_id(0);
+            const auto group = it.get_group();
+            for (int i = t; i < kWideTile; i += wg) {
+                const int64_t at = (int64_t) chunk * kWideTile + i;
+                index[i] = at < n ? (int32_t) at : INT32_MAX;
+                score[i] = at < n ? v[at] : -std::numeric_limits<float>::infinity();
+            }
+            sycl::group_barrier(group);
+            for (int span = 2; span <= kWideTile; span *= 2) {
+                for (int stride = span / 2; stride > 0; stride /= 2) {
+                    for (int i = t; i < kWideTile; i += wg) {
+                        const int j = i ^ stride;
+                        if (j <= i) continue;
+                        const int ii = index[i], jj = index[j];
+                        const int ki = ii == INT32_MAX ? INT32_MAX : (map ? map[ii] : ii);
+                        const int kj = jj == INT32_MAX ? INT32_MAX : (map ? map[jj] : jj);
+                        const bool j_better = score[j] > score[i] || (score[j] == score[i] && kj < ki);
+                        const bool i_better = score[i] > score[j] || (score[i] == score[j] && ki < kj);
+                        if (((i & span) == 0 && j_better) || ((i & span) != 0 && i_better)) {
+                            const float tmp = score[i];
+                            score[i] = score[j];
+                            score[j] = tmp;
+                            index[i] = jj;
+                            index[j] = ii;
+                        }
+                    }
+                    sycl::group_barrier(group);
+                }
+            }
+            for (int i = t; i < k; i += wg) src[(size_t) chunk * (size_t) k + (size_t) i] = index[i];
+        });
+    });
+    int lists = chunks;
+    while (lists > 1) {
+        const int next = (lists + 1) / 2;
+        const size_t work = (size_t) next * 2 * (size_t) k;
+        q.parallel_for(sycl::nd_range<1>(((work + (size_t) wg - 1) / (size_t) wg) * (size_t) wg, (size_t) wg),
+                       [=](sycl::nd_item<1> it) {
+                           const size_t j = it.get_global_id(0);
+                           if (j >= work) return;
+                           const int pair = (int) (j / (2 * (size_t) k)), item = (int) (j % (2 * (size_t) k));
+                           const int side = item / k, row = item % k, left = pair * 2, right = left + 1;
+                           int32_t* out = dst + (size_t) pair * (size_t) k;
+                           if (right >= lists) {
+                               if (side == 0) out[row] = src[(size_t) left * (size_t) k + (size_t) row];
+                               return;
+                           }
+                           const int ix = src[(size_t) (left + side) * (size_t) k + (size_t) row];
+                           if (ix == INT32_MAX) return;
+                           const float value = v[ix];
+                           const int id = map ? map[ix] : ix;
+                           const int32_t* other = src + (size_t) (left + 1 - side) * (size_t) k;
+                           int lo = 0, hi = k;
+                           while (lo < hi) {
+                               const int mid = (lo + hi) / 2, ox = other[mid];
+                               const float ov = ox == INT32_MAX ? -std::numeric_limits<float>::infinity() : v[ox];
+                               const int oid = ox == INT32_MAX ? INT32_MAX : (map ? map[ox] : ox);
+                               if (ov > value || (ov == value && oid < id)) lo = mid + 1;
+                               else hi = mid;
+                           }
+                           if (row + lo < k) out[row + lo] = ix;
+                       });
+        lists = next;
+        int32_t* swap = src;
+        src = dst;
+        dst = swap;
+    }
+    return q.parallel_for(sycl::range<1>((size_t) k), [=](sycl::id<1> p) {
+        const int ix = src[p[0]];
+        ids[p[0]] = ix == INT32_MAX ? -1 : (map ? map[ix] : ix);
+        if (values) values[p[0]] = ix == INT32_MAX ? -std::numeric_limits<float>::infinity() : v[ix];
     });
 }
 
@@ -184,13 +290,19 @@ void int2_gemv(const uint8_t* w, const float* x, float* y, int n_in, int64_t n_o
 }
 
 std::size_t topk_scratch_bytes(int64_t n, int k) {
-    // the first stage's candidates at most, twice (the stages go back and forth), values and indices
+    // the first stage's candidates at most, twice (the stages go back and forth), values and indices; or topk_wide's
+    // two index buffers for k > kTopKMax
     const int64_t c = ((n + kTopChunk - 1) / kTopChunk) * k;
-    return (std::size_t) (2 * c) * (sizeof(float) + sizeof(int32_t));
+    const std::size_t red = (std::size_t) (2 * c) * (sizeof(float) + sizeof(int32_t));
+    if (k <= kTopKMax) return red;
+    const int64_t wc = ((n + kWideTile - 1) / kWideTile) * k;
+    const std::size_t wide = (std::size_t) (2 * wc) * sizeof(int32_t);
+    return std::max(red, wide);
 }
 
-void topk(const float* v, int64_t n, int k, int32_t* ids, void* scratch, void* stream) {
-    if (k < 1 || k > kTopKMax || n < 1 || n > INT32_MAX)
+void topk_mapped(const float* v, const int32_t* id_map, int64_t n, int k, int32_t* ids, float* values,
+                 void* scratch, void* stream) {
+    if (k < 1 || k > kTopKSelectionMax || n < 1 || n > INT32_MAX)
         throw std::invalid_argument("topk: invalid k or input length");
     auto& q = Q(stream);
     const auto dev = q.get_device();
@@ -198,7 +310,13 @@ void topk(const float* v, int64_t n, int k, int32_t* ids, void* scratch, void* s
                                   dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
     int wg = 1;
     while ((size_t) wg * 2 <= limit && wg < kTopWG) wg *= 2;
-    if (wg < kTopWG && dev.get_info<sycl::info::device::local_mem_size>() < kTopChunk)
+    const size_t local = dev.get_info<sycl::info::device::local_mem_size>();
+    if (k > kTopKMax && n >= k && local >= kWideTile * (sizeof(float) + sizeof(int32_t))) {
+        const auto e = topk_wide(q, v, id_map, n, k, ids, values, scratch, wg);
+        done(stream, e, "topk");
+        return;
+    }
+    if (wg < kTopWG && local < kTopChunk)
         throw std::runtime_error("topk: the device cannot hold the selection flags");
     const int64_t cap = ((n + kTopChunk - 1) / kTopChunk) * k;   // topk_scratch_bytes' room for one side
     auto* fv = static_cast<float*>(scratch);
@@ -206,12 +324,13 @@ void topk(const float* v, int64_t n, int k, int32_t* ids, void* scratch, void* s
     float* bv[2] = {fv, fv + cap};
     int32_t* bi[2] = {fi, fi + cap};
     const float* in_v = v;
-    const int32_t* in_i = nullptr;
+    const int32_t* in_i = id_map;
     int side = 0;
     sycl::event e;
     while (true) {
         const int64_t groups = (n + kTopChunk - 1) / kTopChunk;
-        e = wg == kTopWG ? topk_stage(q, in_v, in_i, n, k, bv[side], bi[side])
+        e = wg == kTopWG ? (id_map != nullptr ? topk_stage<true>(q, in_v, in_i, n, k, bv[side], bi[side])
+                                              : topk_stage<false>(q, in_v, in_i, n, k, bv[side], bi[side]))
                          : topk_stage_small(q, in_v, in_i, n, k, bv[side], bi[side], wg);
         n = groups * k;
         in_v = bv[side];
@@ -220,7 +339,12 @@ void topk(const float* v, int64_t n, int k, int32_t* ids, void* scratch, void* s
         if (groups == 1) break;
     }
     e = q.memcpy(ids, in_i, (size_t) k * sizeof(int32_t));
+    if (values != nullptr) e = q.memcpy(values, in_v, (size_t) k * sizeof(float));
     done(stream, e, "topk");
+}
+
+void topk(const float* v, int64_t n, int k, int32_t* ids, void* scratch, void* stream) {
+    topk_mapped(v, nullptr, n, k, ids, nullptr, scratch, stream);
 }
 
 void int2_pad_from(const int32_t* pos, int32_t from, float* y, int64_t n, void* stream) {
