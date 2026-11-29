@@ -35,6 +35,8 @@ struct TwindexRopeArgs {
     float inv_freq[kTwindexRotPairs] = {};
     float inv_cyc_hi[kTwindexRotPairs] = {};  ///< inv_freq / (2*pi) high float32 part for fast exact range reduction
     float inv_cyc_lo[kTwindexRotPairs] = {};  ///< inv_freq / (2*pi) low float32 residual
+    float step_cos[kTwindexRotPairs] = {};    ///< cos(4 * inv_freq) for FMA RoPE recurrence over contiguous blocks
+    float step_sin[kTwindexRotPairs] = {};    ///< sin(4 * inv_freq) for FMA RoPE recurrence over contiguous blocks
     float mscale = 1.0f;
     int32_t pos_base = 0;
     bool bf16_table = false;

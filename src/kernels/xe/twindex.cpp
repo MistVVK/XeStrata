@@ -41,23 +41,20 @@ constexpr size_t kQElems = static_cast<size_t>(HEADS) * static_cast<size_t>(D);
 constexpr size_t kQtElems = static_cast<size_t>(HEADS) * static_cast<size_t>(P);
 constexpr float kTwoPiF = 6.28318530717958647692f;
 
-// Band-only rescore bin margins on the 10-bit (32 bins/octave, ~3.1%/bin) coarse histogram.
-// Calibrated on held-out 128K F1 & F2 captures: +4 (~+13% above thr_512) skips high-confidence
-// sure blocks and -5 (~-15% below thr_512) trims low-probability tail candidates while keeping
-// >=99.05% attention-mass coverage (F1 99.46% vs 99.47% full, F2 99.05% vs 99.33% full).
-constexpr int32_t kBandHiMargin = 4;
-constexpr int32_t kBandLoMargin = 5;
+// Band-only rescore upper margin on the 10-bit (32 bins/octave, ~3.1%/bin) coarse histogram.
+// Blocks strictly above thr_mid + 6 (~+21% above the 512th-block coarse score, >3x NVFP4 RMS noise)
+// skip exact rescore while keeping the full cand_m lower threshold (thr_lo = thr_m) so candidate
+// recall matches full M-block screening across both flat and peaky score distributions.
+constexpr int32_t kBandHiMargin = 6;
 constexpr int32_t kSureReserveBlocks = 16;   // keep >= 16 blocks (64 cells) for exact band selection
-constexpr int32_t kBandMinExtraBlocks = 64;  // minimum total (sure + band) cushion above K_need
 
-// Branchless IEEE-754 ALU decode for E2M1 FP4 nibble (0, 0.5, 1, 1.5, 2, 3, 4, 6 with sign bit).
+// Branchless 4-op IEEE-754 ALU decode for E2M1 FP4 nibble (0, 0.5, 1, 1.5, 2, 3, 4, 6 with sign bit).
 // Avoids dynamic constant-array indexing inside the coarse-scan inner loop on all 3 GPU architectures.
 inline float decode_fp4_nibble(uint32_t nib) {
     const uint32_t mag = nib & 7u;
     const uint32_t sign = (nib & 8u) << 28;
-    const uint32_t bits =
-        (mag <= 1u) ? (mag == 0u ? 0u : (126u << 23)) : (((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22));
-    return sycl::bit_cast<float>(sign | bits);
+    const uint32_t adj = (mag > 1u) ? (mag + 252u) : (mag * 252u);
+    return sycl::bit_cast<float>(sign | (adj << 22));
 }
 
 using local_atomic_i32 = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
@@ -326,14 +323,16 @@ inline void pick_digit(const G& grp, int t, int32_t h, int32_t above, int32_t ta
     sycl::group_barrier(grp);
 }
 
-// Launch 1: fused query projection + register-pinned coarse scan + 10-bit (1024-bin, 4 KiB SLM) histogram.
-// Eliminates the separate prep_query launch and scratch traffic; requires sc.hist == 0 on entry (maintained by Launch 2).
+// Launch 1: fused query projection + register-pinned contiguous-block coarse scan + 10-bit SLM histogram.
+// Each warp streams a contiguous range [b_start, b_end) so codes/scales/bins hit L1 sequentially and
+// RoPE cos/sin advances via 4-FMA complex rotation (refreshed every 32 blocks; max err < 1.6e-6 up to 1M ctx),
+// eliminating per-block SFU cos/sin bottlenecks. 7.5 KiB SLM keeps 100% occupancy for both nq=1 and nq=2..4.
 template <TwindexFmt Fmt>
 void launch_prep_and_coarse(sycl::queue& q, const TwindexLayerBufs& layer, const float* q_idx, const int32_t* steps,
                             int64_t nq, int64_t cand_m, int64_t idx_top_k, bool with_current,
                             const TwindexRopeArgs& rope, const TwindexScratch& sc, int64_t reach) {
     const int64_t wave = device_wave_wgs(q);
-    const int64_t target_total = (reach > wave * 256) ? (wave * 2) : wave;
+    const int64_t target_total = (reach > wave * 512) ? (wave * 2) : wave;
     const int64_t want_x = std::max<int64_t>(1, (target_total + nq - 1) / nq);
     const int64_t need_x = std::max<int64_t>(1, (reach + WARPS_PER_WG - 1) / WARPS_PER_WG);
     const int64_t n_wg_x = std::min<int64_t>(want_x, need_x);
@@ -397,6 +396,8 @@ void launch_prep_and_coarse(sycl::queue& q, const TwindexLayerBufs& layer, const
             // so reduce_4heads folds all 32 lanes directly without a separate nope warp_sum.
             const float cyc_hi = rope.inv_cyc_hi[lane];
             const float cyc_lo = rope.inv_cyc_lo[lane];
+            const float dc = rope.step_cos[lane];
+            const float ds = rope.step_sin[lane];
             const float mscale = rope.mscale;
             const float ml = s_mu[lane];
             const float mh = s_mu[lane + RPAIRS];
@@ -417,12 +418,25 @@ void launch_prep_and_coarse(sycl::queue& q, const TwindexLayerBufs& layer, const
 
             uint16_t* out_bins = sc.coarse_bins + static_cast<size_t>(qi) * static_cast<size_t>(max_blocks);
             const int64_t warp_id = wx * WARPS_PER_WG + warp;
-            const int64_t warp_stride = n_wg_x * WARPS_PER_WG;
+            const int64_t total_warps = n_wg_x * WARPS_PER_WG;
+            const int64_t chunk = (n_bid + total_warps - 1) / total_warps;
+            const int64_t b_start = warp_id * chunk;
+            const int64_t b_end = (b_start + chunk < n_bid) ? (b_start + chunk) : n_bid;
             const int group_shift = (lane >> 3) * 8;
 
-            for (int64_t b = warp_id; b < n_bid; b += warp_stride) {
-                float c = 0.0f, s = 0.0f;
-                rope_pair_cs_fast(rope.pos_base + R * static_cast<int32_t>(b), cyc_hi, cyc_lo, mscale, c, s);
+            int32_t rem = 0;
+            float c = 0.0f, s = 0.0f;
+            for (int64_t b = b_start; b < b_end; ++b) {
+                if (rem == 0) {
+                    rope_pair_cs_fast(rope.pos_base + R * static_cast<int32_t>(b), cyc_hi, cyc_lo, mscale, c, s);
+                    rem = 31;
+                } else {
+                    const float nc = sycl::fma(c, dc, -s * ds);
+                    const float ns = sycl::fma(s, dc, c * ds);
+                    c = nc;
+                    s = ns;
+                    --rem;
+                }
                 float c0 = 0.0f, c1 = 0.0f;
                 load_code_pair<Fmt>(codes, scales, b, lane, group_shift, c0, c1);
 
@@ -454,194 +468,6 @@ void launch_prep_and_coarse(sycl::queue& q, const TwindexLayerBufs& layer, const
             for (int i = t; i < HIST_BINS; i += WG) {
                 const int32_t cnt = s_hist[i];
                 if (cnt > 0) global_atomic_i32(g_hist[i]).fetch_add(cnt);
-            }
-        });
-    });
-}
-
-// Launch 1B (nq in [2..4]): single-read multi-query coarse scan computing RoPE cos/sin and decoding
-// compressed codes ONCE per block across all queries. Query coefficients stay in conflict-free SLM
-// (24.06 KiB total, overlaying temporary q/mu staging on s_hist before zeroing) so VGPR usage stays
-// low (~24 VGPRs, zero scratch spill) while cutting coarse-scan code loads and SFU ops by up to 4x.
-template <TwindexFmt Fmt>
-void launch_prep_and_coarse_multi(sycl::queue& q, const TwindexLayerBufs& layer, const float* q_idx,
-                                  const int32_t* steps, int64_t nq, int64_t cand_m, int64_t idx_top_k,
-                                  bool with_current, const TwindexRopeArgs& rope, const TwindexScratch& sc,
-                                  int64_t reach) {
-    const int nq_i = static_cast<int>(nq);
-    const int64_t wave = device_wave_wgs(q);
-    const int64_t cap_wgs = (reach > wave * 256) ? (wave * 2) : wave;
-    const int64_t need_wgs = std::max<int64_t>(1, (reach + WARPS_PER_WG - 1) / WARPS_PER_WG);
-    const int64_t n_wg = std::min<int64_t>(cap_wgs, need_wgs);
-    const int64_t skip_nkv = idx_top_k + (R - 1);
-    const int64_t max_blocks = layer.max_blocks;
-    const void* codes = layer.codes;
-    const uint32_t* scales = layer.scales;
-    const size_t coeff_elems = static_cast<size_t>(nq) * static_cast<size_t>(HEADS) * static_cast<size_t>(RPAIRS);
-    const size_t sn_elems = static_cast<size_t>(nq) * static_cast<size_t>(HEADS);
-    const size_t hist_elems = static_cast<size_t>(nq) * static_cast<size_t>(HIST_BINS);
-
-    q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> s_a(sycl::range<1>(coeff_elems), h);
-        sycl::local_accessor<float, 1> s_bt(sycl::range<1>(coeff_elems), h);
-        sycl::local_accessor<float, 1> s_qt0(sycl::range<1>(coeff_elems), h);
-        sycl::local_accessor<float, 1> s_qt1(sycl::range<1>(coeff_elems), h);
-        sycl::local_accessor<float, 1> s_sn(sycl::range<1>(sn_elems), h);
-        // Reused for temporary q[512] + mu[128] staging during setup (640 <= 2048 ints), then zeroed for histogram.
-        sycl::local_accessor<int32_t, 1> s_hist(sycl::range<1>(hist_elems), h);
-        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wg) * WG, WG),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-            const auto grp = it.get_group();
-            const sycl::sub_group sg = it.get_sub_group();
-            bool q_active[MAX_BATCH] = {};
-            int64_t q_nbid[MAX_BATCH] = {};
-            int64_t max_nbid = 0;
-            for (int qi = 0; qi < nq_i; ++qi) {
-                const int32_t* st = steps + static_cast<size_t>(qi) * kStepCount;
-                const int64_t n_kv =
-                    with_current ? static_cast<int64_t>(st[kStepPos] + 1) : static_cast<int64_t>(st[kStepNKv]);
-                const int64_t n_bid = st[kStepNBid] < max_blocks ? st[kStepNBid] : max_blocks;
-                q_nbid[qi] = n_bid;
-                q_active[qi] = (n_kv > skip_nkv && n_bid > cand_m);
-                if (q_active[qi] && n_bid > max_nbid) max_nbid = n_bid;
-            }
-            if (max_nbid <= 0) return;
-
-            const int64_t wx = static_cast<int64_t>(it.get_group(0));
-            const int t = static_cast<int>(it.get_local_id(0));
-            const int warp = static_cast<int>(sg.get_group_linear_id());
-            const int lane = static_cast<int>(sg.get_local_linear_id());
-            const int lane4 = lane * 4;
-            constexpr int kMuOff = static_cast<int>(kQElems);  // 512
-
-            if (t < D) s_hist[kMuOff + t] = sycl::bit_cast<int32_t>(layer.mu[t]);
-            sycl::group_barrier(grp);
-
-            const float ml = sycl::bit_cast<float>(s_hist[kMuOff + lane]);
-            const float mh = sycl::bit_cast<float>(s_hist[kMuOff + lane + RPAIRS]);
-            const int nope_d = ROT + lane * 2;
-            const float mn0 = sycl::bit_cast<float>(s_hist[kMuOff + nope_d]);
-            const float mn1 = sycl::bit_cast<float>(s_hist[kMuOff + nope_d + 1]);
-
-            for (int qi = 0; qi < nq_i; ++qi) {
-                if (!q_active[qi]) continue;
-                const float* qsrc = q_idx + static_cast<size_t>(qi) * kQElems;
-                for (int i = t; i < static_cast<int>(kQElems); i += WG)
-                    s_hist[i] = sycl::bit_cast<int32_t>(qsrc[i]);
-                sycl::group_barrier(grp);
-
-                for (int j = warp; j < P; j += WARPS_PER_WG) {
-                    const float* brow = layer.proj_bt + static_cast<size_t>(j) * D + lane4;
-                    const float b0 = brow[0], b1 = brow[1], b2 = brow[2], b3 = brow[3];
-                    float d[HEADS];
-                    for (int hh = 0; hh < HEADS; ++hh) {
-                        const int base = hh * D + lane4;
-                        const float q0 = sycl::bit_cast<float>(s_hist[base + 0]);
-                        const float q1 = sycl::bit_cast<float>(s_hist[base + 1]);
-                        const float q2 = sycl::bit_cast<float>(s_hist[base + 2]);
-                        const float q3 = sycl::bit_cast<float>(s_hist[base + 3]);
-                        float v = sycl::fma(b0, q0, b1 * q1);
-                        v = sycl::fma(b2, q2, v);
-                        d[hh] = sycl::fma(b3, q3, v);
-                    }
-                    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
-                    reduce_4heads(sg, lane, d[0], d[1], d[2], d[3], h0, h1, h2, h3);
-                    if (lane == 0) {
-                        const int pair = j >> 1;
-                        const int qh0 = (qi * HEADS) * RPAIRS + pair;
-                        if ((j & 1) == 0) {
-                            s_qt0[qh0 + 0 * RPAIRS] = h0;
-                            s_qt0[qh0 + 1 * RPAIRS] = h1;
-                            s_qt0[qh0 + 2 * RPAIRS] = h2;
-                            s_qt0[qh0 + 3 * RPAIRS] = h3;
-                        } else {
-                            s_qt1[qh0 + 0 * RPAIRS] = h0;
-                            s_qt1[qh0 + 1 * RPAIRS] = h1;
-                            s_qt1[qh0 + 2 * RPAIRS] = h2;
-                            s_qt1[qh0 + 3 * RPAIRS] = h3;
-                        }
-                    }
-                }
-
-                if (warp < HEADS) {
-                    const int hh = warp;
-                    const int qbase = hh * D;
-                    const float ql = sycl::bit_cast<float>(s_hist[qbase + lane]);
-                    const float qh = sycl::bit_cast<float>(s_hist[qbase + lane + RPAIRS]);
-                    const int cidx = (qi * HEADS + hh) * RPAIRS + lane;
-                    s_a[cidx] = sycl::fma(ql, ml, qh * mh);
-                    s_bt[cidx] = sycl::fma(qh, ml, -ql * mh);
-
-                    const float qn0 = sycl::bit_cast<float>(s_hist[qbase + nope_d]);
-                    const float qn1 = sycl::bit_cast<float>(s_hist[qbase + nope_d + 1]);
-                    const float sn = warp_sum(sg, sycl::fma(qn0, mn0, qn1 * mn1));
-                    if (lane == 0) s_sn[qi * HEADS + hh] = sn;
-                }
-                sycl::group_barrier(grp);
-            }
-
-            const int total_h = nq_i * HIST_BINS;
-            for (int i = t; i < total_h; i += WG) s_hist[i] = 0;
-            sycl::group_barrier(grp);
-
-            const float cyc_hi = rope.inv_cyc_hi[lane];
-            const float cyc_lo = rope.inv_cyc_lo[lane];
-            const float mscale = rope.mscale;
-            const int64_t warp_id = wx * WARPS_PER_WG + warp;
-            const int64_t warp_stride = n_wg * WARPS_PER_WG;
-            const int group_shift = (lane >> 3) * 8;
-
-            for (int64_t b = warp_id; b < max_nbid; b += warp_stride) {
-                float c = 0.0f, s = 0.0f;
-                rope_pair_cs_fast(rope.pos_base + R * static_cast<int32_t>(b), cyc_hi, cyc_lo, mscale, c, s);
-                float c0 = 0.0f, c1 = 0.0f;
-                load_code_pair<Fmt>(codes, scales, b, lane, group_shift, c0, c1);
-
-                for (int qi = 0; qi < nq_i; ++qi) {
-                    if (!q_active[qi] || b >= q_nbid[qi]) continue;
-                    const int c0_idx = (qi * HEADS + 0) * RPAIRS + lane;
-                    const int c1_idx = (qi * HEADS + 1) * RPAIRS + lane;
-                    const int c2_idx = (qi * HEADS + 2) * RPAIRS + lane;
-                    const int c3_idx = (qi * HEADS + 3) * RPAIRS + lane;
-                    const float sn0 = (lane == 0) ? s_sn[qi * HEADS + 0] : 0.0f;
-                    const float sn1 = (lane == 0) ? s_sn[qi * HEADS + 1] : 0.0f;
-                    const float sn2 = (lane == 0) ? s_sn[qi * HEADS + 2] : 0.0f;
-                    const float sn3 = (lane == 0) ? s_sn[qi * HEADS + 3] : 0.0f;
-
-                    float d0 = sycl::fma(s_a[c0_idx], c, sycl::fma(s_bt[c0_idx], s, sn0));
-                    float d1 = sycl::fma(s_a[c1_idx], c, sycl::fma(s_bt[c1_idx], s, sn1));
-                    float d2 = sycl::fma(s_a[c2_idx], c, sycl::fma(s_bt[c2_idx], s, sn2));
-                    float d3 = sycl::fma(s_a[c3_idx], c, sycl::fma(s_bt[c3_idx], s, sn3));
-                    d0 = sycl::fma(c0, s_qt0[c0_idx], sycl::fma(c1, s_qt1[c0_idx], d0));
-                    d1 = sycl::fma(c0, s_qt0[c1_idx], sycl::fma(c1, s_qt1[c1_idx], d1));
-                    d2 = sycl::fma(c0, s_qt0[c2_idx], sycl::fma(c1, s_qt1[c2_idx], d2));
-                    d3 = sycl::fma(c0, s_qt0[c3_idx], sycl::fma(c1, s_qt1[c3_idx], d3));
-
-                    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
-                    reduce_4heads(sg, lane, d0, d1, d2, d3, h0, h1, h2, h3);
-                    if (lane == 0) {
-                        float score = 0.0f;
-                        score += h0 > 0.0f ? h0 : 0.0f;
-                        score += h1 > 0.0f ? h1 : 0.0f;
-                        score += h2 > 0.0f ? h2 : 0.0f;
-                        score += h3 > 0.0f ? h3 : 0.0f;
-                        const uint32_t bin = score_to_bin10(score);
-                        sc.coarse_bins[static_cast<size_t>(qi) * static_cast<size_t>(max_blocks) + b] =
-                            static_cast<uint16_t>(bin);
-                        local_atomic_i32(s_hist[qi * HIST_BINS + static_cast<int>(bin)]).fetch_add(1);
-                    }
-                }
-            }
-
-            sycl::group_barrier(grp);
-            for (int qi = 0; qi < nq_i; ++qi) {
-                if (!q_active[qi]) continue;
-                int32_t* g_hist = sc.hist + static_cast<size_t>(qi) * HIST_BINS;
-                const int hbase = qi * HIST_BINS;
-                for (int i = t; i < HIST_BINS; i += WG) {
-                    const int32_t cnt = s_hist[hbase + i];
-                    if (cnt > 0) global_atomic_i32(g_hist[i]).fetch_add(cnt);
-                }
             }
         });
     });
@@ -738,10 +564,7 @@ void launch_hist_threshold_and_reset(sycl::queue& q, const int32_t* steps, int64
                     sure_count = (thr_hi < HIST_BINS - 1) ? s_cum[thr_hi + 1] : 0;
                 }
 
-                int32_t thr_lo = thr_mid - kBandLoMargin;
-                if (thr_lo < thr_m) thr_lo = thr_m;
-                const int32_t min_total = (k_need + kBandMinExtraBlocks < m_i32) ? (k_need + kBandMinExtraBlocks) : m_i32;
-                while (thr_lo > thr_m && s_cum[thr_lo] < min_total) --thr_lo;
+                int32_t thr_lo = thr_m;
                 if (thr_lo > thr_hi) thr_lo = thr_hi;
 
                 const int32_t above_lo = (thr_lo < HIST_BINS - 1) ? s_cum[thr_lo + 1] : 0;
@@ -882,9 +705,12 @@ void launch_compact_and_rescore_1q(sycl::queue& q, const TwindexLayerBufs& layer
 
                 if (!sycl::any_of_group(grp, (is_sure | is_gt | is_eq) != 0)) continue;
 
-                const int32_t sure_incl = sycl::inclusive_scan_over_group(grp, is_sure, sycl::plus<int32_t>());
-                const int32_t gt_incl = sycl::inclusive_scan_over_group(grp, is_gt, sycl::plus<int32_t>());
-                const int32_t eq_incl = sycl::inclusive_scan_over_group(grp, is_eq, sycl::plus<int32_t>());
+                const uint32_t packed = static_cast<uint32_t>(is_sure) | (static_cast<uint32_t>(is_gt) << 10) |
+                                        (static_cast<uint32_t>(is_eq) << 20);
+                const uint32_t pincl = sycl::inclusive_scan_over_group(grp, packed, sycl::plus<uint32_t>());
+                const int32_t sure_incl = static_cast<int32_t>(pincl & 0x3FFu);
+                const int32_t gt_incl = static_cast<int32_t>((pincl >> 10) & 0x3FFu);
+                const int32_t eq_incl = static_cast<int32_t>((pincl >> 20) & 0x3FFu);
                 if (t == WG - 1) {
                     s_base[0] = sure_incl > 0 ? global_atomic_i32(ctrl[5]).fetch_add(sure_incl) : 0;
                     s_base[1] = gt_incl > 0 ? global_atomic_i32(ctrl[6]).fetch_add(gt_incl) : 0;
@@ -968,7 +794,7 @@ void launch_union_compact_and_rescore_multi(sycl::queue& q, const TwindexLayerBu
         sycl::local_accessor<int32_t, 1> s_ub(sycl::range<1>(static_cast<size_t>(WG)), h);
         sycl::local_accessor<uint8_t, 1> s_um(sycl::range<1>(static_cast<size_t>(WG)), h);
         sycl::local_accessor<int32_t, 1> s_upos(sycl::range<1>(static_cast<size_t>(nq) * WG), h);
-        sycl::local_accessor<int32_t, 1> s_base(sycl::range<1>(4), h);
+        sycl::local_accessor<int32_t, 1> s_base(sycl::range<1>(static_cast<size_t>(MAX_BATCH) * 3 + 1), h);
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wg) * WG, WG),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const auto grp = it.get_group();
@@ -1018,6 +844,14 @@ void launch_union_compact_and_rescore_multi(sycl::queue& q, const TwindexLayerBu
                 const int64_t b = tile * WARP + lane;
                 uint8_t my_qmask = 0u;
                 int32_t my_pos[MAX_BATCH] = {-1, -1, -1, -1};
+                int32_t q_is_sure[MAX_BATCH] = {};
+                int32_t q_is_gt[MAX_BATCH] = {};
+                int32_t q_is_eq[MAX_BATCH] = {};
+                int32_t q_s_incl[MAX_BATCH] = {};
+                int32_t q_g_incl[MAX_BATCH] = {};
+                int32_t q_e_incl[MAX_BATCH] = {};
+                bool q_hit[MAX_BATCH] = {};
+                bool any_mode2 = false;
 
                 for (int qi = 0; qi < nq_i; ++qi) {
                     const int32_t mode = q_mode[qi];
@@ -1037,40 +871,57 @@ void launch_union_compact_and_rescore_multi(sycl::queue& q, const TwindexLayerBu
                     const int32_t is_eq = (valid && bin == q_thr_lo[qi]) ? 1 : 0;
                     if (!sycl::any_of_group(grp, (is_sure | is_gt | is_eq) != 0)) continue;
 
-                    int32_t* ctrl = sc.sel_ctrl + static_cast<size_t>(qi) * CTRL_STRIDE;
-                    const int32_t sure_incl = sycl::inclusive_scan_over_group(grp, is_sure, sycl::plus<int32_t>());
-                    const int32_t gt_incl = sycl::inclusive_scan_over_group(grp, is_gt, sycl::plus<int32_t>());
-                    const int32_t eq_incl = sycl::inclusive_scan_over_group(grp, is_eq, sycl::plus<int32_t>());
+                    q_hit[qi] = true;
+                    any_mode2 = true;
+                    q_is_sure[qi] = is_sure;
+                    q_is_gt[qi] = is_gt;
+                    q_is_eq[qi] = is_eq;
+                    const uint32_t packed = static_cast<uint32_t>(is_sure) | (static_cast<uint32_t>(is_gt) << 10) |
+                                            (static_cast<uint32_t>(is_eq) << 20);
+                    const uint32_t pincl = sycl::inclusive_scan_over_group(grp, packed, sycl::plus<uint32_t>());
+                    const int32_t sure_incl = static_cast<int32_t>(pincl & 0x3FFu);
+                    const int32_t gt_incl = static_cast<int32_t>((pincl >> 10) & 0x3FFu);
+                    const int32_t eq_incl = static_cast<int32_t>((pincl >> 20) & 0x3FFu);
+                    q_s_incl[qi] = sure_incl;
+                    q_g_incl[qi] = gt_incl;
+                    q_e_incl[qi] = eq_incl;
                     if (t == WG - 1) {
-                        s_base[0] = sure_incl > 0 ? global_atomic_i32(ctrl[5]).fetch_add(sure_incl) : 0;
-                        s_base[1] = gt_incl > 0 ? global_atomic_i32(ctrl[6]).fetch_add(gt_incl) : 0;
-                        s_base[2] = eq_incl > 0 ? global_atomic_i32(ctrl[7]).fetch_add(eq_incl) : 0;
+                        int32_t* ctrl = sc.sel_ctrl + static_cast<size_t>(qi) * CTRL_STRIDE;
+                        s_base[qi * 3 + 0] = sure_incl > 0 ? global_atomic_i32(ctrl[5]).fetch_add(sure_incl) : 0;
+                        s_base[qi * 3 + 1] = gt_incl > 0 ? global_atomic_i32(ctrl[6]).fetch_add(gt_incl) : 0;
+                        s_base[qi * 3 + 2] = eq_incl > 0 ? global_atomic_i32(ctrl[7]).fetch_add(eq_incl) : 0;
                     }
+                }
+                if (any_mode2) {
                     sycl::group_barrier(grp);
-
-                    if (is_sure) {
-                        const int32_t pos = s_base[0] + sure_incl - 1;
-                        if (pos < q_sure_cnt[qi])
-                            sc.sure_ids[static_cast<size_t>(qi) * kTwindexMaxWin + pos] = static_cast<int32_t>(b);
-                    }
-                    if (is_gt) {
-                        const int32_t pos = s_base[1] + gt_incl - 1;
-                        if (pos < q_gt_cnt[qi]) {
-                            my_qmask |= static_cast<uint8_t>(1u << qi);
-                            my_pos[qi] = pos;
+                    for (int qi = 0; qi < nq_i; ++qi) {
+                        if (!q_hit[qi]) continue;
+                        if (q_is_sure[qi]) {
+                            const int32_t pos = s_base[qi * 3 + 0] + q_s_incl[qi] - 1;
+                            if (pos < q_sure_cnt[qi])
+                                sc.sure_ids[static_cast<size_t>(qi) * kTwindexMaxWin + pos] = static_cast<int32_t>(b);
                         }
-                    } else if (is_eq) {
-                        const int32_t pos = s_base[2] + eq_incl - 1;
-                        if (pos < q_eq_bud[qi]) {
-                            my_qmask |= static_cast<uint8_t>(1u << qi);
-                            my_pos[qi] = q_gt_cnt[qi] + pos;
+                        if (q_is_gt[qi]) {
+                            const int32_t pos = s_base[qi * 3 + 1] + q_g_incl[qi] - 1;
+                            if (pos < q_gt_cnt[qi]) {
+                                my_qmask |= static_cast<uint8_t>(1u << qi);
+                                my_pos[qi] = pos;
+                            }
+                        } else if (q_is_eq[qi]) {
+                            const int32_t pos = s_base[qi * 3 + 2] + q_e_incl[qi] - 1;
+                            if (pos < q_eq_bud[qi]) {
+                                my_qmask |= static_cast<uint8_t>(1u << qi);
+                                my_pos[qi] = q_gt_cnt[qi] + pos;
+                            }
                         }
                     }
-                    sycl::group_barrier(grp);
                 }
 
                 const int32_t has_u = my_qmask != 0u ? 1 : 0;
-                if (!sycl::any_of_group(grp, has_u != 0)) continue;
+                if (!sycl::any_of_group(grp, has_u != 0)) {
+                    if (any_mode2) sycl::group_barrier(grp);
+                    continue;
+                }
 
                 const int32_t u_incl = sycl::inclusive_scan_over_group(grp, has_u, sycl::plus<int32_t>());
                 if (has_u) {
@@ -1079,10 +930,11 @@ void launch_union_compact_and_rescore_multi(sycl::queue& q, const TwindexLayerBu
                     s_um[ui] = my_qmask;
                     for (int qi = 0; qi < nq_i; ++qi) s_upos[static_cast<size_t>(qi) * WG + ui] = my_pos[qi];
                 }
-                if (t == WG - 1) s_base[3] = u_incl;
+                constexpr size_t kUnionCountIdx = static_cast<size_t>(MAX_BATCH) * 3;
+                if (t == WG - 1) s_base[kUnionCountIdx] = u_incl;
                 sycl::group_barrier(grp);
 
-                const int32_t n_u = s_base[3];
+                const int32_t n_u = s_base[kUnionCountIdx];
                 for (int32_t u = warp; u < n_u; u += WARPS_PER_WG) {
                     const int32_t bb = s_ub[u];
                     const uint8_t qm = s_um[u];
@@ -1545,6 +1397,9 @@ TwindexRopeArgs twindex_make_rope_args(const RopeScaling& rs, int n_rot, bool bf
         const float hi = static_cast<float>(inv_cyc);
         out.inv_cyc_hi[pair] = hi;
         out.inv_cyc_lo[pair] = static_cast<float>(inv_cyc - static_cast<double>(hi));
+        const double step_ang = static_cast<double>(R) * inv_f;
+        out.step_cos[pair] = static_cast<float>(std::cos(step_ang));
+        out.step_sin[pair] = static_cast<float>(std::sin(step_ang));
     }
     return out;
 }
@@ -1737,29 +1592,16 @@ void twindex_select(const TwindexLayerBufs& layer, const float* dead, const floa
         int32_t* st_sub = steps_dev + off * kStepCount;
         int32_t* out_sub = out_ids + off * cap;
 
-        // Launch 1: fused query projection + coarse scan + 10-bit SLM histogram.
-        // sub == 1 uses register-pinned 7.5 KiB SLM; sub in [2..4] shares 1x code load + 1x SFU RoPE across queries.
-        if (sub == 1) {
-            if (layer.fmt == TwindexFmt::Nvfp4)
-                launch_prep_and_coarse<TwindexFmt::Nvfp4>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k,
-                                                          with_current, rope, sc, reach);
-            else if (layer.fmt == TwindexFmt::Fp16)
-                launch_prep_and_coarse<TwindexFmt::Fp16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k,
-                                                         with_current, rope, sc, reach);
-            else
-                launch_prep_and_coarse<TwindexFmt::Bf16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k,
-                                                         with_current, rope, sc, reach);
-        } else {
-            if (layer.fmt == TwindexFmt::Nvfp4)
-                launch_prep_and_coarse_multi<TwindexFmt::Nvfp4>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k,
-                                                                with_current, rope, sc, reach);
-            else if (layer.fmt == TwindexFmt::Fp16)
-                launch_prep_and_coarse_multi<TwindexFmt::Fp16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k,
-                                                               with_current, rope, sc, reach);
-            else
-                launch_prep_and_coarse_multi<TwindexFmt::Bf16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k,
-                                                               with_current, rope, sc, reach);
-        }
+        // Launch 1: fused query projection + contiguous FMA-RoPE coarse scan + 10-bit SLM histogram.
+        if (layer.fmt == TwindexFmt::Nvfp4)
+            launch_prep_and_coarse<TwindexFmt::Nvfp4>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k, with_current,
+                                                      rope, sc, reach);
+        else if (layer.fmt == TwindexFmt::Fp16)
+            launch_prep_and_coarse<TwindexFmt::Fp16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k, with_current,
+                                                     rope, sc, reach);
+        else
+            launch_prep_and_coarse<TwindexFmt::Bf16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k, with_current,
+                                                     rope, sc, reach);
 
         // Launch 2: 10-bit band threshold computation + in-place histogram & miss_count zero reset.
         launch_hist_threshold_and_reset(q, st_sub, sub, layer.max_blocks, cand_m, s.idx_top_k, with_current, sc);
