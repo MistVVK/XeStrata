@@ -3485,6 +3485,8 @@ int plain_main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata (%s): --pipeline-windows 2: %lld guessed windows, %lld held; a guess starts at an "
                              "estimate of %.2f\n", arch.c_str(), (long long) model.pl_gate().started(),
                      (long long) model.pl_gate().held(), model.pl_gate().threshold(false));
+    if (const std::string qp = model.qsa_scan_profile_report(); !qp.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), qp.c_str());
     return 0;
 }
 

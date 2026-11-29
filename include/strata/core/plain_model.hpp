@@ -651,6 +651,8 @@ public:
     /// Writes what this run learned as a profile (rank_learned_profile: the experts in VRAM now, then by the routing
     /// counted since the load, then by the profile it started from), for the next load's `profile`.
     bool save_profile(const std::string& path, std::string& err) const;
+    /// XESTRATA_QSA_SCAN_PROFILE=1: QSA index scan (block scores + top-k) and attention timing share over decode windows.
+    std::string qsa_scan_profile_report() const;
 
     /// Inkling2Loop: per-request QSA indexer toggle (no reload), embedded DSpark query, and selfcheck.
     struct LoopState;
@@ -1513,6 +1515,16 @@ private:
     std::map<int, const float*> hdmd_dev_signs_;
     const float* emb_inv_signs_ = nullptr;
     float* hdmd_buf_ = nullptr;
+    // XESTRATA_QSA_SCAN_PROFILE=1: per-window QSA scan (scores + top-k) and attention timing
+    bool qsa_scan_prof_ = false;
+    bool qsa_scan_prof_events_ = false;
+    unsigned long long* qsa_prof_dev_ = nullptr;
+    std::vector<unsigned long long> qsa_prof_host_;
+    std::array<strata::gpu::Event*, 2> qsa_prof_win_ev_{nullptr, nullptr};
+    std::vector<std::array<strata::gpu::Event*, 4>> qsa_prof_layer_ev_;
+    double qsa_prof_scores_ = 0.0, qsa_prof_topk_ = 0.0, qsa_prof_attn_ = 0.0, qsa_prof_win_ = 0.0;
+    double qsa_prof_wall_ms_ = 0.0;
+    int64_t qsa_prof_wins_ = 0, qsa_prof_toks_ = 0;
 };
 
 }  // namespace strata::core

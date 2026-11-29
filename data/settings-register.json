@@ -439,7 +439,7 @@
    "reads": [
     "src/core/draft_head.cpp:245",
     "src/core/mtp.cpp:490",
-    "src/core/plain_model.cpp:4954"
+    "src/core/plain_model.cpp:5004"
    ]
   },
   "DRAFT_INT2_K": {
@@ -535,7 +535,7 @@
   },
   "FETCH_THREADS": {
    "reads": [
-    "src/core/plain_model.cpp:2179",
+    "src/core/plain_model.cpp:2206",
     "src/program/generate.cpp:5492"
    ]
   },
@@ -991,7 +991,7 @@
   },
   "KV_GROW_INIT": {
    "reads": [
-    "src/core/plain_model.cpp:1738",
+    "src/core/plain_model.cpp:1765",
     "src/program/generate.cpp:4433"
    ]
   },
@@ -1034,7 +1034,7 @@
   },
   "KV_TCQ_DEFER": {
    "reads": [
-    "src/core/plain_model.cpp:1602"
+    "src/core/plain_model.cpp:1629"
    ]
   },
   "KV_WIDE_HOST": {
@@ -1486,7 +1486,7 @@
   },
   "PIPELINE_DEBUG": {
    "reads": [
-    "src/core/plain_model.cpp:5930",
+    "src/core/plain_model.cpp:6027",
     "src/program/generate.cpp:201"
    ]
   },
@@ -1502,7 +1502,7 @@
   },
   "PIPELINE_THETA": {
    "reads": [
-    "src/core/plain_model.cpp:5931"
+    "src/core/plain_model.cpp:6028"
    ]
   },
   "PIPE_ADAPT_EVERY": {
@@ -1519,7 +1519,7 @@
   },
   "PLAIN_DECODE_PCIE": {
    "reads": [
-    "src/core/plain_model.cpp:2621"
+    "src/core/plain_model.cpp:2648"
    ]
   },
   "PLAIN_DENSE_MMQ": {
@@ -1535,8 +1535,8 @@
   },
   "PLAIN_MMQ": {
    "reads": [
-    "src/core/plain_model.cpp:1829",
-    "src/core/plain_model.cpp:1846"
+    "src/core/plain_model.cpp:1856",
+    "src/core/plain_model.cpp:1873"
    ]
   },
   "PLAIN_PROMPT_ATTN": {
@@ -1546,7 +1546,7 @@
   },
   "PLAIN_RING": {
    "reads": [
-    "src/core/plain_model.cpp:1499"
+    "src/core/plain_model.cpp:1526"
    ]
   },
   "PLE_AUTO_MMAP": {
@@ -1899,6 +1899,11 @@
     "src/core/verify.cpp:1341"
    ]
   },
+  "QSA_SCAN_PROFILE": {
+   "reads": [
+    "src/core/plain_model.cpp:1412"
+   ]
+  },
   "QSA_SPLIT": {
    "reads": [
     "src/kernels/xe/qsa_decode_attn_parts.hpp:695"
@@ -1911,7 +1916,7 @@
   },
   "RAM_ADAPT": {
    "reads": [
-    "src/core/plain_model.cpp:5641",
+    "src/core/plain_model.cpp:5738",
     "src/program/generate.cpp:13927"
    ]
   },
@@ -1953,7 +1958,7 @@
   },
   "RESIDENT_PIN": {
    "reads": [
-    "src/core/plain_model.cpp:2766",
+    "src/core/plain_model.cpp:2793",
     "src/image/qi_stream.cpp:354",
     "src/program/generate.cpp:7708"
    ]
@@ -2041,8 +2046,8 @@
   },
   "SENSENOVA_QSA_DENSE": {
    "reads": [
-    "src/core/plain_model.cpp:1278",
-    "src/core/plain_model.cpp:766"
+    "src/core/plain_model.cpp:1281",
+    "src/core/plain_model.cpp:769"
    ]
   },
   "SERVE_STOP_BOUND": {
@@ -2141,7 +2146,7 @@
   },
   "SPLIT_GAIN_PCT": {
    "reads": [
-    "src/core/plain_model.cpp:1041",
+    "src/core/plain_model.cpp:1044",
     "src/program/generate.cpp:4046"
    ]
   },
@@ -2157,7 +2162,7 @@
   },
   "SPLIT_HELPER_GAIN_PCT": {
    "reads": [
-    "src/core/plain_model.cpp:1082",
+    "src/core/plain_model.cpp:1085",
     "src/program/generate.cpp:4116"
    ]
   },
@@ -2173,13 +2178,13 @@
   },
   "SPLIT_LINK_MIN": {
    "reads": [
-    "src/core/plain_model.cpp:995",
+    "src/core/plain_model.cpp:998",
     "src/program/generate.cpp:3683"
    ]
   },
   "SPLIT_MASS_EXP": {
    "reads": [
-    "src/core/plain_model.cpp:1004",
+    "src/core/plain_model.cpp:1007",
     "src/program/generate.cpp:3697"
    ]
   },
@@ -2195,19 +2200,19 @@
   },
   "SPLIT_ROLE": {
    "reads": [
-    "src/core/plain_model.cpp:1039",
-    "src/core/plain_model.cpp:902",
+    "src/core/plain_model.cpp:1042",
+    "src/core/plain_model.cpp:905",
     "src/program/generate.cpp:4042"
    ]
   },
   "SPLIT_ROLE_AUTO": {
    "reads": [
-    "src/core/plain_model.cpp:901"
+    "src/core/plain_model.cpp:904"
    ]
   },
   "SPLIT_ROWS": {
    "reads": [
-    "src/core/plain_model.cpp:979",
+    "src/core/plain_model.cpp:982",
     "src/program/generate.cpp:3692"
    ]
   },
@@ -2368,7 +2373,7 @@
   },
   "UMA_DROP_PAGES": {
    "reads": [
-    "src/core/plain_model.cpp:2464",
+    "src/core/plain_model.cpp:2491",
     "src/program/generate.cpp:7922"
    ]
   },
@@ -2463,7 +2468,7 @@
   },
   "WSL_PCIE_SPLIT": {
    "reads": [
-    "src/core/plain_model.cpp:2594"
+    "src/core/plain_model.cpp:2621"
    ]
   },
   "XESTRATA_APP_DIR": {
