@@ -67,6 +67,7 @@ struct SharedOptionFields {
     std::string* draft_costs_key = nullptr;
     // memory
     bool* mmap_experts = nullptr;
+    bool* stream_experts = nullptr;
     int64_t* vram_free_mib = nullptr;
     bool* vram_elastic = nullptr;
     int64_t* vram_segment_mib = nullptr;
@@ -248,6 +249,7 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--draft-costs" && f.draft_costs) { *f.draft_costs = next(a.c_str()); return 1; }
     if (a == "--draft-costs-key" && f.draft_costs_key) { *f.draft_costs_key = next(a.c_str()); return 1; }
     if (a == "--mmap-experts" && f.mmap_experts) { *f.mmap_experts = true; return 1; }
+    if (a == "--stream-experts" && f.stream_experts) { *f.stream_experts = true; return 1; }
     if (a == "--vram-free-mib" && f.vram_free_mib) {
         *f.vram_free_mib = std::max<int64_t>(0, std::strtoll(next(a.c_str()), nullptr, 10));
         return 1;
