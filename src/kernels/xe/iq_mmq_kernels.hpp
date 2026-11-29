@@ -1109,23 +1109,38 @@ struct Kernel {
                 const int* wp = reinterpret_cast<const int*>(bl + static_cast<ptrdiff_t>(n) * LDB + static_cast<ptrdiff_t>(b) * 32);
                 for (int i = 0; i < 8; ++i) wv[i] = wp[i];
                 const float ws0 = wsl[(2 * b) * WN + n], ws1 = wsl[(2 * b + 1) * WN + n];
-                for (int i = 0; i < RPT; ++i) {
-                    const int rr = rbase + i * RSTEP;
-                    const int* ap = reinterpret_cast<const int*>(al + static_cast<ptrdiff_t>(rr) * LDA + static_cast<ptrdiff_t>(b) * 32);
-                    int s0 = 0, s1 = 0;
-                    for (int j = 0; j < 4; ++j) s0 = xe::dp4a(ap[j], wv[j], s0);
-                    for (int j = 4; j < 8; ++j) s1 = xe::dp4a(ap[j], wv[j], s1);
-                    if constexpr (FX) {   // ws0 (ws1 FXH: the second 16's) the integer scale
+                if constexpr (FX && FXG == 1) {
+                    // FXG == 1 invokes fx_a on every block; prevent full RPT-way unrolling from exploding live temps.
+#pragma clang loop unroll(disable)
+                    for (int i = 0; i < RPT; ++i) {
+                        const int rr = rbase + i * RSTEP;
+                        const int* ap = reinterpret_cast<const int*>(al + static_cast<ptrdiff_t>(rr) * LDA + static_cast<ptrdiff_t>(b) * 32);
+                        int s0 = 0, s1 = 0;
+                        for (int j = 0; j < 4; ++j) s0 = xe::dp4a(ap[j], wv[j], s0);
+                        for (int j = 4; j < 8; ++j) s1 = xe::dp4a(ap[j], wv[j], s1);
                         isum[i] += FXH ? (int32_t) ws0 * s0 + (int32_t) ws1 * s1 : (int32_t) ws0 * (s0 + s1);
-                        if ((k0 / 32 + b) % FXG == FXG - 1) {
-                            acc64[i] += (int64_t) fx_a(xsl[b * WM + rr], fx_wd(wsl, wml, b, n), ta[rr] + twn) *
-                                            isum[i];
-                            isum[i] = 0;
-                        }
-                        continue;
+                        acc64[i] += (int64_t) fx_a(xsl[b * WM + rr], fx_wd(wsl, wml, b, n), ta[rr] + twn) * isum[i];
+                        isum[i] = 0;
                     }
-                    acc[i] += xsl[b * WM + rr] * (ws0 * (float) s0 + ws1 * (float) s1);
-                    if constexpr (MIN) acc[i] -= wml[b * WN + n] * xul[b * WM + rr];
+                } else {
+                    for (int i = 0; i < RPT; ++i) {
+                        const int rr = rbase + i * RSTEP;
+                        const int* ap = reinterpret_cast<const int*>(al + static_cast<ptrdiff_t>(rr) * LDA + static_cast<ptrdiff_t>(b) * 32);
+                        int s0 = 0, s1 = 0;
+                        for (int j = 0; j < 4; ++j) s0 = xe::dp4a(ap[j], wv[j], s0);
+                        for (int j = 4; j < 8; ++j) s1 = xe::dp4a(ap[j], wv[j], s1);
+                        if constexpr (FX) {   // ws0 (ws1 FXH: the second 16's) the integer scale
+                            isum[i] += FXH ? (int32_t) ws0 * s0 + (int32_t) ws1 * s1 : (int32_t) ws0 * (s0 + s1);
+                            if ((k0 / 32 + b) % FXG == FXG - 1) {
+                                acc64[i] += (int64_t) fx_a(xsl[b * WM + rr], fx_wd(wsl, wml, b, n), ta[rr] + twn) *
+                                                isum[i];
+                                isum[i] = 0;
+                            }
+                            continue;
+                        }
+                        acc[i] += xsl[b * WM + rr] * (ws0 * (float) s0 + ws1 * (float) s1);
+                        if constexpr (MIN) acc[i] -= wml[b * WN + n] * xul[b * WM + rr];
+                    }
                 }
             }
         }

@@ -233,7 +233,7 @@ struct Paged {
         return (float) (code - 8) * f32_from_f16((uint16_t) (blk[0] | blk[1] << 8));
     }
     // a lane's U values (within one head and, for i8, one group of 64): the cell found once
-    template <int U> void load(int64_t t, int64_t c, int64_t C, bool in, float (&x)[U]) const {
+    template <int U> void load(int64_t t, int64_t c, int64_t, bool in, float (&x)[U]) const {
         if (!in) {
 #pragma unroll
             for (int u = 0; u < U; ++u) x[u] = 0.f;
@@ -251,8 +251,15 @@ struct Paged {
                 for (int u = 0; u < 4; ++u) x[4 * w + u] = (float) v[u] * m;
             }
         } else {
+            const uint8_t* blk = q4 + (cell * (hd / 32) + d / 32) * 18;
+            const float dd = f32_from_f16((uint16_t) (blk[0] | blk[1] << 8));
+            const int j0 = (int) (d % 32);
 #pragma unroll
-            for (int u = 0; u < U; ++u) x[u] = at(t, c + u, C);
+            for (int u = 0; u < U; ++u) {
+                const int j = j0 + u;
+                const int code = j < 16 ? blk[2 + j] & 15 : blk[2 + j - 16] >> 4;
+                x[u] = (float) (code - 8) * dd;
+            }
         }
     }
 };
@@ -358,57 +365,61 @@ void prep_i8(sycl::queue& q, const uint16_t* q16, std::type_identity_t<const Src
                     *reinterpret_cast<uint32_t*>(p + (int64_t) 4 * w) = wd;
                 }
             };
-            // Q and K: a wave a row at a time, U dims a lane; V into the tile by its scales
-            float isv[U], mn[U];
-#pragma unroll
-            for (int u = 0; u < U; ++u) {   // the queries alone: none (sv and mean the keys' heads')
-                isv[u] = with_kv ? 1.f / sv[(int64_t) hd * HD + (int64_t) lane * U + u] : 1.f;
-                mn[u] = with_kv ? mean[(int64_t) hd * HD + (int64_t) lane * U + u] : 0.f;
-            }
+            // Process V, Q, and K in separate scopes so only one U-element float array is live at a time.
+            const int64_t stat_off = (int64_t) hd * HD + (int64_t) lane * U;
             for (int tt = wave; tt < sycl::min<int64_t>(RB, Tp - t0); tt += WG / 32) {
-                const int64_t t = t0 + tt, col = (int64_t) hd * HD + (int64_t) lane * U, base = t * C + col;
+                const int64_t t = t0 + tt, col = stat_off, base = t * C + col;
                 const bool in = t < T;
-                float vq[U], vk[U], vv[U];
-                Dense(q16).load(t, col, C, in && with_q, vq);
-                k16.load(t, col, C, in, vk);
-                v16.load(t, col, C, in, vv);
-                float mq = 0.f, mk = 0.f;
+                if (with_kv) {
+                    float vv[U];
+                    v16.load(t, col, C, in, vv);
 #pragma unroll
-                for (int u = 0; u < U; ++u) {
-                    if (in) vk[u] -= mn[u];
-                    tile[(lane * U + u) * TLD + tt] = (int8_t) sycl::rint(vv[u] * isv[u]);
+                    for (int u = 0; u < U; ++u)
+                        tile[(lane * U + u) * TLD + tt] = (int8_t) sycl::rint(vv[u] * (1.f / sv[stat_off + u]));
                 }
-                if (rot) {
-                    hadamard(vq);
-                    hadamard(vk);
+                if (with_q) {
+                    float vq[U];
+                    Dense(q16).load(t, col, C, in, vq);
+                    if (rot) hadamard(vq);
+                    float mq = 0.f;
+#pragma unroll
+                    for (int u = 0; u < U; ++u) mq = sycl::fmax(mq, sycl::fabs(vq[u]));
+                    mq = sycl::reduce_over_group(sg, mq, sycl::maximum<float>());
+                    const float cq = mq > 0.f ? mq / 127.f : 1.f;
+                    store(q8 + base, vq, 1.f / cq);
+                    if (lane == 0) sq[t * heads + hd] = cq * qmul;
                 }
+                if (with_kv) {
+                    float vk[U];
+                    k16.load(t, col, C, in, vk);
+                    if (in) {
 #pragma unroll
-                for (int u = 0; u < U; ++u) {
-                    mq = sycl::fmax(mq, sycl::fabs(vq[u]));
-                    mk = sycl::fmax(mk, sycl::fabs(vk[u]));
-                }
-                mq = sycl::reduce_over_group(sg, mq, sycl::maximum<float>());
-                mk = sycl::reduce_over_group(sg, mk, sycl::maximum<float>());
-                const float cq = mq > 0.f ? mq / 127.f : 1.f, ck = mk > 0.f ? mk / 127.f : 1.f;
-                if (with_q) store(q8 + base, vq, 1.f / cq);
-                if (with_kv && packed) {   // the lane's words at their dims' groups of 4, the key's place in each
-#pragma unroll
-                    for (int w = 0; w < U / 4; ++w) {
-                        uint32_t wd = 0;
-#pragma unroll
-                        for (int u = 0; u < 4; ++u)
-                            wd |= (uint32_t) (uint8_t) (int8_t) sycl::rint(vk[4 * w + u] / ck) << (8 * u);
-                        const int64_t g = (int64_t) lane * (U / 4) + w;
-                        *reinterpret_cast<uint32_t*>(k8 + (((int64_t) hd * nc + t / CH) * (HD / 4) + g) * (int64_t{CH} * 4) +
-                                                     (t % CH) * 4) = wd;
+                        for (int u = 0; u < U; ++u) vk[u] -= mean[stat_off + u];
                     }
-                } else if (with_kv && !nv) {
-                    store(k8 + base, vk, 1.f / ck);
-                }
-                if (lane == 0) {
-                    if (with_q) sq[t * heads + hd] = cq * qmul;
-                    if (with_kv && !nv) sk[t * heads + hd] = ck;
-                    else kmx[tt] = mk;
+                    if (rot) hadamard(vk);
+                    float mk = 0.f;
+#pragma unroll
+                    for (int u = 0; u < U; ++u) mk = sycl::fmax(mk, sycl::fabs(vk[u]));
+                    mk = sycl::reduce_over_group(sg, mk, sycl::maximum<float>());
+                    const float ck = mk > 0.f ? mk / 127.f : 1.f;
+                    if (packed) {   // the lane's words at their dims' groups of 4, the key's place in each
+#pragma unroll
+                        for (int w = 0; w < U / 4; ++w) {
+                            uint32_t wd = 0;
+#pragma unroll
+                            for (int u = 0; u < 4; ++u)
+                                wd |= (uint32_t) (uint8_t) (int8_t) sycl::rint(vk[4 * w + u] / ck) << (8 * u);
+                            const int64_t g = (int64_t) lane * (U / 4) + w;
+                            *reinterpret_cast<uint32_t*>(k8 + (((int64_t) hd * nc + t / CH) * (HD / 4) + g) * (int64_t{CH} * 4) +
+                                                         (t % CH) * 4) = wd;
+                        }
+                    } else if (!nv) {
+                        store(k8 + base, vk, 1.f / ck);
+                    }
+                    if (lane == 0) {
+                        if (!nv) sk[t * heads + hd] = ck;
+                        else kmx[tt] = mk;
+                    }
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -418,7 +429,7 @@ void prep_i8(sycl::queue& q, const uint16_t* q16, std::type_identity_t<const Src
                 // chunk's tiles of 8, g its lane % 4): the lane's scores take one scale, their maximum taken before
                 // it and their exponents one FMA each (SageAttention's per-thread scales); sk [Tp / CH][4][heads]
                 for (int tt = wave; tt < sycl::min<int64_t>(RB, Tp - t0); tt += WG / 32) {
-                    const int64_t t = t0 + tt, col = (int64_t) hd * HD + (int64_t) lane * U, base = t * C + col;
+                    const int64_t t = t0 + tt, col = stat_off, base = t * C + col;
                     const int kk = (int) (t % CH), g = kk % 8 / 2, c0 = tt - kk;   // c0: the chunk's first in the tile
                     float gm = 0.f;
 #pragma unroll
@@ -430,9 +441,10 @@ void prep_i8(sycl::queue& q, const uint16_t* q16, std::type_identity_t<const Src
                     const bool in = t < T;
                     float vk[U];
                     k16.load(t, col, C, in, vk);
+                    if (in) {
 #pragma unroll
-                    for (int u = 0; u < U; ++u)
-                        if (in) vk[u] -= mn[u];
+                        for (int u = 0; u < U; ++u) vk[u] -= mean[stat_off + u];
+                    }
                     if (rot) hadamard(vk);
                     store(k8 + base, vk, 1.f / ck);
                     if (lane == 0 && kk < 8 && kk % 2 == 0) sk[((t / CH) * 4 + g) * heads + hd] = ck;
@@ -514,7 +526,8 @@ struct Kernel {
         int8_t* V0 = vl.get_multi_ptr<sycl::access::decorated::no>().get();
         for (int i = lid; i < D; i += NW * 32) {
             svl[i] = sv[hk * D + i];
-            if (b.T > 0) svl[D + i] = b.sw[h * D + i];
+            if constexpr (!CAUSAL)
+                if (b.T > 0) svl[D + i] = b.sw[h * D + i];
         }
         // the queries as B operands of S^T (column lo: a query, K values kk * 16 + hi KOFF ..), their scales
         frag qb[QT][D / 16];
@@ -540,13 +553,16 @@ struct Kernel {
         static_assert(CH <= NW * 32, "a work-item a key's scale");
         u4 rk[PIECES], rv[PIECES];
         float rs = 0.f;
-        // chunk ci: the first segment's ci, else the second's ci - na; causal: the first's up to the work-group's last
-        // row's last key
+        // chunk ci: the first segment's ci, else the second's ci - na; causal has no second segment (b.Tp == 0)
+        // and stops each wave's compute loop at its last visible chunk while keeping cooperative K/V staging in sync
         const int64_t wg_last = sycl::min<int64_t>(row_end, wg0 + (int64_t) NW * 16 * QT) - 1;
         const int64_t na = CAUSAL ? sycl::min<int64_t>(Tp / CH, (wg_last + causal + CH) / CH) : Tp / CH,
-                      nch = na + b.Tp / CH;
+                      nch = CAUSAL ? na : na + b.Tp / CH;
+        const int64_t my_end =
+            CAUSAL ? (!live ? 0 : sycl::min<int64_t>(na, (my0 + (int64_t) (16 * QT - 1) + causal + CH) / CH)) : nch;
+        const int64_t qlim_base = my0 + lo + causal;
         auto fetch = [&](int64_t ci) {
-            const bool sb = ci >= na;
+            const bool sb = !CAUSAL && ci >= na;
             const int64_t j0 = (sb ? ci - na : ci) * CH, lim = sb ? b.T : T, nc = sb ? b.Tp / CH : Tp / CH;
             const int8_t *kp = sb ? b.k : k8, *vp = sb ? b.vt : vt;
             const float* sp = sb ? b.sk : sk;
@@ -580,17 +596,18 @@ struct Kernel {
         if (nch > 1) fetch(1);
         int bf = 0;
         for (int64_t ci = 0; ci < nch; ++ci, bf ^= 1) {
-          const bool sb = ci >= na;
+          const bool sb = !CAUSAL && ci >= na;
           const int64_t j0 = (sb ? ci - na : ci) * CH, lim = sb ? b.T : T;
-          // a wave past the rows (or, causal, whose rows see none of the chunk) shares the loads, nothing else
-          if (live && !(CAUSAL && !sb && j0 > my0 + (int64_t) (16 * QT - 1) + causal)) {
-            if (sb && ci == na) {   // the second segment's V scales from here on
+          if (live && (!CAUSAL || ci < my_end)) {
+            if constexpr (!CAUSAL) {
+                if (sb && ci == na) {   // the second segment's V scales from here on
 #pragma unroll
-                for (int qt = 0; qt < QT; ++qt)
+                    for (int qt = 0; qt < QT; ++qt)
 #pragma unroll
-                    for (int nt = 0; nt < D / 16; ++nt)
+                        for (int nt = 0; nt < D / 16; ++nt)
 #pragma unroll
-                        for (int e = 0; e < 8; ++e) o[qt][nt][e] *= svl[D + nt * 16 + row_of(e)];
+                            for (int e = 0; e < 8; ++e) o[qt][nt][e] *= svl[D + nt * 16 + row_of(e)];
+                }
             }
             const int8_t* Kb = K0 + bf * CH * KLD;
             const int8_t* Vb = V0 + bf * D * VLD;
@@ -622,7 +639,7 @@ struct Kernel {
 #pragma unroll
                     for (int qt = 0; qt < QT; ++qt) {
                         // causal: the key past the lane's query's last
-                        const bool seen = !CAUSAL || sb || j0 + kr <= my0 + (int64_t) (16 * qt + lo) + causal;
+                        const bool seen = !CAUSAL || j0 + kr <= qlim_base + (int64_t) (16 * qt);
                         s[qt][nt][e] = in && seen ? (float) c[qt][e] * ks : -INFINITY;
                         cmx[qt] = sycl::fmax(cmx[qt], s[qt][nt][e]);
                     }
@@ -707,18 +724,19 @@ struct Kernel {
             sycl::group_barrier(it.get_group());
             if (ci + 2 < nch) fetch(ci + 2);
         }
-        if (!live) return;
+        if (live) {
 #pragma unroll
-        for (int qt = 0; qt < QT; ++qt) {
-            const int64_t t = my0 + 16 * qt + lo;
-            if (t >= row_end || t < first) continue;
-            const float inv = l[qt] > 0.f ? 1.f / l[qt] : 0.f;
+            for (int qt = 0; qt < QT; ++qt) {
+                const int64_t t = my0 + 16 * qt + lo;
+                if (t >= row_end || t < first) continue;
+                const float inv = l[qt] > 0.f ? 1.f / l[qt] : 0.f;
 #pragma unroll
-            for (int nt = 0; nt < D / 16; ++nt)
+                for (int nt = 0; nt < D / 16; ++nt)
 #pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    out16[(t - first) * C + h * D + nt * 16 + row_of(e)] =
-                        f16_from_f32(o[qt][nt][e] * inv * svl[nt * 16 + row_of(e)]);
+                    for (int e = 0; e < 8; ++e)
+                        out16[(t - first) * C + h * D + nt * 16 + row_of(e)] =
+                            f16_from_f32(o[qt][nt][e] * inv * svl[nt * 16 + row_of(e)]);
+            }
         }
 #else
         (void) it;

@@ -539,6 +539,23 @@ struct SmallTraits {
     static W load(const Block* w, int) { return W{w}; }
     static float apply(const W& r, const Q81Block* x, int k) { return small_q8_dot(r.w, x, k); }
 };
+// Preload Q8_0 weights once per block in load() instead of reloading per column in apply():
+// identical dot arithmetic with fewer live pointers across NCOLS.
+template<>
+struct SmallTraits<Q80Block, 8> {
+    using Block = Q80Block;
+    static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
+    static int kqs(int tid) { return 2 * (tid % 4); }
+    struct W { int q0, q1; float d; };
+    static W load(const Block* w, int iqs) {
+        return W{load_int_b2(w->qs, iqs), load_int_b2(w->qs, iqs + 1), (float) w->d};
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) {
+        int sumi = dp4a(r.q0, load_int(x->qs, iqs), 0);
+        sumi = dp4a(r.q1, load_int(x->qs, iqs + 1), sumi);
+        return r.d * low(x->ds) * float(sumi);
+    }
+};
 
 // ---------------------------------------------------------------- the kernel
 inline float warp_sum(const sycl::sub_group& sg, float x) {
@@ -552,8 +569,12 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     constexpr int PW = NW - 1 > 0 ? NW - 1 : 1;
+    constexpr bool SPLIT_ROWS = (ROWS > 1) && (NCOLS >= 9) && !(ROWS == 2 && NCOLS == 9) &&
+                                !(ROWS == 2 && NCOLS <= 12 && std::is_same_v<F, IQ4XSTraits>) &&
+                                !(std::is_same_v<typename F::Block, IQ4NLBlock> && NCOLS >= 15);
+    constexpr int PARTIAL_ROWS = SPLIT_ROWS ? 1 : ROWS;
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> partial(sycl::range<1>(PW * NCOLS * ROWS * WARP), h);
+        sycl::local_accessor<float, 1> partial(sycl::range<1>(PW * NCOLS * PARTIAL_ROWS * WARP), h);
         h.parallel_for(sycl::nd_range<1>(groups * NW * WARP, (size_t) NW * WARP),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             constexpr int BPI = F::BPI * NW / WARPS;           // blocks per iteration scale with the warp count
@@ -563,44 +584,83 @@ sycl::event launch_kernel(sycl::queue& q, const void* weights, const void* x_q8_
             const int row0 = ROWS * (int) it.get_group(0);
             const int blocks_per_row = n_in / F::DIV;
             const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
-            float tmp[NCOLS][ROWS] = {};
-            for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
-                const int kby = kbx * F::KBY;
-                const int kqs = F::kqs(tid);
+            if constexpr (!SPLIT_ROWS) {
+                float tmp[NCOLS][ROWS] = {};
+                for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+                    const int kby = kbx * F::KBY;
+                    const int kqs = F::kqs(tid);
+                    #pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+                        if (row0 + i < n_out) {
+                            typename F::W wv;
+                            if constexpr (requires { F::load_row; })
+                                wv = F::load_row(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
+                            else
+                                wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                            #pragma unroll
+                            for (int j = 0; j < NCOLS; ++j)
+                                tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                        }
+                    }
+                }
+                auto at = [&](int l, int j, int i, int lane) -> float& {
+                    return partial[((l * NCOLS + j) * ROWS + i) * WARP + lane];
+                };
+                if (ty > 0) {
+                    #pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)
+                        #pragma unroll
+                        for (int i = 0; i < ROWS; ++i) at(ty - 1, j, i, tx) = tmp[j][i];
+                }
+                sycl::group_barrier(it.get_group());
+                if (ty > 0) return;
                 #pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    #pragma unroll
+                    for (int i = 0; i < ROWS; ++i) {
+                        for (int l = 0; l < NW - 1; ++l) tmp[j][i] += at(l, j, i, tx);
+                        tmp[j][i] = warp_sum(sg, tmp[j][i]);
+                        if (tx == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+                    }
+                }
+            } else {
+                auto at = [&](int l, int j, int lane) -> float& {
+                    return partial[(l * NCOLS + j) * WARP + lane];
+                };
+                // Process one output row at a time so only NCOLS accumulators and one weight block are live
+                // (cuts register pressure and local memory by ROWS x with identical per-row arithmetic).
+#pragma clang loop unroll(disable)
                 for (int i = 0; i < ROWS; ++i) {
-                    // The source assumes allocator padding for partial row groups. This
-                    // guard preserves every valid row's math without an out-of-bounds read.
-                    if (row0 + i < n_out) {
+                    if (row0 + i >= n_out) break;              // uniform across the work-group
+                    float tmp[NCOLS] = {};
+                    const int kqs = F::kqs(tid);
+                    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+                        const int kby = kbx * F::KBY;
                         typename F::W wv;
                         if constexpr (requires { F::load_row; })
                             wv = F::load_row(static_cast<const uint8_t*>(weights), row0 + i, kbx, blocks_per_row, kqs);
                         else
                             wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                        const Q81Block* xk = x + kby;
                         #pragma unroll
-                        for (int j = 0; j < NCOLS; ++j)
-                            tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+                        for (int j = 0; j < NCOLS; ++j, xk += x_stride)
+                            tmp[j] += F::apply(wv, xk, kqs);
                     }
-                }
-            }
-            auto at = [&](int l, int j, int i, int lane) -> float& {
-                return partial[((l * NCOLS + j) * ROWS + i) * WARP + lane];
-            };
-            if (ty > 0) {
-                #pragma unroll
-                for (int j = 0; j < NCOLS; ++j)
-                    #pragma unroll
-                    for (int i = 0; i < ROWS; ++i) at(ty - 1, j, i, tx) = tmp[j][i];
-            }
-            sycl::group_barrier(it.get_group());
-            if (ty > 0) return;
-            #pragma unroll
-            for (int j = 0; j < NCOLS; ++j) {
-                #pragma unroll
-                for (int i = 0; i < ROWS; ++i) {
-                    for (int l = 0; l < NW - 1; ++l) tmp[j][i] += at(l, j, i, tx);
-                    tmp[j][i] = warp_sum(sg, tmp[j][i]);
-                    if (tx == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+                    if (ty > 0) {
+                        #pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) at(ty - 1, j, tx) = tmp[j];
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (ty == 0) {
+                        float* yk = y + row0 + i;
+                        #pragma unroll
+                        for (int j = 0; j < NCOLS; ++j, yk += n_out) {
+                            for (int l = 0; l < NW - 1; ++l) tmp[j] += at(l, j, tx);
+                            tmp[j] = warp_sum(sg, tmp[j]);
+                            if (tx == 0) *yk = tmp[j];
+                        }
+                    }
+                    if (i + 1 < ROWS) sycl::group_barrier(it.get_group());
                 }
             }
         });
@@ -673,17 +733,17 @@ struct Q80RowTraits {
     using Block = Q80Block;
     static constexpr int DIV = Q80Traits::DIV, T = Q80Traits::T, KBY = Q80Traits::KBY, BPI = Q80Traits::BPI;
     static int kqs(int tid) { return Q80Traits::kqs(tid); }
-    struct W { const uint8_t* qs; float d; };
-    static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int) {
+    struct W { int q0, q1; float d; };
+    static W load_row(const uint8_t* weights, int row, int kbx, int bpr, int iqs) {
         const uint8_t* base = weights + std::size_t(row) * bpr * sizeof(Q80Block);
-        return W{base + std::size_t(kbx) * 32,
+        const uint8_t* qs = base + std::size_t(kbx) * 32;
+        return W{load_int(qs, iqs), load_int(qs, iqs + 1),
                  (float) *reinterpret_cast<const half*>(base + std::size_t(bpr) * 32 + std::size_t(kbx) * 2)};
     }
     static float apply(const W& r, const Q81Block* x, int iqs) {
-        int sumi = 0;
-        for (int i = 0; i < 2; ++i) sumi = dp4a(load_int(r.qs, iqs + i), load_int(x->qs, iqs + i), sumi);
-        const float d1 = low(x->ds);
-        return r.d * d1 * float(sumi);
+        int sumi = dp4a(r.q0, load_int(x->qs, iqs), 0);
+        sumi = dp4a(r.q1, load_int(x->qs, iqs + 1), sumi);
+        return r.d * low(x->ds) * float(sumi);
     }
 };
 using IQ4NLTraits = SmallTraits<IQ4NLBlock, 4>;
