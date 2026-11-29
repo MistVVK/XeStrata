@@ -502,11 +502,18 @@ if(STRATA_ENABLE_XE)
   endif()
 
   add_library(strata_core STATIC src/core/device.cpp src/core/pinned.cpp src/core/gpu.cpp src/core/graph.cpp
+                                 src/core/stream_memop.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/split_predict.cpp src/core/split_role.cpp src/core/stdin_lines.cpp
                                  src/core/watchdog.cpp)
   target_include_directories(strata_core PUBLIC include)
   target_link_libraries(strata_core PUBLIC strata_sycl strata_warnings strata_plan strata_platform)
+  if(NOT WIN32)
+    target_link_libraries(strata_core PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  if(STRATA_LICENSE STREQUAL "contrib" AND _strata_cuda_archs)
+    target_compile_definitions(strata_core PRIVATE STRATA_CUDA_MEMOP=1)
+  endif()
   if(STRATA_LICENSE STREQUAL "contrib" AND _strata_cuda_archs AND NOT WIN32)
     target_compile_definitions(strata_core PRIVATE STRATA_NVML=1)
   endif()
@@ -805,7 +812,8 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(cuda_cache_test PRIVATE strata_engine)
     add_test(NAME cuda_cache_test COMMAND cuda_cache_test)
     set_tests_properties(cuda_cache_test PROPERTIES TIMEOUT 60)
-    foreach(core_gpu_test expert_cache_per_layer_test expert_cache_pieces_test native_dense_ple_key_test vmm_test)
+    foreach(core_gpu_test expert_cache_per_layer_test expert_cache_pieces_test native_dense_ple_key_test
+                          stream_memop_test vmm_test)
       add_executable(${core_gpu_test} tests/core/${core_gpu_test}.cpp)
       target_link_libraries(${core_gpu_test} PRIVATE strata_engine)
       add_test(NAME ${core_gpu_test} COMMAND ${core_gpu_test})

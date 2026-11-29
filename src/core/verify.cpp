@@ -908,7 +908,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (ple_late && grp == 0) {
-                wait_flag_ge(win_.served_flag(), 1, cs);   // the host answered ring 1 after the late PLE rows
+                if (!strata::gpu::stream_wait_u32_ge(win_.served_flag(), 1, cs))
+                    wait_flag_ge(win_.served_flag(), 1, cs);   // the host answered ring 1 after the late PLE rows
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());

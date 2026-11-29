@@ -214,4 +214,22 @@ size_t graph_nodes(const Graph* g);
 /// Destroys a graph after draining the runtime's queues (null is a no-op).
 void graph_destroy(Graph* g);
 
+/// Host-mapped 32-bit signal memory for stream_write_u32 / stream_wait_u32_ge (and their kernel fallbacks):
+/// allocates a 64-byte zeroed host-USM block (`h_ptr` on the host, `d_ptr` on the device; freed with free_signal_u32).
+/// The 64-byte block also satisfies 64-bit hardware write ops (Level Zero's zexCommandListAppendWriteToMemory).
+bool alloc_signal_u32(uint32_t** h_ptr, uint32_t** d_ptr);
+void free_signal_u32(uint32_t* h_ptr);
+/// Whether hardware stream memory operations (CUDA cuStreamWriteValue32/WaitValue32, HIP
+/// hipStreamWriteValue32/WaitValue32, Level Zero zexCommandListAppendWriteToMemory/WaitOnMemory) are usable on the
+/// current device (`in_graph`: inside a recorded SYCL command graph).  Probed once per device with a startup
+/// self-test; controlled by XESTRATA_STREAM_MEMOP (0: off, 1: force on where the driver passes the self-test,
+/// unset/auto: capability check and self-test).
+bool stream_memop_usable(bool in_graph);
+/// Stream-ordered 32-bit write (`*mapped_ptr = value`) through the backend's command-processor write op.  Returns
+/// false (nothing submitted) when unavailable on `s`'s device or recording state; callers fall back to a kernel.
+bool stream_write_u32(uint32_t* mapped_ptr, uint32_t value, Stream s = nullptr);
+/// Stream-ordered 32-bit wait (`*mapped_ptr >= value`) through the backend's command-processor wait op.  Returns
+/// false (nothing submitted) when unavailable on `s`'s device or recording state; callers fall back to a kernel.
+bool stream_wait_u32_ge(const uint32_t* mapped_ptr, uint32_t value, Stream s = nullptr);
+
 }  // namespace strata::gpu
