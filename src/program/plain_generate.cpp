@@ -3051,6 +3051,7 @@ int plain_main(int argc, char** argv) {
                 return 2;
             }
             opt.kv_ram = v == "on";
+            opt.kv_ram_explicit = true;
         }
         else if (a == "--kv") {   // as Qwen3.8-Flash-Next's (q4 is q4_0); the rotated ones for heads of 256
             std::string v = next("--kv");

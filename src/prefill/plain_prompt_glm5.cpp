@@ -14,6 +14,7 @@
 
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/native_gdn_preprocess.hpp"
@@ -154,9 +155,9 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     const bool cpu_share = cpu_env && share_setting != 0.0 &&
                            (share_setting > 0.0 || (split_.c > 0.0 && split_.p > 0.0)) && P.cpu_cap > 0;
     static const bool profile = strata::env_get("PROMPT_PROFILE") != nullptr;
-    // 0 KDA (its parts 5 projections, 6 convolutions and gates, 7 recurrence, 8 output), 1 DSA, 2 the grouping, 3 the
-    // experts, 4 the shared expert, mHC and dense FFN
-    double stage_ms[12] = {};   // 9 the chunk's staging, 10 the head, 11 what is left at the end
+    // 0 KDA (its parts 5 projections, 6 convolutions and gates, 7 recurrence, 8 output), 1 DSA projections (its parts
+    // 12 indexer scores, 13 top-k, 14 MLA attention), 2 grouping, 3 experts, 4 shared expert / mHC / dense FFN
+    double stage_ms[15] = {};   // 9 the chunk's staging, 10 the head, 11 what is left at the end
     auto t_mark = std::chrono::steady_clock::now();
     auto mark = [&](int stage) {
         if (!profile) return;
@@ -268,7 +269,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     prefill::gdn_recurrence(gdn_state_[(size_t) b.idx], P.h, P.gate, P.beta, P.z, b.o_norm, eps, P.y,
                                             P.y16, T, cs, HK, HV, /*silu=*/false);
                     mark(7);
-                    gm.native(P.y16, b.o.type, b.o.data, P.mix, T, b.o.n_out, b.o.n_in, 0);
+                    gm.native(P.y16, b.o.type, b.o.data, P.mix, T, b.o.n_out, b.o.n_in, 0, dense_half_sums_);
                     mark(8);
                 } else {
                     const int64_t d = b.idx;
@@ -304,15 +305,18 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                                 k::glm5_idx_rope_q(P.g_iq, P.g_steps, T, IH, ID, g_qk_rope_, rope_full_, cs);
                             dense(b.idx_proj_w, P.hn, P.g_iw, T);
                             k::scale_inplace(P.g_iw, T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
-                            const int64_t active_blocks = (p0 + T) / kpool + 1;
                             const int64_t sr = P.g_score_rows > 0 ? P.g_score_rows : T;
+                            mark(1);
                             for (int64_t r0 = 0; r0 < T; r0 += sr) {
                                 const int64_t rn = std::min(sr, T - r0);
+                                const int64_t active_blocks = (p0 + r0 + rn) / kpool + 1;
                                 k::glm5_idx_scores(g_pooled_[(size_t) d], P.g_iq + r0 * IH * ID, P.g_iw + r0 * IH,
                                                    (int) IH, P.g_steps + r0 * k::kStepCount, rn, g_max_blocks_,
                                                    P.g_scores, cs, active_blocks);
+                                mark(12);
                                 k::qsa_block_topk(P.g_scores, P.g_steps + r0 * k::kStepCount, rn, g_max_blocks_, g_cap_,
                                                   sel, P.g_ids + r0 * g_cap_, cs);
+                                mark(13);
                             }
                         }
                     }
@@ -325,12 +329,39 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                         k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs);
                         k::glm5_transpose_abd(P.g_qb, P.g_qbT, T, H, QK, cs);
                     }
-                    // each head's q through its wk_b into the latent, the attention, each head's wv_b
-                    const size_t kb = head_bytes(b.k_b.type, (int) QK_NOPE, (int) KVR);
-                    const size_t vb = head_bytes(b.v_b.type, (int) KVR, (int) VD);
-                    for (int64_t h = 0; h < H; ++h)
-                        prod(b.k_b.type, (const uint8_t*) b.k_b.data + h * kb, QK_NOPE, KVR, P.g_qbT + h * T * QK_NOPE,
-                             QK_NOPE, P.g_absT + h * T * KVR, T, KVR);
+                    // each head's q through its wk_b into the latent, the attention, each head's wv_b: batch across
+                    // heads via dequant_f16 + Gemm::f16_batch when oneMath supports strided-batched FP16 products,
+                    // cutting 32..64 tiny launches per tensor down to 1..2.
+                    const int64_t x16_elems = P.T * std::max<int64_t>({N, s.ssm_d_inner, HC * N, H * VD, s.n_ff,
+                                                                       s.n_ff_shexp, C, QLR, KVR,
+                                                                       has_mtp_ ? 2 * N : int64_t{0}});
+                    auto head_proj = [&](const W& w, int64_t n_in, int64_t n_out, const float* src, float* dst) {
+                        const bool batchable = w.type != kF32 && w.type != kBF16 && gm.f16_batch_ex_ok();
+                        const int64_t hb_w = gm.scratch_elems() / (n_out * n_in);
+                        const int64_t hb_x = x16_elems / (T * n_in);
+                        const int64_t hb = batchable ? std::min({H, hb_w, hb_x}) : int64_t{0};
+                        if (hb >= 2) {
+                            for (int64_t h0 = 0; h0 < H; h0 += hb) {
+                                const int64_t nh = std::min(hb, H - h0);
+                                kernels::f32_to_f16_bulk(src + h0 * T * n_in, P.x16, nh * T * n_in, cs);
+                                const uint16_t* wf = nullptr;
+                                if (w.type == 1) {
+                                    wf = static_cast<const uint16_t*>(w.data) + h0 * n_out * n_in;
+                                } else {
+                                    kernels::dequant_f16(w.type, w.data, h0 * n_out, nh * n_out, n_in, gm.scratch(), cs);
+                                    wf = gm.scratch();
+                                }
+                                gm.f16_batch(P.x16, wf, dst + h0 * T * n_out, T, n_out, n_in, nh, T * n_in,
+                                             n_out * n_in, T * n_out, n_out);
+                            }
+                            return;
+                        }
+                        const size_t stride = head_bytes(w.type, (int) n_in, (int) n_out);
+                        for (int64_t h = 0; h < H; ++h)
+                            prod(w.type, (const uint8_t*) w.data + h * stride, n_in, n_out, src + h * T * n_in, n_in,
+                                 dst + h * T * n_out, T, n_out);
+                    };
+                    head_proj(b.k_b, QK_NOPE, KVR, P.g_qbT, P.g_absT);
                     k::glm5_transpose_abd(P.g_absT, P.g_abs, H, T, KVR, cs);
                     // --kv-ram: the layer's cells up to the chunk's last into VRAM, read there
                     const uint16_t* lat = g_latent_[(size_t) d];
@@ -343,12 +374,12 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     }
                     const int32_t* sel_ids = need_topk ? P.g_ids : nullptr;
                     const int tail = (need_topk && s.idx_kpool_select_tail && s.idx_kpool > 1) ? (int) s.idx_kpool : 0;
+                    mark(1);
                     k::glm5_mla_attn(P.g_abs, lat, sel_ids, g_cap_, P.g_steps, (int) H, g_kq_scale_, T, P.g_lat, cs,
                                      tail, 0, P.g_qpe, (int) g_qk_rope_);
+                    mark(14);
                     k::glm5_transpose_abd(P.g_lat, P.g_latT, T, H, KVR, cs);
-                    for (int64_t h = 0; h < H; ++h)
-                        prod(b.v_b.type, (const uint8_t*) b.v_b.data + h * vb, KVR, VD, P.g_latT + h * T * KVR, KVR,
-                             P.g_voT + h * T * VD, T, VD);
+                    head_proj(b.v_b, KVR, VD, P.g_latT, P.g_voT);
                     k::glm5_transpose_abd(P.g_voT, P.g_vo, H, T, VD, cs);
                     if (g_gated_attn_)
                         k::glm5_sigmoid_gate_mul(P.g_vo, P.g_agate, P.g_vo, T * H * VD, 1.0f, false, cs);
@@ -491,12 +522,15 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     windows_ += (n + opt_.max_t - 1) / opt_.max_t;
     if (profile)
         std::fprintf(stderr, "xestrata plain: MLA/DSA prompt of %lld tokens: recurrent %.1f ms (projections %.1f, "
-                             "convolutions and gates %.1f, recurrence %.1f, output %.1f), DSA %.1f, grouping %.1f, "
-                             "experts %.1f, shared and dense FFN %.1f, staging %.1f, head %.1f, the rest %.1f; experts "
-                             "not in VRAM %lld, on the CPU %lld (%lld rows)\n",
+                             "convolutions and gates %.1f, recurrence %.1f, output %.1f), DSA %.1f (proj %.1f, "
+                             "scores %.1f, topk %.1f, attn %.1f), grouping %.1f, experts %.1f, shared and dense FFN "
+                             "%.1f, staging %.1f, head %.1f, the rest %.1f; experts not in VRAM %lld, on the CPU %lld "
+                             "(%lld rows)\n",
                      (long long) n, stage_ms[5] + stage_ms[6] + stage_ms[7] + stage_ms[8], stage_ms[5], stage_ms[6],
-                     stage_ms[7], stage_ms[8], stage_ms[1], stage_ms[2], stage_ms[3], stage_ms[4], stage_ms[9], stage_ms[10], stage_ms[11],
-                     (long long) rst.miss_n, (long long) rst.cpu_n, (long long) rst.cpu_rows);
+                     stage_ms[7], stage_ms[8], stage_ms[1] + stage_ms[12] + stage_ms[13] + stage_ms[14], stage_ms[1],
+                     stage_ms[12], stage_ms[13], stage_ms[14], stage_ms[2], stage_ms[3], stage_ms[4], stage_ms[9],
+                     stage_ms[10], stage_ms[11], (long long) rst.miss_n, (long long) rst.cpu_n,
+                     (long long) rst.cpu_rows);
     mtp_h_set_ = has_mtp_ && pos + n < opt_.max_cells;   // the trunk's last row is in mtp_h_ for spec_start
     if (!last()) return true;
     *out = ((volatile int32_t*) h_out_)[0];

@@ -93,6 +93,8 @@ struct PlainOptions {
     /// of RAM; the RTX 4070 started at all (it had 161 MiB left for the tier), and at 64K went 86 -> 172 slots, its
     /// prompt 3.3 -> 7.1 tok/s and decode 2.32 -> 2.30 (UD-IQ3_XXS, 1K + 256, 2026-10-26).  The other models: off.
     bool kv_ram = true;
+    /// Whether `--kv-ram on|off` was passed explicitly (otherwise MLA latent stays in VRAM when it fits comfortably).
+    bool kv_ram_explicit = false;
     /// --kv-resident N|auto|off: stream the attention layers' K/V (Qwen3.8-Flash-Next's --kv-resident, the same shape).
     /// The authoritative K/V lives in pinned host memory; VRAM keeps a ring of the last N cells a layer, and the decode
     /// attention reads the older cells from the host copy over PCIe (the shared qsa_dense_attn kernel). A prompt chunk

@@ -448,6 +448,36 @@ bool PlainModel::load_glm5(std::string& err) {
                 conv_snap_[g].push_back(cv);
             }
     }
+    if (s.idx_top_k > 0) {
+        k::QsaShapes qs;
+        qs.idx_block = s.idx_kpool;
+        qs.idx_top_k = s.idx_top_k;
+        g_cap_ = k::qsa_selection_width(k::kTopkMaxCells, qs);
+    } else {
+        g_cap_ = cells;
+    }
+    const int64_t gather_stride = g_cap_ + (s.idx_kpool_select_tail && s.idx_kpool > 1 ? s.idx_kpool - 1 : 0);
+    // Keep MLA latent cells directly in VRAM unless --kv-ram was forced or offloading genuinely saves VRAM needed by
+    // the expert tier (> 64 MiB net savings over the staging buffers and experts do not already fit with headroom).
+    bool use_kv_ram = opt_.kv_ram && n_dsa > 0;
+    if (use_kv_ram && !opt_.kv_ram_explicit) {
+        int64_t stage_dsa = 0;
+        for (int64_t i = 0; i < n_dsa; ++i)
+            if (mine(false, i)) ++stage_dsa;
+        const size_t lat_bytes = (size_t) (stage_dsa * cells * g_lat_w_) * 2;
+        const size_t stage_bytes = (size_t) ((opt_.max_t * gather_stride + cells) * g_lat_w_) * 2;
+        size_t exp_bytes = 0;
+        for (int64_t l = std::max(lb_, s.n_dense_lead); l < le_; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            for (const char* nm : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+                if (const TensorInfo* ti = m.find(p + nm)) exp_bytes += tensor_payload_bytes(*ti);
+        }
+        size_t free_b = 0, total_b = 0;
+        const bool have_mem = strata::gpu::mem_info(&free_b, &total_b) && free_b > 0;
+        const bool small_net = lat_bytes <= stage_bytes + (size_t{64} << 20);
+        const bool fits_all = have_mem && free_b > exp_bytes + lat_bytes + (size_t{2} << 30);
+        if (small_net || fits_all) use_kv_ram = false;
+    }
     g_idx_cache_.assign((size_t) n_dsa, nullptr);
     g_pooled_.assign((size_t) n_dsa, nullptr);
     g_latent_.assign((size_t) n_dsa, nullptr);
@@ -460,29 +490,21 @@ bool PlainModel::load_glm5(std::string& err) {
         void* lat_host = nullptr;   // --kv-ram: the cells in host memory the GPU reads (lat its device address)
         if ((need_idx_cache && !strata::gpu::alloc_device(&ic, (size_t) (cells * 2 * ID) * 4)) ||
             (need_pooled && !strata::gpu::alloc_device(&pl, (size_t) (g_max_blocks_ * ID) * 4)) ||
-            !(opt_.kv_ram ? mapped((size_t) (cells * g_lat_w_) * 2, &lat_host, (void**) &lat)
-                          : strata::gpu::alloc_device(&lat, (size_t) (cells * g_lat_w_) * 2))) {
-            err = "plain model: no " + std::string(opt_.kv_ram ? "RAM" : "VRAM") + " for the MLA/DSA caches (" +
+            !(use_kv_ram ? mapped((size_t) (cells * g_lat_w_) * 2, &lat_host, (void**) &lat)
+                         : strata::gpu::alloc_device(&lat, (size_t) (cells * g_lat_w_) * 2))) {
+            err = "plain model: no " + std::string(use_kv_ram ? "RAM" : "VRAM") + " for the MLA/DSA caches (" +
                   std::to_string(cells) + " cells)";
             return false;
         }
         if (ic != nullptr) allocs_.push_back(ic);
         if (pl != nullptr) allocs_.push_back(pl);
-        allocs_.push_back(opt_.kv_ram ? lat_host : (void*) lat);
+        allocs_.push_back(use_kv_ram ? lat_host : (void*) lat);
         g_idx_cache_[(size_t) i] = ic;
         g_pooled_[(size_t) i] = pl;
         g_latent_[(size_t) i] = lat;
     }
-    if (s.idx_top_k > 0) {
-        k::QsaShapes qs;
-        qs.idx_block = s.idx_kpool;
-        qs.idx_top_k = s.idx_top_k;
-        g_cap_ = k::qsa_selection_width(k::kTopkMaxCells, qs);
-    } else {
-        g_cap_ = cells;
-    }
-    if (opt_.kv_ram && n_dsa > 0) {   // the window's gathered rows and the prompt's layer of cells, in VRAM
-        g_gather_stride_ = g_cap_ + (s.idx_kpool_select_tail && s.idx_kpool > 1 ? s.idx_kpool - 1 : 0);
+    if (use_kv_ram && n_dsa > 0) {   // the window's gathered rows and the prompt's layer of cells, in VRAM
+        g_gather_stride_ = gather_stride;
         if (!strata::gpu::alloc_device(&g_lat_gather_, (size_t) (opt_.max_t * g_gather_stride_ * g_lat_w_) * 2) ||
             !strata::gpu::alloc_device(&g_lat_stage_, (size_t) (cells * g_lat_w_) * 2)) {
             err = "plain model: no VRAM for --kv-ram's buffers";

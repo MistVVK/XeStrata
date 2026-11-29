@@ -1935,14 +1935,35 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         at += n;
     };
     take(b.x, U * N * 4); take(b.hn, U * N * 4); take(b.mix, U * N * 4); take(b.x16, U * max_in * 2);
-    take(b.qkv, U * C * 4); take(b.z, U * ZV * 4); take(b.ab, U * 2 * HV * 4); take(b.gate, U * HV * 4);
-    take(b.beta, U * HV * 4); take(b.h, U * C * 4); take(b.y, U * ZV * 4); take(b.y16, U * ZV * 2);
+    // For MLA/DSA models (glm_), two per-chunk ping-pong slabs g_absT / g_abs ([U][NH * KVR]) cover every
+    // mutually disjoint phase scratch (GDN qkv/z/y/h/y16, MLA abs/lat/vo/iq, MoE gu/hh, dense/shared SwiGLU ffg/ffu),
+    // cutting device scratch per token in half so prompt_borrow fits 2x longer chunks with half as many PCIe misses.
+    const uint64_t glm_slab_w = glm_ ? NH * (uint64_t) s.kv_lora_rank : 0;
+    const bool glm_alias_gdn = glm_ && s.kda_head_dim == 0 && C > 0 && (C + 2 * ZV) <= glm_slab_w &&
+                               (C * 4 + ZV * 2) <= glm_slab_w * 4;
+    const bool glm_alias_moe = glm_ && !dense_ && (K * 2 * FF) <= glm_slab_w && (K * FF) <= glm_slab_w;
+    if (glm_) {
+        take(b.g_absT, U * glm_slab_w * 4);
+        take(b.g_abs, U * glm_slab_w * 4);
+    }
+    if (glm_alias_gdn) {
+        b.qkv = b.g_absT;
+        b.z = b.g_absT != nullptr ? b.g_absT + U * C : nullptr;
+        b.y = b.g_absT != nullptr ? b.g_absT + U * (C + ZV) : nullptr;
+        b.h = b.g_abs;
+        b.y16 = b.g_abs != nullptr ? reinterpret_cast<uint16_t*>(b.g_abs + U * C) : nullptr;
+    } else {
+        take(b.qkv, U * C * 4); take(b.z, U * ZV * 4);
+        take(b.h, U * C * 4); take(b.y, U * ZV * 4); take(b.y16, U * ZV * 2);
+    }
+    take(b.ab, U * 2 * HV * 4); take(b.gate, U * HV * 4); take(b.beta, U * HV * 4);
     if (!glm_) {
         take(b.qfull, U * QW * 4); take(b.qcur, U * NH * HD * 4); take(b.kraw, U * NKV * HD * 4);
         take(b.kcur, U * NKV * HD * 4); take(b.vcur, U * NKV * HD * 4); take(b.attn, U * NH * HD * 4);
         take(b.attn32, U * NH * HD * 4);
     }
-    take(b.steps, U * k::kStepCount * 4); take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4);
+    take(b.steps, U * k::kStepCount * 4);
+    if (!glm_) { take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4); }
     if (sparse_qsa_) {
         const uint64_t rows = std::min<uint64_t>(U, 64);
         take(b.qsa_raw, U * 128 * 4); take(b.qsa_query, U * 512 * 4);
@@ -1950,7 +1971,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         take(b.qsa_ids, rows * 2052 * 4);
     }
     take(b.rlog, U * E * 4); take(b.ids, TK * 4); take(b.w, TK * 4); take(b.shared, U * N * 4);
-    take(b.sh_g, (U + 4) * 4); take(b.sh_gate, U * FS * 4); take(b.sh_up, U * FS * 4);
+    if (!glm_) { take(b.sh_g, (U + 4) * 4); take(b.sh_gate, U * FS * 4); take(b.sh_up, U * FS * 4); }
     // the FP16 path's: the routed rows and the SwiGLU in FP16, kGroup experts' FP16 weights, the down product's rows
     // in grouped order (the int8 one writes them in routing order, straight into parts); beside the int8 products'
     // where a chunk of T tokens reaches int8_below rows an expert spread over every expert.  They are 0.9 GB at 8192
@@ -1966,7 +1987,14 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     bool any_tail = false;
     for (const auto& f : lay.fmt) any_tail = any_tail || f.tail_off != 0;
     const uint64_t dm_need = (b.f16 || any_tail) ? 1 : 0;
-    take(b.xs16, f16 * TK * N * 2); take(b.gu, TK * 2 * FF * 4); take(b.hh, TK * FF * 4); take(b.h16, f16 * TK * FF * 2);
+    take(b.xs16, f16 * TK * N * 2);
+    if (glm_alias_moe) {
+        b.gu = b.g_absT;
+        b.hh = b.g_abs;
+    } else {
+        take(b.gu, TK * 2 * FF * 4); take(b.hh, TK * FF * 4);
+    }
+    take(b.h16, f16 * TK * FF * 2);
     take(b.dm, dm_need * TK * N * 4); take(b.parts, TK * N * 4); take(b.moe_out, U * N * 4);
     take(b.src, TK * 4); take(b.slot, TK * 4); take(b.bounds, (E + 1) * 4); take(b.entry, TK * 4);
     take(b.dq_gu, f16 * (uint64_t) PromptBufs::kGroup * (uint64_t) b.gu_elems * 2);
@@ -2049,8 +2077,16 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         }
         take(b.g_qa, U * QLR * 4); take(b.g_qr, U * QLR * 4); take(b.g_qb, U * NH * QK * 4);
         take(b.g_qbT, U * std::max<uint64_t>(NH * QK, has_mtp_ ? 2 * N : 0) * 4);
-        for (float** p : {&b.g_absT, &b.g_abs, &b.g_lat, &b.g_latT}) take(*p, U * NH * KVR * 4);
-        take(b.g_kv, U * KVR * 4); take(b.g_voT, U * NH * VD * 4); take(b.g_vo, U * NH * VD * 4);
+        b.g_lat = b.g_absT;
+        b.g_latT = b.g_abs;
+        take(b.g_kv, U * KVR * 4);
+        if (VD <= KVR) {
+            b.g_voT = b.g_absT;
+            b.g_vo = b.g_abs;
+        } else {
+            take(b.g_voT, U * NH * VD * 4);
+            take(b.g_vo, U * NH * VD * 4);
+        }
         if (g_qk_rope_ > 0) {
             take(b.g_qpe, U * NH * (uint64_t) g_qk_rope_ * 4);
             take(b.g_kpe, U * (uint64_t) g_qk_rope_ * 4);
@@ -2062,12 +2098,19 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
             take(b.g_gn_g, U * std::max<uint64_t>({N, QLR, KVR}) * 4);
         }
         if (s.idx_top_k > 0) {
-            take(b.g_iq, U * IH * ID * 4); take(b.g_ik, U * ID * 4);
+            if (IH * ID <= glm_slab_w) b.g_iq = b.g_absT;
+            else take(b.g_iq, U * IH * ID * 4);
+            take(b.g_ik, U * ID * 4);
             if (s.idx_kpool > 1) take(b.g_ig, U * ID * 4);
             take(b.g_iw, U * IH * 4);
             take(b.g_scores, score_rows * blocks * 4); take(b.g_ids, U * cap * 4);
         }
-        take(b.g_ffg, U * FW * 4); take(b.g_ffu, U * FW * 4);
+        if (FW <= glm_slab_w) {
+            b.g_ffg = b.g_absT;
+            b.g_ffu = b.g_abs;
+        } else {
+            take(b.g_ffg, U * FW * 4); take(b.g_ffu, U * FW * 4);
+        }
     }
     dev_bytes = at;
     at = 0;
