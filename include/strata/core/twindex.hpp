@@ -19,7 +19,7 @@ struct TwindexConfig {
     std::string dir;                                                      ///< XESTRATA_TWINDEX_DIR
     strata::kernels::TwindexFmt fmt = strata::kernels::TwindexFmt::Nvfp4; ///< XESTRATA_TWINDEX_FMT
     int64_t cand_m = 1280;                                                ///< XESTRATA_TWINDEX_M
-    int64_t hot_cap = 2048;                                               ///< XESTRATA_TWINDEX_HOT
+    int64_t hot_cap = 4096;                                               ///< XESTRATA_TWINDEX_HOT
     bool enabled() const { return !spec.empty(); }
 };
 

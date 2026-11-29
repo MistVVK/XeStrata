@@ -17,7 +17,7 @@ inline constexpr int kTwindexProjDim = 64;
 inline constexpr int kTwindexRotDim = 64;
 inline constexpr int kTwindexRotPairs = 32;
 inline constexpr int kTwindexHeads = 4;
-inline constexpr int kTwindexHistBins = 2048;
+inline constexpr int kTwindexHistBins = 512;
 inline constexpr int kTwindexMaxWin = 520;
 
 enum class TwindexFmt : int {
@@ -62,8 +62,8 @@ struct TwindexScratch {
     float* alpha = nullptr;          ///< [max_nq, 4, 32]
     float* beta = nullptr;           ///< [max_nq, 4, 32]
     float* s_nope = nullptr;         ///< [max_nq, 4]
-    uint16_t* coarse_key16 = nullptr;///< [max_nq, max_blocks] 11-bit coarse histogram bin per block
-    int32_t* hist = nullptr;         ///< [max_nq, 2048]
+    uint16_t* coarse_key16 = nullptr;///< [max_nq, max_blocks] 9-bit coarse histogram bin [0..511] per block
+    int32_t* hist = nullptr;         ///< [max_nq, 512]
     int32_t* sel_ctrl = nullptr;     ///< [max_nq, 8] {thr, gt_count, eq_budget, gt_cur, eq_cur, n_cands, mode, pad}
     int32_t* cand_ids = nullptr;     ///< [max_nq, cand_m + 1]
     float* cand_scores = nullptr;    ///< [max_nq, cand_m + 1]

@@ -647,7 +647,7 @@ void bench_ctx(gpu::Stream cs, int64_t ctx, int64_t nq, bool with_current, int l
     } else {
         auto time_tw = [&](k::TwindexFmt fmt) -> double {
             const int64_t cand_m = 1280;
-            const int64_t hot_cap = 2048;
+            const int64_t hot_cap = 4096;
             void* sc_mem = nullptr;
             k::TwindexScratch sc;
             if (!gpu::alloc_device(&sc_mem, static_cast<size_t>(k::twindex_scratch_bytes(nq, max_blocks, cand_m))))
