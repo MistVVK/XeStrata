@@ -1029,7 +1029,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take (a .yskn model
     // counts its prompt scratch in yskn_scratch_b and open_dense shrinks the chunk when a post-load drafter reserves
     // VRAM beside it)
-    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (256ull << 20) : (1ull << 30);
+    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (640ull << 20) : (1ull << 30);
     const uint64_t reserve = (opt_.reserve_mib >= 0
                                   ? (uint64_t) opt_.reserve_mib << 20
                                   : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + prompt_pad) +

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -62,6 +63,19 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
         // recurrent state copies in head_keep_free so optional SHEAD only loads when all of them leave keep_free free.
         const uint64_t runner_extra =
             (uint64_t) (5 * 2 * SLOTS * KV) * sizeof(float) + (192ull << 20) + model.window_drafts_bytes(B - 1);
+        {
+            // Refuse before calling alloc_device if the drafter weights and runner buffers cannot fit (avoids driver
+            // OOM error spam on ROCm when a tight GPU runs a large model with --draft dflash2).
+            size_t fb = 0, tb = 0;
+            if (gpu::mem_info(&fb, &tb)) {
+                std::error_code ec;
+                const uint64_t dsz = std::filesystem::file_size(path, ec);
+                const uint64_t base_need = (ec ? 0 : dsz) + (uint64_t) (5 * 2 * SLOTS * KV) * sizeof(float) + (96ull << 20);
+                if (fb < base_need)
+                    throw std::runtime_error("bdraft2: needs ~" + std::to_string(base_need >> 20) + " MiB with " +
+                                             std::to_string(fb >> 20) + " MiB free");
+            }
+        }
         if (!weights_.load(path, want_off ? "" : head, device, (int) model.spec().n_embd,
                            (int) model.spec().n_layer, (int) model.vocab(), err, head_optional,
                            keep_free + runner_extra))
