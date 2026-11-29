@@ -83,7 +83,7 @@ struct Product {
     X(kStrataSk + 2) X(kStrataSk + 3) X(kStrataSk + 4) X(kStrataSk + 5) X(kStrataSk + 6) X(kStrataSk + 8) X(kStrataQ8Row)
 #define STRATA_IQ_MMQ_TYPES_5(X)                                                                                \
     X(kStrataSkPaired + 2) X(kStrataSkPaired + 3) X(kStrataSkPaired + 4) X(kStrataSkPaired + 5) X(kStrataSkPaired + 6) \
-    X(kStrataSkPaired + 8)
+    X(kStrataSkPaired + 8) X(142)
 // part n's product of type t (iq_mmq_grouped), or with ep its gate/up product's last step (iq_mmq_grouped_swiglu,
 // *declined where not taken)
 sycl::event part1(sycl::queue& q, int t, const Product& p, const IqMmqSwiglu* ep, bool* declined);
@@ -335,6 +335,25 @@ template<> struct Dec<42> {   // Q2_0: d (code - 1), 64 values a block
     static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
         const block_q2_0* b = reinterpret_cast<const block_q2_0*>(row) + sb / 2;
         const uint16_t* qs = reinterpret_cast<const uint16_t*>(b->qs) + (ptrdiff_t) (sb % 2) * 4;
+        Sub r;
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = qs[j];
+            const int k = 2 * j;
+            r.v[k] = q2_0_bytes(q & 0xFFu);
+            r.v[k + 1] = q2_0_bytes(q >> 8);
+        }
+        r.s0 = r.s1 = (float) b->d;
+        return r;
+    }
+};
+
+struct BlockPq20 { sycl::half d; uint8_t qs[32]; };
+static_assert(sizeof(BlockPq20) == 34 && alignof(BlockPq20) == 2 && offsetof(BlockPq20, qs) == 2);
+template<> struct Dec<142> {   // PQ2_0: d (code - 1), 128 values a block
+    static constexpr int QK = 128, BSZ = (int) sizeof(BlockPq20);
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const BlockPq20* b = reinterpret_cast<const BlockPq20*>(row) + sb / 4;
+        const uint16_t* qs = reinterpret_cast<const uint16_t*>(b->qs) + (ptrdiff_t) (sb % 4) * 4;
         Sub r;
         for (int j = 0; j < 4; ++j) {
             const uint32_t q = qs[j];

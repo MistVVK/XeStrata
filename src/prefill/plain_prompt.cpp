@@ -400,7 +400,16 @@ bool PlainModel::dense_int8_ok(const W& w) const {
 bool PlainModel::prompt_dense_int8(const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy) {
     if (!dense_int8_ok(w)) return false;
     PromptBufs& P = pb_;
-    prefill::mmq::quantize(x, nullptr, P.xq, w.type, w.n_in, ldx, T, cs_);
+    const float* xin = x;
+    int64_t xin_ld = ldx;
+    if (w.hdmd_block > 0) {
+        if (ldx != w.n_in || P.gemm_elems <= 0 || (size_t) T * (size_t) w.n_in * 2 > (size_t) P.gemm_elems) return false;
+        auto* rot = reinterpret_cast<float*>(P.gemm_scratch);
+        k::hadamard_rows(x, rot, T, w.n_in, w.hdmd_block, w.hdmd_signs, cs_);
+        xin = rot;
+        xin_ld = w.n_in;
+    }
+    prefill::mmq::quantize(xin, nullptr, P.xq, w.type, w.n_in, xin_ld, T, cs_);
     prefill::mmq::Product p;
     p.w = w.data; p.type = w.type; p.w_rows = w.n_out; p.w_cols = w.n_in; p.n = 1; p.xq = P.xq;
     p.bounds = P.dense_bounds; p.ids = P.identity; p.total_rows = T; p.max_rows = T;
@@ -1216,7 +1225,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     // an encoder's adapters (set_product_hook): the products from their FP16 inputs, each followed by the hook
     const bool hooked = hook_ != nullptr && enc_out_ != nullptr;
     auto dense = [&](const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy = 0) {
-        return !hooked && w.hdmd_block == 0 && T < dense_native_rows_ && prompt_dense_int8(w, x, ldx, y, T, ldy);
+        return !hooked && T < dense_native_rows_ && prompt_dense_int8(w, x, ldx, y, T, ldy);
     };
     auto proj = [&](const W& w, float* y, int64_t T, int64_t ldy = 0, bool half_sums = false) {
         gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
@@ -1636,7 +1645,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     proj_hn(b.sh_up, P.sh_up);
                     hook(ProductHook::kGate, b.sh_gate, P.x16, P.sh_gate);
                     hook(ProductHook::kUp, b.sh_up, P.x16, P.sh_up);
-                    if (!hooked && b.sh_down.hdmd_block == 0 && T < dense_native_rows_ && dense_int8_ok(b.sh_down)) {
+                    if (!hooked && T < dense_native_rows_ && dense_int8_ok(b.sh_down) &&
+                        (b.sh_down.hdmd_block == 0 ||
+                         (P.gemm_elems > 0 && (size_t) T * (size_t) FS * 2 <= (size_t) P.gemm_elems))) {
                         // the SwiGLU in FP32 rows for the int8 product: the chunk as one row (the kernel is
                         // element-wise, and takes at most 8 rows)
                         k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (FS * T), 1, cs);
