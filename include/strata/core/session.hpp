@@ -32,6 +32,7 @@ namespace strata::core {
 
 class TwindexEngine;
 struct TwindexFit;
+struct TwindexStartupDecision;
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
@@ -107,7 +108,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                       int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Attaches a Twindex compressed index runtime to `s` for its owned QSA layers, binding each QsaState.
 bool session_init_twindex(SessionState& s, const ModelGeometry& g, const TwindexFit& fit, int64_t max_nq,
-                          std::string& err, bool log_summary = true);
+                          std::string& err, bool log_summary = true,
+                          const TwindexStartupDecision* decision = nullptr);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 /// Unpublish this session's RoPE table before its arena is freed.

@@ -4437,27 +4437,79 @@ int main(int argc, char** argv) {
         strata::core::qsa_set_kv_elastic(on, init > 0 ? init : 16384);
         strata::core::ExpertCache::set_vmm(on);
     }
-    strata::core::TwindexFit tw_fit;
-    bool tw_active = false;
-    if (strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
-        const std::string tw_sha = strata::core::twindex_indexer_sha256_weights(wt, g);
-        std::string tw_err;
-        if (strata::core::twindex_load_fit(tw_sha, g.n_qsa_layers(), tw_fit, tw_err)) {
-            strata::core::qsa_set_idx_host(true);
-            tw_active = true;
-        } else {
-            std::fprintf(stderr, "xestrata generate: twindex disabled: %s (falling back to native QSA)\n",
-                         tw_err.c_str());
-        }
-    }
     const int64_t tw_max_nq = std::max<int64_t>(16, (int64_t) strata::kernels::kVerifyMaxT);
-    void* sbuf = nullptr;
     // a layer split with explicit split points (upstream #216, the carve): every GPU's sessions hold the state of its
     // own layers only ([0, K) here, [lb, le) on a later stage); --layer-split auto and one GPU hold every layer
     const bool carve = multi_gpu && !split_auto && !split_at.empty();
     const int64_t hi0 = carve ? split_at[0] : -1;
     auto stage_lo = [&](size_t i) { return split_at[i]; };
     auto stage_hi = [&](size_t i) { return i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers; };
+    auto estimate_later_vram = [&](bool* head_ok) -> uint64_t {
+        if (head_ok != nullptr) *head_ok = true;
+        uint64_t later = (uint64_t) std::max(0, o.vram_reserve_mib) << 20;
+        if (o.prefill_chunk > 0)
+            later += (uint64_t) (160 + o.prefill_chunk * 680 / 1024) << 20;
+        if (!o.native_head_gguf.empty() && !multi_gpu) {
+            try {
+                const auto hm = strata::GgufModel::open(o.native_head_gguf);
+                size_t at = 0;
+                if (const auto* t = hm.find("output.weight", &at)) {
+                    const auto* nq = strata::core::dense_nq_find("output.weight");
+                    later += nq ? nq->bytes : strata::tensor_payload_bytes(*t);
+                }
+            } catch (const std::exception&) {
+                if (head_ok != nullptr) *head_ok = false;
+            }
+        }
+        if (!o.mtp.empty()) {
+            for (const char* f : {"dense.bin", "experts.bin"}) {
+                std::error_code ec;
+                const auto b = std::filesystem::file_size(std::filesystem::path(o.mtp) / f, ec);
+                if (!ec) later += b;
+            }
+        }
+        return later;
+    };
+
+    strata::core::TwindexFit tw_fit;
+    strata::core::TwindexStartupDecision tw_dec;
+    bool tw_active = false;
+    if (strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
+        const auto& tw_cfg = strata::core::twindex_config();
+        const std::string tw_sha = strata::core::twindex_indexer_sha256_weights(wt, g);
+        std::vector<std::string> tw_hints;
+        if (!o.native_preset.empty()) tw_hints.push_back(o.native_preset);
+        if (!o.pack.empty()) tw_hints.push_back(o.pack);
+        if (!o.native_head_gguf.empty()) tw_hints.push_back(o.native_head_gguf);
+        if (!o.native_dense_gguf.empty()) tw_hints.push_back(o.native_dense_gguf.front());
+        std::string tw_err;
+        bool tw_not_found = false;
+        if (strata::core::twindex_load_fit(tw_sha, g.n_qsa_layers(), tw_fit, tw_err, tw_hints, &tw_not_found)) {
+            const int64_t qsa_I = std::max<int64_t>(g.qsa_interval, 1);
+            const int64_t qsa_hi0 = (hi0 < 0 || hi0 > g.n_layers) ? g.n_layers : hi0;
+            const int64_t active_qsa0 = std::max<int64_t>(qsa_hi0 / qsa_I, 1);
+            const int64_t tw_max_blocks = o.max_context / 4 + 2;
+            strata::core::qsa_set_idx_host(true);
+            const uint64_t sess_no_idx = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+            strata::core::qsa_set_idx_host(false);
+            size_t tw_free_b = 0, tw_total_b = 0;
+            const bool tw_vram_ok = strata::gpu::mem_info(&tw_free_b, &tw_total_b) && tw_free_b > 0;
+            const uint64_t later_est = estimate_later_vram(nullptr);
+            const uint64_t avail_vram =
+                (tw_vram_ok && tw_free_b > sess_no_idx + later_est) ? (tw_free_b - sess_no_idx - later_est) : 0;
+            tw_dec = strata::core::twindex_decide_startup(active_qsa0, tw_max_blocks, tw_max_nq, avail_vram, tw_vram_ok,
+                                                          /*with_current=*/false, /*native_use_rows=*/true, rope_cfg,
+                                                          /*rope_bf16_table=*/false, tw_fit, "xestrata generate");
+            if (tw_dec.enable) {
+                strata::core::qsa_set_idx_host(true);
+                tw_active = true;
+            }
+        } else if (!tw_not_found || tw_cfg.force_on()) {
+            std::fprintf(stderr, "xestrata generate: twindex disabled: %s (falling back to native QSA)\n",
+                         tw_err.c_str());
+        }
+    }
+    void* sbuf = nullptr;
     // #5715: the room the session has now, read before its allocation, so a start that does not fit says the largest
     // context that does (context_fit.hpp) instead of only that the allocation failed
     size_t sess_free_b = 0, sess_total_b = 0;
@@ -4467,29 +4519,12 @@ int main(int argc, char** argv) {
         if (sess_room_known) {
             // The session is not the last allocation: leave the native head, the later prompt buffers and the
             // engine's VRAM reserve out of its room.  The prompt estimate is the same one used by auto cache sizing.
-            uint64_t later = (uint64_t) std::max(0, o.vram_reserve_mib) << 20;
-            if (o.prefill_chunk > 0)
-                later += (uint64_t) (160 + o.prefill_chunk * 680 / 1024) << 20;
-            if (!o.native_head_gguf.empty() && !multi_gpu) {
-                try {
-                    const auto hm = strata::GgufModel::open(o.native_head_gguf);
-                    size_t at = 0;
-                    if (const auto* t = hm.find("output.weight", &at)) {
-                        const auto* nq = strata::core::dense_nq_find("output.weight");
-                        later += nq ? nq->bytes : strata::tensor_payload_bytes(*t);
-                    }
-                } catch (const std::exception&) {
-                    std::fprintf(stderr, "xestrata generate: cannot estimate the later head allocation\n");
-                    std::fprintf(stderr, "xestrata generate: session state allocation failed\n");
-                    return 1;
-                }
-            }
-            if (!o.mtp.empty()) {
-                for (const char* f : {"dense.bin", "experts.bin"}) {
-                    std::error_code ec;
-                    const auto b = std::filesystem::file_size(std::filesystem::path(o.mtp) / f, ec);
-                    if (!ec) later += b;
-                }
+            bool head_ok = true;
+            const uint64_t later = estimate_later_vram(&head_ok);
+            if (!head_ok) {
+                std::fprintf(stderr, "xestrata generate: cannot estimate the later head allocation\n");
+                std::fprintf(stderr, "xestrata generate: session state allocation failed\n");
+                return 1;
             }
             const uint64_t room = sess_free_b > later ? sess_free_b - later : 0;
             const auto fit = strata::core::context_that_fits(
@@ -4528,7 +4563,7 @@ int main(int argc, char** argv) {
     }
     if (tw_active) {
         std::string tw_err;
-        if (!strata::core::session_init_twindex(ss, g, tw_fit, tw_max_nq, tw_err, true)) {
+        if (!strata::core::session_init_twindex(ss, g, tw_fit, tw_max_nq, tw_err, true, &tw_dec)) {
             std::fprintf(stderr, "xestrata generate: twindex init failed: %s (falling back to native QSA)\n",
                          tw_err.c_str());
             tw_active = false;
@@ -4917,7 +4952,7 @@ int main(int argc, char** argv) {
             strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, slo, shi) != 0;
         if (session_ok && tw_active) {
             std::string tw_err;
-            if (!strata::core::session_init_twindex(st.ss, g, tw_fit, tw_max_nq, tw_err, true))
+            if (!strata::core::session_init_twindex(st.ss, g, tw_fit, tw_max_nq, tw_err, true, &tw_dec))
                 std::fprintf(stderr, "xestrata generate: layer split, CUDA%d twindex failed: %s (native QSA)\n",
                              st.dev, tw_err.c_str());
         }
@@ -5228,7 +5263,7 @@ int main(int argc, char** argv) {
             }
             if (tw_active) {
                 std::string tw_err;
-                if (!strata::core::session_init_twindex(*u, g, tw_fit, tw_max_nq, tw_err, false))
+                if (!strata::core::session_init_twindex(*u, g, tw_fit, tw_max_nq, tw_err, false, &tw_dec))
                     std::fprintf(stderr, "xestrata generate: --batch slot %d twindex failed: %s (native QSA)\n", b,
                                  tw_err.c_str());
             }
@@ -5255,7 +5290,7 @@ int main(int argc, char** argv) {
                 }
                 if (tw_active) {
                     std::string tw_err;
-                    if (!strata::core::session_init_twindex(*u, g, tw_fit, tw_max_nq, tw_err, false))
+                    if (!strata::core::session_init_twindex(*u, g, tw_fit, tw_max_nq, tw_err, false, &tw_dec))
                         std::fprintf(stderr, "xestrata generate: --batch CUDA%d twindex failed: %s (native QSA)\n",
                                      st.dev, tw_err.c_str());
                 }

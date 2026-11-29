@@ -814,6 +814,8 @@ private:
     /// This window's rows all within the indexer's budget, where the selection is every cell: the QSA layers append
     /// their indexer keys and attend densely, without the query, the scores and the top-k (stage_forward; sexec_)
     bool qsa_short_ = false;
+    /// Active selection mode for the window being recorded/run when twindex_ is ready (Stage 3b guard).
+    bool qsa_use_tw_ = false;
     std::vector<QsaWeights> qsa_weights_;
     std::vector<strata::kernels::QsaIndexerBuffers> qsa_index_;
     std::vector<std::vector<float*>> qsa_tail_snap_;
@@ -1454,6 +1456,7 @@ private:
     std::vector<std::vector<strata::gpu::Graph*>> ssegs_;        ///< per T: its segments
     std::vector<strata::gpu::Graph*> mexec_;                     ///< per T: the MTP layer
     std::vector<strata::gpu::Graph*> rexec_, mrexec_;            ///< per T: the two with every routed expert in VRAM
+    std::vector<int8_t> exec_tw_, rexec_tw_;                     ///< per T: captured QSA mode (-1 none, 0 native, 1 twindex)
     bool res_rec_ = false;                                       ///< recording rexec_ / mrexec_
     int32_t* res_d_ = nullptr;                                   ///< res_ on the device (null: no resident graphs)
     std::vector<int32_t> res_shadow_;                            ///< res_ as res_d_ holds it

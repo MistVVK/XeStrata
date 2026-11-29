@@ -531,9 +531,13 @@ private:
     bool sample_rows(int S, std::string& err);
     bool res_graph_ = false;
     bool recording_res_ = false;
+    bool use_tw_ = false;
     strata::gpu::Graph* exec_res_[strata::kernels::kWindowMaxT + 1] = {};
+    int8_t exec_tw_[strata::kernels::kWindowMaxT + 1] = {};
+    int8_t exec_res_tw_[strata::kernels::kWindowMaxT + 1] = {};
     bool all_resident() const;
     bool capture_res(int T, std::string& err);
+    bool prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err);
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)

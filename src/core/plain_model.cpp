@@ -1401,13 +1401,50 @@ bool PlainModel::load_qwen(std::string& err) {
             if (!b.recurrent && b.attn >= 0 && (size_t) b.attn < qsa_ord_of_.size())
                 qsa_ord_of_[(size_t) b.attn] = total_qsa++;
         }
+        // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
+        const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
+        const int64_t qsa_blocks = cells / 4 + 1;
+        const int64_t tw_max_nq = std::max<int64_t>(16, opt_.max_t);
         TwindexFit tw_fit;
+        TwindexStartupDecision tw_dec;
         bool tw_want = false;
         if (twindex_requested() && total_qsa > 0) {
+            const auto& tw_cfg = twindex_config();
             std::string tw_err;
-            if (twindex_load_fit(twindex_indexer_hash_, total_qsa, tw_fit, tw_err)) {
-                tw_want = true;
-            } else {
+            bool tw_not_found = false;
+            std::vector<std::string> tw_hints;
+            if (!opt_.gguf.empty()) tw_hints.push_back(opt_.gguf);
+            if (twindex_load_fit(twindex_indexer_hash_, total_qsa, tw_fit, tw_err, tw_hints, &tw_not_found)) {
+                int64_t stage_qsa = 0;
+                for (size_t a = 0; a < qsa_weights_.size(); ++a)
+                    if (qsa_weights_[a].q.data) ++stage_qsa;
+                int64_t stage_attn = 0;
+                for (int64_t i = 0; i < n_attn; ++i) {
+                    bool mine = has_mtp_ && i == mtp_.attn;
+                    for (int64_t l = lb_; l < le_ && !mine; ++l) mine = blocks_[(size_t) l].attn == i;
+                    if (mine && !(opt_.encoder && i > 0)) ++stage_attn;
+                }
+                const uint64_t hd = static_cast<uint64_t>(qs.head_dim);
+                const uint64_t i8_row = hd + hd / k::KV_Q8_GROUP * 2;
+                const uint64_t kv_row =
+                    opt_.kv_tcq != 0 ? 2 * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
+                    : opt_.kv_q4 == 1 ? 2 * static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd))
+                    : opt_.kv_q4 == 2 ? (i8_row + static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd)))
+                    : opt_.kv_int8 ? 2 * i8_row : 4 * hd;
+                const uint64_t est_kv = static_cast<uint64_t>(stage_attn) * static_cast<uint64_t>(cells) *
+                                        static_cast<uint64_t>(qs.n_head_kv) * kv_row;
+                const uint64_t reserve_b =
+                    opt_.reserve_mib >= 0 ? (static_cast<uint64_t>(opt_.reserve_mib) << 20) : (512ull << 20);
+                size_t f_vram = 0, t_vram = 0;
+                const bool vram_ok = strata::gpu::mem_info(&f_vram, &t_vram) && f_vram > 0;
+                const uint64_t free_b = vram_ok ? counted_free(f_vram, f_vram, opt_.vram_free_mib) : 0;
+                const uint64_t avail_vram =
+                    (vram_ok && free_b > est_kv + reserve_b) ? (free_b - est_kv - reserve_b) : 0;
+                tw_dec = twindex_decide_startup(stage_qsa, qsa_blocks, tw_max_nq, avail_vram, vram_ok,
+                                                /*with_current=*/true, /*native_use_rows=*/false, rope_full_,
+                                                /*rope_bf16_table=*/true, tw_fit, "xestrata plain", cs_);
+                tw_want = tw_dec.enable;
+            } else if (!tw_not_found || tw_cfg.force_on()) {
                 std::fprintf(stderr, "xestrata plain: twindex disabled: %s (falling back to native QSA)\n",
                              tw_err.c_str());
             }
@@ -1417,9 +1454,6 @@ bool PlainModel::load_qwen(std::string& err) {
             allocs_.push_back(p);
             return strata::gpu::memset(p, 0, bytes);
         };
-        // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
-        const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
-        const int64_t qsa_blocks = cells / 4 + 1;
         std::vector<const float*> tw_pooled((size_t) std::max<int64_t>(total_qsa, 0), nullptr);
         for (size_t a = 0; a < qsa_weights_.size(); ++a) {
             if (!qsa_weights_[a].q.data) continue;
@@ -1457,8 +1491,7 @@ bool PlainModel::load_qwen(std::string& err) {
         if (tw_want) {
             auto tw = std::make_unique<TwindexEngine>();
             std::string tw_err;
-            const int64_t tw_max_nq = std::max<int64_t>(16, opt_.max_t);
-            if (tw->init(tw_fit, tw_pooled, qsa_blocks, tw_max_nq, rope_full_, true, tw_err, 0, true)) {
+            if (tw->init(tw_fit, tw_pooled, qsa_blocks, tw_max_nq, rope_full_, true, tw_err, 0, true, &tw_dec)) {
                 twindex_ = std::move(tw);
             } else {
                 std::fprintf(stderr, "xestrata plain: twindex init failed: %s (falling back to native QSA)\n",
@@ -1908,6 +1941,8 @@ bool PlainModel::load_qwen(std::string& err) {
     msegs_.assign((size_t) opt_.max_t + 1, {});
     rexec_.assign((size_t) opt_.max_t + 1, nullptr);
     mrexec_.assign((size_t) opt_.max_t + 1, nullptr);
+    exec_tw_.assign((size_t) opt_.max_t + 1, int8_t{-1});
+    rexec_tw_.assign((size_t) opt_.max_t + 1, int8_t{-1});
     return true;
 }
 
@@ -4520,12 +4555,13 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
-            const bool use_tw =
+            const bool tw_ready =
                 twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() && qsa_ord_of_[(size_t) a] >= 0;
-            const k::TwindexRopeArgs tw_rp = use_tw ? k::twindex_make_rope_args(rs, 64, true, 0) : k::TwindexRopeArgs{};
-            if (use_tw)
+            const k::TwindexRopeArgs tw_rp = tw_ready ? k::twindex_make_rope_args(rs, 64, true, 0) : k::TwindexRopeArgs{};
+            if (tw_ready)
                 twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
                                          cs, &tw_rp);
+            const bool use_tw = tw_ready && qsa_use_tw_;
             const int64_t blocks = opt_.max_cells / 4 + 1;
             const bool prof = qsa_scan_prof_ && !qsa_short_;
             auto prof_mark = [&](int slot) {
@@ -4786,6 +4822,8 @@ void PlainModel::drop_window_graphs() {
         }
     for (auto& g : rexec_)
         if (g) { strata::gpu::graph_destroy(g); g = nullptr; }
+    std::fill(exec_tw_.begin(), exec_tw_.end(), int8_t{-1});
+    std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
 }
 
 uint64_t PlainModel::window_drafts_bytes(int drafts) const {
@@ -5389,15 +5427,67 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
     // the last row within the budget: every row's selection is all its cells (qsa_block_topk_with_current)
     const bool short_qsa = sparse_qsa_ && !res && pos + T <= attn_shapes().idx_top_k;
+    const bool has_tw = sparse_qsa_ && twindex_ && twindex_->ready();
+    const bool want_tw = !short_qsa && has_tw && twindex_->should_select(pos + T, T, attn_shapes().idx_top_k);
     qsa_short_ = short_qsa;
+    qsa_use_tw_ = want_tw;
+    if (!eager && !short_qsa && has_tw) {
+        const int8_t target = want_tw ? int8_t{1} : int8_t{0};
+        if (res) {
+            if (rexec_[(size_t) T] != nullptr && rexec_tw_[(size_t) T] != target) {
+                if (!strata::gpu::stream_sync(cs_)) {
+                    qsa_short_ = false;
+                    qsa_use_tw_ = false;
+                    err = std::string("plain model: twindex switch sync: ") + strata::gpu::last_error();
+                    return false;
+                }
+                strata::gpu::graph_destroy(rexec_[(size_t) T]);
+                rexec_[(size_t) T] = nullptr;
+                rexec_tw_[(size_t) T] = -1;
+                if (want_tw)
+                    std::fprintf(stderr,
+                                 "xestrata plain: twindex switched on for %d-token resident window at pos %lld "
+                                 "(%lld blocks >= %lld)\n",
+                                 T, (long long) pos, (long long) ((pos + T) / 4),
+                                 (long long) twindex_->runtime_threshold(T));
+            }
+        } else if ((exec_[(size_t) T] != nullptr || !segs_[(size_t) T].empty()) && exec_tw_[(size_t) T] != target) {
+            if (!strata::gpu::stream_sync(cs_)) {
+                qsa_short_ = false;
+                qsa_use_tw_ = false;
+                err = std::string("plain model: twindex switch sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (exec_[(size_t) T] != nullptr) {
+                strata::gpu::graph_destroy(exec_[(size_t) T]);
+                exec_[(size_t) T] = nullptr;
+            }
+            for (auto* g : segs_[(size_t) T]) strata::gpu::graph_destroy(g);
+            segs_[(size_t) T].clear();
+            exec_tw_[(size_t) T] = -1;
+            if (want_tw)
+                std::fprintf(stderr,
+                             "xestrata plain: twindex switched on for %d-token window at pos %lld "
+                             "(%lld blocks >= %lld)\n",
+                             T, (long long) pos, (long long) ((pos + T) / 4),
+                             (long long) twindex_->runtime_threshold(T));
+        }
+    }
     auto& ex = qsa_short_ ? sexec_ : exec_;
     auto& sg = qsa_short_ ? ssegs_ : segs_;
-    if (!err.empty() || (!res && !record(T, false, err))) { qsa_short_ = false; return false; }
+    if (!err.empty() || (!res && !record(T, false, err))) {
+        qsa_short_ = false;
+        qsa_use_tw_ = false;
+        return false;
+    }
+    if (!eager && !short_qsa && !res) exec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = eager ? run_window(T, false, err)
                     : res ? launch_res(T, false, rexec_[(size_t) T], moe_trunk_, moe_local_.data(), err)
                           : launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
+    if (ok && !eager && !short_qsa && res) rexec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
     qsa_short_ = false;   // (the batch windows and the MTP layer record the full form)
+    qsa_use_tw_ = false;
     if (!ok) return false;
     if (cpu_tail_ != nullptr && !tail_and_head(T, pos, err)) return false;
     if (last()) pick(logits_, T, pos, m_out_, cs_);
@@ -5615,10 +5705,15 @@ bool PlainModel::mtp_slots(const int* slot, const int* rows, const int32_t* toke
         }
     const uint64_t key = slots_key(slot, T) | (uint64_t{1} << 63);   // (a key apart from a pattern of two rows a slot)
     row_slot_.assign(slot, slot + T);
+    qsa_use_tw_ = sparse_qsa_ && twindex_ && twindex_->ready();
     struct Clear {
         std::vector<int>& v;
-        ~Clear() { v.clear(); }
-    } clear{row_slot_};
+        bool& tw;
+        ~Clear() {
+            v.clear();
+            tw = false;
+        }
+    } clear{row_slot_, qsa_use_tw_};
     const bool eager = step_form_.form() == 1;
     if ((!eager && !capture(T, true, mbexec_[key], mbsegs_[key], err)) || !stage(tokens, T, 0, err, true, pos))
         return false;
@@ -5659,10 +5754,15 @@ bool PlainModel::stage_slots(const int32_t* tokens, const int* slot, const int64
                              int T, const float* hand_in, std::string& err) {
     const uint64_t set = slots_key(slot, T);
     row_slot_.assign(slot, slot + T);
+    qsa_use_tw_ = sparse_qsa_ && twindex_ && twindex_->ready();
     struct Clear {
         std::vector<int>& v;
-        ~Clear() { v.clear(); }
-    } clear{row_slot_};
+        bool& tw;
+        ~Clear() {
+            v.clear();
+            tw = false;
+        }
+    } clear{row_slot_, qsa_use_tw_};
     const bool eager = step_form_.form() == 1;
     if ((!eager && !capture(T, false, bexec_[set], bsegs_[set], err)) || !settle_window(err) ||
         !stage(tokens, T, 0, err, first(), pos))

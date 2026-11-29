@@ -139,7 +139,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 bool session_init_twindex(SessionState& s, const ModelGeometry& g, const TwindexFit& fit, int64_t max_nq,
-                          std::string& err, bool log_summary) {
+                          std::string& err, bool log_summary, const TwindexStartupDecision* decision) {
     const int64_t n_qsa = g.n_qsa_layers();
     if (n_qsa <= 0 || !s.qsa_states) {
         err = "session_init_twindex: session has no QSA states";
@@ -159,8 +159,17 @@ bool session_init_twindex(SessionState& s, const ModelGeometry& g, const Twindex
         err = "session_init_twindex: no active QSA pooled layers in session";
         return false;
     }
+    TwindexStartupDecision stage_dec;
+    const TwindexStartupDecision* use_dec = decision;
+    if (decision != nullptr && !decision->force_on) {
+        // Ensure heterogeneous multi-GPU stages calibrate on their own device (O(1) TimedCache hit on primary GPU).
+        stage_dec = *decision;
+        stage_dec.calib = twindex_calibrate(/*with_current=*/false, /*native_use_rows=*/true,
+                                            strata::kernels::rope_scaling(), /*rope_bf16_table=*/false, fit);
+        use_dec = &stage_dec;
+    }
     auto tw = std::make_shared<TwindexEngine>();
-    if (!tw->init(fit, ptrs, max_blocks, max_nq, strata::kernels::rope_scaling(), false, err, 0, log_summary))
+    if (!tw->init(fit, ptrs, max_blocks, max_nq, strata::kernels::rope_scaling(), false, err, 0, log_summary, use_dec))
         return false;
     s.twindex = tw;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
