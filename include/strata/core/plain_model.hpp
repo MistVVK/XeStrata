@@ -1525,6 +1525,9 @@ private:
     double qsa_prof_scores_ = 0.0, qsa_prof_topk_ = 0.0, qsa_prof_attn_ = 0.0, qsa_prof_win_ = 0.0;
     double qsa_prof_wall_ms_ = 0.0;
     int64_t qsa_prof_wins_ = 0, qsa_prof_toks_ = 0;
+    // Twindex model-independent indexer SHA-256 (blk.<l>.indexer.* in layer order) and optional metadata hash
+    std::string twindex_indexer_hash_;
+    std::string twindex_extra_hash_;
 };
 
 }  // namespace strata::core

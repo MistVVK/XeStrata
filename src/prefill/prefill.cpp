@@ -43,6 +43,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/twindex_capture.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/flash_attn.hpp"
@@ -3412,6 +3413,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
+                    if (core::twindex_capture_enabled()) {
+                        core::twindex_capture_queries(qsa_index, p0, T, m.q_idx, m.q, m.sel_ids, m.steps_dev, m.cap,
+                                                      pools, s, m.cs);
+                    }
                     pt.mark(kPfQsaAttn, cs);
                     qsa_attention(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch, m.attn,
                                   T, m.attn_batch, st.kv_rot || st.kv_hybrid, m.cs);

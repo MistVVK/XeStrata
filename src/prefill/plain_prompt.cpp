@@ -21,6 +21,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/twindex_capture.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -1569,6 +1570,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                 k::qsa_block_scores(ib.pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks, qs,
                                                     P.qsa_scores, cs);
                             k::qsa_block_topk_with_current(P.qsa_scores, steps, nq, blocks, 2052, qs, P.qsa_ids, cs);
+                            if (twindex_capture_enabled()) {
+                                int64_t qsa_ord = 0;
+                                for (int64_t ja = 0; ja < a; ++ja)
+                                    if (qsa_weights_[(size_t) ja].q.data) ++qsa_ord;
+                                twindex_capture_queries(qsa_ord, pa + t, nq, P.qsa_query + t * 512,
+                                                        P.qcur + t * NH * HD, P.qsa_ids, steps, 2052, pools, qs, cs);
+                            }
                             if (!k::flash_attn_select(P.qcur + t * NH * HD, pools, P.qsa_ids, steps, 2052, qs,
                                                       P.attn + t * NH * HD, nq, cs, attn_scratch_,
                                                       (size_t) opt_.max_t * (size_t) attn_scratch_floats_ * 4))
@@ -1760,6 +1768,21 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         return false;
     }
     if (c_end < n) return true;   // a layer split's chunk: the stage's part of the prompt goes on with the next
+    if (sparse_qsa_ && twindex_capture_enabled()) {
+        TwindexCaptureMeta meta;
+        meta.indexer_sha256 = twindex_indexer_hash_;
+        meta.extra_hash = twindex_extra_hash_;
+        meta.model_arch = "sensenova_loop";
+        meta.shapes = attn_shapes();
+        meta.n_blocks = (pos + n) / meta.shapes.idx_block;
+        meta.rope = rope_full_;
+        meta.rope_bf16_table = true;
+        std::vector<const float*> ptrs;
+        for (size_t a = 0; a < qsa_weights_.size(); ++a)
+            if (qsa_weights_[a].q.data) ptrs.push_back(qsa_index_[a].pooled);
+        meta.n_qsa_layers = (int64_t) ptrs.size();
+        twindex_capture_finish(meta, ptrs);
+    }
     windows_ += (n + opt_.max_t - 1) / opt_.max_t;
     mtp_h_set_ = has_mtp_ && pos + n < opt_.max_cells;   // the trunk's last row is in mtp_h_ for spec_start
     if (profile)

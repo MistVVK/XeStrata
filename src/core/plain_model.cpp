@@ -33,6 +33,7 @@
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
 #include "strata/core/split_role.hpp"
+#include "strata/core/twindex_capture.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -1282,6 +1283,10 @@ bool PlainModel::load_qwen(std::string& err) {
         sparse_qsa_ = any_indexer && !(dense && std::strtol(dense, nullptr, 10) != 0);
         if (sparse_qsa_) {
             if (opt_.batch_slots > 0) { err = "plain model: QSA does not yet support --batch"; return false; }
+            twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
+            if (const auto* hash = m.meta().get("sensenova_loop.qsa.indexer_sha256");
+                hash && hash->type == MetaType::STRING)
+                twindex_extra_hash_ = hash->s;
             qsa_weights_.resize((size_t) n_attn);
             for (int64_t l = lb_; l < le_; ++l) {
                 const Block& b = blocks_[(size_t) l];

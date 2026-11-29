@@ -39,6 +39,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_disk.hpp"
+#include "strata/core/twindex_capture.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/grammar.hpp"
@@ -14786,6 +14787,25 @@ int main(int argc, char** argv) {
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (strata::core::twindex_capture_enabled()) {
+            strata::core::TwindexCaptureMeta meta;
+            meta.indexer_sha256 = strata::core::twindex_indexer_sha256_weights(wt, g);
+            meta.model_arch = "qwen4exp";
+            meta.n_qsa_layers = g.n_qsa_layers();
+            meta.shapes = strata::kernels::qsa_real_shapes();
+            meta.shapes.n_head = g.n_head;
+            meta.shapes.n_head_kv = g.n_head_kv;
+            meta.shapes.head_dim = g.head_dim;
+            meta.shapes.idx_n_head = g.idx_q_heads;
+            meta.shapes.idx_dim = g.idx_key_dim;
+            meta.n_blocks = n_batched / meta.shapes.idx_block;
+            meta.rope = strata::kernels::rope_scaling();
+            meta.rope_bf16_table = false;
+            std::vector<const float*> ptrs((size_t) meta.n_qsa_layers, nullptr);
+            for (int64_t qi = 0; qi < meta.n_qsa_layers; ++qi)
+                ptrs[(size_t) qi] = ss.qsa_states[(size_t) qi].idx_pooled;
+            strata::core::twindex_capture_finish(meta, ptrs);
         }
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
