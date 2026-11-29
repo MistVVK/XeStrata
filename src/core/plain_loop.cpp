@@ -517,6 +517,8 @@ struct PlainModel::LoopState {
     uint64_t cached_graph_epoch = 0;
     bool has_timing_key = false;
     GraphKey timing_key{};
+    int timing_trial = 0;               // 0..9: 2 warmup + 4 straight (even) + 4 graph (odd), matching StepForm
+    double timing_ms[2] = {0.0, 0.0};   // [0] graph, [1] straight
     bool graph_disabled_log = false;
 
     void clear_graphs() {
@@ -2551,21 +2553,28 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     }
     const PlainModel::LoopState::GraphKey gkey{M, n_active_slots, save_ring, rec_ds, qsa_sparse, moe_needs_host};
     const bool qsa_step_even = !L.qsa.loaded || L.qsa.n_new == 0;
-    if (allow_timing && graph_eligible && step_form.form() == -1 && !L.has_timing_key && qsa_step_even) {
+    const bool timing_this = allow_timing && graph_eligible && step_form.form() == -1 && qsa_step_even;
+    if (timing_this && (!L.has_timing_key || !(L.timing_key == gkey))) {
+        // Key changed before 10 homogeneous trials finished (e.g., short BGEN M=2->1, QSA threshold
+        // crossing, or DSpark M change): reset the local trial window to the active key so timing
+        // always completes cleanly instead of wedging on a stale key.
         L.has_timing_key = true;
         L.timing_key = gkey;
+        L.timing_trial = 0;
+        L.timing_ms[0] = 0.0;
+        L.timing_ms[1] = 0.0;
     }
-    const bool timing_this = allow_timing && graph_eligible && step_form.form() == -1 && L.has_timing_key &&
-                             gkey == L.timing_key && qsa_step_even;
-    bool want_graph = graph_eligible && step_form.form() != 1;
-    if (want_graph && step_form.form() == -1) want_graph = !step_form.straight();
+    const bool want_graph =
+        graph_eligible && step_form.form() != 1 && (!timing_this || (L.timing_trial & 1) != 0);
 
+    bool did_graph_setup = false;
     const auto t_step0 = Clock::now();
     if (graph_eligible && step_form.form() != 1) {
         if (L.graphs.size() >= 16 && L.graphs.find(gkey) == L.graphs.end()) L.clear_graphs();
         auto& plan = L.graphs[gkey];
         if (!want_graph || !plan.warmed) {
-            // Warmup straight run (or straight trial while StepForm times graph vs direct submit).
+            if (want_graph) did_graph_setup = true;
+            // Warmup straight run (or straight trial while timing graph vs direct submit).
             plan.warmed = true;
             for (size_t si = 0; si < seg_ranges.size(); ++si) {
                 emit_range(seg_ranges[si].first, seg_ranges[si].second);
@@ -2586,6 +2595,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 else L.gguf_hits += total_pairs;
             }
         } else {
+            did_graph_setup = true;
             // One-time capture + lockstep launch of each segment (atomic straight fallback on any capture failure).
             bool capturing_ok = true;
             std::vector<strata::gpu::Graph*> cap_segs;
@@ -2723,10 +2733,18 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         err = std::string("plain loop: ") + strata::gpu::last_error();
         return false;
     }
-    if (timing_this && step_form.form() == -1) {
+    if (timing_this && step_form.form() == -1 && !did_graph_setup) {
         const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_step0).count();
         const double gpu_ms = std::max(0.0, total_ms - cpu_ms_acc);
-        step_form.timed(gpu_ms, "xestrata (inkling2_loop)", "the decode loop");
+        if (L.timing_trial >= 2) L.timing_ms[(L.timing_trial & 1) == 0 ? 1 : 0] += gpu_ms;
+        if (++L.timing_trial == 10) {
+            const int chosen = L.timing_ms[1] < L.timing_ms[0] ? 1 : 0;
+            step_form.fix(chosen);
+            std::fprintf(stderr, "xestrata (inkling2_loop): the decode loop %s (timed: %.2f ms with a graph, "
+                                 "%.2f ms without)\n",
+                         chosen == 1 ? "without a graph" : "with a graph", L.timing_ms[0] / 4.0,
+                         L.timing_ms[1] / 4.0);
+        }
     }
     return true;
 }
