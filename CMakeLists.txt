@@ -688,15 +688,11 @@ if(STRATA_ENABLE_XE)
                                    src/core/vmm.cpp src/core/draft_head.cpp
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp
                                    src/core/auto_pick.cpp
-                                   src/artifact/strata_reader.cpp
-                                   src/quant/sk_codecs.cpp)
+                                   src/artifact/strata_reader.cpp)
   target_include_directories(strata_engine PUBLIC include)
-  # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free), and CPU experts read the AVX2 forms
-  # of the S_K codecs
+  # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free)
   find_library(STRATA_ZSTD_LIB zstd REQUIRED)
   target_link_libraries(strata_engine PRIVATE ${STRATA_ZSTD_LIB})
-  set_source_files_properties(src/quant/sk_codecs.cpp
-                              PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   # the dense Qwen3.5 forward on the CPU (--device cpu): AVX2 throughout, run only after PlainModel's cpu_avx2_ok()
   set_source_files_properties(src/core/plain_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu strata_spec)
@@ -1668,7 +1664,7 @@ if(STRATA_ENABLE_XE)
     add_test(NAME mmvq_parity COMMAND mmvq_parity)
     # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
     # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
-    add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp src/quant/sk_codecs.cpp)
+    add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
     target_include_directories(iq_mmq_parity PRIVATE third_party/main/ggml)
     target_link_libraries(iq_mmq_parity PRIVATE strata_kernels strata_kernels_cpu)
     add_test(NAME iq_mmq_parity COMMAND iq_mmq_parity --selftest)
@@ -1926,13 +1922,14 @@ add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu
             src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/i8_gemm_avx512.cpp
             src/kernels/cpu/cpu_ops.cpp src/kernels/cpu/vision_cpu.cpp src/kernels/cpu/vision_cpu_avx2.cpp
             src/kernels/cpu/vision_cpu_avx512.cpp src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp
-            src/kernels/cpu/latent_rows.cpp)
+            src/kernels/cpu/latent_rows.cpp src/quant/sk_codecs.cpp src/quant/sk_codecs_avx512.cpp)
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 # `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
 set(STRATA_AVX512_FLAGS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "${STRATA_AVX512_FLAGS}")
+set_source_files_properties(src/kernels/cpu/expert.cpp src/quant/sk_codecs_avx512.cpp
+                            PROPERTIES COMPILE_OPTIONS "${STRATA_AVX512_FLAGS}")
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 # The CPU forwards' matrix products (EmbeddingGemma 2, the plain dense model on the CPU): the BF16 x FP32 one
@@ -1982,7 +1979,7 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/canon_expert.cpp
 # the int8 product needs the same answer twice: the kernel file to know whether to define the VNNI copy, the
 # dispatch file to know whether the VNNI copy exists to be reached.
 set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/i8_gemm_avx512.cpp
-             src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp
+             src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp src/quant/sk_codecs.cpp
              APPEND PROPERTY
              COMPILE_DEFINITIONS ${_strata_avxvnni})
 # AVX-VNNI-INT8 (Arrow Lake, Lunar Lake and later): the int8 product's vpdpbssd copy (i8_gemm_rows.inl), in functions

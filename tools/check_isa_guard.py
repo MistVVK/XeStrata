@@ -49,6 +49,11 @@ WIDE_PUBLIC = {
     # the image resize's rows (resize_rows_avx2.cpp): reached only through resize_rows_isa (cpu_avxvnni_ok,
     # cpu_avx512_ok)
     "resize_rows_avxvnni", "resize_rows_avx512",
+    # .strata S_K / SF4 / MX8 AVX-512 VNNI kernels (sk_codecs_avx512.cpp): reached only through sk_isa (cpu_avx512_ok)
+    "sk_quantize_q8_1_g64_avx512", "sk_dequant_sk_row_avx512", "sk_dot_sk_q8_1_row_avx512",
+    "sk_gemm_sk_q8_1_rows_avx512", "sk_gemm_paired2_sk_q8_1_rows_avx512",
+    "sk_dequant_sf4_row_avx512", "sk_dot_sf4_f32_row_avx512", "sk_gemm_sf4_f32_rows_avx512",
+    "sk_dequant_mx8_row_avx512", "sk_dot_mx8_f32_row_avx512", "sk_gemm_mx8_f32_rows_avx512",
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "tq_avx2.cpp",
                 "tq_avx512.cpp",
@@ -59,7 +64,10 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
                 # functions in the anonymous namespace, reached only through latent_u_row's cpu_avx512_latent_ok /
                 # cpu_avxvnni_ok / cpu_avx2_ok; the file itself stays on the baseline so the dispatcher and the
                 # scalar form run on any x86-64
-                "latent_rows.cpp")
+                "latent_rows.cpp",
+                # .strata S_K / SF4 / MX8 codecs: sk_codecs.cpp stays on baseline with target("avx2...") and
+                # target("...avxvnni") in anonymous namespace; sk_codecs_avx512.cpp holds the AVX-512 VNNI kernels
+                "sk_codecs.cpp", "sk_codecs_avx512.cpp")
 
 # An instruction is "wide" if it is EVEX encoded (first byte 0x62 in 64-bit mode), or one of these VEX / legacy
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
