@@ -332,7 +332,7 @@ void launch_prep_and_coarse(sycl::queue& q, const TwindexLayerBufs& layer, const
                             int64_t nq, int64_t cand_m, int64_t idx_top_k, bool with_current,
                             const TwindexRopeArgs& rope, const TwindexScratch& sc, int64_t reach) {
     const int64_t wave = device_wave_wgs(q);
-    const int64_t target_total = wave * 2;
+    const int64_t target_total = (reach > wave * 512) ? (wave * 2) : wave;
     const int64_t want_x = std::max<int64_t>(1, (target_total + nq - 1) / nq);
     const int64_t need_x = std::max<int64_t>(1, (reach + WARPS_PER_WG - 1) / WARPS_PER_WG);
     const int64_t n_wg_x = std::min<int64_t>(want_x, need_x);
