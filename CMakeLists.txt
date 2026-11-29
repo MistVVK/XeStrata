@@ -279,6 +279,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(window_evict_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(window_evict_test PRIVATE strata_warnings)
   add_test(NAME window_evict_test COMMAND window_evict_test)
+  # upstream 8c2afbc2bf: releasing copied-out mmap ranges drops them from RSS while keeping neighbour pages
+  add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
+  target_include_directories(mapped_pages_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mapped_pages_test PRIVATE strata_warnings)
+  add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
 endif()
 
 add_executable(platform_memory_test src/platform/memory_test.cpp)

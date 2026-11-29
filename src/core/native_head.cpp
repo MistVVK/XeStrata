@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/native_head.hpp"
+#include "strata/core/mapped_pages.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/on_device.hpp"
@@ -73,6 +74,7 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
             err = std::string("native head upload: ") + strata::gpu::last_error();
             return false;
         }
+        strata::core::release_mapped_pages(gguf.tensor_data(*tensor), (size_t) strata::tensor_payload_bytes(*tensor));
         int type = source_type;
         if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) n_in)) {   // aligned loads (native_mmvq.hpp)
             sycl::queue& q = strata::core::Runtime::get().compute();
@@ -203,6 +205,7 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
             return false;
         }
         std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+        strata::core::release_mapped_pages(gguf.tensor_data(*t), (size_t) bytes_);
         void* d = nullptr;
         if (!strata::gpu::device_pointer(&d, host_)) {
             err = "native embedding: no device alias for the mapped table";

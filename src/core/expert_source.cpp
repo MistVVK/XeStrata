@@ -5,6 +5,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/mapped_pages.hpp"
 #include "strata/core/remote_experts.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -1346,6 +1347,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
             }
 #endif
             std::memcpy(dst + at, src, (size_t) per);
+            strata::core::release_mapped_pages(src, (size_t) per);
             at += per;
         }
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -1360,7 +1362,9 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
-    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert));
+    const size_t bytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert);
+    std::memcpy(dst, b, bytes);
+    strata::core::release_mapped_pages(b, bytes);
     return true;
 }
 
@@ -1870,20 +1874,25 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 }
 
 uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep) {
-#if defined(__linux__)
     if (!direct_.empty()) return 0;   // unbuffered reads: no page cache to give back
-    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
     uint64_t released = 0;
+#if defined(__linux__)
+    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
     // the whole pages of [p, p + n): a page that also holds a neighbouring blob stays (that neighbour may be kept)
     auto drop = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
         if (p == nullptr) return;
+        const size_t got = strata::core::release_mapped_pages(p, (size_t) n);
+        if (got == 0) return;
         const uint64_t a = ((uint64_t) (uintptr_t) p + page - 1) & ~(page - 1);
-        const uint64_t b = ((uint64_t) (uintptr_t) p + n) & ~(page - 1);
-        if (b <= a) return;
-        if (madvise((void*) (uintptr_t) a, (size_t) (b - a), MADV_DONTNEED) != 0) return;
-        if (fd >= 0) (void) posix_fadvise(fd, (off_t) (off + (a - (uint64_t) (uintptr_t) p)), (off_t) (b - a), POSIX_FADV_DONTNEED);
-        released += b - a;
+        if (fd >= 0) (void) posix_fadvise(fd, (off_t) (off + (a - (uint64_t) (uintptr_t) p)), (off_t) got, POSIX_FADV_DONTNEED);
+        released += got;
     };
+#else
+    auto drop = [&](const uint8_t* p, uint64_t n, int, uint64_t) {
+        if (p == nullptr) return;
+        released += strata::core::release_mapped_pages(p, (size_t) n);
+    };
+#endif
     const auto& layout = strata::kernels::cpu::expert_layout();
     for (int64_t l = 0; l < n_layers_; ++l)
         for (int64_t e = 0; e < n_expert_; ++e) {
@@ -1896,18 +1905,22 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
                     const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * role_stride_[i]);
                     const size_t f = (size_t) role_file_[i];
                     if (f >= maps_.size() || maps_[f].base == nullptr) continue;
+#if defined(__linux__)
                     drop(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+#else
+                    drop(p, per, -1, 0);
+#endif
                 }
             } else if (const uint8_t* b = mapped_blob(l, e)) {   // experts.bin
                 const uint64_t n = layout.mixed() ? layout.blob_bytes(l, e) : layer_blob_bytes_[(size_t) l];
+#if defined(__linux__)
                 drop(b, n, fd_, (uint64_t) (b - base_));
+#else
+                drop(b, n, -1, 0);
+#endif
             }
         }
     return released;
-#else
-    (void) keep;
-    return 0;
-#endif
 }
 
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
@@ -4945,19 +4958,11 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 // faults a second in decode, +8 ms a window.  The memory the arena used to hold was never the cache itself but
 // ROCclr's pin-in-place locks on it (see main) - locked pages are the ones the kernel cannot take back.
 uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
-#if defined(_WIN32)
-    (void) layer; (void) expert;
-    return 0;
-#else
     if (map_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (layer >= lay.n_layers) return 0;
-    const uint64_t off = (lay.blob_offset(layer, expert) + 4095) & ~(uint64_t) 4095;
-    const uint64_t end = (lay.blob_offset(layer, expert) + lay.blob_bytes(layer, expert)) & ~(uint64_t) 4095;
-    if (end <= off) return 0;
-    if (madvise((uint8_t*) map_ + off, (size_t) (end - off), MADV_DONTNEED) != 0) return 0;
-    return end - off;
-#endif
+    return (uint64_t) strata::core::release_mapped_pages(
+        static_cast<const uint8_t*>(map_) + lay.blob_offset(layer, expert), (size_t) lay.blob_bytes(layer, expert));
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {

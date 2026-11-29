@@ -15,6 +15,7 @@
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
+#include "strata/core/mapped_pages.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/visit_schedule.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -228,11 +229,13 @@ bool read_gguf_f32(const GgufModel& m, const std::string& name, std::vector<floa
         return false;
     }
     const uint8_t* ptr = static_cast<const uint8_t*>(m.shard(at).tensor_data(*ti));
+    const size_t raw_bytes = (size_t) tensor_payload_bytes(*ti);
     const int64_t cols = (int64_t) ti->shape[0];
     const int64_t rows = (int64_t) (ti->elements() / (uint64_t) cols);
     out.resize((size_t) rows * (size_t) cols);
     if (ti->type == 0) {
         std::memcpy(out.data(), ptr, out.size() * 4);
+        strata::core::release_mapped_pages(ptr, raw_bytes);
         return true;
     }
     if (ti->type == 30) {
@@ -241,11 +244,13 @@ bool read_gguf_f32(const GgufModel& m, const std::string& name, std::vector<floa
             const uint32_t u = (uint32_t) p[i] << 16;
             std::memcpy(&out[i], &u, 4);
         }
+        strata::core::release_mapped_pages(ptr, raw_bytes);
         return true;
     }
     if (ti->type == 1) {
         const auto* p = reinterpret_cast<const uint16_t*>(ptr);
         for (size_t i = 0; i < out.size(); ++i) out[i] = f16_bits_to_f32(p[i]);
+        strata::core::release_mapped_pages(ptr, raw_bytes);
         return true;
     }
     const size_t rb = k::cpu::native_row_bytes((int) ti->type, cols);
@@ -259,6 +264,7 @@ bool read_gguf_f32(const GgufModel& m, const std::string& name, std::vector<floa
             return false;
         }
     }
+    strata::core::release_mapped_pages(ptr, raw_bytes);
     return true;
 }
 

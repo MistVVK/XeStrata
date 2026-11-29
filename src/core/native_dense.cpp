@@ -3,6 +3,7 @@
 // SPDX-FileCopyrightText: 2026 hiruhiru2005
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/native_dense.hpp"
+#include "strata/core/mapped_pages.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -684,6 +685,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!status) {
                     err = "native dense upload " + tensor.name + ": " + strata::gpu::last_error(); return false;
                 }
+                strata::core::release_mapped_pages(gguf.tensor_data(tensor), (size_t) bytes);
                 int type = (int) tensor.type;
                 if (type == 14 && strata::kernels::native_q6_k_rows_ok((int) ref.ne0)) {   // aligned loads
                     strata::kernels::native_q6_k_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
@@ -721,6 +723,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense (XESTRATA_HC_Q8) upload " + tensor.name + ": " + strata::gpu::last_error();
                     return false;
                 }
+                strata::core::release_mapped_pages(gguf.tensor_data(tensor), (size_t) bytes);
                 strata::kernels::native_q8_0_to_rows(data, (int) ref.ne0, (int) ref.ne1, &compute);
                 hc_q8_bytes += bytes;
                 hc_q8.emplace_back(&ref, data);

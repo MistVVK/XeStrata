@@ -22,6 +22,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
+#include "strata/core/mapped_pages.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/constraint_upload.hpp"
@@ -224,8 +225,10 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
     uint64_t rows = 1;
     for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
     w.n_out = (int) rows;
-    const void* src = m.shard(at).tensor_data(*t);
-    uint64_t bytes = tensor_payload_bytes(*t);
+    const void* raw_src = m.shard(at).tensor_data(*t);
+    const uint64_t raw_bytes = tensor_payload_bytes(*t);
+    const void* src = raw_src;
+    uint64_t bytes = raw_bytes;
     std::vector<float> wide;
     if (w.type == kF16 || (widen && w.type != kBF16 && w.type != kF32)) {
         f32 = true;
@@ -260,6 +263,8 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
         err = "plain model: uploading " + name + " failed";
         return false;
     }
+    // Keep token_embd.weight resident when tied with the output head: emb_ reads it from the mapping on CPU.
+    if (name != "token_embd.weight") strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     if (w.type == kQ6K && k::native_q6_k_rows_ok(w.n_in)) {   // the same results, each row's loads aligned
         k::native_q6_k_to_rows(d, w.n_in, w.n_out, cs_);
         w.type = k::kNativeQ6KRows;
@@ -303,7 +308,9 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
         err = "plain model: " + name + " is missing, not F32 or BF16 or not " + std::to_string(elements) + " values";
         return false;
     }
-    const void* src = m.shard(at).tensor_data(*t);
+    const void* raw_src = m.shard(at).tensor_data(*t);
+    const uint64_t raw_bytes = tensor_payload_bytes(*t);
+    const void* src = raw_src;
     std::vector<float> wide;
     if (t->type == kBF16) {
         wide.resize(elements);
@@ -324,6 +331,7 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
         err = "plain model: uploading " + name + " failed";
         return false;
     }
+    strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     out = (const float*) d;
     return true;
 }
