@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // engine/tests/core/ink_vision_policy_test.cpp - the picture-reader rule of Inkling-2-Mini (ink_vision_policy.h) on every backend and card size
 // MIT License - Copyright (c) 2026 Strata contributors
-#include "../../src/inkling2/ink_vision_policy.h"
+#include "strata/core/vision_policy.hpp"
 
 #include <cstdio>
 #include <string>

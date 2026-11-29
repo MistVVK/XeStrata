@@ -688,17 +688,14 @@ if(STRATA_ENABLE_XE)
                                    src/core/vmm.cpp src/core/draft_head.cpp
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp
                                    src/core/auto_pick.cpp
-                                   src/inkling2/ink_main.cpp src/inkling2/sycl/ink_sycl_backend.cpp
-                                   src/inkling2/inkling2_loop.cpp src/artifact/strata_reader.cpp
+                                   src/artifact/strata_reader.cpp
                                    src/quant/sk_codecs.cpp)
   target_include_directories(strata_engine PUBLIC include)
-  # Inkling-2-Mini's engine (src/inkling2, upstream's inkling2 on the engine's runtime): its .strata files' manifests
-  # are zstd frames (libzstd, free), its pictures read through stb_image (third_party/main/stb), and its CPU experts
-  # (the hybrid pool's) take the AVX2 forms of the S_K codecs
+  # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free), and CPU experts read the AVX2 forms
+  # of the S_K codecs
   find_library(STRATA_ZSTD_LIB zstd REQUIRED)
   target_link_libraries(strata_engine PRIVATE ${STRATA_ZSTD_LIB})
-  target_include_directories(strata_engine SYSTEM PRIVATE third_party/main/stb)
-  set_source_files_properties(src/quant/sk_codecs.cpp src/inkling2/inkling2_loop.cpp
+  set_source_files_properties(src/quant/sk_codecs.cpp
                               PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   # the dense Qwen3.5 forward on the CPU (--device cpu): AVX2 throughout, run only after PlainModel's cpu_avx2_ok()
   set_source_files_properties(src/core/plain_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -1866,7 +1863,7 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ink_draft_rule_test PRIVATE include)
   add_test(NAME ink_draft_rule_test COMMAND ink_draft_rule_test)
   add_executable(ink_vision_policy_test tests/core/ink_vision_policy_test.cpp)
-  target_include_directories(ink_vision_policy_test PRIVATE include src)
+  target_include_directories(ink_vision_policy_test PRIVATE include)
   add_test(NAME ink_vision_policy_test COMMAND ink_vision_policy_test)
   # a speed switch's three settings and the choice its first windows make (header-only, no GPU)
   add_executable(auto_pick_test src/core/auto_pick_test.cpp)
