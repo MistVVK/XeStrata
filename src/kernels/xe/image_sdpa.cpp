@@ -24,12 +24,16 @@
 
 namespace strata::image {
 
-bool qi_sdpa_causal(void* stream) { return kernels::aotriton_sdpa_ready(stream); }
+bool qi_sdpa_causal(void* stream) {
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    return kernels::sdpa_maker(q, stream, kernels::SdpaUse::image, true, 0) != kernels::SdpaMaker::none;
+}
 
 bool qi_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t q0, int64_t q1, int64_t T,
              int64_t heads, int64_t head_dim, uint16_t* out16, void* stream, bool causal, int64_t batch) {
     if (q1 <= q0 || batch <= 0) return true;
     if (batch > 1 && (q0 != 0 || causal)) return false;
+    if (causal && q1 != T) return false;
     // every maker's kernel here runs on the matrix engines: STRATA_NO_XMX=1 (a GPU without them, played on one with
     // them) leaves the attention to the engine's own kernels, which take their paths without them
     sycl::queue& q = core::Runtime::get().stream(stream);
@@ -45,13 +49,13 @@ bool qi_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int6
     }
 #if STRATA_CUDNN
     if (maker == kernels::SdpaMaker::cudnn)
-        return sdpa::cudnn(q, q16, k16, v16, q0, q1, T, heads, head_dim, out16, batch);
+        return sdpa::cudnn(q, q16, k16, v16, q0, q1, T, heads, head_dim, out16, batch, causal);
 #endif
 #if STRATA_ONEDNN
     // oneDNN's GPU kernels are Intel's: its Level Zero and OpenCL devices
     if (maker == kernels::SdpaMaker::onednn)
         return kernels::onednn_sdpa(q16 + q0 * heads * head_dim, k16, v16, q1 - q0, T, heads, heads, head_dim, out16,
-                                    stream, false, batch);
+                                    stream, causal, batch);
 #endif
     (void) k16, (void) v16, (void) T, (void) heads, (void) head_dim, (void) out16, (void) q16;
     return false;

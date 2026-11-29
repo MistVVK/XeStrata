@@ -505,9 +505,26 @@ bool run_sdpa(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const ui
 }  // namespace
 
 bool cudnn(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t q0, int64_t q1,
-                int64_t T, int64_t heads, int64_t hd, uint16_t* out16, int64_t batch) {
-    return run_sdpa(q, q16 + q0 * heads * hd, k16, v16, q1 - q0, T, heads, heads, hd, out16, batch, false, 0,
+                int64_t T, int64_t heads, int64_t hd, uint16_t* out16, int64_t batch, bool causal) {
+    return run_sdpa(q, q16 + q0 * heads * hd, k16, v16, q1 - q0, T, heads, heads, hd, out16, batch, causal, 0,
                     "xestrata-image");
+}
+
+void drop_causal(sycl::queue& q) {
+    if (q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return;
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_cudnn.find(q.get_device());
+    if (it == g_cudnn.end()) return;
+    Cudnn& d = it->second;
+    q.wait();
+    for (auto p = d.graphs.begin(); p != d.graphs.end();) {
+        if (std::get<6>(p->first)) {
+            d.graph_lru.remove(p->first);
+            p = d.graphs.erase(p);
+        } else {
+            ++p;
+        }
+    }
 }
 
 bool cudnn_train(sycl::queue& q, bool bwd, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16,
@@ -662,6 +679,10 @@ bool cudnn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, i
     if (q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return false;
     return image::sdpa::run_sdpa(q, q16, k16, v16, rows, keys, heads, kv_heads, hd, out16, 1, causal, window,
                                  "xestrata");
+}
+
+void cudnn_sdpa_drop_causal(void* stream) {
+    image::sdpa::drop_causal(core::Runtime::get().stream(stream));
 }
 
 }  // namespace strata::kernels

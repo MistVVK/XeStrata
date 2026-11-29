@@ -29,6 +29,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -823,9 +824,14 @@ struct Gdn {
         // Timed on the chunk's first 1024 tokens at most: the ratio does not move with the length (RTX 4070: 5.2x at
         // 1016 tokens, 5.3x at 16384), and the output copy of a 16384-token chunk (256 MiB) did not fit beside a full
         // expert cache, which left the 5x slower D-2 on unmeasured (32K serve prompt 1,943 -> 1,687 tok/s).
-        static int pick = -1;   // 1: the key-head form
+        struct GdnPick {
+            std::atomic<int> pick{-1};   // 1: the key-head form
+            std::atomic<bool> said{false};
+        };
+        static core::PerDevice<std::shared_ptr<GdnPick>> picks;
+        GdnPick& gp = *picks.get(q.get_device(), [] { return std::make_shared<GdnPick>(); });
         if (!gdn_lane_ok(q)) {
-            if (pick < 0 && kh_on && T >= 64) {
+            if (gp.pick.load(std::memory_order_relaxed) < 0 && kh_on && T >= 64) {
                 const int64_t tn = std::min<int64_t>(T, 1024);
                 const size_t ns = (size_t) S * HV * S, ny = (size_t) tn * HV * S;
                 float* st = sycl::malloc_device<float>(ns, q);
@@ -843,15 +849,14 @@ struct Gdn {
                         return us;
                     };
                     const double d2 = time(launch_d2), kh = time(launch_kh);
-                    pick = kh < d2 ? 1 : 0;
+                    const int chosen = kh < d2 ? 1 : 0;
+                    gp.pick.store(chosen, std::memory_order_relaxed);
                     std::fprintf(stderr, "xestrata: the DeltaNet recurrence, %lld tokens: D-2 %.0f us, the key-head form %.0f "
-                                 "us: %s\n", (long long) tn, d2, kh, pick ? "the key-head form" : "D-2");
+                                 "us: %s\n", (long long) tn, d2, kh, chosen ? "the key-head form" : "D-2");
                 } else {
-                    static bool said = false;   // D-2 meanwhile; the next call tries again
-                    if (!said)
+                    if (!gp.said.exchange(true, std::memory_order_relaxed))
                         std::fprintf(stderr, "xestrata: the DeltaNet recurrence: no VRAM to time the two forms on %lld "
                                              "tokens, D-2 until it can be timed\n", (long long) tn);
-                    said = true;
                 }
                 if (st != nullptr) sycl::free(st, q);
                 if (yy != nullptr) sycl::free(yy, q);
@@ -861,7 +866,7 @@ struct Gdn {
         auto seq = [&](float* st, float* yy, const int64_t n) {
             if (gdn_lane_ok(q))
                 q.parallel_for(sycl::nd_range<1>((size_t) HV * S, 16), GdnRecLane<16>{st, h, gate, beta, yy, n});
-            else if (kh_on && pick == 1) launch_kh(st, yy, n);
+            else if (kh_on && gp.pick.load(std::memory_order_relaxed) == 1) launch_kh(st, yy, n);
             else launch_d2(st, yy, n);
         };
         auto launch_norm = [&](const float* yy, uint16_t* yo, const int64_t n) {

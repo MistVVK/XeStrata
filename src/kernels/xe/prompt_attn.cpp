@@ -327,6 +327,9 @@ void release_unpicked(sycl::queue& queue, void* stream, const Picks& p) {
     if (p.short_pick != kPickMaker && p.long_pick != kPickMaker && p.short_window != kPickMaker &&
         p.long_window != kPickMaker) {
         release_scratch(queue, 1);
+#if STRATA_CUDNN
+        cudnn_sdpa_drop_causal(stream);
+#endif
 #if STRATA_ONEDNN
         onednn_sdpa_drop_causal(stream);
 #endif

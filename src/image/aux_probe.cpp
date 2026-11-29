@@ -179,6 +179,11 @@ int sdpa_selftest() {
     // causal rows (a decoder's prompt), queries past the keys' start
     a = {}, a.batch = 2, a.heads = 2, a.lq = 33, a.lk = 50, a.hd = 64, a.causal = true, a.causal_off = 17;
     ok = sdpa_case("causal 2x33/50 offset 17", a, 2, false, false, false, rng) && ok;
+    // square causal (a text tower's): exercises the maker libraries' causal SDPA path on all 3 vendors
+    a = {}, a.batch = 1, a.heads = 4, a.lq = a.lk = 64, a.hd = 64, a.causal = true;
+    ok = sdpa_case("causal 1x64/64 d64", a, 1, false, false, false, rng) && ok;
+    a = {}, a.batch = 1, a.heads = 4, a.lq = a.lk = 64, a.hd = 128, a.causal = true;
+    ok = sdpa_case("causal 1x64/64 d128", a, 1, false, false, false, rng) && ok;
     // Swin: a relative position bias and the shifted windows' masks, hd 32, 49 rows
     a = {}, a.batch = 8, a.heads = 3, a.lq = a.lk = 49, a.hd = 32, a.mask_n = 4;
     ok = sdpa_case("swin 8x49 bias+mask (4)", a, 8, false, true, true, rng) && ok;

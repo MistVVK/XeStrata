@@ -239,17 +239,17 @@ struct LnMod {
     }
 };
 
-// A DiT's residual stream: FP32, or BF16 (uint16_t: MOSS-Image's), rounded to the nearest.  NVIDIA's
-// GPUs take the conversion instruction (kernels::bf16_from_f32's integer rounding doubled MOSS-Image's RMS norm's
-// instructions on the RTX 4070, 2026-11-06); elsewhere the integer rounding: a kernel with
-// sycl::ext::oneapi::bfloat16's conversion crashes intel/llvm v7.2.0's SYCL runtime (libsycl 9) on Intel's GPUs where
-// its on-disk cache is on, as the runtime sets it (getItemFromDisc, getSortedImages; the B70, the same day).  The #if
-// goes once the intel/llvm the build takes runs the data folder's records/2026-11-06-libsycl-bf16-cache/repro with
+// A DiT's residual stream: FP32, or BF16 (uint16_t: MOSS-Image's), rounded to the nearest.  NVIDIA's GPUs take the
+// PTX conversion instruction and AMD's take sycl::ext::oneapi::bfloat16's branchless inline rounding (both avoid the
+// exec-mask NaN branch kernels::bf16_from_f32 lowers to on RDNA); on Intel's GPUs, integer rounding stays because a
+// kernel with sycl::ext::oneapi::bfloat16's conversion links Intel's SPIR-V devicelib and crashes intel/llvm v7.2.0's
+// SYCL runtime (libsycl 9) where its on-disk cache is on (getItemFromDisc, getSortedImages; the B70, 2026-11-06).  The
+// #if goes once the intel/llvm the build takes runs the data folder's records/2026-11-06-libsycl-bf16-cache/repro with
 // SYCL_CACHE_PERSISTENT=1
 inline float resid(float v) { return v; }
 inline float resid(uint16_t v) { return kernels::f32_from_bf16(v); }
 inline uint16_t bf16_bits(float v) {
-#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__)
+#if defined(__SYCL_DEVICE_ONLY__) && (defined(__NVPTX__) || defined(__AMDGCN__))
     return sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(v));
 #else
     return kernels::bf16_from_f32(v);

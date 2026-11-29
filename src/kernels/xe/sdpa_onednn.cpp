@@ -25,6 +25,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -50,13 +52,14 @@ void sdpa_free(void* ptr, const void*, const void* ctx, void* ev) {
 // a device's oneDNN engine, its compiled partitions by shape, and the scale (FP16, 1 / sqrt(head_dim)) on it
 // rows, keys, heads, kv_heads, head_dim, causal, batch, window
 using Shape = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t>;
+using TrainShape = std::tuple<int64_t, int64_t, int64_t, int64_t, bool>;
 struct Sdpa {
-    bool failed = false, failed_causal = false;   // a failure: the form not taken again on the device
-    bool failed_train = false;
+    bool failed = false;   // engine creation failed on this device: do not retry
     std::unique_ptr<dnnl::engine> eng;
-    std::map<Shape, dg::compiled_partition> parts;
-    // a training step's: (rows, keys, heads, hd, backward) -> its partition
-    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>, dg::compiled_partition> train;
+    // nullopt: shape refused by oneDNN on this device (the engine's own kernel for it)
+    std::map<Shape, std::optional<dg::compiled_partition>> parts;
+    // a training step's: (rows, keys, heads, hd, backward) -> its partition (nullopt: refused)
+    std::map<TrainShape, std::optional<dg::compiled_partition>> train;
     std::list<Shape> order;   // the shapes, the last used first (a prompt's chunks each a shape of its own)
     std::map<int64_t, sycl::half*> scales;
     // a sliding window's masks by (rows, keys, window), the last used first (a long prompt's chunks share one shape)
@@ -232,6 +235,35 @@ dg::compiled_partition compile_train(const dnnl::engine& eng, int64_t rows, int6
 }
 
 // the device's state for a training call: its engine, the scale, the partition of the shape (compiled the first time)
+bool ensure_engine(sycl::queue& q, Sdpa& d) {
+    if (d.failed) return false;
+    if (d.eng) return true;
+    try {
+        const dg::allocator alloc = dg::sycl_interop::make_allocator(sdpa_malloc, sdpa_free);
+        d.eng = std::make_unique<dnnl::engine>(
+            dg::sycl_interop::make_engine_with_allocator(q.get_device(), q.get_context(), alloc));
+        return true;
+    } catch (const std::exception& e) {
+        platform::downgrade("attn.onednn", std::string("oneDNN's attention is not taken on this GPU (") + e.what() +
+                                           "): the engine's own kernel");
+        d.failed = true;
+        return false;
+    }
+}
+
+sycl::half* ensure_scale(sycl::queue& q, Sdpa& d, int64_t hd) {
+    auto it = d.scales.find(hd);
+    if (it != d.scales.end() && it->second != nullptr) return it->second;
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (q.ext_oneapi_get_state() == sx::queue_state::recording) return nullptr;
+    sycl::half* sc = sycl::malloc_device<sycl::half>(1, q);
+    if (sc == nullptr) return nullptr;
+    const sycl::half v = 1.0f / std::sqrt((float) hd);
+    q.memcpy(sc, &v, sizeof v).wait();
+    d.scales[hd] = sc;
+    return sc;
+}
+
 struct TrainCall {
     Sdpa* d = nullptr;
     dg::compiled_partition* cp = nullptr;
@@ -243,22 +275,25 @@ bool train_call(sycl::queue& q, int64_t rows, int64_t keys, int64_t heads, int64
     const sycl::backend be = q.get_device().get_backend();
     if (be != sycl::backend::ext_oneapi_level_zero && be != sycl::backend::opencl) return false;
     Sdpa& d = g_sdpa[q.get_device()];
-    if (d.failed_train) return false;
-    if (!d.eng) {
-        const dg::allocator alloc = dg::sycl_interop::make_allocator(sdpa_malloc, sdpa_free);
-        d.eng = std::make_unique<dnnl::engine>(
-            dg::sycl_interop::make_engine_with_allocator(q.get_device(), q.get_context(), alloc));
-    }
-    const auto key = std::make_tuple(rows, keys, heads, hd, bwd);
+    if (!ensure_engine(q, d)) return false;
+    const TrainShape key = std::make_tuple(rows, keys, heads, hd, bwd);
     auto it = d.train.find(key);
-    if (it == d.train.end()) it = d.train.emplace(key, compile_train(*d.eng, rows, keys, heads, hd, bwd)).first;
-    sycl::half*& sc = d.scales[hd];
-    if (sc == nullptr) {
-        sc = sycl::malloc_device<sycl::half>(1, q);
-        const sycl::half v = 1.0f / std::sqrt((float) hd);
-        q.memcpy(sc, &v, sizeof v).wait();
+    if (it == d.train.end()) {
+        try {
+            it = d.train.emplace(key, compile_train(*d.eng, rows, keys, heads, hd, bwd)).first;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "xestrata: oneDNN does not take a training attention of %lld x %lld (%lld heads of %lld) "
+                         "(%s): the engine's own kernel for it\n",
+                         (long long) rows, (long long) keys, (long long) heads, (long long) hd, e.what());
+            d.train[key] = std::nullopt;
+            return false;
+        }
     }
-    tc = {&d, &it->second, sc};
+    if (!it->second) return false;
+    sycl::half* sc = ensure_scale(q, d, hd);
+    if (sc == nullptr) return false;
+    tc = {&d, &*it->second, sc};
     return true;
 }
 
@@ -267,7 +302,8 @@ bool train_call(sycl::queue& q, int64_t rows, int64_t keys, int64_t heads, int64
 namespace {
 
 // The window's mask for `rows` rows over `keys` keys: row r sees the keys c with r + keys - rows - window < c <=
-// r + keys - rows (0), the others -inf; made once a shape on the device, the last 4 kept
+// r + keys - rows (0), the others -inf; made once a shape on the device, the last 4 kept.  Returns null while
+// recording a SYCL graph or on transient OOM (the caller falls back without poisoning the shape).
 sycl::half* band_mask(Sdpa& d, sycl::queue& q, int64_t rows, int64_t keys, int64_t window) {
     const auto key = std::make_tuple(rows, keys, window);
     for (auto it = d.masks.begin(); it != d.masks.end(); ++it)
@@ -275,6 +311,8 @@ sycl::half* band_mask(Sdpa& d, sycl::queue& q, int64_t rows, int64_t keys, int64
             d.masks.splice(d.masks.begin(), d.masks, it);
             return d.masks.front().second;
         }
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (q.ext_oneapi_get_state() == sx::queue_state::recording) return nullptr;
     if (d.masks.size() >= 4) {
         q.wait();
         core::graph_epoch_bump();
@@ -282,7 +320,7 @@ sycl::half* band_mask(Sdpa& d, sycl::queue& q, int64_t rows, int64_t keys, int64
         d.masks.pop_back();
     }
     sycl::half* m = sycl::malloc_device<sycl::half>((size_t) (rows * keys), q);
-    if (m == nullptr) throw std::runtime_error("no GPU memory for a window's mask");
+    if (m == nullptr) return nullptr;
     const int64_t off = keys - rows;
     q.parallel_for(sycl::range<2>((size_t) rows, (size_t) keys), [=](sycl::id<2> i) {
         const int64_t r = (int64_t) i[0], c = (int64_t) i[1], last = r + off;
@@ -309,35 +347,33 @@ bool onednn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, 
     if (kv_heads <= 0 || heads % kv_heads != 0 || batch <= 0) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     Sdpa& d = g_sdpa[q.get_device()];
-    bool& failed = causal ? d.failed_causal : d.failed;
-    if (failed) return false;
-    try {
-        if (!d.eng) {
-            const dg::allocator alloc = dg::sycl_interop::make_allocator(sdpa_malloc, sdpa_free);
-            d.eng = std::make_unique<dnnl::engine>(
-                dg::sycl_interop::make_engine_with_allocator(q.get_device(), q.get_context(), alloc));
-        }
-        if (!causal) window = 0;
-        const Shape key = std::make_tuple(rows, keys, heads, kv_heads, hd, causal, batch, window);
-        auto it = d.parts.find(key);
-        if (it == d.parts.end()) {
-            if (d.parts.size() >= 64) {
-                d.parts.erase(d.order.back());
-                d.order.pop_back();
-            }
-            it = d.parts.emplace(key, compile(*d.eng, rows, keys, heads, kv_heads, hd, causal, batch, window)).first;
-        } else {
-            d.order.remove(key);
+    if (!ensure_engine(q, d)) return false;
+    if (!causal) window = 0;
+    const Shape key = std::make_tuple(rows, keys, heads, kv_heads, hd, causal, batch, window);
+    auto touch_lru = [&] {
+        d.order.remove(key);
+        if (d.order.size() >= 64) {
+            d.parts.erase(d.order.back());
+            d.order.pop_back();
         }
         d.order.push_front(key);
-        sycl::half*& sc = d.scales[hd];
-        if (sc == nullptr) {
-            sc = sycl::malloc_device<sycl::half>(1, q);
-            const sycl::half v = 1.0f / std::sqrt((float) hd);
-            q.memcpy(sc, &v, sizeof v).wait();
+    };
+    try {
+        auto it = d.parts.find(key);
+        if (it == d.parts.end()) {
+            it = d.parts.emplace(key, compile(*d.eng, rows, keys, heads, kv_heads, hd, causal, batch, window)).first;
+        }
+        touch_lru();
+        if (!it->second) return false;
+        sycl::half* sc = ensure_scale(q, d, hd);
+        if (sc == nullptr) return false;
+        sycl::half* mask = nullptr;
+        if (window > 0) {
+            mask = band_mask(d, q, rows, keys, window);
+            if (mask == nullptr) return false;
         }
         dnnl::stream strm = dnnl::sycl_interop::make_stream(*d.eng, q);
-        dg::compiled_partition& cp = it->second;
+        dg::compiled_partition& cp = *it->second;
         std::vector<dg::tensor> ins{dg::tensor(cp.query_logical_tensor(kQ), *d.eng, const_cast<uint16_t*>(q16)),
                                     dg::tensor(cp.query_logical_tensor(kK), *d.eng, const_cast<uint16_t*>(k16)),
                                     dg::tensor(cp.query_logical_tensor(kV), *d.eng, const_cast<uint16_t*>(v16)),
@@ -345,7 +381,7 @@ bool onednn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, 
         int32_t nkeys = (int32_t) keys, nrows = (int32_t) rows;
         float neg = -std::numeric_limits<float>::infinity();
         if (window > 0) {
-            ins.push_back(dg::tensor(cp.query_logical_tensor(kMask), *d.eng, band_mask(d, q, rows, keys, window)));
+            ins.push_back(dg::tensor(cp.query_logical_tensor(kMask), *d.eng, mask));
         } else if (causal) {
             ins.push_back(dg::tensor::make_scalar_tensor(cp.query_logical_tensor(kKeys), &nkeys));
             ins.push_back(dg::tensor::make_scalar_tensor(cp.query_logical_tensor(kRows), &nrows));
@@ -354,10 +390,14 @@ bool onednn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, 
         std::vector<dg::tensor> outs{dg::tensor(cp.query_logical_tensor(kO), *d.eng, out16)};
         dg::sycl_interop::execute(cp, strm, ins, outs);
         return true;
-    } catch (const std::exception& e) {
-        platform::downgrade("attn.onednn", std::string("oneDNN's attention is not taken on this GPU (") + e.what() +
-                                           "): the engine's own kernel");
-        failed = true;
+    } catch (const std::exception& e) {   // this shape on the engine's own kernel from now on
+        std::fprintf(stderr,
+                     "xestrata: oneDNN does not take an attention of %lld x %lld (%lld/%lld heads of %lld) (%s): the "
+                     "engine's own kernel for it\n",
+                     (long long) rows, (long long) keys, (long long) heads, (long long) kv_heads, (long long) hd,
+                     e.what());
+        d.parts[key] = std::nullopt;
+        touch_lru();
         return false;
     }
 }
@@ -384,8 +424,8 @@ bool onednn_sdpa_train_fwd(const uint16_t* q16, const uint16_t* k16, const uint1
     sycl::queue& q = core::Runtime::get().stream(stream);
     std::lock_guard<std::mutex> lock(g_mu);
     TrainCall tc;
+    if (!train_call(q, rows, keys, heads, hd, false, tc)) return false;
     try {
-        if (!train_call(q, rows, keys, heads, hd, false, tc)) return false;
         dnnl::stream strm = dnnl::sycl_interop::make_stream(*tc.d->eng, q);
         auto t = [&](size_t id, const void* p) {
             return dg::tensor(tc.cp->query_logical_tensor(id), *tc.d->eng, const_cast<void*>(p));
@@ -394,8 +434,11 @@ bool onednn_sdpa_train_fwd(const uint16_t* q16, const uint16_t* k16, const uint1
         dg::sycl_interop::execute(*tc.cp, strm, ins, outs);
         return true;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "xestrata: oneDNN's training attention is not taken on this GPU (%s)\n", e.what());
-        g_sdpa[q.get_device()].failed_train = true;
+        std::fprintf(stderr,
+                     "xestrata: oneDNN does not take a training attention of %lld x %lld (%lld heads of %lld) (%s): "
+                     "the engine's own kernel for it\n",
+                     (long long) rows, (long long) keys, (long long) heads, (long long) hd, e.what());
+        tc.d->train[std::make_tuple(rows, keys, heads, hd, false)] = std::nullopt;
         return false;
     }
 }
@@ -406,8 +449,8 @@ bool onednn_sdpa_train_bwd(const uint16_t* q16, const uint16_t* k16, const uint1
     sycl::queue& q = core::Runtime::get().stream(stream);
     std::lock_guard<std::mutex> lock(g_mu);
     TrainCall tc;
+    if (!train_call(q, rows, keys, heads, hd, true, tc)) return false;
     try {
-        if (!train_call(q, rows, keys, heads, hd, true, tc)) return false;
         dnnl::stream strm = dnnl::sycl_interop::make_stream(*tc.d->eng, q);
         auto t = [&](size_t id, const void* p) {
             return dg::tensor(tc.cp->query_logical_tensor(id), *tc.d->eng, const_cast<void*>(p));
@@ -418,8 +461,11 @@ bool onednn_sdpa_train_bwd(const uint16_t* q16, const uint16_t* k16, const uint1
         dg::sycl_interop::execute(*tc.cp, strm, ins, outs);
         return true;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "xestrata: oneDNN's training attention is not taken on this GPU (%s)\n", e.what());
-        g_sdpa[q.get_device()].failed_train = true;
+        std::fprintf(stderr,
+                     "xestrata: oneDNN does not take a training attention of %lld x %lld (%lld heads of %lld) (%s): "
+                     "the engine's own kernel for it\n",
+                     (long long) rows, (long long) keys, (long long) heads, (long long) hd, e.what());
+        tc.d->train[std::make_tuple(rows, keys, heads, hd, true)] = std::nullopt;
         return false;
     }
 }
