@@ -14,13 +14,14 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import setup  # noqa: E402
-from serve import server  # noqa: E402
+from serve import frontend, responses, server  # noqa: E402
 
 
 class TierTableParityTest(unittest.TestCase):
@@ -169,7 +170,8 @@ class ServeVisionDetailC1Test(unittest.TestCase):
 
     def test_pdf_pre_render_page_check_refuses_before_pdftoppm(self):
         # 10 pages text from pdftotext, max_pages=8 -> ValueError raised before pdftoppm runs
-        fake_text = SimpleNamespace(returncode=0, stdout=b"".join(f"page {i}\f".encode() for i in range(10)), stderr=b"")
+        out_txt = b"".join(f"page {i}\f".encode() for i in range(10))
+        fake_text = SimpleNamespace(returncode=0, stdout=out_txt, stderr=b"")
         calls = []
 
         def fake_run(cmd, **kw):
@@ -184,8 +186,8 @@ class ServeVisionDetailC1Test(unittest.TestCase):
 
     def _make_vision(self, d: Path, *, max_tokens=4096, min_tokens=1024, tokens_per_img=1024, sve_bytes=b"x" * 16,
                      cache_max_bytes=512 << 20):
-        v = server.Vision.__new__(server.Vision)
-        v.dir, v.cache, v.lock = d, {}, threading.Lock()
+        v: Any = server.Vision.__new__(server.Vision)
+        v.dir, v.cache, v.lock = d, {}, threading.RLock()
         v.configured_gpu, v.on_cpu = True, False
         v.gpu_max_tokens, v.gpu_min_tokens = max_tokens, min_tokens
         v.cpu_max_tokens, v.cpu_min_tokens = 1024, 1024
@@ -267,6 +269,84 @@ class ServeVisionDetailC1Test(unittest.TestCase):
                 v.encode_all(imgs_t3, max_new_tokens=3500)
             # Turn 1 & 2 cached entries remain untouched
             self.assertTrue(v.all_cached(imgs_t2))
+
+
+class ServeVisionDetailC2Test(unittest.TestCase):
+    def test_frontend_normalizes_image_detail_and_ignores_auto_or_unknown(self):
+        content = [
+            {"type": "text", "text": "compare"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA", "detail": "low"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,BB", "detail": "HIGH"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,CC", "detail": "xhigh"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,DD", "detail": "auto"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,EE", "detail": "ultra"}},
+        ]
+        got = frontend._parts_of(content)
+        self.assertEqual(got[1].get("detail"), "low")
+        self.assertEqual(got[2].get("detail"), "high")
+        self.assertEqual(got[3].get("detail"), "xhigh")
+        self.assertNotIn("detail", got[4])
+        self.assertNotIn("detail", got[5])
+
+    def test_responses_preserves_input_image_detail(self):
+        req = {"input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "read"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AA", "detail": "low"},
+            {"type": "input_image", "image_url": "data:image/png;base64,BB", "detail": "auto"},
+        ]}]}
+        got = responses.input_messages(req)[0]["content"]
+        self.assertEqual(got[1].get("detail"), "low")
+        self.assertNotIn("detail", got[2])
+
+    def test_legacy_low_detail_helper_removed(self):
+        self.assertFalse(hasattr(server, "low_detail"))
+        self.assertFalse(hasattr(server, "LOW_DETAIL_SIDE"))
+
+    def test_effective_budget_is_downward_only(self):
+        v = server.Vision.__new__(server.Vision)
+        v.configured_gpu, v.on_cpu = True, False
+        v.max_tokens, v.min_tokens = 4096, 1024
+        self.assertEqual(v.effective_budget(None), (4096, 1024))
+        self.assertEqual(v.effective_budget("low"), (1024, 1024))
+        self.assertEqual(v.effective_budget("high"), (4096, 1024))
+        self.assertEqual(v.effective_budget("xhigh"), (4096, 1024))  # clamped to startup max
+
+        # Custom hand-edited budget (2000/0): downward-only never raises min or max
+        v.max_tokens, v.min_tokens = 2000, 0
+        self.assertEqual(v.effective_budget("low"), (1024, 0))
+        self.assertEqual(v.effective_budget("high"), (2000, 0))
+
+        # CPU fallback reader uses CPU table
+        v.on_cpu = True
+        v.cpu_max_tokens, v.cpu_min_tokens = 1024, 1024
+        self.assertEqual(v.effective_budget("low"), (300, 0))
+        self.assertEqual(v.effective_budget("high"), (1024, 1024))
+        self.assertEqual(v.effective_budget("xhigh"), (1024, 1024))
+
+    def test_encb_used_when_lowering_and_legacy_reader_gives_clear_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            v = ServeVisionDetailC1Test()._make_vision(d, max_tokens=8192, min_tokens=1024)
+            img = b"same-image"
+            # Default (xhigh) uses ENC
+            p_def, _ = v.encode(img, detail="xhigh")
+            self.assertTrue(v.calls[-1].startswith("ENC "))
+            # Lowering to high or low uses ENCB with separate cache entries & same 16-hex stem prefix
+            p_hi, _ = v.encode(img, detail="high")
+            self.assertTrue(v.calls[-1].startswith("ENCB 4096 1024 "))
+            p_lo, _ = v.encode(img, detail="low")
+            self.assertTrue(v.calls[-1].startswith("ENCB 1024 1024 "))
+            self.assertEqual(p_def.stem[:16], p_hi.stem[:16])
+            self.assertEqual(p_def.stem[:16], p_lo.stem[:16])
+            self.assertEqual(len({p_def, p_hi, p_lo}), 3)
+            self.assertTrue(v.all_cached([img, img, img], ["xhigh", "high", "low"]))
+
+            # Legacy ENC-only reader rejecting ENCB produces an explicit upgrade error
+            v._line = lambda timeout: "ERR expected: ENC <image> <output>\n"
+            with self.assertRaises(ValueError) as cm:
+                v.encode(b"another-image", detail="low")
+            self.assertIn("too old", str(cm.exception))
+            self.assertIn("ENCB", str(cm.exception))
 
 
 if __name__ == "__main__":

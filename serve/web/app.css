@@ -177,9 +177,11 @@ button.st-pill:hover { border-color: var(--st-ink-muted); }
 .st-composer__bar { flex-wrap: nowrap; min-width: 0; }
 .st-composer__bar > * { flex: none; }
 .st-composer__bar > .spacer { flex: 1 1 0; min-width: 0; }
-.st-composer__bar > .chat-images-box { flex: 0 1 auto; min-width: 56px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin;
+.st-composer__bar > .chat-images-box,
+.st-composer__bar > .chat-detail-box { flex: 0 1 auto; min-width: 56px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin;
                                        border-radius: var(--st-r-md); }
-.chat-images-box[hidden] { display: none; }
+.chat-images-box[hidden],
+.chat-detail-box[hidden] { display: none; }
 /* the open chat's context, a ring next to Chat settings: its share of the segment (or of the context) used */
 /* (its share in the middle, always: a phone has no hover for the title; a tap says the tokens) */
 .ctx-ring { position: relative; width: calc(34px * var(--st-text-scale)); height: calc(34px * var(--st-text-scale)); flex: none;
@@ -444,7 +446,8 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
    the pictures on the right; 900px and narrower, the pictures above the settings; a phone's width, one column with
    Generate held at the bottom of the screen */
 .view--images [hidden]{display:none !important}
-.chat-images{width:auto;max-width:220px;height:36px;padding:0 10px;font-size:var(--st-fs-sm)}
+.chat-images,
+.chat-detail{width:auto;max-width:220px;height:36px;padding:0 10px;font-size:var(--st-fs-sm)}
 .msg-sources{margin-top:var(--st-s-2);font-size:var(--st-fs-sm)}
 .msg-sources ol{margin:4px 0 0;padding-left:1.4em}
 .msg-sources a{overflow-wrap:anywhere}
@@ -753,12 +756,14 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
   .composer-hint { display: none; }
   /* the message box's tools in one row: the images choice narrower */
   .st-composer__bar { gap: 4px; }
-  .st-composer__bar .chat-images { padding: 0 6px; }
+  .st-composer__bar .chat-images,
+  .st-composer__bar .chat-detail { padding: 0 6px; }
 }
 @media (max-width: 480px) {
   .st-composer__bar .st-btn--icon { width: 34px; }
   .st-composer { padding: 8px 6px; }
-  .st-composer__bar .chat-images { padding: 0 4px; }
+  .st-composer__bar .chat-images,
+  .st-composer__bar .chat-detail { padding: 0 4px; }
   #stop-btn span { display: none; }                      /* Stop by its icon */
   #stop-btn { width: 36px; padding: 0; justify-content: center; }
   .st-btn--send { width: 40px; }
@@ -767,7 +772,8 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 @media (max-width: 360px) {
   .st-composer__bar { gap: 2px; }
   .st-composer__bar .st-btn--icon, #stop-btn { width: 32px; }
-  .st-composer__bar > .chat-images-box { min-width: 30px; }
+  .st-composer__bar > .chat-images-box,
+  .st-composer__bar > .chat-detail-box { min-width: 30px; }
   .st-btn--send { width: 38px; }
 }
 .drawer-export { display: none; }
@@ -794,7 +800,8 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 .attach-preview__stage:not([data-mode=boxes]) .img-box { pointer-events: none; }
 .msg-image-wrap > img, a[data-gen-image] > img { display: block; }
 .chip:has(.chip__thumb) { height: auto; min-height: 30px; padding-top: 3px; padding-bottom: 3px; border-radius: var(--st-r-md); }
-.chat-images-box .chat-images { max-width: none; width: auto; }
+.chat-images-box .chat-images,
+.chat-detail-box .chat-detail { max-width: none; width: auto; }
 .msg-image-wrap.is-marked img, a[data-gen-image].is-marked img { outline: 3px solid var(--st-accent); outline-offset: 2px; }
 
 /* the translation page: the languages above, the text and its translation side by side (one above the other on a

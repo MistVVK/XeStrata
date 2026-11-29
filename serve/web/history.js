@@ -60,7 +60,7 @@
   // what goes back into the message box when a user turn is edited: its text and the attachments that still have contents
   function draftOf(m) {
     return {text: m.text || "",
-            images: (m.images || []).filter((x) => x.url).map((x) => ({kind: "image", name: x.name, url: x.url})),
+            images: (m.images || []).filter((x) => x.url).map((x) => ({kind: "image", name: x.name, url: x.url, ...(x.detail ? {detail: x.detail} : {})})),
             files: (m.files || []).filter((x) => typeof x.text === "string").map((x) => ({kind: "file", name: x.name, text: x.text})),
             lost: lostAttachments(m)};
   }

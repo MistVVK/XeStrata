@@ -427,6 +427,8 @@ def pdf_est_page_tokens(max_tokens: int, min_tokens: int = 0) -> int:
     if min_tokens > 0:
         tokens = max(tokens, min_tokens)
     return max(1, tokens)
+
+
 VISION_READY_S = _timeout_env("VISION_READY_S", 600.0)   # a first GPU start compiles its kernels (JIT)
 VISION_ENCODE_S = _timeout_env("VISION_ENCODE_S", 300.0)
 ENGINE_READY_S = _timeout_env("ENGINE_READY_S", 900.0)
@@ -3825,8 +3827,9 @@ class Vision:
         if self.fallback is None:
             return False
         self.spawn, self.fallback, self.on_cpu = self.fallback, None, True
-        if getattr(self, "cpu_label", None):
-            self.label = self.cpu_label
+        cpu_label = getattr(self, "cpu_label", None)
+        if isinstance(cpu_label, str):
+            self.label = cpu_label
         if hasattr(self, "cpu_max_tokens"):
             self.max_tokens = self.cpu_max_tokens
         if hasattr(self, "cpu_min_tokens"):
@@ -3877,17 +3880,21 @@ class Vision:
                 with contextlib.suppress(OSError):  # left; the request's handler answers it (a 500)
                     img.unlink(missing_ok=True)
                 raise
+            start_max, start_min = self.active_max_tokens(), self.active_min_tokens()
+            use_encb = eff_max > 0 and (eff_max, eff_min) != (start_max, start_min)
+            cmd = (f"ENCB {eff_max} {eff_min} {img.name} {out.name}\n" if use_encb
+                   else f"ENC {img.name} {out.name}\n")
             try:
                 if self.proc is None or self.proc.stdin is None:
                     raise OSError("the vision encoder is not running")
-                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                self.proc.stdin.write(cmd)          # relative to the encoder's cwd (#480)
                 self.proc.stdin.flush()
                 line = self._line(VISION_ENCODE_S)
                 if line is not None and line.strip().startswith("ERR cannot read the image"):
                     converted = self.normalize(data, force=True)
                     if converted != data:
                         img.write_bytes(converted)
-                        self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
+                        self.proc.stdin.write(cmd)
                         self.proc.stdin.flush()
                         line = self._line(VISION_ENCODE_S)
             except OSError:                         # its stdin is closed: it exited
@@ -3900,6 +3907,9 @@ class Vision:
                 raise ValueError(f"the image could not be read: {self.dead}")
             line = line.strip()
             if not line.startswith("OK"):
+                if use_encb and line.startswith("ERR expected: ENC"):
+                    raise ValueError("the picture reader is too old to change image detail per request "
+                                     "(ENCB is not supported); update or rebuild xestrata-vision")
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else line))
             self.cache[key] = (out, int(line.split()[1]))
             self.warn_if_over_limit(self.cache[key][1], limit=eff_max)
@@ -6554,9 +6564,9 @@ class Service:
                     raise ClientGone()
                 return fetched[src] if src in fetched else self.download(src) \
                     if src.startswith(("http://", "https://")) else src
-            low = [item.get("detail") == "low" for m in messages if isinstance(m.get("content"), list)
-                   for item in m["content"] if item.get("type") == "image"]
-            images = [low_detail(fetch(src)) if is_low else fetch(src) for src, is_low in zip(images, low)]
+            details = [item.get("detail") for m in messages if isinstance(m.get("content"), list)
+                       for item in m["content"] if item.get("type") == "image"]
+            images = [fetch(src) for src in images]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
@@ -6564,10 +6574,10 @@ class Service:
             cap = self._new_image_token_cap()
             with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch")
                                       else contextlib.nullcontext()):
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images, details)):
                     self._vision_up()
                 try:
-                    encoded = (self.vision.encode_all(images, cancel, max_new_tokens=cap)
+                    encoded = (self.vision.encode_all(images, cancel, details=details, max_new_tokens=cap)
                                if hasattr(self.vision, "encode_all")
                                else [self.vision.encode(src) for src in images])
                 except ImageTokenLimitError:
@@ -8053,7 +8063,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 # ------------------------------------------------------------------------------------------------ OpenAI
 FILE_MAX = 32 << 20               # a file a request sends: 32 MiB, as OpenAI's and Anthropic's PDF inputs
 PDF_PAGES_MAX = 100               # a PDF's pages, as Anthropic's limit
-PDF_PAGE_SIDE = 1216              # default PDF page long side (px) for 1024-token low tier (32 * floor(sqrt(1024*sqrt(2))))
+# Default PDF page long side (px) for the 1024-token low tier: 32 * floor(sqrt(1024 * sqrt(2))).
+PDF_PAGE_SIDE = 1216
 PDF_TOOL_S = 120                  # how long pdftotext or pdftoppm may take on one PDF
 TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml",
               "application/javascript", "application/x-sh", "application/sql", "application/toml")
@@ -8165,30 +8176,6 @@ def read_file(data: bytes, mime: str | None, name: str, vision: bool, *, page_si
     except UnicodeDecodeError:
         raise ValueError(f"{label}: the file is not UTF-8 text (text files and PDFs are read)") from None
     return [{"type": "text", "text": f"{label}\n\n{text}\n"}]
-
-
-LOW_DETAIL_SIDE = 512             # OpenAI's image_url detail "low": the picture is read at 512 x 512 at most
-
-
-def low_detail(source) -> str | bytes:
-    """An image to read at OpenAI's low detail: its longer side brought down to LOW_DETAIL_SIDE (fewer image tokens),
-    as PNG.  Without Pillow, or for an image already that small, the image as it is."""
-    try:
-        import io
-        from PIL import Image
-    except ImportError:
-        return source
-    data = source if isinstance(source, bytes) else Vision.load(source)
-    try:
-        with Image.open(io.BytesIO(data), formats=PICTURE_FORMATS) as im:
-            if max(im.size) <= LOW_DETAIL_SIDE:
-                return data
-            im.thumbnail((LOW_DETAIL_SIDE, LOW_DETAIL_SIDE))
-            out = io.BytesIO()
-            im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(out, "PNG")
-            return out.getvalue()
-    except (OSError, ValueError):            # not a picture Pillow reads: the reader says what is wrong with it
-        return data
 
 
 def check_logprobs(req: dict) -> None:

@@ -2270,6 +2270,8 @@ def vision_vram_mib(max_tokens: int) -> int:
     delta_rows = max(0, rows - VISION_VRAM_BASE_ROWS)
     delta_mib = (delta_rows * VISION_SCRATCH_BYTES_PER_TOKEN + (1 << 20) - 1) >> 20
     return VISION_VRAM_BASE_MIB + delta_mib
+
+
 EXE = "xestrata-engine.exe" if WIN else "xestrata-engine"
 IMAGE_EXE = "xestrata-image.exe" if WIN else "xestrata-image"   # the image engine (serve/images.py), built with it
 # the picture reader: the engine's own vision encoder (strata-vision, built with the engine), on the GPU with "gpu"
@@ -8557,8 +8559,8 @@ DRAFT_VOCABS = {"cjk": "draft_vocab.bin", "en": "draft_vocab_en.bin", "cyrillic"
                 "fr": "draft_vocab_fr.bin"}
 
 
-def _is_whole_int(v: Any, minimum: int) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) and v >= minimum
+def _whole_int(v: Any, minimum: int) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= minimum else None
 
 
 def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vision: str, ctx: int,
@@ -8616,22 +8618,21 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
             table_max, table_min = VISION_DETAIL_TIERS[old_detail][vision]
             cpu_max, cpu_min = VISION_DETAIL_TIERS[old_detail]["cpu"]
             if same_dev and old_vis is not None:
-                old_mt, old_mn = old_vis.get("max_tokens"), old_vis.get("min_tokens")
-                mt_ok = _is_whole_int(old_mt, 1)
-                mn_ok = _is_whole_int(old_mn, 0)
-                if (mt_ok and old_mt != table_max) or (mn_ok and old_mn != table_min):
-                    max_tok = old_mt if mt_ok else table_max
-                    min_tok = old_mn if mn_ok else table_min
+                old_mt = _whole_int(old_vis.get("max_tokens"), 1)
+                old_mn = _whole_int(old_vis.get("min_tokens"), 0)
+                if (old_mt is not None and old_mt != table_max) or (old_mn is not None and old_mn != table_min):
+                    edit_max = old_mt if old_mt is not None else table_max
+                    edit_min = old_mn if old_mn is not None else table_min
                     fb = old_vis.get("fallback") if vision == "gpu" else None
                     if isinstance(fb, dict):
-                        if _is_whole_int(fb.get("max_tokens"), 1):
-                            cpu_max = fb["max_tokens"]
-                        if _is_whole_int(fb.get("min_tokens"), 0):
-                            cpu_min = fb["min_tokens"]
+                        if (fb_mt := _whole_int(fb.get("max_tokens"), 1)) is not None:
+                            cpu_max = fb_mt
+                        if (fb_mn := _whole_int(fb.get("min_tokens"), 0)) is not None:
+                            cpu_min = fb_mn
                     elif vision == "cpu":
-                        cpu_max, cpu_min = max_tok, min_tok
-                    ok(f"images: keeping your edited budget ({max_tok} max / {min_tok} min image tokens)")
-                    return {"detail": old_detail, "max_tokens": max_tok, "min_tokens": min_tok,
+                        cpu_max, cpu_min = edit_max, edit_min
+                    ok(f"images: keeping your edited budget ({edit_max} max / {edit_min} min image tokens)")
+                    return {"detail": old_detail, "max_tokens": edit_max, "min_tokens": edit_min,
                             "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
             ok(f"images detail: {old_detail} (up to {table_max} image tokens per picture; kept from earlier setup)")
             return {"detail": old_detail, "max_tokens": table_max, "min_tokens": table_min,
@@ -8640,23 +8641,24 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
         low_max, low_min = VISION_DETAIL_TIERS["low"][vision]
         cpu_max, cpu_min = VISION_DETAIL_TIERS["low"]["cpu"]
         if same_dev and old_vis is not None:
-            old_mt, old_mn = old_vis.get("max_tokens"), old_vis.get("min_tokens")
-            mt_ok = _is_whole_int(old_mt, 1)
-            mn_ok = _is_whole_int(old_mn, 0)
-            if (mt_ok and old_mt != low_max) or (mn_ok and old_mn != low_min):
-                max_tok = old_mt if mt_ok else low_max
-                min_tok = old_mn if mn_ok else None
+            old_mt = _whole_int(old_vis.get("max_tokens"), 1)
+            old_mn = _whole_int(old_vis.get("min_tokens"), 0)
+            if (old_mt is not None and old_mt != low_max) or (old_mn is not None and old_mn != low_min):
+                cust_max = old_mt if old_mt is not None else low_max
+                cust_min: int | None = old_mn
+                cust_cpu_max: int = cpu_max
+                cust_cpu_min: int | None = cpu_min
                 fb = old_vis.get("fallback") if vision == "gpu" else None
                 if isinstance(fb, dict):
-                    if _is_whole_int(fb.get("max_tokens"), 1):
-                        cpu_max = fb["max_tokens"]
-                    if _is_whole_int(fb.get("min_tokens"), 0):
-                        cpu_min = fb["min_tokens"]
+                    if (fb_mt := _whole_int(fb.get("max_tokens"), 1)) is not None:
+                        cust_cpu_max = fb_mt
+                    if (fb_mn := _whole_int(fb.get("min_tokens"), 0)) is not None:
+                        cust_cpu_min = fb_mn
                 elif vision == "cpu":
-                    cpu_max, cpu_min = max_tok, min_tok
-                ok(f"images: up to {max_tok} image tokens per picture (kept from earlier setup)")
-                return {"detail": None, "max_tokens": max_tok, "min_tokens": min_tok,
-                        "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+                    cust_cpu_max, cust_cpu_min = cust_max, cust_min
+                ok(f"images: up to {cust_max} image tokens per picture (kept from earlier setup)")
+                return {"detail": None, "max_tokens": cust_max, "min_tokens": cust_min,
+                        "cpu_max_tokens": cust_cpu_max, "cpu_min_tokens": cust_cpu_min}
         ok(f"images detail: low (up to {low_max} image tokens per picture)")
         return {"detail": "low", "max_tokens": low_max, "min_tokens": low_min,
                 "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}

@@ -199,7 +199,7 @@ podman compose up -d                         # http://127.0.0.1:8095 (podman com
 
 - **The model and its size:** see [Choosing a model](#choosing-a-model).
 - **The context:** how much text it can keep in mind at once. It suggests one for your GPU.
-- **Images:** whether it should also read pictures.
+- **Images:** whether it should also read pictures. Detail is chosen with `--vision-detail low|high|xhigh` (on a first install, `high` from 128K context and `low` below; the Web UI and API can lower detail per image below the model's default; see [details](docs/DETAILS.md#images)).
 - **Image models:** which models that make images to install: three models by default (about 60 GB to download together), none for none ([Image generation](docs/IMAGE.md)).
 - **Translation model:** auto by default (PLaMo 3 Translate's 2B or 0.8B, by the RAM), no for none ([Translation](docs/TRANSLATE.md)).
 - **Experimental speed projection:** an experimental feature that changes how the model answers, off by default.

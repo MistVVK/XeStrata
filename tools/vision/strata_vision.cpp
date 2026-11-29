@@ -10,7 +10,8 @@
 //                   [--gpu] [--gpu-pci ADDR] [--threads N] [--max-tokens N] [--min-tokens N]
 //
 // Resident: prints "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path>                    ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENCB <max> <min> <image path> <output path>       ->  same, with per-image budget (max <= startup --max-tokens)
 //   QUIT
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd], row i at
 // grid position (x = i % nx, y = i / nx): the format the engines' GENI reads.
@@ -30,6 +31,7 @@
 #include "strata/prefill/gemm.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -112,6 +114,36 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     if (sp == std::string::npos || sp == 0) return false;
     img = rest.substr(0, sp);
     out = rest.substr(sp + 1);
+    return !img.empty() && !out.empty();
+}
+
+bool parse_nonneg_int64(const std::string& s, int64_t& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end != s.c_str() + s.size() || v < 0) return false;
+    out = (int64_t) v;
+    return true;
+}
+
+// "ENCB <max> <min> <image> <out>": per-image token budget (max > 0, 0 <= min <= max; downward-only from startup max).
+bool parse_encb(const std::string& line, int64_t& req_max, int64_t& req_min, std::string& img, std::string& out) {
+    if (line.rfind("ENCB ", 0) != 0) return false;
+    const std::string rest = line.substr(5);
+    const size_t sp1 = rest.find(' ');
+    if (sp1 == std::string::npos || sp1 == 0) return false;
+    const size_t sp2 = rest.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos || sp2 == sp1 + 1) return false;
+    if (!parse_nonneg_int64(rest.substr(0, sp1), req_max) ||
+        !parse_nonneg_int64(rest.substr(sp1 + 1, sp2 - sp1 - 1), req_min))
+        return false;
+    if (req_max <= 0 || req_min > req_max) return false;
+    const std::string paths = rest.substr(sp2 + 1);
+    const size_t sp3 = paths.rfind(' ');
+    if (sp3 == std::string::npos || sp3 == 0) return false;
+    img = paths.substr(0, sp3);
+    out = paths.substr(sp3 + 1);
     return !img.empty() && !out.empty();
 }
 
@@ -250,8 +282,16 @@ int main(int argc, char** argv) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
         std::string img, out_path;
-        if (!parse_enc(line, img, out_path)) {
-            std::printf("ERR expected: ENC <image> <output>\n");
+        int64_t eff_max = max_tokens, eff_min = min_tokens;
+        if (parse_encb(line, eff_max, eff_min, img, out_path)) {
+            if (max_tokens > 0 && eff_max > max_tokens) {
+                std::printf("ERR ENCB max_tokens (%lld) exceeds startup --max-tokens (%lld)\n",
+                            (long long) eff_max, (long long) max_tokens);
+                std::fflush(stdout);
+                continue;
+            }
+        } else if (!parse_enc(line, img, out_path)) {
+            std::printf("ERR expected: ENC <image> <output> or ENCB <max> <min> <image> <output>\n");
             std::fflush(stdout);
             continue;
         }
@@ -263,7 +303,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
-        const Size sz = reader_size(w, h, align, min_tokens, max_tokens);
+        const Size sz = reader_size(w, h, align, eff_min, eff_max);
         strata::core::VisionOut out;
         try {
             const std::vector<float> rgb = picture_planes(rgba, w, h, sz);
@@ -281,9 +321,9 @@ int main(int argc, char** argv) {
         }
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth)
         // the picture is refused, as mtmd's reader refused it
-        if (max_tokens > 0 && n > max_tokens + max_tokens / 8) {
+        if (eff_max > 0 && n > eff_max + eff_max / 8) {
             std::printf("ERR the picture became %lld image tokens, over the limit of %lld (vision.max_tokens); send a "
-                        "smaller picture or raise the limit\n", (long long) n, (long long) max_tokens);
+                        "smaller picture or raise the limit\n", (long long) n, (long long) eff_max);
             std::fflush(stdout);
             continue;
         }
