@@ -18,7 +18,7 @@ inline constexpr int kTwindexProjDim = 64;
 inline constexpr int kTwindexRotDim = 64;
 inline constexpr int kTwindexRotPairs = 32;
 inline constexpr int kTwindexHeads = 4;
-inline constexpr int kTwindexHistBins = 1024;
+inline constexpr int kTwindexHistBins = 512;
 inline constexpr int kTwindexHotWays = 4;
 inline constexpr int kTwindexMaxWin = 520;
 inline constexpr int kTwindexMaxBatch = 4;
@@ -64,8 +64,10 @@ struct TwindexLayerBufs {
 
 /// Shared per-engine device scratch reused sequentially across QSA layers.
 struct TwindexScratch {
-    uint16_t* coarse_bins = nullptr; ///< [eff_nq, max_blocks] 10-bit coarse histogram bin [0..1023] per block
-    int32_t* hist = nullptr;         ///< [eff_nq, 1024] (invariant: zero on entry and exit of twindex_select)
+    float* q_coeff = nullptr;        ///< [eff_nq, 4, 32, 4] packed float4(a, bt, qt0, qt1) L1-resident query coeffs
+    float* q_sn = nullptr;           ///< [eff_nq, 4] non-rotational mean dot products
+    uint16_t* coarse_bins = nullptr; ///< [eff_nq, max_blocks] 9-bit coarse histogram bin [0..511] per block
+    int32_t* hist = nullptr;         ///< [eff_nq, 512] (invariant: zero on entry and exit of twindex_select)
     int32_t* sel_ctrl = nullptr;     ///< [eff_nq, 12] band thresholds, counts, atomic cursors, and mode
     int32_t* sure_ids = nullptr;     ///< [eff_nq, kTwindexMaxWin] high-confidence blocks skipping exact rescore
     int32_t* cand_ids = nullptr;     ///< [eff_nq, cand_m + 1] band candidate block IDs
