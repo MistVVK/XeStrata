@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -59,9 +60,8 @@ using strata::kernels::trellis::state_of;
 
 // DP4a decode: NT=1 specialization keeps T=1 register usage minimal (no spill even at K=10); NT=kYsknMaxRows handles
 // multi-row windows up to 8 rows when matrix units are unavailable or slower.  dim 1 is rows so consecutive lanes in a
-// sub-group always read coalesced consecutive rows from device_order even when lw > 1; K=4 and K=8 stream one 16-byte
-// chunk at a time (5 word registers instead of 16..32), and K=6/K=10 stream half a unit at a time with compile-time
-// word offsets so every array access stays in registers.
+// sub-group read coalesced consecutive rows from device_order even when lw > 1; all K 16-byte chunks of a unit are
+// issued upfront to hide DRAM latency (streaming one chunk at a time regressed T=1 decode 7-15% on RX 9060 XT).
 template<int K, int NT>
 sycl::event gemv_launch(sycl::queue& q, const YsknDev& w, const int8_t* xq, const float* alpha, int T, int64_t* part) {
     const int rows = w.rows, cols = w.cols, G = cols / kGroup, nw = w.n_workers, gpw = G / nw;
@@ -88,70 +88,23 @@ sycl::event gemv_launch(sycl::queue& q, const YsknDev& w, const int8_t* xq, cons
             for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
                 int dot[NT] = {};
                 for (int s = 2 * g; s < 2 * g + 2; ++s) {
+                    uint32_t u[4 * K];
+#pragma unroll
+                    for (int c = 0; c < K; ++c) {
+                        const u32x4 v = *reinterpret_cast<const u32x4*>(words + (((size_t) s * K + c) * rows + r) * 4);
+                        u[4 * c] = v[0];
+                        u[4 * c + 1] = v[1];
+                        u[4 * c + 2] = v[2];
+                        u[4 * c + 3] = v[3];
+                    }
                     const int* xs = reinterpret_cast<const int*>(xq + (size_t) s * 256);
-                    if constexpr (K == 4 || K == 8) {
-                        constexpr int M_PER_C = 64 / K;   // 16 for K=4, 8 for K=8
-                        uint32_t prev = 0u;
 #pragma unroll
-                        for (int c = 0; c < K; ++c) {
-                            const u32x4 v = *reinterpret_cast<const u32x4*>(words + (((size_t) s * K + c) * rows + r) * 4);
-                            const uint32_t w5[5] = {prev, v[0], v[1], v[2], v[3]};
-                            prev = v[3];
+                    for (int m = 0; m < 64; ++m) {
+                        const int wv = (int) ((uint32_t) lut[state_of<K>(u, 2 * m)] |
+                                              ((uint32_t) lut[state_of<K>(u, 2 * m + 1)] << 16));
 #pragma unroll
-                            for (int dm = 0; dm < M_PER_C; ++dm) {
-                                const int m = c * M_PER_C + dm;
-                                const int wv = (int) ((uint32_t) lut[state_half<K>(w5, 2 * m, 4 * c)] |
-                                                      ((uint32_t) lut[state_half<K>(w5, 2 * m + 1, 4 * c)] << 16));
-#pragma unroll
-                                for (int t = 0; t < NT; ++t)
-                                    if (NT == 1 || t < T) dot[t] = xe::dp4a(wv, xs[(size_t) t * (cols / 4) + m], dot[t]);
-                            }
-                        }
-                    } else if constexpr (K % 2 == 0) {
-                        constexpr int CH = K / 2;
-                        uint32_t prev = 0u;
-#pragma unroll
-                        for (int half = 0; half < 2; ++half) {
-                            uint32_t uh[2 * K + 1];
-                            uh[0] = prev;
-#pragma unroll
-                            for (int c = 0; c < CH; ++c) {
-                                const u32x4 v = *reinterpret_cast<const u32x4*>(
-                                    words + (((size_t) s * K + (size_t) (half * CH + c)) * rows + r) * 4);
-                                uh[1 + 4 * c] = v[0];
-                                uh[1 + 4 * c + 1] = v[1];
-                                uh[1 + 4 * c + 2] = v[2];
-                                uh[1 + 4 * c + 3] = v[3];
-                            }
-                            prev = uh[2 * K];
-#pragma unroll
-                            for (int dm = 0; dm < 32; ++dm) {
-                                const int m = half * 32 + dm;
-                                const int wv = (int) ((uint32_t) lut[state_half<K>(uh, 2 * m, half * (2 * K))] |
-                                                      ((uint32_t) lut[state_half<K>(uh, 2 * m + 1, half * (2 * K))] << 16));
-#pragma unroll
-                                for (int t = 0; t < NT; ++t)
-                                    if (NT == 1 || t < T) dot[t] = xe::dp4a(wv, xs[(size_t) t * (cols / 4) + m], dot[t]);
-                            }
-                        }
-                    } else {
-                        uint32_t u[4 * K];
-#pragma unroll
-                        for (int c = 0; c < K; ++c) {
-                            const u32x4 v = *reinterpret_cast<const u32x4*>(words + (((size_t) s * K + c) * rows + r) * 4);
-                            u[4 * c] = v[0];
-                            u[4 * c + 1] = v[1];
-                            u[4 * c + 2] = v[2];
-                            u[4 * c + 3] = v[3];
-                        }
-#pragma unroll
-                        for (int m = 0; m < 64; ++m) {
-                            const int wv = (int) ((uint32_t) lut[state_of<K>(u, 2 * m)] |
-                                                  ((uint32_t) lut[state_of<K>(u, 2 * m + 1)] << 16));
-#pragma unroll
-                            for (int t = 0; t < NT; ++t)
-                                if (NT == 1 || t < T) dot[t] = xe::dp4a(wv, xs[(size_t) t * (cols / 4) + m], dot[t]);
-                        }
+                        for (int t = 0; t < NT; ++t)
+                            if (NT == 1 || t < T) dot[t] = xe::dp4a(wv, xs[(size_t) t * (cols / 4) + m], dot[t]);
                     }
                 }
 #pragma unroll
@@ -171,16 +124,14 @@ sycl::event gemv_by_t(sycl::queue& q, const YsknDev& w, const int8_t* xq, const 
 }
 
 // High-bandwidth SLM-LUT + coalesced-tile FP16 dequantization for prefill::Gemm:
-// 128 lanes (half=0..1, n=0..63) per (64-row tile, unit strip).  lut16 is loaded ONCE per work-group into SLM as 4096
-// uint32 pairs (16 KiB) and reused across all units in the strip, slashing redundant LUT traffic by 8-20x; compile-time
-// half + pass unrolling keeps every bit-stream word in registers (zero scratch spill).  Total SLM: 25,088 B (< 25 KiB).
+// 128 lanes (half=0..1, n=0..63) per (64-row tile, unit s).  lut16 (16 KiB, L2-resident) is loaded into SLM as 4096
+// uint32 pairs; compile-time half and pass dispatch (std::integral_constant) keeps every bit-stream word in registers
+// with zero scratch spill and zero unroll warnings.  Total SLM: 25,088 B (< 25 KiB).
 constexpr size_t kDequantSlmBytes = kStates * 4 + kRowsWg * 33 * 4 + kRowsWg * 4;
 
 template<int K>
 sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
     const int rows = w.rows, cols = w.cols, S = cols / 256, ntiles = rows / kRowsWg;
-    const int target_wgs = std::max(256, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() * 16);
-    const int strips = std::min(S, std::max(1, (target_wgs + ntiles - 1) / ntiles));
     const uint32_t* words = w.words;
     const uint32_t* lut32_g = reinterpret_cast<const uint32_t*>(w.lut16);
     const uint16_t* sc16 = w.scale16;
@@ -189,10 +140,9 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
         sycl::local_accessor<uint32_t, 1> lut32(sycl::range<1>(kStates), h);
         sycl::local_accessor<uint32_t, 1> tile(sycl::range<1>(kRowsWg * 33), h);
         sycl::local_accessor<uint32_t, 1> prev(sycl::range<1>(kRowsWg), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) ntiles * (size_t) strips * 128, 128), [=](sycl::nd_item<1> it) {
+        h.parallel_for(sycl::nd_range<1>((size_t) ntiles * (size_t) S * 128, 128), [=](sycl::nd_item<1> it) {
             const int lid = (int) it.get_local_id(0);
-            const int gid = (int) it.get_group(0), rt = gid / strips, st_id = gid % strips, r0 = rt * kRowsWg;
-            const int s0 = st_id * S / strips, s1 = (st_id + 1) * S / strips;
+            const int gid = (int) it.get_group(0), rt = gid / S, s = gid % S, r0 = rt * kRowsWg;
             for (int i = lid; i < kStates; i += 128) lut32[i] = lut32_g[i];
             const int half = lid / kRowsWg, n = lid % kRowsWg, r = r0 + n;
             const float sc = f32_from_f16(sc16[r]);
@@ -202,80 +152,78 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
                 const uint16_t h1 = f16_from_f32(f32_from_f16((uint16_t) (p >> 16)) * sc);
                 return (uint32_t) h0 | ((uint32_t) h1 << 16);
             };
-            sycl::group_barrier(it.get_group());
-            for (int s = s0; s < s1; ++s) {
-                if constexpr (K % 2 == 0) {
-                    constexpr int CH = K / 2;
-                    uint32_t u[2 * K + 1];
-#pragma unroll
-                    for (int c = 0; c < CH; ++c) {
-                        const u32x4 v = *reinterpret_cast<const u32x4*>(
-                            words + (((size_t) s * K + (size_t) (half * CH + c)) * rows + r) * 4);
-                        u[1 + 4 * c] = v[0];
-                        u[1 + 4 * c + 1] = v[1];
-                        u[1 + 4 * c + 2] = v[2];
-                        u[1 + 4 * c + 3] = v[3];
-                    }
-                    if (half == 0) prev[n] = u[2 * K];
-                    sycl::group_barrier(it.get_group());
-                    u[0] = half != 0 ? prev[n] : 0u;
-#pragma unroll
-                    for (int pass = 0; pass < 4; ++pass) {
-                        const int tbase = n * 33 + half * 16;
-                        if (half == 0) {
-#pragma unroll
-                            for (int jj = 0; jj < 16; ++jj)
-                                tile[tbase + jj] = pack(state_half<K>(u, pass * 16 + jj, 0));
-                        } else {
-#pragma unroll
-                            for (int jj = 0; jj < 16; ++jj)
-                                tile[tbase + jj] = pack(state_half<K>(u, 64 + pass * 16 + jj, 2 * K));
-                        }
-                        sycl::group_barrier(it.get_group());
-                        for (int i = 0; i < 2; ++i) {
-                            const int idx = lid + i * 128, rr = idx >> 2, cc = idx & 3;
-                            const size_t base = ((size_t) (r0 + rr) * cols + (size_t) s * 256) / 8 +
-                                                (size_t) pass * 4 + (size_t) cc;
-                            const int o0 = rr * 33 + cc * 4;
-                            out_u4[base] = u32x4{tile[o0], tile[o0 + 1], tile[o0 + 2], tile[o0 + 3]};
-                            const int o1 = o0 + 16;
-                            out_u4[base + 16] = u32x4{tile[o1], tile[o1 + 1], tile[o1 + 2], tile[o1 + 3]};
-                        }
-                        sycl::group_barrier(it.get_group());
-                    }
-                } else {
-                    uint32_t u[4 * K];
-#pragma unroll
-                    for (int c = 0; c < K; ++c) {
-                        const u32x4 v = *reinterpret_cast<const u32x4*>(words + (((size_t) s * K + c) * rows + r) * 4);
-                        u[4 * c] = v[0];
-                        u[4 * c + 1] = v[1];
-                        u[4 * c + 2] = v[2];
-                        u[4 * c + 3] = v[3];
-                    }
-#pragma unroll
-                    for (int pass = 0; pass < 4; ++pass) {
-                        const int tbase = n * 33 + half * 16;
-                        if (half == 0) {
-#pragma unroll
-                            for (int jj = 0; jj < 16; ++jj) tile[tbase + jj] = pack(state_of<K>(u, pass * 16 + jj));
-                        } else {
-#pragma unroll
-                            for (int jj = 0; jj < 16; ++jj) tile[tbase + jj] = pack(state_of<K>(u, 64 + pass * 16 + jj));
-                        }
-                        sycl::group_barrier(it.get_group());
-                        for (int i = 0; i < 2; ++i) {
-                            const int idx = lid + i * 128, rr = idx >> 2, cc = idx & 3;
-                            const size_t base = ((size_t) (r0 + rr) * cols + (size_t) s * 256) / 8 +
-                                                (size_t) pass * 4 + (size_t) cc;
-                            const int o0 = rr * 33 + cc * 4;
-                            out_u4[base] = u32x4{tile[o0], tile[o0 + 1], tile[o0 + 2], tile[o0 + 3]};
-                            const int o1 = o0 + 16;
-                            out_u4[base + 16] = u32x4{tile[o1], tile[o1 + 1], tile[o1 + 2], tile[o1 + 3]};
-                        }
-                        sycl::group_barrier(it.get_group());
-                    }
+            auto store_pass = [&](int pass) {
+                sycl::group_barrier(it.get_group());
+                for (int i = 0; i < 2; ++i) {
+                    const int idx = lid + i * 128, rr = idx >> 2, cc = idx & 3;
+                    const size_t base = ((size_t) (r0 + rr) * cols + (size_t) s * 256) / 8 +
+                                        (size_t) pass * 4 + (size_t) cc;
+                    const int o0 = rr * 33 + cc * 4;
+                    out_u4[base] = u32x4{tile[o0], tile[o0 + 1], tile[o0 + 2], tile[o0 + 3]};
+                    const int o1 = o0 + 16;
+                    out_u4[base + 16] = u32x4{tile[o1], tile[o1 + 1], tile[o1 + 2], tile[o1 + 3]};
                 }
+                sycl::group_barrier(it.get_group());
+            };
+            const int tbase = n * 33 + half * 16;
+            if constexpr (K % 2 == 0) {
+                constexpr int CH = K / 2;
+                uint32_t u[2 * K + 1];
+#pragma unroll
+                for (int c = 0; c < CH; ++c) {
+                    const u32x4 v = *reinterpret_cast<const u32x4*>(
+                        words + (((size_t) s * K + (size_t) (half * CH + c)) * rows + r) * 4);
+                    u[1 + 4 * c] = v[0];
+                    u[1 + 4 * c + 1] = v[1];
+                    u[1 + 4 * c + 2] = v[2];
+                    u[1 + 4 * c + 3] = v[3];
+                }
+                if (half == 0) prev[n] = u[2 * K];
+                sycl::group_barrier(it.get_group());
+                u[0] = half != 0 ? prev[n] : 0u;
+                auto run_pass = [&](auto pass_ic) {
+                    constexpr int pass = pass_ic.value;
+                    if (half == 0) {
+#pragma unroll
+                        for (int jj = 0; jj < 16; ++jj)
+                            tile[tbase + jj] = pack(state_half<K>(u, pass * 16 + jj, 0));
+                    } else {
+#pragma unroll
+                        for (int jj = 0; jj < 16; ++jj)
+                            tile[tbase + jj] = pack(state_half<K>(u, 64 + pass * 16 + jj, 2 * K));
+                    }
+                    store_pass(pass);
+                };
+                run_pass(std::integral_constant<int, 0>{});
+                run_pass(std::integral_constant<int, 1>{});
+                run_pass(std::integral_constant<int, 2>{});
+                run_pass(std::integral_constant<int, 3>{});
+            } else {
+                uint32_t u[4 * K];
+#pragma unroll
+                for (int c = 0; c < K; ++c) {
+                    const u32x4 v = *reinterpret_cast<const u32x4*>(words + (((size_t) s * K + c) * rows + r) * 4);
+                    u[4 * c] = v[0];
+                    u[4 * c + 1] = v[1];
+                    u[4 * c + 2] = v[2];
+                    u[4 * c + 3] = v[3];
+                }
+                sycl::group_barrier(it.get_group());
+                auto run_pass = [&](auto pass_ic) {
+                    constexpr int pass = pass_ic.value;
+                    if (half == 0) {
+#pragma unroll
+                        for (int jj = 0; jj < 16; ++jj) tile[tbase + jj] = pack(state_of<K>(u, pass * 16 + jj));
+                    } else {
+#pragma unroll
+                        for (int jj = 0; jj < 16; ++jj) tile[tbase + jj] = pack(state_of<K>(u, 64 + pass * 16 + jj));
+                    }
+                    store_pass(pass);
+                };
+                run_pass(std::integral_constant<int, 0>{});
+                run_pass(std::integral_constant<int, 1>{});
+                run_pass(std::integral_constant<int, 2>{});
+                run_pass(std::integral_constant<int, 3>{});
             }
         });
     });
