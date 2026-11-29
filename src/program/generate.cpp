@@ -39,6 +39,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_disk.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/logit_bias.hpp"
@@ -4436,6 +4437,20 @@ int main(int argc, char** argv) {
         strata::core::qsa_set_kv_elastic(on, init > 0 ? init : 16384);
         strata::core::ExpertCache::set_vmm(on);
     }
+    strata::core::TwindexFit tw_fit;
+    bool tw_active = false;
+    if (strata::core::twindex_requested() && g.n_qsa_layers() > 0) {
+        const std::string tw_sha = strata::core::twindex_indexer_sha256_weights(wt, g);
+        std::string tw_err;
+        if (strata::core::twindex_load_fit(tw_sha, g.n_qsa_layers(), tw_fit, tw_err)) {
+            strata::core::qsa_set_idx_host(true);
+            tw_active = true;
+        } else {
+            std::fprintf(stderr, "xestrata generate: twindex disabled: %s (falling back to native QSA)\n",
+                         tw_err.c_str());
+        }
+    }
+    const int64_t tw_max_nq = std::max<int64_t>(16, (int64_t) strata::kernels::kVerifyMaxT);
     void* sbuf = nullptr;
     // a layer split with explicit split points (upstream #216, the carve): every GPU's sessions hold the state of its
     // own layers only ([0, K) here, [lb, le) on a later stage); --layer-split auto and one GPU hold every layer
@@ -4510,6 +4525,14 @@ int main(int argc, char** argv) {
     if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
         std::fprintf(stderr, "xestrata generate: session_init failed\n");
         return 1;
+    }
+    if (tw_active) {
+        std::string tw_err;
+        if (!strata::core::session_init_twindex(ss, g, tw_fit, tw_max_nq, tw_err, true)) {
+            std::fprintf(stderr, "xestrata generate: twindex init failed: %s (falling back to native QSA)\n",
+                         tw_err.c_str());
+            tw_active = false;
+        }
     }
     // The session state starts zeroed for every pack (upstream 853aa46, ec64796): a native pack, and a canonical one
     // whose prompt goes through the batched prompt path, start at position 0 without the put_input that zeroed it,
@@ -4892,6 +4915,12 @@ int main(int argc, char** argv) {
         const bool session_ok =
             strata::gpu::alloc_device(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, slo, shi)) &&
             strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, slo, shi) != 0;
+        if (session_ok && tw_active) {
+            std::string tw_err;
+            if (!strata::core::session_init_twindex(st.ss, g, tw_fit, tw_max_nq, tw_err, true))
+                std::fprintf(stderr, "xestrata generate: layer split, CUDA%d twindex failed: %s (native QSA)\n",
+                             st.dev, tw_err.c_str());
+        }
         if (session_ok) st.stream = strata::gpu::stream_create();
         if (session_ok && st.stream) st.adapt_stream = strata::gpu::stream_create();
         if (!session_ok || !st.stream || !st.adapt_stream || !strata::gpu::event_create(&st.adapt_ev)) {
@@ -5197,6 +5226,12 @@ int main(int argc, char** argv) {
                              (double) bytes / 1073741824.0);
                 break;
             }
+            if (tw_active) {
+                std::string tw_err;
+                if (!strata::core::session_init_twindex(*u, g, tw_fit, tw_max_nq, tw_err, false))
+                    std::fprintf(stderr, "xestrata generate: --batch slot %d twindex failed: %s (native QSA)\n", b,
+                                 tw_err.c_str());
+            }
             strata::core::session_zero(*u, g, nullptr, main_cs);
             bslot_ss.push_back(std::move(u));
             bslot_buf.push_back(buf);
@@ -5217,6 +5252,12 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata generate: --batch: CUDA%d holds %zu slot sessions\n", st.dev,
                                  st.bslots.size());
                     break;
+                }
+                if (tw_active) {
+                    std::string tw_err;
+                    if (!strata::core::session_init_twindex(*u, g, tw_fit, tw_max_nq, tw_err, false))
+                        std::fprintf(stderr, "xestrata generate: --batch CUDA%d twindex failed: %s (native QSA)\n",
+                                     st.dev, tw_err.c_str());
                 }
                 strata::core::session_zero(*u, g, nullptr, st.stream);
                 st.bslots.push_back(std::move(u));

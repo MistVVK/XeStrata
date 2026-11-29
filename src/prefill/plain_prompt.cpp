@@ -1541,11 +1541,16 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     // a chunk whose last row is within the indexer's budget selects every cell: its keys for the later
                     // chunks, the attention as the dense one's
                     const bool qsa = sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data;
+                    const bool use_tw = qsa && twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() &&
+                                        qsa_ord_of_[(size_t) a] >= 0;
+                    const k::TwindexRopeArgs tw_rp =
+                        use_tw ? k::twindex_make_rope_args(rope_of(b), 64, true, 0) : k::TwindexRopeArgs{};
                     if (qsa && pa + T <= qs.idx_top_k) {
                         const QsaWeights& w = qsa_weights_[(size_t) a];
                         k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.k.data), P.qsa_raw, 128, N, 128, T, cs);
                         k::native_qsa_indexer_append_batch(P.qsa_raw, T, pa, 0, w.k_norm, eps, qsa_index_[(size_t) a], qs,
                                                            opt_.max_cells, rope_of(b), cs, w.block_norm, true);
+                        if (use_tw) twindex_->compress_prompt_chunk(qsa_ord_of_[(size_t) a], pa, T, cs, &tw_rp);
                     }
                     if (qsa && pa + T > qs.idx_top_k) {
                         const QsaWeights& w = qsa_weights_[(size_t) a];
@@ -1558,18 +1563,25 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                         128, 64, eps, rope_of(b), P.pos_k + t * 4, cs, true);
                         k::native_qsa_indexer_append_batch(P.qsa_raw, T, pa, 0, w.k_norm, eps, ib, qs,
                                                            opt_.max_cells, rope_of(b), cs, w.block_norm, true);
+                        if (use_tw) twindex_->compress_prompt_chunk(qsa_ord_of_[(size_t) a], pa, T, cs, &tw_rp);
                         const int64_t blocks = opt_.max_cells / 4 + 1;
                         const int64_t scratch = (int64_t) k::qsa_decode_attn_scratch_floats(2052, qs);
                         const int64_t per = std::max<int64_t>(1, std::min<int64_t>(64, opt_.max_t * attn_scratch_floats_ / scratch));
                         for (int64_t t = 0; t < T; t += per) {
                             const int64_t nq = std::min<int64_t>(per, T - t);
                             int32_t* steps = P.steps + t * k::kStepCount;
-                            // the tiled FP32 scorer (the RX 9060 XT, a 32K prompt: 3% faster)
-                            if (!k::qsa_block_scores_tc(ib.pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks,
-                                                        qs, P.qsa_scores, cs, 0))
-                                k::qsa_block_scores(ib.pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks, qs,
-                                                    P.qsa_scores, cs);
-                            k::qsa_block_topk_with_current(P.qsa_scores, steps, nq, blocks, 2052, qs, P.qsa_ids, cs);
+                            if (use_tw) {
+                                const int64_t active = (pa + t + nq) / 4 + 1;
+                                twindex_->select(qsa_ord_of_[(size_t) a], ib.dead, P.qsa_query + t * 512, steps, nq,
+                                                 2052, true, qs, P.qsa_ids, cs, active, &tw_rp);
+                            } else {
+                                // the tiled FP32 scorer (the RX 9060 XT, a 32K prompt: 3% faster)
+                                if (!k::qsa_block_scores_tc(ib.pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks,
+                                                            qs, P.qsa_scores, cs, 0))
+                                    k::qsa_block_scores(ib.pooled, ib.dead, P.qsa_query + t * 512, steps, nq, blocks, qs,
+                                                        P.qsa_scores, cs);
+                                k::qsa_block_topk_with_current(P.qsa_scores, steps, nq, blocks, 2052, qs, P.qsa_ids, cs);
+                            }
                             if (twindex_capture_enabled()) {
                                 int64_t qsa_ord = 0;
                                 for (int64_t ja = 0; ja < a; ++ja)

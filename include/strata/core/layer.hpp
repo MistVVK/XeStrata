@@ -54,6 +54,8 @@
 
 namespace strata::core {
 
+class TwindexEngine;
+
 // Diagnostic vector-attention adapter; configure before capture, context <=256.
 void layer_set_native_flash_attn_short(bool enabled);
 
@@ -237,6 +239,9 @@ struct QsaState {
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    bool idx_pooled_host = false;    ///< true when `idx_pooled` lives in pinned host USM (Twindex)
+    const TwindexEngine* twindex = nullptr; ///< optional Twindex runtime (non-owning; SessionState owns it)
+    int64_t twindex_layer = -1;      ///< global QSA layer ordinal inside `twindex` (-1: native QSA)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -277,6 +282,10 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// Twindex: allocate QSA pooled indexer keys in pinned host USM instead of VRAM (default off).
+/// Set before sizing and initializing the session; ring states keep their 2-row VRAM stub.
+void qsa_set_idx_host(bool enabled);
+bool qsa_idx_host();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the

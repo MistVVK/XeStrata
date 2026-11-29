@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
 #include "strata/core/gpu.hpp"
@@ -458,6 +459,11 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+    }
+    if (index && st.twindex != nullptr && st.twindex_layer >= 0) {
+        st.twindex->reset_layer(st.twindex_layer, nullptr);
+        const int64_t nb = upto / strata::kernels::qsa_real_shapes().idx_block;
+        if (nb > 0) st.twindex->compress_range(st.twindex_layer, 0, nb, nullptr);
     }
     if (strata::gpu::device_sync()) return true;
     error = std::string("conversation snapshot residency restore: ") + strata::gpu::last_error();

@@ -39,6 +39,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
 #include "strata/core/moe_window.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -1528,6 +1529,8 @@ private:
     // Twindex model-independent indexer SHA-256 (blk.<l>.indexer.* in layer order) and optional metadata hash
     std::string twindex_indexer_hash_;
     std::string twindex_extra_hash_;
+    std::vector<int64_t> qsa_ord_of_;
+    std::unique_ptr<TwindexEngine> twindex_;
 };
 
 }  // namespace strata::core

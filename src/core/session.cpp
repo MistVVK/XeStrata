@@ -4,6 +4,7 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/twindex.hpp"
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -137,12 +138,57 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     return used;
 }
 
-void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[s.qsa_ord0 + j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[s.qsa_ord0 + j].cos_tab);
-            s.qsa_states[s.qsa_ord0 + j].owns_rope = false;
+bool session_init_twindex(SessionState& s, const ModelGeometry& g, const TwindexFit& fit, int64_t max_nq,
+                          std::string& err, bool log_summary) {
+    const int64_t n_qsa = g.n_qsa_layers();
+    if (n_qsa <= 0 || !s.qsa_states) {
+        err = "session_init_twindex: session has no QSA states";
+        return false;
+    }
+    std::vector<const float*> ptrs((size_t) n_qsa, nullptr);
+    int64_t max_blocks = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const int64_t qi = s.qsa_ord0 + j;
+        if (qi < 0 || qi >= n_qsa) continue;
+        const QsaState& st = s.qsa_states[qi];
+        if (!st.idx_pooled || st.idx_pooled_rows <= 2) continue;
+        ptrs[(size_t) qi] = st.idx_pooled;
+        if (max_blocks == 0 || st.idx_pooled_rows < max_blocks) max_blocks = st.idx_pooled_rows;
+    }
+    if (max_blocks <= 0) {
+        err = "session_init_twindex: no active QSA pooled layers in session";
+        return false;
+    }
+    auto tw = std::make_shared<TwindexEngine>();
+    if (!tw->init(fit, ptrs, max_blocks, max_nq, strata::kernels::rope_scaling(), false, err, 0, log_summary))
+        return false;
+    s.twindex = tw;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const int64_t qi = s.qsa_ord0 + j;
+        if (qi >= 0 && qi < n_qsa && tw->has_layer(qi)) {
+            s.qsa_states[qi].twindex = tw.get();
+            s.qsa_states[qi].twindex_layer = qi;
         }
+    }
+    return true;
+}
+
+void session_release(SessionState& s) {
+    for (int64_t j = 0; s.qsa_states && j < s.qsa_alloc; ++j) {
+        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        st.twindex = nullptr;
+        st.twindex_layer = -1;
+        if (st.idx_pooled_host && st.idx_pooled != nullptr) {
+            strata::gpu::free(st.idx_pooled);
+            st.idx_pooled = nullptr;
+            st.idx_pooled_host = false;
+        }
+        if (st.owns_rope) {
+            strata::kernels::rope_table_release(st.cos_tab);
+            st.owns_rope = false;
+        }
+    }
+    s.twindex.reset();
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {

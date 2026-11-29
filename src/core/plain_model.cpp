@@ -174,6 +174,7 @@ PlainModel::~PlainModel() {
             strata::gpu::free(conv_snap_[g][t]);
         }
     strata::gpu::free(hist_dev_);
+    twindex_.reset();
     for (void* p : allocs_) strata::gpu::free(p);
     for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_prob_, (void*) fill_tmp_,
                     (void*) hand_host_, (void*) h_rroute_})
@@ -1393,6 +1394,24 @@ bool PlainModel::load_qwen(std::string& err) {
     if (sparse_qsa_) {
         qsa_index_.resize((size_t) n_attn);
         qsa_tail_snap_.resize((size_t) n_attn);
+        qsa_ord_of_.assign((size_t) n_attn, -1);
+        int64_t total_qsa = 0;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (!b.recurrent && b.attn >= 0 && (size_t) b.attn < qsa_ord_of_.size())
+                qsa_ord_of_[(size_t) b.attn] = total_qsa++;
+        }
+        TwindexFit tw_fit;
+        bool tw_want = false;
+        if (twindex_requested() && total_qsa > 0) {
+            std::string tw_err;
+            if (twindex_load_fit(twindex_indexer_hash_, total_qsa, tw_fit, tw_err)) {
+                tw_want = true;
+            } else {
+                std::fprintf(stderr, "xestrata plain: twindex disabled: %s (falling back to native QSA)\n",
+                             tw_err.c_str());
+            }
+        }
         auto take = [&](auto*& p, size_t bytes) {
             if (!strata::gpu::alloc_device(&p, bytes)) return false;
             allocs_.push_back(p);
@@ -1400,18 +1419,50 @@ bool PlainModel::load_qwen(std::string& err) {
         };
         // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
         const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
+        const int64_t qsa_blocks = cells / 4 + 1;
+        std::vector<const float*> tw_pooled((size_t) std::max<int64_t>(total_qsa, 0), nullptr);
         for (size_t a = 0; a < qsa_weights_.size(); ++a) {
             if (!qsa_weights_[a].q.data) continue;
             auto& ib = qsa_index_[a];
+            bool pool_ok = false;
+            if (tw_want) {
+                const size_t pbytes = (size_t) qsa_blocks * 128 * 4;
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (strata::gpu::alloc_host(&hp, pbytes) && strata::gpu::device_pointer(&dp, hp)) {
+                    std::memset(hp, 0, pbytes);
+                    ib.pooled = static_cast<float*>(dp);
+                    allocs_.push_back(dp);
+                    pool_ok = true;
+                } else {
+                    std::fprintf(stderr, "xestrata plain: twindex: cannot pin %.1f MiB of host RAM (falling back to VRAM)\n",
+                                 (double) pbytes / 1048576.0);
+                    tw_want = false;
+                }
+            }
+            if (!pool_ok) pool_ok = take(ib.pooled, (size_t) qsa_blocks * 128 * 4);
             if (!take(ib.tail, size_t(3) * 128 * 4) || !take(ib.dead, size_t(128) * 4) ||
-                !take(ib.pooled, (size_t) (cells / 4 + 1) * 128 * 4) || !take(ib.block_pos, 4)) {
+                !pool_ok || !take(ib.block_pos, 4)) {
                 err = "plain model: no VRAM for the QSA indexer state";
                 return false;
             }
+            if (tw_want && a < qsa_ord_of_.size() && qsa_ord_of_[a] >= 0)
+                tw_pooled[(size_t) qsa_ord_of_[a]] = ib.pooled;
             for (int t = 0; t < opt_.max_t - 1; ++t) {
                 float* copy = nullptr;
                 if (!take(copy, size_t(3) * 128 * 4)) { err = "plain model: no VRAM for QSA tail copies"; return false; }
                 qsa_tail_snap_[a].push_back(copy);
+            }
+        }
+        if (tw_want) {
+            auto tw = std::make_unique<TwindexEngine>();
+            std::string tw_err;
+            const int64_t tw_max_nq = std::max<int64_t>(16, opt_.max_t);
+            if (tw->init(tw_fit, tw_pooled, qsa_blocks, tw_max_nq, rope_full_, true, tw_err, 0, true)) {
+                twindex_ = std::move(tw);
+            } else {
+                std::fprintf(stderr, "xestrata plain: twindex init failed: %s (falling back to native QSA)\n",
+                             tw_err.c_str());
             }
         }
         if (const char* pe = strata::env_get("QSA_SCAN_PROFILE"); pe != nullptr && pe[0] != '\0' && std::strtol(pe, nullptr, 10) != 0) {
@@ -1669,8 +1720,11 @@ bool PlainModel::load_qwen(std::string& err) {
                 bool mine2 = has_mtp_ && i2 == mtp_.attn;
                 for (int64_t l = lb_; l < le_ && !mine2; ++l) mine2 = blocks_[(size_t) l].attn == i2;
                 if (!mine2 || (opt_.encoder && i2 > 0)) continue;   // an encoder's layers share the first's cells
-                if (sparse_qsa_ && (size_t) i2 < qsa_index_.size() && qsa_index_[(size_t) i2].tail)
-                    total += (uint64_t) (want / 4 + 1) * 128 * 4 + (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
+                if (sparse_qsa_ && (size_t) i2 < qsa_index_.size() && qsa_index_[(size_t) i2].tail) {
+                    if (!(twindex_ && twindex_->ready()))
+                        total += (uint64_t) (want / 4 + 1) * 128 * 4;
+                    total += (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
+                }
                 if (kv_streamed((size_t) i2))   // streamed: the ring's VRAM, fixed (the rest is the host copy, in RAM)
                     total += kv_block_bytes(kv_stream_slots_ * qs.page_size);
                 else
@@ -4200,6 +4254,7 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
                     k::kv_ring_restore(st->kv_pools(a), st->kv_host_[a], fmt, b0, pages, st->kv_stream_slots_, qs,
                                        st->cs_);
         }
+        if (st->twindex_ && st->twindex_->ready()) st->twindex_->recompress_all(snap.tokens / 4, st->cs_);
     }
     return true;
 }
@@ -4238,6 +4293,7 @@ bool PlainModel::reset(std::string& err) {
              strata::gpu::memset(ib.pooled, 0, (size_t) (opt_.max_cells / 4 + 1) * 128 * 4) &&
              strata::gpu::memset(ib.block_pos, 0, 4);
     }
+    if (twindex_ && twindex_->ready()) twindex_->reset_all(nullptr);
     ring_end_ = ring_from_ = 0;
     cur_ = -1;
     drafts_.clear();
@@ -4443,6 +4499,11 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
+            if (twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() && qsa_ord_of_[(size_t) a] >= 0) {
+                const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, true, 0);
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &rp);
+            }
             k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs,
                                     window_of(b));
         } else if (sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
@@ -4459,6 +4520,12 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
+            const bool use_tw =
+                twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() && qsa_ord_of_[(size_t) a] >= 0;
+            const k::TwindexRopeArgs tw_rp = use_tw ? k::twindex_make_rope_args(rs, 64, true, 0) : k::TwindexRopeArgs{};
+            if (use_tw)
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &tw_rp);
             const int64_t blocks = opt_.max_cells / 4 + 1;
             const bool prof = qsa_scan_prof_ && !qsa_short_;
             auto prof_mark = [&](int slot) {
@@ -4467,10 +4534,17 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 else k::gpu_stamp(qsa_prof_dev_, (int) (2 + (size_t) a * 4 + (size_t) slot), cs);
             };
             prof_mark(0);
-            k::qsa_block_scores(ib.pooled, ib.dead, qsa_query_, step_, T, blocks, qs, qsa_scores_, cs);
-            prof_mark(1);
-            k::qsa_block_topk_with_current(qsa_scores_, step_, T, blocks, 2052, qs, qsa_ids_, cs);
-            prof_mark(2);
+            if (use_tw) {
+                twindex_->select(qsa_ord_of_[(size_t) a], ib.dead, qsa_query_, step_, T, 2052, true, qs, qsa_ids_, cs,
+                                 0, &tw_rp);
+                prof_mark(1);
+                prof_mark(2);
+            } else {
+                k::qsa_block_scores(ib.pooled, ib.dead, qsa_query_, step_, T, blocks, qs, qsa_scores_, cs);
+                prof_mark(1);
+                k::qsa_block_topk_with_current(qsa_scores_, step_, T, blocks, 2052, qs, qsa_ids_, cs);
+                prof_mark(2);
+            }
             k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_, T, cs);
             prof_mark(3);
         } else if (rows) {   // each row over its own slot's cells
