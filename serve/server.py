@@ -13315,7 +13315,7 @@ def _main() -> int:
         nd = ernie5_5_kind.native_dir(cfg)
         if nd is not None:
             a.tokenizer = str(nd)
-    tok = ByteTokenizer()
+    tok: Any = ByteTokenizer()
     tpath = Path(a.tokenizer)
     has_vocab = (tpath / "vocab.json").exists()
     has_hf = (tpath / "tokenizer.json").exists()
