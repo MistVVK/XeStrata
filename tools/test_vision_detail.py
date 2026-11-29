@@ -36,9 +36,11 @@ class TierTableParityTest(unittest.TestCase):
             self.assertEqual(setup.vision_vram_mib(mt), server.vision_vram_mib(mt))
         self.assertEqual(server.vision_vram_mib(1024), 1342)
         self.assertEqual(server.vision_reader_needs_mib(1024), 1536)
+        self.assertEqual(server.vision_reader_needs_mib(4096), 2432)
+        self.assertEqual(server.vision_reader_needs_mib(8192), 3456)
         self.assertEqual(server.vision_elastic_mib(1024), 2048)
-        self.assertGreater(server.vision_elastic_mib(4096), 2048)
-        self.assertGreater(server.vision_elastic_mib(8192), server.vision_elastic_mib(4096))
+        self.assertEqual(server.vision_elastic_mib(4096), 2816)
+        self.assertEqual(server.vision_elastic_mib(8192), 3840)
 
 
 class SetupVisionDetailResolutionTest(unittest.TestCase):

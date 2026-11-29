@@ -398,13 +398,23 @@ def vision_vram_mib(max_tokens: int) -> int:
 
 
 def vision_reader_needs_mib(max_tokens: int) -> int:
-    """Free VRAM (MiB) needed before starting the GPU picture reader at `max_tokens` (1536 at <= 1024)."""
+    """Free VRAM (MiB) needed before starting the GPU picture reader at `max_tokens`.
+
+    Measured across three makers' GPUs at warm-up boundaries (1152 / 4608 / 9216 rows):
+    Arc Pro B70 1227 / 1983 / 2990 MiB, RTX 4070 1368 / 2124 / 3130 MiB, RX 9060 XT 1725 / 2383 / 3389 MiB.
+    Returns 1536 at <= 1024 (existing baseline), 2432 at 4096, and 3456 at 8192
+    (covering all three GPUs above 1024 with headroom)."""
     delta = max(0, vision_vram_mib(max_tokens) - VISION_VRAM_BASE_MIB)
-    return READER_NEEDS_MIB + ((delta + 63) // 64) * 64
+    if delta == 0:
+        return READER_NEEDS_MIB
+    return READER_NEEDS_MIB + ((delta + 128 + 63) // 64) * 64
 
 
 def vision_elastic_mib(max_tokens: int) -> int:
-    """Default elastic VRAM room (MiB) kept free by the expert cache for the GPU reader (2048 at <= 1024)."""
+    """Default elastic VRAM room (MiB) kept free by the expert cache for the GPU reader.
+
+    Measured across Arc Pro B70, RTX 4070 and RX 9060 XT (see vision_reader_needs_mib):
+    returns 2048 at <= 1024, 2816 at 4096, and 3840 at 8192 (>= 320 MiB headroom on all three GPUs)."""
     delta = max(0, vision_vram_mib(max_tokens) - VISION_VRAM_BASE_MIB)
     return 2048 + ((delta + 255) // 256) * 256
 
