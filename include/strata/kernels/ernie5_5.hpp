@@ -15,6 +15,7 @@
 // tokens' sequence positions from 0; a cache row is a position's (`kv` [cells][D] row p is position p's).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::kernels {
@@ -140,5 +141,111 @@ void ernie5_5_sigmoid_mul(float* x, const float* gate, int64_t n, void* stream);
 /// BF16 [rows][k] on the device, exact (mxfp4.hpp's dequant_bf16).
 void ernie5_5_mxfp4_bf16(const uint8_t* codes, const uint8_t* scales, int64_t rows, int64_t k, uint16_t* out,
                          void* stream);
+
+// ---- fast FP8, MXFP4, ring HCA, and FP8 DSA/indexer kernels
+
+/// FP32 [n] -> BF16 [n] (round-to-nearest-even via bf16_bits.hpp).
+void ernie5_5_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, void* stream);
+
+/// Block-FP8 E4M3 [n_rows, k] starting at matrix row `row_off` (128x128 F32 scales, row stride `s_cols`) -> BF16
+/// [n_rows, k] on the device (for tiled feeding into shared prefill::Gemm::bf16).
+void ernie5_5_fp8_dequant_bf16(const uint8_t* w_fp8, const float* w_scale, uint16_t* out_bf16, int64_t row_off,
+                               int64_t n_rows, int64_t k, int64_t s_cols, void* stream);
+
+/// Direct block-FP8 E4M3 matrix-vector product (small-T decode/prefill): Y[t, r] = sum_c X[t, c] * e4m3(W[r, c]) *
+/// S[r/128, c/128].  `t` <= 8 (loops in chunks of up to 8 for larger `t`).
+void ernie5_5_fp8_gemv(const float* x, int64_t ldx, const uint8_t* w_fp8, const float* w_scale, float* y, int64_t ldy,
+                       int64_t n, int64_t k, int64_t t, void* stream, bool accumulate = false);
+
+/// Dynamic per-token 128-wide FP8 E4M3 activation quantization with UE8M0 power-of-two scales (素Q):
+/// scale = 2^ceil(log2(max(amax, 1e-4) / 448)).  Out is dequantized BF16 (exact for E4M3*UE8M0) or FP32.
+void ernie5_5_fp8_act_quant_bf16(const float* x, uint16_t* out_bf16, int64_t rows, int64_t k, void* stream);
+void ernie5_5_fp8_act_quant_f32(const float* x, float* out_f32, int64_t rows, int64_t k, void* stream);
+
+/// Direct MXFP4 fused gate+up+SiTU GEMV for small `t` (no BF16 expansion).  w1/w3 [n, k] in even_low MXFP4.
+void ernie5_5_mxfp4_situ_gemv(const float* x, int64_t ldx, const uint8_t* w1_c, const uint8_t* w1_s,
+                              const uint8_t* w3_c, const uint8_t* w3_s, float* h_out, int64_t ldh, int64_t n, int64_t k,
+                              int64_t t, float beta, float linear_beta, void* stream);
+
+/// Direct MXFP4 down GEMV for small `t` (optional per-row routing `weights` and `accumulate`).
+void ernie5_5_mxfp4_down_gemv(const float* h, int64_t ldh, const uint8_t* w2_c, const uint8_t* w2_s, float* y_out,
+                              int64_t ldy, int64_t n, int64_t k, int64_t t, const float* weights, bool accumulate,
+                              void* stream);
+
+/// Grouped direct MXFP4 decode for 1 token across `n_exp` (<= 16) VRAM-resident experts in 2 launches (gate+up+SiTU,
+/// then down+weighted sum into y_out).  `exp_ptrs` [n_exp] and `exp_weights` [n_exp] are HOST arrays copied into the
+/// kernel arguments (pointers are device pointers to packed blobs: w1,w3,w2 codes [3*cb] then scales [3*sb]);
+/// `h_buf` [n_exp * n_ff] is device scratch.
+void ernie5_5_mxfp4_moe_decode(const float* x_lt, const uint64_t* exp_ptrs, const float* exp_weights, int n_exp,
+                               int64_t n_ff, int64_t n_lt, size_t cb, size_t sb, float beta, float linear_beta,
+                               float* h_buf, float* y_out, bool accum_y, void* stream, bool quant_h = false);
+
+/// Scatter-add one expert's output rows into token outputs: out[tok_idx[r]] += weights[r] * exp_y[r] (tok_idx unique).
+void ernie5_5_moe_scatter_add(const float* exp_y, const int32_t* tok_idx, const float* weights, int64_t n_rows,
+                              int64_t width, float* out, void* stream);
+
+/// Pack HCA [n_rows, 512] FP32 rows into 584-byte fp8_ds_mla rows (448 E4M3 + 64 BF16 + 7 UE8M0 + 1 pad).
+void ernie5_5_hca_quant_584(const float* src, uint8_t* dst_584, int64_t n_rows, void* stream);
+
+/// HCA compression over a compact tail [tail_len, dim] + current chunk [n_tokens, dim] into `comp_out` [n_blocks, dim]
+/// where tail_len = pos0 % ratio and n_blocks = (tail_len + n_tokens) / ratio.
+void ernie5_5_hca_compress_ring(const float* tail_kv, const float* tail_score, int tail_len, const float* chunk_kv,
+                                const float* chunk_score, int64_t n_tokens, const float* ape, const float* norm_w,
+                                float eps, int ratio, int64_t head_dim, float* comp_out, void* stream);
+
+/// Update circular HCA window ring [window, row_bytes] with the last min(n_tokens, window) rows of chunk starting at
+/// global position `pos0`.
+void ernie5_5_hca_ring_update_bytes(const void* chunk_rows, void* win_ring, int64_t pos0, int64_t n_tokens, int window,
+                                    size_t row_bytes, void* stream);
+
+/// HCA attention reading circular `win_ring` [window] for positions < pos0, `chunk_rows` [T] for >= pos0, and `comp`:
+/// F32, BF16, and 584-byte fp8_ds_mla forms.
+void ernie5_5_hca_attn_ring_f32(const float* q, const float* win_ring, const float* chunk_rows, const float* comp,
+                                const float* sink, int64_t pos0, int64_t n_tokens, int n_heads, int window, int ratio,
+                                float scale, float* out, void* stream);
+void ernie5_5_hca_attn_ring_bf16(const float* q, const uint16_t* win_ring, const uint16_t* chunk_rows,
+                                 const uint16_t* comp, const float* sink, int64_t pos0, int64_t n_tokens, int n_heads,
+                                 int window, int ratio, float scale, float* out, void* stream);
+void ernie5_5_hca_attn_ring_fp8(const float* q, const uint8_t* win_ring_584, const uint8_t* chunk_rows_584,
+                                const uint8_t* comp_584, const float* sink, int64_t pos0, int64_t n_tokens, int n_heads,
+                                int window, int ratio, float scale, float* out, void* stream);
+
+/// Store DSA KV rows [n_tokens] at `pos0` into BF16 caches or 656-byte fp8_ds_mla cache (512 E4M3 + 4 F32 + 64 BF16).
+void ernie5_5_dsa_kv_store_bf16(const float* latent, const float* k_pe, uint16_t* dst_latent, uint16_t* dst_kpe,
+                                int64_t pos0, int64_t n_tokens, void* stream);
+void ernie5_5_dsa_kv_store_fp8(const float* latent, const float* k_pe, uint8_t* dst_656, int64_t pos0, int64_t n_tokens,
+                               void* stream);
+
+/// Sparse MLA attention reading BF16 or 656-byte fp8_ds_mla caches.
+void ernie5_5_mla_attn_bf16(const float* q_lat, const float* q_pe, const uint16_t* latent, const uint16_t* k_pe,
+                            const int32_t* ids, int64_t cap, const float* sink, int n_heads, float scale,
+                            int64_t n_tokens, float* out, void* stream);
+void ernie5_5_mla_attn_fp8(const float* q_lat, const float* q_pe, const uint8_t* kv_656, const int32_t* ids,
+                           int64_t cap, const float* sink, int n_heads, float scale, int64_t n_tokens, float* out,
+                           void* stream);
+
+/// DSA indexer key transform into contiguous scratch [n_tokens, 128] (LayerNorm + neox RoPE on first 64 dims).
+void ernie5_5_idx_keys_rows(const float* k_raw, const float* ln_w, const float* ln_b, float eps, const float* inv_freq,
+                            int rope_dim, const int32_t* pos, int64_t n_tokens, float* keys_out, void* stream);
+
+/// Store indexer keys [n_tokens, 128] at `pos[t]` as BF16 or 132-byte FP8 (128 E4M3 + 4B F32 UE8M0 scale).
+void ernie5_5_idx_keys_store_bf16(const float* keys_f32, const int32_t* pos, int64_t n_tokens, uint16_t* dst_bf16,
+                                  void* stream);
+void ernie5_5_idx_keys_store_fp8(const float* keys_f32, const int32_t* pos, int64_t n_tokens, uint8_t* dst_132,
+                                 void* stream);
+
+/// Quantize post-Hadamard indexer Q [n_tokens, n_heads, 128] per-(t,h) to E4M3 UE8M0 and fold q_scale * norm_scale
+/// into weights [n_tokens, n_heads].
+void ernie5_5_idx_q_quant_fp8(const float* q_f32, const float* w_in, int n_heads, int64_t n_tokens, float norm_scale,
+                              uint8_t* q_fp8, float* w_out, void* stream);
+
+/// Fast SLM-cached indexer scoring over BF16 or 132-byte FP8 key caches.
+void ernie5_5_idx_scores_bf16(const uint16_t* keys_bf16, const uint16_t* q_bf16, const float* w, int n_heads,
+                              const int32_t* steps, int64_t n_tokens, int64_t max_blocks, float* scores, void* stream);
+void ernie5_5_idx_scores_fp8(const uint8_t* keys_132, const uint8_t* q_fp8, const float* w_scaled, int n_heads,
+                             const int32_t* steps, int64_t n_tokens, int64_t max_blocks, float* scores, void* stream);
+
+/// Batched transpose for multi-head absorbed projections: [A, B, C] -> [B, A, C] in FP32.
+void ernie5_5_transpose_01(const float* src, float* dst, int64_t a, int64_t b, int64_t c, void* stream);
 
 }  // namespace strata::kernels

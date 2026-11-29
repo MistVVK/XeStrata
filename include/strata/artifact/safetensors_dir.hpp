@@ -49,6 +49,7 @@ struct TensorView {
     const uint8_t* data = nullptr;
     uint64_t bytes = 0;
     uint64_t file_offset = 0;   ///< where the bytes start in `file`
+    size_t shard_index = 0;     ///< index in SafeTensorsDir's sorted shard list
     int64_t dim(size_t i) const { return i < shape.size() ? shape[i] : 1; }
     int64_t elements() const {
         int64_t n = 1;
@@ -109,7 +110,20 @@ public:
         v.data = s.map->data() + off;
         v.bytes = t.end - t.begin;
         v.file_offset = off;
+        v.shard_index = it->second;
         return v;
+    }
+
+    /// Hints the OS to prefetch a tensor's mapped pages from disk (MappedFile::prefetch).
+    void prefetch(const TensorView& v) const {
+        if (v.shard_index < shards_.size() && shards_[v.shard_index].map)
+            shards_[v.shard_index].map->prefetch(v.file_offset, v.bytes);
+    }
+
+    /// Drops a tensor's mapped pages from the OS page cache (MappedFile::drop_cache).
+    void drop_cache(const TensorView& v) const {
+        if (v.shard_index < shards_.size() && shards_[v.shard_index].map)
+            shards_[v.shard_index].map->drop_cache(v.file_offset, v.bytes);
     }
 
     /// `name` with the dtype and shape the caller expects (an empty `shape` checks only the dtype).
