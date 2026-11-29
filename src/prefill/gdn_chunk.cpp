@@ -394,8 +394,12 @@ struct GdnChunkScan {
     static constexpr size_t BYTES = H_ALL * sizeof(half) + F_ALL * sizeof(float);
     // a work-item's share of a chunk's global reads: k and q (float4 each, k its lo too), v, T hi, T lo and P
     // (four halves each)
-    static constexpr int QK4 = 2 * CK * S / 4, V4 = CK * CPW / 4, TP4 = 3 * CK * CK / 4;
-    static constexpr int NKQ = (QK4 + NT - 1) / NT, NV = (V4 + NT - 1) / NT, NTP = (TP4 + NT - 1) / NT;
+    static constexpr int K4 = CK * S / 4, V4 = CK * CPW / 4, TP4 = 3 * CK * CK / 4;
+    static constexpr int NK = (K4 + NT - 1) / NT, NV = (V4 + NT - 1) / NT, NTP = (TP4 + NT - 1) / NT;
+    // keep the next chunk prefetched in registers only on paths with register headroom (large GRF or register-B
+    // tiles) and a small per-lane footprint (<= 44 regs); otherwise stage directly into local memory so the state
+    // accumulators do not spill across the chunk loop
+    static constexpr bool PREFETCH = (P == 0 || P == 1 || REG_B) && (3 * NK * 2 + NV * 4 + NTP * 2) <= 44;
     static_assert(S % TN == 0 && S % TM == 0 && CK % TM == 0 && CK == TK && TK % TM == 0 && NW >= 1, "the tiles");
     static_assert(!NORM || NWI == 0, "the norm over all columns");
 
@@ -426,27 +430,36 @@ struct GdnChunkScan {
     }
 
     struct Pre {
-        sycl::vec<half, 4> kq[NKQ];
-        sycl::vec<half, 4> klo[NKQ];   // k - k hi (the state update's pair; q's entries unused)
-        sycl::float4 v[NV];
-        sycl::vec<half, 4> tpv[NTP];
-        float s[(3 * CK + NT - 1) / NT];   // e, f and beta: a work-item one or more (NT can be under 3 CK)
+        sycl::vec<half, 4> q[PREFETCH ? NK : 1];
+        sycl::vec<half, 4> k[PREFETCH ? NK : 1];
+        sycl::vec<half, 4> klo[PREFETCH ? NK : 1];   // k - k hi (the state update's pair)
+        sycl::float4 v[PREFETCH ? NV : 1];
+        sycl::vec<half, 4> tpv[PREFETCH ? NTP : 1];
+        float s[PREFETCH ? (3 * CK + NT - 1) / NT : 1];   // e, f and beta: a work-item one or more (NT can be under 3 CK)
     };
 
     // chunk `ch` of the super-block (its first token tb) into registers
     void fetch(Pre& pre, int tid, int vh, int cg, int64_t tb, int ch) const {
+        if constexpr (!PREFETCH) {
+            (void) pre; (void) tid; (void) vh; (void) cg; (void) tb; (void) ch;
+            return;
+        } else {
         const int qh = vh % HK;
 #pragma unroll
-        for (int n = 0; n < NKQ; ++n) {
+        for (int n = 0; n < NK; ++n) {
             const int p = tid + n * NT;
-            if (p >= QK4) break;
-            const int isk = p / (CK * S / 4), w = p % (CK * S / 4), t = w / (S / 4), r = (w % (S / 4)) * 4;
+            if (p >= K4) break;
+            const int t = p / (S / 4), r = (p % (S / 4)) * 4;
             const int64_t tok = tb + t;
-            sycl::float4 x(0.0f);
-            if (tok < T)
-                x = *reinterpret_cast<const sycl::float4*>(h + tok * C + (int64_t) ((isk ? HK * S : 0) + qh * S + r));
-            pre.kq[n] = x.template convert<half>();
-            if (isk) pre.klo[n] = (x - pre.kq[n].template convert<float>()).template convert<half>();
+            sycl::float4 xq(0.0f), xk(0.0f);
+            if (tok < T) {
+                const float* ht = h + tok * C + (int64_t) (qh * S + r);
+                xq = *reinterpret_cast<const sycl::float4*>(ht);
+                xk = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
+            }
+            pre.q[n] = xq.template convert<half>();
+            pre.k[n] = xk.template convert<half>();
+            pre.klo[n] = (xk - pre.k[n].template convert<float>()).template convert<half>();
         }
 #pragma unroll
         for (int n = 0; n < NV; ++n) {
@@ -469,24 +482,26 @@ struct GdnChunkScan {
         }
         for (int p = tid; p < 3 * CK; p += NT)
             pre.s[p / NT] = sc[((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK) + (size_t) p];
+        }
     }
 
     // the registers into local memory
     void stage(const Pre& pre, int tid) const {
+        if constexpr (!PREFETCH) {
+            (void) pre; (void) tid;
+            return;
+        } else {
 #pragma unroll
-        for (int n = 0; n < NKQ; ++n) {
+        for (int n = 0; n < NK; ++n) {
             const int p = tid + n * NT;
-            if (p >= QK4) break;
-            const int isk = p / (CK * S / 4), w = p % (CK * S / 4), t = w / (S / 4), r = (w % (S / 4)) * 4;
-            if (isk) {
-                pre.kq[n].store(0, at(lh, O_SK + (size_t) (t * KP + r)));
+            if (p >= K4) break;
+            const int t = p / (S / 4), r = (p % (S / 4)) * 4;
+            pre.q[n].store(0, at(lh, O_SQ + (size_t) (t * KP + r)));
+            pre.k[n].store(0, at(lh, O_SK + (size_t) (t * KP + r)));
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    lh[O_SKT + (size_t) ((r + e) * KTP + t)] = pre.kq[n][e];
-                    lh[O_SKTL + (size_t) ((r + e) * KTP + t)] = pre.klo[n][e];
-                }
-            } else {
-                pre.kq[n].store(0, at(lh, O_SQ + (size_t) (t * KP + r)));
+            for (int e = 0; e < 4; ++e) {
+                lh[O_SKT + (size_t) ((r + e) * KTP + t)] = pre.k[n][e];
+                lh[O_SKTL + (size_t) ((r + e) * KTP + t)] = pre.klo[n][e];
             }
         }
 #pragma unroll
@@ -505,6 +520,49 @@ struct GdnChunkScan {
         }
         for (int p = tid; p < 3 * CK; p += NT)   // e, f and beta lie one after the other
             lf[O_SE + (size_t) p] = pre.s[p / NT];
+        }
+    }
+
+    // direct global -> local staging when PREFETCH is false (keeps register footprint small for narrow work-groups)
+    void stage_direct(int tid, int vh, int cg, int64_t tb, int ch) const {
+        const int qh = vh % HK;
+        for (int p = tid; p < K4; p += NT) {
+            const int t = p / (S / 4), r = (p % (S / 4)) * 4;
+            const int64_t tok = tb + t;
+            sycl::float4 xq(0.0f), xk(0.0f);
+            if (tok < T) {
+                const float* ht = h + tok * C + (int64_t) (qh * S + r);
+                xq = *reinterpret_cast<const sycl::float4*>(ht);
+                xk = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
+            }
+            const auto qh4 = xq.template convert<half>();
+            const auto kh4 = xk.template convert<half>();
+            const auto kl4 = (xk - kh4.template convert<float>()).template convert<half>();
+            qh4.store(0, at(lh, O_SQ + (size_t) (t * KP + r)));
+            kh4.store(0, at(lh, O_SK + (size_t) (t * KP + r)));
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                lh[O_SKT + (size_t) ((r + e) * KTP + t)] = kh4[e];
+                lh[O_SKTL + (size_t) ((r + e) * KTP + t)] = kl4[e];
+            }
+        }
+        for (int p = tid; p < V4; p += NT) {
+            const int t = p / (CPW / 4), c = (p % (CPW / 4)) * 4;
+            const int64_t tok = tb + t;
+            sycl::float4 x(0.0f);
+            if (tok < T)
+                x = *reinterpret_cast<const sycl::float4*>(h + tok * C +
+                                                            (int64_t) (2 * HK * S + vh * S + cg * CPW + c));
+            x.store(0, at(lf, O_SV + (size_t) (t * VP + c)));
+        }
+        const half* tpc = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK * CK);
+        for (int p = tid; p < TP4; p += NT) {
+            const int m = p / (CK * CK / 4), w = p % (CK * CK / 4), t = w / (CK / 4), i = (w % (CK / 4)) * 4;
+            const auto v4 = *reinterpret_cast<const sycl::vec<half, 4>*>(tpc + (size_t) p * 4);
+            v4.store(0, at(lh, (m == 0 ? O_ST : m == 1 ? O_STL : O_SP) + (size_t) (t * KTP_T + i)));
+        }
+        for (int p = tid; p < 3 * CK; p += NT)
+            lf[O_SE + (size_t) p] = sc[((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK) + (size_t) p];
     }
 
     void operator()(sycl::nd_item<1> it) const requires(P != 3) { body(it); }
@@ -536,13 +594,15 @@ struct GdnChunkScan {
         const float osc = sycl::rsqrt((float) S);
         const float g_col = NORM ? gamma[col] : 0.0f;
         Pre pre;
-        fetch(pre, tid, vh, cg, t0, 0);
+        if constexpr (PREFETCH) fetch(pre, tid, vh, cg, t0, 0);
         for (int ch = 0; ch < nch; ++ch) {
             const int64_t tb = t0 + (int64_t) ch * CK;
             const int n = (int) sycl::min((int64_t) CK, T - tb);
-            stage(pre, tid);
+            if constexpr (PREFETCH) stage(pre, tid);
+            else stage_direct(tid, vh, cg, tb, ch);
             lds_barrier(it.get_group());   // (1) the chunk staged
-            if (ch + 1 < nch) fetch(pre, tid, vh, cg, tb + CK, ch + 1);
+            if constexpr (PREFETCH)
+                if (ch + 1 < nch) fetch(pre, tid, vh, cg, tb + CK, ch + 1);
             // Prefetch z for this chunk while the matrix products run (overlaps DRAM read latency with WMMA)
             float zv[8];
             if constexpr (NORM) {
@@ -652,78 +712,87 @@ struct GdnChunkScan {
         const int tid = (int) it.get_local_id(0);
         const int vh = (int) it.get_group(0) / NG, cg = (int) it.get_group(0) % NG;
         const int c0 = cg * CPW + g * TN;   // the sub-group's first column of the head
-        int cr[NE], cc[NE];                 // the lane's elements' rows and columns in a tile
+        // pack (row, col) into one byte per element (both < 16): 4 elements per uint32_t instead of 2*NE int regs
+        uint32_t crcc[(NE + 3) / 4] = {};
 #pragma unroll
         for (int i = 0; i < NE; ++i) {
             const uint16_t w = coord[lane * NE + i];
-            cr[i] = w >> 8;
-            cc[i] = w & 0xff;
+            const uint32_t b = (((uint32_t) (w >> 8) & 0xfu) << 4) | ((uint32_t) w & 0xfu);
+            crcc[i >> 2] |= b << ((i & 3) * 8);
         }
+        auto cr_of = [&](int i) -> int { return (int) ((crcc[i >> 2] >> ((i & 3) * 8 + 4)) & 0xfu); };
+        auto cc_of = [&](int i) -> int { return (int) ((crcc[i >> 2] >> ((i & 3) * 8)) & 0xfu); };
         float* scol = state + (size_t) vh * S + (size_t) c0;   // state[r][vh][c0 + c] at scol[r * RS + c]
         typename Ops::C sacc[RT];
 #pragma unroll
         for (int j = 0; j < RT; ++j) {
             Ops::zero(sg, sacc[j]);
-            each(sg, sacc[j], [&](float& x, int i) { x = scol[(size_t) (j * TM + cr[i]) * RS + (size_t) cc[i]]; });
+            each(sg, sacc[j], [&](float& x, int i) { x = scol[(size_t) (j * TM + cr_of(i)) * RS + (size_t) cc_of(i)]; });
         }
         const size_t o_sg = H_WG + (size_t) g * H_SG, o_y0 = o_sg + 2 * (size_t) TK * SP;
         const size_t o_y1 = o_y0 + (size_t) CK * SP;
         const float osc = sycl::rsqrt((float) S);
         Pre pre;
-        fetch(pre, tid, vh, cg, t0, 0);
+        if constexpr (PREFETCH) fetch(pre, tid, vh, cg, t0, 0);
         for (int ch = 0; ch < nch; ++ch) {
             const int64_t tb = t0 + (int64_t) ch * CK;
             const int n = (int) sycl::min((int64_t) CK, T - tb);
-            stage(pre, tid);
+            if constexpr (PREFETCH) stage(pre, tid);
+            else stage_direct(tid, vh, cg, tb, ch);
             sycl::group_barrier(it.get_group());   // (1) the chunk staged
-            if (ch + 1 < nch) fetch(pre, tid, vh, cg, tb + CK, ch + 1);
+            if constexpr (PREFETCH)
+                if (ch + 1 < nch) fetch(pre, tid, vh, cg, tb + CK, ch + 1);
             // (a) X = K S0 and Q S0, the state as FP16 hi/lo B tiles TK rows at a time (X takes the pair: its error
             // feeds the state through Y; Q S0 only the outputs, the hi alone).  One slice a step: the load is done
             // before the next step writes it.
-            typename Ops::C x[MT], qs[MT];
-#pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                Ops::zero(sg, x[m]);
-                Ops::zero(sg, qs[m]);
-            }
-#pragma unroll
-            for (int kk = 0; kk < KT; ++kk) {
-                typename Ops::Br bhi, blo;
-                const size_t o_s = o_sg;
-#pragma unroll
-                for (int jj = 0; jj < TK / TM; ++jj)
-                    each(sg, sacc[kk * (TK / TM) + jj], [&](float& v, int i) {
-                        const half hi = half(v);
-                        lh[o_s + (size_t) ((jj * TM + cr[i]) * SP + cc[i])] = hi;
-                        lh[o_s + (size_t) (TK * SP) + (size_t) ((jj * TM + cr[i]) * SP + cc[i])] = half(v - (float) hi);
-                    });
-                sycl::group_barrier(sg);
-                Ops::load(sg, bhi, at(lh, o_s), SP);
-                Ops::load(sg, blo, at(lh, o_s + (size_t) (TK * SP)), SP);
+            typename Ops::C qs[MT];
+            {
+                typename Ops::C x[MT];
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
-                    typename Ops::A a;
-                    Ops::load(sg, a, at(lh, O_SK + (size_t) (m * TM * KP + kk * TK)), KP);
-                    Ops::mad(sg, x[m], a, bhi);
-                    Ops::mad(sg, x[m], a, blo);
-                    Ops::load(sg, a, at(lh, O_SQ + (size_t) (m * TM * KP + kk * TK)), KP);
-                    Ops::mad(sg, qs[m], a, bhi);
+                    Ops::zero(sg, x[m]);
+                    Ops::zero(sg, qs[m]);
                 }
-            }
-            // (b) Y = beta (V - e X) as an FP16 hi/lo pair (D feeds the state)
-            typename Ops::C d[MT];
 #pragma unroll
-            for (int m = 0; m < MT; ++m)
-                each(sg, x[m], [&](float& v, int i) {
-                    const int t = m * TM + cr[i];
-                    const float yv = lf[O_SB + (size_t) t] *
-                                     (lf[O_SV + (size_t) (t * VP + g * TN + cc[i])] - lf[O_SE + (size_t) t] * v);
-                    const half hi = half(yv);
-                    lh[o_y0 + (size_t) (t * SP + cc[i])] = hi;
-                    lh[o_y1 + (size_t) (t * SP + cc[i])] = half(yv - (float) hi);
-                });
+                for (int kk = 0; kk < KT; ++kk) {
+                    typename Ops::Br bhi, blo;
+                    const size_t o_s = o_sg;
+#pragma unroll
+                    for (int jj = 0; jj < TK / TM; ++jj)
+                        each(sg, sacc[kk * (TK / TM) + jj], [&](float& v, int i) {
+                            const half hi = half(v);
+                            const int rr = jj * TM + cr_of(i), cc = cc_of(i);
+                            lh[o_s + (size_t) (rr * SP + cc)] = hi;
+                            lh[o_s + (size_t) (TK * SP) + (size_t) (rr * SP + cc)] = half(v - (float) hi);
+                        });
+                    sycl::group_barrier(sg);
+                    Ops::load(sg, bhi, at(lh, o_s), SP);
+                    Ops::load(sg, blo, at(lh, o_s + (size_t) (TK * SP)), SP);
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        typename Ops::A a;
+                        Ops::load(sg, a, at(lh, O_SK + (size_t) (m * TM * KP + kk * TK)), KP);
+                        Ops::mad(sg, x[m], a, bhi);
+                        Ops::mad(sg, x[m], a, blo);
+                        Ops::load(sg, a, at(lh, O_SQ + (size_t) (m * TM * KP + kk * TK)), KP);
+                        Ops::mad(sg, qs[m], a, bhi);
+                    }
+                }
+                // (b) Y = beta (V - e X) as an FP16 hi/lo pair (D feeds the state)
+#pragma unroll
+                for (int m = 0; m < MT; ++m)
+                    each(sg, x[m], [&](float& v, int i) {
+                        const int t = m * TM + cr_of(i), cc = cc_of(i);
+                        const float yv = lf[O_SB + (size_t) t] *
+                                         (lf[O_SV + (size_t) (t * VP + g * TN + cc)] - lf[O_SE + (size_t) t] * v);
+                        const half hi = half(yv);
+                        lh[o_y0 + (size_t) (t * SP + cc)] = hi;
+                        lh[o_y1 + (size_t) (t * SP + cc)] = half(yv - (float) hi);
+                    });
+            }
             sycl::group_barrier(sg);
             // (c) D = T Y = T hi Y hi + T hi Y lo + T lo Y hi (lo.lo ~ 2^-22 dropped)
+            typename Ops::C d[MT];
             {
                 typename Ops::Br bhi, blo;
                 Ops::load(sg, bhi, at(lh, o_y0), SP);
@@ -742,11 +811,11 @@ struct GdnChunkScan {
             // (d) D as FP16 (the outputs' P D), e Q S0
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                each(sg, d[m], [&](float& v, int i) { lh[o_y0 + (size_t) ((m * TM + cr[i]) * SP + cc[i])] = half(v); });
-                each(sg, qs[m], [&](float& v, int i) { v *= lf[O_SE + (size_t) (m * TM + cr[i])]; });
+                each(sg, d[m], [&](float& v, int i) { lh[o_y0 + (size_t) ((m * TM + cr_of(i)) * SP + cc_of(i))] = half(v); });
+                each(sg, qs[m], [&](float& v, int i) { v *= lf[O_SE + (size_t) (m * TM + cr_of(i))]; });
             }
             sycl::group_barrier(sg);   // D hi written; Y's loads done
-            // (e) O = e Q S0 + P D
+            // (e) O = e Q S0 + P D, then write outputs immediately so qs dies before the state update
             {
                 typename Ops::Br b;
                 Ops::load(sg, b, at(lh, o_y0), SP);
@@ -757,15 +826,24 @@ struct GdnChunkScan {
                     Ops::mad(sg, qs[m], a, b);
                 }
             }
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+                each(sg, qs[m], [&](float& v, int i) {
+                    const int t = m * TM + cr_of(i), cc = cc_of(i);
+                    if constexpr (NORM)
+                        lf[O_SO + (size_t) (t * OP + g * TN + cc)] = v * osc;
+                    else if (t < n)
+                        y[(size_t) (tb + t) * RS + (size_t) vh * S + (size_t) (c0 + cc)] = v * osc;
+                });
             // (f) f D as an FP16 hi/lo pair (the state update), from the FP32 D
 #pragma unroll
             for (int m = 0; m < MT; ++m)
                 each(sg, d[m], [&](float& v, int i) {
-                    const int t = m * TM + cr[i];
+                    const int t = m * TM + cr_of(i), cc = cc_of(i);
                     const float fd = v * lf[O_SF + (size_t) t];
                     const half hi = half(fd);
-                    lh[o_y0 + (size_t) (t * SP + cc[i])] = hi;
-                    lh[o_y1 + (size_t) (t * SP + cc[i])] = half(fd - (float) hi);
+                    lh[o_y0 + (size_t) (t * SP + cc)] = hi;
+                    lh[o_y1 + (size_t) (t * SP + cc)] = half(fd - (float) hi);
                 });
             sycl::group_barrier(sg);   // f D written; D hi's loads done
             // (g) S = e_L S + K^T (f D) = e_L S + K hi^T f D hi + K hi^T f D lo + K lo^T f D hi
@@ -785,16 +863,6 @@ struct GdnChunkScan {
                     Ops::mad(sg, sacc[j], a_lo, bhi);
                 }
             }
-            // (h) the outputs
-#pragma unroll
-            for (int m = 0; m < MT; ++m)
-                each(sg, qs[m], [&](float& v, int i) {
-                    const int t = m * TM + cr[i];
-                    if constexpr (NORM)
-                        lf[O_SO + (size_t) (t * OP + g * TN + cc[i])] = v * osc;
-                    else if (t < n)
-                        y[(size_t) (tb + t) * RS + (size_t) vh * S + (size_t) (c0 + cc[i])] = v * osc;
-                });
             sycl::group_barrier(it.get_group());   // (2) the chunk's local memory read; the outputs written
             if constexpr (NORM) {
                 // a sub-group a token: rmsnorm over its 128 outputs, gamma, the gate of z, FP16
@@ -820,7 +888,7 @@ struct GdnChunkScan {
         }
 #pragma unroll
         for (int j = 0; j < RT; ++j)
-            each(sg, sacc[j], [&](float& x, int i) { scol[(size_t) (j * TM + cr[i]) * RS + (size_t) cc[i]] = x; });
+            each(sg, sacc[j], [&](float& x, int i) { scol[(size_t) (j * TM + cr_of(i)) * RS + (size_t) cc_of(i)] = x; });
         }
 #else
         (void) it;

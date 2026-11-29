@@ -428,8 +428,6 @@ struct WmmaKernel {
     int64_t row0, row_hi;   // (query, head) rows of the KV head
     sycl::local_accessor<uint16_t, 1> ks, vs, ps;
 
-    auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(32)>}; }
-
     int64_t lim_of(int64_t t) const {
         return t >= a.rows ? 0 : t < a.n_causal ? (a.key_lim ? (int64_t) a.key_lim[t] : a.pos0 + t + 1) : a.keys;
     }
@@ -463,6 +461,10 @@ struct WmmaKernel {
         }
     }
 
+    auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(32)>}; }
+
+    // Baseline body for D > 128: keeps 192-VGPR 16-wave occupancy and non-unrolled loop schedule
+    // (measured 7.8 ms vs 8.6-9.3 ms with forced unrolling or 256 VGPRs on RX 9060 XT).
     void operator()(sycl::nd_item<2> it) const {
 #if STRATA_AMD_WMMA
         namespace w = xe::wmma;
@@ -479,7 +481,6 @@ struct WmmaKernel {
         auto frag_at = [](const uint16_t* p) { return *reinterpret_cast<const frag*>(p); };
         const bool q32 = a.q32 != nullptr, LO = q32 && D <= 128;
         const float sscale = q32 ? 1.0f : a.scale;
-        // the wave's Q rows as A fragments: row lo of its tile, K values k 16 + hi KOFF .. + KN
         frag qh[DT], ql[D <= 128 ? DT : 1];
         {
             const int64_t r = my0 + lo, tq = r / G, h = kvh * G + r % G;
@@ -507,11 +508,11 @@ struct WmmaKernel {
             lim[e] = r < row_hi ? lim_of(r / G) : 0;
             from[e] = r < row_hi ? from_of(r / G) : 0;
         }
-        const int64_t keys = lim_of((std::min(row_hi, wg0 + (int64_t) nw * 16) - 1) / G);   // the work-group's last row
-        const int64_t c_begin = wg0 < row_hi ? from_of(wg0 / G) / BK * BK : 0;           // ... and its first
+        const int64_t keys = lim_of((std::min(row_hi, wg0 + (int64_t) nw * 16) - 1) / G);
+        const int64_t c_begin = wg0 < row_hi ? from_of(wg0 / G) / BK * BK : 0;
         for (int64_t c0 = c_begin; c0 < keys; c0 += BK) {
-            sycl::group_barrier(it.get_group());   // the last chunk's K and V are read
-            for (int i = t; i < BK * D / 8; i += nt) {   // K as [cell][dim], V transposed as [dim][cell]
+            sycl::group_barrier(it.get_group());
+            for (int i = t; i < BK * D / 8; i += nt) {
                 const int j = i / (D / 8), dd = (i - j * (D / 8)) * 8;
                 const int64_t c = c0 + j;
                 h8 k8(0), v8(0);
@@ -519,11 +520,9 @@ struct WmmaKernel {
                 *reinterpret_cast<h8*>(K + (ptrdiff_t) (j * KS) + dd) = k8;
                 for (int e = 0; e < 8; ++e) Vt[(dd + e) * VS + j] = v8[e];
             }
-            // every wave on, also one without rows (all masked): the sub-group barrier below waits for the whole
-            // work-group on AMD's device compile, so a wave that skipped it would let the next copies start early
             sycl::group_barrier(it.get_group());
             w::fv8 sc[CT];
-            for (int ct = 0; ct < CT; ++ct) {   // S = Q . K^T for the wave's rows
+            for (int ct = 0; ct < CT; ++ct) {
                 w::C acc;
                 acc.v = w::fv8{0, 0, 0, 0, 0, 0, 0, 0};
                 for (int k = 0; k < DT; ++k) {
@@ -540,7 +539,7 @@ struct WmmaKernel {
                 sc[ct] = acc.v;
             }
             float alpha[8];
-            for (int e = 0; e < 8; ++e) {   // row row_of(hi, e): its 16 lanes hold its BK columns
+            for (int e = 0; e < 8; ++e) {
                 float mx = m[e];
                 for (int ct = 0; ct < CT; ++ct) {
                     const int64_t c = c0 + (int64_t) (ct * 16) + lo;
@@ -559,8 +558,8 @@ struct WmmaKernel {
                 l[e] = l[e] * alpha[e] + sum;
                 m[e] = mx;
             }
-            sycl::group_barrier(sg);   // the wave's probabilities are written
-            for (int k = 0; k < DT; ++k) {   // O = O x alpha + P . V
+            sycl::group_barrier(sg);
+            for (int k = 0; k < DT; ++k) {
                 for (int e = 0; e < 8; ++e) o[k][e] *= alpha[e];
                 for (int k0 = 0; k0 < BK; k0 += 16) {
                     w::A<sycl::half> pa;
@@ -575,13 +574,175 @@ struct WmmaKernel {
             }
         }
         if (my0 >= row_hi) return;
-        if (a.lse != nullptr && lo == 0)   // a row's m and l are the same on its 16 lanes
+        if (a.lse != nullptr && lo == 0)
             for (int e = 0; e < 8; ++e) {
                 const int64_t r = my0 + w::row_of(hi, e), tq = r / G;
                 if (r < row_hi && tq >= a.first && tq < a.row_end)
                     a.lse[(tq - a.first) * a.n_head + kvh * G + r % G] = m[e] + sycl::log(l[e]);
             }
         for (int k = 0; k < DT; ++k)
+            for (int e = 0; e < 8; ++e) {
+                const int64_t r = my0 + w::row_of(hi, e), tq = r / G;
+                if (r >= row_hi || tq < a.first || tq >= a.row_end) continue;
+                const float x = o[k][e] / l[e];
+                const int64_t to = (tq - a.first) * a.out_ld + (kvh * G + r % G) * D + (int64_t) (k * 16) + lo;
+                if constexpr (F32) static_cast<float*>(a.out)[to] = x;
+                else static_cast<sycl::half*>(a.out)[to] = sycl::half(x);
+            }
+#else
+        (void) it;
+#endif
+    }
+
+    // Zero-spill body for D <= 128 (invoked via WmmaKernelWg with reqd_work_group_size(1, NW * 32)).
+    template<int NW>
+    void run_wg(sycl::nd_item<2> it) const {
+#if STRATA_AMD_WMMA
+        namespace w = xe::wmma;
+        using frag = w::h16;
+        constexpr float NEG = -INFINITY;
+        const auto sg = it.get_sub_group();
+        const int t = (int) it.get_local_id(1), nt = NW * 32;
+        const int wave = t / 32, lane = t % 32, lo = lane & 15, hi = lane >> 4, nw = NW;
+        const int64_t kvh = (int64_t) it.get_group(0), G = a.n_head / a.n_kv;
+        const int64_t wg0 = row0 + (int64_t) it.get_group(1) * nw * 16, my0 = wg0 + (int64_t) wave * 16;
+        uint16_t* K = ks.get_multi_ptr<sycl::access::decorated::no>().get();
+        uint16_t* Vt = vs.get_multi_ptr<sycl::access::decorated::no>().get();
+        uint16_t* P = ps.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t) wave * 16 * PS;
+        auto frag_at = [](const uint16_t* p) { return *reinterpret_cast<const frag*>(p); };
+        const bool q32 = a.q32 != nullptr, LO = q32 && D <= 128;
+        const float sscale = q32 ? 1.0f : a.scale;
+        // the wave's Q rows as A fragments: row lo of its tile, K values k 16 + hi KOFF .. + KN
+        frag qh[DT], ql[D <= 128 ? DT : 1];
+        {
+            const int64_t r = my0 + lo, tq = r / G, h = kvh * G + r % G;
+            const bool live = r < row_hi && tq < a.rows;
+#pragma unroll
+            for (int k = 0; k < DT; ++k)
+#pragma unroll
+                for (int e = 0; e < w::KN; ++e) {
+                    const int64_t off = tq * a.q_ld + h * D + (int64_t) (k * 16) + (int64_t) (hi * w::KOFF) + e;
+                    const float v = !live ? 0.0f : q32 ? a.q32[off] * a.scale
+                                                       : (float) sycl::bit_cast<sycl::half>(a.q[off]);
+                    const _Float16 vh = (_Float16) v;
+                    qh[k][e] = vh;
+                    if constexpr (D <= 128) ql[k][e] = (_Float16) (v - (float) vh);
+                }
+        }
+        float m[8], l[8];
+        w::fv8 o[DT];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            m[e] = NEG;
+            l[e] = 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < DT; ++k) o[k] = w::fv8{0, 0, 0, 0, 0, 0, 0, 0};
+        const int64_t keys = lim_of((std::min(row_hi, wg0 + (int64_t) nw * 16) - 1) / G);   // the work-group's last row
+        const int64_t c_begin = wg0 < row_hi ? from_of(wg0 / G) / BK * BK : 0;           // ... and its first
+        for (int64_t c0 = c_begin; c0 < keys; c0 += BK) {
+            sycl::group_barrier(it.get_group());   // the last chunk's K and V are read
+            for (int i = t; i < BK * D / 8; i += nt) {   // K as [cell][dim], V transposed as [dim][cell]
+                const int j = i / (D / 8), dd = (i - j * (D / 8)) * 8;
+                const int64_t c = c0 + j;
+                h8 k8(0), v8(0);
+                if (c < keys) kv8(c, kvh, dd, k8, v8);
+                *reinterpret_cast<h8*>(K + (ptrdiff_t) (j * KS) + dd) = k8;
+                for (int e = 0; e < 8; ++e) Vt[(dd + e) * VS + j] = v8[e];
+            }
+            // every wave on, also one without rows (all masked): the sub-group barrier below waits for the whole
+            // work-group on AMD's device compile, so a wave that skipped it would let the next copies start early
+            sycl::group_barrier(it.get_group());
+            w::fv8 sc[CT];
+            if (LO) {
+#pragma unroll
+                for (int ct = 0; ct < CT; ++ct) {   // S = Q . K^T for the wave's rows (hi + lo parts)
+                    w::C acc;
+                    acc.v = w::fv8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                    for (int k = 0; k < DT; ++k) {
+                        w::Bc<sycl::half> b;
+                        b.v = frag_at(K + (ptrdiff_t) ((ct * 16 + lo) * KS) + (ptrdiff_t) (k * 16) + (ptrdiff_t) (hi * w::KOFF));
+                        w::A<sycl::half> qa, qb;
+                        qa.v = qh[k];
+                        w::mad(sg, acc, qa, b, acc);
+                        if constexpr (D <= 128) {
+                            qb.v = ql[k];
+                            w::mad(sg, acc, qb, b, acc);
+                        }
+                    }
+                    sc[ct] = acc.v;
+                }
+            } else {
+#pragma unroll
+                for (int ct = 0; ct < CT; ++ct) {   // S = Q . K^T for the wave's rows
+                    w::C acc;
+                    acc.v = w::fv8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                    for (int k = 0; k < DT; ++k) {
+                        w::Bc<sycl::half> b;
+                        b.v = frag_at(K + (ptrdiff_t) ((ct * 16 + lo) * KS) + (ptrdiff_t) (k * 16) + (ptrdiff_t) (hi * w::KOFF));
+                        w::A<sycl::half> qa;
+                        qa.v = qh[k];
+                        w::mad(sg, acc, qa, b, acc);
+                    }
+                    sc[ct] = acc.v;
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {   // row row_of(hi, e): its 16 lanes hold its BK columns
+                const int64_t r = my0 + w::row_of(hi, e);
+                const int64_t lim = r < row_hi ? lim_of(r / G) : 0;
+                const int64_t from = r < row_hi ? from_of(r / G) : 0;
+                float mx = m[e];
+#pragma unroll
+                for (int ct = 0; ct < CT; ++ct) {
+                    const int64_t c = c0 + (int64_t) (ct * 16) + lo;
+                    sc[ct][e] = c < lim && c >= from ? sc[ct][e] * sscale : NEG;
+                    mx = sycl::fmax(mx, sc[ct][e]);
+                }
+                for (int x = 1; x < 16; x <<= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, x));
+                const float alpha = m[e] == NEG ? 0.0f : sycl::exp(m[e] - mx);
+#pragma unroll
+                for (int k = 0; k < DT; ++k) o[k][e] *= alpha;
+                float sum = 0.0f;
+#pragma unroll
+                for (int ct = 0; ct < CT; ++ct) {
+                    const _Float16 p = (_Float16) (sc[ct][e] == NEG ? 0.0f : sycl::exp(sc[ct][e] - mx));
+                    P[w::row_of(hi, e) * PS + ct * 16 + lo] = sycl::bit_cast<uint16_t>(p);
+                    sum += (float) p;
+                }
+                for (int x = 1; x < 16; x <<= 1) sum += sycl::permute_group_by_xor(sg, sum, x);
+                l[e] = l[e] * alpha + sum;
+                m[e] = mx;
+            }
+            sycl::group_barrier(sg);   // the wave's probabilities are written
+#pragma clang loop unroll(disable)
+            for (int k0 = 0; k0 < BK; k0 += 16) {   // O += P . V (load P fragment once per k0 across all DT)
+                w::A<sycl::half> pa;
+                pa.v = frag_at(P + (ptrdiff_t) (lo * PS) + k0 + (ptrdiff_t) (hi * w::KOFF));
+#pragma unroll
+                for (int k = 0; k < DT; ++k) {
+                    w::Bc<sycl::half> b;
+                    w::C acc;
+                    b.v = frag_at(Vt + (ptrdiff_t) ((k * 16 + lo) * VS) + k0 + (ptrdiff_t) (hi * w::KOFF));
+                    acc.v = o[k];
+                    w::mad(sg, acc, pa, b, acc);
+                    o[k] = acc.v;
+                }
+            }
+        }
+        if (my0 >= row_hi) return;
+        if (a.lse != nullptr && lo == 0)   // a row's m and l are the same on its 16 lanes
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int64_t r = my0 + w::row_of(hi, e), tq = r / G;
+                if (r < row_hi && tq >= a.first && tq < a.row_end)
+                    a.lse[(tq - a.first) * a.n_head + kvh * G + r % G] = m[e] + sycl::log(l[e]);
+            }
+#pragma unroll
+        for (int k = 0; k < DT; ++k)
+#pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int64_t r = my0 + w::row_of(hi, e), tq = r / G;
                 if (r >= row_hi || tq < a.first || tq >= a.row_end) continue;
@@ -717,6 +878,15 @@ bool run_fmt(sycl::queue& q, const FlashAttnArgs& a, int nsg) {
     }
 }
 
+// Known work-group size wrapper for D <= 128 where VGPRs fit with 0 spill without hurting CU occupancy;
+// for D > 128, WmmaKernel keeps the baseline body (7.8 ms vs 8.6-9.3 ms on RX 9060 XT).
+template<int D, bool F32, int F, int NW>
+struct WmmaKernelWg {
+    WmmaKernel<D, F32, F> base;
+    [[sycl::reqd_work_group_size(1, NW * 32), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<2> it) const { base.template run_wg<NW>(it); }
+};
+
 // WmmaKernel: the most waves a work-group the device's local memory and work-group size take, up to 16 (more rows
 // sharing each chunk's copies: the RX 9060 XT ran Qwen3.5-9B's 32K prompt's attention 5.1 s at 16 against 11.3 at 4)
 template<int D>
@@ -732,17 +902,39 @@ int wmma_most(const sycl::device& d) {
     });
 }
 
-template<int D, bool F32, int F>
-void launch_wmma(sycl::queue& q, const FlashAttnArgs& a, int nw) {
+template<int D, bool F32, int F, int NW>
+void launch_wmma_nw(sycl::queue& q, const FlashAttnArgs& a) {
     using K = WmmaKernel<D, F32, F>;
-    const int64_t G = a.n_head / a.n_kv, row0 = a.first * G, row_hi = a.row_end * G, bq = (int64_t) nw * 16;
+    const int64_t G = a.n_head / a.n_kv, row0 = a.first * G, row_hi = a.row_end * G, bq = (int64_t) NW * 16;
     const size_t groups = (size_t) ((row_hi - row0 + bq - 1) / bq);
     q.submit([&](sycl::handler& h) {
-        K k{a, row0, row_hi, sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) K::BK * K::KS), h),
+        WmmaKernelWg<D, F32, F, NW> k{{a, row0, row_hi,
+            sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) K::BK * K::KS), h),
             sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) D * K::VS), h),
-            sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) nw * 16 * K::PS), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) a.n_kv, groups * nw * 32}, {1, (size_t) nw * 32}), k);
+            sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) NW * 16 * K::PS), h)}};
+        h.parallel_for(sycl::nd_range<2>({(size_t) a.n_kv, groups * NW * 32}, {1, (size_t) NW * 32}), k);
     });
+}
+
+template<int D, bool F32, int F>
+void launch_wmma(sycl::queue& q, const FlashAttnArgs& a, int nw) {
+    if constexpr (D <= 128) {
+        if (nw >= 16) launch_wmma_nw<D, F32, F, 16>(q, a);
+        else if (nw >= 8) launch_wmma_nw<D, F32, F, 8>(q, a);
+        else if (nw >= 4) launch_wmma_nw<D, F32, F, 4>(q, a);
+        else if (nw >= 2) launch_wmma_nw<D, F32, F, 2>(q, a);
+        else launch_wmma_nw<D, F32, F, 1>(q, a);
+    } else {
+        using K = WmmaKernel<D, F32, F>;
+        const int64_t G = a.n_head / a.n_kv, row0 = a.first * G, row_hi = a.row_end * G, bq = (int64_t) nw * 16;
+        const size_t groups = (size_t) ((row_hi - row0 + bq - 1) / bq);
+        q.submit([&](sycl::handler& h) {
+            K k{a, row0, row_hi, sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) K::BK * K::KS), h),
+                sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) D * K::VS), h),
+                sycl::local_accessor<uint16_t, 1>(sycl::range<1>((size_t) nw * 16 * K::PS), h)};
+            h.parallel_for(sycl::nd_range<2>({(size_t) a.n_kv, groups * nw * 32}, {1, (size_t) nw * 32}), k);
+        });
+    }
 }
 
 template<int D>
@@ -818,7 +1010,11 @@ struct FmaKernel {
         return f > 0 ? f : 0;
     }
 
-    void operator()(sycl::nd_item<2> it) const {
+    [[sycl::reqd_work_group_size(1, FMA_NT)]]
+    void operator()(sycl::nd_item<2> it) const requires(HD >= 256) { body(it); }
+    void operator()(sycl::nd_item<2> it) const requires(HD < 256) { body(it); }
+
+    void body(sycl::nd_item<2> it) const {
         constexpr float NEG = -std::numeric_limits<float>::infinity();
         const int t = (int) it.get_local_id(1);
         const int64_t h = (int64_t) it.get_group(0);   // the KV head
@@ -1928,7 +2124,7 @@ struct PromptAttnWmma {
 
 // the work-group's local memory, as launch_wmma allocates it
 constexpr size_t wmma_local_bytes() {
-    return ((size_t) NG * G * pw::PR + (size_t) G * pw::PR + (size_t) NG * pw::CH + 3 * 16) * 4 + (size_t) pw::CH * 4 +
+    return ((size_t) NG * G * pw::PR + (size_t) G * pw::PR + (size_t) NG * pw::CH + (size_t) 3 * 16) * 4 + (size_t) pw::CH * 4 +
            (size_t) NG * pw::CH * pw::VR * 4;
 }
 
@@ -2397,7 +2593,7 @@ struct PromptAttnPtx3 {
                     #pragma unroll
                     for (int kh = 0; kh < 2; ++kh) {
                         sycl::float4 v(0.0f);
-                        if (row < G) v = *reinterpret_cast<const sycl::float4*>(qp + (size_t) row * HD + dim0 + ks * 32 + kh * 16 + tig * 4);
+                        if (row < G) v = *reinterpret_cast<const sycl::float4*>(qp + (size_t) row * HD + dim0 + (size_t) ks * 32 + (size_t) kh * 16 + (size_t) tig * 4);
                         #pragma unroll
                         for (int e = 0; e < 4; ++e) {
                             x[rh][ks][kh][e] = v[e];

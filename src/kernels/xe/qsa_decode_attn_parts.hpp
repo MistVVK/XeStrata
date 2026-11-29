@@ -247,7 +247,10 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
         // KV_MODE 4, deferred coding: each cell's K row in the ring (a cell not coded yet), else -1
         sycl::local_accessor<int, 1> sring(sycl::range<1>(KV_MODE == 4 ? CHUNK : 1), hd);
         sycl::local_accessor<int, 1> shost(sycl::range<1>(CHUNK), hd);         // 1: the cell's row is in the host copy
-        sycl::local_accessor<float, 1> sml(sycl::range<1>(2 * G), hd);           // a chunk's max and sum per head
+        // a chunk's max and sum per head; LOOP (non-PERCELL) with G > 4 keeps run_m and run_l in local memory
+        // when NC >= 4 or HD >= 256 (higher register pressure)
+        constexpr bool SML_RUN = LOOP && !PERCELL && (G > 4) && (NC >= 4 || HD >= 256);
+        sycl::local_accessor<float, 1> sml(sycl::range<1>(SML_RUN ? 4 * G : 2 * G), hd);
         hd.parallel_for(sycl::nd_range<3>({n_q, (size_t) n_kv_heads, (size_t) n_slots * THREADS}, {1, 1, THREADS}),
                         [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const auto grp = it.get_group();
@@ -297,8 +300,16 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
             };
             // chunks first, first + n_slots, ... in turn, each folded into the running max, sum and values (online
             // softmax); with one chunk a slot (n_slots the chunks) these are the chunk's own, as before
-            float run_m[G], run_l[G], run_acc[G];
-            for (int h = 0; h < G; ++h) { run_m[h] = -FLT_MAX; run_l[h] = 0.0f; run_acc[h] = 0.0f; }
+            float run_acc[LOOP ? G : 1];
+            float run_m[LOOP && !SML_RUN ? G : 1], run_l[LOOP && !SML_RUN ? G : 1];
+            if constexpr (LOOP) {
+                for (int h = 0; h < G; ++h) run_acc[h] = 0.0f;
+                if constexpr (SML_RUN) {
+                    if (t < G) { sml[2 * G + t] = -FLT_MAX; sml[3 * G + t] = 0.0f; }
+                } else {
+                    for (int h = 0; h < G; ++h) { run_m[h] = -FLT_MAX; run_l[h] = 0.0f; }
+                }
+            }
             for (int chunk = first; chunk * csz < n_ids; chunk += n_slots) {
                 const int c0 = chunk * csz;
                 const int n_here = sycl::min(csz, n_ids - c0);
@@ -331,10 +342,19 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                     if (t < CHUNK) {
                         float sums[G] = {};
                         if (t < n_here && srow[t] >= 0) {
-                            for (int d = 0; d < HD; d += N) {
-                                float key[N];
-                                loadn<HD, KV_MODE>(shost[t] ? hp : p, false, srow[t], d, key, tab, ring_of(t));
-                                for (int h = 0; h < G; ++h) sums[h] += dotn<N>(key, &sq[h * HD + d]);
+                            if constexpr (KV_MODE != 4 && G <= 4) {
+#pragma clang loop unroll(disable)
+                                for (int d = 0; d < HD; d += N) {
+                                    float key[N];
+                                    loadn<HD, KV_MODE>(shost[t] ? hp : p, false, srow[t], d, key, tab, ring_of(t));
+                                    for (int h = 0; h < G; ++h) sums[h] += dotn<N>(key, &sq[h * HD + d]);
+                                }
+                            } else {
+                                for (int d = 0; d < HD; d += N) {
+                                    float key[N];
+                                    loadn<HD, KV_MODE>(shost[t] ? hp : p, false, srow[t], d, key, tab, ring_of(t));
+                                    for (int h = 0; h < G; ++h) sums[h] += dotn<N>(key, &sq[h * HD + d]);
+                                }
                             }
                         }
                         for (int h = 0; h < G; ++h)
@@ -357,24 +377,52 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                         float kk[NC][N];
                         for (int j = 0; j < NC; ++j)
                             loadn<HD, KV_MODE>(shost[cc[j]] ? hp : p, false, srow[cc[j]], lane * N, kk[j], tab, ring_of(cc[j]));
-                        constexpr int HP = G <= 4 ? 4 : 16;   // the heads reduce4 or reduce12 sums
-                        float pp[NC][HP];
+                        if constexpr (G > 4 && (NC >= 4 || (LOOP && HD >= 256))) {
+                            // Reduce 4 heads at a time via reduce4 (identical xor 16,8,4,2,1 pairing order to reduce12,
+                            // bit for bit) so pp holds 4*NC partials instead of 16*NC across the head loop.
+#pragma clang loop unroll(disable)
+                            for (int h0 = 0; h0 < G; h0 += 4) {
+                                float pp[NC][4];
     #pragma unroll
-                        for (int h = 0; h < G; ++h) {
-                            const float* qa = &sq[h * HD + lane * N];
+                                for (int dh = 0; dh < 4; ++dh) {
+                                    const int h = h0 + dh;
+                                    if (h < G) {
+                                        const float* qa = &sq[h * HD + lane * N];
     #pragma unroll
-                            for (int j = 0; j < NC; ++j) pp[j][h] = dotn<N>(kk[j], qa);
-                        }
+                                        for (int j = 0; j < NC; ++j) pp[j][dh] = dotn<N>(kk[j], qa);
+                                    } else {
     #pragma unroll
-                        for (int j = 0; j < NC; ++j) {
-                            for (int h = G; h < HP; ++h) pp[j][h] = 0.0f;
-                            if constexpr (G <= 4) {
-                                const float sj = reduce4(sg, pp[j], lane);
-                                if ((lane & 7) == 0 && head_of_lane4(lane) < G)
-                                    sp[head_of_lane4(lane) * CHUNK + cc[j]] = sj * scale;
-                            } else {
-                                const float sj = reduce12(sg, pp[j], lane);
-                                if ((lane & 1) == 0 && hd_lane < G) sp[hd_lane * CHUNK + cc[j]] = sj * scale;
+                                        for (int j = 0; j < NC; ++j) pp[j][dh] = 0.0f;
+                                    }
+                                }
+                                const int h_out = h0 + head_of_lane4(lane);
+    #pragma unroll
+                                for (int j = 0; j < NC; ++j) {
+                                    const float sj = reduce4(sg, pp[j], lane);
+                                    if ((lane & 7) == 0 && h_out < G)
+                                        sp[h_out * CHUNK + cc[j]] = sj * scale;
+                                }
+                            }
+                        } else {
+                            constexpr int HP = G <= 4 ? 4 : 16;   // the heads reduce4 or reduce12 sums
+                            float pp[NC][HP];
+    #pragma unroll
+                            for (int h = 0; h < G; ++h) {
+                                const float* qa = &sq[h * HD + lane * N];
+    #pragma unroll
+                                for (int j = 0; j < NC; ++j) pp[j][h] = dotn<N>(kk[j], qa);
+                            }
+    #pragma unroll
+                            for (int j = 0; j < NC; ++j) {
+                                for (int h = G; h < HP; ++h) pp[j][h] = 0.0f;
+                                if constexpr (G <= 4) {
+                                    const float sj = reduce4(sg, pp[j], lane);
+                                    if ((lane & 7) == 0 && head_of_lane4(lane) < G)
+                                        sp[head_of_lane4(lane) * CHUNK + cc[j]] = sj * scale;
+                                } else {
+                                    const float sj = reduce12(sg, pp[j], lane);
+                                    if ((lane & 1) == 0 && hd_lane < G) sp[hd_lane * CHUNK + cc[j]] = sj * scale;
+                                }
                             }
                         }
                     } else {
@@ -469,18 +517,36 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                     if (t < G) { part_m[slot * G + t] = sml[t]; part_l[slot * G + t] = sml[G + t]; }
                     break;
                 }
-                for (int h = 0; h < G; ++h) {
-                    const float m = sml[h], m2 = sycl::fmax(run_m[h], m);
-                    const float a = sycl::exp(run_m[h] - m2), b = sycl::exp(m - m2);
-                    run_acc[h] = run_acc[h] * a + acc[h] * b;
-                    run_l[h] = run_l[h] * a + sml[G + h] * b;
-                    run_m[h] = m2;
+                if constexpr (SML_RUN) {
+                    if (t < G) {
+                        const float rm = sml[2 * G + t], m = sml[t], m2 = sycl::fmax(rm, m);
+                        const float a = sycl::exp(rm - m2), b = sycl::exp(m - m2);
+                        sml[2 * G + t] = m2;
+                        sml[3 * G + t] = sml[3 * G + t] * a + sml[G + t] * b;
+                        sml[t] = a;
+                        sml[G + t] = b;
+                    }
+                    sycl::group_barrier(grp);
+#pragma unroll
+                    for (int h = 0; h < G; ++h) run_acc[h] = run_acc[h] * sml[h] + acc[h] * sml[G + h];
+                } else {
+                    for (int h = 0; h < G; ++h) {
+                        const float m = sml[h], m2 = sycl::fmax(run_m[h], m);
+                        const float a = sycl::exp(run_m[h] - m2), b = sycl::exp(m - m2);
+                        run_acc[h] = run_acc[h] * a + acc[h] * b;
+                        run_l[h] = run_l[h] * a + sml[G + h] * b;
+                        run_m[h] = m2;
+                    }
                 }
                 sycl::group_barrier(grp);   // the next chunk writes srow, sp, spt and sml
             }
             if constexpr (LOOP) {
                 for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = run_acc[h];
-                if (t < G) { part_m[slot * G + t] = run_m[t]; part_l[slot * G + t] = run_l[t]; }
+                if constexpr (SML_RUN) {
+                    if (t < G) { part_m[slot * G + t] = sml[2 * G + t]; part_l[slot * G + t] = sml[3 * G + t]; }
+                } else {
+                    if (t < G) { part_m[slot * G + t] = run_m[t]; part_l[slot * G + t] = run_l[t]; }
+                }
             }
         });
     });
