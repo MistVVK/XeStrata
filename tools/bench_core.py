@@ -640,7 +640,8 @@ def usage_post(port: int, body: dict, timeout: float = 1200, temperature: float 
                                  # never the script guard (serve/script_guard.py): the config setup wrote may ask
                                  # for it, and it changes the answers; upstream's server ignores the field
                                  data=json.dumps({"model": "bench", "stream": True, "max_tokens": USAGE_MAX_TOKENS,
-                                                  "script_guard": "off", **usage_sampling(temperature),
+                                                  "script_guard": "off", "context_compress": "off",
+                                                  **usage_sampling(temperature),
                                                   **body}).encode(),
                                  headers={"Content-Type": "application/json"})
     t0, first, text, timings = time.monotonic(), None, "", None

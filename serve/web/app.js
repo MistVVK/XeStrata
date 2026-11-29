@@ -1428,6 +1428,7 @@ const CFG_HELP = {
   anthropic_thinking: () => tr("about.cfgAnthropic", "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
   effort_position: () => tr("about.cfgEffort", "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
   script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+  context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: lossless, tool or off"),
   aliases: () => tr("about.cfgAliases", "Other model names the server lists and answers to (comma-separated)"),
   idle_unload_s: () => tr("about.cfgIdle", "Unload the model after this many seconds without requests (0 or empty: never)"),
   lazy_load: () => tr("about.cfgLazy", "Start without loading the model; the first request loads it (text only)"),
@@ -1638,7 +1639,7 @@ function markdown(text) {
 // values untouched counts as "not set" too.
 const DEFAULTS = {thinking: "", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
                   mcp: true, math: true, chatList: true, chatEdit: true, whileBusy: "queue", segments: true, segmentLimit: "",
-                  script: "", scriptContext: true};
+                  script: "", scriptContext: true, compress: ""};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 // the script guard (serve/script_guard.py): "" follows the page's language until the user picks one - its own mode for
 // Japanese, Korean and Chinese (the page's Chinese is Simplified), off for Vietnamese, en for every other
@@ -2404,6 +2405,7 @@ async function generateReply(opts = {}) {
   const effort = thinkingEffort(settings);
   if (effort) body.reasoning_effort = effort;
   body.script_guard = scriptGuard(settings);
+  if (settings.compress) body.context_compress = settings.compress;
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
@@ -3094,6 +3096,8 @@ function loadDrawer(s = settings) {
   for (const b of $("s-script").children) b.setAttribute("aria-checked", String(b.dataset.v === script));
   $("s-scriptctx").setAttribute("aria-checked", String(s.scriptContext !== false));
   $("script-ctx-row").hidden = script === "off";
+  const compress = s.compress || "off";
+  for (const b of $("s-compress").children) b.setAttribute("aria-checked", String(b.dataset.v === compress));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
   $("s-esp").setAttribute("aria-checked", String(s.esp !== false));
   $("esp-row").hidden = !projectionLoaded();
@@ -3133,6 +3137,7 @@ function sharedDefaults(s) {
   if (s.max) d.max_tokens = +s.max;
   if (projectionLoaded()) d.experimental_speed_projection = s.esp !== false;
   if (s.script) d.script_guard = scriptGuard(s);      // only a choice of the user's, as the values above
+  if (s.compress) d.context_compress = s.compress;
   return d;
 }
 async function saveShared(on, s) {
@@ -3204,6 +3209,9 @@ for (const b of $("s-script").children) b.onclick = () => {
   for (const x of $("s-script").children) x.setAttribute("aria-checked", String(x === b));
   $("script-ctx-row").hidden = b.dataset.v === "off";        // the switch under it is kept as it was while hidden
 };
+for (const b of $("s-compress").children) b.onclick = () => {
+  for (const x of $("s-compress").children) x.setAttribute("aria-checked", String(x === b));
+};
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 // the sampling sliders' default buttons (beside their values): DEFAULTS', applied with the drawer's Apply as a move is
 for (const [id, key] of SAMPLING_SLIDERS) {
@@ -3226,6 +3234,7 @@ $("s-apply").onclick = async () => {
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
   const sel = segValue("s-thinking");
+  const compSel = segValue("s-compress") || "off";
   settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinking_v: 2, defaults_v: 2, temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, min_p: $("s-minp").value.trim(), max: $("s-max").value.trim(),
               seed: $("s-seed").value.trim(),
@@ -3234,7 +3243,8 @@ $("s-apply").onclick = async () => {
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "queue", segments: checked("s-seg"), segmentLimit: $("s-seglimit").value.trim(),
               // the language's own choice stays "": it follows a later change of the page's language
-              script: segValue("s-script") === scriptChoice({}) ? "" : segValue("s-script"), scriptContext: checked("s-scriptctx")};
+              script: segValue("s-script") === scriptChoice({}) ? "" : segValue("s-script"), scriptContext: checked("s-scriptctx"),
+              compress: compSel === "off" && !prev.compress ? "" : compSel};
   store.set("sampling", settings);
   // the chat's memory, edited here: kept on the last message, so a rewind past it takes the edit back too (segments.js)
   const memory = $("s-memory").value;

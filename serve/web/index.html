@@ -935,6 +935,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
     <div class="toggle-row" id="script-ctx-row"><span><span data-i18n="drawer.scriptContext">Allow the characters in the conversation</span><br><span class="muted small"
       data-i18n="drawer.scriptContextNote">Text in another language pasted into the question can be quoted or translated in the answer</span></span>
       <button class="st-toggle" id="s-scriptctx" role="switch" aria-checked="true" aria-label="Allow the characters in the conversation" data-i18n-label="drawer.scriptContext"></button></div>
+    <div class="st-field">
+      <label class="st-label" for="s-compress"><span data-i18n="drawer.compress">Compress large tool outputs (BETA)</span></label>
+      <div class="seg seg--3" id="s-compress" role="radiogroup" aria-label="Compress large tool outputs (BETA)" data-i18n-label="drawer.compress">
+        <button type="button" role="radio" data-v="off" data-i18n="drawer.compressOff">Off</button><button type="button" role="radio" data-v="lossless" data-i18n="drawer.compressLossless">Lossless (BETA)</button><button type="button" role="radio" data-v="tool" data-i18n="drawer.compressTool">Tool outputs (BETA)</button>
+      </div>
+      <span class="muted small" data-i18n="drawer.compressNote">Opt-in BETA: lossless strips ANSI codes, collapses repeated lines and compacts JSON; tool outputs also trims large logs, diffs and long outputs (file read/edit tools stay untouched). Deterministic per tool result so KV-cache prefixes stay reusable.</span>
+    </div>
     <div class="st-field" id="search-row" hidden>
       <label class="st-label" for="chat-search"><span data-i18n="chatSearch.label">Web search in the chat</span></label>
       <select class="st-input" id="chat-search" title="Web search in the chat: the model searches when the question needs it"

@@ -170,6 +170,13 @@ def strata(m: dict, out: list, lab: str):
                        ("rewinds", "Banned characters spelt in byte tokens and written again (script_guard.rewinds)."),
                        ("passed", "Banned characters let through (script_guard.passed).")):
         metric(f"script_guard_{key}_total", "counter", help_, sguard.get(key))
+    ccomp = m.get("context_compress") or {}
+    for key, help_ in (("requests", "Requests checked by context compression (BETA) (context_compress.requests)."),
+                       ("compressed", "Requests with compressed tool outputs (BETA) (context_compress.compressed)."),
+                       ("chars_saved",
+                        "Characters saved by context compression (BETA) (context_compress.chars_saved)."),
+                       ("errors", "Context compression failures fell back fail-open (context_compress.errors).")):
+        metric(f"context_compress_{key}_total", "counter", help_, ccomp.get(key))
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))
