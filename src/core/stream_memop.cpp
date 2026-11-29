@@ -5,19 +5,28 @@
 // Replaces 1-thread spinning wait kernels (wait_flag_ge) and 1-thread flag-store kernels (mapped_flag_store) with
 // command-processor memory ops where the backend and driver pass a startup self-test:
 //   - CUDA (contrib-llvm): cuStreamWriteValue32_v2 / cuStreamWaitValue32_v2 (plain queues and SYCL graphs via
-//     cuStreamBeginCaptureToGraph)
-//   - HIP: hipStreamWriteValue32 / hipStreamWaitValue32 (plain queues and SYCL graphs via
-//     hipStreamBeginCaptureToGraph, where the HIP runtime supports capturing stream memops)
+//     cuStreamBeginCaptureToGraph; V2 works without the deprecated V1 attribute / NVreg_EnableStreamMemOPs;
+//     CU_STREAM_WAIT_VALUE_FLUSH is added when CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES is reported).
+//   - HIP: hipStreamWriteValue32 / hipStreamWaitValue32 are implemented and pass the standalone self-test when forced
+//     with XESTRATA_STREAM_MEMOP=1, but are left off in auto mode.  Measured on RX 9060 XT (gfx1200, ROCm 10.1,
+//     Qwen3.8-Flash-Next IQ3_XXS --spec 4):
+//       1. hipStreamWaitValue32 has no remote-write/GPU L2 flush flag and caused token divergence at token 20 even
+//          with --adapt-every 0 (pcie=kernel);
+//       2. capturing native commands into a HIP graph wraps them in hipGraphAddChildGraphNode, regressing decode by
+//          -17.0% on pcie=kernel (--adapt-every 0: 37.60 -> 31.21 tok/s) and -7.9% on pcie=dma (39.60 -> 36.49 tok/s).
 //   - Level Zero: zexCommandListAppendWriteToMemory / zexCommandListAppendWaitOnMemory on immediate in-order command
-//     lists (plain queues).  Graph mode is left off on Level Zero because intel/llvm's Level Zero v2 UR adapter
-//     (urCommandBufferAppendNativeCommandExp) holds a non-recursive commandListManager lock while invoking the native
-//     callback, which deadlocks if the callback calls ext_codeplay_get_native_graph (urCommandBufferGetNativeHandleExp).
+//     lists (plain queues, with ZEX_MEM_ACTION_SCOPE_FLAG_DEVICE | HOST).  Graph mode is left off on Level Zero
+//     because intel/llvm's Level Zero v2 UR adapter (urCommandBufferAppendNativeCommandExp) holds a non-recursive
+//     commandListManager lock while invoking the native callback, which deadlocks if the callback calls
+//     ext_codeplay_get_native_graph (urCommandBufferGetNativeHandleExp).
 //
 // Driver entry points are resolved dynamically from the libraries the SYCL runtime has already loaded (no vendor SDK
 // headers required; the free build compiles without any CUDA symbol lookup).
 #include "strata/core/gpu.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
+#define STRATA_DEVICE_ARCH_TAG_TU core_stream_memop
+#include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
 
 #include <sycl/detail/backend_traits_cuda.hpp>
@@ -42,10 +51,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#define STRATA_MEMOP_CALL __stdcall
 #else
 #include <dlfcn.h>
-#define STRATA_MEMOP_CALL
 #endif
 
 namespace strata::gpu {
@@ -95,15 +102,16 @@ constexpr unsigned int kCuWaitFlush = 1u << 30;
 constexpr int kCuCaptureGlobal = 0;
 
 struct CudaApi {
-    int (STRATA_MEMOP_CALL* device_attr)(int*, int, CUdevice) = nullptr;
-    int (STRATA_MEMOP_CALL* ctx_retain)(CUcontext*, CUdevice) = nullptr;
-    int (STRATA_MEMOP_CALL* ctx_push)(CUcontext) = nullptr;
-    int (STRATA_MEMOP_CALL* ctx_pop)(CUcontext*) = nullptr;
-    int (STRATA_MEMOP_CALL* host_dev_ptr)(CUdeviceptr*, void*, unsigned int) = nullptr;
-    int (STRATA_MEMOP_CALL* write32)(CUstream, CUdeviceptr, uint32_t, unsigned int) = nullptr;
-    int (STRATA_MEMOP_CALL* wait32)(CUstream, CUdeviceptr, uint32_t, unsigned int) = nullptr;
-    int (STRATA_MEMOP_CALL* cap_begin)(CUstream, CUgraph, const void*, const void*, size_t, int) = nullptr;
-    int (STRATA_MEMOP_CALL* cap_end)(CUstream, CUgraph*) = nullptr;
+    int (*device_attr)(int*, int, CUdevice) = nullptr;
+    int (*ctx_retain)(CUcontext*, CUdevice) = nullptr;
+    int (*ctx_push)(CUcontext) = nullptr;
+    int (*ctx_pop)(CUcontext*) = nullptr;
+    int (*host_dev_ptr)(CUdeviceptr*, void*, unsigned int) = nullptr;
+    int (*write32)(CUstream, CUdeviceptr, uint32_t, unsigned int) = nullptr;
+    int (*wait32)(CUstream, CUdeviceptr, uint32_t, unsigned int) = nullptr;
+    int (*cap_begin)(CUstream, CUgraph, const void*, const void*, size_t, int) = nullptr;
+    int (*cap_end)(CUstream, CUgraph*) = nullptr;
+    bool has_v2 = false;
 
     bool memop_ok() const { return device_attr != nullptr && write32 != nullptr && wait32 != nullptr; }
     bool capture_ok() const { return cap_begin != nullptr && cap_end != nullptr; }
@@ -116,6 +124,7 @@ const CudaApi& cuda_api() {
         void* h = open_loaded("nvcuda.dll");
 #else
         void* h = open_loaded("libcuda.so.1");
+        if (h == nullptr) h = open_loaded("libcuda.so");
 #endif
         if (h == nullptr) return r;
         r.device_attr = reinterpret_cast<decltype(r.device_attr)>(find_sym(h, "cuDeviceGetAttribute"));
@@ -123,10 +132,11 @@ const CudaApi& cuda_api() {
         r.ctx_push = reinterpret_cast<decltype(r.ctx_push)>(find_sym(h, "cuCtxPushCurrent_v2"));
         r.ctx_pop = reinterpret_cast<decltype(r.ctx_pop)>(find_sym(h, "cuCtxPopCurrent_v2"));
         r.host_dev_ptr = reinterpret_cast<decltype(r.host_dev_ptr)>(find_sym(h, "cuMemHostGetDevicePointer_v2"));
-        r.write32 = reinterpret_cast<decltype(r.write32)>(find_sym(h, "cuStreamWriteValue32_v2"));
-        if (r.write32 == nullptr) r.write32 = reinterpret_cast<decltype(r.write32)>(find_sym(h, "cuStreamWriteValue32"));
-        r.wait32 = reinterpret_cast<decltype(r.wait32)>(find_sym(h, "cuStreamWaitValue32_v2"));
-        if (r.wait32 == nullptr) r.wait32 = reinterpret_cast<decltype(r.wait32)>(find_sym(h, "cuStreamWaitValue32"));
+        auto w_v2 = reinterpret_cast<decltype(r.write32)>(find_sym(h, "cuStreamWriteValue32_v2"));
+        auto r_v2 = reinterpret_cast<decltype(r.wait32)>(find_sym(h, "cuStreamWaitValue32_v2"));
+        r.has_v2 = w_v2 != nullptr && r_v2 != nullptr;
+        r.write32 = w_v2 != nullptr ? w_v2 : reinterpret_cast<decltype(r.write32)>(find_sym(h, "cuStreamWriteValue32"));
+        r.wait32 = r_v2 != nullptr ? r_v2 : reinterpret_cast<decltype(r.wait32)>(find_sym(h, "cuStreamWaitValue32"));
         r.cap_begin = reinterpret_cast<decltype(r.cap_begin)>(find_sym(h, "cuStreamBeginCaptureToGraph"));
         r.cap_end = reinterpret_cast<decltype(r.cap_end)>(find_sym(h, "cuStreamEndCapture"));
         return r;
@@ -164,14 +174,14 @@ constexpr unsigned int kHipWaitGte = 0u;
 constexpr int kHipCaptureGlobal = 0;
 
 struct HipApi {
-    int (STRATA_MEMOP_CALL* device_attr)(int*, int, HIPdevice) = nullptr;
-    int (STRATA_MEMOP_CALL* get_dev)(int*) = nullptr;
-    int (STRATA_MEMOP_CALL* set_dev)(int) = nullptr;
-    int (STRATA_MEMOP_CALL* host_dev_ptr)(void**, void*, unsigned int) = nullptr;
-    int (STRATA_MEMOP_CALL* write32)(HIPstream, void*, uint32_t, unsigned int) = nullptr;
-    int (STRATA_MEMOP_CALL* wait32)(HIPstream, void*, uint32_t, unsigned int, uint32_t) = nullptr;
-    int (STRATA_MEMOP_CALL* cap_begin)(HIPstream, HIPGraph, const void*, const void*, size_t, int) = nullptr;
-    int (STRATA_MEMOP_CALL* cap_end)(HIPstream, HIPGraph*) = nullptr;
+    int (*device_attr)(int*, int, HIPdevice) = nullptr;
+    int (*get_dev)(int*) = nullptr;
+    int (*set_dev)(int) = nullptr;
+    int (*host_dev_ptr)(void**, void*, unsigned int) = nullptr;
+    int (*write32)(HIPstream, void*, uint32_t, unsigned int) = nullptr;
+    int (*wait32)(HIPstream, void*, uint32_t, unsigned int, uint32_t) = nullptr;
+    int (*cap_begin)(HIPstream, HIPGraph, const void*, const void*, size_t, int) = nullptr;
+    int (*cap_end)(HIPstream, HIPGraph*) = nullptr;
 
     bool memop_ok() const { return device_attr != nullptr && write32 != nullptr && wait32 != nullptr; }
     bool capture_ok() const { return cap_begin != nullptr && cap_end != nullptr; }
@@ -247,12 +257,12 @@ struct ZexWriteToMemDesc {
     uint32_t writeScope;
 };
 
-using ZexWaitFn = int32_t (STRATA_MEMOP_CALL*)(ze_command_list_handle_t, ZexWaitOnMemDesc*, void*, uint32_t,
+using ZexWaitFn = int32_t (*)(ze_command_list_handle_t, ZexWaitOnMemDesc*, void*, uint32_t,
                                                ze_event_handle_t);
-using ZexWriteFn = int32_t (STRATA_MEMOP_CALL*)(ze_command_list_handle_t, ZexWriteToMemDesc*, void*, uint64_t);
+using ZexWriteFn = int32_t (*)(ze_command_list_handle_t, ZexWriteToMemDesc*, void*, uint64_t);
 
 struct ZeDriverExt {
-    int32_t (STRATA_MEMOP_CALL* get_ext)(ze_driver_handle_t, const char*, void**) = nullptr;
+    int32_t (*get_ext)(ze_driver_handle_t, const char*, void**) = nullptr;
 };
 
 const ZeDriverExt& ze_driver_ext() {
@@ -382,12 +392,44 @@ bool wait_flag_until(const uint32_t* h_ptr, uint32_t want, int timeout_ms) {
     return __atomic_load_n(h_ptr, __ATOMIC_ACQUIRE) >= want;
 }
 
+constexpr int kProbePayloadWords = 64;
+
+uint32_t probe_payload_word(uint32_t round, int idx) {
+    return round * 0x9E3779B1u ^ (static_cast<uint32_t>(idx) * 0x85EBCA6Bu + 0xC2B2AE35u);
+}
+
+uint32_t probe_payload_hash(uint32_t round) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < kProbePayloadWords; ++i) h = (h ^ probe_payload_word(round, i)) * 16777619u;
+    return h;
+}
+
+void write_probe_payload(uint32_t* h_pay, uint32_t round) {
+    for (int i = 0; i < kProbePayloadWords; ++i) h_pay[i] = probe_payload_word(round, i);
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+// Reads reused host-mapped memory with volatile loads and NO system acquire fence (matching copy_i32_from_mapped /
+// copy_from_mapped in elementwise.cpp).  If the preceding stream wait did not make host writes visible to GPU shader
+// loads (e.g. missing L2 invalidate/remote-write flush), a later round reads stale data from the previous round.
+void enqueue_payload_hash(sycl::queue& q, const uint32_t* pay, uint32_t* out) {
+    q.single_task([=] {
+        const volatile uint32_t* p = pay;
+        uint32_t h = 2166136261u;
+        for (int i = 0; i < kProbePayloadWords; ++i) h = (h ^ p[i]) * 16777619u;
+        *reinterpret_cast<volatile uint32_t*>(out) = h;
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+    });
+}
+
 DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
     DeviceCaps caps;
     caps.backend = dev.get_backend();
-    if (env_mode() == EnvMode::Off) return caps;
+    const EnvMode mode = env_mode();
+    if (mode == EnvMode::Off) return caps;
 
     bool has_api = false;
+    bool try_wait = false;
     bool try_graph = false;
 
     switch (caps.backend) {
@@ -397,16 +439,23 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
         if (!api.memop_ok()) return caps;
         const CUdevice cdev = sycl::get_native<sycl::backend::ext_oneapi_cuda>(dev);
         int can_memop = 0, can_flush = 0;
-        if (api.device_attr(&can_memop, kCuAttrCanUseStreamMemOpsV1, cdev) != 0 || can_memop == 0) return caps;
+        // V2 stream memops (CUDA 11.7+) do not require the deprecated V1 attribute / NVreg_EnableStreamMemOPs=1.
+        if (!api.has_v2 && (api.device_attr(&can_memop, kCuAttrCanUseStreamMemOpsV1, cdev) != 0 || can_memop == 0))
+            return caps;
         if (api.device_attr(&can_flush, kCuAttrCanFlushRemoteWrites, cdev) == 0 && can_flush != 0)
             caps.cu_wait_flags |= kCuWaitFlush;
         if (api.ctx_retain != nullptr) (void) api.ctx_retain(&caps.cu_ctx, cdev);
         has_api = true;
+        try_wait = true;
         try_graph = api.capture_ok();
         break;
     }
 #endif
     case sycl::backend::ext_oneapi_hip: {
+        // Off in auto mode (see header comment for RX 9060 XT / ROCm 10.1 measurements: L2 incoherency on
+        // hipStreamWaitValue32 and hipGraphAddChildGraphNode decode regression).  XESTRATA_STREAM_MEMOP=1 opts in
+        // for diagnostics/future ROCm testing.
+        if (mode != EnvMode::Force) return caps;
         const HipApi& api = hip_api();
         if (!api.memop_ok()) return caps;
         caps.hip_dev = sycl::get_native<sycl::backend::ext_oneapi_hip>(dev);
@@ -414,6 +463,7 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
         if (api.device_attr(&can_wait, kHipAttrCanUseStreamWaitValue, caps.hip_dev) != 0 || can_wait == 0)
             return caps;
         has_api = true;
+        try_wait = true;
         try_graph = api.capture_ok();
         break;
     }
@@ -429,6 +479,7 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
         if (ze.get_ext(drv, "zexCommandListAppendWaitOnMemory", &fn_r) == 0)
             caps.zex_wait = reinterpret_cast<ZexWaitFn>(fn_r);
         has_api = caps.zex_write != nullptr || caps.zex_wait != nullptr;
+        try_wait = caps.zex_wait != nullptr;
         // Level Zero graph capture is intentionally left disabled: UR L0 v2 command_buffer.cpp locks a non-recursive
         // ur_mutex around pfnNativeCommand and locks it again inside urCommandBufferGetNativeHandleExp.
         try_graph = false;
@@ -443,17 +494,25 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
     // Self-test on a private in-order queue so an active capture on the compute queue is never disturbed.
     uint32_t* h_wait = nullptr;
     uint32_t* h_done = nullptr;
+    uint32_t* h_pay = nullptr;
+    uint32_t* h_out = nullptr;
     try {
         sycl::queue q(ctx, dev, {sycl::property::queue::in_order{}});
         h_wait = static_cast<uint32_t*>(sycl::malloc_host(64, ctx));
         h_done = static_cast<uint32_t*>(sycl::malloc_host(64, ctx));
-        if (h_wait == nullptr || h_done == nullptr) {
+        h_pay = static_cast<uint32_t*>(sycl::malloc_host(kProbePayloadWords * sizeof(uint32_t), ctx));
+        h_out = static_cast<uint32_t*>(sycl::malloc_host(64, ctx));
+        if (h_wait == nullptr || h_done == nullptr || h_pay == nullptr || h_out == nullptr) {
             if (h_wait != nullptr) sycl::free(h_wait, ctx);
             if (h_done != nullptr) sycl::free(h_done, ctx);
+            if (h_pay != nullptr) sycl::free(h_pay, ctx);
+            if (h_out != nullptr) sycl::free(h_out, ctx);
             return caps;
         }
         std::memset(h_wait, 0, 64);
         std::memset(h_done, 0, 64);
+        std::memset(h_pay, 0, kProbePayloadWords * sizeof(uint32_t));
+        std::memset(h_out, 0, 64);
 
         // 1. Plain write
         try {
@@ -466,26 +525,50 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
             caps.plain_write = false;
         }
 
-        // 2. Plain wait (>= comparison, blocks until host raises signal) + write
-        if (caps.plain_write) {
+        // 2. Plain wait (>= comparison, blocks until host raises signal) + reused host-payload coherency check
+        if (try_wait && caps.plain_write) {
             try {
-                __atomic_store_n(h_wait, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(h_done, 0u, __ATOMIC_RELEASE);
-                if (raw_submit(q, caps, true, h_wait, 3u) && raw_submit(q, caps, false, h_done, 11u)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                    bool blocked = __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 0u;
-                    __atomic_store_n(h_wait, 2u, __ATOMIC_RELEASE);   // below threshold: must still wait
-                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
-                    blocked = blocked && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 0u;
-                    __atomic_store_n(h_wait, 3u, __ATOMIC_RELEASE);   // meets threshold: releases wait
-                    if (wait_flag_until(h_done, 11u, 2000)) {
+                // Warm up the payload-hash kernel module before any blocking wait: CUDA's cuModuleLoadDataEx
+                // synchronizes the context and would deadlock if triggered behind an unreleased stream wait.
+                enqueue_payload_hash(q, h_pay, h_out);
+                q.wait_and_throw();
+                bool ok = true;
+                for (uint32_t iter = 1u; iter <= 16u && ok; ++iter) {
+                    const uint32_t thresh = iter == 1u ? 3u : iter + 2u;
+                    const uint32_t done_v = 10u + iter;
+                    __atomic_store_n(h_wait, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(h_done, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(h_out, 0u, __ATOMIC_RELEASE);
+                    if (!raw_submit(q, caps, true, h_wait, thresh)) {
+                        ok = false;
+                        break;
+                    }
+                    enqueue_payload_hash(q, h_pay, h_out);
+                    if (!raw_submit(q, caps, false, h_done, done_v)) {
+                        __atomic_store_n(h_wait, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+                        ok = false;
+                        break;
+                    }
+                    if (iter == 1u) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        ok = ok && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 0u;
+                        __atomic_store_n(h_wait, thresh - 1u, __ATOMIC_RELEASE);   // below threshold: must still wait
+                        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                        ok = ok && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 0u;
+                    }
+                    write_probe_payload(h_pay, iter);
+                    __atomic_store_n(h_wait, thresh, __ATOMIC_RELEASE);
+                    if (wait_flag_until(h_done, done_v, 2000)) {
                         q.wait_and_throw();
-                        caps.plain_wait = blocked && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 11u;
+                        ok = ok && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == done_v &&
+                             __atomic_load_n(h_out, __ATOMIC_ACQUIRE) == probe_payload_hash(iter);
                     } else {
                         __atomic_store_n(h_wait, 0xFFFFFFFFu, __ATOMIC_RELEASE);
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        ok = false;
                     }
                 }
+                caps.plain_wait = ok;
             } catch (const std::exception&) {
                 __atomic_store_n(h_wait, 0xFFFFFFFFu, __ATOMIC_RELEASE);
                 caps.plain_wait = false;
@@ -515,26 +598,34 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
             }
         }
 
-        // 4. Graph wait + write (2 replays with host delay prove wait blocks on every replay)
-        if (try_graph && caps.graph_write && caps.plain_wait) {
+        // 4. Graph wait + reused host-payload coherency + write (8 replays prove wait blocks and sees fresh host data)
+        if (try_graph && try_wait && caps.graph_write && caps.plain_wait) {
             try {
                 sx::command_graph<sx::graph_state::modifiable> g(ctx, dev);
                 g.begin_recording(q);
-                const bool sub = raw_submit(q, caps, true, h_wait, 5u) && raw_submit(q, caps, false, h_done, 19u);
+                bool sub = raw_submit(q, caps, true, h_wait, 5u);
+                if (sub) enqueue_payload_hash(q, h_pay, h_out);
+                sub = sub && raw_submit(q, caps, false, h_done, 19u);
                 g.end_recording(q);
                 if (sub) {
                     auto exec = g.finalize();
                     bool ok = true;
-                    for (int r = 0; r < 2 && ok; ++r) {
+                    for (uint32_t r = 0u; r < 8u && ok; ++r) {
+                        const uint32_t round = 100u + r;
                         __atomic_store_n(h_wait, 0u, __ATOMIC_RELEASE);
                         __atomic_store_n(h_done, 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(h_out, 0u, __ATOMIC_RELEASE);
                         q.ext_oneapi_graph(exec);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                        const bool blocked = __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 0u;
+                        if (r < 2u) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            ok = ok && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 0u;
+                        }
+                        write_probe_payload(h_pay, round);
                         __atomic_store_n(h_wait, 5u, __ATOMIC_RELEASE);
                         if (wait_flag_until(h_done, 19u, 2000)) {
                             q.wait_and_throw();
-                            ok = blocked && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 19u;
+                            ok = ok && __atomic_load_n(h_done, __ATOMIC_ACQUIRE) == 19u &&
+                                 __atomic_load_n(h_out, __ATOMIC_ACQUIRE) == probe_payload_hash(round);
                         } else {
                             __atomic_store_n(h_wait, 0xFFFFFFFFu, __ATOMIC_RELEASE);
                             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -555,6 +646,8 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
     }
     if (h_wait != nullptr) sycl::free(h_wait, ctx);
     if (h_done != nullptr) sycl::free(h_done, ctx);
+    if (h_pay != nullptr) sycl::free(h_pay, ctx);
+    if (h_out != nullptr) sycl::free(h_out, ctx);
 
     std::fprintf(stderr, "xestrata: stream memop (%s): plain write=%d wait=%d, graph write=%d wait=%d\n",
                  dev.get_info<sycl::info::device::name>().c_str(),

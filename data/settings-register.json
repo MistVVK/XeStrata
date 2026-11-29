@@ -1802,7 +1802,7 @@
   },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:3080"
+    "src/kernels/xe/flash_attn.cpp:3063"
    ]
   },
   "PROMPT_ATTN_FLASH": {
@@ -1812,7 +1812,7 @@
   },
   "PROMPT_ATTN_IMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:3029"
+    "src/kernels/xe/flash_attn.cpp:3012"
    ]
   },
   "PROMPT_ATTN_MMA": {
@@ -1829,7 +1829,7 @@
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:3024"
+    "src/kernels/xe/flash_attn.cpp:3007"
    ]
   },
   "PROMPT_ATTN_Q4": {
@@ -1839,12 +1839,12 @@
   },
   "PROMPT_ATTN_SELECT": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:3181"
+    "src/kernels/xe/flash_attn.cpp:3164"
    ]
   },
   "PROMPT_ATTN_WMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:3034"
+    "src/kernels/xe/flash_attn.cpp:3017"
    ]
   },
   "PROMPT_PROFILE": {
@@ -2276,7 +2276,7 @@
   },
   "STREAM_MEMOP": {
    "reads": [
-    "src/core/stream_memop.cpp:59"
+    "src/core/stream_memop.cpp:67"
    ]
   },
   "SUB_GROUP_32": {
