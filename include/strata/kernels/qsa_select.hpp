@@ -67,4 +67,31 @@ void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 
+// ---- U4: shared pre-projection pooling & head-weighted NoPE QSA indexer helpers ----
+
+/// Mean-pool `idx_block` key inputs into FP16 `[n_new][n_embd]` before the indexer key projection (`src >= 0`: batch
+/// row in `in_k`; `src < 0`: tail entry `-1 - src` in `tail[slot][n_full][idx_block][n_embd]`).
+void qsa_pool_preproj_f16(const float* in_k, const float* tail, const int32_t* new_src, uint16_t* kmean16,
+                          int n_new, int n_embd, int n_full, int full_idx, int idx_block, void* stream);
+
+/// Scatter incomplete-block key inputs from batch rows `tail_row[j]` into `tail[slot][n_full][q][n_embd]`.
+void qsa_tail_scatter(const float* in_k, const int32_t* tail_row, const int32_t* tail_dst, float* tail,
+                      int n_tail, int n_embd, int n_full, int full_idx, int idx_block, void* stream);
+
+/// RMSNorm projected indexer keys `[n_new][d_idx]` with `k_norm[d_idx]` and scatter to `k_comp[slot][n_full][max_blocks][d_idx]`.
+void qsa_rmsnorm_scatter_blocks(const float* kraw, const float* k_norm, const int32_t* new_dst, float* k_comp,
+                                int n_new, int d_idx, int n_full, int full_idx, int max_blocks, float eps,
+                                void* stream);
+
+/// RMSNorm projected indexer queries `[n_rows][d_idx]` in-place with `q_norm[d_idx]`.
+void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream);
+
+/// Head-weighted NoPE block scores `[M][max_blocks]` over `k_comp[slot][n_full][max_blocks][d_idx]` and
+/// `q_idx[M][h_idx][d_idx]`: `b < sink_blocks || b >= n_bid - local_blocks` -> `1e6f`; else
+/// `sum_h (w_head ? w_head[h] : 1) * max(0, dot(q, k) / sqrt(d_idx))`.  Feeds directly into `qsa_block_topk_with_current`.
+void qsa_weighted_block_scores(const float* k_comp, const float* q_idx, const float* w_head, const int32_t* steps,
+                               const int32_t* q_slot, const uint8_t* use, int M, int n_full, int full_idx,
+                               int max_blocks, int h_idx, int d_idx, int idx_block, int sink_blocks, int local_blocks,
+                               float* scores, void* stream);
+
 }  // namespace strata::kernels

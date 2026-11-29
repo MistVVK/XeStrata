@@ -394,7 +394,7 @@ bool iq_mmq_type_sums(int t) { return t == 7 || t == 12 || t == 13; }   // has_m
 bool iq_mmq_type_ok(int t) {
     switch (t) {
         case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14: case kNativeQ6KRows: case kNativeQ8Rows: case kBih3Planes: case kBih3Code:
-        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 40: case 42:
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 40: case 42: case 142:
         case kStrataSk + 2: case kStrataSk + 3: case kStrataSk + 4: case kStrataSk + 5: case kStrataSk + 6:
         case kStrataSk + 8: case kStrataSkPaired + 2: case kStrataSkPaired + 3: case kStrataSkPaired + 4:
         case kStrataSkPaired + 5: case kStrataSkPaired + 6: case kStrataSkPaired + 8: case kStrataQ8Row:
@@ -446,6 +446,7 @@ size_t iq_mmq_row_bytes(int t, int64_t cols) {
         case 29: return (size_t) (cols / Dec<29>::QK) * Dec<29>::BSZ;
         case 19: return (size_t) (cols / Dec<19>::QK) * Dec<19>::BSZ;
         case 42: case kIqMmqFx + 42: return (size_t) (cols / Dec<42>::QK) * Dec<42>::BSZ;
+        case 142: return (size_t) (cols / Dec<142>::QK) * Dec<142>::BSZ;
         case 40: return (size_t) (cols / Dec<40>::QK) * Dec<40>::BSZ;
         default: return 0;
     }

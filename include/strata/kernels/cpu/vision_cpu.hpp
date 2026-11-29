@@ -39,6 +39,8 @@ void vision_gelu_tanh(ExpertPool& pool, float* x, int64_t n);
 void vision_gelu_erf(ExpertPool& pool, float* x, int64_t n);
 /// x[i] += v[i], on the pool.
 void vision_add(ExpertPool& pool, float* x, const float* v, int64_t n);
+/// x[t, c] += scale[c] * v[t, c], T rows of C, on the pool.
+void vision_add_scale(ExpertPool& pool, float* x, const float* v, const float* scale, int64_t T, int64_t C);
 
 /// The 2-D RoPE's angles [T][hd / 2] (cos, sin) for the patches at yx [T][2] (row, column): pair j < hd / 4 turns by
 /// the row, the rest by the column, j counted from each half's start, theta^(-4 f / hd) (qk_norm_rope.hpp's Theta).
@@ -46,12 +48,13 @@ void vision_rope_table(const int32_t* yx, int64_t T, int64_t hd, float theta, st
                        std::vector<float>& sin);
 
 /// The attention of one layer: qkv [T][q | k | v][heads][hd] (the product's rows, bias added) -> out [T][heads * hd].
-/// The pairs (j, j + hd / 2) of q and k rotated by the table, q scaled by 1 / sqrt(hd); every patch sees every patch.
+/// The pairs (`neox`: j, j + hd / 2; else interleaved 2j, 2j + 1) of q and k rotated by the table, q scaled by
+/// 1 / sqrt(hd); every patch sees every patch.
 /// `i8`: the int8 form on that ISA (i8_gemm_isa(), its weight levels i8_gemm_weight_levels), null the BF16 one.
 class VisionAttention {
 public:
     void run(ExpertPool& pool, const float* qkv, int64_t T, int64_t heads, int64_t hd, const std::vector<float>& cos,
-             const std::vector<float>& sin, float* out, const I8GemmIsa* i8 = nullptr);
+             const std::vector<float>& sin, float* out, const I8GemmIsa* i8 = nullptr, bool neox = true);
 
 private:
     void run_i8(ExpertPool& pool, I8GemmIsa isa, int64_t T, int64_t heads, int64_t hd, float* out);

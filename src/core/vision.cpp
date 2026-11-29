@@ -20,6 +20,7 @@
 #include "strata/image/qi_gguf.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/strata_reader.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -29,9 +30,13 @@
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace strata::core {
 
@@ -72,6 +77,72 @@ void put(void* d, const void* h, size_t bytes) {
     if (!gpu::copy(d, h, bytes))
         throw std::runtime_error(std::string("vision: copy: ") + gpu::last_error());
 }
+
+bool is_strata_file(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    uint8_t magic[6]{};
+    const size_t n = std::fread(magic, 1, 6, f);
+    std::fclose(f);
+    static constexpr uint8_t kMagic[6] = {'S', 'T', 'R', 'A', 'T', 'A'};
+    return n == 6 && std::memcmp(magic, kMagic, 6) == 0;
+}
+
+// Minimal reader for .strata vision shard manifest JSON ("vision_config" numbers + "tensors" entries).
+struct StrataVitTensor {
+    int type = kTypeBF16;
+    std::vector<int64_t> shape;
+    uint64_t off = 0, bytes = 0;
+};
+
+struct JsonCursor {
+    const std::string& s;
+    size_t p = 0;
+    void ws() { while (p < s.size() && std::isspace((unsigned char) s[p])) ++p; }
+    bool eat(char c) { ws(); if (p < s.size() && s[p] == c) { ++p; return true; } return false; }
+    std::string str() {
+        ws();
+        if (p >= s.size() || s[p] != '"') throw std::runtime_error("vision: expected JSON string");
+        ++p;
+        std::string out;
+        while (p < s.size() && s[p] != '"') {
+            if (s[p] == '\\' && p + 1 < s.size()) ++p;
+            out.push_back(s[p++]);
+        }
+        if (p >= s.size()) throw std::runtime_error("vision: unterminated JSON string");
+        ++p;
+        return out;
+    }
+    double num() {
+        ws();
+        char* end = nullptr;
+        const double v = std::strtod(s.c_str() + p, &end);
+        if (end == s.c_str() + p) throw std::runtime_error("vision: expected JSON number");
+        p = (size_t) (end - s.c_str());
+        return v;
+    }
+    void skip() {
+        ws();
+        if (p >= s.size()) return;
+        const char c = s[p];
+        if (c == '"') { (void) str(); return; }
+        if (c == '{') {
+            ++p;
+            if (eat('}')) return;
+            do { (void) str(); eat(':'); skip(); } while (eat(','));
+            eat('}');
+            return;
+        }
+        if (c == '[') {
+            ++p;
+            if (eat(']')) return;
+            do { skip(); } while (eat(','));
+            eat(']');
+            return;
+        }
+        while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ']' && !std::isspace((unsigned char) s[p])) ++p;
+    }
+};
 
 }  // namespace
 
@@ -130,6 +201,81 @@ Vision::W Vision::linear(const std::string& name) {
     return w;
 }
 
+const float* Vision::upload_f32(const float* src, int64_t count) {
+    weight_bytes_ += (uint64_t) count * 4;
+    if (pool_) {
+        owned_f32_.emplace_back(src, src + count);
+        return owned_f32_.back().data();
+    }
+    if (dry_) return nullptr;
+    float* d = image::alloc<float>(allocs_, count, "vision");
+    put(d, src, (size_t) count * 4);
+    return d;
+}
+
+Vision::W Vision::linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32) {
+    W w;
+    w.n = n;
+    w.k = k;
+    if (pool_) {
+        auto row = [&](int o, float* dst) {
+            std::memcpy(dst, w_f32 + (size_t) o * (size_t) k, (size_t) k * sizeof(float));
+            return true;
+        };
+        const bool ok = i8_ ? kernels::cpu::i8_pack_rows(*pool_, (int) k, (int) n, kCpuI8Block,
+                                                         kernels::cpu::i8_gemm_weight_levels(isa_), row, w.q8)
+                            : kernels::cpu::bf16_pack_rows(*pool_, (int) k, (int) n, row, w.b16);
+        if (!ok) throw std::runtime_error("vision: cannot pack linear weight");
+        weight_bytes_ += w.b16.bytes() + w.q8.bytes();
+        if (b_f32 != nullptr) w.b = upload_f32(b_f32, n);
+        return w;
+    }
+    weight_bytes_ += (uint64_t) (n * k) * 2;
+    if (!dry_) {
+        std::vector<uint16_t> h((size_t) (n * k));
+        for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(w_f32[i]);
+        uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
+        put(d, h.data(), h.size() * 2);
+        w.w = d;
+    }
+    if (b_f32 != nullptr) w.b = upload_f32(b_f32, n);
+    return w;
+}
+
+Vision::W Vision::linear_concat3(const std::string& a, const std::string& b, const std::string& c) {
+    const std::string names[3] = {a, b, c};
+    int64_t k = 0, total_n = 0;
+    bool has_bias = false;
+    const TensorInfo* ts[3]{};
+    const TensorInfo* bs[3]{};
+    for (int i = 0; i < 3; ++i) {
+        ts[i] = image::find_checked(*g_, names[i] + ".weight");
+        if (ts[i] == nullptr || ts[i]->shape.size() != 2 || !weight_type_ok((int) ts[i]->type))
+            throw std::runtime_error("vision: no " + names[i]);
+        if (i == 0) k = (int64_t) ts[i]->shape[0];
+        else if ((int64_t) ts[i]->shape[0] != k) throw std::runtime_error("vision: QKV width mismatch");
+        total_n += (int64_t) ts[i]->shape[1];
+        bs[i] = image::find_checked(*g_, names[i] + ".bias");
+        if (bs[i] != nullptr) {
+            if ((int) bs[i]->type != kTypeF32 || (int64_t) bs[i]->elements() != (int64_t) ts[i]->shape[1])
+                throw std::runtime_error("vision: " + names[i] + ".bias mismatch");
+            has_bias = true;
+        }
+    }
+    std::vector<float> wf((size_t) (total_n * k));
+    std::vector<float> bf(has_bias ? (size_t) total_n : 0, 0.f);
+    int64_t row_off = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t ni = (int64_t) ts[i]->shape[1];
+        const void* data = g_->tensor_data(*ts[i]);
+        const int type = (int) ts[i]->type;
+        for (int64_t e = 0; e < ni * k; ++e) wf[(size_t) (row_off * k + e)] = weight_at(data, type, (size_t) e);
+        if (bs[i] != nullptr) std::memcpy(bf.data() + row_off, g_->tensor_data(*bs[i]), (size_t) ni * 4);
+        row_off += ni;
+    }
+    return linear_from_f32(total_n, k, wf.data(), has_bias ? bf.data() : nullptr);
+}
+
 Vision::Norm Vision::norm(const std::string& name) {
     Norm n;
     for (const char* part : {".weight", ".bias"}) {
@@ -171,10 +317,206 @@ bool Vision::open_cpu(const std::string& path, int threads, std::string& err) {
     return read(path, err);
 }
 
+// Reads an Inkling-2-Mini .strata vision shard (Section 0 JSON manifest + Section 1 BF16/F16/F32 weights) into the
+// same Vision structs used for GGUF mmproj files.
+bool Vision::read_strata(const std::string& path, std::string& err) {
+    try {
+        artifact::StrataFileReader rd;
+        if (!rd.open(path, err)) return false;
+        if (!rd.is_vision_shard()) {
+            err = "vision: " + path + " is not a vision shard";
+            return false;
+        }
+        int64_t layers = 23;
+        C_ = 1024;
+        heads_ = 16;
+        ffn_ = 4096;
+        patch_ = 20;
+        merge_ = 2;
+        out_dim_ = 2304;
+        grid_ = 32;
+        eps_ = 1e-5f;
+        std::unordered_map<std::string, StrataVitTensor> tensors;
+        JsonCursor jc{rd.manifest_json()};
+        if (!jc.eat('{')) throw std::runtime_error("vision: invalid shard manifest JSON");
+        if (!jc.eat('}')) {
+            do {
+                const std::string key = jc.str();
+                jc.eat(':');
+                if (key == "vision_config" && jc.eat('{')) {
+                    if (!jc.eat('}')) {
+                        do {
+                            const std::string ck = jc.str();
+                            jc.eat(':');
+                            if (ck == "hidden_size") C_ = (int64_t) jc.num();
+                            else if (ck == "num_hidden_layers") layers = (int64_t) jc.num();
+                            else if (ck == "num_attention_heads") heads_ = (int64_t) jc.num();
+                            else if (ck == "native_patch_size" || ck == "patch_size") patch_ = (int64_t) jc.num();
+                            else if (ck == "adapter_merge_size" || ck == "spatial_merge_size") merge_ = (int64_t) jc.num();
+                            else if (ck == "posemb_grid_size") grid_ = (int64_t) jc.num();
+                            else if (ck == "text_hidden_size") out_dim_ = (int64_t) jc.num();
+                            else if (ck == "layer_norm_eps") eps_ = (float) jc.num();
+                            else if (ck == "mlp_ratio") ffn_ = (int64_t) std::llround((double) C_ * jc.num());
+                            else jc.skip();
+                        } while (jc.eat(','));
+                        jc.eat('}');
+                    }
+                } else if (key == "tensors" && jc.eat('[')) {
+                    if (!jc.eat(']')) {
+                        do {
+                            if (!jc.eat('{')) throw std::runtime_error("vision: bad tensor entry");
+                            std::string tname;
+                            StrataVitTensor vt;
+                            if (!jc.eat('}')) {
+                                do {
+                                    const std::string tk = jc.str();
+                                    jc.eat(':');
+                                    if (tk == "name") tname = jc.str();
+                                    else if (tk == "dtype") {
+                                        const std::string dt = jc.str();
+                                        if (dt == "bf16" || dt == "BF16") vt.type = kTypeBF16;
+                                        else if (dt == "f16" || dt == "F16" || dt == "fp16") vt.type = kTypeF16;
+                                        else if (dt == "f32" || dt == "F32" || dt == "fp32") vt.type = kTypeF32;
+                                        else throw std::runtime_error("vision: unsupported shard dtype " + dt);
+                                    } else if (tk == "shape" && jc.eat('[')) {
+                                        if (!jc.eat(']')) {
+                                            do { vt.shape.push_back((int64_t) jc.num()); } while (jc.eat(','));
+                                            jc.eat(']');
+                                        }
+                                    } else if (tk == "offset") vt.off = (uint64_t) jc.num();
+                                    else if (tk == "bytes") vt.bytes = (uint64_t) jc.num();
+                                    else jc.skip();
+                                } while (jc.eat(','));
+                                jc.eat('}');
+                            }
+                            if (!tname.empty()) tensors[tname] = std::move(vt);
+                        } while (jc.eat(','));
+                        jc.eat(']');
+                    }
+                } else {
+                    jc.skip();
+                }
+            } while (jc.eat(','));
+            jc.eat('}');
+        }
+        if (C_ <= 0 || heads_ <= 0 || patch_ <= 0) throw std::runtime_error("vision: bad shape in " + path);
+        hd_ = C_ / heads_;
+        if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+        has_cls_ = true;
+        neox_rope_ = false;
+        gelu_erf_mlp_ = true;
+        align_corners_ = false;
+
+        std::vector<uint8_t> s1;
+        if (!rd.read_section(1, s1, err)) return false;
+        auto get_f32 = [&](const std::string& name) -> std::vector<float> {
+            const auto it = tensors.find(name);
+            if (it == tensors.end()) throw std::runtime_error("vision: missing shard tensor " + name);
+            const StrataVitTensor& vt = it->second;
+            size_t n = 1;
+            for (int64_t d : vt.shape) n *= (size_t) d;
+            if (vt.off + vt.bytes > s1.size()) throw std::runtime_error("vision: shard tensor out of range: " + name);
+            std::vector<float> out(n);
+            const void* src = s1.data() + vt.off;
+            for (size_t i = 0; i < n; ++i) out[i] = weight_at(src, vt.type, i);
+            return out;
+        };
+        auto s_norm = [&](const std::string& pfx) -> Norm {
+            const std::vector<float> w = get_f32(pfx + ".weight");
+            const std::vector<float> b = get_f32(pfx + ".bias");
+            return {upload_f32(w.data(), (int64_t) w.size()), upload_f32(b.data(), (int64_t) b.size())};
+        };
+        auto s_lin = [&](const std::string& pfx, bool has_b) -> W {
+            const auto it = tensors.find(pfx + ".weight");
+            if (it == tensors.end() || it->second.shape.size() != 2)
+                throw std::runtime_error("vision: bad shard linear " + pfx);
+            const int64_t n = it->second.shape[0], k = it->second.shape[1];
+            const std::vector<float> w = get_f32(pfx + ".weight");
+            std::vector<float> b;
+            if (has_b) b = get_f32(pfx + ".bias");
+            return linear_from_f32(n, k, w.data(), has_b ? b.data() : nullptr);
+        };
+
+        // Patch embedding in .strata is HWC [C, patch, patch, 3]; transpose to CHW [C, 3, patch, patch] for layout()
+        const int64_t pk = 3 * patch_ * patch_;
+        const std::vector<float> pw_hwc = get_f32("model.visual.backbone.embeddings.patch_embedding.weight");
+        if ((int64_t) pw_hwc.size() != C_ * pk) throw std::runtime_error("vision: patch_embedding size mismatch");
+        std::vector<float> pw_chw((size_t) (C_ * pk));
+        for (int64_t oc = 0; oc < C_; ++oc)
+            for (int64_t ky = 0; ky < patch_; ++ky)
+                for (int64_t kx = 0; kx < patch_; ++kx)
+                    for (int64_t c = 0; c < 3; ++c)
+                        pw_chw[(size_t) (oc * pk + (c * patch_ + ky) * patch_ + kx)] =
+                            pw_hwc[(size_t) (oc * pk + (ky * patch_ + kx) * 3 + c)];
+        if (pool_) {
+            patch16_ = linear_from_f32(C_, pk, pw_chw.data(), nullptr);
+        } else {
+            weight_bytes_ += (uint64_t) (C_ * pk) * 2;
+            if (!dry_) {
+                std::vector<uint16_t> h((size_t) (C_ * pk));
+                for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw_chw[i]);
+                uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
+                put(d, h.data(), h.size() * 2);
+                patch_w_ = d;
+            }
+        }
+        const std::vector<float> ce = get_f32("model.visual.backbone.embeddings.class_embedding");
+        const std::vector<float> cp = get_f32("model.visual.backbone.embeddings.cls_position_embedding");
+        cls_emb_.resize((size_t) C_);
+        for (int64_t i = 0; i < C_; ++i) cls_emb_[(size_t) i] = ce[(size_t) i] + cp[(size_t) i];
+        pos_ = get_f32("model.visual.backbone.embeddings.position_embedding");
+        if ((int64_t) pos_.size() < grid_ * grid_ * C_) throw std::runtime_error("vision: position_embedding short");
+        pre_ln_ = s_norm("model.visual.backbone.ln_pre");
+
+        for (int64_t i = 0; i < layers; ++i) {
+            const std::string p = "model.visual.backbone.layers." + std::to_string(i);
+            Layer l;
+            l.ln1 = s_norm(p + ".ln_1");
+            l.ln2 = s_norm(p + ".ln_2");
+            const std::vector<float> qw = get_f32(p + ".self_attn.q_proj.weight");
+            const std::vector<float> kw = get_f32(p + ".self_attn.k_proj.weight");
+            const std::vector<float> vw = get_f32(p + ".self_attn.v_proj.weight");
+            const std::vector<float> qb = get_f32(p + ".self_attn.q_proj.bias");
+            const std::vector<float> kb = get_f32(p + ".self_attn.k_proj.bias");
+            const std::vector<float> vb = get_f32(p + ".self_attn.v_proj.bias");
+            std::vector<float> qkvw((size_t) (3 * C_ * C_));
+            std::memcpy(qkvw.data(), qw.data(), qw.size() * 4);
+            std::memcpy(qkvw.data() + C_ * C_, kw.data(), kw.size() * 4);
+            std::memcpy(qkvw.data() + 2 * C_ * C_, vw.data(), vw.size() * 4);
+            std::vector<float> qkvb((size_t) (3 * C_));
+            std::memcpy(qkvb.data(), qb.data(), qb.size() * 4);
+            std::memcpy(qkvb.data() + C_, kb.data(), kb.size() * 4);
+            std::memcpy(qkvb.data() + 2 * C_, vb.data(), vb.size() * 4);
+            l.qkv = linear_from_f32(3 * C_, C_, qkvw.data(), qkvb.data());
+            l.o = s_lin(p + ".self_attn.out_proj", true);
+            l.up = s_lin(p + ".mlp.c_fc", true);
+            l.down = s_lin(p + ".mlp.c_proj", true);
+            const std::vector<float> g1 = get_f32(p + ".ls_1.gamma");
+            const std::vector<float> g2 = get_f32(p + ".ls_2.gamma");
+            l.ls1 = upload_f32(g1.data(), C_);
+            l.ls2 = upload_f32(g2.data(), C_);
+            layers_.push_back(l);
+        }
+        final_ = {Norm{}, s_lin("model.visual.proj_in", false), s_lin("model.visual.proj_out", false)};
+        if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 // The file's shape and weights, each placed where the encoder runs (open: the GPU, open_cpu: the host, int8)
 bool Vision::read(const std::string& path, std::string& err) {
+    if (is_strata_file(path)) return read_strata(path, err);
     try {
         g_ = std::make_unique<GgufFile>(path);
+        const MetaValue* pt = g_->get("clip.vision.projector_type");
+        const bool inkling2 = pt != nullptr && pt->type == MetaType::STRING && pt->s == "inkling2v";
+        has_cls_ = inkling2;
+        neox_rope_ = !inkling2;
+        gelu_erf_mlp_ = inkling2;
+        align_corners_ = !inkling2;
         auto num = [&](const std::string& key, double def) {
             const MetaValue* v = g_->get(key);
             return v ? v->num() : def;
@@ -195,13 +537,13 @@ bool Vision::read(const std::string& path, std::string& err) {
         const TensorInfo* p1 = image::find_checked(*g_, "v.patch_embd.weight.1");
         const TensorInfo* pb = image::find_checked(*g_, "v.patch_embd.bias");
         const int ptype = p0 != nullptr ? (int) p0->type : -1;
-        if (p0 == nullptr || pb == nullptr ||
+        if (p0 == nullptr || (!inkling2 && pb == nullptr) ||
             (ptype != kTypeF16 && ptype != kTypeF32 && ptype != kTypeBF16))
             throw std::runtime_error("vision: no patch embedding (F16, F32 or BF16)");
         const int64_t pk = 3 * patch_ * patch_;
         // #29: the reads below take their lengths from the header, so the tensors must be that long
         if ((int64_t) p0->elements() != C_ * pk || (p1 != nullptr && (p1->type != p0->type || p1->elements() != p0->elements()))
-            || (int) pb->type != kTypeF32 || (int64_t) pb->elements() != C_)
+            || (pb != nullptr && ((int) pb->type != kTypeF32 || (int64_t) pb->elements() != C_)))
             throw std::runtime_error("vision: the patch embedding does not match the header");
         auto patch_at = [&, ptype, a = g_->tensor_data(*p0), b = p1 != nullptr ? g_->tensor_data(*p1) : nullptr](size_t i) {
             return weight_at(a, ptype, i) + (b != nullptr ? weight_at(b, ptype, i) : 0.f);
@@ -217,10 +559,10 @@ bool Vision::read(const std::string& path, std::string& err) {
                 throw std::runtime_error("vision: cannot pack the patch embedding");
             patch16_.n = C_;
             patch16_.k = pk;
-            patch16_.b = reinterpret_cast<const float*>(g_->tensor_data(*pb));
-            weight_bytes_ += patch16_.b16.bytes() + patch16_.q8.bytes() + (uint64_t) C_ * 4;
+            patch16_.b = pb != nullptr ? reinterpret_cast<const float*>(g_->tensor_data(*pb)) : nullptr;
+            weight_bytes_ += patch16_.b16.bytes() + patch16_.q8.bytes() + (pb != nullptr ? (uint64_t) C_ * 4 : 0);
         } else {
-            weight_bytes_ += (uint64_t) (C_ * pk) * 2 + (uint64_t) C_ * 4;
+            weight_bytes_ += (uint64_t) (C_ * pk) * 2 + (pb != nullptr ? (uint64_t) C_ * 4 : 0);
         }
         if (!dry_ && !pool_) {
             std::vector<uint16_t> h((size_t) (C_ * pk));
@@ -228,9 +570,23 @@ bool Vision::read(const std::string& path, std::string& err) {
             uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
             put(d, h.data(), h.size() * 2);
             patch_w_ = d;
-            float* db = image::alloc<float>(allocs_, C_, "vision");
-            put(db, g_->tensor_data(*pb), (size_t) C_ * 4);
-            patch_b_ = db;
+            if (pb != nullptr) {
+                float* db = image::alloc<float>(allocs_, C_, "vision");
+                put(db, g_->tensor_data(*pb), (size_t) C_ * 4);
+                patch_b_ = db;
+            }
+        }
+        if (has_cls_) {
+            const TensorInfo* ce = image::find_checked(*g_, "v.class_embd");
+            const TensorInfo* cp = image::find_checked(*g_, "v.class_position_embd.weight");
+            if (ce == nullptr || cp == nullptr || (int) ce->type != kTypeF32 || (int) cp->type != kTypeF32 ||
+                (int64_t) ce->elements() != C_ || (int64_t) cp->elements() != C_)
+                throw std::runtime_error("vision: missing or invalid class_embd / class_position_embd");
+            const auto* a = reinterpret_cast<const float*>(g_->tensor_data(*ce));
+            const auto* b = reinterpret_cast<const float*>(g_->tensor_data(*cp));
+            cls_emb_.resize((size_t) C_);
+            for (int64_t i = 0; i < C_; ++i) cls_emb_[(size_t) i] = a[i] + b[i];
+            pre_ln_ = norm("v.pre_ln");
         }
         const TensorInfo* pe = image::find_checked(*g_, "v.position_embd.weight");
         if (pe == nullptr || (int) pe->type != kTypeF32 || pe->shape.size() < 2)
@@ -245,10 +601,23 @@ bool Vision::read(const std::string& path, std::string& err) {
             Layer l;
             l.ln1 = norm(p + "ln1");
             l.ln2 = norm(p + "ln2");
-            l.qkv = linear(p + "attn_qkv");
+            if (image::find_checked(*g_, p + "attn_qkv.weight") != nullptr)
+                l.qkv = linear(p + "attn_qkv");
+            else
+                l.qkv = linear_concat3(p + "attn_q", p + "attn_k", p + "attn_v");
             l.o = linear(p + "attn_out");
             l.up = linear(p + "ffn_up");
             l.down = linear(p + "ffn_down");
+            if (const TensorInfo* g1 = image::find_checked(*g_, p + "ls1.weight"); g1 != nullptr) {
+                if ((int) g1->type != kTypeF32 || (int64_t) g1->elements() != C_)
+                    throw std::runtime_error("vision: bad " + p + "ls1.weight");
+                l.ls1 = upload_f32(reinterpret_cast<const float*>(g_->tensor_data(*g1)), C_);
+            }
+            if (const TensorInfo* g2 = image::find_checked(*g_, p + "ls2.weight"); g2 != nullptr) {
+                if ((int) g2->type != kTypeF32 || (int64_t) g2->elements() != C_)
+                    throw std::runtime_error("vision: bad " + p + "ls2.weight");
+                l.ls2 = upload_f32(reinterpret_cast<const float*>(g_->tensor_data(*g2)), C_);
+            }
             const std::string ds = "v.deepstack." + std::to_string(i) + ".";
             if (image::find_checked(*g_, ds + "fc1.weight") != nullptr) {
                 l.deepstack = (int) deepstack_.size();
@@ -256,7 +625,10 @@ bool Vision::read(const std::string& path, std::string& err) {
             }
             layers_.push_back(l);
         }
-        final_ = {norm("v.post_ln"), linear("mm.0"), linear("mm.2")};
+        if (inkling2)
+            final_ = {Norm{}, linear("mm.1"), linear("mm.2")};
+        else
+            final_ = {norm("v.post_ln"), linear("mm.0"), linear("mm.2")};
         if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
         return true;
     } catch (const std::exception& e) {
@@ -305,7 +677,8 @@ void Vision::product(const uint16_t* x16, const W& w, float* y, int64_t T) {
 void Vision::merger(const Merger& m, const float* x, int64_t rows, int64_t in_dim, bool norm_merged,
                       std::vector<float>& out) {
     const int64_t mm = merge_ * merge_;
-    if (norm_merged) image::qi_layer_norm16(x, m.norm.w, m.norm.b, rows, in_dim * mm, eps_, h16_, s_);
+    if (m.norm.w == nullptr) image::qi_f32_to_f16(x, rows * in_dim * mm, h16_, s_);
+    else if (norm_merged) image::qi_layer_norm16(x, m.norm.w, m.norm.b, rows, in_dim * mm, eps_, h16_, s_);
     else image::qi_layer_norm16(x, m.norm.w, m.norm.b, rows * mm, in_dim, eps_, h16_, s_);
     product(h16_, m.fc1, big_, rows);
     image::qi_gelu_erf16(big_, rows * m.fc1.n, h16_, s_);
@@ -316,7 +689,7 @@ void Vision::merger(const Merger& m, const float* x, int64_t rows, int64_t in_di
         throw std::runtime_error(std::string("vision: copy: ") + gpu::last_error());
 }
 
-// The patches [T][3 * patch * patch], their rows and columns [T][2] and their position embeddings [T][C], in the
+// The patches [T][3 * patch * patch], their rows and columns [S][2] and their position embeddings [T][C], in the
 // merge's order: what the GPU and the CPU start from
 void Vision::layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches,
                     std::vector<int32_t>& yx, std::vector<float>& pos) const {
@@ -324,11 +697,21 @@ void Vision::layout(const float* rgb, int64_t width, int64_t height, std::vector
     if (width % unit != 0 || height % unit != 0 || width <= 0 || height <= 0)
         throw std::invalid_argument("vision: the sides must be multiples of " + std::to_string(unit));
     const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, pk = 3 * patch_ * patch_;
+    const int64_t S = has_cls_ ? T + 1 : T;
     patches.resize((size_t) (T * pk));
-    yx.resize((size_t) (2 * T));
+    yx.resize((size_t) (2 * S));
     pos.resize((size_t) (T * C_));
-    auto coord = [&](int64_t i, int64_t n, int64_t& lo, int64_t& hi, float& f) {   // bilinear, corners aligned
-        const double g = n > 1 ? (double) i * (double) (grid_ - 1) / (double) (n - 1) : 0.0;
+    if (has_cls_) {
+        yx[0] = 0;
+        yx[1] = 0;
+    }
+    auto coord = [&](int64_t i, int64_t n, int64_t& lo, int64_t& hi, float& f) {
+        double g = 0.0;
+        if (align_corners_) {
+            g = n > 1 ? (double) i * (double) (grid_ - 1) / (double) (n - 1) : 0.0;
+        } else {
+            g = std::clamp(((double) i + 0.5) * (double) grid_ / (double) n - 0.5, 0.0, (double) (grid_ - 1));
+        }
         lo = (int64_t) std::floor(g);
         hi = std::min(lo + 1, grid_ - 1);
         f = (float) (g - (double) lo);
@@ -345,8 +728,14 @@ void Vision::layout(const float* rgb, int64_t width, int64_t height, std::vector
                             for (int64_t kx = 0; kx < patch_; ++kx)
                                 row[(c * patch_ + ky) * patch_ + kx] =
                                     rgb[(c * height + py * patch_ + ky) * width + px * patch_ + kx];
-                    yx[(size_t) (2 * t)] = (int32_t) py;
-                    yx[(size_t) (2 * t + 1)] = (int32_t) px;
+                    if (has_cls_) {
+                        // Axial 2D RoPE with CLS at 0: 1-indexed (w, h)
+                        yx[(size_t) (2 * (t + 1))] = (int32_t) (px + 1);
+                        yx[(size_t) (2 * (t + 1) + 1)] = (int32_t) (py + 1);
+                    } else {
+                        yx[(size_t) (2 * t)] = (int32_t) py;
+                        yx[(size_t) (2 * t + 1)] = (int32_t) px;
+                    }
                     int64_t y0, y1, x0, x1;
                     float fy, fx;
                     coord(py, ph, y0, y1, fy);
@@ -368,15 +757,19 @@ VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
     std::vector<float> pos;
     layout(rgb, width, height, pf, yx, pos);
     const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, pk = 3 * patch_ * patch_;
-    grow(T);
+    const int64_t S = has_cls_ ? T + 1 : T;
+    grow(S);
     std::vector<uint16_t> patches(pf.size());
     for (size_t i = 0; i < pf.size(); ++i) patches[i] = kernels::f16_from_f32(pf[i]);
     put(h16_, patches.data(), patches.size() * 2);
     put(yx_, yx.data(), yx.size() * 4);
     put(y_, pos.data(), pos.size() * 4);
-    gemm_.f16(h16_, patch_w_, x_, T, C_, pk);
-    image::qi_bias_add(x_, patch_b_, T, C_, s_);
-    image::qi_axpy(x_, y_, 1.f, T * C_, s_);
+    float* x_patches = has_cls_ ? x_ + C_ : x_;
+    gemm_.f16(h16_, patch_w_, x_patches, T, C_, pk);
+    if (patch_b_ != nullptr) image::qi_bias_add(x_patches, patch_b_, T, C_, s_);
+    image::qi_axpy(x_patches, y_, 1.f, T * C_, s_);
+    if (has_cls_) put(x_, cls_emb_.data(), (size_t) C_ * 4);
+    if (pre_ln_.w != nullptr) image::qi_layer_norm_f32(x_, pre_ln_.w, pre_ln_.b, S, C_, eps_, x_, s_);
     VisionOut out;
     out.dim = out_dim_;
     out.rows = T / (merge_ * merge_);
@@ -385,22 +778,25 @@ VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
     out.deepstack.resize(deepstack_.size());
     const float q_scale = std::sqrt(128.f / (float) hd_);   // the attention divides by sqrt(128), the head is hd_
     for (const Layer& l : layers_) {
-        image::qi_layer_norm16(x_, l.ln1.w, l.ln1.b, T, C_, eps_, h16_, s_);
-        product(h16_, l.qkv, y_, T);
-        image::qi_vit_qkv_rope16(y_, yx_, T, heads_, hd_, 10000.f, q_scale, q16_, k16_, v16_, s_);
-        image::qi_attention(q16_, k16_, v16_, T, heads_, 128, 0, a16_, s_, nullptr, 0, true);
-        image::qi_unpad_heads16(a16_, T, heads_, hd_, o16_, s_);
-        product(o16_, l.o, y_, T);
-        image::qi_axpy(x_, y_, 1.f, T * C_, s_);
-        image::qi_layer_norm16(x_, l.ln2.w, l.ln2.b, T, C_, eps_, h16_, s_);
-        product(h16_, l.up, y_, T);
-        image::qi_gelu16(y_, T * ffn_, h16_, s_);
-        product(h16_, l.down, y_, T);
-        image::qi_axpy(x_, y_, 1.f, T * C_, s_);
+        image::qi_layer_norm16(x_, l.ln1.w, l.ln1.b, S, C_, eps_, h16_, s_);
+        product(h16_, l.qkv, y_, S);
+        image::qi_vit_qkv_rope16(y_, yx_, S, heads_, hd_, 10000.f, q_scale, q16_, k16_, v16_, s_, neox_rope_);
+        image::qi_attention(q16_, k16_, v16_, S, heads_, 128, 0, a16_, s_, nullptr, 0, true);
+        image::qi_unpad_heads16(a16_, S, heads_, hd_, o16_, s_);
+        product(o16_, l.o, y_, S);
+        if (l.ls1 != nullptr) image::qi_axpy_scale(x_, y_, l.ls1, S, C_, s_);
+        else image::qi_axpy(x_, y_, 1.f, S * C_, s_);
+        image::qi_layer_norm16(x_, l.ln2.w, l.ln2.b, S, C_, eps_, h16_, s_);
+        product(h16_, l.up, y_, S);
+        if (gelu_erf_mlp_) image::qi_gelu_erf16(y_, S * ffn_, h16_, s_);
+        else image::qi_gelu16(y_, S * ffn_, h16_, s_);
+        product(h16_, l.down, y_, S);
+        if (l.ls2 != nullptr) image::qi_axpy_scale(x_, y_, l.ls2, S, C_, s_);
+        else image::qi_axpy(x_, y_, 1.f, S * C_, s_);
         if (l.deepstack >= 0)
-            merger(deepstack_[(size_t) l.deepstack], x_, out.rows, C_, true, out.deepstack[(size_t) l.deepstack]);
+            merger(deepstack_[(size_t) l.deepstack], x_patches, out.rows, C_, true, out.deepstack[(size_t) l.deepstack]);
     }
-    merger(final_, x_, out.rows, C_, false, out.main);
+    merger(final_, x_patches, out.rows, C_, false, out.main);
     return out;
 }
 
@@ -418,10 +814,14 @@ void Vision::merger_cpu(const Merger& m, const float* x, int64_t rows, int64_t i
                         std::vector<float>& out) {
     namespace kc = kernels::cpu;
     const int64_t mm = merge_ * merge_;
-    if (norm_merged) kc::vision_layer_norm(*pool_, x, rows, in_dim * mm, m.norm.w, m.norm.b, eps_, ch_.data());
-    else kc::vision_layer_norm(*pool_, x, rows * mm, in_dim, m.norm.w, m.norm.b, eps_, ch_.data());
+    const float* in = x;
+    if (m.norm.w != nullptr) {
+        if (norm_merged) kc::vision_layer_norm(*pool_, x, rows, in_dim * mm, m.norm.w, m.norm.b, eps_, ch_.data());
+        else kc::vision_layer_norm(*pool_, x, rows * mm, in_dim, m.norm.w, m.norm.b, eps_, ch_.data());
+        in = ch_.data();
+    }
     cbig_.resize((size_t) (rows * std::max(m.fc1.n, ffn_)));
-    product_cpu(ch_.data(), m.fc1, cbig_.data(), rows);
+    product_cpu(in, m.fc1, cbig_.data(), rows);
     kc::vision_gelu_erf(*pool_, cbig_.data(), rows * m.fc1.n);
     out.resize((size_t) (rows * m.fc2.n));
     product_cpu(cbig_.data(), m.fc2, out.data(), rows);
@@ -434,14 +834,21 @@ VisionOut Vision::encode_cpu(const float* rgb, int64_t width, int64_t height) {
     std::vector<int32_t> yx;
     layout(rgb, width, height, patches, yx, pos);
     const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw;
-    cx_.resize((size_t) (T * C_));
-    ch_.resize((size_t) (T * std::max(C_, ffn_)));
-    cy_.resize((size_t) (T * std::max(3 * C_, ffn_)));
-    cbig_.resize((size_t) (T * ffn_));
-    product_cpu(patches.data(), patch16_, cx_.data(), T);
-    kc::vision_add(*pool_, cx_.data(), pos.data(), T * C_);
+    const int64_t S = has_cls_ ? T + 1 : T;
+    cx_.resize((size_t) (S * C_));
+    ch_.resize((size_t) (S * std::max(C_, ffn_)));
+    cy_.resize((size_t) (S * std::max(3 * C_, ffn_)));
+    cbig_.resize((size_t) (S * ffn_));
+    float* x_patches = has_cls_ ? cx_.data() + C_ : cx_.data();
+    product_cpu(patches.data(), patch16_, x_patches, T);
+    kc::vision_add(*pool_, x_patches, pos.data(), T * C_);
+    if (has_cls_) std::memcpy(cx_.data(), cls_emb_.data(), (size_t) C_ * 4);
+    if (pre_ln_.w != nullptr) {
+        kc::vision_layer_norm(*pool_, cx_.data(), S, C_, pre_ln_.w, pre_ln_.b, eps_, ch_.data());
+        std::memcpy(cx_.data(), ch_.data(), (size_t) (S * C_) * 4);
+    }
     std::vector<float> cos, sin;
-    kc::vision_rope_table(yx.data(), T, hd_, 10000.f, cos, sin);
+    kc::vision_rope_table(yx.data(), S, hd_, 10000.f, cos, sin);
     VisionOut out;
     out.dim = out_dim_;
     out.rows = T / (merge_ * merge_);
@@ -449,21 +856,24 @@ VisionOut Vision::encode_cpu(const float* rgb, int64_t width, int64_t height) {
     out.grid_w = pw / merge_;
     out.deepstack.resize(deepstack_.size());
     for (const Layer& l : layers_) {
-        kc::vision_layer_norm(*pool_, cx_.data(), T, C_, l.ln1.w, l.ln1.b, eps_, ch_.data());
-        product_cpu(ch_.data(), l.qkv, cy_.data(), T);
-        attn_.run(*pool_, cy_.data(), T, heads_, hd_, cos, sin, ch_.data(), i8_ ? &isa_ : nullptr);
-        product_cpu(ch_.data(), l.o, cy_.data(), T);
-        kc::vision_add(*pool_, cx_.data(), cy_.data(), T * C_);
-        kc::vision_layer_norm(*pool_, cx_.data(), T, C_, l.ln2.w, l.ln2.b, eps_, ch_.data());
-        product_cpu(ch_.data(), l.up, cbig_.data(), T);
-        kc::vision_gelu_tanh(*pool_, cbig_.data(), T * ffn_);
-        product_cpu(cbig_.data(), l.down, cy_.data(), T);
-        kc::vision_add(*pool_, cx_.data(), cy_.data(), T * C_);
+        kc::vision_layer_norm(*pool_, cx_.data(), S, C_, l.ln1.w, l.ln1.b, eps_, ch_.data());
+        product_cpu(ch_.data(), l.qkv, cy_.data(), S);
+        attn_.run(*pool_, cy_.data(), S, heads_, hd_, cos, sin, ch_.data(), i8_ ? &isa_ : nullptr, neox_rope_);
+        product_cpu(ch_.data(), l.o, cy_.data(), S);
+        if (l.ls1 != nullptr) kc::vision_add_scale(*pool_, cx_.data(), cy_.data(), l.ls1, S, C_);
+        else kc::vision_add(*pool_, cx_.data(), cy_.data(), S * C_);
+        kc::vision_layer_norm(*pool_, cx_.data(), S, C_, l.ln2.w, l.ln2.b, eps_, ch_.data());
+        product_cpu(ch_.data(), l.up, cbig_.data(), S);
+        if (gelu_erf_mlp_) kc::vision_gelu_erf(*pool_, cbig_.data(), S * ffn_);
+        else kc::vision_gelu_tanh(*pool_, cbig_.data(), S * ffn_);
+        product_cpu(cbig_.data(), l.down, cy_.data(), S);
+        if (l.ls2 != nullptr) kc::vision_add_scale(*pool_, cx_.data(), cy_.data(), l.ls2, S, C_);
+        else kc::vision_add(*pool_, cx_.data(), cy_.data(), S * C_);
         if (l.deepstack >= 0)
-            merger_cpu(deepstack_[(size_t) l.deepstack], cx_.data(), out.rows, C_, true,
+            merger_cpu(deepstack_[(size_t) l.deepstack], x_patches, out.rows, C_, true,
                        out.deepstack[(size_t) l.deepstack]);
     }
-    merger_cpu(final_, cx_.data(), out.rows, C_, false, out.main);
+    merger_cpu(final_, x_patches, out.rows, C_, false, out.main);
     return out;
 }
 

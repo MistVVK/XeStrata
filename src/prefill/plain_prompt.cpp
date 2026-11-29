@@ -26,6 +26,7 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -287,6 +288,7 @@ bool PlainModel::prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& expe
 }
 
 bool PlainModel::prompt_warm(std::string& err) {
+    if (loop_) return loop_prompt_warm(err);
     if (cpu_ != nullptr) return true;   // the CPU's products need no warming
     for (auto& st : next_) {   // every GPU's products
         const OnDevice on(st->dev_);
@@ -398,7 +400,16 @@ bool PlainModel::dense_int8_ok(const W& w) const {
 bool PlainModel::prompt_dense_int8(const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy) {
     if (!dense_int8_ok(w)) return false;
     PromptBufs& P = pb_;
-    prefill::mmq::quantize(x, nullptr, P.xq, w.type, w.n_in, ldx, T, cs_);
+    const float* xin = x;
+    int64_t xin_ld = ldx;
+    if (w.hdmd_block > 0) {
+        if (ldx != w.n_in || P.gemm_elems <= 0 || (size_t) T * (size_t) w.n_in * 2 > (size_t) P.gemm_elems) return false;
+        auto* rot = reinterpret_cast<float*>(P.gemm_scratch);
+        k::hadamard_rows(x, rot, T, w.n_in, w.hdmd_block, w.hdmd_signs, cs_);
+        xin = rot;
+        xin_ld = w.n_in;
+    }
+    prefill::mmq::quantize(xin, nullptr, P.xq, w.type, w.n_in, xin_ld, T, cs_);
     prefill::mmq::Product p;
     p.w = w.data; p.type = w.type; p.w_rows = w.n_out; p.w_cols = w.n_in; p.n = 1; p.xq = P.xq;
     p.bounds = P.dense_bounds; p.ids = P.identity; p.total_rows = T; p.max_rows = T;
@@ -571,6 +582,10 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     const int64_t N = spec_.n_embd, E = spec_.n_expert, K = spec_.n_expert_used, FF = spec_.n_ff_exp;
     strata::gpu::Stream cs = cs_;
     PromptGemm& pg = prompt_gemm();
+    if (!pg.identity && P.identity != nullptr) {
+        prefill::mmq::iota(P.identity, std::max<int64_t>(P.T * K, P.T), cs);
+        pg.identity = true;
+    }
     // the routed experts grouped by expert, on the host from this layer's ids (and the normed rows, for the
     // CPU's share)
     if (mapped_tables()) k::copy_i32_from_mapped(P.h_ids, P.ids, T * K, cs);   // a kernel writes them into the pinned buffer
@@ -598,10 +613,14 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         routed += count[(size_t) e] > 0;
         missed += count[(size_t) e] > 0 && res_[(size_t) (ml * E + e)] < 0;
     }
-    const bool use_mmq = P.int8 && (!P.f16 || P.int8_below == INT64_MAX || missed > 0 ||
-                                    T * K < P.int8_below * std::max<int64_t>(routed, 1));
-    if (routes != nullptr) std::copy(P.h_ids, P.h_ids + T * K, routes);
     const auto& f = lay.fmt[(size_t) ml];
+    // SiTU activations have a wider dynamic range than SwiGLU; when FP16 matrix engines are present, run them
+    // through dequant + FP16 GEMM (including tail-scaled NVFP4) instead of Q8_1 MMQ to preserve prefill accuracy.
+    const bool situ_fp16 = (f.act == k::kActSitu && P.f16 && f.gu_type != 42 && f.d_type != 42);
+    const bool use_mmq = !situ_fp16 && P.int8 &&
+                         (f.tail_off != 0 || !P.f16 || P.int8_below == INT64_MAX || missed > 0 ||
+                          T * K < P.int8_below * std::max<int64_t>(routed, 1));
+    if (routes != nullptr) std::copy(P.h_ids, P.h_ids + T * K, routes);
     // the CPU's share of the missed experts (after Project Maya's CPU lane, as the windows split them): of
     // the f experts not in VRAM, pcie_split_m's count over PCIe from the times measured at load, the rest
     // on the CPU pool beside the GPU, those with the fewest rows first; longer experts are split into jobs
@@ -637,9 +656,9 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         const char* v = strata::env_get("PREFILL_FUSED");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    const bool fuse_res = fused_on && !use_mmq && !k::cpu::native_mixed_gu(f) && f.up_off == (size_t) FF * f.gu_row &&
-                          k::has_form(k::MatrixForm::f16_from_blocks) && k::iq_gemm_grouped_ok(f.gu_type, 2 * FF, N) &&
-                          k::iq_gemm_grouped_ok(f.d_type, N, FF);
+    const bool fuse_res = fused_on && !use_mmq && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
+                          f.up_off == (size_t) FF * f.gu_row && k::has_form(k::MatrixForm::f16_from_blocks) &&
+                          k::iq_gemm_grouped_ok(f.gu_type, 2 * FF, N) && k::iq_gemm_grouped_ok(f.d_type, N, FF);
     auto fusable = [&](int64_t e) {
         return fuse_res && count[(size_t) e] <= k::kIqGemmTileRows && res_[(size_t) (ml * E + e)] >= 0;
     };
@@ -674,7 +693,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     int64_t nb = 0;
     for (int32_t e : experts) P.h_bounds[nb++] = start[(size_t) e];
     P.h_bounds[nb] = (int32_t) gpu_rows;
-    if (!tables_up({{P.src, P.h_src, T * K}, {use_mmq ? P.entry : P.slot, use_mmq ? P.h_entry : P.h_slot, T * K},
+    const bool use_slot = !use_mmq || f.tail_off != 0;
+    if (!tables_up({{P.src, P.h_src, T * K}, {use_slot ? P.slot : P.entry, use_slot ? P.h_slot : P.h_entry, T * K},
                     {P.bounds, P.h_bounds, nb + 1}}, cs)) {
         err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
         return false;
@@ -795,18 +815,31 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             pg.mmq.run(gu, cs);
             gu.type = up_type; gu.xq = up_xq2 ? P.xq2 : P.xq; gu.dst = P.gu + FF; gu.woff = f.up_off;
         }
-        // the SwiGLU and the down's int8 rows in the gate/up kernel where it takes them (not gate and up apart)
-        if (k::cpu::native_mixed_gu(f) || !pg.mmq.run_swiglu(gu, P.hq, f.d_type, nr, r0, /*interleaved=*/false, cs)) {
-            pg.mmq.run(gu, cs);
-            prefill::mmq::swiglu(P.gu + (int64_t) r0 * 2 * FF, P.hh + (int64_t) r0 * FF, nr, FF,
-                                 /*interleaved=*/false, cs);
-            prefill::mmq::quantize(P.hh + (int64_t) r0 * FF, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
-        }
         prefill::mmq::Product dn;
         dn.type = f.d_type; dn.w_rows = N; dn.w_cols = FF; dn.n = G; dn.xq = P.hq;
-        dn.bounds = P.rbounds + g0 + gi; dn.ids = P.entry + r0; dn.total_rows = nr; dn.max_rows = mr;
-        dn.dst = P.parts; dn.ld_dst = N; dn.wtab = P.wtab + g0; dn.woff = f.down_off;   // routing order
-        pg.mmq.run(dn, cs);
+        dn.bounds = P.rbounds + g0 + gi; dn.ids = f.tail_off != 0 ? P.identity : (P.entry + r0);
+        dn.total_rows = nr; dn.max_rows = mr;
+        dn.dst = f.tail_off != 0 ? (P.dm + (int64_t) r0 * N) : P.parts;
+        dn.ld_dst = N; dn.wtab = P.wtab + g0; dn.woff = f.down_off;   // routing order (or dm for tail scaling)
+        // the SwiGLU and the down's int8 rows in the gate/up kernel where it takes them (not gate and up apart, nor NVFP4 tails)
+        if (f.tail_off != 0) {
+            pg.mmq.run(gu, cs);
+            const prefill::mmq::TailAt ta = prefill::mmq::tails_of(dn, f.tail_off - f.down_off);
+            prefill::mmq::swiglu_tails(P.gu + (int64_t) r0 * 2 * FF, P.hh + (int64_t) r0 * FF, nr, FF, P.bounds + g0, G,
+                                       ta, cs, f.act, f.situ_beta, f.situ_linear_beta);
+            prefill::mmq::quantize(P.hh + (int64_t) r0 * FF, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
+            pg.mmq.run(dn, cs);
+            prefill::mmq::scale_rows_tails(P.dm + (int64_t) r0 * N, N, N, nr, P.bounds + g0, G, ta, cs);
+        } else {
+            if (k::cpu::native_mixed_gu(f) ||
+                !pg.mmq.run_swiglu(gu, P.hq, f.d_type, nr, r0, /*interleaved=*/false, cs, f.act)) {
+                pg.mmq.run(gu, cs);
+                prefill::mmq::swiglu(P.gu + (int64_t) r0 * 2 * FF, P.hh + (int64_t) r0 * FF, nr, FF,
+                                     /*interleaved=*/false, cs, false, f.act, f.situ_beta, f.situ_linear_beta);
+                prefill::mmq::quantize(P.hh + (int64_t) r0 * FF, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
+            }
+            pg.mmq.run(dn, cs);
+        }
         if (ovl) {
             if (!strata::gpu::event_record(pg.used[h], cs)) {
                 err = std::string("plain prompt: ") + strata::gpu::last_error();
@@ -819,7 +852,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     // the CPU's rows go into parts after the GPU's products are queued (it computes beside them): here on
     // the int8 path, which writes parts itself; after the FP16 path's gather, which writes every routing
     // entry's row of parts (the CPU's from rows of dm no product wrote)
-    if (use_mmq && !cpu_experts.empty() && !prompt_cpu_experts(ml, cpu_experts, count, start, err))
+    if (use_mmq && f.tail_off == 0 && !cpu_experts.empty() && !prompt_cpu_experts(ml, cpu_experts, count, start, err))
         return false;
     st.cpu_n += (int64_t) cpu_experts.size();
     for (int32_t e : cpu_experts) st.cpu_rows += count[(size_t) e];
@@ -827,7 +860,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     // A layer the int8 products could take (their types) has its gate and up rows dequantized interleaved, with down's,
     // in one launch an expert (iq_dequant_expert_f16, Qwen3.8-Flash-Next's layout and launch; three launches an expert
     // before), the SwiGLU reading them so; else gate rows then up rows (the GGUF order)
-    const bool il = P.int8 && !k::cpu::native_mixed_gu(f) && N % 256 == 0;
+    const bool il = P.int8 && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) && N % 256 == 0;
     // the fusable experts, kIqGemmGroup a launch, from their cache slots
     std::vector<const void*> fgu, fd;
     for (size_t j0 = 0; !use_mmq && j0 < nf; j0 += (size_t) k::kIqGemmGroup) {
@@ -846,7 +879,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         const int64_t r0 = P.h_bounds[j0], r1 = P.h_bounds[j1];
         k::iq_gemm_grouped_f16(f.gu_type, P.xs16, fgu.data(), il ? FF : 0, P.gu, 2 * FF, P.bounds + j0, G, maxr, 2 * FF,
                                N, cs);
-        prefill::mmq::swiglu(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, il, cs);
+        prefill::mmq::swiglu(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, il, cs, false, f.act, f.situ_beta,
+                             f.situ_linear_beta);
         kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
         k::iq_gemm_grouped_f16(f.d_type, P.h16, fd.data(), 0, P.dm, N, P.bounds + j0, G, maxr, N, FF, cs);
     }
@@ -870,6 +904,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 if (!copied) { err = "plain prompt: an expert could not be read"; return false; }
                 blob = dst;
             }
+            if (f.tail_off != 0) P.h_wtab[g0 + (size_t) q] = blob;
             uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
             uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
             if (il) {
@@ -891,20 +926,39 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         // the launch for the group's own largest expert (Qwen3.8-Flash-Next's): the layer's largest padded every group
         int64_t maxr = 0;
         for (int q = 0; q < G; ++q) maxr = std::max<int64_t>(maxr, count[(size_t) experts[g0 + (size_t) q]]);
+        if (f.tail_off != 0 &&
+            !tables_up({{static_cast<void*>(P.wtab + g0), static_cast<const void*>(P.h_wtab + g0), 2 * (int64_t) G}},
+                       cs)) {
+            err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
+            return false;
+        }
         if (!prefill::Gemm::f16_groups(P.xs16, P.dq_gu, P.gu_elems, P.gu, hbnd, G, 2 * FF, N, cs))
             k::xmx_gemm_grouped(P.xs16, P.dq_gu, P.gu_elems, P.gu, dbnd, G, maxr, 2 * FF, N, cs);
-        // h = silu(gate) * up, then FP16 for the down product
-        prefill::mmq::swiglu(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, il, cs);
+        // h = silu(gate) * up (or SiTU), then FP16 for the down product
+        prefill::mmq::TailAt ta{};
+        if (f.tail_off != 0) {
+            prefill::mmq::Product dn{};
+            dn.type = f.d_type; dn.w_rows = N; dn.w_cols = FF; dn.wtab = P.wtab + g0; dn.woff = f.down_off;
+            ta = prefill::mmq::tails_of(dn, f.tail_off - f.down_off);
+            prefill::mmq::swiglu_tails(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, P.bounds + g0, G, ta, cs,
+                                       f.act, f.situ_beta, f.situ_linear_beta);
+        } else {
+            prefill::mmq::swiglu(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, il, cs, false, f.act, f.situ_beta,
+                                 f.situ_linear_beta);
+        }
         kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
         if (!prefill::Gemm::f16_groups(P.h16, P.dq_d, P.d_elems, P.dm, hbnd, G, N, FF, cs))
             k::xmx_gemm_grouped(P.h16, P.dq_d, P.d_elems, P.dm, dbnd, G, maxr, N, FF, cs);
+        if (f.tail_off != 0) {
+            prefill::mmq::scale_rows_tails(P.dm + r0 * N, N, N, r1 - r0, P.bounds + g0, G, ta, cs);
+        }
     }
     mark(2);
     // routing entry i's output into row i, then the weighted sum (and the gated shared expert)
-    if (!use_mmq)
+    if (!use_mmq || f.tail_off != 0)
         k::gather_rows(reinterpret_cast<const uint8_t*>(P.dm), N * 4, P.slot, T * K,
                        reinterpret_cast<uint8_t*>(P.parts), cs);
-    if (!use_mmq && !cpu_experts.empty() && !prompt_cpu_experts(ml, cpu_experts, count, start, err))
+    if ((!use_mmq || f.tail_off != 0) && !cpu_experts.empty() && !prompt_cpu_experts(ml, cpu_experts, count, start, err))
         return false;
     return true;
 }
@@ -941,6 +995,7 @@ bool PlainModel::prompt_routed_tuned(int64_t ml, int64_t T, bool cpu_share, int3
 }
 
 bool PlainModel::prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err) {
+    if (loop_) return loop_prompt(tokens, n, pos, out, logits, err);
     if (cpu_ != nullptr) return cpu_run(tokens, n, pos, 1, out, logits, err);
     // upstream 711a7e937: the stall report asks this stream (the one the prompt's waits block on) whether its work is done
     const strata::core::WatchedStream watched("the prompt path's compute stream", cs_, strata::core::current_device());
@@ -1590,7 +1645,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     proj_hn(b.sh_up, P.sh_up);
                     hook(ProductHook::kGate, b.sh_gate, P.x16, P.sh_gate);
                     hook(ProductHook::kUp, b.sh_up, P.x16, P.sh_up);
-                    if (!hooked && b.sh_down.hdmd_block == 0 && T < dense_native_rows_ && dense_int8_ok(b.sh_down)) {
+                    if (!hooked && T < dense_native_rows_ && dense_int8_ok(b.sh_down) &&
+                        (b.sh_down.hdmd_block == 0 ||
+                         (P.gemm_elems > 0 && (size_t) T * (size_t) FS * 2 <= (size_t) P.gemm_elems))) {
                         // the SwiGLU in FP32 rows for the int8 product: the chunk as one row (the kernel is
                         // element-wise, and takes at most 8 rows)
                         k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (FS * T), 1, cs);

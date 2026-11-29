@@ -8,6 +8,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/nvfp4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_dequant_bf16
@@ -34,6 +35,7 @@ inline void put(H16* o, int i, float v) { o[i].v = f16_from_f32(v); }
 inline void put(float* o, int i, float v) { o[i] = v; }
 
 constexpr int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+constexpr int8_t kv_nvfp4_dbl[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 inline void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
@@ -51,6 +53,19 @@ inline void group32(const uint8_t* row_blocks, int gi_in_row, int groups_per_row
             const int e = e0 + j;
             const int q = (b[2 + e / 4] >> ((e % 4) * 2)) & 3;
             put(out, j, (float) (q - 1) * d);
+        }
+    } else if constexpr (TYPE == 40) {                             // NVFP4: 64 per block of 36 B (two 16-elem sub-blocks)
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 36;
+        const int sb0 = (gi_in_row & 1) * 2;
+        for (int k = 0; k < 2; ++k) {
+            const float d = nvfp4::ue4m3_half(b[sb0 + k]);
+            const uint8_t* qs = b + 4 + (size_t) (sb0 + k) * 8;
+            const int out_off = k * 16;
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t q = qs[j];
+                put(out, out_off + j, d * (float) kv_nvfp4_dbl[q & 0x0F]);
+                put(out, out_off + j + 8, d * (float) kv_nvfp4_dbl[q >> 4]);
+            }
         }
     } else if constexpr (TYPE == 142) {                            // PQ2_0: 128 per block of 34 B
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 4) * 34;
@@ -265,6 +280,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case kNativeQ6KRows: block_elems = 512; block_bytes = 420; return true;
     case kNativeQ8Rows: block_elems = 64; block_bytes = 68; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
+    case 40: block_elems = 64; block_bytes = 36; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
     case 142: block_elems = 128; block_bytes = 34; return true;
     case 30: case 1: block_elems = 32; block_bytes = 64; return true;   // BF16 or F16, in 32-value pieces
@@ -298,6 +314,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case kNativeQ8Rows: STRATA_DQ(kNativeQ8Rows);
     case 20: STRATA_DQ(20);
     case 23: STRATA_DQ(23);
+    case 40: STRATA_DQ(40);
     case 42: STRATA_DQ(42);
     case 142: STRATA_DQ(142);
     case 30: STRATA_DQ(30);

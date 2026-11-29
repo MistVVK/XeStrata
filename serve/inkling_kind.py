@@ -15,7 +15,7 @@ import re
 from serve import envvars
 
 ARCH = "inkling2_loop"
-MAX_PARALLEL = 64
+MAX_PARALLEL = 16
 # the engine's options (ink_main.cpp) with a value, and without
 TAKES_VALUE = (
     "--native", "--max-context", "--slots", "--parallel", "--chunk", "--draft", "--draft-beam", "--vision",
@@ -92,7 +92,14 @@ def engine_args(cfg: dict, announce: bool = True) -> list[str]:
         if zero:
             args = _strip_flag(args, "--ram-experts-gb")
     par = cfg.get("parallel")
-    if isinstance(par, int) and not isinstance(par, bool) and 2 <= par <= MAX_PARALLEL and "--slots" not in args:
+    if isinstance(par, int) and not isinstance(par, bool) and par >= 2 and "--slots" not in args:
+        if par > MAX_PARALLEL:
+            if announce:
+                print(
+                    f"[xestrata] parallel={par} capped at {MAX_PARALLEL} for Inkling-2-Mini (VRAM/KV bound)",
+                    flush=True,
+                )
+            par = MAX_PARALLEL
         args += ["--slots", str(par)]
     # Embedded DSpark is kept (user decision): "dspark" | "dflash2" | "on" | "off" (default off unless asked)
     draft_cfg = cfg.get("drafting")

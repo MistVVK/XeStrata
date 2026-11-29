@@ -76,6 +76,7 @@ private:
     struct Layer {
         Norm ln1, ln2;
         W qkv, o, up, down;
+        const float *ls1 = nullptr, *ls2 = nullptr;   // optional LayerScale gammas [C]
         int deepstack = -1;   // the DeepStack merger it feeds, -1 none
     };
     struct Merger {
@@ -83,7 +84,11 @@ private:
         W fc1, fc2;
     };
     bool read(const std::string& path, std::string& err);
+    bool read_strata(const std::string& path, std::string& err);
     W linear(const std::string& name);
+    W linear_concat3(const std::string& a, const std::string& b, const std::string& c);
+    W linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32);
+    const float* upload_f32(const float* src, int64_t count);
     Norm norm(const std::string& name);
     void layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches, std::vector<int32_t>& yx,
                 std::vector<float>& pos) const;
@@ -112,6 +117,13 @@ private:
     uint64_t weight_bytes_ = 0;
     int64_t C_ = 0, heads_ = 0, hd_ = 0, ffn_ = 0, patch_ = 16, merge_ = 2, out_dim_ = 0, grid_ = 0;
     float eps_ = 1e-6f;
+    bool has_cls_ = false;
+    bool neox_rope_ = true;
+    bool gelu_erf_mlp_ = false;
+    bool align_corners_ = true;
+    Norm pre_ln_;
+    std::vector<float> cls_emb_;          // class_embd + class_position_embd [C] when has_cls_
+    std::vector<std::vector<float>> owned_f32_;   // host-owned FP32 weights/biases (CPU / concatenated / .strata)
     const uint16_t* patch_w_ = nullptr;   // FP16 [C][3 * patch * patch], the two temporal kernels summed
     const float* patch_b_ = nullptr;
     std::vector<float> pos_;              // the learned position embeddings [grid * grid][C] (host)
