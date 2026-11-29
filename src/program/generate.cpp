@@ -15379,9 +15379,15 @@ int main(int argc, char** argv) {
                 room = (int) std::min<int64_t>(room, (p / adapt_period + 1) * adapt_period - p);
             T = std::min(T, room);
             // A window size whose graph is not captured yet takes VRAM to capture.  Where too little is free (the
-            // expert cache fills the card, the reserve held the smaller windows' graphs) the largest size that fits
-            // runs instead: the B70 at 262K had 22 MiB left when its 6-token window was captured, and the capture
-            // ran it out of memory.
+            // expert cache fills the card, the reserve held the smaller windows' graphs) first evict larger unused
+            // window graphs (#3702); if T still does not fit, run the largest size that does.
+            if (T > 1 && !ver.window_fits(T)) {
+                int freed = 0;
+                std::string eerr;
+                if (ver.evict_windows_for(T, freed, eerr) && freed > 0)
+                    std::fprintf(stderr, "xestrata verify: low VRAM for the %d-token window: freed %d other window "
+                                         "graph(s)\n", T, freed);
+            }
             while (T > 1 && !ver.window_fits(T)) --T;
             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
             int chain_n = 0, cm = 0;

@@ -172,6 +172,12 @@ public:
     /// Whether a window of T tokens can run without running the card out of memory: its graph is captured already,
     /// or the VRAM free leaves room to capture it (half as much again as the most a capture has taken, and 64 MiB)
     bool window_fits(int T) const;
+    /// Free other single-request window graphs (largest first, keeping `keep_t` and any in-flight size) until
+    /// `window_fits(keep_t)` holds or nothing remains to free (#3702).
+    bool evict_windows_for(int keep_t, int& evicted_count, std::string& err);
+    /// Drop every captured single-request window graph; each size captures again on its next use (#5188).
+    bool drop_window_graphs(int& dropped, std::string& err);
+    void set_no_window_eviction(bool on) { no_window_eviction_ = on; }
     /// The head's raw logits for the first `rows` tokens of the last window (the last stage's head):
     /// `rows` x n_vocab floats into `host`.  For --dump-logits; call after `run`, before the next window.
     bool read_logits(int rows, float* host, std::string& err) const;
@@ -452,6 +458,8 @@ public:
 
 private:
     bool capture(int T, std::string& err);
+    bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    bool no_window_eviction_ = false;
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;

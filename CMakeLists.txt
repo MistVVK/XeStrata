@@ -274,6 +274,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ssd_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(ssd_stream_test PRIVATE strata_warnings Threads::Threads)
   add_test(NAME ssd_stream_test COMMAND ssd_stream_test)
+  # #3702 (upstream): which captured window graph to free first under VRAM pressure; header-only, no GPU
+  add_executable(window_evict_test src/core/window_evict_test.cpp)
+  target_include_directories(window_evict_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(window_evict_test PRIVATE strata_warnings)
+  add_test(NAME window_evict_test COMMAND window_evict_test)
 endif()
 
 add_executable(platform_memory_test src/platform/memory_test.cpp)

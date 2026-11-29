@@ -23,6 +23,7 @@
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/window_evict.hpp"
 #include "strata/core/constraint_upload.hpp"
 
 #include "strata/core/plain_cpu.hpp"
@@ -4998,34 +4999,96 @@ bool PlainModel::record(int T, bool mtp, std::string& err) {
                    (mtp ? msegs_ : qsa_short_ ? ssegs_ : segs_)[(size_t) T], err);
 }
 
+bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::string& err) {
+    evicted = false;
+    const int top = std::min<int>(opt_.max_t, strata::kernels::kWindowMaxT);
+    if (keep_t < 1 || top < 1) return true;
+    bool have[strata::kernels::kWindowMaxT + 1] = {};
+    for (int t = 1; t <= top; ++t) {
+        const size_t i = (size_t) t;
+        if (mtp) {
+            have[t] = (i < mexec_.size() && mexec_[i] != nullptr) || (i < msegs_.size() && !msegs_[i].empty()) ||
+                      (i < mrexec_.size() && mrexec_[i] != nullptr);
+        } else {
+            have[t] = (i < exec_.size() && exec_[i] != nullptr) || (i < segs_.size() && !segs_[i].empty()) ||
+                      (i < sexec_.size() && sexec_[i] != nullptr) || (i < ssegs_.size() && !ssegs_[i].empty()) ||
+                      (i < rexec_.size() && rexec_[i] != nullptr);
+        }
+    }
+    const int victim = strata::core::pick_window_victim(have, top, keep_t, 0);
+    if (victim == 0) return true;
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = "plain model: synchronizing before window graph eviction failed";
+        return false;
+    }
+    const size_t v = (size_t) victim;
+    auto drop = [](std::vector<strata::gpu::Graph*>& vec, size_t idx) {
+        if (idx < vec.size() && vec[idx] != nullptr) {
+            strata::gpu::graph_destroy(vec[idx]);
+            vec[idx] = nullptr;
+        }
+    };
+    auto drop_segs = [](std::vector<std::vector<strata::gpu::Graph*>>& vec, size_t idx) {
+        if (idx < vec.size()) {
+            for (auto* g : vec[idx]) strata::gpu::graph_destroy(g);
+            vec[idx].clear();
+        }
+    };
+    if (mtp) {
+        drop(mexec_, v);
+        drop_segs(msegs_, v);
+        drop(mrexec_, v);
+    } else {
+        drop(exec_, v);
+        drop_segs(segs_, v);
+        drop(sexec_, v);
+        drop_segs(ssegs_, v);
+        drop(rexec_, v);
+    }
+    evicted = true;
+    return true;
+}
+
 bool PlainModel::capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs,
                          std::string& err) {
     if (exec != nullptr || !segs.empty()) return true;
-    if (!strata::gpu::begin_capture(cs_)) {
-        err = std::string("plain model: begin capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    bool ok = false;
-    try {
-        ok = mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err) : record_mtp(T, cs_, err))
-                 : record_window(T, cs_, err, &segs);
-    } catch (const std::exception& e) {
-        err = std::string("plain model: recording the window: ") + e.what();
-    }
-    if (!ok) {
-        strata::gpu::abandon_capture(cs_);
-        for (auto* g : segs) strata::gpu::graph_destroy(g);
+    int freed_sizes = 0;
+    for (;;) {
+        if (!strata::gpu::begin_capture(cs_)) {
+            err = std::string("plain model: begin capture: ") + strata::gpu::last_error();
+            return false;
+        }
+        bool ok = false;
+        try {
+            ok = mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err) : record_mtp(T, cs_, err))
+                     : record_window(T, cs_, err, &segs);
+        } catch (const std::exception& e) {
+            err = std::string("plain model: recording the window: ") + e.what();
+        }
+        if (!ok) {
+            strata::gpu::abandon_capture(cs_);
+            for (auto* g : segs) strata::gpu::graph_destroy(g);
+            segs.clear();
+            return false;
+        }
+        strata::gpu::Graph* g = nullptr;
+        if (strata::gpu::end_capture(cs_, &g)) {
+            if (freed_sizes > 0)
+                std::fprintf(stderr, "xestrata plain: no VRAM for the %d-token window graph: freed the graphs of %d "
+                                     "other window sizes (they are captured again when used)\n", T, freed_sizes);
+            if (win_.segmented() && !res_rec_) segs.push_back(g);
+            else exec = g;
+            return true;
+        }
+        for (auto* sg : segs) strata::gpu::graph_destroy(sg);
         segs.clear();
-        return false;
+        const std::string cap_err = std::string("plain model: end capture: ") + strata::gpu::last_error();
+        bool evicted = false;
+        std::string eerr;
+        if (!evict_window_graph(T, mtp, evicted, eerr)) { err = eerr; return false; }
+        if (!evicted) { err = cap_err; return false; }
+        ++freed_sizes;
     }
-    strata::gpu::Graph* g = nullptr;
-    if (!strata::gpu::end_capture(cs_, &g)) {
-        err = std::string("plain model: end capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    if (win_.segmented() && !res_rec_) segs.push_back(g);
-    else exec = g;
-    return true;
 }
 
 // STRATA_PLAIN_EAGER's window: what record() would have put in the graph, onto the stream as it is

@@ -853,6 +853,8 @@ private:
     bool record(int T, bool mtp, std::string& err);
     /// The window (record_window, or the MTP layer's) captured into `exec`, or its segments into `segs`
     bool capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs, std::string& err);
+    /// Free the largest other single-request window graph when `capture` runs out of VRAM (#3702).
+    bool evict_window_graph(int keep_t, bool mtp, bool& evicted, std::string& err);
     bool run_window(int T, bool mtp, std::string& err);
     /// The window's inputs (embeddings, steps, positions) for `tokens` at pos .. pos + T - 1 into the mapped staging;
     /// `emb` false: no embeddings (a later stage's window, which reads the rows handed on).
