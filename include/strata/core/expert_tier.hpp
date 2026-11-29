@@ -201,9 +201,9 @@ inline void ram_adapt2_round(RamAdapt2State& st, const float* usage, const int32
         outs.clear();
         for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
             if (r[e] >= 0) continue;   // in VRAM
-            const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
-            if (src.has_resident(l, e)) outs.push_back({ue, e});
-            else if (ue >= 2.0f) ins.push_back({ue, e});
+            const float u_eff = u[e] + (sd != nullptr ? sd[e] : 0.0f);
+            if (src.has_resident(l, e)) outs.push_back({u_eff, e});
+            else if (u_eff >= 2.0f) ins.push_back({u_eff, e});
         }
         if (st.skip_top > 0 && !ins.empty()) {
             std::vector<float> du;
