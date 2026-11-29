@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Four-query selected attention: compare the union's IDs and masks exactly, and every output against FP64
-// across FP16, INT8 and Q4_0 pools on Intel XMX, AMD WMMA and NVIDIA MMA devices.
+// across FP16, INT8 and Q4_0 pools on 16x16x16/subgroup-32 matrix devices (AMD WMMA and NVIDIA MMA).
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -68,12 +68,12 @@ void to_q4(const std::vector<float>& x, std::vector<uint8_t>& q4, std::vector<do
 
 int main() {
     auto& queue = strata::core::Runtime::get().compute();
-    // batch_gqa4's local allocation: mma_local_bytes() / XMX local_bytes() plus the 16 masks (see flash_attn.cpp).
+    // batch_gqa4's local allocation: mma_local_bytes() plus the 16 masks (see flash_attn.cpp).
     constexpr size_t local_bytes = 35000;
-    const bool xmx = k::has_form(queue.get_device(), k::MatrixForm::xmx_f16);
-    const bool mma = !xmx && k::xe::mma_shape_is(queue, 16, 16, 16, 32);
-    if ((!xmx && !mma) || queue.get_device().get_info<sycl::info::device::local_mem_size>() < local_bytes) {
-        std::printf("SKIP: four-query attention needs Intel XMX or the portable 16x16x16/subgroup-32 FP16 path\n");
+    const bool mma = !k::has_form(queue.get_device(), k::MatrixForm::xmx_f16) &&
+                     k::xe::mma_shape_is(queue, 16, 16, 16, 32);
+    if (!mma || queue.get_device().get_info<sycl::info::device::local_mem_size>() < local_bytes) {
+        std::printf("SKIP: four-query attention needs the portable 16x16x16/subgroup-32 FP16 matrix path\n");
         return 77;
     }
     constexpr int64_t nq = 7, cap = 300, cells = 512, groups = (nq + 3) / 4, ucap = 4 * cap;

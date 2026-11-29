@@ -2923,9 +2923,12 @@ bool prompt_attn_q4_on() {
     return on;
 }
 
-// 4 query heads a KV head (SenseNova-Loop's QSA, 16 / 4 / 256), FP16/INT8/Q4_0 pools, on both Intel XMX and the
-// portable MMA kernel: 4 queries a work-group over the union of their selections (union_lists into `scratch`).
-// False, nothing launched, elsewhere.
+// 4 query heads a KV head (SenseNova-Loop's QSA, 16 / 4 / 256), FP16/INT8/K8V4/Q4_0 pools, on devices with 16x16x16
+// subgroup-32 matrix tiles (where 4 queries x 4 heads fills one 16-row tile natively): 4 queries a work-group over the
+// union of their selections (union_lists into `scratch`).  SenseNova-Loop-9B-QSA Q5_K_M 32K prefill (--kv int8):
+// RX 9060 XT 778.7 -> 957.9 tok/s (+23.0%), RTX 4070 1677.6 -> 1786.0 tok/s (+6.5%).  On 8-row XMX (Arc Pro B70),
+// running 2x 8-row passes over the 4-query union regressed 32K prefill 1704.5 -> 1131.3 tok/s (-33.6%; FP16 1213.1),
+// so 8-row XMX returns false and stays on qsa_decode_attn_batch.
 bool batch_gqa4(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                 const QsaShapes& s, float* attn, int64_t n_q, void* scratch, size_t scratch_bytes, void* stream) {
     constexpr int GH = 4, QG = 4;
@@ -2938,7 +2941,6 @@ bool batch_gqa4(const float* q, const QsaAttnPools& pools, const int32_t* ids, c
         return false;
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
     const bool q4_on = prompt_attn_q4_on();
-    const bool xmx = has_form(queue.get_device(), MatrixForm::xmx_f16);
     enum { kModeF16, kModeI8, kModeK8V4, kModeQ4 } mode;
     if (pools.k_q4 != nullptr) {
         if (!q4_on || !pools.v_q4) return false;
@@ -2946,7 +2948,7 @@ bool batch_gqa4(const float* q, const QsaAttnPools& pools, const int32_t* ids, c
     } else if (pools.k_q != nullptr) {
         if (!pools.k_scale) return false;
         if (pools.v_q4 != nullptr) {
-            if (xmx || !q4_on) return false;
+            if (!q4_on) return false;
             mode = kModeK8V4;
         } else if (pools.v_q && pools.v_scale) {
             mode = kModeI8;
@@ -2957,48 +2959,29 @@ bool batch_gqa4(const float* q, const QsaAttnPools& pools, const int32_t* ids, c
         if (!pools.k_pool || !pools.v_pool) return false;
         mode = kModeF16;
     }
-    if (xmx) {
-        const size_t need_slm =
-            (mode == kModeQ4 ? local_bytes<kQ4, kQ4, CHUNK>()
-                             : mode == kModeI8 ? local_bytes<kI8, kI8, CHUNK>() : local_bytes<kF16, kF16, CHUNK>()) +
-            (size_t) CHUNK * 4;
-        if (slm < need_slm) return false;
-    } else {
-        static core::PerDevice<bool> per_device;
-        const bool mma = per_device.get(queue.get_device(), [&queue, slm] {
-            return xe::mma_shape_is(queue, 16, 16, 16, 32) && slm >= mma_local_bytes() + (size_t) pm::CH * 4;
-        });
-        if (!mma) return false;
-    }
+    static core::PerDevice<bool> per_device;
+    const bool mma = per_device.get(queue.get_device(), [&queue, slm] {
+        return !has_form(queue.get_device(), MatrixForm::xmx_f16) &&
+               xe::mma_shape_is(queue, 16, 16, 16, 32) && slm >= mma_local_bytes() + (size_t) pm::CH * 4;
+    });
+    if (!mma) return false;
     auto* uids = static_cast<int32_t*>(scratch);
     auto* ucount = uids + groups * ucap;
     auto* umasks = reinterpret_cast<uint8_t*>(ucount + groups);
     union_lists<QG>(queue, ids, steps, cap, n_q, uids, umasks, ucount, ucap);
     sycl::event e;
-    if (xmx) {
-        if (mode == kModeQ4)
-            e = launch<kQ4, kQ4, CHUNK, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn,
-                                                n_q, umasks);
-        else if (mode == kModeI8)
-            e = launch<kI8, kI8, CHUNK, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn,
-                                                n_q, umasks);
-        else
-            e = launch<kF16, kF16, CHUNK, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn,
-                                                  n_q, umasks);
-    } else {
-        if (mode == kModeQ4)
-            e = launch_mma<kQ4, kQ4, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
-                                             umasks);
-        else if (mode == kModeK8V4)
-            e = launch_mma<kI8, kQ4, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
-                                             umasks);
-        else if (mode == kModeI8)
-            e = launch_mma<kI8, kI8, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
-                                             umasks);
-        else
-            e = launch_mma<kF16, kF16, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
-                                               umasks);
-    }
+    if (mode == kModeQ4)
+        e = launch_mma<kQ4, kQ4, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
+                                         umasks);
+    else if (mode == kModeK8V4)
+        e = launch_mma<kI8, kQ4, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
+                                         umasks);
+    else if (mode == kModeI8)
+        e = launch_mma<kI8, kI8, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
+                                         umasks);
+    else
+        e = launch_mma<kF16, kF16, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
+                                           umasks);
     if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
     return true;
 }

@@ -1329,8 +1329,8 @@ struct Kernel {
         const auto mine = lm.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<int>(sgid * SG_LOCAL);
         const auto bp = local_as<int8_t>(mine);
         uint32_t* bw = local_as<uint32_t>(mine).get();
-        const auto ap = local_as<int8_t>(mine + NH * IK * IN);
-        [[maybe_unused]] u32x4* aw = local_as<u32x4>(mine + NH * IK * IN).get();
+        const auto ap = local_as<int8_t>(mine + static_cast<std::ptrdiff_t>(NH) * IK * IN);
+        [[maybe_unused]] u32x4* aw = local_as<u32x4>(mine + static_cast<std::ptrdiff_t>(NH) * IK * IN).get();
         [[maybe_unused]] const auto gx =
             sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
                 const_cast<int8_t*>(xq));
@@ -1390,8 +1390,9 @@ struct Kernel {
             if constexpr (IS != 1)
                 for (int c = lane; c < tiles * IM * 2; c += IN) {
                     const int64_t row = row0 + m0 + c / 2;
-                    aw[c] = row < total_rows ? *reinterpret_cast<const u32x4*>(xq + row * K + b * IK + c % 2 * 16)
-                                             : u32x4{0u, 0u, 0u, 0u};
+                    aw[c] = row < total_rows
+                                ? *reinterpret_cast<const u32x4*>(xq + row * K + b * IK + static_cast<int64_t>(c % 2) * 16)
+                                : u32x4{0u, 0u, 0u, 0u};
                 }
             sycl::group_barrier(sg);
             for (int h = 0; h < NH; ++h)

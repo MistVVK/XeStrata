@@ -145,18 +145,19 @@ bool flash_attn_i8_prefixed(const uint16_t* q16, const uint16_t* k16, const uint
 //     the FP32 kernel by summation order and the exp2 rounding, not by an FP16 cast.
 // Not bitwise equal to `qsa_decode_attn_batch`; `qsa_prompt_attn_parity` bounds the difference and the prompt
 // quality gate (needles, teacher-forced top-1) checks it end to end. K8V4 (INT8 K, Q4_0 V) is handled by the portable
-// kernel only (NVIDIA's tensor cores; on Intel's XMX it ran slower than the FP32 kernel), Q4_0 KV by Intel's kernel
-// only, and nothing on a device without the matrix engines.
+// kernel only (on Intel's XMX it ran slower than the FP32 kernel), Q4_0 KV by both Intel's XMX and the portable
+// 16x16x16 MMA kernel, and nothing on a device without the matrix engines.
 //
 /// flash_attn over a selection, with `qsa_decode_attn_batch`'s arguments minus the scratch.  Returns false (nothing
 /// launched) when the device has no kernel for the pools (above) or the geometry is not 24 heads / 2 KV heads / 256:
 /// the caller then uses the decode kernel.
 ///
-/// 16 heads / 4 KV heads / 256 (SenseNova-Loop's QSA) take a form of their own: 4 heads a KV head leave 12 of the
-/// tile's 16 rows empty, so a work-group takes 4 neighbouring queries, walks the union of their selections once and
-/// masks each row to its own query's cells (FP16, INT8 and Q4_0 pools across Intel XMX, AMD WMMA and NVIDIA tensor
-/// cores).  It needs `scratch_bytes` of `scratch` for the unions: 5 * 4 * cap bytes and 4 more a 4 queries.  The same
-/// cells and weights as the decode kernel, in another summation order.
+/// 16 heads / 4 KV heads / 256 (SenseNova-Loop's QSA) take a form of their own on 16x16x16/subgroup-32 matrix
+/// devices: 4 heads a KV head leave 12 of the tile's 16 rows empty, so a work-group takes 4 neighbouring queries,
+/// walks the union of their selections once and masks each row to its own query's cells (FP16, INT8, K8V4 and Q4_0
+/// pools; 8-row XMX devices stay on the decode kernel, which measured 1704.5 vs 1131.3 tok/s on B70 32K int8).  It
+/// needs `scratch_bytes` of `scratch` for the unions: 5 * 4 * cap bytes and 4 more a 4 queries.  The same cells and
+/// weights as the decode kernel, in another summation order.
 bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                        const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch = nullptr,
                        size_t scratch_bytes = 0);
