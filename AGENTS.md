@@ -15,6 +15,7 @@ The rules every change follows. The facts and procedures behind them are in the 
 - Facts of a machine go there only: host names, users, IP addresses, containers, paths (the data folder, models, toolchains, venvs), PCI addresses, what a machine lacks, its quirks (naming a GPU or CPU model is fine everywhere). AGENTS.md, skills, scripts, documents and commit messages name the fact and send the reader there (`<data>: LOCAL.md`); scripts take such values from the environment or their arguments.
 - Keep it current in the same turn: a fact learned or found changed goes in before the work moves on; a missing fact is looked up, asked of the user only when it cannot be found, then written down.
 - Japanese, facts only, as they are now.
+- Do not record transient state that goes stale or can be checked directly: free disk space, current `/tmp` usage, model inventories, running/stopped temporary processes, finished work logs, deleted containers or cancelled rental servers. Put session records under `<data>/records/`.
 
 ## One computing engine for every model (the most important rule)
 
