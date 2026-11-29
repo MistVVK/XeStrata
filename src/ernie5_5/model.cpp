@@ -13,6 +13,7 @@
 #include "strata/kernels/qsa.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

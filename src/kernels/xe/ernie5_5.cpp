@@ -94,9 +94,10 @@ void ernie5_5_rope_freqs(double theta, int rope_dim, double factor, double orig_
     if (rope_dim <= 0 || rope_dim % 2 != 0 || theta <= 1.0)
         throw core::DeviceError("ernie5_5_rope_freqs: rope_dim " + std::to_string(rope_dim));
     const int half = rope_dim / 2;
+    constexpr double kPi = 3.14159265358979323846;
     // vLLM's float32 torch: base ** (arange(0, dim, 2) / dim)
     auto correction_dim = [&](double rotations) {
-        return (rope_dim * std::log(orig_max / (rotations * 2.0 * M_PI))) / (2.0 * std::log(theta));
+        return (rope_dim * std::log(orig_max / (rotations * 2.0 * kPi))) / (2.0 * std::log(theta));
     };
     double low = std::max(std::floor(correction_dim(beta_fast)), 0.0);
     double high = std::min(std::ceil(correction_dim(beta_slow)), (double) (rope_dim - 1));

@@ -69,8 +69,9 @@ int test_rope_freqs() {
     for (int i = 0; i < 32; ++i) want[i] = std::pow(8e6, -2.0 * i / 64);
     int bad = compare("rope freqs: plain theta 8e6", got, want, 1e-6);
     // YaRN: the fast pairs keep theta's frequency, the slow ones divide it by the factor, the ramp between
-    const double lo = std::floor(64 * std::log(65536 / (32 * 2 * M_PI)) / (2 * std::log(160000.0)));
-    const double hi = std::ceil(64 * std::log(65536 / (1 * 2 * M_PI)) / (2 * std::log(160000.0)));
+    constexpr double kPi = 3.14159265358979323846;
+    const double lo = std::floor(64 * std::log(65536 / (32 * 2 * kPi)) / (2 * std::log(160000.0)));
+    const double hi = std::ceil(64 * std::log(65536 / (1 * 2 * kPi)) / (2 * std::log(160000.0)));
     got.assign(yarn, yarn + 32);
     for (int i = 0; i < 32; ++i) {
         const double ex = std::pow(160000.0, -2.0 * i / 64), ramp = std::clamp((i - lo) / (hi - lo), 0.0, 1.0);
