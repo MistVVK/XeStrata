@@ -60,8 +60,9 @@ void shead_top512(const float* h, const float* bt, const int8_t* a, const float*
     }
 
     // Stage 2: score[r][token] = dot(q[r], a[token]) * as[token].
-    // Keep q[chunk][rank] in SLM and scan a[vocab][rank] ONCE across all rows in the chunk (7x less DRAM bandwidth
-    // on the 127 MB low-rank factor table).  Fall back cleanly if a device has too little SLM for the chunk.
+    // Keep q[chunk][rank] in SLM (one load + one barrier per WG) and assign one sub-group per token so each sub-group
+    // reads a[token][0..rank-1] coalesced and reduces via sub-group shuffles with zero work-group barriers inside the
+    // token loop.  Fall back cleanly if a device has too little SLM for the chunk.
     const size_t local_mem = device.get_info<sycl::info::device::local_mem_size>();
     const int wg2 = std::min(wg, 128);
     if ((size_t) kSheadRowChunk * (size_t) rank * sizeof(float) <= local_mem && wg2 >= 32) {
@@ -78,14 +79,19 @@ void shead_top512(const float* h, const float* bt, const int8_t* a, const float*
                     for (int i = lid; i < nr * rank; i += wg2)
                         ql[i] = q[(size_t) r0 * rank + i];
                     sycl::group_barrier(it.get_group());
+                    const auto sg = it.get_sub_group();
+                    const int sg_size = (int) sg.get_local_range()[0];
+                    const int sg_lane = (int) sg.get_local_id()[0];
+                    const int sg_id = (int) sg.get_group_id()[0];
+                    const int n_sg = (int) sg.get_group_range()[0];
                     const bool vec4 = (rank % 4) == 0;
                     const int rank4 = rank >> 2;
-                    for (int tok = tok0; tok < tok1; ++tok) {
+                    for (int tok = tok0 + sg_id; tok < tok1; tok += n_sg) {
                         const int8_t* at = a + (size_t) tok * rank;
                         float v[kSheadRowChunk] = {};
                         if (vec4) {
                             const auto* at4 = reinterpret_cast<const sycl::vec<int8_t, 4>*>(at);
-                            for (int j4 = lid; j4 < rank4; j4 += wg2) {
+                            for (int j4 = sg_lane; j4 < rank4; j4 += sg_size) {
                                 const sycl::vec<int8_t, 4> av = at4[j4];
                                 const float a0 = (float) av[0], a1 = (float) av[1], a2 = (float) av[2], a3 = (float) av[3];
                                 const int j = j4 << 2;
@@ -100,7 +106,7 @@ void shead_top512(const float* h, const float* bt, const int8_t* a, const float*
                                     }
                             }
                         } else {
-                            for (int j = lid; j < rank; j += wg2) {
+                            for (int j = sg_lane; j < rank; j += sg_size) {
                                 const float av = (float) at[j];
 #pragma unroll
                                 for (int ri = 0; ri < kSheadRowChunk; ++ri)
@@ -111,8 +117,8 @@ void shead_top512(const float* h, const float* bt, const int8_t* a, const float*
 #pragma unroll
                         for (int ri = 0; ri < kSheadRowChunk; ++ri)
                             if (ri < nr) {
-                                const float s = sycl::reduce_over_group(it.get_group(), v[ri], sycl::plus<float>());
-                                if (lid == 0) {
+                                const float s = sycl::reduce_over_group(sg, v[ri], sycl::plus<float>());
+                                if (sg_lane == 0) {
                                     const float val = s * sc;
                                     score[(size_t) (r0 + ri) * vocab + tok] = sycl::isnan(val) ? -INFINITY : val;
                                 }

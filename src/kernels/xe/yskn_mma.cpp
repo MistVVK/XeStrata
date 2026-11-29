@@ -66,18 +66,19 @@ constexpr int WN = 64;                 // output rows a work-group (the device o
 constexpr int LANES = 128;             // the work-group's work-items
 constexpr int KH = 256;                // K a half: one unit
 constexpr int LDA = KH + 16;           // the activations' local row stride (16-byte multiples, rows apart in the banks)
-constexpr int LDB = KH + 16;           // the weights' (the 16 x 16 forms' column-major B)
+constexpr int LDB_MAX = KH + 16;       // widest column-major B stride (JmOps: 16-byte; WmOps: KH + 8 = 264, zero conflict)
 constexpr int ACC_N = kYsknMmaRows * WN / LANES;   // a lane's int64 accumulators (8)
 constexpr int up128(int b) { return (b + 127) / 128 * 128; }
-// local memory (< 32 KiB): int8 table, activations (16 rows), 64 carry words for half-unit decode, and weights B;
-// the int32 tiles C (4 KiB) alias B after the group finishes reading B for both halves of a 512-group.
+// local memory (< 32 KiB): int8 table, activations (16 rows), 16 row factors (avoids 16 VGPRs/lane), 64 carry words
+// for half-unit decode, and weights B; the int32 tiles C (4 KiB) alias B after both halves of a 512-group finish.
 constexpr int LUT_OFF = 0;
 constexpr int A_OFF = up128(LUT_OFF + kStates * 2);
-constexpr int PREV_OFF = up128(A_OFF + kYsknMmaRows * LDA);
+constexpr int FAC_OFF = up128(A_OFF + kYsknMmaRows * LDA);
+constexpr int PREV_OFF = up128(FAC_OFF + kYsknMmaRows * 4);
 constexpr int B_OFF = up128(PREV_OFF + WN * 4);
 constexpr int C_OFF = B_OFF;
-constexpr int LOCAL = up128(B_OFF + WN * LDB);
-static_assert(kYsknMmaRows * WN * 4 <= WN * LDB, "C tile must fit inside aliased B buffer");
+constexpr int LOCAL = up128(B_OFF + WN * LDB_MAX);
+static_assert(kYsknMmaRows * WN * 4 <= WN * LDB_MAX, "C tile must fit inside aliased B buffer");
 static_assert(LOCAL <= 32768, "yskn_mma local memory must stay within 32 KiB for 2-WG/CU occupancy");
 
 template<typename T>
@@ -111,31 +112,86 @@ inline void gemv_body(sycl::nd_item<1> it, const Fields& f, Ops& ops) {
     const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
     auto lut = local_as<uint16_t>(base + LUT_OFF);
     auto al = local_as<int8_t>(base + A_OFF);
+    auto fac = local_as<float>(base + FAC_OFF);
     auto prev = local_as<uint32_t>(base + PREV_OFF);
     auto bl = local_as<int8_t>(base + B_OFF);
     [[maybe_unused]] auto bw = local_as<uint32_t>(base + B_OFF);   // the VNNI layout's words (the XMX form only)
     auto cp = local_as<int32_t>(base + C_OFF);
     for (int i = lid; i < kStates; i += LANES) lut[i] = f.lut8[i];
     const int G = f.cols / kGroup;
-    float fac[kYsknMmaRows];
-    for (int t = 0; t < kYsknMmaRows; ++t) {
+    if (lid < kYsknMmaRows) {
         float m = 0.f;
-        if (t < f.T)
-            for (int g = 0; g < G; ++g) m = sycl::fmax(m, f.alpha[t * G + g]);
-        fac[t] = ys::fixed_factor(m);
+        if (lid < f.T)
+            for (int g = 0; g < G; ++g) m = sycl::fmax(m, f.alpha[lid * G + g]);
+        fac[lid] = ys::fixed_factor(m);
     }
     int64_t acc[ACC_N] = {};
     const int gpw = G / f.nw;
-    const int half = lid / WN, n = lid % WN, j0 = half * 32, r = r0 + n;
+    const int half = lid / WN, n = lid % WN, r = r0 + n;
+    constexpr int kLdb = Ops::LDB;
     for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
         ops.zero(sg);
         for (int h = 0; h < 2; ++h) {
-            sycl::group_barrier(it.get_group());   // the last half's tiles / previous cp are read, the table loaded
+            sycl::group_barrier(it.get_group());   // the last half's tiles / previous cp are read, the table & fac loaded
             // the unit's codes: lanes 0..63 decode the first half (j=0..31) and lanes 64..127 the second (j=32..63)
-            // so each sub-group reads consecutive rows from device_order.  For even K (4, 6, 8, 10) each lane reads
-            // only its K/2 chunks and lane half=1 receives word 2K-1 through prev[n].
+            // so each sub-group reads consecutive rows from device_order.  Compile-time half branches keep every
+            // bit-stream word index constant in registers (zero dynamic array indexing / lower VGPRs for 2x occupancy);
+            // K=4 and K=8 stream one 16-byte chunk at a time (5 word registers instead of 9..17).
             const int s = 2 * g + h;
-            if constexpr (K % 2 == 0) {
+            auto store_w = [&](int j, uint32_t wv) {
+                if constexpr (Ops::VNNI) bw[(size_t) j * WN + n] = wv;   // [K / 4][output]
+                else *reinterpret_cast<uint32_t*>(bl.get() + (size_t) n * kLdb + 4 * j) = wv;   // [output][K]
+            };
+            if constexpr (K == 4 || K == 8) {
+                constexpr int CH = K / 2;
+                constexpr int J_PER_C = 32 / CH;   // 16 for K=4, 8 for K=8
+                u32x4 first_v = *reinterpret_cast<const u32x4*>(
+                    f.words + (((size_t) s * K + (size_t) (half * CH)) * f.rows + r) * 4);
+                // Pass word 2K-1 (last word of half 0) to half 1 via prev[n] before half 1 decodes chunk 0.
+                u32x4 carry_v = first_v;
+                if constexpr (CH > 1) {
+                    if (half == 0)
+                        carry_v = *reinterpret_cast<const u32x4*>(
+                            f.words + (((size_t) s * K + (size_t) (CH - 1)) * f.rows + r) * 4);
+                }
+                if (half == 0) prev[n] = carry_v[3];
+                sycl::group_barrier(it.get_group());
+                uint32_t pword = half != 0 ? prev[n] : 0u;
+                if (half == 0) {
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) {
+                        const u32x4 v = (c == 0) ? first_v
+                                      : (c == CH - 1) ? carry_v
+                                      : *reinterpret_cast<const u32x4*>(
+                                            f.words + (((size_t) s * K + (size_t) c) * f.rows + r) * 4);
+                        const uint32_t w5[5] = {pword, v[0], v[1], v[2], v[3]};
+                        pword = v[3];
+#pragma unroll
+                        for (int dj = 0; dj < J_PER_C; ++dj) {
+                            const int j = c * J_PER_C + dj;
+                            const uint32_t wv = (uint32_t) lut[state_half<K>(w5, 2 * j, 4 * c)] |
+                                                ((uint32_t) lut[state_half<K>(w5, 2 * j + 1, 4 * c)] << 16);
+                            store_w(j, wv);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) {
+                        const u32x4 v = (c == 0) ? first_v
+                                      : *reinterpret_cast<const u32x4*>(
+                                            f.words + (((size_t) s * K + (size_t) (CH + c)) * f.rows + r) * 4);
+                        const uint32_t w5[5] = {pword, v[0], v[1], v[2], v[3]};
+                        pword = v[3];
+#pragma unroll
+                        for (int dj = 0; dj < J_PER_C; ++dj) {
+                            const int j = 32 + c * J_PER_C + dj;
+                            const uint32_t wv = (uint32_t) lut[state_half<K>(w5, 2 * j, 4 * (CH + c))] |
+                                                ((uint32_t) lut[state_half<K>(w5, 2 * j + 1, 4 * (CH + c))] << 16);
+                            store_w(j, wv);
+                        }
+                    }
+                }
+            } else if constexpr (K % 2 == 0) {
                 constexpr int CH = K / 2;
                 uint32_t u[2 * K + 1];
 #pragma unroll
@@ -150,14 +206,21 @@ inline void gemv_body(sycl::nd_item<1> it, const Fields& f, Ops& ops) {
                 if (half == 0) prev[n] = u[2 * K];
                 sycl::group_barrier(it.get_group());
                 u[0] = half != 0 ? prev[n] : 0u;
-                const int bw0 = half * (2 * K);
+                if (half == 0) {
 #pragma unroll
-                for (int jj = 0; jj < 32; ++jj) {
-                    const int j = j0 + jj;
-                    const uint32_t wv = (uint32_t) lut[state_half<K>(u, 2 * j, bw0)] |
-                                        ((uint32_t) lut[state_half<K>(u, 2 * j + 1, bw0)] << 16);
-                    if constexpr (Ops::VNNI) bw[(size_t) j * WN + n] = wv;   // [K / 4][output]
-                    else *reinterpret_cast<uint32_t*>(bl.get() + (size_t) n * LDB + 4 * j) = wv;   // [output][K]
+                    for (int jj = 0; jj < 32; ++jj) {
+                        const uint32_t wv = (uint32_t) lut[state_half<K>(u, 2 * jj, 0)] |
+                                            ((uint32_t) lut[state_half<K>(u, 2 * jj + 1, 0)] << 16);
+                        store_w(jj, wv);
+                    }
+                } else {
+#pragma unroll
+                    for (int jj = 0; jj < 32; ++jj) {
+                        const int j = 32 + jj;
+                        const uint32_t wv = (uint32_t) lut[state_half<K>(u, 2 * j, 2 * K)] |
+                                            ((uint32_t) lut[state_half<K>(u, 2 * j + 1, 2 * K)] << 16);
+                        store_w(j, wv);
+                    }
                 }
             } else {
                 uint32_t u[4 * K];
@@ -170,13 +233,21 @@ inline void gemv_body(sycl::nd_item<1> it, const Fields& f, Ops& ops) {
                     u[4 * c + 2] = v[2];
                     u[4 * c + 3] = v[3];
                 }
+                if (half == 0) {
 #pragma unroll
-                for (int jj = 0; jj < 32; ++jj) {
-                    const int j = j0 + jj;
-                    const uint32_t wv = (uint32_t) lut[state_of<K>(u, 2 * j)] |
-                                        ((uint32_t) lut[state_of<K>(u, 2 * j + 1)] << 16);
-                    if constexpr (Ops::VNNI) bw[(size_t) j * WN + n] = wv;
-                    else *reinterpret_cast<uint32_t*>(bl.get() + (size_t) n * LDB + 4 * j) = wv;
+                    for (int jj = 0; jj < 32; ++jj) {
+                        const uint32_t wv = (uint32_t) lut[state_of<K>(u, 2 * jj)] |
+                                            ((uint32_t) lut[state_of<K>(u, 2 * jj + 1)] << 16);
+                        store_w(jj, wv);
+                    }
+                } else {
+#pragma unroll
+                    for (int jj = 0; jj < 32; ++jj) {
+                        const int j = 32 + jj;
+                        const uint32_t wv = (uint32_t) lut[state_of<K>(u, 2 * j)] |
+                                            ((uint32_t) lut[state_of<K>(u, 2 * j + 1)] << 16);
+                        store_w(j, wv);
+                    }
                 }
             }
             // the activations: the window's rows, zero past the last (the matrix tiles' rows past T multiply zeros)
@@ -218,6 +289,7 @@ inline void gemv_body(sycl::nd_item<1> it, const Fields& f, Ops& ops) {
 template<int IN>
 struct IsOps {
     [[maybe_unused]] static constexpr bool VNNI = true;
+    static constexpr int LDB = LDB_MAX;
     static constexpr int IM = 8, IK = 32;
     mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci;
     int rt, ct;
@@ -245,6 +317,7 @@ struct IsOps {
 // column-major ([output][K]), the sub-group a 16 x 16 tile (a column tile ct, all 16 rows)
 struct JmOps {
     [[maybe_unused]] static constexpr bool VNNI = false;
+    static constexpr int LDB = LDB_MAX;
     mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16> ci;
     int ct;
     explicit JmOps(int sgid) : ct(sgid) {}
@@ -271,6 +344,7 @@ struct JmOps {
 // and of the accumulator, its rows row_of(l / 16, e); the same tiles as JmOps in the instructions' own layouts
 struct WmOps {
     [[maybe_unused]] static constexpr bool VNNI = false;
+    static constexpr int LDB = KH + (int) sizeof(xe::wmma::s8f);
     xe::wmma::iv8 ci;
     int ct, lo, hi;
     WmOps(int sgid, int lane) : ct(sgid), lo(lane & 15), hi(lane >> 4) {}
