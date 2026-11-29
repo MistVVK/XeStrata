@@ -9,6 +9,7 @@
 // Every buffer is a device pointer; `stream` null runs synchronously.  T is the number of tokens, N the model width.
 #pragma once
 
+#include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
@@ -113,31 +114,77 @@ void glm5_idx_pool(const float* cache, const float* ape, int kpool, const int32_
 /// The pools' scores for each token: score[t][b] = sum_h relu(q[t][h] . pooled[b]) w[t][h] for b below the token's
 /// kStepNBid (glm5_idx_steps), 0 at b = kStepNBid.  q [T][H][D] (indexer_attn_q_b applied to the normed q_a), w [T][H]
 /// (indexer_proj applied to the block input and scaled by 1/sqrt(D H)).  scores [T][max_blocks].  D = 128.
+/// `active_blocks` > 0 launches only the first min(active_blocks, max_blocks) blocks while keeping `max_blocks` stride.
 void glm5_idx_scores(const float* pooled, const float* q, const float* w, int n_heads, const int32_t* steps,
-                     int64_t n_tokens, int64_t max_blocks, float* scores, void* stream);
+                     int64_t n_tokens, int64_t max_blocks, float* scores, void* stream,
+                     int64_t active_blocks = -1);
 
-/// The MLA latent of each token into its cell's FP16 row: latent [cells][L] from kv [T][L] (L = kv_lora_rank).
+/// The MLA latent of each token into its cell's FP16 row: latent [cells][L + rope_dim] from kv [T][L] (L = kv_lora_rank)
+/// and optional trailing k_pe [T][rope_dim] when rope_dim > 0.
 void glm5_latent_store(const float* kv, const int32_t* steps, int64_t n_tokens, int64_t rank, uint16_t* latent,
-                       void* stream);
+                       void* stream, const float* k_pe = nullptr, int64_t rope_dim = 0);
 
-/// The absorbed MLA attention over each token's selection: for head h, p_j = softmax_j(q[t][h] . latent[c_j] scale),
-/// out[t][h] = sum_j p_j latent[c_j], over the steps[t][kStepWidth] cells ids[t][0 ..) (qsa_block_topk's output, cap
-/// apart) and, with `tail_kpool` (the pool size; 0 for none), the token's unfinished pool's cells up to it.  A token
-/// with no cell gets zeros.  q, out [T][H][L] (q already through wk_b); latent [cells][L] FP16.  L = 512.
-/// `compact` > 0: `latent` is glm5_latent_gather's [T][compact][L] rows instead, token t's cell j at row t compact + j.
+/// The absorbed MLA attention over each token's selection: for head h, p_j = softmax_j((q[t][h] . latent[c_j][0..L) +
+/// q_pe[t][h] . latent[c_j][L..L+rope_dim)) * scale), out[t][h] = sum_j p_j latent[c_j][0..L), over the
+/// steps[t][kStepWidth] cells ids[t][0 ..) (qsa_block_topk's output, cap apart; or cells 0..width-1 when ids == nullptr)
+/// and, with `tail_kpool` (the pool size; 0 for none), the token's unfinished pool's cells up to it.  A token with no
+/// cell gets zeros.  q, out [T][H][L] (q already through wk_b); q_pe [T][H][rope_dim] when rope_dim > 0;
+/// latent [cells][L + rope_dim] FP16.  L = 512, rope_dim in {0, 64}.
+/// `compact` > 0: `latent` is glm5_latent_gather's [T][compact][L + rope_dim] rows instead, token t's cell j at row
+/// t * compact + j.
 void glm5_mla_attn(const float* q, const uint16_t* latent, const int32_t* ids, int64_t cap, const int32_t* steps,
                    int n_heads, float scale, int64_t n_tokens, float* out, void* stream, int tail_kpool = 0,
-                   int64_t compact = 0);
+                   int64_t compact = 0, const float* q_pe = nullptr, int rope_dim = 0);
 
 /// The cells glm5_mla_attn reads for each token (its selection, then its unfinished pool's cells up to it) copied
-/// from `latent` [cells][L] into out [T][stride][L], in that order: one read of each over PCIe when the latent lives
-/// in host memory (--kv-ram), where the attention would read each cell twice for each head.  stride >= cap +
-/// tail_kpool - 1.  L = 512.
+/// from `latent` [cells][L + rope_dim] into out [T][stride][L + rope_dim], in that order: one read of each over PCIe
+/// when the latent lives in host memory (--kv-ram), where the attention would read each cell twice for each head.
+/// stride >= cap + tail_kpool - 1.  L = 512, (L + rope_dim) % 8 == 0.
 void glm5_latent_gather(const uint16_t* latent, const int32_t* ids, int64_t cap, const int32_t* steps,
-                        int64_t n_tokens, int tail_kpool, int64_t stride, uint16_t* out, void* stream);
+                        int64_t n_tokens, int tail_kpool, int64_t stride, uint16_t* out, void* stream,
+                        int rope_dim = 0);
 
-/// GLM's clamped SwiGLU (ggml_swiglu_clamp): out = silu(min(gate, limit)) clamp(up, -limit, limit), n values.
-/// `out` may be `gate` or `up`.
+/// GLM's clamped SwiGLU (ggml_swiglu_clamp): out = silu(min(gate, limit)) clamp(up, -limit, limit) when limit > 0,
+/// else silu(gate) * up; n values.  `out` may be `gate` or `up`.
 void glm5_swiglu_clamp(const float* gate, const float* up, float* out, int64_t n, float limit, void* stream);
+
+/// Weighted RMSNorm on strided rows: out[t][d] = RMSNorm(x[t * in_stride + 0..dim), eps) * w[d].
+void glm5_rms_norm_strided(const float* x, const float* w, float* out, int64_t dim, int64_t in_stride,
+                           int64_t n_tokens, float eps, void* stream);
+
+/// Low-rank GatedNorm (GigaChat 4): cur = RMSNorm(x[t * in_stride + 0..dim), eps) * w;
+/// h = silu(gate_up @ cur); g = sigmoid(gate_down @ h); v = cur * g * scale; out = add_to_out ? out + v : v.
+/// gate_up [rank][dim], gate_down [dim][rank].  Single work-group per token (best for decode windows).
+void glm5_gated_rms_norm(const float* x, const float* w, const float* gate_up, const float* gate_down, float* out,
+                         int64_t dim, int64_t rank, int64_t in_stride, int64_t n_tokens, float eps, float scale,
+                         bool add_to_out, void* stream);
+
+/// In-place SiLU: x[i] = x[i] / (1 + exp(-x[i])), n values.
+void glm5_silu_inplace(float* x, int64_t n, void* stream);
+
+/// Sigmoid-gated multiply: v = x[i] * sigmoid(gate[i]) * scale; out[i] = add_to_out ? out[i] + v : v.
+void glm5_sigmoid_gate_mul(const float* x, const float* gate, float* out, int64_t n, float scale, bool add_to_out,
+                           void* stream);
+
+/// Split MLA q [T][H][qk_nope + qk_rope] into transposed q_nope_T [H][T][qk_nope] and NORM-rotated (interleaved)
+/// q_pe [T][H][qk_rope] at positions steps[t][kStepPos].
+void glm5_mla_split_rope_q(const float* q, const int32_t* steps, int64_t n_tokens, int64_t n_heads, int64_t qk_nope,
+                           int64_t qk_rope, const RopeScaling& rope, float* q_nope_T, float* q_pe, void* stream);
+
+/// Rotate trailing k_pe slice [kv_rank .. kv_rank + qk_rope) of kv_raw [T][kv_rank + qk_rope] with NORM-mode
+/// (interleaved) RoPE at positions steps[t][kStepPos], writing k_pe [T][qk_rope].
+void glm5_mla_rope_k_pe(const float* kv_raw, const int32_t* steps, int64_t n_tokens, int64_t kv_rank, int64_t qk_rope,
+                        const RopeScaling& rope, float* k_pe, void* stream);
+
+/// Token-level DSA indexer key append (idx_kpool == 1): RMSNorm(k_raw[t], eps) * k_norm, then NEOX-mode (half-split)
+/// RoPE on the first rope_dim dimensions at steps[t][kStepPos], written directly to pooled[pos].  D = 128.
+void glm5_idx_append_rms_rope(const float* k_raw, const float* k_norm, float eps, const int32_t* steps,
+                              int64_t n_tokens, int64_t rope_dim, const RopeScaling& rope, float* pooled,
+                              void* stream);
+
+/// In-place NEOX-mode (half-split) RoPE on the first rope_dim dimensions of DSA indexer queries iq [T][H][D] at
+/// positions steps[t][kStepPos].
+void glm5_idx_rope_q(float* iq, const int32_t* steps, int64_t n_tokens, int64_t n_heads, int64_t head_dim,
+                     int64_t rope_dim, const RopeScaling& rope, void* stream);
 
 }  // namespace strata::kernels

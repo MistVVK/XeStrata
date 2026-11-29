@@ -426,7 +426,7 @@ void glm5_kda_scan(float* state, const float* q, const float* k, const float* v,
 
 void glm5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int kpool, int top_k, int32_t* steps_out, void* stream) {
     if (n_tokens <= 0) return;
-    if (kpool <= 1 || top_k <= 0) throw core::DeviceError("glm5_idx_steps: kpool above 1 and a positive top_k");
+    if (kpool < 1 || top_k <= 0) throw core::DeviceError("glm5_idx_steps: kpool >= 1 and a positive top_k");
     const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n_tokens), [=](sycl::id<1> id) {
         const int64_t t = (int64_t) id[0];
         const int32_t pos = steps_in[t * kStepCount + kStepPos];
@@ -492,13 +492,14 @@ void glm5_idx_pool(const float* cache, const float* ape, int kpool, const int32_
 }
 
 void glm5_idx_scores(const float* pooled, const float* q, const float* w, int n_heads, const int32_t* steps,
-                     int64_t n_tokens, int64_t max_blocks, float* scores, void* stream) {
+                     int64_t n_tokens, int64_t max_blocks, float* scores, void* stream, int64_t active_blocks) {
     constexpr int D = 128, PER = D / WARP, SG = 8;   // sub-groups (blocks) a work-group
     if (n_tokens <= 0) return;
     if (n_heads <= 0 || max_blocks <= 0 || n_tokens > 65535)
         throw core::DeviceError("glm5_idx_scores: " + std::to_string(n_heads) + " heads, " + std::to_string(max_blocks) +
                                 " blocks, " + std::to_string(n_tokens) + " tokens");
-    const size_t gx = (size_t) ((max_blocks + SG - 1) / SG);
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const size_t gx = (size_t) ((reach + SG - 1) / SG);
     const int H = n_heads;
     // the kernels' ids are ints (-fsycl-id-queries-range=int): a launch's work-items stay within one, so a long
     // context's chunk goes in slices of tokens (a 131072-cell context's 32768 blocks take 1 M work-items a token, and
@@ -514,7 +515,7 @@ void glm5_idx_scores(const float* pooled, const float* q, const float* w, int n_
                 const int64_t t = t0 + (int64_t) it.get_group(0);
                 const int64_t b = (int64_t) it.get_group(1) * SG + (int64_t) sg.get_group_linear_id();
                 const int64_t n_bid = steps[t * kStepCount + kStepNBid];
-                if (b > n_bid || b >= max_blocks) return;   // uniform over the sub-group
+                if (b > n_bid || b >= reach) return;   // uniform over the sub-group
                 const int lane = (int) sg.get_local_linear_id();
                 float score = 0.0f;
                 if (b < n_bid) {
@@ -535,25 +536,29 @@ void glm5_idx_scores(const float* pooled, const float* q, const float* w, int n_
 }
 
 void glm5_latent_store(const float* kv, const int32_t* steps, int64_t n_tokens, int64_t rank, uint16_t* latent,
-                       void* stream) {
+                       void* stream, const float* k_pe, int64_t rope_dim) {
     if (n_tokens <= 0 || rank <= 0) return;
-    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * rank)), [=](sycl::id<1> id) {
-        const int64_t t = (int64_t) id[0] / rank, l = (int64_t) id[0] % rank;
+    if (rope_dim < 0 || (rope_dim > 0 && k_pe == nullptr))
+        throw core::DeviceError("glm5_latent_store: invalid rope_dim");
+    const int64_t row_dim = rank + rope_dim;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * row_dim)), [=](sycl::id<1> id) {
+        const int64_t t = (int64_t) id[0] / row_dim, l = (int64_t) id[0] % row_dim;
         const int32_t pos = steps[t * kStepCount + kStepPos];
-        if (pos >= 0) latent[(int64_t) pos * rank + l] = f16_from_f32(kv[t * rank + l]);
+        if (pos < 0) return;
+        const float v = l < rank ? kv[t * rank + l] : k_pe[t * rope_dim + (l - rank)];
+        latent[(int64_t) pos * row_dim + l] = f16_from_f32(v);
     });
     sync_if_needed(stream, event, "glm5_latent_store");
 }
 
-void glm5_mla_attn(const float* q, const uint16_t* latent, const int32_t* ids, int64_t cap, const int32_t* steps,
-                   int n_heads, float scale, int64_t n_tokens, float* out, void* stream, int tail_kpool, int64_t compact) {
-    constexpr int L = 512, WG = 256, NSG = WG / WARP, PER = L / WARP;
-    if (n_tokens <= 0) return;
-    if (n_heads <= 0 || cap <= 0 || n_tokens * n_heads > 0x7fffffff || tail_kpool < 0 || tail_kpool == 1)
-        throw core::DeviceError("glm5_mla_attn: " + std::to_string(n_heads) + " heads, cap " + std::to_string(cap) +
-                                ", tail pool " + std::to_string(tail_kpool));
-    const int H = n_heads, KP = tail_kpool;
-    const auto event = queue_for(stream).submit([&](sycl::handler& hd) {
+namespace {
+template <int ROPE>
+sycl::event launch_mla_attn(sycl::queue& q_dev, const float* q, const uint16_t* latent, const int32_t* ids, int64_t cap,
+                            const int32_t* steps, int H, float scale, int64_t n_tokens, float* out, int KP,
+                            int64_t compact, const float* q_pe) {
+    constexpr int L = 512, ROW = L + ROPE, WG = 256, NSG = WG / WARP, PER = L / WARP;
+    constexpr int PER_R = ROPE > 0 ? ROPE / WARP : 1;
+    return q_dev.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> sc(sycl::range<1>((size_t) (cap + (KP > 0 ? KP - 1 : 0))), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) (n_tokens * H) * WG, WG),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
@@ -561,9 +566,10 @@ void glm5_mla_attn(const float* q, const uint16_t* latent, const int32_t* ids, i
             const int lid = (int) it.get_local_id(0);
             const sycl::sub_group sg = it.get_sub_group();
             const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-            const int64_t chosen = sycl::min<int64_t>(steps[t * kStepCount + kStepWidth], cap);
-            // the unfinished pool's cells up to the token, after the chosen ones: cell j - chosen + tail0
             const int32_t pos = steps[t * kStepCount + kStepPos];
+            const int64_t chosen = ids == nullptr ? sycl::min<int64_t>(pos >= 0 ? (int64_t) pos + 1 : 0, cap)
+                                                  : sycl::min<int64_t>(steps[t * kStepCount + kStepWidth], cap);
+            // the unfinished pool's cells up to the token, after the chosen ones: cell j - chosen + tail0
             const int64_t tail0 = KP > 0 && pos >= 0 ? (int64_t) ((pos + 1) / KP) * KP : 0;
             const int64_t width = chosen + (KP > 0 && pos >= 0 ? (int64_t) pos + 1 - tail0 : 0);
             const float* qh = q + th * L;
@@ -574,14 +580,23 @@ void glm5_mla_attn(const float* q, const uint16_t* latent, const int32_t* ids, i
             }
             float qr[PER];
             for (int i = 0; i < PER; ++i) qr[i] = qh[lane * PER + i];
-            const int32_t* sel = ids + t * cap;
-            auto cell = [&](int64_t j) {
-                return compact > 0 ? t * compact + j : j < chosen ? (int64_t) sel[j] : tail0 + (j - chosen);
+            float qpr[PER_R];
+            if constexpr (ROPE > 0) {
+                const float* qph = q_pe + th * ROPE;
+                for (int i = 0; i < PER_R; ++i) qpr[i] = qph[lane * PER_R + i];
+            }
+            const int32_t* sel = ids != nullptr ? ids + t * cap : nullptr;
+            auto cell = [&](int64_t j) -> int64_t {
+                if (compact > 0) return t * compact + j;
+                if (sel == nullptr) return j;
+                return j < chosen ? (int64_t) sel[j] : tail0 + (j - chosen);
             };
             for (int64_t j = warp; j < width; j += NSG) {   // a sub-group a cell
-                const uint16_t* row = latent + cell(j) * L + (int64_t) lane * PER;
+                const uint16_t* row = latent + cell(j) * ROW;
                 float d = 0.0f;
-                for (int i = 0; i < PER; ++i) d += qr[i] * f32_from_f16(row[i]);
+                for (int i = 0; i < PER; ++i) d += qr[i] * f32_from_f16(row[(int64_t) lane * PER + i]);
+                if constexpr (ROPE > 0)
+                    for (int i = 0; i < PER_R; ++i) d += qpr[i] * f32_from_f16(row[L + (int64_t) lane * PER_R + i]);
                 d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
                 if (lane == 0) sc[j] = d * scale;
             }
@@ -597,32 +612,54 @@ void glm5_mla_attn(const float* q, const uint16_t* latent, const int32_t* ids, i
             sycl::group_barrier(it.get_group());
             for (int d = lid; d < L; d += WG) {
                 float acc = 0.0f;
-                for (int64_t j = 0; j < width; ++j) acc += sc[j] * f32_from_f16(latent[cell(j) * L + d]);
+                for (int64_t j = 0; j < width; ++j) acc += sc[j] * f32_from_f16(latent[cell(j) * ROW + d]);
                 oh[d] = acc;
             }
         });
     });
+}
+}  // namespace
+
+void glm5_mla_attn(const float* q, const uint16_t* latent, const int32_t* ids, int64_t cap, const int32_t* steps,
+                   int n_heads, float scale, int64_t n_tokens, float* out, void* stream, int tail_kpool,
+                   int64_t compact, const float* q_pe, int rope_dim) {
+    if (n_tokens <= 0) return;
+    if (n_heads <= 0 || cap <= 0 || n_tokens * n_heads > 0x7fffffff || tail_kpool < 0 || tail_kpool == 1 ||
+        (rope_dim != 0 && rope_dim != 64) || (rope_dim > 0 && q_pe == nullptr))
+        throw core::DeviceError("glm5_mla_attn: " + std::to_string(n_heads) + " heads, cap " + std::to_string(cap) +
+                                ", tail pool " + std::to_string(tail_kpool) + ", rope " + std::to_string(rope_dim));
+    auto& q_dev = queue_for(stream);
+    const auto event = rope_dim == 64
+                           ? launch_mla_attn<64>(q_dev, q, latent, ids, cap, steps, n_heads, scale, n_tokens, out,
+                                                 tail_kpool, compact, q_pe)
+                           : launch_mla_attn<0>(q_dev, q, latent, ids, cap, steps, n_heads, scale, n_tokens, out,
+                                                tail_kpool, compact, nullptr);
     sync_if_needed(stream, event, "glm5_mla_attn");
 }
 
 void glm5_latent_gather(const uint16_t* latent, const int32_t* ids, int64_t cap, const int32_t* steps,
-                        int64_t n_tokens, int tail_kpool, int64_t stride, uint16_t* out, void* stream) {
-    constexpr int L = 512, W = L / 8;   // a work-item a 16-byte quarter-row
+                        int64_t n_tokens, int tail_kpool, int64_t stride, uint16_t* out, void* stream, int rope_dim) {
+    constexpr int L = 512;
     if (n_tokens <= 0) return;
-    if (cap <= 0 || stride < cap + (tail_kpool > 1 ? tail_kpool - 1 : 0) || tail_kpool < 0 || tail_kpool == 1)
-        throw core::DeviceError("glm5_latent_gather: cap " + std::to_string(cap) + ", stride " + std::to_string(stride));
+    const int64_t row_dim = L + rope_dim;
+    if (cap <= 0 || stride < cap + (tail_kpool > 1 ? tail_kpool - 1 : 0) || tail_kpool < 0 || tail_kpool == 1 ||
+        rope_dim < 0 || row_dim % 8 != 0)
+        throw core::DeviceError("glm5_latent_gather: cap " + std::to_string(cap) + ", stride " + std::to_string(stride) +
+                                ", rope " + std::to_string(rope_dim));
     const int KP = tail_kpool;
+    const int64_t W = row_dim / 8;   // a work-item a 16-byte quarter-row (8 FP16 values)
     const auto event = for_rows_cols(queue_for(stream),
         n_tokens * stride, W, [=](int64_t row, int64_t q) {
             const int64_t t = row / stride, j = row % stride;
-            const int64_t chosen = sycl::min<int64_t>(steps[t * kStepCount + kStepWidth], cap);
             const int32_t pos = steps[t * kStepCount + kStepPos];
+            const int64_t chosen = ids == nullptr ? sycl::min<int64_t>(pos >= 0 ? (int64_t) pos + 1 : 0, cap)
+                                                  : sycl::min<int64_t>(steps[t * kStepCount + kStepWidth], cap);
             const int64_t tail0 = KP > 0 && pos >= 0 ? (int64_t) ((pos + 1) / KP) * KP : 0;
             const int64_t width = chosen + (KP > 0 && pos >= 0 ? (int64_t) pos + 1 - tail0 : 0);
             if (j >= width) return;
-            const int64_t c = j < chosen ? (int64_t) ids[t * cap + j] : tail0 + (j - chosen);
-            const auto* src = reinterpret_cast<const sycl::uint4*>(latent + c * L);
-            auto* dst = reinterpret_cast<sycl::uint4*>(out + (t * stride + j) * L);
+            const int64_t c = ids == nullptr ? j : j < chosen ? (int64_t) ids[t * cap + j] : tail0 + (j - chosen);
+            const auto* src = reinterpret_cast<const sycl::uint4*>(latent + c * row_dim);
+            auto* dst = reinterpret_cast<sycl::uint4*>(out + (t * stride + j) * row_dim);
             dst[q] = src[q];
         });
     sync_if_needed(stream, event, "glm5_latent_gather");
@@ -632,11 +669,222 @@ void glm5_swiglu_clamp(const float* gate, const float* up, float* out, int64_t n
     if (n <= 0) return;
     const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
         const size_t i = id[0];
-        const float gv = sycl::fmin(gate[i], limit);
-        const float uv = sycl::clamp(up[i], -limit, limit);
+        const float gv = limit > 0.0f ? sycl::fmin(gate[i], limit) : gate[i];
+        const float uv = limit > 0.0f ? sycl::clamp(up[i], -limit, limit) : up[i];
         out[i] = gv / (1.0f + sycl::exp(-gv)) * uv;
     });
     sync_if_needed(stream, event, "glm5_swiglu_clamp");
+}
+
+void glm5_rms_norm_strided(const float* x, const float* w, float* out, int64_t dim, int64_t in_stride,
+                           int64_t n_tokens, float eps, void* stream) {
+    if (n_tokens <= 0 || dim <= 0) return;
+    const int64_t stride = in_stride > 0 ? in_stride : dim;
+    constexpr int WG = 256;
+    const auto event = queue_for(stream).parallel_for(
+        sycl::nd_range<1>((size_t) n_tokens * WG, WG), [=](sycl::nd_item<1> it) {
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const float* xt = x + t * stride;
+            float* out_t = out + t * dim;
+            float ss = 0.0f;
+            for (int64_t d = lid; d < dim; d += WG) ss = sycl::fma(xt[d], xt[d], ss);
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float inv = sycl::rsqrt(ss / (float) dim + eps);
+            for (int64_t d = lid; d < dim; d += WG) out_t[d] = xt[d] * inv * w[d];
+        });
+    sync_if_needed(stream, event, "glm5_rms_norm_strided");
+}
+
+void glm5_gated_rms_norm(const float* x, const float* w, const float* gate_up, const float* gate_down, float* out,
+                         int64_t dim, int64_t rank, int64_t in_stride, int64_t n_tokens, float eps, float scale,
+                         bool add_to_out, void* stream) {
+    if (n_tokens <= 0 || dim <= 0) return;
+    if (rank <= 0 || rank > 64 || dim > 8192)
+        throw core::DeviceError("glm5_gated_rms_norm: dim " + std::to_string(dim) + ", rank " + std::to_string(rank));
+    const int64_t stride = in_stride > 0 ? in_stride : dim;
+    constexpr int WG = 256, NSG = WG / WARP;
+    const int R = (int) rank;
+    const auto event = queue_for(stream).submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> s_cur(sycl::range<1>((size_t) dim), hd);
+        sycl::local_accessor<float, 1> s_h(sycl::range<1>((size_t) rank), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const sycl::sub_group sg = it.get_sub_group();
+            const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+            const float* xt = x + t * stride;
+            float ss = 0.0f;
+            for (int64_t d = lid; d < dim; d += WG) ss = sycl::fma(xt[d], xt[d], ss);
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float inv = sycl::rsqrt(ss / (float) dim + eps);
+            for (int64_t d = lid; d < dim; d += WG) s_cur[d] = xt[d] * inv * w[d];
+            sycl::group_barrier(it.get_group());
+            for (int r = warp; r < R; r += NSG) {
+                const float* gu = gate_up + (int64_t) r * dim;
+                float acc = 0.0f;
+                for (int64_t d = lane; d < dim; d += WARP) acc = sycl::fma(gu[d], s_cur[d], acc);
+                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (lane == 0) s_h[r] = acc * sigmoid(acc);
+            }
+            sycl::group_barrier(it.get_group());
+            float* out_t = out + t * dim;
+            for (int64_t d = lid; d < dim; d += WG) {
+                const float* gd = gate_down + d * R;
+                float acc = 0.0f;
+                for (int r = 0; r < R; ++r) acc = sycl::fma(gd[r], s_h[r], acc);
+                const float v = s_cur[d] * sigmoid(acc) * scale;
+                if (add_to_out) out_t[d] += v;
+                else out_t[d] = v;
+            }
+        });
+    });
+    sync_if_needed(stream, event, "glm5_gated_rms_norm");
+}
+
+void glm5_silu_inplace(float* x, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        const float v = x[i];
+        x[i] = v * sigmoid(v);
+    });
+    sync_if_needed(stream, event, "glm5_silu_inplace");
+}
+
+void glm5_sigmoid_gate_mul(const float* x, const float* gate, float* out, int64_t n, float scale, bool add_to_out,
+                           void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        const float v = x[i] * sigmoid(gate[i]) * scale;
+        if (add_to_out) out[i] += v;
+        else out[i] = v;
+    });
+    sync_if_needed(stream, event, "glm5_sigmoid_gate_mul");
+}
+
+void glm5_mla_split_rope_q(const float* q, const int32_t* steps, int64_t n_tokens, int64_t n_heads, int64_t qk_nope,
+                           int64_t qk_rope, const RopeScaling& rope, float* q_nope_T, float* q_pe, void* stream) {
+    if (n_tokens <= 0 || n_heads <= 0) return;
+    if (qk_nope <= 0 || qk_rope <= 0 || (qk_rope & 1) != 0)
+        throw core::DeviceError("glm5_mla_split_rope_q: invalid qk_nope/qk_rope");
+    const int64_t qk_tot = qk_nope + qk_rope;
+    const int64_t half = qk_rope / 2;
+    const bool scaled = rope.type != RopeScalingType::None;
+    const RopeKernelArgs rargs = rope.kernel_args((int) qk_rope);
+    const float base = (float) rope.freq_base;
+    const float inv_r = -2.0f / (float) qk_rope;
+    const auto event = for_rows_cols(queue_for(stream), n_tokens * n_heads, qk_nope + half,
+        [=](int64_t row, int64_t col) {
+            const int64_t t = row / n_heads, h = row % n_heads;
+            const float* src = q + row * qk_tot;
+            if (col < qk_nope) {
+                q_nope_T[(h * n_tokens + t) * qk_nope + col] = src[col];
+                return;
+            }
+            const int p = (int) (col - qk_nope);
+            const int32_t pos = steps[t * kStepCount + kStepPos];
+            const float theta = (pos > 0 ? (float) pos : 0.0f) * sycl::pow(base, inv_r * (float) p);
+            float c = 1.0f, s = 0.0f;
+            rope_cos_sin(theta, scaled, rargs, p, c, s);
+            const float x0 = src[qk_nope + 2 * p], x1 = src[qk_nope + 2 * p + 1];
+            float* dst = q_pe + row * qk_rope;
+            dst[2 * p] = x0 * c - x1 * s;
+            dst[2 * p + 1] = x0 * s + x1 * c;
+        });
+    sync_if_needed(stream, event, "glm5_mla_split_rope_q");
+}
+
+void glm5_mla_rope_k_pe(const float* kv_raw, const int32_t* steps, int64_t n_tokens, int64_t kv_rank, int64_t qk_rope,
+                        const RopeScaling& rope, float* k_pe, void* stream) {
+    if (n_tokens <= 0) return;
+    if (kv_rank <= 0 || qk_rope <= 0 || (qk_rope & 1) != 0)
+        throw core::DeviceError("glm5_mla_rope_k_pe: invalid kv_rank/qk_rope");
+    const int64_t stride = kv_rank + qk_rope;
+    const int64_t half = qk_rope / 2;
+    const bool scaled = rope.type != RopeScalingType::None;
+    const RopeKernelArgs rargs = rope.kernel_args((int) qk_rope);
+    const float base = (float) rope.freq_base;
+    const float inv_r = -2.0f / (float) qk_rope;
+    const auto event = for_rows_cols(queue_for(stream), n_tokens, half,
+        [=](int64_t t, int64_t p) {
+            const int32_t pos = steps[t * kStepCount + kStepPos];
+            const float theta = (pos > 0 ? (float) pos : 0.0f) * sycl::pow(base, inv_r * (float) p);
+            float c = 1.0f, s = 0.0f;
+            rope_cos_sin(theta, scaled, rargs, (int) p, c, s);
+            const float* src = kv_raw + t * stride + kv_rank;
+            const float x0 = src[2 * p], x1 = src[2 * p + 1];
+            float* dst = k_pe + t * qk_rope;
+            dst[2 * p] = x0 * c - x1 * s;
+            dst[2 * p + 1] = x0 * s + x1 * c;
+        });
+    sync_if_needed(stream, event, "glm5_mla_rope_k_pe");
+}
+
+void glm5_idx_append_rms_rope(const float* k_raw, const float* k_norm, float eps, const int32_t* steps,
+                              int64_t n_tokens, int64_t rope_dim, const RopeScaling& rope, float* pooled,
+                              void* stream) {
+    constexpr int D = 128;
+    if (n_tokens <= 0) return;
+    if (rope_dim < 0 || rope_dim > D || (rope_dim & 1) != 0)
+        throw core::DeviceError("glm5_idx_append_rms_rope: invalid rope_dim");
+    const int half = (int) (rope_dim / 2);
+    const bool scaled = rope.type != RopeScalingType::None;
+    const RopeKernelArgs rargs = rope_dim > 0 ? rope.kernel_args((int) rope_dim) : RopeKernelArgs{};
+    const float base = (float) rope.freq_base;
+    const float inv_r = rope_dim > 0 ? -2.0f / (float) rope_dim : 0.0f;
+    const auto event = queue_for(stream).submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> sm(sycl::range<1>(D), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) n_tokens * D, D), [=](sycl::nd_item<1> it) {
+            const int64_t t = (int64_t) it.get_group(0);
+            const int c = (int) it.get_local_id(0);
+            const float x = k_raw[t * D + c];
+            const float ss = sycl::reduce_over_group(it.get_group(), x * x, sycl::plus<float>());
+            sm[c] = x * sycl::rsqrt(ss / (float) D + eps) * k_norm[c];
+            sycl::group_barrier(it.get_group());
+            const int32_t pos = steps[t * kStepCount + kStepPos];
+            if (pos < 0) return;
+            float* dst = pooled + (int64_t) pos * D;
+            if (c < half) {
+                const float theta = (float) pos * sycl::pow(base, inv_r * (float) c);
+                float cs = 1.0f, sn = 0.0f;
+                rope_cos_sin(theta, scaled, rargs, c, cs, sn);
+                const float x0 = sm[c], x1 = sm[c + half];
+                dst[c] = x0 * cs - x1 * sn;
+                dst[c + half] = x0 * sn + x1 * cs;
+            } else if (c >= (int) rope_dim) {
+                dst[c] = sm[c];
+            }
+        });
+    });
+    sync_if_needed(stream, event, "glm5_idx_append_rms_rope");
+}
+
+void glm5_idx_rope_q(float* iq, const int32_t* steps, int64_t n_tokens, int64_t n_heads, int64_t head_dim,
+                     int64_t rope_dim, const RopeScaling& rope, void* stream) {
+    if (n_tokens <= 0 || n_heads <= 0 || rope_dim <= 0) return;
+    if (rope_dim > head_dim || (rope_dim & 1) != 0)
+        throw core::DeviceError("glm5_idx_rope_q: invalid rope_dim");
+    const int64_t half = rope_dim / 2;
+    const bool scaled = rope.type != RopeScalingType::None;
+    const RopeKernelArgs rargs = rope.kernel_args((int) rope_dim);
+    const float base = (float) rope.freq_base;
+    const float inv_r = -2.0f / (float) rope_dim;
+    const auto event = for_rows_cols(queue_for(stream), n_tokens * n_heads, half,
+        [=](int64_t row, int64_t p) {
+            const int64_t t = row / n_heads;
+            const int32_t pos = steps[t * kStepCount + kStepPos];
+            const float theta = (pos > 0 ? (float) pos : 0.0f) * sycl::pow(base, inv_r * (float) p);
+            float cs = 1.0f, sn = 0.0f;
+            rope_cos_sin(theta, scaled, rargs, (int) p, cs, sn);
+            float* ptr = iq + row * head_dim;
+            const float x0 = ptr[p], x1 = ptr[p + half];
+            ptr[p] = x0 * cs - x1 * sn;
+            ptr[p + half] = x0 * sn + x1 * cs;
+        });
+    sync_if_needed(stream, event, "glm5_idx_rope_q");
 }
 
 }  // namespace strata::kernels
