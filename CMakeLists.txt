@@ -268,6 +268,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(gpu_pause_time_test tests/core/gpu_pause_time_test.cpp)
   target_include_directories(gpu_pause_time_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME gpu_pause_time_test COMMAND gpu_pause_time_test)
+  # 3-tier NVMe streaming primitives (TwoPriorityExpertScheduler, MoeWavePlan, VramCopybackQueue, IdlePreloader,
+  # RouterLookahead v2; upstream 1f6bd2d34b): header-only, no GPU
+  add_executable(ssd_stream_test tests/core/ssd_stream_test.cpp)
+  target_include_directories(ssd_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ssd_stream_test PRIVATE strata_warnings Threads::Threads)
+  add_test(NAME ssd_stream_test COMMAND ssd_stream_test)
 endif()
 
 add_executable(platform_memory_test src/platform/memory_test.cpp)
