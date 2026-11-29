@@ -51,6 +51,13 @@ void kv_clip_rms_store_f16(const float* k_in, const float* v_in, uint16_t* k_cac
                            const int32_t* slot_ids, const int32_t* pos_buf, int M, int n_head_kv, int head_dim,
                            float qk_clip, float eps, bool is_swa, int swa_win, int kv_stride, void* stream);
 
+/// Range-filtered B7b for tiered / paged global KV caches: stores only rows whose `pos_buf[m]` lies inside
+/// `[range_start, range_start + range_len)` into local position `pos_buf[m] - range_start` of a
+/// `[n_slots][range_len][n_head_kv][head_dim]` FP16 buffer.
+void kv_clip_rms_store_f16_range(const float* k_in, const float* v_in, uint16_t* k_cache, uint16_t* v_cache,
+                                 const int32_t* slot_ids, const int32_t* pos_buf, int M, int n_head_kv, int head_dim,
+                                 float qk_clip, float eps, int range_start, int range_len, void* stream);
+
 /// B12: Standalone elementwise parameterized SiTU:
 /// `out[i] = beta * tanh(clamp(gate[i] / beta, -15, 15)) * sigmoid(gate[i]) * linear_beta * tanh(clamp(up[i] / linear_beta, -15, 15))`.
 void situ_f32(const float* gate, const float* up, float* out, int64_t n, float beta, float linear_beta, void* stream);

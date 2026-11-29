@@ -12,6 +12,7 @@
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/dspark.hpp"
+#include "strata/core/elastic_kv_ssd.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
@@ -380,6 +381,7 @@ struct PlainModel::LoopState {
     // ---- Per-visit KV cache & ShortConv state ----
     std::vector<int> visit_kv_stride;
     std::vector<uint16_t*> kv_k, kv_v;
+    std::unique_ptr<ElasticKvSsd> elastic_kv;   // opt-in 3-tier global KV (XESTRATA_ELASTIC_KV_SSD / XESTRATA_ELASTIC_1M)
     std::vector<float*> sc_hist_k, sc_hist_v, sc_hist_attn, sc_hist_mlp;
     std::vector<float*> sc_snap_k, sc_snap_v, sc_snap_attn, sc_snap_mlp;
     std::vector<float*> sc_ring_k, sc_ring_v, sc_ring_attn, sc_ring_mlp;
@@ -549,6 +551,7 @@ struct PlainModel::LoopState {
 
     ~LoopState() {
         clear_graphs();
+        elastic_kv.reset();
         dspark.release();
         for (void* p : dev_allocs) strata::gpu::free(p);
         for (void* p : host_allocs) strata::gpu::free(p);
@@ -1257,13 +1260,60 @@ bool PlainModel::load_loop(std::string& err) {
     const size_t ring_kv_elems = (size_t) L.ring_cap * (size_t) (L.sconv_k - 1) * (size_t) kv_dim;
     const size_t ring_d_elems = (size_t) L.ring_cap * (size_t) (L.sconv_k - 1) * (size_t) L.D;
 
+    // Opt-in 3-tier Elastic Global KV-SSD (OFF by default; XESTRATA_ELASTIC_KV_SSD=1 or XESTRATA_ELASTIC_1M=1):
+    // when active, global (non-SWA) visits keep only their Tier-0 VRAM prefix in kv_k/kv_v and spill elastically
+    // into lazy Host RAM (Tier 1) and double-buffered 16 KiB-aligned NVMe SSD pages (Tier 2).
+    ElasticKvPlan elastic_plan{};
+    std::vector<int> elastic_gvs;
+    if (elastic_kv_ssd_enabled()) {
+        int n_swa = 0;
+        for (int v = 0; v < L.n_visits; ++v) {
+            const int ip = L.sched.visits[(size_t) v].phys_layer;
+            if (spec_.layer_swa(ip)) ++n_swa;
+            else elastic_gvs.push_back(v);
+        }
+        if (!elastic_gvs.empty()) {
+            size_t vf = 0, vt = 0;
+            int vram_fit_ctx = L.max_ctx;
+            if (strata::gpu::mem_info(&vf, &vt)) {
+                const uint64_t swa_b =
+                    (uint64_t) n_swa * (uint64_t) L.total_slots * (uint64_t) L.swa_win * (uint64_t) kv_dim * 4ull;
+                const uint64_t sc_b =
+                    (uint64_t) L.n_visits * (uint64_t) (4u * sc_kv_elems + 4u * sc_d_elems + 2u * ring_kv_elems +
+                                                        2u * ring_d_elems) * 4ull;
+                const uint64_t overhead = swa_b + sc_b + (512ull << 20);
+                const uint64_t per_tok_g =
+                    (uint64_t) elastic_gvs.size() * (uint64_t) L.total_slots * (uint64_t) kv_dim * 4ull;
+                const uint64_t avail_v = vf > overhead ? (vf - overhead) : 0ull;
+                vram_fit_ctx = per_tok_g > 0 ? (int) std::min<uint64_t>((uint64_t) L.max_ctx, avail_v / per_tok_g) : 0;
+            }
+            ElasticKvConfig ecfg{};
+            ecfg.n_visits = L.n_visits;
+            ecfg.global_visits = elastic_gvs;
+            ecfg.max_slots = L.total_slots;
+            ecfg.max_ctx = L.max_ctx;
+            ecfg.n_head = L.NH;
+            ecfg.n_head_kv = L.NKV;
+            ecfg.head_dim = L.HD;
+            ecfg.vram_fit_ctx = vram_fit_ctx;
+            ecfg.kv_offload_mode = 0;
+            auto ekv = std::make_unique<ElasticKvSsd>();
+            if (!ekv->plan(ecfg, elastic_plan, err)) return false;
+            L.elastic_kv = std::move(ekv);
+        }
+    }
+
     for (int v = 0; v < L.n_visits; ++v) {
         const int ip = L.sched.visits[(size_t) v].phys_layer;
-        const int stride = spec_.layer_swa(ip) ? L.swa_win : L.max_ctx;
+        const bool is_swa = spec_.layer_swa(ip);
+        const bool use_elastic = !is_swa && L.elastic_kv && L.elastic_kv->enabled();
+        const int stride = is_swa ? L.swa_win : (use_elastic ? elastic_plan.dev_cap : L.max_ctx);
         L.visit_kv_stride[(size_t) v] = stride;
         const size_t kve = (size_t) L.total_slots * (size_t) stride * (size_t) kv_dim;
-        L.kv_k[(size_t) v] = L.dalloc<uint16_t>(kve);
-        L.kv_v[(size_t) v] = L.dalloc<uint16_t>(kve);
+        if (kve > 0) {
+            L.kv_k[(size_t) v] = L.dalloc<uint16_t>(kve);
+            L.kv_v[(size_t) v] = L.dalloc<uint16_t>(kve);
+        }
         L.sc_hist_k[(size_t) v] = L.dalloc<float>(sc_kv_elems);
         L.sc_hist_v[(size_t) v] = L.dalloc<float>(sc_kv_elems);
         L.sc_hist_attn[(size_t) v] = L.dalloc<float>(sc_d_elems);
@@ -1276,10 +1326,21 @@ bool PlainModel::load_loop(std::string& err) {
         L.sc_ring_v[(size_t) v] = L.dalloc<float>(ring_kv_elems);
         L.sc_ring_attn[(size_t) v] = L.dalloc<float>(ring_d_elems);
         L.sc_ring_mlp[(size_t) v] = L.dalloc<float>(ring_d_elems);
-        if (!L.kv_k[(size_t) v] || !L.kv_v[(size_t) v] || !L.sc_hist_k[(size_t) v] || !L.sc_ring_mlp[(size_t) v]) {
+        if ((kve > 0 && (!L.kv_k[(size_t) v] || !L.kv_v[(size_t) v])) || !L.sc_hist_k[(size_t) v] ||
+            !L.sc_ring_mlp[(size_t) v]) {
             err = "plain loop: no VRAM for KV cache and ShortConv state";
             return false;
         }
+    }
+    if (L.elastic_kv && L.elastic_kv->enabled()) {
+        std::vector<uint16_t*> t0k, t0v;
+        t0k.reserve(elastic_gvs.size());
+        t0v.reserve(elastic_gvs.size());
+        for (int v : elastic_gvs) {
+            t0k.push_back(L.kv_k[(size_t) v]);
+            t0v.push_back(L.kv_v[(size_t) v]);
+        }
+        L.elastic_kv->attach_tier0(t0k, t0v);
     }
 
     const size_t MB = (size_t) L.max_batch;
@@ -1700,6 +1761,7 @@ bool PlainModel::loop_reset(std::string& err) {
     if (L.dspark.loaded()) {
         for (int s = 0; s < L.total_slots; ++s) L.dspark.reset_slot(s);
     }
+    if (L.elastic_kv && L.elastic_kv->enabled()) L.elastic_kv->reset_all();
     L.pending_tok = -1;
     L.pending_pos = 0;
     L.pending_drafts.clear();
@@ -1927,6 +1989,20 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     }
 
     if (L.qsa.loaded) loop_qsa_plan(L, slot_ids, positions, M, cs);
+
+    int p_min = positions[0], p_max = positions[0];
+    for (int m = 1; m < M; ++m) {
+        if (positions[m] < p_min) p_min = positions[m];
+        if (positions[m] > p_max) p_max = positions[m];
+    }
+    bool elastic_step = false;
+    std::string elastic_err;
+    if (L.elastic_kv && L.elastic_kv->enabled()) {
+        bool grew_t1 = false;
+        if (!L.elastic_kv->ensure_cap(p_max + 1, cs, grew_t1, err)) return false;
+        if (grew_t1) L.clear_graphs();
+        elastic_step = L.elastic_kv->needs_eager_for_pos(p_max);
+    }
 
     // Pack all 7 per-step metadata arrays into one pinned host buffer -> one H2D copy.
     int32_t* hm = L.h_meta;
@@ -2419,9 +2495,16 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             k::qr_l2_clip_tau(L.b_q, qcs, L.b_r, rcs, d_pos, M, L.NH, L.HD, L.d_rel, (float) spec.qk_clip,
                               (float) spec.relative_clip, (int) spec.log_scale_floor, (float) spec.log_scale_alpha,
                               is_swa, cs);
-            k::kv_clip_rms_store_f16(L.b_k, L.b_v, L.kv_k[(size_t) visit], L.kv_v[(size_t) visit], d_slot_ids, d_pos,
-                                     M, L.NKV, L.HD, (float) spec.qk_clip, L.eps, is_swa, L.swa_win,
-                                     L.visit_kv_stride[(size_t) visit], cs);
+            if (elastic_step && !is_swa && L.elastic_kv && L.elastic_kv->is_global_visit(visit)) {
+                if (elastic_err.empty()) {
+                    (void) L.elastic_kv->store_batch(visit, L.b_k, L.b_v, d_slot_ids, d_pos, p_min, p_max, M,
+                                                     (float) spec.qk_clip, L.eps, cs, elastic_err);
+                }
+            } else {
+                k::kv_clip_rms_store_f16(L.b_k, L.b_v, L.kv_k[(size_t) visit], L.kv_v[(size_t) visit], d_slot_ids, d_pos,
+                                         M, L.NKV, L.HD, (float) spec.qk_clip, L.eps, is_swa, L.swa_win,
+                                         L.visit_kv_stride[(size_t) visit], cs);
+            }
             return;
         }
 
@@ -2437,10 +2520,17 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             ash.swa_win = L.swa_win;
             ash.kv_stride = L.visit_kv_stride[(size_t) visit];
             const float* rel_pad = L.rel_proj_pad_dev + (size_t) ip * (size_t) L.d_rel * (size_t) (L.rel_extent + 1);
-            k::relpos_sink_gqa_attn(L.b_q, L.b_r, rel_pad, L.b_sinks, L.b_gate_attn, L.kv_k[(size_t) visit],
-                                    L.kv_v[(size_t) visit], d_slot_ids, d_pos, L.b_attn_out, M, ash, cs,
-                                    qsel ? L.qsa.ids : nullptr, qsel ? L.qsa.steps : nullptr,
-                                    qsel ? L.qsa.use : nullptr, L.qsa.cap);
+            if (elastic_step && !is_swa && L.elastic_kv && L.elastic_kv->is_global_visit(visit)) {
+                if (elastic_err.empty()) {
+                    (void) L.elastic_kv->attend_batch(visit, L.b_q, L.b_r, rel_pad, L.b_sinks, L.b_gate_attn,
+                                                      d_slot_ids, d_pos, p_max, L.b_attn_out, M, ash, cs, elastic_err);
+                }
+            } else {
+                k::relpos_sink_gqa_attn(L.b_q, L.b_r, rel_pad, L.b_sinks, L.b_gate_attn, L.kv_k[(size_t) visit],
+                                        L.kv_v[(size_t) visit], d_slot_ids, d_pos, L.b_attn_out, M, ash, cs,
+                                        qsel ? L.qsa.ids : nullptr, qsel ? L.qsa.steps : nullptr,
+                                        qsel ? L.qsa.use : nullptr, L.qsa.cap);
+            }
 
             if (L.is_strata) {
                 loop_linear_strata(L, *L.slayers[(size_t) ip].wo, L.b_attn_out, L.b_wo_raw, M, -1, cs);
@@ -2552,7 +2642,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     }
 
     // Hardware-independent static graph capture/replay with StepForm auto-selection (XESTRATA_PLAIN_EAGER=0/1).
-    const bool graph_eligible = (M < 16 && !any_img);
+    const bool graph_eligible = (M < 16 && !any_img && !elastic_step);
     if (L.cached_graph_epoch != graph_epoch()) {
         L.clear_graphs();
         L.cached_graph_epoch = graph_epoch();
@@ -2668,6 +2758,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             emit_range(seg_ranges[si].first, seg_ranges[si].second);
             if (si < boundaries.size() && !run_boundary(boundaries[si])) return false;
         }
+    }
+    if (!elastic_err.empty()) {
+        err = std::move(elastic_err);
+        return false;
     }
 
     // 6. Optional DSpark context update (kept outside the static graph: slot_ids_host and gemm_ vary per step)
@@ -2945,6 +3039,10 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
 
 bool PlainModel::loop_save_state(int64_t tokens, Snapshot& snap, std::string& err, int slot) {
     LoopState& L = *loop_;
+    if (L.elastic_kv && L.elastic_kv->enabled() && tokens > L.elastic_kv->dev_cap()) {
+        err = "plain loop: save_state beyond Tier-0 VRAM is not supported when 3-tier elastic KV is active";
+        return false;
+    }
     const int s = L.map_slot(slot);
     if (!strata::gpu::stream_sync(cs_)) { err = "plain loop: save sync failed"; return false; }
     snap.tokens = tokens;
@@ -2956,7 +3054,7 @@ bool PlainModel::loop_save_state(int64_t tokens, Snapshot& snap, std::string& er
     auto push_copy = [&](const void* src, size_t bytes, uint8_t ts) -> bool {
         snap.parts.emplace_back(bytes);
         snap.typesize.push_back(ts);
-        return strata::gpu::copy(snap.parts.back().data(), src, bytes);
+        return bytes == 0 || strata::gpu::copy(snap.parts.back().data(), src, bytes);
     };
     for (int v = 0; v < L.n_visits; ++v) {
         const int stride = L.visit_kv_stride[(size_t) v];
@@ -3002,6 +3100,10 @@ bool PlainModel::loop_restore_state(const Snapshot& snap, std::string& err) {
 
 bool PlainModel::loop_copy_session(int from, int to, int64_t tokens, bool recurrent_only, std::string& err) {
     LoopState& L = *loop_;
+    if (!recurrent_only && L.elastic_kv && L.elastic_kv->enabled() && tokens > L.elastic_kv->dev_cap()) {
+        err = "plain loop: copy_session beyond Tier-0 VRAM is not supported when 3-tier elastic KV is active";
+        return false;
+    }
     const int sf = L.map_slot(from), st = L.map_slot(to);
     if (sf == st) return true;
     const int kv_dim = L.NKV * L.HD;
@@ -3012,10 +3114,12 @@ bool PlainModel::loop_copy_session(int from, int to, int64_t tokens, bool recurr
             const int stride = L.visit_kv_stride[(size_t) v];
             const int64_t cells = std::min<int64_t>(tokens, stride);
             const size_t kv_b = (size_t) cells * (size_t) kv_dim * 2;
-            strata::gpu::copy_async(L.kv_k[(size_t) v] + (size_t) st * (size_t) stride * (size_t) kv_dim,
-                                    L.kv_k[(size_t) v] + (size_t) sf * (size_t) stride * (size_t) kv_dim, kv_b, cs_);
-            strata::gpu::copy_async(L.kv_v[(size_t) v] + (size_t) st * (size_t) stride * (size_t) kv_dim,
-                                    L.kv_v[(size_t) v] + (size_t) sf * (size_t) stride * (size_t) kv_dim, kv_b, cs_);
+            if (kv_b > 0) {
+                strata::gpu::copy_async(L.kv_k[(size_t) v] + (size_t) st * (size_t) stride * (size_t) kv_dim,
+                                        L.kv_k[(size_t) v] + (size_t) sf * (size_t) stride * (size_t) kv_dim, kv_b, cs_);
+                strata::gpu::copy_async(L.kv_v[(size_t) v] + (size_t) st * (size_t) stride * (size_t) kv_dim,
+                                        L.kv_v[(size_t) v] + (size_t) sf * (size_t) stride * (size_t) kv_dim, kv_b, cs_);
+            }
         }
         strata::gpu::copy_async(L.sc_hist_k[(size_t) v] + (size_t) st * sc_kv_elems,
                                 L.sc_hist_k[(size_t) v] + (size_t) sf * sc_kv_elems, sc_kv_elems * 4, cs_);

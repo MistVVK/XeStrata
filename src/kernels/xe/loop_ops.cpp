@@ -430,6 +430,50 @@ void kv_clip_rms_store_f16(const float* k_in, const float* v_in, uint16_t* k_cac
     finish(stream, ev, "kv_clip_rms_store_f16");
 }
 
+void kv_clip_rms_store_f16_range(const float* k_in, const float* v_in, uint16_t* k_cache, uint16_t* v_cache,
+                                 const int32_t* slot_ids, const int32_t* pos_buf, int M, int n_head_kv, int head_dim,
+                                 float qk_clip, float eps, int range_start, int range_len, void* stream) {
+    if (M <= 0 || n_head_kv <= 0 || head_dim <= 0 || range_len <= 0) return;
+    constexpr int kWg = 128;
+    const int range_end = range_start + range_len;
+    auto* kc = reinterpret_cast<sycl::half*>(k_cache);
+    auto* vc = reinterpret_cast<sycl::half*>(v_cache);
+    auto& q = queue_for(stream);
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(8, h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head_kv * kWg), sycl::range<2>(1, kWg)),
+                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+                           const int pos = pos_buf[m];
+                           if (pos < range_start || pos >= range_end) return;
+                           const int slot = slot_ids[m];
+                           const int kpos = pos - range_start;
+                           const size_t in_base = ((size_t) m * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
+                           const size_t dst_base =
+                               (((size_t) slot * (size_t) range_len + (size_t) kpos) * (size_t) n_head_kv +
+                                (size_t) kh) *
+                               (size_t) head_dim;
+
+                           float kss = 0.0f, vss = 0.0f;
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               const float kv = k_in[in_base + d];
+                               const float vv = v_in[in_base + d];
+                               kss = sycl::fma(kv, kv, kss);
+                               vss = sycl::fma(vv, vv, vss);
+                           }
+                           const float ktot = wg_sum16<kWg>(it, kss, sh);
+                           const float vtot = wg_sum16<kWg>(it, vss, sh);
+                           const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
+                           const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               kc[dst_base + d] = (sycl::half) (k_in[in_base + d] * kfac);
+                               vc[dst_base + d] = (sycl::half) (v_in[in_base + d] * vfac);
+                           }
+                       });
+    });
+    finish(stream, ev, "kv_clip_rms_store_f16_range");
+}
+
 void situ_f32(const float* gate, const float* up, float* out, int64_t n, float beta, float linear_beta, void* stream) {
     if (n <= 0) return;
     auto& q = queue_for(stream);
