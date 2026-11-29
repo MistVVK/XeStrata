@@ -43,6 +43,7 @@
 #include "strata/kernels/kv_tcq.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -1363,6 +1364,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             // the MTP layer after the trunk, its K/V a cell ahead: row t pairs the trunk's normed row t with the token
             // after it (the prompt's last row with a stand-in, rewritten by spec_start once the token is picked)
             const bool mtp_chunk = has_mtp_ && p0 + T < opt_.max_cells;
+            const int core_len = loop_ad_.active ? (loop_ad_.core_end - loop_ad_.core_start) : 0;
+            const size_t loop_row_bytes = (size_t) T * (size_t) N * sizeof(float);
+            const int64_t gdn_c = 2 * HK * s.ssm_d_state + s.ssm_d_inner;
             for (int64_t l = lb_; l < le_ + (mtp_chunk ? 1 : 0); ++l) {
                 const bool is_mtp = l == s.n_layer;
                 if (is_mtp) {
@@ -1403,8 +1407,66 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         proj(mtp_eh_, P.x, T);
                     }
                 }
+                if (!is_mtp && loop_ad_.active && loop_ad_.visit_pass[(size_t) l] >= 1) {
+                    const int p = loop_ad_.visit_pass[(size_t) l];
+                    const int step = loop_ad_.visit_core_step[(size_t) l];
+                    if (step == 0) {
+                        if (!strata::gpu::copy_async(P.loop_m_penult, P.loop_m_prev, loop_row_bytes, cs)) {
+                            err = "plain prompt: copying looped m_penult";
+                            return false;
+                        }
+                        const auto& we = loop_ad_.workspace_entries[(size_t) (p - 1)];
+                        k::loop_workspace_entry(P.loop_anchor, P.loop_m_prev, we.norm_a, we.norm_s, we.gs_eff, we.gm_eff,
+                                                we.entry_a, we.entry_b, P.x, P.qfull, P.loop_rank, P.hn, (int) T,
+                                                (int) N, we.rank, 1e-5f, 1e-6f, cs);
+                    }
+                    const auto& mx = loop_ad_.cross_pass_mixers[(size_t) (p - 1)][(size_t) step];
+                    k::loop_cross_pass_mix(P.loop_m_prev, mx.norm_w, mx.mix_a, mx.mix_b, mx.g_eff, mx.dk_eff, P.x, P.hn,
+                                           P.loop_rank, P.mix, (int) T, (int) N, mx.rank, 1e-5f, cs);
+                }
                 if (!is_mtp) bind_block(l);   // a streamed block's matrices
                 const Block& b = is_mtp ? mtp_ : blocks_[(size_t) l];
+                const BlockLoopLoras* lr =
+                    (!is_mtp && loop_ad_.active && (size_t) l < loop_ad_.visit_loras.size() &&
+                     loop_ad_.visit_loras[(size_t) l].any())
+                        ? &loop_ad_.visit_loras[(size_t) l]
+                        : nullptr;
+                const bool blk_half = half_rows && lr == nullptr;
+                auto add_lora = [&](const LoopLoraPair& p, const float* x, int64_t ldx, float* y, int64_t ldy,
+                                    int64_t n_in, int64_t n_out) {
+                    if (p.a != nullptr)
+                        k::loop_lora_add(x, ldx, p.a, p.b_eff, y, ldy, P.loop_rank, (int) T, (int) n_in, (int) n_out,
+                                         p.rank, cs);
+                };
+                auto after_loop_block = [&]() -> bool {
+                    if (is_mtp || !loop_ad_.active) return true;
+                    const int p = loop_ad_.visit_pass[(size_t) l];
+                    const int step = loop_ad_.visit_core_step[(size_t) l];
+                    if (l == loop_ad_.core_start - 1) {
+                        if (!strata::gpu::copy_async(P.loop_anchor, P.x, loop_row_bytes, cs)) {
+                            err = "plain prompt: copying looped anchor";
+                            return false;
+                        }
+                    } else if (p == 0 && step == core_len - 1) {
+                        if (!strata::gpu::copy_async(P.loop_m0, P.x, loop_row_bytes, cs) ||
+                            !strata::gpu::copy_async(P.loop_m_prev, P.x, loop_row_bytes, cs) ||
+                            !strata::gpu::copy_async(P.loop_m_penult, P.x, loop_row_bytes, cs)) {
+                            err = "plain prompt: copying looped m0";
+                            return false;
+                        }
+                    } else if (p >= 1 && step == core_len - 1) {
+                        if (!strata::gpu::copy_async(P.loop_m_prev, P.x, loop_row_bytes, cs)) {
+                            err = "plain prompt: copying looped m_prev";
+                            return false;
+                        }
+                        if (p == loop_ad_.num_passes - 1 && loop_ad_.cd_omega != 0.0f) {
+                            const float* m_ref = loop_ad_.cd_ref_first ? P.loop_m0 : P.loop_m_penult;
+                            k::loop_cd_hidden(P.x, m_ref, loop_ad_.cd_omega, loop_ad_.cd_rms_match,
+                                              loop_ad_.cd_outlier_thresh, 1e-6f, (int) T, (int) N, cs);
+                        }
+                    }
+                    return true;
+                };
                 auto hook = [&](ProductHook::Which which, const W& w, const uint16_t* x, float* y, int64_t ldy = 0) {
                     if (hooked && !is_mtp) hook_->after(l - lb_, which, x, T, y, ldy > 0 ? ldy : w.n_out);
                 };
@@ -1430,6 +1492,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     };
                     part(0);   // the norm and its FP16 copy
                     proj_hn(b.qkv, P.qkv);
+                    if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
                     proj_hn(b.z, P.z);
                     hook(ProductHook::kQkv, b.qkv, P.x16, P.qkv);
                     hook(ProductHook::kZ, b.z, P.x16, P.z);
@@ -1443,6 +1506,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             proj(*w, y, T, 2 * HV);
                         }
                         hook(w == &b.alpha ? ProductHook::kAlpha : ProductHook::kBeta, *w, P.x16, y, 2 * HV);
+                    }
+                    if (lr) {
+                        add_lora(lr->gdn_a, P.hn, N, P.ab, 2 * HV, N, HV);
+                        add_lora(lr->gdn_b, P.hn, N, P.ab + HV, 2 * HV, N, HV);
                     }
                     part(6);
                     prefill::gdn_gates(P.ab, b.dt, b.a, P.gate, P.beta, T, cs, HK, HV);
@@ -1465,12 +1532,16 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             k::hadamard_rows_f16(P.y16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block, b.ssm_out.hdmd_signs, cs);
                         }
                     }
-                    if (half_rows) {
+                    if (blk_half) {
                         gm.native_half(ssm_in, b.ssm_out.type, b.ssm_out.data, reinterpret_cast<uint16_t*>(P.mix), T,
                                        b.ssm_out.n_out, b.ssm_out.n_in);
                     } else {
                         gm.native(ssm_in, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in, 0,
                                   dense_half_sums_);
+                        if (lr && lr->gdn_out.a) {
+                            k::loop_f16_to_f32(P.y16, P.y, T * s.ssm_d_inner, cs);
+                            add_lora(lr->gdn_out, P.y, s.ssm_d_inner, P.mix, N, s.ssm_d_inner, N);
+                        }
                         hook(ProductHook::kSsmOut, b.ssm_out, ssm_in, P.mix);
                     }
                     part(9);
@@ -1479,6 +1550,11 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     proj_hn(b.q, P.qfull);
                     proj_hn(b.k, P.kraw);
                     proj_hn(b.v, P.vcur);
+                    if (lr) {
+                        add_lora(lr->attn_q, P.hn, N, P.qfull, qw, N, qw);
+                        add_lora(lr->attn_k, P.hn, N, P.kraw, NKV * HD, N, NKV * HD);
+                        add_lora(lr->attn_v, P.hn, N, P.vcur, NKV * HD, N, NKV * HD);
+                    }
                     hook(ProductHook::kQ, b.q, P.x16, P.qfull);
                     hook(ProductHook::kK, b.k, P.x16, P.kraw);
                     hook(ProductHook::kV, b.v, P.x16, P.vcur);
@@ -1537,16 +1613,17 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     // the prompt attention (prompt_attn: K and V read once a block of queries), else the decode's
                     // kernel: every query reads the cells up to its own; the grid as wide as the chunk's last context (not
                     // the cache's capacity: no graph holds it), as many queries a launch as the scratch takes
-                    // a chunk whose last row is within the indexer's budget selects every cell: its keys for the later
-                    // chunks, the attention as the dense one's
+                    // a chunk whose last row is within the indexer's budget (or dense runtime override) selects every
+                    // cell: keep indexer keys current, attend densely
                     const bool qsa = sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data;
-                    if (qsa && pa + T <= qs.idx_top_k) {
+                    if (qsa && (!qsa_runtime_on_ || pa + T <= qs.idx_top_k)) {
                         const QsaWeights& w = qsa_weights_[(size_t) a];
                         k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.k.data), P.qsa_raw, 128, N, 128, T, cs);
                         k::native_qsa_indexer_append_batch(P.qsa_raw, T, pa, 0, w.k_norm, eps, qsa_index_[(size_t) a], qs,
-                                                           opt_.max_cells, rope_of(b), cs, w.block_norm, true);
+                                                           opt_.max_cells, rope_of(b), cs, w.block_norm,
+                                                           qsa_bf16_table_);
                     }
-                    if (qsa && pa + T > qs.idx_top_k) {
+                    if (qsa && qsa_runtime_on_ && pa + T > qs.idx_top_k) {
                         const QsaWeights& w = qsa_weights_[(size_t) a];
                         const auto& ib = qsa_index_[(size_t) a];
                         k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w.q.data), P.qsa_query, 512, N, 512, T, cs);
@@ -1554,9 +1631,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         for (int64_t t = 0; t < T; t += 65535 / 4)
                             k::native_qsa_rms_norm_rope(P.qsa_query + t * 512, 128, w.q_norm,
                                                         P.qsa_query + t * 512, (int) (std::min<int64_t>(65535 / 4, T - t) * 4),
-                                                        128, 64, eps, rope_of(b), P.pos_k + t * 4, cs, true);
+                                                        128, 64, eps, rope_of(b), P.pos_k + t * 4, cs, qsa_bf16_table_);
                         k::native_qsa_indexer_append_batch(P.qsa_raw, T, pa, 0, w.k_norm, eps, ib, qs,
-                                                           opt_.max_cells, rope_of(b), cs, w.block_norm, true);
+                                                           opt_.max_cells, rope_of(b), cs, w.block_norm,
+                                                           qsa_bf16_table_);
                         const int64_t blocks = opt_.max_cells / 4 + 1;
                         const int64_t scratch = (int64_t) k::qsa_decode_attn_scratch_floats(2052, qs);
                         const int64_t per = std::max<int64_t>(1, std::min<int64_t>(64, opt_.max_t * attn_scratch_floats_ / scratch));
@@ -1594,21 +1672,24 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         k::native_qsa_gate_apply(P.attn, P.qfull, P.attn32, (int) (T * NH), (int) HD, cs);
                         ao = P.attn32;
                     }
-                    if (half_rows) {
+                    if (blk_half) {
                         f16(ao, T, NH * HD);
                         prep_x16(b.o, ao, T);
                         proj_h(b.o, P.mix);
-                    } else if (!dense(b.o, ao, NH * HD, P.mix, T)) {
-                        f16(ao, T, NH * HD);
-                        prep_x16(b.o, ao, T);
-                        proj(b.o, P.mix, T, 0, dense_half_sums_);   // averages of V's rows: in FP16's range as well
-                        hook(ProductHook::kO, b.o, P.x16, P.mix);
+                    } else {
+                        if (!dense(b.o, ao, NH * HD, P.mix, T)) {
+                            f16(ao, T, NH * HD);
+                            prep_x16(b.o, ao, T);
+                            proj(b.o, P.mix, T, 0, dense_half_sums_);   // averages of V's rows: in FP16's range as well
+                            hook(ProductHook::kO, b.o, P.x16, P.mix);
+                        }
+                        if (lr) add_lora(lr->attn_o, ao, NH * HD, P.mix, N, NH * HD, N);
                     }
                 }
                 if (mhc) {
                     k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                     route(b.hc_ffn_fn, b.hc_ffn_bias);
-                } else if (half_rows) {
+                } else if (blk_half) {
                     prefill::add_h(P.x, reinterpret_cast<const uint16_t*>(P.mix), T * N, cs);
                 } else if (b.attn_post != nullptr) {   // plamo3: the mixer's output normed before the add
                     k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, eps, cs);
@@ -1621,7 +1702,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 if (dense_) {   // qwen35's FFN: gate and up from the normed rows, the SwiGLU, down; int8 where it can
                     k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
                     f16(P.hn, T, N);
-                    if (half_rows) {   // gate, up, the SwiGLU and down's sums for the residual all in FP16
+                    if (blk_half) {   // gate, up, the SwiGLU and down's sums for the residual all in FP16
                         prep_x16(b.sh_gate, P.hn, T);
                         proj_h(b.sh_gate, P.sh_gate);
                         prep_x16(b.sh_up, P.hn, T);
@@ -1637,12 +1718,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         prefill::add_h(P.x, reinterpret_cast<const uint16_t*>(P.moe_out), T * N, cs);
                         steer(b, T, P.x, cs);
                         if (!is_mtp) tap_rows(l, P.x, 1, T, p0, false, cs);   // DFlash2's prompt taps
+                        if (!after_loop_block()) return false;
                         mark(3, t_mark);
                         if (!is_mtp) unbind_block(l);
                         continue;
                     }
                     proj_hn(b.sh_gate, P.sh_gate);
                     proj_hn(b.sh_up, P.sh_up);
+                    if (lr) add_lora(lr->mlp_up, P.hn, N, P.sh_up, FS, N, FS);
                     hook(ProductHook::kGate, b.sh_gate, P.x16, P.sh_gate);
                     hook(ProductHook::kUp, b.sh_up, P.x16, P.sh_up);
                     if (!hooked && T < dense_native_rows_ && dense_int8_ok(b.sh_down) &&
@@ -1652,8 +1735,11 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         // element-wise, and takes at most 8 rows)
                         k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (FS * T), 1, cs);
                         dense(b.sh_down, P.sh_gate, FS, P.moe_out, T);
+                        if (lr) add_lora(lr->mlp_down, P.sh_gate, FS, P.moe_out, N, FS, N);
                     } else {   // into FP16 (x16 is free again) for Gemm::native
                         prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
+                        if (lr && lr->mlp_down.a)
+                            k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (FS * T), 1, cs);
                         x16_rotated = false;
                         if (b.sh_down.hdmd_block > 0) {
                             k::hadamard_rows_f16(P.x16, T, FS, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
@@ -1662,6 +1748,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         // its sums in FP16 too where they were measured faster, as llama.cpp's cuBLAS products of FP16
                         // weights take every product's (its default precision): the SwiGLU's rows are in FP16 already
                         proj(b.sh_down, P.moe_out, T, 0, dense_half_sums_);
+                        if (lr && lr->mlp_down.a) add_lora(lr->mlp_down, P.sh_gate, FS, P.moe_out, N, FS, N);
                         hook(ProductHook::kDown, b.sh_down, P.x16, P.moe_out);
                     }
                     if (mhc) {
@@ -1677,6 +1764,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         steer(b, T, P.x, cs);
                         if (!is_mtp) tap_rows(l, P.x, 1, T, p0, false, cs);
                     }
+                    if (!after_loop_block()) return false;
                     mark(3, t_mark);
                     if (!is_mtp) unbind_block(l);
                     continue;
