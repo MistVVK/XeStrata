@@ -5702,7 +5702,7 @@ class Service:
                 ctk = req.get("chat_template_kwargs")
                 ctk = ctk if isinstance(ctk, dict) else {}
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
-                        "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
+                        "enable_thinking" not in ctk and "reasoning_effort" not in ctk and "reasoning" not in ctk:
                     req["reasoning_effort"] = effort
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort == "none":
@@ -6157,7 +6157,7 @@ class Service:
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
             return self.template.render(messages, tools=tools, **kwargs)
-        base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+        base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
@@ -6530,7 +6530,7 @@ class Service:
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
             effort = kwargs.get("reasoning_effort")
             off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
-            kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+            kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
                   if self.effort_end and (getattr(self, "inkling", False) or off
                                           or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
             kw["add_generation_prompt"] = False
@@ -13083,6 +13083,8 @@ MODEL_CARD_SAMPLING = {
                   "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}},
     # GLM-5.3-Flash: its generation_config.json
     "glm5": {"thinking": {"temperature": 1.0, "top_p": 0.95}, "instruct": {"temperature": 1.0, "top_p": 0.95}},
+    # GigaChat 4 37B-A4B: its model card's Instant and Reasoning sampling
+    "gigachat4": {"thinking": {"temperature": 1.0, "top_p": 0.95}, "instruct": {"temperature": 1.0, "top_p": 0.95}},
     # Inkling-2-Mini (#7092, upstream 09d8afb1ab): generation_config.json specifies temperature 1.0
     "inkling2_loop": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
     "inkling2": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
@@ -13118,6 +13120,8 @@ def card_family(cfg: dict) -> str | None:
         return "ornith"
     if name.startswith("glm"):
         return "glm5"
+    if name.startswith("gigachat"):
+        return "gigachat4"
     return None
 
 

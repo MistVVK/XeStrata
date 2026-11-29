@@ -134,6 +134,7 @@ SenseNova の 9B dense モデルです。32 層を 2 筋の mHC で 56 回通し
 | **Qwen3.5-9B** | 90 億（密） | 8 GB（VRAM は 8〜20 GB） | 画像も読む思考するモデル。重みを GPU に全部載せる |
 | **Qwen3.5-2B・0.8B** | 20 億・8 億（密） | 8 GB（VRAM は 2〜6 GB）、GPU なしでは 4〜6 GB | 小さな GPU や GPU のない PC 向け |
 | **GLM-5.3-Flash** | 3,200 億（1 トークンで 180 億） | RAM と VRAM で 101〜165 GB | 思考する大きなモデル。RAM の多い PC 向け |
+| **GigaChat 4 37B-A4B** | 370 億（1 トークンで 40 億） | 24〜77 GB | GDN と MLA/DSA 混在の思考モデル。1M 文脈と MTP に対応（個人非商用ライセンス） |
 
 画像を読ませられるのは Ornith-1.5、Qwen3.6-35B-A3B、Qwen3.5 の 9B・2B・0.8B、SenseNova-Loop-9B です
 （2B と 0.8B は GPU で動かすときだけ）。GPU があれば画像の生成も足せます

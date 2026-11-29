@@ -168,10 +168,10 @@ def read(cfg: dict) -> Machine:
     if experts is None:                                # a config from an older setup: the Qwen3.8 packs keep their
         experts = model if any(a in args for a in ("--pack", "--ple-gguf")) else 0.0   # experts in the model's files
     experts = min(experts, model)
-    # the models whose engine does not run the batch slots: GLM-5.3-Flash's own cache, the GPU encoder's pictures, and
+    # the models whose engine does not run the batch slots: MLA/DSA's own cache, the GPU encoder's pictures, and
     # the CPU's forward (which reads text only and has no slots)
     cpu = "--device" in args and str(_arg(args, "--device")).strip() == "cpu"
-    slots_ok = not cfg.get("vision") and cfg.get("family") != "glm53" and not cpu
+    slots_ok = not cfg.get("vision") and cfg.get("family") not in ("glm53", "gigachat4") and not cpu
     return Machine(vram=tuple(vram), free=tuple(free), ram=ram, model=model, experts=experts,
                    ctx=int(_arg(args, "--max-context", 4096)), kv=str(_arg(args, "--kv", "fp16")),
                    streaming="--kv-resident" in args, cards=cards, slots_ok=slots_ok, why=why)

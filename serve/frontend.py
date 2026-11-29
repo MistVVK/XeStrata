@@ -99,6 +99,8 @@ class ChatTemplate:
         # Inkling-2-Mini's template: its replies are channel tokens (serve/inkling_dialect.py reads them), its calls'
         # arguments parsed objects, and its thinking level a number in [0, 0.99] (#6612, upstream 39b8407c43)
         self.inkling = "<|content_invoke_tool_json|>" in self.source
+        # GigaChat 4's template switches reasoning with `reasoning` (default True) rather than `enable_thinking`
+        self.reasoning_switch = "if reasoning is not defined" in self.source
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
 
@@ -117,7 +119,7 @@ class ChatTemplate:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
         if "reasoning_effort" in self.source:
             return {"levels": ["none", "low", "medium", "high"], "default": "high"}
-        if "enable_thinking" in self.source:
+        if "enable_thinking" in self.source or self.reasoning_switch:
             return {"levels": ["none", "on"], "default": "on"}
         return {"levels": [], "default": None}
 
@@ -157,6 +159,8 @@ class ChatTemplate:
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
+        if self.reasoning_switch and "reasoning" not in kwargs and "enable_thinking" in kwargs:
+            kwargs = {**kwargs, "reasoning": kwargs["enable_thinking"] is not False}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **{**TEMPLATE_DEFAULTS, **kwargs})
         if self.inkling:
@@ -845,6 +849,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
+        elif k == "reasoning" and isinstance(v, bool):
+            kwargs = {"enable_thinking": v}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
     # the earlier turns' thinking, where the template takes the switch (TEMPLATE_DEFAULTS keeps it otherwise)

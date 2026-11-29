@@ -135,6 +135,7 @@ All can be chosen with `xestrata --setup`. Whether they read images is also list
 | **Qwen3.5-9B** | 9B (dense) | 8 GB (VRAM 8-20 GB) | a thinking model that reads images; every weight on the GPU |
 | **Qwen3.5-2B, 0.8B** | 2B, 0.8B (dense) | 8 GB (VRAM 2-6 GB); 4-6 GB without a GPU | for a small GPU or a PC without one |
 | **GLM-5.3-Flash** | 320B (18B a token) | 101-165 GB of RAM and VRAM | a large thinking model; a PC with a lot of RAM |
+| **GigaChat 4 37B-A4B** | 37B (4B a token) | 24-77 GB | GDN and MLA/DSA hybrid thinking model with 1M context and MTP (non-commercial license for individuals) |
 
 Ornith-1.5, Qwen3.6-35B-A3B, Qwen3.5's 9B, 2B and 0.8B and SenseNova-Loop-9B read images (2B and 0.8B only
 on a GPU). With a GPU, image generation can be added too ([image generation](../README.md#image-generation-optional)).

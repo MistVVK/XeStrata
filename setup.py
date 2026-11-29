@@ -158,6 +158,8 @@ HF_REVISIONS = {
     # the QSA GGUFs, and the base model's picture reader (the QSA repository has none)
     "MistVVK/SenseNova-Loop-9B-QSA-GGUF": "2ce9e179fa86e3ecd2f813396ef2e792910390af",             # 2026-11-20
     "sensenova/SenseNova-Loop-9B-GGUF": "11c121055062d33647348cf236a8c543138b282e",                 # 2026-11-20
+    # GigaChat 4 37B-A4B (SaluteDevices / ai-sage)
+    "ai-sage/GigaChat4-37B-A4B-GGUF": "67a25353c47fd2900865916af388a0cc6ff94699",                   # 2026-11-29
 }
 
 # The models' terms, the one place About > Model terms reads them from (serve/model_terms.py): for each repository
@@ -430,6 +432,15 @@ MODEL_TERMS: dict[str, dict] = {
             ("hf:pfnet/plamo-3-translate-8b-GGUF",
              "c67efa4eefdc14d3c97bf8f4f35ee58e2ecd2f42", "LICENSE/ja", 10713,
              "7dd74339bbf9a39fe33e271a89657aacf06f452b082fcb1273fb792b8d6b7db2"),
+        ],
+    },
+    "ai-sage/GigaChat4-37B-A4B-GGUF": {
+        "license": "Noncommercial License for individuals 1.0",
+        "card": "other (noncommercial-license-for-individuals-1.0)",
+        "texts": [
+            ("hf:ai-sage/GigaChat4-37B-A4B-GGUF",
+             "67a25353c47fd2900865916af388a0cc6ff94699", "LICENSE.txt", 4402,
+             "f90ce04b06585acd63c78ec0e0234c59e3d35a28d5ac208f60afc8f35c805fa5"),
         ],
     },
 }
@@ -1541,6 +1552,15 @@ _GLM53_IQ4 = _glm53_parts("UD-IQ4_XS", [
     (49607025280, "7c2c63c9c30f8060428fdf2ac935dbf2ee9ad8f771d62b6ae47a7f7f2c1520e7"),
     (49486530144, "06c90f191871317c92dd9d25a353b687aed44c50f3ac6c713e9fe410bc2d26dd"),
     (7729791616, "66ebf9ec85e04d3f44af674ae4f694acbc89cc53db75e42f2f4d3646bf321c0d")])
+_GIGACHAT4 = "ai-sage/GigaChat4-37B-A4B-GGUF"
+_GIGACHAT4_BF16 = [
+    {"path": "GigaChat4-37B-A4B-bf16/GigaChat4-37B-A4B-bf16-00001-of-00002.gguf",
+     "size": 49859029760,
+     "sha256": "a77ba33d3b8f9c6255d525a208dbc56c51ed5631643e2fa1c10ec40e5c2be3ae"},
+    {"path": "GigaChat4-37B-A4B-bf16/GigaChat4-37B-A4B-bf16-00002-of-00002.gguf",
+     "size": 26722164384,
+     "sha256": "32593d8d55e14a7c45d8a9b180029a057db9a971c2e0eae819264a4b65bc80c8"},
+]
 # Inkling-2-Mini (Thinking Machines, Apache-2.0) as upstream inkling2's .strata v1.1 files (strata-engine's SQ-20,
 # SQ-15 and SQ-10: the trunk, the experts in SF4 / MX8 / S_K with their VRAM load order, and the DSpark drafter in one
 # file), which the engine's Inkling-2-Mini path reads (src/inkling2).  Beside each: the tokenizer.json and chat
@@ -2037,6 +2057,31 @@ PLAIN_FAMILIES["glm53"] = {
         "UD-IQ4_XS": {"repo": _GLM53, "file": _GLM53_IQ4[0]["path"], "parts": _GLM53_IQ4,
                       "size": sum(x["size"] for x in _GLM53_IQ4), "about": "4-bit (Unsloth Dynamic), the best quality"},
     }}
+# GigaChat 4 37B-A4B (gigachat4): 37B, 4B active, 24 GDN and 8 MLA/DSA layers + 1 dense MTP layer, 1M YaRN context;
+# non-commercial license for individuals (ai-sage/GigaChat4-37B-A4B-GGUF)
+PLAIN_FAMILIES["gigachat4"] = {
+    "title": "GigaChat 4 37B-A4B", "by": "SaluteDevices (Noncommercial License for individuals 1.0)",
+    "about": "37B, 4B active; GDN and MLA/DSA hybrid with 1M context and MTP (non-commercial license)",
+    "tag": "gigachat4-", "name": "gigachat4-37b-a4b", "max_context": 1048576, "plain": True,
+    "license": ("Noncommercial License for individuals 1.0 "
+                "(https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF/blob/main/LICENSE.txt)"),
+    "models": {
+        "Q4_K_M": {"repo": _GIGACHAT4, "file": "GigaChat4-37B-A4B-Q4_K_M/GigaChat4-37B-A4B-Q4_K_M.gguf",
+                   "size": 23253070016,
+                   "sha256": "336fd6c4e50494aa24f38efb50bee76a08052e664b691df67bc068eecbf6c80a",
+                   "about": "4-bit, balanced size and quality"},
+        "Q6_K": {"repo": _GIGACHAT4, "file": "GigaChat4-37B-A4B-Q6_K/GigaChat4-37B-A4B-Q6_K.gguf",
+                 "size": 31483633856,
+                 "sha256": "3b0fe6573f2e4051ff10f30e5e5f01c900afc36359f3a31f0694320cee9f51e0",
+                 "about": "6-bit"},
+        "Q8_0": {"repo": _GIGACHAT4, "file": "GigaChat4-37B-A4B-Q8_0/GigaChat4-37B-A4B-Q8_0.gguf",
+                 "size": 40737835200,
+                 "sha256": "7ad7fcf484bc02059e553128a99a0233d3a2dd16c93046c7307dd267dc8a1eac",
+                 "about": "8-bit"},
+        "BF16": {"repo": _GIGACHAT4, "file": _GIGACHAT4_BF16[0]["path"], "parts": _GIGACHAT4_BF16,
+                 "size": sum(x["size"] for x in _GIGACHAT4_BF16),
+                 "about": "the unquantized weights"},
+    }}
 FAMILIES.update(PLAIN_FAMILIES)
 
 # How setup's questions and the launcher's window list the families: the model, its version (the original, or whose
@@ -2047,7 +2092,8 @@ FAMILIES.update(PLAIN_FAMILIES)
 BASES = {"qwen3.8-flash-next": "Qwen3.8-Flash-Next",
          "ornith-1.5": "Ornith-1.5-35B-A3B",
          "qwen3.6": "Qwen3.6-35B-A3B", "qwen3.5-9b": "Qwen3.5-9B", "qwen3.5-2b": "Qwen3.5-2B",
-         "llm-jp-4.1": "llm-jp-4.1-32b-a3b-thinking", "glm-5.3-flash": "GLM-5.3-Flash", "qwen3.5-0.8b": "Qwen3.5-0.8B",
+         "llm-jp-4.1": "llm-jp-4.1-32b-a3b-thinking", "glm-5.3-flash": "GLM-5.3-Flash",
+         "gigachat4-37b-a4b": "GigaChat 4 37B-A4B", "qwen3.5-0.8b": "Qwen3.5-0.8B",
          "inkling2-mini": "Inkling-2-Mini",
          "sensenova-loop-9b": "SenseNova-Loop-9B"}
 VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)",
@@ -2063,7 +2109,7 @@ QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "hauhaucs": "GGUFs by HauhauCS", "inkling-sq": "SQ files by strata-engine",
               "inkling-qsa": "SQ files by strata-engine, with a QSA indexer",
               "fit": "FIT GGUFs by SC117", "fit-qsa": "FIT GGUFs by SC117, with a QSA indexer",
-              "qsa": "SenseNova QSA indexers",
+              "qsa": "SenseNova QSA indexers", "ai-sage": "GGUFs by SaluteDevices (ai-sage)",
               "own": "your own files"}
 TIERS = {  # family: (model, version, quantization), in the order each level lists them
     "qwen": ("qwen3.8-flash-next", "original", "gsq-rco"),
@@ -2088,6 +2134,7 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "qwen35-2b": ("qwen3.5-2b", "original", "unsloth"),
     "llmjp": ("llm-jp-4.1", "original", "llm-jp"),
     "glm53": ("glm-5.3-flash", "original", "unsloth"),
+    "gigachat4": ("gigachat4-37b-a4b", "original", "ai-sage"),
     "qwen35-0.8b": ("qwen3.5-0.8b", "original", "unsloth"),
     "inkling": ("inkling2-mini", "original", "inkling-sq"),
     "inkling-qsa": ("inkling2-mini", "original", "inkling-qsa"),
@@ -5253,7 +5300,7 @@ def gguf_dir_renamed(shards: list, fam: dict, model: str) -> None:
 
 CUSTOM = "custom"                                      # the family of a model from the user's own files (--gguf)
 # the architectures the plain engine runs (plain_generate.cpp) besides Qwen3.8-Flash-Next's qwen4exp
-PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "glm5next")
+PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "gigachat4", "glm5next")
 # the last: GLM's other spelling
 
 
@@ -9669,20 +9716,20 @@ def replicas_config(a, cfg: dict) -> None:
 def plain_rope_extend(family: str, fam: dict) -> bool:
     """Whether a plain family's context can go past its trained length by rope scaling: the Qwen-family rotations
     (Ornith-1.5, Qwen3.6, Qwen3.5) take it, as Qwen3.8-Flash-Next does.  llm-jp-4.1 keeps its trained 64K (the user's
-    decision), and GLM-5.3-Flash's MLA is nope-only (no rotation to scale).  A model of the user's own files: by its
-    architecture."""
-    if family == "llmjp":
+    decision), GLM-5.3-Flash's MLA is nope-only (no rotation to scale), and GigaChat 4 already carries 1M YaRN scaling
+    in its GGUF metadata.  A model of the user's own files: by its architecture."""
+    if family in ("llmjp", "gigachat4"):
         return False
     arch = FAMILIES.get(family, {}).get("arch") if family == CUSTOM else None
-    return not (family == "glm53" or arch in ("glm5-next", "glm5next"))
+    return not (family == "glm53" or arch in ("glm5-next", "glm5next", "gigachat4"))
 
 
 def plain_kv_takes(family: str) -> tuple:
     """The KV cache precisions a plain family's engine path takes (--kv), FP16 the default: the Hadamard-rotated Q4_0
-    and trellis-coded forms for heads of 256; GLM-5.3-Flash's DSA caches in FP16 only.  A model of the user's own
+    and trellis-coded forms for heads of 256; MLA/DSA caches in FP16 only.  A model of the user's own
     files: by its architecture, as the family of that architecture."""
     arch = FAMILIES.get(family, {}).get("arch") if family == CUSTOM else None
-    return ("fp16",) if family == "glm53" or arch in ("glm5-next", "glm5next") else \
+    return ("fp16",) if family in ("glm53", "gigachat4") or arch in ("glm5-next", "glm5next", "gigachat4") else \
         ("fp16", "int8") if family == "llmjp" or arch == "qwen3moe" else \
         ("fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
 
@@ -10012,9 +10059,9 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     if a.parallel is not None and a.parallel >= 2:   # the batch slots (docs/BATCHING.md, the plain engine's part)
         if on_cpu:
             warn("--parallel is not available on the CPU: one request at a time")
-        elif family == "glm53" or vision != "none":
-            warn(f"--parallel is not available {'for GLM-5.3-Flash' if family == 'glm53' else 'with images'} yet: "
-                 "one request at a time")
+        elif family in ("glm53", "gigachat4") or vision != "none":
+            why = f"for {fam['title']}" if family in ("glm53", "gigachat4") else "with images"
+            warn(f"--parallel is not available {why} yet: one request at a time")
         else:
             cfg["parallel"] = a.parallel
             ok(f"parallel requests: up to {a.parallel} decoded together (as many as half the free VRAM holds)")
@@ -11012,7 +11059,8 @@ def main() -> int:
     ap.add_argument("--gguf", metavar="PATH",
                     help="install a model from GGUF files already on this PC, nothing downloaded: its .gguf file (the "
                          "first shard of a split one) or its folder; Qwen3.8-Flash-Next (qwen4exp) or a model of the "
-                         "architectures the other models have (qwen35moe, qwen35, qwen3moe, glm5-next). Setup reads "
+                         "architectures the other models have (qwen35moe, qwen35, qwen3moe, glm5-next, gigachat4). "
+                         "Setup reads "
                          "its headers and asks the engine whether it runs them, and stops with the reason if not")
     ap.add_argument("--name", help="with --gguf: the model's name (default: its file's); it is installed as "
                                    "custom-NAME (--model custom-NAME for --bench, --calibrate and a start)")
