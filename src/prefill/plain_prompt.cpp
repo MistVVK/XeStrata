@@ -1225,7 +1225,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     // an encoder's adapters (set_product_hook): the products from their FP16 inputs, each followed by the hook
     const bool hooked = hook_ != nullptr && enc_out_ != nullptr;
     auto dense = [&](const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy = 0) {
-        return !hooked && w.hdmd_block == 0 && T < dense_native_rows_ && prompt_dense_int8(w, x, ldx, y, T, ldy);
+        return !hooked && T < dense_native_rows_ && prompt_dense_int8(w, x, ldx, y, T, ldy);
     };
     auto proj = [&](const W& w, float* y, int64_t T, int64_t ldy = 0, bool half_sums = false) {
         gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
