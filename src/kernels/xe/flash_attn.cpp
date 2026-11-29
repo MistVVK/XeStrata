@@ -1200,8 +1200,6 @@ constexpr int G = 12;             // query heads per KV head (+ 4 zero rows: two
 constexpr int R = 16;             // rows of q, p and the output
 constexpr int NG = 4;             // 64-dim groups
 constexpr int SGS = 16;           // sub-group size
-constexpr int NSG = 2 * NG;       // sub-groups: a group's dims x a tile of 8 rows
-constexpr int WG = NSG * SGS;     // work-items
 constexpr int QS = HD + 8;        // row strides in halves (16-byte aligned rows)
 constexpr int KR = HD + 8;
 // [[maybe_unused]]: the device compiles for other GPUs leave out the kernel that uses these (device_target.hpp)
@@ -1219,9 +1217,13 @@ using xe::attn::at;   // the attention kernels' shared parts (attn_parts.hpp)
 // 0-15 minus 8, exact in FP16, with a signed FP16 scale per 32 values; kv_q4.hpp)
 enum KvFmt { kF16 = 0, kI8 = 1, kQ4 = 2 };
 
-template<int KF, int VF, int CH, int GH = G, int QG = 1>   // K's and V's KvFmt; GH heads x QG queries <= R
+template<int KF, int VF, int CH, int GH = G, int QG = 1>   // K's and V's KvFmt; GH heads x QG queries <= RM
 struct PromptAttn {
-    static_assert(GH * QG <= R, "the rows are one tile");
+    static constexpr int RM = (GH * QG <= TM) ? TM : R;   // 8 for a single 8-row tile (GH=6, QG=1), else 16
+    static constexpr int MT = RM / TM;                    // 8-row tiles per dim group (1 or 2)
+    static constexpr int WG_K = MT * NG * SGS;            // work-items (64 for RM=8, 128 for RM=16)
+    static_assert(GH * QG <= RM, "the rows are one tile");
+    static_assert(WG_K == RM * 8, "softmax assigns 8 lanes per row");
     static constexpr int KG = KF == kQ4 ? 2 * NG : NG;   // K's scale groups (q.k partials), V's
     static constexpr int VG = VF == kQ4 ? 2 * NG : NG;
     static constexpr int Q4ROW = (HD / QK4_0) * (int) sizeof(block_q4_0);   // bytes of a Q4_0 row (one head, one cell)
@@ -1262,7 +1264,7 @@ struct PromptAttn {
     }
 
     static constexpr int KV_HALVES = 2 * CH * KR;   // FP16 K and V rows; q (hi + lo) shares them at the start
-    static_assert(KV_HALVES >= 2 * R * QS, "q's staging must fit in the K/V rows");
+    static_assert(KV_HALVES >= 2 * RM * QS, "q's staging must fit in the K/V rows");
     const float* qv;
     QsaAttnPools p;
     const int32_t* ids;
@@ -1290,7 +1292,7 @@ struct PromptAttn {
         const int64_t qi = gq * QG;
         const int t = (int) it.get_local_id(1), s = (int) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id();
-        const int g = s / 2, mt = s % 2;   // this sub-group's dim group and row tile
+        const int g = s / MT, mt = s % MT;   // this sub-group's dim group and row tile
         const int64_t n_head = n_kv * GH;
         const int nr = GH * (int) sycl::min((int64_t) QG, n_q - qi);
         const auto row_off = [&](int r) { return (int64_t) (r / GH) * n_head * HD + (int64_t) (r % GH) * HD; };
@@ -1298,22 +1300,22 @@ struct PromptAttn {
         float* out = attn + qi * n_head * HD + kvh * GH * HD;
         const int32_t* sel = ids + gq * cap;
         const int n = QG == 1 ? steps[qi * kStepCount + kStepWidth] : steps[gq];
-        const size_t KH = 0, VH = (size_t) CH * KR, QH = 0, QL = (size_t) R * QS;
+        const size_t KH = 0, VH = (size_t) CH * KR, QH = 0, QL = (size_t) RM * QS;
 
-        // q: nr rows + zero rows to 16, times 2^(14 - e) for its largest |value| < 2^e, as FP16 hi + lo
+        // q: nr rows + zero rows to RM, times 2^(14 - e) for its largest |value| < 2^e, as FP16 hi + lo
         float qm = 0.0f;
-        for (int i = t; i < nr * HD; i += WG) qm = sycl::fmax(qm, sycl::fabs(qp[row_off(i / HD) + i % HD]));
+        for (int i = t; i < nr * HD; i += WG_K) qm = sycl::fmax(qm, sycl::fabs(qp[row_off(i / HD) + i % HD]));
         qm = sycl::reduce_over_group(grp, qm, sycl::maximum<float>());
         const int qe = qm > 0.0f ? (int) ((sycl::bit_cast<uint32_t>(qm) >> 23) & 0xFF) - 126 : 0;   // qm < 2^qe
         const float qup = sycl::ldexp(1.0f, 14 - qe), qdown = sycl::ldexp(scale_log2, qe - 14);
-        for (int i = t; i < R * HD; i += WG) {
+        for (int i = t; i < RM * HD; i += WG_K) {
             const int r = i / HD, d = i % HD;
             half hi, lo;
             split(r < nr ? qp[row_off(r) + d] * qup : 0.0f, hi, lo);
             kvq[QH + (size_t) r * QS + d] = hi;
             kvq[QL + (size_t) r * QS + d] = lo;
         }
-        if (t < R) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
+        if (t < RM) { mrow[t] = NEG_INF; lsum[t] = 0.0f; }
         sycl::group_barrier(grp);
         // this sub-group's q: its 8 rows x 4 steps of 16 of its 64 dims, hi and lo, kept in registers
         mx::joint_matrix<sycl::sub_group, half, mx::use::a, TM, TK, mx::layout::row_major> qa[4], qb[4];
@@ -1343,7 +1345,7 @@ struct PromptAttn {
             }
             sycl::group_barrier(grp);   // rows ready; the previous chunk (and q's staging) is done with kvq, part, pp
             // gather K and V as FP16, 8 values a piece
-            for (int i = t; i < CH * (HD / 8); i += WG) {
+            for (int i = t; i < CH * (HD / 8); i += WG_K) {
                 const int c = i / (HD / 8), pc = i % (HD / 8);
                 const long long r = rows[c];
                 sycl::vec<half, 8> kx(half(0.0f)), vx(half(0.0f));
@@ -1365,9 +1367,9 @@ struct PromptAttn {
                 if constexpr (VF != kQ4)
                     *reinterpret_cast<sycl::vec<half, 8>*>(&kvq[VH + (size_t) c * KR + (size_t) pc * 8]) = vx;
             }
-            // Q4_0: one work-item a block (32 values and the scale): CH x 8 = 128 blocks, one each
+            // Q4_0: one work-item a block (32 values and the scale): CH x 8 = 128 blocks
             if constexpr (KF == kQ4 || VF == kQ4)
-                for (int i = t; i < CH * (HD / QK4_0); i += WG) {
+                for (int i = t; i < CH * (HD / QK4_0); i += WG_K) {
                     const int c = i / (HD / QK4_0), b = i % (HD / QK4_0);
                     const long long r = rows[c];
                     half* kd = &kvq[KH + (size_t) c * KR + (size_t) b * QK4_0];
@@ -1385,7 +1387,7 @@ struct PromptAttn {
                         vs[c][b] = a;
                     }
                 }
-            for (int i = t; i < CH * 2 * NG; i += WG) {
+            for (int i = t; i < CH * 2 * NG; i += WG_K) {
                 const int c = i / (2 * NG), gg = i % (2 * NG);
                 const long long r = rows[c];
                 if (KF != kQ4 && gg < KG) {   // Q4_0's scales come with its blocks below
@@ -1430,7 +1432,7 @@ struct PromptAttn {
                     i = 0;
                     mx::joint_matrix_apply(sg, c0, [&](float& x) { x = x * s0 + hi[i] * s1; ++i; });
                 }
-                mx::joint_matrix_store(sg, c0, at(part, (g * R + mt * TM) * CH + nt * TN), CH, mx::layout::row_major);
+                mx::joint_matrix_store(sg, c0, at(part, (g * RM + mt * TM) * CH + nt * TN), CH, mx::layout::row_major);
             }
             sycl::group_barrier(grp);
 
@@ -1517,8 +1519,8 @@ struct PromptAttn {
                     for (int vp = 0; vp < VPG; ++vp) {
                         const int vg = g * VPG + vp;
                         mx::joint_matrix<sycl::sub_group, half, mx::use::a, TM, TK, mx::layout::row_major> ph, pl;
-                        mx::joint_matrix_load(sg, ph, at(pp, (2 * vg * R + mt * TM) * CH + kc * TK), CH);
-                        mx::joint_matrix_load(sg, pl, at(pp, ((2 * vg + 1) * R + mt * TM) * CH + kc * TK), CH);
+                        mx::joint_matrix_load(sg, ph, at(pp, (2 * vg * RM + mt * TM) * CH + kc * TK), CH);
+                        mx::joint_matrix_load(sg, pl, at(pp, ((2 * vg + 1) * RM + mt * TM) * CH + kc * TK), CH);
 #pragma unroll
                         for (int n2 = 0; n2 < 4 / VPG; ++n2) {   // the 16-dim output tiles of this V group
                             const int nt = vp * (4 / VPG) + n2;
@@ -1551,11 +1553,11 @@ struct PromptAttn {
 };
 
 // the work-group's local memory, as `launch` allocates it
-template<int KF, int VF, int CH>
+template<int KF, int VF, int CH, int GH = G, int QG = 1>
 constexpr size_t local_bytes() {
-    using K = PromptAttn<KF, VF, CH>;
-    return (size_t) K::KV_HALVES * 2 + (size_t) CH * (K::KG + K::VG) * 4 + (size_t) CH * 8 + (size_t) NG * R * CH * 4 +
-           (size_t) 2 * K::VG * R * CH * 2 + (size_t) 3 * R * 4;
+    using K = PromptAttn<KF, VF, CH, GH, QG>;
+    return (size_t) K::KV_HALVES * 2 + (size_t) CH * (K::KG + K::VG) * 4 + (size_t) CH * 8 +
+           (size_t) NG * K::RM * CH * 4 + (size_t) 2 * K::VG * K::RM * CH * 2 + (size_t) 3 * K::RM * 4;
 }
 
 template<int KF, int VF, int CH, int GH = G, int QG = 1>
@@ -1571,12 +1573,12 @@ sycl::event launch(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_
             sycl::local_accessor<float, 2>(sycl::range<2>(CH, K::VG), h),
             sycl::local_accessor<long long, 1>(sycl::range<1>(CH), h),
             sycl::local_accessor<int, 1>(sycl::range<1>(QG > 1 ? CH : 1), h),
-            sycl::local_accessor<float, 3>(sycl::range<3>(NG, R, CH), h),
-            sycl::local_accessor<half, 3>(sycl::range<3>((size_t) 2 * K::VG, R, CH), h),
-            sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
-            sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
-            sycl::local_accessor<float, 1>(sycl::range<1>(R), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) ((n_q + QG - 1) / QG), (size_t) (n_kv * WG)}, {1, WG}), k);
+            sycl::local_accessor<float, 3>(sycl::range<3>(NG, K::RM, CH), h),
+            sycl::local_accessor<half, 3>(sycl::range<3>((size_t) 2 * K::VG, K::RM, CH), h),
+            sycl::local_accessor<float, 1>(sycl::range<1>(K::RM), h),
+            sycl::local_accessor<float, 1>(sycl::range<1>(K::RM), h),
+            sycl::local_accessor<float, 1>(sycl::range<1>(K::RM), h)};
+        h.parallel_for(sycl::nd_range<2>({(size_t) ((n_q + QG - 1) / QG), (size_t) (n_kv * K::WG_K)}, {1, K::WG_K}), k);
     });
 }
 
@@ -2866,6 +2868,37 @@ bool prompt_attn_q4_on() {
     return on;
 }
 
+// Single-query 8-row XMX path (GH <= 8, e.g. GH=6 for Qwen3.8-27B's 24/4 QSA heads): one 8x16x16 tile per dim group
+// (75% tile utilization for GH=6, zero multi-query union overhead, half the SLM and threads of the 16-row form).
+template<int GH>
+bool batch_xmx_single(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                      const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+    static_assert(GH <= TM, "single-query XMX path fits one 8-row tile");
+    if (n_q <= 0) return true;
+    auto& queue = core::Runtime::get().stream(stream);
+    if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
+    if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps ||
+        !pools.page_table || pools.k_tc != nullptr)
+        return false;
+    const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
+    const int64_t nkv = s.n_head_kv, ps = s.page_size;
+    sycl::event e;
+    if (pools.k_q4 != nullptr) {
+        if (!prompt_attn_q4_on() || !pools.v_q4 || slm < local_bytes<kQ4, kQ4, CHUNK, GH, 1>()) return false;
+        e = launch<kQ4, kQ4, CHUNK, GH, 1>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+    } else if (pools.k_q != nullptr) {
+        if (pools.v_q4 != nullptr || !pools.v_q || !pools.k_scale || !pools.v_scale ||
+            slm < local_bytes<kI8, kI8, CHUNK, GH, 1>())
+            return false;
+        e = launch<kI8, kI8, CHUNK, GH, 1>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+    } else {
+        if (!pools.k_pool || !pools.v_pool || slm < local_bytes<kF16, kF16, CHUNK, GH, 1>()) return false;
+        e = launch<kF16, kF16, CHUNK, GH, 1>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+    }
+    if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+    return true;
+}
+
 // GH query heads a KV head (GH=4 for SenseNova-Loop's QSA, GH=6 for Qwen3.8-27B's QSA), QG queries per work-group
 // (GH * QG <= 16) over the union of their selections (union_lists into `scratch`).  Restricted to 16x16x16
 // subgroup-32 matrix devices (where GH * QG fits one 16-row tile natively): on 8-row XMX (Arc Pro B70), 2x 8-row
@@ -3108,7 +3141,8 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
     if (s.n_head == 4 * s.n_head_kv)
         return sel::batch_gqa<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     if (s.n_head == 6 * s.n_head_kv)
-        return sel::batch_gqa<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
+        return sel::batch_xmx_single<6>(q, pools, ids, steps, cap, s, attn, n_q, stream) ||
+               sel::batch_gqa<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
     FlashAttnArgs a;
     a.q32 = q;
     a.q_ld = a.out_ld = s.n_head * s.head_dim;

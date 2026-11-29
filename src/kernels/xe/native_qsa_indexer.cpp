@@ -264,16 +264,6 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
         for (const auto& span : spans) validate(span);
         for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
             if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
-        q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> values(sycl::range<1>(D), h);
-            sycl::local_accessor<float, 1> partials(sycl::range<1>(32), h);
-            h.parallel_for(sycl::nd_range<1>(THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-                append_cells(it, &values[0], &partials[0], raw, nullptr, 0, int(n), pos_base, gamma, epsilon,
-                             tail, dead, pooled, block_pos, int(max_cells), theta_scale, theta_base, mtab, scaled, ka, tab,
-                             block_gamma, bf16_table, int32_t(p0));
-            });
-        });
-        return;
     }
     if (p0 == 0) {
         // cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
@@ -282,16 +272,24 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
             sycl::local_accessor<float, 1> partials(sycl::range<1>(32), h);
             h.parallel_for(sycl::nd_range<1>(THREADS, THREADS), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
                 const int d = int(it.get_local_id(0));
+                float incoming = d < D ? raw[d] : 0.0f;
+                if (block_gamma) {
+                    const float sq0 = norm_square_sum(it, incoming, &partials[0]);
+                    const float sc0 = sycl::rsqrt(sq0 / D + epsilon);
+                    if (d < D) incoming = incoming * sc0 * gamma[d];
+                    sycl::group_barrier(it.get_group());
+                } else if (d < D) {
+                    incoming = through_f16(incoming);
+                }
                 float mean = 0.0f;
                 if (d < D) {
-                    const float incoming = through_f16(raw[d]);
                     float sum = incoming;
                     for (int j = 1; j < R; ++j) sum = sum + incoming;
                     mean = sycl::fma(0.25f, sum, 0.0f);
                 }
                 const float square_sum = norm_square_sum(it, mean, &partials[0]);
                 const float scale = sycl::rsqrt(square_sum / D + epsilon);
-                if (d < D) values[d] = scale * mean * gamma[d];
+                if (d < D) values[d] = scale * mean * (block_gamma ? block_gamma[d] : gamma[d]);
                 sycl::group_barrier(it.get_group());
                 if (d >= D) return;
                 const float y = pooled_value(&values[0], d, 0, theta_scale, theta_base, mtab, true, scaled, ka, tab, bf16_table);
@@ -300,7 +298,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
             });
         });
     }
-    // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
+    // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n), one work-group per block
     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
     if (hi >= first) {
@@ -311,19 +309,29 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
                 const int64_t bl = first + int64_t(it.get_group(0));
                 const int d = int(it.get_local_id(0));
-                float mean = 0.0f;
-                if (d < D) {
-                    auto key = [&](int j) -> float {
-                        const int64_t cell = bl * R + j;
-                        return cell >= p0 ? through_f16(raw[(cell - p0) * D + d]) : tail[j * D + d];
-                    };
-                    float sum = key(0);
-                    for (int j = 1; j < R; ++j) sum = sum + key(j);
-                    mean = sycl::fma(0.25f, sum, 0.0f);
+                float sum = 0.0f;
+                for (int j = 0; j < R; ++j) {
+                    const int64_t cell = bl * R + j;
+                    float kj = 0.0f;
+                    if (cell >= p0) {
+                        if (d < D) kj = raw[(cell - p0) * D + d];
+                        if (block_gamma) {
+                            const float sq = norm_square_sum(it, kj, &partials[0]);
+                            const float sc = sycl::rsqrt(sq / D + epsilon);
+                            if (d < D) kj = kj * sc * gamma[d];
+                            sycl::group_barrier(it.get_group());
+                        } else if (d < D) {
+                            kj = through_f16(kj);
+                        }
+                    } else if (d < D) {
+                        kj = tail[j * D + d];
+                    }
+                    if (d < D) sum = j == 0 ? kj : sum + kj;
                 }
+                const float mean = d < D ? sycl::fma(0.25f, sum, 0.0f) : 0.0f;
                 const float square_sum = norm_square_sum(it, mean, &partials[0]);
                 const float scale = sycl::rsqrt(square_sum / D + epsilon);
-                if (d < D) values[d] = scale * mean * gamma[d];
+                if (d < D) values[d] = scale * mean * (block_gamma ? block_gamma[d] : gamma[d]);
                 sycl::group_barrier(it.get_group());
                 if (d >= D) return;
                 const int rope_pos = pos_base + R * int(bl);
@@ -336,13 +344,30 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
         });
     }
     // the tail after the batch: slot s holds the key of the batch's last cell with cell % 4 == s (s < 3), if any
-    q.parallel_for(sycl::range<2>(R - 1, D), [=](sycl::id<2> id) {
-        const int sl = int(id[0]), d = int(id[1]);
-        const int64_t last = p0 + n - 1;
-        const int64_t cell = last - ((last % R) - sl + R) % R;
-        if (cell < p0) return;
-        tail[sl * D + d] = through_f16(raw[(cell - p0) * D + d]);
-    });
+    if (block_gamma) {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> partials(sycl::range<1>(32), h);
+            h.parallel_for(sycl::nd_range<1>(size_t(R - 1) * THREADS, THREADS),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const int sl = int(it.get_group(0)), d = int(it.get_local_id(0));
+                const int64_t last = p0 + n - 1;
+                const int64_t cell = last - ((last % R) - sl + R) % R;
+                if (cell < p0) return;
+                const float v = d < D ? raw[(cell - p0) * D + d] : 0.0f;
+                const float sq = norm_square_sum(it, v, &partials[0]);
+                const float sc = sycl::rsqrt(sq / D + epsilon);
+                if (d < D) tail[sl * D + d] = v * sc * gamma[d];
+            });
+        });
+    } else {
+        q.parallel_for(sycl::range<2>(R - 1, D), [=](sycl::id<2> id) {
+            const int sl = int(id[0]), d = int(id[1]);
+            const int64_t last = p0 + n - 1;
+            const int64_t cell = last - ((last % R) - sl + R) % R;
+            if (cell < p0) return;
+            tail[sl * D + d] = through_f16(raw[(cell - p0) * D + d]);
+        });
+    }
 }
 
 }  // namespace strata::kernels

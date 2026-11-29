@@ -1637,7 +1637,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                            qsa_bf16_table_);
                         const int64_t blocks = opt_.max_cells / 4 + 1;
                         const int64_t scratch = (int64_t) k::qsa_decode_attn_scratch_floats(2052, qs);
-                        const int64_t per = std::max<int64_t>(1, std::min<int64_t>(64, opt_.max_t * attn_scratch_floats_ / scratch));
+                        const int64_t per_dec = std::max<int64_t>(1, opt_.max_t * attn_scratch_floats_ / scratch);
+                        const int64_t per = std::max<int64_t>(1, P.qsa_rows);
+                        const size_t scratch_b = (size_t) opt_.max_t * (size_t) attn_scratch_floats_ * 4;
                         for (int64_t t = 0; t < T; t += per) {
                             const int64_t nq = std::min<int64_t>(per, T - t);
                             int32_t* steps = P.steps + t * k::kStepCount;
@@ -1648,10 +1650,19 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                     P.qsa_scores, cs);
                             k::qsa_block_topk_with_current(P.qsa_scores, steps, nq, blocks, 2052, qs, P.qsa_ids, cs);
                             if (!k::flash_attn_select(P.qcur + t * NH * HD, pools, P.qsa_ids, steps, 2052, qs,
-                                                      P.attn + t * NH * HD, nq, cs, attn_scratch_,
-                                                      (size_t) opt_.max_t * (size_t) attn_scratch_floats_ * 4))
-                                k::qsa_decode_attn_batch(P.qcur + t * NH * HD, pools, P.qsa_ids, steps, 2052, qs,
-                                                         attn_scratch_, P.attn + t * NH * HD, nq, cs);
+                                                      P.attn + t * NH * HD, nq, cs, attn_scratch_, scratch_b)) {
+                                for (int64_t s0 = 0; s0 < nq; s0 += per_dec) {
+                                    const int64_t sub = std::min<int64_t>(per_dec, nq - s0);
+                                    if (!k::flash_attn_select(P.qcur + (t + s0) * NH * HD, pools,
+                                                              P.qsa_ids + s0 * 2052, steps + s0 * k::kStepCount, 2052,
+                                                              qs, P.attn + (t + s0) * NH * HD, sub, cs, attn_scratch_,
+                                                              scratch_b))
+                                        k::qsa_decode_attn_batch(P.qcur + (t + s0) * NH * HD, pools,
+                                                                 P.qsa_ids + s0 * 2052, steps + s0 * k::kStepCount,
+                                                                 2052, qs, attn_scratch_, P.attn + (t + s0) * NH * HD,
+                                                                 sub, cs);
+                                }
+                            }
                         }
                     } else {
                         const int64_t cap = std::min<int64_t>(opt_.max_cells, pa + T);

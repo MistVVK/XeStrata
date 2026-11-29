@@ -1053,6 +1053,7 @@ private:
         int32_t *steps = nullptr, *pos_q = nullptr, *pos_k = nullptr;
         float *qsa_raw = nullptr, *qsa_query = nullptr, *qsa_scores = nullptr;
         int32_t* qsa_ids = nullptr;
+        int64_t qsa_rows = 64;
         float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_m_prev = nullptr, *loop_m_penult = nullptr,
               *loop_rank = nullptr;
         float *rlog = nullptr, *w = nullptr, *shared = nullptr, *sh_g = nullptr, *sh_gate = nullptr, *sh_up = nullptr;
