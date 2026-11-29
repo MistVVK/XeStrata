@@ -480,6 +480,10 @@ setup の最初の質問では、Qwen3.8-Flash-Next とは作りの違う 4 つ�
 MoE のモデルは、よく使うエキスパートを GPU の VRAM に、残りを RAM に置きます（VRAM にないものの扱いは Qwen3.8-Flash-Next と同じです）。
 Qwen3.5 の 9B・2B・0.8B は、重みをすべて GPU の VRAM に置きます。2B と 0.8B は、GPU のない PC では CPU だけで動きます（[GPU のない PC](#gpu-のない-pc)）。
 
+- **[Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)**（Qwen、Apache-2.0）: 27B の密な思考するモデルで、画像も読めます。文脈は 256K まで。
+  `original`（通常）・`qsa`（[higa2515 の外部 QSA indexer](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-indexer-mix64k)）・`loop`（[sliderforthewin の Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) の 3 周アダプターと較正済み MTP）・`loop-qsa`（両方の併用）の 4 系統があり、量子化系統ごとにベース GGUF を共有します。
+  Unsloth の版に加え、HauhauCS の拒否を外した版（[HauhauCS](https://huggingface.co/HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF)）、huihui-ai の abliterated 版（[huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF)）、および ConceptCountry の重み編集版（[ConceptCountry](https://huggingface.co/ConceptCountry/qwen-concept-27b)、Q4_K_M・Q8_0）も選べます。拒否を外した版は安全のための絞り込みが弱いため、出力を確かめてください。
+  `xestrata-engine` を直接呼ぶ場合は `--qsa-indexer <path>`、`--loop-ckpt <path>`、`--loop-passes <1|2|3>`、`--mtp-safetensors <path>`、および `XESTRATA_QSA_MODE=all|pre_loop|off` を使えます。
 - **[Ornith-1.5-35B-A3B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)**（Ornith AI、MIT）: 35B、1 トークンで使うのは 3B の Qwen3.5 系の MoE です。文脈は 256K まで。
   公式の Q4_K_M〜BF16 と、pfeifferj による GSQ-RCO の 3 ビットと 3.5 ビット（[コミュニティの再現](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF)で、ISTA-DASLab のものではありません）があります。
   dealignai による拒否を外した版の [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)（MIT、Q4_K_M・Q5_K_M・Q6_K・Q8_0。テンソルの型は公式の同じ版と同じです）も選べます（`--family ornith-uncensored`）。拒否がずっと少なく、安全のための絞り込みも弱いので、書いたものを確かめてください。
