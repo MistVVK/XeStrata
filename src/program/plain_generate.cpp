@@ -3313,7 +3313,8 @@ int plain_main(int argc, char** argv) {
         }
     }
     if (!cvecs.files.empty()) {   // before the first window records the blocks
-        if (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop) {
+        if (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop ||
+            model.spec().arch == ModelArch::GigaChat4) {
             std::fprintf(stderr, "xestrata (%s): --control-vector is not available for this model yet\n", arch.c_str());
             return 2;
         }

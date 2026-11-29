@@ -45,9 +45,14 @@ namespace strata::core {
 namespace k = strata::kernels;
 
 namespace {
-constexpr int kHC = 4;
 constexpr float kL2Eps = 1e-6f;   // llama.cpp's FLA l2 norm
+constexpr int kF32 = 0, kBF16 = 30;
 int file_type(int t) { return t == k::kNativeQ6KRows ? 14 : t == k::kNativeQ8Rows ? 8 : t; }
+size_t head_bytes(int type, int n_in, int n_out) {
+    if (type == kBF16) return (size_t) n_in * (size_t) n_out * 2;
+    if (type == kF32) return (size_t) n_in * (size_t) n_out * 4;
+    return k::native_mmvq_weight_bytes(file_type(type), n_in, n_out);
+}
 }  // namespace
 
 bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
@@ -55,19 +60,24 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     PromptBufs& P = pb_;
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, H = s.n_head, S = s.kda_head_dim, C = H * S, E = s.n_expert, K = s.n_expert_used;
+    const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank;
     const int64_t QLR = s.q_lora_rank, KVR = s.kv_lora_rank, QK = s.key_length_mla, VD = s.value_length_mla;
-    const int64_t IH = s.idx_n_head, ID = s.idx_key_length;
+    const int64_t QK_NOPE = QK - g_qk_rope_;
+    const int64_t IH = s.idx_n_head, ID = s.idx_key_length, HC = g_hc_;
     const float eps = (float) s.rms_eps, hc_eps = (float) s.hc_eps;
+    const float gscale = g_pre_post_ ? 2.0f : 1.0f;
     const int iters = (int) s.hc_sinkhorn_iters;
+    const int kpool = s.idx_kpool > 0 ? (int) s.idx_kpool : 1;
+    const int topk = s.idx_top_k > 0 ? (int) s.idx_top_k : (int) opt_.max_cells;
     const k::QsaShapes qs = attn_shapes();   // the step records' positions (glm5_idx_steps reads kStepPos only)
     k::QsaShapes sel;
-    sel.idx_block = s.idx_kpool;
-    sel.idx_top_k = s.idx_top_k;
+    sel.idx_block = kpool;
+    sel.idx_top_k = topk;
     strata::gpu::Stream cs = cs_;
     PromptGemm& pg = prompt_gemm();
     prefill::Gemm& gm = pg.gemm;
-    // x [T][n_in] (ldx a row) through the weight into y [T][n_out] (ldy a row): int8 where the weight's type and shape
-    // are the int8 products', else from an FP16 copy of x (contiguous rows)
+    // x [T][n_in] (ldx a row) through the weight into y [T][n_out] (ldy a row): F32/BF16 directly, int8 where the
+    // weight's type and shape are the int8 products', else from an FP16 copy of x (contiguous rows)
     static const bool dense_env = [] {   // STRATA_PLAIN_DENSE_MMQ=0: every dense product from FP16
         const char* v = strata::env_get("PLAIN_DENSE_MMQ");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
@@ -75,6 +85,15 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     const bool dense_on = dense_env && prefill::mmq::chosen();
     auto prod = [&](int type, const void* w, int64_t n_in, int64_t n_out, const float* x, int64_t ldx, float* y,
                     int64_t T, int64_t ldy) {
+        if (type == kF32) {
+            k::f32_gemm_rows(x, ldx, static_cast<const float*>(w), y, ldy, n_in, n_out, T, cs);
+            return;
+        }
+        if (type == kBF16 && ldx == n_in) {
+            prefill::to_bf16(x, P.x16, T * n_in, cs);
+            gm.bf16(P.x16, static_cast<const uint16_t*>(w), y, T, n_out, n_in, ldy);
+            return;
+        }
         if (dense_on && prefill::mmq::supported(type) && n_out % 128 == 0 && n_in % 32 == 0) {
             prefill::mmq::quantize(x, nullptr, P.xq, type, n_in, ldx, T, cs);
             prefill::mmq::Product p;
@@ -84,12 +103,47 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             pg.mmq.run(p, cs);
             return;
         }
-        if (ldx != n_in) throw std::runtime_error("plain prompt (GLM): an FP16 product of strided rows");
+        if (ldx != n_in) throw std::runtime_error("plain prompt (MLA/DSA): an FP16 product of strided rows");
         kernels::f32_to_f16_bulk(x, P.x16, T * n_in, cs);
         gm.native(P.x16, type, w, y, T, n_out, n_in, ldy);
     };
-    auto dense = [&](const W& w, const float* x, float* y, int64_t T) {
-        prod(w.type, w.data, w.n_in, w.n_out, x, w.n_in, y, T, w.n_out);
+    auto dense = [&](const W& w, const float* x, float* y, int64_t T, int64_t ldy = 0) {
+        prod(w.type, w.data, w.n_in, w.n_out, x, w.n_in, y, T, ldy > 0 ? ldy : w.n_out);
+    };
+    // GatedNorm / RMSNorm for a prompt chunk: small chunks run the fused single-WG kernel; longer chunks use tiled
+    // f32_gemm_rows so the rank-R gating matrices are read once per chunk instead of once per token.
+    auto gnorm_p = [&](const GatedNormW& g, const float* plain_w, const float* x, float* out_buf, int64_t dim,
+                       int64_t in_stride, int64_t T, float scale, bool add_to_out, float* tmp = nullptr) {
+        if (g.gated()) {
+            if (T <= 16) {
+                k::glm5_gated_rms_norm(x, g.w, g.gate_up, g.gate_down, out_buf, dim, s.norm_gate_rank, in_stride, T,
+                                       eps, scale, add_to_out, cs);
+                return;
+            }
+            float* cur = add_to_out ? tmp : out_buf;
+            if (in_stride > 0 && in_stride != dim)
+                k::glm5_rms_norm_strided(x, g.w, cur, dim, in_stride, T, eps, cs);
+            else
+                k::native_qsa_rms_norm_weighted(x, g.w, cur, (int) dim, (int) T, eps, cs);
+            k::f32_gemm_rows(cur, dim, g.gate_up, P.g_gn_h, s.norm_gate_rank, dim, s.norm_gate_rank, T, cs);
+            k::glm5_silu_inplace(P.g_gn_h, T * s.norm_gate_rank, cs);
+            k::f32_gemm_rows(P.g_gn_h, s.norm_gate_rank, g.gate_down, P.g_gn_g, dim, s.norm_gate_rank, dim, T, cs);
+            k::glm5_sigmoid_gate_mul(cur, P.g_gn_g, out_buf, T * dim, scale, add_to_out, cs);
+            return;
+        }
+        if (add_to_out) {
+            if (in_stride > 0 && in_stride != dim)
+                k::glm5_rms_norm_strided(x, plain_w, tmp, dim, in_stride, T, eps, cs);
+            else
+                k::native_qsa_rms_norm_weighted(x, plain_w, tmp, (int) dim, (int) T, eps, cs);
+            k::add_inplace(out_buf, tmp, T * dim, cs, scale);
+            return;
+        }
+        if (in_stride > 0 && in_stride != dim)
+            k::glm5_rms_norm_strided(x, plain_w, out_buf, dim, in_stride, T, eps, cs);
+        else
+            k::native_qsa_rms_norm_weighted(x, plain_w, out_buf, (int) dim, (int) T, eps, cs);
+        if (scale != 1.0f) k::scale_inplace(out_buf, T * dim, scale, cs);
     };
     // the routed experts' CPU share, as the Qwen-family chunks take it (plain_prompt.cpp)
     static const bool cpu_env = [] {
@@ -122,10 +176,10 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         std::vector<int32_t> routes(disp_.usage.empty() ? 0 : (size_t) (L * P.T * K));
         const int64_t c_last = std::min(n, c_end);
         if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
-            std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * kHC * N) * 4);
+            std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
-            float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * kHC * N : nullptr;
+            float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
             if (first()) embed_ahead(tokens + c0, T);
             for (int64_t t = 0; t < T; ++t) {
                 const int32_t tok = tokens[c0 + t];
@@ -138,22 +192,28 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             }
             P.h_dense_bounds[0] = 0;
             P.h_dense_bounds[1] = (int32_t) T;
-            // the four streams from the embeddings, or as the stage before left them
+            // the streams from the embeddings, or as the stage before left them
             if (!(first() ? strata::gpu::copy_async(P.x, P.emb, (size_t) (T * N) * 4, cs)
-                          : strata::gpu::copy_async(P.g_hs, hand, (size_t) (T * kHC * N) * 4, cs)) ||
+                          : strata::gpu::copy_async(HC > 1 ? P.g_hs : P.x, hand, (size_t) (T * hand_w_) * 4, cs)) ||
                 !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (T * k::kStepCount) * 4, cs) ||
                 !strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
             }
-            k::glm5_idx_steps(P.steps, T, (int) s.idx_kpool, (int) s.idx_top_k, P.g_steps, cs);
-            if (first()) k::glm5_hc_init(P.x, P.g_hs, N, T, cs);
+            k::glm5_idx_steps(P.steps, T, kpool, topk, P.g_steps, cs);
+            if (first() && HC > 1) k::glm5_hc_init(P.x, P.g_hs, N, T, cs);
             mark(9);
-            // hc_pre: the four streams' mixes, then the block's row, RMS-normed with `norm` into hn
-            auto hc_read = [&](const W& fn, const float* scale, const float* base, const float* norm) {
-                dense(fn, P.g_hs, P.g_mixes, T);
-                k::glm5_hc_pre(P.g_hs, P.g_mixes, scale, base, eps, hc_eps, iters, P.g_y, P.g_post, P.g_comb, N, T, cs);
-                k::native_qsa_rms_norm_weighted(P.g_y, norm, P.hn, (int) N, (int) T, eps, cs);
+            // pre-block read: mHC 4-stream mix or single-stream GatedNorm / RMSNorm into hn
+            auto read_norm = [&](const W& fn, const float* scale, const float* base, const GatedNormW& g,
+                                 const float* norm) {
+                if (HC > 1) {
+                    dense(fn, P.g_hs, P.g_mixes, T);
+                    k::glm5_hc_pre(P.g_hs, P.g_mixes, scale, base, eps, hc_eps, iters, P.g_y, P.g_post, P.g_comb, N, T,
+                                   cs);
+                    k::native_qsa_rms_norm_weighted(P.g_y, norm, P.hn, (int) N, (int) T, eps, cs);
+                } else {
+                    gnorm_p(g, norm, P.x, P.hn, N, 0, T, gscale, false);
+                }
             };
             auto swiglu = [&](const GBlock& b, float* dst) {   // gate / up from hn, the clamp, down
                 const int64_t FW = b.ffn_gate.n_out;
@@ -164,7 +224,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             };
             for (int64_t l = lb_; l < le_; ++l) {
                 const GBlock& b = gblocks_[(size_t) l];
-                hc_read(b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, b.attn_norm);
+                read_norm(b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, b.attn_norm_g, b.attn_norm);
                 if (b.kda) {
                     float* state = gdn_state_[(size_t) b.idx];
                     float* conv = gdn_conv_[(size_t) b.idx];
@@ -194,59 +254,117 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     k::glm5_kda_out(P.g_o, P.g_g2, b.o_norm, eps, P.g_oy, H, T, cs);
                     dense(b.o, P.g_oy, P.mix, T);
                     mark(8);
+                } else if (b.gdn) {
+                    dense(b.gdn_qkv, P.hn, P.qkv, T);
+                    dense(b.gdn_z, P.hn, P.z, T);
+                    const W& wa = b.gdn_alpha_f.type >= 0 ? b.gdn_alpha_f : b.gdn_alpha;
+                    const W& wb = b.gdn_alpha_f.type >= 0 ? b.gdn_beta_f : b.gdn_beta;
+                    dense(wa, P.hn, P.ab, T, 2 * HV);
+                    dense(wb, P.hn, P.ab + HV, T, 2 * HV);
+                    mark(5);
+                    prefill::gdn_gates(P.ab, b.dt, b.a, P.gate, P.beta, T, cs, HK, HV);
+                    prefill::gdn_conv(gdn_conv_[(size_t) b.idx], P.qkv, b.gdn_conv, P.h, T, eps, cs, HK, HV);
+                    mark(6);
+                    prefill::gdn_recurrence(gdn_state_[(size_t) b.idx], P.h, P.gate, P.beta, P.z, b.o_norm, eps, P.y,
+                                            P.y16, T, cs, HK, HV, /*silu=*/false);
+                    mark(7);
+                    gm.native(P.y16, b.o.type, b.o.data, P.mix, T, b.o.n_out, b.o.n_in, 0);
+                    mark(8);
                 } else {
                     const int64_t d = b.idx;
                     dense(b.q_a, P.hn, P.g_qa, T);
-                    dense(b.kv_a, P.hn, P.g_absT, T);   // the raw latent, normed into g_kv below
-                    dense(b.idx_k, P.hn, P.g_ik, T);
-                    dense(b.idx_gate, P.hn, P.g_ig, T);
-                    k::f32_gemm_rows(P.hn, N, b.idx_proj, P.g_iw, IH, N, IH, T, cs);
-                    k::scale_inplace(P.g_iw, T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
-                    k::native_qsa_rms_norm_weighted(P.g_absT, b.kv_a_norm, P.g_kv, (int) KVR, (int) T, eps, cs);
-                    k::native_qsa_rms_norm_weighted(P.g_qa, b.q_a_norm, P.g_qr, (int) QLR, (int) T, eps, cs);
+                    float* kv_in = g_qk_rope_ > 0 ? P.g_kvraw : P.g_absT;
+                    dense(b.kv_a, P.hn, kv_in, T);
+                    if (g_gated_attn_) dense(b.attn_gate, P.hn, P.g_agate, T);
+                    const float scale_q = gscale * (g_mla_scale_ ? std::sqrt((float) N / (float) QLR) : 1.0f);
+                    const float scale_kv = gscale * (g_mla_scale_ ? std::sqrt((float) N / (float) KVR) : 1.0f);
+                    gnorm_p(b.kv_a_norm_g, b.kv_a_norm, kv_in, P.g_kv, KVR, g_qk_rope_ > 0 ? g_lat_w_ : 0, T, scale_kv,
+                            false);
+                    gnorm_p(b.q_a_norm_g, b.q_a_norm, P.g_qa, P.g_qr, QLR, 0, T, scale_q, false);
                     dense(b.q_b, P.g_qr, P.g_qb, T);
-                    dense(b.idx_q_b, P.g_qr, P.g_iq, T);
-                    k::glm5_idx_append(P.g_ik, P.g_ig, b.idx_k_norm, b.idx_k_norm_b,
-                                       s.norm_eps > 0 ? (float) s.norm_eps : 1e-6f, P.g_steps, T,
-                                       g_idx_cache_[(size_t) d], cs);
-                    k::glm5_idx_pool(g_idx_cache_[(size_t) d], b.idx_ape, (int) s.idx_kpool, P.g_steps, T,
-                                     g_pooled_[(size_t) d], cs);
-                    k::glm5_idx_scores(g_pooled_[(size_t) d], P.g_iq, P.g_iw, (int) IH, P.g_steps, T, g_max_blocks_,
-                                       P.g_scores, cs);
-                    k::qsa_block_topk(P.g_scores, P.g_steps, T, g_max_blocks_, g_cap_, sel, P.g_ids, cs);
-                    k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs);
+                    // Token-level DSA (kpool == 1) whose entire chunk lies within idx_top_k selects every causal cell:
+                    // populate the indexer key cache for later chunks and skip scoring + top-k.
+                    const bool need_topk = b.indexed && !(s.idx_kpool == 1 && p0 + T <= s.idx_top_k);
+                    if (b.indexed) {
+                        dense(b.idx_k, P.hn, P.g_ik, T);
+                        if (s.idx_kpool > 1) {
+                            dense(b.idx_gate, P.hn, P.g_ig, T);
+                            k::glm5_idx_append(P.g_ik, P.g_ig, b.idx_k_norm, b.idx_k_norm_b,
+                                               s.norm_eps > 0 ? (float) s.norm_eps : 1e-6f, P.g_steps, T,
+                                               g_idx_cache_[(size_t) d], cs);
+                            k::glm5_idx_pool(g_idx_cache_[(size_t) d], b.idx_ape, (int) s.idx_kpool, P.g_steps, T,
+                                             g_pooled_[(size_t) d], cs);
+                        } else {
+                            k::glm5_idx_append_rms_rope(P.g_ik, b.idx_k_norm, 1e-6f, P.g_steps, T, g_qk_rope_,
+                                                        rope_full_, g_pooled_[(size_t) d], cs);
+                        }
+                        if (need_topk) {
+                            dense(b.idx_q_b, P.g_qr, P.g_iq, T);
+                            if (s.idx_kpool == 1 && g_qk_rope_ > 0)
+                                k::glm5_idx_rope_q(P.g_iq, P.g_steps, T, IH, ID, g_qk_rope_, rope_full_, cs);
+                            dense(b.idx_proj_w, P.hn, P.g_iw, T);
+                            k::scale_inplace(P.g_iw, T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
+                            const int64_t active_blocks = (p0 + T) / kpool + 1;
+                            const int64_t sr = P.g_score_rows > 0 ? P.g_score_rows : T;
+                            for (int64_t r0 = 0; r0 < T; r0 += sr) {
+                                const int64_t rn = std::min(sr, T - r0);
+                                k::glm5_idx_scores(g_pooled_[(size_t) d], P.g_iq + r0 * IH * ID, P.g_iw + r0 * IH,
+                                                   (int) IH, P.g_steps + r0 * k::kStepCount, rn, g_max_blocks_,
+                                                   P.g_scores, cs, active_blocks);
+                                k::qsa_block_topk(P.g_scores, P.g_steps + r0 * k::kStepCount, rn, g_max_blocks_, g_cap_,
+                                                  sel, P.g_ids + r0 * g_cap_, cs);
+                            }
+                        }
+                    }
+                    if (g_qk_rope_ > 0) {
+                        k::glm5_mla_rope_k_pe(P.g_kvraw, P.g_steps, T, KVR, g_qk_rope_, rope_full_, P.g_kpe, cs);
+                        k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs, P.g_kpe, g_qk_rope_);
+                        k::glm5_mla_split_rope_q(P.g_qb, P.g_steps, T, H, QK_NOPE, g_qk_rope_, rope_full_, P.g_qbT,
+                                                 P.g_qpe, cs);
+                    } else {
+                        k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs);
+                        k::glm5_transpose_abd(P.g_qb, P.g_qbT, T, H, QK, cs);
+                    }
                     // each head's q through its wk_b into the latent, the attention, each head's wv_b
-                    const size_t kb = k::native_mmvq_weight_bytes(file_type(b.k_b.type), (int) QK, (int) KVR);
-                    const size_t vb = k::native_mmvq_weight_bytes(file_type(b.v_b.type), (int) KVR, (int) VD);
-                    k::glm5_transpose_abd(P.g_qb, P.g_qbT, T, H, QK, cs);
+                    const size_t kb = head_bytes(b.k_b.type, (int) QK_NOPE, (int) KVR);
+                    const size_t vb = head_bytes(b.v_b.type, (int) KVR, (int) VD);
                     for (int64_t h = 0; h < H; ++h)
-                        prod(b.k_b.type, (const uint8_t*) b.k_b.data + h * kb, QK, KVR, P.g_qbT + h * T * QK, QK,
-                             P.g_absT + h * T * KVR, T, KVR);
+                        prod(b.k_b.type, (const uint8_t*) b.k_b.data + h * kb, QK_NOPE, KVR, P.g_qbT + h * T * QK_NOPE,
+                             QK_NOPE, P.g_absT + h * T * KVR, T, KVR);
                     k::glm5_transpose_abd(P.g_absT, P.g_abs, H, T, KVR, cs);
                     // --kv-ram: the layer's cells up to the chunk's last into VRAM, read there
                     const uint16_t* lat = g_latent_[(size_t) d];
                     if (g_lat_stage_ != nullptr) {
-                        if (!strata::gpu::copy_async(g_lat_stage_, lat, (size_t) ((p0 + T) * KVR) * 2, cs)) {
+                        if (!strata::gpu::copy_async(g_lat_stage_, lat, (size_t) ((p0 + T) * g_lat_w_) * 2, cs)) {
                             err = std::string("plain prompt: --kv-ram's cells: ") + strata::gpu::last_error();
                             return false;
                         }
                         lat = g_lat_stage_;
                     }
-                    k::glm5_mla_attn(P.g_abs, lat, P.g_ids, g_cap_, P.g_steps, (int) H,
-                                     1.0f / std::sqrt((float) QK), T, P.g_lat, cs,
-                                     s.idx_kpool_select_tail ? (int) s.idx_kpool : 0);
+                    const int32_t* sel_ids = need_topk ? P.g_ids : nullptr;
+                    const int tail = (need_topk && s.idx_kpool_select_tail && s.idx_kpool > 1) ? (int) s.idx_kpool : 0;
+                    k::glm5_mla_attn(P.g_abs, lat, sel_ids, g_cap_, P.g_steps, (int) H, g_kq_scale_, T, P.g_lat, cs,
+                                     tail, 0, P.g_qpe, (int) g_qk_rope_);
                     k::glm5_transpose_abd(P.g_lat, P.g_latT, T, H, KVR, cs);
                     for (int64_t h = 0; h < H; ++h)
                         prod(b.v_b.type, (const uint8_t*) b.v_b.data + h * vb, KVR, VD, P.g_latT + h * T * KVR, KVR,
                              P.g_voT + h * T * VD, T, VD);
                     k::glm5_transpose_abd(P.g_voT, P.g_vo, H, T, VD, cs);
+                    if (g_gated_attn_)
+                        k::glm5_sigmoid_gate_mul(P.g_vo, P.g_agate, P.g_vo, T * H * VD, 1.0f, false, cs);
                     dense(b.o, P.g_vo, P.mix, T);
                     mark(1);
                 }
-                k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
+                if (HC > 1) {
+                    k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
+                } else if (g_pre_post_) {
+                    gnorm_p(b.attn_post_g, b.attn_post_g.w, P.mix, P.x, N, 0, T, 2.0f, true, P.hn);
+                } else {
+                    k::add_inplace(P.x, P.mix, T * N, cs);
+                }
 
                 // the FFN
-                hc_read(b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, b.ffn_norm);
+                read_norm(b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, b.ffn_norm_g, b.ffn_norm);
                 const float* ffn_out = P.mix;
                 if (l < s.n_dense_lead) {
                     swiglu(b, P.mix);
@@ -266,29 +384,37 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     ffn_out = P.moe_out;
                     mark(4);
                 }
-                k::glm5_hc_post(ffn_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
-                tap_rows(l, P.g_hs, kHC, T, p0, false, cs);   // DFlash2's prompt taps: the four streams' mean
+                if (HC > 1) {
+                    k::glm5_hc_post(ffn_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
+                    tap_rows(l, P.g_hs, HC, T, p0, false, cs);   // DFlash2's prompt taps: the streams' mean
+                } else if (g_pre_post_) {
+                    gnorm_p(b.ffn_post_g, b.ffn_post_g.w, ffn_out, P.x, N, 0, T, 2.0f, true, P.hn);
+                    tap_rows(l, P.x, 1, T, p0, false, cs);
+                } else {
+                    k::add_inplace(P.x, ffn_out, T * N, cs);
+                    tap_rows(l, P.x, 1, T, p0, false, cs);
+                }
             }
             if (!prompt_taps_deliver(ptap_dev_, T, p0, cs, err)) return false;
             // the MTP layer after the trunk, its caches a cell ahead: row t pairs the trunk's normed row t with the
             // token after it (the prompt's last row with a stand-in, rewritten by spec_start once the token is picked).
             // Only its caches are wanted here, so of its block only the latent and the indexer's keys are made.
-            if (!last() && !strata::gpu::copy_async(hand, P.g_hs, (size_t) (T * kHC * N) * 4, cs)) {
+            if (!last() && !strata::gpu::copy_async(hand, HC > 1 ? P.g_hs : P.x, (size_t) (T * hand_w_) * 4, cs)) {
                 err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
                 return false;
             }
             const bool mtp_chunk = has_mtp_ && p0 + T < opt_.max_cells;
             const int64_t rows = mtp_chunk ? T : 1;   // the trunk's normed rows: every row for the MTP layer
             if (last() && (mtp_chunk || c0 + T >= n)) {
-                k::glm5_hc_mean(P.g_hs + (T - rows) * kHC * N, P.x, N, rows, cs);
-                k::native_qsa_rms_norm_weighted(P.x, out_norm_, P.hn, (int) N, (int) rows, eps, cs);
+                if (HC > 1) k::glm5_hc_mean(P.g_hs + (T - rows) * HC * N, P.x, N, rows, cs);
+                const float* src_x = HC > 1 ? P.x : P.x + (T - rows) * N;
+                gnorm_p(out_norm_g_, out_norm_, src_x, P.hn, N, 0, rows, gscale, false);
             }
             if (last() && c0 + T >= n) {   // the last token's logits, by the decode's head
-                const float* last = P.hn + (rows - 1) * N;
-                k::quantize_q8_1(last, xq_, head_.n_in, 1, k::Q81Rule::Decode, cs);
-                k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, 1, cs);
+                const float* last_row = P.hn + (rows - 1) * N;
+                head_logits(last_row, 1, cs);
                 pick(logits_, 1, p0 + T - 1, m_out_, cs);
-                if (mtp_chunk && !strata::gpu::copy_async(mtp_h_, last, (size_t) N * 4, cs)) {
+                if (mtp_chunk && !strata::gpu::copy_async(mtp_h_, last_row, (size_t) N * 4, cs)) {
                     err = std::string("plain prompt: the MTP layer's input: ") + strata::gpu::last_error();
                     return false;
                 }
@@ -296,14 +422,14 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             if (mtp_chunk) {
                 const GBlock& b = gmtp_;
                 const int64_t d = b.idx;
-                k::native_qsa_rms_norm_weighted(P.hn, mtp_hnorm_, P.mix, (int) N, (int) T, eps, cs);
+                gnorm_p(mtp_hnorm_g_, mtp_hnorm_, P.hn, P.mix, N, 0, T, gscale, false);
                 if (!strata::gpu::stream_sync(cs)) {   // the host's staging is rewritten below
                     err = std::string("plain prompt: ") + strata::gpu::last_error();
                     return false;
                 }
                 for (int64_t t = 0; t < T; ++t) {
                     const int32_t tok = c0 + t + 1 < n ? tokens[c0 + t + 1] : tokens[n - 1];
-                    if (!embed(tok, p0 + 1 + t, P.emb + t * N)) {
+                    if (!embed(tok, p0 + 1 + t, P.emb + t * N, /*mtp=*/true)) {
                         err = "plain prompt: a token is out of the vocabulary";
                         return false;
                     }
@@ -314,21 +440,36 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                     return false;
                 }
-                k::glm5_idx_steps(P.steps, T, (int) s.idx_kpool, (int) s.idx_top_k, P.g_steps, cs);
-                k::native_qsa_rms_norm_weighted(P.x, mtp_enorm_, P.hn, (int) N, (int) T, eps, cs);
+                k::glm5_idx_steps(P.steps, T, kpool, topk, P.g_steps, cs);
+                gnorm_p(mtp_enorm_g_, mtp_enorm_, P.x, P.hn, N, 0, T, gscale, false);
                 k::concat_rows(P.g_qbT, P.hn, P.mix, N, T, cs);
                 dense(mtp_eh_, P.g_qbT, P.x, T);
-                k::native_qsa_rms_norm_weighted(P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
-                dense(b.kv_a, P.hn, P.g_absT, T);
-                dense(b.idx_k, P.hn, P.g_ik, T);
-                dense(b.idx_gate, P.hn, P.g_ig, T);
-                k::native_qsa_rms_norm_weighted(P.g_absT, b.kv_a_norm, P.g_kv, (int) KVR, (int) T, eps, cs);
-                k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs);
-                k::glm5_idx_append(P.g_ik, P.g_ig, b.idx_k_norm, b.idx_k_norm_b,
-                                   s.norm_eps > 0 ? (float) s.norm_eps : 1e-6f, P.g_steps, T, g_idx_cache_[(size_t) d],
-                                   cs);
-                k::glm5_idx_pool(g_idx_cache_[(size_t) d], b.idx_ape, (int) s.idx_kpool, P.g_steps, T,
-                                 g_pooled_[(size_t) d], cs);
+                gnorm_p(b.attn_norm_g, b.attn_norm, P.x, P.hn, N, 0, T, gscale, false);
+                float* kv_in = g_qk_rope_ > 0 ? P.g_kvraw : P.g_absT;
+                dense(b.kv_a, P.hn, kv_in, T);
+                const float scale_kv = gscale * (g_mla_scale_ ? std::sqrt((float) N / (float) KVR) : 1.0f);
+                gnorm_p(b.kv_a_norm_g, b.kv_a_norm, kv_in, P.g_kv, KVR, g_qk_rope_ > 0 ? g_lat_w_ : 0, T, scale_kv,
+                        false);
+                if (g_qk_rope_ > 0) {
+                    k::glm5_mla_rope_k_pe(P.g_kvraw, P.g_steps, T, KVR, g_qk_rope_, rope_full_, P.g_kpe, cs);
+                    k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs, P.g_kpe, g_qk_rope_);
+                } else {
+                    k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs);
+                }
+                if (b.indexed) {
+                    dense(b.idx_k, P.hn, P.g_ik, T);
+                    if (s.idx_kpool > 1) {
+                        dense(b.idx_gate, P.hn, P.g_ig, T);
+                        k::glm5_idx_append(P.g_ik, P.g_ig, b.idx_k_norm, b.idx_k_norm_b,
+                                           s.norm_eps > 0 ? (float) s.norm_eps : 1e-6f, P.g_steps, T,
+                                           g_idx_cache_[(size_t) d], cs);
+                        k::glm5_idx_pool(g_idx_cache_[(size_t) d], b.idx_ape, (int) s.idx_kpool, P.g_steps, T,
+                                         g_pooled_[(size_t) d], cs);
+                    } else {
+                        k::glm5_idx_append_rms_rope(P.g_ik, b.idx_k_norm, 1e-6f, P.g_steps, T, g_qk_rope_, rope_full_,
+                                                    g_pooled_[(size_t) d], cs);
+                    }
+                }
             }
             mark(10);
             if (!routes.empty()) {   // the prompt's routings, as plain_prompt.cpp counts them
@@ -349,10 +490,10 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     if (c_end < n) return true;   // a layer split's chunk: the stage's part of the prompt goes on with the next
     windows_ += (n + opt_.max_t - 1) / opt_.max_t;
     if (profile)
-        std::fprintf(stderr, "xestrata plain: GLM prompt of %lld tokens: KDA %.1f ms (projections %.1f, convolutions and "
-                             "gates %.1f, recurrence %.1f, output %.1f), DSA %.1f, grouping %.1f, experts %.1f, shared and "
-                             "dense FFN %.1f, staging %.1f, head %.1f, the rest %.1f; experts not in VRAM %lld, on the CPU %lld "
-                             "(%lld rows)\n",
+        std::fprintf(stderr, "xestrata plain: MLA/DSA prompt of %lld tokens: recurrent %.1f ms (projections %.1f, "
+                             "convolutions and gates %.1f, recurrence %.1f, output %.1f), DSA %.1f, grouping %.1f, "
+                             "experts %.1f, shared and dense FFN %.1f, staging %.1f, head %.1f, the rest %.1f; experts "
+                             "not in VRAM %lld, on the CPU %lld (%lld rows)\n",
                      (long long) n, stage_ms[5] + stage_ms[6] + stage_ms[7] + stage_ms[8], stage_ms[5], stage_ms[6],
                      stage_ms[7], stage_ms[8], stage_ms[1], stage_ms[2], stage_ms[3], stage_ms[4], stage_ms[9], stage_ms[10], stage_ms[11],
                      (long long) rst.miss_n, (long long) rst.cpu_n, (long long) rst.cpu_rows);

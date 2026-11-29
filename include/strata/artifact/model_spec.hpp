@@ -37,7 +37,9 @@
 
 namespace strata {
 
-enum class ModelArch { Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop };
+enum class ModelArch {
+    Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4
+};
 
 /// llama.cpp's `llama_expert_gating_func_type`
 enum class ExpertGating : uint32_t { None = 0, Softmax = 1, Sigmoid = 2 };
@@ -63,6 +65,7 @@ struct ModelSpec {
     std::string rope_scaling_type;
     double rope_scaling_factor = 0, rope_scaling_orig_ctx = 0;
     double yarn_beta_fast = 0, yarn_beta_slow = 0;   ///< rope.scaling.yarn_beta_*: 0 when not written
+    double yarn_log_mul = 0;                         ///< rope.scaling.yarn_log_multiplier: 0 when not written
 
     // sliding-window attention (plamo3).  `swa` is per layer: true for a layer that sees the last `swa_window`
     // positions only, rotated with `rope_base_swa` and no scaling (llama.cpp's freq_base_swa, freq_scale_swa 1).
@@ -156,9 +159,14 @@ struct ModelSpec {
     double hc_eps = 0;
 
     // MLA and the sparse indexer
+    int64_t norm_gate_rank = 0;           ///< low-rank GatedNorm rank (GigaChat 4: 16; 0: plain RMSNorm)
     int64_t q_lora_rank = 0, kv_lora_rank = 0, key_length_mla = 0, value_length_mla = 0;
     int64_t idx_n_head = 0, idx_key_length = 0, idx_top_k = 0, idx_kpool = 0;
     bool idx_kpool_select_tail = false;
+    std::vector<bool> idx_full;           ///< per trunk layer: true when the MLA layer has an indexer (empty: all)
+    bool layer_indexed(int64_t l) const {
+        return idx_top_k > 0 && (idx_full.empty() || l < 0 || l >= (int64_t) idx_full.size() || idx_full[(size_t) l]);
+    }
 
     /// True when trunk layer `l` routes experts (the MTP layers are not counted here).
     bool layer_routes(int64_t l) const { return n_expert > 0 && l >= n_dense_lead && l < n_layer; }
@@ -262,9 +270,10 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     // Qwen3 and Qwen3-VL's language part (the image models' text encoders): every layer full attention, dense
     else if (A == "qwen3" || A == "qwen3vl") s.arch = ModelArch::Qwen3;
     else if (A == "inkling2_loop" || A == "inkling2") s.arch = ModelArch::Inkling2Loop;
+    else if (A == "gigachat4") s.arch = ModelArch::GigaChat4;
     else {
         err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen35, qwen3moe, glm5-next, plamo3, "
-              "qwen3, qwen3vl, inkling2_loop, sensenova_loop)";
+              "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4)";
         return false;
     }
 
@@ -327,6 +336,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     s.rope_scaling_orig_ctx = spec_num(g, A, "rope.scaling.original_context_length");
     s.yarn_beta_fast = spec_num(g, A, "rope.scaling.yarn_beta_fast");
     s.yarn_beta_slow = spec_num(g, A, "rope.scaling.yarn_beta_slow");
+    s.yarn_log_mul = spec_num(g, A, "rope.scaling.yarn_log_multiplier");
     // llama.cpp's plamo3.cpp: a window makes every layer a sliding-window one but each pattern-th (the pattern's
     // last, il % n < n - 1: set_swa_pattern without dense_first), 8 when the file writes no pattern
     s.swa.assign((size_t) n_all, false);
@@ -449,20 +459,23 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     case ModelArch::Qwen4Exp:
     case ModelArch::Qwen35Moe:
     case ModelArch::Qwen35:
-    case ModelArch::SenseNovaLoop: {
-        // qwen35moe.cpp: attention.recurrent_layers when written, else every layer but each interval-th
+    case ModelArch::SenseNovaLoop:
+    case ModelArch::GigaChat4: {
+        // qwen35moe.cpp / gigachat4.cpp: attention.recurrent_layers when written, else every layer but each interval-th
         std::vector<double> r;
         const MetaValue* rv = spec_get(g, A, "attention.recurrent_layers");
-        if (s.arch == ModelArch::SenseNovaLoop && (!rv || rv->type != MetaType::ARRAY || rv->elem != MetaType::BOOL)) {
+        if ((s.arch == ModelArch::SenseNovaLoop || s.arch == ModelArch::GigaChat4) &&
+            (!rv || rv->type != MetaType::ARRAY || rv->elem != MetaType::BOOL)) {
             err = A + ".attention.recurrent_layers must have one value per layer"; return false;
         }
         if (spec_per_layer(g, A, "attention.recurrent_layers", n_all, r)) {
-            if (s.arch == ModelArch::SenseNovaLoop && s.n_nextn && r[(size_t) s.n_layer] != 0) {
+            if ((s.arch == ModelArch::SenseNovaLoop || s.arch == ModelArch::GigaChat4) &&
+                s.n_nextn && r[(size_t) s.n_layer] != 0) {
                 err = A + ": MTP attention cannot be recurrent"; return false;
             }
             for (int64_t i = 0; i < n_all; ++i) s.recurrent[(size_t) i] = i < s.n_layer && r[(size_t) i] != 0;
         } else {
-            if (s.arch == ModelArch::SenseNovaLoop) {
+            if (s.arch == ModelArch::SenseNovaLoop || s.arch == ModelArch::GigaChat4) {
                 err = A + ".attention.recurrent_layers must have one value per layer";
                 return false;
             }
@@ -531,9 +544,10 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     s.n_dense_lead = spec_int(g, A, "leading_dense_block_count");
     s.n_ff = spec_int(g, A, "feed_forward_length");
     s.gating = (ExpertGating) spec_int(g, A, "expert_gating_func");
-    if (s.gating == ExpertGating::None)   // llama.cpp's defaults: GLM-5.3-Flash and inkling2 sigmoid, the Qwens softmax
-        s.gating = (s.arch == ModelArch::Glm5Next || s.arch == ModelArch::Inkling2Loop) ? ExpertGating::Sigmoid
-                                                                                       : ExpertGating::Softmax;
+    if (s.gating == ExpertGating::None)   // llama.cpp's defaults: GLM-5.3-Flash, inkling2 and GigaChat 4 sigmoid
+        s.gating = (s.arch == ModelArch::Glm5Next || s.arch == ModelArch::Inkling2Loop ||
+                    s.arch == ModelArch::GigaChat4)
+                       ? ExpertGating::Sigmoid : ExpertGating::Softmax;
     if (s.gating != ExpertGating::Softmax && s.gating != ExpertGating::Sigmoid) {
         err = A + ".expert_gating_func " + std::to_string((uint32_t) s.gating) + " is not supported";
         return false;
@@ -563,6 +577,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     s.hc_sinkhorn_iters = spec_int(g, A, "hyper_connection.sinkhorn_iterations");
     s.hc_eps = spec_num(g, A, "hyper_connection.epsilon");
 
+    s.norm_gate_rank = spec_int(g, A, "norm_gate_rank");
     s.q_lora_rank = spec_int(g, A, "attention.q_lora_rank");
     s.kv_lora_rank = spec_int(g, A, "attention.kv_lora_rank");
     s.key_length_mla = spec_int(g, A, "attention.key_length_mla");
@@ -585,6 +600,46 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
         if (s.kda_head_dim <= 0 || s.kv_lora_rank <= 0 || s.q_lora_rank <= 0) {
             err = A + ": needs kda.head_dim, attention.q_lora_rank and attention.kv_lora_rank";
             return false;
+        }
+    } else if (s.arch == ModelArch::GigaChat4) {
+        s.final_logit_softcap = spec_num(g, A, "final_logit_softcapping");
+        if (!std::isfinite(s.final_logit_softcap) || s.final_logit_softcap < 0.0) {
+            err = A + ": final_logit_softcapping must be finite and non-negative";
+            return false;
+        }
+        if (s.norm_gate_rank <= 0 || s.q_lora_rank <= 0 || s.kv_lora_rank <= 0 ||
+            s.key_length_mla <= 0 || s.value_length_mla <= 0) {
+            err = A + ": needs norm_gate_rank, attention.q_lora_rank, kv_lora_rank, key_length_mla and value_length_mla";
+            return false;
+        }
+        if (s.rope_dims <= 0 || s.rope_dims % 2 != 0 || s.key_length_mla <= s.rope_dims ||
+            s.key_length != s.kv_lora_rank + s.rope_dims) {
+            err = A + ": MLA key_length (" + std::to_string(s.key_length) + "), kv_lora_rank (" +
+                  std::to_string(s.kv_lora_rank) + "), key_length_mla (" + std::to_string(s.key_length_mla) +
+                  ") and rope.dimension_count (" + std::to_string(s.rope_dims) + ") disagree";
+            return false;
+        }
+        if (s.ssm_dt_rank % s.ssm_n_group != 0 || s.ssm_d_inner != s.ssm_d_state * s.ssm_dt_rank || s.ssm_d_conv < 2) {
+            err = A + ": invalid GDN dimensions";
+            return false;
+        }
+        if (s.gating != ExpertGating::Sigmoid) {
+            err = A + ": expert_gating_func must be sigmoid";
+            return false;
+        }
+        if (s.idx_top_k > 0) {
+            if (s.idx_kpool == 0) s.idx_kpool = 1;
+            if (s.idx_kpool == 1) s.idx_kpool_select_tail = false;
+            if (s.idx_n_head <= 0 || s.idx_key_length <= 0 || s.idx_key_length < s.rope_dims ||
+                s.idx_key_length % 2 != 0 || s.idx_top_k % s.idx_kpool != 0) {
+                err = A + ": invalid DSA indexer dimensions";
+                return false;
+            }
+            std::vector<double> itypes;
+            if (spec_per_layer(g, A, "attention.indexer.types", s.n_layer, itypes)) {
+                s.idx_full.assign((size_t) s.n_layer, false);
+                for (int64_t i = 0; i < s.n_layer; ++i) s.idx_full[(size_t) i] = itypes[(size_t) i] != 0;
+            }
         }
     }
     return true;
