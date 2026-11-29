@@ -183,6 +183,7 @@ struct TwindexFixture {
     float* d_hot_keys = nullptr;
     int32_t* d_hot_tags = nullptr;
     int32_t* d_hot_claim = nullptr;
+    int32_t* d_hot_rr = nullptr;
 
     void init(const SynthTwindexData& data, int64_t max_blocks, int64_t max_nq, int64_t cand_m, int64_t hot_cap,
               k::TwindexFmt fmt, const k::TwindexRopeArgs& rope, gpu::Stream cs) {
@@ -197,12 +198,14 @@ struct TwindexFixture {
         if (hot_cap > 0) {
             if (!gpu::alloc_device(&d_hot_keys, static_cast<size_t>(hot_cap) * k::kTwindexIdxDim * sizeof(float)) ||
                 !gpu::alloc_device(&d_hot_tags, static_cast<size_t>(hot_cap) * sizeof(int32_t)) ||
-                !gpu::alloc_device(&d_hot_claim, static_cast<size_t>(hot_cap) * sizeof(int32_t)))
+                !gpu::alloc_device(&d_hot_claim, static_cast<size_t>(hot_cap) * sizeof(int32_t)) ||
+                !gpu::alloc_device(&d_hot_rr, static_cast<size_t>(hot_cap / k::kTwindexHotWays) * sizeof(int32_t)))
                 std::exit(2);
         }
         const uint64_t sc_b = k::twindex_scratch_bytes(max_nq, max_blocks, cand_m);
         if (!gpu::alloc_device(&sc_mem, static_cast<size_t>(sc_b))) std::exit(2);
         k::twindex_scratch_init(max_nq, max_blocks, cand_m, sc_mem, sc);
+        k::twindex_scratch_reset(sc, cs);
 
         layer.mu = d_mu;
         layer.proj_a = d_a;
@@ -213,6 +216,7 @@ struct TwindexFixture {
         layer.hot_keys = d_hot_keys;
         layer.hot_tags = d_hot_tags;
         layer.hot_claim = d_hot_claim;
+        layer.hot_rr = d_hot_rr;
         layer.max_blocks = max_blocks;
         layer.hot_cap = hot_cap;
         layer.fmt = fmt;
@@ -233,6 +237,7 @@ struct TwindexFixture {
         gpu::free(d_hot_keys);
         gpu::free(d_hot_tags);
         gpu::free(d_hot_claim);
+        gpu::free(d_hot_rr);
     }
 };
 
@@ -260,7 +265,7 @@ int run_selftest(gpu::Stream cs) {
         float* d_pooled_ref = upload_dev(data.pooled);
         float* d_dead = upload_dev(data.dead);
 
-        std::mt19937 rng(202);
+        std::mt19937 rng(202);  // NOLINT(bugprone-random-generator-seed): reproducible parity fixture.
         std::normal_distribution<float> dist(0.0f, 1.0f);
         std::vector<float> h_q(static_cast<size_t>(4 * s.idx_n_head * s.idx_dim));
         for (float& x : h_q) x = dist(rng);
@@ -310,11 +315,12 @@ int run_selftest(gpu::Stream cs) {
                     gpu::copy(ids_tw.data(), d_ids_tw, ids_tw.size() * sizeof(int32_t));
 
                     for (int64_t qi = 0; qi < nq; ++qi) {
+                        const int64_t kv_i = n_kv0 + qi;
                         const int32_t w_ref = st_ref[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
                         const int32_t w_tw = st_tw[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
                         if (w_ref != w_tw) {
                             std::fprintf(stderr, "FAIL exact width: wc=%d nq=%lld n_kv=%lld qi=%lld ref=%d tw=%d\n",
-                                         (int) with_current, (long long) nq, (long long) (n_kv0 + qi), (long long) qi,
+                                         (int) with_current, (long long) nq, (long long) kv_i, (long long) qi,
                                          w_ref, w_tw);
                             return 1;
                         }
@@ -324,7 +330,7 @@ int run_selftest(gpu::Stream cs) {
                             if (a != b) {
                                 std::fprintf(stderr,
                                              "FAIL exact id: wc=%d nq=%lld n_kv=%lld qi=%lld j=%d ref=%d tw=%d\n",
-                                             (int) with_current, (long long) nq, (long long) (n_kv0 + qi),
+                                             (int) with_current, (long long) nq, (long long) kv_i,
                                              (long long) qi, j, a, b);
                                 return 1;
                             }
@@ -345,123 +351,130 @@ int run_selftest(gpu::Stream cs) {
         fx.free_all();
     }
 
-    // ---- 2. Long-context screening (32K = 8192 blocks, M=1280) across NVFP4/FP16/BF16, F1 & F2(YaRN+bf16) ----
+    // ---- 2. Long-context screening (32K = 8192 blocks, M=1280) across NVFP4/FP16/BF16, nq=1 & 4, F1 & F2 ----
     for (const bool with_current : {false, true}) {
         const k::TwindexRopeArgs& rope = with_current ? rope_f2 : rope_f1;
         const int64_t ctx = 32768;
         const int64_t max_blocks = ctx / 4 + 2;
         const int64_t cand_m = 1280;
-        const int64_t nq = 4;
         const int64_t cap = s.idx_top_k + s.idx_block;
 
         const SynthTwindexData data = make_synth_data(max_blocks, rope, with_current ? 404 : 303);
         float* d_pooled_ref = upload_dev(data.pooled);
         float* d_dead = upload_dev(data.dead);
-        std::mt19937 rng(505);
+        std::mt19937 rng(505);  // NOLINT(bugprone-random-generator-seed): reproducible parity fixture.
         std::normal_distribution<float> dist(0.0f, 1.0f);
-        std::vector<float> h_q(static_cast<size_t>(nq * s.idx_n_head * s.idx_dim));
+        std::vector<float> h_q(static_cast<size_t>(4 * s.idx_n_head * s.idx_dim));
+        std::vector<float> h_q2(static_cast<size_t>(4 * s.idx_n_head * s.idx_dim));
         for (float& x : h_q) x = dist(rng);
+        for (float& x : h_q2) x = dist(rng);
         float* d_q = upload_dev(h_q);
+        float* d_q2 = upload_dev(h_q2);
 
-        std::vector<int32_t> h_steps(static_cast<size_t>(nq * k::kStepCount));
-        for (int64_t qi = 0; qi < nq; ++qi)
-            k::qsa_step_fill(h_steps.data() + qi * k::kStepCount, ctx - nq + qi, s);
-        int32_t* d_steps_ref = upload_dev(h_steps);
-        float* d_scores = nullptr;
-        int32_t* d_ids_ref = nullptr;
-        if (!gpu::alloc_device(&d_scores, static_cast<size_t>(nq * max_blocks) * sizeof(float)) ||
-            !gpu::alloc_device(&d_ids_ref, static_cast<size_t>(nq * cap) * sizeof(int32_t)))
-            return 2;
-        k::qsa_block_scores(d_pooled_ref, d_dead, d_q, d_steps_ref, nq, max_blocks, s, d_scores, cs);
-        if (with_current)
-            k::qsa_block_topk_with_current(d_scores, d_steps_ref, nq, max_blocks, cap, s, d_ids_ref, cs);
-        else
-            k::qsa_block_topk(d_scores, d_steps_ref, nq, max_blocks, cap, s, d_ids_ref, cs);
-        gpu::stream_sync(cs);
-
-        std::vector<int32_t> st_ref(h_steps.size()), ids_ref(static_cast<size_t>(nq * cap));
-        gpu::copy(st_ref.data(), d_steps_ref, st_ref.size() * sizeof(int32_t));
-        gpu::copy(ids_ref.data(), d_ids_ref, ids_ref.size() * sizeof(int32_t));
-
-        for (const k::TwindexFmt fmt : {k::TwindexFmt::Nvfp4, k::TwindexFmt::Fp16, k::TwindexFmt::Bf16}) {
-            TwindexFixture fx_hot, fx_nohot;
-            fx_hot.init(data, max_blocks, nq, cand_m, 2048, fmt, rope, cs);
-            fx_nohot.init(data, max_blocks, nq, cand_m, 0, fmt, rope, cs);
-            int32_t* d_steps_a = upload_dev(h_steps);
-            int32_t* d_steps_b = upload_dev(h_steps);
-            int32_t* d_ids_a = nullptr;
-            int32_t* d_ids_b = nullptr;
-            if (!gpu::alloc_device(&d_ids_a, static_cast<size_t>(nq * cap) * sizeof(int32_t)) ||
-                !gpu::alloc_device(&d_ids_b, static_cast<size_t>(nq * cap) * sizeof(int32_t)))
+        for (const int64_t nq : {1, 4}) {
+            std::vector<int32_t> h_steps(static_cast<size_t>(nq * k::kStepCount));
+            for (int64_t qi = 0; qi < nq; ++qi)
+                k::qsa_step_fill(h_steps.data() + qi * k::kStepCount, ctx - nq + qi, s);
+            int32_t* d_steps_ref = upload_dev(h_steps);
+            float* d_scores = nullptr;
+            int32_t* d_ids_ref = nullptr;
+            if (!gpu::alloc_device(&d_scores, static_cast<size_t>(nq * max_blocks) * sizeof(float)) ||
+                !gpu::alloc_device(&d_ids_ref, static_cast<size_t>(nq * cap) * sizeof(int32_t)))
                 return 2;
-
-            // Run 5 iterations to exercise hot-buffer fills/hits and verify bit-exact agreement with hot=0.
-            for (int it = 0; it < 5; ++it) {
-                gpu::copy(d_steps_a, h_steps.data(), h_steps.size() * sizeof(int32_t));
-                gpu::copy(d_steps_b, h_steps.data(), h_steps.size() * sizeof(int32_t));
-                k::twindex_select(fx_hot.layer, d_dead, d_q, d_steps_a, nq, cap, cand_m, with_current, s, rope,
-                                  fx_hot.sc, d_ids_a, cs);
-                k::twindex_select(fx_nohot.layer, d_dead, d_q, d_steps_b, nq, cap, cand_m, with_current, s, rope,
-                                  fx_nohot.sc, d_ids_b, cs);
-            }
+            k::qsa_block_scores(d_pooled_ref, d_dead, d_q2, d_steps_ref, nq, max_blocks, s, d_scores, cs);
+            if (with_current)
+                k::qsa_block_topk_with_current(d_scores, d_steps_ref, nq, max_blocks, cap, s, d_ids_ref, cs);
+            else
+                k::qsa_block_topk(d_scores, d_steps_ref, nq, max_blocks, cap, s, d_ids_ref, cs);
             gpu::stream_sync(cs);
 
-            std::vector<int32_t> st_a(h_steps.size()), st_b(h_steps.size());
-            std::vector<int32_t> ids_a(static_cast<size_t>(nq * cap)), ids_b(static_cast<size_t>(nq * cap));
-            gpu::copy(st_a.data(), d_steps_a, st_a.size() * sizeof(int32_t));
-            gpu::copy(st_b.data(), d_steps_b, st_b.size() * sizeof(int32_t));
-            gpu::copy(ids_a.data(), d_ids_a, ids_a.size() * sizeof(int32_t));
-            gpu::copy(ids_b.data(), d_ids_b, ids_b.size() * sizeof(int32_t));
+            std::vector<int32_t> st_ref(h_steps.size()), ids_ref(static_cast<size_t>(nq * cap));
+            gpu::copy(st_ref.data(), d_steps_ref, st_ref.size() * sizeof(int32_t));
+            gpu::copy(ids_ref.data(), d_ids_ref, ids_ref.size() * sizeof(int32_t));
 
-            double recall_sum = 0.0;
-            for (int64_t qi = 0; qi < nq; ++qi) {
-                const int32_t w_ref = st_ref[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
-                const int32_t w_a = st_a[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
-                const int32_t w_b = st_b[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
-                if (w_a != w_b) {
-                    std::fprintf(stderr, "FAIL hot vs nohot width mismatch: wc=%d fmt=%d w_a=%d w_b=%d\n",
-                                 (int) with_current, (int) fmt, w_a, w_b);
+            for (const k::TwindexFmt fmt : {k::TwindexFmt::Nvfp4, k::TwindexFmt::Fp16, k::TwindexFmt::Bf16}) {
+                TwindexFixture fx_hot, fx_nohot;
+                fx_hot.init(data, max_blocks, nq, cand_m, 2048, fmt, rope, cs);
+                fx_nohot.init(data, max_blocks, nq, cand_m, 0, fmt, rope, cs);
+                int32_t* d_steps_a = upload_dev(h_steps);
+                int32_t* d_steps_b = upload_dev(h_steps);
+                int32_t* d_ids_a = nullptr;
+                int32_t* d_ids_b = nullptr;
+                if (!gpu::alloc_device(&d_ids_a, static_cast<size_t>(nq * cap) * sizeof(int32_t)) ||
+                    !gpu::alloc_device(&d_ids_b, static_cast<size_t>(nq * cap) * sizeof(int32_t)))
+                    return 2;
+
+                // Run 5 iterations shifting query from d_q -> d_q2 to exercise 4-way hot fills, hits, and evictions.
+                for (int it = 0; it < 5; ++it) {
+                    const float* cur_q = (it < 2) ? d_q : d_q2;
+                    gpu::copy(d_steps_a, h_steps.data(), h_steps.size() * sizeof(int32_t));
+                    gpu::copy(d_steps_b, h_steps.data(), h_steps.size() * sizeof(int32_t));
+                    k::twindex_select(fx_hot.layer, d_dead, cur_q, d_steps_a, nq, cap, cand_m, with_current, s, rope,
+                                      fx_hot.sc, d_ids_a, cs);
+                    k::twindex_select(fx_nohot.layer, d_dead, cur_q, d_steps_b, nq, cap, cand_m, with_current, s, rope,
+                                      fx_nohot.sc, d_ids_b, cs);
+                }
+                gpu::stream_sync(cs);
+
+                std::vector<int32_t> st_a(h_steps.size()), st_b(h_steps.size());
+                std::vector<int32_t> ids_a(static_cast<size_t>(nq * cap)), ids_b(static_cast<size_t>(nq * cap));
+                gpu::copy(st_a.data(), d_steps_a, st_a.size() * sizeof(int32_t));
+                gpu::copy(st_b.data(), d_steps_b, st_b.size() * sizeof(int32_t));
+                gpu::copy(ids_a.data(), d_ids_a, ids_a.size() * sizeof(int32_t));
+                gpu::copy(ids_b.data(), d_ids_b, ids_b.size() * sizeof(int32_t));
+
+                double recall_sum = 0.0;
+                for (int64_t qi = 0; qi < nq; ++qi) {
+                    const int32_t w_ref = st_ref[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
+                    const int32_t w_a = st_a[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
+                    const int32_t w_b = st_b[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
+                    if (w_a != w_b) {
+                        std::fprintf(stderr, "FAIL hot vs nohot width mismatch: wc=%d nq=%lld fmt=%d w_a=%d w_b=%d\n",
+                                     (int) with_current, (long long) nq, (int) fmt, w_a, w_b);
+                        return 1;
+                    }
+                    std::set<int32_t> ref_set;
+                    for (int32_t j = 0; j < w_ref; ++j) ref_set.insert(ids_ref[static_cast<size_t>(qi * cap + j)]);
+                    int32_t hit = 0;
+                    for (int32_t j = 0; j < w_a; ++j) {
+                        const int32_t v = ids_a[static_cast<size_t>(qi * cap + j)];
+                        if (v != ids_b[static_cast<size_t>(qi * cap + j)]) {
+                            std::fprintf(stderr, "FAIL hot vs nohot id mismatch: wc=%d nq=%lld fmt=%d j=%d\n",
+                                         (int) with_current, (long long) nq, (int) fmt, j);
+                            return 1;
+                        }
+                        if (j > 0 && v <= ids_a[static_cast<size_t>(qi * cap + j - 1)]) {
+                            std::fprintf(stderr, "FAIL non-ascending/duplicate id at j=%d: %d <= %d\n", j, v,
+                                         ids_a[static_cast<size_t>(qi * cap + j - 1)]);
+                            return 1;
+                        }
+                        if (ref_set.count(v)) ++hit;
+                    }
+                    recall_sum += static_cast<double>(hit) / static_cast<double>(w_ref);
+                }
+                const double mean_rec = recall_sum / static_cast<double>(nq);
+                if (mean_rec < 0.99) {
+                    std::fprintf(stderr, "FAIL long-context recall too low: wc=%d nq=%lld fmt=%d recall=%.4f\n",
+                                 (int) with_current, (long long) nq, (int) fmt, mean_rec);
                     return 1;
                 }
-                std::set<int32_t> ref_set;
-                for (int32_t j = 0; j < w_ref; ++j) ref_set.insert(ids_ref[static_cast<size_t>(qi * cap + j)]);
-                int32_t hit = 0;
-                for (int32_t j = 0; j < w_a; ++j) {
-                    const int32_t v = ids_a[static_cast<size_t>(qi * cap + j)];
-                    if (v != ids_b[static_cast<size_t>(qi * cap + j)]) {
-                        std::fprintf(stderr, "FAIL hot vs nohot id mismatch at j=%d\n", j);
-                        return 1;
-                    }
-                    if (j > 0 && v <= ids_a[static_cast<size_t>(qi * cap + j - 1)]) {
-                        std::fprintf(stderr, "FAIL non-ascending/duplicate id at j=%d: %d <= %d\n", j, v,
-                                     ids_a[static_cast<size_t>(qi * cap + j - 1)]);
-                        return 1;
-                    }
-                    if (ref_set.count(v)) ++hit;
-                }
-                recall_sum += static_cast<double>(hit) / static_cast<double>(w_ref);
+                gpu::free(d_steps_a);
+                gpu::free(d_steps_b);
+                gpu::free(d_ids_a);
+                gpu::free(d_ids_b);
+                fx_hot.free_all();
+                fx_nohot.free_all();
             }
-            const double mean_rec = recall_sum / static_cast<double>(nq);
-            if (mean_rec < 0.99) {
-                std::fprintf(stderr, "FAIL long-context recall too low: wc=%d fmt=%d recall=%.4f\n",
-                             (int) with_current, (int) fmt, mean_rec);
-                return 1;
-            }
-            gpu::free(d_steps_a);
-            gpu::free(d_steps_b);
-            gpu::free(d_ids_a);
-            gpu::free(d_ids_b);
-            fx_hot.free_all();
-            fx_nohot.free_all();
+            gpu::free(d_steps_ref);
+            gpu::free(d_scores);
+            gpu::free(d_ids_ref);
         }
         gpu::free(d_pooled_ref);
         gpu::free(d_dead);
         gpu::free(d_q);
-        gpu::free(d_steps_ref);
-        gpu::free(d_scores);
-        gpu::free(d_ids_ref);
+        gpu::free(d_q2);
     }
-    std::printf("PASS [2/4] 32K screening (NVFP4/FP16/BF16, F1 & F2 YaRN+bf16, hot==nohot bit-exact, recall >= 99%%)\n");
+    std::printf("PASS [2/4] 32K screening (NVFP4/FP16/BF16, nq=1/4, F1 & F2, 4-way hot==nohot bit-exact, recall >= 99%%)\n");
 
     // ---- 3. Online twindex_compress_steps vs twindex_compress_range bit-exactness ----
     {
@@ -498,7 +511,7 @@ int run_selftest(gpu::Stream cs) {
     }
     std::printf("PASS [3/4] twindex_compress_steps bit-exact vs twindex_compress_range\n");
 
-    // ---- 4. SYCL graph capture & replay parity ----
+    // ---- 4. SYCL graph capture & multi-replay parity (nq=1 and nq=4) ----
     {
         const int64_t ctx = 16384;
         const int64_t max_blocks = ctx / 4 + 2;
@@ -508,7 +521,7 @@ int run_selftest(gpu::Stream cs) {
         TwindexFixture fx;
         fx.init(data, max_blocks, 4, cand_m, 2048, k::TwindexFmt::Nvfp4, rope_f1, cs);
         float* d_dead = upload_dev(data.dead);
-        std::mt19937 rng(808);
+        std::mt19937 rng(808);  // NOLINT(bugprone-random-generator-seed): reproducible parity fixture.
         std::normal_distribution<float> dist(0.0f, 1.0f);
         std::vector<float> h_q(static_cast<size_t>(4 * s.idx_n_head * s.idx_dim));
         for (float& x : h_q) x = dist(rng);
@@ -522,36 +535,41 @@ int run_selftest(gpu::Stream cs) {
             !gpu::alloc_device(&d_ids_graph, static_cast<size_t>(4 * cap) * sizeof(int32_t)))
             return 2;
 
-        k::twindex_select(fx.layer, d_dead, d_q, d_steps, 4, cap, cand_m, false, s, rope_f1, fx.sc, d_ids_eager, cs);
-        gpu::stream_sync(cs);
-
-        gpu::Graph* g = nullptr;
-        if (gpu::begin_capture(cs)) {
-            k::twindex_select(fx.layer, d_dead, d_q, d_steps, 4, cap, cand_m, false, s, rope_f1, fx.sc, d_ids_graph,
-                              cs);
-            if (!gpu::end_capture(cs, &g)) {
-                gpu::abandon_capture(cs);
-                std::fprintf(stderr, "FAIL graph capture\n");
-                return 1;
-            }
-            gpu::graph_launch(g, cs);
+        bool graphed_any = false;
+        for (const int64_t nq_g : {1, 4}) {
+            k::twindex_select(fx.layer, d_dead, d_q, d_steps, nq_g, cap, cand_m, false, s, rope_f1, fx.sc,
+                              d_ids_eager, cs);
             gpu::stream_sync(cs);
-            gpu::graph_destroy(g);
-            std::vector<int32_t> a(static_cast<size_t>(4 * cap)), b(static_cast<size_t>(4 * cap));
-            gpu::copy(a.data(), d_ids_eager, a.size() * sizeof(int32_t));
-            gpu::copy(b.data(), d_ids_graph, b.size() * sizeof(int32_t));
-            for (int64_t qi = 0; qi < 4; ++qi) {
-                const int32_t w = h_steps[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
-                for (int32_t j = 0; j < w; ++j)
-                    if (a[static_cast<size_t>(qi * cap + j)] != b[static_cast<size_t>(qi * cap + j)]) {
-                        std::fprintf(stderr, "FAIL graph replay mismatch at qi=%lld j=%d\n", (long long) qi, j);
-                        return 1;
-                    }
+
+            gpu::Graph* g = nullptr;
+            if (gpu::begin_capture(cs)) {
+                graphed_any = true;
+                k::twindex_select(fx.layer, d_dead, d_q, d_steps, nq_g, cap, cand_m, false, s, rope_f1, fx.sc,
+                                  d_ids_graph, cs);
+                if (!gpu::end_capture(cs, &g)) {
+                    gpu::abandon_capture(cs);
+                    std::fprintf(stderr, "FAIL graph capture nq=%lld\n", (long long) nq_g);
+                    return 1;
+                }
+                for (int r = 0; r < 3; ++r) gpu::graph_launch(g, cs);
+                gpu::stream_sync(cs);
+                gpu::graph_destroy(g);
+                std::vector<int32_t> a(static_cast<size_t>(nq_g * cap)), b(static_cast<size_t>(nq_g * cap));
+                gpu::copy(a.data(), d_ids_eager, a.size() * sizeof(int32_t));
+                gpu::copy(b.data(), d_ids_graph, b.size() * sizeof(int32_t));
+                for (int64_t qi = 0; qi < nq_g; ++qi) {
+                    const int32_t w = h_steps[static_cast<size_t>(qi * k::kStepCount + k::kStepWidth)];
+                    for (int32_t j = 0; j < w; ++j)
+                        if (a[static_cast<size_t>(qi * cap + j)] != b[static_cast<size_t>(qi * cap + j)]) {
+                            std::fprintf(stderr, "FAIL graph replay mismatch at nq=%lld qi=%lld j=%d\n",
+                                         (long long) nq_g, (long long) qi, j);
+                            return 1;
+                        }
+                }
             }
-            std::printf("PASS [4/4] SYCL graph capture & replay bit-exact\n");
-        } else {
-            std::printf("SKIP [4/4] SYCL graph capture unsupported on this backend\n");
         }
+        if (graphed_any) std::printf("PASS [4/4] SYCL graph capture & 3x replay bit-exact (nq=1/4)\n");
+        else std::printf("SKIP [4/4] SYCL graph capture unsupported on this backend\n");
         gpu::free(d_dead);
         gpu::free(d_q);
         gpu::free(d_steps);
@@ -577,7 +595,7 @@ void bench_ctx(gpu::Stream cs, int64_t ctx, int64_t nq, bool with_current, int l
     const k::TwindexRopeArgs rope = k::twindex_make_rope_args(rs, 64, with_current, 0);
     const SynthTwindexData data = make_synth_data(max_blocks, rope, 42);
 
-    std::mt19937 rng(99);
+    std::mt19937 rng(99);  // NOLINT(bugprone-random-generator-seed): reproducible bench fixture.
     std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<float> q(static_cast<size_t>(nq * s.idx_n_head * s.idx_dim));
     for (float& x : q) x = dist(rng);
@@ -639,7 +657,9 @@ void bench_ctx(gpu::Stream cs, int64_t ctx, int64_t nq, bool with_current, int l
     d_pooled.clear();
 
     if (!run_twindex) {
-        const double bytes_mb = (double) layers * (double) (ctx / s.idx_block) * (double) s.idx_dim * 4.0 / 1e6;
+        const int64_t n_blk = ctx / s.idx_block;
+        const double bytes_mb =
+            static_cast<double>(layers) * static_cast<double>(n_blk) * static_cast<double>(s.idx_dim) * 4.0 / 1e6;
         std::printf("ctx=%-6lld nq=%-2lld mode=%-4s layers=%-2d: scores=%6.3f ms  topk=%6.3f ms  combined=%6.3f ms  "
                     "(%.1f MB scanned, %.1f GB/s eff on scores)\n",
                     (long long) ctx, (long long) nq, with_current ? "F2" : "F1", layers,
@@ -653,6 +673,7 @@ void bench_ctx(gpu::Stream cs, int64_t ctx, int64_t nq, bool with_current, int l
             if (!gpu::alloc_device(&sc_mem, static_cast<size_t>(k::twindex_scratch_bytes(nq, max_blocks, cand_m))))
                 std::exit(2);
             k::twindex_scratch_init(nq, max_blocks, cand_m, sc_mem, sc);
+            k::twindex_scratch_reset(sc, cs);
 
             float* d_mu = upload_dev(data.mu);
             float* d_a = upload_dev(data.proj_a);
@@ -675,7 +696,8 @@ void bench_ctx(gpu::Stream cs, int64_t ctx, int64_t nq, bool with_current, int l
                 if (sb > 0 && !gpu::alloc_device(&lb.scales, static_cast<size_t>(sb))) std::exit(2);
                 if (!gpu::alloc_device(&lb.hot_keys, static_cast<size_t>(hot_cap) * k::kTwindexIdxDim * sizeof(float)) ||
                     !gpu::alloc_device(&lb.hot_tags, static_cast<size_t>(hot_cap) * sizeof(int32_t)) ||
-                    !gpu::alloc_device(&lb.hot_claim, static_cast<size_t>(hot_cap) * sizeof(int32_t)))
+                    !gpu::alloc_device(&lb.hot_claim, static_cast<size_t>(hot_cap) * sizeof(int32_t)) ||
+                    !gpu::alloc_device(&lb.hot_rr, static_cast<size_t>(hot_cap / k::kTwindexHotWays) * sizeof(int32_t)))
                     std::exit(2);
                 k::twindex_reset_hot(lb, cs);
                 k::twindex_compress_range(lb, 0, max_blocks, rope, cs);
@@ -694,6 +716,7 @@ void bench_ctx(gpu::Stream cs, int64_t ctx, int64_t nq, bool with_current, int l
                 gpu::free(lb.hot_keys);
                 gpu::free(lb.hot_tags);
                 gpu::free(lb.hot_claim);
+                gpu::free(lb.hot_rr);
             }
             gpu::free(h_pooled);
             gpu::free(d_mu);
@@ -728,7 +751,7 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--selftest") selftest = true;
         else if (arg == "--twindex") twindex_bench = true;
-        else reps = std::max(1, std::atoi(argv[i]));
+        else reps = std::max(1, static_cast<int>(std::strtol(argv[i], nullptr, 10)));
     }
     auto& rt = strata::core::Runtime::get();
     const std::string dev = rt.device().get_info<sycl::info::device::name>();

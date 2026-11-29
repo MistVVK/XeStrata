@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // include/strata/kernels/twindex.hpp - hardware-independent SYCL kernels for Twindex
-// (arXiv:2611.25078) compressed coarse-to-fine QSA index scanning, exact top-k rescore over
-// host page-locked native keys with direct-mapped VRAM hot buffer, and online block compression.
+// (arXiv:2611.25078) compressed coarse-to-fine QSA index scanning, band-only exact FP32
+// rescore over host page-locked native keys with a 4-way set-associative VRAM hot buffer,
+// and online block compression.
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
@@ -17,8 +18,10 @@ inline constexpr int kTwindexProjDim = 64;
 inline constexpr int kTwindexRotDim = 64;
 inline constexpr int kTwindexRotPairs = 32;
 inline constexpr int kTwindexHeads = 4;
-inline constexpr int kTwindexHistBins = 512;
+inline constexpr int kTwindexHistBins = 1024;
+inline constexpr int kTwindexHotWays = 4;
 inline constexpr int kTwindexMaxWin = 520;
+inline constexpr int kTwindexMaxBatch = 4;
 
 enum class TwindexFmt : int {
     Nvfp4 = 0,  ///< 4 groups of 16 E2M1 FP4 codes + 4 packed UE5M3 scales (36 B/block)
@@ -48,28 +51,30 @@ struct TwindexLayerBufs {
     const float* host_pooled = nullptr;  ///< [max_blocks, 128] host USM (or device) FP32 exact pooled keys
     void* codes = nullptr;               ///< compressed VRAM codes
     uint32_t* scales = nullptr;          ///< [max_blocks] packed 4xUE5M3 scales (Nvfp4 only; null for Fp16/Bf16)
-    float* hot_keys = nullptr;           ///< [hot_cap, 128] VRAM direct-mapped hot cache (null if hot_cap == 0)
+    float* hot_keys = nullptr;           ///< [hot_cap, 128] VRAM 4-way set-associative hot cache (null if hot_cap == 0)
     int32_t* hot_tags = nullptr;         ///< [hot_cap] VRAM block-ID tags (-1 = empty)
-    int32_t* hot_claim = nullptr;        ///< [hot_cap] VRAM race-free update claims (-1 = unclaimed)
+    int32_t* hot_claim = nullptr;        ///< [hot_cap] VRAM race-free commit claims (-1 = unclaimed)
+    int32_t* hot_rr = nullptr;           ///< [hot_cap / 4] VRAM per-set round-robin eviction counters
     int64_t max_blocks = 0;
-    int64_t hot_cap = 0;                 ///< 0 or power-of-two
+    int64_t hot_cap = 0;                 ///< 0 or power-of-two >= 4 (4 ways per set)
     TwindexFmt fmt = TwindexFmt::Nvfp4;
 };
 
 /// Shared per-engine device scratch reused sequentially across QSA layers.
 struct TwindexScratch {
-    float* q_tilde = nullptr;        ///< [max_nq, 4, 64]
-    float* alpha = nullptr;          ///< [max_nq, 4, 32]
-    float* beta = nullptr;           ///< [max_nq, 4, 32]
-    float* s_nope = nullptr;         ///< [max_nq, 4]
-    uint16_t* coarse_key16 = nullptr;///< [max_nq, max_blocks] 9-bit coarse histogram bin [0..511] per block
-    int32_t* hist = nullptr;         ///< [max_nq, 512]
-    int32_t* sel_ctrl = nullptr;     ///< [max_nq, 8] {thr, gt_count, eq_budget, gt_cur, eq_cur, n_cands, mode, pad}
-    int32_t* cand_ids = nullptr;     ///< [max_nq, cand_m + 1]
-    float* cand_scores = nullptr;    ///< [max_nq, cand_m + 1]
+    uint16_t* coarse_bins = nullptr; ///< [eff_nq, max_blocks] 10-bit coarse histogram bin [0..1023] per block
+    int32_t* hist = nullptr;         ///< [eff_nq, 1024] (invariant: zero on entry and exit of twindex_select)
+    int32_t* sel_ctrl = nullptr;     ///< [eff_nq, 12] band thresholds, counts, atomic cursors, and mode
+    int32_t* sure_ids = nullptr;     ///< [eff_nq, kTwindexMaxWin] high-confidence blocks skipping exact rescore
+    int32_t* cand_ids = nullptr;     ///< [eff_nq, cand_m + 1] band candidate block IDs
+    float* cand_scores = nullptr;    ///< [eff_nq, cand_m + 1] exact FP32 band candidate scores (+ optional tail)
+    int32_t* miss_bids = nullptr;    ///< [max_miss] unique missed block IDs staged during rescore
+    float* miss_keys = nullptr;      ///< [max_miss, 128] VRAM-staged pooled keys for zero-second-PCIe hot commit
+    int32_t* miss_count = nullptr;   ///< [1] atomic miss count reset by Launch 2
     int64_t max_nq = 0;
     int64_t max_blocks = 0;
     int64_t cand_m = 0;
+    int64_t max_miss = 0;
 };
 
 /// Bytes needed for one layer's compressed codes / scales and for shared scratch.
@@ -78,7 +83,10 @@ uint64_t twindex_scales_bytes(int64_t max_blocks, TwindexFmt fmt);
 uint64_t twindex_scratch_bytes(int64_t max_nq, int64_t max_blocks, int64_t cand_m);
 uint64_t twindex_scratch_init(int64_t max_nq, int64_t max_blocks, int64_t cand_m, void* base, TwindexScratch& sc);
 
-/// Clears hot_tags and hot_claim to -1 on stream.
+/// Zeroes sc.hist and sc.miss_count on stream to establish the graph-safe zero-histogram invariant.
+void twindex_scratch_reset(const TwindexScratch& sc, void* stream);
+
+/// Clears hot_tags and hot_claim to -1 and hot_rr to 0 on stream.
 void twindex_reset_hot(const TwindexLayerBufs& layer, void* stream);
 
 /// Compresses completed blocks [b0, b0 + count) from layer.host_pooled into compressed VRAM codes/scales,

@@ -78,7 +78,7 @@ std::string resolve_twx_path(const TwindexConfig& cfg, const std::string& sha256
         std::error_code ec;
         const fs::path sp(cfg.spec);
         if (fs::is_directory(sp, ec)) {
-            const std::string hit = try_dir(sp);
+            std::string hit = try_dir(sp);
             if (!hit.empty()) return hit;
             err = "no fit file " + (sp / fname).string() + " for indexer SHA-256 " + sha256.substr(0, 12);
             return {};
@@ -93,7 +93,7 @@ std::string resolve_twx_path(const TwindexConfig& cfg, const std::string& sha256
     search.emplace_back("twindex");
     search.emplace_back("data/twindex");
     for (const fs::path& d : search) {
-        const std::string hit = try_dir(d);
+        std::string hit = try_dir(d);
         if (!hit.empty()) return hit;
     }
     err = "no .twx fit found for indexer SHA-256 " + sha256.substr(0, 12) +
@@ -294,7 +294,9 @@ bool TwindexEngine::init(const TwindexFit& fit, const std::vector<const float*>&
     const uint64_t hot_k_b =
         hot_cap_ > 0 ? align_up64(static_cast<uint64_t>(hot_cap_) * k::kTwindexIdxDim * sizeof(float)) : 0u;
     const uint64_t hot_t_b = hot_cap_ > 0 ? align_up64(static_cast<uint64_t>(hot_cap_) * sizeof(int32_t)) : 0u;
-    const uint64_t per_layer_b = mu_b + 2 * mat_b + codes_b + scales_b + hot_k_b + 2 * hot_t_b;
+    const uint64_t hot_rr_b =
+        hot_cap_ > 0 ? align_up64(static_cast<uint64_t>(hot_cap_ / k::kTwindexHotWays) * sizeof(int32_t)) : 0u;
+    const uint64_t per_layer_b = mu_b + 2 * mat_b + codes_b + scales_b + hot_k_b + 2 * hot_t_b + hot_rr_b;
     const uint64_t scratch_b = align_up64(k::twindex_scratch_bytes(max_nq, max_blocks, cand_m_));
     const uint64_t total_b = static_cast<uint64_t>(active_layers) * per_layer_b + scratch_b + 256u;
 
@@ -344,6 +346,7 @@ bool TwindexEngine::init(const TwindexFit& fit, const std::vector<const float*>&
         lb.hot_keys = static_cast<float*>(take(hot_k_b));
         lb.hot_tags = static_cast<int32_t*>(take(hot_t_b));
         lb.hot_claim = static_cast<int32_t*>(take(hot_t_b));
+        lb.hot_rr = static_cast<int32_t*>(take(hot_rr_b));
         lb.max_blocks = max_blocks;
         lb.hot_cap = hot_cap_;
         lb.fmt = fmt_;
@@ -353,6 +356,7 @@ bool TwindexEngine::init(const TwindexFit& fit, const std::vector<const float*>&
 
     void* sc_base = take(scratch_b);
     k::twindex_scratch_init(max_nq, max_blocks, cand_m_, sc_base, scratch_);
+    k::twindex_scratch_reset(scratch_, nullptr);
     vram_bytes_ = total_b;
     ready_ = true;
 
@@ -379,6 +383,7 @@ void TwindexEngine::reset_all(void* stream) const {
     if (!ready_) return;
     for (size_t i = 0; i < layers_.size(); ++i)
         if (layers_[i].codes != nullptr) k::twindex_reset_hot(layers_[i], stream);
+    k::twindex_scratch_reset(scratch_, stream);
 }
 
 void TwindexEngine::compress_range(int64_t qi, int64_t b0, int64_t count, void* stream,
