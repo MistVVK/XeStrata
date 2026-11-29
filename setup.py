@@ -2249,6 +2249,27 @@ def esp_download(data: Path) -> Path | None:
 # sizes its expert slots around it and the default reserve (700 MiB) is enough; engines before 0.1.2 need more
 VISION = {"gpu": {"max_tokens": 1024, "reserve_mib": 700},
           "cpu": {"max_tokens": 300, "reserve_mib": 700}}
+# Image detail presets: (max_tokens, min_tokens) per reader kind.  Kept identical to serve/server.py's
+# VISION_DETAIL_TIERS (checked by tools/test_vision_detail.py).
+VISION_DETAIL_TIERS: dict[str, dict[str, tuple[int, int]]] = {
+    "low":   {"gpu": (1024, 1024), "cpu": (300, 0)},
+    "high":  {"gpu": (4096, 1024), "cpu": (1024, 1024)},
+    "xhigh": {"gpu": (8192, 1024), "cpu": (1024, 1024)},
+}
+VISION_HIGH_MIN_CTX = 131072
+# Baseline GPU reader VRAM measured at max_tokens=1024 (1,152 warm-up rows, upstream 79dc46376: 1,342 MiB) plus the
+# scratch-buffer growth above 1,152 rows (Vision::scratch_bytes in src/core/vision.cpp: 229,280 B/token).
+VISION_VRAM_BASE_MIB = 1342
+VISION_VRAM_BASE_ROWS = 1152
+VISION_SCRATCH_BYTES_PER_TOKEN = 229280
+
+
+def vision_vram_mib(max_tokens: int) -> int:
+    """Estimated GPU VRAM (MiB) the picture reader holds when warmed up at `max_tokens` (0 = 2048x2048 warm-up)."""
+    rows = (max_tokens + max_tokens // 8) if max_tokens > 0 else 4096
+    delta_rows = max(0, rows - VISION_VRAM_BASE_ROWS)
+    delta_mib = (delta_rows * VISION_SCRATCH_BYTES_PER_TOKEN + (1 << 20) - 1) >> 20
+    return VISION_VRAM_BASE_MIB + delta_mib
 EXE = "xestrata-engine.exe" if WIN else "xestrata-engine"
 IMAGE_EXE = "xestrata-image.exe" if WIN else "xestrata-image"   # the image engine (serve/images.py), built with it
 # the picture reader: the engine's own vision encoder (strata-vision, built with the engine), on the GPU with "gpu"
@@ -7147,9 +7168,9 @@ def images_encoder(asked: str, gpu: dict) -> str:
     vram = gpu_expert_vram(gpu or {"vram_gb": 0.0})
     small = 0 < vram < IMAGES_GPU_ENCODER_MIN_VRAM_GB
     if asked == "gpu" and small:
-        warn(f"the GPU image encoder keeps ~1.4 GB of VRAM that a {vram:.0f} GB card would use for experts (upstream "
-             "measured 3-5% of decode on 16 GB cards, #2406): kept as you chose; --vision cpu reads pictures on the "
-             "CPU instead (a few seconds each)")
+        warn(f"the GPU image encoder uses ~1.4-3.1 GB of VRAM depending on image detail, which a {vram:.0f} GB card "
+             "would otherwise use for experts (upstream measured 3-5% of decode on 16 GB cards, #2406): kept as you "
+             "chose; --vision cpu reads pictures on the CPU instead (a few seconds each)")
     if asked == "yes":
         return "cpu" if small else "gpu"
     return asked
@@ -8027,6 +8048,8 @@ def choices_from_config(cfg_path: Path) -> dict:
             "context": int(ctx) if (ctx := val("--max-context")) else None,
             "kv": val("--kv") if val("--kv") in ("int8", "q4_0", "k8v4", "tcq4", "tcq5") else None,
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
+            "vision_detail": (vis.get("detail") if isinstance(vis, dict) and vis.get("detail") in VISION_DETAIL_TIERS
+                              else None),
             "esp": ("on" if Path(esp_path).name == ESP_VECTOR.name else esp_path) if esp_path else "off",
             "host": cfg.get("host"), "api_key": cfg.get("api_key"), "port": cfg.get("port"), "gpu": cfg.get("gpu"),
             "layer_split": cfg.get("layer_split"),
@@ -8534,29 +8557,165 @@ DRAFT_VOCABS = {"cjk": "draft_vocab.bin", "en": "draft_vocab_en.bin", "cyrillic"
                 "fr": "draft_vocab_fr.bin"}
 
 
-def vision_tokens(asked: int | None, vision: str, earlier: Path) -> int:
-    """The most image tokens a picture becomes (the config's vision.max_tokens; upstream #625): --vision-tokens N, else
-    what this model's config chose earlier for the same encoder device (a setup run again keeps it), else the
-    device's default (VISION).  More is allowed with a note on the time it takes: setup recommends, it does not cap."""
-    default = VISION[vision]["max_tokens"]
-    if asked is None and earlier.is_file():
+def _is_whole_int(v: Any, minimum: int) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= minimum
+
+
+def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vision: str, ctx: int,
+                          earlier: Path) -> dict[str, Any]:
+    """Resolve the model's image detail preset and concrete (max_tokens, min_tokens) for GPU and CPU fallback.
+
+    Priority:
+      1. Explicit --vision-tokens N: sets max_tokens=N, clears detail (and min_tokens uses the reader default).
+      2. Explicit --vision-detail low|high|xhigh: sets concrete table values for GPU and CPU fallback.
+      3. Existing config (earlier.is_file()):
+         - If vision.detail is saved and max_tokens/min_tokens were hand-edited on the same device, preserve the
+           hand-edited numbers; otherwise apply the saved detail (carried across gpu <-> cpu switches).
+         - If no vision.detail is saved (legacy config or prior --vision-tokens), preserve custom same-device
+           max_tokens/min_tokens; otherwise stay at low (never auto-upgrade existing models).
+      4. Pure first-time install (no existing config): high from 128K context for both GPU and CPU readers, else low.
+    """
+    detail_arg = (asked_detail or "").strip().lower()
+    has_existing = earlier.is_file()
+    old_vis = None
+    if has_existing:
         try:
             v = json.loads(earlier.read_text(encoding="utf-8-sig")).get("vision")
+            if isinstance(v, dict):
+                old_vis = v
         except (OSError, ValueError, AttributeError):
-            v = None
-        mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
-        if isinstance(mt, int) and mt > 0 and mt != default:
-            asked = mt
-    if asked is None:
-        return default
-    note = ""
-    if vision == "cpu" and asked > default:
-        note = (" - on the CPU a picture takes longer to encode the more tokens it gets (several seconds more at "
-                "1,024 than at 300)")
-    elif asked > VISION["gpu"]["max_tokens"]:
-        note = " - more than the encoder's default needs more VRAM and context per picture"
-    ok(f"images: up to {asked} image tokens per picture (--vision-tokens; default {default}){note}")
-    return asked
+            old_vis = None
+
+    if asked_tokens is not None:
+        default = VISION[vision]["max_tokens"]
+        note = ""
+        if vision == "cpu" and asked_tokens > default:
+            note = (" - on the CPU a picture takes longer to encode the more tokens it gets (several seconds more at "
+                    "1,024 than at 300)")
+        elif asked_tokens > VISION["gpu"]["max_tokens"]:
+            note = " - more than the encoder's default needs more VRAM and context per picture"
+        ok(f"images: up to {asked_tokens} image tokens per picture (--vision-tokens; default {default}){note}")
+        cpu_max, cpu_min = (asked_tokens, None) if vision == "cpu" else VISION_DETAIL_TIERS["low"]["cpu"]
+        return {"detail": None, "max_tokens": asked_tokens, "min_tokens": None,
+                "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+    if detail_arg in VISION_DETAIL_TIERS:
+        max_tok, min_tok = VISION_DETAIL_TIERS[detail_arg][vision]
+        cpu_max, cpu_min = VISION_DETAIL_TIERS[detail_arg]["cpu"]
+        if vision == "cpu" and detail_arg == "xhigh":
+            ok(f"images detail: {detail_arg} (capped at {max_tok} tokens on the CPU, same as high)")
+        else:
+            ok(f"images detail: {detail_arg} (up to {max_tok} image tokens per picture)")
+        return {"detail": detail_arg, "max_tokens": max_tok, "min_tokens": min_tok,
+                "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+    if has_existing:
+        old_detail = old_vis.get("detail") if old_vis else None
+        same_dev = old_vis is not None and bool(old_vis.get("gpu")) == (vision == "gpu")
+        if old_detail in VISION_DETAIL_TIERS:
+            table_max, table_min = VISION_DETAIL_TIERS[old_detail][vision]
+            cpu_max, cpu_min = VISION_DETAIL_TIERS[old_detail]["cpu"]
+            if same_dev and old_vis is not None:
+                old_mt, old_mn = old_vis.get("max_tokens"), old_vis.get("min_tokens")
+                mt_ok = _is_whole_int(old_mt, 1)
+                mn_ok = _is_whole_int(old_mn, 0)
+                if (mt_ok and old_mt != table_max) or (mn_ok and old_mn != table_min):
+                    max_tok = old_mt if mt_ok else table_max
+                    min_tok = old_mn if mn_ok else table_min
+                    fb = old_vis.get("fallback") if vision == "gpu" else None
+                    if isinstance(fb, dict):
+                        if _is_whole_int(fb.get("max_tokens"), 1):
+                            cpu_max = fb["max_tokens"]
+                        if _is_whole_int(fb.get("min_tokens"), 0):
+                            cpu_min = fb["min_tokens"]
+                    elif vision == "cpu":
+                        cpu_max, cpu_min = max_tok, min_tok
+                    ok(f"images: keeping your edited budget ({max_tok} max / {min_tok} min image tokens)")
+                    return {"detail": old_detail, "max_tokens": max_tok, "min_tokens": min_tok,
+                            "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+            ok(f"images detail: {old_detail} (up to {table_max} image tokens per picture; kept from earlier setup)")
+            return {"detail": old_detail, "max_tokens": table_max, "min_tokens": table_min,
+                    "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+        low_max, low_min = VISION_DETAIL_TIERS["low"][vision]
+        cpu_max, cpu_min = VISION_DETAIL_TIERS["low"]["cpu"]
+        if same_dev and old_vis is not None:
+            old_mt, old_mn = old_vis.get("max_tokens"), old_vis.get("min_tokens")
+            mt_ok = _is_whole_int(old_mt, 1)
+            mn_ok = _is_whole_int(old_mn, 0)
+            if (mt_ok and old_mt != low_max) or (mn_ok and old_mn != low_min):
+                max_tok = old_mt if mt_ok else low_max
+                min_tok = old_mn if mn_ok else None
+                fb = old_vis.get("fallback") if vision == "gpu" else None
+                if isinstance(fb, dict):
+                    if _is_whole_int(fb.get("max_tokens"), 1):
+                        cpu_max = fb["max_tokens"]
+                    if _is_whole_int(fb.get("min_tokens"), 0):
+                        cpu_min = fb["min_tokens"]
+                elif vision == "cpu":
+                    cpu_max, cpu_min = max_tok, min_tok
+                ok(f"images: up to {max_tok} image tokens per picture (kept from earlier setup)")
+                return {"detail": None, "max_tokens": max_tok, "min_tokens": min_tok,
+                        "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+        ok(f"images detail: low (up to {low_max} image tokens per picture)")
+        return {"detail": "low", "max_tokens": low_max, "min_tokens": low_min,
+                "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+    detail = "high" if ctx >= VISION_HIGH_MIN_CTX else "low"
+    max_tok, min_tok = VISION_DETAIL_TIERS[detail][vision]
+    cpu_max, cpu_min = VISION_DETAIL_TIERS[detail]["cpu"]
+    why = f"; default for {ctx // 1024}K context" if detail == "high" else ""
+    ok(f"images detail: {detail} (up to {max_tok} image tokens per picture{why})")
+    return {"detail": detail, "max_tokens": max_tok, "min_tokens": min_tok,
+            "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+
+def vision_tokens(asked: int | None, vision: str, earlier: Path) -> int:
+    """Compatibility wrapper returning max_tokens for legacy callers."""
+    return resolve_vision_budget(None, asked, vision, 32768, earlier)["max_tokens"]
+
+
+def warn_vision_vram(vision: str, max_tokens: int, detail: str | None, gpu: dict | None) -> None:
+    """Warn (never force-downgrade) when the chosen GPU vision detail needs large or excessive VRAM for this card."""
+    if vision != "gpu" or not gpu:
+        return
+    vram_gb = gpu_expert_vram(gpu)
+    if vram_gb <= 0:
+        return
+    need_mib = vision_vram_mib(max_tokens)
+    need_gb = need_mib / 1024
+    label = f"{detail} ({max_tokens} tokens)" if detail else f"{max_tokens} tokens"
+    if need_gb >= vram_gb:
+        warn(f"image detail {label}: the GPU picture reader needs ~{need_gb:.1f} GB of VRAM, more than this "
+             f"{vram_gb:.0f} GB card holds; kept as chosen (the server falls back to the CPU reader when GPU memory "
+             "is short)")
+    elif max_tokens > VISION["gpu"]["max_tokens"] and vram_gb < IMAGES_GPU_ENCODER_MIN_VRAM_GB:
+        warn(f"image detail {label}: the GPU picture reader uses ~{need_gb:.1f} GB of VRAM on this {vram_gb:.0f} GB "
+             "card; kept as chosen (while reading pictures the expert cache frees VRAM into RAM, or falls back to "
+             "the CPU reader if VRAM is short)")
+
+
+def build_vision_config(eng: Path, mmproj: Path, model_path: Path, vision: str, gpu: dict,
+                        budget: dict[str, Any]) -> dict[str, Any]:
+    """Build the config's "vision" section with concrete max_tokens/min_tokens (and detail when a preset applies)."""
+    cpu_enc: dict[str, Any] = {"exe": str(eng / VISION_EXE), "gpu": False,
+                               "max_tokens": budget["cpu_max_tokens"],
+                               "threads": vision_threads()}
+    if budget["cpu_min_tokens"] is not None:
+        cpu_enc["min_tokens"] = budget["cpu_min_tokens"]
+    if vision == "cpu":
+        out: dict[str, Any] = {"mmproj": str(mmproj), "model": str(model_path), **cpu_enc}
+        if budget["detail"] is not None:
+            out["detail"] = budget["detail"]
+        return out
+    out = {"mmproj": str(mmproj), "model": str(model_path), "exe": str(eng / VISION_EXE), "gpu": True,
+           "gpu_pci": gpu["pci"], "max_tokens": budget["max_tokens"]}
+    if budget["min_tokens"] is not None:
+        out["min_tokens"] = budget["min_tokens"]
+    if budget["detail"] is not None:
+        out["detail"] = budget["detail"]
+    out["fallback"] = cpu_enc
+    return out
 
 
 def saved_draft_vocab(cfg_path: Path) -> str | None:
@@ -9313,7 +9472,8 @@ def parallel_note(asked: int | None, vram_gb: float, arena_gb: float, ctx: int, 
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "family", "log", "lib_dirs", "port",
                         "gpu_pci", "draft_vocab", "ple_io", "vision", "custom"})
 SPLIT_KEYS = frozenset({"split_pci", "layer_split"})
-SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "gpu_pci", "max_tokens", "threads", "onednn", "fallback"})
+SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "gpu_pci", "max_tokens", "min_tokens", "detail", "threads",
+                          "onednn", "fallback"})
 
 
 def keep_old_names(cfg: dict, old_path: Path | None) -> None:
@@ -9803,6 +9963,11 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         why = "its MLA is nope-only, with no rotation to scale" if nope else "it keeps its trained context"
         warn(f"--rope-scaling / --rope-scale do not apply to {fam['title']}: {why}")
     ok(f"context: {ctx} tokens")
+    vis_budget = None
+    if vision != "none":
+        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, ctx,
+                                           CONF / f"xestrata-{tag.lower()}.json")
+        warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     kv_fmt = a.kv if (a.kv and a.kv in plain_kv_takes(family)) else "fp16"
     streaming = not on_cpu and plain_kv_streaming_wanted(fam, d, ctx, ram, kv_fmt, gpu_gb)
     if streaming:
@@ -9953,6 +10118,11 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     if vision != "none":   # the GPU encoder warms up before the engine, which then sizes itself around it
         args += ["--vision"]
     if a.vram_reserve_mib is not None:
+        if vision == "gpu" and a.vram_reserve_mib < VISION[vision]["reserve_mib"]:
+            need_mib = vision_vram_mib(vis_budget["max_tokens"]) if vis_budget else VISION_VRAM_BASE_MIB
+            warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU uses ~{need_mib} MiB and "
+                 f"setup keeps {VISION[vision]['reserve_mib']} MiB free beside it; kept as you chose (it may run out "
+                 "of VRAM when it reads a picture)")
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
     elif vision != "none":
         args += ["--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
@@ -10022,16 +10192,13 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         cfg["parallel"] = 1
     replicas_config(a, cfg)
     if vision != "none" and mmproj is not None:   # as Qwen3.8-Flash-Next's (setup's main path)
-        vt = vision_tokens(a.vision_tokens, vision, CONF / f"xestrata-{tag.lower()}.json")
-        cpu_enc = {"exe": str(eng / VISION_EXE), "gpu": False,
-                   "max_tokens": vt if vision == "cpu" else VISION["cpu"]["max_tokens"],
-                   "threads": vision_threads()}
-        cfg["vision"] = {"mmproj": str(mmproj), "model": str(gguf), **cpu_enc}
-        if vision == "gpu":
-            cfg["vision"] = {"mmproj": str(mmproj), "model": str(gguf), "exe": str(eng / VISION_EXE), "gpu": True,
-                             "gpu_pci": gpu["pci"], "max_tokens": vt, "fallback": cpu_enc}
-    elif a.vision_tokens is not None:
-        warn("--vision-tokens: images are off for this model, so it is not used")
+        assert vis_budget is not None
+        cfg["vision"] = build_vision_config(eng, mmproj, gguf, vision, gpu, vis_budget)
+    else:
+        if a.vision_tokens is not None:
+            warn("--vision-tokens: images are off for this model, so it is not used")
+        if a.vision_detail:
+            warn("--vision-detail: images are off for this model, so it is not used")
     if on_cpu and a.images:
         warn("image generation is not available without a GPU: no image models")
         a.images = None
@@ -10167,6 +10334,16 @@ OPTIONS = [
                      ["no", "Off: text only"]],
             default="yes", when=["vision"], question="Do you want images?",
             cli={"choices": ["yes", "no", "none", "gpu", "cpu"]}),
+    _option("vision-detail", "Image detail (higher reads small text and scanned pages better, uses more VRAM and "
+            "context)",
+            "image detail preset: low (up to 1024 tokens on GPU, 300 on CPU), high (up to 4096 on GPU, 1024 on CPU), "
+            "xhigh (up to 8192 on GPU, 1024 on CPU); omitted uses high from 128K context on a first install, else low, "
+            "and keeps an existing model's setting",
+            choices=[["", "Recommended (high from 128K context on first install, else low; keeps existing setting)"],
+                     ["low", "Low: fast, light on VRAM and context (up to 1,024 tokens on GPU, 300 on CPU)"],
+                     ["high", "High: reads small text and scanned pages well (up to 4,096 on GPU, 1,024 on CPU)"],
+                     ["xhigh", "Extra high: very dense text and large diagrams (up to 8,192 on GPU, 1,024 on CPU)"]],
+            default="", when=["vision", "vision!=no"]),
     _option("kv", "KV cache precision (the model's memory of the conversation)",
             "KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less precise), "
             "k8v4 (8-bit keys and 4-bit values: about three quarters of the memory) or fp16 (16-bit, twice the "
@@ -10775,7 +10952,8 @@ def sync_mtp(shared: Path, choice: str) -> Path:
 
 def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gpu_chosen: bool, ram: float,
                roots: list, port: int, adopted: Path | None, ctx: int, kv: str, vision: str, low_ram: bool,
-               resident: bool, scaling: str | None, rope_scale: float | None) -> int:
+               resident: bool, scaling: str | None, rope_scale: float | None,
+               vis_budget: dict[str, Any] | None = None) -> int:
     """Install a pinned Sync pack without converting its already packed experts or MTP layer."""
     if a.gguf_dir or a.custom:
         fail("Sync is a pre-built pack, not a GGUF supplied with --gguf-dir", "use --models-dir for its files")
@@ -10809,11 +10987,21 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
         args += ["--resident-budget-gib", f"{a.resident_budget_gib:g}"]
     if a.ple_io and a.ple_io != "auto":
         set_ple_io(args, a.ple_io)
+    if vision != "none" and vis_budget is None:
+        vis_budget = resolve_vision_budget(getattr(a, "vision_detail", None), getattr(a, "vision_tokens", None),
+                                           vision, ctx, CONF / f"xestrata-{tag.lower()}.json")
+        warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     if vision != "none":
         args += ["--vision", "--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
     if a.vram_reserve_mib is not None:
         if "--vram-reserve-mib" in args:
-            args[args.index("--vram-reserve-mib") + 1] = str(a.vram_reserve_mib)
+            i = args.index("--vram-reserve-mib") + 1
+            if vision == "gpu" and a.vram_reserve_mib < int(args[i]):
+                need_mib = vision_vram_mib(vis_budget["max_tokens"]) if vis_budget else VISION_VRAM_BASE_MIB
+                warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU uses ~{need_mib} MiB and "
+                     f"setup keeps {args[i]} MiB free beside it; kept as you chose (it may run out of VRAM when it "
+                     "reads a picture)")
+            args[i] = str(a.vram_reserve_mib)
         else:
             args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
     args += ram_reserve_args(a)
@@ -10845,13 +11033,13 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
             download(fam["mmproj_hf"] + fam["mmproj"], mmproj)
         size, sha = file_pin(fam["mmproj_hf"] + fam["mmproj"])
         verify_sync_file(mmproj, size, sha)
-        vt = vision_tokens(a.vision_tokens, vision, CONF / f"xestrata-{tag.lower()}.json")
-        cpu_enc = {"exe": str(eng / VISION_EXE), "gpu": False,
-                   "max_tokens": vt if vision == "cpu" else VISION["cpu"]["max_tokens"], "threads": vision_threads()}
-        cfg["vision"] = {"mmproj": str(mmproj), "model": str(native), **cpu_enc}
-        if vision == "gpu":
-            cfg["vision"] = {"mmproj": str(mmproj), "model": str(native), "exe": str(eng / VISION_EXE),
-                             "gpu": True, "gpu_pci": gpu["pci"], "max_tokens": vt, "fallback": cpu_enc}
+        assert vis_budget is not None
+        cfg["vision"] = build_vision_config(eng, mmproj, native, vision, gpu, vis_budget)
+    else:
+        if getattr(a, "vision_tokens", None) is not None:
+            warn("--vision-tokens: images are off for this model, so it is not used")
+        if getattr(a, "vision_detail", None):
+            warn("--vision-detail: images are off for this model, so it is not used")
     if a.images:
         got = setup_images(a, gpu, Path(a.models_dir), eng, text_ram_gb(args, ram, model))
         cfg["images"], cfg["image_models"] = got if got is not None else (None, None)
@@ -11140,6 +11328,9 @@ def main() -> int:
     for o in OPTIONS:                                  # the ranges and patterns of the table, as the window checks
         if o["kind"] != "password" and (why := option_problem(o["name"], getattr(a, o["name"].replace("-", "_")))):
             ap.error(why)
+    if a.vision_tokens is not None and a.vision_detail:
+        ap.error("--vision-tokens and --vision-detail cannot be given together (choose a preset with --vision-detail, "
+                 "or an exact token cap with --vision-tokens)")
     if any(x and "=" not in x for x in a.cmake_arg or []):
         ap.error("--cmake-arg takes KEY=VALUE, e.g. --cmake-arg STRATA_ROCM_DEVICE_LIBS=/opt/rocm-7.1.1/amdgcn/bitcode")
     if a.bench_original_compat is not None and (a.bench or a.bench_verbose or a.original_strata):
@@ -11223,6 +11414,8 @@ def main() -> int:
                 adopted = prev
                 a.kv = a.kv or ch["kv"]
                 a.vision = a.vision or ch["vision"]
+                if a.vision_tokens is None and not a.vision_detail and ch.get("vision_detail"):
+                    a.vision_detail = ch["vision_detail"]
                 a.experimental_speed_projection = a.experimental_speed_projection or ch["esp"]
                 a.host, a.api_key = a.host or ch["host"], a.api_key or ch["api_key"]
                 a.port = a.port or ch["port"]
@@ -11685,12 +11878,17 @@ def main() -> int:
         if 0 < gpu_expert_vram(gpu) < IMAGES_GPU_ENCODER_MIN_VRAM_GB and not a.yes:
             say()
             say("  On a card under 24 GB the picture reader runs on the CPU (a few seconds per picture, nothing taken")
-            say("  from the GPU): the GPU encoder keeps ~1.4 GB of VRAM free, which cost 3-5% of text speed on 16 GB")
-            say("  cards. Choose gpu if you want pictures in under a second.")
+            say("  from the GPU): the GPU encoder uses ~1.4-3.1 GB of VRAM depending on image detail, which cost 3-5%")
+            say("  of text speed on 16 GB cards. Choose gpu if you want pictures in under a second.")
         asked = ask_option("vision", a.yes)
         vision = "none" if asked == "no" else images_encoder(asked, gpu)
     ok("images: " + {"none": "off", "gpu": "on (encoder on the GPU, the CPU encoder as fallback)",
                      "cpu": "on (encoder on the CPU)"}[vision])
+    vis_budget = None
+    if vision != "none":
+        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, ctx,
+                                           CONF / f"xestrata-{tag.lower()}.json")
+        warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     if a.images is None and not a.yes and not JSON_OUT:   # asked here only interactively: --images says it, and the
         a.images = ask_images(CONF / f"xestrata-{tag.lower()}.json")   # launcher (--json) passes it
     if a.translate is None and not a.yes and not JSON_OUT:
@@ -11702,7 +11900,10 @@ def main() -> int:
     resident = False
     if low_ram:
         arena = MODELS[model]["arena_gb"]
-        vram -= VISION[vision]["reserve_mib"] / 1024 if vision != "none" else 0
+        if vision == "gpu" and vis_budget is not None:
+            vram -= vision_vram_mib(vis_budget["max_tokens"]) / 1024
+        elif vision != "none":
+            vram -= VISION[vision]["reserve_mib"] / 1024
         share = low_ram_gpu_share(model, vram, ctx, kv)
         rest = arena - low_ram_gpu_gb(model, vram, ctx, kv)
         resident = a.low_ram == "resident" or (a.low_ram != "mmap" and low_ram_resident(model, ram, vram, ctx, kv))
@@ -11756,7 +11957,7 @@ def main() -> int:
         warn(f"the experimental speed projection cannot be used with {fam['title']}: left off")
     if family == "sync":
         return setup_sync(a, family, model, gpu, sel, found, gpu_chosen, ram, roots, port, adopted, ctx, kv, vision,
-                          low_ram, resident, scaling, rope_scale)
+                          low_ram, resident, scaling, rope_scale, vis_budget=vis_budget)
     own = bool(a.gguf_dir or a.custom)                 # the person's own files: never downloaded, deleted or marked
     models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     shards = gguf_dir_shards(models_dir, fam, model) if a.gguf_dir else \
@@ -12038,8 +12239,10 @@ def main() -> int:
         if "--vram-reserve-mib" in args:
             i = args.index("--vram-reserve-mib") + 1
             if vision == "gpu" and a.vram_reserve_mib < int(args[i]):
-                warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU needs ~{args[i]} MiB of "
-                     "it; kept as you chose (it may run out of VRAM when it reads a picture)")
+                need_mib = vision_vram_mib(vis_budget["max_tokens"]) if vis_budget else VISION_VRAM_BASE_MIB
+                warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU uses ~{need_mib} MiB and "
+                     f"setup keeps {args[i]} MiB free beside it; kept as you chose (it may run out of VRAM when it "
+                     "reads a picture)")
             args[i] = str(a.vram_reserve_mib)
         else:
             args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
@@ -12108,18 +12311,13 @@ def main() -> int:
         for line in parallel_note(None, gpu_expert_vram(gpu), MODELS[model]["arena_gb"], ctx, kv, streaming):
             say("  " + line)
     if vision != "none":
-        vt = vision_tokens(a.vision_tokens, vision, CONF / f"xestrata-{tag.lower()}.json")
-        cpu_enc = {"exe": str(eng / VISION_EXE), "gpu": False,
-                   "max_tokens": vt if vision == "cpu" else VISION["cpu"]["max_tokens"],
-                   "threads": vision_threads()}
-        cfg["vision"] = {"mmproj": str(mmproj), "model": str(shards[0]), **cpu_enc}
-        if vision == "gpu":
-            # the GPU reader takes the card by PCI address: the first GPU the runtime lists can be another card
-            cfg["vision"] = {"mmproj": str(mmproj), "model": str(shards[0]), "exe": str(eng / VISION_EXE),
-                             "gpu": True, "gpu_pci": gpu["pci"], "max_tokens": vt,
-                             "fallback": cpu_enc}   # the server starts it when the GPU encoder does not start
-    elif a.vision_tokens is not None:
-        warn("--vision-tokens: images are off for this model, so it is not used")
+        assert vis_budget is not None
+        cfg["vision"] = build_vision_config(eng, mmproj, shards[0], vision, gpu, vis_budget)
+    else:
+        if a.vision_tokens is not None:
+            warn("--vision-tokens: images are off for this model, so it is not used")
+        if a.vision_detail:
+            warn("--vision-detail: images are off for this model, so it is not used")
     if a.images:                                       # only when given: else an earlier "images" is carried over
         got = setup_images(a, gpu, Path(a.models_dir), Path(cfg["exe"]).parent, text_ram_gb(cfg["args"], ram, model))
         cfg["images"], cfg["image_models"] = got if got is not None else (None, None)

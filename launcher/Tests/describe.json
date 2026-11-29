@@ -2774,6 +2774,35 @@
    ]
   },
   {
+   "name": "vision-detail",
+   "label": "Image detail (higher reads small text and scanned pages better, uses more VRAM and context)",
+   "kind": "choice",
+   "place": "install",
+   "choices": [
+    [
+     "",
+     "Recommended (high from 128K context on first install, else low; keeps existing setting)"
+    ],
+    [
+     "low",
+     "Low: fast, light on VRAM and context (up to 1,024 tokens on GPU, 300 on CPU)"
+    ],
+    [
+     "high",
+     "High: reads small text and scanned pages well (up to 4,096 on GPU, 1,024 on CPU)"
+    ],
+    [
+     "xhigh",
+     "Extra high: very dense text and large diagrams (up to 8,192 on GPU, 1,024 on CPU)"
+    ]
+   ],
+   "default": "",
+   "when": [
+    "vision",
+    "vision!=no"
+   ]
+  },
+  {
    "name": "kv",
    "label": "KV cache precision (the model's memory of the conversation)",
    "kind": "choice",

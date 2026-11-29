@@ -371,6 +371,62 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
 #: what the GPU picture reader takes from the card (1,342 MiB measured on an RTX A6000 and an R9700; upstream
 #: 79dc46376): a start with less free VRAM than this reads the picture on the CPU where a CPU reader exists
 READER_NEEDS_MIB = 1536
+#: Image detail tiers: (max_tokens, min_tokens) per reader kind.  Kept identical to setup.VISION_DETAIL_TIERS.
+VISION_DETAIL_TIERS: dict[str, dict[str, tuple[int, int]]] = {
+    "low":   {"gpu": (1024, 1024), "cpu": (300, 0)},
+    "high":  {"gpu": (4096, 1024), "cpu": (1024, 1024)},
+    "xhigh": {"gpu": (8192, 1024), "cpu": (1024, 1024)},
+}
+VISION_VRAM_BASE_MIB = 1342       # measured at max_tokens=1024 (1,152 warm-up rows, upstream 79dc46376)
+VISION_VRAM_BASE_ROWS = 1152
+VISION_SCRATCH_BYTES_PER_TOKEN = 229280   # Vision::scratch_bytes (src/core/vision.cpp)
+VISION_CACHE_MAX_BYTES = 512 << 20        # byte cap on cached .sve files on disk
+VISION_NEW_TOKENS_CAP = 32768             # max newly encoded image tokens per request (min with context fraction)
+VISION_NEW_TOKENS_CTX_FRAC = 0.75         # context fraction for newly encoded image tokens per request
+
+
+class ImageTokenLimitError(ValueError):
+    """Raised when newly encoded images in one request exceed the per-request image-token cap (HTTP 400)."""
+
+
+def vision_vram_mib(max_tokens: int) -> int:
+    """Estimated GPU VRAM (MiB) the picture reader holds when warmed up at `max_tokens` (0 = 2048x2048 warm-up)."""
+    rows = (max_tokens + max_tokens // 8) if max_tokens > 0 else 4096
+    delta_rows = max(0, rows - VISION_VRAM_BASE_ROWS)
+    delta_mib = (delta_rows * VISION_SCRATCH_BYTES_PER_TOKEN + (1 << 20) - 1) >> 20
+    return VISION_VRAM_BASE_MIB + delta_mib
+
+
+def vision_reader_needs_mib(max_tokens: int) -> int:
+    """Free VRAM (MiB) needed before starting the GPU picture reader at `max_tokens` (1536 at <= 1024)."""
+    delta = max(0, vision_vram_mib(max_tokens) - VISION_VRAM_BASE_MIB)
+    return READER_NEEDS_MIB + ((delta + 63) // 64) * 64
+
+
+def vision_elastic_mib(max_tokens: int) -> int:
+    """Default elastic VRAM room (MiB) kept free by the expert cache for the GPU reader (2048 at <= 1024)."""
+    delta = max(0, vision_vram_mib(max_tokens) - VISION_VRAM_BASE_MIB)
+    return 2048 + ((delta + 255) // 256) * 256
+
+
+def pdf_page_side(max_tokens: int) -> int:
+    """Long side (px) for PDF page rendering derived from the active reader's effective max_tokens:
+    32 * floor(sqrt(max * sqrt(2))) (300 -> 640, 1024 -> 1216, 4096 -> 2432, 8192 -> 3424; 0 -> 1216)."""
+    if max_tokens <= 0:
+        return 1216
+    return max(32, 32 * int(math.floor(math.sqrt(max_tokens * math.sqrt(2.0)))))
+
+
+def pdf_est_page_tokens(max_tokens: int, min_tokens: int = 0) -> int:
+    """Estimated image tokens for one A4 portrait PDF page rendered at `pdf_page_side(max_tokens)`."""
+    side = pdf_page_side(max_tokens)
+    short = max(32, int(round(side / math.sqrt(2.0) / 32.0)) * 32)
+    tokens = (side // 32) * (short // 32)
+    if max_tokens > 0:
+        tokens = min(tokens, max_tokens)
+    if min_tokens > 0:
+        tokens = max(tokens, min_tokens)
+    return max(1, tokens)
 VISION_READY_S = _timeout_env("VISION_READY_S", 600.0)   # a first GPU start compiles its kernels (JIT)
 VISION_ENCODE_S = _timeout_env("VISION_ENCODE_S", 300.0)
 ENGINE_READY_S = _timeout_env("ENGINE_READY_S", 900.0)
@@ -3208,6 +3264,12 @@ class Vision:
         # start - the card full, a kernel-image error, a card another program holds - reads on the processor instead
         # of ending the launch, in every mode (resident, lazy, elastic)
         attempts = vision_attempts(cfg)
+        self.configured_gpu = bool(cfg.get("gpu"))
+        self.gpu_max_tokens = self.token_limit(cfg)
+        self.gpu_min_tokens = self.token_floor(cfg, self.gpu_max_tokens)
+        self.cpu_max_tokens = self.token_limit(attempts[1]) if len(attempts) > 1 else self.gpu_max_tokens
+        self.cpu_min_tokens = (self.token_floor(attempts[1], self.cpu_max_tokens)
+                               if len(attempts) > 1 else self.gpu_min_tokens)
         self.cpu_label = vision_label(attempts[1]) if len(attempts) > 1 else None
         self.cpu_spawn = (self.reader_args(attempts[1]), log, env) if len(attempts) > 1 else None
         self.gpu_spawn = self.spawn
@@ -3221,12 +3283,15 @@ class Vision:
         self.lock = threading.RLock()
         self.cache_batches = 0
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.cache_max_bytes = int(cfg.get("cache_max_bytes") or VISION_CACHE_MAX_BYTES)
         # the vision section's "elastic" (vision_elastic_on: by default with a GPU encoder and an elastic expert cache):
         # the encoder starts with the first picture and stops after elastic_idle_s without one; while it runs, the
         # engine's expert cache keeps elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
-        self.max_tokens = self.token_limit(cfg)
+        self.max_tokens = self.gpu_max_tokens
+        self.min_tokens = self.gpu_min_tokens
         self.elastic = cfg.get("elastic") is True
-        self.elastic_mib = int(cfg.get("elastic_mib") or 2048)
+        self.elastic_mib = int(cfg.get("elastic_mib") or vision_elastic_mib(self.gpu_max_tokens))
+        self.reader_needs_mib = vision_reader_needs_mib(self.gpu_max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
         if not lazy and not self.elastic:
             try:
@@ -3347,6 +3412,8 @@ class Vision:
               flush=True)
         self.spawn, self.fallback, self.on_cpu = self.fallback, None, True
         self.label = self.cpu_label
+        self.max_tokens = getattr(self, "cpu_max_tokens", self.max_tokens)
+        self.min_tokens = getattr(self, "cpu_min_tokens", getattr(self, "min_tokens", 0))
         self._start_reader()
 
     def _spawn_arg(self, name: str) -> str | None:
@@ -3595,6 +3662,66 @@ class Vision:
         except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
             return False
 
+    def reader_kind(self) -> str:
+        """Active picture reader kind ('gpu' or 'cpu'), accounting for GPU -> CPU fallback."""
+        if getattr(self, "on_cpu", False):
+            return "cpu"
+        if hasattr(self, "configured_gpu"):
+            return "gpu" if self.configured_gpu else "cpu"
+        spawn = getattr(self, "spawn", None)
+        if spawn:
+            return "gpu" if "--gpu" in [str(a) for a in spawn[0]] else "cpu"
+        return "gpu"
+
+    def active_max_tokens(self) -> int:
+        if getattr(self, "on_cpu", False) and hasattr(self, "cpu_max_tokens"):
+            return self.cpu_max_tokens
+        return getattr(self, "max_tokens", 0)
+
+    def active_min_tokens(self) -> int:
+        if getattr(self, "on_cpu", False) and hasattr(self, "cpu_min_tokens"):
+            return self.cpu_min_tokens
+        return getattr(self, "min_tokens", 0)
+
+    def effective_budget(self, detail: str | None = None) -> tuple[int, int]:
+        """Effective (max_tokens, min_tokens) for a picture on the active reader (downward-only from startup budget)."""
+        start_max = self.active_max_tokens()
+        start_min = self.active_min_tokens()
+        if not detail or detail not in VISION_DETAIL_TIERS:
+            return start_max, start_min
+        tier_max, tier_min = VISION_DETAIL_TIERS[detail][self.reader_kind()]
+        eff_max = min(tier_max, start_max) if start_max > 0 else tier_max
+        eff_min = min(tier_min, start_min, eff_max) if eff_max > 0 else min(tier_min, start_min)
+        return eff_max, eff_min
+
+    @staticmethod
+    def _cache_key(data: bytes, eff_max: int, eff_min: int, kind: str) -> tuple[str, str]:
+        """-> (cache dict key, filename stem whose first 16 hex chars stay the normalized image's SHA-256 prefix)."""
+        h = hashlib.sha256(data).hexdigest()[:32]
+        return f"{h}:{eff_max}:{eff_min}:{kind}", f"{h}-{eff_max}-{eff_min}-{kind}"
+
+    def _evict_cache(self, held: set[str] | None = None) -> None:
+        """Evict oldest cached .sve files (skipping `held`) until count <= 64 and total bytes <= cache_max_bytes."""
+        max_bytes = getattr(self, "cache_max_bytes", VISION_CACHE_MAX_BYTES)
+        held_paths = held or set()
+        sizes: dict[str, int] = {}
+        total = 0
+        for k, (p, _) in self.cache.items():
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                sz = 0
+            sizes[k] = sz
+            total += sz
+        for old in list(self.cache):
+            if len(self.cache) <= 64 and total <= max_bytes:
+                break
+            if str(self.cache[old][0]) in held_paths:
+                continue
+            p, _ = self.cache.pop(old)
+            total -= sizes.get(old, 0)
+            p.unlink(missing_ok=True)
+
     @contextlib.contextmanager
     def batch(self):
         """Hold the cache against eviction across one request's encode_all()."""
@@ -3606,10 +3733,7 @@ class Vision:
             with self.lock:
                 self.cache_batches = max(0, self.cache_batches - 1)
                 if not self.cache_batches:
-                    for old in list(self.cache):
-                        if len(self.cache) <= 64:
-                            break
-                        self.cache.pop(old)[0].unlink(missing_ok=True)
+                    self._evict_cache()
 
     @staticmethod
     def normalize(data: bytes, keep_alpha: bool = False, force: bool = False) -> bytes:
@@ -3649,15 +3773,50 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
-    def encode_all(self, sources: list, cancel=None) -> list[tuple[Path, int]]:
+    def encode_all(self, sources: list, cancel=None, *, details: list | None = None,
+                   max_new_tokens: int | None = None) -> list[tuple[Path, int]]:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
-        had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
-        out: list[tuple[Path, int]] = []
-        for src in sources:
-            if cancel is not None and cancel.is_set():
-                raise ClientGone()
-            out.append(self.encode(src, keep=[p for p, _ in out]))
+        had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures.
+        `max_new_tokens`: cap on newly encoded image tokens in this request (cached images are excluded; checked
+        incrementally, rolling back keys added by this rejected request on overflow)."""
+        if max_new_tokens is None and (details is None or all(d is None for d in details)):
+            out: list[tuple[Path, int]] = []
+            for src in sources:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                out.append(self.encode(src, keep=[p for p, _ in out]))
+            return out
+        det_list = details if details is not None else [None] * len(sources)
+        out = []
+        added_keys: list[str] = []
+        new_tokens = 0
+        try:
+            for src, det in zip(sources, det_list):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+                eff_max, eff_min = self.effective_budget(det)
+                key, _ = self._cache_key(data, eff_max, eff_min, self.reader_kind())
+                with self.lock:
+                    self._ensure_dir()
+                    was_cached = key in self.cache
+                path, n = self._encode_normalized(data, keep=[p for p, _ in out], detail=det)
+                if not was_cached:
+                    added_keys.append(key)
+                    new_tokens += n
+                    if max_new_tokens is not None and new_tokens > max_new_tokens:
+                        raise ImageTokenLimitError(
+                            f"too many new image tokens in one request ({new_tokens} > {max_new_tokens}); "
+                            "send fewer images or pages at once, or use a lower image detail setting")
+                out.append((path, n))
+        except ImageTokenLimitError:
+            with self.lock:
+                for k in added_keys:
+                    entry = self.cache.pop(k, None)
+                    if entry is not None:
+                        entry[0].unlink(missing_ok=True)
+            raise
         return out
 
     def use_cpu(self) -> bool:
@@ -3666,24 +3825,42 @@ class Vision:
         if self.fallback is None:
             return False
         self.spawn, self.fallback, self.on_cpu = self.fallback, None, True
+        if getattr(self, "cpu_label", None):
+            self.label = self.cpu_label
+        if hasattr(self, "cpu_max_tokens"):
+            self.max_tokens = self.cpu_max_tokens
+        if hasattr(self, "cpu_min_tokens"):
+            self.min_tokens = self.cpu_min_tokens
         return True
 
-    def all_cached(self, sources: list) -> bool:
+    def all_cached(self, sources: list, details: list | None = None) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader
         has to start for them.  Upstream 9f0794e99.  False on any error (encode() then says what is wrong)."""
         try:
+            det_list = details if details is not None else [None] * len(sources)
+            kind = self.reader_kind()
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src)))
-                           .hexdigest()[:32] in self.cache for src in sources)
+                for src, det in zip(sources, det_list):
+                    data = self.normalize(src if isinstance(src, bytes) else self.load(src))
+                    eff_max, eff_min = self.effective_budget(det)
+                    key, _ = self._cache_key(data, eff_max, eff_min, kind)
+                    if key not in self.cache:
+                        return False
+                return True
         except (ValueError, OSError):
             return False
 
-    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
+    def encode(self, source: str | bytes, keep=(), detail: str | None = None) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
         data = self.normalize(source if isinstance(source, bytes) else self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        return self._encode_normalized(data, keep=keep, detail=detail)
+
+    def _encode_normalized(self, data: bytes, keep=(), detail: str | None = None) -> tuple[Path, int]:
+        eff_max, eff_min = self.effective_budget(detail)
+        kind = self.reader_kind()
+        key, stem = self._cache_key(data, eff_max, eff_min, kind)
         with self.lock:
             self._ensure_dir()
             if key in self.cache:
@@ -3693,7 +3870,7 @@ class Vision:
                 raise ValueError("images are unavailable: " + self.dead)
             if self.proc is None or self.proc.stdin is None:   # an elastic encoder not started yet, or one unloaded
                 raise ValueError("the picture reader is not running")
-            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+            img, out = self.dir / f"{stem}.img", self.dir / f"{stem}.sve"
             try:
                 img.write_bytes(data)
             except OSError:                         # a file error of the server's (a full disk): no half-written file
@@ -3725,24 +3902,19 @@ class Vision:
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else line))
             self.cache[key] = (out, int(line.split()[1]))
-            self.warn_if_over_limit(self.cache[key][1])
+            self.warn_if_over_limit(self.cache[key][1], limit=eff_max)
             if not getattr(self, "cache_batches", 0):
-                held = {str(p) for p in keep} | {str(out)}
-                for old in list(self.cache):                           # oldest first, but never one still in use
-                    if len(self.cache) <= 64:
-                        break
-                    if str(self.cache[old][0]) not in held:
-                        self.cache.pop(old)[0].unlink(missing_ok=True)
+                self._evict_cache({str(p) for p in keep} | {str(out)})
             return self.cache[key]
 
-    def warn_if_over_limit(self, tokens: int) -> None:
+    def warn_if_over_limit(self, tokens: int, limit: int | None = None) -> None:
         """I7: one picture that became more than 4 times the limit is logged with the numbers, so the next report has
         them (the reader's own stderr has the warm-up line).  A reader built before the limit was enforced inside it
         (xestrata-vision refuses these now) still lets them by."""
-        limit = getattr(self, "max_tokens", 0)
-        if limit and tokens > 4 * limit:
+        cap = self.active_max_tokens() if limit is None else limit
+        if cap and tokens > 4 * cap:
             print(f"[xestrata] images: one picture became {tokens} image tokens, more than 4 times the limit of "
-                  f"{limit} (vision.max_tokens); the picture reader is not applying its limit. Update the engine, and "
+                  f"{cap} (vision.max_tokens); the picture reader is not applying its limit. Update the engine, and "
                   "send the line 'xestrata-vision: warmed up at N image tokens' from the reader's log with the report",
                   flush=True)
 
@@ -3762,6 +3934,10 @@ class Vision:
         if self.elastic and self.on_cpu:                # the next start tries the card again
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.label = self.gpu_label
+            if hasattr(self, "gpu_max_tokens"):
+                self.max_tokens = self.gpu_max_tokens
+            if hasattr(self, "gpu_min_tokens"):
+                self.min_tokens = self.gpu_min_tokens
             self.cpu_note = None
 
     def shutdown(self):
@@ -5275,7 +5451,7 @@ class Service:
                 # that is under what it needs and a CPU reader exists, the CPU reads this picture instead of a start
                 # that would fail (the cache keeps its room)
                 free = self.free_vram_mib()
-                need = min(v.elastic_mib, READER_NEEDS_MIB)
+                need = min(v.elastic_mib, getattr(v, "reader_needs_mib", READER_NEEDS_MIB))
                 if free is not None and free < need and v.use_cpu():
                     print(f"[xestrata] images: the expert cache cannot make room ({e}) and only {free} MiB of VRAM is "
                           f"free (the image encoder needs about {need}): this picture is read on the CPU", flush=True)
@@ -5984,7 +6160,9 @@ class Service:
                   # the About's other models: the picture reader that serves (the configured one or its fallback) and
                   # the image models
                   "vision": None if vision is None else {
-                      "encoder": vision.label, "max_tokens": vision.max_tokens,
+                      "encoder": vision.label,
+                      "kind": vision.reader_kind() if hasattr(vision, "reader_kind") else "gpu",
+                      "max_tokens": vision.max_tokens,
                       "error": getattr(vision, "dead", None) or self.vision_error, "fallback": self.vision_fallback},
                   "image_models": self.images.about() if self.images is not None else [],
                   **dict(getattr(self.engine, "info", {}) or {})}
@@ -6234,6 +6412,24 @@ class Service:
         if self.prompts is not None:
             self.prompts.forget(ids)
 
+    def _new_image_token_cap(self) -> int:
+        """Per-request cap on newly encoded image tokens: min(32768, frac * ctx), excluding already-cached images."""
+        ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0) or 0
+        if ctx > 0:
+            return max(1, min(VISION_NEW_TOKENS_CAP, int(ctx * VISION_NEW_TOKENS_CTX_FRAC)))
+        return VISION_NEW_TOKENS_CAP
+
+    def _pdf_render_limits(self) -> tuple[int | None, int | None]:
+        """-> (page_side, max_pages) derived from the active reader's effective budget and new-image token cap."""
+        if self.vision is None:
+            return None, None
+        eff_max, eff_min = (self.vision.effective_budget(None) if hasattr(self.vision, "effective_budget")
+                            else (getattr(self.vision, "max_tokens", 1024), getattr(self.vision, "min_tokens", 0)))
+        side = pdf_page_side(eff_max)
+        per_page = pdf_est_page_tokens(eff_max, eff_min)
+        max_pages = min(PDF_PAGES_MAX, max(1, self._new_image_token_cap() // per_page))
+        return side, max_pages
+
     def expand_files(self, messages, cancel=None):
         """The files of a request (frontend's "file" items) read into the content: a text file's text, a PDF's text
         page by page and, with the vision encoder, each page as a picture (read_file).  A file read once is kept for
@@ -6243,6 +6439,7 @@ class Service:
                                                               for p in m["content"]) for m in messages):
             return messages
         cache = self.__dict__.setdefault("file_cache", collections.OrderedDict())
+        page_side, max_pages = self._pdf_render_limits()
         out = []
         for m in messages:
             content = m.get("content")
@@ -6259,9 +6456,11 @@ class Service:
                 data = Vision.load(part["data"]) if part.get("data") else self.download(part["url"])
                 if len(data) > FILE_MAX:
                     raise ValueError(f"the file {part.get('name') or ''} is over {FILE_MAX >> 20} MiB")
-                key = (hashlib.sha256(data).hexdigest(), self.vision is not None, part.get("name"))
+                key = (hashlib.sha256(data).hexdigest(), self.vision is not None, part.get("name"),
+                       page_side, max_pages)
                 if key not in cache:
-                    cache[key] = read_file(data, part.get("mime"), part.get("name") or "", self.vision is not None)
+                    cache[key] = read_file(data, part.get("mime"), part.get("name") or "", self.vision is not None,
+                                           page_side=page_side, max_pages=max_pages)
                     while len(cache) > 8:
                         cache.popitem(last=False)
                 cache.move_to_end(key)
@@ -6362,13 +6561,18 @@ class Service:
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
             # same FIFO as the requests.
+            cap = self._new_image_token_cap()
             with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch")
                                       else contextlib.nullcontext()):
                 if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
                     self._vision_up()
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                    encoded = (self.vision.encode_all(images, cancel, max_new_tokens=cap)
+                               if hasattr(self.vision, "encode_all")
                                else [self.vision.encode(src) for src in images])
+                except ImageTokenLimitError:
+                    self.forget_prompt(encoded_ids)
+                    raise
                 finally:
                     self.last_image_at = time.time()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -7849,17 +8053,17 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 # ------------------------------------------------------------------------------------------------ OpenAI
 FILE_MAX = 32 << 20               # a file a request sends: 32 MiB, as OpenAI's and Anthropic's PDF inputs
 PDF_PAGES_MAX = 100               # a PDF's pages, as Anthropic's limit
-PDF_PAGE_SIDE = 1024              # a PDF page's picture: its longer side, in pixels (the reader shrinks it further
-#                                   to its own image-token limit)
+PDF_PAGE_SIDE = 1216              # default PDF page long side (px) for 1024-token low tier (32 * floor(sqrt(1024*sqrt(2))))
 PDF_TOOL_S = 120                  # how long pdftotext or pdftoppm may take on one PDF
 TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml",
               "application/javascript", "application/x-sh", "application/sql", "application/toml")
 
 
-def _pdf_poppler(data: bytes, label: str, vision: bool) -> tuple[list, list]:
+def _pdf_poppler(data: bytes, label: str, vision: bool, page_side: int | None = None,
+                 max_pages: int | None = None) -> tuple[list, list]:
     """A PDF read with poppler's programs (Linux's poppler-utils, run as programs, not linked): pdftotext's text,
-    one page per form feed, and pdftoppm's pages, their longer side PDF_PAGE_SIDE -> (texts, PNG data: URLs or
-    None)."""
+    one page per form feed, and pdftoppm's pages, their longer side `page_side` -> (texts, PNG data: URLs or None)."""
+    side = page_side if page_side is not None else PDF_PAGE_SIDE
     with tempfile.TemporaryDirectory() as d:
         src = Path(d) / "in.pdf"
         src.write_bytes(data)
@@ -7872,9 +8076,12 @@ def _pdf_poppler(data: bytes, label: str, vision: bool) -> tuple[list, list]:
         pages = r.stdout.decode("utf-8", errors="replace").split("\f")[:-1]
         if len(pages) > PDF_PAGES_MAX:
             raise ValueError(f"{label}: the PDF has more than {PDF_PAGES_MAX} pages; at most {PDF_PAGES_MAX} are read")
+        if vision and max_pages is not None and len(pages) > max_pages:
+            raise ValueError(f"{label}: the PDF has {len(pages)} pages; at this image detail setting at most "
+                             f"{max_pages} pages fit in one request (lower image detail or split the PDF)")
         pictures: list = [None] * len(pages)
         if vision and pages:
-            r = subprocess.run(["pdftoppm", "-png", "-scale-to", str(PDF_PAGE_SIDE), "-l", str(len(pages)), str(src),
+            r = subprocess.run(["pdftoppm", "-png", "-scale-to", str(side), "-l", str(len(pages)), str(src),
                                 str(Path(d) / "p")], capture_output=True, timeout=PDF_TOOL_S)
             drawn = sorted(Path(d).glob("p-*.png"), key=lambda f: int(f.stem.rsplit("-", 1)[1]))
             if r.returncode != 0 or len(drawn) != len(pages):
@@ -7883,9 +8090,11 @@ def _pdf_poppler(data: bytes, label: str, vision: bool) -> tuple[list, list]:
     return pages, pictures
 
 
-def _pdf_python(data: bytes, label: str, vision: bool) -> tuple[list, list]:
+def _pdf_python(data: bytes, label: str, vision: bool, page_side: int | None = None,
+                max_pages: int | None = None) -> tuple[list, list]:
     """A PDF read with the Python packages (Windows' 7z carries them): pypdf's text page by page and pypdfium2's
-    pages, their longer side PDF_PAGE_SIDE -> (texts, PNG data: URLs or None)."""
+    pages, their longer side `page_side` -> (texts, PNG data: URLs or None)."""
+    side = page_side if page_side is not None else PDF_PAGE_SIDE
     try:
         import pypdf
     except ImportError:
@@ -7902,6 +8111,9 @@ def _pdf_python(data: bytes, label: str, vision: bool) -> tuple[list, list]:
         raise ValueError(f"{label}: the PDF could not be read ({type(e).__name__}: {e})") from None
     if len(pages) > PDF_PAGES_MAX:
         raise ValueError(f"{label}: the PDF has {len(pages)} pages; at most {PDF_PAGES_MAX} are read")
+    if vision and max_pages is not None and len(pages) > max_pages:
+        raise ValueError(f"{label}: the PDF has {len(pages)} pages; at this image detail setting at most "
+                         f"{max_pages} pages fit in one request (lower image detail or split the PDF)")
     pictures: list = [None] * len(pages)
     try:
         import pypdfium2
@@ -7916,7 +8128,7 @@ def _pdf_python(data: bytes, label: str, vision: bool) -> tuple[list, list]:
             pdf = pypdfium2.PdfDocument(data)
             for k in range(len(pdf)):
                 page = pdf[k]
-                image = page.render(scale=PDF_PAGE_SIDE / max(page.get_size())).to_pil()
+                image = page.render(scale=side / max(page.get_size())).to_pil()
                 png = io.BytesIO()
                 image.save(png, "PNG")
                 pictures[k] = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode("ascii")
@@ -7926,17 +8138,18 @@ def _pdf_python(data: bytes, label: str, vision: bool) -> tuple[list, list]:
     return pages, pictures
 
 
-def read_file(data: bytes, mime: str | None, name: str, vision: bool) -> list[dict]:
+def read_file(data: bytes, mime: str | None, name: str, vision: bool, *, page_side: int | None = None,
+              max_pages: int | None = None) -> list[dict]:
     """A file -> the template's content items.  A PDF: its text page by page and, when the model reads pictures,
     each page as one, in page order - as OpenAI and Anthropic give a PDF to their models; read with poppler's
     programs when they are there (Linux), else with the Python packages (Windows).  A text file (text/*, JSON, XML,
     YAML, ...; or no type and UTF-8): its text.  Anything else, an encrypted or broken PDF, or more than
-    PDF_PAGES_MAX pages is a ValueError (a 400)."""
+    PDF_PAGES_MAX / max_pages pages is a ValueError (a 400)."""
     label = f"File: {name}" if name else "File"
     if data[:5] == b"%PDF-" or mime == "application/pdf":
         poppler = shutil.which("pdftotext") is not None and shutil.which("pdftoppm") is not None
         try:
-            pages, pictures = (_pdf_poppler if poppler else _pdf_python)(data, label, vision)
+            pages, pictures = (_pdf_poppler if poppler else _pdf_python)(data, label, vision, page_side, max_pages)
         except subprocess.TimeoutExpired:
             raise ValueError(f"{label}: reading the PDF took more than {PDF_TOOL_S} s") from None
         items: list = [{"type": "text", "text": f"{label} ({len(pages)} pages)\n"}]
