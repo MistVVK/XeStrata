@@ -272,7 +272,7 @@
  "setup.translate.label": "Traducción: un modelo propio para las API de traducción y la pestaña Traducir de la página web (PLaMo 3 Translate, bajo la PLaMo Community License)",
  "setup.vision-detail.choice.high": "Alto: lee bien texto pequeño y páginas escaneadas (hasta 4.096 tokens en GPU, 1.024 en CPU)",
  "setup.vision-detail.choice.low": "Bajo: rápido, ligero en VRAM y contexto (hasta 1.024 tokens en GPU, 300 en CPU)",
- "setup.vision-detail.choice.unset": "Recomendado (Alto desde 128K de contexto en primera instalación, si no Bajo; mantiene el ajuste existente)",
+ "setup.vision-detail.choice.unset": "Recomendado (Alto desde 128K de contexto, si no Bajo; mantiene el ajuste guardado)",
  "setup.vision-detail.choice.xhigh": "Muy alto: texto muy denso y diagramas grandes (hasta 8.192 tokens en GPU, 1.024 en CPU)",
  "setup.vision-detail.label": "Detalle de imagen (más alto lee mejor texto pequeño y páginas escaneadas, usa más VRAM y contexto)",
  "setup.vision-tokens.hint": "1024 en la GPU, 300 en la CPU",

@@ -2781,7 +2781,7 @@
    "choices": [
     [
      "",
-     "Recommended (high from 128K context on first install, else low; keeps existing setting)"
+     "Recommended (high from 128K context, else low; keeps saved setting)"
     ],
     [
      "low",

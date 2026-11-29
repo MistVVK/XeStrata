@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Unit tests for Track C image detail tiers (setup.py <-> serve/server.py parity, N1/N3/N4/F2 rules)."""
+"""Unit tests for image detail tiers (setup.py <-> serve/server.py parity, caps, and ENCB)."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class SetupVisionDetailResolutionTest(unittest.TestCase):
                 return setup.resolve_vision_budget(asked_detail, asked_tokens, vision, ctx, earlier)
 
     def test_first_install_context_recommendation_gpu_and_cpu(self):
-        # N3 & N4: pure first install (no existing config) gets high at ctx >= 131072 for BOTH GPU and CPU
+        # Context rule: high at ctx >= 131072 for BOTH GPU and CPU, else low
         g_hi = self._resolve("", None, "gpu", 131072)
         self.assertEqual(g_hi["detail"], "high")
         self.assertEqual((g_hi["max_tokens"], g_hi["min_tokens"]), (4096, 1024))
@@ -72,17 +72,29 @@ class SetupVisionDetailResolutionTest(unittest.TestCase):
         self.assertEqual(c_lo["detail"], "low")
         self.assertEqual((c_lo["max_tokens"], c_lo["min_tokens"]), (300, 0))
 
-    def test_reinstall_without_detail_stays_low_even_at_256k(self):
-        # N3: existing model without detail stays low (does not silently jump to high)
+    def test_reinstall_without_detail_uses_context_rule(self):
+        # Existing config without vision.detail and without hand-edited tokens follows the context rule
         old = {"vision": {"gpu": True, "max_tokens": 1024}}
         got = self._resolve("", None, "gpu", 262144, old_cfg=old)
-        self.assertEqual(got["detail"], "low")
-        self.assertEqual((got["max_tokens"], got["min_tokens"]), (1024, 1024))
-        self.assertEqual((got["cpu_max_tokens"], got["cpu_min_tokens"]), (300, 0))
+        self.assertEqual(got["detail"], "high")
+        self.assertEqual((got["max_tokens"], got["min_tokens"]), (4096, 1024))
+        self.assertEqual((got["cpu_max_tokens"], got["cpu_min_tokens"]), (1024, 1024))
 
-        # Existing text-only config enabling vision also stays low (not first-time install)
+        got_lo = self._resolve("", None, "gpu", 65536, old_cfg=old)
+        self.assertEqual(got_lo["detail"], "low")
+        self.assertEqual((got_lo["max_tokens"], got_lo["min_tokens"]), (1024, 1024))
+        self.assertEqual((got_lo["cpu_max_tokens"], got_lo["cpu_min_tokens"]), (300, 0))
+
+        # Existing text-only config enabling vision follows the same context rule
         got2 = self._resolve("", None, "gpu", 262144, old_cfg={"args": []})
-        self.assertEqual(got2["detail"], "low")
+        self.assertEqual(got2["detail"], "high")
+
+        # Saved vision.detail="low" is still preserved across re-installs
+        old_saved_low = {"vision": {"gpu": True, "detail": "low", "max_tokens": 1024, "min_tokens": 1024}}
+        got3 = self._resolve("", None, "gpu", 262144, old_cfg=old_saved_low)
+        self.assertEqual(got3["detail"], "low")
+        self.assertEqual((got3["max_tokens"], got3["min_tokens"]), (1024, 1024))
+        self.assertEqual((got3["cpu_max_tokens"], got3["cpu_min_tokens"]), (300, 0))
 
     def test_hand_edited_max_and_min_preserved(self):
         # F2 §2.2(b): hand-edited values differing from tier table are preserved
@@ -108,11 +120,14 @@ class SetupVisionDetailResolutionTest(unittest.TestCase):
         self.assertEqual(got["detail"], "high")
         self.assertEqual((got["max_tokens"], got["min_tokens"]), (1024, 1024))
 
-        # Legacy custom --vision-tokens without detail resets to low on device switch
+        # Legacy custom --vision-tokens without detail falls through to the context rule on device switch
         old_custom = {"vision": {"gpu": True, "max_tokens": 2048}}
         got2 = self._resolve("", None, "cpu", 262144, old_cfg=old_custom)
-        self.assertEqual(got2["detail"], "low")
-        self.assertEqual((got2["max_tokens"], got2["min_tokens"]), (300, 0))
+        self.assertEqual(got2["detail"], "high")
+        self.assertEqual((got2["max_tokens"], got2["min_tokens"]), (1024, 1024))
+        got3 = self._resolve("", None, "cpu", 65536, old_cfg=old_custom)
+        self.assertEqual(got3["detail"], "low")
+        self.assertEqual((got3["max_tokens"], got3["min_tokens"]), (300, 0))
 
     def test_explicit_vision_tokens_clears_detail_and_carry_over_does_not_restore(self):
         old = {"vision": {"gpu": True, "detail": "high", "max_tokens": 4096, "min_tokens": 1024, "elastic_mib": 3072}}

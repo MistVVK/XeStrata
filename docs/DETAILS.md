@@ -2136,8 +2136,8 @@ The same picture sent again, as chat apps do on every turn, is encoded only once
 | `high` | 4,096 / 1,024 | 1,024 / 1,024 | 2,432 px / 1,216 px |
 | `xhigh` | 8,192 / 1,024 | 1,024 / 1,024 (capped at `high`) | 3,424 px / 1,216 px |
 
-- On a first install (no existing model config) with `--vision-detail` omitted, setup picks `high` from 128K context for both GPU and CPU readers, and `low` below 128K.
-- Re-installing an existing model keeps its saved `detail` (or hand-edited `max_tokens` / `min_tokens`); an existing config without `detail` stays `low`.
+- With `--vision-detail` omitted, setup picks `high` from 128K context for both GPU and CPU readers, and `low` below 128K.
+- Re-installing an existing model keeps its saved `detail` (or hand-edited `max_tokens` / `min_tokens`); without either, it uses the context default above.
 - If the chosen GPU tier needs significant VRAM for the card, setup warns and keeps your choice. At run time, the elastic room and `READER_NEEDS_MIB` are derived from `max_tokens`, spilling expert cache to RAM while the GPU reader runs and falling back to the CPU reader only if GPU memory is still short.
 - The API (`detail`) and the Web UI selector (hidden when the default is `low`, omitting `xhigh` on CPU) can lower detail per image below the model's default. Images attached in the Web UI keep their concrete tier and send it on every turn, so changing the selector later does not re-encode earlier images. Older saved chats without a stored tier use the model's current default and are re-read if the default changes and the server restarts.
 - Newly encoded images in a single request are capped at `min(32,768, 75% of context)` tokens (cached images are excluded); requests over the cap return 400.

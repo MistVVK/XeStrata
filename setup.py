@@ -8574,8 +8574,8 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
          - If vision.detail is saved and max_tokens/min_tokens were hand-edited on the same device, preserve the
            hand-edited numbers; otherwise apply the saved detail (carried across gpu <-> cpu switches).
          - If no vision.detail is saved (legacy config or prior --vision-tokens), preserve custom same-device
-           max_tokens/min_tokens; otherwise stay at low (never auto-upgrade existing models).
-      4. Pure first-time install (no existing config): high from 128K context for both GPU and CPU readers, else low.
+           max_tokens/min_tokens; otherwise fall through to the context rule below.
+      4. Default from context: high from 128K context for both GPU and CPU readers, else low.
     """
     detail_arg = (asked_detail or "").strip().lower()
     has_existing = earlier.is_file()
@@ -8659,9 +8659,6 @@ def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vi
                 ok(f"images: up to {cust_max} image tokens per picture (kept from earlier setup)")
                 return {"detail": None, "max_tokens": cust_max, "min_tokens": cust_min,
                         "cpu_max_tokens": cust_cpu_max, "cpu_min_tokens": cust_cpu_min}
-        ok(f"images detail: low (up to {low_max} image tokens per picture)")
-        return {"detail": "low", "max_tokens": low_max, "min_tokens": low_min,
-                "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
 
     detail = "high" if ctx >= VISION_HIGH_MIN_CTX else "low"
     max_tok, min_tok = VISION_DETAIL_TIERS[detail][vision]
@@ -10339,9 +10336,9 @@ OPTIONS = [
     _option("vision-detail", "Image detail (higher reads small text and scanned pages better, uses more VRAM and "
             "context)",
             "image detail preset: low (up to 1024 tokens on GPU, 300 on CPU), high (up to 4096 on GPU, 1024 on CPU), "
-            "xhigh (up to 8192 on GPU, 1024 on CPU); omitted uses high from 128K context on a first install, else low, "
-            "and keeps an existing model's setting",
-            choices=[["", "Recommended (high from 128K context on first install, else low; keeps existing setting)"],
+            "xhigh (up to 8192 on GPU, 1024 on CPU); omitted uses high from 128K context, else low (keeping a saved "
+            "detail or custom budget)",
+            choices=[["", "Recommended (high from 128K context, else low; keeps saved setting)"],
                      ["low", "Low: fast, light on VRAM and context (up to 1,024 tokens on GPU, 300 on CPU)"],
                      ["high", "High: reads small text and scanned pages well (up to 4,096 on GPU, 1,024 on CPU)"],
                      ["xhigh", "Extra high: very dense text and large diagrams (up to 8,192 on GPU, 1,024 on CPU)"]],
