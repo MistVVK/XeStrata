@@ -27,7 +27,7 @@
   },
   "ALLOWED_HOSTS": {
    "reads": [
-    "serve/server.py:13551"
+    "serve/server.py:13553"
    ]
   },
   "ALLOW_UNPINNED": {
@@ -38,8 +38,8 @@
   },
   "API_KEY": {
    "reads": [
-    "serve/server.py:13213",
-    "serve/server.py:13519",
+    "serve/server.py:13215",
+    "serve/server.py:13521",
     "setup.py:9065"
    ]
   },
@@ -201,7 +201,7 @@
   },
   "BLOCKING_CONSOLE": {
    "reads": [
-    "serve/server.py:13181"
+    "serve/server.py:13183"
    ]
   },
   "CACHE_MESSAGE_BOUNDARY": {
@@ -277,7 +277,7 @@
   },
   "COPY_ENGINE": {
    "reads": [
-    "src/core/device.cpp:696"
+    "src/core/device.cpp:708"
    ]
   },
   "COPY_PRIO": {
@@ -321,8 +321,8 @@
   "DEBUG": {
    "reads": [
     "serve/mcp.py:161",
-    "serve/server.py:7369",
-    "serve/server.py:7550"
+    "serve/server.py:7371",
+    "serve/server.py:7552"
    ]
   },
   "DECODE_TIMING": {
@@ -494,7 +494,7 @@
   },
   "EVENT_MARK": {
    "reads": [
-    "src/core/device.cpp:650"
+    "src/core/device.cpp:662"
    ]
   },
   "EXACT": {
@@ -639,13 +639,13 @@
     "serve/images.py:2894",
     "serve/images.py:6535",
     "serve/lora_train.py:400",
-    "serve/server.py:13305",
-    "serve/server.py:13460",
-    "serve/server.py:13465",
-    "serve/server.py:13468",
-    "serve/server.py:13637",
+    "serve/server.py:13307",
+    "serve/server.py:13462",
+    "serve/server.py:13467",
+    "serve/server.py:13470",
+    "serve/server.py:13639",
     "serve/server.py:3902",
-    "serve/server.py:4596",
+    "serve/server.py:4598",
     "src/core/device.cpp:202",
     "src/core/device.cpp:214",
     "src/program/plain_generate.cpp:203"
@@ -653,12 +653,12 @@
   },
   "GPU_WAIT_LIMIT_S": {
    "reads": [
-    "src/core/device.cpp:502"
+    "src/core/device.cpp:503"
    ]
   },
   "GRAMMAR": {
    "reads": [
-    "serve/server.py:5173"
+    "serve/server.py:5175"
    ]
   },
   "GROUPED_BENCH": {
@@ -725,7 +725,7 @@
   },
   "HTTP_BACKLOG": {
    "reads": [
-    "serve/server.py:12130"
+    "serve/server.py:12132"
    ]
   },
   "HUNYUANIMAGE3_HOST_ENDS": {
@@ -775,7 +775,7 @@
   },
   "INKLING_BUDGET_CAP": {
    "reads": [
-    "serve/server.py:5014"
+    "serve/server.py:5016"
    ]
   },
   "INKLING_EFFORT": {
@@ -801,17 +801,17 @@
   },
   "INKLING_PROMPT_CKPT": {
    "reads": [
-    "serve/server.py:6926"
+    "serve/server.py:6928"
    ]
   },
   "INKLING_SHARED_PREFIX": {
    "reads": [
-    "serve/server.py:6463"
+    "serve/server.py:6465"
    ]
   },
   "INKLING_THINKING_BUDGET": {
    "reads": [
-    "serve/server.py:5009"
+    "serve/server.py:5011"
    ]
   },
   "IO_PF_AHEAD": {
@@ -930,8 +930,8 @@
   "KVA": {
    "reads": [
     "include/strata/prefill/kva.hpp:122",
-    "serve/test_server.py:3342",
-    "serve/test_server.py:3343"
+    "serve/test_server.py:3353",
+    "serve/test_server.py:3354"
    ]
   },
   "KVA_CAPTURE": {
@@ -1100,10 +1100,10 @@
   },
   "LAYER_SPLIT": {
    "reads": [
-    "serve/server.py:13335",
+    "serve/server.py:13337",
     "serve/server.py:4236",
-    "serve/server.py:4542",
-    "serve/server.py:4668"
+    "serve/server.py:4544",
+    "serve/server.py:4670"
    ]
   },
   "LFUSE_GATE": {
@@ -1161,7 +1161,7 @@
   },
   "LOOP_GUARD": {
    "reads": [
-    "serve/server.py:12767"
+    "serve/server.py:12769"
    ]
   },
   "MANIFEST": {
@@ -1171,12 +1171,12 @@
   },
   "MAX_ALLOC_MIB": {
    "reads": [
-    "src/core/device.cpp:1137"
+    "src/core/device.cpp:1149"
    ]
   },
   "MAX_BODY_MIB": {
    "reads": [
-    "serve/server.py:8809"
+    "serve/server.py:8811"
    ]
   },
   "MEMORY_LIMIT_MIB": {
@@ -1943,7 +1943,7 @@
   },
   "REPLICA_START": {
    "reads": [
-    "serve/server.py:12859"
+    "serve/server.py:12861"
    ]
   },
   "REQUEST_LINES": {
@@ -2316,7 +2316,7 @@
   },
   "TRACE": {
    "reads": [
-    "src/core/device.cpp:833",
+    "src/core/device.cpp:845",
     "src/prefill/gemm.cpp:274",
     "src/prefill/prefill.cpp:2771",
     "src/program/generate.cpp:1243",
@@ -2374,12 +2374,12 @@
   },
   "UMA_HEADROOM_GIB": {
    "reads": [
-    "src/core/device.cpp:1298"
+    "src/core/device.cpp:1310"
    ]
   },
   "UNDECLARED_TOOL_CALLS": {
    "reads": [
-    "serve/server.py:13162"
+    "serve/server.py:13164"
    ]
   },
   "USAGE_SEED": {
@@ -2432,7 +2432,7 @@
   "VRAM_LIMIT_MIB": {
    "reads": [
     "serve/server.py:3912",
-    "src/core/device.cpp:1133"
+    "src/core/device.cpp:1145"
    ]
   },
   "W8_FUSED": {
