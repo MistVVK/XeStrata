@@ -28,6 +28,7 @@
 #include "strata/core/plain_cpu.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/strata_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
@@ -142,6 +143,7 @@ PlainModel::~PlainModel() {
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
     if (swap_cs_ != nullptr) strata::gpu::stream_sync(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    loop_.reset();
     strata::gpu::free(tap_dev_);
     strata::gpu::free(ptap_dev_);
     for (auto* e : prompt_share_events_) if (e) strata::gpu::event_destroy(e);
@@ -527,6 +529,8 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             return false;
         }
     }
+    // .strata v1.1 container (Inkling-2-Mini): dispatch directly to load_loop without opening as GGUF.
+    if (strata::artifact::is_strata_file(opt_.gguf)) return load_loop(err);
     // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
     // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
     // allocation (B70, 2026-10-19).  So the model's own files leave the cache first; they are read from the drive.
@@ -539,6 +543,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         return false;
     }
     if (!read_model_spec(model_->meta(), spec_, err)) return false;
+    if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
     if (spec_.arch == ModelArch::SenseNovaLoop) {
         if (opt_.cpu || opt_.encoder || opt_.stream_blocks || !tap_req_.empty() ||
             (opt_.gpu_layers >= 0 && opt_.gpu_layers < spec_.n_layer)) {
@@ -1943,8 +1948,11 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     b.f16 = !b.int8 ||
             (tier_whole_ && b.int8_below != INT64_MAX && (int64_t) TK >= b.int8_below * (int64_t) E);
     const uint64_t f16 = b.f16 ? 1 : 0;
+    bool any_tail = false;
+    for (const auto& f : lay.fmt) any_tail = any_tail || f.tail_off != 0;
+    const uint64_t dm_need = (b.f16 || any_tail) ? 1 : 0;
     take(b.xs16, f16 * TK * N * 2); take(b.gu, TK * 2 * FF * 4); take(b.hh, TK * FF * 4); take(b.h16, f16 * TK * FF * 2);
-    take(b.dm, f16 * TK * N * 4); take(b.parts, TK * N * 4); take(b.moe_out, U * N * 4);
+    take(b.dm, dm_need * TK * N * 4); take(b.parts, TK * N * 4); take(b.moe_out, U * N * 4);
     take(b.src, TK * 4); take(b.slot, TK * 4); take(b.bounds, (E + 1) * 4); take(b.entry, TK * 4);
     take(b.dq_gu, f16 * (uint64_t) PromptBufs::kGroup * (uint64_t) b.gu_elems * 2);
     take(b.dq_d, f16 * (uint64_t) PromptBufs::kGroup * (uint64_t) b.d_elems * 2);
@@ -2814,6 +2822,7 @@ void PlainModel::finish_experts() {
 }
 
 int64_t PlainModel::resident() const {
+    if (loop_) return loop_resident();
     int64_t n = 0;
     for (int32_t r : res_) n += r >= 0;
     for (const auto& st : next_) n += st->resident();
@@ -2838,24 +2847,28 @@ uint64_t PlainModel::experts_ram_bytes() const {
 }
 
 int64_t PlainModel::slots() const {
+    if (loop_) return loop_slots();
     int64_t n = cache_.slots();   // the live ones: --vram-elastic's shrinks give the tail back
     for (const auto& st : next_) n += st->slots();
     return n;
 }
 
 int64_t PlainModel::hits() const {
+    if (loop_) return loop_hits();
     int64_t n = disp_.cache_hits;
     for (const auto& st : next_) n += st->hits();
     return n;
 }
 
 int64_t PlainModel::misses() const {
+    if (loop_) return loop_misses();
     int64_t n = disp_.cache_refused;
     for (const auto& st : next_) n += st->misses();
     return n;
 }
 
 int64_t PlainModel::swaps() const {
+    if (loop_) return loop_swaps();
     int64_t n = swaps_total_;
     for (const auto& st : next_) n += st->swaps();
     return n;
@@ -3362,6 +3375,7 @@ bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err
 }
 
 int64_t PlainModel::offloaded() const {
+    if (loop_) return loop_offloaded();
     int64_t n = disp_.offload_entries;
     for (const auto& st : next_) n += st->offloaded();
     return n;
@@ -3369,15 +3383,18 @@ int64_t PlainModel::offloaded() const {
 
 // the arena holds every expert in RAM; read in place, the RAM copy and the files count apart (FileExpertSource)
 int64_t PlainModel::ram_reads() const {
+    if (loop_) return loop_ram_reads();
     if (src_ == nullptr) return 0;   // a dense model
     return in_ram_ ? src_->reads() : static_cast<const FileExpertSource*>(src_)->ram_reads();
 }
 
 int64_t PlainModel::file_reads() const {
+    if (loop_) return loop_file_reads();
     return in_ram_ || src_ == nullptr ? 0 : static_cast<const FileExpertSource*>(src_)->file_reads();
 }
 
 uint64_t PlainModel::file_read_bytes() const {
+    if (loop_) return loop_file_read_bytes();
     return in_ram_ || src_ == nullptr ? 0 : static_cast<const FileExpertSource*>(src_)->file_read_bytes();
 }
 
@@ -3401,6 +3418,7 @@ std::vector<int64_t> PlainModel::split_points() const {
 
 bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err) {
     if (n < 0 || n > opt_.max_cells) { err = "plain model: positions past the context"; return false; }
+    if (loop_) return true;   // Inkling2Loop uses 1D relative positions, not 3D M-RoPE
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
         if (st->mrope_ == nullptr) { err = "plain model: the engine was started without --vision"; return false; }
@@ -3577,6 +3595,7 @@ void PlainModel::embed_ahead(const int32_t* tokens, int64_t n) const {
 
 void PlainModel::set_sampler(const strata::kernels::SamplerParams& sp) {
     sampler_ = sp;
+    if (loop_) loop_set_sampler(sp);
     for (auto& st : next_) st->sampler_ = sp;
 }
 
@@ -3630,6 +3649,7 @@ bool PlainModel::cpu_run(const int32_t* tokens, int64_t n, int64_t pos, int rows
 }
 
 bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err) {
+    if (loop_) return loop_set_logit_bias(bias, err);
     if (cpu_ != nullptr) {
         if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
             err = "plain model: a logit bias of another vocabulary";
@@ -3654,6 +3674,7 @@ bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err
 }
 
 bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
+    if (loop_) return loop_set_allowed(row, err);
     if (cpu_ != nullptr) {   // the same row for each of a window's rows
         const size_t words = (size_t) (n_vocab_ + 31) / 32;
         cpu_allowed_.clear();
@@ -3681,6 +3702,7 @@ bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
 }
 
 bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err) {
+    if (loop_) return loop_set_allowed_rows(rows, T, err);
     if (cpu_ != nullptr) {
         if (rows != nullptr && (T < 1 || T > opt_.max_t)) { err = "plain model: mask rows out of range"; return false; }
         const size_t words = (size_t) (n_vocab_ + 31) / 32;
@@ -3707,6 +3729,7 @@ bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err)
 }
 
 bool PlainModel::set_history(const int32_t* tokens, int n, std::string& err) {
+    if (loop_) return loop_set_history(tokens, n, err);
     if (cpu_ != nullptr) {   // the same history for each of a window's rows
         cpu_hist_len_ = std::max(0, n);
         cpu_hist_.clear();
@@ -3741,6 +3764,7 @@ bool PlainModel::set_history(const int32_t* tokens, int n, std::string& err) {
 }
 
 void PlainModel::set_slot_history(int slot, const int32_t* tail, int64_t n) {
+    if (loop_) { loop_set_slot_history(slot, tail, n); return; }
     PlainModel& t = this->tail();
     if (slot < 0 || slot >= t.batch_slot_count()) return;
     if ((int) t.slot_tail_.size() <= slot) t.slot_tail_.resize((size_t) slot + 1);
@@ -3749,6 +3773,7 @@ void PlainModel::set_slot_history(int slot, const int32_t* tail, int64_t n) {
 }
 
 bool PlainModel::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {
+    if (loop_) return loop_set_slot_logit_bias(slot, bias, err);
     PlainModel& t = tail();
     if (slot < 0 || slot >= t.batch_slot_count()) return true;
     if ((int) t.slot_bias_dev_.size() <= slot) {
@@ -3868,6 +3893,7 @@ size_t PlainModel::Snapshot::bytes() const {
 }
 
 size_t PlainModel::state_bytes(int64_t tokens) const {
+    if (loop_) return loop_state_bytes(tokens);
     if (cpu_ != nullptr) return cpu_->state_bytes(tokens, true);
     size_t n = 0;
     for (const StatePart& p : state_parts(tokens)) n += p.bytes;
@@ -3885,6 +3911,7 @@ static void cpu_snapshot(const PlainCpu& c, int64_t tokens, bool kv, PlainModel:
 }
 
 bool PlainModel::recurrent() const {
+    if (loop_) return true;
     if (cpu_ != nullptr || (cpu_tail_ != nullptr && cpu_tail_->recurrent())) return true;
     for (const PlainModel* st : const_cast<PlainModel*>(this)->chain())
         if (!st->gdn_state_.empty() || st->ring_pages_ > 0) return true;
@@ -3892,6 +3919,7 @@ bool PlainModel::recurrent() const {
 }
 
 bool PlainModel::can_rewind(int64_t to, int64_t end) const {
+    if (loop_) return false;
     if (cpu_ != nullptr) return !cpu_->recurrent() && to >= 0;   // its K/V keeps every cell
     if (cpu_tail_ != nullptr && cpu_tail_->recurrent()) return false;
     for (const PlainModel* st : const_cast<PlainModel*>(this)->chain()) {
@@ -3927,37 +3955,44 @@ bool PlainModel::tail_and_head(int T, int64_t pos, std::string& err) {
 }
 
 bool PlainModel::save_state(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, true, snap); return true; }
     return save_parts(tokens, false, snap, err);
 }
 
 bool PlainModel::restore_state(const Snapshot& snap, std::string& err) {
+    if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, true, err);
     return restore_parts(snap, false, err);
 }
 
 bool PlainModel::save_recurrent(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, false, snap); return true; }
     return save_parts(tokens, true, snap, err);
 }
 
 bool PlainModel::restore_recurrent(const Snapshot& snap, std::string& err) {
+    if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, false, err);
     return restore_parts(snap, true, err);
 }
 
 int PlainModel::batch_slot_count() const {
+    if (loop_) return loop_batch_slot_count();
     int n = (int) bslots_.size();
     for (const auto& st : next_) n = std::min(n, st->batch_slot_count());
     return n;
 }
 
 bool PlainModel::save_slot(int b, int64_t tokens, Snapshot& snap, std::string& err) {
+    if (loop_) return loop_save_state(tokens, snap, err, b);
     if (b < 0 || b >= batch_slot_count()) { err = "plain model: no such batch slot"; return false; }
     return save_parts(tokens, false, snap, err, b);
 }
 
 bool PlainModel::copy_session(int from, int to, int64_t tokens, bool recurrent_only, std::string& err) {
+    if (loop_) return loop_copy_session(from, to, tokens, recurrent_only, err);
     const int n = batch_slot_count();
     if (from < -1 || to < -1 || from >= n || to >= n || from == to) { err = "plain model: no such batch slot"; return false; }
     for (PlainModel* st : chain()) {
@@ -4138,6 +4173,7 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
 }
 
 bool PlainModel::reset(std::string& err) {
+    if (loop_) return loop_reset(err);
     if (cpu_ != nullptr) {
         cpu_->reset();
         return true;
@@ -5110,6 +5146,7 @@ bool PlainModel::launch_serve(strata::gpu::Graph* g, std::vector<strata::gpu::Gr
 
 bool PlainModel::forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err,
                          bool defer) {
+    if (loop_) return loop_forward(tokens, T, pos, out, logits, err, defer);
     if (T < 1 || T > opt_.max_t || pos < 0 || pos + T > opt_.max_cells) {
         err = "plain model: the window is out of range";
         return false;
@@ -5256,6 +5293,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
 
 bool PlainModel::forward_slots(const int32_t* tokens, const int* slot, const int64_t* pos,
                                const k::SamplerParams* sp, int T, int32_t* out, std::string& err) {
+    if (loop_) return loop_forward_slots(tokens, slot, pos, sp, T, out, err);
     const int n = batch_slot_count();
     if (T < 1 || T > opt_.max_t) { err = "plain model: the batch window is out of range"; return false; }
     for (int t = 0; t < T; ++t) {
@@ -5721,6 +5759,7 @@ bool PlainModel::mtp_chain(int want, int64_t pos, std::string& err, bool all) {
 }
 
 bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp) {
+    if (loop_) return loop_spec_start(first, pos, err, no_mtp);
     if (!next_.empty()) {   // the MTP layer is the last stage's
         const OnDevice on(tail().dev_);
         return tail().spec_start(first, pos, err, no_mtp);
@@ -5770,6 +5809,7 @@ bool PlainModel::write_window_hash(int64_t index, int64_t pos, int T, const int3
 bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                            std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, int match,
                            bool ext_only) {
+    if (loop_) return loop_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, match, ext_only);
     if (!next_.empty()) {   // the drafts are the last stage's; its window goes through every stage (root_->forward)
         const OnDevice on(tail().dev_);
         return tail().spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, match, ext_only);

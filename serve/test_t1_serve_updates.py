@@ -53,6 +53,15 @@ class InklingDialectAndSamplingTests(unittest.TestCase):
         self.assertEqual(inkling_kind.drafting_info([], {"drafting": "dspark"}).get("drafting"), "dspark")
         self.assertEqual(inkling_kind.drafting_info([], {"drafting": "dflash2"}).get("drafting"), "dflash2")
 
+    def test_inkling_parallel_cap_at_16(self):
+        self.assertEqual(inkling_kind.MAX_PARALLEL, 16)
+        args_16 = inkling_kind.engine_args({"arch": inkling_kind.ARCH, "parallel": 16, "args": []}, announce=False)
+        self.assertIn("--slots", args_16)
+        self.assertEqual(args_16[args_16.index("--slots") + 1], "16")
+        args_32 = inkling_kind.engine_args({"arch": inkling_kind.ARCH, "parallel": 32, "args": []}, announce=False)
+        self.assertIn("--slots", args_32)
+        self.assertEqual(args_32[args_32.index("--slots") + 1], "16")
+
 
 class InklingSlotRoutingTests(unittest.TestCase):
     def _make_engine(self, batch: int = 2, drafting: str = "dspark"):

@@ -62,6 +62,10 @@ struct NativeFmt {
     bool r1q2 = false;
     size_t sc_off = 0;
     float p2[3][4] = {};
+    /// Gate/up activation: expert_act.hpp's kActSwiglu (0) or kActSitu (1).
+    int act = 0;
+    float situ_beta = 4.0f;
+    float situ_linear_beta = 25.0f;
 };
 
 /// Whether the layer's gate and up rows are of different types (a NativeFmt filled by native_fmt; one built another

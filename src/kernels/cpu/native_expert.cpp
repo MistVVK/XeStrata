@@ -15,6 +15,7 @@
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/nvfp4.hpp"
+#include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/swiglu_clamp.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
@@ -361,6 +362,25 @@ void part_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* 
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.act == kActSitu) {
+        const float sg = nvfp4::tail_scale(blob, f.tail_off, 0), su = nvfp4::tail_scale(blob, f.tail_off, 1);
+        const int up_t = f.up_type >= 0 ? f.up_type : f.gu_type;
+        const size_t up_row = f.up_row > 0 ? f.up_row : f.gu_row;
+        const ggml_vec_dot_t dot_g = traits(f.gu_type)->vec_dot;
+        const ggml_vec_dot_t dot_u = traits(up_t)->vec_dot;
+        const int n = (int) f.n_embd;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* gr = blob + (size_t) r * f.gu_row;
+            const uint8_t* ur = blob + f.up_off + (size_t) r * up_row;
+            for (int t = 0; t < nt; ++t) {
+                float g = 0.f, u = 0.f;
+                dot_g(n, &g, 0, gr, 0, act[t], 0, 1);
+                dot_u(n, &u, 0, ur, 0, act[t], 0, 1);
+                ff[t][r] = situ(g * sg, u * su, f.situ_beta, f.situ_linear_beta);
+            }
+        }
+        return;
+    }
     if (f.r1q2) {
         tq_bih3_r1q2_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1,
                               r1q2_scales(f, blob, 0), r1q2_scales(f, blob, 1));

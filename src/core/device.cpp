@@ -422,6 +422,7 @@ HostCounters g_start_counters;
 const std::vector<sycl::device>& engine_devices() {
     static const std::vector<sycl::device> devices = [] {
         sycl_code_cache();
+        cuda_code_cache();
         hip_hw_queues();
         g_start_counters = host_counters();
         const CompilerWorkaround w = intel_compiler_workaround();
@@ -522,6 +523,17 @@ bool svm_broken_kernel(const char* release) {
 std::string svm_workaround() {
     (void) engine_devices();
     return g_svm_workaround_release;
+}
+
+// NVIDIA's PTX JIT cache defaults to 256 MiB, which thrashes when a newer CUDA architecture (such as sm_120 running
+// sm_90 PTX) compiles the engine's device libraries.  Raise the limit to 4 GiB unless the user set it.
+void cuda_code_cache() {
+    if (std::getenv("CUDA_CACHE_MAXSIZE") != nullptr) return;
+#if defined(_WIN32)
+    _putenv_s("CUDA_CACHE_MAXSIZE", "4294967296");
+#else
+    setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
+#endif
 }
 
 int current_device() { return t_current; }

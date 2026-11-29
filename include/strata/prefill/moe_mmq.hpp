@@ -114,7 +114,7 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
 /// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).  `canon`: canon_math.hpp's
 /// SwiGLU (the CPU's canonical rows' and the decode's, bit for bit).  `act`: expert_act.hpp's kActSitu for SiTU instead.
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon = false,
-            int act = 0);
+            int act = 0, float situ_beta = 4.0f, float situ_linear_beta = 25.0f);
 
 /// NVFP4 (kernels/nvfp4.hpp): where a group's expert q keeps its {s_gate, s_up, s_down, 0} - right after its down
 /// matrix, which the down Product reads at wtab[q] + woff or w + q * expert_bytes (the gathers copy the tail with the
@@ -131,7 +131,7 @@ inline TailAt tails_of(const Product& dn, size_t mat_bytes) {
 /// swiglu() of split GU rows [0, rows) whose expert takes its s_gate and s_up first: row r is the group's row
 /// bounds[0] + r, of expert q where bounds[q] <= it < bounds[q + 1] (n experts, bounds on the device).
 void swiglu_tails(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n, TailAt t,
-                  void* stream);
+                  void* stream, int act = 0, float situ_beta = 4.0f, float situ_linear_beta = 25.0f);
 /// Rows [0, rows) of `d` (`cols` floats, `ld` apart) times their expert's s_down, the rows found as swiglu_tails'.
 void scale_rows_tails(float* d, int64_t ld, int64_t cols, int64_t rows, const int32_t* bounds, int n, TailAt t,
                       void* stream);

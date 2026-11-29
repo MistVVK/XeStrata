@@ -520,6 +520,29 @@ int check_q8row(int64_t N, int64_t K, const std::vector<int32_t>& counts) {
     return check(GGML_TYPE_Q8_0, N, K, counts, rd);
 }
 
+int check_pq20(int64_t N, int64_t K, const std::vector<int32_t>& counts) {
+    Reader rd;
+    rd.mt = 142;
+    rd.name = "PQ2_0";
+    const size_t rb = (size_t) (K / 128) * 34;
+    rd.make = [=]() {
+        std::vector<uint8_t> w((size_t) N * rb);
+        std::uniform_int_distribution<int> byte(0, 255);
+        for (uint8_t& b : w) b = (uint8_t) byte(rng());
+        std::uniform_real_distribution<float> d(0.002f, 0.02f);
+        for (size_t at = 0; at < w.size(); at += 34) {
+            const ggml_fp16_t h = ggml_fp32_to_fp16(d(rng()));
+            std::memcpy(&w[at], &h, 2);
+        }
+        return w;
+    };
+    rd.deq = [=](const uint8_t* w, float* out) {
+        for (int64_t r = 0; r < N; ++r)
+            strata::kernels::cpu::native_row_to_float(142, w + (size_t) r * rb, out + r * K, K);
+    };
+    return check(GGML_TYPE_Q8_0, N, K, counts, rd);
+}
+
 // The gate/up product with its SwiGLU and rounding in the kernel (iq_mmq_grouped_swiglu) against the three steps
 // (iq_mmq_grouped into FP32 rows, the SwiGLU by mmq::swiglu's formula, iq_mmq_quantize for the down's type), every
 // byte of the down's activations: the gate/up pairs interleaved and split, the rows reached through a reversed ids
@@ -910,6 +933,8 @@ int main(int argc, char** argv) try {
         }
         bad += check_q8row(128, 160, c);
         bad += check_q8row(128, 512, c);
+        bad += check_pq20(128, 512, c);
+        bad += check_pq20(256, 1024, c);
     }
     // last: the parts' buffer it reserves stays with the queue
     for (const int32_t rows : {16, 64}) {

@@ -537,6 +537,10 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/native_ple_postops.cpp src/kernels/xe/native_qsa.cpp
                                     src/kernels/xe/native_qsa_score.cpp src/kernels/xe/native_qsa_indexer.cpp
                                     src/kernels/xe/native_flash_attn.cpp src/kernels/xe/qsa_select.cpp
+                                    src/kernels/xe/dspark_ops.cpp
+                                    src/kernels/xe/loop_ops.cpp
+                                    src/kernels/xe/relpos_attn.cpp
+                                    src/kernels/xe/strata_experts.cpp
                                     src/kernels/xe/latent.cpp
                                     src/kernels/xe/dequant_bf16.cpp src/kernels/xe/ple.cpp
                                     src/kernels/xe/s2_expert_grouped.cpp
@@ -673,8 +677,10 @@ if(STRATA_ENABLE_XE)
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp src/core/native_head.cpp
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
-                                   src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/pcie_split.cpp
-                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/conversation_snapshot.cpp
+                                   src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
+                                   src/core/pcie_split.cpp
+                                   src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
+                                   src/core/conversation_snapshot.cpp
                                    src/core/conversation_state.cpp
                                    src/core/draft_ring_log.cpp
                                    src/core/conversation_memory.cpp src/core/conversation_disk.cpp
@@ -682,17 +688,14 @@ if(STRATA_ENABLE_XE)
                                    src/core/vmm.cpp src/core/draft_head.cpp
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp
                                    src/core/auto_pick.cpp
-                                   src/inkling2/ink_main.cpp src/inkling2/sycl/ink_sycl_backend.cpp
-                                   src/inkling2/inkling2_loop.cpp src/artifact/strata_reader.cpp
+                                   src/artifact/strata_reader.cpp
                                    src/quant/sk_codecs.cpp)
   target_include_directories(strata_engine PUBLIC include)
-  # Inkling-2-Mini's engine (src/inkling2, upstream's inkling2 on the engine's runtime): its .strata files' manifests
-  # are zstd frames (libzstd, free), its pictures read through stb_image (third_party/main/stb), and its CPU experts
-  # (the hybrid pool's) take the AVX2 forms of the S_K codecs
+  # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free), and CPU experts read the AVX2 forms
+  # of the S_K codecs
   find_library(STRATA_ZSTD_LIB zstd REQUIRED)
   target_link_libraries(strata_engine PRIVATE ${STRATA_ZSTD_LIB})
-  target_include_directories(strata_engine SYSTEM PRIVATE third_party/main/stb)
-  set_source_files_properties(src/quant/sk_codecs.cpp src/inkling2/inkling2_loop.cpp
+  set_source_files_properties(src/quant/sk_codecs.cpp
                               PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   # the dense Qwen3.5 forward on the CPU (--device cpu): AVX2 throughout, run only after PlainModel's cpu_avx2_ok()
   set_source_files_properties(src/core/plain_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
@@ -797,6 +800,11 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(svm_kernel_test PRIVATE strata_engine)
     add_test(NAME svm_kernel_test COMMAND svm_kernel_test)
     set_tests_properties(svm_kernel_test PROPERTIES TIMEOUT 60)
+    # CUDA_CACHE_MAXSIZE default (4 GiB when unset, user value preserved; CPU only)
+    add_executable(cuda_cache_test tests/core/cuda_cache_test.cpp)
+    target_link_libraries(cuda_cache_test PRIVATE strata_engine)
+    add_test(NAME cuda_cache_test COMMAND cuda_cache_test)
+    set_tests_properties(cuda_cache_test PROPERTIES TIMEOUT 60)
     foreach(core_gpu_test expert_cache_per_layer_test expert_cache_pieces_test native_dense_ple_key_test vmm_test)
       add_executable(${core_gpu_test} tests/core/${core_gpu_test}.cpp)
       target_link_libraries(${core_gpu_test} PRIVATE strata_engine)
@@ -1704,6 +1712,21 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(qsa_gqa4_attn_parity PRIVATE strata_kernels)
     add_test(NAME qsa_gqa4_attn_parity COMMAND qsa_gqa4_attn_parity)
     set_tests_properties(qsa_gqa4_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # Stage 3a B9+A4 standalone probe (visit schedule + parameterized relpos/sink/gate GQA attention)
+    add_executable(stage3_b9_a4_probe tests/core/stage3_b9_a4_probe.cpp)
+    target_link_libraries(stage3_b9_a4_probe PRIVATE strata_kernels)
+    add_test(NAME stage3_b9_a4_probe COMMAND stage3_b9_a4_probe)
+    set_tests_properties(stage3_b9_a4_probe PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(stage3_3c_kernels_test tests/core/stage3_3c_kernels_test.cpp)
+    target_link_libraries(stage3_3c_kernels_test PRIVATE strata_kernels)
+    add_test(NAME stage3_3c_kernels_test COMMAND stage3_3c_kernels_test)
+    set_tests_properties(stage3_3c_kernels_test PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(stage3_3d_drafter_test tests/core/stage3_3d_drafter_test.cpp)
+    target_link_libraries(stage3_3d_drafter_test PRIVATE strata_engine strata_prefill strata_vision strata_spec)
+    add_test(NAME stage3_3d_drafter_test COMMAND stage3_3d_drafter_test)
+    set_tests_properties(stage3_3d_drafter_test PROPERTIES SKIP_RETURN_CODE 77)
     # the decode attention over every cell (Ornith-1.5's, Qwen3.5-9B's and llm-jp-4.1's full attention) against FP64
     # (synthetic)
     add_executable(qsa_dense_attn_parity src/kernels/qsa_dense_attn_parity.cpp)
@@ -1853,7 +1876,7 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ink_draft_rule_test PRIVATE include)
   add_test(NAME ink_draft_rule_test COMMAND ink_draft_rule_test)
   add_executable(ink_vision_policy_test tests/core/ink_vision_policy_test.cpp)
-  target_include_directories(ink_vision_policy_test PRIVATE include src)
+  target_include_directories(ink_vision_policy_test PRIVATE include)
   add_test(NAME ink_vision_policy_test COMMAND ink_vision_policy_test)
   # a speed switch's three settings and the choice its first windows make (header-only, no GPU)
   add_executable(auto_pick_test src/core/auto_pick_test.cpp)

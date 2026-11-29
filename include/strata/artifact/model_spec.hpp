@@ -27,6 +27,7 @@
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/visit_schedule.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -166,6 +167,47 @@ struct ModelSpec {
     /// The 0-based index of trunk layer `l` among the layers that route, -1 when it does not route.  An expert's
     /// number in the cache is `moe_index(l) * n_expert + e`, which is `l * n_expert + e` when every layer routes.
     int64_t moe_index(int64_t l) const { return layer_routes(l) ? l - n_dense_lead : -1; }
+
+    /// Builds the model-agnostic physical-layer -> visit schedule purely from run-time metadata (`n_layer`,
+    /// `loop_start`, `loop_end`, `loop_count`, `swa`, `recurrent`).
+    bool build_visit_schedule(core::VisitSchedule& out, std::string& err) const {
+        if (n_layer <= 0) {
+            err = "ModelSpec::build_visit_schedule: invalid n_layer";
+            return false;
+        }
+        std::vector<int32_t> lphys;
+        std::vector<uint8_t> pfull;
+        int32_t n_phys = (int32_t) n_layer;
+        if (arch == ModelArch::Inkling2Loop && loop_count > 1 && loop_end > loop_start) {
+            lphys.reserve((size_t) n_slot());
+            for (int64_t i = 0; i < loop_start; ++i) lphys.push_back((int32_t) i);
+            for (int64_t rep = 0; rep < loop_count; ++rep)
+                for (int64_t i = loop_start; i < loop_end; ++i) lphys.push_back((int32_t) i);
+            for (int64_t i = loop_end; i < n_layer; ++i) lphys.push_back((int32_t) i);
+            pfull.resize((size_t) n_phys, 0);
+            for (int64_t p = 0; p < n_layer; ++p)
+                pfull[(size_t) p] = (!layer_swa(p) && (p >= (int64_t) recurrent.size() || !recurrent[(size_t) p])) ? 1 : 0;
+        } else if (arch == ModelArch::SenseNovaLoop && loop_count > 1 && loop_end > loop_start) {
+            const int64_t extra = (loop_count - 1) * (loop_end - loop_start);
+            n_phys = (int32_t) (n_layer - extra);
+            lphys.reserve((size_t) n_layer);
+            for (int64_t v = 0; v < n_layer; ++v) lphys.push_back((int32_t) physical_layer(v));
+            pfull.assign((size_t) n_phys, 0);
+            for (int64_t v = 0; v < n_layer; ++v) {
+                const int64_t p = physical_layer(v);
+                if (p >= 0 && p < n_phys)
+                    pfull[(size_t) p] = (!layer_swa(v) && (v >= (int64_t) recurrent.size() || !recurrent[(size_t) v])) ? 1 : 0;
+            }
+        } else {
+            lphys.reserve((size_t) n_layer);
+            pfull.resize((size_t) n_layer, 0);
+            for (int64_t i = 0; i < n_layer; ++i) {
+                lphys.push_back((int32_t) i);
+                pfull[(size_t) i] = (!layer_swa(i) && (i >= (int64_t) recurrent.size() || !recurrent[(size_t) i])) ? 1 : 0;
+            }
+        }
+        return out.build(n_phys, lphys, pfull, err);
+    }
 };
 
 namespace detail {
@@ -219,7 +261,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "plamo3") s.arch = ModelArch::Plamo3;
     // Qwen3 and Qwen3-VL's language part (the image models' text encoders): every layer full attention, dense
     else if (A == "qwen3" || A == "qwen3vl") s.arch = ModelArch::Qwen3;
-    else if (A == "inkling2_loop") s.arch = ModelArch::Inkling2Loop;
+    else if (A == "inkling2_loop" || A == "inkling2") s.arch = ModelArch::Inkling2Loop;
     else {
         err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen35, qwen3moe, glm5-next, plamo3, "
               "qwen3, qwen3vl, inkling2_loop, sensenova_loop)";
@@ -306,37 +348,69 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
             }
         }
     } else if (s.arch == ModelArch::Inkling2Loop) {
-        // inkling2.cpp reads the pattern as one flag per layer; the GGUF writes true for a sliding-window layer
-        s.swa_window = spec_int(g, A, "attention.sliding_window");
+        // inkling2.cpp reads the pattern as one flag per layer; the GGUF writes true for a sliding-window layer.
+        // Older PR #32187 GGUFs store block_count = 48 (visits) and a 48-element pattern; normalize to physical layers below.
+        s.swa_window = spec_int(g, A, "attention.sliding_window", 1024);
         std::vector<double> pat;
-        if (!spec_per_layer(g, A, "attention.sliding_window_pattern", n_all, pat)) {
+        if (spec_per_layer(g, A, "attention.sliding_window_pattern", n_all, pat)) {
+            for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = pat[(size_t) i] != 0;
+        } else if (A == "inkling2") {
+            for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = ((i + 1) % 6 != 0);
+        } else {
             err = A + ".attention.sliding_window_pattern must be one flag per layer";
             return false;
         }
-        for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = pat[(size_t) i] != 0;
     }
 
     if (s.arch == ModelArch::Inkling2Loop) {
-        s.loop_start = spec_int(g, A, "loop.start");
-        s.loop_end = spec_int(g, A, "loop.end");
-        s.loop_count = spec_int(g, A, "loop.count");
-        s.loop_gate_rank = spec_int(g, A, "loop.gate_rank");
+        auto int_alt = [&](const char* k1, const char* k2, int64_t dflt) {
+            return spec_get(g, A, k1) ? spec_int(g, A, k1, dflt) : spec_int(g, A, k2, dflt);
+        };
+        auto num_alt = [&](const char* k1, const char* k2, double dflt) {
+            return spec_get(g, A, k1) ? spec_num(g, A, k1, dflt) : spec_num(g, A, k2, dflt);
+        };
+        s.loop_start = int_alt("loop.start", "loop.core_start", 6);
+        s.loop_end = int_alt("loop.end", "loop.core_end", 18);
+        s.loop_count = int_alt("loop.count", "num_loops", 3);
+        s.loop_gate_rank = spec_int(g, A, "loop.gate_rank", 64);
         s.loop_varying = spec_int(g, A, "loop.varying") != 0;
-        s.attn_res_block = spec_int(g, A, "attn_res.block_size");
-        s.sconv_l_cache = spec_int(g, A, "shortconv.l_cache");
-        s.relative_length = spec_int(g, A, "attention.relative_length");
-        s.relative_extent = spec_int(g, A, "attention.relative_extent");
-        s.relative_clip = spec_num(g, A, "attention.relative_clip");
-        s.qk_clip = spec_num(g, A, "attention.qk_clip");
-        s.log_scale_floor = spec_int(g, A, "attention.log_scale_floor");
-        s.log_scale_alpha = spec_num(g, A, "attention.log_scale_alpha");
-        s.situ_beta = spec_num(g, A, "activation.situ_beta");
-        s.situ_linear_beta = spec_num(g, A, "activation.situ_linear_beta");
-        s.final_logit_softcap = spec_num(g, A, "final_logit_softcapping");
+        s.attn_res_block = spec_int(g, A, "attn_res.block_size", 6);
+        s.sconv_l_cache = int_alt("shortconv.l_cache", "shortconv_kernel", 4);
+        s.relative_length = int_alt("attention.relative_length", "d_rel", 16);
+        s.relative_extent = int_alt("attention.relative_extent", "rel_extent", 1024);
+        s.relative_clip = num_alt("attention.relative_clip", "rel_clip_threshold", 8.0);
+        s.qk_clip = num_alt("attention.qk_clip", "qk_clip_threshold", 22.627416997969522);
+        s.log_scale_floor = int_alt("attention.log_scale_floor", "log_scaling_n_floor", 8192);
+        s.log_scale_alpha = num_alt("attention.log_scale_alpha", "log_scaling_alpha", 0.1);
+        s.situ_beta = num_alt("activation.situ_beta", "mlp_gate_softcap", 4.0);
+        s.situ_linear_beta = num_alt("activation.situ_linear_beta", "mlp_up_softcap", 25.0);
+        s.final_logit_softcap = spec_num(g, A, "final_logit_softcapping", 30.0);
         s.vocab_padded = spec_int(g, A, "vocab_size");
-        s.vocab_unpadded = spec_int(g, A, "vocab_size_unpadded");
+        if (s.vocab_padded <= 0) {
+            if (const TensorInfo* te = g.find("token_embd.weight"); te && te->shape.size() >= 2)
+                s.vocab_padded = (int64_t) te->shape[1];
+        }
+        s.vocab_unpadded = int_alt("vocab_size_unpadded", "unpadded_vocab_size", s.vocab_padded);
         s.expert_gate_bias = spec_get(g, A, "expert_gate_bias") != nullptr ||
-                             spec_get(g, A, "use_gate_bias") != nullptr;
+                             spec_get(g, A, "use_gate_bias") != nullptr ||
+                             g.find("blk.0.exp_probs_b.bias") != nullptr;
+        // Older PR #32187 GGUFs write visit count (e.g. 48) in block_count instead of physical layers (e.g. 24).
+        if (A == "inkling2" && s.loop_count > 1 && s.loop_end > s.loop_start) {
+            const int64_t core_len = s.loop_end - s.loop_start;
+            const int64_t n_phys = s.n_layer - (s.loop_count - 1) * core_len;
+            if (n_phys > 0 && g.find("blk." + std::to_string(n_phys) + ".attn_q.weight") == nullptr) {
+                std::vector<bool> pswa((size_t) n_phys, true);
+                std::vector<int64_t> pkv((size_t) n_phys, s.n_head_kv.empty() ? 0 : s.n_head_kv[0]);
+                for (int64_t l = 0; l < n_phys; ++l) {
+                    const int64_t v = l >= s.loop_end ? l + (s.loop_count - 1) * core_len : l;
+                    if (v < (int64_t) s.swa.size()) pswa[(size_t) l] = s.swa[(size_t) v];
+                    if (v < (int64_t) s.n_head_kv.size()) pkv[(size_t) l] = s.n_head_kv[(size_t) v];
+                }
+                s.n_layer = n_phys;
+                s.swa = std::move(pswa);
+                s.n_head_kv = std::move(pkv);
+            }
+        }
         // llama_model_inkling2_loop::load_arch_hparams's checks, here before a slot is allocated
         const int64_t block = s.attn_res_block;
         if (s.loop_count < (s.loop_varying ? 1 : 2) || s.loop_gate_rank <= 0 || s.loop_start <= 0 ||

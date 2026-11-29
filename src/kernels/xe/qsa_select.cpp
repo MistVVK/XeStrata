@@ -662,4 +662,141 @@ void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq
     });
 }
 
+void qsa_pool_preproj_f16(const float* in_k, const float* tail, const int32_t* new_src, uint16_t* kmean16,
+                          int n_new, int n_embd, int n_full, int full_idx, int idx_block, void* stream) {
+    if (n_new <= 0 || n_embd <= 0 || idx_block <= 0) return;
+    constexpr int kWg = 256;
+    const size_t d_blocks = (size_t) ((n_embd + kWg - 1) / kWg);
+    const float inv_b = 1.0f / (float) idx_block;
+    auto* km = reinterpret_cast<sycl::half*>(kmean16);
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) n_new, d_blocks * kWg), sycl::range<2>(1, kWg)),
+        [=](sycl::nd_item<2> it) {
+            const int j = (int) it.get_group(0);
+            const int d = (int) it.get_group(1) * kWg + (int) it.get_local_id(1);
+            if (d >= n_embd) return;
+            float acc = 0.0f;
+            for (int t = 0; t < idx_block; ++t) {
+                const int r = new_src[(size_t) j * (size_t) idx_block + (size_t) t];
+                if (r >= 0) {
+                    acc += in_k[(size_t) r * (size_t) n_embd + d];
+                } else {
+                    const int idx = -1 - r;
+                    const int sl = idx / idx_block, qq = idx % idx_block;
+                    acc += tail[(((size_t) sl * (size_t) n_full + (size_t) full_idx) * (size_t) idx_block +
+                                 (size_t) qq) *
+                                    (size_t) n_embd +
+                                d];
+                }
+            }
+            km[(size_t) j * (size_t) n_embd + d] = (sycl::half) (acc * inv_b);
+        });
+    finish(stream, ev, "qsa_pool_preproj_f16");
+}
+
+void qsa_tail_scatter(const float* in_k, const int32_t* tail_row, const int32_t* tail_dst, float* tail,
+                      int n_tail, int n_embd, int n_full, int full_idx, int idx_block, void* stream) {
+    if (n_tail <= 0 || n_embd <= 0 || idx_block <= 0) return;
+    constexpr int kWg = 256;
+    const size_t d_blocks = (size_t) ((n_embd + kWg - 1) / kWg);
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) n_tail, d_blocks * kWg), sycl::range<2>(1, kWg)),
+        [=](sycl::nd_item<2> it) {
+            const int j = (int) it.get_group(0);
+            const int d = (int) it.get_group(1) * kWg + (int) it.get_local_id(1);
+            if (d >= n_embd) return;
+            const int td = tail_dst[j];
+            const int sl = td / idx_block, qq = td % idx_block;
+            tail[(((size_t) sl * (size_t) n_full + (size_t) full_idx) * (size_t) idx_block + (size_t) qq) *
+                     (size_t) n_embd +
+                 d] = in_k[(size_t) tail_row[j] * (size_t) n_embd + d];
+        });
+    finish(stream, ev, "qsa_tail_scatter");
+}
+
+void qsa_rmsnorm_scatter_blocks(const float* kraw, const float* k_norm, const int32_t* new_dst, float* k_comp,
+                                int n_new, int d_idx, int n_full, int full_idx, int max_blocks, float eps,
+                                void* stream) {
+    if (n_new <= 0 || d_idx <= 0) return;
+    constexpr int kWg = 128;
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_new * kWg), sycl::range<1>(kWg)),
+        [=](sycl::nd_item<1> it) {
+            const int j = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+            const float* src = kraw + (size_t) j * (size_t) d_idx;
+            float ss = 0.0f;
+            for (int d = tid; d < d_idx; d += kWg) ss = sycl::fma(src[d], src[d], ss);
+            const float inv =
+                sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / (float) d_idx + eps);
+            const int sb = new_dst[j], s = sb / max_blocks, b = sb % max_blocks;
+            float* dst = k_comp + (((size_t) s * (size_t) n_full + (size_t) full_idx) * (size_t) max_blocks +
+                                   (size_t) b) *
+                                      (size_t) d_idx;
+            for (int d = tid; d < d_idx; d += kWg) dst[d] = src[d] * inv * k_norm[d];
+        });
+    finish(stream, ev, "qsa_rmsnorm_scatter_blocks");
+}
+
+void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream) {
+    if (n_rows <= 0 || d_idx <= 0) return;
+    constexpr int kWg = 128;
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_rows * kWg), sycl::range<1>(kWg)),
+        [=](sycl::nd_item<1> it) {
+            const int row = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+            float* p = qraw + (size_t) row * (size_t) d_idx;
+            float ss = 0.0f;
+            for (int d = tid; d < d_idx; d += kWg) ss = sycl::fma(p[d], p[d], ss);
+            const float inv =
+                sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / (float) d_idx + eps);
+            sycl::group_barrier(it.get_group());
+            for (int d = tid; d < d_idx; d += kWg) p[d] = p[d] * inv * q_norm[d];
+        });
+    finish(stream, ev, "qsa_rmsnorm_heads_inplace");
+}
+
+void qsa_weighted_block_scores(const float* k_comp, const float* q_idx, const float* w_head, const int32_t* steps,
+                               const int32_t* q_slot, const uint8_t* use, int M, int n_full, int full_idx,
+                               int max_blocks, int h_idx, int d_idx, int idx_block, int sink_blocks, int local_blocks,
+                               float* scores, void* stream) {
+    if (M <= 0 || max_blocks <= 0 || h_idx <= 0 || d_idx <= 0 || idx_block <= 0) return;
+    constexpr int kWg = 256;
+    const size_t b_groups = (size_t) ((max_blocks + kWg - 1) / kWg);
+    const float scale = 1.0f / std::sqrt((float) d_idx);
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) M, b_groups * kWg), sycl::range<2>(1, kWg)),
+        [=](sycl::nd_item<2> it) {
+            const int m = (int) it.get_group(0);
+            const int b = (int) it.get_group(1) * kWg + (int) it.get_local_id(1);
+            if (b >= max_blocks) return;
+            const int n_bid = steps[(size_t) m * kStepCount + kStepNKv] / idx_block;
+            float v = -1.0f;
+            if (b < n_bid && (use == nullptr || use[m] != 0)) {
+                if (b < sink_blocks || b >= n_bid - local_blocks) {
+                    v = 1e6f;
+                } else {
+                    const float* kp =
+                        k_comp + (((size_t) q_slot[m] * (size_t) n_full + (size_t) full_idx) * (size_t) max_blocks +
+                                  (size_t) b) *
+                                     (size_t) d_idx;
+                    v = 0.0f;
+                    for (int h = 0; h < h_idx; ++h) {
+                        const float* qp = q_idx + ((size_t) m * (size_t) h_idx + (size_t) h) * (size_t) d_idx;
+                        float d = 0.0f;
+                        for (int t = 0; t < d_idx; ++t) d = sycl::fma(qp[t], kp[t], d);
+                        const float wh = w_head != nullptr ? w_head[h] : 1.0f;
+                        v = sycl::fma(wh, sycl::fmax(d * scale, 0.0f), v);
+                    }
+                }
+            }
+            scores[(size_t) m * (size_t) max_blocks + (size_t) b] = v;
+        });
+    finish(stream, ev, "qsa_weighted_block_scores");
+}
+
 }  // namespace strata::kernels

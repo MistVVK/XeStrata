@@ -711,6 +711,9 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                 return;
             }
             NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type);
+            L.act = f.act;
+            L.situ_beta = f.situ_beta;
+            L.situ_linear_beta = f.situ_linear_beta;
             if (f.gu_type == 30) {
                 native_expert_grouped_bf16(L, gp, gs, gn, p_dst, p_tok, cap, cap, nat_xf_ + (size_t) tb * N,
                                            hit_scratch_, hit_out, cs, grid_groups);

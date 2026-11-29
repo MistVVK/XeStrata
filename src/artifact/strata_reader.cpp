@@ -74,11 +74,12 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         return false;
     }
 
-    // The file must end where its last section ends, plus at most the zero padding that rounds the file to a page
-    // (upstream's StrataWriter.finalize pads to 4 KiB): bytes beyond that are refused, as GgufFile refuses them after
-    // a GGUF's tensor data (malicious model files carry a payload past their data).  A truncated file (a section
-    // ending past EOF) is left to read_section's short read.
-    uint64_t end = STRATA_PAGE_SIZE;
+    // The file must end where its last section ends, plus at most the zero padding that rounds the file to the
+    // interpreted layout's page (4 KiB for Page4K, 16 KiB for Page16K): bytes beyond that are refused, as GgufFile
+    // refuses them after a GGUF's tensor data (malicious model files carry a payload past their data).  A truncated
+    // file (a section ending past EOF) is left to read_section's short read.
+    const uint64_t page_size = hdr_.page_size;
+    uint64_t end = page_size;
     for (const auto& sec : hdr_.sections)
         if (sec.byte_length > 0)
             end = std::max(end, sec.byte_length > UINT64_MAX - sec.file_offset ? UINT64_MAX
@@ -90,10 +91,10 @@ bool StrataFileReader::open(const std::string& path, std::string& err) {
         close();
         return false;
     }
-    if (end <= size && size - end >= STRATA_PAGE_SIZE) {
+    if (end <= size && size - end >= page_size) {
         err = ".strata file " + path + " has " + std::to_string(size - end) +
               " bytes after its last section (which ends at byte " + std::to_string(end) + " of " +
-              std::to_string(size) + "); at most " + std::to_string(STRATA_PAGE_SIZE - 1) +
+              std::to_string(size) + "); at most " + std::to_string(page_size - 1) +
               " bytes of page padding may follow it, so the file is refused";
         close();
         return false;

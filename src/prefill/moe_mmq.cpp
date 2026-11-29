@@ -188,7 +188,8 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
     return true;
 }
 
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon, int act) {
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon, int act,
+            float situ_beta, float situ_linear_beta) {
     if (rows <= 0) return;
     const float lim = kernels::expert_swiglu_limit();   // GLM-5.3-Flash's clamp (0: none)
     Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
@@ -196,7 +197,7 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
         const float* row = gu + r * 2 * n_ff;
         float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
         if (act == kernels::kActSitu) {
-            h[i] = kernels::situ(g, u);
+            h[i] = kernels::situ(g, u, situ_beta, situ_linear_beta);
             return;
         }
         kernels::swiglu_clamp(g, u, lim);
@@ -221,7 +222,7 @@ inline float tail_value(const TailAt& t, int q, int k) {
 }  // namespace
 
 void swiglu_tails(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n, TailAt t,
-                  void* stream) {
+                  void* stream, int act, float situ_beta, float situ_linear_beta) {
     if (rows <= 0) return;
     const float lim = kernels::expert_swiglu_limit();
     Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
@@ -229,6 +230,10 @@ void swiglu_tails(const float* gu, float* h, int64_t rows, int64_t n_ff, const i
         const int q = tail_expert(bounds, n, r);
         const float* row = gu + r * 2 * n_ff;
         float g = row[k] * tail_value(t, q, 0), u = row[n_ff + k] * tail_value(t, q, 1);
+        if (act == kernels::kActSitu) {
+            h[i] = kernels::situ(g, u, situ_beta, situ_linear_beta);
+            return;
+        }
         kernels::swiglu_clamp(g, u, lim);
         h[i] = g / (1.0f + sycl::exp(-g)) * u;
     });

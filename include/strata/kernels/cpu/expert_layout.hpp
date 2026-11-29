@@ -13,6 +13,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -35,6 +36,12 @@ struct ExpertLayout {
     /// have no routed experts (GLM-5.3's three dense ones) numbers its MoE layers apart from its blocks.  Empty: the
     /// same numbers.
     std::vector<int64_t> block;
+    /// Per layer: 1 when gate and up live back to back in one fused `blk.<block>.ffn_gate_up_exps.weight` tensor
+    /// (`[n_embd, 2 * n_ff, n_expert]`, stride 2 * up_off per expert) instead of separate gate/up tensors.
+    std::vector<uint8_t> gguf_fused_gu;
+    /// Optional NVFP4 per-expert scale tails `[n_layers * n_expert]` (`{s_gate, s_up, s_down, 0}`) read from GGUF
+    /// `ffn_*_exps.scale` tensors and appended at `fmt[l].tail_off` when assembling each expert blob.
+    std::vector<std::array<float, 4>> gguf_nvfp4_tails;
     int version = 0;                      ///< native_experts.txt's header version (0 = none given)
     /// v6 (the latent MoE, Edge0): the experts' own widths from the header, 0 when it does not name them.
     /// They differ from the shell's hidden width and expert FF: the experts run at the latent width.
