@@ -63,4 +63,44 @@ void logit_softcap(float* logits, int64_t total, float cap, void* stream);
 void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_t* topk_idx, float* topk_w, int M,
                               int n_experts, int k_used, float route_scale, void* stream);
 
+/// Looped Qwen3.8-27B PreFoldedWorkspaceEntry in FP32:
+///   ns = rms_norm(s_prev, norm_s, eps_norm), na = rms_norm(anchor, norm_a, eps_norm)
+///   s_hat = rms_match(ns, anchor, eps_match)
+///   delta = (cat([ns, na]) @ entry_a^T) @ entry_b^T
+///   out = anchor + gs_eff * (s_hat - anchor) + gm_eff * delta
+/// `cat_scratch` holds [M, 2 * D], `rank_scratch` [M, rank], `delta_scratch` [M, D]; `out` may alias `s_prev`.
+void loop_workspace_entry(const float* anchor, const float* s_prev, const float* norm_a, const float* norm_s,
+                          const float* gs_eff, const float* gm_eff, const float* entry_a, const float* entry_b,
+                          float* out, float* cat_scratch, float* rank_scratch, float* delta_scratch, int M, int D,
+                          int rank, float eps_norm, float eps_match, void* stream);
+
+/// Looped Qwen3.8-27B PreFoldedCrossPassMixer in FP32:
+///   u = rms_norm(m_prev, norm_w, eps_norm)
+///   delta = (u @ mix_a^T) @ mix_b^T
+///   x = x + dk_eff * x + g_eff * delta
+/// `u_scratch` and `delta_scratch` hold [M, D], `rank_scratch` holds [M, rank].
+void loop_cross_pass_mix(const float* m_prev, const float* norm_w, const float* mix_a, const float* mix_b,
+                         const float* g_eff, const float* dk_eff, float* x, float* u_scratch, float* rank_scratch,
+                         float* delta_scratch, int M, int D, int rank, float eps_norm, void* stream);
+
+/// Looped Qwen3.8-27B pre-folded rank-`rank` LoRA residual addition in FP32:
+///   y[m, j] += ((x[m] @ lora_a^T) @ lora_b_eff^T)[j]
+/// `lora_a` is [rank, n_in] and `lora_b_eff` is [n_out, rank]; `rank_scratch` holds [M, rank].
+void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float* lora_b_eff, float* y, int64_t ldy,
+                   float* rank_scratch, int M, int n_in, int n_out, int rank, void* stream);
+
+/// Looped Qwen3.8-27B LoopCD-Hidden extrapolation in FP32 (`outlier_guarded_loopcd_hidden`):
+///   h_cd = active ? m_prev + omega * (m_prev - m_ref) : m_prev
+///   optionally RMS-matched back to `m_prev` with `eps`, masking outliers above `outlier_rms_thresh * rms(m_prev)`.
+void loop_cd_hidden(float* m_prev, const float* m_ref, float omega, bool rms_match_enabled, float outlier_rms_thresh,
+                    float eps, int M, int D, void* stream);
+
+/// Separate GDN alpha/beta raw projections [M, HV] -> gate = softplus(alpha + dt) * ssm_a, beta = sigmoid(beta).
+/// Used when GDN alpha/beta have LoRA deltas added before the elementwise nonlinearities.
+void loop_gdn_ab_gates(const float* alpha_raw, const float* beta_raw, const float* dt, const float* ssm_a,
+                       float* gate_out, float* beta_out, int M, int HV, void* stream);
+
+/// Elementwise FP16 -> FP32 conversion for `n` values (e.g. post-norm gated GDN output before out_proj LoRA).
+void loop_f16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
+
 }  // namespace strata::kernels
