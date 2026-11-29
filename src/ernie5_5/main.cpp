@@ -49,7 +49,8 @@ int usage(int rc) {
                  "  --max-new N             tokens to generate (default 16)\n"
                  "  --max-context N         KV cache capacity, a multiple of 128 (default 4096)\n"
                  "  --window T              prefill window tokens (default 2048, clamped to --max-context)\n"
-                 "  --fp8 | --quant         素Q FP8 activation/KV/Hadamard indexer path (default)\n"
+                 "  --fp8 | --quant         素Q FP8 KV/Hadamard indexer path (default)\n"
+                 "  --act-fp8               simulate UE8M0 dynamic FP8 activation quantization on linears/MoE\n"
                  "  --fp-base               素F floating-point baseline path\n"
                  "  --kv-format FMT         f32 | bf16 | fp8 (default: fp8 in 素Q, bf16 in 素F)\n"
                  "  --vram-reserve-mib N    VRAM headroom left free when sizing Tier 1 expert cache (default 512)\n"
@@ -481,6 +482,7 @@ int ernie5_5_main(int argc, char** argv) {
             opt.max_t = (int) num(1, 8192);
             window_set = true;
         } else if (a == "--fp8" || a == "--quant") opt.fp8_quant = true;
+        else if (a == "--act-fp8") opt.act_fp8 = true;
         else if (a == "--fp-base") opt.fp8_quant = false;
         else if (a == "--kv-format") opt.kv_format = next();
         else if (a == "--vram-reserve-mib") opt.vram_reserve_mib = num(0, 65536);
@@ -531,9 +533,10 @@ int ernie5_5_main(int argc, char** argv) {
 
     if (serve) return run_serve(model, opt, eos);
 
-    if ((int64_t) prompt.size() + max_new > opt.max_cells)
+    const int64_t need_cells = (eval_tokens > 0) ? (int64_t) prompt.size() : (int64_t) prompt.size() + max_new;
+    if (need_cells > opt.max_cells)
         return std::fprintf(stderr, "%s: prompt %zu + max_new %lld > --max-context %lld\n", kWho, prompt.size(),
-                            (long long) max_new, (long long) opt.max_cells),
+                            (long long) (eval_tokens > 0 ? 0 : max_new), (long long) opt.max_cells),
                2;
 
     // Optional PPL / per-token logits evaluation mode (for D-2 KL & PPL sanity verification)

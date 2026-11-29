@@ -24,7 +24,8 @@ struct Options {
     int max_t = 512;             ///< prefill window tokens per pass (attention micro-batched internally)
     int layers = -1;             ///< run the first `layers` layers only (parity runs; -1: all 43, then the head)
     std::string dump;            ///< optional folder: per-layer streams, routes, indexer rows and logits appended
-    bool fp8_quant = true;       ///< true: 素Q (FP8 dynamic acts, fp8_ds_mla KV, Hadamard + FP8 indexer); false: 素F
+    bool fp8_quant = true;       ///< true: 素Q (fp8_ds_mla KV, Hadamard + FP8 indexer, native FP8/MXFP4 weights); false: 素F
+    bool act_fp8 = false;        ///< optional simulated W8A8/W4A8 UE8M0 FP8 dynamic activation quantization (off by default)
     std::string kv_format;       ///< "", "f32", "bf16", "fp8" (empty: fp8 in 素Q, bf16 in 素F)
     int64_t vram_reserve_mib = 512;   ///< VRAM headroom left free when sizing Tier 1 ExpertCache
     int64_t expert_vram_mib = -1;     ///< -1: auto from free VRAM; 0: disable VRAM cache

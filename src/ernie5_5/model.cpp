@@ -29,11 +29,16 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <numeric>
 #include <sstream>
 #include <thread>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace strata::ernie5_5 {
 namespace {
@@ -45,7 +50,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int HC = 4, MIX = (2 + HC) * HC, TOPK = 2048, WINDOW = 128, RATIO = 128, ROT = 64;
 constexpr int ATTN_MICRO = 128;   // attention micro-batch keeps q/o/o2 scratch compact while MoE amortizes full max_t
-constexpr int IDX_SLICE = 32;     // indexer score slice keeps M.scores <= 32 MiB even at 262K context
+constexpr int IDX_SLICE = 16;     // indexer score slice keeps M.scores <= 16 MiB even at 262K context
 constexpr int GLU_MICRO = 512;    // dense/shared FFN micro-batch caps gu+act scratch at 84 MiB even at window 4096
 constexpr int EXP_MICRO = 1024;   // routed expert GEMM micro-batch caps xs/gus/as/ys scratch at 56 MiB
 constexpr float EPS = 1e-6f;      // rms_norm_eps, hc_eps and indexer LayerNorm (checked against config.json at load)
@@ -174,16 +179,21 @@ struct Layer {
     std::vector<Expert> experts;
 };
 
-/// Tier 2 host DRAM cache (clock-LRU over pinned or pageable 256 MiB chunks).
+/// Tier 2 host DRAM cache (per-layer scan-resistant fill during prefill, clock-LRU during decode).
+/// Thread-safe across multiple copy workers: copies never run under `mu`, and `pin_cnt` protects in-flight slots.
 struct DramCache {
     int64_t n_slots = 0;
+    int64_t n_moe = 0;
+    int64_t per_layer_cap = 0;
     size_t blob_bytes = 0;
     bool pinned = false;
     std::vector<uint8_t*> slot_ptrs;
     std::vector<void*> raw_chunks;
     std::vector<int32_t> key_to_slot;   // [n_moe * E] -> slot or -1
     std::vector<int32_t> slot_to_key;   // [n_slots] -> key or -1
+    std::vector<int64_t> layer_used;    // [n_moe] slots filled during scan-resistant prefill
     std::vector<uint8_t> ref_bit;       // clock second-chance bit
+    std::vector<uint8_t> pin_cnt;       // active concurrent readers or in-flight writer
     int64_t clock_hand = 0;
     int64_t used = 0;
     std::mutex mu;
@@ -200,15 +210,21 @@ struct DramCache {
         slot_ptrs.clear();
         key_to_slot.clear();
         slot_to_key.clear();
+        layer_used.clear();
         ref_bit.clear();
+        pin_cnt.clear();
         n_slots = 0;
+        n_moe = 0;
+        per_layer_cap = 0;
         used = 0;
     }
 
-    void init(int64_t want_slots, int64_t n_keys, size_t blob_b, bool try_pin) {
+    void init(int64_t want_slots, int64_t moe_layers, int64_t n_keys, size_t blob_b, bool try_pin) {
         close();
         blob_bytes = blob_b;
+        n_moe = moe_layers;
         key_to_slot.assign((size_t) n_keys, -1);
+        layer_used.assign((size_t) std::max<int64_t>(1, moe_layers), 0);
         if (want_slots <= 0) return;
         pinned = try_pin;
         constexpr int64_t kChunkSlots = 32;   // ~204 MiB per allocation chunk
@@ -225,13 +241,14 @@ struct DramCache {
             rem -= take;
         }
         n_slots = (int64_t) slot_ptrs.size();
+        per_layer_cap = n_moe > 0 ? (n_slots + n_moe - 1) / n_moe : n_slots;
         slot_to_key.assign((size_t) n_slots, -1);
         ref_bit.assign((size_t) n_slots, 0);
+        pin_cnt.assign((size_t) n_slots, 0);
         clock_hand = 0;
         used = 0;
     }
 
-    /// Look up key; if hit, copies into `dst` (when non-null) or returns pointer (when `pinned`) under lock.
     uint8_t* lookup_ptr(int32_t key) {
         if (n_slots <= 0) return nullptr;
         std::lock_guard<std::mutex> lk(mu);
@@ -243,43 +260,141 @@ struct DramCache {
 
     bool lookup_copy(int32_t key, uint8_t* dst) {
         if (n_slots <= 0) return false;
+        int32_t s = -1;
         uint8_t* src = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu);
-            const int32_t s = key_to_slot[(size_t) key];
+            s = key_to_slot[(size_t) key];
             if (s < 0) return false;
             ref_bit[(size_t) s] = 1;
+            ++pin_cnt[(size_t) s];
             src = slot_ptrs[(size_t) s];
         }
         std::memcpy(dst, src, blob_bytes);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            --pin_cnt[(size_t) s];
+        }
         return true;
     }
 
-    /// Admit `key` copying from `src` (clock-LRU eviction). Safe under single-producer / main thread.
-    void insert(int32_t key, const uint8_t* src) {
-        if (n_slots <= 0) return;
+    /// Reserve a writable cached-RAM slot for `key` (returns nullptr when already present or admission refused).
+    /// Caller writes the blob directly into the returned pointer (avoiding read-back from write-combined pinned
+    /// staging memory), copies sequentially to `h_ring`, then calls `commit_slot(out_slot, key)`.
+    uint8_t* reserve_slot(int32_t key, int64_t ml, bool allow_evict, int32_t& out_slot) {
+        out_slot = -1;
+        if (n_slots <= 0) return nullptr;
         std::lock_guard<std::mutex> lk(mu);
         if (key_to_slot[(size_t) key] >= 0) {
             ref_bit[(size_t) key_to_slot[(size_t) key]] = 1;
-            return;
+            return nullptr;
         }
         int32_t slot = -1;
         if (used < n_slots) {
+            if (!allow_evict && ml >= 0 && ml < n_moe && layer_used[(size_t) ml] >= per_layer_cap) return nullptr;
             slot = (int32_t) used++;
+            if (ml >= 0 && ml < n_moe) ++layer_used[(size_t) ml];
         } else {
-            while (ref_bit[(size_t) clock_hand]) {
-                ref_bit[(size_t) clock_hand] = 0;
+            if (!allow_evict) return nullptr;
+            for (int64_t tries = 0; tries < 2 * n_slots; ++tries) {
+                const int64_t c = clock_hand;
                 clock_hand = (clock_hand + 1) % n_slots;
+                if (pin_cnt[(size_t) c] > 0) continue;
+                if (ref_bit[(size_t) c]) {
+                    ref_bit[(size_t) c] = 0;
+                    continue;
+                }
+                slot = (int32_t) c;
+                break;
             }
-            slot = (int32_t) clock_hand;
-            clock_hand = (clock_hand + 1) % n_slots;
+            if (slot < 0) return nullptr;
             const int32_t old = slot_to_key[(size_t) slot];
             if (old >= 0) key_to_slot[(size_t) old] = -1;
+            slot_to_key[(size_t) slot] = -1;
         }
-        std::memcpy(slot_ptrs[(size_t) slot], src, blob_bytes);
-        slot_to_key[(size_t) slot] = key;
-        key_to_slot[(size_t) key] = slot;
-        ref_bit[(size_t) slot] = 1;
+        ++pin_cnt[(size_t) slot];
+        out_slot = slot;
+        return slot_ptrs[(size_t) slot];
+    }
+
+    void commit_slot(int32_t slot, int32_t key) {
+        if (slot < 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        if (key_to_slot[(size_t) key] < 0) {
+            slot_to_key[(size_t) slot] = key;
+            key_to_slot[(size_t) key] = slot;
+            ref_bit[(size_t) slot] = 1;
+        } else {
+            slot_to_key[(size_t) slot] = -1;
+            ref_bit[(size_t) slot] = 0;
+        }
+        --pin_cnt[(size_t) slot];
+    }
+};
+
+/// Persistent host worker pool for parallel DRAM/SSD expert staging (eliminates per-layer thread creation overhead).
+struct HostPool {
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::function<void()> task_fn;
+    uint64_t gen = 0;
+    int active = 0;
+    bool stop = false;
+
+    ~HostPool() { shutdown(); }
+
+    void start(int n_threads) {
+        shutdown();
+        n_threads = std::max(1, n_threads);
+        workers.reserve((size_t) n_threads);
+        for (int i = 0; i < n_threads; ++i) {
+            workers.emplace_back([this] {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    std::function<void()> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&] { return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        fn = task_fn;
+                    }
+                    fn();
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active == 0) cv_done.notify_all();
+                    }
+                }
+            });
+        }
+    }
+
+    void shutdown() {
+        if (workers.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& th : workers)
+            if (th.joinable()) th.join();
+        workers.clear();
+        stop = false;
+    }
+
+    /// Launch `fn` asynchronously on all worker threads; caller must later call `wait()`.
+    void launch(std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(mu);
+        task_fn = std::move(fn);
+        active = (int) workers.size();
+        ++gen;
+        cv_work.notify_all();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return active == 0; });
     }
 };
 
@@ -392,13 +507,27 @@ void prefetch_expert_ssd(const Layer::Expert& X, const artifact::SafeTensorsDir&
     for (int i = 0; i < 6; ++i) st.prefetch(X.views[i]);
 }
 
+bool expert_in_page_cache(const Layer::Expert& X) {
+#if defined(__linux__)
+    static const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(X.codes[0]) & ~(uintptr_t) (pg - 1);
+    unsigned char vec = 0;
+    return mincore(reinterpret_cast<void*>(addr), pg, &vec) == 0 && (vec & 1u) != 0;
+#else
+    (void) X;
+    return false;
+#endif
+}
+
 void copy_expert_ssd(const Layer::Expert& X, uint8_t* dst, size_t cb, size_t sb,
-                     const artifact::SafeTensorsDir& st) {
+                     const artifact::SafeTensorsDir& st, bool drop_os_cache) {
     for (int i = 0; i < 3; ++i) {
         std::memcpy(dst + (size_t) i * cb, X.codes[i], cb);
         std::memcpy(dst + 3 * cb + (size_t) i * sb, X.scales[i], sb);
     }
-    for (int i = 0; i < 6; ++i) st.drop_cache(X.views[i]);
+    if (drop_os_cache) {
+        for (int i = 0; i < 6; ++i) st.drop_cache(X.views[i]);
+    }
 }
 
 }  // namespace
@@ -407,6 +536,8 @@ struct Model::Impl {
     lay::Dims d;
     KvMode kv_mode = KvMode::fp8;
     bool fp8_quant = true;
+    bool act_fp8 = false;
+    bool drop_os_cache = false;
     bool profile = false;
     int attn_t = ATTN_MICRO;
     int idx_t = IDX_SLICE;
@@ -423,16 +554,21 @@ struct Model::Impl {
     float *mm_ranges = nullptr, *mm_ts = nullptr, *inv_hca = nullptr, *inv_dsa = nullptr, *ones = nullptr;
     float head_scale = 0.0f;
 
-    // 3-tier routed expert cache & async staging ring
-    static constexpr int RING = 4;
+    // 3-tier routed expert cache & async staging ring (RING=10 covers all 10 decode misses in one parallel sweep)
+    static constexpr int RING = 10;
+    static constexpr int D_RING = 4;
     size_t ex_cb = 0, ex_sb = 0, ex_bytes = 0;
     VramTier vram_tier;
     DramCache dram_tier;
+    HostPool pool;
     uint8_t* h_ring[RING] = {};
-    uint8_t* d_ring[RING] = {};
+    uint8_t* d_ring[D_RING] = {};
     gpu::Event* ev_copy[RING] = {};
-    gpu::Event* ev_comp[RING] = {};
+    gpu::Event* ev_comp[D_RING] = {};
     gpu::Event* ev_decode_miss = nullptr;
+    gpu::Event* ev_route = nullptr;
+    int32_t* h_route_id = nullptr;
+    float* h_route_w = nullptr;
 
     // Reusable GEMM / dequant / quantization scratch
     int64_t w_bf16_elems = 0;
@@ -474,13 +610,15 @@ struct Model::Impl {
     ProfileStats prof;
 
     ~Impl() {
+        pool.shutdown();
         dram_tier.close();
         vram_tier.arena.close();
+        if (ev_route) gpu::event_destroy(ev_route);
         if (ev_decode_miss) gpu::event_destroy(ev_decode_miss);
-        for (int i = 0; i < RING; ++i) {
+        for (int i = 0; i < RING; ++i)
             if (ev_copy[i]) gpu::event_destroy(ev_copy[i]);
+        for (int i = 0; i < D_RING; ++i)
             if (ev_comp[i]) gpu::event_destroy(ev_comp[i]);
-        }
         for (void* p : allocs) gpu::free(p);
         if (copy_s) gpu::stream_destroy(copy_s);
         if (cs) gpu::stream_destroy(cs);
@@ -753,11 +891,11 @@ struct Model::Impl {
     }
 
     /// Linear product Y[T, N] = X[T, K] @ W[N, K]^T using direct FP8/BF16 GEMV for T <= 8 and shared prefill::Gemm
-    /// for T > 8.  Applies dynamic per-token 128-wide FP8 UE8M0 activation quantization in 素Q for FP8 weights.
+    /// for T > 8.  Applies optional dynamic per-token 128-wide FP8 UE8M0 activation quantization when `act_fp8` is on.
     void mv(const Lin& W, const float* X, int64_t ldx, float* Y, int64_t ldy, int64_t T) {
         if (T <= 0 || W.n_out <= 0 || W.n_in <= 0) return;
         const int64_t K = W.n_in, N = W.n_out;
-        const bool qa = fp8_quant && W.is_fp8() && (K % 128 == 0);
+        const bool qa = act_fp8 && W.is_fp8() && (K % 128 == 0);
         if (T <= 8) {
             const float* xin = X;
             int64_t ldx_in = ldx;
@@ -814,12 +952,12 @@ struct Model::Impl {
         if (m <= 8) {
             k::ernie5_5_gather_rows(lat, d_tok_idx, m, LT, xs, cs);
             const float* xin = xs;
-            if (fp8_quant) {
+            if (act_fp8) {
                 k::ernie5_5_fp8_act_quant_f32(xs, x_pack, m, LT, cs);
                 xin = x_pack;
             }
             k::ernie5_5_mxfp4_situ_gemv(xin, LT, w1_c, w1_s, w3_c, w3_s, as, IF, IF, LT, m, 4.0f, 25.0f, cs);
-            if (fp8_quant) k::ernie5_5_fp8_act_quant_f32(as, as, m, IF, cs);
+            if (act_fp8) k::ernie5_5_fp8_act_quant_f32(as, as, m, IF, cs);
             k::ernie5_5_mxfp4_down_gemv(as, IF, w2_c, w2_s, ys, LT, LT, IF, m, nullptr, false, cs);
             k::ernie5_5_moe_scatter_add(ys, d_tok_idx, d_w, m, LT, r, cs);
             return;
@@ -834,12 +972,12 @@ struct Model::Impl {
         for (int64_t r0 = 0; r0 < m; r0 += EXP_MICRO) {
             const int64_t rm = std::min<int64_t>(EXP_MICRO, m - r0);
             k::ernie5_5_gather_rows(lat, d_tok_idx + r0, rm, LT, xs, cs);
-            if (fp8_quant) k::ernie5_5_fp8_act_quant_bf16(xs, x_bf16, rm, LT, cs);
+            if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(xs, x_bf16, rm, LT, cs);
             else k::ernie5_5_f32_to_bf16(xs, x_bf16, rm * LT, cs);
             gemm.bf16(x_bf16, w1_b, gus, rm, IF, LT, 2 * IF);
             gemm.bf16(x_bf16, w3_b, gus + IF, rm, IF, LT, 2 * IF);
             k::ernie5_5_situ_glu(gus, as, IF, rm, 4.0f, 25.0f, cs);
-            if (fp8_quant) k::ernie5_5_fp8_act_quant_bf16(as, x_bf16, rm, IF, cs);
+            if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(as, x_bf16, rm, IF, cs);
             else k::ernie5_5_f32_to_bf16(as, x_bf16, rm * IF, cs);
             gemm.bf16(x_bf16, w2_b, ys, rm, LT, IF, LT);
             k::ernie5_5_moe_scatter_add(ys, d_tok_idx + r0, d_w + r0, rm, LT, r, cs);
@@ -938,6 +1076,8 @@ bool Model::load(const Options& opt, std::string& err) {
             throw std::runtime_error("--max-context must be a multiple of 128, at least the window");
 
         M.fp8_quant = opt.fp8_quant;
+        M.act_fp8 = opt.act_fp8;
+        M.drop_os_cache = (opt.expert_ram_mib == 0);
         M.profile = opt.profile || (strata::env_get("ERNIE_PROFILE") != nullptr &&
                                     strata::env_get("ERNIE_PROFILE")[0] == '1');
         if (opt.kv_format == "f32") M.kv_mode = KvMode::f32;
@@ -946,7 +1086,7 @@ bool Model::load(const Options& opt, std::string& err) {
         else if (!opt.kv_format.empty()) throw std::runtime_error("unknown --kv-format: " + opt.kv_format);
         else M.kv_mode = M.fp8_quant ? KvMode::fp8 : KvMode::bf16;
 
-        M.info.mode_label = M.fp8_quant ? "素Q(fp8)" : "素F(fp)";
+        M.info.mode_label = M.act_fp8 ? "素Q(fp8+act)" : (M.fp8_quant ? "素Q(fp8)" : "素F(fp)");
         M.info.kv_label = M.kv_mode == KvMode::fp8 ? "fp8_ds_mla" : M.kv_mode == KvMode::bf16 ? "bf16" : "f32";
 
         M.cs = gpu::stream_create();
@@ -1006,17 +1146,24 @@ bool Model::load(const Options& opt, std::string& err) {
         M.tr_a = M.dev<float>((size_t) ((int64_t) T_a * d.mla_heads * d.kv_lora), &M.info.scratch_bytes);
         M.tr_b = M.dev<float>((size_t) ((int64_t) T_a * d.mla_heads * d.kv_lora), &M.info.scratch_bytes);
 
-        // Async routed expert staging ring
+        // Async routed expert staging ring & persistent host copy pool
         M.ex_cb = (size_t) (d.expert_ffn * d.latent / 2);
         M.ex_sb = (size_t) (d.expert_ffn * d.latent / 32);
         M.ex_bytes = 3 * (M.ex_cb + M.ex_sb);
         for (int i = 0; i < Impl::RING; ++i) {
             M.h_ring[i] = M.host<uint8_t>(M.ex_bytes);
-            M.d_ring[i] = M.dev<uint8_t>(M.ex_bytes, &M.info.scratch_bytes);
-            if (!gpu::event_create(&M.ev_copy[i]) || !gpu::event_create(&M.ev_comp[i]))
-                throw std::runtime_error("event_create");
+            if (!gpu::event_create(&M.ev_copy[i])) throw std::runtime_error("event_create");
         }
-        if (!gpu::event_create(&M.ev_decode_miss)) throw std::runtime_error("event_create");
+        for (int i = 0; i < Impl::D_RING; ++i) {
+            M.d_ring[i] = M.dev<uint8_t>(M.ex_bytes, &M.info.scratch_bytes);
+            if (!gpu::event_create(&M.ev_comp[i])) throw std::runtime_error("event_create");
+        }
+        if (!gpu::event_create(&M.ev_decode_miss) || !gpu::event_create(&M.ev_route))
+            throw std::runtime_error("event_create");
+        M.h_route_id = M.host<int32_t>(16);
+        M.h_route_w = M.host<float>(16);
+        const int hw_t = (int) std::thread::hardware_concurrency();
+        M.pool.start(std::max(1, std::min(4, hw_t >= 4 ? hw_t / 2 : 1)));
 
         // Window & micro-batch scratch
         const int64_t K = 10, P = T * K, W = std::max(d.dense_ffn, d.shared_ffn);
@@ -1114,12 +1261,17 @@ bool Model::load(const Options& opt, std::string& err) {
             M.info.vram_slots = M.vram_tier.n_slots;
             M.info.vram_cache_bytes = (size_t) M.vram_tier.n_slots * M.ex_bytes;
 
-            // Tier 2 DRAM cache (clock-LRU; page-locked only when core::detail::resident_pin_fits approves)
+            // Tier 2 DRAM cache: when all non-VRAM experts fit pinned in host RAM, allocate pinned zero-copy DRAM
+            // slots; otherwise let the OS file page cache serve Tier 2 directly from the mmap'd shards (avoids
+            // duplicating 80+ GiB into anonymous RAM, zero double-copy, zero swap pressure, and leaves ~100 GiB of
+            // clean reclaimable page cache).  Explicit `--expert-ram-mib N` (>0) forces a dedicated DramCache;
+            // `--expert-ram-mib 0` drops page cache after every read for pure SSD streaming measurements.
             const int64_t rem_experts = std::max<int64_t>(0, M.info.total_experts - M.info.vram_slots);
             uint64_t dram_budget = 0;
             core::detail::HostMemory hm{};
             const bool have_hm = core::detail::host_available_memory(hm);
-            const uint64_t headroom = core::detail::ram_headroom(6ull << 30);
+            const uint64_t base_headroom = core::detail::ram_headroom(16ull << 30);
+            const uint64_t headroom = have_hm ? std::max<uint64_t>(base_headroom, hm.available / 8) : base_headroom;
             if (opt.expert_ram_mib == 0) {
                 dram_budget = 0;
             } else if (opt.expert_ram_mib > 0) {
@@ -1139,15 +1291,26 @@ bool Model::load(const Options& opt, std::string& err) {
                     else if (penv[0] == '0') do_pin = false;
                 }
             }
-            if (do_pin) gpu::pin_reserve_take();
-            M.dram_tier.init(want_dram, M.info.total_experts, M.ex_bytes, do_pin);
-            if (do_pin) gpu::pin_reserve_release();
-            M.info.dram_slots = M.dram_tier.n_slots;
-            M.info.dram_pinned = M.dram_tier.pinned;
-            M.info.dram_cache_bytes = (size_t) M.dram_tier.n_slots * M.ex_bytes;
+            const bool alloc_dram = (do_pin || opt.expert_ram_mib > 0) && want_dram > 0;
+            if (alloc_dram) {
+                if (do_pin) gpu::pin_reserve_take();
+                M.dram_tier.init(want_dram, n_moe, M.info.total_experts, M.ex_bytes, do_pin);
+                if (do_pin) gpu::pin_reserve_release();
+                M.info.dram_slots = M.dram_tier.n_slots;
+                M.info.dram_pinned = M.dram_tier.pinned;
+                M.info.dram_cache_bytes = (size_t) M.dram_tier.n_slots * M.ex_bytes;
+            } else if (opt.expert_ram_mib < 0 && want_dram > 0) {
+                // OS file page cache serves Tier 2 directly (no duplicate anonymous buffer)
+                M.info.dram_slots = want_dram;
+                M.info.dram_pinned = false;
+                M.info.dram_cache_bytes = (size_t) want_dram * M.ex_bytes;
+            }
         }
 
         const double gib = 1073741824.0;
+        const char* dram_kind = M.dram_tier.n_slots > 0
+                                    ? (M.info.dram_pinned ? "pinned" : "pageable")
+                                    : (M.info.dram_slots > 0 ? "pagecache" : "off");
         std::fprintf(
             stderr,
             "xestrata (ernie5.5): mode=%s kv=%s ctx=%lld win=%d | resident=%.2f GiB kv=%.2f GiB scratch=%.2f GiB | "
@@ -1155,7 +1318,7 @@ bool Model::load(const Options& opt, std::string& err) {
             M.info.mode_label.c_str(), M.info.kv_label.c_str(), (long long) cells, (int) T,
             (double) M.info.resident_bytes / gib, (double) M.info.kv_bytes / gib, (double) M.info.scratch_bytes / gib,
             (long long) M.info.vram_slots, (double) M.info.vram_cache_bytes / gib, (long long) M.info.dram_slots,
-            (double) M.info.dram_cache_bytes / gib, M.info.dram_pinned ? "pinned" : "pageable",
+            (double) M.info.dram_cache_bytes / gib, dram_kind,
             (long long) std::max<int64_t>(0, M.info.total_experts - M.info.vram_slots - M.info.dram_slots),
             (long long) M.info.total_experts);
         pos_ = 0;
@@ -1214,11 +1377,15 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
         k::ernie5_5_idx_steps(M.d_steps_in, T, WINDOW, TOPK, M.d_steps, cs);
 
         const int nl = (int) M.layers.size();
+        bool decode_h_ring_busy = false;
         for (int l = 0; l < nl; ++l) {
             Layer& L = M.layers[(size_t) l];
             auto hc_read = [&](int which, const float* norm_w) {
                 const auto t0 = Clock::now();
-                k::f32_gemm_rows(M.hs, HC * N, L.hc_fn[which], M.mixes, MIX, HC * N, MIX, T, cs);
+                if (T == 1) k::f32_gemv_fp32_mmvf(M.hs, L.hc_fn[which], M.mixes, HC * N, MIX, cs);
+                else if (T <= 8)
+                    k::f32_gemv_fp32_mmvf_multi(M.hs, HC * N, L.hc_fn[which], M.mixes, MIX, HC * N, MIX, T, cs);
+                else k::f32_gemm_rows(M.hs, HC * N, L.hc_fn[which], M.mixes, MIX, HC * N, MIX, T, cs);
                 k::glm5_hc_pre(M.hs, M.mixes, L.hc_scale[which], L.hc_base[which], EPS, EPS, 20, M.y, M.post, M.comb,
                                N, T, cs, HC, 1.0f, k::HcRms::eps_outside_sqrt);
                 M.rms(M.y, norm_w, M.x, N, T);
@@ -1317,8 +1484,13 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                     k::ernie5_5_rope(M.o2, d_pos_sub, M.inv_hca, Ta, (int) H, (int) D, ROT, k::Ernie5_5Rope::gptj_tail,
                                      true, nullptr, EPS, cs);
                     const int64_t G = d.o_groups, OL = d.o_lora, GW = H / G * D;
-                    for (int64_t g = 0; g < G; ++g)
-                        M.mv(L.wo_a.rows(g * OL, OL), M.o2 + g * GW, H * D, M.z + g * OL, G * OL, Ta);
+                    if (Ta <= 8 && L.wo_a.is_fp8() && !M.act_fp8) {
+                        k::ernie5_5_fp8_grouped_gemv(M.o2, H * D, GW, L.wo_a.fp8, L.wo_a.scale, M.z, G * OL, OL, G, OL,
+                                                     GW, Ta, cs);
+                    } else {
+                        for (int64_t g = 0; g < G; ++g)
+                            M.mv(L.wo_a.rows(g * OL, OL), M.o2 + g * GW, H * D, M.z + g * OL, G * OL, Ta);
+                    }
                     M.mv(L.gate, M.qr, d.q_lora, M.gt, G * OL, Ta);
                     k::ernie5_5_sigmoid_mul(M.z, M.gt, (int64_t) Ta * G * OL, cs);
                     M.mv(L.wo_b, M.z, G * OL, f_sub, N, Ta);
@@ -1356,8 +1528,8 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                     gpu::copy2d_async(M.qpe, (size_t) R * 4, M.q + d.nope, (size_t) QK * 4, (size_t) R * 4,
                                       (size_t) (Ta * H), cs);
                     if (Ta <= 8) {
-                        for (int64_t h = 0; h < H; ++h)
-                            M.mv(L.uk_t.rows(h * LR, LR), M.q + h * QK, H * QK, M.qlat + h * LR, H * LR, Ta);
+                        k::ernie5_5_bf16_batched_gemv(M.q, H * QK, QK, L.uk_t.bf16, M.qlat, H * LR, LR, H, LR, d.nope,
+                                                      Ta, cs);
                     } else {
                         // Batched transpose -> prefill::Gemm per head -> transpose back
                         gpu::copy2d_async(M.tr_a, (size_t) d.nope * 4, M.q, (size_t) QK * 4, (size_t) d.nope * 4,
@@ -1384,7 +1556,7 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                                               M.ik_rot, cs);
                     M.mv(L.idx_w, x_sub, N, M.iw, IH, Ta);
                     const float norm_sc = 1.0f / std::sqrt((float) (ID * IH));
-                    if (M.fp8_quant) {
+                    if (M.kv_mode == KvMode::fp8 || M.fp8_quant) {
                         k::hadamard_rows(M.iq, M.iq, (int64_t) Ta * IH, ID, 128, nullptr, cs);
                         k::hadamard_rows(M.ik_rot, M.ik_rot, Ta, ID, 128, nullptr, cs);
                     }
@@ -1402,19 +1574,51 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
 
                     M.sync_for_prof();
                     const auto tscan0 = Clock::now();
-                    // Score & top-2048 in IDX_SLICE sub-batches so M.scores stays <= 32 MiB at 262K
+                    // Score & top-2048 in IDX_SLICE sub-batches so M.scores stays <= 16 MiB at 262K.
+                    // Reuse shared prefill::Gemm::bf16 (XMX / tensor cores / WMMA) for exact FP8 & BF16 Q @ K^T
+                    // (finite E4M3 converts losslessly to BF16), falling back to glm5_idx_scores for F32 KV.
                     const int64_t sc_stride = dump ? cells : std::max<int64_t>(1, std::min<int64_t>(cells, p0 + Ta));
                     for (int s0 = 0; s0 < Ta; s0 += M.idx_t) {
                         const int ns = std::min(M.idx_t, Ta - s0);
                         const int32_t* st_sub = d_steps_sub + (int64_t) s0 * k::kStepCount;
-                        if (M.kv_mode == KvMode::fp8) {
-                            k::ernie5_5_idx_scores_fp8(L.idx_keys_fp8, M.iq_fp8 + (int64_t) s0 * IH * ID,
-                                                       M.iw_sc + (int64_t) s0 * IH, (int) IH, st_sub, ns, sc_stride,
-                                                       M.scores, cs);
-                        } else if (M.kv_mode == KvMode::bf16) {
-                            k::ernie5_5_idx_scores_bf16(L.idx_keys_bf16, M.iq_bf16 + (int64_t) s0 * IH * ID,
-                                                        M.iw + (int64_t) s0 * IH, (int) IH, st_sub, ns, sc_stride,
-                                                        M.scores, cs);
+                        const int64_t max_bid = std::max<int64_t>(0, p0 + s0 + ns - WINDOW);
+                        if (M.kv_mode == KvMode::fp8 || M.kv_mode == KvMode::bf16) {
+                            if (max_bid > 0) {
+                                const int64_t q_rows = (int64_t) ns * IH;
+                                const uint16_t* q_b = nullptr;
+                                const float* w_use = nullptr;
+                                if (M.kv_mode == KvMode::fp8) {
+                                    k::ernie5_5_e4m3_to_bf16(M.iq_fp8 + (int64_t) s0 * IH * ID, M.iq_bf16, q_rows * ID,
+                                                             cs);
+                                    q_b = M.iq_bf16;
+                                    w_use = M.iw_sc + (int64_t) s0 * IH;
+                                } else {
+                                    q_b = M.iq_bf16 + (int64_t) s0 * IH * ID;
+                                    w_use = M.iw + (int64_t) s0 * IH;
+                                }
+                                int64_t k_blk = std::min<int64_t>(std::min<int64_t>(M.x_pack_elems, 4ll << 20) / q_rows,
+                                                                  M.w_bf16_elems / ID);
+                                if (M.kv_mode == KvMode::fp8) {
+                                    const int64_t tr_cap = (int64_t) M.attn_t * d.mla_heads * d.kv_lora;
+                                    k_blk = std::min<int64_t>(k_blk, tr_cap);
+                                }
+                                k_blk = std::max<int64_t>(128, k_blk & ~127ll);
+                                for (int64_t k0 = 0; k0 < max_bid; k0 += k_blk) {
+                                    const int64_t nk = std::min<int64_t>(k_blk, max_bid - k0);
+                                    const uint16_t* k_b = nullptr;
+                                    const float* k_sc = nullptr;
+                                    if (M.kv_mode == KvMode::fp8) {
+                                        k::ernie5_5_idx_keys_dequant_fp8(L.idx_keys_fp8, k0, nk, M.w_bf16, M.tr_a, cs);
+                                        k_b = M.w_bf16;
+                                        k_sc = M.tr_a;
+                                    } else {
+                                        k_b = L.idx_keys_bf16 + k0 * ID;
+                                    }
+                                    M.gemm.bf16(q_b, k_b, M.x_pack, q_rows, nk, ID, nk);
+                                    k::ernie5_5_idx_reduce_relu(M.x_pack, w_use, k_sc, st_sub, ns, (int) IH, nk, k0,
+                                                                sc_stride, M.scores, cs);
+                                }
+                            }
                         } else {
                             k::glm5_idx_scores(L.idx_keys_f32, M.iq + (int64_t) s0 * IH * ID, M.iw + (int64_t) s0 * IH,
                                                (int) IH, st_sub, ns, sc_stride, M.scores, cs);
@@ -1453,8 +1657,7 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                                                  mla_sc, Ta, M.o, cs);
                     }
                     if (Ta <= 8) {
-                        for (int64_t h = 0; h < H; ++h)
-                            M.mv(L.uv.rows(h * VD, VD), M.o + h * LR, H * LR, M.o2 + h * VD, H * VD, Ta);
+                        k::ernie5_5_bf16_batched_gemv(M.o, H * LR, LR, L.uv.bf16, M.o2, H * VD, VD, H, VD, LR, Ta, cs);
                     } else {
                         k::ernie5_5_transpose_01(M.o, M.tr_a, Ta, H, LR, cs);
                         k::ernie5_5_f32_to_bf16(M.tr_a, M.x_bf16, (int64_t) Ta * H * LR, cs);
@@ -1503,30 +1706,33 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                 }
             } else {
                 const int64_t ml = l - 1, E = d.experts, LT = d.latent, IF = d.expert_ffn;
-                const auto td0 = Clock::now();
-                glu(L.f_gate, L.f_up, L.f_down, M.x, M.shared);
-                if (M.profile) {
-                    M.sync_for_prof();
-                    sp.dense_ms += ms_since(td0);
-                }
-
-                const auto tm0 = Clock::now();
-                M.mv(L.router, M.x, N, M.rlog, 2 * E, T);
-                k::ernie5_5_router(M.rlog, L.r_bias, L.r_scale, T, (int) E, (int) K, M.d_rid, M.rw, cs);
-                M.mv(L.fc1, M.x, N, M.lat, LT, T);
-
-                M.h_rid.resize((size_t) (T * K));
-                M.h_rw.resize((size_t) (T * K));
-                M.download(M.h_rid.data(), M.d_rid, M.h_rid.size() * 4);
-                M.download(M.h_rw.data(), M.rw, M.h_rw.size() * 4);
-
                 if (T == 1) {
-                    // ---- Fast Decode MoE: overlap VRAM-hit grouped MXFP4 compute with async copy_s H2D of misses
+                    // ---- Fast Decode MoE: launch router FIRST -> async copy of 80B route -> enqueue shared + fc1 on
+                    // `cs` -> host waits only on `ev_route` and launches parallel HostPool + copy_s H2D overlapped
+                    // with shared FFN, fc1, and VRAM-hit grouped MXFP4 compute!
+                    const auto tm0 = Clock::now();
+                    M.mv(L.router, M.x, N, M.rlog, 2 * E, 1);
+                    k::ernie5_5_router(M.rlog, L.r_bias, L.r_scale, 1, (int) E, (int) K, M.d_rid, M.rw, cs);
+                    if (!gpu::copy_async(M.h_route_id, M.d_rid, (size_t) K * 4, cs, "ernie5_5 rid") ||
+                        !gpu::copy_async(M.h_route_w, M.rw, (size_t) K * 4, cs, "ernie5_5 rw") ||
+                        !gpu::event_record(M.ev_route, cs))
+                        throw std::runtime_error(std::string("route copy: ") + gpu::last_error());
+
+                    glu(L.f_gate, L.f_up, L.f_down, M.x, M.shared);
+                    M.mv(L.fc1, M.x, N, M.lat, LT, 1);
                     const float* x_lat_in = M.lat;
-                    if (M.fp8_quant) {
+                    if (M.act_fp8) {
                         k::ernie5_5_fp8_act_quant_f32(M.lat, M.x_pack, 1, LT, cs);
                         x_lat_in = M.x_pack;
                     }
+                    if (!gpu::event_sync(M.ev_route))
+                        throw std::runtime_error(std::string("route sync: ") + gpu::last_error());
+
+                    M.h_rid.resize((size_t) K);
+                    M.h_rw.resize((size_t) K);
+                    std::memcpy(M.h_rid.data(), M.h_route_id, (size_t) K * 4);
+                    std::memcpy(M.h_rw.data(), M.h_route_w, (size_t) K * 4);
+
                     uint64_t hit_ptrs[16] = {}, miss_ptrs[16] = {};
                     float hit_w[16] = {}, miss_w[16] = {};
                     int32_t pinned_exps[16] = {};
@@ -1549,61 +1755,149 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                         }
                     }
 
-                    // Launch VRAM hits FIRST on compute stream `cs` so they overlap with DRAM/SSD + PCIe copy!
+                    // Launch VRAM hits immediately on `cs` so they overlap with parallel DRAM/SSD + PCIe copy!
                     if (n_hits > 0) {
                         k::ernie5_5_mxfp4_moe_decode(x_lat_in, hit_ptrs, hit_w, n_hits, IF, LT, M.ex_cb, M.ex_sb, 4.0f,
-                                                     25.0f, M.h_moe_dec, M.r, false, cs, M.fp8_quant);
+                                                     25.0f, M.h_moe_dec, M.r, false, cs, M.act_fp8);
                     }
 
-                    // Stream misses through Tier 2 DRAM / Tier 3 SSD -> promote into Tier 1 VRAM LRU (or d_ring)
                     if (n_misses > 0) {
                         const auto tio0 = Clock::now();
+                        bool miss_in_pc[16] = {};
                         for (int i = 0; i < n_misses; ++i) {
                             const int32_t key = (int32_t) (ml * E + miss_e[i]);
-                            if (!M.dram_tier.lookup_ptr(key)) prefetch_expert_ssd(L.experts[(size_t) miss_e[i]], *M.st);
+                            const auto& X = L.experts[(size_t) miss_e[i]];
+                            if (!M.dram_tier.lookup_ptr(key)) {
+                                if (!M.drop_os_cache && M.dram_tier.n_slots == 0 && expert_in_page_cache(X)) {
+                                    miss_in_pc[i] = true;
+                                } else {
+                                    prefetch_expert_ssd(X, *M.st);
+                                }
+                            }
                         }
+                        if (decode_h_ring_busy && !gpu::event_sync(M.ev_decode_miss))
+                            throw std::runtime_error("decode miss sync");
                         int batch_start = 0;
                         float batch_w[16] = {};
                         while (batch_start < n_misses) {
                             int batch_n = 0;
                             int ring_used = 0;
-                            for (int i = batch_start; i < n_misses; ++i) {
+                            uint8_t* dst_devs[Impl::RING] = {};
+                            int32_t b_exps[Impl::RING] = {};
+                            int32_t b_vs[Impl::RING] = {};
+                            bool b_pc[Impl::RING] = {};
+                            for (int i = batch_start; i < n_misses && batch_n < Impl::RING; ++i) {
                                 const int32_t e = miss_e[i];
-                                const int32_t key = (int32_t) (ml * E + e);
                                 int32_t vs = M.vram_tier.admit_lru(ml, e, pinned_exps, (int) K);
                                 uint8_t* dst_dev = nullptr;
                                 if (vs >= 0) {
                                     dst_dev = M.vram_tier.ptr(vs);
                                 } else {
-                                    if (ring_used >= Impl::RING) break;
-                                    dst_dev = M.d_ring[ring_used];
+                                    if (ring_used >= Impl::D_RING) break;
+                                    dst_dev = M.d_ring[ring_used++];
                                 }
-                                const int rslot = batch_n % Impl::RING;
-                                if (batch_n >= Impl::RING && !gpu::event_sync(M.ev_copy[rslot]))
-                                    throw std::runtime_error("event_sync");
-                                const uint8_t* src_pin = nullptr;
-                                if (M.dram_tier.pinned) {
-                                    src_pin = M.dram_tier.lookup_ptr(key);
-                                    if (src_pin) ++sp.dram_hits;
-                                }
-                                if (!src_pin) {
-                                    if (M.dram_tier.lookup_copy(key, M.h_ring[rslot])) {
-                                        ++sp.dram_hits;
-                                    } else {
-                                        copy_expert_ssd(L.experts[(size_t) e], M.h_ring[rslot], M.ex_cb, M.ex_sb, *M.st);
-                                        M.dram_tier.insert(key, M.h_ring[rslot]);
-                                        ++sp.ssd_misses;
-                                    }
-                                    src_pin = M.h_ring[rslot];
-                                }
-                                if (!gpu::copy_async(dst_dev, src_pin, M.ex_bytes, M.copy_s, "ernie5_5 expert") ||
-                                    !gpu::event_record(M.ev_copy[rslot], M.copy_s))
-                                    throw std::runtime_error(std::string("expert copy: ") + gpu::last_error());
+                                dst_devs[batch_n] = dst_dev;
+                                b_exps[batch_n] = e;
+                                b_vs[batch_n] = vs;
+                                b_pc[batch_n] = miss_in_pc[i];
                                 miss_ptrs[batch_n] = (uint64_t) reinterpret_cast<uintptr_t>(dst_dev);
                                 batch_w[batch_n] = miss_w[i];
                                 ++batch_n;
-                                if (vs < 0) ++ring_used;
                             }
+
+                            const uint8_t* src_pins[Impl::RING] = {};
+                            std::atomic<int> ready[Impl::RING];
+                            for (int i = 0; i < batch_n; ++i) ready[i].store(0, std::memory_order_relaxed);
+                            std::atomic<int> next_i{0};
+                            std::atomic<int64_t> loc_dram{0}, loc_ssd{0};
+                            std::mutex d_mu;
+                            std::condition_variable d_cv;
+                            std::exception_ptr d_err;
+
+                            auto fill_one = [&](int bi) {
+                                const int32_t e = b_exps[bi];
+                                const int32_t key = (int32_t) (ml * E + e);
+                                const uint8_t* sp_ptr = nullptr;
+                                if (M.dram_tier.pinned) {
+                                    sp_ptr = M.dram_tier.lookup_ptr(key);
+                                    if (sp_ptr) loc_dram.fetch_add(1, std::memory_order_relaxed);
+                                }
+                                if (!sp_ptr) {
+                                    if (M.dram_tier.lookup_copy(key, M.h_ring[bi])) {
+                                        loc_dram.fetch_add(1, std::memory_order_relaxed);
+                                    } else {
+                                        int32_t dslot = -1;
+                                        uint8_t* dptr = (b_vs[bi] < 0)
+                                                            ? M.dram_tier.reserve_slot(key, ml, true, dslot)
+                                                            : nullptr;
+                                        if (dptr) {
+                                            copy_expert_ssd(L.experts[(size_t) e], dptr, M.ex_cb, M.ex_sb, *M.st,
+                                                            M.drop_os_cache);
+                                            std::memcpy(M.h_ring[bi], dptr, M.ex_bytes);
+                                            M.dram_tier.commit_slot(dslot, key);
+                                        } else {
+                                            copy_expert_ssd(L.experts[(size_t) e], M.h_ring[bi], M.ex_cb, M.ex_sb,
+                                                            *M.st, M.drop_os_cache);
+                                        }
+                                        if (b_pc[bi]) loc_dram.fetch_add(1, std::memory_order_relaxed);
+                                        else loc_ssd.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                    sp_ptr = M.h_ring[bi];
+                                }
+                                src_pins[bi] = sp_ptr;
+                                ready[bi].store(1, std::memory_order_release);
+                                std::lock_guard<std::mutex> lk(d_mu);
+                                d_cv.notify_one();
+                            };
+
+                            const bool use_pool = batch_n >= 2;
+                            if (use_pool) {
+                                M.pool.launch([&] {
+                                    try {
+                                        for (;;) {
+                                            const int bi = next_i.fetch_add(1, std::memory_order_relaxed);
+                                            if (bi >= batch_n) break;
+                                            fill_one(bi);
+                                        }
+                                    } catch (...) {
+                                        std::lock_guard<std::mutex> lk(d_mu);
+                                        if (!d_err) d_err = std::current_exception();
+                                        d_cv.notify_all();
+                                    }
+                                });
+                            }
+                            struct PoolWait {
+                                HostPool& p;
+                                bool on;
+                                ~PoolWait() {
+                                    if (on) p.wait();
+                                }
+                            } pwait{M.pool, use_pool};
+
+                            for (int bi = 0; bi < batch_n; ++bi) {
+                                if (use_pool) {
+                                    if (ready[bi].load(std::memory_order_acquire) == 0) {
+                                        std::unique_lock<std::mutex> lk(d_mu);
+                                        d_cv.wait(lk, [&] {
+                                            return ready[bi].load(std::memory_order_acquire) != 0 || d_err != nullptr;
+                                        });
+                                        if (d_err) std::rethrow_exception(d_err);
+                                    }
+                                } else {
+                                    fill_one(bi);
+                                }
+                                if (!gpu::copy_async(dst_devs[bi], src_pins[bi], M.ex_bytes, M.copy_s,
+                                                     "ernie5_5 expert"))
+                                    throw std::runtime_error(std::string("expert copy: ") + gpu::last_error());
+                            }
+                            if (use_pool) {
+                                M.pool.wait();
+                                pwait.on = false;
+                                if (d_err) std::rethrow_exception(d_err);
+                            }
+                            sp.dram_hits += loc_dram.load(std::memory_order_relaxed);
+                            sp.ssd_misses += loc_ssd.load(std::memory_order_relaxed);
+
                             if (!gpu::event_record(M.ev_decode_miss, M.copy_s) ||
                                 !gpu::stream_wait_event(cs, M.ev_decode_miss))
                                 throw std::runtime_error(std::string("expert sync: ") + gpu::last_error());
@@ -1611,17 +1905,44 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                                 gpu::event_sync(M.ev_decode_miss);
                                 sp.moe_io_ms += ms_since(tio0);
                             }
-                            k::ernie5_5_mxfp4_moe_decode(x_lat_in, miss_ptrs, batch_w, batch_n, IF, LT, M.ex_cb, M.ex_sb,
-                                                         4.0f, 25.0f, M.h_moe_dec, M.r,
-                                                         (n_hits > 0 || batch_start > 0), cs, M.fp8_quant);
-                            if (ring_used > 0 && !gpu::stream_sync(cs))
-                                throw std::runtime_error("ring sync");
+                            k::ernie5_5_mxfp4_moe_decode(x_lat_in, miss_ptrs, batch_w, batch_n, IF, LT, M.ex_cb,
+                                                         M.ex_sb, 4.0f, 25.0f, M.h_moe_dec, M.r,
+                                                         (n_hits > 0 || batch_start > 0), cs, M.act_fp8);
+                            if (ring_used > 0 && !gpu::stream_sync(cs)) throw std::runtime_error("ring sync");
+                            if (batch_start + batch_n < n_misses && !gpu::event_sync(M.ev_decode_miss))
+                                throw std::runtime_error("decode miss sync");
                             batch_start += batch_n;
                         }
+                        decode_h_ring_busy = !M.profile;
+                    }
+
+                    M.rms(M.r, L.latent_norm, M.r, LT, 1);
+                    M.mv(L.fc2, M.r, LT, M.f, N, 1);
+                    k::add_inplace(M.f, M.shared, N, cs);
+                    if (M.profile) {
+                        M.sync_for_prof();
+                        sp.moe_ms += ms_since(tm0);
                     }
                 } else {
+                    const auto td0 = Clock::now();
+                    glu(L.f_gate, L.f_up, L.f_down, M.x, M.shared);
+                    if (M.profile) {
+                        M.sync_for_prof();
+                        sp.dense_ms += ms_since(td0);
+                    }
+
+                    const auto tm0 = Clock::now();
+                    M.mv(L.router, M.x, N, M.rlog, 2 * E, T);
+                    k::ernie5_5_router(M.rlog, L.r_bias, L.r_scale, T, (int) E, (int) K, M.d_rid, M.rw, cs);
+                    M.mv(L.fc1, M.x, N, M.lat, LT, T);
+
+                    M.h_rid.resize((size_t) (T * K));
+                    M.h_rw.resize((size_t) (T * K));
+                    M.download(M.h_rid.data(), M.d_rid, M.h_rid.size() * 4);
+                    M.download(M.h_rw.data(), M.rw, M.h_rw.size() * 4);
+
                     // ---- Fast Grouped Prefill MoE: VRAM hits first, then DRAM hits + shard-sorted SSD misses with
-                    // background prefetch thread + async copy_s double-buffering + shared prefill::Gemm!
+                    // persistent multi-threaded HostPool + async copy_s + shared prefill::Gemm!
                     gpu::memset_async(M.r, 0, (size_t) (T * LT) * 4, cs);
                     std::vector<int32_t> count((size_t) E + 1, 0);
                     for (int32_t e : M.h_rid) {
@@ -1660,7 +1981,10 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                             const int32_t key = (int32_t) (ml * E + e);
                             uint8_t* dp = M.dram_tier.lookup_ptr(key);
                             const auto& X = L.experts[(size_t) e];
-                            misses.push_back({e, p0, m, -1, dp != nullptr, dp, X.shard_index, X.file_offset});
+                            const bool in_ram =
+                                (dp != nullptr) ||
+                                (!M.drop_os_cache && M.dram_tier.n_slots == 0 && expert_in_page_cache(X));
+                            misses.push_back({e, p0, m, -1, in_ram, dp, X.shard_index, X.file_offset});
                         }
                     }
 
@@ -1678,8 +2002,7 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                         }
                     }
 
-                    // Order misses: DRAM hits first, then SSD misses sorted by (shard_index, file_offset) for
-                    // sequential NVMe streaming!
+                    // Order misses: DRAM hits first, then SSD misses sorted by (shard_index, file_offset)
                     std::sort(misses.begin(), misses.end(), [](const Active& a, const Active& b) {
                         if (a.in_dram != b.in_dram) return a.in_dram > b.in_dram;
                         if (!a.in_dram) {
@@ -1689,44 +2012,59 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                         return a.e < b.e;
                     });
 
-                    // Background host reader thread for misses (overlaps DRAM/SSD reads with VRAM hits + PCIe + compute)
+                    // Multi-threaded persistent HostPool fills RING=10 host slots ahead (SSD -> cached DRAM -> h_ring)
                     std::mutex pf_mu;
                     std::condition_variable pf_cv;
-                    size_t produced_h = 0, consumed_h = 0;
+                    std::atomic<size_t> next_claim{0};
+                    size_t consumed_h = 0;
+                    int64_t slot_ready[Impl::RING];
+                    for (int s = 0; s < Impl::RING; ++s) slot_ready[s] = -1;
                     bool abort_pf = false;
                     std::exception_ptr pf_err;
-                    int64_t local_dram_hits = 0, local_ssd_misses = 0;
-                    // Zero-copy pinned DRAM DMA is race-free only when DRAM holds all non-VRAM experts (no eviction)
+                    std::atomic<int64_t> local_dram_hits{0}, local_ssd_misses{0};
                     const bool zero_copy_dram =
                         M.dram_tier.pinned && (M.dram_tier.n_slots >= M.info.total_experts - M.info.vram_slots);
-                    std::thread pf_thread;
-                    const bool use_thread = misses.size() >= 2;
+                    const bool use_pool = misses.size() >= 2;
+
                     auto fill_host_slot = [&](size_t idx) {
                         const Active& it = misses[idx];
                         const int slot = (int) (idx % Impl::RING);
                         const int32_t key = (int32_t) (ml * E + it.e);
-                        // Keep NVMe queue depth warm by hinting SSD reads 4 misses ahead
-                        if (idx + 4 < misses.size() && !misses[idx + 4].in_dram)
-                            prefetch_expert_ssd(L.experts[(size_t) misses[idx + 4].e], *M.st);
+                        if (idx + 8 < misses.size() && !misses[idx + 8].in_dram)
+                            prefetch_expert_ssd(L.experts[(size_t) misses[idx + 8].e], *M.st);
                         if (it.in_dram && zero_copy_dram) {
-                            ++local_dram_hits;
+                            local_dram_hits.fetch_add(1, std::memory_order_relaxed);
                             return;
                         }
                         if (M.dram_tier.lookup_copy(key, M.h_ring[slot])) {
-                            ++local_dram_hits;
+                            local_dram_hits.fetch_add(1, std::memory_order_relaxed);
                         } else {
-                            copy_expert_ssd(L.experts[(size_t) it.e], M.h_ring[slot], M.ex_cb, M.ex_sb, *M.st);
-                            M.dram_tier.insert(key, M.h_ring[slot]);
-                            ++local_ssd_misses;
+                            int32_t dslot = -1;
+                            uint8_t* dptr = (it.vram_slot < 0)
+                                                ? M.dram_tier.reserve_slot(key, ml, false, dslot)
+                                                : nullptr;
+                            if (dptr) {
+                                copy_expert_ssd(L.experts[(size_t) it.e], dptr, M.ex_cb, M.ex_sb, *M.st,
+                                                M.drop_os_cache);
+                                std::memcpy(M.h_ring[slot], dptr, M.ex_bytes);
+                                M.dram_tier.commit_slot(dslot, key);
+                            } else {
+                                copy_expert_ssd(L.experts[(size_t) it.e], M.h_ring[slot], M.ex_cb, M.ex_sb, *M.st,
+                                                M.drop_os_cache);
+                            }
+                            if (it.in_dram) local_dram_hits.fetch_add(1, std::memory_order_relaxed);
+                            else local_ssd_misses.fetch_add(1, std::memory_order_relaxed);
                         }
                     };
-                    for (size_t kpf = 0; kpf < std::min<size_t>(4, misses.size()); ++kpf) {
+                    for (size_t kpf = 0; kpf < std::min<size_t>(8, misses.size()); ++kpf) {
                         if (!misses[kpf].in_dram) prefetch_expert_ssd(L.experts[(size_t) misses[kpf].e], *M.st);
                     }
-                    if (use_thread) {
-                        pf_thread = std::thread([&] {
+                    if (use_pool) {
+                        M.pool.launch([&] {
                             try {
-                                for (size_t idx = 0; idx < misses.size(); ++idx) {
+                                for (;;) {
+                                    const size_t idx = next_claim.fetch_add(1, std::memory_order_relaxed);
+                                    if (idx >= misses.size()) break;
                                     {
                                         std::unique_lock<std::mutex> lk(pf_mu);
                                         pf_cv.wait(lk, [&] { return abort_pf || (idx - consumed_h) < Impl::RING; });
@@ -1735,113 +2073,116 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                                     fill_host_slot(idx);
                                     {
                                         std::lock_guard<std::mutex> lk(pf_mu);
-                                        produced_h = idx + 1;
+                                        slot_ready[idx % Impl::RING] = (int64_t) idx;
                                     }
-                                    pf_cv.notify_one();
+                                    pf_cv.notify_all();
                                 }
                             } catch (...) {
                                 std::lock_guard<std::mutex> lk(pf_mu);
-                                pf_err = std::current_exception();
+                                if (!pf_err) pf_err = std::current_exception();
                                 abort_pf = true;
-                                pf_cv.notify_one();
+                                pf_cv.notify_all();
                             }
                         });
                     }
-                    struct ThreadJoin {
-                        std::thread& th;
+                    struct PoolGuard {
+                        HostPool& p;
                         std::mutex& mu;
                         std::condition_variable& cv;
                         bool& abort;
-                        ~ThreadJoin() {
-                            if (!th.joinable()) return;
+                        bool on;
+                        ~PoolGuard() {
+                            if (!on) return;
                             {
                                 std::lock_guard<std::mutex> lk(mu);
                                 abort = true;
                             }
                             cv.notify_all();
-                            th.join();
+                            p.wait();
                         }
-                    } joiner{pf_thread, pf_mu, pf_cv, abort_pf};
+                    } pguard{M.pool, pf_mu, pf_cv, abort_pf, use_pool};
 
-                    // 1) Compute all VRAM hits immediately while prefetcher fills h_ring[0..RING-1]
+                    // 1) Compute all VRAM hits immediately while HostPool fills h_ring[0..RING-1]
                     for (const Active& it : hits) {
                         M.compute_expert_prefill(M.vram_tier.ptr(it.vram_slot), M.d_rows + it.p0, M.d_tok_w + it.p0,
                                                  it.m);
                     }
 
                     // 2) Stream misses through copy_s -> d_ring (or empty VRAM slot) -> cs
-                    bool d_ring_busy[Impl::RING] = {};
+                    bool d_ring_busy[Impl::D_RING] = {};
                     bool copy_pending[Impl::RING] = {};
                     for (size_t idx = 0; idx < misses.size(); ++idx) {
                         const auto tw0 = Clock::now();
-                        if (use_thread) {
+                        const int hslot = (int) (idx % Impl::RING);
+                        const int dslot = (int) (idx % Impl::D_RING);
+                        if (use_pool) {
                             std::unique_lock<std::mutex> lk(pf_mu);
-                            pf_cv.wait(lk, [&] { return produced_h > idx || abort_pf; });
+                            pf_cv.wait(lk, [&] { return slot_ready[hslot] == (int64_t) idx || abort_pf; });
                             if (pf_err) std::rethrow_exception(pf_err);
                         } else {
                             fill_host_slot(idx);
                         }
                         const Active& it = misses[idx];
-                        const int slot = (int) (idx % Impl::RING);
-                        const uint8_t* src_pin = (it.in_dram && zero_copy_dram) ? it.dram_ptr : M.h_ring[slot];
-                        uint8_t* dst_dev = (it.vram_slot >= 0) ? M.vram_tier.ptr(it.vram_slot) : M.d_ring[slot];
-                        if (it.vram_slot < 0 && d_ring_busy[slot]) {
-                            if (!gpu::stream_wait_event(M.copy_s, M.ev_comp[slot]))
+                        const uint8_t* src_pin = (it.in_dram && zero_copy_dram) ? it.dram_ptr : M.h_ring[hslot];
+                        uint8_t* dst_dev = (it.vram_slot >= 0) ? M.vram_tier.ptr(it.vram_slot) : M.d_ring[dslot];
+                        if (it.vram_slot < 0 && d_ring_busy[dslot]) {
+                            if (!gpu::stream_wait_event(M.copy_s, M.ev_comp[dslot]))
                                 throw std::runtime_error(std::string("copy wait comp: ") + gpu::last_error());
                         }
                         if (!gpu::copy_async(dst_dev, src_pin, M.ex_bytes, M.copy_s, "ernie5_5 expert") ||
-                            !gpu::event_record(M.ev_copy[slot], M.copy_s))
+                            !gpu::event_record(M.ev_copy[hslot], M.copy_s))
                             throw std::runtime_error(std::string("expert copy: ") + gpu::last_error());
-                        copy_pending[slot] = true;
-                        if (!gpu::stream_wait_event(cs, M.ev_copy[slot]))
+                        copy_pending[hslot] = true;
+                        if (!gpu::stream_wait_event(cs, M.ev_copy[hslot]))
                             throw std::runtime_error(std::string("comp wait copy: ") + gpu::last_error());
                         if (M.profile) {
-                            gpu::event_sync(M.ev_copy[slot]);
+                            gpu::event_sync(M.ev_copy[hslot]);
                             sp.moe_io_ms += ms_since(tw0);
                         }
                         M.compute_expert_prefill(dst_dev, M.d_rows + it.p0, M.d_tok_w + it.p0, it.m);
                         if (it.vram_slot < 0) {
-                            if (!gpu::event_record(M.ev_comp[slot], cs))
+                            if (!gpu::event_record(M.ev_comp[dslot], cs))
                                 throw std::runtime_error("event_record comp");
-                            d_ring_busy[slot] = true;
+                            d_ring_busy[dslot] = true;
                         }
-                        // Recycle host ring slot from (RING - 2) steps ago so producer never stalls
-                        if (use_thread && idx + 1 >= (size_t) (Impl::RING - 1)) {
+                        // Recycle host ring slot from (RING - 2) steps ago so workers never stall
+                        if (use_pool && idx + 1 >= (size_t) (Impl::RING - 1)) {
                             const size_t done_idx = idx + 1 - (size_t) (Impl::RING - 1);
-                            const int done_slot = (int) (done_idx % Impl::RING);
-                            if (copy_pending[done_slot]) {
-                                if (!gpu::event_sync(M.ev_copy[done_slot])) throw std::runtime_error("event_sync");
-                                copy_pending[done_slot] = false;
+                            const int done_hslot = (int) (done_idx % Impl::RING);
+                            if (copy_pending[done_hslot]) {
+                                if (!gpu::event_sync(M.ev_copy[done_hslot])) throw std::runtime_error("event_sync");
+                                copy_pending[done_hslot] = false;
                             }
                             {
                                 std::lock_guard<std::mutex> lk(pf_mu);
                                 consumed_h = done_idx + 1;
                             }
-                            pf_cv.notify_one();
+                            pf_cv.notify_all();
                         }
                     }
                     for (int s = 0; s < Impl::RING; ++s) {
                         if (copy_pending[s] && !gpu::event_sync(M.ev_copy[s])) throw std::runtime_error("event_sync");
                     }
-                    if (pf_thread.joinable()) {
+                    if (use_pool) {
                         {
                             std::lock_guard<std::mutex> lk(pf_mu);
                             consumed_h = misses.size();
                         }
                         pf_cv.notify_all();
-                        pf_thread.join();
+                        M.pool.wait();
+                        pguard.on = false;
                         if (pf_err) std::rethrow_exception(pf_err);
                     }
-                    sp.dram_hits += local_dram_hits;
-                    sp.ssd_misses += local_ssd_misses;
-                }
+                    sp.dram_hits += local_dram_hits.load(std::memory_order_relaxed);
+                    sp.ssd_misses += local_ssd_misses.load(std::memory_order_relaxed);
 
-                M.rms(M.r, L.latent_norm, M.r, LT, T);
-                M.mv(L.fc2, M.r, LT, M.f, N, T);
-                k::add_inplace(M.f, M.shared, T * N, cs);
-                if (M.profile) {
-                    M.sync_for_prof();
-                    sp.moe_ms += ms_since(tm0);
+                    M.rms(M.r, L.latent_norm, M.r, LT, T);
+                    M.mv(L.fc2, M.r, LT, M.f, N, T);
+                    k::add_inplace(M.f, M.shared, T * N, cs);
+                    if (M.profile) {
+                        M.sync_for_prof();
+                        sp.moe_ms += ms_since(tm0);
+                    }
                 }
                 if (dump) {
                     append(opt_.dump + "/route" + std::to_string(l) + ".i32", M.h_rid.data(), M.h_rid.size() * 4);
@@ -1866,7 +2207,7 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
         if (want_logits) {
             const auto th2 = Clock::now();
             const float* last = M.hs + (int64_t) (T - 1) * HC * N;
-            k::f32_gemm_rows(last, HC * N, M.head_fn, M.hmix, HC, HC * N, HC, 1, cs);
+            k::f32_gemv_fp32_mmvf(last, M.head_fn, M.hmix, HC * N, HC, cs);
             k::ernie5_5_hc_head(last, M.hmix, M.head_scale, M.head_base, EPS, EPS, M.y, N, 1, cs);
             M.rms(M.y, M.out_norm, M.x, N, 1);
             k::bf16_gemv_fp32_mmvf(M.x, M.lm_head.bf16, M.logits, N, d.vocab, cs);
@@ -1876,6 +2217,8 @@ bool Model::forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_log
                 sp.dense_ms += ms_since(th2);
             }
         }
+        if (decode_h_ring_busy && !gpu::event_sync(M.ev_decode_miss))
+            throw std::runtime_error("decode miss sync");
         if (!gpu::stream_sync(cs)) throw std::runtime_error(std::string("the window: ") + gpu::last_error());
         sp.tokens += T;
         sp.total_ms += ms_since(t_step0);
