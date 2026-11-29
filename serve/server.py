@@ -81,7 +81,7 @@ from serve import places  # noqa: E402
 from serve import downgrades  # noqa: E402
 from serve import model_terms  # noqa: E402
 from serve import notices  # noqa: E402
-from serve import envvars, inkling_dialect, inkling_kind  # noqa: E402
+from serve import envvars, ernie5_5_kind, inkling_dialect, inkling_kind  # noqa: E402
 from serve import autotune  # noqa: E402
 from serve import search as search_api  # noqa: E402
 from serve import skills as skills_api  # noqa: E402
@@ -987,7 +987,7 @@ def stop_token_ids(tok) -> set[int]:
     special = getattr(tok, "special_ids", None) or {}
     ids = {int(v) for k, v in special.items()
            if k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id")}
-    for text in (IM_END, "<|endoftext|>", "<|return|>", "<|call|>"):
+    for text in (IM_END, "<|endoftext|>", "<|return|>", "<|call|>", *ernie5_5_kind.END_TEXTS):
         try:
             one = tok.encode(text, parse_special=True)
         except (KeyError, ValueError):
@@ -4119,6 +4119,8 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
             known = b"--tail-role-token" in f.read()
     except OSError:
         known = False
+    if ernie5_5_kind.is_ernie5_5(cfg):
+        return None
     if inkling_kind.is_inkling(cfg):
         role = tok.encode(inkling_dialect.TAIL_ROLE_TEXT, parse_special=True)
         if not known or len(role) != 1:
@@ -4214,6 +4216,8 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value)."""
+    if ernie5_5_kind.is_ernie5_5(cfg):                 # ERNIE 5.5 Flash Preview's engine takes its own options
+        return ernie5_5_kind.engine_args(cfg)
     if inkling_kind.is_inkling(cfg):                  # Inkling-2-Mini's engine takes its own options
         return inkling_kind.engine_args(cfg)
     args = list(cfg["args"])
@@ -6172,6 +6176,13 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if getattr(self.template, "ernie5_5", False):
+            segs = getattr(self.template, "segments")(messages, tools=tools, **kwargs)
+            e_prompt, e_plain = self.tok.segments_prompt(segs)
+            if self.prompts is not None:
+                return self.prompts.encode(e_prompt, e_plain, store)
+            return self.tok.encode(e_prompt, parse_special=True, plain=e_plain) if e_plain else \
+                self.tok.encode(e_prompt, parse_special=True)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs, forced=forced)
         plain: list[tuple[int, int]] | tuple[()] = ()
@@ -6756,6 +6767,8 @@ class Service:
                               deferred=deferred or self.undeclared_tool_calls == "call"))
         if getattr(self.template, "inkling", False):    # Inkling-2-Mini's channel tokens (serve/inkling_dialect.py)
             parser = inkling_kind.Reader(parser)
+        elif getattr(self.template, "ernie5_5", False):  # ERNIE 5.5's dialect (serve/ernie5_5_dialect.py)
+            parser = ernie5_5_kind.Reader(parser)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         # the loop guard (serve/loop_guard.py): every id goes through it before the parser; it holds back a short
@@ -13087,6 +13100,9 @@ MODEL_CARD_SAMPLING = {
     "inkling2_loop": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
     "inkling2": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
     "inkling2_loop_text": {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}},
+    # ERNIE 5.5 Flash Preview: generation_config.json (do_sample=true, temperature=1.0, top_p=0.95)
+    "ernie5_5_moe": {"thinking": {"temperature": 1.0, "top_p": 0.95},
+                     "instruct": {"temperature": 1.0, "top_p": 0.95}},
 }
 
 
@@ -13101,9 +13117,13 @@ def card_family(cfg: dict) -> str | None:
     Inkling-2-Mini ("inkling2_loop"); None for llm-jp (its card names no sampling), which stays greedy unless the
     request or the config's `sampling` block says otherwise.  By the model's name (setup's served_name, or its name
     before 2026-11-09), as the architecture alone does not tell Qwen3.6 from Ornith."""
+    if ernie5_5_kind.is_ernie5_5(cfg):
+        return ernie5_5_kind.ARCH
     if inkling_kind.is_inkling(cfg):
         return "inkling2_loop"
     name = str(cfg.get("model_name") or "qwen3.8-flash-next").lower()
+    if "ernie" in name:
+        return ernie5_5_kind.ARCH
     if "inkling" in name:
         return "inkling2_loop"
     if name.startswith(("qwen3.8", "swift")) or "gyro" in name:
@@ -13291,13 +13311,22 @@ def _main() -> int:
         ap.error(listen_problem(a.host, a.port, e))
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
+    elif ernie5_5_kind.is_ernie5_5(cfg):
+        nd = ernie5_5_kind.native_dir(cfg)
+        if nd is not None:
+            a.tokenizer = str(nd)
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "xestrata" and not (tpath / "vocab.json").exists():
+    has_vocab = (tpath / "vocab.json").exists()
+    has_hf = (tpath / "tokenizer.json").exists()
+    if a.engine == "xestrata" and not (has_vocab or has_hf):
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
+    if has_vocab:
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)
+    elif has_hf:
+        import strata_tokenizer as ST
+        tok = ST.Tokenizer.from_hf(tpath / "tokenizer.json")
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "xestrata":
         if not cfg:
@@ -13417,12 +13446,18 @@ def _main() -> int:
         vision_error = vision_fallback = None
     # the model's own chat template (exported with its tokenizer), else the original model's, which is under the Qwen
     # Community License and so in third_party/nonfree (XeStrata runs without that folder)
-    tpl = tpath / "chat_template.jinja"
-    if not tpl.exists():
-        tpl = ROOT / "third_party" / "nonfree" / "qwen3.8-flash-next" / "chat_template.jinja"
-    if not tpl.exists():
-        ap.error(f"no chat template: {tpath / 'chat_template.jinja'} is missing (prepare the model again with setup)")
-    svc = Service(engine, tok, ChatTemplate(tpl),
+    template: Any
+    if ernie5_5_kind.is_ernie5_5(cfg):
+        template = ernie5_5_kind.Ernie5_5Template()
+    else:
+        tpl = tpath / "chat_template.jinja"
+        if not tpl.exists():
+            tpl = ROOT / "third_party" / "nonfree" / "qwen3.8-flash-next" / "chat_template.jinja"
+        if not tpl.exists():
+            ap.error(f"no chat template: {tpath / 'chat_template.jinja'} is missing "
+                     "(prepare the model again with setup)")
+        template = ChatTemplate(tpl)
+    svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens
@@ -13432,7 +13467,7 @@ def _main() -> int:
     eargs = [str(x) for x in cfg.get("args", [])]
     if "--device" in eargs[:-1] and eargs[eargs.index("--device") + 1] == "cpu":   # setup's model without a GPU
         svc.text_only = "the model runs on the CPU, which reads text only (a GPU reads images)"
-    if (tpath / "vocab.json").exists():
+    if (tpath / "vocab.json").exists() or (tpath / "tokenizer.json").exists():
         svc.tokenizer_dir = str(tpath.resolve())
     svc.public_urls = True                             # #28: a request's image URL only from a public address
     if a.engine == "xestrata":                          # the model card's sampling when nothing else is said
