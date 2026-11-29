@@ -211,6 +211,16 @@ struct Bwd {
     }
 };
 
+// Known work-group size wrapper for AMD WMMA dQ/dK (P == 3 && DP): without reqd_work_group_size, gfx12 assumes up to
+// 1024 work-items and caps VGPRs at 192 (spilling 80 VGPRs / 184 B in dQ and 8 VGPRs / 36 B in dK); capping at the
+// actual <= 8 sub-groups (256 lanes, 47 KiB LDS per CU) unlocks 255 / 221 VGPRs with 0 spill and no occupancy loss.
+template<int D, int M, int NSG>
+struct BwdWmmaWg {
+    Bwd<3, D, M> base;
+    [[sycl::reqd_work_group_size(1, NSG * 32), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<2> it) const { base(it); }
+};
+
 template<int P, int D, int M>
 int nsg_most(const sycl::queue& q) {
     // as many sub-groups a work-group as the device takes, up to 32: they walk the same chunks, read once into the
@@ -220,10 +230,27 @@ int nsg_most(const sycl::queue& q) {
     using K = Bwd<P, D, M>;
     const sycl::device d = q.get_device();
     const size_t local = d.get_info<sycl::info::device::local_mem_size>();
-    const size_t wg = std::min(d.get_info<sycl::info::device::max_work_group_size>(), xe::kernel_work_group<K>(q));
-    int nsg = 32;
-    while (nsg > 1 && ((size_t) nsg * K::SG_BYTES > local || (size_t) nsg * K::SG > wg)) nsg /= 2;
-    return (size_t) nsg * K::SG_BYTES <= local && (size_t) nsg * K::SG <= wg ? nsg : 0;
+    if constexpr (P == 3 && K::DP) {
+        const size_t wg = d.get_info<sycl::info::device::max_work_group_size>();
+        int nsg = 8;
+        while (nsg > 1 && ((size_t) nsg * K::SG_BYTES > local || (size_t) nsg * K::SG > wg)) nsg /= 2;
+        return (size_t) nsg * K::SG_BYTES <= local && (size_t) nsg * K::SG <= wg ? nsg : 0;
+    } else {
+        const size_t wg = std::min(d.get_info<sycl::info::device::max_work_group_size>(), xe::kernel_work_group<K>(q));
+        int nsg = 32;
+        while (nsg > 1 && ((size_t) nsg * K::SG_BYTES > local || (size_t) nsg * K::SG > wg)) nsg /= 2;
+        return (size_t) nsg * K::SG_BYTES <= local && (size_t) nsg * K::SG <= wg ? nsg : 0;
+    }
+}
+
+template<int D, int M, int NSG>
+void launch_wmma_wg(sycl::queue& q, const FlashAttnBwdArgs& a, size_t groups) {
+    using K = Bwd<3, D, M>;
+    q.submit([&](sycl::handler& h) {
+        BwdWmmaWg<D, M, NSG> k{{a, sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NSG * K::SG_FLOATS), h),
+                                sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) NSG * K::TM * K::PLD), h)}};
+        h.parallel_for(sycl::nd_range<2>({(size_t) a.n_head, groups * NSG * 32}, {1, (size_t) NSG * 32}), k);
+    });
 }
 
 template<int P, int D, int M>
@@ -234,11 +261,18 @@ bool launch(sycl::queue& q, const FlashAttnBwdArgs& a) {
     if (nsg == 0) return false;
     const int64_t per = (int64_t) nsg * K::TM;
     const size_t groups = (size_t) ((a.rows + per - 1) / per);
-    q.submit([&](sycl::handler& h) {
-        K k{a, sycl::local_accessor<float, 1>(sycl::range<1>((size_t) nsg * K::SG_FLOATS), h),
-            sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) nsg * K::TM * K::PLD), h)};
-        h.parallel_for(sycl::nd_range<2>({(size_t) a.n_head, groups * nsg * K::SG}, {1, (size_t) nsg * K::SG}), k);
-    });
+    if constexpr (P == 3 && K::DP) {
+        if (nsg >= 8) launch_wmma_wg<D, M, 8>(q, a, groups);
+        else if (nsg >= 4) launch_wmma_wg<D, M, 4>(q, a, groups);
+        else if (nsg >= 2) launch_wmma_wg<D, M, 2>(q, a, groups);
+        else launch_wmma_wg<D, M, 1>(q, a, groups);
+    } else {
+        q.submit([&](sycl::handler& h) {
+            K k{a, sycl::local_accessor<float, 1>(sycl::range<1>((size_t) nsg * K::SG_FLOATS), h),
+                sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) nsg * K::TM * K::PLD), h)};
+            h.parallel_for(sycl::nd_range<2>({(size_t) a.n_head, groups * nsg * K::SG}, {1, (size_t) nsg * K::SG}), k);
+        });
+    }
     return true;
 }
 

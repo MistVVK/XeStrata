@@ -527,13 +527,17 @@ void prompt_attn_tune(const QsaShapes& s, int fmt, int64_t max_cells, void* stre
         // 8K and up to 64K cells (1 to 2 s on a B70); a cache shorter than the long point takes the short one's choice
         const int64_t a = std::min<int64_t>(max_cells, 8192), b = std::min<int64_t>(max_cells, 65536);
         if (!timed) {   // the maker's kernel, its scratch taken now for the plan (as prepare_buffers, nothing freed)
-            p.short_pick = p.long_pick = p.short_window = p.long_window = kPickMaker;
-            if (sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim) != SdpaMaker::none)
+            if (sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim) != SdpaMaker::none) {
+                p.short_pick = p.long_pick = p.short_window = p.long_window = kPickMaker;
                 for (const int64_t cells : {b, a}) {
                     const size_t n = maker_scratch(s, std::min<int64_t>(2048, cells / 2), cells);
                     if (scratch(queue, 1, n) != nullptr) break;
                 }
-            std::fprintf(stderr, "xestrata: prompt attention: the maker's kernel, untimed\n");
+                std::fprintf(stderr, "xestrata: prompt attention: the maker's kernel, untimed\n");
+            } else {
+                p.short_pick = p.long_pick = p.short_window = p.long_window = kPickMma;
+                std::fprintf(stderr, "xestrata: prompt attention: the matrix engines' kernel, untimed\n");
+            }
             return p;
         }
         prepare_buffers(queue, s, a, b, stream);

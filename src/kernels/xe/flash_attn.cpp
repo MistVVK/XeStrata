@@ -30,6 +30,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_tcq.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include "mma_gemm.hpp"
@@ -454,6 +455,18 @@ struct WmmaKernel {
             } else if constexpr (F == kFmtI8) {
                 k8 = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                 v8 = i8_row8<D>(p.v_q, p.v_scale, row, dd);
+            } else if constexpr (F == kFmtTcq) {
+                if (p.tc_ring != nullptr && c >= tcq::ring_coded(p.tc_ring, D, p.tc_ring_kv)) {
+                    const int kr = tcq::ring_row(0, (int) (c % kTcqRing), (int) g, p.tc_ring_kv),
+                              vr = kr + kTcqRing * p.tc_ring_kv;
+                    k8 = i8_row8<D>(tcq::ring_codes(p.tc_ring, 0, D), tcq::ring_scales(p.tc_ring, 0, D, p.tc_ring_kv),
+                                    kr, dd);
+                    v8 = i8_row8<D>(tcq::ring_codes(p.tc_ring, 0, D), tcq::ring_scales(p.tc_ring, 0, D, p.tc_ring_kv),
+                                    vr, dd);
+                } else {
+                    k8 = tcq_row8<D>(p.k_tc, p.tc_bits, row, dd);
+                    v8 = tcq_row8<D>(p.v_tc, p.tc_bits, row, dd);
+                }
             } else {
                 k8 = F == kFmtQ4 ? q4_row8<D>(p.k_q4, row, dd) : i8_row8<D>(p.k_q, p.k_scale, row, dd);
                 v8 = q4_row8<D>(p.v_q4, row, dd);
@@ -950,6 +963,12 @@ bool run_wmma(sycl::queue& q, const FlashAttnArgs& a, int nw) {
         case kFmtI8: launch_wmma<D, B, kFmtI8>(q, a, nw); return true;
         case kFmtQ4: launch_wmma<D, B, kFmtQ4>(q, a, nw); return true;
         case kFmtK8V4: launch_wmma<D, B, kFmtK8V4>(q, a, nw); return true;
+        case kFmtTcq:
+            if constexpr (B) {
+                launch_wmma<D, true, kFmtTcq>(q, a, nw);
+                return true;
+            }
+            return false;
         default: return false;
         }
     };

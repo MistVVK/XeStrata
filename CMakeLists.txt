@@ -1315,7 +1315,7 @@ if(STRATA_ENABLE_XE)
   # link.
   set(_strata_kitchen_archs "")
   foreach(arch IN LISTS _strata_hip_archs)
-    if(arch MATCHES "^gfx1[12][0-9][0-9]$")
+    if(arch MATCHES "^gfx1[12][0-9a-f][0-9a-f]$")
       list(APPEND _strata_kitchen_archs ${arch})
     endif()
   endforeach()

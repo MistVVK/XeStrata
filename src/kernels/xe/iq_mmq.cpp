@@ -173,6 +173,7 @@ bool timed_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, in
 }
 constexpr int kF16TopClass = 10, kF16FirstClass = 9;
 constexpr int kTallKey = 1 << 30;
+constexpr int kEpF16Key = 1 << 29;
 
 bool shape_reported(const sycl::device& d) {
     if (!xe::has_sub_group(d, (size_t) SG)) return false;
@@ -289,6 +290,15 @@ bool f16_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int6
                              "an expert (timed faster; XESTRATA_IQ_MMQ_F16=0 keeps the int8 one)\n",
                      ty, (long long) N, (long long) K, (long long) mean_rows);
     return pick;
+}
+bool f16_ep_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K) {
+    if (f16_env() >= 0) return f16_env() == 1;
+    if (rows_class(mean_rows, kF16TopClass) < kF16FirstClass) return false;
+    SgChoice& c = sg_choice(q);
+    const auto key = std::make_tuple(ty ^ kEpF16Key, rows_class(mean_rows, kF16TopClass), n == 1, N, K);
+    std::lock_guard<std::mutex> lock(c.mu);
+    const auto it = c.picks.find(key);
+    return it != c.picks.end() && it->second;
 }
 
 // Whether an expert group's int8 product on RDNA3's or RDNA4's WMMA takes the 128-row tile (a work-group of 16
@@ -537,18 +547,20 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
     if (intel_shape_of(q) != 0) {   // Intel's two forms (intel_sub_group_first)
         if (const char* env = strata::env_get("IQ_MMQ_SUB_GROUP"); env != nullptr && (env[0] == '0' || env[0] == '1'))
             return;
-    } else if (std::max(n, 1) == 1 || !xe::amd_wmma(q.get_device())) {   // f16_first, wmma_tall_first
+    } else if (!xe::amd_wmma(q.get_device())) {   // f16_first, wmma_tall_first (n == 1 times wmma_tall_first too)
         return;   // one form only
     }
     // the classes timed: Intel's forms 8 to 256 rows an expert; RDNA's tiles 128 to 1024 (wmma_tall_first) and the
-    // FP16 form 512 and 1024 (f16_first)
+    // FP16 form 512 and 1024 (f16_first, plus fused gate/up f16_ep_first)
     const bool intel = intel_shape_of(q) != 0;
     const int top = intel ? 8 : kF16TopClass;
     const int64_t kTop = (int64_t) 1 << top, kFirst = intel ? 8 : 128;
     n = std::max(n, 1);
-    // the buffers hold n experts of 256 rows: a class of more rows takes fewer experts (at least 2), so that the
-    // timing takes no more memory than Intel's (taken with the engine's caches already in place)
-    const int64_t cols = iq_mmq_type_dup(t) ? 2 * w_cols : w_cols, R = n * std::min<int64_t>(kTop, 256);
+    // the buffers hold n experts of 256 rows (or enough for at least 1 expert at kTop for n == 1, 2 experts for n > 1
+    // so every timed class up to kTop fits and caches)
+    const int64_t cols = iq_mmq_type_dup(t) ? 2 * w_cols : w_cols;
+    const int64_t R = intel ? n * std::min<int64_t>(kTop, 256)
+                            : std::max<int64_t>(n * std::min<int64_t>(kTop, 256), (int64_t) (n == 1 ? 1 : 2) * kTop);
     {
         SgChoice& c = sg_choice(q);
         std::lock_guard<std::mutex> lock(c.mu);
@@ -577,6 +589,57 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
                 if ((int64_t) nr * r <= R)
                     iq_mmq_grouped(q, t, w, eb, w_rows, cols, nr, xq, nr * r, bounds, r, ids, dst, w_rows, nullptr, 0,
                                    nr * r);
+            }
+            const char* fuse_env = strata::env_get("IQ_MMQ_FUSE");
+            const bool fuse_on = fuse_env == nullptr || fuse_env[0] != '0';
+            if (!intel && n > 1 && fuse_on && f16_env() < 0 && w_rows % 128 == 0 && t < kIqMmqFx &&
+                iq_mmq_f16_ok(q, t, w_rows, cols)) {
+                const int64_t ff = w_rows / 2;
+                auto* h = sycl::malloc_device<float>((size_t) (R * ff), q);
+                auto* hq = sycl::malloc_device<uint8_t>(iq_mmq_act_bytes(R, ff), q);
+                if (h != nullptr && hq != nullptr) {
+                    for (int64_t r = (int64_t) 1 << kF16FirstClass; r <= kTop; r *= 2) {
+                        const int nr = (int) std::max<int64_t>(2, std::min<int64_t>(n, R / r));
+                        const int64_t mr = (int64_t) nr * r;
+                        if (mr > R) continue;
+                        for (int e = 0; e <= nr; ++e) hb[(size_t) e] = (int32_t) (e * r);
+                        q.memcpy(bounds, hb.data(), (size_t) (nr + 1) * sizeof(int32_t)).wait();
+                        IqMmqSwiglu epi;
+                        epi.x8 = reinterpret_cast<int8_t*>(hq);
+                        epi.xs = reinterpret_cast<float*>(epi.x8 + mr * ff);
+                        epi.xu = epi.xs + mr * (ff / 32);
+                        epi.oc = ff;
+                        epi.ff = ff;
+                        epi.rep = 1;
+                        epi.sums = false;
+                        epi.interleaved = true;
+                        const auto f16_ep = [&]() -> sycl::event {
+                            iq_mmq_f16_grouped(q, t, w, eb, w_rows, cols, nr, xq, mr, bounds, r, ids, dst, w_rows,
+                                               nullptr, 0);
+                            q.parallel_for(sycl::range<1>((size_t) (mr * ff)), [=](sycl::id<1> i) {
+                                const size_t j = i[0];
+                                const float gt = dst[2 * j], up = dst[2 * j + 1];
+                                h[j] = gt / (1.0f + sycl::exp(-gt)) * up;
+                            });
+                            return iq_mmq_quantize(q, h, nullptr, hq, ff, ff, mr, false);
+                        };
+                        const auto i8_ep = [&]() -> sycl::event {
+                            iq_mmq_grouped_swiglu(q, t, w, eb, w_rows, cols, nr, xq, mr, bounds, r, ids, nullptr, 0, mr,
+                                                  epi);
+                            return {};
+                        };
+                        const bool pick = timed_first(q, t ^ kEpF16Key, r, nr, w_rows, cols, kF16TopClass, f16_ep,
+                                                      i8_ep);
+                        if (pick)
+                            std::fprintf(stderr,
+                                         "xestrata: the experts' fused gate/up products of type %d (%lld x %lld) take "
+                                         "the FP16 form at %lld rows an expert (timed faster; XESTRATA_IQ_MMQ_F16=0 "
+                                         "keeps the fused int8 one)\n",
+                                         t, (long long) w_rows, (long long) cols, (long long) r);
+                    }
+                }
+                if (h != nullptr) sycl::free(h, q);
+                if (hq != nullptr) sycl::free(hq, q);
             }
             q.wait_and_throw();
         } catch (const std::exception& e) {

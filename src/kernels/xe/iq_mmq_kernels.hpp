@@ -50,6 +50,7 @@ bool intel_sub_group_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int
 int f16_env();
 bool f16_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K,
                const std::function<sycl::event()>& f16, const std::function<sycl::event()>& i8);
+bool f16_ep_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K);
 bool wmma_tall_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K,
                      const std::function<sycl::event()>& tall, const std::function<sycl::event()>& mid);
 bool fx_split();
@@ -103,6 +104,7 @@ using iq_mmq_xe::intel_shape_of;
 using iq_mmq_xe::intel_sub_group_first;
 using iq_mmq_xe::f16_env;
 using iq_mmq_xe::f16_first;
+using iq_mmq_xe::f16_ep_first;
 using iq_mmq_xe::wmma_tall_first;
 using iq_mmq_xe::fx_split;
 
@@ -2038,24 +2040,27 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
 #undef STRATA_MMQ_ROWS_SG
 #undef STRATA_MMQ_LAUNCH_SG
 #undef STRATA_MMQ_ROWS_INTEL
-    // RDNA3 and RDNA4: an expert group's product in FP16 where it was timed faster for its class of rows (f16_first)
+    // RDNA3 and RDNA4: an expert group's product in FP16 where it was timed faster for its class of rows (f16_first);
+    // EP compares the full 3-step FP16 + SwiGLU + quantize path against the fused int8 kernel (f16_ep_first) instead
+    // of declining fusion whenever unfused FP16 alone edged out unfused int8.
     if (n > 1 && f16_env() != 0 && iq_mmq_f16_ok(q, TY, w_rows, w_cols)) {
-        const auto f16 = [&] {
-            return iq_mmq_f16_grouped(q, TY, w, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids,
-                                      dst, ld_dst, wtab, woff);
-        };
         const auto i8 = [&]() -> sycl::event {
             if (tail) STRATA_MMQ_ROWS(false, true, 0);
             STRATA_MMQ_ROWS(false, false, 0);
         };
-        if (f16_first(q, TY, mean_rows, n, w_rows, w_cols, f16, i8)) {
-            if constexpr (EP) {
+        if constexpr (EP) {
+            if (f16_ep_first(q, TY, mean_rows, n, w_rows, w_cols)) {
                 *declined = true;
                 return {};
             }
-            return f16();
+            return i8();
+        } else {
+            const auto f16 = [&] {
+                return iq_mmq_f16_grouped(q, TY, w, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows,
+                                          ids, dst, ld_dst, wtab, woff);
+            };
+            return f16_first(q, TY, mean_rows, n, w_rows, w_cols, f16, i8) ? f16() : i8();
         }
-        return i8();
     }
     if (tail) STRATA_MMQ_ROWS(false, true, 0);
     STRATA_MMQ_ROWS(false, false, 0);
