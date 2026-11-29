@@ -143,6 +143,113 @@ inline void ram_adapt_round(const float* usage, const int32_t* res, int64_t laye
     }
 }
 
+/// 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, shared by generate.cpp and PlainModel): installs landed
+/// promotions at window boundaries and stages the next ones on FileExpertSource's dedicated I/O thread, ranked by
+/// expected stall saved per byte.
+struct RamAdapt2State {
+    bool on = false;
+    float prompt_w = 0.25f;
+    float cached_w = 0.15f;
+    int per_layer = 2;
+    int skip_top = 2;
+    int64_t installed = 0;
+    std::vector<float> seed;
+
+    void init_from_env() {
+        const char* e = strata::env_get("RAM_ADAPT2");
+        on = e != nullptr && std::strtol(e, nullptr, 10) != 0;
+        if (const char* v = strata::env_get("RAM_ADAPT_PROMPT_W"))
+            prompt_w = (float) std::clamp(std::strtod(v, nullptr), 0.0, 4.0);
+        if (const char* v = strata::env_get("RAM_ADAPT_CACHED_W"))
+            cached_w = (float) std::clamp(std::strtod(v, nullptr), 0.0, 1.0);
+        if (const char* v = strata::env_get("RAM_ADAPT_PER_LAYER"))
+            per_layer = std::clamp((int) std::strtol(v, nullptr, 10), 1, 16);
+        if (const char* v = strata::env_get("RAM_ADAPT_SKIP_TOP"))
+            skip_top = std::clamp((int) std::strtol(v, nullptr, 10), 0, 16);
+    }
+
+    void reset_seed(int64_t layers, int64_t n_expert) {
+        if (on && prompt_w > 0.0f && layers > 0 && n_expert > 0)
+            seed.assign((size_t) (layers * n_expert), 0.0f);
+        else
+            seed.clear();
+    }
+
+    void note_prompt_routes(int64_t layer, const int32_t* ids, int64_t n, int64_t n_layers, int64_t n_expert,
+                            int64_t n_used) {
+        if (seed.empty() || layer < 0 || layer >= n_layers || n <= 0) return;
+        const float per = prompt_w * 20.0f * (float) n_used / (float) n;
+        float* sd = seed.data() + (size_t) layer * (size_t) n_expert;
+        for (int64_t i = 0; i < n; ++i)
+            if (ids[i] >= 0 && ids[i] < n_expert) sd[ids[i]] += per;
+    }
+};
+
+inline void ram_adapt2_round(RamAdapt2State& st, const float* usage, const int32_t* res, int64_t layers,
+                             int64_t n_expert, FileExpertSource& src, int max_stage) {
+    st.installed += src.ram_install(res, n_expert);
+    for (float& x : st.seed) x *= 0.95f;
+    struct Cand { float score; int32_t e; };
+    struct RamSwap2 { float gain; int32_t layer, in, out; };
+    std::vector<RamSwap2> swaps;
+    std::vector<Cand> ins, outs;
+    for (int64_t l = 0; l < layers; ++l) {
+        const float* u = usage + (size_t) l * (size_t) n_expert;
+        const float* sd = st.seed.empty() ? nullptr : st.seed.data() + (size_t) l * (size_t) n_expert;
+        const int32_t* r = res + (size_t) l * (size_t) n_expert;
+        ins.clear();
+        outs.clear();
+        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+            if (r[e] >= 0) continue;   // in VRAM
+            const float ue = u[e] + (sd != nullptr ? sd[e] : 0.0f);
+            if (src.has_resident(l, e)) outs.push_back({ue, e});
+            else if (ue >= 2.0f) ins.push_back({ue, e});
+        }
+        if (st.skip_top > 0 && !ins.empty()) {
+            std::vector<float> du;
+            du.reserve(ins.size());
+            for (const Cand& c : ins) du.push_back(u[c.e]);
+            const size_t k = std::min(du.size(), (size_t) st.skip_top);
+            std::nth_element(du.begin(), du.begin() + (std::ptrdiff_t) (k - 1), du.end(), std::greater<float>());
+            const float top = du[k - 1];
+            size_t dropped = 0;
+            ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const Cand& c) {
+                          if (dropped < k && u[c.e] >= top) { ++dropped; return true; }
+                          return false;
+                      }), ins.end());
+        }
+        if (ins.empty() || outs.empty()) continue;
+        const size_t P = (size_t) st.per_layer;
+        const size_t ni = std::min(ins.size(), 2 * P), no = std::min(outs.size(), P);
+        std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
+                          [](const Cand& a, const Cand& b) { return a.score > b.score; });
+        std::partial_sort(outs.begin(), outs.begin() + (std::ptrdiff_t) no, outs.end(),
+                          [](const Cand& a, const Cand& b) { return a.score < b.score; });
+        ins.resize(ni);
+        for (Cand& c : ins) {
+            if (src.ram_queued(l, c.e)) { c.score = -1.0f; continue; }
+            c.score *= src.tier_of(l, c.e) == 1 ? st.cached_w : 1.0f;
+        }
+        std::sort(ins.begin(), ins.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
+        const double bytes = (double) std::max<uint64_t>(1, src.blob_bytes(l));
+        size_t oi = 0;
+        for (size_t k = 0; k < ins.size() && oi < no; ++k) {
+            while (oi < no && src.ram_queued(l, outs[oi].e)) ++oi;
+            if (oi >= no) break;
+            const float gain = ins[k].score - outs[oi].score;
+            if (ins[k].score <= 0.0f || gain < 1.0f) break;
+            swaps.push_back({(float) (gain / bytes * 1048576.0), (int32_t) l, ins[k].e, outs[oi].e});
+            ++oi;
+        }
+    }
+    std::sort(swaps.begin(), swaps.end(), [](const RamSwap2& a, const RamSwap2& b) { return a.gain > b.gain; });
+    int staged_n = 0;
+    for (const RamSwap2& x : swaps) {
+        if (staged_n >= max_stage) break;
+        if (src.ram_stage(x.layer, x.in, x.out)) ++staged_n;
+    }
+}
+
 /// The plain engine's floor for the room no plan counts (core::vram_room): under STRATA_VRAM_LIMIT_MIB=4096 on
 /// the RX 9060 XT the peak stayed below the card with 128 MiB kept free - llm-jp Q4_K_M, Ornith Q4_K_M and
 /// GSQ-RCO 3bit, 2026-10-12 - where the 768 MiB of before left 700 MiB of the card unused.

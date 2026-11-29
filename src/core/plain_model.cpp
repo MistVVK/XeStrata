@@ -20,6 +20,7 @@
 // in every block and in the MTP layer: no experts, so none of the tiers, the CPU pool or the window protocol.
 #include "strata/core/context_fit.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/foresight_swap.hpp"
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
 #include "strata/core/mapped_pages.hpp"
@@ -142,6 +143,9 @@ PlainModel::~PlainModel() {
     }
     next_.clear();   // the later stages read the root's experts and pool
     const OnDevice on(dev_);
+    if (complement_ != nullptr && root_ == this) complement_->set_foresight_swap(nullptr);
+    disp_.fs = nullptr;
+    fs_swap_.reset();
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
     if (swap_cs_ != nullptr) strata::gpu::stream_sync(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
@@ -2780,6 +2784,13 @@ void PlainModel::finish_experts() {
         // --resident-budget-gib: at most that much, still within what the RAM allows
         const uint64_t budget = opt_.resident_gib > 0 ? (uint64_t) (opt_.resident_gib * 1073741824.0)
                                                       : FileExpertSource::kResidentWhatFits;
+#if defined(_WIN32)
+        if (!file->unbuffered()) {
+            std::string uwhy;
+            if (file->begin_startup_unbuffered(uwhy))
+                std::fprintf(stderr, "xestrata plain: RAM copy reads unbuffered (%s)\n", uwhy.c_str());
+        }
+#endif
         if (!file->pin_complement(n_slots_, held, slots, why, pin, others, lend_from_, headroom, budget, &order)) {
             std::fprintf(stderr, "xestrata plain: the experts outside the VRAM tier do not fit in RAM (%s): read in "
                                  "place\n", why.c_str());
@@ -2792,6 +2803,13 @@ void PlainModel::finish_experts() {
                          file->complement_pinned() ? ", pinned" : "");
             for (PlainModel* st : chain()) st->complement_ = file;
         }
+#if defined(_WIN32)
+        {
+            std::string ewhy;
+            if (!file->end_startup_unbuffered(ewhy))
+                std::fprintf(stderr, "xestrata plain: startup unbuffered end: %s\n", ewhy.c_str());
+        }
+#endif
     }
     // a later stage's GPU copies from the root's RAM copy as from its own pinned memory once it is registered there.
     // Where it cannot be (one maker's pinned host memory on another's GPU: the B70's on the RTX 4070), each copy is a
@@ -2819,6 +2837,22 @@ void PlainModel::finish_experts() {
         const OnDevice on(st->dev_);
         if ((st->complement_ != nullptr && st->complement_->complement_pinned()) || (in_ram_ && st != this))
             st->pinned_split();
+    }
+    ram_adapt2_.init_from_env();
+    if (!opt_.cpu && n_moe_ > 0 && opt_.batch_slots <= 0) {
+        std::vector<int> fs_devs;
+        std::vector<int> fs_card((size_t) n_moe_, 0);
+        const auto ch = chain();
+        for (size_t ci = 0; ci < ch.size(); ++ci) {
+            fs_devs.push_back(ch[ci]->dev_);
+            for (int64_t l : ch[ci]->moe_local_)
+                if (l >= 0 && l < n_moe_) fs_card[(size_t) l] = (int) ci;
+        }
+        fs_swap_.reset(foresight_swap_from_env(n_moe_, E, fs_card, fs_devs));
+        if (fs_swap_) {
+            for (PlainModel* st : ch) st->disp_.fs = fs_swap_.get();
+            if (complement_ != nullptr) complement_->set_foresight_swap(fs_swap_.get());
+        }
     }
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
@@ -5357,6 +5391,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     pool_ms_ += disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run - pool0;
     win_ms_ += win_ms;
     ++windows_;
+    if (root_->fs_swap_) root_->fs_swap_->completed.fetch_add(1, std::memory_order_release);
     progress_beat();   // the serve watchdog: a window (decode or prompt) is still moving
     progress_tick();   // plain's windows run as one graph launch: the tick counts windows, not their layers
     return defer || after_rows(T, pos, err);
@@ -5715,7 +5750,10 @@ void PlainModel::ram_adapt() {
     if (n <= 0 || complement_ == nullptr || !complement_->complement_ready() || disp_.usage.empty() ||
         !next_.empty() || root_ != this || !pending_.empty() || windows_ < 2)
         return;
-    ram_adapt_round(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
+    if (ram_adapt2_.on)
+        ram_adapt2_round(ram_adapt2_, disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
+    else
+        ram_adapt_round(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
 }
 
 // The decode's PCIe share, measured: whether the GPU reading a share of the missed experts over PCIe beats the CPU

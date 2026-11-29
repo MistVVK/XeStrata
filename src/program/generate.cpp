@@ -46,6 +46,7 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/foresight_swap.hpp"
 #include "strata/core/latent.hpp"
 #include "strata/core/latent_share.hpp"
 #include "strata/core/pinned.hpp"
@@ -5487,6 +5488,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(_WIN32)
+        if ((o.resident_cpu_experts || o.resident_gib != 0) && !src.unbuffered()) {
+            std::string why;
+            if (src.begin_startup_unbuffered(why))
+                std::fprintf(stderr, "xestrata generate: startup fills read unbuffered (%s)\n", why.c_str());
+        }
+#endif
         std::fprintf(stderr, "xestrata generate: experts via mmap (--mmap-experts: %s, through the OS file cache)\n",
                      src.gguf_mode() ? "the GGUF files in place" : "experts.bin");
         if (const char* v = strata::env_get("FETCH_THREADS")) {
@@ -7744,6 +7752,13 @@ int main(int argc, char** argv) {
                          (double) src.resident_bytes() / 1073741824.0, (long long) src.resident_count());
             mem_mark("the resident experts");
         }
+#if defined(_WIN32)
+        {
+            std::string ewhy;
+            if (!src.end_startup_unbuffered(ewhy))
+                std::fprintf(stderr, "xestrata generate: startup unbuffered end: %s\n", ewhy.c_str());
+        }
+#endif
     }
     // The experts the GPU does not hold read from the model files (--mmap-experts, no RAM copy): the window rule is
     // min-p unless --spec-window was given.  A round's time there swings with how many of its experts the SSD reads,
@@ -9079,6 +9094,28 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.plan = ver.plan_sink();
+        // 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, opt-in)
+        strata::core::RamAdapt2State ram_adapt2;
+        ram_adapt2.init_from_env();
+        // Foresight swap space (XESTRATA_FS_SLOTS > 0, opt-in; unset = null and unchanged)
+        std::unique_ptr<strata::core::ForesightSwap> fs_swap;
+        if (o.batch == 0 && !lat_tab.latent) {
+            std::vector<int> fs_devs{0};
+            for (const auto& st : stages) fs_devs.push_back(st->dev);
+            std::vector<int> fs_card((size_t) g.n_layers, 0);
+            for (size_t si = 0; si < stages.size(); ++si)
+                for (int64_t l = stages[si]->lb; l < stages[si]->le; ++l) fs_card[(size_t) l] = (int) si + 1;
+            fs_swap.reset(strata::core::foresight_swap_from_env(g.n_layers, g.n_expert, fs_card, fs_devs));
+            drive.d.fs = fs_swap.get();
+            if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
+            src.set_foresight_swap(fs_swap.get());
+        }
+        struct FsDetach {
+            strata::core::RouterLookahead* la;
+            strata::core::FileExpertSource* src;
+            ~FsDetach() { la->set_foresight(nullptr); src->set_foresight_swap(nullptr); }
+        } fs_detach{&lookahead, &src};
+        (void) fs_detach;
         drive.d.lat_xl = ver.latent_xl_mapped();
         drive.d.lat_xlseq = ver.latent_xlseq();
         drive.d.lat_act0 = ver.latent_act0_mapped();
@@ -13928,8 +13965,12 @@ int main(int argc, char** argv) {
                 if (ram_adapt_n > 0 && !first_window && !probe_running && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu &&
                     drive.d.remote_count == 0 && o.batch == 0) {
-                    strata::core::ram_adapt_round(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, src,
-                                                  ram_adapt_n);
+                    if (ram_adapt2.on)
+                        strata::core::ram_adapt2_round(ram_adapt2, drive.d.usage.data(), host_res.data(), g.n_layers,
+                                                       g.n_expert, src, ram_adapt_n);
+                    else
+                        strata::core::ram_adapt_round(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert,
+                                                      src, ram_adapt_n);
                 }
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
@@ -13974,6 +14015,8 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
+                if (fs_swap) fs_swap->completed.fetch_add(1, std::memory_order_release);
+                if (drive.d.lookahead != nullptr) drive.d.lookahead->next_window();
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
                 if (first_window) {
@@ -14507,8 +14550,10 @@ int main(int argc, char** argv) {
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
             if (src.ram_adapts() > 0)   // STRATA_RAM_ADAPT, cumulative
                 std::fprintf(stderr, "xestrata serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
-                                     "them out of a stage buffer (XESTRATA_RAM_ADAPT)\n", (long long) src.ram_adapts(),
-                             (long long) src.ram_staged());
+                                     "them out of a stage buffer (XESTRATA_RAM_ADAPT%s)\n", (long long) src.ram_adapts(),
+                             (long long) src.ram_staged(), ram_adapt2.on ? "2" : "");
+            if (fs_swap)
+                std::fprintf(stderr, "xestrata serve: %s\n", fs_swap->report().c_str());
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
                 std::fprintf(stderr, "xestrata serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
                                      "%.1f ms per round (start to flip, between windows)%s\n",
@@ -15127,6 +15172,28 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        // 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, opt-in)
+        strata::core::RamAdapt2State ram_adapt2;
+        ram_adapt2.init_from_env();
+        // Foresight swap space (XESTRATA_FS_SLOTS > 0, opt-in; unset = null and unchanged)
+        std::unique_ptr<strata::core::ForesightSwap> fs_swap;
+        if (o.batch == 0 && !lat_tab.latent) {
+            std::vector<int> fs_devs{0};
+            for (const auto& st : stages) fs_devs.push_back(st->dev);
+            std::vector<int> fs_card((size_t) g.n_layers, 0);
+            for (size_t si = 0; si < stages.size(); ++si)
+                for (int64_t l = stages[si]->lb; l < stages[si]->le; ++l) fs_card[(size_t) l] = (int) si + 1;
+            fs_swap.reset(strata::core::foresight_swap_from_env(g.n_layers, g.n_expert, fs_card, fs_devs));
+            drive.d.fs = fs_swap.get();
+            if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
+            src.set_foresight_swap(fs_swap.get());
+        }
+        struct FsDetach {
+            strata::core::RouterLookahead* la;
+            strata::core::FileExpertSource* src;
+            ~FsDetach() { la->set_foresight(nullptr); src->set_foresight_swap(nullptr); }
+        } fs_detach{&lookahead, &src};
+        (void) fs_detach;
         drive.d.lat_xl = ver.latent_xl_mapped();
         drive.d.lat_xlseq = ver.latent_xlseq();
         drive.d.lat_act0 = ver.latent_act0_mapped();
@@ -15441,6 +15508,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                 return 1;
             }
+            if (fs_swap) fs_swap->completed.fetch_add(1, std::memory_order_release);
+            if (drive.d.lookahead != nullptr) drive.d.lookahead->next_window();
+            (void) ram_adapt2;
             if (drive.d.failed) {
                 std::fprintf(stderr, "xestrata generate: the expert pool failed at layer %lld expert %lld: %s\n",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
