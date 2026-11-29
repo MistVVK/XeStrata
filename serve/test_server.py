@@ -2101,6 +2101,17 @@ class GpuChoice(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XESTRATA_ROUTE_TAIL_SKIP": "7"}, clear=True):
             self.assertEqual(child_env({"route_tail_skip_default": 0})["XESTRATA_ROUTE_TAIL_SKIP"], "7")
 
+    def test_cuda_cache_maxsize_default(self):
+        from serve.server import child_env
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(child_env({})["CUDA_CACHE_MAXSIZE"], "4294967296")
+            env = child_env({"env": {"CUDA_CACHE_MAXSIZE": "1073741824"}})
+            self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "1073741824")
+        with mock.patch.dict(os.environ, {"CUDA_CACHE_MAXSIZE": "536870912"}, clear=True):
+            self.assertEqual(child_env({})["CUDA_CACHE_MAXSIZE"], "536870912")
+            env = child_env({"env": {"CUDA_CACHE_MAXSIZE": "1073741824"}})
+            self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "1073741824")
+
     def test_env(self):
         from serve.server import child_env
         env = child_env({"gpu": 1})

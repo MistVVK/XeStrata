@@ -36,6 +36,9 @@ bool svm_broken_kernel(const char* release);
 /// tell: Linux, svm_broken_kernel's release, and an xe GPU (src/core/device.cpp).  The start log, the web app's
 /// notice and About, and xestrata --setup say it.
 std::string svm_workaround();
+/// Sets CUDA's PTX JIT cache limit (CUDA_CACHE_MAXSIZE) to 4 GiB unless already set, avoiding NVIDIA's 256 MiB
+/// default thrashing on newer CUDA architectures (src/core/device.cpp).
+void cuda_code_cache();
 /// Ends the process on SIGTERM and SIGINT after the GPUs' queues are drained (at most 5 s), on a thread of its own; called
 /// first in main, before any thread exists (src/core/device.cpp).
 void route_stop_signals();
