@@ -30,6 +30,8 @@ enum class TwindexFmt : int {
 /// Trivially copyable and constant across decode steps, so graph-capturable.
 struct TwindexRopeArgs {
     float inv_freq[kTwindexRotPairs] = {};
+    float inv_cyc_hi[kTwindexRotPairs] = {};  ///< inv_freq / (2*pi) high float32 part for fast exact range reduction
+    float inv_cyc_lo[kTwindexRotPairs] = {};  ///< inv_freq / (2*pi) low float32 residual
     float mscale = 1.0f;
     int32_t pos_base = 0;
     bool bf16_table = false;
@@ -65,8 +67,6 @@ struct TwindexScratch {
     int32_t* sel_ctrl = nullptr;     ///< [max_nq, 8] {thr, gt_count, eq_budget, gt_cur, eq_cur, n_cands, mode, pad}
     int32_t* cand_ids = nullptr;     ///< [max_nq, cand_m + 1]
     float* cand_scores = nullptr;    ///< [max_nq, cand_m + 1]
-    int32_t* win_blocks = nullptr;   ///< [max_nq, kTwindexMaxWin]
-    int32_t* win_count = nullptr;    ///< [max_nq]
     int64_t max_nq = 0;
     int64_t max_blocks = 0;
     int64_t cand_m = 0;
