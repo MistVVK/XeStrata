@@ -12,6 +12,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "attn_parts.hpp"
+#include "nv_mma.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_glm5
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/kernels/rows_cols.hpp"
@@ -498,9 +499,18 @@ void glm5_idx_pool(const float* cache, const float* ape, int kpool, const int32_
 namespace {
 namespace syclex = sycl::ext::oneapi::experimental;
 
+#if STRATA_NV_MMA
+inline void ldsm4_trans(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+#endif
+
 // Shared matrix-engine indexer scorer (GLM-5.3-Flash H=32 and GigaChat 4 H=64, D=128) for Intel Xe2 (P=0), NVIDIA
-// Tensor Cores (P=2) and AMD RDNA3/4 WMMA (P=3): WG=256 computes a 128 x 128 tile of Q . K^T with 2x4 register-blocked
-// matrix tiles per sub-group (BK=32, 20.5 KiB Q+K SLM) and fused ReLU + weighted head reduction before global store.
+// Tensor Cores (P=2; ldmatrix + mma.sync on sm_80+, joint_matrix fallback on sm_70/75) and AMD RDNA3/4 WMMA (P=3):
+// WG=256 computes a 128 x 128 tile of Q . K^T with 2x4 register-blocked matrix tiles per sub-group (BK=32, 22.5 KiB
+// total SLM -> 2 WGs/SM on 48 KiB SMs) and fused ReLU + weighted head reduction before global store.
 template <int P>
 struct IdxScoresMma {
     using Ops = typename xe::attn::Path<P>::Ops;
@@ -513,6 +523,7 @@ struct IdxScoresMma {
     static constexpr int WG = NSG * SG;           // 256 on Xe2/AMD/NV
     static constexpr int LD = BK + 8;             // 40 halves (16-byte aligned rows, bank-conflict-free)
     static_assert(TN == 16 && TK == 16 && WG == 256, "IdxScoresMma tile invariants");
+    static_assert(BM * LD * sizeof(sycl::half) >= NSG * TM * TN * sizeof(float), "s_q aliases s_c in epilogue");
 
     const float* pooled;
     const float* q;
@@ -527,7 +538,7 @@ struct IdxScoresMma {
     sycl::local_accessor<sycl::half, 1> s_q;
     sycl::local_accessor<sycl::half, 1> s_k;
     sycl::local_accessor<float, 1> s_acc;
-    sycl::local_accessor<float, 1> s_c;
+    sycl::local_accessor<float, 1> s_w;
 
     auto get(syclex::properties_tag) const {
         if constexpr (P == 0)
@@ -558,15 +569,128 @@ struct IdxScoresMma {
             }
             if (b0 > max_nbid || b0 >= reach) return;
 
+            auto* sq_raw = s_q.template get_multi_ptr<sycl::access::decorated::no>().get();
+            auto* sk_raw = s_k.template get_multi_ptr<sycl::access::decorated::no>().get();
+            constexpr int VEC = BM * (BK / 4);   // 128 * 8 = 1024 float4s -> 4 loads per work-item
+
+#if STRATA_NV_MMA
+            if constexpr (P == 2) {
+                float acc[RM_T][RN_T * 2][4] = {};
+                for (int k0 = 0; k0 < D; k0 += BK) {
+#pragma unroll
+                    for (int pass = 0; pass < VEC / WG; ++pass) {
+                        const int idx = lid + pass * WG;
+                        const int r = idx >> 3;
+                        const int k4 = idx & 7;
+                        auto* dst2 = reinterpret_cast<sycl::half2*>(sq_raw + (size_t) r * LD + (size_t) k4 * 4);
+                        if (r0 + r < total_rows) {
+                            const sycl::float4 v =
+                                *reinterpret_cast<const sycl::float4*>(q + (t0 * H + r0 + r) * D + k0 + k4 * 4);
+                            dst2[0] = sycl::half2(v.x(), v.y());
+                            dst2[1] = sycl::half2(v.z(), v.w());
+                        } else {
+                            dst2[0] = sycl::half2(0.0f, 0.0f);
+                            dst2[1] = sycl::half2(0.0f, 0.0f);
+                        }
+                        auto* kdst2 = reinterpret_cast<sycl::half2*>(sk_raw + (size_t) r * LD + (size_t) k4 * 4);
+                        if (b0 + r < reach) {
+                            const sycl::float4 v =
+                                *reinterpret_cast<const sycl::float4*>(pooled + (b0 + r) * D + k0 + k4 * 4);
+                            kdst2[0] = sycl::half2(v.x(), v.y());
+                            kdst2[1] = sycl::half2(v.z(), v.w());
+                        } else {
+                            kdst2[0] = sycl::half2(0.0f, 0.0f);
+                            kdst2[1] = sycl::half2(0.0f, 0.0f);
+                        }
+                    }
+                    sycl::group_barrier(grp);
+#pragma unroll
+                    for (int kk = 0; kk < BK; kk += 16) {
+                        uint32_t af[RM_T][4], bf[RN_T][4];
+#pragma unroll
+                        for (int m = 0; m < RM_T; ++m)
+                            xe::nv::ldsm4(af[m], xe::nv::smem_addr(
+                                                     sq_raw + (size_t) ((ms * RM_T + m) * 16 + (lane & 15)) * LD +
+                                                     (size_t) (kk + (lane >> 4) * 8)));
+#pragma unroll
+                        for (int n = 0; n < RN_T; ++n)
+                            xe::nv::ldsm4(bf[n],
+                                          xe::nv::smem_addr(
+                                              sk_raw +
+                                              (size_t) ((ns * RN_T + n) * 16 + (lane >> 4) * 8 + (lane & 7)) * LD +
+                                              (size_t) (kk + ((lane >> 3) & 1) * 8)));
+#pragma unroll
+                        for (int m = 0; m < RM_T; ++m)
+#pragma unroll
+                            for (int n = 0; n < RN_T; ++n) {
+                                xe::nv::mma_f16<false>(acc[m][2 * n], af[m], bf[n][0], bf[n][1]);
+                                xe::nv::mma_f16<false>(acc[m][2 * n + 1], af[m], bf[n][2], bf[n][3]);
+                            }
+                    }
+                    sycl::group_barrier(grp);
+                }
+                const int gid = lane >> 2, tig = lane & 3;
+                float w_lo[RM_T], w_hi[RM_T];
+#pragma unroll
+                for (int m = 0; m < RM_T; ++m) {
+                    const int64_t r_lo = r0 + (int64_t) ((ms * RM_T + m) * 16 + gid);
+                    const int64_t r_hi = r_lo + 8;
+                    w_lo[m] = r_lo < total_rows ? w[t0 * H + r_lo] : 0.0f;
+                    w_hi[m] = r_hi < total_rows ? w[t0 * H + r_hi] : 0.0f;
+                }
+#pragma unroll
+                for (int j = 0; j < RN_T * 2; ++j) {
+                    float ps0 = 0.0f, ps1 = 0.0f;
+#pragma unroll
+                    for (int m = 0; m < RM_T; ++m) {
+                        const float v0 = acc[m][j][0], v1 = acc[m][j][1], v2 = acc[m][j][2], v3 = acc[m][j][3];
+                        ps0 = sycl::fma(v0 > 0.0f ? v0 : 0.0f, w_lo[m], ps0);
+                        ps0 = sycl::fma(v2 > 0.0f ? v2 : 0.0f, w_hi[m], ps0);
+                        ps1 = sycl::fma(v1 > 0.0f ? v1 : 0.0f, w_lo[m], ps1);
+                        ps1 = sycl::fma(v3 > 0.0f ? v3 : 0.0f, w_hi[m], ps1);
+                    }
+                    ps0 += sycl::permute_group_by_xor(sg, ps0, 4);
+                    ps0 += sycl::permute_group_by_xor(sg, ps0, 8);
+                    ps0 += sycl::permute_group_by_xor(sg, ps0, 16);
+                    ps1 += sycl::permute_group_by_xor(sg, ps1, 4);
+                    ps1 += sycl::permute_group_by_xor(sg, ps1, 8);
+                    ps1 += sycl::permute_group_by_xor(sg, ps1, 16);
+                    if (gid == 0) {
+                        const int col = (ns * RN_T * 2 + j) * 8 + 2 * tig;
+                        s_acc[(size_t) ms * BN + (size_t) col] = ps0;
+                        s_acc[(size_t) ms * BN + (size_t) col + 1] = ps1;
+                    }
+                }
+                sycl::group_barrier(grp);
+                const int toks_in_wg = BM / H;
+                const int mg_per_tok = MG / toks_in_wg;
+                for (int idx = lid; idx < toks_in_wg * BN; idx += WG) {
+                    const int lt = idx >> 7;
+                    const int c = idx & 127;
+                    const int64_t tt = tok_lo + lt;
+                    const int64_t b = b0 + c;
+                    if (tt < n_tokens && b < reach) {
+                        const int64_t n_bid = steps[(t0 + tt) * kStepCount + kStepNBid];
+                        if (b < n_bid) {
+                            float tot = 0.0f;
+                            for (int s = 0; s < mg_per_tok; ++s)
+                                tot += s_acc[(size_t) (lt * mg_per_tok + s) * BN + (size_t) c];
+                            scores[(t0 + tt) * max_blocks + b] = tot;
+                        } else if (b == n_bid) {
+                            scores[(t0 + tt) * max_blocks + b] = 0.0f;
+                        }
+                    }
+                }
+                return;
+            }
+#endif
+
             typename Ops::C cf[RM_T][RN_T];
 #pragma unroll
             for (int m = 0; m < RM_T; ++m)
 #pragma unroll
                 for (int n = 0; n < RN_T; ++n) Ops::zero(sg, cf[m][n]);
 
-            auto* sq_raw = s_q.template get_multi_ptr<sycl::access::decorated::no>().get();
-            auto* sk_raw = s_k.template get_multi_ptr<sycl::access::decorated::no>().get();
-            constexpr int VEC = BM * (BK / 4);   // 128 * 8 = 1024 float4s -> 4 loads per work-item
             for (int k0 = 0; k0 < D; k0 += BK) {
 #pragma unroll
                 for (int pass = 0; pass < VEC / WG; ++pass) {
@@ -639,22 +763,24 @@ struct IdxScoresMma {
                 }
 #endif
             } else {
-                float wv[RM_T][TM];
-                for (int m = 0; m < RM_T; ++m)
-                    for (int i = 0; i < TM; ++i) {
-                        const int64_t rr = r0 + (int64_t) ((ms * RM_T + m) * TM + i);
-                        wv[m][i] = rr < total_rows ? w[t0 * H + rr] : 0.0f;
-                    }
+                if (lid < BM) {
+                    const int64_t rr = r0 + lid;
+                    s_w[lid] = rr < total_rows ? w[t0 * H + rr] : 0.0f;
+                }
+                sycl::group_barrier(grp);
+                auto sc_ptr = sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                       sycl::access::decorated::no>(reinterpret_cast<float*>(sq_raw));
                 const size_t c_base = (size_t) sg_id * (size_t) (TM * TN);
                 for (int n = 0; n < RN_T; ++n) {
                     float ps = 0.0f;
                     for (int m = 0; m < RM_T; ++m) {
-                        Ops::store(sg, cf[m][n], xe::attn::at(s_c, c_base), TN);
+                        Ops::store(sg, cf[m][n], sc_ptr + c_base, TN);
                         sycl::group_barrier(sg);
+                        const int r_base = (ms * RM_T + m) * TM;
                         if (lane < TN) {
                             for (int i = 0; i < TM; ++i) {
-                                const float v = s_c[c_base + (size_t) i * TN + (size_t) lane];
-                                ps = sycl::fma(v > 0.0f ? v : 0.0f, wv[m][i], ps);
+                                const float v = sc_ptr[c_base + (size_t) i * TN + (size_t) lane];
+                                ps = sycl::fma(v > 0.0f ? v : 0.0f, s_w[r_base + i], ps);
                             }
                         }
                         sycl::group_barrier(sg);
@@ -697,7 +823,7 @@ void launch_idx_scores_mma(sycl::queue& q_dev, const float* pooled, const float*
     const int64_t max_row_groups = std::max<int64_t>(1, (int64_t) std::numeric_limits<int32_t>::max() / row_wi);
     const int64_t toks_per_grp = K::BM / H;
     const int64_t slice = std::max<int64_t>(toks_per_grp, max_row_groups * toks_per_grp);
-    const size_t sc_elems = P == 3 ? 1 : (size_t) K::NSG * K::TM * K::TN;
+    const size_t sw_elems = P == 3 ? 1 : (size_t) K::BM;
     for (int64_t t0 = 0; t0 < n_tokens; t0 += slice) {
         const int64_t nt = std::min<int64_t>(slice, n_tokens - t0);
         const int64_t g_row = (nt * H + K::BM - 1) / K::BM;
@@ -715,7 +841,7 @@ void launch_idx_scores_mma(sycl::queue& q_dev, const float* pooled, const float*
                    sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) K::BM * K::LD), hd),
                    sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) K::BN * K::LD), hd),
                    sycl::local_accessor<float, 1>(sycl::range<1>((size_t) K::MG * K::BN), hd),
-                   sycl::local_accessor<float, 1>(sycl::range<1>(sc_elems), hd)};
+                   sycl::local_accessor<float, 1>(sycl::range<1>(sw_elems), hd)};
             hd.parallel_for(sycl::nd_range<2>({(size_t) g_row, (size_t) row_wi}, {1, (size_t) K::WG}), kern);
         });
         sync_if_needed(stream, event, "glm5_idx_scores (mma)");
@@ -1084,14 +1210,6 @@ struct MlaMmaKernel {
                 for (int d = lane8; d < ROPE; d += 8) s_kv[(size_t) r_row * LD + L + d] = sycl::half(qph[d] * inv_q);
             sycl::group_barrier(grp);
 
-            typename Ops::A q_frag[K_PER];
-            const int k_start = ks * (K_PER * TK);
-#pragma unroll
-            for (int kk = 0; kk < K_PER; ++kk)
-                Ops::load(sg, q_frag[kk], xe::attn::at(s_kv, (size_t) (mr * TM) * LD + (size_t) (k_start + kk * TK)),
-                          LD);
-            sycl::group_barrier(grp);
-
             const int32_t* sel = ids != nullptr ? ids + t * cap : nullptr;
             auto cell = [&](int64_t j) -> int64_t {
                 if (compact > 0) return t * compact + j;
@@ -1099,15 +1217,196 @@ struct MlaMmaKernel {
                 return j < chosen ? (int64_t) sel[j] : tail0 + (j - chosen);
             };
 
-            typename Ops::C o_acc[N_PER];
-#pragma unroll
-            for (int n = 0; n < N_PER; ++n) Ops::zero(sg, o_acc[n]);
             constexpr int Q4 = ROW / 8;
             auto* s_kv_raw = s_kv.template get_multi_ptr<sycl::access::decorated::no>().get();
             const size_t part_base = (size_t) sg_id * TM * PART_LD;
             const int c0 = lane8 * 2, c1 = c0 + 1;
             const int mr_r = r_row / TM, ri_r = r_row % TM;
             const float esc = s_state[96 + r_row];
+            const int k_start = ks * (K_PER * TK);
+
+#if STRATA_NV_MMA
+            if constexpr (P == 2) {
+                uint32_t q_ptx[K_PER][4];
+#pragma unroll
+                for (int kk = 0; kk < K_PER; ++kk)
+                    xe::nv::ldsm4(q_ptx[kk],
+                                  xe::nv::smem_addr(s_kv_raw + (size_t) (mr * 16 + (lane & 15)) * LD +
+                                                    (size_t) (k_start + kk * 16 + (lane >> 4) * 8)));
+                sycl::group_barrier(grp);
+
+                float o_ptx[N_PER * 2][4] = {};
+                const int gid = lane >> 2, tig = lane & 3;
+                auto* s_p_raw = s_p.template get_multi_ptr<sycl::access::decorated::no>().get();
+                for (int64_t j0 = j_begin; j0 < j_end; j0 += BK) {
+                    const int cnt = (int) sycl::min<int64_t>(BK, j_end - j0);
+                    for (int idx = lid; idx < BK * Q4; idx += WG) {
+                        const int k = idx / Q4, q4 = idx % Q4;
+                        auto* dst4 = reinterpret_cast<xe::attn::u32x4*>(s_kv_raw + (size_t) k * LD);
+                        if (k < cnt) {
+                            const auto* src4 = reinterpret_cast<const xe::attn::u32x4*>(latent + cell(j0 + k) * ROW);
+                            dst4[q4] = src4[q4];
+                        } else {
+                            dst4[q4] = xe::attn::u32x4{0u, 0u, 0u, 0u};
+                        }
+                    }
+                    sycl::group_barrier(grp);
+
+                    float qk0[4] = {}, qk1[4] = {}, qk2[4] = {}, qk3[4] = {};
+#pragma unroll
+                    for (int kk = 0; kk < K_PER; ++kk) {
+                        uint32_t bf0[4], bf1[4];
+                        const int k_col = k_start + kk * 16 + ((lane >> 3) & 1) * 8;
+                        const int k_row = (lane >> 4) * 8 + (lane & 7);
+                        xe::nv::ldsm4(bf0, xe::nv::smem_addr(s_kv_raw + (size_t) k_row * LD + (size_t) k_col));
+                        xe::nv::ldsm4(bf1, xe::nv::smem_addr(s_kv_raw + (size_t) (16 + k_row) * LD + (size_t) k_col));
+                        xe::nv::mma_f16<false>(qk0, q_ptx[kk], bf0[0], bf0[1]);
+                        xe::nv::mma_f16<false>(qk1, q_ptx[kk], bf0[2], bf0[3]);
+                        xe::nv::mma_f16<false>(qk2, q_ptx[kk], bf1[0], bf1[1]);
+                        xe::nv::mma_f16<false>(qk3, q_ptx[kk], bf1[2], bf1[3]);
+                    }
+
+                    s_part[part_base + (size_t) gid * PART_LD + 2 * tig] = qk0[0];
+                    s_part[part_base + (size_t) gid * PART_LD + 2 * tig + 1] = qk0[1];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 2 * tig] = qk0[2];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 2 * tig + 1] = qk0[3];
+                    s_part[part_base + (size_t) gid * PART_LD + 8 + 2 * tig] = qk1[0];
+                    s_part[part_base + (size_t) gid * PART_LD + 8 + 2 * tig + 1] = qk1[1];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 8 + 2 * tig] = qk1[2];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 8 + 2 * tig + 1] = qk1[3];
+                    sycl::group_barrier(grp);
+                    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                    for (int s = 0; s < KS; ++s) {
+                        const size_t off = (size_t) (mr_r * KS + s) * TM * PART_LD + (size_t) ri_r * PART_LD;
+                        s0 += s_part[off + c0];
+                        s1 += s_part[off + c1];
+                    }
+                    sycl::group_barrier(grp);
+                    s_part[part_base + (size_t) gid * PART_LD + 2 * tig] = qk2[0];
+                    s_part[part_base + (size_t) gid * PART_LD + 2 * tig + 1] = qk2[1];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 2 * tig] = qk2[2];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 2 * tig + 1] = qk2[3];
+                    s_part[part_base + (size_t) gid * PART_LD + 8 + 2 * tig] = qk3[0];
+                    s_part[part_base + (size_t) gid * PART_LD + 8 + 2 * tig + 1] = qk3[1];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 8 + 2 * tig] = qk3[2];
+                    s_part[part_base + (size_t) (gid + 8) * PART_LD + 8 + 2 * tig + 1] = qk3[3];
+                    sycl::group_barrier(grp);
+                    float s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+                    for (int s = 0; s < KS; ++s) {
+                        const size_t off = (size_t) (mr_r * KS + s) * TM * PART_LD + (size_t) ri_r * PART_LD;
+                        s2 += s_part[off + c0];
+                        s3 += s_part[off + c1];
+                    }
+
+                    s0 = c0 < cnt ? s0 * esc : -INFINITY;
+                    s1 = c1 < cnt ? s1 * esc : -INFINITY;
+                    s2 = (16 + c0) < cnt ? s2 * esc : -INFINITY;
+                    s3 = (16 + c1) < cnt ? s3 * esc : -INFINITY;
+                    float mb = sycl::fmax(sycl::fmax(s0, s1), sycl::fmax(s2, s3));
+                    for (int o = 4; o > 0; o >>= 1) mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, o));
+                    const float m_old = s_state[r_row];
+                    const float m_new = sycl::fmax(m_old, mb);
+                    const float alpha = (m_old > -INFINITY && m_new > -INFINITY) ? sycl::exp(m_old - m_new) : 0.0f;
+                    const float p0 = (c0 < cnt && m_new > -INFINITY) ? sycl::exp(s0 - m_new) : 0.0f;
+                    const float p1 = (c1 < cnt && m_new > -INFINITY) ? sycl::exp(s1 - m_new) : 0.0f;
+                    const float p2 = ((16 + c0) < cnt && m_new > -INFINITY) ? sycl::exp(s2 - m_new) : 0.0f;
+                    const float p3 = ((16 + c1) < cnt && m_new > -INFINITY) ? sycl::exp(s3 - m_new) : 0.0f;
+                    float lb = (p0 + p1) + (p2 + p3);
+                    for (int o = 4; o > 0; o >>= 1) lb += sycl::permute_group_by_xor(sg, lb, o);
+                    s_p[(size_t) r_row * PLD + c0] = sycl::half(p0);
+                    s_p[(size_t) r_row * PLD + c1] = sycl::half(p1);
+                    s_p[(size_t) r_row * PLD + 16 + c0] = sycl::half(p2);
+                    s_p[(size_t) r_row * PLD + 16 + c1] = sycl::half(p3);
+                    if (lane8 == 0) {
+                        s_state[r_row] = m_new;
+                        s_state[32 + r_row] = s_state[32 + r_row] * alpha + lb;
+                        s_state[64 + r_row] = alpha;
+                    }
+                    sycl::group_barrier(grp);
+
+                    if (j0 > j_begin) {
+                        const float a_lo = s_state[64 + mr * 16 + gid];
+                        const float a_hi = s_state[64 + mr * 16 + gid + 8];
+                        if (a_lo != 1.0f) {
+#pragma unroll
+                            for (int j = 0; j < N_PER * 2; ++j) {
+                                o_ptx[j][0] *= a_lo;
+                                o_ptx[j][1] *= a_lo;
+                            }
+                        }
+                        if (a_hi != 1.0f) {
+#pragma unroll
+                            for (int j = 0; j < N_PER * 2; ++j) {
+                                o_ptx[j][2] *= a_hi;
+                                o_ptx[j][3] *= a_hi;
+                            }
+                        }
+                    }
+
+                    uint32_t pf0[4], pf1[4];
+                    xe::nv::ldsm4(pf0,
+                                  xe::nv::smem_addr(s_p_raw + (size_t) (mr * 16 + (lane & 15)) * PLD + (lane >> 4) * 8));
+                    xe::nv::ldsm4(pf1, xe::nv::smem_addr(s_p_raw + (size_t) (mr * 16 + (lane & 15)) * PLD + 16 +
+                                                         (lane >> 4) * 8));
+                    const int col0 = ks * 128;
+#pragma unroll
+                    for (int n = 0; n < N_PER; ++n) {
+                        uint32_t vf0[4], vf1[4];
+                        const int vcol = col0 + n * 16 + (lane >> 4) * 8;
+                        ldsm4_trans(vf0, xe::nv::smem_addr(s_kv_raw + (size_t) (lane & 15) * LD + (size_t) vcol));
+                        ldsm4_trans(vf1, xe::nv::smem_addr(s_kv_raw + (size_t) (16 + (lane & 15)) * LD + (size_t) vcol));
+                        xe::nv::mma_f16<false>(o_ptx[2 * n], pf0, vf0[0], vf0[1]);
+                        xe::nv::mma_f16<false>(o_ptx[2 * n + 1], pf0, vf0[2], vf0[3]);
+                        xe::nv::mma_f16<false>(o_ptx[2 * n], pf1, vf1[0], vf1[1]);
+                        xe::nv::mma_f16<false>(o_ptx[2 * n + 1], pf1, vf1[2], vf1[3]);
+                    }
+                    sycl::group_barrier(grp);
+                }
+
+                const int col0 = ks * 128;
+                const int r_lo = mr * 16 + gid;
+                const int r_hi = r_lo + 8;
+                const float inv_lo = s_state[32 + r_lo] > 0.0f ? 1.0f / s_state[32 + r_lo] : 0.0f;
+                const float inv_hi = s_state[32 + r_hi] > 0.0f ? 1.0f / s_state[32 + r_hi] : 0.0f;
+#pragma unroll
+                for (int j = 0; j < N_PER * 2; ++j) {
+                    const int d = col0 + j * 8 + 2 * tig;
+                    if constexpr (SPLIT) {
+                        split_o[((t * H + h0 + r_lo) * n_splits + sp) * L + d] = o_ptx[j][0];
+                        split_o[((t * H + h0 + r_lo) * n_splits + sp) * L + d + 1] = o_ptx[j][1];
+                        split_o[((t * H + h0 + r_hi) * n_splits + sp) * L + d] = o_ptx[j][2];
+                        split_o[((t * H + h0 + r_hi) * n_splits + sp) * L + d + 1] = o_ptx[j][3];
+                    } else {
+                        out[(t * H + h0 + r_lo) * L + d] = o_ptx[j][0] * inv_lo;
+                        out[(t * H + h0 + r_lo) * L + d + 1] = o_ptx[j][1] * inv_lo;
+                        out[(t * H + h0 + r_hi) * L + d] = o_ptx[j][2] * inv_hi;
+                        out[(t * H + h0 + r_hi) * L + d + 1] = o_ptx[j][3] * inv_hi;
+                    }
+                }
+                if constexpr (SPLIT) {
+                    if (ks == 0 && lane < 16) {
+                        const int r = mr * 16 + lane;
+                        const int64_t idx = ((t * H + h0 + r) * n_splits + sp) * 2;
+                        split_ml[idx] = s_state[r];
+                        split_ml[idx + 1] = s_state[32 + r];
+                    }
+                }
+                return;
+            }
+#endif
+
+            typename Ops::A q_frag[K_PER];
+#pragma unroll
+            for (int kk = 0; kk < K_PER; ++kk)
+                Ops::load(sg, q_frag[kk], xe::attn::at(s_kv, (size_t) (mr * TM) * LD + (size_t) (k_start + kk * TK)),
+                          LD);
+            sycl::group_barrier(grp);
+
+            typename Ops::C o_acc[N_PER];
+#pragma unroll
+            for (int n = 0; n < N_PER; ++n) Ops::zero(sg, o_acc[n]);
 
             for (int64_t j0 = j_begin; j0 < j_end; j0 += BK) {
                 const int cnt = (int) sycl::min<int64_t>(BK, j_end - j0);
@@ -1453,8 +1752,10 @@ template <int ROPE>
 sycl::event dispatch_mla_attn(sycl::queue& q_dev, const float* q, const uint16_t* latent, const int32_t* ids,
                               int64_t cap, const int32_t* steps, int H, float scale, int64_t n_tokens, float* out,
                               int KP, int64_t compact, const float* q_pe) {
-    const int path = xe::attn::path(q_dev.get_device());
-    const bool use_mma = (path == 0 || path == 2 || path == 3) && (H % 32 == 0);
+    const sycl::device dev = q_dev.get_device();
+    const int path = xe::attn::path(dev);
+    const bool use_mma = (path == 0 || path == 2 || path == 3) && (H % 32 == 0) &&
+                         dev.get_info<sycl::info::device::local_mem_size>() >= 49152;
     const int64_t n_hg = use_mma ? (H / 32) : ((H + 7) / 8);
     int n_splits = 1;
     MlaSplitScratch scr;
