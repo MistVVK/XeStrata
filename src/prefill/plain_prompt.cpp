@@ -26,6 +26,7 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -604,8 +605,12 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         missed += count[(size_t) e] > 0 && res_[(size_t) (ml * E + e)] < 0;
     }
     const auto& f = lay.fmt[(size_t) ml];
-    const bool use_mmq = P.int8 && (f.tail_off != 0 || !P.f16 || P.int8_below == INT64_MAX || missed > 0 ||
-                                    T * K < P.int8_below * std::max<int64_t>(routed, 1));
+    // SiTU activations have a wider dynamic range than SwiGLU; when FP16 matrix engines are present, run them
+    // through dequant + FP16 GEMM (including tail-scaled NVFP4) instead of Q8_1 MMQ to preserve prefill accuracy.
+    const bool situ_fp16 = (f.act == k::kActSitu && P.f16 && f.gu_type != 42 && f.d_type != 42);
+    const bool use_mmq = !situ_fp16 && P.int8 &&
+                         (f.tail_off != 0 || !P.f16 || P.int8_below == INT64_MAX || missed > 0 ||
+                          T * K < P.int8_below * std::max<int64_t>(routed, 1));
     if (routes != nullptr) std::copy(P.h_ids, P.h_ids + T * K, routes);
     // the CPU's share of the missed experts (after Project Maya's CPU lane, as the windows split them): of
     // the f experts not in VRAM, pcie_split_m's count over PCIe from the times measured at load, the rest
@@ -642,9 +647,9 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         const char* v = strata::env_get("PREFILL_FUSED");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    const bool fuse_res = fused_on && !use_mmq && !k::cpu::native_mixed_gu(f) && f.up_off == (size_t) FF * f.gu_row &&
-                          k::has_form(k::MatrixForm::f16_from_blocks) && k::iq_gemm_grouped_ok(f.gu_type, 2 * FF, N) &&
-                          k::iq_gemm_grouped_ok(f.d_type, N, FF);
+    const bool fuse_res = fused_on && !use_mmq && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
+                          f.up_off == (size_t) FF * f.gu_row && k::has_form(k::MatrixForm::f16_from_blocks) &&
+                          k::iq_gemm_grouped_ok(f.gu_type, 2 * FF, N) && k::iq_gemm_grouped_ok(f.d_type, N, FF);
     auto fusable = [&](int64_t e) {
         return fuse_res && count[(size_t) e] <= k::kIqGemmTileRows && res_[(size_t) (ml * E + e)] >= 0;
     };
@@ -846,7 +851,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     // A layer the int8 products could take (their types) has its gate and up rows dequantized interleaved, with down's,
     // in one launch an expert (iq_dequant_expert_f16, Qwen3.8-Flash-Next's layout and launch; three launches an expert
     // before), the SwiGLU reading them so; else gate rows then up rows (the GGUF order)
-    const bool il = P.int8 && !k::cpu::native_mixed_gu(f) && N % 256 == 0;
+    const bool il = P.int8 && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) && N % 256 == 0;
     // the fusable experts, kIqGemmGroup a launch, from their cache slots
     std::vector<const void*> fgu, fd;
     for (size_t j0 = 0; !use_mmq && j0 < nf; j0 += (size_t) k::kIqGemmGroup) {
@@ -890,6 +895,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 if (!copied) { err = "plain prompt: an expert could not be read"; return false; }
                 blob = dst;
             }
+            if (f.tail_off != 0) P.h_wtab[g0 + (size_t) q] = blob;
             uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
             uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
             if (il) {
@@ -911,14 +917,32 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         // the launch for the group's own largest expert (Qwen3.8-Flash-Next's): the layer's largest padded every group
         int64_t maxr = 0;
         for (int q = 0; q < G; ++q) maxr = std::max<int64_t>(maxr, count[(size_t) experts[g0 + (size_t) q]]);
+        if (f.tail_off != 0 &&
+            !tables_up({{static_cast<void*>(P.wtab + g0), static_cast<const void*>(P.h_wtab + g0), 2 * (int64_t) G}},
+                       cs)) {
+            err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
+            return false;
+        }
         if (!prefill::Gemm::f16_groups(P.xs16, P.dq_gu, P.gu_elems, P.gu, hbnd, G, 2 * FF, N, cs))
             k::xmx_gemm_grouped(P.xs16, P.dq_gu, P.gu_elems, P.gu, dbnd, G, maxr, 2 * FF, N, cs);
         // h = silu(gate) * up (or SiTU), then FP16 for the down product
-        prefill::mmq::swiglu(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, il, cs, false, f.act, f.situ_beta,
-                             f.situ_linear_beta);
+        prefill::mmq::TailAt ta{};
+        if (f.tail_off != 0) {
+            prefill::mmq::Product dn{};
+            dn.type = f.d_type; dn.w_rows = N; dn.w_cols = FF; dn.wtab = P.wtab + g0; dn.woff = f.down_off;
+            ta = prefill::mmq::tails_of(dn, f.tail_off - f.down_off);
+            prefill::mmq::swiglu_tails(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, P.bounds + g0, G, ta, cs,
+                                       f.act, f.situ_beta, f.situ_linear_beta);
+        } else {
+            prefill::mmq::swiglu(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, il, cs, false, f.act, f.situ_beta,
+                                 f.situ_linear_beta);
+        }
         kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
         if (!prefill::Gemm::f16_groups(P.h16, P.dq_d, P.d_elems, P.dm, hbnd, G, N, FF, cs))
             k::xmx_gemm_grouped(P.h16, P.dq_d, P.d_elems, P.dm, dbnd, G, maxr, N, FF, cs);
+        if (f.tail_off != 0) {
+            prefill::mmq::scale_rows_tails(P.dm + r0 * N, N, N, r1 - r0, P.bounds + g0, G, ta, cs);
+        }
     }
     mark(2);
     // routing entry i's output into row i, then the weighted sum (and the gated shared expert)

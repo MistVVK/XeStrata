@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // src/kernels/xe/loop_ops.cpp - shared parameterized device-side kernels (Stage 3c: B1, B3, B4, B6, B7, B12, B14).
-// Uses explicit sycl::fma / sycl::native::exp because strata_kernels builds with -fno-fast-math -ffp-contract=off.
+// Uses explicit sycl::fma and 16-lane butterfly/SLM reductions (works cleanly on both 16- and 32-wide sub-groups)
+// because strata_kernels builds with -fno-fast-math -ffp-contract=off.
 #include "strata/kernels/loop_ops.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/expert_act.hpp"
@@ -11,6 +12,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cmath>
+#include <cstdint>
 #include <string>
 
 #if defined(__SYCL_DEVICE_ONLY__) && (defined(__NVPTX__) || defined(__AMDGCN__))
@@ -34,6 +36,30 @@ void finish(void* stream, const sycl::event& e, const char* what) {
     if (!stream) core::Runtime::get().wait(e, what);
 }
 
+inline float lane16_sum(const sycl::sub_group& sg, float v) {
+    v += sycl::permute_group_by_xor(sg, v, 8);
+    v += sycl::permute_group_by_xor(sg, v, 4);
+    v += sycl::permute_group_by_xor(sg, v, 2);
+    v += sycl::permute_group_by_xor(sg, v, 1);
+    return v;
+}
+
+template <int kWg, int kDim, class Sh>
+inline float wg_sum16(const sycl::nd_item<kDim>& it, float v, Sh& sh) {
+    static_assert(kWg == 128 || kWg == 256);
+    constexpr int n_sg = kWg / 16;
+    const auto sg = it.get_sub_group();
+    const int tid = (int) it.get_local_linear_id();
+    const int w = tid >> 4;
+    const int l = tid & 15;
+    v = lane16_sum(sg, v);
+    sycl::group_barrier(it.get_group());
+    if (l == 0) sh[w] = v;
+    sycl::group_barrier(it.get_group());
+    float r = (l < n_sg) ? (float) sh[l] : 0.0f;
+    return lane16_sum(sg, r);
+}
+
 }  // namespace
 
 void embed_norm_rows(const float* raw_emb, const float* norm_w, const uint8_t* is_img, const float* img_emb, float* out,
@@ -41,25 +67,26 @@ void embed_norm_rows(const float* raw_emb, const float* norm_w, const uint8_t* i
     if (M <= 0 || D <= 0) return;
     constexpr int kWg = 256;
     auto& q = queue_for(stream);
-    const auto ev = q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-        [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
-            const int m = (int) it.get_group(0);
-            const int tid = (int) it.get_local_id(0);
-            float* dst = out + (size_t) m * (size_t) D;
-            if (is_img != nullptr && is_img[m] != 0) {
-                const float* src = img_emb + (size_t) m * (size_t) D;
-                for (int d = tid; d < D; d += kWg) dst[d] = src[d];
-                return;
-            }
-            const float* src = raw_emb + (size_t) m * (size_t) D;
-            float ss = 0.0f;
-            for (int d = tid; d < D; d += kWg) ss = sycl::fma(src[d], src[d], ss);
-            const float tot = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
-            const float inv = sycl::rsqrt(tot / (float) D + eps);
-            sycl::group_barrier(it.get_group());
-            for (int d = tid; d < D; d += kWg) dst[d] = src[d] * inv * norm_w[d];
-        });
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0);
+                           const int tid = (int) it.get_local_id(0);
+                           float* dst = out + (size_t) m * (size_t) D;
+                           if (is_img != nullptr && is_img[m] != 0) {
+                               const float* src = img_emb + (size_t) m * (size_t) D;
+                               for (int d = tid; d < D; d += kWg) dst[d] = src[d];
+                               return;
+                           }
+                           const float* src = raw_emb + (size_t) m * (size_t) D;
+                           float ss = 0.0f;
+                           for (int d = tid; d < D; d += kWg) ss = sycl::fma(src[d], src[d], ss);
+                           const float tot = wg_sum16<kWg>(it, ss, sh);
+                           const float inv = sycl::rsqrt(tot / (float) D + eps);
+                           for (int d = tid; d < D; d += kWg) dst[d] = src[d] * inv * norm_w[d];
+                       });
+    });
     finish(stream, ev, "embed_norm_rows");
 }
 
@@ -74,6 +101,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
     const float inv_sqrt_d = 1.0f / std::sqrt((float) D);
     auto& q = queue_for(stream);
     const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
         sycl::local_accessor<float, 1> inv_s((size_t) S, h);
         sycl::local_accessor<float, 1> probs((size_t) n_queries * (size_t) S, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
@@ -88,7 +116,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                                      : (cur_buf + (size_t) m * (size_t) D);
                                float ss = 0.0f;
                                for (int d = tid; d < D; d += kWg) ss = sycl::fma(sp[d], sp[d], ss);
-                               const float tot = sycl::reduce_over_group(grp, ss, sycl::plus<float>());
+                               const float tot = wg_sum16<kWg>(it, ss, sh);
                                if (tid == 0) inv_s[s] = sycl::rsqrt(tot / (float) D + eps);
                            }
                            sycl::group_barrier(grp);
@@ -101,8 +129,7 @@ void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* qu
                                                          : (cur_buf + (size_t) m * (size_t) D);
                                    float dt = 0.0f;
                                    for (int d = tid; d < D; d += kWg) dt = sycl::fma(sp[d], qv[d], dt);
-                                   const float sc =
-                                       sycl::reduce_over_group(grp, dt, sycl::plus<float>()) * inv_s[s] * inv_sqrt_d;
+                                   const float sc = wg_sum16<kWg>(it, dt, sh) * inv_s[s] * inv_sqrt_d;
                                    if (tid == 0) probs[(size_t) qi * (size_t) S + (size_t) s] = sc;
                                }
                                sycl::group_barrier(grp);
@@ -145,41 +172,41 @@ void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_ou
     if (M <= 0 || D <= 0) return;
     constexpr int kWg = 256;
     auto& q = queue_for(stream);
-    const auto ev = q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
-        [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
-            const int m = (int) it.get_group(0);
-            const int tid = (int) it.get_local_id(0);
-            const float* cp = cur_buf + (size_t) m * (size_t) D;
-            const float* mp = msg_buf + (size_t) m * (size_t) D;
-            float ssc = 0.0f, ssm = 0.0f;
-            for (int d = tid; d < D; d += kWg) {
-                ssc = sycl::fma(cp[d], cp[d], ssc);
-                ssm = sycl::fma(mp[d], mp[d], ssm);
-            }
-            const float invc =
-                sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssc, sycl::plus<float>()) / (float) D + eps);
-            const float invm =
-                sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssm, sycl::plus<float>()) / (float) D + eps);
-            float* dst = cat_out + (size_t) m * (size_t) (2 * D);
-            for (int d = tid; d < D; d += kWg) {
-                dst[d] = cp[d] * invc;
-                dst[D + d] = mp[d] * invm;
-            }
-        });
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0);
+                           const int tid = (int) it.get_local_id(0);
+                           const float* cp = cur_buf + (size_t) m * (size_t) D;
+                           const float* mp = msg_buf + (size_t) m * (size_t) D;
+                           float ssc = 0.0f, ssm = 0.0f;
+                           for (int d = tid; d < D; d += kWg) {
+                               ssc = sycl::fma(cp[d], cp[d], ssc);
+                               ssm = sycl::fma(mp[d], mp[d], ssm);
+                           }
+                           const float invc = sycl::rsqrt(wg_sum16<kWg>(it, ssc, sh) / (float) D + eps);
+                           const float invm = sycl::rsqrt(wg_sum16<kWg>(it, ssm, sh) / (float) D + eps);
+                           float* dst = cat_out + (size_t) m * (size_t) (2 * D);
+                           for (int d = tid; d < D; d += kWg) {
+                               dst[d] = cp[d] * invc;
+                               dst[D + d] = mp[d] * invm;
+                           }
+                       });
+    });
     finish(stream, ev, "loop_ctrl_cat_rms");
 }
 
-void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const float* gate_buf, const float* w_gain,
-                          const float* w_forget, const float* norm_w, float* out_buf, int M, int D, int rank, float eps,
-                          bool do_norm, void* stream) {
-    if (M <= 0 || D <= 0) return;
-    if (rank <= 0 || rank > kMaxCtrlRank)
-        throw core::DeviceError("loop_ctrl_apply_norm: unsupported rank " + std::to_string(rank));
+namespace {
+
+template <bool Vec4>
+sycl::event launch_loop_ctrl_apply(sycl::queue& q, const float* cur_buf, const float* msg_buf, const float* gate_buf,
+                                   const float* w_gain, const float* w_forget, const float* norm_w, float* out_buf,
+                                   int M, int D, int rank, float eps, bool do_norm) {
     constexpr int kWg = 256;
-    auto& q = queue_for(stream);
-    const auto ev = q.submit([&](sycl::handler& h) {
+    return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> g_sh((size_t) rank, h);
+        sycl::local_accessor<float, 1> sh(16, h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
                        [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0);
@@ -194,9 +221,28 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
                                const float* wg = w_gain + (size_t) d * (size_t) rank;
                                const float* wf = w_forget + (size_t) d * (size_t) rank;
                                float sg = 0.0f, sf = 0.0f;
-                               for (int r = 0; r < rank; ++r) {
-                                   sg = sycl::fma(wg[r], g_sh[r], sg);
-                                   sf = sycl::fma(wf[r], g_sh[r], sf);
+                               if constexpr (Vec4) {
+                                   const int r4 = rank >> 2;
+                                   const auto* wg4 = reinterpret_cast<const sycl::vec<float, 4>*>(wg);
+                                   const auto* wf4 = reinterpret_cast<const sycl::vec<float, 4>*>(wf);
+                                   for (int i = 0; i < r4; ++i) {
+                                       const auto gv4 = wg4[i];
+                                       const auto fv4 = wf4[i];
+                                       const int r0 = i * 4;
+                                       sg = sycl::fma(gv4[0], g_sh[r0 + 0], sg);
+                                       sg = sycl::fma(gv4[1], g_sh[r0 + 1], sg);
+                                       sg = sycl::fma(gv4[2], g_sh[r0 + 2], sg);
+                                       sg = sycl::fma(gv4[3], g_sh[r0 + 3], sg);
+                                       sf = sycl::fma(fv4[0], g_sh[r0 + 0], sf);
+                                       sf = sycl::fma(fv4[1], g_sh[r0 + 1], sf);
+                                       sf = sycl::fma(fv4[2], g_sh[r0 + 2], sf);
+                                       sf = sycl::fma(fv4[3], g_sh[r0 + 3], sf);
+                                   }
+                               } else {
+                                   for (int r = 0; r < rank; ++r) {
+                                       sg = sycl::fma(wg[r], g_sh[r], sg);
+                                       sf = sycl::fma(wf[r], g_sh[r], sf);
+                                   }
                                }
                                const float v = (1.0f - sycl::tanh(sycl::clamp(sf, -15.0f, 15.0f))) * cp[d] +
                                                sycl::tanh(sycl::clamp(sg, -15.0f, 15.0f)) * mp[d];
@@ -204,13 +250,27 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
                                ss = sycl::fma(v, v, ss);
                            }
                            if (do_norm) {
-                               const float inv = sycl::rsqrt(
-                                   sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / (float) D + eps);
-                               sycl::group_barrier(it.get_group());
+                               const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
                                for (int d = tid; d < D; d += kWg) dst[d] = dst[d] * inv * norm_w[d];
                            }
                        });
     });
+}
+
+}  // namespace
+
+void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const float* gate_buf, const float* w_gain,
+                          const float* w_forget, const float* norm_w, float* out_buf, int M, int D, int rank, float eps,
+                          bool do_norm, void* stream) {
+    if (M <= 0 || D <= 0) return;
+    if (rank <= 0 || rank > kMaxCtrlRank)
+        throw core::DeviceError("loop_ctrl_apply_norm: unsupported rank " + std::to_string(rank));
+    auto& q = queue_for(stream);
+    const bool vec4 = (rank & 3) == 0 && (reinterpret_cast<uintptr_t>(w_gain) & 15u) == 0 &&
+                      (reinterpret_cast<uintptr_t>(w_forget) & 15u) == 0;
+    const auto ev = vec4
+        ? launch_loop_ctrl_apply<true>(q, cur_buf, msg_buf, gate_buf, w_gain, w_forget, norm_w, out_buf, M, D, rank, eps, do_norm)
+        : launch_loop_ctrl_apply<false>(q, cur_buf, msg_buf, gate_buf, w_gain, w_forget, norm_w, out_buf, M, D, rank, eps, do_norm);
     finish(stream, ev, "loop_ctrl_apply_norm");
 }
 
@@ -271,45 +331,59 @@ void qr_l2_clip_tau(float* q_buf, const float* q_scale, float* r_buf, const floa
     const bool use_tau = !is_swa && log_scale_floor > 0 && log_scale_alpha != 0.0f;
     const float inv_floor = use_tau ? (1.0f / (float) log_scale_floor) : 0.0f;
     const bool has_r = r_buf != nullptr && d_rel > 0;
+    const bool small_r = has_r && d_rel <= 16;
     auto& q = queue_for(stream);
-    const auto ev = q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head * kWg), sycl::range<2>(1, kWg)),
-        [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
-            const int m = (int) it.get_group(0), h = (int) it.get_group(1), tid = (int) it.get_local_id(1);
-            const auto grp = it.get_group();
-            const float tau = use_tau ? (1.0f + log_scale_alpha * sycl::log(sycl::fmax(1.0f, (float) (pos_buf[m] + 1) * inv_floor)))
-                                      : 1.0f;
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(8, h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head * kWg), sycl::range<2>(1, kWg)),
+                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0), h = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+                           const float tau = use_tau
+                                                 ? (1.0f + log_scale_alpha *
+                                                               sycl::log(sycl::fmax(1.0f, (float) (pos_buf[m] + 1) * inv_floor)))
+                                                 : 1.0f;
 
-            float* qp = q_buf + ((size_t) m * (size_t) n_head + (size_t) h) * (size_t) head_dim;
-            const float* qs = q_scale != nullptr ? (q_scale + (size_t) h * (size_t) head_dim) : nullptr;
-            float qss = 0.0f;
-            for (int d = tid; d < head_dim; d += kWg) {
-                const float v = qs != nullptr ? (qp[d] * qs[d]) : qp[d];
-                qss = sycl::fma(v, v, qss);
-            }
-            const float qtot = sycl::reduce_over_group(grp, qss, sycl::plus<float>());
-            const float qfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(qtot) + 1e-6f)) * tau;
-            for (int d = tid; d < head_dim; d += kWg) {
-                const float v = qs != nullptr ? (qp[d] * qs[d]) : qp[d];
-                qp[d] = v * qfac;
-            }
+                           float* qp = q_buf + ((size_t) m * (size_t) n_head + (size_t) h) * (size_t) head_dim;
+                           const float* qs = q_scale != nullptr ? (q_scale + (size_t) h * (size_t) head_dim) : nullptr;
+                           float qss = 0.0f;
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               const float v = qs != nullptr ? (qp[d] * qs[d]) : qp[d];
+                               qss = sycl::fma(v, v, qss);
+                           }
+                           const float qtot = wg_sum16<kWg>(it, qss, sh);
+                           const float qfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(qtot) + 1e-6f)) * tau;
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               const float v = qs != nullptr ? (qp[d] * qs[d]) : qp[d];
+                               qp[d] = v * qfac;
+                           }
 
-            if (has_r) {
-                float* rp = r_buf + ((size_t) m * (size_t) n_head + (size_t) h) * (size_t) d_rel;
-                const float* rs = r_scale != nullptr ? (r_scale + (size_t) h * (size_t) d_rel) : nullptr;
-                float rss = 0.0f;
-                for (int d = tid; d < d_rel; d += kWg) {
-                    const float v = rs != nullptr ? (rp[d] * rs[d]) : rp[d];
-                    rss = sycl::fma(v, v, rss);
-                }
-                const float rtot = sycl::reduce_over_group(grp, rss, sycl::plus<float>());
-                const float rfac = sycl::fmin(1.0f, rel_clip / (sycl::sqrt(rtot) + 1e-6f)) * tau;
-                for (int d = tid; d < d_rel; d += kWg) {
-                    const float v = rs != nullptr ? (rp[d] * rs[d]) : rp[d];
-                    rp[d] = v * rfac;
-                }
-            }
-        });
+                           if (small_r) {
+                               const int sgi = tid >> 4;
+                               const int lane = tid & 15;
+                               const bool rl = (sgi == 0) && (lane < d_rel);
+                               float* rp = r_buf + ((size_t) m * (size_t) n_head + (size_t) h) * (size_t) d_rel;
+                               const float* rs = r_scale != nullptr ? (r_scale + (size_t) h * (size_t) d_rel) : nullptr;
+                               const float rv = rl ? (rs != nullptr ? (rp[lane] * rs[lane]) : rp[lane]) : 0.0f;
+                               const float rtot = lane16_sum(it.get_sub_group(), rv * rv);
+                               const float rfac = sycl::fmin(1.0f, rel_clip / (sycl::sqrt(rtot) + 1e-6f)) * tau;
+                               if (rl) rp[lane] = rv * rfac;
+                           } else if (has_r) {
+                               float* rp = r_buf + ((size_t) m * (size_t) n_head + (size_t) h) * (size_t) d_rel;
+                               const float* rs = r_scale != nullptr ? (r_scale + (size_t) h * (size_t) d_rel) : nullptr;
+                               float rss = 0.0f;
+                               for (int d = tid; d < d_rel; d += kWg) {
+                                   const float v = rs != nullptr ? (rp[d] * rs[d]) : rp[d];
+                                   rss = sycl::fma(v, v, rss);
+                               }
+                               const float rtot = wg_sum16<kWg>(it, rss, sh);
+                               const float rfac = sycl::fmin(1.0f, rel_clip / (sycl::sqrt(rtot) + 1e-6f)) * tau;
+                               for (int d = tid; d < d_rel; d += kWg) {
+                                   const float v = rs != nullptr ? (rp[d] * rs[d]) : rp[d];
+                                   rp[d] = v * rfac;
+                               }
+                           }
+                       });
+    });
     finish(stream, ev, "qr_l2_clip_tau");
 }
 
@@ -323,34 +397,36 @@ void kv_clip_rms_store_f16(const float* k_in, const float* v_in, uint16_t* k_cac
     auto* kc = reinterpret_cast<sycl::half*>(k_cache);
     auto* vc = reinterpret_cast<sycl::half*>(v_cache);
     auto& q = queue_for(stream);
-    const auto ev = q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head_kv * kWg), sycl::range<2>(1, kWg)),
-        [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
-            const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
-            const auto grp = it.get_group();
-            const int slot = slot_ids[m], pos = pos_buf[m];
-            const int kpos = is_swa ? (pow2 ? (pos & swa_mask) : (pos % swa_win)) : pos;
-            const size_t in_base = ((size_t) m * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
-            const size_t dst_base =
-                (((size_t) slot * (size_t) kv_stride + (size_t) kpos) * (size_t) n_head_kv + (size_t) kh) *
-                (size_t) head_dim;
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(8, h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head_kv * kWg), sycl::range<2>(1, kWg)),
+                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+                           const int slot = slot_ids[m], pos = pos_buf[m];
+                           const int kpos = is_swa ? (pow2 ? (pos & swa_mask) : (pos % swa_win)) : pos;
+                           const size_t in_base = ((size_t) m * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
+                           const size_t dst_base =
+                               (((size_t) slot * (size_t) kv_stride + (size_t) kpos) * (size_t) n_head_kv +
+                                (size_t) kh) *
+                               (size_t) head_dim;
 
-            float kss = 0.0f, vss = 0.0f;
-            for (int d = tid; d < head_dim; d += kWg) {
-                const float kv = k_in[in_base + d];
-                const float vv = v_in[in_base + d];
-                kss = sycl::fma(kv, kv, kss);
-                vss = sycl::fma(vv, vv, vss);
-            }
-            const float ktot = sycl::reduce_over_group(grp, kss, sycl::plus<float>());
-            const float vtot = sycl::reduce_over_group(grp, vss, sycl::plus<float>());
-            const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
-            const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
-            for (int d = tid; d < head_dim; d += kWg) {
-                kc[dst_base + d] = (sycl::half) (k_in[in_base + d] * kfac);
-                vc[dst_base + d] = (sycl::half) (v_in[in_base + d] * vfac);
-            }
-        });
+                           float kss = 0.0f, vss = 0.0f;
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               const float kv = k_in[in_base + d];
+                               const float vv = v_in[in_base + d];
+                               kss = sycl::fma(kv, kv, kss);
+                               vss = sycl::fma(vv, vv, vss);
+                           }
+                           const float ktot = wg_sum16<kWg>(it, kss, sh);
+                           const float vtot = wg_sum16<kWg>(it, vss, sh);
+                           const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
+                           const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               kc[dst_base + d] = (sycl::half) (k_in[in_base + d] * kfac);
+                               vc[dst_base + d] = (sycl::half) (v_in[in_base + d] * vfac);
+                           }
+                       });
+    });
     finish(stream, ev, "kv_clip_rms_store_f16");
 }
 

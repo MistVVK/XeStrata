@@ -61,12 +61,28 @@ void strata_moe_plan(const int32_t* topk_idx, int P, int n_experts, int32_t* uex
 void strata_moe_gu_situ(const StrataExpertDev* ex_layer, const float* x_in, const int32_t* uexp, const int32_t* uoff,
                         const int32_t* ucnt, const int32_t* pair_list, const int32_t* n_uniq_dev, int max_uniq,
                         int hidden, int inter, int top_k, float situ_beta, float situ_linear_beta, float* h_act,
-                        void* stream);
+                        void* stream, bool single_tok = false);
 
 /// Parameterized down projection (`SF4`, `MX8`, paired 2-row `S2_K..S8_K`) scaled by `topk_w` into `y_pairs[P][hidden]`.
 void strata_moe_down(const StrataExpertDev* ex_layer, const float* topk_w, const int32_t* uexp, const int32_t* uoff,
                      const int32_t* ucnt, const int32_t* pair_list, const int32_t* n_uniq_dev, int max_uniq,
-                     int hidden, int inter, const float* h_act, float* y_pairs, void* stream);
+                     int hidden, int inter, const float* h_act, float* y_pairs, void* stream, bool single_tok = false);
+
+/// FP32-activation Q8_0 (`type 8` and `kNativeQ8Rows`) decode linear (`M < 16`) for exact parity without Q8_1
+/// activation quantization.
+void gguf_linear_q8_0_f32(int32_t w_type, const void* W_blocks, int N, int K, const float* X, float* Y, int M,
+                          void* stream);
+
+/// FP32-activation grouped GGUF MoE gate/up + SiTU (`NVFP4` type 40 and `Q8_0` type 8) directly on `ExpertCache` blobs.
+void gguf_moe_gu_situ_f32(int32_t gu_type, int32_t up_type, uint64_t up_off, uint64_t tail_off,
+                          const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                          const int32_t* ent_tok, int max_groups, int hidden, int inter, float situ_beta,
+                          float situ_linear_beta, const float* x_in, float* h_act, bool single_tok, void* stream);
+
+/// FP32-activation grouped GGUF MoE down projection (`NVFP4` type 40 and `Q8_0` type 8) into `exp_parts`.
+void gguf_moe_down_f32(int32_t d_type, uint64_t down_off, uint64_t tail_off, const unsigned long long* grp_ptr,
+                       const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, int max_groups,
+                       int hidden, int inter, const float* h_act, float* exp_parts, bool single_tok, void* stream);
 
 /// Weighted-pair reduction across `top_k` routed experts: `moe_out[m][d] = sum_k y_pairs[(m * top_k + k) * hidden + d]`.
 void strata_moe_reduce(const float* y_pairs, float* moe_out, int M, int hidden, int top_k, void* stream);
@@ -76,7 +92,15 @@ void strata_moe_reduce(const float* y_pairs, float* moe_out, int M, int hidden, 
 void strata_dequant_expert_gu_f16(StrataExpertDev ed, int hidden, int inter, uint16_t* dst_f16, void* stream);
 void strata_dequant_expert_dn_f16(StrataExpertDev ed, int hidden, int inter, uint16_t* dst_f16, void* stream);
 
-/// Prefill expert helpers: gather FP32 tokens to FP16, apply SiTU (+ `1/sq` for S_K down) -> FP16, scatter * router w.
+/// Single-expert vectorized FP16 dequantization for GGUF NVFP4 (40) / Q8_0 (8) `ExpertCache` blobs (writes
+/// interleaved `[2 * inter, hidden]` gate/up with per-projection tail scales folded in, or `[hidden, inter]` down).
+void gguf_dequant_expert_gu_f16(int32_t gu_type, int32_t up_type, const uint8_t* blob, uint64_t up_off,
+                                uint64_t tail_off, int hidden, int inter, uint16_t* dst_u16, void* stream);
+void gguf_dequant_expert_dn_f16(int32_t d_type, const uint8_t* blob, uint64_t down_off, uint64_t tail_off, int hidden,
+                                int inter, uint16_t* dst_u16, void* stream);
+
+/// Prefill expert helpers: gather FP32 tokens to FP16, apply SiTU (+ `1/sq` for S_K down) -> FP16, scatter (scaled
+/// by `topk_w` when non-null, or unweighted copy when `topk_w == nullptr`).
 void strata_moe_gather_f16(const float* x_in, const int32_t* pair_list, int off, int n, int hidden, int top_k,
                            uint16_t* x_f16, void* stream);
 void strata_moe_situ_invsq_f16(StrataExpertDev ed, const float* y_gu, int n, int inter, float situ_beta,
