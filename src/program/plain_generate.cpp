@@ -1256,10 +1256,18 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 std::fprintf(stderr, "xestrata (%s): DFlash2 not loaded (%s): the MTP layer drafts\n", arch.c_str(),
                              e.c_str());
                 dr.release(model);
-            } else if (free_mib() < (long long) keep_free) {
-                std::fprintf(stderr, "xestrata (%s): DFlash2 released: less VRAM than the reserve is left free beside "
-                                     "it: it could not stay\n", arch.c_str());
-                dr.release(model);
+            } else {
+                if (free_mib() < (long long) keep_free && dr.is_bdraft && dr.bdraft.has_shead() && dr.bdraft.head_auto()) {
+                    std::string se;
+                    if (dr.bdraft.finish_head_choice(false, se))
+                        std::fprintf(stderr, "xestrata (%s): bdraft2 SHEAD released to keep the VRAM reserve (%lld MiB "
+                                             "free): using the target's .yskn head\n", arch.c_str(), free_mib());
+                }
+                if (free_mib() < (long long) keep_free) {
+                    std::fprintf(stderr, "xestrata (%s): DFlash2 released: less VRAM than the reserve is left free "
+                                         "beside it: it could not stay\n", arch.c_str());
+                    dr.release(model);
+                }
             }
         } else if (dr.deferred) {
             dr.release(model);
