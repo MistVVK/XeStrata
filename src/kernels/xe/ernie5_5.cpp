@@ -687,44 +687,192 @@ namespace {
 template <int NT>
 sycl::event launch_fp8_gemv(sycl::queue& q, const float* x, int64_t ldx, const uint8_t* w_fp8, const float* w_scale,
                             float* y, int64_t ldy, int64_t n, int64_t k, int nt, bool accumulate) {
-    constexpr int WG = 128;
+    constexpr int NSG = 4, WG = NSG * WARP;
     const int64_t s_cols = (k + 127) / 128;
-    const int64_t k4 = k / 4;
-    return q.parallel_for(sycl::nd_range<1>((size_t) n * WG, WG),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        const int64_t r = (int64_t) it.get_group(0);
-        const int lid = (int) it.get_local_id(0);
-        const auto g = it.get_group();
-        const uint8_t* wrow = w_fp8 + r * k;
-        const float* srow = w_scale + (r >> 7) * s_cols;
-        float acc[NT];
-        for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
-        for (int64_t c4 = lid; c4 < k4; c4 += WG) {
-            const int64_t c = c4 * 4;
-            const float sc = srow[c >> 7];
-            uint32_t word = 0;
-            std::memcpy(&word, wrow + c, 4);
-            const float w0 = e4m3_to_f32_dev((uint8_t) (word & 0xFFu)) * sc;
-            const float w1 = e4m3_to_f32_dev((uint8_t) ((word >> 8) & 0xFFu)) * sc;
-            const float w2 = e4m3_to_f32_dev((uint8_t) ((word >> 16) & 0xFFu)) * sc;
-            const float w3 = e4m3_to_f32_dev((uint8_t) ((word >> 24) & 0xFFu)) * sc;
+    const int64_t n_wg = (n + NSG - 1) / NSG;
+    const bool wide16 = (k % 16 == 0);
+    return q.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> lut(sycl::range<1>(256), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) n_wg * WG, WG),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const int lid = (int) it.get_local_id(0);
+            lut[lid] = e4m3_to_f32_dev((uint8_t) lid);
+            lut[lid + WG] = e4m3_to_f32_dev((uint8_t) (lid + WG));
+            sycl::group_barrier(it.get_group());
+            const sycl::sub_group sg = it.get_sub_group();
+            const int warp = (int) sg.get_group_linear_id();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t r = (int64_t) it.get_group(0) * NSG + warp;
+            if (r >= n) return;
+            const uint8_t* wrow = w_fp8 + r * k;
+            const float* srow = w_scale + (r >> 7) * s_cols;
+            float acc[NT];
+            for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
+            if (wide16) {
+                const int64_t k16 = k / 16;
+                for (int64_t c16 = lane; c16 < k16; c16 += WARP) {
+                    const int64_t c = c16 * 16;
+                    const float sc = srow[c >> 7];
+                    uint32_t words[4];
+                    std::memcpy(words, wrow + c, 16);
+                    float wv[16];
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t wd = words[u];
+                        wv[4 * u + 0] = lut[wd & 0xFFu];
+                        wv[4 * u + 1] = lut[(wd >> 8) & 0xFFu];
+                        wv[4 * u + 2] = lut[(wd >> 16) & 0xFFu];
+                        wv[4 * u + 3] = lut[(wd >> 24) & 0xFFu];
+                    }
+                    for (int i = 0; i < NT; ++i) {
+                        if (i < nt) {
+                            const float* xi = x + (int64_t) i * ldx + c;
+                            float bsum = 0.0f;
+                            for (int j = 0; j < 16; ++j) bsum = sycl::fma(wv[j], xi[j], bsum);
+                            acc[i] = sycl::fma(bsum, sc, acc[i]);
+                        }
+                    }
+                }
+            } else {
+                const int64_t k4 = k / 4;
+                for (int64_t c4 = lane; c4 < k4; c4 += WARP) {
+                    const int64_t c = c4 * 4;
+                    const float sc = srow[c >> 7];
+                    uint32_t wd = 0;
+                    std::memcpy(&wd, wrow + c, 4);
+                    const float w0 = lut[wd & 0xFFu];
+                    const float w1 = lut[(wd >> 8) & 0xFFu];
+                    const float w2 = lut[(wd >> 16) & 0xFFu];
+                    const float w3 = lut[(wd >> 24) & 0xFFu];
+                    for (int i = 0; i < NT; ++i) {
+                        if (i < nt) {
+                            const float* xi = x + (int64_t) i * ldx + c;
+                            float bsum = sycl::fma(w0, xi[0], 0.0f);
+                            bsum = sycl::fma(w1, xi[1], bsum);
+                            bsum = sycl::fma(w2, xi[2], bsum);
+                            bsum = sycl::fma(w3, xi[3], bsum);
+                            acc[i] = sycl::fma(bsum, sc, acc[i]);
+                        }
+                    }
+                }
+            }
             for (int i = 0; i < NT; ++i) {
                 if (i < nt) {
-                    const float* xi = x + (int64_t) i * ldx + c;
-                    acc[i] = sycl::fma(w0, xi[0], acc[i]);
-                    acc[i] = sycl::fma(w1, xi[1], acc[i]);
-                    acc[i] = sycl::fma(w2, xi[2], acc[i]);
-                    acc[i] = sycl::fma(w3, xi[3], acc[i]);
+                    const float s = sycl::reduce_over_group(sg, acc[i], sycl::plus<float>());
+                    if (lane == 0) {
+                        if (accumulate) y[(int64_t) i * ldy + r] += s;
+                        else y[(int64_t) i * ldy + r] = s;
+                    }
+                }
+            }
+        });
+    });
+}
+
+template <int NT>
+sycl::event launch_fp8_grouped_gemv(sycl::queue& q, const float* x, int64_t ldx, int64_t x_g_stride,
+                                    const uint8_t* w_fp8, const float* w_scale, float* y, int64_t ldy,
+                                    int64_t y_g_stride, int64_t groups, int64_t n_per_g, int64_t k, int nt) {
+    constexpr int NSG = 4, WG = NSG * WARP;
+    const int64_t s_cols = (k + 127) / 128;
+    const int64_t total_rows = groups * n_per_g;
+    const int64_t n_wg = (total_rows + NSG - 1) / NSG;
+    const int64_t k16 = k / 16;
+    return q.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> lut(sycl::range<1>(256), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) n_wg * WG, WG),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const int lid = (int) it.get_local_id(0);
+            lut[lid] = e4m3_to_f32_dev((uint8_t) lid);
+            lut[lid + WG] = e4m3_to_f32_dev((uint8_t) (lid + WG));
+            sycl::group_barrier(it.get_group());
+            const sycl::sub_group sg = it.get_sub_group();
+            const int warp = (int) sg.get_group_linear_id();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t gr = (int64_t) it.get_group(0) * NSG + warp;
+            if (gr >= total_rows) return;
+            const int64_t g = gr / n_per_g;
+            const int64_t r = gr % n_per_g;
+            const uint8_t* wrow = w_fp8 + gr * k;
+            const float* srow = w_scale + (gr >> 7) * s_cols;
+            const float* xg = x + g * x_g_stride;
+            float acc[NT];
+            for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
+            for (int64_t c16 = lane; c16 < k16; c16 += WARP) {
+                const int64_t c = c16 * 16;
+                const float sc = srow[c >> 7];
+                uint32_t words[4];
+                std::memcpy(words, wrow + c, 16);
+                float wv[16];
+                for (int u = 0; u < 4; ++u) {
+                    const uint32_t wd = words[u];
+                    wv[4 * u + 0] = lut[wd & 0xFFu];
+                    wv[4 * u + 1] = lut[(wd >> 8) & 0xFFu];
+                    wv[4 * u + 2] = lut[(wd >> 16) & 0xFFu];
+                    wv[4 * u + 3] = lut[(wd >> 24) & 0xFFu];
+                }
+                for (int i = 0; i < NT; ++i) {
+                    if (i < nt) {
+                        const float* xi = xg + (int64_t) i * ldx + c;
+                        float bsum = 0.0f;
+                        for (int j = 0; j < 16; ++j) bsum = sycl::fma(wv[j], xi[j], bsum);
+                        acc[i] = sycl::fma(bsum, sc, acc[i]);
+                    }
+                }
+            }
+            for (int i = 0; i < NT; ++i) {
+                if (i < nt) {
+                    const float s = sycl::reduce_over_group(sg, acc[i], sycl::plus<float>());
+                    if (lane == 0) y[(int64_t) i * ldy + g * y_g_stride + r] = s;
+                }
+            }
+        });
+    });
+}
+
+template <int NT>
+sycl::event launch_bf16_batched_gemv(sycl::queue& q, const float* x, int64_t ldx, int64_t x_b_stride,
+                                     const uint16_t* w_bf16, float* y, int64_t ldy, int64_t y_b_stride, int64_t batches,
+                                     int64_t n_per_b, int64_t k, int nt) {
+    constexpr int NSG = 4, WG = NSG * WARP;
+    const int64_t total_rows = batches * n_per_b;
+    const int64_t n_wg = (total_rows + NSG - 1) / NSG;
+    const int64_t k4 = k / 4;
+    return q.parallel_for(sycl::nd_range<1>((size_t) n_wg * WG, WG),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int warp = (int) sg.get_group_linear_id();
+        const int lane = (int) sg.get_local_linear_id();
+        const int64_t br = (int64_t) it.get_group(0) * NSG + warp;
+        if (br >= total_rows) return;
+        const int64_t b = br / n_per_b;
+        const int64_t r = br % n_per_b;
+        const uint16_t* wrow = w_bf16 + br * k;
+        const float* xb = x + b * x_b_stride;
+        float acc[NT];
+        for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
+        for (int64_t c4 = lane; c4 < k4; c4 += WARP) {
+            const int64_t c = c4 * 4;
+            uint32_t w01 = 0, w23 = 0;
+            std::memcpy(&w01, wrow + c, 4);
+            std::memcpy(&w23, wrow + c + 2, 4);
+            const float f0 = f32_from_bf16((uint16_t) (w01 & 0xFFFFu));
+            const float f1 = f32_from_bf16((uint16_t) (w01 >> 16));
+            const float f2 = f32_from_bf16((uint16_t) (w23 & 0xFFFFu));
+            const float f3 = f32_from_bf16((uint16_t) (w23 >> 16));
+            for (int i = 0; i < NT; ++i) {
+                if (i < nt) {
+                    const float* xi = xb + (int64_t) i * ldx + c;
+                    acc[i] = sycl::fma(f0, xi[0], acc[i]);
+                    acc[i] = sycl::fma(f1, xi[1], acc[i]);
+                    acc[i] = sycl::fma(f2, xi[2], acc[i]);
+                    acc[i] = sycl::fma(f3, xi[3], acc[i]);
                 }
             }
         }
         for (int i = 0; i < NT; ++i) {
             if (i < nt) {
-                const float s = sycl::reduce_over_group(g, acc[i], sycl::plus<float>());
-                if (lid == 0) {
-                    if (accumulate) y[(int64_t) i * ldy + r] += s;
-                    else y[(int64_t) i * ldy + r] = s;
-                }
+                const float s = sycl::reduce_over_group(sg, acc[i], sycl::plus<float>());
+                if (lane == 0) y[(int64_t) i * ldy + b * y_b_stride + r] = s;
             }
         }
     });
@@ -824,9 +972,14 @@ sycl::event launch_hca_attn_ring(sycl::queue& q, const float* qp, const RowT* wi
     const int H = n_heads;
     return q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> lm(sycl::range<1>(NSG), hd), ll(sycl::range<1>(NSG), hd),
-            lacc(sycl::range<1>((size_t) NSG * D), hd);
+            lacc(sycl::range<1>((size_t) NSG * D), hd), lut(sycl::range<1>(Fmt == KvFmt::fp8 ? 256 : 1), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) (n_tokens * H) * WG, WG),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            if constexpr (Fmt == KvFmt::fp8) {
+                const int lid = (int) it.get_local_id(0);
+                lut[lid] = e4m3_to_f32_dev((uint8_t) lid);
+                sycl::group_barrier(it.get_group());
+            }
             const int64_t th = (int64_t) it.get_group(0), t = th / H, h = th % H;
             const sycl::sub_group sg = it.get_sub_group();
             const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
@@ -856,15 +1009,23 @@ sycl::event launch_hca_attn_ring(sycl::queue& q, const float* qp, const RowT* wi
                     // 584B fp8_ds_mla: [0..448) 7x64 E4M3 (lanes 0..27), [448..576) 64 BF16 (lanes 28..31), [576..583) 7 UE8M0
                     if (lane < 28) {
                         const float sc = e8m0_dev(row[576 + (lane >> 2)]);
-                        const uint8_t* rp = row + (int64_t) lane * PER;
-                        for (int i = 0; i < PER; ++i) r[i] = e4m3_to_f32_dev(rp[i]) * sc, d += qr[i] * r[i];
+                        uint32_t words[4];
+                        std::memcpy(words, row + (int64_t) lane * PER, 16);
+                        for (int u = 0; u < 4; ++u) {
+                            const uint32_t wd = words[u];
+                            r[4 * u + 0] = lut[wd & 0xFFu] * sc;
+                            r[4 * u + 1] = lut[(wd >> 8) & 0xFFu] * sc;
+                            r[4 * u + 2] = lut[(wd >> 16) & 0xFFu] * sc;
+                            r[4 * u + 3] = lut[(wd >> 24) & 0xFFu] * sc;
+                        }
+                        for (int i = 0; i < PER; ++i) d = sycl::fma(qr[i], r[i], d);
                     } else {
                         const uint8_t* rp = row + 448 + (int64_t) (lane - 28) * PER * 2;
                         for (int64_t i = 0; i < PER; ++i) {
                             uint16_t bits = 0;
                             std::memcpy(&bits, rp + i * 2, 2);
                             r[i] = f32_from_bf16(bits);
-                            d += qr[i] * r[i];
+                            d = sycl::fma(qr[i], r[i], d);
                         }
                     }
                 }
@@ -890,9 +1051,14 @@ sycl::event launch_mla_attn_fmt(sycl::queue& q, const float* q_lat, const float*
     const auto* kv_656 = static_cast<const uint8_t*>(kv_a);
     return q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> lm(sycl::range<1>(NSG), hd), ll(sycl::range<1>(NSG), hd),
-            lacc(sycl::range<1>((size_t) NSG * L), hd);
+            lacc(sycl::range<1>((size_t) NSG * L), hd), lut(sycl::range<1>(Fmt == KvFmt::fp8 ? 256 : 1), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) (n_tokens * H) * WG, WG),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            if constexpr (Fmt == KvFmt::fp8) {
+                const int lid = (int) it.get_local_id(0);
+                lut[lid] = e4m3_to_f32_dev((uint8_t) lid);
+                sycl::group_barrier(it.get_group());
+            }
             const int64_t th = (int64_t) it.get_group(0), t = th / H, h = th % H;
             const sycl::sub_group sg = it.get_sub_group();
             const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
@@ -902,7 +1068,7 @@ sycl::event launch_mla_attn_fmt(sycl::queue& q, const float* q_lat, const float*
             float m = -INFINITY, l = 0.0f;
             for (int64_t j = warp; j < cap; j += NSG) {
                 const int32_t c = ids[t * cap + j];
-                if (c < 0) continue;
+                if (c < 0) break;   // valid ids precede -1 padding (ernie5_5_dsa_ids)
                 float r[PER], d = 0.0f;
                 if constexpr (Fmt == KvFmt::bf16) {
                     const uint16_t* row = lat_bf16 + (int64_t) c * L + (int64_t) lane * PER;
@@ -914,13 +1080,21 @@ sycl::event launch_mla_attn_fmt(sycl::queue& q, const float* q_lat, const float*
                     const uint8_t* row = kv_656 + (int64_t) c * 656;
                     float sc = 0.0f;
                     std::memcpy(&sc, row + 512 + (int64_t) (lane >> 3) * 4, 4);
-                    const uint8_t* lp = row + (int64_t) lane * PER;
-                    for (int i = 0; i < PER; ++i) r[i] = e4m3_to_f32_dev(lp[i]) * sc, d += ql[i] * r[i];
+                    uint32_t words[4];
+                    std::memcpy(words, row + (int64_t) lane * PER, 16);
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t wd = words[u];
+                        r[4 * u + 0] = lut[wd & 0xFFu] * sc;
+                        r[4 * u + 1] = lut[(wd >> 8) & 0xFFu] * sc;
+                        r[4 * u + 2] = lut[(wd >> 16) & 0xFFu] * sc;
+                        r[4 * u + 3] = lut[(wd >> 24) & 0xFFu] * sc;
+                    }
+                    for (int i = 0; i < PER; ++i) d = sycl::fma(ql[i], r[i], d);
                     const uint8_t* rp = row + 528 + (int64_t) lane * PR * 2;
                     for (int64_t i = 0; i < PR; ++i) {
                         uint16_t bits = 0;
                         std::memcpy(&bits, rp + i * 2, 2);
-                        d += qp[i] * f32_from_bf16(bits);
+                        d = sycl::fma(qp[i], f32_from_bf16(bits), d);
                     }
                 }
                 const float s = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * scale;
@@ -951,6 +1125,61 @@ void ernie5_5_fp8_gemv(const float* x, int64_t ldx, const uint8_t* w_fp8, const 
         else if (nt <= 4) ev = launch_fp8_gemv<4>(q, x0, ldx, w_fp8, w_scale, y0, ldy, n, k, nt, accumulate);
         else ev = launch_fp8_gemv<8>(q, x0, ldx, w_fp8, w_scale, y0, ldy, n, k, nt, accumulate);
         sync_if_needed(stream, ev, "ernie5_5_fp8_gemv");
+    }
+}
+
+void ernie5_5_fp8_grouped_gemv(const float* x, int64_t ldx, int64_t x_g_stride, const uint8_t* w_fp8,
+                               const float* w_scale, float* y, int64_t ldy, int64_t y_g_stride, int64_t groups,
+                               int64_t n_per_g, int64_t k, int64_t t, void* stream) {
+    if (t <= 0 || groups <= 0 || n_per_g <= 0 || k <= 0) return;
+    if (k % 16 != 0 || n_per_g % 128 != 0)
+        throw core::DeviceError("ernie5_5_fp8_grouped_gemv: invalid alignment");
+    auto& q = queue_for(stream);
+    for (int64_t t0 = 0; t0 < t; t0 += 8) {
+        const int nt = (int) std::min<int64_t>(8, t - t0);
+        const float* x0 = x + t0 * ldx;
+        float* y0 = y + t0 * ldy;
+        sycl::event ev;
+        if (nt == 1)
+            ev = launch_fp8_grouped_gemv<1>(q, x0, ldx, x_g_stride, w_fp8, w_scale, y0, ldy, y_g_stride, groups,
+                                            n_per_g, k, nt);
+        else if (nt <= 2)
+            ev = launch_fp8_grouped_gemv<2>(q, x0, ldx, x_g_stride, w_fp8, w_scale, y0, ldy, y_g_stride, groups,
+                                            n_per_g, k, nt);
+        else if (nt <= 4)
+            ev = launch_fp8_grouped_gemv<4>(q, x0, ldx, x_g_stride, w_fp8, w_scale, y0, ldy, y_g_stride, groups,
+                                            n_per_g, k, nt);
+        else
+            ev = launch_fp8_grouped_gemv<8>(q, x0, ldx, x_g_stride, w_fp8, w_scale, y0, ldy, y_g_stride, groups,
+                                            n_per_g, k, nt);
+        sync_if_needed(stream, ev, "ernie5_5_fp8_grouped_gemv");
+    }
+}
+
+void ernie5_5_bf16_batched_gemv(const float* x, int64_t ldx, int64_t x_b_stride, const uint16_t* w_bf16, float* y,
+                                int64_t ldy, int64_t y_b_stride, int64_t batches, int64_t n_per_b, int64_t k, int64_t t,
+                                void* stream) {
+    if (t <= 0 || batches <= 0 || n_per_b <= 0 || k <= 0) return;
+    if (k % 4 != 0) throw core::DeviceError("ernie5_5_bf16_batched_gemv: k not multiple of 4");
+    auto& q = queue_for(stream);
+    for (int64_t t0 = 0; t0 < t; t0 += 8) {
+        const int nt = (int) std::min<int64_t>(8, t - t0);
+        const float* x0 = x + t0 * ldx;
+        float* y0 = y + t0 * ldy;
+        sycl::event ev;
+        if (nt == 1)
+            ev = launch_bf16_batched_gemv<1>(q, x0, ldx, x_b_stride, w_bf16, y0, ldy, y_b_stride, batches, n_per_b, k,
+                                             nt);
+        else if (nt <= 2)
+            ev = launch_bf16_batched_gemv<2>(q, x0, ldx, x_b_stride, w_bf16, y0, ldy, y_b_stride, batches, n_per_b, k,
+                                             nt);
+        else if (nt <= 4)
+            ev = launch_bf16_batched_gemv<4>(q, x0, ldx, x_b_stride, w_bf16, y0, ldy, y_b_stride, batches, n_per_b, k,
+                                             nt);
+        else
+            ev = launch_bf16_batched_gemv<8>(q, x0, ldx, x_b_stride, w_bf16, y0, ldy, y_b_stride, batches, n_per_b, k,
+                                             nt);
+        sync_if_needed(stream, ev, "ernie5_5_bf16_batched_gemv");
     }
 }
 
@@ -1044,38 +1273,46 @@ void ernie5_5_mxfp4_moe_decode(const float* x_lt, const uint64_t* exp_ptrs, cons
         args.ptrs[i] = exp_ptrs[i];
         args.weights[i] = exp_weights[i];
     }
-    constexpr int WG = 128;
+    constexpr int NSG = 4, WG = NSG * WARP;
     const int64_t nb_lt = n_lt / 32;
     const int64_t nb_ff = n_ff / 32;
+    const int64_t total_gu = (int64_t) n_exp * n_ff;
+    const int64_t wg_gu = (total_gu + NSG - 1) / NSG;
+    const int64_t wg_dn = (n_lt + NSG - 1) / NSG;
     auto& q = queue_for(stream);
-    const auto ev1 = q.parallel_for(sycl::nd_range<1>((size_t) (n_exp * n_ff) * WG, WG),
+    const auto ev1 = q.parallel_for(sycl::nd_range<1>((size_t) wg_gu * WG, WG),
                                     [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        const int64_t grp = (int64_t) it.get_group(0), e = grp / n_ff, r = grp % n_ff;
-        const int lid = (int) it.get_local_id(0), half = lid & 1;
-        const auto g = it.get_group();
+        const sycl::sub_group sg = it.get_sub_group();
+        const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        const int64_t grp = (int64_t) it.get_group(0) * NSG + warp;
+        if (grp >= total_gu) return;
+        const int64_t e = grp / n_ff, r = grp % n_ff;
         const auto* blob = reinterpret_cast<const uint8_t*>((uintptr_t) args.ptrs[e]);
         const uint8_t* c1 = blob + r * (n_lt / 2);
         const uint8_t* c3 = blob + cb + r * (n_lt / 2);
         const uint8_t* s1 = blob + 3 * cb + r * nb_lt;
         const uint8_t* s3 = blob + 3 * cb + sb + r * nb_lt;
         float ag = 0.0f, au = 0.0f;
-        for (int64_t blk = lid >> 1; blk < nb_lt; blk += WG / 2) {
-            const float* xp = x_lt + blk * 32 + (int64_t) half * 16;
-            const int64_t boff = blk * 16 + (int64_t) half * 8;
-            ag = sycl::fma(mxfp4_dot16(c1 + boff, xp), e8m0_dev(s1[blk]), ag);
-            au = sycl::fma(mxfp4_dot16(c3 + boff, xp), e8m0_dev(s3[blk]), au);
+        for (int64_t blk = lane; blk < nb_lt; blk += WARP) {
+            const float* xp = x_lt + blk * 32;
+            const int64_t boff = blk * 16;
+            const float d1 = mxfp4_dot16(c1 + boff, xp) + mxfp4_dot16(c1 + boff + 8, xp + 16);
+            const float d3 = mxfp4_dot16(c3 + boff, xp) + mxfp4_dot16(c3 + boff + 8, xp + 16);
+            ag = sycl::fma(d1, e8m0_dev(s1[blk]), ag);
+            au = sycl::fma(d3, e8m0_dev(s3[blk]), au);
         }
-        const float sg = sycl::reduce_over_group(g, ag, sycl::plus<float>());
-        const float su = sycl::reduce_over_group(g, au, sycl::plus<float>());
-        if (lid == 0) h_buf[e * n_ff + r] = situ_dev(sg, su, beta, linear_beta);
+        const float sum_g = sycl::reduce_over_group(sg, ag, sycl::plus<float>());
+        const float sum_u = sycl::reduce_over_group(sg, au, sycl::plus<float>());
+        if (lane == 0) h_buf[e * n_ff + r] = situ_dev(sum_g, sum_u, beta, linear_beta);
     });
     sync_if_needed(stream, ev1, "ernie5_5_mxfp4_moe_decode_gu");
     if (quant_h && n_ff % 128 == 0) ernie5_5_fp8_act_quant_f32(h_buf, h_buf, n_exp, n_ff, stream);
-    const auto ev2 = q.parallel_for(sycl::nd_range<1>((size_t) n_lt * WG, WG),
+    const auto ev2 = q.parallel_for(sycl::nd_range<1>((size_t) wg_dn * WG, WG),
                                     [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        const int64_t r = (int64_t) it.get_group(0);
-        const int lid = (int) it.get_local_id(0), half = lid & 1;
-        const auto g = it.get_group();
+        const sycl::sub_group sg = it.get_sub_group();
+        const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        const int64_t r = (int64_t) it.get_group(0) * NSG + warp;
+        if (r >= n_lt) return;
         float total = 0.0f;
         for (int e = 0; e < n_exp; ++e) {
             const auto* blob = reinterpret_cast<const uint8_t*>((uintptr_t) args.ptrs[e]);
@@ -1083,14 +1320,16 @@ void ernie5_5_mxfp4_moe_decode(const float* x_lt, const uint64_t* exp_ptrs, cons
             const uint8_t* s2 = blob + 3 * cb + 2 * sb + r * nb_ff;
             const float* he = h_buf + (int64_t) e * n_ff;
             float acc = 0.0f;
-            for (int64_t blk = lid >> 1; blk < nb_ff; blk += WG / 2) {
-                acc = sycl::fma(mxfp4_dot16(c2 + blk * 16 + (int64_t) half * 8, he + blk * 32 + (int64_t) half * 16),
-                                e8m0_dev(s2[blk]), acc);
+            for (int64_t blk = lane; blk < nb_ff; blk += WARP) {
+                const float* hp = he + blk * 32;
+                const int64_t boff = blk * 16;
+                const float d2 = mxfp4_dot16(c2 + boff, hp) + mxfp4_dot16(c2 + boff + 8, hp + 16);
+                acc = sycl::fma(d2, e8m0_dev(s2[blk]), acc);
             }
             total = sycl::fma(args.weights[e], acc, total);
         }
-        const float sum = sycl::reduce_over_group(g, total, sycl::plus<float>());
-        if (lid == 0) {
+        const float sum = sycl::reduce_over_group(sg, total, sycl::plus<float>());
+        if (lane == 0) {
             if (accum_y) y_out[r] += sum;
             else y_out[r] = sum;
         }
@@ -1460,8 +1699,11 @@ void ernie5_5_idx_scores_fp8(const uint8_t* keys_132, const uint8_t* q_fp8, cons
     for (int64_t t0 = 0; t0 < n_tokens; t0 += slice) {
         const int64_t nt = std::min<int64_t>(slice, n_tokens - t0);
         const auto event = queue_for(stream).submit([&](sycl::handler& hd) {
-            sycl::local_accessor<uint32_t, 1> lq(sycl::range<1>((size_t) H * WARP), hd);
+            // Every finite E4M3 value converts to BF16 losslessly (lower 16 bits of F32 are zero). Pre-decoding Q
+            // into packed BF16 SLM (16 KiB for H=64) removes all E4M3 bit-unpacking from the inner head loop.
+            sycl::local_accessor<uint32_t, 1> lq(sycl::range<1>((size_t) H * (D / 2)), hd);
             sycl::local_accessor<float, 1> lw(sycl::range<1>((size_t) H), hd);
+            sycl::local_accessor<float, 1> lut(sycl::range<1>(256), hd);
             hd.parallel_for(sycl::nd_range<2>({(size_t) nt, (size_t) row}, {1, (size_t) WG}),
                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
                 const sycl::sub_group sg = it.get_sub_group();
@@ -1470,12 +1712,14 @@ void ernie5_5_idx_scores_fp8(const uint8_t* keys_132, const uint8_t* q_fp8, cons
                 const int64_t tile_base = (int64_t) it.get_group(1) * K_TILE;
                 if (tile_base > n_bid) return;
                 const int lid = (int) it.get_local_id(1);
+                lut[lid] = e4m3_to_f32_dev((uint8_t) lid);
+                sycl::group_barrier(it.get_group());
                 const uint8_t* qt = q_fp8 + t * H * D;
-                const int64_t n_words = (int64_t) H * WARP;
-                for (int64_t i = lid; i < n_words; i += WG) {
-                    uint32_t qw = 0;
-                    std::memcpy(&qw, qt + i * 4, 4);
-                    lq[i] = qw;
+                const int64_t n_pairs = (int64_t) H * (D / 2);
+                for (int64_t i = lid; i < n_pairs; i += WG) {
+                    const uint32_t lo = sycl::bit_cast<uint32_t>(lut[qt[i * 2]]) >> 16;
+                    const uint32_t hi = sycl::bit_cast<uint32_t>(lut[qt[i * 2 + 1]]) & 0xFFFF0000u;
+                    lq[i] = lo | hi;
                 }
                 if (lid < H) lw[lid] = w_scaled[t * H + lid];
                 sycl::group_barrier(it.get_group());
@@ -1490,16 +1734,17 @@ void ernie5_5_idx_scores_fp8(const uint8_t* keys_132, const uint8_t* q_fp8, cons
                         std::memcpy(&ks, kr + 128, 4);
                         uint32_t kw = 0;
                         std::memcpy(&kw, kr + (int64_t) lane * 4, 4);
-                        const float k0 = e4m3_to_f32_dev((uint8_t) (kw & 0xFFu));
-                        const float k1 = e4m3_to_f32_dev((uint8_t) ((kw >> 8) & 0xFFu));
-                        const float k2 = e4m3_to_f32_dev((uint8_t) ((kw >> 16) & 0xFFu));
-                        const float k3 = e4m3_to_f32_dev((uint8_t) ((kw >> 24) & 0xFFu));
+                        const float k0 = lut[kw & 0xFFu];
+                        const float k1 = lut[(kw >> 8) & 0xFFu];
+                        const float k2 = lut[(kw >> 16) & 0xFFu];
+                        const float k3 = lut[(kw >> 24) & 0xFFu];
                         for (int h = 0; h < H; ++h) {
-                            const uint32_t qw = lq[h * WARP + lane];
-                            float d = e4m3_to_f32_dev((uint8_t) (qw & 0xFFu)) * k0;
-                            d = sycl::fma(e4m3_to_f32_dev((uint8_t) ((qw >> 8) & 0xFFu)), k1, d);
-                            d = sycl::fma(e4m3_to_f32_dev((uint8_t) ((qw >> 16) & 0xFFu)), k2, d);
-                            d = sycl::fma(e4m3_to_f32_dev((uint8_t) ((qw >> 24) & 0xFFu)), k3, d);
+                            const int qoff = h * (D / 2) + lane * 2;
+                            const uint32_t qa = lq[qoff], qb = lq[qoff + 1];
+                            float d = f32_from_bf16((uint16_t) (qa & 0xFFFFu)) * k0;
+                            d = sycl::fma(f32_from_bf16((uint16_t) (qa >> 16)), k1, d);
+                            d = sycl::fma(f32_from_bf16((uint16_t) (qb & 0xFFFFu)), k2, d);
+                            d = sycl::fma(f32_from_bf16((uint16_t) (qb >> 16)), k3, d);
                             d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
                             score += (d > 0.0f ? d : 0.0f) * lw[h];
                         }
@@ -1511,6 +1756,73 @@ void ernie5_5_idx_scores_fp8(const uint8_t* keys_132, const uint8_t* q_fp8, cons
         });
         sync_if_needed(stream, event, "ernie5_5_idx_scores_fp8");
     }
+}
+
+void ernie5_5_e4m3_to_bf16(const uint8_t* src, uint16_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        dst[id[0]] = (uint16_t) (sycl::bit_cast<uint32_t>(e4m3_to_f32_dev(src[id[0]])) >> 16);
+    });
+    sync_if_needed(stream, event, "ernie5_5_e4m3_to_bf16");
+}
+
+void ernie5_5_idx_keys_dequant_fp8(const uint8_t* keys_132, int64_t k0, int64_t nk, uint16_t* out_bf16,
+                                   float* out_scales, void* stream) {
+    if (nk <= 0) return;
+    constexpr int D = 128;
+    const auto event = queue_for(stream).parallel_for(
+        sycl::nd_range<1>((size_t) nk * WARP, WARP),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const int64_t j = (int64_t) it.get_group(0);
+            const int lane = (int) it.get_sub_group().get_local_linear_id();
+            const uint8_t* kr = keys_132 + (k0 + j) * 132;
+            uint32_t kw = 0;
+            std::memcpy(&kw, kr + (int64_t) lane * 4, 4);
+            uint16_t* dst = out_bf16 + j * D + (int64_t) lane * 4;
+            dst[0] = (uint16_t) (sycl::bit_cast<uint32_t>(e4m3_to_f32_dev((uint8_t) (kw & 0xFFu))) >> 16);
+            dst[1] = (uint16_t) (sycl::bit_cast<uint32_t>(e4m3_to_f32_dev((uint8_t) ((kw >> 8) & 0xFFu))) >> 16);
+            dst[2] = (uint16_t) (sycl::bit_cast<uint32_t>(e4m3_to_f32_dev((uint8_t) ((kw >> 16) & 0xFFu))) >> 16);
+            dst[3] = (uint16_t) (sycl::bit_cast<uint32_t>(e4m3_to_f32_dev((uint8_t) ((kw >> 24) & 0xFFu))) >> 16);
+            if (lane == 0) {
+                float ks = 0.0f;
+                std::memcpy(&ks, kr + 128, 4);
+                out_scales[j] = ks;
+            }
+        });
+    sync_if_needed(stream, event, "ernie5_5_idx_keys_dequant_fp8");
+}
+
+void ernie5_5_idx_reduce_relu(const float* dots, const float* w, const float* k_scales, const int32_t* steps,
+                              int64_t ns, int n_heads, int64_t nk, int64_t k0, int64_t sc_stride, float* scores,
+                              void* stream) {
+    if (ns <= 0 || nk <= 0) return;
+    constexpr int WG = 256;
+    const int H = n_heads;
+    const int64_t n_tiles = (nk + WG - 1) / WG;
+    const auto event = queue_for(stream).submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> lw(sycl::range<1>((size_t) H), hd);
+        hd.parallel_for(sycl::nd_range<2>({(size_t) ns, (size_t) (n_tiles * WG)}, {1, (size_t) WG}),
+                        [=](sycl::nd_item<2> it) {
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(1);
+            if (lid < H) lw[lid] = w[t * H + lid];
+            sycl::group_barrier(it.get_group());
+            const int64_t j = (int64_t) it.get_group(1) * WG + lid;
+            if (j >= nk) return;
+            const int64_t b = k0 + j;
+            const int64_t n_bid = steps[t * kStepCount + kStepNBid];
+            if (b >= n_bid || b >= sc_stride) return;
+            const float* dt = dots + (t * H) * nk + j;
+            float acc = 0.0f;
+            for (int h = 0; h < H; ++h) {
+                const float d = dt[(int64_t) h * nk];
+                acc = sycl::fma(d > 0.0f ? d : 0.0f, lw[h], acc);
+            }
+            if (k_scales != nullptr) acc *= k_scales[j];
+            scores[t * sc_stride + b] = acc;
+        });
+    });
+    sync_if_needed(stream, event, "ernie5_5_idx_reduce_relu");
 }
 
 void ernie5_5_transpose_01(const float* src, float* dst, int64_t a, int64_t b, int64_t c, void* stream) {

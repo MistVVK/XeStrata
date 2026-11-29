@@ -157,6 +157,19 @@ void ernie5_5_fp8_dequant_bf16(const uint8_t* w_fp8, const float* w_scale, uint1
 void ernie5_5_fp8_gemv(const float* x, int64_t ldx, const uint8_t* w_fp8, const float* w_scale, float* y, int64_t ldy,
                        int64_t n, int64_t k, int64_t t, void* stream, bool accumulate = false);
 
+/// Grouped direct block-FP8 E4M3 GEMV for `groups` slices in one launch (HCA wo_a: 8 groups x [1024, 4096]):
+/// group g reads X[t, g * x_g_stride + c] and W[g * n_per_g + r, c], writes Y[t, g * y_g_stride + r].
+/// `n_per_g` must be a multiple of 128 so each group's scale rows align to 128x128 FP8 scale blocks.
+void ernie5_5_fp8_grouped_gemv(const float* x, int64_t ldx, int64_t x_g_stride, const uint8_t* w_fp8,
+                               const float* w_scale, float* y, int64_t ldy, int64_t y_g_stride, int64_t groups,
+                               int64_t n_per_g, int64_t k, int64_t t, void* stream);
+
+/// Batched BF16 GEMV for `batches` independent heads in one launch (DSA absorbed uk_t and uv: 64 heads):
+/// batch b reads X[t, b * x_b_stride + c] and W[b * n_per_b * k + r * k + c], writes Y[t, b * y_b_stride + r].
+void ernie5_5_bf16_batched_gemv(const float* x, int64_t ldx, int64_t x_b_stride, const uint16_t* w_bf16, float* y,
+                                int64_t ldy, int64_t y_b_stride, int64_t batches, int64_t n_per_b, int64_t k, int64_t t,
+                                void* stream);
+
 /// Dynamic per-token 128-wide FP8 E4M3 activation quantization with UE8M0 power-of-two scales (素Q):
 /// scale = 2^ceil(log2(max(amax, 1e-4) / 448)).  Out is dequantized BF16 (exact for E4M3*UE8M0) or FP32.
 void ernie5_5_fp8_act_quant_bf16(const float* x, uint16_t* out_bf16, int64_t rows, int64_t k, void* stream);
@@ -244,6 +257,18 @@ void ernie5_5_idx_scores_bf16(const uint16_t* keys_bf16, const uint16_t* q_bf16,
                               const int32_t* steps, int64_t n_tokens, int64_t max_blocks, float* scores, void* stream);
 void ernie5_5_idx_scores_fp8(const uint8_t* keys_132, const uint8_t* q_fp8, const float* w_scaled, int n_heads,
                              const int32_t* steps, int64_t n_tokens, int64_t max_blocks, float* scores, void* stream);
+
+/// Helpers for XMX/GEMM-accelerated exact indexer scoring via shared prefill::Gemm::bf16:
+/// - `ernie5_5_e4m3_to_bf16`: bit-exact E4M3 [n] -> BF16 [n] (every finite E4M3 has <= 3 mantissa bits).
+/// - `ernie5_5_idx_keys_dequant_fp8`: unpack `nk` 132B FP8 keys from `k0` into BF16 [nk, 128] and F32 scales [nk].
+/// - `ernie5_5_idx_reduce_relu`: reduce GEMM dot products [ns, H, nk] with ReLU and per-(t,h) weights (and optional
+///   key scales [nk]) into `scores[t, k0 + j]` for `k0 + j < n_bid`.
+void ernie5_5_e4m3_to_bf16(const uint8_t* src, uint16_t* dst, int64_t n, void* stream);
+void ernie5_5_idx_keys_dequant_fp8(const uint8_t* keys_132, int64_t k0, int64_t nk, uint16_t* out_bf16,
+                                   float* out_scales, void* stream);
+void ernie5_5_idx_reduce_relu(const float* dots, const float* w, const float* k_scales, const int32_t* steps,
+                              int64_t ns, int n_heads, int64_t nk, int64_t k0, int64_t sc_stride, float* scores,
+                              void* stream);
 
 /// Batched transpose for multi-head absorbed projections: [A, B, C] -> [B, A, C] in FP32.
 void ernie5_5_transpose_01(const float* src, float* dst, int64_t a, int64_t b, int64_t c, void* stream);
