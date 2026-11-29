@@ -116,7 +116,7 @@
   "AUX_CPUS": {
    "reads": [
     "src/program/generate.cpp:5556",
-    "src/program/plain_generate.cpp:3256"
+    "src/program/plain_generate.cpp:3264"
    ]
   },
   "AUX_IO_SMT": {
@@ -149,7 +149,7 @@
    "reads": [
     "serve/server.py:4333",
     "src/program/generate.cpp:4955",
-    "src/program/plain_generate.cpp:2787"
+    "src/program/plain_generate.cpp:2795"
    ]
   },
   "BATCH_MTP_SERIAL": {
@@ -165,8 +165,8 @@
   },
   "BDRAFT_SHEAD": {
    "reads": [
-    "src/core/bdraft2_runner.cpp:54",
-    "src/program/plain_generate.cpp:3294"
+    "src/core/bdraft2_runner.cpp:133",
+    "src/program/plain_generate.cpp:3302"
    ]
   },
   "BF16_GEMM_BLOCK": {
@@ -366,7 +366,7 @@
   "DF2_BLOCK_LOG": {
    "reads": [
     "src/program/generate.cpp:14228",
-    "src/program/plain_generate.cpp:2511"
+    "src/program/plain_generate.cpp:2519"
    ]
   },
   "DF2_GEMM_PAIR16": {
@@ -377,13 +377,13 @@
   },
   "DF2_LOG_MIB": {
    "reads": [
-    "src/core/bdraft2_runner.cpp:112",
+    "src/core/bdraft2_runner.cpp:219",
     "src/core/dflash2.cpp:377"
    ]
   },
   "DF2_RING_LOG": {
    "reads": [
-    "src/core/bdraft2_runner.cpp:110",
+    "src/core/bdraft2_runner.cpp:217",
     "src/core/dflash2.cpp:375"
    ]
   },
@@ -447,7 +447,7 @@
    "reads": [
     "src/core/draft_head.cpp:245",
     "src/core/mtp.cpp:490",
-    "src/core/plain_model.cpp:5260"
+    "src/core/plain_model.cpp:5273"
    ]
   },
   "DRAFT_INT2_K": {
@@ -1020,7 +1020,7 @@
   },
   "KV_RESIDENT": {
    "reads": [
-    "src/program/plain_generate.cpp:2927"
+    "src/program/plain_generate.cpp:2935"
    ]
   },
   "KV_RING_OFF": {
@@ -1190,7 +1190,7 @@
   "MEMORY_LIMIT_MIB": {
    "reads": [
     "src/program/generate.cpp:2801",
-    "src/program/plain_generate.cpp:3263"
+    "src/program/plain_generate.cpp:3271"
    ]
   },
   "MEM_CREDIT_INACTIVE": {
@@ -1458,7 +1458,7 @@
   "PENALTY_PROMPT": {
    "reads": [
     "src/program/generate.cpp:12892",
-    "src/program/plain_generate.cpp:1731"
+    "src/program/plain_generate.cpp:1739"
    ]
   },
   "PF_ALLOC_TRACE": {
@@ -1494,7 +1494,7 @@
   },
   "PIPELINE_DEBUG": {
    "reads": [
-    "src/core/plain_model.cpp:6236",
+    "src/core/plain_model.cpp:6249",
     "src/program/generate.cpp:201"
    ]
   },
@@ -1510,7 +1510,7 @@
   },
   "PIPELINE_THETA": {
    "reads": [
-    "src/core/plain_model.cpp:6237"
+    "src/core/plain_model.cpp:6250"
    ]
   },
   "PIPE_ADAPT_EVERY": {
@@ -1597,7 +1597,7 @@
   "POOL_CORES": {
    "reads": [
     "src/program/generate.cpp:3191",
-    "src/program/plain_generate.cpp:3246"
+    "src/program/plain_generate.cpp:3254"
    ]
   },
   "POOL_DEP": {
@@ -1919,7 +1919,7 @@
   },
   "RAM_ADAPT": {
    "reads": [
-    "src/core/plain_model.cpp:5947",
+    "src/core/plain_model.cpp:5960",
     "src/program/generate.cpp:13927"
    ]
   },
@@ -2597,7 +2597,7 @@
   },
   "YSKN_MMA": {
    "reads": [
-    "src/kernels/xe/yskn_mma.cpp:401"
+    "src/kernels/xe/yskn_mma.cpp:551"
    ]
   },
   "YSKN_WORKERS": {
