@@ -186,17 +186,22 @@ private:
             const std::string name = str(h, i);
             expect(h, i, ':');
             if (name == "__metadata__") {
-                expect(h, i, '{');
-                for (;;) {
-                    ws(h, i);
-                    if (at(h, i) == '}') { ++i; break; }
-                    const std::string key = str(h, i);
-                    expect(h, i, ':');
-                    ws(h, i);
-                    if (at(h, i) == '"') meta_[key] = str(h, i);
-                    else skip(h, i);
-                    ws(h, i);
-                    if (at(h, i) == ',') ++i;
+                ws(h, i);
+                if (at(h, i) != '{') {
+                    skip(h, i);   // e.g. "__metadata__": null when saved with metadata=None
+                } else {
+                    expect(h, i, '{');
+                    for (;;) {
+                        ws(h, i);
+                        if (at(h, i) == '}') { ++i; break; }
+                        const std::string key = str(h, i);
+                        expect(h, i, ':');
+                        ws(h, i);
+                        if (at(h, i) == '"') meta_[key] = str(h, i);
+                        else skip(h, i);
+                        ws(h, i);
+                        if (at(h, i) == ',') ++i;
+                    }
                 }
             } else {
                 SafeTensor t;

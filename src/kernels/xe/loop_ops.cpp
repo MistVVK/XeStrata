@@ -532,7 +532,7 @@ void loop_workspace_entry(const float* anchor, const float* s_prev, const float*
                            const int tid = (int) it.get_local_id(0);
                            const float* ap = anchor + (size_t) m * (size_t) D;
                            const float* sp = s_prev + (size_t) m * (size_t) D;
-                           float* cat = cat_scratch + (size_t) m * (size_t) (2 * D);
+                           float* cat = cat_scratch + (size_t) m * (2 * (size_t) D);
                            float* op = out + (size_t) m * (size_t) D;
                            float ss_a = 0.0f, ss_s = 0.0f;
                            for (int d = tid; d < D; d += kWg) {
@@ -565,7 +565,7 @@ void loop_workspace_entry(const float* anchor, const float* s_prev, const float*
                        });
     });
     // Step 2: delta = (cat([ns, na]) @ entry_a^T) @ entry_b^T
-    matmul_f32(cat_scratch, (int64_t) (2 * D), entry_a, rank_scratch, rank, (int64_t) (2 * D), rank, M, &q);
+    matmul_f32(cat_scratch, 2 * (int64_t) D, entry_a, rank_scratch, rank, 2 * (int64_t) D, rank, M, &q);
     matmul_f32(rank_scratch, rank, entry_b, delta_scratch, D, rank, D, M, &q);
     // Step 3: out += gm_eff * delta
     const int64_t total = (int64_t) M * (int64_t) D;
