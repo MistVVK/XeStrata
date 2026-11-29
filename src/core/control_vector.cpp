@@ -37,11 +37,14 @@ bool load_control_vectors(const std::vector<std::pair<std::string, float>>& file
                 else
                     std::fprintf(stderr, "%s: %s was made for '%s'\n", who.c_str(), path.c_str(), hint->s.c_str());
             }
+            const int64_t min_layer = mode == 2 ? 0 : 1;
             int found = 0;
             for (const strata::TensorInfo& t : f.tensors()) {
                 if (t.name.rfind("direction.", 0) != 0) continue;
-                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
-                if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
+                char* end = nullptr;
+                const long l = std::strtol(t.name.c_str() + 10, &end, 10);
+                if (end == t.name.c_str() + 10 || *end != '\0') continue;
+                if (l < min_layer || l >= L) continue;   // residual-stream modes skip layer 0 (llama.cpp); block-project allows it
                 if (t.type != 0 || t.elements() != (uint64_t) N) {
                     err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
                     return false;
@@ -57,9 +60,15 @@ bool load_control_vectors(const std::vector<std::pair<std::string, float>>& file
             return false;
         }
     }
-    first = first <= 0 ? 1 : first;
-    last = last <= 0 || last >= L ? (int) L - 1 : last;
-    single = mode == 0 ? single : -1;
+    const bool proj = mode == 0 || mode == 2;
+    if (mode == 2) {
+        first = first < 0 ? 0 : first;
+        last = last < 0 || last >= L ? (int) L - 1 : last;
+    } else {
+        first = first <= 0 ? 1 : first;
+        last = last <= 0 || last >= L ? (int) L - 1 : last;
+    }
+    single = proj ? single : -1;
     if (single >= 0 && (single >= L || !have[(size_t) single])) {
         err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
         return false;
@@ -70,7 +79,7 @@ bool load_control_vectors(const std::vector<std::pair<std::string, float>>& file
         const int64_t src = single >= 0 ? single : l;
         if (!have[(size_t) src]) continue;
         const float* d = data.data() + (size_t) (src * N);
-        if (mode == 0) {
+        if (proj) {
             double nrm = 0.0;
             for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
             nrm = std::sqrt(nrm);
@@ -94,7 +103,8 @@ bool load_control_vectors(const std::vector<std::pair<std::string, float>>& file
     out.last = last;
     out.single = single;
     out.steered = steered;
-    out.summary = std::string(mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" +
+    const char* mode_name = mode == 0 ? "project" : mode == 2 ? "block-project" : "add";
+    out.summary = std::string(mode_name) + ":" + std::to_string(first) + "-" +
                   std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "");
     return true;
 }

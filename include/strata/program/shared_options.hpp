@@ -344,17 +344,27 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     }
     if (a == "--cvec-mode" && f.cvec_mode) {
         const std::string m = next(a.c_str());
-        if (m != "project" && m != "add") {
-            std::fprintf(stderr, "--cvec-mode: add or project, got '%s'\n", m.c_str());
+        if (m == "project") *f.cvec_mode = 0;
+        else if (m == "add") *f.cvec_mode = 1;
+        else if (m == "block-project") *f.cvec_mode = 2;
+        else {
+            std::fprintf(stderr, "--cvec-mode: add, project or block-project, got '%s'\n", m.c_str());
             return -1;
         }
-        *f.cvec_mode = m == "project" ? 0 : 1;
         return 1;
     }
     if (a == "--cvec-dir" && f.cvec_single) {
         const std::string d = next(a.c_str());
         if (d == "per-layer") *f.cvec_single = -1;
-        else if (d.rfind("single:", 0) == 0) *f.cvec_single = (int) std::strtol(d.c_str() + 7, nullptr, 10);
+        else if (d.rfind("single:", 0) == 0) {
+            char* end = nullptr;
+            const long v = std::strtol(d.c_str() + 7, &end, 10);
+            if (end == d.c_str() + 7 || *end != '\0' || v < 0 || v > INT32_MAX) {
+                std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str());
+                return -1;
+            }
+            *f.cvec_single = (int) v;
+        }
         else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return -1; }
         return 1;
     }
