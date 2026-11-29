@@ -307,7 +307,7 @@ void twindex_capture_queries(int64_t qsa_layer, int64_t p0, int64_t nq, const fl
             const int w = std::min<int>(st[strata::kernels::kStepWidth], (int) cap);
             const int32_t* ids = h_sel.data() + k * (size_t) cap;
             std::unordered_map<int32_t, size_t> blk_to_idx;
-            blk_to_idx.reserve((size_t) (w / 4 + 4));
+            blk_to_idx.reserve(static_cast<size_t>(std::max(0, w)) / 4 + 4);
             std::vector<int32_t> cell_bidx((size_t) w, -1);
             for (int j = 0; j < w; ++j) {
                 const int cell = ids[j];
