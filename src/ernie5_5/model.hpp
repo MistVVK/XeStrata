@@ -1,25 +1,15 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// src/ernie5_5/model.hpp - ERNIE 5.5 Flash Preview's floating-point base path (the plan's 素F): its checkpoint folder
-// read in place (artifact/safetensors_dir.hpp, the names from core/ernie5_5_layout.hpp), every weight decoded exactly
-// (FP8 E4M3 times its block scale and MXFP4 to BF16: both exact in BF16), the activations, caches and indexer in FP32.
-//
-// A window of T tokens goes through the 43 layers as vLLM 0.32.0 and vLLM-ERNIE compute them (the data folder's
-// ERNIE-IMPL2 ARITH-2.md): the four mHC streams (glm5_hc_pre in ERNIE's RMS form, glm5_hc_post), 37 HCA layers (the
-// window's 128 raw rows and the compressed blocks, the gate, VHA, the grouped output), 6 MLA layers with the DSA
-// indexer (kv_b absorbed into the query, the token-level top-2048 and the window), the dense FFN of layer 0 and 42
-// latent MoE layers (the split-feature router, the shared expert, the routed experts in the 2048-wide latent), then
-// the learned stream contraction, the norm, lm_head and multimax.
-//
-// Where it sits: the dense weights stay on the device as BF16 (decoded once at load, ~16 GiB); a routed expert's MXFP4
-// bytes are copied from the file's pages each time a window routes a token to it and decoded on the device into BF16
-// (no expert cache yet); every product is the shared BF16-weight, FP32-activation matrix-vector kernel
-// (bf16_gemv.hpp), eight rows at a time.  The caches are FP32 and sized for `max_cells` positions.  Speed is not this
-// path's aim: correctness first, the plan's later stages put the experts in tiers and the products in the FP8 form.
+// src/ernie5_5/model.hpp - ERNIE 5.5 Flash Preview engine (both 素F floating-point baseline and 素Q FP8/Hadamard
+// quantized path): checkpoint folder read in place (artifact/safetensors_dir.hpp, core/ernie5_5_layout.hpp), native
+// FP8/BF16 resident dense weights (~10.4 GiB), shared prefill::Gemm matrix products, direct FP8/MXFP4 decode GEMV,
+// compact ring HCA + BF16/FP8 (fp8_ds_mla) DSA KV/indexer caches, 3-tier routed expert cache (VRAM ExpertCache +
+// DRAM cache + SSD streaming), and shared GPU sampler.
 #pragma once
 
 #include "strata/artifact/safetensors_dir.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/kernels/sampler.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -29,11 +19,50 @@
 namespace strata::ernie5_5 {
 
 struct Options {
-    std::string dir;           ///< the checkpoint folder (config.json and the *.safetensors shards)
-    int64_t max_cells = 8192;  ///< the positions the caches hold
-    int max_t = 128;           ///< the tokens of a window
-    int layers = -1;           ///< run the first `layers` layers only (the parity runs; -1: all 43, then the head)
-    std::string dump;          ///< a folder: each layer's streams, routes and indexer rows appended window by window
+    std::string dir;             ///< the checkpoint folder (config.json and the *.safetensors shards)
+    int64_t max_cells = 8192;    ///< the positions the caches hold (multiple of 128)
+    int max_t = 512;             ///< prefill window tokens per pass (attention micro-batched internally)
+    int layers = -1;             ///< run the first `layers` layers only (parity runs; -1: all 43, then the head)
+    std::string dump;            ///< optional folder: per-layer streams, routes, indexer rows and logits appended
+    bool fp8_quant = true;       ///< true: 素Q (FP8 dynamic acts, fp8_ds_mla KV, Hadamard + FP8 indexer); false: 素F
+    std::string kv_format;       ///< "", "f32", "bf16", "fp8" (empty: fp8 in 素Q, bf16 in 素F)
+    int64_t vram_reserve_mib = 512;   ///< VRAM headroom left free when sizing Tier 1 ExpertCache
+    int64_t expert_vram_mib = -1;     ///< -1: auto from free VRAM; 0: disable VRAM cache
+    int64_t expert_ram_mib = -1;      ///< -1: auto from host RAM; 0: disable DRAM tier (pure SSD streaming)
+    bool profile = false;             ///< collect per-stage GPU-synced timing and cache hit statistics
+};
+
+struct StageProfile {
+    int64_t tokens = 0;
+    double total_ms = 0.0;
+    double idx_total_ms = 0.0;   ///< all 6 DSA layers: idx projections + RoPE/Hadamard/quant + scores + topk + dsa_ids
+    double idx_scan_ms = 0.0;    ///< all 6 DSA layers: idx_scores + topk + dsa_ids only
+    double attn_ms = 0.0;        ///< HCA + DSA MLA attention and projections (excluding indexer)
+    double moe_ms = 0.0;         ///< routed MoE total (router + transfer + compute + combine)
+    double moe_io_ms = 0.0;      ///< routed MoE host read + H2D transfer wait
+    double dense_ms = 0.0;       ///< layer 0 dense FFN + shared experts + mHC + output head
+    int64_t vram_hits = 0;       ///< routed expert lookups satisfied from Tier 1 VRAM cache
+    int64_t dram_hits = 0;       ///< routed expert lookups satisfied from Tier 2 DRAM cache
+    int64_t ssd_misses = 0;      ///< routed expert lookups read from Tier 3 SSD shards
+};
+
+struct ProfileStats {
+    StageProfile prefill;
+    StageProfile decode;
+};
+
+struct CacheInfo {
+    int64_t vram_slots = 0;
+    int64_t dram_slots = 0;
+    int64_t total_experts = 0;
+    bool dram_pinned = false;
+    size_t resident_bytes = 0;
+    size_t kv_bytes = 0;
+    size_t scratch_bytes = 0;
+    size_t vram_cache_bytes = 0;
+    size_t dram_cache_bytes = 0;
+    std::string mode_label;
+    std::string kv_label;
 };
 
 class Model {
@@ -43,15 +72,29 @@ public:
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
 
-    /// Reads config.json, checks the shapes, uploads the dense weights and sizes the caches and the window's buffers.
+    /// Reads config.json, checks shapes, uploads native FP8/BF16 resident weights, sizes compact caches and 3-tier
+    /// routed expert cache, and prepares shared prefill::Gemm.
     bool load(const Options& opt, std::string& err);
     /// Tokens [0, T) at positions pos .. pos + T - 1 (T <= max_t; pos the previous window's end, 0 after reset):
-    /// with `logits` (n_vocab floats, host), the logits after the last of them (multimax applied).
+    /// with `logits` (n_vocab floats, host), copies logits of the last token (multimax applied) to `logits`.
     bool forward(const int32_t* tokens, int T, int64_t pos, float* logits, std::string& err);
-    void reset() { pos_ = 0; }
+    /// Same forward pass, keeping the last token's logits on the device (for GPU sampling via sample_last).
+    bool forward_dev(const int32_t* tokens, int T, int64_t pos, bool want_logits, std::string& err);
+    /// Samples the next token directly on GPU from the last forward_dev(..., true) logits using shared sample_tokens.
+    /// `history_host` is an optional HOST array of up to kPenaltyWindowCap recent token ids (nullptr when unused).
+    bool sample_last(const kernels::SamplerParams& sp, const int32_t* history_host, int history_len, int32_t& token_out,
+                     std::string& err);
+    /// Device pointer to the last token's [vocab()] logits (valid after forward / forward_dev with want_logits=true).
+    const float* logits_dev() const;
+
+    void reset();
+    int64_t pos() const { return pos_; }
     int64_t vocab() const;
     int64_t max_cells() const { return opt_.max_cells; }
     int max_t() const { return opt_.max_t; }
+    const ProfileStats& profile_stats() const;
+    void reset_profile();
+    CacheInfo cache_info() const;
 
 private:
     struct Impl;

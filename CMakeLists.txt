@@ -690,7 +690,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp
                                    src/core/auto_pick.cpp
                                    src/artifact/strata_reader.cpp
-                                   src/quant/sk_codecs.cpp src/ernie5_5/model.cpp src/ernie5_5/main.cpp)
+                                   src/quant/sk_codecs.cpp)
   target_include_directories(strata_engine PUBLIC include)
   # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free), and CPU experts read the AVX2 forms
   # of the S_K codecs
@@ -1015,7 +1015,8 @@ if(STRATA_ENABLE_XE)
   # expert products on the decode kernels' DP4a dots ran at 0.34x and 0.25x of it on the B70 and were dropped.
   add_library(strata_prefill STATIC src/prefill/gemm.cpp src/prefill/kernels.cpp src/prefill/gdn_chunk.cpp
                                     src/prefill/prefill.cpp src/prefill/moe_mmq.cpp src/prefill/plain_prompt.cpp
-                                    src/prefill/plain_prompt_glm5.cpp)
+                                    src/prefill/plain_prompt_glm5.cpp
+                                    src/ernie5_5/model.cpp src/ernie5_5/main.cpp)
   target_include_directories(strata_prefill PUBLIC include)
   target_link_libraries(strata_prefill PUBLIC strata_engine)
   # mmq::swiglu_quantize writes the bytes kernels::iq_mmq_quantize writes, and swiglu feeds both: the same
