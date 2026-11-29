@@ -128,6 +128,7 @@ SenseNova の 9B dense モデルです。32 層を 2 筋の mHC で 56 回通し
 
 | モデル | パラメーター | RAM の目安 | 向いていること |
 | --- | --- | ---: | --- |
+| **Qwen3.8-27B（YASAKANI）** | 270 億（密） | 8 GB（VRAM は 12〜32 GB） | `.yskn` トレリス量子化（`lightweight` 8.4 GB・`fastest` 10.3 GB・`quality` 12.4 GB・`max-quality` 15.7 GB）。`original` / `qsa` は `bdraft2_k8` DFlash 2、`loop` / `loop-qsa` は MTP を使用。4 系統で `.yskn` ファイルを共有 |
 | **Ornith-1.5** | 350 億（1 トークンで 30 億） | 21〜80 GB | 画像も読む。RAM の少ない PC 向け |
 | **llm-jp-4.1** | 320 億（1 トークンで 30 億） | 30〜73 GB | 日本語と英語の思考するモデル |
 | **Qwen3.6-35B-A3B** | 350 億（1 トークンで 30 億） | 31〜46 GB | 画像も読む思考するモデル。RAM の少ない PC 向け |

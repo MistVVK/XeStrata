@@ -158,6 +158,13 @@ HF_REVISIONS = {
     # the QSA GGUFs, and the base model's picture reader (the QSA repository has none)
     "MistVVK/SenseNova-Loop-9B-QSA-GGUF": "2ce9e179fa86e3ecd2f813396ef2e792910390af",             # 2026-11-20
     "sensenova/SenseNova-Loop-9B-GGUF": "11c121055062d33647348cf236a8c543138b282e",                 # 2026-11-20
+    # Qwen3.8-27B YASAKANI (.yskn) and shared external QSA / Looped adapters (Apache-2.0)
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality": "c8664caae08d91f9160a8a2b87166217b50a434d",   # 2026-11-29
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-quality": "51f51a19773750e2314723ab464e123c314dbd33",       # 2026-11-29
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-speed": "f13c58dbddcb84da575d595a86de419cd5c057ea",         # 2026-11-29
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-light": "5bdeb0254b5f4ec88d087179e7641159e398226d",         # 2026-11-29
+    "higa2515/Qwen3.8-27B-QSA-indexer-mix64k": "78860bf8be8dc80fce28ab07ef57af1431271de2",         # 2026-11-29
+    "sliderforthewin/Looped-Qwen3.8-27B": "8ffad8cf77378e3dba3577eb33bcb58b50228339",              # 2026-11-29
 }
 
 # The models' terms, the one place About > Model terms reads them from (serve/model_terms.py): for each repository
@@ -378,6 +385,56 @@ MODEL_TERMS: dict[str, dict] = {
     },
     "MistVVK/SenseNova-Loop-9B-QSA-GGUF": {"license": "Apache License", "card": "apache-2.0"},
     "sensenova/SenseNova-Loop-9B-GGUF": {"license": "Apache License", "card": "apache-2.0"},
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality",
+             "c8664caae08d91f9160a8a2b87166217b50a434d", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality",
+             "c8664caae08d91f9160a8a2b87166217b50a434d", "NOTICE", 2110,
+             "fcb2b976f095f921c9b65d06552b9c5f17e473bc1c3697ced6d5f654b2f9dbd2"),
+        ],
+    },
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-quality": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-quality",
+             "51f51a19773750e2314723ab464e123c314dbd33", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-quality",
+             "51f51a19773750e2314723ab464e123c314dbd33", "NOTICE", 2102,
+             "cd9ee7bacf223cec64d8f336ad684307531db3c54487aa70812fd97997757837"),
+        ],
+    },
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-speed": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-speed",
+             "f13c58dbddcb84da575d595a86de419cd5c057ea", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-speed",
+             "f13c58dbddcb84da575d595a86de419cd5c057ea", "NOTICE", 2100,
+             "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        ],
+    },
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-light": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-light",
+             "5bdeb0254b5f4ec88d087179e7641159e398226d", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-light",
+             "5bdeb0254b5f4ec88d087179e7641159e398226d", "NOTICE", 2100,
+             "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        ],
+    },
+    "higa2515/Qwen3.8-27B-QSA-indexer-mix64k": {"license": "Apache License", "card": "apache-2.0"},
+    "sliderforthewin/Looped-Qwen3.8-27B": {"license": "Apache License", "card": "apache-2.0"},
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": {
         "license": "Apache License",
         "card": "apache-2.0",
@@ -2037,6 +2094,121 @@ PLAIN_FAMILIES["glm53"] = {
         "UD-IQ4_XS": {"repo": _GLM53, "file": _GLM53_IQ4[0]["path"], "parts": _GLM53_IQ4,
                       "size": sum(x["size"] for x in _GLM53_IQ4), "about": "4-bit (Unsloth Dynamic), the best quality"},
     }}
+# Qwen3.8-27B YASAKANI (.yskn trellis-coded weights + shared bdraft2_k8 block drafter) and optional external QSA /
+# Looped adapters shared across all 4 branches (original, qsa, loop, loop-qsa) without duplicate downloads.
+YASAKANI_REPOS = {
+    "max-quality": "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality",
+    "quality": "yasakani-dev/Qwen3.8-27B-YASAKANI-quality",
+    "fastest": "yasakani-dev/Qwen3.8-27B-YASAKANI-speed",
+    "lightweight": "yasakani-dev/Qwen3.8-27B-YASAKANI-light",
+}
+YASAKANI_WEIGHT_FILE = {
+    "max-quality": "qwen38_27b_max_quality.yskn",
+    "quality": "qwen38_27b_quality.yskn",
+    "fastest": "qwen38_27b_speed.yskn",
+    "lightweight": "qwen38_27b_light.yskn",
+}
+_YASAKANI_COMMON = {
+    "LICENSE": (11544, "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+    "bdraft2_k8.shead": (1411010584, "b412bdcf949fe372a3a452316c5f1c80e39f38845efd69a6b623f52a73066620"),
+    "bdraft2_k8.yskn": (1164969472, "631fa2ae75029897377837910227ec5ef19ce529515626049819e9367fdb53cc"),
+    "chat_template.jinja": (8952, "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"),
+    "config.json": (4312, "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab"),
+    "generation_config.json": (202, "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e"),
+    "kvq_u5.bin": (17432, "a4760d46ecb8869bfdd808b01994cb65cd9b245c3c3eadd930a5b2bab2ea7570"),
+    "tokenizer.json": (12809320, "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"),
+    "tokenizer_config.json": (17928, "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27"),
+}
+YASAKANI_FILES: dict[str, dict[str, tuple[int, str]]] = {
+    "max-quality": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2110, "fcb2b976f095f921c9b65d06552b9c5f17e473bc1c3697ced6d5f654b2f9dbd2"),
+        "qwen38_27b_max_quality.yskn": (15723962368,
+                                        "02ac02454ca97eb1709cb7464ef22e14b33f8cce9cfbbf4c6e5b67e55c96faa3"),
+        "selfcheck.json": (7014, "c610f2e93e862111f27fd1518047ff6ae850d2c542839fc175d46da6541bfd2d"),
+        "yasakani.json": (1330, "4c966b707dfd9e8337a83028f5b911767318648c87fe8934f2ac2888b4180e66"),
+    },
+    "quality": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2102, "cd9ee7bacf223cec64d8f336ad684307531db3c54487aa70812fd97997757837"),
+        "qwen38_27b_quality.yskn": (12365242368, "6493983cf95391823dfd8b4477733649fc20b0ddfd39fdc773cf2fa0ed46d18b"),
+        "selfcheck.json": (1192, "4d4bb670afcdc97efb7d2e84d16b1c9c10cb47d2d644030bec059c9239142827"),
+        "yasakani.json": (1322, "b3c139568132e2f9ad4bffc55d2cd8546773c4d2a5f1aa96c378529beab0505c"),
+    },
+    "fastest": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2100, "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        "qwen38_27b_speed.yskn": (10311344128, "3ba17a76871a2b5e86fb1d01ab677e6b35ff5ccc27d4f03ad941501e3319d1ca"),
+        "selfcheck.json": (1192, "3e5efb03ecc2dec1c6fce4c9b87ee48d4e43ce84a074a8d3591eb3bc3ddb0ab6"),
+        "yasakani.json": (1318, "de4445e3f542aaf03187d92479aa4a82b874f8be85bf497dce7b9725614cab38"),
+    },
+    "lightweight": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2100, "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        "bits_light.json": (14044, "f5e49303a63b3c9123606e20545d640451de4811067b596944d2a9da7959ffa9"),
+        "qwen38_27b_light.yskn": (8422596608, "fcea95c68c5925ef626c0142d94eca01f7b8997ca325d3009184e66e21d4fe3c"),
+        "selfcheck.json": (7067, "1be9b38289ae175cc7179f5789ceaee71044b3dacd16adfc6c8b83a2f205afa3"),
+        "yasakani.json": (1434, "c166da90ad3380dcc0037b0231610405108b4485fbe3e88dc3116ce82e433349"),
+    },
+}
+_YASAKANI_ABOUT = {
+    "max-quality": "highest quality (4-5 bit trellis, ~15.7 GB; fits a 24-32 GB GPU)",
+    "quality": "high quality (3.5-4 bit trellis, ~12.4 GB; fits a 16 GB GPU)",
+    "fastest": "fast 3-bit trellis (~10.3 GB; fits a 16 GB GPU)",
+    "lightweight": "compact 2-3 bit trellis (~8.4 GB; fits a 12 GB GPU)",
+}
+YASAKANI_MODELS = {
+    kind: {
+        "repo": repo,
+        "file": YASAKANI_WEIGHT_FILE[kind],
+        "size": YASAKANI_FILES[kind][YASAKANI_WEIGHT_FILE[kind]][0],
+        "sha256": YASAKANI_FILES[kind][YASAKANI_WEIGHT_FILE[kind]][1],
+        "about": _YASAKANI_ABOUT[kind],
+    }
+    for kind, repo in YASAKANI_REPOS.items()
+}
+QWEN38_QSA_REPO = "higa2515/Qwen3.8-27B-QSA-indexer-mix64k"
+QWEN38_QSA_FILES = {
+    "qsa-indexers.safetensors": (209750584, "985345467f60a2c0ae6cf9d8c875ce36d6a6da4aef4aa7428e04e457e4aad6d4"),
+}
+QWEN38_LOOP_REPO = "sliderforthewin/Looped-Qwen3.8-27B"
+QWEN38_LOOP_FILES = {
+    "ckpt_final.safetensors": (251489982, "0983e9d8c0c44d8d8daa5f0f8213724a33ca6498c5bcc9dd5ee962511b918596"),
+    "ckpt_final.json": (543, "6087606feb6355523134d93e4fa12f9c9a9c3c5a3b498818a82cce525540370b"),
+    "model-mtp.safetensors": (849400409, "e058c2481ca8b8fcad2b08b96022d6b6b50254acfcfd47efdb9ea2001fa5b77a"),
+}
+PLAIN_FAMILIES["qwen38-yasakani"] = {
+    "title": "Qwen3.8-27B YASAKANI", "by": "Qwen and yasakani-dev (Apache-2.0)",
+    "about": "27B dense: YASAKANI's trellis-coded .yskn weights with DFlash 2 block drafting",
+    "tag": "qwen3.8-27b-yasakani-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "kv_bytes": 65536, "models": YASAKANI_MODELS,
+}
+PLAIN_FAMILIES["qwen38-yasakani-qsa"] = {
+    "title": "Qwen3.8-27B YASAKANI (QSA)", "by": "Qwen, yasakani-dev and higa2515 (Apache-2.0)",
+    "about": "27B dense (.yskn) with external long-context QSA indexers and DFlash 2 drafting",
+    "tag": "qwen3.8-27b-yasakani-qsa-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "qwen38_qsa": True,
+    "kv_bytes": 65536, "extra_vram_gb": 0.25, "models": YASAKANI_MODELS,
+}
+PLAIN_FAMILIES["qwen38-yasakani-loop"] = {
+    "title": "Qwen3.8-27B YASAKANI (Looped)", "by": "Qwen, yasakani-dev and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.yskn) with 2-pass Looped adapter and calibrated MTP drafting",
+    "tag": "qwen3.8-27b-yasakani-loop-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani-loop", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.15, "models": YASAKANI_MODELS,
+}
+PLAIN_FAMILIES["qwen38-yasakani-loop-qsa"] = {
+    "title": "Qwen3.8-27B YASAKANI (Looped + QSA)",
+    "by": "Qwen, yasakani-dev, higa2515 and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.yskn) with 2-pass Looped adapter, external QSA indexers and calibrated MTP",
+    "tag": "qwen3.8-27b-yasakani-loop-qsa-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani-loop-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "qwen38_qsa": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.40, "models": YASAKANI_MODELS,
+}
 FAMILIES.update(PLAIN_FAMILIES)
 
 # How setup's questions and the launcher's window list the families: the model, its version (the original, or whose
@@ -2045,6 +2217,7 @@ FAMILIES.update(PLAIN_FAMILIES)
 # kept; Ornith-1.5's sizes are of two quantizations (a size's own "quantizer").  BASES in the order setup lists them:
 # Qwen3.8-Flash-Next, the model of FIRST_CHOICE's first families, first.
 BASES = {"qwen3.8-flash-next": "Qwen3.8-Flash-Next",
+         "qwen3.8-27b": "Qwen3.8-27B",
          "ornith-1.5": "Ornith-1.5-35B-A3B",
          "qwen3.6": "Qwen3.6-35B-A3B", "qwen3.5-9b": "Qwen3.5-9B", "qwen3.5-2b": "Qwen3.5-2B",
          "llm-jp-4.1": "llm-jp-4.1-32b-a3b-thinking", "glm-5.3-flash": "GLM-5.3-Flash", "qwen3.5-0.8b": "Qwen3.5-0.8B",
@@ -2055,8 +2228,12 @@ VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)
             "swift-sc117": "Swift 1.5, abliterated by SC117", "huihui-ai": "abliterated by huihui-ai",
             "swift-huihui-ai": "Swift 1.5, abliterated by huihui-ai", "dealignai": "uncensored by dealignai",
             "llmfan46": "uncensored by llmfan46", "hauhaucs": "uncensored by HauhauCS",
-            "signal-2": "Signal-2, agentionai's fine-tune"}
+            "signal-2": "Signal-2, agentionai's fine-tune",
+            "qsa": "QSA (long-context sparse attention)",
+            "loop": "Looped (2-pass recurrent depth)",
+            "loop-qsa": "Looped + QSA"}
 QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
+              "yasakani": "YASAKANI (trellis-coded .yskn)",
               "gyro": "Gyro by agentionai", "sync": "Sync by hiruhiru2005",
               "ad": "AD by AtomicChat", "ornith-ai": "GGUFs by Ornith AI", "gsq-rco-pfeifferj": "GSQ-RCO by pfeifferj",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
@@ -2079,6 +2256,10 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "sc117-swift": ("qwen3.8-flash-next", "swift-sc117", "gsq-rco"),
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
+    "qwen38-yasakani": ("qwen3.8-27b", "original", "yasakani"),
+    "qwen38-yasakani-qsa": ("qwen3.8-27b", "qsa", "yasakani"),
+    "qwen38-yasakani-loop": ("qwen3.8-27b", "loop", "yasakani"),
+    "qwen38-yasakani-loop-qsa": ("qwen3.8-27b", "loop-qsa", "yasakani"),
     "ornith": ("ornith-1.5", "original", "ornith-ai"),
     "ornith-uncensored": ("ornith-1.5", "dealignai", "dealignai"),
     "qwen36": ("qwen3.6", "original", "unsloth"),
@@ -2149,6 +2330,11 @@ for _fam in PLAIN_FAMILIES.values():                 # the other models' files, 
         _m = _fam["mmproj"]
         REPO_PINS.setdefault(_m["repo"], {})[_m["path"].rsplit("/", 1)[-1]] = (_m["size"], _m["sha256"])
 
+for _kind, _repo in YASAKANI_REPOS.items():
+    REPO_PINS[_repo] = YASAKANI_FILES[_kind]
+REPO_PINS[QWEN38_QSA_REPO] = QWEN38_QSA_FILES
+REPO_PINS[QWEN38_LOOP_REPO] = QWEN38_LOOP_FILES
+
 
 # the translation models' GGUFs (serve/translate.py's MODELS), at HF_REVISIONS' commits: file -> (bytes, sha256)
 TRANSLATE_FILES = {
@@ -2199,6 +2385,10 @@ def family_repos(family: str, model: str | None = None) -> list[tuple[str, str]]
         for m, d in fam.get("models", {}).items():
             if (model is None or m == model) and (repo := d.get("repo")):
                 out.append(("model", repo))
+        if fam.get("qwen38_qsa"):
+            out.append(("model", QWEN38_QSA_REPO))
+        if fam.get("qwen38_loop"):
+            out.append(("model", QWEN38_LOOP_REPO))
         if fam.get("mmproj"):
             out.append(("mmproj", fam["mmproj"]["repo"]))
     else:
@@ -5586,6 +5776,68 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
         fail(f"{s.name} has the wrong SHA-256 ({digest}, expected {sha}): deleted",
              "run setup again to download it again")
     mark(s, f"sha256 {sha}")
+
+
+def fetch_yasakani(kind: str, models_dir: Path, need_draft: bool = True) -> Path:
+    """Fetch the pinned YASAKANI model; its two identical draft files have one shared inode per models directory."""
+    files = YASAKANI_FILES[kind]
+    repo = YASAKANI_REPOS[kind]
+    folder = models_dir / f"qwen3.8-27b-yasakani-{kind}"
+    shared = models_dir / "qwen3.8-27b-yasakani-draft"
+    folder.mkdir(parents=True, exist_ok=True)
+    if need_draft:
+        shared.mkdir(parents=True, exist_ok=True)
+    for name, (size, sha) in files.items():
+        if name == "kvq_u5.bin":                       # the KV profile is fetched when its decoder is needed
+            continue
+        dst = folder / name
+        if name in ("bdraft2_k8.yskn", "bdraft2_k8.shead"):
+            if not need_draft:
+                continue
+            source = shared / name
+            # A pre-existing destination is checked before linking; it may be a partial or different file.
+            if dst.exists():
+                verify_sha256(dst, size, sha)
+            if not source.exists():
+                if dst.exists():
+                    os.link(dst, source)
+                else:
+                    download(hf(repo) + name, source)
+            verify_sha256(source, size, sha)
+            if dst.exists() and not os.path.samefile(source, dst):
+                dst.unlink()
+            if not dst.exists():
+                os.link(source, dst)
+            mark(dst, f"sha256 {sha}")
+        else:
+            if not dst.exists() or not done(dst):
+                download(hf(repo) + name, dst)
+            verify_sha256(dst, size, sha)
+    return folder / YASAKANI_WEIGHT_FILE[kind]
+
+
+def fetch_qwen38_adapters(models_root: Path, need_qsa: bool, need_loop: bool) -> dict[str, Path]:
+    """Fetch shared external QSA / Looped sidecars for Qwen3.8-27B once per models directory."""
+    out: dict[str, Path] = {}
+    if not need_qsa and not need_loop:
+        return out
+    shared = models_root / "qwen3.8-27b-adapters"
+    shared.mkdir(parents=True, exist_ok=True)
+    if need_qsa:
+        for name, (size, sha) in QWEN38_QSA_FILES.items():
+            dst = shared / name
+            if not dst.exists() or not done(dst):
+                download(hf(QWEN38_QSA_REPO) + name, dst, "QSA indexer")
+            verify_sha256(dst, size, sha)
+            out[name] = dst
+    if need_loop:
+        for name, (size, sha) in QWEN38_LOOP_FILES.items():
+            dst = shared / name
+            if not dst.exists() or not done(dst):
+                download(hf(QWEN38_LOOP_REPO) + name, dst, "Looped adapter")
+            verify_sha256(dst, size, sha)
+            out[name] = dst
+    return out
 
 
 def tree_sha256(top: Path) -> str:
@@ -9568,7 +9820,7 @@ def dense_vram_gb(fam: dict, d: dict, ctx: int, streaming: bool = False) -> floa
     """The VRAM (GB) a dense model of PLAIN_FAMILIES needs at a context of `ctx`: its weights, its K/V and the margin.
     With KV streaming (--kv-resident) the K/V's VRAM is the resident cells a layer, not the whole context."""
     kv_cells = PLAIN_KV_RESIDENT if streaming else ctx
-    return d["size"] / 1e9 + fam["kv_bytes"] * kv_cells / 1e9 + DENSE_MARGIN_GB
+    return d["size"] / 1e9 + fam["kv_bytes"] * kv_cells / 1e9 + fam.get("extra_vram_gb", 0.0) + DENSE_MARGIN_GB
 
 
 PLAIN_KV_RESIDENT = 32768   # the resident cells a layer --kv-resident auto keeps in VRAM (resolve_kv_resident)
@@ -9698,6 +9950,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     --resident-budget-gib N keeps N GiB of them in RAM and reads the rest from the file;
     --gpus with several cards splits the layers across them (docs/MULTIGPU.md).  A dense model's sizes are recommended
     by the GPU's memory, which holds all of its weights."""
+    if fam.get("yskn") and a.gguf_dir:
+        fail("--gguf-dir is for GGUF models", "use --models-dir for the YASAKANI files")
     models = fam["models"]
     names = list(models)
     if a.model and a.model not in names:
@@ -9837,6 +10091,21 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     gguf = models_dir / names_of[0]
     have = all_there(models_dir)
     left = 0 if have else d["size"] / 1e9
+    if fam.get("yskn"):
+        shared = models_dir.parent / "qwen3.8-27b-yasakani-draft"
+        need_draft = not fam.get("qwen38_loop")
+        left = sum(size for name, (size, _) in YASAKANI_FILES[model].items()
+                   if name != "kvq_u5.bin" and
+                   (need_draft or name not in ("bdraft2_k8.yskn", "bdraft2_k8.shead")) and
+                   not (models_dir / name).exists() and
+                   not (name in ("bdraft2_k8.yskn", "bdraft2_k8.shead") and (shared / name).exists())) / 1e9
+    adapters_dir = models_dir.parent / "qwen3.8-27b-adapters"
+    if fam.get("qwen38_qsa"):
+        left += sum(sz for nm, (sz, _) in QWEN38_QSA_FILES.items()
+                    if not (adapters_dir / nm).exists()) / 1e9
+    if fam.get("qwen38_loop"):
+        left += sum(sz for nm, (sz, _) in QWEN38_LOOP_FILES.items()
+                    if not (adapters_dir / nm).exists()) / 1e9
     mm = fam.get("mmproj") if vision != "none" else None
     mmproj = models_dir / Path(mm["path"]).name if mm else None   # the picture reader, beside the model
     if mm is not None and mmproj is not None and not mmproj.exists():
@@ -9862,13 +10131,18 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     if not have:
         say(f"  The model file{'s go' if len(parts) > 1 else ' goes'} in {models_dir} (a copy you already have: put "
             f"it there with its name, {', '.join(names_of)}, or use --gguf-dir <its folder>)")
-    for x, n in zip(parts, names_of):
-        if d.get("custom"):                        # what setup read of them; the engine checked the rest
-            continue
-        if not ((models_dir / n).exists() and (done(models_dir / n) or own)):
-            download(hf(x.get("repo", d["repo"])) + x["path"], models_dir / n)
-        verify_sha256(models_dir / n, x["size"], x["sha256"], own=own)
-    if own and fam.get("file_format") != ".strata":
+    if fam.get("yskn"):
+        fetch_yasakani(model, models_dir.parent, need_draft=not fam.get("qwen38_loop"))
+    else:
+        for x, n in zip(parts, names_of):
+            if d.get("custom"):                        # what setup read of them; the engine checked the rest
+                continue
+            if not ((models_dir / n).exists() and (done(models_dir / n) or own)):
+                download(hf(x.get("repo", d["repo"])) + x["path"], models_dir / n)
+            verify_sha256(models_dir / n, x["size"], x["sha256"], own=own)
+    qwen38_adapters = fetch_qwen38_adapters(models_dir.parent, bool(fam.get("qwen38_qsa")),
+                                            bool(fam.get("qwen38_loop")))
+    if own and fam.get("file_format") != ".strata" and not fam.get("yskn"):
         check_gguf_security([models_dir / n for n in names_of], yes=a.yes)
     more = f" and {len(parts) - 1} more beside it" if len(parts) > 1 else ""
     ok(f"model file present: {gguf}{more}")
@@ -9891,6 +10165,12 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
 
     # ---- 6. the tokenizer and the chat template, for the server
     step(6, "preparing the model for XeStrata")
+    if fam.get("yskn"):
+        skeleton = gguf.with_suffix(".gguf")
+        if not skeleton.exists():
+            run([sys.executable, str(ROOT / "tools" / "yskn_skeleton.py"), str(models_dir), "--yskn", gguf.name,
+                 "--out", str(skeleton)])
+        gguf = skeleton
     tok_dir = (find_in(roots, f"tokenizers/{tag.lower()}") or roots[0] / "tokenizers" / tag.lower())
     # a .strata model: the server's tokenizer from its tokenizer.json
     if fam.get("file_format") == ".strata" and not (tok_dir / "tokenizer" / "vocab.json").exists():
@@ -9909,6 +10189,11 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     if fam.get("qsa"):   # Inkling-2-Mini (QSA): the indexer on for every request; its budget, local and sink are the
         # engine's (--qsa-budget, --qsa-local, --qsa-sink: provisional until the MODEL check measures them)
         args += ["--qsa-indexer", str(models_dir / INKLING_QSA_FILE), "--qsa", "on"]
+    if fam.get("qwen38_qsa"):
+        args += ["--qsa-indexer", str(qwen38_adapters["qsa-indexers.safetensors"]), "--qsa", "on"]
+    if fam.get("qwen38_loop"):
+        args += ["--loop-ckpt", str(qwen38_adapters["ckpt_final.safetensors"]), "--loop-passes", "2",
+                 "--mtp-safetensors", str(qwen38_adapters["model-mtp.safetensors"])]
     if scaling is not None:     # the resolved rope configuration: the explicit flags, or yarn and the derived factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
     if on_cpu:
@@ -9923,7 +10208,9 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     drafting = getattr(a, "drafting", None) or saved_drafting(CONF / f"xestrata-{tag.lower()}.json") or "auto"
     df2_key = fam.get("dflash2")
     df2_pack = None
-    if df2_key and drafting in ("auto", "dflash2") and not on_cpu:
+    if fam.get("yskn") and not fam.get("qwen38_loop") and drafting in ("auto", "dflash2") and not on_cpu:
+        df2_pack = models_dir / "bdraft2_k8.yskn"
+    elif df2_key and drafting in ("auto", "dflash2") and not on_cpu:
         df2_dir = models_dir / "dflash2"
         say(f"  The DFlash2 drafter of {fam['title']} (a second way to guess ahead) comes from Inco AI (Apache-2.0);")
         say("  it is packed on this PC.")
