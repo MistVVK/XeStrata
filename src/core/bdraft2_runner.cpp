@@ -58,8 +58,13 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
         const bool want_off = mode == "off" || mode == "0";
         const bool want_on = mode == "on" || mode == "1";
         const bool head_optional = !want_on && !want_off && model.yskn_draft_head() != nullptr;
+        // Include runner work buffers (KV rings, scratch, logits) and the target's 8-row recurrent state copies in
+        // head_keep_free so optional SHEAD only loads when all of them together still leave keep_free VRAM free.
+        const uint64_t runner_extra =
+            (uint64_t) (5 * 2 * SLOTS * KV) * sizeof(float) + (32ull << 20) + model.window_drafts_bytes(B - 1);
         if (!weights_.load(path, want_off ? "" : head, device, (int) model.spec().n_embd,
-                           (int) model.spec().n_layer, (int) model.vocab(), err, head_optional, keep_free))
+                           (int) model.spec().n_layer, (int) model.vocab(), err, head_optional,
+                           keep_free + runner_extra))
             throw std::runtime_error(err);
         if (want_on) {
             if (!weights_.has_shead()) throw std::runtime_error("bdraft2: XESTRATA_BDRAFT_SHEAD=on needs a SHEAD file");

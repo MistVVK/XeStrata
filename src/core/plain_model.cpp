@@ -4929,16 +4929,29 @@ bool PlainModel::set_prompt_taps(int64_t first_pos, int64_t cap_rows,
         prompt_taps_ = nullptr;
         return true;
     }
-    if (ptap_dev_ == nullptr || ptap_cap_ != cap_rows) {
+    // Windowed prefill (prompt_chunk <= 0) delivers taps directly through tap_dev_ and needs no ptap_dev_; chunked
+    // prefill delivers at most opt_.prompt_chunk rows per chunk.
+    const int64_t want_cap = opt_.prompt_chunk > 0 ? std::min<int64_t>(cap_rows, opt_.prompt_chunk) : 0;
+    if (want_cap <= 0) {
+        if (ptap_dev_ != nullptr) {
+            if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+            strata::gpu::free(ptap_dev_);
+            ptap_dev_ = nullptr;
+            ptap_cap_ = 0;
+        }
+        prompt_taps_ = std::move(on);
+        return true;
+    }
+    if (ptap_dev_ == nullptr || ptap_cap_ != want_cap) {
         if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
         strata::gpu::free(ptap_dev_);
         ptap_dev_ = nullptr;
         ptap_cap_ = 0;
-        if (!strata::gpu::alloc_device(&ptap_dev_, (size_t) cap_rows * tap_local_.size() * (size_t) spec_.n_embd * 4)) {
+        if (!strata::gpu::alloc_device(&ptap_dev_, (size_t) want_cap * tap_local_.size() * (size_t) spec_.n_embd * 4)) {
             err = "plain model: the DFlash2 prompt taps' staging does not fit";
             return false;
         }
-        ptap_cap_ = cap_rows;
+        ptap_cap_ = want_cap;
     }
     prompt_taps_ = std::move(on);
     return true;
