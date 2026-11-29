@@ -62,8 +62,19 @@
 namespace strata {
 class GgufModel;
 }
+namespace strata::yskn {
+class Container;
+struct TensorDesc;
+}
+namespace strata::kernels {
+struct YsknDev;
+}
 
 namespace strata::core {
+
+/// The prompt's rows a part of a .yskn product (PlainModel::prompt_yskn): the rotated input and output rows of the
+/// scratch are this many of the widest / tallest matrix's
+inline constexpr int64_t kYsknPromptRows = 1024;
 
 
 class RemoteExperts;
@@ -258,6 +269,9 @@ struct PlainOptions {
     /// --draft dflash2 under --wide-window auto: the 16-row windows' drafts, taken before the tier only where the tier
     /// cannot give up their room later (not --vram-elastic), so the start can measure them; 0: none
     int draft_windows_wide = 0;
+    /// --draft dflash2 with a post-load drafter (.yskn block drafter): VRAM left free beside dense prompt buffers and
+    /// counted by auto_gpu_layers / auto_kv_format so the drafter fits after PlainModel::load
+    uint64_t draft_reserve_bytes = 0;
     std::string draft_rule = "learn";   ///< --draft-rule: a request without a draft= key (--draft auto)
     /// --serve, --draft-costs FILE: the window costs' table (as generate.cpp's); draft_costs_key: the server's part of
     /// its key on the command line, the whole key (strata::spec::draft_costs_key) once the devices are up
@@ -523,6 +537,8 @@ public:
         const int32_t* vocab_dev = nullptr;   ///< row i's token (null: row i is token i)
     };
     HeadView draft_head_view() const;
+    /// The target's whole yskn head, owned by the model (null for a GGUF head). It outlives an attached drafter.
+    const strata::kernels::YsknDev* yskn_draft_head() const;
     /// After load: room for windows of `drafts` drafts (the recurrent states' copies, the extra ones from the VRAM free
     /// now; fewer than the load made: the extra ones freed).  False with `err`, nothing changed, when they do not fit.
     /// The window graphs are captured again.  One GPU only.
@@ -775,8 +791,11 @@ private:
         int hdmd_block = 0;                ///< > 0: apply prism.hadamard signs + normalized Sylvester WHT to input
         const float* hdmd_signs = nullptr; ///< device sign vector of length n_in (nullptr for identity sign mode)
         bool hdmd_gdn_v_perm = false;      ///< true: permute GDN V heads [hd, nk, rep] -> [hd, rep, nk] before rotate
+        /// a .yskn matrix (open_yskn): its codes in data, read by the yskn kernels from FP32 rows, never by the GGUF
+        /// types' kernels
+        const strata::kernels::YsknDev* yk = nullptr;
     };
-    /// Whether w's products read the q8_1 rows the norms and kernels write (not BF16 or F32)
+    /// Whether w's products read the q8_1 rows the norms and kernels write (not BF16, F32 or .yskn matrices)
     static bool q8_in(const W& w);
     struct Block {
         bool recurrent = false;
@@ -844,6 +863,22 @@ private:
     /// An F32 vector or matrix, or a BF16 one widened to F32 at load (exact: Qwen3.6's MTP layer keeps its two routers
     /// in BF16).
     bool upload_f32(const GgufModel& m, const std::string& name, uint64_t elements, const float*& out, std::string& err);
+    /// A .yskn model (YASAKANI's trellis-coded Qwen3.8-27B): the GGUF is a skeleton (tools/yskn_skeleton.py: the
+    /// metadata, the tokenizer, the norms and the GDN's small tensors) whose `xestrata.yskn.file` names the .yskn
+    /// beside it, and the matrices the skeleton lacks are read from that file (upload_yskn), the embedding's rows
+    /// decoded on the host (embed).  false with err on a .yskn that is not this model's.
+    bool open_yskn(std::string& err);
+    /// GGUF tensor `name`'s matrix from the .yskn: its codes in the device order, its tables, signs and the GDN's
+    /// V-head order (grouped in the file, tiled in the engine) as row or column maps; false: none there (err unset)
+    /// or a failure (err set)
+    bool upload_yskn(const std::string& name, W& w, std::string& err);
+    /// The scratch the .yskn products share, taken at the load (the VRAM estimate counts the same bytes): the decode's
+    /// sized for the largest matrix and max_t rows, the prompt's FP16 matrix and rotated rows (yskn_prompt_sizes)
+    bool yskn_scratch(std::string& err);
+    /// The prompt's product of a .yskn matrix: x16 [T] (row stride ldx) rotated, the matrix decoded to FP16 rows and
+    /// multiplied by prefill::Gemm, the rows rotated back into y (row stride ldy, 0: n_out), in parts of
+    /// kYsknPromptRows rows
+    void prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float* y, int64_t T, int64_t ldy);
     /// The head's tensor: output.weight, or token_embd.weight where the file ties the two (as llama.cpp reads Qwen3.5's
     /// small models, which have no output.weight)
     const char* head_name() const;
@@ -1233,6 +1268,14 @@ private:
     bool load_embedding(std::string& err);
     int32_t* mrope_ = nullptr;       ///< --vision: the cells' (t, h, w), device [max_cells][3]
     size_t emb_row_ = 0;
+    std::unique_ptr<strata::yskn::Container> yskn_;
+    std::vector<std::unique_ptr<strata::kernels::YsknDev>> yskn_devs_;
+    const strata::yskn::TensorDesc* yskn_emb_ = nullptr;
+    std::vector<const strata::yskn::TensorDesc*> yskn_emb_extra_;
+    std::vector<int8_t> yskn_emb_signs_;
+    void* yskn_scratch_ = nullptr;
+    uint16_t *yskn_w16_ = nullptr, *yskn_x16_ = nullptr;
+    float* yskn_yrot_ = nullptr;
     W head_;
     const float* out_norm_ = nullptr;
     std::vector<Block> blocks_;
