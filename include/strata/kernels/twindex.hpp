@@ -115,15 +115,17 @@ void twindex_compress_steps_layers(const TwindexCompressLayers& batch, const int
 ///   with_current == false: exact qsa_block_topk semantics (steps_dev is read-only; tail block gets dead + 1e9).
 ///   with_current == true : exact qsa_block_topk_with_current semantics (unions current block and updates kStepWidth).
 ///   active_blocks > 0    : prefill hint bounding coarse grid width (must be 0 inside captured graphs).
+///   sink_blocks / local_blocks > 0: pin `[0, sink_blocks)` and `[n_bid - local_blocks, n_bid)` at score `1e6f`
+///   matching `qsa_weighted_block_scores` (NoPE / Inkling-2-Mini QSA).
 void twindex_select(const TwindexLayerBufs& layer, const float* dead, const float* q_idx, int32_t* steps_dev,
                     int64_t nq, int64_t cap, int64_t cand_m, bool with_current, const QsaShapes& s,
                     const TwindexRopeArgs& rope, const TwindexScratch& sc, int32_t* out_ids, void* stream,
-                    int64_t active_blocks = 0);
+                    int64_t active_blocks = 0, int sink_blocks = 0, int local_blocks = 0);
 
 /// Read-only steps overload for with_current == false callers.
 void twindex_select_const_steps(const TwindexLayerBufs& layer, const float* dead, const float* q_idx,
                                 const int32_t* steps_dev, int64_t nq, int64_t cap, int64_t cand_m, const QsaShapes& s,
                                 const TwindexRopeArgs& rope, const TwindexScratch& sc, int32_t* out_ids, void* stream,
-                                int64_t active_blocks = 0);
+                                int64_t active_blocks = 0, int sink_blocks = 0, int local_blocks = 0);
 
 }  // namespace strata::kernels

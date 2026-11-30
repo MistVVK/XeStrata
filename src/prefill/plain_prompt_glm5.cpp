@@ -14,6 +14,7 @@
 
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/glm5.hpp"
@@ -28,6 +29,7 @@
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/share_rules.hpp"
 #include "strata/platform/env.hpp"
 #include "plain_prompt.hpp"
 
@@ -386,6 +388,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     dense(b.o, P.g_vo, P.mix, T);
                     mark(1);
                 }
+                if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(P.mix, l, T, N, cs);
                 if (HC > 1) {
                     k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
                 } else if (g_pre_post_) {
@@ -396,7 +399,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
 
                 // the FFN
                 read_norm(b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, b.ffn_norm_g, b.ffn_norm);
-                const float* ffn_out = P.mix;
+                float* ffn_out = P.mix;
                 if (l < s.n_dense_lead) {
                     swiglu(b, P.mix);
                     mark(4);
@@ -415,14 +418,17 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     ffn_out = P.moe_out;
                     mark(4);
                 }
+                if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(ffn_out, l, T, N, cs);
                 if (HC > 1) {
                     k::glm5_hc_post(ffn_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
                     tap_rows(l, P.g_hs, (int) HC, T, p0, false, cs);   // DFlash2's prompt taps: the streams' mean
                 } else if (g_pre_post_) {
                     gnorm_p(b.ffn_post_g, b.ffn_post_g.w, ffn_out, P.x, N, 0, T, 2.0f, true, P.hn);
+                    if (k::cvec().covers(l)) k::cvec_apply(P.x, l, T, N, nullptr, 0, nullptr, 0, false, cs);
                     tap_rows(l, P.x, 1, T, p0, false, cs);
                 } else {
                     k::add_inplace(P.x, ffn_out, T * N, cs);
+                    if (k::cvec().covers(l)) k::cvec_apply(P.x, l, T, N, nullptr, 0, nullptr, 0, false, cs);
                     tap_rows(l, P.x, 1, T, p0, false, cs);
                 }
             }
@@ -434,8 +440,11 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                 err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
                 return false;
             }
-            const bool mtp_chunk = has_mtp_ && p0 + T < opt_.max_cells;
-            const int64_t rows = mtp_chunk ? T : 1;   // the trunk's normed rows: every row for the MTP layer
+            const auto mtp_sl = strata::prefill::share_rules::mtp_prefill_slice(
+                has_mtp_, pos, n, c0, T, opt_.max_cells, s.layer_swa(s.n_layer), s.swa_window);
+            const bool mtp_chunk = mtp_sl.run;
+            const int64_t mT = mtp_chunk ? mtp_sl.rows : 0;
+            const int64_t rows = mtp_chunk ? mT : 1;   // the trunk's normed rows: active MTP rows, else the last row
             if (last() && (mtp_chunk || c0 + T >= n)) {
                 if (HC > 1) k::glm5_hc_mean(P.g_hs + (T - rows) * HC * N, P.x, N, rows, cs);
                 const float* src_x = HC > 1 ? P.x : P.x + (T - rows) * N;
@@ -453,58 +462,68 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             if (mtp_chunk) {
                 const GBlock& b = gmtp_;
                 const int64_t d = b.idx;
-                gnorm_p(mtp_hnorm_g_, mtp_hnorm_, P.hn, P.mix, N, 0, T, gscale, false);
+                const int64_t t0 = mtp_sl.row0;
+                gnorm_p(mtp_hnorm_g_, mtp_hnorm_, P.hn, P.mix, N, 0, mT, gscale, false);
                 if (!strata::gpu::stream_sync(cs)) {   // the host's staging is rewritten below
                     err = std::string("plain prompt: ") + strata::gpu::last_error();
                     return false;
                 }
-                for (int64_t t = 0; t < T; ++t) {
-                    const int32_t tok = c0 + t + 1 < n ? tokens[c0 + t + 1] : tokens[n - 1];
-                    if (!embed(tok, p0 + 1 + t, P.emb + t * N, /*mtp=*/true)) {
+                for (int64_t t = 0; t < mT; ++t) {
+                    const int64_t ci = c0 + t0 + t;
+                    const int64_t pi = p0 + t0 + 1 + t;
+                    const int32_t tok = ci + 1 < n ? tokens[ci + 1] : tokens[n - 1];
+                    if (!embed(tok, pi, P.emb + t * N, /*mtp=*/true)) {
                         err = "plain prompt: a token is out of the vocabulary";
                         return false;
                     }
-                    k::qsa_step_fill(P.h_steps + t * k::kStepCount, p0 + 1 + t, qs);
+                    k::qsa_step_fill(P.h_steps + t * k::kStepCount, pi, qs);
                 }
-                if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (T * N) * 4, cs) ||
-                    !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (T * k::kStepCount) * 4, cs)) {
+                if (mT != T) {
+                    P.h_dense_bounds[1] = (int32_t) mT;
+                    if (!strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
+                        err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                }
+                if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (mT * N) * 4, cs) ||
+                    !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (mT * k::kStepCount) * 4, cs)) {
                     err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                     return false;
                 }
-                k::glm5_idx_steps(P.steps, T, kpool, topk, P.g_steps, cs);
-                gnorm_p(mtp_enorm_g_, mtp_enorm_, P.x, P.hn, N, 0, T, gscale, false);
-                k::concat_rows(P.g_qbT, P.hn, P.mix, N, T, cs);
-                dense(mtp_eh_, P.g_qbT, P.x, T);
-                gnorm_p(b.attn_norm_g, b.attn_norm, P.x, P.hn, N, 0, T, gscale, false);
+                k::glm5_idx_steps(P.steps, mT, kpool, topk, P.g_steps, cs);
+                gnorm_p(mtp_enorm_g_, mtp_enorm_, P.x, P.hn, N, 0, mT, gscale, false);
+                k::concat_rows(P.g_qbT, P.hn, P.mix, N, mT, cs);
+                dense(mtp_eh_, P.g_qbT, P.x, mT);
+                gnorm_p(b.attn_norm_g, b.attn_norm, P.x, P.hn, N, 0, mT, gscale, false);
                 float* kv_in = g_qk_rope_ > 0 ? P.g_kvraw : P.g_absT;
-                dense(b.kv_a, P.hn, kv_in, T);
+                dense(b.kv_a, P.hn, kv_in, mT);
                 const float scale_kv = gscale * (g_mla_scale_ ? std::sqrt((float) N / (float) KVR) : 1.0f);
-                gnorm_p(b.kv_a_norm_g, b.kv_a_norm, kv_in, P.g_kv, KVR, g_qk_rope_ > 0 ? g_lat_w_ : 0, T, scale_kv,
+                gnorm_p(b.kv_a_norm_g, b.kv_a_norm, kv_in, P.g_kv, KVR, g_qk_rope_ > 0 ? g_lat_w_ : 0, mT, scale_kv,
                         false);
                 if (g_qk_rope_ > 0) {
-                    k::glm5_mla_rope_k_pe(P.g_kvraw, P.g_steps, T, KVR, g_qk_rope_, rope_full_, P.g_kpe, cs);
-                    k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs, P.g_kpe, g_qk_rope_);
+                    k::glm5_mla_rope_k_pe(P.g_kvraw, P.g_steps, mT, KVR, g_qk_rope_, rope_full_, P.g_kpe, cs);
+                    k::glm5_latent_store(P.g_kv, P.g_steps, mT, KVR, g_latent_[(size_t) d], cs, P.g_kpe, g_qk_rope_);
                 } else {
-                    k::glm5_latent_store(P.g_kv, P.g_steps, T, KVR, g_latent_[(size_t) d], cs);
+                    k::glm5_latent_store(P.g_kv, P.g_steps, mT, KVR, g_latent_[(size_t) d], cs);
                 }
                 if (b.indexed) {
-                    dense(b.idx_k, P.hn, P.g_ik, T);
+                    dense(b.idx_k, P.hn, P.g_ik, mT);
                     if (s.idx_kpool > 1) {
-                        dense(b.idx_gate, P.hn, P.g_ig, T);
+                        dense(b.idx_gate, P.hn, P.g_ig, mT);
                         k::glm5_idx_append(P.g_ik, P.g_ig, b.idx_k_norm, b.idx_k_norm_b,
-                                           s.norm_eps > 0 ? (float) s.norm_eps : 1e-6f, P.g_steps, T,
+                                           s.norm_eps > 0 ? (float) s.norm_eps : 1e-6f, P.g_steps, mT,
                                            g_idx_cache_[(size_t) d], cs);
-                        k::glm5_idx_pool(g_idx_cache_[(size_t) d], b.idx_ape, (int) s.idx_kpool, P.g_steps, T,
+                        k::glm5_idx_pool(g_idx_cache_[(size_t) d], b.idx_ape, (int) s.idx_kpool, P.g_steps, mT,
                                          g_pooled_[(size_t) d], cs);
                     } else {
-                        k::glm5_idx_append_rms_rope(P.g_ik, b.idx_k_norm, 1e-6f, P.g_steps, T, g_qk_rope_, rope_full_,
+                        k::glm5_idx_append_rms_rope(P.g_ik, b.idx_k_norm, 1e-6f, P.g_steps, mT, g_qk_rope_, rope_full_,
                                                     g_pooled_[(size_t) d], cs);
                     }
                 }
             }
             mark(10);
-            if (!routes.empty()) {   // the prompt's routings, as plain_prompt.cpp counts them
-                for (int64_t ml : moe_local_)   // this stage's layers' routes (seed_usage at the prompt's end)
+            if (!routes.empty()) {   // the prompt's routings, as plain_prompt.cpp counts them (MTP is KV-only)
+                for (int64_t ml : trunk_layers_)   // this stage's trunk layers' routes (seed_usage at the prompt's end)
                     for (int64_t i = 0; i < T * K; ++i) ++prompt_routed_[(size_t) (ml * E + routes[(size_t) (ml * P.T * K + i)])];
             }
             if (prompt_progress_ && c_begin == 0 && c_end >= n) prompt_progress_(c0 + T, n);   // as plain_prompt.cpp

@@ -602,10 +602,6 @@ struct ControlVectors {
 };
 
 bool load_control_vectors(ControlVectors& cv, int64_t L, int64_t N, const std::string& arch, std::string& err) {
-    if (cv.mode == 2) {
-        err = "--cvec-mode block-project is only supported on Qwen3.8-Flash-Next (qwen4exp)";
-        return false;
-    }
     strata::core::ControlVectorLoad t;
     if (!strata::core::load_control_vectors(cv.files, L, N, 1, cv.first, cv.last, cv.mode, cv.single, arch,
                                             "xestrata (" + arch + ")", false, t, err))
@@ -613,8 +609,9 @@ bool load_control_vectors(ControlVectors& cv, int64_t L, int64_t N, const std::s
     cv.digest = fnv1a(t.dir.data(), t.dir.size() * sizeof(float),
                       fnv1a(t.scale.data(), t.scale.size() * sizeof(float))) | (uint64_t) cv.mode;
     cv.summary = t.summary;
+    const char* mname = cv.mode == 0 ? "project" : cv.mode == 2 ? "block-project" : "add";
     std::fprintf(stderr, "xestrata (%s): control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n", arch.c_str(),
-                 cv.mode == 0 ? "project" : "add", t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered);
+                 mname, t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered);
     return true;
 }
 
@@ -2728,8 +2725,9 @@ static void plain_usage(const std::string& arch) {
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
-                 "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit (block-project is qwen4exp-only)\n"
-                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --cvec-mode add|project|block-project  h += s v (default), h -= s (h.v) v on the residual, or\n"
+                 "                       b -= s (b.v) v on each block output (attn/GDN and FFN/MoE) before residual add\n"
+                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project/block-project)\n"
                  "  --kv-grow, --no-kv-grow  --serve, one GPU: the K/V takes VRAM only for the cells the requests reach,\n"
                  "                       the expert tier giving it up and taking it back (default: on where the GPU's\n"
                  "                       virtual memory pages are 2 MiB or more)\n"
@@ -3159,11 +3157,6 @@ int plain_main(int argc, char** argv) {
             return 2;
         }
     }
-    if (cvecs.mode == 2) {
-        std::fprintf(stderr, "xestrata (%s): --cvec-mode block-project is only supported on Qwen3.8-Flash-Next "
-                             "(qwen4exp); use add or project for this model\n", arch.c_str());
-        return 2;
-    }
     if (!follow.empty()) n_new = std::min<int64_t>(n_new, (int64_t) follow.size());   // the run ends with it
     // the parked conversations leave the RAM reserve free, as the experts' RAM copy does (plain_model.cpp)
     cache.min_free = std::max<int64_t>(cache.min_free, (int64_t) strata::core::detail::ram_reserve_bytes());
@@ -3428,12 +3421,13 @@ int plain_main(int argc, char** argv) {
         }
     }
     if (!cvecs.files.empty()) {   // before the first window records the blocks
-        if (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop ||
-            model.spec().arch == ModelArch::GigaChat4) {
-            std::fprintf(stderr, "xestrata (%s): --control-vector is not available for this model yet\n", arch.c_str());
+        if (cvecs.mode != 2 &&
+            (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop)) {
+            std::fprintf(stderr, "xestrata (%s): --control-vector requires --cvec-mode block-project on mHC models\n",
+                         arch.c_str());
             return 2;
         }
-        if (!load_control_vectors(cvecs, model.spec().n_layer, model.spec().n_embd, arch, err) ||
+        if (!load_control_vectors(cvecs, model.cvec_layers(), model.spec().n_embd, arch, err) ||
             !model.replicate_cvec(err)) {
             std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
             return 2;

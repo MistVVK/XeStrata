@@ -371,7 +371,8 @@ inline void pick_digit(const G& grp, int t, int32_t h, int32_t above, int32_t ta
 template <TwindexFmt Fmt>
 void launch_prep_and_coarse(sycl::queue& q, const TwindexLayerBufs& layer, const float* q_idx, const int32_t* steps,
                             int64_t nq, int64_t cand_m, int64_t idx_top_k, bool with_current,
-                            const TwindexRopeArgs& rope, const TwindexScratch& sc, int64_t reach) {
+                            const TwindexRopeArgs& rope, const TwindexScratch& sc, int64_t reach, int sink_blocks,
+                            int local_blocks) {
     const int64_t wave = device_wave_wgs(q);
     const int64_t target_total = (reach > wave * 512) ? (wave * 2) : wave;
     const int64_t want_x = std::max<int64_t>(1, (target_total + nq - 1) / nq);
@@ -493,12 +494,17 @@ void launch_prep_and_coarse(sycl::queue& q, const TwindexLayerBufs& layer, const
                 float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
                 reduce_4heads(sg, lane, d0, d1, d2, d3, h0, h1, h2, h3);
                 if (lane == 0) {
-                    float score = 0.0f;
-                    score += h0 > 0.0f ? h0 : 0.0f;
-                    score += h1 > 0.0f ? h1 : 0.0f;
-                    score += h2 > 0.0f ? h2 : 0.0f;
-                    score += h3 > 0.0f ? h3 : 0.0f;
-                    const uint32_t bin = score_to_bin10(score);
+                    uint32_t bin = 0u;
+                    if (b < sink_blocks || b >= n_bid - local_blocks) {
+                        bin = HIST_BINS - 1u;
+                    } else {
+                        float score = 0.0f;
+                        score += h0 > 0.0f ? h0 : 0.0f;
+                        score += h1 > 0.0f ? h1 : 0.0f;
+                        score += h2 > 0.0f ? h2 : 0.0f;
+                        score += h3 > 0.0f ? h3 : 0.0f;
+                        bin = score_to_bin10(score);
+                    }
                     out_bins[b] = static_cast<uint16_t>(bin);
                     local_atomic_i32(s_hist[bin]).fetch_add(1);
                 }
@@ -637,7 +643,7 @@ void launch_hist_threshold_and_reset(sycl::queue& q, const int32_t* steps, int64
 // while spreading clustered attention sinks and recent windows evenly across all WGs.
 void launch_compact_and_rescore_1q(sycl::queue& q, const TwindexLayerBufs& layer, const float* dead, const float* q_idx,
                                    const int32_t* steps, int64_t cand_m, bool with_current, const TwindexScratch& sc,
-                                   int64_t reach) {
+                                   int64_t reach, int sink_blocks, int local_blocks) {
     const int64_t wave = device_wave_wgs(q);
     const int64_t cap_wgs = (reach > wave * 256) ? (wave * 2) : wave;
     const int64_t need_wgs = std::max<int64_t>(1, (reach + WG - 1) / WG);
@@ -690,6 +696,7 @@ void launch_compact_and_rescore_1q(sycl::queue& q, const TwindexLayerBufs& layer
             };
 
             auto rescore_block = [&](int32_t bb) -> float {
+                if (bb < sink_blocks || bb >= n_bid - local_blocks) return 1e6f;
                 int64_t hit_slot = -1;
                 if (hot_cap > 0) hit_slot = lookup_hot_4way(hot_tags, hot_set_mask, bb);
                 const float* kp = (hit_slot >= 0)
@@ -815,7 +822,8 @@ void launch_compact_and_rescore_1q(sycl::queue& q, const TwindexLayerBufs& layer
 // ONCE per unique candidate block and scoring all active queries in `qmask` from SLM `s_q`.
 void launch_union_compact_and_rescore_multi(sycl::queue& q, const TwindexLayerBufs& layer, const float* dead,
                                             const float* q_idx, const int32_t* steps, int64_t nq, int64_t cand_m,
-                                            bool with_current, const TwindexScratch& sc, int64_t reach) {
+                                            bool with_current, const TwindexScratch& sc, int64_t reach,
+                                            int sink_blocks, int local_blocks) {
     const int nq_i = static_cast<int>(nq);
     const int64_t wave = device_wave_wgs(q);
     const int64_t cap_wgs = (reach > wave * 256) ? (wave * 2) : wave;
@@ -979,35 +987,47 @@ void launch_union_compact_and_rescore_multi(sycl::queue& q, const TwindexLayerBu
                 for (int32_t u = warp; u < n_u; u += WARPS_PER_WG) {
                     const int32_t bb = s_ub[u];
                     const uint8_t qm = s_um[u];
-                    int64_t hit_slot = -1;
-                    if (hot_cap > 0) hit_slot = lookup_hot_4way(hot_tags, hot_set_mask, bb);
-                    const float* kp = (hit_slot >= 0)
-                                          ? (hot_keys + static_cast<size_t>(hit_slot) * D + lane4)
-                                          : (host_pooled + static_cast<size_t>(bb) * D + lane4);
-                    const float k0 = kp[0], k1 = kp[1], k2 = kp[2], k3 = kp[3];
-                    if (hit_slot < 0 && hot_cap > 0 && sc.miss_keys != nullptr) {
-                        int32_t ms = 0;
-                        if (lane == 0) ms = global_atomic_i32(sc.miss_count[0]).fetch_add(1);
-                        ms = sycl::group_broadcast(sg, ms, 0);
-                        if (ms < max_miss) {
-                            float* dst = sc.miss_keys + static_cast<size_t>(ms) * D + lane4;
-                            dst[0] = k0;
-                            dst[1] = k1;
-                            dst[2] = k2;
-                            dst[3] = k3;
-                            if (lane == 0) sc.miss_bids[ms] = bb;
+                    bool need_key = false;
+                    for (int qi = 0; qi < nq_i; ++qi) {
+                        if ((qm & static_cast<uint8_t>(1u << qi)) == 0u) continue;
+                        if (!(bb < sink_blocks || bb >= q_nbid[qi] - local_blocks)) need_key = true;
+                    }
+                    float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+                    if (need_key) {
+                        int64_t hit_slot = -1;
+                        if (hot_cap > 0) hit_slot = lookup_hot_4way(hot_tags, hot_set_mask, bb);
+                        const float* kp = (hit_slot >= 0)
+                                              ? (hot_keys + static_cast<size_t>(hit_slot) * D + lane4)
+                                              : (host_pooled + static_cast<size_t>(bb) * D + lane4);
+                        k0 = kp[0]; k1 = kp[1]; k2 = kp[2]; k3 = kp[3];
+                        if (hit_slot < 0 && hot_cap > 0 && sc.miss_keys != nullptr) {
+                            int32_t ms = 0;
+                            if (lane == 0) ms = global_atomic_i32(sc.miss_count[0]).fetch_add(1);
+                            ms = sycl::group_broadcast(sg, ms, 0);
+                            if (ms < max_miss) {
+                                float* dst = sc.miss_keys + static_cast<size_t>(ms) * D + lane4;
+                                dst[0] = k0;
+                                dst[1] = k1;
+                                dst[2] = k2;
+                                dst[3] = k3;
+                                if (lane == 0) sc.miss_bids[ms] = bb;
+                            }
                         }
                     }
 
                     for (int qi = 0; qi < nq_i; ++qi) {
                         if ((qm & static_cast<uint8_t>(1u << qi)) == 0u) continue;
-                        const int qbase = qi * static_cast<int>(kQElems) + lane4;
-                        float score = 0.0f;
-                        for (int hh = 0; hh < HEADS; ++hh) {
-                            const int qoff = qbase + hh * D;
-                            float d = k0 * s_q[qoff + 0] + k1 * s_q[qoff + 1] + k2 * s_q[qoff + 2] + k3 * s_q[qoff + 3];
-                            d = warp_sum(sg, d);
-                            score += d > 0.0f ? d : 0.0f;
+                        float score = 1e6f;
+                        if (!(bb < sink_blocks || bb >= q_nbid[qi] - local_blocks)) {
+                            const int qbase = qi * static_cast<int>(kQElems) + lane4;
+                            score = 0.0f;
+                            for (int hh = 0; hh < HEADS; ++hh) {
+                                const int qoff = qbase + hh * D;
+                                float d = k0 * s_q[qoff + 0] + k1 * s_q[qoff + 1] + k2 * s_q[qoff + 2] +
+                                          k3 * s_q[qoff + 3];
+                                d = warp_sum(sg, d);
+                                score += d > 0.0f ? d : 0.0f;
+                            }
                         }
                         if (lane == 0) {
                             const int32_t cpos = s_upos[static_cast<size_t>(qi) * WG + u];
@@ -1418,7 +1438,19 @@ TwindexRopeArgs twindex_make_rope_args(const RopeScaling& rs, int n_rot, bool bf
     TwindexRopeArgs out;
     out.pos_base = pos_base;
     out.bf16_table = bf16_table;
-    if (n_rot != ROT) throw std::invalid_argument("twindex_make_rope_args: only n_rot == 64 supported");
+    if (n_rot == 0) {
+        out.mscale = 1.0f;
+        out.bf16_table = false;
+        for (int pair = 0; pair < RPAIRS; ++pair) {
+            out.inv_freq[pair] = 0.0f;
+            out.inv_cyc_hi[pair] = 0.0f;
+            out.inv_cyc_lo[pair] = 0.0f;
+            out.step_cos[pair] = 1.0f;
+            out.step_sin[pair] = 0.0f;
+        }
+        return out;
+    }
+    if (n_rot != ROT) throw std::invalid_argument("twindex_make_rope_args: only n_rot == 0 or 64 supported");
     const bool scaled = rs.type != RopeScalingType::None;
     const RopeKernelArgs ka = rs.kernel_args(n_rot);
     out.mscale = scaled ? static_cast<float>(rs.mscale()) : 1.0f;
@@ -1630,7 +1662,7 @@ void twindex_compress_steps_layers(const TwindexCompressLayers& batch, const int
 void twindex_select(const TwindexLayerBufs& layer, const float* dead, const float* q_idx, int32_t* steps_dev,
                     int64_t nq, int64_t cap, int64_t cand_m, bool with_current, const QsaShapes& s,
                     const TwindexRopeArgs& rope, const TwindexScratch& sc, int32_t* out_ids, void* stream,
-                    int64_t active_blocks) {
+                    int64_t active_blocks, int sink_blocks, int local_blocks) {
     if (nq <= 0) return;
     validate_layer(layer, "twindex_select");
     if (!dead || !q_idx || !steps_dev || !out_ids)
@@ -1643,6 +1675,8 @@ void twindex_select(const TwindexLayerBufs& layer, const float* dead, const floa
     if (nq > sc.max_nq || layer.max_blocks > sc.max_blocks || cand_m < s.idx_top_k / R || cand_m > sc.cand_m)
         throw std::invalid_argument("twindex_select: scratch capacity exceeded");
 
+    const int eff_sink = std::max(0, sink_blocks);
+    const int eff_local = std::max(0, local_blocks);
     auto& q = queue_for(stream);
     const int64_t reach = (active_blocks > 0 && active_blocks < layer.max_blocks) ? active_blocks : layer.max_blocks;
     const int64_t q_stride = static_cast<int64_t>(kQElems);
@@ -1657,22 +1691,24 @@ void twindex_select(const TwindexLayerBufs& layer, const float* dead, const floa
         // Launch 1: fused query projection + contiguous FMA-RoPE coarse scan + 10-bit SLM histogram.
         if (layer.fmt == TwindexFmt::Nvfp4)
             launch_prep_and_coarse<TwindexFmt::Nvfp4>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k, with_current,
-                                                      rope, sc, reach);
+                                                      rope, sc, reach, eff_sink, eff_local);
         else if (layer.fmt == TwindexFmt::Fp16)
             launch_prep_and_coarse<TwindexFmt::Fp16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k, with_current,
-                                                     rope, sc, reach);
+                                                     rope, sc, reach, eff_sink, eff_local);
         else
             launch_prep_and_coarse<TwindexFmt::Bf16>(q, layer, q_sub, st_sub, sub, cand_m, s.idx_top_k, with_current,
-                                                     rope, sc, reach);
+                                                     rope, sc, reach, eff_sink, eff_local);
 
         // Launch 2: 10-bit band threshold computation + in-place histogram & miss_count zero reset.
         launch_hist_threshold_and_reset(q, st_sub, sub, layer.max_blocks, cand_m, s.idx_top_k, with_current, sc);
 
         // Launch 3: fused band compaction + single-read 4-way hot lookup / PCIe rescore + VRAM miss-staging.
         if (sub == 1)
-            launch_compact_and_rescore_1q(q, layer, dead, q_sub, st_sub, cand_m, with_current, sc, reach);
+            launch_compact_and_rescore_1q(q, layer, dead, q_sub, st_sub, cand_m, with_current, sc, reach, eff_sink,
+                                          eff_local);
         else
-            launch_union_compact_and_rescore_multi(q, layer, dead, q_sub, st_sub, sub, cand_m, with_current, sc, reach);
+            launch_union_compact_and_rescore_multi(q, layer, dead, q_sub, st_sub, sub, cand_m, with_current, sc, reach,
+                                                   eff_sink, eff_local);
 
         // Launch 4: exact radix top-rem_target + sure/band merge + bitonic sort + VRAM-to-VRAM 4-way hot commit.
         if (cand_m + 1 <= static_cast<int64_t>(WG) * 9)
@@ -1689,9 +1725,9 @@ void twindex_select(const TwindexLayerBufs& layer, const float* dead, const floa
 void twindex_select_const_steps(const TwindexLayerBufs& layer, const float* dead, const float* q_idx,
                                 const int32_t* steps_dev, int64_t nq, int64_t cap, int64_t cand_m, const QsaShapes& s,
                                 const TwindexRopeArgs& rope, const TwindexScratch& sc, int32_t* out_ids, void* stream,
-                                int64_t active_blocks) {
+                                int64_t active_blocks, int sink_blocks, int local_blocks) {
     twindex_select(layer, dead, q_idx, const_cast<int32_t*>(steps_dev), nq, cap, cand_m, false, s, rope, sc, out_ids,
-                   stream, active_blocks);
+                   stream, active_blocks, sink_blocks, local_blocks);
 }
 
 }  // namespace strata::kernels

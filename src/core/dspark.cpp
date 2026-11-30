@@ -329,6 +329,49 @@ void DsparkDrafter::record_context(const float* taps_dev, const int32_t* slot_id
     }
 }
 
+bool DsparkDrafter::all_layers_swa() const noexcept {
+    if (!loaded_ || cfg_.n_layers <= 0 || cfg_.swa_win <= 0 || cfg_.is_swa.size() < (size_t) cfg_.n_layers)
+        return false;
+    for (int l = 0; l < cfg_.n_layers; ++l)
+        if (cfg_.is_swa[(size_t) l] == 0) return false;
+    return true;
+}
+
+int DsparkDrafter::swa_keep_from(int end_pos) const noexcept {
+    return cfg_.swa_win > 0 ? std::max(0, end_pos - cfg_.swa_win + 1) : 0;
+}
+
+void DsparkDrafter::record_context_prefill(const float* taps_dev, const int32_t* slot_ids_dev, const int32_t* pos_dev,
+                                           const int32_t* slot_ids_host, int M, int chunk_pos0, int prompt_end_pos,
+                                           bool is_last_chunk) {
+    if (!loaded_ || M <= 0) return;
+    const int D = cfg_.hidden;
+    const int keep_from = swa_keep_from(prompt_end_pos);
+    for (int l = 0; l < cfg_.n_layers; ++l) {
+        int row0 = 0;
+        if (cfg_.is_swa[(size_t) l] != 0 && cfg_.swa_win > 0) {
+            if (chunk_pos0 + M <= keep_from) continue;
+            row0 = std::max(0, keep_from - chunk_pos0);
+        }
+        const int cnt = M - row0;
+        if (cnt <= 0) continue;
+        const LayerW& lw = layers_[(size_t) l];
+        kernels::dspark_mix_taps(taps_dev + (size_t) row0 * (size_t) D, fuse_w_, lw.dflare_norm, ctx_in_, cfg_.n_taps,
+                                 l, cnt, M, D, cfg_.eps, stream_);
+        linear(lw.k_proj_ctx, ctx_in_, ctx_kraw_, cnt);
+        linear(lw.v_proj_ctx, ctx_in_, ctx_vraw_, cnt);
+        kernels::dspark_ctx_kv_store_f16(ctx_kraw_, ctx_vraw_, lw.k_norm_ctx, ctx_k_[(size_t) l], ctx_v_[(size_t) l],
+                                         slot_ids_dev + row0, pos_dev + row0, cnt, cfg_.n_head_kv, cfg_.head_dim,
+                                         max_ctx_, cfg_.rope_theta, cfg_.eps, stream_);
+    }
+    if (is_last_chunk) {
+        const int last = M - 1;
+        kernels::dspark_mix_taps(taps_dev + (size_t) last * (size_t) D, fuse_w_, frnn_norm_,
+                                 frnn_slot_ + (size_t) slot_ids_host[last] * (size_t) D, cfg_.n_taps, cfg_.n_layers,
+                                 1, M, D, cfg_.eps, stream_);
+    }
+}
+
 int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int32_t* out_drafts) {
     if (!loaded_ || !embed_anchor_ || !unembed_ || anchor_pos <= 0 || anchor_pos + cfg_.block_rows >= max_ctx_)
         return 0;

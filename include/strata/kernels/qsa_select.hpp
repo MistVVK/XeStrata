@@ -84,7 +84,10 @@ void qsa_rmsnorm_scatter_blocks(const float* kraw, const float* k_norm, const in
                                 void* stream);
 
 /// RMSNorm projected indexer queries `[n_rows][d_idx]` in-place with `q_norm[d_idx]`.
-void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream);
+/// When `w_head != nullptr && h_idx > 0`, also scales head `row % h_idx` by `w_head[row % h_idx] * extra_scale`
+/// (absorbing positive per-head QSA weights and `1 / sqrt(d_idx)` into queries for Twindex).
+void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream,
+                               const float* w_head = nullptr, int h_idx = 0, float extra_scale = 1.0f);
 
 /// Head-weighted NoPE block scores `[M][max_blocks]` over `k_comp[slot][n_full][max_blocks][d_idx]` and
 /// `q_idx[M][h_idx][d_idx]`: `b < sink_blocks || b >= n_bid - local_blocks` -> `1e6f`; else

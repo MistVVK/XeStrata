@@ -112,4 +112,28 @@ inline ShareVerdict default_share_memory_verdict(const ShareMemory& m) {
     return v;
 }
 
+/// Which rows of a prompt chunk `[c0, c0 + T)` (positions `p0 = pos + c0`, MTP cells `[p0 + 1, p0 + T]`) need
+/// MTP K/V prefill before `spec_start` at `pos + n`.  When the MTP layer uses a sliding window of `swa_window > 0`
+/// cells, earlier MTP cells `< (pos + n) + 1 - swa_window` are never read after the prompt and are skipped; on the
+/// final chunk (`c0 + T >= n`) at least the final row runs so `mtp_h_` is captured for `spec_start`.
+struct MtpPrefillSlice {
+    bool run = false;
+    int64_t row0 = 0;   ///< first chunk row to run through MTP [0..T-1]
+    int64_t rows = 0;   ///< number of chunk rows to run (T - row0)
+};
+
+constexpr MtpPrefillSlice mtp_prefill_slice(bool has_mtp, int64_t pos, int64_t n, int64_t c0, int64_t T,
+                                            int64_t max_cells, bool mtp_swa, int64_t swa_window) {
+    const int64_t p0 = pos + c0;
+    if (!has_mtp || T <= 0 || p0 + T >= max_cells) return {};
+    const bool last_chunk = c0 + T >= n;
+    if (!mtp_swa || swa_window <= 0) return {true, 0, T};
+    const int64_t keep_from = (pos + n + 1 > swa_window) ? (pos + n + 1 - swa_window) : 0;
+    if (!last_chunk && p0 + T < keep_from) return {};
+    const int64_t pa = p0 + 1;
+    const int64_t skip = keep_from > pa ? (keep_from - pa) : 0;
+    const int64_t row0 = skip < T ? skip : (T - 1);
+    return {true, row0, T - row0};
+}
+
 }  // namespace strata::prefill::share_rules

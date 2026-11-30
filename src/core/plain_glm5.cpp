@@ -21,6 +21,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/glm5.hpp"
@@ -751,6 +752,7 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
     } else {
         record_dsa(b, T, cs);
     }
+    if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(mix_, l, T, N, cs);
     if (g_hc_ > 1) {
         k::glm5_hc_post(mix_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs);
     } else if (g_pre_post_) {
@@ -773,21 +775,24 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
         k::glm5_swiglu_clamp(g_ffg_, g_ffu_, g_ffg_, (int64_t) T * FW, b.clamp, cs);
         gproj(b.ffn_down, g_ffg_, out, T, false, cs);
     };
-    const float* ffn_out = mix_;
+    float* ffn_out = mix_;
     if (l < s.n_dense_lead) {
         swiglu(mix_);
     } else {
         if (!record_moe(b, s.moe_index(l), T, ring, segs, cs, err)) return false;
         ffn_out = moe_out_;
     }
+    if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(ffn_out, l, T, N, cs);
     if (g_hc_ > 1) {
         k::glm5_hc_post(ffn_out, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs);
         tap_rows(l, g_hs_, kHC, T, 0, true, cs);   // DFlash2's taps: the mean of the four streams
     } else if (g_pre_post_) {
         gnorm(b.ffn_post_g, b.ffn_post_g.w, ffn_out, x_, N, 0, T, eps, 2.0f, true, cs);
+        if (k::cvec().covers(l)) k::cvec_apply(x_, l, T, N, nullptr, 0, nullptr, 0, false, cs);
         tap_rows(l, x_, 1, T, 0, false, cs);
     } else {
         k::add_inplace(x_, ffn_out, (int64_t) T * N, cs);
+        if (k::cvec().covers(l)) k::cvec_apply(x_, l, T, N, nullptr, 0, nullptr, 0, false, cs);
         tap_rows(l, x_, 1, T, 0, false, cs);
     }
     return true;
