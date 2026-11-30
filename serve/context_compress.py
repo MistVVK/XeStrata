@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections import OrderedDict
 from html.parser import HTMLParser
+import threading
 from typing import Any
 
 from serve import envvars, option_values
@@ -54,6 +56,16 @@ _ERROR_LINE_RE = re.compile(
 )
 _DIFF_STAT_ADD_RE = re.compile(r"^\+[^+]")
 _DIFF_STAT_DEL_RE = re.compile(r"^-[^-]")
+_HTML_DIV_RE = re.compile(r"</div", re.IGNORECASE)
+_HTML_BODY_OR_SCRIPT_RE = re.compile(r"</(?:body|script)", re.IGNORECASE)
+
+# Bounded LRU cache for deterministic compress_text() results so multi-turn conversations do not
+# re-scan historical tool outputs on every turn.
+_CACHE_MAX_ENTRIES = 256
+_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_CACHE_LOCK = threading.Lock()
+_CACHE: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+_CACHE_BYTES = 0
 
 
 def _parse_mode_token(value: Any) -> str | None:
@@ -249,7 +261,7 @@ class _HtmlTextExtractor(HTMLParser):
 def _compress_html(text: str) -> str | None:
     low = text[:4096].lstrip().lower()
     is_html = low.startswith(("<!doctype html", "<html")) or (
-        "</div" in text.lower() and ("</body" in text.lower() or "</script" in text.lower())
+        _HTML_DIV_RE.search(text) is not None and _HTML_BODY_OR_SCRIPT_RE.search(text) is not None
     )
     if not is_html:
         return None
@@ -402,10 +414,18 @@ def _compress_plain(text: str) -> str | None:
 
 def compress_text(text: str, mode: str, tool_name: str | None = None) -> str:
     """Compress one tool output deterministically according to `mode` ("lossless" or "tool")."""
+    global _CACHE_BYTES
     if mode == OFF or not text or len(text) < _MIN_COMPRESS_CHARS:
         return text
     if _is_excluded(tool_name):
         return text
+
+    key = (mode, tool_name or "", text)
+    with _CACHE_LOCK:
+        cached = _CACHE.get(key)
+        if cached is not None:
+            _CACHE.move_to_end(key)
+            return cached
 
     cur = _lossless(text)
     if mode == "tool" and len(cur) >= _MIN_LOSSY_CHARS:
@@ -417,11 +437,21 @@ def compress_text(text: str, mode: str, tool_name: str | None = None) -> str:
                     break
 
     saved = len(text) - len(cur)
-    if saved <= 0:
-        return text
-    if saved < _MIN_SAVINGS_CHARS and len(cur) > int(len(text) * 0.95):
-        return text
-    return cur
+    if saved <= 0 or (saved < _MIN_SAVINGS_CHARS and len(cur) > int(len(text) * 0.95)):
+        result = text
+    else:
+        result = cur
+
+    entry_bytes = len(text) + len(result)
+    if entry_bytes <= _CACHE_MAX_BYTES // 2:
+        with _CACHE_LOCK:
+            if key not in _CACHE:
+                _CACHE[key] = result
+                _CACHE_BYTES += entry_bytes
+                while len(_CACHE) > _CACHE_MAX_ENTRIES or _CACHE_BYTES > _CACHE_MAX_BYTES:
+                    old_k, old_v = _CACHE.popitem(last=False)
+                    _CACHE_BYTES -= len(old_k[2]) + len(old_v)
+    return result
 
 
 def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:

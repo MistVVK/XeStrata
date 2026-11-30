@@ -408,6 +408,12 @@ struct PlainModel::ErnieState {
     gpu::Event* ev_decode_miss = nullptr;
     gpu::Event* ev_prefill_evict = nullptr;
     gpu::Event* ev_route = nullptr;
+    gpu::Event* ev_la = nullptr;
+    float* h_la_y = nullptr;
+    float* h_la_shared = nullptr;
+    int64_t la_pending_ml = -1;
+    uint64_t la_pending_gen = 0;
+    bool la_pending = false;
     int32_t* h_route_id = nullptr;
     float* h_route_w = nullptr;
     GrpStageSlot* h_grp_stage = nullptr;
@@ -534,7 +540,8 @@ struct PlainModel::ErnieState {
     void schedule_copyback(int64_t ml, int32_t old_e, const uint8_t* old_dev_ptr);
     void start_schedulers();
     void stop_schedulers();
-    void submit_lookahead(int64_t ml, uint64_t gen, const float* x_post_attn_dev, const float* shared_out_dev);
+    void queue_lookahead(int64_t ml, uint64_t gen, const float* x_post_attn_dev, const float* shared_out_dev);
+    void flush_lookahead();
 
     // Core forward (prefill T > 1 uses plain_prompt_ernie.cpp's MoeWavePlan + iq_mmq/Gemm; decode T == 1 uses fast path)
     void run_attention_and_hc(int l, int T, int64_t pos, int64_t win_c_first, ErnieStageProfile& sp);

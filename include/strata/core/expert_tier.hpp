@@ -718,6 +718,18 @@ struct LecarState {
         dst.push_back({expert, step});
         while (dst.size() > ghost_cap) dst.pop_front();
     }
+
+    /// Observe all experts routed since the previous adaptive round (`usage[l,e] > 0`) at logical round `step`.
+    void observe_usage(const float* usage, const int32_t* res, uint64_t step) {
+        if (n_layers <= 0 || n_expert <= 0 || usage == nullptr || res == nullptr) return;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const float* u = usage + l * n_expert;
+            const int32_t* r = res + l * n_expert;
+            for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+                if (u[e] > 0.0f) observe_route(l, e, step, r[e] >= 0);
+            }
+        }
+    }
 };
 
 /// Deterministic LeCaR swap selector: pairs the hottest missing experts with the coldest resident victims ranked by

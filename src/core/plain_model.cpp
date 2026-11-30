@@ -2436,19 +2436,20 @@ bool PlainModel::load_qwen(std::string& err) {
     for (size_t i = 0; i < counts.size(); ++i) counts[i] = (int32_t) i;
     if (!strata::gpu::copy(counts_, counts.data(), counts.size() * 4)) { err = "plain model: the uploads failed"; return false; }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
+    const int init_cap = std::max(1, std::min(opt_.max_t, 4));
     if (dyn_scratch_ && xq_max_in_ > 0) {
-        const size_t need = k::native_q8_1_bytes(xq_max_in_, 1);
+        const size_t need = k::native_q8_1_bytes(xq_max_in_, init_cap);
         if (!xq_dyn_.ensure(need, err)) {
             err = "plain model dynamic MMVQ scratch: " + err;
             return false;
         }
         xq_ = xq_dyn_.data();
-        xq_dyn_.set_batch_cap(1);
+        xq_dyn_.set_batch_cap(init_cap);
     }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
     init_exec_slots();
-    if (dyn_scratch_ && !ensure_batch_scratch(1, err)) return false;
+    if (dyn_scratch_ && !ensure_batch_scratch(init_cap, err)) return false;
     return true;
 }
 
@@ -6454,8 +6455,10 @@ bool PlainModel::mtp_tail_only_ok(int T) const {
         const char* v = strata::env_get("MTP_KV_CATCHUP");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    return on && T > 1 && row_slot_.empty() && !glm_ && !mtp_.recurrent && mtp_.attn >= 0 &&
-           mtp_.hc_attn_fn.data == nullptr && !sparse_qsa_ && tree_cur_ == nullptr && mtp_.qkv_all.data == nullptr;
+    if (!on || T <= 1 || !row_slot_.empty() || tree_cur_ != nullptr) return false;
+    if (glm_) return !gmtp_.kda && !gmtp_.gdn;
+    return !mtp_.recurrent && mtp_.attn >= 0 && mtp_.hc_attn_fn.data == nullptr && !sparse_qsa_ &&
+           mtp_.qkv_all.data == nullptr;
 }
 
 void PlainModel::draft_logits_exact(strata::gpu::Stream cs) {
@@ -6600,7 +6603,7 @@ void PlainModel::setup_int2() {
     // were, NaNs made every top-k slot empty, and an RTX 4070 start faulted 7 times in 10, 2026-11-08)
     strata::gpu::Stream s = strata::gpu::stream_create();
     bool on = false;
-    if (s != nullptr && strata::gpu::memset(hn_, 0, (size_t) n_in * 4)) {
+    if (s != nullptr && strata::gpu::memset(hn_, 0, (size_t) n_in * 4) && (!q8_in(hw) || xq_ != nullptr)) {
         if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, s);
         on = h->choose(hn_, static_cast<const uint8_t*>(rows), exact,
                        [&](float* out, void* st) { exact(static_cast<const uint8_t*>(rows), (int) n, out, st); },
@@ -8568,9 +8571,20 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
     if (!settle_swaps(max_swaps > 0, err)) return false;
     if (!pending_.empty()) return true;   // the last round's copies are still landing: no new round yet
     using Swap = TierSwap;   // out < 0: a free slot
-    std::vector<Swap> swaps = choose_swaps(
-        disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
-        [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
+    const bool use_lecar = expert_evict_lecar();
+    if (use_lecar) {
+        if (lecar_.n_layers != L || lecar_.n_expert != E) lecar_.init(L, E);
+        ++lecar_step_;
+        lecar_.observe_usage(disp_.usage.data(), res_.data(), lecar_step_);
+    }
+    std::vector<Swap> swaps =
+        use_lecar
+            ? choose_swaps_lecar(
+                  disp_.usage.data(), res_.data(), lecar_, L, E, opt_.adapt_min_gain,
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; })
+            : choose_swaps(
+                  disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
     // with the RAM copy of what VRAM does not hold (complement_), an expert evicted for one the RAM has goes back into
     // the RAM in its place through an exchange buffer; past the buffers it would be read from the files from then on
     // while the one that came in is held twice, so such a swap waits for a round with room.  The round after a prompt
@@ -8608,6 +8622,7 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
         if (w.out < 0) {
             if (free_[(size_t) w.layer].empty()) continue;
         } else {   // the evicted expert's slot becomes the layer's free one, which the fill takes
+            if (use_lecar) lecar_.record_eviction(w.layer, w.out, w.by_lru, lecar_step_);
             const int32_t slot = res_[(size_t) (w.layer * E + w.out)];
             res_[(size_t) (w.layer * E + w.out)] = -1;
             free_[(size_t) w.layer].push_back(slot);

@@ -791,116 +791,129 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
     return true;
 }
 
-void PlainModel::record_dsa(const GBlock& b, int T, strata::gpu::Stream cs) {
+void PlainModel::record_dsa(const GBlock& b, int T, strata::gpu::Stream cs, bool tail_only) {
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, H = s.n_head, QLR = s.q_lora_rank, KVR = s.kv_lora_rank, QK = s.key_length_mla,
                   VD = s.value_length_mla, IH = s.idx_n_head, ID = s.idx_key_length;
     const int64_t QK_NOPE = QK - g_qk_rope_;
     const float eps = (float) s.rms_eps;
     const int64_t d = b.idx;
-    // from the block row (already quantized in g_xq_): q_a, kv_a, optional attn_gate, indexer k/gate/proj
-    gproj(b.q_a, hn_, g_qa_, T, true, cs);
-    float* kv_in = g_qk_rope_ > 0 ? g_kvraw_ : g_absT_;
-    gproj(b.kv_a, hn_, kv_in, T, true, cs);
-    if (g_gated_attn_) gproj(b.attn_gate, hn_, g_agate_, T, true, cs);
-    if (b.indexed) {
-        gproj(b.idx_k, hn_, g_ik_, T, true, cs);
-        if (s.idx_kpool > 1) gproj(b.idx_gate, hn_, g_ig_, T, true, cs);
-        gproj(b.idx_proj_w, hn_, g_iw_, T, true, cs);
-        k::scale_inplace(g_iw_, (int64_t) T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
-    }
     const float gscale = g_pre_post_ ? 2.0f : 1.0f;
     const float scale_q = gscale * (g_mla_scale_ ? std::sqrt((float) N / (float) QLR) : 1.0f);
     const float scale_kv = gscale * (g_mla_scale_ ? std::sqrt((float) N / (float) KVR) : 1.0f);
+    const bool cut = tail_only && T > 1;
+    const int qT = cut ? 1 : T;
+    const float* hn_q = cut ? (hn_ + (size_t) (T - 1) * N) : hn_;
+    const int32_t* steps_q = cut ? (g_steps_ + (size_t) (T - 1) * k::kStepCount) : g_steps_;
+    float* mix_q = cut ? (mix_ + (size_t) (T - 1) * N) : mix_;
+
+    // 1. KV & indexer key cache updates for all T rows (hn_ already quantized in g_xq_).
+    float* kv_in = g_qk_rope_ > 0 ? g_kvraw_ : g_absT_;
+    gproj(b.kv_a, hn_, kv_in, T, true, cs);
     gnorm(b.kv_a_norm_g, b.kv_a_norm, kv_in, g_kv_, KVR, g_qk_rope_ > 0 ? g_lat_w_ : 0, T, eps, scale_kv, false, cs);
-    if (b.q_a_norm_g.gated() || scale_q != 1.0f) {
-        gnorm(b.q_a_norm_g, b.q_a_norm, g_qa_, g_qr_, QLR, 0, T, eps, scale_q, false, cs);
-        if (is_q8_weight(b.q_b.type) || (b.indexed && is_q8_weight(b.idx_q_b.type)))
-            k::quantize_q8_1(g_qr_, g_xq_, (int) QLR, T, k::Q81Rule::Decode, cs);
+    if (g_qk_rope_ > 0) {
+        k::glm5_mla_rope_k_pe(g_kvraw_, g_steps_, T, KVR, g_qk_rope_, rope_full_, g_kpe_, cs);
+        k::glm5_latent_store(g_kv_, g_steps_, T, KVR, g_latent_[(size_t) d], cs, g_kpe_, g_qk_rope_);
     } else {
-        k::native_qsa_rms_norm_weighted_q8_1(g_qa_, b.q_a_norm, g_qr_, g_xq_, (int) QLR, T, eps, cs);
+        k::glm5_latent_store(g_kv_, g_steps_, T, KVR, g_latent_[(size_t) d], cs);
     }
-    gproj(b.q_b, g_qr_, g_qb_, T, true, cs);
     if (b.indexed) {
-        gproj(b.idx_q_b, g_qr_, g_iq_, T, true, cs);
+        gproj(b.idx_k, hn_, g_ik_, T, true, cs);
         if (s.idx_kpool > 1) {
+            gproj(b.idx_gate, hn_, g_ig_, T, true, cs);
             k::glm5_idx_append(g_ik_, g_ig_, b.idx_k_norm, b.idx_k_norm_b,
                                s.norm_eps > 0 ? (float) s.norm_eps : 1e-6f, g_steps_, T, g_idx_cache_[(size_t) d], cs);
             k::glm5_idx_pool(g_idx_cache_[(size_t) d], b.idx_ape, (int) s.idx_kpool, g_steps_, T, g_pooled_[(size_t) d],
                              cs);
         } else {
-            if (g_qk_rope_ > 0)
-                k::glm5_idx_rope_q(g_iq_, g_steps_, T, IH, ID, g_qk_rope_, rope_full_, cs);
             k::glm5_idx_append_rms_rope(g_ik_, b.idx_k_norm, 1e-6f, g_steps_, T, g_qk_rope_, rope_full_,
                                         g_pooled_[(size_t) d], cs);
         }
-        k::glm5_idx_scores(g_pooled_[(size_t) d], g_iq_, g_iw_, (int) IH, g_steps_, T, g_max_blocks_, g_scores_, cs);
+    }
+
+    // 2. Query projections, indexer scoring/selection, MLA attention, and O projection (row T - 1 only when tail_only).
+    if (cut) k::quantize_q8_1(hn_q, g_xq_, (int) N, 1, k::Q81Rule::Decode, cs);
+    gproj(b.q_a, hn_q, g_qa_, qT, true, cs);
+    if (g_gated_attn_) gproj(b.attn_gate, hn_q, g_agate_, qT, true, cs);
+    if (b.indexed) {
+        gproj(b.idx_proj_w, hn_q, g_iw_, qT, true, cs);
+        k::scale_inplace(g_iw_, (int64_t) qT * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
+    }
+    if (b.q_a_norm_g.gated() || scale_q != 1.0f) {
+        gnorm(b.q_a_norm_g, b.q_a_norm, g_qa_, g_qr_, QLR, 0, qT, eps, scale_q, false, cs);
+        if (is_q8_weight(b.q_b.type) || (b.indexed && is_q8_weight(b.idx_q_b.type)))
+            k::quantize_q8_1(g_qr_, g_xq_, (int) QLR, qT, k::Q81Rule::Decode, cs);
+    } else {
+        k::native_qsa_rms_norm_weighted_q8_1(g_qa_, b.q_a_norm, g_qr_, g_xq_, (int) QLR, qT, eps, cs);
+    }
+    gproj(b.q_b, g_qr_, g_qb_, qT, true, cs);
+    if (b.indexed) {
+        gproj(b.idx_q_b, g_qr_, g_iq_, qT, true, cs);
+        if (s.idx_kpool <= 1 && g_qk_rope_ > 0)
+            k::glm5_idx_rope_q(g_iq_, steps_q, qT, IH, ID, g_qk_rope_, rope_full_, cs);
+        k::glm5_idx_scores(g_pooled_[(size_t) d], g_iq_, g_iw_, (int) IH, steps_q, qT, g_max_blocks_, g_scores_, cs);
         k::QsaShapes qs;
         qs.idx_block = s.idx_kpool;
         qs.idx_top_k = s.idx_top_k;
-        k::qsa_block_topk(g_scores_, g_steps_, T, g_max_blocks_, g_cap_, qs, g_ids_, cs);
+        k::qsa_block_topk(g_scores_, steps_q, qT, g_max_blocks_, g_cap_, qs, g_ids_, cs);
     }
-    // the MLA: latent (+ optional rotated k_pe) into cells, q split + optional rotated q_pe, wk_b per head
     if (g_qk_rope_ > 0) {
-        k::glm5_mla_rope_k_pe(g_kvraw_, g_steps_, T, KVR, g_qk_rope_, rope_full_, g_kpe_, cs);
-        k::glm5_latent_store(g_kv_, g_steps_, T, KVR, g_latent_[(size_t) d], cs, g_kpe_, g_qk_rope_);
-        k::glm5_mla_split_rope_q(g_qb_, g_steps_, T, H, QK_NOPE, g_qk_rope_, rope_full_, g_qbT_, g_qpe_, cs);
+        k::glm5_mla_split_rope_q(g_qb_, steps_q, qT, H, QK_NOPE, g_qk_rope_, rope_full_, g_qbT_, g_qpe_, cs);
     } else {
-        k::glm5_latent_store(g_kv_, g_steps_, T, KVR, g_latent_[(size_t) d], cs);
-        k::glm5_transpose_abd(g_qb_, g_qbT_, T, H, QK, cs);
+        k::glm5_transpose_abd(g_qb_, g_qbT_, qT, H, QK, cs);
     }
     const size_t kb = head_bytes(b.k_b.type, (int) QK_NOPE, (int) KVR);
     const size_t vb = head_bytes(b.v_b.type, (int) KVR, (int) VD);
     if (b.k_b.type == kBF16) {
         for (int64_t h = 0; h < H; ++h)
-            k::bf16_gemv_fp32_mmvf_multi(g_qbT_ + h * T * QK_NOPE, QK_NOPE,
+            k::bf16_gemv_fp32_mmvf_multi(g_qbT_ + h * qT * QK_NOPE, QK_NOPE,
                                          reinterpret_cast<const uint16_t*>((const uint8_t*) b.k_b.data + h * kb),
-                                         g_absT_ + h * T * KVR, KVR, QK_NOPE, KVR, T, cs);
+                                         g_absT_ + h * qT * KVR, KVR, QK_NOPE, KVR, qT, cs);
     } else if (b.k_b.type == kF32) {
         for (int64_t h = 0; h < H; ++h)
-            k::f32_gemv_fp32_mmvf_multi(g_qbT_ + h * T * QK_NOPE, QK_NOPE,
+            k::f32_gemv_fp32_mmvf_multi(g_qbT_ + h * qT * QK_NOPE, QK_NOPE,
                                         reinterpret_cast<const float*>((const uint8_t*) b.k_b.data + h * kb),
-                                        g_absT_ + h * T * KVR, KVR, QK_NOPE, KVR, T, cs);
+                                        g_absT_ + h * qT * KVR, KVR, QK_NOPE, KVR, qT, cs);
     } else {
-        k::quantize_q8_1(g_qbT_, g_xq_, (int) QK_NOPE, H * T, k::Q81Rule::Decode, cs);
+        k::quantize_q8_1(g_qbT_, g_xq_, (int) QK_NOPE, H * qT, k::Q81Rule::Decode, cs);
         for (int64_t h = 0; h < H; ++h)
             k::native_mmvq(b.k_b.type, (const uint8_t*) b.k_b.data + h * kb,
-                           g_xq_ + k::native_q8_1_rows_bytes((int) QK_NOPE, h * T), g_absT_ + h * T * KVR,
-                           (int) QK_NOPE, (int) KVR, T, cs);
+                           g_xq_ + k::native_q8_1_rows_bytes((int) QK_NOPE, h * qT), g_absT_ + h * qT * KVR,
+                           (int) QK_NOPE, (int) KVR, qT, cs);
     }
-    k::glm5_transpose_abd(g_absT_, g_abs_, H, T, KVR, cs);
+    k::glm5_transpose_abd(g_absT_, g_abs_, H, qT, KVR, cs);
     const int32_t* sel_ids = b.indexed ? g_ids_ : nullptr;
     const int tail = (b.indexed && s.idx_kpool_select_tail && s.idx_kpool > 1) ? (int) s.idx_kpool : 0;
     if (g_lat_gather_ != nullptr) {   // --kv-ram: each token's cells from RAM once, the attention over them
-        k::glm5_latent_gather(g_latent_[(size_t) d], sel_ids, g_cap_, g_steps_, T, tail, g_gather_stride_,
+        k::glm5_latent_gather(g_latent_[(size_t) d], sel_ids, g_cap_, steps_q, qT, tail, g_gather_stride_,
                               g_lat_gather_, cs, (int) g_qk_rope_);
-        k::glm5_mla_attn(g_abs_, g_lat_gather_, sel_ids, g_cap_, g_steps_, (int) H, g_kq_scale_, T, g_lat_, cs, tail,
+        k::glm5_mla_attn(g_abs_, g_lat_gather_, sel_ids, g_cap_, steps_q, (int) H, g_kq_scale_, qT, g_lat_, cs, tail,
                          g_gather_stride_, g_qpe_, (int) g_qk_rope_);
     } else {
-        k::glm5_mla_attn(g_abs_, g_latent_[(size_t) d], sel_ids, g_cap_, g_steps_, (int) H, g_kq_scale_, T, g_lat_, cs,
+        k::glm5_mla_attn(g_abs_, g_latent_[(size_t) d], sel_ids, g_cap_, steps_q, (int) H, g_kq_scale_, qT, g_lat_, cs,
                          tail, 0, g_qpe_, (int) g_qk_rope_);
     }
-    k::glm5_transpose_abd(g_lat_, g_latT_, T, H, KVR, cs);
+    k::glm5_transpose_abd(g_lat_, g_latT_, qT, H, KVR, cs);
     if (b.v_b.type == kBF16) {
         for (int64_t h = 0; h < H; ++h)
-            k::bf16_gemv_fp32_mmvf_multi(g_latT_ + h * T * KVR, KVR,
+            k::bf16_gemv_fp32_mmvf_multi(g_latT_ + h * qT * KVR, KVR,
                                          reinterpret_cast<const uint16_t*>((const uint8_t*) b.v_b.data + h * vb),
-                                         g_voT_ + h * T * VD, VD, KVR, VD, T, cs);
+                                         g_voT_ + h * qT * VD, VD, KVR, VD, qT, cs);
     } else if (b.v_b.type == kF32) {
         for (int64_t h = 0; h < H; ++h)
-            k::f32_gemv_fp32_mmvf_multi(g_latT_ + h * T * KVR, KVR,
+            k::f32_gemv_fp32_mmvf_multi(g_latT_ + h * qT * KVR, KVR,
                                         reinterpret_cast<const float*>((const uint8_t*) b.v_b.data + h * vb),
-                                        g_voT_ + h * T * VD, VD, KVR, VD, T, cs);
+                                        g_voT_ + h * qT * VD, VD, KVR, VD, qT, cs);
     } else {
-        k::quantize_q8_1(g_latT_, g_xq_, (int) KVR, H * T, k::Q81Rule::Decode, cs);
+        k::quantize_q8_1(g_latT_, g_xq_, (int) KVR, H * qT, k::Q81Rule::Decode, cs);
         for (int64_t h = 0; h < H; ++h)
             k::native_mmvq(b.v_b.type, (const uint8_t*) b.v_b.data + h * vb,
-                           g_xq_ + k::native_q8_1_rows_bytes((int) KVR, h * T), g_voT_ + h * T * VD, (int) KVR, (int) VD,
-                           T, cs);
+                           g_xq_ + k::native_q8_1_rows_bytes((int) KVR, h * qT), g_voT_ + h * qT * VD, (int) KVR,
+                           (int) VD, qT, cs);
     }
-    k::glm5_transpose_abd(g_voT_, g_vo_, H, T, VD, cs);
-    if (g_gated_attn_) k::glm5_sigmoid_gate_mul(g_vo_, g_agate_, g_vo_, (int64_t) T * H * VD, 1.0f, false, cs);
-    gproj(b.o, g_vo_, mix_, T, false, cs);
+    k::glm5_transpose_abd(g_voT_, g_vo_, H, qT, VD, cs);
+    if (g_gated_attn_) k::glm5_sigmoid_gate_mul(g_vo_, g_agate_, g_vo_, (int64_t) qT * H * VD, 1.0f, false, cs);
+    gproj(b.o, g_vo_, mix_q, qT, false, cs);
 }
 
 bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
@@ -949,34 +962,38 @@ bool PlainModel::record_mtp_glm5(int T, strata::gpu::Stream cs, std::string& err
     } else {
         k::native_qsa_rms_norm_weighted_q8_1(x_, b.attn_norm, hn_, g_xq_, (int) N, T, eps, cs);
     }
-    record_dsa(b, T, cs);
-    if (g_pre_post_) gnorm(b.attn_post_g, b.attn_post_g.w, mix_, x_, N, 0, T, eps, 2.0f, true, cs);
-    else k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+    const bool tail_cut = mtp_tail_only_ok(T);
+    record_dsa(b, T, cs, tail_cut);
+    const int fT = tail_cut ? 1 : T;
+    float* x_f = tail_cut ? (x_ + (size_t) (T - 1) * N) : x_;
+    float* mix_f = tail_cut ? (mix_ + (size_t) (T - 1) * N) : mix_;
+    if (g_pre_post_) gnorm(b.attn_post_g, b.attn_post_g.w, mix_f, x_f, N, 0, fT, eps, 2.0f, true, cs);
+    else k::add_inplace(x_f, mix_f, (int64_t) fT * N, cs);
     if (b.ffn_norm_g.gated()) {
-        gnorm(b.ffn_norm_g, b.ffn_norm, x_, hn_, N, 0, T, eps, gscale, false, cs);
-        k::quantize_q8_1(hn_, g_xq_, (int) N, T, k::Q81Rule::Decode, cs);
+        gnorm(b.ffn_norm_g, b.ffn_norm, x_f, hn_, N, 0, fT, eps, gscale, false, cs);
+        k::quantize_q8_1(hn_, g_xq_, (int) N, fT, k::Q81Rule::Decode, cs);
     } else {
-        k::native_qsa_rms_norm_weighted_q8_1(x_, b.ffn_norm, hn_, g_xq_, (int) N, T, eps, cs);
+        k::native_qsa_rms_norm_weighted_q8_1(x_f, b.ffn_norm, hn_, g_xq_, (int) N, fT, eps, cs);
     }
-    const float* ffn_out = mix_;
+    const float* ffn_out = mix_f;
     if (mtp_dense_) {
         const int FW = b.ffn_gate.n_out;
         if (is_q8_weight(b.ffn_gate.type) && b.ffn_gate.type == b.ffn_up.type &&
-            k::native_mmvq_pair(b.ffn_gate.type, b.ffn_gate.data, b.ffn_up.data, g_xq_, g_ffg_, g_ffu_, (int) N, FW, T,
+            k::native_mmvq_pair(b.ffn_gate.type, b.ffn_gate.data, b.ffn_up.data, g_xq_, g_ffg_, g_ffu_, (int) N, FW, fT,
                                 cs)) {
         } else {
-            gproj(b.ffn_gate, hn_, g_ffg_, T, true, cs);
-            gproj(b.ffn_up, hn_, g_ffu_, T, true, cs);
+            gproj(b.ffn_gate, hn_, g_ffg_, fT, true, cs);
+            gproj(b.ffn_up, hn_, g_ffu_, fT, true, cs);
         }
-        k::glm5_swiglu_clamp(g_ffg_, g_ffu_, g_ffg_, (int64_t) T * FW, b.clamp, cs);
-        gproj(b.ffn_down, g_ffg_, mix_, T, false, cs);
+        k::glm5_swiglu_clamp(g_ffg_, g_ffu_, g_ffg_, (int64_t) fT * FW, b.clamp, cs);
+        gproj(b.ffn_down, g_ffg_, mix_f, fT, false, cs);
     } else {
         uint32_t ring = 0;
-        if (!record_moe(b, n_moe_ - 1, T, ring, msegs_[(size_t) T], cs, err)) return false;
+        if (!record_moe(b, n_moe_ - 1, fT, ring, msegs_[(size_t) T], cs, err)) return false;
         ffn_out = moe_out_;
     }
-    if (g_pre_post_) gnorm(b.ffn_post_g, b.ffn_post_g.w, ffn_out, x_, N, 0, T, eps, 2.0f, true, cs);
-    else k::add_inplace(x_, ffn_out, (int64_t) T * N, cs);
+    if (g_pre_post_) gnorm(b.ffn_post_g, b.ffn_post_g.w, ffn_out, x_f, N, 0, fT, eps, 2.0f, true, cs);
+    else k::add_inplace(x_f, ffn_out, (int64_t) fT * N, cs);
     // the last row only: its norm is the next step's trunk row, and its logits pick the draft
     gnorm(mtp_head_norm_g_, mtp_head_norm_, x_ + (size_t) (T - 1) * N, hn_, N, 0, 1, eps, gscale, false, cs);
     k::copy_from_mapped(mtp_h_, hn_, N, cs);

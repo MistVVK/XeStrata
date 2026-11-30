@@ -1447,8 +1447,10 @@ private:
     bool record_window_glm5(int T, strata::gpu::Stream cs, std::string& err);
     bool record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
                        strata::gpu::Stream cs, std::string& err);
-    /// A DSA/MLA block's mixer over T rows: hn_ (its q8_1 in g_xq_ when quantized) into mix_
-    void record_dsa(const GBlock& b, int T, strata::gpu::Stream cs);
+    /// A DSA/MLA block's mixer over T rows: hn_ (its q8_1 in g_xq_ when quantized) into mix_.
+    /// When `tail_only` is true and T > 1 (record_mtp_glm5), updates KV and indexer caches for all T rows and
+    /// computes Q, indexer scoring, MLA attention, and output projection for row T - 1 only.
+    void record_dsa(const GBlock& b, int T, strata::gpu::Stream cs, bool tail_only = false);
     /// A GDN block's mixer inside the MLA/DSA hybrid path over T rows: hn_ into mix_
     void record_gdn_hybrid(const GBlock& b, int T, strata::gpu::Stream cs);
     /// A MoE block's FFN over T rows from hn_: the routed experts of MoE layer `ml` and the shared expert into moe_out_
@@ -1635,6 +1637,8 @@ private:
     int64_t adapt_period_ = 0;
     bool adapt_auto_ = false;
     int64_t adapt_rows_ = 0;
+    LecarState lecar_;
+    uint64_t lecar_step_ = 0;
     bool serve_ = false;   ///< --serve: the window probes that change when a swap is applied stay off (set_serve)
     double pool_ms_ = 0, win_ms_ = 0;   ///< this stage's windows: the CPU pool's host time and the whole
     /// The root's period and the stages' phases from it: the rounds in turn, a share of the period apart.
