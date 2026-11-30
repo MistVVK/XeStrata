@@ -552,9 +552,9 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
     });
 }
 
-// Multi-query dense decode chunk kernel (ids == nullptr, !ROWS, window == 0, !host): one work-group processes up to QB
-// consecutive queries for one KV head and one chunk-slot, reading each K and V cell ONCE from DRAM for all QB queries
-// (cutting 32K/64K speculative-verify KV bandwidth by up to 8-16x across all 3 GPU vendors).
+// Multi-query dense decode chunk kernel (ids == nullptr, !ROWS, window == 0): one work-group processes up to QB
+// consecutive queries for one KV head and one chunk-slot, reading each K and V cell ONCE from DRAM (or host copy for
+// streamed KV) for all QB queries (cutting 32K/64K speculative-verify KV bandwidth by up to 8-16x across all 3 GPUs).
 template <int HD, int G, int KV_MODE>
 sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAttnPools pools, const int32_t* step_all,
                             int n_kv_heads, int page_size, float scale, float* part_acc_all, float* part_m_all,
@@ -572,6 +572,7 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
         sycl::local_accessor<float, 1> sp(sycl::range<1>((size_t) QH * CHUNK), hd);
         sycl::local_accessor<long long, 1> srow(sycl::range<1>(CHUNK), hd);
         sycl::local_accessor<int, 1> sring(sycl::range<1>(KV_MODE == 4 ? CHUNK : 1), hd);
+        sycl::local_accessor<int, 1> shost(sycl::range<1>(CHUNK), hd);
         sycl::local_accessor<int, 1> snall(sycl::range<1>(QB), hd);
         sycl::local_accessor<float, 1> srm(sycl::range<1>(QH), hd);
         sycl::local_accessor<float, 1> srl(sycl::range<1>(QH), hd);
@@ -581,6 +582,7 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
             [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP)]] {
                 const auto grp = it.get_group();
                 const sycl::sub_group sg = it.get_sub_group();
+                const QsaAttnPools hp = host_pools(pools.host);
                 const size_t z0 = it.get_group(0) * (size_t) QB;
                 const int q_here = (int) sycl::min((size_t) QB, n_q - z0);
                 const int kvh = (int) it.get_group(1);
@@ -627,14 +629,21 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                     if (t < CHUNK) {
                         long long r = -1;
                         int rr = -1;
+                        int host = 0;
                         if (t < n_here) {
                             const int cell = c0 + t;
-                            const long long page = (long long) pools.page_table[cell / page_size];
-                            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
-                            if (cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, pools.tc_ring_kv);
+                            if (pools.host.present() && cell < max_all - pools.resident) {
+                                r = ((long long) (cell / page_size) * n_kv_heads + kvh) * page_size + (cell % page_size);
+                                host = 1;
+                            } else {
+                                const long long page = (long long) pools.page_table[cell / page_size];
+                                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                            }
+                            if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, pools.tc_ring_kv);
                         }
                         srow[t] = r;
                         if constexpr (KV_MODE == 4) sring[t] = rr;
+                        shost[t] = host;
                     }
                     sycl::group_barrier(grp);
                     // Phase 1: load K[c] once per cell and score all q_here queries x G heads
@@ -648,7 +657,7 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                             continue;
                         }
                         float kn[N];
-                        loadn<HD, KV_MODE>(pools, false, rc, lane * N, kn, tab, ring_of(c));
+                        loadn<HD, KV_MODE>(shost[c] ? hp : pools, false, rc, lane * N, kn, tab, ring_of(c));
                         for (int qb = 0; qb < q_here; ++qb) {
                             if (cell >= snall[qb]) {
                                 if (lane < G) sp[(size_t) (qb * G + lane) * CHUNK + c] = -FLT_MAX;
@@ -712,10 +721,10 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                         const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
                         if ((r0 | r1 | r2 | r3) < 0) break;
                         const auto vr = [&](int k) { const int g = ring_of(c + k); return g >= 0 ? g + v_ring : -1; };
-                        const float v0 = load_v1<HD, KV_MODE>(pools, r0, t, tab, vr(0));
-                        const float v1 = load_v1<HD, KV_MODE>(pools, r1, t, tab, vr(1));
-                        const float v2 = load_v1<HD, KV_MODE>(pools, r2, t, tab, vr(2));
-                        const float v3 = load_v1<HD, KV_MODE>(pools, r3, t, tab, vr(3));
+                        const float v0 = load_v1<HD, KV_MODE>(shost[c] ? hp : pools, r0, t, tab, vr(0));
+                        const float v1 = load_v1<HD, KV_MODE>(shost[c + 1] ? hp : pools, r1, t, tab, vr(1));
+                        const float v2 = load_v1<HD, KV_MODE>(shost[c + 2] ? hp : pools, r2, t, tab, vr(2));
+                        const float v3 = load_v1<HD, KV_MODE>(shost[c + 3] ? hp : pools, r3, t, tab, vr(3));
                         for (int qh = 0; qh < n_qh; ++qh) {
                             float a = run_acc[qh];
                             const float* wp = &sp[(size_t) qh * CHUNK + c];
@@ -729,7 +738,8 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                     for (; c < n_here; ++c) {
                         if (srow[c] < 0) continue;
                         const int g = ring_of(c);
-                        const float vc = load_v1<HD, KV_MODE>(pools, srow[c], t, tab, g >= 0 ? g + v_ring : -1);
+                        const float vc =
+                            load_v1<HD, KV_MODE>(shost[c] ? hp : pools, srow[c], t, tab, g >= 0 ? g + v_ring : -1);
                         for (int qh = 0; qh < n_qh; ++qh)
                             run_acc[qh] = sycl::fma(sp[(size_t) qh * CHUNK + c], vc, run_acc[qh]);
                     }
@@ -1067,7 +1077,7 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     constexpr bool kMqInst = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
                              (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
     if constexpr (kMqInst) {
-        if (ids == nullptr && row_pools.n == 0 && n_q > 1 && split == 1 && window == 0 && !pools.host.present()) {
+        if (ids == nullptr && row_pools.n == 0 && n_q > 1 && split == 1 && window == 0) {
             constexpr int QB = (G <= 6) ? 8 : (G <= 8) ? 4 : 2;
             const size_t n_q_blocks = (n_q + (size_t) QB - 1) / (size_t) QB;
             const int n_slots = slots_for(queue, cap, nkv, n_q_blocks);
