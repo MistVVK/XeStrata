@@ -750,7 +750,8 @@ void qsa_rmsnorm_scatter_blocks(const float* kraw, const float* k_norm, const in
     finish(stream, ev, "qsa_rmsnorm_scatter_blocks");
 }
 
-void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream) {
+void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream,
+                               const float* w_head, int h_idx, float extra_scale) {
     if (n_rows <= 0 || d_idx <= 0) return;
     constexpr int kWg = 128;
     auto& q = queue_for(stream);
@@ -764,7 +765,12 @@ void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int
             const float inv =
                 sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / (float) d_idx + eps);
             sycl::group_barrier(it.get_group());
-            for (int d = tid; d < d_idx; d += kWg) p[d] = p[d] * inv * q_norm[d];
+            const float head_sc = (w_head != nullptr && h_idx > 0) ? (w_head[row % h_idx] * extra_scale) : extra_scale;
+            if (head_sc != 1.0f) {
+                for (int d = tid; d < d_idx; d += kWg) p[d] = p[d] * inv * q_norm[d] * head_sc;
+            } else {
+                for (int d = tid; d < d_idx; d += kWg) p[d] = p[d] * inv * q_norm[d];
+            }
         });
     finish(stream, ev, "qsa_rmsnorm_heads_inplace");
 }

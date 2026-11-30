@@ -215,11 +215,15 @@ struct CalibKey {
     int fmt = 0;
     int64_t cand_m = 0;
     int64_t hot_cap = 0;
+    int64_t idx_rot = 0;
+    int sink_blocks = 0;
+    int local_blocks = 0;
     bool with_current = false;
     bool native_use_rows = false;
     bool operator<(const CalibKey& o) const {
-        return std::tie(fmt, cand_m, hot_cap, with_current, native_use_rows) <
-               std::tie(o.fmt, o.cand_m, o.hot_cap, o.with_current, o.native_use_rows);
+        return std::tie(fmt, cand_m, hot_cap, idx_rot, sink_blocks, local_blocks, with_current, native_use_rows) <
+               std::tie(o.fmt, o.cand_m, o.hot_cap, o.idx_rot, o.sink_blocks, o.local_blocks, o.with_current,
+                        o.native_use_rows);
     }
 };
 
@@ -264,6 +268,10 @@ const TwindexConfig& twindex_config() {
         if (const char* h = strata::env_get("TWINDEX_HOT"); h != nullptr && h[0] != '\0') {
             const long long v = std::strtoll(h, nullptr, 10);
             c.hot_cap = round_hot_cap(static_cast<int64_t>(v));
+        }
+        if (const char* nf = strata::env_get("TWINDEX_NATIVE_FIRST"); nf != nullptr && nf[0] != '\0') {
+            const long long v = std::strtoll(nf, nullptr, 10);
+            if (v > 0) c.native_first = static_cast<int64_t>(v);
         }
         return c;
     }();
@@ -330,7 +338,7 @@ bool twindex_load_fit(const std::string& indexer_sha256, int64_t expected_layers
     const uint32_t flags = read_u32_le(buf.data() + 56);
 
     if (static_cast<int64_t>(n_layers) != expected_layers || idx_dim != k::kTwindexIdxDim ||
-        proj_dim != k::kTwindexProjDim || idx_rot != k::kTwindexRotDim) {
+        proj_dim != k::kTwindexProjDim || (idx_rot != k::kTwindexRotDim && idx_rot != 0)) {
         err = "fit geometry mismatch in " + path + " (layers=" + std::to_string(n_layers) + "/" +
               std::to_string(expected_layers) + ", idx_dim=" + std::to_string(idx_dim) +
               ", proj_dim=" + std::to_string(proj_dim) + ", idx_rot=" + std::to_string(idx_rot) + ")";
@@ -401,7 +409,8 @@ uint64_t twindex_estimate_vram_bytes(int64_t active_layers, int64_t max_blocks, 
 }
 
 TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, const k::RopeScaling& rope,
-                                     bool rope_bf16_table, const TwindexFit& fit, void* stream) {
+                                     bool rope_bf16_table, const TwindexFit& fit, void* stream, int sink_blocks,
+                                     int local_blocks) {
     TwindexCalibration out;
     if (fit.n_layers <= 0 || fit.mu.empty() || fit.proj_a.empty() || fit.proj_bt.empty()) return out;
     if (timing_depth != 0 || (stream != nullptr && strata::gpu::is_capturing(stream))) return out;
@@ -409,7 +418,8 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     const TwindexConfig& cfg = twindex_config();
     const int dev = current_device();
     static TimedCache<int, CalibKey, TwindexCalibration> cache;
-    const CalibKey key{static_cast<int>(cfg.fmt), cfg.cand_m, cfg.hot_cap, with_current, native_use_rows};
+    const CalibKey key{static_cast<int>(cfg.fmt), cfg.cand_m, cfg.hot_cap, fit.idx_rot, sink_blocks, local_blocks,
+                       with_current, native_use_rows};
     if (const auto hit = cache.get(dev, key)) return *hit;
 
     struct DepthGuard {
@@ -569,7 +579,8 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     }
     if (!strata::gpu::copy(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t))) return out;
 
-    const k::TwindexRopeArgs rope_args = k::twindex_make_rope_args(rope, k::kTwindexRotDim, rope_bf16_table, 0);
+    const k::TwindexRopeArgs rope_args =
+        k::twindex_make_rope_args(rope, static_cast<int>(fit.idx_rot), rope_bf16_table, 0);
     try {
         k::twindex_reset_hot(lb, scope.cs);
         k::twindex_scratch_reset(sc, scope.cs);
@@ -599,7 +610,7 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     };
     auto run_tw = [&](int pt_idx, int64_t nq) {
         k::twindex_select(lb, d_dead, d_q, step_ptr(pt_idx), nq, kCap, cfg.cand_m, with_current, qs, rope_args, sc,
-                          d_ids, scope.cs, 0);
+                          d_ids, scope.cs, 0, sink_blocks, local_blocks);
     };
 
     // Short clock warm-up so an idle discrete GPU clocks up before measurements start.
@@ -734,7 +745,8 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
 TwindexStartupDecision twindex_decide_startup(int64_t active_layers, int64_t max_blocks, int64_t max_nq,
                                               uint64_t avail_vram_bytes, bool vram_known, bool with_current,
                                               bool native_use_rows, const k::RopeScaling& rope, bool rope_bf16_table,
-                                              const TwindexFit& fit, const char* log_prefix, void* stream) {
+                                              const TwindexFit& fit, const char* log_prefix, void* stream,
+                                              int sink_blocks, int local_blocks) {
     TwindexStartupDecision dec;
     dec.max_blocks = max_blocks;
     const TwindexConfig& cfg = twindex_config();
@@ -750,7 +762,8 @@ TwindexStartupDecision twindex_decide_startup(int64_t active_layers, int64_t max
         return dec;
     }
 
-    dec.calib = twindex_calibrate(with_current, native_use_rows, rope, rope_bf16_table, fit, stream);
+    dec.calib = twindex_calibrate(with_current, native_use_rows, rope, rope_bf16_table, fit, stream, sink_blocks,
+                                  local_blocks);
     const int64_t b_star1 = dec.calib.valid ? dec.calib.vram_threshold(1) : 12288;
     const bool speed_wins = max_blocks >= b_star1;
 
@@ -819,7 +832,7 @@ bool TwindexEngine::should_select(int64_t n_kv, int64_t nq, int64_t top_k) const
 bool TwindexEngine::init(const TwindexFit& fit, const std::vector<const float*>& host_pooled_by_layer,
                          int64_t max_blocks, int64_t max_nq, const k::RopeScaling& rope, bool rope_bf16_table,
                          std::string& err, int32_t pos_base, bool log_summary,
-                         const TwindexStartupDecision* decision) {
+                         const TwindexStartupDecision* decision, int sink_blocks, int local_blocks) {
     destroy();
     if (fit.n_layers <= 0 || static_cast<int64_t>(host_pooled_by_layer.size()) != fit.n_layers || max_blocks <= 0 ||
         max_nq <= 0) {
@@ -833,11 +846,13 @@ bool TwindexEngine::init(const TwindexFit& fit, const std::vector<const float*>&
     max_nq_ = max_nq;
     cand_m_ = cfg.cand_m;
     hot_cap_ = cfg.hot_cap;
+    sink_blocks_ = std::max(0, sink_blocks);
+    local_blocks_ = std::max(0, local_blocks);
     fmt_ = cfg.fmt;
     force_on_ = decision != nullptr ? decision->force_on : cfg.force_on();
     vram_relief_ = decision != nullptr ? decision->vram_relief : false;
     calib_ = decision != nullptr ? decision->calib : TwindexCalibration{};
-    rope_ = k::twindex_make_rope_args(rope, k::kTwindexRotDim, rope_bf16_table, pos_base);
+    rope_ = k::twindex_make_rope_args(rope, static_cast<int>(fit.idx_rot), rope_bf16_table, pos_base);
 
     int64_t active_layers = 0;
     for (const float* p : host_pooled_by_layer)
@@ -999,7 +1014,8 @@ void TwindexEngine::select(int64_t qi, const float* dead, const float* q_idx, in
     for (int64_t off = 0; off < nq; off += max_nq_) {
         const int64_t sub = std::min(max_nq_, nq - off);
         k::twindex_select(lb, dead, q_idx + off * q_stride, steps_dev + off * k::kStepCount, sub, cap, cand_m_,
-                          with_current, s, rp, scratch_, out_ids + off * cap, stream, active_blocks);
+                          with_current, s, rp, scratch_, out_ids + off * cap, stream, active_blocks, sink_blocks_,
+                          local_blocks_);
     }
 }
 

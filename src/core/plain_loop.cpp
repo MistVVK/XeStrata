@@ -18,6 +18,7 @@
 #include "strata/core/graph.hpp"
 #include "strata/core/mapped_pages.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/core/visit_schedule.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -384,10 +385,13 @@ struct PlainModel::LoopState {
         int n_full = 0, n_embd = 0, h_idx = 0, d_idx = 0, idx_block = 4;
         int budget = 2048, local = 256, sink = 16;
         int max_blocks = 0, cap = 0;
+        std::string indexer_sha256;
         std::vector<int> fidx_of_visit;
         std::vector<uint16_t*> wq, wk;
         std::vector<float*> q_norm, k_norm, w_head;
-        float *k_comp = nullptr, *tail = nullptr;
+        float *k_comp = nullptr, *tail = nullptr, *dummy_dead = nullptr;
+        std::vector<float*> k_comp_layer;   ///< total_slots == 1: per-layer VRAM (native) or host USM (Twindex)
+        std::unique_ptr<TwindexEngine> twindex;
         std::vector<uint8_t> slot_on;
         int n_new = 0, n_tail = 0;
         bool any_sparse = false;
@@ -541,6 +545,7 @@ struct PlainModel::LoopState {
 
     ~LoopState() {
         clear_graphs();
+        qsa.twindex.reset();
         elastic_kv.reset();
         dspark.release();
         for (void* p : dev_allocs) strata::gpu::free(p);
@@ -559,11 +564,47 @@ struct PlainModel::LoopState {
 
 namespace {
 
-bool loop_load_qsa(PlainModel::LoopState& L, const std::string& path, int budget, int local, int sink,
-                   strata::gpu::Stream cs, std::string& err) {
+bool loop_load_qsa(PlainModel::LoopState& L, const std::string& path, const std::string& model_path, int budget,
+                   int local, int sink, strata::gpu::Stream cs, std::string& err) {
     auto& q = L.qsa;
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) { err = "plain loop: cannot open QSA indexer " + path; return false; }
+    {
+        art::manifest_detail::Sha256 hasher;
+        std::vector<uint8_t> hbuf(1u << 20);
+        for (;;) {
+            const size_t nr = std::fread(hbuf.data(), 1, hbuf.size(), fp);
+            if (nr > 0) hasher.update(hbuf.data(), nr);
+            if (nr < hbuf.size()) {
+                if (std::ferror(fp)) {
+                    std::fclose(fp);
+                    err = path + ": failed reading QSA indexer for SHA-256";
+                    return false;
+                }
+                break;
+            }
+            if (std::feof(fp) || std::ferror(fp)) {
+                if (std::ferror(fp)) {
+                    std::fclose(fp);
+                    err = path + ": failed reading QSA indexer for SHA-256";
+                    return false;
+                }
+                break;
+            }
+        }
+        if (std::fseek(fp, 0, SEEK_SET) != 0) {
+            std::fclose(fp);
+            err = path + ": failed seeking QSA indexer";
+            return false;
+        }
+        const auto dg = hasher.finish();
+        static const char kHex[] = "0123456789abcdef";
+        q.indexer_sha256.assign(64, '0');
+        for (size_t bi = 0; bi < 32; ++bi) {
+            q.indexer_sha256[2 * bi] = kHex[dg[bi] >> 4];
+            q.indexer_sha256[2 * bi + 1] = kHex[dg[bi] & 0x0fu];
+        }
+    }
     int32_t h[7] = {};
     float theta = 0.0f;
     const bool head_ok = std::fread(h, 4, 7, fp) == 7 && std::fread(&theta, 4, 1, fp) == 1;
@@ -616,7 +657,79 @@ bool loop_load_qsa(PlainModel::LoopState& L, const std::string& path, int budget
     q.max_blocks = (L.max_ctx + q.idx_block - 1) / q.idx_block + 1;
     q.cap = q.budget + q.idx_block;
     const size_t new_cap = (size_t) L.max_batch / (size_t) q.idx_block + (size_t) L.total_slots + 1u;
-    q.k_comp = L.dalloc<float>((size_t) L.total_slots * (size_t) q.n_full * (size_t) q.max_blocks * (size_t) q.d_idx);
+
+    const int sink_blk = q.sink / q.idx_block;
+    const int local_blk = q.local / q.idx_block;
+    TwindexFit tw_fit;
+    TwindexStartupDecision tw_dec;
+    bool tw_want = false;
+    int64_t tw_native_first = 0;
+    const int64_t tw_max_nq = std::max<int64_t>(16, L.max_batch);
+    if (L.total_slots == 1 && twindex_requested() && q.h_idx == k::kTwindexHeads && q.d_idx == k::kTwindexIdxDim &&
+        q.idx_block == 4) {
+        const auto& tw_cfg = twindex_config();
+        tw_native_first = std::clamp<int64_t>(tw_cfg.native_first, 0, q.n_full);
+        const int64_t active_tw_layers = q.n_full - tw_native_first;
+        if (active_tw_layers > 0) {
+            std::string tw_err;
+            bool tw_not_found = false;
+            std::vector<std::string> tw_hints;
+            if (!path.empty()) tw_hints.push_back(path);
+            if (!model_path.empty()) tw_hints.push_back(model_path);
+            if (twindex_load_fit(q.indexer_sha256, q.n_full, tw_fit, tw_err, tw_hints, &tw_not_found)) {
+                size_t free_b = 0, total_b = 0;
+                const bool mem_ok = strata::gpu::mem_info(&free_b, &total_b) && free_b > 0;
+                tw_dec = twindex_decide_startup(active_tw_layers, q.max_blocks, tw_max_nq, free_b, mem_ok,
+                                                /*with_current=*/true, /*native_use_rows=*/false, k::RopeScaling{},
+                                                /*rope_bf16_table=*/false, tw_fit, "xestrata (inkling2_loop)", cs,
+                                                sink_blk, local_blk);
+                tw_want = tw_dec.enable;
+            } else if (!tw_not_found || tw_cfg.force_on()) {
+                std::fprintf(stderr, "xestrata (inkling2_loop): twindex disabled: %s (falling back to native QSA)\n",
+                             tw_err.c_str());
+            }
+        }
+    }
+
+    q.k_comp_layer.clear();
+    std::vector<const float*> tw_pooled((size_t) q.n_full, nullptr);
+    size_t vram_key_bytes = 0;
+    if (L.total_slots == 1) {
+        q.k_comp_layer.assign((size_t) q.n_full, nullptr);
+        const size_t layer_elems = (size_t) q.max_blocks * (size_t) q.d_idx;
+        const size_t layer_bytes = layer_elems * sizeof(float);
+        for (int f = 0; f < q.n_full; ++f) {
+            bool use_host = tw_want && f >= tw_native_first;
+            if (use_host) {
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (strata::gpu::alloc_host(&hp, layer_bytes) && strata::gpu::device_pointer(&dp, hp)) {
+                    std::memset(hp, 0, layer_bytes);
+                    L.host_allocs.push_back(hp);
+                    q.k_comp_layer[(size_t) f] = static_cast<float*>(dp);
+                    tw_pooled[(size_t) f] = static_cast<const float*>(dp);
+                } else {
+                    std::fprintf(stderr,
+                                 "xestrata (inkling2_loop): twindex: cannot pin %.1f MiB host RAM (falling back to VRAM)\n",
+                                 (double) layer_bytes / 1048576.0);
+                    tw_want = false;
+                    use_host = false;
+                }
+            }
+            if (!use_host) {
+                q.k_comp_layer[(size_t) f] = L.dalloc<float>(layer_elems);
+                if (!q.k_comp_layer[(size_t) f]) {
+                    err = "plain loop: no VRAM for QSA indexer keys";
+                    return false;
+                }
+                vram_key_bytes += layer_bytes;
+            }
+        }
+    } else {
+        const size_t tot_elems = (size_t) L.total_slots * (size_t) q.n_full * (size_t) q.max_blocks * (size_t) q.d_idx;
+        q.k_comp = L.dalloc<float>(tot_elems);
+        vram_key_bytes = tot_elems * sizeof(float);
+    }
     q.tail = L.dalloc<float>((size_t) L.total_slots * (size_t) q.n_full * (size_t) q.idx_block * (size_t) q.n_embd);
     q.new_dst = L.dalloc<int32_t>(new_cap);
     q.new_src = L.dalloc<int32_t>(new_cap * (size_t) q.idx_block);
@@ -639,11 +752,34 @@ bool loop_load_qsa(PlainModel::LoopState& L, const std::string& path, int budget
     q.h_steps = L.halloc<int32_t>((size_t) L.max_batch * k::kStepCount);
     q.h_q_slot = L.halloc<int32_t>((size_t) L.max_batch);
     q.s_latest.assign((size_t) L.total_slots * (size_t) q.idx_block, -1);
-    if (!q.k_comp || !q.tail || !q.new_dst || !q.new_src || !q.tail_row || !q.tail_dst || !q.use || !q.steps ||
-        !q.q_slot || !q.kmean16 || !q.kraw || !q.q16 || !q.qraw || !q.scores || !q.ids || !q.h_new_dst ||
-        !q.h_new_src || !q.h_tail_row || !q.h_tail_dst || !q.h_use || !q.h_steps || !q.h_q_slot) {
+    if ((q.k_comp_layer.empty() && !q.k_comp) || !q.tail || !q.new_dst || !q.new_src || !q.tail_row || !q.tail_dst ||
+        !q.use || !q.steps || !q.q_slot || !q.kmean16 || !q.kraw || !q.q16 || !q.qraw || !q.scores || !q.ids ||
+        !q.h_new_dst || !q.h_new_src || !q.h_tail_row || !q.h_tail_dst || !q.h_use || !q.h_steps || !q.h_q_slot) {
         err = "plain loop: no VRAM for QSA indexer buffers";
         return false;
+    }
+    if (tw_want) {
+        q.dummy_dead = L.dalloc<float>((size_t) q.d_idx);
+        if (!q.dummy_dead) {
+            err = "plain loop: no VRAM for Twindex dead buffer";
+            return false;
+        }
+        strata::gpu::memset_async(q.dummy_dead, 0, (size_t) q.d_idx * sizeof(float), cs);
+        auto tw = std::make_unique<TwindexEngine>();
+        std::string tw_err;
+        if (tw->init(tw_fit, tw_pooled, q.max_blocks, tw_max_nq, k::RopeScaling{}, /*rope_bf16_table=*/false, tw_err,
+                     0, true, &tw_dec, sink_blk, local_blk)) {
+            q.twindex = std::move(tw);
+            if (tw_native_first > 0) {
+                std::fprintf(stderr,
+                             "xestrata (inkling2_loop): twindex keeping first %lld/%d QSA layer(s) native in VRAM "
+                             "(%.1f MiB)\n",
+                             (long long) tw_native_first, q.n_full, (double) vram_key_bytes / 1048576.0);
+            }
+        } else {
+            std::fprintf(stderr, "xestrata (inkling2_loop): twindex init failed: %s (falling back to native QSA)\n",
+                         tw_err.c_str());
+        }
     }
     strata::gpu::memset_async(q.tail, 0,
                               (size_t) L.total_slots * (size_t) q.n_full * (size_t) q.idx_block * (size_t) q.n_embd * 4, cs);
@@ -651,9 +787,8 @@ bool loop_load_qsa(PlainModel::LoopState& L, const std::string& path, int budget
     q.slot_on.assign((size_t) L.total_slots, 0);
     q.loaded = true;
     std::fprintf(stderr, "xestrata (inkling2_loop): QSA indexer %s: %d full visits, budget %d (sink %d, local %d), "
-                         "keys %.1f MiB\n",
-                 path.c_str(), q.n_full, q.budget, q.sink, q.local,
-                 (double) L.total_slots * q.n_full * q.max_blocks * q.d_idx * 4.0 / (1024.0 * 1024.0));
+                         "VRAM keys %.1f MiB\n",
+                 path.c_str(), q.n_full, q.budget, q.sink, q.local, (double) vram_key_bytes / 1048576.0);
     return true;
 }
 
@@ -736,28 +871,61 @@ void loop_qsa_plan(PlainModel::LoopState& L, const int32_t* slot_ids, const int3
     strata::gpu::copy_async(q.q_slot, q.h_q_slot, (size_t) M * 4, cs);
 }
 
-void loop_qsa_keys(PlainModel::LoopState& L, int f, const float* in_k, strata::gpu::Stream cs) {
+void loop_qsa_keys(PlainModel::LoopState& L, int f, const float* in_k, const int32_t* d_pos, int M,
+                   strata::gpu::Stream cs) {
     auto& q = L.qsa;
+    float* kc = q.k_comp_layer.empty() ? q.k_comp : q.k_comp_layer[(size_t) f];
+    const int kc_nf = q.k_comp_layer.empty() ? q.n_full : 1;
+    const int kc_fi = q.k_comp_layer.empty() ? f : 0;
     if (q.n_new > 0) {
         k::qsa_pool_preproj_f16(in_k, q.tail, q.new_src, q.kmean16, q.n_new, q.n_embd, q.n_full, f, q.idx_block, cs);
         L.gemm.f16(q.kmean16, q.wk[(size_t) f], q.kraw, q.n_new, q.d_idx, q.n_embd, q.d_idx);
-        k::qsa_rmsnorm_scatter_blocks(q.kraw, q.k_norm[(size_t) f], q.new_dst, q.k_comp, q.n_new, q.d_idx, q.n_full, f,
+        k::qsa_rmsnorm_scatter_blocks(q.kraw, q.k_norm[(size_t) f], q.new_dst, kc, q.n_new, q.d_idx, kc_nf, kc_fi,
                                       q.max_blocks, L.eps, cs);
+        if (q.twindex && q.twindex->has_layer(f)) {
+            bool contiguous = true;
+            const int32_t b0 = q.h_new_dst[0];
+            for (int i = 1; i < q.n_new; ++i) {
+                if (q.h_new_dst[i] != b0 + i) { contiguous = false; break; }
+            }
+            if (contiguous && b0 >= 0 && b0 + q.n_new <= q.max_blocks)
+                q.twindex->compress_range(f, b0, q.n_new, cs);
+            else
+                q.twindex->compress_steps(f, d_pos, 1, M, L.max_ctx, cs);
+        }
     }
     if (q.n_tail > 0) {
         k::qsa_tail_scatter(in_k, q.tail_row, q.tail_dst, q.tail, q.n_tail, q.n_embd, q.n_full, f, q.idx_block, cs);
     }
 }
 
-void loop_qsa_select(PlainModel::LoopState& L, int f, const float* in_q, int M, strata::gpu::Stream cs) {
+void loop_qsa_select(PlainModel::LoopState& L, int f, const float* in_q, const int32_t* positions, int M,
+                     strata::gpu::Stream cs) {
     auto& q = L.qsa;
     k::f32_to_f16_bulk(in_q, q.q16, (int64_t) M * q.n_embd, cs);
     L.gemm.f16(q.q16, q.wq[(size_t) f], q.qraw, M, (int64_t) q.h_idx * q.d_idx, q.n_embd, (int64_t) q.h_idx * q.d_idx);
+    int64_t max_n_kv = 0;
+    for (int m = 0; m < M; ++m) max_n_kv = std::max<int64_t>(max_n_kv, (int64_t) positions[m] + 1);
+    const bool use_tw =
+        q.twindex && q.twindex->has_layer(f) &&
+        q.twindex->should_select(max_n_kv, std::min<int64_t>(M, k::kTwindexMaxBatch), q.budget);
+    const auto sh = q.shapes();
+    if (use_tw) {
+        const float idx_scale = 1.0f / std::sqrt((float) q.d_idx);
+        k::qsa_rmsnorm_heads_inplace(q.qraw, q.q_norm[(size_t) f], M * q.h_idx, q.d_idx, L.eps, cs,
+                                     q.w_head[(size_t) f], q.h_idx, idx_scale);
+        const int64_t active_blk = std::min<int64_t>(max_n_kv / q.idx_block + 1, q.max_blocks);
+        q.twindex->select(f, q.dummy_dead, q.qraw, q.steps, M, q.cap, /*with_current=*/true, sh, q.ids, cs,
+                          M > 4 ? active_blk : 0);
+        return;
+    }
     k::qsa_rmsnorm_heads_inplace(q.qraw, q.q_norm[(size_t) f], M * q.h_idx, q.d_idx, L.eps, cs);
-    k::qsa_weighted_block_scores(q.k_comp, q.qraw, q.w_head[(size_t) f], q.steps, q.q_slot, q.use, M, q.n_full, f,
+    float* kc = q.k_comp_layer.empty() ? q.k_comp : q.k_comp_layer[(size_t) f];
+    const int kc_nf = q.k_comp_layer.empty() ? q.n_full : 1;
+    const int kc_fi = q.k_comp_layer.empty() ? f : 0;
+    k::qsa_weighted_block_scores(kc, q.qraw, q.w_head[(size_t) f], q.steps, q.q_slot, q.use, M, kc_nf, kc_fi,
                                  q.max_blocks, q.h_idx, q.d_idx, q.idx_block, q.sink / q.idx_block, q.local / q.idx_block,
                                  q.scores, cs);
-    const auto sh = q.shapes();
     k::qsa_block_topk_with_current(q.scores, q.steps, M, q.max_blocks, q.cap, sh, q.ids, cs);
 }
 
@@ -1397,7 +1565,8 @@ bool PlainModel::load_loop(std::string& err) {
     }
 
     if (!opt_.qsa_indexer.empty()) {
-        if (!loop_load_qsa(L, opt_.qsa_indexer, opt_.qsa_budget, opt_.qsa_local, opt_.qsa_sink, cs_, err)) return false;
+        if (!loop_load_qsa(L, opt_.qsa_indexer, opt_.gguf, opt_.qsa_budget, opt_.qsa_local, opt_.qsa_sink, cs_, err))
+            return false;
         std::fill(L.qsa.slot_on.begin(), L.qsa.slot_on.end(), opt_.qsa_default ? 1 : 0);
     }
 
@@ -1794,6 +1963,7 @@ bool PlainModel::loop_reset(std::string& err) {
         strata::gpu::memset_async(L.qsa.tail, 0,
                                   (size_t) L.total_slots * (size_t) L.qsa.n_full * (size_t) L.qsa.idx_block *
                                       (size_t) L.qsa.n_embd * 4, cs_);
+        if (L.qsa.twindex && L.qsa.twindex->ready()) L.qsa.twindex->reset_all(cs_);
     }
     if (L.dspark.loaded()) {
         for (int s = 0; s < L.total_slots; ++s) L.dspark.reset_slot(s);
@@ -2791,8 +2961,8 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     auto run_boundary = [&](const PlainModel::LoopState::GraphBoundary& b) -> bool {
         if (b.kind == PlainModel::LoopState::GraphBoundary::kQsa) {
             // Full-attention visits never share in_q/in_k: in_q = L.b_in3, in_k = L.b_in3 + M_stride.
-            loop_qsa_keys(L, b.qsa_f, L.b_in3 + M_stride, cs);
-            if (qsa_sparse) loop_qsa_select(L, b.qsa_f, L.b_in3, M, cs);
+            loop_qsa_keys(L, b.qsa_f, L.b_in3 + M_stride, d_pos, M, cs);
+            if (qsa_sparse) loop_qsa_select(L, b.qsa_f, L.b_in3, positions, M, cs);
             return true;
         }
         if (L.is_strata) {

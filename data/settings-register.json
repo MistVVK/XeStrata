@@ -2522,7 +2522,7 @@
   },
   "TWINDEX": {
    "reads": [
-    "src/core/twindex.cpp:240"
+    "src/core/twindex.cpp:244"
    ]
   },
   "TWINDEX_CAPTURE": {
@@ -2547,27 +2547,32 @@
   },
   "TWINDEX_DIR": {
    "reads": [
-    "src/core/twindex.cpp:252"
+    "src/core/twindex.cpp:256"
    ]
   },
   "TWINDEX_FMT": {
    "reads": [
-    "src/core/twindex.cpp:253"
+    "src/core/twindex.cpp:257"
    ]
   },
   "TWINDEX_HOT": {
    "reads": [
-    "src/core/twindex.cpp:264"
+    "src/core/twindex.cpp:268"
    ]
   },
   "TWINDEX_M": {
    "reads": [
-    "src/core/twindex.cpp:260"
+    "src/core/twindex.cpp:264"
+   ]
+  },
+  "TWINDEX_NATIVE_FIRST": {
+   "reads": [
+    "src/core/twindex.cpp:272"
    ]
   },
   "UMA_DROP_PAGES": {
    "reads": [
-    "src/core/plain_model.cpp:3106",
+    "src/core/plain_model.cpp:3150",
     "src/program/generate.cpp:8138"
    ]
   },

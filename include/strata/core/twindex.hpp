@@ -28,6 +28,7 @@ struct TwindexConfig {
     strata::kernels::TwindexFmt fmt = strata::kernels::TwindexFmt::Nvfp4; ///< XESTRATA_TWINDEX_FMT
     int64_t cand_m = 1280;                                                ///< XESTRATA_TWINDEX_M
     int64_t hot_cap = 4096;                                               ///< XESTRATA_TWINDEX_HOT
+    int64_t native_first = 0;                                             ///< XESTRATA_TWINDEX_NATIVE_FIRST (keep leading QSA layers native in VRAM)
     bool enabled() const { return mode != TwindexMode::Off; }
     bool auto_mode() const { return mode == TwindexMode::Auto; }
     bool force_on() const { return mode == TwindexMode::ForceOn; }
@@ -99,7 +100,8 @@ uint64_t twindex_estimate_vram_bytes(int64_t active_layers, int64_t max_blocks, 
 /// Runs (once per device + config + engine mode, cached via TimedCache) a 2-point startup micro-benchmark
 /// comparing native QSA (VRAM and host USM pooled keys) against Twindex for nq in 1..4.
 TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, const strata::kernels::RopeScaling& rope,
-                                     bool rope_bf16_table, const TwindexFit& fit, void* stream = nullptr);
+                                     bool rope_bf16_table, const TwindexFit& fit, void* stream = nullptr,
+                                     int sink_blocks = 0, int local_blocks = 0);
 
 /// Evaluates startup activation (Stage 3a): combines TwindexConfig, 2-point calibration, and VRAM pressure.
 /// `avail_vram_bytes` is the free VRAM after fixed startup allocations (weights, KV, head, reserve),
@@ -108,7 +110,7 @@ TwindexStartupDecision twindex_decide_startup(int64_t active_layers, int64_t max
                                               uint64_t avail_vram_bytes, bool vram_known, bool with_current,
                                               bool native_use_rows, const strata::kernels::RopeScaling& rope,
                                               bool rope_bf16_table, const TwindexFit& fit, const char* log_prefix,
-                                              void* stream = nullptr);
+                                              void* stream = nullptr, int sink_blocks = 0, int local_blocks = 0);
 
 /// Per-session / per-device Twindex runtime state shared across QSA layers.
 class TwindexEngine {
@@ -119,10 +121,12 @@ public:
     TwindexEngine& operator=(const TwindexEngine&) = delete;
 
     /// Initializes device fit weights, compressed VRAM index caches, direct-mapped hot buffers, and shared scratch.
-    /// `host_pooled_by_layer` must have length `fit.n_layers`; null entries skip layers owned by other GPU stages.
+    /// `host_pooled_by_layer` must have length `fit.n_layers`; null entries skip layers owned by other GPU stages
+    /// or kept native in VRAM (`XESTRATA_TWINDEX_NATIVE_FIRST`).
     bool init(const TwindexFit& fit, const std::vector<const float*>& host_pooled_by_layer, int64_t max_blocks,
               int64_t max_nq, const strata::kernels::RopeScaling& rope, bool rope_bf16_table, std::string& err,
-              int32_t pos_base = 0, bool log_summary = true, const TwindexStartupDecision* decision = nullptr);
+              int32_t pos_base = 0, bool log_summary = true, const TwindexStartupDecision* decision = nullptr,
+              int sink_blocks = 0, int local_blocks = 0);
 
     void destroy();
 
@@ -186,6 +190,8 @@ private:
     int64_t max_nq_ = 0;
     int64_t cand_m_ = 1280;
     int64_t hot_cap_ = 4096;
+    int sink_blocks_ = 0;
+    int local_blocks_ = 0;
     strata::kernels::TwindexFmt fmt_ = strata::kernels::TwindexFmt::Nvfp4;
     strata::kernels::TwindexRopeArgs rope_;
     strata::kernels::TwindexScratch scratch_;
