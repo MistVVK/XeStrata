@@ -3374,7 +3374,7 @@ int plain_main(int argc, char** argv) {
         }
     }
     if (opt.draft == "auto" && dr.is_bdraft && !dr.pack.empty() && opt.draft_reserve_bytes == 0)
-        opt.draft_reserve_bytes = dr.shape.bytes + (128ull << 20);
+        opt.draft_reserve_bytes = dr.shape.bytes + (192ull << 20);
     if (!model.load(opt, err) || !model.prompt_warm(err)) return start_failed(err);
     if (selfcheck) {
         if (!model.loop_selfcheck(err)) {
