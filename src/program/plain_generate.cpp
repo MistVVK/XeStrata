@@ -694,6 +694,9 @@ struct PlainDrafters {
             if (h.type == 30)   // a bf16 head reads the fp32 rows, as the model's own drafts do
                 strata::kernels::bf16_gemv_fp32_mmvf_multi(xf, h.n_in, static_cast<const uint16_t*>(h.rows), y, h.n_rows,
                                                            h.n_in, h.n_rows, n, st);
+            else if (h.type == 0)
+                strata::kernels::f32_gemv_fp32_mmvf_multi(xf, h.n_in, static_cast<const float*>(h.rows), y, h.n_rows,
+                                                          h.n_in, h.n_rows, n, st);
             else
                 strata::kernels::native_mmvq(h.type, h.rows, xq, y, (int) h.n_in, (int) h.n_rows, n, st);
         };
@@ -1286,7 +1289,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     std::string se;
                     if (dr.bdraft.finish_head_choice(false, se))
                         std::fprintf(stderr, "xestrata (%s): bdraft2 SHEAD released to keep the VRAM reserve (%lld MiB "
-                                             "free): using the target's .yskn head\n", arch.c_str(), free_mib());
+                                             "free): using the target's output head\n", arch.c_str(), free_mib());
                 }
                 if (free_mib() < (long long) keep_free) {
                     std::fprintf(stderr, "xestrata (%s): DFlash2 released: less VRAM than the reserve is left free "
@@ -3547,7 +3550,7 @@ int plain_main(int argc, char** argv) {
             model.set_taps(dr.shape.taps);   // the windows' tap staging (small) is the load's
         }
     }
-    if (opt.draft == "off") opt.spec = 0;   // no drafter (the suffix lookup may still propose)
+    if (opt.draft == "off") { opt.spec = 0; opt.mtp_safetensors.clear(); }   // no drafter (the suffix lookup may still propose)
     // a start that cannot go on: said where the server waits for READY, and ended at once: the clean-up of a model half
     // loaded can wait on a GPU for good (two engines on one pair of GPUs, 2026-11-01); the process's end frees its memory
     auto start_failed = [&](const std::string& what) {
@@ -3565,6 +3568,7 @@ int plain_main(int argc, char** argv) {
         // is left (loaded after it, a 12 GB RTX 4070 had no room for its buffers, the B70 was left 17 MiB free and a
         // 16 GB RX 9060 XT ended before READY at 32K)
         opt.spec = 0;
+        opt.mtp_safetensors.clear();
         // the 8-row window's copies before the tier; the 16-row window's where it is asked for (--wide-window on) or,
         // under auto, where the tier cannot give up their room while they are measured (not elastic); an elastic tier
         // gives it up then and keeps it only where they are faster

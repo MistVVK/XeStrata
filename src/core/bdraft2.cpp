@@ -93,7 +93,7 @@ bool Bdraft2Weights::load(const std::string& path, const std::string& head, int 
             add_t(p + "akp", m.hidden / 4, m.hidden); add_t(p + "mkp", m.hidden / 4, m.hidden);
             add_v(p + "ln1", m.hidden); add_v(p + "ln2", m.hidden);
             add_v(p + "q_norm", m.head_dim); add_v(p + "k_norm", m.head_dim);
-            add_v(p + "abase", 4 * m.hidden); add_v(p + "mbase", 4 * m.hidden);
+            add_v(p + "abase", (int64_t) 4 * m.hidden); add_v(p + "mbase", (int64_t) 4 * m.hidden);
         }
         const auto& rotation = find_tensor(*c, "bdraft2.layers.0.k", m.kv_heads * m.head_dim, m.hidden).rot_in;
         for (int i = 0; i < m.layers; ++i) {
@@ -163,7 +163,7 @@ bool Bdraft2Weights::load(const std::string& path, const std::string& head, int 
                 const uint64_t need = (ec ? 0 : fsz) + (128ull << 20) + head_keep_free;
                 if (fb < need) {
                     std::fprintf(stderr, "xestrata bdraft2: SHEAD needs ~%llu MiB (+%llu MiB reserve) with %llu MiB "
-                                         "free; using the target's .yskn head\n",
+                                         "free; using the target's output head\n",
                                  (unsigned long long) ((fsz + (128ull << 20)) >> 20),
                                  (unsigned long long) (head_keep_free >> 20), (unsigned long long) (fb >> 20));
                     try_head = false;
@@ -173,7 +173,7 @@ bool Bdraft2Weights::load(const std::string& path, const std::string& head, int 
                 std::string head_err;
                 if (!head_.load(head, device, m.vocab, m.hidden, m.block - 1, head_err)) {
                     if (head_optional) {
-                        std::fprintf(stderr, "xestrata bdraft2: SHEAD skipped (%s); using the target's .yskn head\n",
+                        std::fprintf(stderr, "xestrata bdraft2: SHEAD skipped (%s); using the target's output head\n",
                                      head_err.c_str());
                     } else {
                         throw std::runtime_error(head_err);
@@ -281,7 +281,7 @@ void Bdraft2Weights::block(const float* anchor_embedding, const float* mask_embe
         strata::kernels::df2_attention_f32(w.qnorm, keys[i], values[i], w.knorm, w.v, anchor_pos, slots, model().window,
                                            w.part, w.attention, stream, tag, epoch);
         proj("o", w.attention, w.output);
-        strata::kernels::df2_conv(w.output, w.dynamic + 2 * H / group, dyn_stride, abase + 2 * H, w.h, w.h,
+        strata::kernels::df2_conv(w.output, w.dynamic + 2 * H / group, dyn_stride, abase + (ptrdiff_t) 2 * H, w.h, w.h,
                                   B, H, group, stream);
         norm("ln2");
         proj("mkp", w.normalized, w.dynamic);
@@ -289,7 +289,7 @@ void Bdraft2Weights::block(const float* anchor_embedding, const float* mask_embe
         proj_shared(w.conv, {{"gate", w.gate}, {"up", w.up}});
         strata::kernels::native_swiglu_f32(w.gate, w.up, w.glu, model().ffn, B, stream);
         proj("down", w.glu, w.output);
-        strata::kernels::df2_conv(w.output, w.dynamic + 2 * H / group, dyn_stride, mbase + 2 * H, w.h, w.h,
+        strata::kernels::df2_conv(w.output, w.dynamic + 2 * H / group, dyn_stride, mbase + (ptrdiff_t) 2 * H, w.h, w.h,
                                   B, H, group, stream);
     }
     strata::kernels::rms_norm_rows(w.h + H, static_cast<const float*>(vector("bdraft2.norm")), 1, w.final, nullptr,
@@ -322,12 +322,38 @@ void Bdraft2Weights::select(const float* h, int rows, const int32_t* anchor, flo
         head_.top512(h, rows, ids, values, stream);
     } else {
         const auto& full = full_head_;
-        if (!full.weights || !full.projection || !full.logits || !full.top_scratch ||
-            full.weights->cols != model().hidden || full.weights->rows_used != model().vocab)
+        if (full.weights != nullptr) {
+            if (!full.projection || !full.logits || !full.top_scratch ||
+                full.weights->cols != model().hidden || full.weights->rows_used != model().vocab)
+                throw std::runtime_error("bdraft2: the full target head and its scratch are required");
+            strata::kernels::yskn_proj(*full.weights, h, model().hidden, rows, full.logits, model().vocab,
+                                       full.projection, stream);
+            strata::kernels::df2_topk(full.logits, model().vocab, nullptr, rows, full.top_scratch, values, ids, stream);
+        } else if (full.raw_rows != nullptr) {
+            if (!full.logits || !full.top_scratch || full.raw_n_in != model().hidden || full.raw_n_rows <= 0)
+                throw std::runtime_error("bdraft2: the full target head and its scratch are required");
+            if (full.raw_type == 30) {
+                strata::kernels::bf16_gemv_fp32_mmvf_multi(h, full.raw_n_in,
+                                                           static_cast<const uint16_t*>(full.raw_rows), full.logits,
+                                                           full.raw_n_rows, full.raw_n_in, full.raw_n_rows, rows,
+                                                           stream);
+            } else if (full.raw_type == 0) {
+                strata::kernels::f32_gemv_fp32_mmvf_multi(h, full.raw_n_in, static_cast<const float*>(full.raw_rows),
+                                                          full.logits, full.raw_n_rows, full.raw_n_in, full.raw_n_rows,
+                                                          rows, stream);
+            } else {
+                if (!full.projection)
+                    throw std::runtime_error("bdraft2: the full target head q8_1 scratch is required");
+                strata::kernels::quantize_q8_1(h, static_cast<uint8_t*>(full.projection), full.raw_n_in, rows,
+                                               strata::kernels::Q81Rule::Decode, stream);
+                strata::kernels::native_mmvq(full.raw_type, full.raw_rows, full.projection, full.logits, full.raw_n_in,
+                                             full.raw_n_rows, rows, stream);
+            }
+            strata::kernels::df2_topk(full.logits, full.raw_n_rows, full.vocab_dev, rows, full.top_scratch, values,
+                                      ids, stream);
+        } else {
             throw std::runtime_error("bdraft2: the full target head and its scratch are required");
-        strata::kernels::yskn_proj(*full.weights, h, model().hidden, rows, full.logits, model().vocab,
-                                   full.projection, stream);
-        strata::kernels::df2_topk(full.logits, model().vocab, nullptr, rows, full.top_scratch, values, ids, stream);
+        }
     }
     strata::kernels::df2_select(hp, values, ids, pred, succ, model().rank, rows, anchor, out, probabilities, stream);
 }

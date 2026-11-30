@@ -532,162 +532,368 @@ void df2_attention_f32(const float* q, const float* kring, const float* vring, c
     });
 }
 
-// ---- the drafter's GEMM: one sub-group per output row, lane = block * 2 + half (16 values a lane).  The matrices
-// of one launch share the activations; each runs as its own kernel (the fused launch is a later speed idea).
+// ---- the drafter's GEMM: fused multi-matrix launch (Df2Segs) with warp row-split variants (R rows per sub-group).
+// Constant-index segment dispatch keeps Df2Segs in registers (zero local stack spill). Each variant preserves the
+// exact per-lane step order and butterfly reduction so outputs are bitwise identical across variants.
 namespace {
 
 // The paired form's sub-group is 16 wide.  NVIDIA's and AMD's device compiles take 32 only and warn of any other
-// number, and df2_gemm never picks the pair where the device does not report 16, so those compiles name 32.
+// number, and df2_gemm never picks a paired variant where the device does not report 16, so those compiles name 32.
 #if defined(__SYCL_DEVICE_ONLY__) && (defined(__NVPTX__) || defined(__AMDGCN__))
 #define DF2_GEMM_SG(PAIR) [[sycl::reqd_sub_group_size(32)]]
 #else
 #define DF2_GEMM_SG(PAIR) [[sycl::reqd_sub_group_size((PAIR) ? 16 : 32)]]
 #endif
 
-template <int NC, bool Q4, bool PAIR16>
-void gemm_launch(sycl::queue& qu, const void* w, const uint16_t* dpl, float* y, int n_out, int n_in,
-                 const int8_t* xq, const float* xd) {
-    // r < 8 and st < n_in / 512, so r * 32 and st * 32 fit int.
+struct Df2Seg {
+    const void* q;
+    const uint16_t* d;
+    float* y;
+    int n_out;
+    int row0;
+};
+
+struct Df2Segs {
+    Df2Seg s[3];
+    int n;
+};
+
+// Constant indices only: looping over segs.s[i] forces the by-value parameter struct onto local stack
+// (104 bytes on PTXAS); constant-index branches keep Df2Segs in registers (0 stack).
+inline Df2Seg df2_pick(const Df2Segs& segs, int row_g) {
+    Df2Seg sg = segs.s[0];
+    if (segs.n > 1 && row_g >= segs.s[1].row0) sg = segs.s[1];
+    if (segs.n > 2 && row_g >= segs.s[2].row0) sg = segs.s[2];
+    return sg;
+}
+
+template <int WARPS, int R, int NC, bool Q4>
+void gemm_sg32_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
+                      const float* xd) {
+    constexpr int SUBS = 8 / R;
     const int nb = n_in / 32, steps = nb / 16;
-    qu.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> halves(PAIR16 ? NC * WARP : 1, h);
-        h.parallel_for(sycl::nd_range<1>((size_t) n_out * WARP, WARP),
-                       [=](nd_item<1> it) DF2_GEMM_SG(PAIR16) {
+    const size_t total_warps = (size_t) (total_rows / 8) * SUBS;
+    const size_t groups = (total_warps + WARPS - 1) / WARPS;
+    qu.parallel_for(sycl::nd_range<1>(groups * (size_t) WARPS * WARP, (size_t) WARPS * WARP),
+                    [=](nd_item<1> it) [[sycl::reqd_work_group_size(WARPS * WARP), sycl::reqd_sub_group_size(32)]] {
         const sycl::sub_group sg = it.get_sub_group();
-        const int row = (int) it.get_group(0), lane = (int) it.get_local_id(0);
-        const int g = row / 8, r = row % 8;
-        const uint16_t* wd = dpl + (size_t) g * 8 * nb + static_cast<size_t>(r * 16) + (lane >> 1);
+        const int tid = (int) it.get_local_id(0);
+        const int warp = tid >> 5, lane = tid & 31;
+        const int wi = (int) it.get_group(0) * WARPS + warp;
+        const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
+        if (row_g >= total_rows) return;
+        const Df2Seg sgm = df2_pick(segs, row_g);
+        const int row0 = row_g - sgm.row0;
+        const uint16_t* wd = sgm.d + (size_t) row0 * nb + static_cast<size_t>(sub * R * 16) + (lane >> 1);
         const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq);
-        float acc[NC];
+        float acc[R][NC];
 #pragma unroll
-        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
         if constexpr (Q4) {
-            const sycl::uint2* wq = reinterpret_cast<const sycl::uint2*>(w) + (size_t) g * (n_in / 2) + static_cast<size_t>(r * 32) + lane;
+            const sycl::uint2* wq =
+                reinterpret_cast<const sycl::uint2*>(static_cast<const uint8_t*>(sgm.q) + (size_t) row0 * (n_in / 2)) +
+                static_cast<size_t>(sub * R * 32) + lane;
             for (int st = 0; st < steps; ++st) {
-                const sycl::uint2 raw = wq[(size_t) st * 256];
-                // bytewise (q - 8) for q = 0..15: ((q | 0x80) - 8) ^ 0x80, no borrow across bytes
-                const int w0 = (int) ((((raw.x() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                const int w1 = (int) (((((raw.x() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                const int w2 = (int) ((((raw.y() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                const int w3 = (int) (((((raw.y() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
-                const float dw = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128]);
+                int w[R][4];
+                float dw[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const sycl::uint2 raw = wq[(size_t) st * 256 + static_cast<size_t>(r * 32)];
+                    // bytewise (q - 8) for q = 0..15: ((q | 0x80) - 8) ^ 0x80, no borrow across bytes
+                    w[r][0] = (int) ((((raw.x() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                    w[r][1] = (int) (((((raw.x() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                    w[r][2] = (int) ((((raw.y() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                    w[r][3] = (int) (((((raw.y() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                    dw[r] = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128 + static_cast<size_t>(r * 16)]);
+                }
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     const sycl::int4 x = xv[(size_t) c * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
-                    int isum = xe::dp4a(w0, x.x(), 0);
-                    isum = xe::dp4a(w1, x.y(), isum);
-                    isum = xe::dp4a(w2, x.z(), isum);
-                    isum = xe::dp4a(w3, x.w(), isum);
                     const float xs = xd[(size_t) c * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
-                    acc[c] = sycl::fma(dw * xs, (float) isum, acc[c]);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = xe::dp4a(w[r][0], x.x(), 0);
+                        isum = xe::dp4a(w[r][1], x.y(), isum);
+                        isum = xe::dp4a(w[r][2], x.z(), isum);
+                        isum = xe::dp4a(w[r][3], x.w(), isum);
+                        acc[r][c] = sycl::fma(dw[r] * xs, (float) isum, acc[r][c]);
+                    }
                 }
             }
         } else {
-            const sycl::int4* wq = reinterpret_cast<const sycl::int4*>(w) + (size_t) g * (n_in / 2) + static_cast<size_t>(r * 32) + lane;
+            const sycl::int4* wq =
+                reinterpret_cast<const sycl::int4*>(static_cast<const uint8_t*>(sgm.q) + (size_t) row0 * n_in) +
+                static_cast<size_t>(sub * R * 32) + lane;
             for (int st = 0; st < steps; ++st) {
-                const sycl::int4 raw = wq[(size_t) st * 256];
-                const float dw = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128]);
+                sycl::int4 w[R];
+                float dw[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    w[r] = wq[(size_t) st * 256 + static_cast<size_t>(r * 32)];
+                    dw[r] = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128 + static_cast<size_t>(r * 16)]);
+                }
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     const sycl::int4 x = xv[(size_t) c * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
-                    int isum = xe::dp4a(raw.x(), x.x(), 0);
-                    isum = xe::dp4a(raw.y(), x.y(), isum);
-                    isum = xe::dp4a(raw.z(), x.z(), isum);
-                    isum = xe::dp4a(raw.w(), x.w(), isum);
                     const float xs = xd[(size_t) c * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
-                    acc[c] = sycl::fma(dw * xs, (float) isum, acc[c]);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = xe::dp4a(w[r].x(), x.x(), 0);
+                        isum = xe::dp4a(w[r].y(), x.y(), isum);
+                        isum = xe::dp4a(w[r].z(), x.z(), isum);
+                        isum = xe::dp4a(w[r].w(), x.w(), isum);
+                        acc[r][c] = sycl::fma(dw[r] * xs, (float) isum, acc[r][c]);
+                    }
                 }
             }
         }
-        if constexpr (PAIR16) {
 #pragma unroll
-            for (int c = 0; c < NC; ++c) halves[c * WARP + lane] = acc[c];
-            sycl::group_barrier(it.get_group());
+        for (int r = 0; r < R; ++r)
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                float v = acc[c] + halves[c * WARP + (lane ^ 16)];
-                for (int o = 8; o > 0; o >>= 1) v += xorf(sg, v, o);
-                if (lane == 0) y[(size_t) c * n_out + row] = v;
-            }
-        } else {
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                float v = acc[c];
+                float v = acc[r][c];
                 for (int o = 16; o > 0; o >>= 1) v += xorf(sg, v, o);
-                if (lane == 0) y[(size_t) c * n_out + row] = v;
+                if (lane == 0) sgm.y[(size_t) c * sgm.n_out + (size_t) row0 + (size_t) sub * R + r] = v;
             }
-        }
+    });
+}
+
+template <int PAIRS, int R, int NC>
+void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
+                           const float* xd) {
+    constexpr int SUBS = 8 / R;
+    const int nb = n_in / 32, steps = nb / 16;
+    const size_t total_pairs = (size_t) (total_rows / 8) * SUBS;
+    const size_t groups = (total_pairs + PAIRS - 1) / PAIRS;
+    qu.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> halves((size_t) PAIRS * R * NC * 16, h);
+        h.parallel_for(sycl::nd_range<1>(groups * (size_t) PAIRS * WARP, (size_t) PAIRS * WARP),
+                       [=](nd_item<1> it) [[sycl::reqd_work_group_size(PAIRS * WARP)]] DF2_GEMM_SG(true) {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int tid = (int) it.get_local_id(0);
+            const int pair = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
+            const int pi = (int) it.get_group(0) * PAIRS + pair;
+            const int row_g = (pi / SUBS) * 8, sub = pi % SUBS;
+            const bool active = row_g < total_rows;
+            float acc[R][NC];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+            Df2Seg sgm{};
+            int row0 = 0;
+            if (active) {
+                sgm = df2_pick(segs, row_g);
+                row0 = row_g - sgm.row0;
+                const uint16_t* wd = sgm.d + (size_t) row0 * nb + static_cast<size_t>(sub * R * 16) + (lane >> 1);
+                const sycl::int4* xv = reinterpret_cast<const sycl::int4*>(xq);
+                const sycl::uint2* wq =
+                    reinterpret_cast<const sycl::uint2*>(static_cast<const uint8_t*>(sgm.q) +
+                                                         (size_t) row0 * (n_in / 2)) +
+                    static_cast<size_t>(sub * R * 32) + lane;
+                for (int st = 0; st < steps; ++st) {
+                    int w[R][4];
+                    float dw[R];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const sycl::uint2 raw = wq[(size_t) st * 256 + static_cast<size_t>(r * 32)];
+                        w[r][0] = (int) ((((raw.x() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                        w[r][1] = (int) (((((raw.x() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                        w[r][2] = (int) ((((raw.y() & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                        w[r][3] = (int) (((((raw.y() >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+                        dw[r] = (float) sycl::bit_cast<sycl::half>(wd[(size_t) st * 128 + static_cast<size_t>(r * 16)]);
+                    }
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const sycl::int4 x = xv[(size_t) c * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
+                        const float xs = xd[(size_t) c * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            int isum = xe::dp4a(w[r][0], x.x(), 0);
+                            isum = xe::dp4a(w[r][1], x.y(), isum);
+                            isum = xe::dp4a(w[r][2], x.z(), isum);
+                            isum = xe::dp4a(w[r][3], x.w(), isum);
+                            acc[r][c] = sycl::fma(dw[r] * xs, (float) isum, acc[r][c]);
+                        }
+                    }
+                }
+            }
+            if (half == 1) {
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) halves[((pair * R + r) * NC + c) * 16 + l16] = acc[r][c];
+            }
+            sycl::group_barrier(it.get_group());
+            if (active && half == 0) {
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        float v = acc[r][c] + halves[((pair * R + r) * NC + c) * 16 + l16];
+                        for (int o = 8; o > 0; o >>= 1) v += xorf(sg, v, o);
+                        if (l16 == 0) sgm.y[(size_t) c * sgm.n_out + (size_t) row0 + (size_t) sub * R + r] = v;
+                    }
+            }
         });
     });
 }
 
-template <bool Q4, bool PAIR16>
-void gemm_nc(sycl::queue& qu, const void* w, const uint16_t* dpl, float* y, int n_out, int n_in,
-             const int8_t* xq, const float* xd, int ncols) {
+template <int WARPS, int R, bool Q4>
+void gemm_sg32_nc(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq, const float* xd,
+                  int ncols) {
     switch (ncols) {
-        case 1: gemm_launch<1, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
-        case 2: gemm_launch<2, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
-        case 3: gemm_launch<3, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
-        case 4: gemm_launch<4, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
-        case 5: gemm_launch<5, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
-        case 6: gemm_launch<6, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
-        case 7: gemm_launch<7, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
-        default: gemm_launch<8, Q4, PAIR16>(qu, w, dpl, y, n_out, n_in, xq, xd); break;
+        case 1: gemm_sg32_launch<WARPS, R, 1, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 2: gemm_sg32_launch<WARPS, R, 2, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 3: gemm_sg32_launch<WARPS, R, 3, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 4: gemm_sg32_launch<WARPS, R, 4, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 5: gemm_sg32_launch<WARPS, R, 5, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 6: gemm_sg32_launch<WARPS, R, 6, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 7: gemm_sg32_launch<WARPS, R, 7, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        default: gemm_sg32_launch<WARPS, R, 8, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
     }
+}
+
+template <int PAIRS, int R>
+void gemm_pair16_q4_nc(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
+                       const float* xd, int ncols) {
+    switch (ncols) {
+        case 1: gemm_pair16_q4_launch<PAIRS, R, 1>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 2: gemm_pair16_q4_launch<PAIRS, R, 2>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 3: gemm_pair16_q4_launch<PAIRS, R, 3>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 4: gemm_pair16_q4_launch<PAIRS, R, 4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 5: gemm_pair16_q4_launch<PAIRS, R, 5>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 6: gemm_pair16_q4_launch<PAIRS, R, 6>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 7: gemm_pair16_q4_launch<PAIRS, R, 7>(qu, segs, total_rows, n_in, xq, xd); break;
+        default: gemm_pair16_q4_launch<PAIRS, R, 8>(qu, segs, total_rows, n_in, xq, xd); break;
+    }
+}
+
+// Warp row-split GEMM table:
+//   0: SG32 W1 R1   1: SG32 W2 R2   2: SG32 W4 R1   3: SG32 W4 R2
+//   4: PAIR16 P1 R1 5: PAIR16 P2 R1 6: PAIR16 P2 R2 (Q4 + SG16 devices only)
+const char* gemm_variant_name(int v) {
+    switch (v) {
+        case 0: return "sg32 w1r1";
+        case 1: return "sg32 w2r2";
+        case 2: return "sg32 w4r1";
+        case 3: return "sg32 w4r2";
+        case 4: return "pair16 p1r1";
+        case 5: return "pair16 p2r1";
+        case 6: return "pair16 p2r2";
+        default: return "sg32";
+    }
+}
+
+void gemm_dispatch(int v, bool q4, sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
+                   const float* xd, int ncols) {
+    if (q4) {
+        switch (v) {
+            case 0: gemm_sg32_nc<1, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 1: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 2: gemm_sg32_nc<4, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 3: gemm_sg32_nc<4, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 4: gemm_pair16_q4_nc<1, 1>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 5: gemm_pair16_q4_nc<2, 1>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 6: gemm_pair16_q4_nc<2, 2>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            default: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+        }
+    } else {
+        switch (v) {
+            case 0: gemm_sg32_nc<1, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 1: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 2: gemm_sg32_nc<4, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 3: gemm_sg32_nc<4, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            default: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+        }
+    }
+}
+
+void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q4, int n_in, const int8_t* xqp,
+                    const float* xd, int ncols) {
+    const char* mode_env = strata::env_get("DF2_GEMM_PAIR16");
+    int pair_mode = 0;   // 0 = auto, -1 = sg32 only, 1 = pair16 only
+    if (mode_env && *mode_env && std::string(mode_env) != "auto") {
+        if (mode_env[0] == '1' && mode_env[1] == '\0') pair_mode = 1;
+        else if (mode_env[0] == '0' && mode_env[1] == '\0') pair_mode = -1;
+        else throw std::runtime_error("XESTRATA_DF2_GEMM_PAIR16 must be auto, 0 or 1");
+    }
+    bool sg16 = false;
+    if (q4 && pair_mode >= 0) {
+        const auto sizes = qu.get_device().get_info<sycl::info::device::sub_group_sizes>();
+        sg16 = std::find(sizes.begin(), sizes.end(), 16) != sizes.end();
+        if (pair_mode == 1 && !sg16) throw std::runtime_error("XESTRATA_DF2_GEMM_PAIR16 needs subgroup size 16");
+    }
+    const int eff_mode = q4 ? pair_mode : -1;
+    std::vector<int> cands;
+    if (eff_mode == 1) {
+        cands = {4, 5, 6};
+    } else if (eff_mode == -1 || !sg16) {
+        cands = {0, 1, 2, 3};
+    } else {
+        cands = {0, 1, 2, 3, 4, 5, 6};
+    }
+    using Key = std::tuple<int, int, int, bool, int>;
+    static core::TimedCache<sycl::device, Key, int> choices;
+    const Key key{total_rows, n_in, ncols, q4, eff_mode};
+    int pick = eff_mode == 1 ? (total_rows <= 1024 ? 5 : 6)
+             : (q4 && sg16 && eff_mode == 0) ? (total_rows <= 1024 ? 5 : 6)
+             : 1;
+    if (const auto cached = choices.get(qu.get_device(), key)) {
+        pick = *cached;
+    } else if (core::timing_depth == 0 &&
+               qu.ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
+        const bool first = g_gemm_warmed.put_first(qu.get_device(), 0, true, [](int) { return true; }).second;
+        std::vector<core::TimedCandidate> trials;
+        trials.reserve(cands.size());
+        for (int v : cands) {
+            trials.push_back({[&, v] {
+                for (int r = 0; r < 4; ++r) gemm_dispatch(v, q4, qu, segs, total_rows, n_in, xqp, xd, ncols);
+                return true;
+            }, 1.0});
+        }
+        const auto measured = core::timed_choice(trials, [&] { qu.wait_and_throw(); }, 5, 1.03, first ? 0.005 : 0.0);
+        pick = choices.put(qu.get_device(), key, cands[(size_t) measured.pick]);
+        std::fprintf(stderr, "xestrata: DFlash2 %s GEMM %s (%d x %d x %d; %.1f us vs %.1f us baseline)\n",
+                     q4 ? "Q4" : "Q8", gemm_variant_name(pick), total_rows, n_in, ncols,
+                     measured.seconds[(size_t) measured.pick] * 1e6 / 4, measured.seconds[0] * 1e6 / 4);
+    }
+    gemm_dispatch(pick, q4, qu, segs, total_rows, n_in, xqp, xd, ncols);
 }
 
 }  // namespace
 
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
-    if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > 16) throw std::invalid_argument("df2_gemm: unsupported shape");
+    if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > 16)
+        throw std::invalid_argument("df2_gemm: unsupported shape");
     if (ncols > 8) {
         Df2Mat tail[3];
-        for (int i = 0; i < n; ++i) tail[i] = {mats[i].w, mats[i].y + (size_t) 8 * mats[i].n_out, mats[i].n_out, mats[i].q4};
+        for (int i = 0; i < n; ++i)
+            tail[i] = {mats[i].w, mats[i].y + (size_t) 8 * mats[i].n_out, mats[i].n_out, mats[i].q4};
         df2_gemm(mats, n, xq, xd, n_in, 8, stream);
-        df2_gemm(tail, n, static_cast<const int8_t*>(xq) + (size_t) 8 * n_in,
-                 xd + (size_t) 8 * (n_in / 32), n_in, ncols - 8, stream);
+        df2_gemm(tail, n, static_cast<const int8_t*>(xq) + (size_t) 8 * n_in, xd + (size_t) 8 * (n_in / 32), n_in,
+                 ncols - 8, stream);
         return;
     }
     sycl::queue& qu = Q(stream);
     const int8_t* xqp = static_cast<const int8_t*>(xq);
-    for (int i = 0; i < n; ++i) {
-        if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
-        const uint8_t* w = static_cast<const uint8_t*>(mats[i].w);
-        const size_t plane = mats[i].q4 ? (size_t) mats[i].n_out * n_in / 2 : (size_t) mats[i].n_out * n_in;
-        const uint16_t* dpl = reinterpret_cast<const uint16_t*>(w + plane);
-        bool pair16 = false;
-        if (mats[i].q4) {
-            const char* mode = strata::env_get("DF2_GEMM_PAIR16");
-            const auto sizes = qu.get_device().get_info<sycl::info::device::sub_group_sizes>();
-            const bool supported = std::find(sizes.begin(), sizes.end(), 16) != sizes.end();
-            if (mode && mode[0] == '1' && mode[1] == '\0') {
-                if (!supported) throw std::runtime_error("XESTRATA_DF2_GEMM_PAIR16 needs subgroup size 16");
-                pair16 = true;
-            } else if (!mode || !*mode || std::string(mode) == "auto") {
-                using Key = std::tuple<int, int, int>;
-                static core::TimedCache<sycl::device, Key, bool> choices;
-                const Key key{mats[i].n_out, n_in, ncols};
-                const auto cached = choices.get(qu.get_device(), key);
-                if (cached) pair16 = *cached;
-                else if (supported && core::timing_depth == 0 &&
-                         qu.ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
-                    const bool first = g_gemm_warmed.put_first(qu.get_device(), 0, true, [](int) { return true; }).second;
-                    const auto measured = core::timed_choice({
-                        {[&] { for (int r = 0; r < 4; ++r) gemm_nc<true, false>(qu, w, dpl, mats[i].y, mats[i].n_out, n_in, xqp, xd, ncols); return true; }},
-                        {[&] { for (int r = 0; r < 4; ++r) gemm_nc<true, true>(qu, w, dpl, mats[i].y, mats[i].n_out, n_in, xqp, xd, ncols); return true; }}
-                    }, [&] { qu.wait_and_throw(); }, 5, 1.10, first ? 0.005 : 0.0);
-                    pair16 = choices.put(qu.get_device(), key, measured.pick == 1);
-                    std::fprintf(stderr, "xestrata: DFlash2 Q4 GEMM %s (%d x %d x %d; %.1f / %.1f us)\n",
-                                 pair16 ? "paired subgroup" : "one subgroup", mats[i].n_out, n_in, ncols,
-                                 measured.seconds[0] * 1e6 / 4, measured.seconds[1] * 1e6 / 4);
-                }
-            } else if (!(mode[0] == '0' && mode[1] == '\0')) {
-                throw std::runtime_error("XESTRATA_DF2_GEMM_PAIR16 must be auto, 0 or 1");
-            }
+    // Fuse contiguous matrices that share the same weight format (q4 vs q8) into one Df2Segs launch.
+    for (int i = 0; i < n;) {
+        Df2Segs segs{};
+        int total_rows = 0;
+        const bool q4 = mats[i].q4;
+        while (i < n && mats[i].q4 == q4) {
+            if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
+            const uint8_t* w = static_cast<const uint8_t*>(mats[i].w);
+            const size_t plane = q4 ? (size_t) mats[i].n_out * n_in / 2 : (size_t) mats[i].n_out * n_in;
+            const uint16_t* dpl = reinterpret_cast<const uint16_t*>(w + plane);
+            segs.s[segs.n++] = Df2Seg{w, dpl, mats[i].y, mats[i].n_out, total_rows};
+            total_rows += mats[i].n_out;
+            ++i;
         }
-        if (mats[i].q4 && pair16) gemm_nc<true, true>(qu, w, dpl, mats[i].y, mats[i].n_out, n_in, xqp, xd, ncols);
-        else if (mats[i].q4) gemm_nc<true, false>(qu, w, dpl, mats[i].y, mats[i].n_out, n_in, xqp, xd, ncols);
-        else gemm_nc<false, false>(qu, w, dpl, mats[i].y, mats[i].n_out, n_in, xqp, xd, ncols);
+        gemm_run_group(qu, segs, total_rows, q4, n_in, xqp, xd, ncols);
     }
 }
 

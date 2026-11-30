@@ -5994,8 +5994,19 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
     strata::gpu::mem_info(&fb0, &tb);
     // the layer's own weights: the allocations its load made (the K/V pool stays: a saved state carries it)
     for (size_t i = mtp_allocs_[0]; i < mtp_allocs_[1] && i < allocs_.size(); ++i) {
-        strata::gpu::free(allocs_[i]);
-        allocs_[i] = nullptr;
+        void* p = allocs_[i];
+        if (p != nullptr) {
+            for (size_t j = 0; j < weight_at_.size();) {
+                if (weight_at_[j] == p) {
+                    weight_at_.erase(weight_at_.begin() + (ptrdiff_t) j);
+                    weight_bytes_.erase(weight_bytes_.begin() + (ptrdiff_t) j);
+                } else {
+                    ++j;
+                }
+            }
+            strata::gpu::free(p);
+            allocs_[i] = nullptr;
+        }
     }
     int2_.reset();
     if (!keep_head) {   // the drafts' subset (DFlash2 reads it when it stays)
@@ -6006,6 +6017,10 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
     }
     has_mtp_ = false;
     mtp_dense_ = false;
+    mtp_eh_ = W{};
+    mtp_enorm_ = nullptr;
+    mtp_hnorm_ = nullptr;
+    mtp_head_norm_ = nullptr;
     mtp_head_ = W{};
     mtp_head_name_.clear();
     n_mtp_ = 0;
@@ -6015,16 +6030,29 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
     return fb1 > fb0 ? (uint64_t) (fb1 - fb0) : 0;
 }
 
-// the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last; every model's load
+// the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last; every model's load.
+// When a looped adapter repeats physical core layers across visits, map each requested physical layer index to its
+// final visit so the drafter sees the post-loop hidden state at the exact physical depths it was trained on.
 bool PlainModel::setup_taps(std::string& err) {
     const ModelSpec& s = spec_;
     tap_local_.clear();
     tap_slot_.assign((size_t) s.n_layer, -1);
-    for (int l : tap_req_)
-        if (l >= lb_ && l < le_ && l < s.n_layer - 1) {
-            tap_slot_[(size_t) l] = (int) tap_local_.size();
-            tap_local_.push_back(l);
+    for (int l : tap_req_) {
+        int v = l;
+        if (loop_ad_.active) {
+            v = -1;
+            for (int i = (int) loop_ad_.visit_phys.size() - 1; i >= 0; --i) {
+                if (loop_ad_.visit_phys[(size_t) i] == l) {
+                    v = i;
+                    break;
+                }
+            }
         }
+        if (v >= lb_ && v < le_ && v < s.n_layer - 1) {
+            tap_slot_[(size_t) v] = (int) tap_local_.size();
+            tap_local_.push_back(v);
+        }
+    }
     if (!tap_local_.empty() && tap_dev_ == nullptr &&
         !strata::gpu::alloc_device(&tap_dev_, (size_t) opt_.max_t * tap_local_.size() * s.n_embd * 4)) {
         err = "plain model: the DFlash2 tap staging does not fit";
