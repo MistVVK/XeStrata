@@ -274,10 +274,10 @@ inline bool spec_per_layer(const GgufFile& g, const std::string& arch, const cha
 /// Populates `ModelSpec` from an ERNIE 5.5 Hugging Face `config.json` string (shared by safetensors directories and
 /// Maya-GGUF `ernie55.config_json`).
 inline bool read_ernie55_config_json(const std::string& cfg, ModelSpec& s, std::string& err,
-                                     const std::string& arch_name = "ernie5_5_moe") {
+                                     std::string arch_name = "ernie5_5_moe") {
     s = ModelSpec{};
     s.arch = ModelArch::Ernie55;
-    s.arch_name = arch_name;
+    s.arch_name = std::move(arch_name);
     auto req_num = [&](const char* key, double& out) -> bool {
         std::string v;
         if (!core::ernie5_5::json_top_value(cfg, key, v)) {
@@ -394,8 +394,8 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     s = ModelSpec{};
     const MetaValue* a = g.get("general.architecture");
     if (!a || a->type != MetaType::STRING) { err = "missing general.architecture"; return false; }
-    s.arch_name = a->s;
-    const std::string& A = s.arch_name;
+    const std::string A = a->s;
+    s.arch_name = A;
     if (A == "qwen4exp") s.arch = ModelArch::Qwen4Exp;
     else if (A == "qwen35moe") s.arch = ModelArch::Qwen35Moe;
     else if (A == "qwen35") s.arch = ModelArch::Qwen35;

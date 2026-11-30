@@ -1754,7 +1754,7 @@ int check_model(const std::string& gguf) {
                 blocks.push_back(s.n_layer);
             if (!blocks.empty() && s.arch == strata::ModelArch::Ernie55) {
                 std::vector<std::pair<std::string, std::string>> groups;
-                const bool maya = (s.arch_name == "ernie55");
+                const bool maya = s.ernie_maya_layout;
                 for (int64_t l : blocks) {
                     const std::string p = maya ? ("model.layers." + std::to_string(l) + ".block_sparse_moe.experts.0.")
                                                : ("blk." + std::to_string(l) + ".");
