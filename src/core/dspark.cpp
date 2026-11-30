@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -40,6 +42,8 @@ DsparkDrafter::~DsparkDrafter() { release(); }
 void DsparkDrafter::release() {
     for (void* p : allocs_) gpu::free(p);
     allocs_.clear();
+    if (h_step_tok_ != nullptr) { gpu::free(h_step_tok_); h_step_tok_ = nullptr; }
+    if (h_step_prob_ != nullptr) { gpu::free(h_step_prob_); h_step_prob_ = nullptr; }
     layers_.clear();
     ctx_k_.clear();
     ctx_v_.clear();
@@ -48,8 +52,11 @@ void DsparkDrafter::release() {
     x16_ = nullptr;
     ctx_in_ = ctx_kraw_ = ctx_vraw_ = cur_ = res_ = h_ = nullptr;
     q_ = k_ = v_ = ao_ = proj_ = mg_ = mu_ = mh_ = nullptr;
-    state_ = joint_ = rproj_ = latent_ = corr_ = comb_ = logits_ = part_v_ = nullptr;
-    part_i_ = tok_chain_ = nullptr;
+    state_ = joint_ = rproj_ = latent_ = corr_ = comb_ = logits_ = part_v_ = d_step_prob_ = nullptr;
+    part_i_ = tok_chain_ = d_step_tok_ = nullptr;
+    shortlist_ = nullptr;
+    shortlist_head_rows_ = nullptr;
+    shortlist_unembed_ = {};
     vram_bytes_ = 0;
     loaded_ = false;
 }
@@ -120,9 +127,13 @@ bool DsparkDrafter::alloc_state(int max_slots, int max_ctx, int max_batch, std::
         corr_ = dalloc<float>(allocs_, vram_bytes_, D);
         comb_ = dalloc<float>(allocs_, vram_bytes_, D);
         logits_ = dalloc<float>(allocs_, vram_bytes_, (size_t) std::max(1, cfg_.vocab_unpadded));
-        part_v_ = dalloc<float>(allocs_, vram_bytes_, 256);
+        part_v_ = dalloc<float>(allocs_, vram_bytes_, 512);
         part_i_ = dalloc<int32_t>(allocs_, vram_bytes_, 256);
         tok_chain_ = dalloc<int32_t>(allocs_, vram_bytes_, B);
+        d_step_tok_ = dalloc<int32_t>(allocs_, vram_bytes_, 1);
+        d_step_prob_ = dalloc<float>(allocs_, vram_bytes_, 1);
+        if (!gpu::alloc_host(&h_step_tok_, 16) || !gpu::alloc_host(&h_step_prob_, 16))
+            throw std::runtime_error(std::string("dspark: pinned scalar alloc: ") + gpu::last_error());
         return gemm_.init(stream_, 16, err);
     } catch (const std::exception& e) {
         err = e.what();
@@ -146,7 +157,26 @@ bool DsparkDrafter::init_synthetic(const DsparkConfig& cfg,
         const int D = cfg_.hidden, Q = cfg_.n_head * cfg_.head_dim, KV = cfg_.n_head_kv * cfg_.head_dim;
         const int I = cfg_.inter, R = cfg_.rank;
         fuse_w_ = upload_f32(get("dspark.fuse_weight").data(), get("dspark.fuse_weight").size());
-        mask_emb_ = upload_f32(get("dspark.mask_embed").data(), (size_t) D);
+        // Strict noise/mask embedding check: require a valid finite non-zero dspark.mask_embed [D], or fall back to
+        // embedding cfg_.noise_token_id when explicitly specified in mtp_config.
+        if (const auto it_mask = weights.find("dspark.mask_embed"); it_mask != weights.end()) {
+            const auto& mv = it_mask->second;
+            if ((int) mv.size() != D)
+                throw std::runtime_error("dspark: dspark.mask_embed length mismatch (" + std::to_string(mv.size()) +
+                                         " vs " + std::to_string(D) + ")");
+            double l2 = 0.0;
+            for (float v : mv) {
+                if (!std::isfinite(v)) throw std::runtime_error("dspark: dspark.mask_embed contains non-finite value");
+                l2 += (double) v * (double) v;
+            }
+            if (l2 > 0.0) {
+                mask_emb_ = upload_f32(mv.data(), (size_t) D);
+            } else if (cfg_.noise_token_id < 0) {
+                throw std::runtime_error("dspark: dspark.mask_embed is all zeros and no noise_token_id is set");
+            }
+        } else if (cfg_.noise_token_id < 0) {
+            throw std::runtime_error("dspark: missing weight dspark.mask_embed (and no noise_token_id in config)");
+        }
         final_norm_ = upload_f32(get("dspark.norm.weight").data(), (size_t) D);
         frnn_norm_ = upload_f32(get("dspark.markov_head.dflare_norm.weight").data(), (size_t) D);
 
@@ -221,6 +251,9 @@ bool DsparkDrafter::load_from_strata(const std::string& path, int max_slots, int
                 if (const auto* v = mtp->get("sliding_window_size")) cfg.swa_win = (int) v->as_i64(1024) + 1;
                 if (const auto* v = mtp->get("rms_norm_eps")) cfg.eps = (float) v->as_f64(cfg.eps);
                 if (const auto* v = mtp->get("rope_theta")) cfg.rope_theta = (float) v->as_f64(cfg.rope_theta);
+                if (const auto* v = mtp->get("noise_token_id")) cfg.noise_token_id = (int) v->as_i64(-1);
+                if (cfg.noise_token_id < 0)
+                    if (const auto* v = mtp->get("mask_token_id")) cfg.noise_token_id = (int) v->as_i64(-1);
                 if (const auto* loc = mtp->get("local_layer_ids");
                     loc && loc->kind == artifact::manifest_detail::JsonVal::Arr) {
                     cfg.is_swa.assign((size_t) cfg.n_layers, 0);
@@ -235,6 +268,10 @@ bool DsparkDrafter::load_from_strata(const std::string& path, int max_slots, int
                     for (const auto& x : tv->av) cfg.tap_visits.push_back((int) x.as_i64(0));
                     cfg.n_taps = (int) cfg.tap_visits.size();
                 }
+            }
+            if (const auto* tc = jcfg->get("text_config")) {
+                if (const auto* v = tc->get("final_logit_softcapping"))
+                    cfg.logit_softcap = (float) v->as_f64(0.0);
             }
         }
 
@@ -300,6 +337,13 @@ bool DsparkDrafter::load_from_strata(const std::string& path, int max_slots, int
 void DsparkDrafter::bind_target(AnchorEmbedFn embed_anchor, UnembedFn unembed) {
     embed_anchor_ = std::move(embed_anchor);
     unembed_ = std::move(unembed);
+}
+
+void DsparkDrafter::bind_shortlist(DraftShortlist* shortlist, const void* full_head_rows,
+                                   UnembedFn shortlist_unembed) {
+    shortlist_ = shortlist;
+    shortlist_head_rows_ = full_head_rows;
+    shortlist_unembed_ = std::move(shortlist_unembed);
 }
 
 void DsparkDrafter::linear(const Mat16& m, const float* x_f32, float* y_f32, int rows) {
@@ -372,15 +416,26 @@ void DsparkDrafter::record_context_prefill(const float* taps_dev, const int32_t*
     }
 }
 
-int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int32_t* out_drafts) {
+int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int32_t* out_drafts, int max_drafts,
+                               float min_prob, float min_cum_prob) {
     if (!loaded_ || !embed_anchor_ || !unembed_ || anchor_pos <= 0 || anchor_pos + cfg_.block_rows >= max_ctx_)
         return 0;
     const int D = cfg_.hidden, B = cfg_.block_rows, I = cfg_.inter, R = cfg_.rank, V = cfg_.vocab_unpadded;
+    const int limit_drafts = max_drafts > 0 ? std::min(B - 1, max_drafts) : (B - 1);
+    if (limit_drafts <= 0) return 0;
+
     gpu::memset_async(state_, 0, (size_t) R * sizeof(float), stream_);
-    gpu::copy_async(tok_chain_, &anchor_tok, sizeof(int32_t), stream_);
+    *h_step_tok_ = anchor_tok;
+    gpu::copy_async(tok_chain_, h_step_tok_, sizeof(int32_t), stream_);
     embed_anchor_(anchor_tok, cur_, stream_);
-    for (int b = 1; b < B; ++b)
-        gpu::copy_async(cur_ + (size_t) b * (size_t) D, mask_emb_, (size_t) D * sizeof(float), stream_);
+    if (mask_emb_ != nullptr) {
+        for (int b = 1; b < B; ++b)
+            gpu::copy_async(cur_ + (size_t) b * (size_t) D, mask_emb_, (size_t) D * sizeof(float), stream_);
+    } else if (cfg_.noise_token_id >= 0) {
+        embed_anchor_(cfg_.noise_token_id, cur_ + (size_t) D, stream_);
+        for (int b = 2; b < B; ++b)
+            gpu::copy_async(cur_ + (size_t) b * (size_t) D, cur_ + (size_t) D, (size_t) D * sizeof(float), stream_);
+    }
 
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const LayerW& lw = layers_[(size_t) l];
@@ -410,7 +465,33 @@ int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int
     kernels::embed_norm_rows(cur_, final_norm_, nullptr, nullptr, cur_, B, D, cfg_.eps, stream_);
 
     const float* ctx_vec = frnn_slot_ + (size_t) slot * (size_t) D;
-    for (int s = 1; s < B; ++s) {
+    const bool use_shortlist = shortlist_ != nullptr && shortlist_->active() && static_cast<bool>(shortlist_unembed_);
+    const bool gate_conf = min_prob > 0.0f || min_cum_prob > 0.0f;
+    if (!use_shortlist && !gate_conf) {
+        // Zero-sync fast path when fixed block drafting without shortlist is requested.
+        for (int s = 1; s <= limit_drafts; ++s) {
+            kernels::dspark_markov_joint(state_, markov_w1_f32_, nullptr, cur_, ctx_vec, tok_chain_, joint_, s, R, D,
+                                         stream_);
+            linear(rnn_proj_w_, joint_, rproj_, 1);
+            kernels::dspark_markov_rnn_update(rproj_, rnn_proj_b_, state_, latent_, R, stream_);
+            linear(hidden_out_w_, latent_, corr_, 1);
+            kernels::dspark_add_bias(corr_, hidden_out_b_, D, stream_);
+            kernels::dspark_add(cur_ + (size_t) s * (size_t) D, corr_, comb_, D, stream_);
+            unembed_(comb_, logits_, V, stream_);
+            kernels::dspark_argmax_row(logits_, part_v_, part_i_, tok_chain_ + s, V, stream_);
+        }
+        std::vector<int32_t> chain((size_t) (limit_drafts + 1), 0);
+        gpu::stream_sync(stream_);
+        gpu::copy(chain.data(), tok_chain_, (size_t) (limit_drafts + 1) * sizeof(int32_t));
+        for (int i = 0; i < limit_drafts; ++i) out_drafts[i] = chain[(size_t) i + 1];
+        return limit_drafts;
+    }
+
+    const float fallback_p = use_shortlist ? DraftShortlist::fallback_prob_threshold() : 0.0f;
+    const int sl_cap = use_shortlist ? (int) shortlist_->count() : V;
+    float cum_p = 1.0f;
+    int n_out = 0;
+    for (int s = 1; s <= limit_drafts; ++s) {
         kernels::dspark_markov_joint(state_, markov_w1_f32_, nullptr, cur_, ctx_vec, tok_chain_, joint_, s, R, D,
                                      stream_);
         linear(rnn_proj_w_, joint_, rproj_, 1);
@@ -418,15 +499,51 @@ int DsparkDrafter::draft_block(int slot, int32_t anchor_tok, int anchor_pos, int
         linear(hidden_out_w_, latent_, corr_, 1);
         kernels::dspark_add_bias(corr_, hidden_out_b_, D, stream_);
         kernels::dspark_add(cur_ + (size_t) s * (size_t) D, corr_, comb_, D, stream_);
-        unembed_(comb_, logits_, V, stream_);
-        kernels::dspark_argmax_row(logits_, part_v_, part_i_, tok_chain_ + s, V, stream_);
-    }
 
-    std::vector<int32_t> chain((size_t) B, 0);
-    gpu::stream_sync(stream_);
-    gpu::copy(chain.data(), tok_chain_, (size_t) B * sizeof(int32_t));
-    for (int i = 0; i < B - 1; ++i) out_drafts[i] = chain[(size_t) i + 1];
-    return B - 1;
+        int32_t tok = -1;
+        float prob = 1.0f;
+        if (use_shortlist) {
+            shortlist_unembed_(comb_, logits_, sl_cap, stream_);
+            kernels::dspark_argmax_prob_row(logits_, part_v_, part_i_, d_step_tok_, d_step_prob_, sl_cap,
+                                            cfg_.logit_softcap, stream_);
+            gpu::copy_async(h_step_tok_, d_step_tok_, sizeof(int32_t), stream_);
+            gpu::copy_async(h_step_prob_, d_step_prob_, sizeof(float), stream_);
+            gpu::stream_sync(stream_);
+            tok = shortlist_->map_id(*h_step_tok_);
+            prob = *h_step_prob_;
+            if (fallback_p > 0.0f && prob < fallback_p) {
+                unembed_(comb_, logits_, V, stream_);
+                kernels::dspark_argmax_prob_row(logits_, part_v_, part_i_, d_step_tok_, d_step_prob_, V,
+                                                cfg_.logit_softcap, stream_);
+                gpu::copy_async(h_step_tok_, d_step_tok_, sizeof(int32_t), stream_);
+                gpu::copy_async(h_step_prob_, d_step_prob_, sizeof(float), stream_);
+                gpu::stream_sync(stream_);
+                tok = *h_step_tok_;
+                prob = *h_step_prob_;
+                if (tok >= 0 && tok < V && shortlist_head_rows_ != nullptr)
+                    shortlist_->observe_tokens(&tok, 1, shortlist_head_rows_, stream_);
+            }
+        } else {
+            unembed_(comb_, logits_, V, stream_);
+            kernels::dspark_argmax_prob_row(logits_, part_v_, part_i_, d_step_tok_, d_step_prob_, V,
+                                            cfg_.logit_softcap, stream_);
+            gpu::copy_async(h_step_tok_, d_step_tok_, sizeof(int32_t), stream_);
+            gpu::copy_async(h_step_prob_, d_step_prob_, sizeof(float), stream_);
+            gpu::stream_sync(stream_);
+            tok = *h_step_tok_;
+            prob = *h_step_prob_;
+        }
+
+        if (tok < 0 || tok >= V) break;
+        cum_p *= prob;
+        if ((min_prob > 0.0f && prob < min_prob) || (min_cum_prob > 0.0f && cum_p < min_cum_prob)) break;
+        out_drafts[n_out++] = tok;
+        if (s < limit_drafts) {
+            *h_step_tok_ = tok;
+            gpu::copy_async(tok_chain_ + s, h_step_tok_, sizeof(int32_t), stream_);
+        }
+    }
+    return n_out;
 }
 
 void DsparkDrafter::reset_slot(int slot) {

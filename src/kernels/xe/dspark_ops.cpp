@@ -425,4 +425,103 @@ void dspark_argmax_row(const float* logits, float* part_val, int32_t* part_idx, 
     finish(stream, ev, "dspark_argmax_row");
 }
 
+void dspark_argmax_prob_row(const float* logits, float* part_val, int32_t* part_idx, int32_t* out_tok, float* out_prob,
+                            int V, float softcap, void* stream) {
+    if (V <= 0) return;
+    constexpr int kWg = 256;
+    const float inv_sc = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+    auto& q = queue_for(stream);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh_v(kWg, h);
+        sycl::local_accessor<int32_t, 1> sh_i(kWg, h);
+        sycl::local_accessor<float, 1> sh_s(kWg, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) kWg * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) DSPARK_REQD_SG {
+                           const int tg = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+                           float bv = -1e30f;
+                           int32_t bi = 0;
+                           for (int v = tg * kWg + tid; v < V; v += kWg * kWg) {
+                               float val = logits[v];
+                               if (softcap > 0.0f) val = softcap * sycl::tanh(val * inv_sc);
+                               if (val > bv || (val == bv && v < bi)) {
+                                   bv = val;
+                                   bi = v;
+                               }
+                           }
+                           sh_v[tid] = bv;
+                           sh_i[tid] = bi;
+                           sycl::group_barrier(it.get_group());
+                           for (int s = kWg / 2; s > 0; s >>= 1) {
+                               if (tid < s) {
+                                   const float v1 = sh_v[tid + s];
+                                   const int32_t i1 = sh_i[tid + s];
+                                   if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
+                                       sh_v[tid] = v1;
+                                       sh_i[tid] = i1;
+                                   }
+                               }
+                               sycl::group_barrier(it.get_group());
+                           }
+                           const float gmax = sh_v[0];
+                           float ls = 0.0f;
+                           if (gmax > -1e29f) {
+                               for (int v = tg * kWg + tid; v < V; v += kWg * kWg) {
+                                   float val = logits[v];
+                                   if (softcap > 0.0f) val = softcap * sycl::tanh(val * inv_sc);
+                                   ls += sycl::native::exp(val - gmax);
+                               }
+                           }
+                           sh_s[tid] = ls;
+                           sycl::group_barrier(it.get_group());
+                           for (int s = kWg / 2; s > 0; s >>= 1) {
+                               if (tid < s) sh_s[tid] += sh_s[tid + s];
+                               sycl::group_barrier(it.get_group());
+                           }
+                           if (tid == 0) {
+                               part_val[tg] = gmax;
+                               part_idx[tg] = sh_i[0];
+                               part_val[kWg + tg] = sh_s[0];
+                           }
+                       });
+    });
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh_v(kWg, h);
+        sycl::local_accessor<int32_t, 1> sh_i(kWg, h);
+        sycl::local_accessor<float, 1> sh_s(kWg, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) DSPARK_REQD_SG {
+                           const int tid = (int) it.get_local_id(0);
+                           const float my_v = part_val[tid];
+                           const int32_t my_i = part_idx[tid];
+                           const float my_s = part_val[kWg + tid];
+                           sh_v[tid] = my_v;
+                           sh_i[tid] = my_i;
+                           sycl::group_barrier(it.get_group());
+                           for (int s = kWg / 2; s > 0; s >>= 1) {
+                               if (tid < s) {
+                                   const float v1 = sh_v[tid + s];
+                                   const int32_t i1 = sh_i[tid + s];
+                                   if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
+                                       sh_v[tid] = v1;
+                                       sh_i[tid] = i1;
+                                   }
+                               }
+                               sycl::group_barrier(it.get_group());
+                           }
+                           const float gm = sh_v[0];
+                           sh_s[tid] = (my_v > -1e29f) ? (my_s * sycl::native::exp(my_v - gm)) : 0.0f;
+                           sycl::group_barrier(it.get_group());
+                           for (int s = kWg / 2; s > 0; s >>= 1) {
+                               if (tid < s) sh_s[tid] += sh_s[tid + s];
+                               sycl::group_barrier(it.get_group());
+                           }
+                           if (tid == 0) {
+                               *out_tok = sh_i[0];
+                               if (out_prob != nullptr) *out_prob = sh_s[0] > 0.0f ? (1.0f / sh_s[0]) : 0.0f;
+                           }
+                       });
+    });
+    finish(stream, ev, "dspark_argmax_prob_row");
+}
+
 }  // namespace strata::kernels
