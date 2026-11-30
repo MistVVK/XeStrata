@@ -2156,6 +2156,8 @@ The first picture's request makes the cache keep `"elastic_mib"` (default 2048) 
 If the cache cannot shrink (the resident low-RAM mode, an engine without `--vram-elastic`, a layer split) the encoder starts anyway and the log says why; on a layer split the server says at start that the encoder's VRAM has to be kept free with `--vram-reserve-mib`.
 An encoder that fails to start (out of VRAM) ends the request with a `503`; the next picture tries again.
 After `"elastic_idle_s"` (default 120) without a picture it stops between requests and the cache takes the VRAM back.
+With `"elastic_idle_s": 0`, no idle timer is scheduled: the encoder stops synchronously right after encoding finishes and returns its VRAM to the cache before that same request's prefill and decode (encoded embeddings stay cached on disk, so later turns resending the same picture do not restart the encoder).
+When `"elastic_idle_s"` is omitted or `"auto"`, startup autotuning (`serve/autotune.py`) chooses `0` automatically on tight-VRAM setups (where the encoder's share is large relative to the card's expert cache, or where keeping it loaded leaves little free VRAM headroom beside a dense model).
 A `POST /v1/vram` while the encoder runs stacks the reserve on top of the encoder's share; an unload stops the encoder too.
 With `"vram_elastic": false` the server says so and starts the encoder with the model, as before.
 When the engine says it cannot give pieces back (`vram_elastic` 0, above), the first picture starts the encoder first and loads the model again, and from then on the encoder starts with the model.

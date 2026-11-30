@@ -3297,14 +3297,16 @@ class Vision:
         self.cache: dict[str, tuple[Path, int]] = {}
         self.cache_max_bytes = int(cfg.get("cache_max_bytes") or VISION_CACHE_MAX_BYTES)
         # the vision section's "elastic" (vision_elastic_on: by default with a GPU encoder and an elastic expert cache):
-        # the encoder starts with the first picture and stops after elastic_idle_s without one; while it runs, the
-        # engine's expert cache keeps elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
+        # the encoder starts with the first picture and stops after elastic_idle_s without one (0 stops it right after
+        # encoding); while it runs, the engine's expert cache keeps elastic_mib of VRAM free for it
+        # (Service._vision_up / _vision_release_locked / _vision_idle_down)
         self.max_tokens = self.gpu_max_tokens
         self.min_tokens = self.gpu_min_tokens
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = int(cfg.get("elastic_mib") or vision_elastic_mib(self.gpu_max_tokens))
         self.reader_needs_mib = vision_reader_needs_mib(self.gpu_max_tokens)
-        self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        idle_s = cfg.get("elastic_idle_s")
+        self.elastic_idle_s = 120.0 if (idle_s is None or idle_s in ("", "auto")) else max(0.0, float(idle_s))
         if not lazy and not self.elastic:
             try:
                 self._start()
@@ -5517,6 +5519,42 @@ class Service:
         with contextlib.suppress(OSError):
             vram_ledger.Ledger(key).hold("vision", v.elastic_mib, proc.pid, exact=False)
 
+    def _vision_release_immediately(self) -> bool:
+        """Whether an elastic image encoder stops synchronously right after encoding (elastic_idle_s == 0)."""
+        v = self.vision
+        if v is None or not getattr(v, "elastic", False):
+            return False
+        idle_s = getattr(v, "elastic_idle_s", None)
+        return isinstance(idle_s, (int, float)) and not isinstance(idle_s, bool) and idle_s <= 0
+
+    def _vision_release_locked(self, reason: str | None = None) -> bool:
+        """Stop an elastic encoder and give its VRAM back to the expert cache (the caller holds self.fifo)."""
+        v = self.vision
+        if v is None or not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
+            return False
+        v.unload()
+        back = ""
+        if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+            try:
+                out = self.engine.vram(self._engine_reserve())
+                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                        f"{out.get('expert_cache_full_mib')} MiB)")
+            except ValueError as e:
+                back = f"; the expert cache did not grow back ({e})"
+        # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
+        why = reason or f"after {v.elastic_idle_s:g} s without a picture"
+        print(f"[xestrata] images: the image encoder stopped {why}{back}", flush=True)
+        self.vision_held = False
+        return True
+
+    def _vision_release_if_immediate(self) -> None:
+        """Release an immediate-stop elastic encoder if still running or holding VRAM."""
+        v = self.vision
+        if (self._vision_release_immediately() and v is not None
+                and (self.vision_held or (hasattr(v, "alive") and v.alive()))):
+            with self.fifo:
+                self._vision_release_locked("right after encoding")
+
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
         "down", "busy" (a request holds the turn, or a picture came more recently) or "nothing" (not elastic or not
@@ -5529,23 +5567,17 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            v.unload()
-            back = ""
-            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
-                out = self.engine.vram(self._engine_reserve())
-                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
-                        f"{out.get('expert_cache_full_mib')} MiB)")
-            # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
-            print(f"[xestrata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
-                  flush=True)
-            self.vision_held = False
-            return "down"
+            return "down" if self._vision_release_locked() else "nothing"
         finally:
             self.fifo.release()
 
     def start_vision_idle(self):
         v = self.vision
         if not getattr(v, "elastic", False):
+            return
+        if v.elastic_idle_s <= 0:
+            print(f"[xestrata] images: the image encoder starts with a picture and stops right after encoding; "
+                  f"while it runs the expert cache keeps {v.elastic_mib} MiB free for it", flush=True)
             return
         print(f"[xestrata] images: the image encoder starts with the first picture and stops after "
               f"{v.elastic_idle_s:g} s without one; while it runs the expert cache keeps {v.elastic_mib} MiB free "
@@ -6562,11 +6594,17 @@ class Service:
         # that picture with an omission note; load failures keep their admission error, as on the generation path.
         if wake and images_of(messages) and self._vision_down():
             self.load()                 # its admission (before_load, the free VRAM) and the encoder's restart
-        fetched = self._note_unreadable_tool_images(messages, cancel)
+        try:
+            fetched = self._note_unreadable_tool_images(messages, cancel)
+        except BaseException:
+            self._vision_release_if_immediate()
+            raise
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store, forced=bool(force))
         ids = ids + self.forced_ids(force, kwargs)
         encoded: list = []
         images = images_of(messages)
+        if not images:
+            self._vision_release_if_immediate()
         if images:
             if self.vision is None:
                 if self.text_only:
@@ -6587,7 +6625,11 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             details = [item.get("detail") for m in messages if isinstance(m.get("content"), list)
                        for item in m["content"] if item.get("type") == "image"]
-            images = [fetch(src) for src in images]
+            try:
+                images = [fetch(src) for src in images]
+            except BaseException:
+                self._vision_release_if_immediate()
+                raise
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
             # run on the GPU at the same time - an encode during a running request left that request stuck at
             # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
@@ -6595,9 +6637,9 @@ class Service:
             cap = self._new_image_token_cap()
             with self._turn(cancel), (self.vision.batch() if hasattr(self.vision, "batch")
                                       else contextlib.nullcontext()):
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images, details)):
-                    self._vision_up()
                 try:
+                    if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images, details)):
+                        self._vision_up()
                     encoded = (self.vision.encode_all(images, cancel, details=details, max_new_tokens=cap)
                                if hasattr(self.vision, "encode_all")
                                else [self.vision.encode(src) for src in images])
@@ -6606,6 +6648,8 @@ class Service:
                     raise
                 finally:
                     self.last_image_at = time.time()
+                    if self._vision_release_immediately():
+                        self._vision_release_locked("right after encoding")
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.

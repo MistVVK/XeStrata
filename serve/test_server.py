@@ -6758,3 +6758,80 @@ class UpscaleRequests(unittest.TestCase):
         self.assertEqual((job["width"], job["height"]), (top, 2160))
         with self.assertRaisesRegex(videos_api.VideoRequestError, f"^size: each side from 16 to {top}$"):
             videos_api.upscale_request({"size": f"{top + 16}x2160"}, self.SOURCE, {}, False)
+
+
+class ElasticVisionImmediateRelease(unittest.TestCase):
+    """elastic_idle_s = 0 releases the elastic vision encoder synchronously right after encoding."""
+
+    def test_elastic_idle_s_zero_and_none_default(self):
+        import serve.idle_watch as idle_watch
+        import serve.server as server
+
+        base = {"exe": "xestrata-vision", "mmproj": "m.gguf", "model": "t.gguf", "elastic": True}
+        v_zero = server.Vision({**base, "elastic_idle_s": 0})
+        v_none = server.Vision({**base, "elastic_idle_s": None})
+        v_omit = server.Vision(base)
+        for v in (v_zero, v_none, v_omit):
+            self.addCleanup(lambda d=v.dir: shutil.rmtree(d, ignore_errors=True))
+        self.assertEqual(v_zero.elastic_idle_s, 0.0)
+        self.assertEqual(v_none.elastic_idle_s, 120.0)
+        self.assertEqual(v_omit.elastic_idle_s, 120.0)
+
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok,
+                      ChatTemplate(ROOT / "serve/test_chat_template.jinja"), vision=v_zero)
+        with mock.patch.object(idle_watch.watch, "add") as add:
+            svc.start_vision_idle()
+        add.assert_not_called()
+
+    def test_elastic_idle_s_zero_releases_synchronously_after_encode(self):
+        import tempfile
+
+        tok = ByteTokenizer()
+        vram_calls = []
+        events = []
+
+        class ElasticEngine(MockEngine):
+            def vram(self, reserve_mib):
+                vram_calls.append(reserve_mib)
+                return {"expert_cache_mib": 1000, "expert_cache_full_mib": 3048}
+
+        class ElasticVision:
+            elastic = True
+            elastic_mib = 2048
+            elastic_idle_s = 0.0
+            on_cpu = False
+            proc = None
+
+            def __init__(self, d):
+                self.rows = Path(d) / "img.sve"
+                self.rows.write_bytes(b"rows")
+                self.running = False
+
+            def alive(self):
+                return self.running
+
+            def restart(self):
+                events.append("restart")
+                self.running = True
+
+            def encode(self, source):
+                events.append("encode")
+                return self.rows, 3
+
+            def unload(self):
+                events.append("unload")
+                self.running = False
+
+        with tempfile.TemporaryDirectory() as d:
+            vision = ElasticVision(d)
+            svc = Service(ElasticEngine(tok, "ok", max_context=CTX), tok,
+                          ChatTemplate(ROOT / "serve/test_chat_template.jinja"), vision=vision)
+            msgs = [{"role": "user", "content": [{"type": "text", "text": "hi"},
+                                                 {"type": "image", "source": "x.png"}]}]
+            with mock.patch("serve.server.time.sleep"):
+                svc.prompt_ids(msgs, None, {})
+            self.assertEqual(events, ["restart", "encode", "unload"])
+            self.assertEqual(vram_calls, [2048, 0])
+            self.assertFalse(vision.alive())
+            self.assertFalse(svc.vision_held)
