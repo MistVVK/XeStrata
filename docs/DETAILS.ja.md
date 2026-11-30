@@ -246,7 +246,7 @@ B70 では、遅くなるのはキャッシュを仮想メモリに置いた側�
 `--kv-grow` と `--no-kv-grow`（`XESTRATA_KV_GROW=1` と `0`）は、この判定より優先します。
 
 **Twindex（QSA インデクサの圧縮と 2 段粗探索）**（`XESTRATA_TWINDEX=auto|1|0|<path>`、既定 `auto`）:
-Qwen3.8-Flash-Next や SenseNova-Loop-9B の QSA 層が持つブロック・インデクサのキーを、インデクサ重みの SHA-256 で紐づいたオフライン適合ファイル（`.twx`、`tools/twindex_fit.py` で生成）を用いて 128 次元 FP32 から 64 次元 NVFP4 符号（既定、約 10 分の 1 の大きさ。`bf16`・`fp16` も選択可）へ圧縮して VRAM に置き、元の FP32 行をページ固定 RAM へ退避します。
+Qwen3.8-Flash-Next や SenseNova-Loop-9B の QSA 層が持つブロック・インデクサのキーを、インデクサ重みの SHA-256 で紐づいたオフライン適合ファイル（`.twx`、[MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools) の `twindex_fit.py` で生成）を用いて 128 次元 FP32 から 64 次元 NVFP4 符号（既定、約 10 分の 1 の大きさ。`bf16`・`fp16` も選択可）へ圧縮して VRAM に置き、元の FP32 行をページ固定 RAM へ退避します。
 検索時は VRAM の圧縮符号で粗探索し、上位候補（既定 `M=1280`）と境界帯域だけを RAM の原行（および VRAM 上の 4-way hot キャッシュ、既定 4,096 ブロック）で厳密再評価してから top-k=512 のアテンションに渡します。
 `auto` では、モデルと同じフォルダや上位の `models/twindex/`、`XESTRATA_TWINDEX_DIR` から一致する `<sha256>.twx` を探し、無ければ何も出さず元の QSA のまま動きます。
 見つかった場合は起動時にその GPU で 2 点（32K・128K 相当）を実測し、ネイティブ VRAM 走査を上回るブロック数 `B_vram*` とホスト退避からの切替点 `B_host*` をウィンドウ幅ごとに決めます。

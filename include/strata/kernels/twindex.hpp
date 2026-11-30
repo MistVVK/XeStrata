@@ -42,7 +42,7 @@ struct TwindexRopeArgs {
     bool bf16_table = false;
 };
 
-/// Builds TwindexRopeArgs matching native_qsa_indexer.cpp and tools/twindex_fit.py.
+/// Builds TwindexRopeArgs matching native_qsa_indexer.cpp and MistVVK/llm-weight-tools' twindex_fit.py.
 TwindexRopeArgs twindex_make_rope_args(const RopeScaling& rs, int n_rot, bool bf16_table, int32_t pos_base = 0);
 
 /// Device/USM pointers for one QSA layer's Twindex state.

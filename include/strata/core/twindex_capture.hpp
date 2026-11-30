@@ -41,7 +41,7 @@ inline bool twindex_capture_enabled() { return twindex_capture_config().enabled(
 std::string twindex_indexer_sha256_weights(const WeightTable& wt, const ModelGeometry& g);
 
 /// Model-independent indexer SHA-256 over a GgufModel: all `blk.<l>.indexer.*` tensors in ascending (layer, suffix)
-/// order (matches tools/twindex_fit.py and F1/F2 hash definitions).
+/// order (matches MistVVK/llm-weight-tools' twindex_fit.py and F1/F2 hash definitions).
 std::string twindex_indexer_sha256_gguf(const strata::GgufModel& m);
 
 /// Captures strided indexer queries (and optional exact per-block attention softmax mass over native top-k cells)
