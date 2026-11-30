@@ -322,8 +322,13 @@ bool ElasticKvSsd::raw_write_page(int gv, int page, const uint8_t* src) noexcept
     if (ev != nullptr) CloseHandle(ev);
     if (!ok) return false;
 #else
+    const uint8_t* io_src = src;
+    if (write_bounce_ != nullptr) {
+        std::memcpy(write_bounce_, src, page_bytes_);
+        io_src = write_bounce_;
+    }
     while (done < page_bytes_) {
-        const ssize_t n = ::pwrite(fd_, src + done, page_bytes_ - done, static_cast<off_t>(off + done));
+        const ssize_t n = ::pwrite(fd_, io_src + done, page_bytes_ - done, static_cast<off_t>(off + done));
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -384,8 +389,9 @@ bool ElasticKvSsd::raw_read_page(int gv, int page, uint8_t* dst) noexcept {
     if (ev != nullptr) CloseHandle(ev);
     if (!ok) return false;
 #else
+    uint8_t* io_dst = read_bounce_ != nullptr ? read_bounce_ : dst;
     while (done < page_bytes_) {
-        const ssize_t n = ::pread(fd_, dst + done, page_bytes_ - done, static_cast<off_t>(off + done));
+        const ssize_t n = ::pread(fd_, io_dst + done, page_bytes_ - done, static_cast<off_t>(off + done));
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -398,6 +404,9 @@ bool ElasticKvSsd::raw_read_page(int gv, int page, uint8_t* dst) noexcept {
         (void) ::posix_fadvise(fd_, static_cast<off_t>(off), static_cast<off_t>(page_bytes_), POSIX_FADV_DONTNEED);
 #endif
     }
+    if (done < page_bytes_) std::memset(io_dst + done, 0, page_bytes_ - done);
+    if (read_bounce_ != nullptr) std::memcpy(dst, read_bounce_, page_bytes_);
+    done = page_bytes_;
 #endif
     if (done < page_bytes_) std::memset(dst + done, 0, page_bytes_ - done);
     ssd_bytes_read_.fetch_add(page_bytes_, std::memory_order_relaxed);
@@ -526,19 +535,46 @@ bool ElasticKvSsd::ensure_ssd_open(std::string& err) {
     }
 
 #if !defined(_WIN32) && defined(O_DIRECT)
-    // Probe O_DIRECT write compatibility on overlayfs / tmpfs; fall back cleanly to buffered + POSIX_FADV_DONTNEED.
+    // Probe O_DIRECT write compatibility at run time:
+    //  - EFAULT occurs when driver-mapped host USM (e.g. Level Zero VM_PFNMAP) cannot be pinned by FOLL_PIN: probe
+    //    aligned anonymous bounce buffers to keep true O_DIRECT with zero OS page-cache bloat.
+    //  - Any other failure (e.g. EINVAL on overlayfs/tmpfs) falls back cleanly to buffered + POSIX_FADV_DONTNEED.
     if (ssd_direct_) {
         const ssize_t pw = ::pwrite(fd_, read_buf_[0].h_base, kAlignBytes, 0);
-        if (pw < 0 && errno == EINVAL) {
-            ::close(fd_);
-            ssd_direct_ = false;
-            fd_ = ::open(ssd_path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            if (fd_ < 0) {
-                free_ssd_only();
-                err = "ElasticKvSsd: buffered fallback open failed for " + ssd_path_;
-                return false;
+        if (pw < 0) {
+            bool fallback_buffered = true;
+            if (errno == EFAULT) {
+                void* wb = nullptr;
+                void* rb = nullptr;
+                if (::posix_memalign(&wb, kAlignBytes, page_bytes_) == 0 &&
+                    ::posix_memalign(&rb, kAlignBytes, page_bytes_) == 0 && wb != nullptr && rb != nullptr) {
+                    std::memset(wb, 0, page_bytes_);
+                    std::memset(rb, 0, page_bytes_);
+                    const ssize_t pw2 = ::pwrite(fd_, rb, kAlignBytes, 0);
+                    if (pw2 == static_cast<ssize_t>(kAlignBytes)) {
+                        write_bounce_ = static_cast<uint8_t*>(wb);
+                        read_bounce_ = static_cast<uint8_t*>(rb);
+                        fallback_buffered = false;
+                    } else {
+                        std::free(wb);
+                        std::free(rb);
+                    }
+                } else {
+                    std::free(wb);
+                    std::free(rb);
+                }
             }
-            (void) ::unlink(ssd_path_.c_str());
+            if (fallback_buffered) {
+                ::close(fd_);
+                ssd_direct_ = false;
+                fd_ = ::open(ssd_path_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fd_ < 0) {
+                    free_ssd_only();
+                    err = "ElasticKvSsd: buffered fallback open failed for " + ssd_path_;
+                    return false;
+                }
+                (void) ::unlink(ssd_path_.c_str());
+            }
         }
     }
 #endif
@@ -569,10 +605,15 @@ bool ElasticKvSsd::ensure_ssd_open(std::string& err) {
     });
 
     ssd_open_ = true;
+#if defined(_WIN32)
+    const int use_bounce = 0;
+#else
+    const int use_bounce = write_bounce_ != nullptr ? 1 : 0;
+#endif
     std::fprintf(stderr,
-                 "xestrata elastic-kv: Tier-2 NVMe SSD active: %s (direct=%d, %d pages x %.2f MiB/visit, "
+                 "xestrata elastic-kv: Tier-2 NVMe SSD active: %s (direct=%d, bounce=%d, %d pages x %.2f MiB/visit, "
                  "staging=%.1f MiB pinned)\n",
-                 ssd_path_.c_str(), static_cast<int>(ssd_direct_), num_ssd_pages_,
+                 ssd_path_.c_str(), static_cast<int>(ssd_direct_), use_bounce, num_ssd_pages_,
                  static_cast<double>(page_bytes_) / 1048576.0,
                  static_cast<double>(static_cast<size_t>(n_gv_ + 2) * page_bytes_) / 1048576.0);
     return true;
@@ -1070,6 +1111,14 @@ void ElasticKvSsd::free_ssd_only() {
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
+    }
+    if (write_bounce_ != nullptr) {
+        std::free(write_bounce_);
+        write_bounce_ = nullptr;
+    }
+    if (read_bounce_ != nullptr) {
+        std::free(read_bounce_);
+        read_bounce_ = nullptr;
     }
 #endif
     ssd_open_ = false;

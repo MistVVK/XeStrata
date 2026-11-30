@@ -215,6 +215,10 @@ private:
     void* h_file_ = nullptr;   // HANDLE (INVALID_HANDLE_VALUE stored as nullptr when closed)
 #else
     int fd_ = -1;
+    // Aligned anonymous RAM bounce pages allocated only when O_DIRECT rejects direct I/O on driver-mapped host USM
+    // (e.g. Level Zero VM_PFNMAP pages returning EFAULT on FOLL_PIN), preserving true O_DIRECT without page-cache bloat.
+    uint8_t* write_bounce_ = nullptr;
+    uint8_t* read_bounce_ = nullptr;
 #endif
     std::vector<PageBuf> write_buf_;
     PageBuf read_buf_[2]{};
