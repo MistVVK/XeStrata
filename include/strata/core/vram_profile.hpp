@@ -18,7 +18,7 @@ struct VramTierProfile {
     int qsa_score_cap_mib = 32;             ///< prompt QSA score scratch cap (16 MiB on tight VRAM)
     bool omit_aux_head_on_spill = false;    ///< omit optional draft/MTP head when it would spill trunk or starve cache
     bool prefer_compressed_kv = false;      ///< prefer high-compression KV (tcq4 / q4_0 / int8) when VRAM is tight
-    uint64_t prompt_pad_bytes = 1ull << 30; ///< auto_gpu_layers prompt/window reserve pad (512 MiB on tight VRAM)
+    uint64_t prompt_pad_bytes = 1ull << 30; ///< auto_gpu_layers prompt/window reserve pad (1 GiB so open_dense keeps batched prompt chunks)
     int default_max_t_cap = 16;             ///< conservative default max_t cap on tight VRAM when no wide drafter runs
 };
 

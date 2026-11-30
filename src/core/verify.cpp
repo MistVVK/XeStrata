@@ -751,7 +751,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     real.base = (uint8_t*) arena_;
     carve(real);
     if (dyn_scratch_) {
-        if (!ensure_batch_scratch(1, err)) return false;
+        if (!ensure_batch_scratch(std::min(max_t_, 4), err)) return false;
     }
     {
         const int32_t one = 1;

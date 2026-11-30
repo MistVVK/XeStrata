@@ -47,7 +47,9 @@ VramTierProfile detect_vram_tier_profile(uint64_t total_vram_bytes, uint64_t fre
         p.qsa_score_cap_mib = 16;
         p.omit_aux_head_on_spill = true;
         p.prefer_compressed_kv = true;
-        p.prompt_pad_bytes = 512ull << 20;
+        // Keep prompt_pad_bytes at 1 GiB: shrinking it to 512 MiB packed 2 extra dense blocks onto 12 GiB cards
+        // (e.g. Qwen3.8-27B 43 -> 45/64), leaving <vram_room free at open_dense() and collapsing prompt_chunk to 0
+        // (decode-window prefill at 7.9 tok/s instead of batched 114+ tok/s).
         p.default_max_t_cap = 8;
     }
     return p;
