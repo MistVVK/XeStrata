@@ -32,6 +32,7 @@
 #pragma once
 
 #include "strata/artifact/model_spec.hpp"
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
@@ -721,6 +722,8 @@ public:
     /// ...of them, copied out of a stage buffer
     int64_t ram_staged() const { return complement_ != nullptr ? complement_->ram_staged() : 0; }
     /// Conversation-adaptive NVMe<->RAM swaps during --serve idle tool-execution gaps (bit-exact, yields immediately).
+    int idle_arena_swap(const std::function<bool()>& should_yield);
+    std::string idle_arena_report() const { return conv_arena_.report(); }
     /// The layer split's first blocks after GPU 0's (empty: one GPU).
     std::vector<int64_t> split_points() const;
     /// The attention's shapes the kernels take (heads, head_dim, rotated dims, the K/V cache's cells a page: the layout
@@ -1659,6 +1662,7 @@ private:
     std::unique_ptr<DraftHeadInt2> int2_;   ///< the drafts' head at 2 bits (null: as it is)
     std::unique_ptr<ForesightSwap> fs_swap_; ///< opt-in XESTRATA_FS_SLOTS VRAM swap slots (root owns)
     RamAdapt2State ram_adapt2_;              ///< opt-in XESTRATA_RAM_ADAPT2 async staged RAM promotions
+    ConversationArena conv_arena_;           ///< idle tool-gap NVMe<->RAM adaptive expert arena
     /// --kv-ram: a window's gathered latent rows [max_t][g_gather_stride_][L] and a prompt chunk's layer of cells
     uint16_t *g_lat_gather_ = nullptr, *g_lat_stage_ = nullptr;
     int64_t g_gather_stride_ = 0;

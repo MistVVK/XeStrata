@@ -7068,6 +7068,15 @@ void PlainModel::ram_adapt() {
         ram_adapt_round(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
 }
 
+int PlainModel::idle_arena_swap(const std::function<bool()>& should_yield) {
+    if (dense_ || !next_.empty() || complement_ == nullptr || !complement_->complement_ready() ||
+        disp_.usage.empty() || res_.empty() || !pending_.empty()) {
+        return 0;
+    }
+    return conv_arena_.run_idle_gap(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_,
+                                    should_yield);
+}
+
 // The decode's PCIe share, measured: whether the GPU reading a share of the missed experts over PCIe beats the CPU
 // computing them all depends on more than the start's times (pcie_split_m): with llm-jp-4.1 Q4_K_M's 4.6 MB experts at
 // 6 GB on the B70 decode went 35.8 -> 32.9 tok/s with it, with GLM-5.3-Flash UD-IQ3_XXS's 8.5 MB ones 9.16 -> 9.46

@@ -701,7 +701,7 @@ if(STRATA_ENABLE_XE)
   # verify window and the MTP drafter.  Host code over strata_core's GPU operations (strata/core/gpu.hpp).
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
                                    src/core/gguf_expert_source.cpp src/core/elastic_kv_ssd.cpp
-                                   src/core/kv_split_decode.cpp
+                                   src/core/kv_split_decode.cpp src/core/conversation_arena.cpp
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp src/core/native_head.cpp
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp

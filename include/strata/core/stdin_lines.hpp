@@ -43,6 +43,8 @@ public:
     bool next(std::string& line);
     /// a line when one waits (the batch slots decode meanwhile)
     bool try_next(std::string& line);
+    /// non-blocking check whether a line or EOF is ready (used by ConversationArena to yield immediately)
+    bool has_pending() const;
     /// After a YIELD: waits for the server's RESUME; false on STOP or the input's end (the run stops at its next
     /// step).  The image engine's video is the only caller, so the error names it.
     bool resume();

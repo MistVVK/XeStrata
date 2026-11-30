@@ -88,6 +88,11 @@ bool StdinLines::try_next(std::string& line) {
     return true;
 }
 
+bool StdinLines::has_pending() const {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    return st_->eof || !st_->lines.empty();
+}
+
 bool StdinLines::resume() {
     std::unique_lock<std::mutex> lk(st_->mu);
     st_->cv.wait(lk, [this] { return st_->eof || st_->stop_req.load() || !st_->lines.empty(); });

@@ -37,6 +37,7 @@
 #include "strata/program/id_list.hpp"
 #include "strata/program/info_line.hpp"
 #include "strata/program/shared_options.hpp"
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_disk.hpp"
@@ -9331,6 +9332,8 @@ int main(int argc, char** argv) {
         // 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, opt-in)
         strata::core::RamAdapt2State ram_adapt2;
         ram_adapt2.init_from_env();
+        // Conversation-adaptive idle tool-gap NVMe<->RAM arena (bit-exact, yields immediately on stdin)
+        strata::core::ConversationArena conv_arena;
         // Foresight swap space (XESTRATA_FS_SLOTS > 0, opt-in; unset = null and unchanged)
         std::unique_ptr<strata::core::ForesightSwap> fs_swap;
         if (o.batch == 0 && !lat_tab.latent) {
@@ -11424,8 +11427,15 @@ int main(int argc, char** argv) {
                 }
                 // a request reads its prompt through every stage: the groups in flight finish first
                 if (piped && line.rfind("BSTOP ", 0) != 0 && !pipe_drain()) return 1;
-            } else if (!in.next(line)) {
-                break;
+            } else {
+                // Tool-execution idle gap: run bit-exact NVMe<->RAM swaps when idle on one GPU, yielding immediately
+                // as soon as a new command arrives on stdin.
+                if (!in.has_pending() && !multi_gpu && !probe_running && !drive.d.usage.empty() && pending.empty() &&
+                    srcp == &src && src.complement_ready() && adapt_tick(true)) {
+                    (void) conv_arena.run_idle_gap(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, src,
+                                                   [&] { return in.has_pending(); });
+                }
+                if (!in.next(line)) break;
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
@@ -14791,6 +14801,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
                                      "them out of a stage buffer (XESTRATA_RAM_ADAPT%s)\n", (long long) src.ram_adapts(),
                              (long long) src.ram_staged(), ram_adapt2.on ? "2" : "");
+            if (const std::string ca = conv_arena.report(); !ca.empty())
+                std::fprintf(stderr, "xestrata serve: %s\n", ca.c_str());
             if (fs_swap)
                 std::fprintf(stderr, "xestrata serve: %s\n", fs_swap->report().c_str());
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)

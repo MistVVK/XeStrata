@@ -1347,8 +1347,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 continue;
             }
-        } else if (!in.next(line)) {
-            break;
+        } else {
+            if (!in.has_pending()) (void) model.idle_arena_swap([&] { return in.has_pending(); });
+            if (!in.next(line)) break;
         }
         // --batch-groups: the groups in the stages finish before the line is read (it may use the live session)
         if (line.rfind("BSTOP ", 0) != 0 && line.rfind("BYIELD", 0) != 0) {
@@ -2623,6 +2624,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         live_to_folder("at the end");
     }
+    if (const std::string ca = model.idle_arena_report(); !ca.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
     if (!profile_save.empty() && !model.save_profile(profile_save, err)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;
@@ -3594,6 +3597,8 @@ int plain_main(int argc, char** argv) {
         if (!emit(0)) return 1;
     }
     const Clock::time_point t3 = Clock::now();
+    if (const std::string ca = model.idle_arena_report(); !ca.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
     if (!profile_save.empty() && !model.save_profile(profile_save, err)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;

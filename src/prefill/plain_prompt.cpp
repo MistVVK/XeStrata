@@ -11,6 +11,7 @@
 //
 // The state is left as the windows leave it: the GDN recurrent state and conv history (the same layouts), the K/V
 // cells of the chunk's positions.  The decode then continues at the next position.
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -846,6 +847,16 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 if (missed++ % PromptBufs::kGroup == 0) ahead.emplace_back();
                 if (src_->transient(ml, e)) ahead.back().push_back(e);
             }
+    } else if (transient && strata::core::lazy_prestage_active(T)) {
+        // Short-turn lazy prestage (<4096 rows): prefetch only the routed non-resident transient experts per FP16 group.
+        for (size_t g0 = nf; g0 < experts.size(); g0 += PromptBufs::kGroup) {
+            const size_t g1 = std::min<size_t>(experts.size(), g0 + PromptBufs::kGroup);
+            ahead.emplace_back();
+            for (size_t j = g0; j < g1; ++j) {
+                const int32_t e = experts[j];
+                if (res_[(size_t) (ml * E + e)] < 0 && src_->transient(ml, e)) ahead.back().push_back(e);
+            }
+        }
     }
     std::future<void> fetch;
     auto fetch_group = [&](size_t i) {
@@ -998,12 +1009,14 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
         k::iq_gemm_grouped_f16(f.d_type, P.h16, fd.data(), 0, P.dm, N, P.bounds + j0, G, maxr, N, FF, cs);
     }
-    for (size_t g0 = nf; !use_mmq && g0 < experts.size(); g0 += PromptBufs::kGroup) {
+    for (size_t g0 = nf, gi = 0; !use_mmq && g0 < experts.size(); g0 += PromptBufs::kGroup, ++gi) {
         const int G = (int) std::min<size_t>(PromptBufs::kGroup, experts.size() - g0);
         if (transient && !strata::gpu::stream_sync(cs)) {   // the staging's last readers are done
             err = std::string("plain prompt: ") + strata::gpu::last_error();
             return false;
         }
+        if (fetch.valid()) fetch.wait();
+        fetch_group(gi + 1);
         for (int q = 0; q < G; ++q) {   // each expert's weights, then FP16
             const int32_t e = experts[g0 + (size_t) q];
             const int32_t sl = res_[(size_t) (ml * E + e)];
