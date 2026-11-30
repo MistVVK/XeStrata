@@ -32,12 +32,14 @@
 #pragma once
 
 #include "strata/artifact/model_spec.hpp"
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
+#include "strata/core/kv_split_decode.hpp"
 #include "strata/core/moe_window.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
@@ -114,6 +116,9 @@ struct PlainOptions {
     /// default, -1): from 64K up when the RAM holds the experts beside the KV host copy; off (0): every cell in VRAM.
     /// The sliding-window layers keep their own ring; GLM-5.3-Flash's DSA caches stream with --kv-ram, not this.
     int64_t kv_resident = -1;
+    /// --kv-vram N: simultaneous GPU+CPU split KV decode (keep N trailing cells per attention layer in VRAM, compute
+    /// older cells in pinned host RAM on parallel CPU threads and merge via log-sum-exp partial/finalize). 0: off.
+    int64_t kv_vram = 0;
     /// --vision (qwen35, qwen35moe): pictures among the prompt's tokens (plain_generate's GENI): their rows in place
     /// of the token embeddings (set_embeddings) and every cell's M-RoPE position from a table (set_positions)
     bool vision = false;
@@ -716,6 +721,9 @@ public:
     int64_t ram_adapts() const { return complement_ != nullptr ? complement_->ram_adapts() : 0; }
     /// ...of them, copied out of a stage buffer
     int64_t ram_staged() const { return complement_ != nullptr ? complement_->ram_staged() : 0; }
+    /// Conversation-adaptive NVMe<->RAM swaps during --serve idle tool-execution gaps (bit-exact, yields immediately).
+    int idle_arena_swap(const std::function<bool()>& should_yield);
+    std::string idle_arena_report() const { return conv_arena_.report(); }
     /// The layer split's first blocks after GPU 0's (empty: one GPU).
     std::vector<int64_t> split_points() const;
     /// The attention's shapes the kernels take (heads, head_dim, rotated dims, the K/V cache's cells a page: the layout
@@ -1654,6 +1662,7 @@ private:
     std::unique_ptr<DraftHeadInt2> int2_;   ///< the drafts' head at 2 bits (null: as it is)
     std::unique_ptr<ForesightSwap> fs_swap_; ///< opt-in XESTRATA_FS_SLOTS VRAM swap slots (root owns)
     RamAdapt2State ram_adapt2_;              ///< opt-in XESTRATA_RAM_ADAPT2 async staged RAM promotions
+    ConversationArena conv_arena_;           ///< idle tool-gap NVMe<->RAM adaptive expert arena
     /// --kv-ram: a window's gathered latent rows [max_t][g_gather_stride_][L] and a prompt chunk's layer of cells
     uint16_t *g_lat_gather_ = nullptr, *g_lat_stage_ = nullptr;
     int64_t g_gather_stride_ = 0;
@@ -1690,6 +1699,12 @@ private:
     /// sliding-window layers keep their own ring (attn_swa_), never streamed; the MTP layer's attention streams too.
     int64_t kv_resident_cells_ = 0;
     int64_t kv_stream_slots_ = 0;             ///< the ring's pages (0: not streaming)
+    bool kv_split_cpu_ = false;               ///< --kv-vram: simultaneous GPU+CPU split KV decode active
+    bool eager_kv_split_ = false;             ///< current window runs eagerly for per-layer GPU+CPU KV split
+    KvSplitDecode kv_split_;                  ///< shared GPU+CPU split KV decode coordinator
+    bool kv_split_active(int64_t pos, int T) const {
+        return kv_split_cpu_ && kv_stream_slots_ > 0 && kv_resident_cells_ > 0 && (pos + T) > kv_resident_cells_;
+    }
     std::vector<strata::kernels::KvHostPools> kv_host_;   ///< per attention block: the host copy (empty: not streamed)
     int32_t* kv_stream_table_ = nullptr;      ///< the ring table, block % kv_stream_slots_ (the streamed layers)
     std::vector<bool> attn_stream_;           ///< per attention block: streamed

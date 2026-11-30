@@ -67,6 +67,8 @@ public:
     };
 
     bool enabled() const { return enabled_; }
+    /// Whether the most recent load/save used OS page-cache-bypass direct I/O (O_DIRECT / FILE_FLAG_NO_BUFFERING).
+    bool last_io_direct() const { return last_io_direct_; }
     // Creates the folder (0700), removes stale .tmp files, expires old files and indexes the usable ones.
     bool open(ConversationDiskOptions options, std::string& error);
     size_t size() const { return entries_.size(); }
@@ -112,6 +114,7 @@ private:
     };
     bool remove_file(const std::filesystem::path& path);
     bool enabled_ = false;
+    bool last_io_direct_ = false;
     ConversationDiskOptions options_;
     std::vector<Entry> entries_;   // least recently used first
     size_t folder_bytes_ = 0;

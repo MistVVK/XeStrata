@@ -11,6 +11,7 @@
 //
 // The state is left as the windows leave it: the GDN recurrent state and conv history (the same layouts), the K/V
 // cells of the chunk's positions.  The decode then continues at the next position.
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -846,6 +847,16 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 if (missed++ % PromptBufs::kGroup == 0) ahead.emplace_back();
                 if (src_->transient(ml, e)) ahead.back().push_back(e);
             }
+    } else if (transient && strata::core::lazy_prestage_active(T)) {
+        // Short-turn lazy prestage (<4096 rows): prefetch only the routed non-resident transient experts per FP16 group.
+        for (size_t g0 = nf; g0 < experts.size(); g0 += PromptBufs::kGroup) {
+            const size_t g1 = std::min<size_t>(experts.size(), g0 + PromptBufs::kGroup);
+            ahead.emplace_back();
+            for (size_t j = g0; j < g1; ++j) {
+                const int32_t e = experts[j];
+                if (res_[(size_t) (ml * E + e)] < 0 && src_->transient(ml, e)) ahead.back().push_back(e);
+            }
+        }
     }
     std::future<void> fetch;
     auto fetch_group = [&](size_t i) {
@@ -998,12 +1009,14 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
         k::iq_gemm_grouped_f16(f.d_type, P.h16, fd.data(), 0, P.dm, N, P.bounds + j0, G, maxr, N, FF, cs);
     }
-    for (size_t g0 = nf; !use_mmq && g0 < experts.size(); g0 += PromptBufs::kGroup) {
+    for (size_t g0 = nf, gi = 0; !use_mmq && g0 < experts.size(); g0 += PromptBufs::kGroup, ++gi) {
         const int G = (int) std::min<size_t>(PromptBufs::kGroup, experts.size() - g0);
         if (transient && !strata::gpu::stream_sync(cs)) {   // the staging's last readers are done
             err = std::string("plain prompt: ") + strata::gpu::last_error();
             return false;
         }
+        if (fetch.valid()) fetch.wait();
+        fetch_group(gi + 1);
         for (int q = 0; q < G; ++q) {   // each expert's weights, then FP16
             const int32_t e = experts[g0 + (size_t) q];
             const int32_t sl = res_[(size_t) (ml * E + e)];
@@ -1611,6 +1624,16 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     // KV-only prefill under --kv-resident (plan A): write directly to VRAM ring + host copy,
                     // skipping kv_stage_from_host of prior pages [0, pa) since MTP does not run prompt attention.
                     kv_append_cells((size_t) mb.attn, -1, P.steps, (int) mT, P.kcur, P.vcur, cs);
+                    const int64_t mp0 = p0 + t0 + 1;
+                    if (kv_streamed((size_t) mb.attn) && kv_stream_slots_ > 0 &&
+                        (mp0 + mT - 1) / qs.page_size - mp0 / qs.page_size >= kv_stream_slots_) {
+                        const int fmt = opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                                      : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
+                        const int64_t b1 = (mp0 + mT + qs.page_size - 1) / qs.page_size;
+                        const int64_t b0 = std::max<int64_t>(0, b1 - kv_stream_slots_);
+                        k::kv_ring_restore(kv_pools((size_t) mb.attn), kv_host_[(size_t) mb.attn], fmt, b0, b1,
+                                           kv_stream_slots_, qs, cs);
+                    }
                     mark(4, t_mark);
                     continue;
                 }
@@ -1822,6 +1845,15 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (host_by_dma)
                             k::kv_unstage_to_host(stage, kv_host_[(size_t) a], fmt, pa / qs.page_size,
                                                   (pa + T + qs.page_size - 1) / qs.page_size, qs, cs);
+                        // When a prompt chunk spans more pages than the VRAM ring holds (e.g. small --kv-vram N),
+                        // parallel workgroups in kv_append_cells collide on the same ring slot; refill the trailing
+                        // ring slots deterministically from the race-free host copy.
+                        if (kv_stream_slots_ > 0 && (pa + T - 1) / qs.page_size - pa / qs.page_size >= kv_stream_slots_) {
+                            const int64_t b1 = (pa + T + qs.page_size - 1) / qs.page_size;
+                            const int64_t b0 = std::max<int64_t>(0, b1 - kv_stream_slots_);
+                            k::kv_ring_restore(kv_pools((size_t) a), kv_host_[(size_t) a], fmt, b0, b1,
+                                               kv_stream_slots_, qs, cs);
+                        }
                         pools = stage;
                     } else {
                         kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs);

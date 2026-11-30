@@ -4,6 +4,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/auto_pick.hpp"
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/mtp.hpp"
@@ -167,7 +168,11 @@ int64_t g_share_limit = 0;   // 0: the plain 3,072
 int g_share_nt = 0;          // 0: the pool's MAXT
 inline int64_t stream_all_min() {
     const int mode = strata::core::cpu_share_staged_3k_mode();
-    return cpu_share_env() != 0.0 && mode != 0 ? std::max<int64_t>(3073, g_share_limit + 1) : 2048;
+    const int64_t base = cpu_share_env() != 0.0 && mode != 0 ? std::max<int64_t>(3073, g_share_limit + 1) : 2048;
+    // Short-turn lazy prestage (<4096 rows by default, XESTRATA_LAZY_PRESTAGE_MAX_ROWS): keep turns under the
+    // threshold on the routed-only staged path so unrouted experts are never eagerly expanded/streamed.
+    const int64_t lazy_min = strata::core::lazy_prestage_max_rows();
+    return lazy_min > 0 ? std::max(base, lazy_min) : base;
 }
 // the most rows one expert may route and still be the CPU share's (a wider one runs as jobs of MAXT rows)
 inline int64_t share_nt() { return std::max<int64_t>(strata::kernels::cpu::MAXT, g_share_nt); }
@@ -925,7 +930,7 @@ bool stage_own() { static const bool v = strata::env_get("KV_STAGE_OWN") != null
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return;
+    if (q0.kv_mode != 1 && !(q0.kv_mode == 2 && q0.idx_pooled_rows > 2)) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
@@ -1975,7 +1980,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                                  "rows go up on the compute stream\n");
         }
     }
-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
+    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1 ||
+        (ss.qsa_states[ss.qsa_primary()].kv_mode == 2 && ss.qsa_states[ss.qsa_primary()].idx_pooled_rows > 2)) {   // KV streaming / --kv-vram split: the staging pool's identity page table
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
@@ -3270,7 +3276,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), m.cs);
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
-                    const bool staged = st.kv_mode == 1;
+                    const bool staged = st.kv_mode == 1 || (st.kv_mode == 2 && st.idx_pooled_rows > 2);
                     // the chunk's cells reach the host copy by DMA from the staging pool, not by the append kernel's stores
                     // over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                     const bool host_by_dma = core::kv_host_dma_use(core::kv_host_dma(), staged, m.stage.present());
@@ -3310,6 +3316,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (host_by_dma)
                         strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st),
                                                             p0 / s.page_size, (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
+                    if (st.kv_mode == 2 && st.host.present() && st.n_slots > 0 &&
+                        (p0 + T - 1) / s.page_size - p0 / s.page_size >= st.n_slots) {
+                        const int64_t b1 = (p0 + T + s.page_size - 1) / s.page_size;
+                        const int64_t b0 = std::max<int64_t>(0, b1 - st.n_slots);
+                        strata::kernels::kv_ring_restore(core::qsa_attn_pools(st), st.host, core::qsa_kv_format(st), b0,
+                                                         b1, st.n_slots, s, m.cs);
+                    }
                     if (!kva_state_only) {   // KVA: a state-only layer has no queries
                         split_q(m.Qf, m.q, T, m.cs);
                         kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
@@ -5950,7 +5963,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         kernels::rms_norm_rows(m.Kc, (const float*) wkn->data, 1, m.Kc, nullptr, 256, (int) (T * 2),
                                                EPS, cs);
                         rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
-                        const bool staged = st.kv_mode == 1;
+                        const bool staged = st.kv_mode == 1 || (st.kv_mode == 2 && st.idx_pooled_rows > 2);
                         // the chunk's cells reach the host copy by DMA from the staging pool, not by the append kernel's stores
                         // over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                         const bool host_by_dma = core::kv_host_dma_use(core::kv_host_dma(), staged, m.stage.present());
@@ -5989,6 +6002,13 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         if (host_by_dma)
                             strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st),
                                                                 p0 / s.page_size, (p0 + T + s.page_size - 1) / s.page_size, s, cs);
+                        if (st.kv_mode == 2 && st.host.present() && st.n_slots > 0 &&
+                            (p0 + T - 1) / s.page_size - p0 / s.page_size >= st.n_slots) {
+                            const int64_t b1 = (p0 + T + s.page_size - 1) / s.page_size;
+                            const int64_t b0 = std::max<int64_t>(0, b1 - st.n_slots);
+                            strata::kernels::kv_ring_restore(core::qsa_attn_pools(st), st.host, core::qsa_kv_format(st),
+                                                             b0, b1, st.n_slots, s, cs);
+                        }
                         split_q(m.Qf, m.q, T, cs);
                         kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
                                                EPS, cs);

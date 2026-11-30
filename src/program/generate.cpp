@@ -37,9 +37,11 @@
 #include "strata/program/id_list.hpp"
 #include "strata/program/info_line.hpp"
 #include "strata/program/shared_options.hpp"
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_disk.hpp"
+#include "strata/core/prefix_cache.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -513,6 +515,8 @@ struct Options {
     /// read them back after a restart; empty = off.  Checkpoints per conversation (the deepest, the chain's root,
     /// then the most recently used), the folder's budget, and the age after its last use at which a file goes.
     std::string conversation_save;
+    std::string prefix_cache;   ///< --prefix-cache DIR: persistent exact prefix cache (direct I/O, 0700)
+    int64_t kv_vram = 0;        ///< --kv-vram N: simultaneous GPU+CPU split KV decode (N trailing VRAM cells)
     int conversation_save_checkpoints = 2;
     int64_t conversation_save_mib = 32768;
     int64_t conversation_save_hours = 48;
@@ -2610,6 +2614,8 @@ int main(int argc, char** argv) {
     shared.adapt_async_int = &o.adapt_async;
     shared.coupled_draft = &o.coupled_draft;
     shared.kv_grow = &o.kv_grow;
+    shared.kv_vram = &o.kv_vram;
+    shared.prefix_cache = &o.prefix_cache;
     shared.conversation_save = &o.conversation_save;
     shared.dump_logits = &o.dump_logits;
     shared.dump_routing = &o.dump_routing;
@@ -3064,7 +3070,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: --kv-resident must be >= 0\n");
         return 2;
     }
+    if (o.kv_vram <= 0) {
+        if (const char* e = strata::env_get("KV_VRAM")) {
+            const long long v = std::strtoll(e, nullptr, 10);
+            if (v > 0) o.kv_vram = v;
+        }
+    }
+    o.prefix_cache = strata::core::resolve_prefix_cache_dir(o.prefix_cache);
+    if (o.serve && o.conversation_save.empty() && !o.prefix_cache.empty()) o.conversation_save = o.prefix_cache;
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    strata::core::qsa_set_kv_vram(o.kv_vram);
+    if (o.kv_vram > 0) {
+        std::fprintf(stderr, "xestrata generate: split GPU+CPU KV decode: %lld trailing cells/layer in VRAM, "
+                             "older cells on %d CPU threads\n", (long long) o.kv_vram,
+                     strata::core::kv_split_cpu_threads());
+    }
     // The windows' rows (window_rows.hpp): --spec past 8 needs the wide windows, which --wide-window off and
     // --pipeline-windows (its windows are captured for every size up to 8) leave out; a lookup lengthens a window up to
     // 8, or with --spec past 8 or --wide-window on up to the wide window's 16.
@@ -9354,6 +9374,8 @@ int main(int argc, char** argv) {
         // 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, opt-in)
         strata::core::RamAdapt2State ram_adapt2;
         ram_adapt2.init_from_env();
+        // Conversation-adaptive idle tool-gap NVMe<->RAM arena (bit-exact, yields immediately on stdin)
+        strata::core::ConversationArena conv_arena;
         // Foresight swap space (XESTRATA_FS_SLOTS > 0, opt-in; unset = null and unchanged)
         std::unique_ptr<strata::core::ForesightSwap> fs_swap;
         if (o.batch == 0 && !lat_tab.latent) {
@@ -11467,8 +11489,15 @@ int main(int argc, char** argv) {
                 }
                 // a request reads its prompt through every stage: the groups in flight finish first
                 if (piped && line.rfind("BSTOP ", 0) != 0 && !pipe_drain()) return 1;
-            } else if (!in.next(line)) {
-                break;
+            } else {
+                // Tool-execution idle gap: run bit-exact NVMe<->RAM swaps when idle on one GPU, yielding immediately
+                // as soon as a new command arrives on stdin.
+                if (!in.has_pending() && !multi_gpu && !probe_running && !drive.d.usage.empty() && pending.empty() &&
+                    srcp == &src && src.complement_ready() && adapt_tick(true)) {
+                    (void) conv_arena.run_idle_gap(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, src,
+                                                   [&] { return in.has_pending(); });
+                }
+                if (!in.next(line)) break;
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
@@ -14842,6 +14871,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
                                      "them out of a stage buffer (XESTRATA_RAM_ADAPT%s)\n", (long long) src.ram_adapts(),
                              (long long) src.ram_staged(), ram_adapt2.on ? "2" : "");
+            if (const std::string ca = conv_arena.report(); !ca.empty())
+                std::fprintf(stderr, "xestrata serve: %s\n", ca.c_str());
             if (fs_swap)
                 std::fprintf(stderr, "xestrata serve: %s\n", fs_swap->report().c_str());
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
@@ -15116,9 +15147,81 @@ int main(int argc, char** argv) {
             read_memory_rate_before(drive.d, g.n_layers);   // before the prompt's clock: it is not the prompt's time
         const Clock::time_point tp0 = Clock::now();
         const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
-        if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
-            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-            return 1;
+        // Persistent Exact Prefix Cache (--prefix-cache DIR / XESTRATA_PREFIX_CACHE_DIR) across restarts.
+        strata::core::ConversationDisk pc_disk;
+        int64_t pc_reused = 0;
+        if (!o.prefix_cache.empty() && !multi_gpu && !df2_loaded && n_batched > 0) {
+            std::string fp = "engine=" STRATA_VERSION;
+            auto identity = [&](const char* key, const std::string& path) {
+                fp += std::string("\n") + key + "=" + strata::core::conversation_file_identity(path);
+            };
+            identity("pack", o.pack);
+            identity("native", o.native_preset);
+            identity("ple", o.ple_gguf);
+            identity("embd", o.embd_gguf);
+            identity("head", o.native_head_gguf);
+            for (const auto& d : o.native_dense_gguf) identity("dense", d);
+            identity("mtp", o.mtp);
+            for (const auto& [path, scale] : o.cvec_files) {
+                identity("cvec", path);
+                fp += " scale=" + std::to_string(scale);
+            }
+            const char* rot = strata::env_get("KV_ROT");
+            fp += "\nkv=" + o.kv + " rot=" + (rot ? rot : "") + " max_context=" + std::to_string(o.max_context) +
+                  " mtp_window=" + std::to_string(o.mtp_window) + " no_ple=" + std::to_string((int) o.no_ple) +
+                  " cvec=" + cvec_summary;
+            strata::core::ConversationDiskOptions dopt;
+            dopt.dir = o.prefix_cache;
+            dopt.fingerprint = std::move(fp);
+            dopt.budget = (size_t) o.conversation_save_mib * 1024 * 1024;
+            dopt.min_free = (uint64_t) o.session_min_free_mib << 20;
+            dopt.max_age = std::chrono::hours(o.conversation_save_hours);
+            dopt.checkpoints = (size_t) o.conversation_save_checkpoints;
+            dopt.compress = o.conversation_save_compress;
+            std::string pc_err;
+            if (pc_disk.open(std::move(dopt), pc_err)) {
+                std::vector<int32_t> prompt_i32(o.tokens.begin(), o.tokens.end());
+                const auto m = pc_disk.best(prompt_i32, {}, !o.cvec_files.empty());
+                if (m.tokens > 0 && m.tokens <= n_batched && m.live) {
+                    strata::core::SavedConversation img;
+                    if (pc_disk.load(m.index, img, pc_err) &&
+                        strata::core::conversation_snapshot_validate(img, ss, g, mtp.kv_state(), pc_err) &&
+                        strata::core::conversation_snapshot_restore(img, ss, g, mtp.kv_state(), pc_err) ==
+                            strata::core::ConversationRestore::restored) {
+                        pc_reused = m.tokens;
+                        pc_disk.touch(m.index);
+                        std::fprintf(stderr, "xestrata generate: prefix cache hit: %lld/%lld tokens (direct=%d)\n",
+                                     (long long) pc_reused, (long long) n_prompt, pc_disk.last_io_direct() ? 1 : 0);
+                    } else if (!pc_err.empty()) {
+                        std::fprintf(stderr, "xestrata generate: prefix cache restore skipped: %s\n", pc_err.c_str());
+                    }
+                }
+            } else {
+                std::fprintf(stderr, "xestrata generate: prefix cache unavailable: %s\n", pc_err.c_str());
+            }
+        }
+        if (pc_reused < n_batched) {
+            if (!prefill.run(o.tokens.data() + pc_reused, n_batched - pc_reused, pc_reused, err)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
+            if (pc_disk.enabled()) {
+                strata::core::SavedConversation img;
+                std::string pc_err;
+                size_t written = 0;
+                std::vector<int32_t> prefix_i32(o.tokens.begin(), o.tokens.begin() + (std::ptrdiff_t) n_batched);
+                std::vector<strata::core::ConversationImageKey> no_imgs;
+                std::vector<strata::core::ConversationCheckpoint> no_ckpts;
+                strata::core::ConversationView view{prefix_i32, no_imgs, no_ckpts, !o.cvec_files.empty()};
+                if (strata::core::conversation_snapshot_save(img, view, ss, g, mtp.kv_state(), pc_err) &&
+                    pc_disk.save(img, written, pc_err)) {
+                    std::fprintf(stderr, "xestrata generate: prefix cache saved: %lld tokens (%.1f MiB, direct=%d)\n",
+                                 (long long) n_batched, (double) written / 1048576.0,
+                                 pc_disk.last_io_direct() ? 1 : 0);
+                } else if (!pc_err.empty()) {
+                    std::fprintf(stderr, "xestrata generate: prefix cache save skipped: %s\n", pc_err.c_str());
+                }
+            }
         }
         if (strata::core::twindex_capture_enabled()) {
             strata::core::TwindexCaptureMeta meta;

@@ -28,6 +28,7 @@
 #include "strata/core/kv_grow_hold.hpp"
 #include "strata/core/conversation_disk.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/prefix_cache.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/ernie5_5_layout.hpp"
@@ -323,23 +324,21 @@ struct ConversationCache {
 // parts go through c-blosc2 (conversation_compress, as Qwen3.8-Flash-Next's files), then their stored size.
 constexpr char kSessionMagic1[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '1'};
 constexpr char kSessionMagic2[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '2'};
-constexpr char kSessionMagic[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '3'};
+constexpr char kSessionMagic3[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '3'};
+constexpr char kSessionMagic[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '4'};
 constexpr uint8_t kPartRaw = 0, kPartBlosc2 = 1;
 
 bool session_write(const std::string& path, const std::string& model_id, const std::vector<int32_t>& ids,
                    const strata::core::PlainModel::Snapshot& snap, const std::vector<Checkpoint>& checks,
-                   size_t& bytes, std::string& err, bool compress = false) {
-    const std::string tmp = path + ".part";
-#if defined(_WIN32)
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-#else
-    // what was computed from a conversation: its owner's only, as Qwen3.8-Flash-Next's files
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    std::FILE* f = fd < 0 ? nullptr : ::fdopen(fd, "wb");
-    if (f == nullptr && fd >= 0) ::close(fd);
-#endif
-    if (f == nullptr) { err = "cannot write " + tmp; return false; }
-    auto put = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+                   size_t& bytes, std::string& err, bool compress = false, bool* used_direct = nullptr) {
+    strata::core::DirectStreamWriter dw;
+    if (!dw.open(path, err)) return false;
+    uint64_t digest = 1469598103934665603ull;
+    auto put = [&](const void* p, size_t n) {
+        if (!dw.write(p, n, err)) return false;
+        digest = fnv1a(p, n, digest);
+        return true;
+    };
     bytes = 0;
     std::vector<uint8_t> packed;
     auto put_parts = [&](const strata::core::PlainModel::Snapshot& sn) {
@@ -378,13 +377,16 @@ bool session_write(const std::string& path, const std::string& model_id, const s
     }
     ok = ok && put_parts(snap);
     for (const Checkpoint& c : checks) ok = ok && put_parts(*c.snap);
-    ok = std::fflush(f) == 0 && ok;
-    ok = std::fclose(f) == 0 && ok;
-    if (!ok || !strata::platform::replace_file(tmp, path)) {
-        std::remove(tmp.c_str());
-        err = "writing " + path + " failed";
+    if (ok) {
+        ok = dw.write(&digest, 8, err);
+        bytes += 8;
+    }
+    if (!ok || !dw.finish_and_publish(err)) {
+        dw.abort();
+        if (err.empty()) err = "writing " + path + " failed";
         return false;
     }
+    if (used_direct != nullptr) *used_direct = dw.used_direct();
     return true;
 }
 
@@ -392,20 +394,26 @@ bool session_write(const std::string& path, const std::string& model_id, const s
 // lengths and kinds (their states with `snap`)
 bool session_read(const std::string& path, const std::string& model_id, std::vector<int32_t>& ids,
                   strata::core::PlainModel::Snapshot* snap, std::vector<Checkpoint>& checks, size_t& bytes,
-                  std::string& err) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) { err = "cannot read " + path; return false; }
-    auto get = [&](void* p, size_t n) { return std::fread(p, 1, n, f) == n; };
+                  std::string& err, bool* used_direct = nullptr) {
+    strata::core::DirectStreamReader dr;
+    if (!dr.open(path, err, /*header_only=*/snap == nullptr)) return false;
+    uint64_t digest = 1469598103934665603ull;
+    std::string io_err;
+    auto get = [&](void* p, size_t n) {
+        if (!dr.read_exact(p, n, io_err)) return false;
+        digest = fnv1a(p, n, digest);
+        return true;
+    };
     char magic[8];
     uint64_t idn = 0, tok = 0, nt = 0, nc = 0;
     std::string id;
     bool ok = get(magic, 8) &&
-              (std::memcmp(magic, kSessionMagic, 8) == 0 || std::memcmp(magic, kSessionMagic2, 8) == 0 ||
-               std::memcmp(magic, kSessionMagic1, 8) == 0) &&
+              (std::memcmp(magic, kSessionMagic, 8) == 0 || std::memcmp(magic, kSessionMagic3, 8) == 0 ||
+               std::memcmp(magic, kSessionMagic2, 8) == 0 || std::memcmp(magic, kSessionMagic1, 8) == 0) &&
               get(&idn, 8) && idn < 4096;
-    const bool v2 = ok && magic[7] >= '2', v3 = ok && magic[7] == '3';
+    const bool v2 = ok && magic[7] >= '2', v3 = ok && magic[7] >= '3', v4 = ok && magic[7] >= '4';
     if (ok) { id.resize(idn); ok = get(id.data(), idn) && id == model_id; }
-    if (!ok) { std::fclose(f); err = "not a session file of this model and context"; return false; }
+    if (!ok) { err = "not a session file of this model and context"; return false; }
     ok = get(&tok, 8) && get(&nt, 8) && nt == tok && nt < (1ull << 31);
     if (ok) { ids.resize(nt); ok = get(ids.data(), nt * 4); }
     if (ok && v2) ok = get(&nc, 8) && nc < 4096;
@@ -420,7 +428,7 @@ bool session_read(const std::string& path, const std::string& model_id, std::vec
         bytes += 16;
     }
     if (snap == nullptr) {
-        std::fclose(f);
+        if (used_direct != nullptr) *used_direct = dr.used_direct();
         if (!ok) err = "a short or damaged session file";
         return ok;
     }
@@ -465,7 +473,15 @@ bool session_read(const std::string& path, const std::string& model_id, std::vec
         ok = ok && get_parts(*cs, c.len);
         c.snap = std::move(cs);
     }
-    std::fclose(f);
+    if (ok && v4) {
+        uint64_t stored_digest = 0;
+        if (!dr.read_exact(&stored_digest, 8, io_err) || stored_digest != digest || !dr.at_eof()) {
+            why = "session file checksum mismatch";
+            ok = false;
+        }
+        bytes += 8;
+    }
+    if (used_direct != nullptr) *used_direct = dr.used_direct();
     if (!ok) err = why.empty() ? "a short or damaged session file" : why;
     return ok;
 }
@@ -483,6 +499,7 @@ struct ConversationFolder {
     int64_t min_free_mib = 4096;          // --session-min-free-mib: the disk space a file must leave free
     int checkpoints = 2;                  // --conversation-save-checkpoints: a file's (the root, the longest)
     bool compress = false;                // --conversation-save-compress: the floating-point parts through c-blosc2
+    bool last_io_direct = false;
     struct Entry {
         std::filesystem::path path;
         std::vector<int32_t> ids;
@@ -505,20 +522,17 @@ struct ConversationFolder {
     // Makes the folder (its owner's only), drops the writes a crash cut short, expires and indexes the usable files.
     bool open(std::string& err) {
         namespace fs = std::filesystem;
+        if (!strata::core::ensure_secure_cache_dir(dir, err)) return false;
         std::error_code ec;
-        if (!fs::exists(dir, ec)) {
-            if (!fs::create_directories(dir, ec) || ec) {
-                err = "cannot create " + dir.string() + ": " + ec.message();
-                return false;
-            }
-            fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-        }
-        if (!fs::is_directory(dir, ec)) { err = dir.string() + " is not a folder"; return false; }
         std::vector<fs::path> files;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             const fs::path p = it->path();
+            const std::string name = p.filename().string();
             std::error_code e;
-            if (p.extension() == ".part" && p.stem().extension() == strata::core::kConversationPlainExtension)
+            const bool old_part = p.extension() == ".part" && p.stem().extension() == strata::core::kConversationPlainExtension;
+            const bool new_tmp = !name.empty() && name[0] == '.' && name.size() > 4 &&
+                                 name.compare(name.size() - 4, 4, ".tmp") == 0;
+            if (old_part || new_tmp)
                 fs::remove(p, e);
             else if (p.extension() == strata::core::kConversationPlainExtension) files.push_back(p);
         }
@@ -562,7 +576,7 @@ struct ConversationFolder {
         char name[32];
         std::snprintf(name, sizeof name, "%016llx", (unsigned long long) h);
         const fs::path path = dir / (std::string(name) + strata::core::kConversationPlainExtension);
-        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress)) return false;
+        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress, &last_io_direct)) return false;
         for (size_t i = 0; i < entries.size();) {
             const Entry& e = entries[i];
             if (e.path != path && e.ids.size() < ids.size() && std::equal(e.ids.begin(), e.ids.end(), ids.begin())) {
@@ -585,7 +599,7 @@ struct ConversationFolder {
         const Entry e = entries.at(i);
         size_t bytes = 0;
         std::error_code ec;
-        if (!session_read(e.path.string(), id, ids, &snap, checks, bytes, err)) {
+        if (!session_read(e.path.string(), id, ids, &snap, checks, bytes, err, &last_io_direct)) {
             std::filesystem::remove(e.path, ec);
             forget(e.path);
             return false;
@@ -1347,8 +1361,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 continue;
             }
-        } else if (!in.next(line)) {
-            break;
+        } else {
+            if (!in.has_pending()) (void) model.idle_arena_swap([&] { return in.has_pending(); });
+            if (!in.next(line)) break;
         }
         // --batch-groups: the groups in the stages finish before the line is read (it may use the live session)
         if (line.rfind("BSTOP ", 0) != 0 && line.rfind("BYIELD", 0) != 0) {
@@ -2623,6 +2638,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         live_to_folder("at the end");
     }
+    if (const std::string ca = model.idle_arena_report(); !ca.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
     if (!profile_save.empty() && !model.save_profile(profile_save, err)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;
@@ -2900,6 +2917,9 @@ int plain_main(int argc, char** argv) {
     shared.adapt_async_bool = &opt.adapt_async;
     shared.coupled_draft = &opt.coupled_draft;
     shared.kv_grow = &opt.kv_grow;
+    shared.kv_vram = &opt.kv_vram;
+    std::string prefix_cache_dir;
+    shared.prefix_cache = &prefix_cache_dir;
     std::string conversation_save_dir;   // folder.dir is a filesystem::path: assigned after the parse
     shared.conversation_save = &conversation_save_dir;
     shared.dump_logits = &dump_path;
@@ -3183,6 +3203,8 @@ int plain_main(int argc, char** argv) {
     if (!follow.empty()) n_new = std::min<int64_t>(n_new, (int64_t) follow.size());   // the run ends with it
     // the parked conversations leave the RAM reserve free, as the experts' RAM copy does (plain_model.cpp)
     cache.min_free = std::max<int64_t>(cache.min_free, (int64_t) strata::core::detail::ram_reserve_bytes());
+    prefix_cache_dir = strata::core::resolve_prefix_cache_dir(prefix_cache_dir);
+    if (serve && folder.dir.empty() && !prefix_cache_dir.empty()) folder.dir = prefix_cache_dir;
     if (folder.compress && !strata::core::conversation_disk_can_compress()) {
         std::fprintf(stderr, "xestrata (%s): --conversation-save-compress: this build has no c-blosc2 (install "
                              "libblosc2-dev and build again)\n", arch.c_str());
@@ -3541,24 +3563,99 @@ int plain_main(int argc, char** argv) {
         model.set_qsa_enabled(opt.qsa_default);
     const Clock::time_point t1 = Clock::now();
     int64_t pos = 0;
+    // Persistent Exact Prefix Cache (--prefix-cache DIR / XESTRATA_PREFIX_CACHE_DIR) across restarts:
+    // restores longest exact prefix < prompt.size() via direct/page-cache-bypass I/O and persists prompt[0..N-1).
+    ConversationFolder pc_folder;
+    bool pc_on = false;
+    if (!prefix_cache_dir.empty() && !model.on_cpu() && prompt.size() >= 2) {
+        pc_folder.dir = prefix_cache_dir;
+        pc_folder.id = strata::core::conversation_file_identity(opt.gguf) + "|" + kv_name(opt) + "|" +
+                       std::to_string(opt.max_cells) + "|" + std::to_string(cvecs.digest);
+        pc_folder.compress = folder.compress;
+        std::string pc_err;
+        if (pc_folder.open(pc_err)) {
+            pc_on = true;
+            size_t best_idx = SIZE_MAX;
+            int64_t best_len = 0;
+            for (size_t i = pc_folder.entries.size(); i-- > 0;) {
+                const auto& en = pc_folder.entries[i];
+                const int64_t n = (int64_t) en.ids.size();
+                if (n > best_len && n < (int64_t) prompt.size() &&
+                    std::equal(en.ids.begin(), en.ids.end(), prompt.begin())) {
+                    best_idx = i;
+                    best_len = n;
+                }
+            }
+            if (best_idx != SIZE_MAX) {
+                std::vector<int32_t> loaded_ids;
+                strata::core::PlainModel::Snapshot snap;
+                std::vector<Checkpoint> loaded_checks;
+                if (pc_folder.load(best_idx, loaded_ids, snap, loaded_checks, pc_err) &&
+                    model.restore_state(snap, pc_err)) {
+                    pos = best_len;
+                    std::fprintf(stderr, "xestrata (%s): prefix cache hit: %lld/%zu tokens (direct=%d)\n",
+                                 arch.c_str(), (long long) pos, prompt.size(), pc_folder.last_io_direct ? 1 : 0);
+                } else if (!pc_err.empty()) {
+                    std::fprintf(stderr, "xestrata (%s): prefix cache restore skipped: %s\n", arch.c_str(),
+                                 pc_err.c_str());
+                }
+            }
+        } else {
+            std::fprintf(stderr, "xestrata (%s): prefix cache unavailable: %s\n", arch.c_str(), pc_err.c_str());
+        }
+    }
+    const int64_t prefill_end = pc_on ? (int64_t) prompt.size() - 1 : (int64_t) prompt.size();
     // the prompt through the batched products (all but nothing left for the windows), else in windows
-    if (opt.prompt_chunk > 0) {
-        if (model.prompt(prompt.data(), (int64_t) prompt.size(), 0, out.data(), lg, err)) {
-            pos = (int64_t) prompt.size();
-            if (!emit(0)) return 1;
+    if (opt.prompt_chunk > 0 && pos < prefill_end) {
+        const int64_t span = prefill_end - pos;
+        if (model.prompt(prompt.data() + pos, span, pos, out.data(), pc_on ? nullptr : lg, err)) {
+            pos = prefill_end;
+            if (!pc_on && !emit(0)) return 1;
         } else if (!err.empty()) {   // (empty: no room for the chunks, the windows below read it)
             std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
             return 1;
         }
     }
-    while (pos < (int64_t) prompt.size()) {
-        const int n = (int) std::min<int64_t>(T, (int64_t) prompt.size() - pos);
-        if (!model.forward(prompt.data() + pos, n, pos, out.data(), lg, err)) {
+    while (pos < prefill_end) {
+        const int n = (int) std::min<int64_t>(T, prefill_end - pos);
+        if (!model.forward(prompt.data() + pos, n, pos, out.data(), pc_on ? nullptr : lg, err)) {
             std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
             return 1;
         }
         pos += n;
-        if (pos == (int64_t) prompt.size() && !emit(n - 1)) return 1;
+        if (!pc_on && pos == (int64_t) prompt.size() && !emit(n - 1)) return 1;
+    }
+    if (pc_on) {
+        // Persist prompt[0 .. N-1) exact prefix state if not already cached at exact length N-1.
+        bool already_cached = false;
+        for (const auto& en : pc_folder.entries) {
+            if ((int64_t) en.ids.size() == prefill_end &&
+                std::equal(en.ids.begin(), en.ids.end(), prompt.begin())) {
+                already_cached = true;
+                break;
+            }
+        }
+        if (!already_cached) {
+            strata::core::PlainModel::Snapshot snap;
+            std::string pc_err;
+            size_t written = 0;
+            std::vector<int32_t> prefix_ids(prompt.begin(), prompt.begin() + (std::ptrdiff_t) prefill_end);
+            if (model.save_state(prefill_end, snap, pc_err) &&
+                pc_folder.save(prefix_ids, snap, {}, written, pc_err)) {
+                std::fprintf(stderr, "xestrata (%s): prefix cache saved: %lld tokens (%.1f MiB, direct=%d)\n",
+                             arch.c_str(), (long long) prefill_end, (double) written / 1048576.0,
+                             pc_folder.last_io_direct ? 1 : 0);
+            } else if (!pc_err.empty()) {
+                std::fprintf(stderr, "xestrata (%s): prefix cache save skipped: %s\n", arch.c_str(), pc_err.c_str());
+            }
+        }
+        // Evaluate the final prompt token to produce logits for token 0.
+        if (!model.forward(prompt.data() + pos, 1, pos, out.data(), lg, err)) {
+            std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+            return 1;
+        }
+        ++pos;
+        if (!emit(0)) return 1;
     }
     const Clock::time_point t2 = Clock::now();
     // with drafts: a window checks them and emits the accepted ones and the token after them
@@ -3593,6 +3690,8 @@ int plain_main(int argc, char** argv) {
         if (!emit(0)) return 1;
     }
     const Clock::time_point t3 = Clock::now();
+    if (const std::string ca = model.idle_arena_report(); !ca.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
     if (!profile_save.empty() && !model.save_profile(profile_save, err)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;

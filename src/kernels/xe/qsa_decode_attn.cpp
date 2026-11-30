@@ -43,7 +43,7 @@ bool with_split(int heads_per_group, auto&& f) {
 template <int HD, int G>
 void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
               const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window,
-              const QsaAttnPoolsRows& rows = {}) {
+              const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr) {
     const Form f = form_of<HD, G>(queue_for(stream));
     // Multi-query dense windows (n_q > 1, no selection, single pool) share KV reads across queries in launch_chunk_mq
     // without splitting a KV head across work-groups (splitting multiplies KV DRAM traffic when queries already fill
@@ -56,9 +56,10 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     // long contexts streaming engages usually time split 1.
     const bool ok = with_split<HD>(G / eff_split, [&]<int GS>() {
         qsa_xe::shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, eff_split,
-                              f.min_chunk, rows);
+                              f.min_chunk, rows, out_m, out_l);
     });
-    if (!ok) qsa_xe::shape<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, 1, CHUNK, rows);
+    if (!ok) qsa_xe::shape<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, 1,
+                                  CHUNK, rows, out_m, out_l);
 }
 
 // The shapes this file is built for: (head_dim, query heads per KV head).  A model with another shape needs its line
@@ -87,9 +88,9 @@ bool with_shape(const QsaShapes& s, auto&& f) {
 
 void run(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
          const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window = 0,
-         const QsaAttnPoolsRows& rows = {}) {
+         const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr) {
     with_shape(s, [&]<int HD, int G>() {
-        run_form<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, rows);
+        run_form<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, rows, out_m, out_l);
     });
 }
 
@@ -135,7 +136,8 @@ double time_form(void* stream, const QsaShapes& s, int64_t cells, int nc, int sp
     sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(), q.get_device());
     graph.begin_recording(q);
     for (int i = 0; i < 16; ++i)
-        qsa_xe::shape<HD, GS>(qv, pools, nullptr, step, cells, s, scratch, attn, 1, 0, stream, 0, nc, split, CHUNK, {});
+        qsa_xe::shape<HD, GS>(qv, pools, nullptr, step, cells, s, scratch, attn, 1, 0, stream, 0, nc, split, CHUNK, {},
+                              nullptr, nullptr);
     graph.end_recording(q);
     auto exec = graph.finalize();
     double best = 0.0;
@@ -263,6 +265,66 @@ void qsa_dense_attn_batch(const float* q, const QsaAttnPools& pools, const int32
     if (!pools_ok(pools)) throw core::DeviceError("qsa_dense_attn_batch: incomplete KV pools");
     run(q, pools, nullptr, steps, max_cells, s, scratch, attn, (size_t) n_q,
         (long long) qsa_decode_attn_scratch_floats(max_cells, s), stream, (int) window);
+}
+
+void qsa_decode_attn_partial_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                   int64_t cap, const QsaShapes& s, float* scratch, float* out_o, float* out_m,
+                                   float* out_l, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (!shape_ok(s) || cap <= 0 || !scratch || !ids || !steps || !pools.page_table || !out_o || !out_m || !out_l ||
+        n_q > 65535)
+        throw core::DeviceError("qsa_decode_attn_partial_batch: unsupported geometry (" + shape_name(s) +
+                                ") or missing buffers");
+    if (!pools_ok(pools)) throw core::DeviceError("qsa_decode_attn_partial_batch: incomplete KV pools");
+    run(q, pools, ids, steps, cap, s, scratch, out_o, (size_t) n_q,
+        (long long) qsa_decode_attn_scratch_floats(cap, s), stream, 0, {}, out_m, out_l);
+}
+
+void qsa_dense_attn_partial_batch(const float* q, const QsaAttnPools& pools, const int32_t* steps, int64_t max_cells,
+                                  const QsaShapes& s, float* scratch, float* out_o, float* out_m, float* out_l,
+                                  int64_t n_q, void* stream, int64_t window) {
+    if (n_q <= 0) return;
+    if (!shape_ok(s) || max_cells <= 0 || !scratch || !steps || !pools.page_table || !out_o || !out_m || !out_l ||
+        n_q > 65535)
+        throw core::DeviceError("qsa_dense_attn_partial_batch: unsupported geometry (" + shape_name(s) +
+                                ") or missing buffers");
+    if (!pools_ok(pools)) throw core::DeviceError("qsa_dense_attn_partial_batch: incomplete KV pools");
+    run(q, pools, nullptr, steps, max_cells, s, scratch, out_o, (size_t) n_q,
+        (long long) qsa_decode_attn_scratch_floats(max_cells, s), stream, (int) window, {}, out_m, out_l);
+}
+
+void qsa_attn_partial_finalize(const float* o_a, const float* m_a, const float* l_a, const float* o_b,
+                               const float* m_b, const float* l_b, float* attn, int64_t n_head, int64_t head_dim,
+                               int64_t n_q, void* stream) {
+    if (n_q <= 0 || n_head <= 0 || head_dim <= 0) return;
+    if (!o_a || !m_a || !l_a || !o_b || !m_b || !l_b || !attn)
+        throw core::DeviceError("qsa_attn_partial_finalize: missing buffers");
+    auto& queue = queue_for(stream);
+    const size_t nq = (size_t) n_q;
+    const size_t nh = (size_t) n_head;
+    const size_t hd = (size_t) head_dim;
+    const auto e = queue.parallel_for(sycl::nd_range<2>({nq, nh * hd}, {1, hd}), [=](sycl::nd_item<2> it) {
+        const size_t y = it.get_group(0);
+        const size_t h = it.get_group(1);
+        const size_t d = it.get_local_id(1);
+        const size_t mh = y * nh + h;
+        const size_t off = mh * hd + d;
+        const float ma = m_a[mh];
+        const float mb = m_b[mh];
+        const bool va = ma > -FLT_MAX;
+        const bool vb = mb > -FLT_MAX;
+        if (!va && !vb) {
+            attn[off] = 0.0f;
+            return;
+        }
+        const float M = va && vb ? sycl::fmax(ma, mb) : (va ? ma : mb);
+        const float wa = va ? sycl::exp(ma - M) : 0.0f;
+        const float wb = vb ? sycl::exp(mb - M) : 0.0f;
+        const float L = sycl::fma(l_a[mh], wa, l_b[mh] * wb);
+        const float acc = sycl::fma(o_a[off], wa, o_b[off] * wb);
+        attn[off] = L > 0.0f ? acc / L : 0.0f;
+    });
+    if (!stream) core::Runtime::get().wait(e, "qsa_attn_partial_finalize");
 }
 
 }  // namespace strata::kernels
