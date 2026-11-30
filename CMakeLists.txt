@@ -216,7 +216,7 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- host-only platform and n-gram reader ----------------------------------
 # These never touched the GPU runtime; they sat inside the CUDA build only because their consumers did.
 add_library(strata_platform STATIC src/platform/memory.cpp src/platform/direct_file.cpp src/platform/process.cpp
-                                   src/platform/downgrade.cpp src/platform/io_priority.cpp)
+                                   src/platform/downgrade.cpp src/platform/io_priority.cpp src/platform/spin_wait.cpp)
 target_include_directories(strata_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 find_package(Threads REQUIRED)
 target_link_libraries(strata_platform PUBLIC strata_warnings Threads::Threads)
@@ -518,7 +518,7 @@ if(STRATA_ENABLE_XE)
   endif()
 
   add_library(strata_core STATIC src/core/device.cpp src/core/pinned.cpp src/core/gpu.cpp src/core/graph.cpp
-                                 src/core/hip_arena.cpp src/core/stream_memop.cpp
+                                 src/core/hip_arena.cpp src/core/stream_memop.cpp src/core/batch_copy.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/split_predict.cpp src/core/split_role.cpp src/core/stdin_lines.cpp
                                  src/core/watchdog.cpp)

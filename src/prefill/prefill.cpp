@@ -3848,13 +3848,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const bool up_mixed = strata::kernels::cpu::native_mixed_gu(hf);
                                 const int up_type = up_mixed ? hf.up_type : hf.gu_type;
                                 const bool up_xq2 = strata::kernels::iq_mmq_type_dup(up_type) != strata::kernels::iq_mmq_type_dup(hf.gu_type);
-                                if (!strata::gpu::copy_async(hs.x, hs.x_ex, (size_t) U * N * sizeof(float), q) ||
-                                    !strata::gpu::copy_async(d_src, src, (size_t) rows_help * sizeof(int32_t), q) ||
-                                    !strata::gpu::copy_async(d_bounds, bounds, (size_t) (ne + 1) * sizeof(int32_t), q) ||
-                                    (hs.live == false && !strata::gpu::copy_async(const_cast<int32_t*>(d_ident), hs.h_meta + 2 * hs.cap + 1,
-                                                                                  (size_t) hs.cap * sizeof(int32_t), q)) ||
-                                    !strata::gpu::copy_async(static_cast<void*>(hs.wtab), static_cast<const void*>(hs.h_wtab),
-                                                             (size_t) ne * sizeof(void*), q)) {
+                                strata::gpu::CopyOp h_ops[5];
+                                size_t n_h_ops = 0;
+                                h_ops[n_h_ops++] = {hs.x, hs.x_ex, (size_t) U * N * sizeof(float)};
+                                h_ops[n_h_ops++] = {d_src, src, (size_t) rows_help * sizeof(int32_t)};
+                                h_ops[n_h_ops++] = {d_bounds, bounds, (size_t) (ne + 1) * sizeof(int32_t)};
+                                if (!hs.live)
+                                    h_ops[n_h_ops++] = {const_cast<int32_t*>(d_ident), hs.h_meta + 2 * hs.cap + 1,
+                                                        (size_t) hs.cap * sizeof(int32_t)};
+                                h_ops[n_h_ops++] = {static_cast<void*>(hs.wtab), static_cast<const void*>(hs.h_wtab),
+                                                    (size_t) ne * sizeof(void*)};
+                                if (!strata::gpu::copy_batch_async(h_ops, n_h_ops, q, "prefill helper tables")) {
                                     err = std::string("prefill: the helper's tables: ") + strata::gpu::last_error();
                                     return false;
                                 }

@@ -39,6 +39,7 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/platform/spin_wait.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
@@ -3277,7 +3278,7 @@ bool wait_commit_event(const char* what, const strata::gpu::Event* ev, std::stri
     const Clock::time_point since = Clock::now();
     strata::gpu::Status st;
     while ((st = strata::gpu::event_status(ev)) == strata::gpu::Status::Pending) {
-        _mm_pause();
+        strata::platform::spin_pause(4096, 1);
         if (ms_since(since) > 20000.0) {
             err = std::string("verify: timed out waiting for ") + what;
             return false;

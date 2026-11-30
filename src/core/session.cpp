@@ -18,6 +18,7 @@
 
 #include "strata/core/gpu.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -29,15 +30,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
-
-// `_mm_pause` for the doorbell spin.  Guarded because it is x86-only; a target without it still builds, the
-// spin is just less polite to the pipeline.
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#define STRATA_SPIN_PAUSE() _mm_pause()
-#else
-#define STRATA_SPIN_PAUSE() ((void) 0)
-#endif
 
 namespace strata::core {
 namespace {
@@ -753,7 +745,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             }
             if (done) break;              // the graph has ended
             if (rang) break;                             // rung, and the graph is still running: the overlap
-            STRATA_SPIN_PAUSE();
+            strata::platform::spin_wait_u32_lt(seq, want, 4096);
         }
         if (mid_graph) ++gr.rings_mid_graph;
         // the window, from just before the launch to the instant the ring was seen
@@ -990,9 +982,10 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         auto last_flush = t0;
         uint32_t spins = 0;
         progress_at("token: waiting for the GPU to reach layer", l);
+        const uint32_t check_mask = strata::platform::spin_check_mask();
         while (*seq < want) {
-            STRATA_SPIN_PAUSE();
-            if ((++spins & 1023u) != 0) continue;
+            strata::platform::spin_wait_u32_lt(seq, want);
+            if ((++spins & check_mask) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(flush_us)) {
                 // A slow ring: flush the submission queue once more, and notice a fault or a finished graph.

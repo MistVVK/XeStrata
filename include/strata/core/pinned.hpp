@@ -113,6 +113,10 @@ struct PinnedArena {
     /// where vm.compact_unevictable_allowed is 0, else (a private mapping) pinned with io_uring's fixed buffers; a
     /// shared mapping (memfd) is moved even when pinned.  Says which in `note` (when `say`); Linux only.
     void hold_in_place(bool say = true);
+    /// Dynamic unpin under RAM pressure: drains GPU queues, releases hold_in_place(), and unregisters tail registration
+    /// pieces (`target_bytes` desired, 0 = all registered pieces) on single-mapping arenas. Unregistered pieces remain
+    /// valid and readable (copied pageable, slightly slower). Returns bytes unregistered.
+    uint64_t unpin_tail(uint64_t target_bytes, std::string& out_note);
     bool valid() const { return base != nullptr; }
     uint8_t* data() const { return (uint8_t*) base; }   // one mapping only: null for host USM blocks
     /// The byte at arena offset `off` (one mapping, or the host USM block of the layer that holds it).

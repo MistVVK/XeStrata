@@ -81,6 +81,7 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t reclaimable_self_mmap = 0;  ///< resident buffered file-tier self-mmap bytes reclaimable on demand
 };
 
 /// Linux reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; the
@@ -229,6 +230,13 @@ public:
     /// A layer split's later GPU copies from the arena for as long as the engine runs: its registration (register_on)
     /// is kept, and where that GPU is of another runtime the arena stays out of host USM (PinnedArena::to_host_usm)
     virtual void hold_registration(int device) { (void) device; }
+    /// Dynamic unpin under RAM pressure: drains GPU queues and unpins/releases up to `target_bytes` (0 = all
+    /// releasable pinned pages) while keeping the source valid for CPU/GPU reads. Returns bytes unpinned.
+    virtual uint64_t unpin_under_pressure(uint64_t target_bytes, std::string& note) {
+        (void) target_bytes;
+        note.clear();
+        return 0;
+    }
     /// Disk sessions: the files this source read its experts from, as (role, path), resolved by the loader itself
     /// - the pack's experts.bin, or every GGUF tensor native_experts.txt named, per layer and role
     /// ("expert blk.L.ffn_up").  Filled by open(); empty before.
@@ -852,6 +860,9 @@ public:
     /// beside `ram_bytes` (or when `force` is true).  `why` says what decided.
     bool set_unbuffered(uint64_t ram_bytes, std::string& why, bool force = false);
     bool unbuffered() const { return !direct_.empty(); }
+    /// Resident reclaimable bytes held in this source's buffered file mappings (0 when unbuffered or unmapped).
+    uint64_t reclaimable_mapped_bytes() const;
+    uint64_t unpin_under_pressure(uint64_t target_bytes, std::string& note) override;
     /// Windows startup fill: close the views and read unbuffered during profile fill and complement build so pages do
     /// not double-populate the working set; `end_startup_unbuffered` remaps and releases experts.bin stage buffers
     /// while keeping the GGUF-in-place stage pool (upstream 34cf13848e).
@@ -1245,6 +1256,7 @@ public:
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool make_kernel_readable(std::string& err) override;
+    uint64_t unpin_under_pressure(uint64_t target_bytes, std::string& note) override;
     void prefetch(int64_t layer, int64_t expert) override;
     uint64_t release(int64_t layer, int64_t expert) override;
 
@@ -1304,5 +1316,13 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
 std::vector<std::string> native_layer_problems(bool mixed_gu);
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst,
                           const strata::kernels::cpu::ExpertLayout& lay, int threads);
+
+/// Checks available host RAM against the low-water threshold (XESTRATA_RAM_UNPIN_LOW_MIB, default 2048 MiB, 0 = off)
+/// plus `need_bytes`; when RAM is below the threshold, asks `src` to dynamically unpin pages to relieve pressure.
+/// Returns bytes unpinned (0 when RAM is sufficient, disabled, or nothing is unpinnable).
+uint64_t maybe_unpin_on_ram_pressure(ExpertSource* src, uint64_t need_bytes, std::string& note);
+
+/// Whether graduated startup relaxation retry is enabled (XESTRATA_STARTUP_RETRY=0 disables; enabled by default).
+bool startup_retry_enabled();
 
 }  // namespace strata::core

@@ -34,6 +34,7 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1264,9 +1265,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     auto wait_step = [&](int j) {
         const Clock::time_point w0 = Clock::now();
         uint32_t spins = 0;
-        while (((volatile int32_t*) h_out_)[j] < 0) {
-            _mm_pause();
-            if ((++spins & 1023u) != 0) continue;
+        const uint32_t check_mask = strata::platform::spin_check_mask();
+        const volatile int32_t* const out_slot = static_cast<const volatile int32_t*>(h_out_) + j;
+        while (*out_slot < 0) {
+            strata::platform::spin_wait_i32_neg(out_slot);
+            if ((++spins & check_mask) != 0) continue;
             const strata::gpu::Status st = strata::gpu::event_status(ev_draft_);
             if (st == strata::gpu::Status::Failed) {
                 err = std::string("mtp draft: ") + strata::gpu::last_error();

@@ -20,6 +20,7 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -949,9 +950,10 @@ bool MoeWindow::wait_ring(uint32_t want, strata::gpu::Stream cs, const char* who
     const Clock::time_point a = Clock::now();
     auto last_flush = a;
     uint32_t spins = 0;
+    const uint32_t check_mask = strata::platform::spin_check_mask();
     while (*seq < want) {
-        _mm_pause();
-        if ((++spins & 1023u) != 0) continue;
+        strata::platform::spin_wait_u32_lt(seq, want);
+        if ((++spins & check_mask) != 0) continue;
         const auto now = Clock::now();
         if (now - last_flush > std::chrono::microseconds(2000)) {
             last_flush = now;

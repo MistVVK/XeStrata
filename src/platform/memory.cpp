@@ -218,6 +218,13 @@ void drop_file_cache(const std::string&) {}
 bool free_and_cached(uint64_t&, uint64_t&) { return false; }
 uint64_t cma_free_bytes() { return 0; }
 void make_free_ram(uint64_t) {}
+uint64_t prepare_ram_for_pin(uint64_t, uint64_t) {
+    const char* env = strata::env_get("STARTUP_RAM_EVICT");
+    if (env != nullptr && env[0] == '0') return 0;
+    // Trim only this process's unlocked working-set pages (never touches other processes).
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
+    return 0;
+}
 double settle_page_migration(double, double, double, double& peak) { peak = 0.0; return 0.0; }
 #else
 LockResult lock_resident(void* p, uint64_t bytes) {
@@ -327,6 +334,34 @@ void make_free_ram(uint64_t bytes) {
     const long ps = sysconf(_SC_PAGE_SIZE);
     for (uint64_t at = 0; at < take; at += ps > 0 ? (uint64_t) ps : 4096) static_cast<volatile char*>(p)[at] = 0;
     munmap(p, (size_t) take);
+}
+
+uint64_t prepare_ram_for_pin(uint64_t want_bytes, uint64_t reserve_bytes) {
+    const char* env = strata::env_get("STARTUP_RAM_EVICT");
+    if (env != nullptr && env[0] == '0') return 0;
+    uint64_t mem_free = 0, avail = 0;
+    if (!meminfo("MemFree:", mem_free) || !meminfo("MemAvailable:", avail)) return 0;
+    const uint64_t floor_res = std::max<uint64_t>(reserve_bytes, 1ull << 30);
+    if (mem_free >= want_bytes || avail <= mem_free + floor_res) return 0;
+    const uint64_t goal = std::min<uint64_t>(want_bytes - mem_free, avail - mem_free - floor_res);
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    const uint64_t page = ps > 0 ? static_cast<uint64_t>(ps) : 4096;
+    constexpr uint64_t kStep = 256ull << 20;
+    uint64_t reclaimed = 0;
+    while (reclaimed < goal) {
+        uint64_t cur_free = 0, cur_avail = 0;
+        if (!meminfo("MemFree:", cur_free) || !meminfo("MemAvailable:", cur_avail)) break;
+        if (cur_free >= want_bytes || cur_avail <= cur_free + floor_res) break;
+        const uint64_t room = std::min<uint64_t>(goal - reclaimed, cur_avail - cur_free - floor_res);
+        const uint64_t step = std::min<uint64_t>(kStep, room);
+        if (step < page) break;
+        void* p = mmap(nullptr, static_cast<size_t>(step), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) break;
+        for (uint64_t at = 0; at < step; at += page) static_cast<volatile char*>(p)[at] = 0;
+        munmap(p, static_cast<size_t>(step));
+        reclaimed += step;
+    }
+    return reclaimed;
 }
 
 namespace {
