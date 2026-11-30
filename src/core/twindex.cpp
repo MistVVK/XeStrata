@@ -433,20 +433,23 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     if (hb2 > b2) hb2 = b2;
     if (hb1 >= hb2) hb1 = std::max<int64_t>(cfg.cand_m + 256, hb2 / 2);
 
+    // Cycle across enough native VRAM pooled-key copies (~64 MiB at b2=32768) to exceed GPU L2/L3 caches
+    // (24-36 MiB on discrete GPUs), matching real multi-layer VRAM streaming instead of L2-cached single-layer replays.
+    const int n_vram_slots = (!mem_ok || free_b >= 384ull * kMiB) ? 4 : (free_b >= 192ull * kMiB ? 2 : 1);
     constexpr int64_t kMaxNq = k::kTwindexMaxBatch;  // 4
-    constexpr int kNumQSets = 4;
     constexpr int64_t kCap = 2052;
     constexpr size_t kQStride = static_cast<size_t>(k::kTwindexHeads) * static_cast<size_t>(k::kTwindexIdxDim);
     const k::QsaShapes qs = k::qsa_real_shapes();
     const TwindexLayoutBytes lay = compute_layout_bytes(1, b2, kMaxNq, cfg.fmt, cfg.cand_m, cfg.hot_cap);
     const uint64_t pooled_b = align_up64(static_cast<uint64_t>(b2) * static_cast<uint64_t>(k::kTwindexIdxDim) * 4u);
+    const uint64_t vram_pooled_total_b = static_cast<uint64_t>(n_vram_slots) * pooled_b;
     const uint64_t dead_b = align_up64(static_cast<uint64_t>(k::kTwindexIdxDim) * 4u);
-    const uint64_t q_b = align_up64(static_cast<uint64_t>(kNumQSets) * static_cast<uint64_t>(kMaxNq) * kQStride * 4u);
+    const uint64_t q_b = align_up64(static_cast<uint64_t>(kMaxNq) * kQStride * 4u);
     const uint64_t steps_b =
         align_up64(static_cast<uint64_t>(4) * static_cast<uint64_t>(kMaxNq) * static_cast<uint64_t>(k::kStepCount) * 4u);
     const uint64_t scores_b = align_up64(static_cast<uint64_t>(kMaxNq) * static_cast<uint64_t>(b2) * 4u);
     const uint64_t ids_b = align_up64(static_cast<uint64_t>(kMaxNq) * static_cast<uint64_t>(kCap) * 4u);
-    const uint64_t total_dev_b = lay.total_b + pooled_b + dead_b + q_b + steps_b + scores_b + ids_b + 512u;
+    const uint64_t total_dev_b = lay.total_b + vram_pooled_total_b + dead_b + q_b + steps_b + scores_b + ids_b + 512u;
 
     struct CalibScope {
         strata::gpu::Stream cs = nullptr;
@@ -505,20 +508,20 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
 
     k::TwindexScratch sc;
     k::twindex_scratch_init(kMaxNq, b2, cfg.cand_m, take(lay.scratch_b), sc);
-    auto* d_vram_pooled = static_cast<float*>(take(pooled_b));
+    auto* d_vram_pooled = static_cast<float*>(take(vram_pooled_total_b));
     auto* d_dead = static_cast<float*>(take(dead_b));
     auto* d_q = static_cast<float*>(take(q_b));
     auto* d_steps = static_cast<int32_t*>(take(steps_b));
     auto* d_scores = static_cast<float*>(take(scores_b));
     auto* d_ids = static_cast<int32_t*>(take(ids_b));
 
-    // Populate realistic pooled keys with salient + background blocks so histogram bins and band rescore
-    // match live score distributions (not a degenerate flat single-bin distribution).
+    // Populate realistic pooled keys with heavy-tailed salient + band + background blocks so the 10-bit
+    // histogram and band-only rescore match live attention distributions (avoiding a flat tie plateau).
     uint32_t rng = 0x5A17C39Du;
     constexpr int kProtos = 256;
     std::vector<float> protos(static_cast<size_t>(kProtos) * static_cast<size_t>(k::kTwindexIdxDim), 0.0f);
     for (int p = 0; p < kProtos; ++p) {
-        const float amp = (p < 12) ? 1.8f : 0.65f;
+        const float amp = (p < 2) ? 2.8f : (p < 10) ? 1.5f : 0.60f;
         float* row = protos.data() + static_cast<size_t>(p) * static_cast<size_t>(k::kTwindexIdxDim);
         for (int d = 0; d < k::kTwindexIdxDim; ++d) row[d] = rand_sym(rng) * amp;
     }
@@ -530,27 +533,26 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
         float* dst = hp + static_cast<size_t>(b) * static_cast<size_t>(k::kTwindexIdxDim);
         for (int d = 0; d < k::kTwindexIdxDim; ++d) dst[d] = src[d] * gain;
     }
-    if (!strata::gpu::copy(d_vram_pooled, hp, static_cast<size_t>(b2) * static_cast<size_t>(k::kTwindexIdxDim) * 4u) ||
-        !strata::gpu::copy(d_dead, protos.data(), static_cast<size_t>(k::kTwindexIdxDim) * 4u))
-        return out;
+    const size_t pooled_copy_b = static_cast<size_t>(b2) * static_cast<size_t>(k::kTwindexIdxDim) * 4u;
+    const size_t vram_slot_floats = static_cast<size_t>(pooled_b / sizeof(float));
+    for (int sl = 0; sl < n_vram_slots; ++sl) {
+        if (!strata::gpu::copy(d_vram_pooled + static_cast<size_t>(sl) * vram_slot_floats, hp, pooled_copy_b))
+            return out;
+    }
+    if (!strata::gpu::copy(d_dead, protos.data(), static_cast<size_t>(k::kTwindexIdxDim) * 4u)) return out;
 
-    // 4 correlated query windows: adjacent speculative tokens share ~80% candidates, consecutive steps ~85-90% hot hits.
-    std::vector<float> h_q(static_cast<size_t>(kNumQSets) * static_cast<size_t>(kMaxNq) * kQStride, 0.0f);
+    // Correlated speculative query window: adjacent draft tokens share ~80-85% of candidate blocks (matching live MTP).
+    std::vector<float> h_q(static_cast<size_t>(kMaxNq) * kQStride, 0.0f);
     std::vector<float> q_base(kQStride, 0.0f);
     for (int h = 0; h < k::kTwindexHeads; ++h) {
-        const float* pat = protos.data() + static_cast<size_t>(h) * static_cast<size_t>(k::kTwindexIdxDim);
+        const float* pat = protos.data() + static_cast<size_t>(h & 1) * static_cast<size_t>(k::kTwindexIdxDim);
         for (int d = 0; d < k::kTwindexIdxDim; ++d)
             q_base[static_cast<size_t>(h) * static_cast<size_t>(k::kTwindexIdxDim) + static_cast<size_t>(d)] =
-                0.70f * pat[d] + 0.30f * rand_sym(rng);
+                0.75f * pat[d] + 0.25f * rand_sym(rng);
     }
-    for (int s = 0; s < kNumQSets; ++s) {
-        std::vector<float> step_pert(kQStride, 0.0f);
-        for (size_t i = 0; i < kQStride; ++i) step_pert[i] = 0.20f * rand_sym(rng);
-        for (int64_t qi = 0; qi < kMaxNq; ++qi) {
-            float* dst =
-                h_q.data() + (static_cast<size_t>(s) * static_cast<size_t>(kMaxNq) + static_cast<size_t>(qi)) * kQStride;
-            for (size_t i = 0; i < kQStride; ++i) dst[i] = q_base[i] + step_pert[i] + 0.18f * rand_sym(rng);
-        }
+    for (int64_t qi = 0; qi < kMaxNq; ++qi) {
+        float* dst = h_q.data() + static_cast<size_t>(qi) * kQStride;
+        for (size_t i = 0; i < kQStride; ++i) dst[i] = q_base[i] + 0.14f * rand_sym(rng);
     }
     if (!strata::gpu::copy(d_q, h_q.data(), h_q.size() * sizeof(float))) return out;
 
@@ -580,33 +582,32 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     auto step_ptr = [&](int pt_idx) -> int32_t* {
         return d_steps + static_cast<size_t>(pt_idx) * static_cast<size_t>(kMaxNq) * k::kStepCount;
     };
-    auto q_ptr = [&](int set_idx) -> const float* {
-        return d_q + static_cast<size_t>(set_idx & (kNumQSets - 1)) * static_cast<size_t>(kMaxNq) * kQStride;
+    auto vram_pooled_ptr = [&](int rep) -> const float* {
+        return d_vram_pooled + static_cast<size_t>(rep % n_vram_slots) * vram_slot_floats;
     };
 
-    auto run_native = [&](const float* pooled_ptr, int pt_idx, int64_t nq, int set_idx) {
+    auto run_native = [&](const float* pooled_ptr, int pt_idx, int64_t nq) {
         int32_t* st = step_ptr(pt_idx);
-        const float* qp = q_ptr(set_idx);
         if (native_use_rows && nq > 1)
-            k::qsa_block_scores_rows(pooled_ptr, d_dead, qp, st, nq, b2, qs, d_scores, scope.cs);
+            k::qsa_block_scores_rows(pooled_ptr, d_dead, d_q, st, nq, b2, qs, d_scores, scope.cs);
         else
-            k::qsa_block_scores(pooled_ptr, d_dead, qp, st, nq, b2, qs, d_scores, scope.cs);
+            k::qsa_block_scores(pooled_ptr, d_dead, d_q, st, nq, b2, qs, d_scores, scope.cs);
         if (with_current)
             k::qsa_block_topk_with_current(d_scores, st, nq, b2, kCap, qs, d_ids, scope.cs);
         else
             k::qsa_block_topk(d_scores, st, nq, b2, kCap, qs, d_ids, scope.cs);
     };
-    auto run_tw = [&](int pt_idx, int64_t nq, int set_idx) {
-        k::twindex_select(lb, d_dead, q_ptr(set_idx), step_ptr(pt_idx), nq, kCap, cfg.cand_m, with_current, qs,
-                          rope_args, sc, d_ids, scope.cs, 0);
+    auto run_tw = [&](int pt_idx, int64_t nq) {
+        k::twindex_select(lb, d_dead, d_q, step_ptr(pt_idx), nq, kCap, cfg.cand_m, with_current, qs, rope_args, sc,
+                          d_ids, scope.cs, 0);
     };
 
     // Short clock warm-up so an idle discrete GPU clocks up before measurements start.
     try {
         const auto warm0 = std::chrono::steady_clock::now();
         while (std::chrono::duration<double>(std::chrono::steady_clock::now() - warm0).count() < 0.08) {
-            run_native(d_vram_pooled, 0, 1, 0);
-            run_tw(0, 1, 0);
+            run_native(d_vram_pooled, 0, 1);
+            run_tw(0, 1);
             if (!strata::gpu::stream_sync(scope.cs)) return out;
         }
     } catch (const std::exception&) {
@@ -691,24 +692,18 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
 
     for (int64_t nq = 1; nq <= kMaxNq; ++nq) {
         double nv1 = 0.0, tw1 = 0.0, nv2 = 0.0, tw2 = 0.0;
-        if (!time_pair([&](int r) { run_native(d_vram_pooled, 0, nq, r); }, [&](int r) { run_tw(0, nq, r); }, nv1,
-                       tw1) ||
-            !time_pair([&](int r) { run_native(d_vram_pooled, 1, nq, r); }, [&](int r) { run_tw(1, nq, r); }, nv2,
-                       tw2))
+        if (!time_pair([&](int r) { run_native(vram_pooled_ptr(r), 0, nq); }, [&](int) { run_tw(0, nq); }, nv1, tw1) ||
+            !time_pair([&](int r) { run_native(vram_pooled_ptr(r), 1, nq); }, [&](int) { run_tw(1, nq); }, nv2, tw2))
             return out;
 
         double nh1 = 0.0, twh1 = 0.0, nh2 = 0.0, twh2 = 0.0;
-        if (!time_pair([&](int r) { run_native(lb.host_pooled, 2, nq, r); }, [&](int r) { run_tw(2, nq, r); }, nh1,
-                       twh1))
+        if (!time_pair([&](int) { run_native(lb.host_pooled, 2, nq); }, [&](int) { run_tw(2, nq); }, nh1, twh1))
             return out;
         if (hb2 == b1) {
-            // Reuse tw1 at b1; only measure native host USM against twindex at hb2=b1.
-            if (!time_pair([&](int r) { run_native(lb.host_pooled, 0, nq, r); }, [&](int r) { run_tw(0, nq, r); }, nh2,
-                           twh2))
+            if (!time_pair([&](int) { run_native(lb.host_pooled, 0, nq); }, [&](int) { run_tw(0, nq); }, nh2, twh2))
                 return out;
         } else {
-            if (!time_pair([&](int r) { run_native(lb.host_pooled, 3, nq, r); }, [&](int r) { run_tw(3, nq, r); }, nh2,
-                           twh2))
+            if (!time_pair([&](int) { run_native(lb.host_pooled, 3, nq); }, [&](int) { run_tw(3, nq); }, nh2, twh2))
                 return out;
         }
 
