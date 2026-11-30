@@ -14,6 +14,7 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/matrix_report.hpp"
+#include "strata/kernels/moe_route.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/rope.hpp"
@@ -1064,6 +1065,16 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
     if (T <= 0) return;
     // the decode's router, each row as one token there
     strata::kernels::router_top10(logits, (int) T, (int) n_expert, 10, ids, weights, stream);
+}
+void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E, int32_t* bounds,
+                     int32_t* rows, float* w, int32_t* cursor, void* stream, int32_t* slot) {
+    strata::kernels::moe_route_lists(idx, wt, T, K, E, bounds, rows, w, cursor, stream, slot);
+}
+void moe_route_dispatch_lists(const float* logits, const float* bias, bool sigmoid, bool norm, float scale, int64_t T,
+                              int64_t E, int64_t K, int32_t* idx, float* wt, int32_t* bounds, int32_t* rows, float* w,
+                              int32_t* cursor, void* stream, int32_t* slot) {
+    strata::kernels::moe_route_dispatch_lists(logits, bias, sigmoid, norm, scale, T, E, K, idx, wt, bounds, rows, w,
+                                              cursor, stream, slot);
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
     blob_dequant_launch<false>(Q(stream), blob, gu16, down16);

@@ -16,6 +16,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qk_norm_rope.hpp"
 #include "strata/kernels/rows_cols.hpp"
+#include "strata/prefill/kernels.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -181,27 +182,7 @@ void hunyuanimage3_copy16(const uint16_t* src16, uint16_t* dst16, int64_t n, voi
 
 void hunyuanimage3_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E, int32_t* bounds,
                                int32_t* rows, float* w, int32_t* cursor, void* stream) {
-    if (T <= 0) return;
-    sycl::queue& q = queue_for(stream);
-    const int64_t n = T * K;
-    using ref = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device>;
-    // the counts (an entry a work-item), their prefix, then each entry into its expert's next place: the order
-    // within an expert is the atomics', which changes no row's product (each row is its own)
-    q.memset(bounds, 0, (size_t) (E + 1) * sizeof(int32_t));
-    q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) { ref(bounds[idx[id[0]] + 1]).fetch_add(1); });
-    q.single_task([=]() {
-        for (int64_t ex = 0; ex < E; ++ex) {
-            bounds[ex + 1] += bounds[ex];
-            cursor[ex] = bounds[ex];
-        }
-    });
-    const auto e = q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
-        const int64_t i = (int64_t) id[0];
-        const int32_t at = ref(cursor[idx[i]]).fetch_add(1);
-        rows[at] = (int32_t) (i / K);
-        w[at] = wt[i];
-    });
-    finish(stream, e, "hunyuanimage3_route_lists");
+    prefill::moe_route_lists(idx, wt, T, K, E, bounds, rows, w, cursor, stream);
 }
 
 void hunyuanimage3_grid_in16(const float* x, int64_t C, int64_t P, uint16_t* out16, void* stream, uint16_t* lo16) {

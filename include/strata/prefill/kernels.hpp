@@ -65,6 +65,15 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
+/// Device-side CSR dispatch lists for top-K routed MoE (`kernels::moe_route_lists`): groups `T * K` assignments into
+/// per-expert spans `[bounds[e], bounds[e + 1])` with token indices `rows`, optional weights `w`, and optional inverse
+/// map `slot`.
+void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E, int32_t* bounds,
+                     int32_t* rows, float* w, int32_t* cursor, void* stream, int32_t* slot = nullptr);
+/// Gate scores -> top-K routing (softmax or sigmoid with optional bias/norm/scale) + per-expert CSR dispatch lists.
+void moe_route_dispatch_lists(const float* logits, const float* bias, bool sigmoid, bool norm, float scale, int64_t T,
+                              int64_t E, int64_t K, int32_t* idx, float* wt, int32_t* bounds, int32_t* rows, float* w,
+                              int32_t* cursor, void* stream, int32_t* slot = nullptr);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
