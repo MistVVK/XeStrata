@@ -38,6 +38,7 @@
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
+#include "strata/core/kv_split_decode.hpp"
 #include "strata/core/moe_window.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
@@ -114,6 +115,9 @@ struct PlainOptions {
     /// default, -1): from 64K up when the RAM holds the experts beside the KV host copy; off (0): every cell in VRAM.
     /// The sliding-window layers keep their own ring; GLM-5.3-Flash's DSA caches stream with --kv-ram, not this.
     int64_t kv_resident = -1;
+    /// --kv-vram N: simultaneous GPU+CPU split KV decode (keep N trailing cells per attention layer in VRAM, compute
+    /// older cells in pinned host RAM on parallel CPU threads and merge via log-sum-exp partial/finalize). 0: off.
+    int64_t kv_vram = 0;
     /// --vision (qwen35, qwen35moe): pictures among the prompt's tokens (plain_generate's GENI): their rows in place
     /// of the token embeddings (set_embeddings) and every cell's M-RoPE position from a table (set_positions)
     bool vision = false;
@@ -716,6 +720,7 @@ public:
     int64_t ram_adapts() const { return complement_ != nullptr ? complement_->ram_adapts() : 0; }
     /// ...of them, copied out of a stage buffer
     int64_t ram_staged() const { return complement_ != nullptr ? complement_->ram_staged() : 0; }
+    /// Conversation-adaptive NVMe<->RAM swaps during --serve idle tool-execution gaps (bit-exact, yields immediately).
     /// The layer split's first blocks after GPU 0's (empty: one GPU).
     std::vector<int64_t> split_points() const;
     /// The attention's shapes the kernels take (heads, head_dim, rotated dims, the K/V cache's cells a page: the layout
@@ -1690,6 +1695,12 @@ private:
     /// sliding-window layers keep their own ring (attn_swa_), never streamed; the MTP layer's attention streams too.
     int64_t kv_resident_cells_ = 0;
     int64_t kv_stream_slots_ = 0;             ///< the ring's pages (0: not streaming)
+    bool kv_split_cpu_ = false;               ///< --kv-vram: simultaneous GPU+CPU split KV decode active
+    bool eager_kv_split_ = false;             ///< current window runs eagerly for per-layer GPU+CPU KV split
+    KvSplitDecode kv_split_;                  ///< shared GPU+CPU split KV decode coordinator
+    bool kv_split_active(int64_t pos, int T) const {
+        return kv_split_cpu_ && kv_stream_slots_ > 0 && kv_resident_cells_ > 0 && (pos + T) > kv_resident_cells_;
+    }
     std::vector<strata::kernels::KvHostPools> kv_host_;   ///< per attention block: the host copy (empty: not streamed)
     int32_t* kv_stream_table_ = nullptr;      ///< the ring table, block % kv_stream_slots_ (the streamed layers)
     std::vector<bool> attn_stream_;           ///< per attention block: streamed

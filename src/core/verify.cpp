@@ -452,6 +452,7 @@ Verifier::~Verifier() {
     if (allowed_device_) strata::gpu::free(allowed_device_);
     if (rp_lambda_d_) strata::gpu::free(rp_lambda_d_);
     if (cs_ && cs_ != ext_stream_) strata::gpu::stream_destroy(cs_);   // set_stream: the stage's stream, shared
+    kv_split_.free_all();
     if (ev_done_) strata::gpu::event_destroy(ev_done_);
     if (ev_commit_) strata::gpu::event_destroy(ev_commit_);
     if (ev_batch_) strata::gpu::event_destroy(ev_batch_);
@@ -835,11 +836,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
-    const int G = (split_ && T >= 2 && !batch_rec_) ? 2 : 1;   // a batch window is one group
+    const bool eager_kv = eager_pool_ != nullptr;
+    const int G = (split_ && T >= 2 && !batch_rec_ && !eager_kv) ? 2 : 1;   // a batch window is one group
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
     // before its fork or after its join.  Not in a split or batch window, nor under the profiler (its stamps are on cs).
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_;
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !eager_kv;
     auto fork = [&](int i) { return strata::gpu::stream_fork(cs, df_side_[i]); };
     auto join = [&](int i) { return strata::gpu::stream_join(cs, df_side_[i]); };
     // see Verifier::commit; not in a pipelined window (always_publish_), which a misprediction rolls back
@@ -864,7 +866,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     // copied in at layer 1 after the GPU's wait for layer 0's flag (upstream a36be1db reads them at layer 0's ring):
     // the reads no longer hold the window's launch back (0.35 ms a window on the RTX 4070).  Not where the host
     // raises no flag for layer 0 before layer 1: the resident graph, a batch window, a stage that starts after layer 0.
-    const bool ple_late = ple_on && !recording_res_ && !batch_rec_ && lb_ == 0;
+    const bool ple_late = ple_on && !recording_res_ && !batch_rec_ && !eager_kv && lb_ == 0;
     if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
@@ -1380,8 +1382,18 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 stamp(l, 12, grp);
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 if (qbr && !join(0)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + (size_t) tb * kStepCount, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                if (eager_kv && st.kv_mode == 2 && st.host.present() && qsa_kv_vram() > 0) {
+                    if (!kv_split_.attend_sparse(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                 step_ + (size_t) tb * kStepCount, h_step_ + (size_t) tb * kStepCount,
+                                                 cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                 attn_ + tb * NH * HD, n, cs, err))
+                        return false;
+                } else {
+                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                          step_ + (size_t) tb * kStepCount, cap_, s,
+                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n,
+                                          cs);
+                }
                 }
                 stamp(l, 13, grp);
                 if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
@@ -1541,9 +1553,20 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         mode.resident = recording_res_;
         mode.device_plan = device_plan_;
         mode.rows_only = dec_batch;
-        mode.fetch_side = fetch_branch_ ? fetch_side_ : nullptr;   // the PCIe share's fetch beside the VRAM hits
+        mode.fetch_side = (fetch_branch_ && !eager_kv) ? fetch_side_ : nullptr;   // the PCIe share's fetch beside the VRAM hits
         mode.had_signs = had_sh_;
         if (prof_on_ && grp == 0) mode.stamp = [&stamp, l, grp](int i) { stamp(l, i, grp); };
+        if (eager_kv && !recording_res_) {
+            if (!strata::gpu::stream_sync(cs)) {
+                err = std::string("verify eager sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            win_.answer(ring, grp, G, tb, n, l, eager_pool_, eager_user_);
+            if (!win_.sync_copies()) {
+                err = std::string("verify eager copy sync: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
         if (!win_.experts(l, ring, grp, G, tb, n, cs, err, mode)) return false;
         if (dec_batch && n > 1) {   // one launch for the window's rows
             try {
@@ -2096,10 +2119,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (rt_replay_ && !route_trace().fill(rt_req_, pos0, T, lb_, le_, ss.k, max_t_, h_rpl_ids_, h_rpl_w_, err))
             return false;
     }
-    const bool res = res_graph_ && all_resident();
-    if (!prepare_twindex_graph(T, pos0, res, err)) return false;
-    captured_last_ = res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty();
-    if (!(res ? capture_res(T, err) : capture(T, err)) || !capture_commit(err)) return false;
+    const bool kv_cpu_split = qsa_kv_vram() > 0 && (pos0 + T) > qsa_kv_vram() &&
+                              ss.qsa_states[ss.qsa_primary()].kv_mode == 2 &&
+                              ss.qsa_states[ss.qsa_primary()].host.present();
+    const bool res = !kv_cpu_split && res_graph_ && all_resident();
+    if (!kv_cpu_split && !prepare_twindex_graph(T, pos0, res, err)) return false;
+    captured_last_ = !kv_cpu_split && (res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty());
+    if (!kv_cpu_split && !(res ? capture_res(T, err) : capture(T, err))) return false;
+    if (!capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -2113,7 +2140,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) (pos0 + t);
     }
     const bool do_ple = ss.ple.ready() && ple_stage();
-    const bool ple_late = do_ple && !res && lb_ == 0;   // read after the launch below (record_window's ple_late)
+    const bool ple_late = do_ple && !res && !kv_cpu_split && lb_ == 0;   // read after the launch below (record_window's ple_late)
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -2130,6 +2157,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     ms_host += ms_since(t0);
+    if (kv_cpu_split) {
+        eager_pool_ = pool;
+        eager_user_ = user;
+        const bool ok_eager = record_window(T, cs_, err);
+        eager_pool_ = nullptr;
+        eager_user_ = nullptr;
+        if (!ok_eager) return false;
+    } else {
     VDBG("staged; launching\n");
     const bool le = strata::gpu::graph_launch(res ? exec_res_[T] : win_.segmented() ? segs_[T][0] : exec_[T], cs_);
     if (!le) { err = std::string("verify: launch: ") + strata::gpu::last_error(); return false; }
@@ -2167,13 +2202,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const bool se = strata::gpu::stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + strata::gpu::last_error(); return false; }
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
     if (rt_dump_) route_trace().write(rt_req_, pos0, T, lb_, le_, ss.k, max_t_, h_route_, h_rw_);
-    if (prof_on_ && G == 1) {       // the window's GPU stage stamps
+    if (prof_on_ && !kv_cpu_split && (groups_[T] <= 1)) {       // the window's GPU stage stamps
         strata::gpu::copy(prof_h_.data(), prof_, prof_h_.size() * 8);
         accumulate_profile(prof_h_.data());
     }

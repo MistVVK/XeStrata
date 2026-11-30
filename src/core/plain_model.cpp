@@ -228,6 +228,7 @@ PlainModel::~PlainModel() {
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
     if (swap_cs_ != nullptr) strata::gpu::stream_sync(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    kv_split_.free_all();
     ernie_.reset();
     loop_.reset();
     strata::gpu::free(tap_dev_);
@@ -2106,10 +2107,17 @@ bool PlainModel::load_qwen(std::string& err) {
             kv_resident_cells_ = 0;   // the whole context fits the ring: fully resident, as without --kv-resident
         }
     }
-    if (kv_stream_slots_ > 0 && first())
-        std::fprintf(stderr, "xestrata plain: KV streaming: the last %lld cells a layer in VRAM, the rest in RAM "
-                             "(~%.2f GiB of host copy)\n", (long long) kv_resident_cells_,
-                     (double) kv_host_bytes() / 1073741824.0);
+    if (kv_stream_slots_ > 0 && first()) {
+        if (kv_split_cpu_)
+            std::fprintf(stderr, "xestrata plain: split GPU+CPU KV decode: the last %lld cells a layer in VRAM, "
+                                 "older cells in RAM on %d CPU threads (~%.2f GiB of host copy)\n",
+                         (long long) kv_resident_cells_, kv_split_cpu_threads(),
+                         (double) kv_host_bytes() / 1073741824.0);
+        else
+            std::fprintf(stderr, "xestrata plain: KV streaming: the last %lld cells a layer in VRAM, the rest in RAM "
+                                 "(~%.2f GiB of host copy)\n", (long long) kv_resident_cells_,
+                         (double) kv_host_bytes() / 1073741824.0);
+    }
     // --kv not given, a MoE model: the same auto pick as the dense one (auto_kv_format), the same order.  The K/V is
     // allocated before the experts' tier (open_experts takes what VRAM is left), so the
     // pick sizes the cache against the free VRAM less a reserve and the tier's estimate: the experts it would hold,
@@ -3822,19 +3830,38 @@ bool PlainModel::kv_resident_fits_vram() const {
 
 bool PlainModel::resolve_kv_resident(std::string& err) {
     kv_resident_cells_ = 0;
+    kv_split_cpu_ = false;
+    int64_t kv_vram = opt_.kv_vram;
+    if (kv_vram <= 0) {
+        if (const char* e = strata::env_get("KV_VRAM")) {
+            const long long v = std::strtoll(e, nullptr, 10);
+            if (v > 0) kv_vram = v;
+        }
+    }
     if (glm_ || opt_.cpu || cpu_tail_ != nullptr || opt_.encoder || opt_.batch_slots > 0) {
-        if (opt_.kv_resident > 0 && first())
-            std::fprintf(stderr, "xestrata plain: --kv-resident is off: %s\n",
+        if ((opt_.kv_resident > 0 || kv_vram > 0) && first())
+            std::fprintf(stderr, "xestrata plain: %s is off: %s\n", kv_vram > 0 ? "--kv-vram" : "--kv-resident",
                          glm_ ? "MLA/DSA caches stream with --kv-ram"
                               : opt_.encoder ? "an encoder reads no decode context"
                               : opt_.batch_slots > 0 ? "--batch" : "the CPU's forward");
         opt_.kv_resident = 0;
+        opt_.kv_vram = 0;
         return true;
     }
     if (opt_.kv_tcq != 0) {   // the trellis-coded pools have no host copy (kv_q8.hpp)
-        if (opt_.kv_resident > 0 && first())
-            std::fprintf(stderr, "xestrata plain: --kv-resident is off: the trellis-coded K/V (tcq4/tcq5) has no host copy\n");
+        if ((opt_.kv_resident > 0 || kv_vram > 0) && first())
+            std::fprintf(stderr, "xestrata plain: %s is off: the trellis-coded K/V (tcq4/tcq5) has no host copy\n",
+                         kv_vram > 0 ? "--kv-vram" : "--kv-resident");
         opt_.kv_resident = 0;
+        opt_.kv_vram = 0;
+        return true;
+    }
+    if (kv_vram > 0) {
+        const int64_t want = std::max<int64_t>(kv_vram, attn_shapes().page_size);
+        opt_.kv_vram = want;
+        opt_.kv_resident = want;
+        kv_resident_cells_ = want;
+        kv_split_cpu_ = true;
         return true;
     }
     int64_t want = opt_.kv_resident;
@@ -5359,8 +5386,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
                                          cs, &rp);
             }
-            k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs,
-                                    window_of(b));
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_, h_step_, opt_.max_cells, qs,
+                                            attn_scratch_, attn_, T, window_of(b), cs, err))
+                    return false;
+            } else {
+                k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T,
+                                        cs, window_of(b));
+            }
         } else if (sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
             const QsaWeights& w = qsa_weights_[(size_t) a];
             const auto& ib = qsa_index_[(size_t) a];
@@ -5404,7 +5437,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::qsa_block_topk_with_current(qsa_scores_, step_, T, blocks, 2052, qs, qsa_ids_, cs);
                 prof_mark(2);
             }
-            k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_, T, cs);
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_sparse(qcur_, kv_pools((size_t) a), qsa_ids_, step_, h_step_, 2052, qs,
+                                             attn_scratch_, attn_, T, cs, err))
+                    return false;
+            } else {
+                k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_,
+                                         T, cs);
+            }
             prof_mark(3);
         } else if (rows) {   // each row over its own slot's cells
             for (int t = 0; t < T; ++t)
@@ -5412,8 +5452,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                         step_ + (size_t) t * k::kStepCount, opt_.max_cells, qs, attn_scratch_,
                                         attn_ + (size_t) t * NH * HD, 1, cs, window_of(b));
         } else {
-            k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs,
-                                    window_of(b));
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_, h_step_, opt_.max_cells, qs,
+                                            attn_scratch_, attn_, T, window_of(b), cs, err))
+                    return false;
+            } else {
+                k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T,
+                                        cs, window_of(b));
+            }
         }
         if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, (int64_t) T * NH, true, cs);
         else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
@@ -5558,6 +5604,22 @@ void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, 
 // The ring's experts into win_.parts() (a segmented window's graph ends first, where the host answers the ring)
 bool PlainModel::moe_experts(int64_t ml, int T, uint32_t ring, std::vector<strata::gpu::Graph*>& segs,
                              strata::gpu::Stream cs, std::string& err) {
+    if (eager_kv_split_) {
+        if (!res_rec_) {
+            if (!strata::gpu::stream_sync(cs)) {
+                err = std::string("plain model: eager MoE sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            win_.answer(ring, 0, 1, 0, T, ml, &PlainModel::pool_fn, this);
+            if (!win_.sync_copies()) {
+                err = std::string("plain model: eager MoE copy sync: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        MoeExpertsMode mode;
+        mode.resident = res_rec_;
+        return win_.experts(ml, ring, 0, 1, 0, T, cs, err, mode);
+    }
     if (win_.segmented() && !res_rec_) {
         strata::gpu::Graph* g = nullptr;
         if (!strata::gpu::end_capture(cs, &g)) {
@@ -6490,8 +6552,9 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     pcie_probe_before();
     const double pool0 = disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run;
     // while the form is timed, the one-row windows take the two in turns (the same tokens either way)
-    const bool timing = step_form_.form() == -1 && T == 1;
-    const bool eager = step_form_.form() == 1 || (timing && step_form_.straight());
+    const bool kv_cpu_split = kv_split_active(pos, T);
+    const bool timing = !kv_cpu_split && step_form_.form() == -1 && T == 1;
+    const bool eager = kv_cpu_split || step_form_.form() == 1 || (timing && step_form_.straight());
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
     // the last row within the budget (or runtime QSA disabled, e.g. multimodal dense policy): keep indexer keys current
     // while attending densely (sexec_ / ssegs_)
@@ -6544,16 +6607,24 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     }
     auto& ex = qsa_short_ ? sexec_ : exec_;
     auto& sg = qsa_short_ ? ssegs_ : segs_;
-    if (!err.empty() || (!res && !record(T, false, err))) {
+    if (!err.empty() || (!eager && !res && !record(T, false, err))) {
         qsa_short_ = false;
         qsa_use_tw_ = false;
         return false;
     }
     if (!eager && !short_qsa && !res) exec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = eager ? run_window(T, false, err)
-                    : res ? launch_res(T, false, rexec_[(size_t) T], moe_trunk_, moe_local_.data(), err)
-                          : launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
+    bool ok = false;
+    if (eager) {
+        eager_kv_split_ = kv_cpu_split;
+        if (kv_cpu_split && !dense_) win_.reset();
+        ok = run_window(T, false, err);
+        eager_kv_split_ = false;
+    } else if (res) {
+        ok = launch_res(T, false, rexec_[(size_t) T], moe_trunk_, moe_local_.data(), err);
+    } else {
+        ok = launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
+    }
     if (ok && !eager && !short_qsa && res) rexec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
     qsa_short_ = false;   // (the batch windows and the MTP layer record the full form)
     qsa_use_tw_ = false;

@@ -513,6 +513,7 @@ struct Options {
     /// read them back after a restart; empty = off.  Checkpoints per conversation (the deepest, the chain's root,
     /// then the most recently used), the folder's budget, and the age after its last use at which a file goes.
     std::string conversation_save;
+    int64_t kv_vram = 0;        ///< --kv-vram N: simultaneous GPU+CPU split KV decode (N trailing VRAM cells)
     int conversation_save_checkpoints = 2;
     int64_t conversation_save_mib = 32768;
     int64_t conversation_save_hours = 48;
@@ -2610,6 +2611,7 @@ int main(int argc, char** argv) {
     shared.adapt_async_int = &o.adapt_async;
     shared.coupled_draft = &o.coupled_draft;
     shared.kv_grow = &o.kv_grow;
+    shared.kv_vram = &o.kv_vram;
     shared.conversation_save = &o.conversation_save;
     shared.dump_logits = &o.dump_logits;
     shared.dump_routing = &o.dump_routing;
@@ -3064,7 +3066,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: --kv-resident must be >= 0\n");
         return 2;
     }
+    if (o.kv_vram <= 0) {
+        if (const char* e = strata::env_get("KV_VRAM")) {
+            const long long v = std::strtoll(e, nullptr, 10);
+            if (v > 0) o.kv_vram = v;
+        }
+    }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    strata::core::qsa_set_kv_vram(o.kv_vram);
+    if (o.kv_vram > 0) {
+        std::fprintf(stderr, "xestrata generate: split GPU+CPU KV decode: %lld trailing cells/layer in VRAM, "
+                             "older cells on %d CPU threads\n", (long long) o.kv_vram,
+                     strata::core::kv_split_cpu_threads());
+    }
     // The windows' rows (window_rows.hpp): --spec past 8 needs the wide windows, which --wide-window off and
     // --pipeline-windows (its windows are captured for every size up to 8) leave out; a lookup lengthens a window up to
     // 8, or with --spec past 8 or --wide-window on up to the wide window's 16.

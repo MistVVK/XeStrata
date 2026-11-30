@@ -13,7 +13,7 @@ namespace strata::kernels::qsa_xe {
     template <>                                                                                                    \
     void shape<HD, GS>(STRATA_QSA_SHAPE_PARAMS) {                                                                  \
         run_shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, nc, split,       \
-                          min_chunk, row_pools);                                                                     \
+                          min_chunk, row_pools, out_m, out_l);                                                       \
     }
 STRATA_QSA_SHAPES_1(STRATA_QSA_DEFINE)
 #undef STRATA_QSA_DEFINE

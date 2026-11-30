@@ -45,6 +45,7 @@ struct QsaAttnPools {
     KvHostPools host;
     int32_t resident = 0;
     bool sparse_host = false;   ///< selected cells outside the ring read the authoritative host copy as dense does
+    bool vram_only = false;     ///< split GPU+CPU decode: skip cells outside the VRAM ring (the CPU computes them)
 };
 
 /// A batch window's queries, each with its own slot's pools (upstream 7a9245b6c): query z reads rows.p[z].
@@ -81,6 +82,19 @@ void qsa_dense_attn_step(const float* q, const QsaAttnPools& pools, const int32_
 void qsa_dense_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* steps, int64_t max_cells,
                           const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                           int64_t window = 0);
+/// Partial online-softmax forms for simultaneous GPU+CPU split KV decode (--kv-vram): write unnormalized
+/// `out_o [n_q, n_head, head_dim]`, `out_m [n_q, n_head]`, `out_l [n_q, n_head]` instead of dividing by `L`.
+void qsa_decode_attn_partial_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                   int64_t cap, const QsaShapes& s, float* scratch, float* out_o, float* out_m,
+                                   float* out_l, int64_t n_q, void* stream);
+void qsa_dense_attn_partial_batch(const float* q, const QsaAttnPools& pools, const int32_t* steps, int64_t max_cells,
+                                  const QsaShapes& s, float* scratch, float* out_o, float* out_m, float* out_l,
+                                  int64_t n_q, void* stream, int64_t window = 0);
+/// Log-sum-exp finalize merging two unnormalized attention partials (GPU VRAM partial + CPU pinned-RAM partial)
+/// into `attn [n_q, n_head, head_dim]`.
+void qsa_attn_partial_finalize(const float* o_a, const float* m_a, const float* l_a, const float* o_b,
+                               const float* m_b, const float* l_b, float* attn, int64_t n_head, int64_t head_dim,
+                               int64_t n_q, void* stream);
 /// Times the fp16 score loop's forms (the cells a step takes) for shape `s` on the stream's GPU, once a GPU and shape,
 /// over a dummy cache of up to 16K of `max_cells` cells, and keeps the fastest for qsa_dense_attn_step / _batch with an
 /// fp16 cache.  Call before a graph that holds them is recorded (it allocates and synchronizes); without it they take

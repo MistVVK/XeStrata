@@ -35,7 +35,7 @@ namespace strata::kernels::qsa_xe {
 #define STRATA_QSA_SHAPE_PARAMS                                                                                   \
     const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,                 \
     const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window, int nc,   \
-    int split, int min_chunk, const QsaAttnPoolsRows& row_pools
+    int split, int min_chunk, const QsaAttnPoolsRows& row_pools, float* out_m, float* out_l
 // run_shape<HD, GS> of the part the pair is in
 template <int HD, int GS>
 void shape(STRATA_QSA_SHAPE_PARAMS);
@@ -320,9 +320,11 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                     if (t < n_here) {
                         const int cell = dense ? lo + c0 + t : ids[c0 + t];
                         if ((dense || p.sparse_host) && p.host.present() && cell < step[kStepNKv] - p.resident) {
-                            // the host copy, identity layout: block cell / page_size, its own KV head's run
-                            r = ((long long) (cell / page_size) * n_kv_real + kv_real) * page_size + (cell % page_size);
-                            host = 1;
+                            if (!p.vram_only) {
+                                // the host copy, identity layout: block cell / page_size, its own KV head's run
+                                r = ((long long) (cell / page_size) * n_kv_real + kv_real) * page_size + (cell % page_size);
+                                host = 1;
+                            }
                         } else {
                             const long long page = (long long) p.page_table[cell / page_size];
                             // a block the KV streaming could not make resident keeps page -1; its cells are masked (score
@@ -640,8 +642,10 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                         if (t < n_here) {
                             const int cell = c0 + t;
                             if (pools.host.present() && cell < max_all - pools.resident) {
-                                r = ((long long) (cell / page_size) * n_kv_heads + kvh) * page_size + (cell % page_size);
-                                host = 1;
+                                if (!pools.vram_only) {
+                                    r = ((long long) (cell / page_size) * n_kv_heads + kvh) * page_size + (cell % page_size);
+                                    host = 1;
+                                }
                             } else {
                                 const long long page = (long long) pools.page_table[cell / page_size];
                                 if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
@@ -813,7 +817,8 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
 template <int HD, int G, bool PREFETCH>
 sycl::event launch_merge(sycl::queue& queue, const float* part_acc_all, const float* part_m_all, const float* part_l_all,
                          int n_slots, float* attn_all, size_t n_head, size_t n_q, long long scratch_stride,
-                         const int32_t* steps_all = nullptr, bool dense = true, int window = 0, int min_chunk = CHUNK) {
+                         const int32_t* steps_all = nullptr, bool dense = true, int window = 0, int min_chunk = CHUNK,
+                         float* out_m_all = nullptr, float* out_l_all = nullptr) {
     return queue.parallel_for(sycl::nd_range<2>({n_q, n_head * HD}, {1, HD}), [=](sycl::nd_item<2> it) {
         const size_t y = it.get_group(0);
         int n_chunks = n_slots;
@@ -874,7 +879,15 @@ sycl::event launch_merge(sycl::queue& queue, const float* part_acc_all, const fl
             L = sycl::fma(part_l[slot * G + hl], w, L);
             acc = sycl::fma(part_acc[((size_t) slot * G + hl) * HD + d], w, acc);
         }
-        attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+        if (out_m_all != nullptr && out_l_all != nullptr) {
+            attn[(size_t) h * HD + d] = acc;
+            if (d == 0) {
+                out_m_all[y * n_head + (size_t) h] = M;
+                out_l_all[y * n_head + (size_t) h] = L;
+            }
+        } else {
+            attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+        }
     });
 }
 
@@ -1118,7 +1131,8 @@ bool percell_pick(sycl::queue& queue, int kv_mode, int64_t cap, const QsaShapes&
 template <int HD, int G>
 void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream,
-               int window, int nc, int split, int min_chunk = CHUNK, const QsaAttnPoolsRows& row_pools = {}) {
+               int window, int nc, int split, int min_chunk = CHUNK, const QsaAttnPoolsRows& row_pools = {},
+               float* out_m = nullptr, float* out_l = nullptr) {
     const int kv_mode = kv_mode_of(pools);
     auto& queue = queue_for(stream);
     const int nkv = (int) s.n_head_kv * split, ps = (int) s.page_size;
@@ -1152,9 +1166,9 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
             const bool prefetch = merge_mode >= 0 ? merge_mode == 1 : merge_prefetch<HD, G>(queue, n_slots, (size_t) s.n_head);
             const auto e = prefetch
                 ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                            stride, steps, true, 0, CHUNK)
+                                            stride, steps, true, 0, CHUNK, out_m, out_l)
                 : launch_merge<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
-                                             stride, steps, true, 0, CHUNK);
+                                             stride, steps, true, 0, CHUNK, out_m, out_l);
             if (!stream) core::Runtime::get().wait(e, "qsa_decode_attn");
             return;
         }
@@ -1179,9 +1193,9 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     auto merge = [&](bool prefetch, size_t rows) {
         return prefetch
             ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, rows,
-                                        stride, steps, ids == nullptr, window, min_chunk)
+                                        stride, steps, ids == nullptr, window, min_chunk, out_m, out_l)
             : launch_merge<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, rows,
-                                         stride, steps, ids == nullptr, window, min_chunk);
+                                         stride, steps, ids == nullptr, window, min_chunk, out_m, out_l);
     };
     static const int merge_mode = strata::env_auto("ATTN_MERGE_PREFETCH");
     const bool prefetch = merge_mode >= 0 ? merge_mode == 1 : merge_prefetch<HD, G>(queue, n_slots, (size_t) s.n_head);

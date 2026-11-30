@@ -98,6 +98,9 @@ struct SharedOptionFields {
     /// --kv-resident N|auto|off (the plain engine): -1 auto, 0 off, >0 the resident cells a layer. generate.cpp keeps
     /// its own parse (N, 0 off; setup decides its auto), so it leaves this null
     int64_t* kv_resident = nullptr;
+    /// --kv-vram N|off: simultaneous GPU+CPU split KV decode (keep N trailing cells per layer in VRAM, attend older
+    /// cells from pinned host RAM on parallel CPU threads and merge via log-sum-exp partial/finalize). 0: off.
+    int64_t* kv_vram = nullptr;
     std::string* conversation_save = nullptr;
     std::string* dump_logits = nullptr;
     std::string* dump_routing = nullptr;
@@ -306,6 +309,21 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
                 return -1;
             }
             *f.kv_resident = n;
+        }
+        return 1;
+    }
+    if (a == "--kv-vram" && f.kv_vram) {
+        const std::string v = next(a.c_str());
+        if (v == "off") {
+            *f.kv_vram = 0;
+        } else {
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || n < 0) {
+                std::fprintf(stderr, "%s: --kv-vram takes N (>= 0) or off, not \"%s\"\n", f.who, v.c_str());
+                return -1;
+            }
+            *f.kv_vram = n;
         }
         return 1;
     }

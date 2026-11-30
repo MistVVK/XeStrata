@@ -27,6 +27,7 @@
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/kv_split_decode.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/moe_window.hpp"
 #include "strata/core/session.hpp"
@@ -558,6 +559,9 @@ private:
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
     bool record_window(int T, strata::gpu::Stream cs, std::string& err);
+    KvSplitDecode kv_split_;
+    PoolMultiFn eager_pool_ = nullptr;
+    void* eager_user_ = nullptr;
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second half's up-stamp
                                                      // at slot 32 = the next layer's slot 0: upstream e5b47dd)
     bool prof_on_ = false;

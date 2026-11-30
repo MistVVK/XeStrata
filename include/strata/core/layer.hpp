@@ -282,6 +282,10 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// Simultaneous GPU+CPU split KV decode (--kv-vram N): keep `cells` trailing cells per QSA layer in a VRAM ring and
+/// compute older selected cells from pinned host RAM on parallel CPU threads via log-sum-exp partial/finalize.
+void qsa_set_kv_vram(int64_t cells);
+int64_t qsa_kv_vram();
 /// Twindex: allocate QSA pooled indexer keys in pinned host USM instead of VRAM (default off).
 /// Set before sizing and initializing the session; ring states keep their 2-row VRAM stub.
 void qsa_set_idx_host(bool enabled);

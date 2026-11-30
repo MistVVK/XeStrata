@@ -2961,6 +2961,7 @@ int plain_main(int argc, char** argv) {
     shared.memory_limit_mib = &conv_memory_limit;
     shared.ram_reserve_mib = &conv_ram_reserve;
     shared.kv_resident = &opt.kv_resident;
+    shared.kv_vram = &opt.kv_vram;
     // --kv-resident's default from the environment (XESTRATA_KV_RESIDENT=auto|off|N); the command line overrides it
     if (const char* v = strata::env_get("KV_RESIDENT")) {
         if (std::strcmp(v, "auto") == 0) opt.kv_resident = -1;

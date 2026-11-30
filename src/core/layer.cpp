@@ -5,6 +5,7 @@
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_elastic.hpp"
+#include "strata/core/kv_split_decode.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/native_dense.hpp"
@@ -437,6 +438,7 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
+int64_t g_kv_vram = 0;
 uint64_t g_kv_host_bytes = 0;
 
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
@@ -550,7 +552,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
-    if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+    if ((g_kv_resident <= 0 && g_kv_vram <= 0) || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = strata::env_get("KV_RING_OFF") != nullptr;
     static const bool main_off = strata::env_get("KV_MAIN_OFF") != nullptr;
@@ -558,6 +560,11 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
+    } else if (g_kv_vram > 0) {
+        // Simultaneous GPU+CPU split KV decode (--kv-vram): keep a static VRAM ring of `g_kv_vram` + window headroom
+        // pages with full indexer and authoritative pinned host copy (st.host).
+        const int64_t r = (std::max(g_kv_vram, s.page_size) + 64 + s.page_size - 1) / s.page_size;
+        if (r < p.pages) { p.mode = 2; p.slots = r; }
     } else {
         const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 1; p.slots = r; }
@@ -578,6 +585,8 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 namespace { bool g_idx_host = false; }
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
+void qsa_set_kv_vram(int64_t cells) { g_kv_vram = cells > 0 ? cells : 0; }
+int64_t qsa_kv_vram() { return g_kv_vram; }
 void qsa_set_idx_host(bool enabled) { g_idx_host = enabled; }
 bool qsa_idx_host() { return g_idx_host; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
@@ -834,6 +843,11 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
+    if (st.kv_mode == 2 && st.host.present() && g_kv_vram > 0) {
+        pools.host = st.host;
+        pools.resident = static_cast<int32_t>(g_kv_vram);
+        pools.sparse_host = true;
+    }
     return pools;
 }
 
@@ -1072,7 +1086,16 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
     if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
-        strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
+        if (st.kv_mode == 2 && st.host.present() && g_kv_vram > 0 && st.host_step != nullptr &&
+            st.host_step[kStepNKv] > g_kv_vram) {
+            thread_local KvSplitDecode tl_split;
+            if (!tl_split.attend_sparse(b.qcur, pools, b.ids, st.step, st.host_step, cap, s, b.attn_scratch, b.attn, 1,
+                                        stream, err))
+                return false;
+        } else {
+            strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn,
+                                                  stream);
+        }
     } else {
     if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,
