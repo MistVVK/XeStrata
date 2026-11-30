@@ -71,10 +71,17 @@ public:
                float* probabilities, void* stream);
     // Final norm output [rows][hidden] to token IDs and scores [rows][16], on stream.
     void top512(const float* h, int rows, int32_t* ids, float* values, void* stream);
-    // The full vocabulary head is owned by the target. projection is at least yskn_scratch_bytes(*weights, 7),
-    // logits is [7][vocab], and top_scratch is [7][kDf2TopBlocks][kDf2TopK][2]. All buffers stay on device.
+    // The full vocabulary head is owned by the target: either a YASAKANI head (`weights != nullptr`, with `projection`
+    // sized by yskn_scratch_bytes(*weights, 7)) or a GGUF / native target head (`raw_rows != nullptr`: BF16, F32, or
+    // a native_mmvq quantized head with `projection` holding 7 rows of q8_1 activations and optional `vocab_dev` map).
+    // `logits` is [7][n_rows], and `top_scratch` is [7][kDf2TopBlocks][kDf2TopK][2]. All buffers stay on device.
     struct FullHead {
         const strata::kernels::YsknDev* weights = nullptr;
+        const void* raw_rows = nullptr;
+        int raw_type = -1;
+        int raw_n_in = 0;
+        int raw_n_rows = 0;
+        const int32_t* vocab_dev = nullptr;
         void* projection = nullptr;
         float* logits = nullptr;
         uint32_t* top_scratch = nullptr;

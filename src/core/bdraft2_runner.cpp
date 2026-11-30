@@ -6,6 +6,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -136,7 +137,12 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
             throw std::runtime_error("bdraft2: XESTRATA_BDRAFT_SHEAD must be auto, off or on");
         const bool want_off = mode == "off" || mode == "0";
         const bool want_on = mode == "on" || mode == "1";
-        const bool head_optional = !want_on && !want_off && model.yskn_draft_head() != nullptr;
+        const auto* yskn_head = model.yskn_draft_head();
+        const auto raw_head = model.draft_head_view();
+        const bool raw_head_ok =
+            raw_head.rows != nullptr && raw_head.n_in == (int64_t) model.spec().n_embd && raw_head.n_rows > 0 &&
+            (raw_head.type == 30 || raw_head.type == 0 || kernels::native_mmvq_supported(raw_head.type));
+        const bool head_optional = !want_on && !want_off && (yskn_head != nullptr || raw_head_ok);
         // Include runner work buffers (KV rings, scratch, full-head staging, allocator margin) and the target's 8-row
         // recurrent state copies in head_keep_free so optional SHEAD only loads when all of them leave keep_free free.
         const uint64_t runner_extra =
@@ -170,54 +176,75 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
             if (!p) throw std::runtime_error("bdraft2: work buffers do not fit");
             allocations_.push_back(p); bytes_ += n * sizeof(T);
         };
-        for (int l = 0; l < 5; ++l) { alloc(keys_[l], SLOTS * KV); alloc(values_[l], SLOTS * KV); }
+        for (int l = 0; l < 5; ++l) { alloc(keys_[l], (size_t) SLOTS * KV); alloc(values_[l], (size_t) SLOTS * KV); }
         alloc(tags_, SLOTS); alloc(positions_, B); alloc(ctx_positions_, B); alloc(anchor_, 1); alloc(epoch_, 1);
         alloc(out_, B - 1);
-        alloc(rope_, B * 128); alloc(ctx_rope_, B * 128); alloc(anchor_embedding_, H); alloc(mask_embedding_, H);
+        alloc(rope_, (size_t) B * 128); alloc(ctx_rope_, (size_t) B * 128); alloc(anchor_embedding_, H); alloc(mask_embedding_, H);
         alloc(probabilities_, B - 1);
-        alloc(context_.fc, B * H); alloc(context_.normalized, B * H); alloc(context_.key, B * KV);
-        alloc(context_.value, B * KV); alloc(context_.quantized, B * H); alloc(context_.scales, B * H / 512);
+        alloc(context_.fc, (size_t) B * H); alloc(context_.normalized, (size_t) B * H); alloc(context_.key, (size_t) B * KV);
+        alloc(context_.value, (size_t) B * KV); alloc(context_.quantized, (size_t) B * H); alloc(context_.scales, (size_t) B * H / 512);
         context_.projection = gpu::alloc_device(weights_.scratch_bytes());
         if (!context_.projection) throw std::runtime_error("bdraft2: projection scratch does not fit");
         allocations_.push_back(context_.projection); bytes_ += weights_.scratch_bytes();
         block_.projection = context_.projection;
         if (mode_ != Bdraft2Weights::HeadMode::On) {
             const auto* target_head = model.yskn_draft_head();
-            if (!target_head) throw std::runtime_error("bdraft2: the target has no yskn output head");
             Bdraft2Weights::FullHead full;
             const uint64_t before = bytes_;
-            full.weights = target_head;
-            const size_t full_scratch = strata::kernels::yskn_scratch_bytes(*target_head, B - 1);
-            full.projection = gpu::alloc_device(full_scratch);
-            if (!full.projection) throw std::runtime_error("bdraft2: full head scratch does not fit");
-            allocations_.push_back(full.projection); bytes_ += full_scratch;
-            alloc(full.logits, (size_t) (B - 1) * model.vocab());
+            int64_t logit_cols = model.vocab();
+            if (target_head != nullptr) {
+                full.weights = target_head;
+                const size_t full_scratch = strata::kernels::yskn_scratch_bytes(*target_head, B - 1);
+                full.projection = gpu::alloc_device(full_scratch);
+                if (!full.projection) throw std::runtime_error("bdraft2: full head scratch does not fit");
+                allocations_.push_back(full.projection); bytes_ += full_scratch;
+            } else {
+                const auto hv = model.draft_head_view();
+                if (hv.rows == nullptr || hv.n_in != H || hv.n_rows <= 0 ||
+                    (hv.type != 30 && hv.type != 0 && !kernels::native_mmvq_supported(hv.type)))
+                    throw std::runtime_error("bdraft2: the target has no compatible output head");
+                if ((hv.n_rows + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096)
+                    throw std::runtime_error("bdraft2: the target head has too many rows for top-k");
+                full.raw_rows = hv.rows;
+                full.raw_type = hv.type;
+                full.raw_n_in = (int) hv.n_in;
+                full.raw_n_rows = (int) hv.n_rows;
+                full.vocab_dev = hv.vocab_dev;
+                logit_cols = hv.n_rows;
+                if (hv.type != 30 && hv.type != 0) {
+                    const size_t q8_bytes = kernels::native_q8_1_rows_bytes(H, B - 1);
+                    full.projection = gpu::alloc_device(q8_bytes);
+                    if (!full.projection) throw std::runtime_error("bdraft2: full head scratch does not fit");
+                    allocations_.push_back(full.projection); bytes_ += q8_bytes;
+                }
+            }
+            alloc(full.logits, (size_t) (B - 1) * (size_t) logit_cols);
             alloc(full.top_scratch, (size_t) (B - 1) * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
             weights_.set_full_head(full);
             full_ = full;
             full_bytes_ = bytes_ - before;
         }
-        alloc(block_.h, B * H); alloc(block_.normalized, B * H); alloc(block_.conv, B * H);
-        alloc(block_.dynamic, B * H / 4); alloc(block_.output, B * H);
-        alloc(block_.q, B * Q); alloc(block_.qnorm, B * Q); alloc(block_.k, B * KV); alloc(block_.knorm, B * KV);
-        alloc(block_.v, B * KV); alloc(block_.attention, B * Q);
-        alloc(block_.gate, B * FF); alloc(block_.up, B * FF); alloc(block_.glu, B * FF); alloc(block_.final, (B - 1) * H);
-        alloc(block_.hp, (B - 1) * RANK); alloc(block_.part, (size_t) kernels::kDf2PartChunks * 8 * 32 * 130);
-        alloc(block_.scores, (B - 1) * 16); alloc(block_.ids, (B - 1) * 16);
+        alloc(block_.h, (size_t) B * H); alloc(block_.normalized, (size_t) B * H); alloc(block_.conv, (size_t) B * H);
+        alloc(block_.dynamic, (size_t) B * H / 4); alloc(block_.output, (size_t) B * H);
+        alloc(block_.q, (size_t) B * Q); alloc(block_.qnorm, (size_t) B * Q); alloc(block_.k, (size_t) B * KV); alloc(block_.knorm, (size_t) B * KV);
+        alloc(block_.v, (size_t) B * KV); alloc(block_.attention, (size_t) B * Q);
+        alloc(block_.gate, (size_t) B * FF); alloc(block_.up, (size_t) B * FF); alloc(block_.glu, (size_t) B * FF); alloc(block_.final, (size_t) (B - 1) * H);
+        alloc(block_.hp, (size_t) (B - 1) * RANK); alloc(block_.part, (size_t) kernels::kDf2PartChunks * 8 * 32 * 130);
+        alloc(block_.scores, (size_t) (B - 1) * 16); alloc(block_.ids, (size_t) (B - 1) * 16);
         auto alloc_h = [&](auto*& p, size_t n) {
             using T = std::remove_pointer_t<std::decay_t<decltype(p)>>;
             if (!gpu::alloc_host(&p, n * sizeof(T))) throw std::runtime_error("bdraft2: host staging allocation failed");
             host_allocs_.push_back(p);
         };
-        alloc_h(h_pos_, B); alloc_h(h_ctx_pos_, B); alloc_h(h_rope_, B * 128); alloc_h(h_ctx_rope_, B * 128);
+        alloc_h(h_pos_, B); alloc_h(h_ctx_pos_, B); alloc_h(h_rope_, (size_t) B * 128); alloc_h(h_ctx_rope_, (size_t) B * 128);
         alloc_h(h_emb_, H); alloc_h(h_anchor_, 1); alloc_h(h_epoch_, 1); alloc_h(h_out_, B - 1);
-        alloc_h(h_prob_, B - 1); alloc_h(h_log_q_, B * H); alloc_h(h_log_scales_, B * H / 512);
+        alloc_h(h_prob_, B - 1); alloc_h(h_log_q_, (size_t) B * H); alloc_h(h_log_scales_, (size_t) B * H / 512);
         history_.init(H, 512, SLOTS, weights_.model().window);
         bool log_on = true;
         if (const char* e = strata::env_get("DF2_RING_LOG"); e && e[0] == '0') log_on = false;
         uint64_t budget = 256ull << 20;
         if (const char* e = strata::env_get("DF2_LOG_MIB"); e && *e)
-            budget = (uint64_t) std::max(0, std::atoi(e)) << 20;
+            budget = (uint64_t) std::max<long>(0, std::strtol(e, nullptr, 10)) << 20;
         history_.configure(log_on, budget);
         if (!model.embed_token(weights_.model().mask_token, h_emb_) ||
             !gpu::copy_async(mask_embedding_, h_emb_, H * sizeof(float), stream_, "bdraft2 mask") ||

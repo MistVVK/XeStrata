@@ -1289,7 +1289,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     std::string se;
                     if (dr.bdraft.finish_head_choice(false, se))
                         std::fprintf(stderr, "xestrata (%s): bdraft2 SHEAD released to keep the VRAM reserve (%lld MiB "
-                                             "free): using the target's .yskn head\n", arch.c_str(), free_mib());
+                                             "free): using the target's output head\n", arch.c_str(), free_mib());
                 }
                 if (free_mib() < (long long) keep_free) {
                     std::fprintf(stderr, "xestrata (%s): DFlash2 released: less VRAM than the reserve is left free "
