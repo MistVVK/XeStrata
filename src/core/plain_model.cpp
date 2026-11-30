@@ -217,27 +217,25 @@ bool yskn_name(const std::string& gguf, std::string& out, int& vorder) {
 }
 
 // the work-items a row's columns are divided among: enough rows x workers to fill the device (its compute units times
-// 256 lanes), a divisor of the 512-groups; XESTRATA_YSKN_WORKERS fixes it.  The load's upload and the VRAM estimate
-// (auto_gpu_layers) ask the same question of the same device.
+// 256 lanes), clamped to 1 .. G (workers split the 512-groups unevenly when G is not divisible); XESTRATA_YSKN_WORKERS
+// fixes it.  The load's upload and the VRAM estimate (auto_gpu_layers) ask the same question of the same device.
 int yskn_workers(int rows, int cols, int64_t lanes) {
     const int G = cols / strata::yskn::kGroup;
     int want = 1;
     if (const char* e = strata::env_get("YSKN_WORKERS"); e != nullptr && std::atoi(e) > 0) want = std::atoi(e);
     else want = (int) std::max<int64_t>(1, (lanes + rows - 1) / rows);
-    int nw = 1;
-    for (int c = 1; c <= G; ++c)
-        if (G % c == 0) {
-            nw = c;
-            if (c >= want) break;
-        }
-    return nw;
+    return std::clamp(want, 1, G);
+}
+
+int64_t yskn_prompt_rows_for(uint64_t total_b) {
+    return total_b > 0 && total_b <= (14ull << 30) ? 512 : kYsknPromptRows;
 }
 
 // the prompt scratch's three buffers (prompt_yskn, yskn_scratch): the FP16 matrix of the largest matrix but the head,
-// the rotated input rows of the widest one, the rotated output rows of the tallest one (kYsknPromptRows rows; the head
+// the rotated input rows of the widest one, the rotated output rows of the tallest one (`prompt_rows` rows; the head
 // takes the decode's product).  From the container's header, so the VRAM estimate (auto_gpu_layers, before the upload)
 // and the load's allocation take the same bytes
-void yskn_prompt_sizes(const strata::yskn::Container& c, size_t& w16, size_t& x16, size_t& yrot) {
+void yskn_prompt_sizes(const strata::yskn::Container& c, int64_t prompt_rows, size_t& w16, size_t& x16, size_t& yrot) {
     size_t wmax = 0, cmax = 0, rmax = 0;
     for (const strata::yskn::TensorDesc& t : c.tensors()) {
         if (t.role == "embedding" || t.name == "lm_head") continue;
@@ -246,8 +244,8 @@ void yskn_prompt_sizes(const strata::yskn::Container& c, size_t& w16, size_t& x1
         rmax = std::max(rmax, (size_t) t.physical_rows);
     }
     w16 = wmax * 2;
-    x16 = (size_t) kYsknPromptRows * cmax * 2;
-    yrot = (size_t) kYsknPromptRows * rmax * 4;
+    x16 = (size_t) prompt_rows * cmax * 2;
+    yrot = (size_t) prompt_rows * rmax * 4;
 }
 
 }  // namespace
@@ -314,27 +312,36 @@ bool PlainModel::upload_yskn(const std::string& name, W& w, std::string& err) {
                         perm[(size_t) (base + (i * vpk + j) * dv + c)] = (int32_t) (base + (j * nk + i) * dv + c);
         }
         const std::vector<uint32_t> words = strata::yskn::device_order(*yskn_, *t);
-        const std::vector<int8_t> si =
-            strata::yskn::sign_stream(t->rot_in.rule, t->rot_in.sign_seed, t->rot_in.sign_offset, (size_t) d.cols);
-        std::vector<int8_t> so;
-        if (t->has_rot_out)
-            so = strata::yskn::sign_stream(t->rot_out.rule, t->rot_out.sign_seed, t->rot_out.sign_offset, (size_t) d.rows);
         auto put = [&](const void* src, size_t bytes) -> void* {
             void* p = strata::gpu::alloc_device(bytes);
             if (p == nullptr) return nullptr;
             allocs_.push_back(p);
             return strata::gpu::copy(p, src, bytes) ? p : nullptr;
         };
+        auto get_signs = [&](const strata::yskn::RotationDesc& rot, int len) -> const int8_t* {
+            const auto key = std::make_tuple(rot.rule, rot.sign_seed, rot.sign_offset, len);
+            if (const auto it = yskn_signs_.find(key); it != yskn_signs_.end()) return it->second;
+            const std::vector<int8_t> s = strata::yskn::sign_stream(rot.rule, rot.sign_seed, rot.sign_offset, (size_t) len);
+            const auto* p = static_cast<const int8_t*>(put(s.data(), s.size()));
+            if (p != nullptr) yskn_signs_.emplace(key, p);
+            return p;
+        };
         d.words = static_cast<const uint32_t*>(put(words.data(), words.size() * 4));
         d.lut8 = static_cast<const uint16_t*>(put(lut8.data(), lut8.size() * 2));
         d.lut16 = static_cast<const uint16_t*>(put(yskn_->lut16(*t), (size_t) strata::yskn::kStates * 4));
         d.tau = static_cast<const float*>(put(tau.data(), tau.size() * 4));
         d.scale16 = static_cast<const uint16_t*>(put(yskn_->scale16(*t), (size_t) d.rows * 2));
-        d.sign_in = static_cast<const int8_t*>(put(si.data(), si.size()));
-        const bool ok_out = so.empty() || (d.sign_out = static_cast<const int8_t*>(put(so.data(), so.size()))) != nullptr;
+        d.sign_in = get_signs(t->rot_in, d.cols);
+        const bool ok_out = !t->has_rot_out || (d.sign_out = get_signs(t->rot_out, d.rows)) != nullptr;
         bool ok_perm = true;
         if (!perm.empty()) {
-            const auto* p = static_cast<const int32_t*>(put(perm.data(), perm.size() * 4));
+            const int32_t* p = nullptr;
+            if (const auto it = yskn_perms_.find(vorder); it != yskn_perms_.end()) {
+                p = it->second;
+            } else {
+                p = static_cast<const int32_t*>(put(perm.data(), perm.size() * 4));
+                if (p != nullptr) yskn_perms_.emplace(vorder, p);
+            }
             ok_perm = p != nullptr;
             (vorder == 3 ? d.perm_in : d.perm_out) = p;
         }
@@ -368,8 +375,11 @@ bool PlainModel::yskn_scratch(std::string& err) {
     for (const auto& d : yskn_devs_) bytes = std::max(bytes, k::yskn_scratch_bytes(*d, opt_.max_t));
     // the prompt's scratch too, taken here (not at the first prompt): the VRAM the load leaves for the K/V pool and
     // the context's guidance (auto_gpu_layers counts the same bytes) must not hold it
+    size_t fb = 0, tb = 0;
+    strata::gpu::mem_info(&fb, &tb);
+    yskn_prompt_rows_ = yskn_prompt_rows_for(tb);
     size_t w16 = 0, x16 = 0, yrot = 0;
-    yskn_prompt_sizes(*yskn_, w16, x16, yrot);
+    yskn_prompt_sizes(*yskn_, yskn_prompt_rows_, w16, x16, yrot);
     auto take = [&](size_t b) -> void* {
         void* p = strata::gpu::alloc_device(b);
         if (p != nullptr) allocs_.push_back(p);
@@ -991,7 +1001,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
             yskn_scratch_b = std::max<uint64_t>(yskn_scratch_b, k::yskn_scratch_bytes(d, opt_.max_t));
         }
         size_t w16 = 0, x16 = 0, yrot = 0;
-        yskn_prompt_sizes(*yskn_, w16, x16, yrot);
+        yskn_prompt_sizes(*yskn_, yskn_prompt_rows_for(t), w16, x16, yrot);
         yskn_scratch_b += w16 + x16 + yrot;
     }
     const int64_t nkv = std::max<int64_t>(1, s.n_head_kv.empty() ? 1 : *std::max_element(s.n_head_kv.begin(), s.n_head_kv.end()));
@@ -4536,9 +4546,29 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const int32_t* pos_q = pos_;
     const int32_t* pos_k = pos_ + (size_t) opt_.max_t * NH;
     bool xq_is_rot = false;
+    const float* yskn_x_cur = nullptr;
+    const int8_t* yskn_si_cur = nullptr;
+    const int32_t* yskn_pi_cur = nullptr;
+    int yskn_cols_cur = 0, yskn_t_cur = 0;
     auto proj = [&](const W& w, const float* x, float* y, int ncols, bool quantize) {
-        if (w.yk != nullptr) {   // a .yskn matrix: from the FP32 rows (its own rotation and int8)
-            k::yskn_proj(*w.yk, x, w.n_in, ncols, y, w.n_out, yskn_scratch_, cs);
+        if (w.yk != nullptr) {   // a .yskn matrix: from the FP32 rows (its own rotation and int8, reused across shared inputs)
+            const k::YsknDev& d = *w.yk;
+            if (ncols <= k::kYsknMaxRows || (ncols <= k::kYsknMmaRows && k::yskn_mma_take(ncols, cs))) {
+                const k::YsknScratch ys = k::yskn_scratch_parts(d, yskn_scratch_);
+                const bool reuse = x == yskn_x_cur && d.sign_in == yskn_si_cur && d.perm_in == yskn_pi_cur &&
+                                   d.cols == yskn_cols_cur && ncols == yskn_t_cur;
+                if (!reuse) k::yskn_act(d, x, w.n_in, ncols, ys.xq, ys.alpha, cs);
+                k::yskn_gemv_auto(d, ys.xq, ys.alpha, ncols, ys.part, cs);
+                k::yskn_finish(d, ys.part, ys.alpha, ncols, y, w.n_out, cs);
+                yskn_x_cur = x == hn_ ? x : nullptr;
+                yskn_si_cur = d.sign_in;
+                yskn_pi_cur = d.perm_in;
+                yskn_cols_cur = d.cols;
+                yskn_t_cur = ncols;
+            } else {
+                yskn_x_cur = nullptr;
+                k::yskn_proj(d, x, w.n_in, ncols, y, w.n_out, yskn_scratch_, cs);
+            }
             return;
         }
         if (w.hdmd_block > 0) {
@@ -4776,6 +4806,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
             proj(b.sh_down, sh_gate_, moe_out_, T, true);
         } else if (!q8) {
+            yskn_x_cur = nullptr;
             k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
             proj(b.sh_gate, hn_, sh_gate_, T, true);   // (each quantizes hn_ again: a file may mix the types)
             proj(b.sh_up, hn_, sh_up_, T, true);

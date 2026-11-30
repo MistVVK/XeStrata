@@ -875,10 +875,12 @@ private:
     /// The scratch the .yskn products share, taken at the load (the VRAM estimate counts the same bytes): the decode's
     /// sized for the largest matrix and max_t rows, the prompt's FP16 matrix and rotated rows (yskn_prompt_sizes)
     bool yskn_scratch(std::string& err);
-    /// The prompt's product of a .yskn matrix: x16 [T] (row stride ldx) rotated, the matrix decoded to FP16 rows and
-    /// multiplied by prefill::Gemm, the rows rotated back into y (row stride ldy, 0: n_out), in parts of
-    /// kYsknPromptRows rows
-    void prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float* y, int64_t T, int64_t ldy);
+    /// The prompt's product of a .yskn matrix: compressed int8/MMA below yskn_dequant_rows_, else x16 [T] rotated, the
+    /// matrix decoded to FP16 rows and multiplied by prefill::Gemm (with dense_half_sums_), and the rows rotated back
+    /// into y (row stride ldy, 0: n_out) in parts of yskn_prompt_rows_ rows; reuse_in skips input rotation when x16
+    /// already holds the same rotated/quantized input from the previous product.
+    void prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float* y, int64_t T, int64_t ldy,
+                     bool reuse_in = false);
     /// The head's tensor: output.weight, or token_embd.weight where the file ties the two (as llama.cpp reads Qwen3.5's
     /// small models, which have no output.weight)
     const char* head_name() const;
@@ -1270,12 +1272,16 @@ private:
     size_t emb_row_ = 0;
     std::unique_ptr<strata::yskn::Container> yskn_;
     std::vector<std::unique_ptr<strata::kernels::YsknDev>> yskn_devs_;
+    std::map<std::tuple<std::string, uint64_t, uint64_t, int>, const int8_t*> yskn_signs_;
+    std::map<int, const int32_t*> yskn_perms_;
     const strata::yskn::TensorDesc* yskn_emb_ = nullptr;
     std::vector<const strata::yskn::TensorDesc*> yskn_emb_extra_;
     std::vector<int8_t> yskn_emb_signs_;
     void* yskn_scratch_ = nullptr;
     uint16_t *yskn_w16_ = nullptr, *yskn_x16_ = nullptr;
     float* yskn_yrot_ = nullptr;
+    int64_t yskn_prompt_rows_ = kYsknPromptRows;
+    int64_t yskn_dequant_rows_ = 64;
     W head_;
     const float* out_norm_ = nullptr;
     std::vector<Block> blocks_;

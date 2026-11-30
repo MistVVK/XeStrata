@@ -303,7 +303,7 @@ bool PlainModel::prompt_warm(std::string& err) {
     // timing nor the int8 library's load, and neither does a model whose chunks never reach the form's rows: the
     // image engine's text readers (TextEncoder's chunks of 512) paid the timing's 1.3 s in their first encode for a
     // form they never take (MOSS-Image, RX 9060 XT, 2026-11-12: the first request's text 5.37 -> 4.03 s)
-    if (ok && opt_.prompt_chunk >= prefill::Gemm::kLlmW8a8Rows) prefill::Gemm::llm_w8a8(cs_, dense_);
+    if (ok && opt_.prompt_chunk >= prefill::Gemm::kLlmW8a8Rows && yskn_ == nullptr) prefill::Gemm::llm_w8a8(cs_, dense_);
     if (ok && dense_) prompt_dense_calibrate();
     if (ok && !dense_ && spec_.n_expert > 0 && prompt_int8()) {   // the experts' products' forms, timed for each type
         const int64_t N = spec_.n_embd, FF = spec_.n_ff_exp;
@@ -393,18 +393,30 @@ bool PlainModel::prompt_warm_products(std::string& err) {
     return true;
 }
 
-void PlainModel::prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float* y, int64_t T, int64_t ldy) {
+void PlainModel::prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float* y, int64_t T, int64_t ldy,
+                             bool reuse_in) {
     const k::YsknDev& d = *w.yk;
-    prefill::Gemm& gm = prompt_gemm().gemm;
     // the scratch taken at the load (yskn_scratch): the FP16 matrix of the largest matrix but the head (178 MB for
-    // Qwen3.8-27B), the rotated rows of the widest / tallest one (1,024 rows of 17,408: 35 MB of FP16, 71 MB of FP32)
+    // Qwen3.8-27B), the rotated rows of the widest / tallest one (yskn_prompt_rows_ rows; the head takes the decode's)
     if (w.yk == head_.yk) throw std::runtime_error("plain prompt: the .yskn head takes the decode's product");
-    k::yskn_dequant_f16(d, yskn_w16_, cs_);
     const int64_t ld = ldy > 0 ? ldy : w.n_out;
-    for (int64_t t0 = 0; t0 < T; t0 += kYsknPromptRows) {
-        const int64_t n = std::min(kYsknPromptRows, T - t0);
-        k::yskn_rotate_in_f16(d, x16 + (size_t) t0 * ldx, ldx, (int) n, yskn_x16_, cs_);
-        gm.native(yskn_x16_, /*F16*/ 1, yskn_w16_, yskn_yrot_, n, d.rows, d.cols);
+    if (T < yskn_dequant_rows_) {
+        if (reuse_in && T <= k::kYsknMmaRows && (T <= k::kYsknMaxRows || k::yskn_mma_take((int) T, cs_))) {
+            const k::YsknScratch ys = k::yskn_scratch_parts(d, yskn_scratch_);
+            k::yskn_gemv_auto(d, ys.xq, ys.alpha, (int) T, ys.part, cs_);
+            k::yskn_finish(d, ys.part, ys.alpha, (int) T, y, ld, cs_);
+            return;
+        }
+        k::yskn_proj_f16(d, x16, ldx, (int) T, y, ld, yskn_scratch_, cs_);
+        return;
+    }
+    prefill::Gemm& gm = prompt_gemm().gemm;
+    k::yskn_dequant_f16(d, yskn_w16_, cs_);
+    for (int64_t t0 = 0; t0 < T; t0 += yskn_prompt_rows_) {
+        const int64_t n = std::min(yskn_prompt_rows_, T - t0);
+        if (!(reuse_in && t0 == 0 && T <= yskn_prompt_rows_))
+            k::yskn_rotate_in_f16(d, x16 + (size_t) t0 * ldx, ldx, (int) n, yskn_x16_, cs_);
+        gm.f16(yskn_x16_, yskn_w16_, yskn_yrot_, n, d.rows, d.cols, 0, dense_half_sums_);
         k::yskn_rotate_out(d, yskn_yrot_, (int) n, y + (size_t) t0 * ld, ld, cs_);
     }
 }
@@ -452,7 +464,7 @@ void PlainModel::prompt_dense_calibrate() {
         ~Unbind() { m->unbind_block(0); }
     } unbind{this};
     const W& w = blocks_.front().sh_gate;   // the dense FFN's gate: the largest of the products a chunk takes
-    if (!dense_int8_ok(w)) return;
+    if (w.yk == nullptr && !dense_int8_ok(w)) return;
     // timed once a GPU and a shape: a model opened again in the same process (MOSS-Image's text encoder, after each
     // image) takes what the first open chose, its timings beside the image engine's other work having moved the choice
     // and the same prompt's states with it (the B70, 2026-10-29: FP16 from 320 rows at the first open, 2816 at the next)
@@ -466,6 +478,86 @@ void PlainModel::prompt_dense_calibrate() {
     };
     static PerDevice<std::shared_ptr<Chosens>> chosen_of;
     Chosens& chosen = *chosen_of.get(Runtime::get().stream(cs_).get_device(), [] { return std::make_shared<Chosens>(); });
+    if (w.yk != nullptr) {
+        const k::YsknDev& d = *w.yk;
+        const int64_t lo = 16, hi = std::min(P.T, yskn_prompt_rows_), mid = std::min<int64_t>(hi, 64);
+        const auto ykey = std::make_tuple(-2 - d.bits, w.n_in, w.n_out, hi);
+        {
+            std::lock_guard<std::mutex> lock(chosen.mu);
+            if (const auto it = chosen.of.find(ykey); it != chosen.of.end()) {
+                yskn_dequant_rows_ = it->second.rows;
+                dense_half_sums_ = it->second.half;
+                return;
+            }
+        }
+        prefill::Gemm& gm = prompt_gemm().gemm;
+        using Clock = std::chrono::steady_clock;
+        auto best1 = [&](const std::function<void()>& run) {
+            const auto t0 = Clock::now();
+            run();
+            if (!strata::gpu::stream_sync(cs_)) return -1.0;
+            return std::chrono::duration<double>(Clock::now() - t0).count();
+        };
+        auto best = [&](const std::function<void()>& run) {
+            double t = 1e30;
+            for (int i = 0; i < 4; ++i) {
+                const double r = best1(run);
+                if (r < 0) return -1.0;
+                if (i > 0) t = std::min(t, r);
+            }
+            return t;
+        };
+        try {
+            if (!strata::gpu::memset_async(P.x16, 0, (size_t) (hi * w.n_in) * 2, cs_) ||
+                !strata::gpu::memset_async(yskn_x16_, 0, (size_t) (hi * d.cols) * 2, cs_))
+                return;
+            k::yskn_dequant_f16(d, yskn_w16_, cs_);
+            double n_gemm = 1e30, h_gemm = 1e30;
+            for (int k = 0; k < 4; ++k) {
+                const double a = best1([&] { gm.f16(yskn_x16_, yskn_w16_, yskn_yrot_, hi, d.rows, d.cols, 0, false); });
+                const double b = best1([&] { gm.f16(yskn_x16_, yskn_w16_, yskn_yrot_, hi, d.rows, d.cols, 0, true); });
+                if (a < 0 || b < 0) return;
+                if (k > 0) {
+                    n_gemm = std::min(n_gemm, a);
+                    h_gemm = std::min(h_gemm, b);
+                }
+            }
+            dense_half_sums_ = h_gemm * 1.2 < n_gemm;
+            auto run_dq = [&](int64_t rows) {
+                k::yskn_dequant_f16(d, yskn_w16_, cs_);
+                k::yskn_rotate_in_f16(d, P.x16, w.n_in, (int) rows, yskn_x16_, cs_);
+                gm.f16(yskn_x16_, yskn_w16_, yskn_yrot_, rows, d.rows, d.cols, 0, dense_half_sums_);
+                k::yskn_rotate_out(d, yskn_yrot_, (int) rows, P.sh_gate, w.n_out, cs_);
+            };
+            const double d_lo = best([&] { run_dq(lo); });
+            const double d_hi = best([&] { run_dq(hi); });
+            const double c_lo = best([&] { k::yskn_proj_f16(d, P.x16, w.n_in, (int) lo, P.sh_gate, w.n_out, yskn_scratch_, cs_); });
+            const double c_mid = mid > lo
+                ? best([&] { k::yskn_proj_f16(d, P.x16, w.n_in, (int) mid, P.sh_gate, w.n_out, yskn_scratch_, cs_); })
+                : c_lo;
+            if (d_lo < 0 || d_hi < 0 || c_lo < 0 || c_mid < 0) return;
+            const double d0 = d_lo - c_lo;
+            const double slope_dq = hi > lo ? (d_hi - d_lo) / (double) (hi - lo) : 0.0;
+            const double slope_c = mid > lo ? (c_mid - c_lo) / (double) (mid - lo) : c_lo / (double) lo;
+            const double d1 = slope_dq - slope_c;
+            if (d0 <= 0.0) yskn_dequant_rows_ = 0;
+            else if (d1 < 0.0) yskn_dequant_rows_ = std::max<int64_t>(16, (lo + (int64_t) std::ceil(d0 / -d1) + 8) / 16 * 16);
+            else yskn_dequant_rows_ = INT64_MAX;
+            std::fprintf(stderr,
+                         "xestrata plain: .yskn prompt products in FP16 (%s sums) from %s rows, compressed below "
+                         "(%.2f / %.2f ms at %lld rows, %.2f ms at %lld)\n",
+                         dense_half_sums_ ? "FP16" : "FP32",
+                         yskn_dequant_rows_ == INT64_MAX ? "no" : std::to_string(yskn_dequant_rows_).c_str(),
+                         1e3 * d_lo, 1e3 * c_lo, (long long) lo, 1e3 * d_hi, (long long) hi);
+            std::lock_guard<std::mutex> lock(chosen.mu);
+            chosen.of[ykey] = {yskn_dequant_rows_, dense_half_sums_};
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "xestrata plain: timing the .yskn prompt products: %s (default kept)\n", e.what());
+            yskn_dequant_rows_ = 64;
+            dense_half_sums_ = false;
+        }
+        return;
+    }
     const auto key = std::make_tuple((int) w.type, w.n_in, w.n_out, P.T);
     // the int8 products of few rows take K in parts where the stream holds their buffer (iq_mmq.cpp's launch)
     prompt_split_reserve();
@@ -1222,15 +1314,22 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     strata::gpu::Stream cs = cs_;
     prefill::Gemm& gm = prompt_gemm().gemm;
     bool x16_rotated = false;
+    const uint16_t* yskn_in_x = nullptr;
+    const int8_t* yskn_in_si = nullptr;
+    const int32_t* yskn_in_pi = nullptr;
+    int yskn_in_cols = 0;
+    int64_t yskn_in_t = 0;
     auto f16 = [&](const float* x, int64_t rows, int64_t cols) {
         kernels::f32_to_f16_bulk(x, P.x16, rows * cols, cs);
         x16_rotated = false;
+        yskn_in_x = nullptr;
     };
     auto prep_x16 = [&](const W& w, const float* primal, int64_t rows) {
         if (w.hdmd_block > 0) {
             if (!x16_rotated) {
                 k::hadamard_rows_f16(P.x16, rows, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
                 x16_rotated = true;
+                yskn_in_x = nullptr;
             }
         } else if (x16_rotated) {
             f16(primal, rows, w.n_in);
@@ -1246,7 +1345,22 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     };
     auto proj = [&](const W& w, float* y, int64_t T, int64_t ldy = 0, bool half_sums = false) {
         if (w.yk != nullptr) {
-            prompt_yskn(w, P.x16, w.n_in, y, T, ldy);
+            const k::YsknDev& d = *w.yk;
+            const bool can_reuse = T < yskn_dequant_rows_
+                                       ? (T <= k::kYsknMmaRows && (T <= k::kYsknMaxRows || k::yskn_mma_take((int) T, cs)))
+                                       : (T <= yskn_prompt_rows_);
+            const bool reuse = can_reuse && yskn_in_x == P.x16 && yskn_in_si == d.sign_in && yskn_in_pi == d.perm_in &&
+                               yskn_in_cols == d.cols && yskn_in_t == T;
+            prompt_yskn(w, P.x16, w.n_in, y, T, ldy, reuse);
+            if (can_reuse) {
+                yskn_in_x = P.x16;
+                yskn_in_si = d.sign_in;
+                yskn_in_pi = d.perm_in;
+                yskn_in_cols = d.cols;
+                yskn_in_t = T;
+            } else {
+                yskn_in_x = nullptr;
+            }
             return;
         }
         gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
@@ -1488,6 +1602,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         }
                     }
                     if (b.ssm_out.yk != nullptr) {
+                        yskn_in_x = nullptr;
                         prompt_yskn(b.ssm_out, ssm_in, b.ssm_out.n_in, P.mix, T, 0);
                     } else if (half_rows) {
                         gm.native_half(ssm_in, b.ssm_out.type, b.ssm_out.data, reinterpret_cast<uint16_t*>(P.mix), T,
@@ -1679,6 +1794,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     } else {   // into FP16 (x16 is free again) for Gemm::native
                         prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
                         x16_rotated = false;
+                        yskn_in_x = nullptr;
                         if (b.sh_down.hdmd_block > 0) {
                             k::hadamard_rows_f16(P.x16, T, FS, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
                             x16_rotated = true;
@@ -1727,6 +1843,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 miss_n += rst.miss_n;
                 if (has_shared_) {   // shared = down(silu(gate) * up): the SwiGLU into FP16 (x16 is free again)
                     prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
+                    yskn_in_x = nullptr;
                     proj(b.sh_down, P.shared, T);
                 }
                 k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K, (int) T,
