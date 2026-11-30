@@ -62,22 +62,23 @@ struct NativeFmt {
     bool r1q2 = false;
     size_t sc_off = 0;
     float p2[3][4] = {};
-    /// Gate/up activation: expert_act.hpp's kActSwiglu (0) or kActSitu (1).
+    /// Gate/up activation: expert_act.hpp's kActSwiglu (0), kActSitu (1), or kActRelu2 (2).
     int act = 0;
+    bool has_gate = true;               ///< false for 2-projection experts (up + down only; up_off == 0)
     float situ_beta = 4.0f;
     float situ_linear_beta = 25.0f;
 };
 
 /// Whether the layer's gate and up rows are of different types (a NativeFmt filled by native_fmt; one built another
 /// way leaves up_type at -1: the gate's).
-inline bool native_mixed_gu(const NativeFmt& f) { return f.up_type >= 0 && f.up_type != f.gu_type; }
+inline bool native_mixed_gu(const NativeFmt& f) { return f.has_gate && f.up_type >= 0 && f.up_type != f.gu_type; }
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.  `up_type` (-1: the gate's)
 /// is the up rows' when they differ, which must quantize the activation the same way.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
-                int up_type = -1);
+                int up_type = -1, bool has_gate = true);
 
 /// Build a bih3 R1Q2 format from types 182..194 and the gate, up and down scale tables.
 bool native_r1q2_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, const float (&p2)[3][4],

@@ -631,7 +631,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                                                    (int64_t) dst_.size(), d_q8_, d_scratch_, out, s);
             } else {
                 auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff,
-                                                               fmt.up_type);
+                                                               fmt.up_type, fmt.has_gate);
                 L.act = fmt.act;
                 L.situ_beta = fmt.situ_beta;
                 L.situ_linear_beta = fmt.situ_linear_beta;

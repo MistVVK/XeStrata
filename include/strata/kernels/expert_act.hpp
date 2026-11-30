@@ -16,7 +16,12 @@
 
 namespace strata::kernels {
 
-enum ExpertAct : int { kActSwiglu = 0, kActSitu = 1 };
+enum ExpertAct : int { kActSwiglu = 0, kActSitu = 1, kActRelu2 = 2 };
+
+inline float relu2(float u) {
+    const float v = u > 0.0f ? u : 0.0f;
+    return v * v;
+}
 
 inline float situ(float g, float u, float beta, float linear_beta) {
 #if defined(SYCL_LANGUAGE_VERSION)

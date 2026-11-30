@@ -91,7 +91,8 @@ bool MoeWindow::resident_graph_on() {
 
 bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (shape.n_embd <= 0 || shape.n_embd % 256 || shape.n_expert <= 0 || shape.k < 1 || shape.k > 64 ||
+    const int64_t embd_align = lay.native ? 32 : 256;
+    if (shape.n_embd <= 0 || shape.n_embd % embd_align || shape.n_expert <= 0 || shape.k < 1 || shape.k > 64 ||
         shape.max_t < 1 || shape.max_t > strata::kernels::kVerifyMaxT) {   // (the CPU's jobs take it in parts)
         err = "moe window: the shape is out of range";
         return false;
@@ -736,7 +737,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                 bih3_r1q2_grouped(L, gp, gs, gn, p_dst, p_tok, grid_groups, cap, nat_xq(tb), bih3_scratch_, hit_out, cs);
                 return;
             }
-            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type);
+            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, f.has_gate);
             L.act = f.act;
             L.situ_beta = f.situ_beta;
             L.situ_linear_beta = f.situ_linear_beta;

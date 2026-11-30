@@ -134,7 +134,8 @@ bool measure_gpu_expert_ms(const strata::core::ExpertDispatch& d, int64_t layer,
     const auto& lay = sk::cpu::expert_layout();
     const auto& f = lay.fmt[(size_t) layer];
     const bool mixed = lay.mixed();
-    const sk::NativeExpertLayout L = sk::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type);
+    sk::NativeExpertLayout L = sk::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, f.has_gate);
+    L.act = f.act;
     constexpr int kRing = 16, kCap = 8;
     const int64_t bytes = (int64_t) sk::cpu::expert_layout().blob_bytes(layer);
     const size_t scratch = mixed ? sk::bih3_r1q2_grouped_scratch_bytes(kCap, f.n_embd, f.n_ff)

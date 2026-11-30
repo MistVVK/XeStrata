@@ -169,8 +169,9 @@ struct NativeExpertLayout {
     // quantizing it (hadamard_rows).  had_block 0 = none; d_signs is a DEVICE vector of n_ff signs or nullptr.
     int had_block = 0;
     const float* d_signs = nullptr;
-    /// Gate/up activation: expert_act.hpp's kActSwiglu (0) or kActSitu (1, with situ_beta and situ_linear_beta).
+    /// Gate/up activation: expert_act.hpp's kActSwiglu (0), kActSitu (1, with situ_beta and situ_linear_beta), or kActRelu2 (2).
     int act = 0;
+    bool has_gate = true;               // false for 2-projection experts (up + down only; up_off == 0)
     float situ_beta = 4.0f;
     float situ_linear_beta = 25.0f;
 };
@@ -178,7 +179,8 @@ struct NativeExpertLayout {
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).
 /// `up_type` (-1: the gate's): the up rows' type where it differs.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1) noexcept;
-NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1);
+NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1,
+                                        bool has_gate = true);
 
 /// Time the latent A gate/up's LPR / entries-a-pass candidates for this layout and keep the faster per device
 /// (the current GU_LPR / kEntriesPass are candidates).  Call at the window's init; XESTRATA_LATENT_A_LPR /

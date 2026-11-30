@@ -342,7 +342,7 @@ bool canon_layer(const NativeFmt& f) {
     const auto gu_ok = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 42; };
     const auto fits = [](int64_t n, int group, size_t cap) { return (size_t) n + qs_offset(n, group) <= cap; };
     const int up = f.up_type < 0 ? f.gu_type : f.up_type;
-    return on && gu_ok(f.gu_type) && gu_ok(up) && (f.gu_type == 42) == (up == 42) && (f.d_type == 20 || f.d_type == 42) &&
+    return on && f.has_gate && f.act == 0 && gu_ok(f.gu_type) && gu_ok(up) && (f.gu_type == 42) == (up == 42) && (f.d_type == 20 || f.d_type == 42) &&
            f.n_embd % (int64_t{2} * QK_K) == 0 && f.n_ff % 128 == 0 && fits(f.n_embd, QK_K, kNativeActBytes) &&
            fits(f.n_ff, 32, kNativeHBytes);
 }

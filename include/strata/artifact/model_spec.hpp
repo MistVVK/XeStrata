@@ -41,8 +41,12 @@
 namespace strata {
 
 enum class ModelArch {
-    Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55
+    Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55,
+    NemotronH
 };
+
+/// Per-layer block role for single-mixer hybrid architectures (e.g. nemotron_h / nemotron_h_moe).
+enum class BlockKind : uint8_t { Attention = 0, Gdn = 1, Mamba2 = 2, Moe = 3 };
 
 /// llama.cpp's `llama_expert_gating_func_type`
 enum class ExpertGating : uint32_t { None = 0, Softmax = 1, Sigmoid = 2 };
@@ -182,13 +186,34 @@ struct ModelSpec {
     bool ernie_has_multimax_kv = false;       ///< true when ranges/ts came from KV metadata (ernie5_5)
     bool ernie_maya_layout = false;           ///< true for `ernie55` Maya-GGUF (HF tensor names + raw FP8 I8)
 
+    // Single-mixer hybrid architectures (nemotron_h / nemotron_h_moe): each layer holds one mixer (Mamba-2, NoPE
+    // Attention, or 2-projection ReLU^2 MoE), derived from per-layer GGUF metadata rather than a hardcoded pattern.
+    bool single_mixer = false;
+    std::vector<BlockKind> block_kind;    ///< n_layer entries when single_mixer is true
+    bool no_rope = false;                 ///< true when attention layers omit RoPE (NoPE)
+    bool moe_has_gate = true;             ///< false for 2-projection experts (up + down only, no gate tensor)
+    int moe_act = 0;                      ///< expert_act.hpp: 0 SwiGLU, 1 SiTU, 2 ReLU^2
+    std::vector<int64_t> moe_map;         ///< n_layer entries: 0-based MoE index or -1 (empty: contiguous from n_dense_lead)
+    int64_t n_moe_count = 0;              ///< count of MoE layers when moe_map is populated
+
     /// True when trunk layer `l` routes experts (the MTP layers are not counted here).
-    bool layer_routes(int64_t l) const { return n_expert > 0 && l >= n_dense_lead && l < n_layer; }
+    bool layer_routes(int64_t l) const {
+        if (n_expert <= 0 || l < 0 || l >= n_layer) return false;
+        if (!moe_map.empty()) return l < (int64_t) moe_map.size() && moe_map[(size_t) l] >= 0;
+        return l >= n_dense_lead;
+    }
     /// Trunk layers that route experts.
-    int64_t n_moe_layers() const { return n_expert > 0 && n_layer > n_dense_lead ? n_layer - n_dense_lead : 0; }
+    int64_t n_moe_layers() const {
+        if (n_expert <= 0) return 0;
+        if (!moe_map.empty()) return n_moe_count;
+        return n_layer > n_dense_lead ? n_layer - n_dense_lead : 0;
+    }
     /// The 0-based index of trunk layer `l` among the layers that route, -1 when it does not route.  An expert's
     /// number in the cache is `moe_index(l) * n_expert + e`, which is `l * n_expert + e` when every layer routes.
-    int64_t moe_index(int64_t l) const { return layer_routes(l) ? l - n_dense_lead : -1; }
+    int64_t moe_index(int64_t l) const {
+        if (!layer_routes(l)) return -1;
+        return !moe_map.empty() ? moe_map[(size_t) l] : (l - n_dense_lead);
+    }
 
     /// Builds the model-agnostic physical-layer -> visit schedule purely from run-time metadata (`n_layer`,
     /// `loop_start`, `loop_end`, `loop_count`, `swa`, `recurrent`).
@@ -225,7 +250,10 @@ struct ModelSpec {
             pfull.resize((size_t) n_layer, 0);
             for (int64_t i = 0; i < n_layer; ++i) {
                 lphys.push_back((int32_t) i);
-                pfull[(size_t) i] = (!layer_swa(i) && (i >= (int64_t) recurrent.size() || !recurrent[(size_t) i])) ? 1 : 0;
+                if (single_mixer && i < (int64_t) block_kind.size())
+                    pfull[(size_t) i] = block_kind[(size_t) i] == BlockKind::Attention ? 1 : 0;
+                else
+                    pfull[(size_t) i] = (!layer_swa(i) && (i >= (int64_t) recurrent.size() || !recurrent[(size_t) i])) ? 1 : 0;
             }
         }
         return out.build(n_phys, lphys, pfull, err);
@@ -408,9 +436,10 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "inkling2_loop" || A == "inkling2") s.arch = ModelArch::Inkling2Loop;
     else if (A == "gigachat4") s.arch = ModelArch::GigaChat4;
     else if (A == "ernie55" || A == "ernie5_5") s.arch = ModelArch::Ernie55;
+    else if (A == "nemotron_h_moe" || A == "nemotron_h") s.arch = ModelArch::NemotronH;
     else {
         err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen35, qwen3moe, glm5-next, plamo3, "
-              "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4, ernie55, ernie5_5)";
+              "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4, ernie55, ernie5_5, nemotron_h_moe, nemotron_h)";
         return false;
     }
 
@@ -646,6 +675,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
         // glm5-next.cpp: a layer without K/V heads is a KDA layer
         for (int64_t i = 0; i < s.n_layer; ++i) s.recurrent[(size_t) i] = s.n_head_kv[(size_t) i] == 0;
         break;
+    case ModelArch::NemotronH:
     case ModelArch::Qwen3Moe:
     case ModelArch::Plamo3:
     case ModelArch::Qwen3:
@@ -699,9 +729,10 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     s.n_dense_lead = spec_int(g, A, "leading_dense_block_count");
     s.n_ff = spec_int(g, A, "feed_forward_length");
     s.gating = (ExpertGating) spec_int(g, A, "expert_gating_func");
-    if (s.gating == ExpertGating::None)   // llama.cpp's defaults: GLM-5.3-Flash, inkling2, GigaChat 4, ERNIE 5.5 sigmoid
+    if (s.gating == ExpertGating::None)   // llama.cpp's defaults: GLM-5.3-Flash, inkling2, GigaChat 4, ERNIE 5.5, Nemotron-H sigmoid
         s.gating = (s.arch == ModelArch::Glm5Next || s.arch == ModelArch::Inkling2Loop ||
-                    s.arch == ModelArch::GigaChat4 || s.arch == ModelArch::Ernie55)
+                    s.arch == ModelArch::GigaChat4 || s.arch == ModelArch::Ernie55 ||
+                    s.arch == ModelArch::NemotronH)
                        ? ExpertGating::Sigmoid : ExpertGating::Softmax;
     if (s.gating != ExpertGating::Softmax && s.gating != ExpertGating::Sigmoid) {
         err = A + ".expert_gating_func " + std::to_string((uint32_t) s.gating) + " is not supported";
@@ -832,6 +863,55 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
         if (s.hc != 4 || s.kv_lora_rank <= 0 || s.q_lora_rank <= 0 || s.ernie_head_dim_hca <= 0 ||
             s.ernie_latent_moe <= 0 || s.ernie_o_groups <= 0 || s.ernie_o_lora_rank <= 0) {
             err = A + ": invalid ERNIE 5.5 dimensions";
+            return false;
+        }
+    } else if (s.arch == ModelArch::NemotronH) {
+        s.single_mixer = true;
+        s.no_rope = true;
+        s.moe_has_gate = false;
+        s.moe_act = 2;   // kernels::kActRelu2
+        if (s.expert_weights_scale <= 0.0) s.expert_weights_scale = 1.0;
+        std::vector<double> ff_arr;
+        const bool has_ff_arr = spec_per_layer(g, A, "feed_forward_length", n_all, ff_arr);
+        s.block_kind.resize((size_t) s.n_layer, BlockKind::Mamba2);
+        s.moe_map.assign((size_t) s.n_layer, -1);
+        int64_t n_mamba = 0, n_attn = 0, n_moe = 0, first_moe = -1;
+        for (int64_t i = 0; i < s.n_layer; ++i) {
+            const bool is_attn = i < (int64_t) s.n_head_kv.size() && s.n_head_kv[(size_t) i] > 0;
+            const std::string bp = "blk." + std::to_string(i) + ".";
+            const bool is_moe = !is_attn &&
+                ((has_ff_arr && ff_arr[(size_t) i] > 0.0) ||
+                 (!has_ff_arr && (g.find(bp + "ffn_up_exps.weight") != nullptr ||
+                                  g.find(bp + "ffn_gate_inp.weight") != nullptr)));
+            if (is_attn) {
+                s.block_kind[(size_t) i] = BlockKind::Attention;
+                s.recurrent[(size_t) i] = false;
+                ++n_attn;
+            } else if (is_moe) {
+                s.block_kind[(size_t) i] = BlockKind::Moe;
+                s.recurrent[(size_t) i] = false;
+                s.moe_map[(size_t) i] = n_moe++;
+                if (first_moe < 0) first_moe = i;
+            } else {
+                s.block_kind[(size_t) i] = BlockKind::Mamba2;
+                s.recurrent[(size_t) i] = true;
+                ++n_mamba;
+            }
+        }
+        s.n_moe_count = n_moe;
+        if (first_moe >= 0) {
+            s.expert_gate_bias = g.find("blk." + std::to_string(first_moe) + ".exp_probs_b.bias") != nullptr;
+            if (g.find("blk." + std::to_string(first_moe) + ".ffn_gate_exps.weight") != nullptr)
+                s.moe_has_gate = true;
+        }
+        if (n_mamba > 0 &&
+            (s.ssm_d_inner <= 0 || s.ssm_d_state <= 0 || s.ssm_dt_rank <= 0 || s.ssm_n_group <= 0 ||
+             s.ssm_d_conv < 2 || s.ssm_d_inner % s.ssm_dt_rank != 0 || s.ssm_dt_rank % s.ssm_n_group != 0)) {
+            err = A + ": invalid Mamba-2 dimensions (ssm.inner_size, state_size, time_step_rank, group_count, conv_kernel)";
+            return false;
+        }
+        if (n_attn == 0 && n_mamba == 0 && n_moe == 0) {
+            err = A + ": no valid layers derived from metadata";
             return false;
         }
     }

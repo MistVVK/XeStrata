@@ -240,7 +240,7 @@ void glm5_router_sigmoid(const float* logits, const float* bias, int n_tokens, i
                 float bv = -INFINITY;
                 int bi = n_expert;
                 for (int e = lane; e < n_expert; e += WARP) {
-                    const float v = sigmoid(l[e]) + bias[e];
+                    const float v = sigmoid(l[e]) + (bias ? bias[e] : 0.0f);
                     if ((v < pv || (v == pv && e > pi)) && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
                 }
                 for (int off = WARP / 2; off > 0; off >>= 1) {

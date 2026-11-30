@@ -714,15 +714,17 @@ int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
     if (!role_ptr_.empty()) {
         uint64_t at = 0;
+        int ns = 0;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
             const uint64_t per = role_bytes_[i];
+            if (per == 0 || role_ptr_[i] == nullptr) continue;
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * role_stride_[i]);
             const size_t f = (size_t) role_file_[i];
-            out[r] = {p, per, f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (p - maps_[f].base), at};
+            out[ns++] = {p, per, f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (p - maps_[f].base), at};
             at += per;
         }
-        return 3;
+        return ns;
     }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return 0;
@@ -1478,6 +1480,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
         const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, down_bytes};
         const uint64_t stride[3] = {fused_gu ? fm.down_off : per[0], fused_gu ? fm.down_off : per[1], per[2]};
         for (int r = 0; r < 3; ++r) {
+            if (!fm.has_gate && r == 0) continue;
             const size_t i = (size_t) (3 * l + r);
             const std::string path = lay.gguf_file.size() > i && !lay.gguf_file[i].empty() ? dir + lay.gguf_file[i]
                                                                                             : gguf_;
@@ -1552,6 +1555,7 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
             const uint64_t per = role_bytes_[i];
+            if (per == 0 || role_ptr_[i] == nullptr) continue;
             const uint8_t* src = role_ptr_[i] + (size_t) ((uint64_t) expert * role_stride_[i]);
 #if !defined(_WIN32)
             // read, not copied from the mapping: a slice of megabytes in one request instead of a fault a page (the
@@ -1807,7 +1811,7 @@ bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p
     if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) return false;
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
-        p[r] = role_ptr_[i] + (size_t) ((uint64_t) expert * role_stride_[i]);
+        p[r] = role_ptr_[i] != nullptr ? role_ptr_[i] + (size_t) ((uint64_t) expert * role_stride_[i]) : nullptr;
     }
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
@@ -1847,7 +1851,8 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         }
         for (int r = 0; r < 3; ++r) {
             const size_t k = (size_t) (3 * l + r);
-            strata::platform::advise_willneed(role_ptr_[k] + (size_t) ((uint64_t) e * role_stride_[k]), role_bytes_[k]);
+            if (role_ptr_[k] != nullptr && role_bytes_[k] > 0)
+                strata::platform::advise_willneed(role_ptr_[k] + (size_t) ((uint64_t) e * role_stride_[k]), role_bytes_[k]);
         }
     }
     return true;
@@ -2024,6 +2029,7 @@ bool FileExpertSource::begin_startup_unbuffered(std::string& why) {
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) r;
             const uint64_t per = role_bytes_[i];
+            if (per == 0 || role_ptr_[i] == nullptr) continue;
             std::memcpy(ref.data() + at, role_ptr_[i], (size_t) per);
             at += per;
         }
@@ -2202,6 +2208,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * f.layer + r);
             const uint64_t per = role_bytes_[i];
+            if (per == 0 || role_ptr_[i] == nullptr) continue;
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * role_stride_[i];
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
@@ -2330,6 +2337,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * f.layer + r);
             const uint64_t per = role_bytes_[i];
+            if (per == 0 || role_ptr_[i] == nullptr) continue;
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * role_stride_[i];
             const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
@@ -2470,9 +2478,10 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
     uint64_t at = 0;
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
+        const uint64_t per = role_bytes_[i];
+        if (per == 0 || role_ptr_[i] == nullptr) continue;
         const size_t fi = (size_t) role_file_[i];
         if (fi >= paths_.size()) return;
-        const uint64_t per = role_bytes_[i];
         const uint64_t off = (uint64_t) (role_ptr_[i] - maps_[fi].base) + (uint64_t) expert * role_stride_[i];
         if (tmp.size() < (size_t) per) { tmp.resize((size_t) per); tmp2.resize((size_t) per); }
         std::memset(tmp.data(), 0, (size_t) per);
@@ -2642,7 +2651,8 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
         if (role_ptr_.empty()) continue;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
-            strata::platform::advise_willneed(role_ptr_[i] + (size_t) ((uint64_t) e * role_stride_[i]), role_bytes_[i]);
+            if (role_ptr_[i] != nullptr && role_bytes_[i] > 0)
+                strata::platform::advise_willneed(role_ptr_[i] + (size_t) ((uint64_t) e * role_stride_[i]), role_bytes_[i]);
         }
     }
 }
@@ -5363,9 +5373,11 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
     if (!from_gguf) { inputs_.push_back({"pack experts.bin", pack_experts}); return; }
     // the same resolution open_gguf / load_experts_gguf use: every (layer, role) tensor and the file it is read from
     for (int64_t l = 0; l < lay.n_layers; ++l)
-        for (int r = 0; r < 3; ++r)
+        for (int r = 0; r < 3; ++r) {
+            if (r == 0 && l < (int64_t) lay.fmt.size() && !lay.fmt[(size_t) l].has_gate) continue;
             inputs_.push_back({"expert blk." + std::to_string(lay.block_of(l)) + ".ffn_" + roles[r],
                                expert_gguf_file(gguf, lay, l, r)});
+        }
 }
 
 bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>& moe_blocks, int64_t n_expert,
@@ -5416,6 +5428,7 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
             const strata::TensorInfo* t[3] = {};
             size_t shard[3] = {};
             bool fused_gu = false;
+            bool has_gate = true;
             t[0] = model.find(bp + "ffn_gate_exps.weight", &shard[0]);
             t[1] = model.find(bp + "ffn_up_exps.weight", &shard[1]);
             t[2] = model.find(bp + "ffn_down_exps.weight", &shard[2]);
@@ -5426,6 +5439,8 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                     t[1] = t[0];
                     shard[1] = shard[0];
                 }
+            } else if (t[0] == nullptr && t[1] != nullptr) {
+                has_gate = false;
             }
             if (fused_gu) {
                 if (t[0]->shape.size() != 3 || t[0]->shape[0] != (uint64_t) n_embd ||
@@ -5441,7 +5456,7 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                     return false;
                 }
             } else {
-                for (int r = 0; r < 3; ++r) {
+                for (int r = has_gate ? 0 : 1; r < 3; ++r) {
                     const std::string name = bp + "ffn_" + roles[r] + "_exps.weight";
                     const uint64_t cols = (uint64_t) (r < 2 ? n_embd : n_ff), rows = (uint64_t) (r < 2 ? n_ff : n_embd);
                     if (t[r] == nullptr || t[r]->shape.size() != 3 || t[r]->shape[0] != cols || t[r]->shape[1] != rows ||
@@ -5458,7 +5473,8 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
             }
             // gate and up may differ in type (native_mixed_gu), as long as they read the same activation
             NativeFmt& f = L.fmt[(size_t) l];
-            if (!native_fmt((int) t[0]->type, (int) t[2]->type, n_embd, n_ff, f, err, (int) t[1]->type)) {
+            const int gu_type = (int) (has_gate ? t[0]->type : t[1]->type);
+            if (!native_fmt(gu_type, (int) t[2]->type, n_embd, n_ff, f, err, (int) t[1]->type, has_gate)) {
                 std::string where = "experts from the GGUF: block ";
                 where += std::to_string(moe_blocks[(size_t) l]);
                 where += ": ";
@@ -5469,6 +5485,7 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
             const uint64_t per[3] = {f.up_off, f.up_row * (uint64_t) n_ff, down_bytes};
             L.gguf_fused_gu[(size_t) l] = fused_gu ? 1 : 0;
             for (int r = 0; r < 3; ++r) {
+                if (!has_gate && r == 0) continue;
                 const uint64_t want_total = (fused_gu && r < 2 ? 2 * per[r] : per[r]) * (uint64_t) n_expert;
                 if (strata::tensor_payload_bytes(*t[r]) != want_total) {
                     err = "experts from the GGUF: block " + std::to_string(moe_blocks[(size_t) l]) + "'s " + roles[r] +
@@ -5487,7 +5504,7 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
                 if (fused_gu) {
                     if (read_scales(bp + "ffn_gate_up_exps.scale", sg)) su = sg;
                 } else {
-                    (void) read_scales(bp + "ffn_gate_exps.scale", sg);
+                    if (has_gate) (void) read_scales(bp + "ffn_gate_exps.scale", sg);
                     (void) read_scales(bp + "ffn_up_exps.scale", su);
                 }
                 (void) read_scales(bp + "ffn_down_exps.scale", sd);
@@ -5550,7 +5567,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
             const uint64_t down_bytes = (fm.tail_off != 0 ? fm.tail_off : blob) - fm.down_off;
             const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, down_bytes};
             for (int r = 0; r < 3; ++r) {
-                if (fused && r == 1) continue;
+                if ((fused && r == 1) || (!fm.has_gate && r == 0)) continue;
                 const std::string path = expert_gguf_file(gguf, lay, l, r);
                 auto& f = files[path];
                 if (!f) f = std::make_unique<strata::GgufFile>(path);
@@ -5629,7 +5646,7 @@ LoadStats load_experts_gguf(const std::string& gguf, const std::vector<uint8_t*>
             const uint64_t per[3] = {fused ? fm.down_off : fm.up_off, fm.down_off - fm.up_off, down_bytes};
             const uint64_t at[3] = {0, fm.up_off, fm.down_off};
             for (int r = 0; r < 3; ++r) {
-                if (fused && r == 1) continue;
+                if ((fused && r == 1) || (!fm.has_gate && r == 0)) continue;
                 const std::string name = file_of(l, r);
                 if (name != open_name) {
                     f.close();
@@ -5742,7 +5759,7 @@ LoadStats load_expert_units(const std::string& path, const std::string& gguf, bo
                     const uint64_t per[3] = {fused ? fm.down_off : fm.up_off, fm.down_off - fm.up_off, down_bytes};
                     const uint64_t at[3] = {0, fm.up_off, fm.down_off};
                     for (int r = 0; r < 3; ++r) {
-                        if (fused && r == 1) continue;
+                        if ((fused && r == 1) || (!fm.has_gate && r == 0)) continue;
                         if (!read_at(file_of(l, r), lay.gguf_off[(size_t) (3 * l + r)] + (uint64_t) e0 * per[r],
                                      n * per[r])) { bad = true; return; }
                         for (uint64_t k = 0; k < n; ++k)

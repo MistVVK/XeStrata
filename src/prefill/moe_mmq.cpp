@@ -191,6 +191,13 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon, int act,
             float situ_beta, float situ_linear_beta) {
     if (rows <= 0) return;
+    if (act == kernels::kActRelu2) {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0];
+            h[i] = kernels::relu2(gu[i]);
+        });
+        return;
+    }
     const float lim = kernels::expert_swiglu_limit();   // GLM-5.3-Flash's clamp (0: none)
     Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0], r = i / n_ff, k = i % n_ff;

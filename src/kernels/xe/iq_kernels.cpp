@@ -3602,21 +3602,26 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
         return t == 20 || t == 6 || t == 7 || t == 8 || t == 2 || t == 3 ? 32
                : t == 42 || t == nvfp4::kType ? 64 : is_tq(t) ? 128 : 256;
     };
+    // QK=32 formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL) dequantize in 32-value blocks via dequant_f16; other formats
+    // require n_embd % 256 == 0 for the 256-value superblock dequantizers.
+    const bool gu_small = gu_type == 2 || gu_type == 3 || gu_type == 6 || gu_type == 7 || gu_type == 8 || gu_type == 20;
     return gu && d && n_embd > 0 && n_ff > 0 && n_embd % qk(gu_type) == 0 && n_ff % qk(d_type) == 0 &&
-           n_embd % 256 == 0;   // the dequantizers write whole 256-value pieces of a gate/up row
+           (gu_small || n_embd % 256 == 0);
 }
 
-NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) {
+NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type,
+                                        bool has_gate) {
     NativeExpertLayout L;
     L.gu_type = gu_type;
     L.d_type = d_type;
     L.up_type = up_type >= 0 ? up_type : gu_type;
+    L.has_gate = has_gate;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
     L.gu_row = iq_row_bytes(gu_type, n_embd);
     L.up_row = iq_row_bytes(L.up_type, n_embd);
     L.d_row = iq_row_bytes(d_type, n_ff);
-    L.up_off = (size_t) n_ff * L.gu_row;
+    L.up_off = has_gate ? (size_t) n_ff * L.gu_row : 0;
     L.down_off = L.up_off + (size_t) n_ff * L.up_row;
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     if (gu_type == nvfp4::kType || L.up_type == nvfp4::kType || d_type == nvfp4::kType) {   // as cpu::native_fmt
@@ -3725,8 +3730,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const size_t xbytes = (size_t) kEntriesPass * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
     const size_t grid_bytes = L.gu_type == 22 ? sizeof(iq2s_grid) : L.gu_type == 16 ? sizeof(iq2xxs_grid)
                               : L.gu_type == 18 ? sizeof(iq3xxs_grid) : L.gu_type == 21 ? sizeof(iq3s_grid) : 0;
-    const bool fused_gu = m8 && (L.up_type < 0 || L.up_type == L.gu_type) && (L.gu_type == 16 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
-                                 L.gu_type == 23 || L.gu_type == nvfp4::kType) &&
+    const bool fused_gu = m8 && L.has_gate && L.act != kActRelu2 && (L.up_type < 0 || L.up_type == L.gu_type) &&
+                          (L.gu_type == 16 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
+                           L.gu_type == 23 || L.gu_type == nvfp4::kType) &&
                           grid_bytes + xbytes + (size_t) kEntriesPass * kM8Rows * sizeof(float) <= local_mem_bytes(q);
     const size_t hbytes = (size_t) kEntriesPass * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
     const bool lds_down = m8 && (L.d_type == 20 || L.d_type == 42 || L.d_type == nvfp4::kType) &&
@@ -3743,12 +3749,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: launch_native_gu_fused<23, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
     } else {
-    // the gate and up rows in one launch, or one a type where they differ (native_mixed_gu's layers)
+    // the gate and up rows in one launch, or one a type where they differ (native_mixed_gu's layers),
+    // or up only when !L.has_gate (2-projection ReLU^2 experts)
     auto gu_rows = [&](int ty, int part) {
         const auto a_form = latent_a_choice(q, L); const int a_lpr = a_form.first, a_ne = a_form.second;
         launch_gu_rows(q, ty, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part, a_lpr, a_ne);
     };
-    if (L.up_type >= 0 && L.up_type != L.gu_type) {
+    if (!L.has_gate) {
+        gu_rows(L.up_type >= 0 ? L.up_type : L.gu_type, 1);
+    } else if (L.up_type >= 0 && L.up_type != L.gu_type) {
         gu_rows(L.gu_type, 0);
         gu_rows(L.up_type, 1);
     } else {
@@ -3757,10 +3766,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const long long nh = (long long) cap_entries * L.n_ff;
     if (had) {
         q.parallel_for(sycl::range<1>((size_t) nh), [=](sycl::id<1> i) {
-            float g = gate[i], u = up[i];
-            if (L.act == kActSitu) {
-                h[i] = situ(g, u, L.situ_beta, L.situ_linear_beta);
+            float u = up[i];
+            if (!L.has_gate || L.act == kActRelu2) {
+                h[i] = relu2(u);
+            } else if (L.act == kActSitu) {
+                h[i] = situ(gate[i], u, L.situ_beta, L.situ_linear_beta);
             } else {
+                float g = gate[i];
                 swiglu_clamp(g, u, lim);
                 h[i] = canon::silu_mul(g, u);
             }
@@ -3768,8 +3780,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         launch_hadamard_rows<float>(q, h, h, cap_entries, L.n_ff, L.had_block, L.d_signs, "native_expert_grouped");
         launch_quantize_q8_1_canon(q, h, hq, nh);
     } else {
-        // SwiGLU into q8_1 in one pass over [grp_start[0], grp_start[n]): the product rounded to FP32 on its own, as
-        // when it went through memory, then launch_quantize_q8_1_canon's body (a sub-group is one block of one entry)
+        // SwiGLU/SiTU/ReLU^2 into q8_1 in one pass over [grp_start[0], grp_start[n]): the product rounded to FP32 on its
+        // own, as when it went through memory, then launch_quantize_q8_1_canon's body (a sub-group is one block of one entry)
         const int64_t n_ff = L.n_ff;
         q.parallel_for(sycl::nd_range<1>((size_t) ((nh + 255) / 256) * 256, 256),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
@@ -3780,11 +3792,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             const sycl::sub_group sg = it.get_sub_group();
             // the SwiGLU (after GLM-5.3-Flash's clamp; none elsewhere) and the int8 scale of canon_math.hpp: the CPU's
             // rows of the same expert are the same bits
-            float g = gate[i], u = up[i];
+            float u = up[i];
             float hv;
-            if (L.act == kActSitu) {
-                hv = situ(g, u, L.situ_beta, L.situ_linear_beta);
+            if (!L.has_gate || L.act == kActRelu2) {
+                hv = relu2(u);
+            } else if (L.act == kActSitu) {
+                hv = situ(gate[i], u, L.situ_beta, L.situ_linear_beta);
             } else {
+                float g = gate[i];
                 swiglu_clamp(g, u, lim);
                 hv = canon::silu_mul(g, u);
             }
@@ -3869,15 +3884,16 @@ void native_expert_grouped_bf16(const NativeExpertLayout& L, const unsigned long
     const size_t cg = (size_t) (grid_groups <= 0 ? cap_groups : std::min(grid_groups, cap_groups));
     const int64_t N = L.n_embd, FF = L.n_ff;
     constexpr int kRows = 8;   // rows (sub-groups) a work-group
-    // gate/up: row r of the gate, then of the up, against each entry's token row
-    q.parallel_for(sycl::nd_range<2>({cg, (size_t) ((2 * FF + kRows - 1) / kRows) * kRows * kWarp}, {1, (size_t) kRows * kWarp}),
+    // gate/up: row r of the gate, then of the up, against each entry's token row (up only when !L.has_gate)
+    const int64_t total_gu = L.has_gate ? 2 * FF : FF;
+    q.parallel_for(sycl::nd_range<2>({cg, (size_t) ((total_gu + kRows - 1) / kRows) * kRows * kWarp}, {1, (size_t) kRows * kWarp}),
                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int64_t row = (int64_t) it.get_group(1) * kRows + (int64_t) sg.get_group_linear_id();
         const int lane = (int) sg.get_local_linear_id();
-        if (row >= 2 * FF) return;   // the whole sub-group
-        const bool is_up = row >= FF;
-        const int64_t r = is_up ? row - FF : row;
+        if (row >= total_gu) return;   // the whole sub-group
+        const bool is_up = !L.has_gate || row >= FF;
+        const int64_t r = (L.has_gate && is_up) ? row - FF : row;
         for (int g = (int) it.get_group(0); g < *n_groups; g += (int) it.get_group_range(0)) {
             const auto* wr = (const uint32_t*) ((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row);
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -3892,15 +3908,18 @@ void native_expert_grouped_bf16(const NativeExpertLayout& L, const unsigned long
             }
         }
     });
-    // SwiGLU over the call's entries, in FP32 (the down rows read floats)
+    // SwiGLU/SiTU/ReLU^2 over the call's entries, in FP32 (the down rows read floats)
     const int64_t nh = cap_entries * FF;
     q.parallel_for(sycl::range<1>((size_t) nh), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0], e = i / FF;
         if (e < grp_start[0] || e >= grp_start[*n_groups]) return;
-        float g = gate[i], u = up[i];
-        if (L.act == kActSitu) {
-            h[i] = situ(g, u, L.situ_beta, L.situ_linear_beta);
+        float u = up[i];
+        if (!L.has_gate || L.act == kActRelu2) {
+            h[i] = relu2(u);
+        } else if (L.act == kActSitu) {
+            h[i] = situ(gate[i], u, L.situ_beta, L.situ_linear_beta);
         } else {
+            float g = gate[i];
             swiglu_clamp(g, u, lim);
             h[i] = (g / (1.0f + sycl::exp(-g))) * u;
         }

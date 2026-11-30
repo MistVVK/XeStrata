@@ -92,21 +92,29 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
         err = "--stream-experts: invalid expert geometry";
         return false;
     }
-    for (int64_t l = 0; l < n_layers; ++l)
-        for (int r = 0; r < 3; ++r)
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const bool has_gate = l >= (int64_t) lay.fmt.size() || lay.fmt[(size_t) l].has_gate;
+        for (int r = 0; r < 3; ++r) {
+            if (!has_gate && r == 0) continue;
             if (lay.gguf_off[(size_t) (3 * l + r)] == 0) {
                 err = "--stream-experts: layer " + std::to_string(l) + " has no GGUF offset for its experts";
                 return false;
             }
+        }
+    }
     shard_ = shard1;
     const size_t cut = shard1.find_last_of("/\\");
     dir_ = cut == std::string::npos ? std::string() : shard1.substr(0, cut + 1);
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     layer_handle_.assign((size_t) (3 * n_layers), -1);
-    for (int64_t l = 0; l < n_layers; ++l)
-        for (int r = 0; r < 3; ++r)
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const bool has_gate = l >= (int64_t) lay.fmt.size() || lay.fmt[(size_t) l].has_gate;
+        for (int r = 0; r < 3; ++r) {
+            if (!has_gate && r == 0) continue;
             if (open_shard_for(l, r, err) < 0) { close(); return false; }
+        }
+    }
     ring_.resize(kRing);
     for (auto& b : ring_) b.resize((size_t) lay.max_blob);
     ring_key_.assign(kRing, -1);
@@ -194,6 +202,7 @@ bool GgufExpertSource::read_into(int64_t layer, int64_t expert, uint8_t* dst, si
     const uint64_t stride[3] = {fused_gu ? fm.down_off : per[0], fused_gu ? fm.down_off : per[1], per[2]};
     const uint64_t at[3] = {0, fm.up_off, fm.down_off};
     for (int r = 0; r < 3; ++r) {
+        if ((!fm.has_gate && r == 0) || per[r] == 0) continue;
         const size_t idx = (size_t) (3 * layer + r);
         const size_t hi = (size_t) layer_handle_[idx];
         const uint64_t src = lay.gguf_off[idx] + stride[r] * (uint64_t) expert;
