@@ -28,7 +28,9 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/latent.hpp"
 #include "strata/core/latent_share.hpp"
+#include "strata/core/vram_profile.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -176,6 +178,21 @@ public:
                       int64_t layer, std::string& err);
     /// Every flag raised past any ring (a window that must finish after an error), and the window waited for.
     void release(strata::gpu::Stream cs);
+    /// Watchdog-safe soft release: raises all host flags without synchronizing on the calling thread, and marks
+    /// `was_released()` so the window loop exits cleanly and can attempt WINDOW_REDO recovery.
+    void release_async() noexcept;
+    bool was_released() const noexcept { return released_.load(std::memory_order_acquire); }
+    /// Drains both streams after a soft release, verifies no device error, zeroes handshake words, and clears
+    /// `was_released()` so the caller can retry the window.
+    bool recover_after_release(strata::gpu::Stream cs, std::string& err);
+    /// Ensures dynamic expert/MMVQ scratch holds at least `batch_t` tokens (1..max_t).  Must be called outside
+    /// graph capture; sets `*reallocated = true` if device pointers moved (callers invalidate cached graphs).
+    bool ensure_batch_scratch(int batch_t, std::string& err, bool* reallocated = nullptr);
+    /// Per-window timing from the most recent `serve()` call (ms waiting for GPU rings vs answering CPU pool).
+    double last_wait_ms() const noexcept { return last_wait_ms_; }
+    double last_answer_ms() const noexcept { return last_answer_ms_; }
+    /// Number of PCIe fetch staging blobs currently allocated (8 on tight VRAM, 16 otherwise).
+    int64_t staging_blobs() const noexcept { return staging_blobs_; }
     /// The expert copies of the window done: no host function of this window may raise flag B in the next one.
     bool sync_copies();
     strata::gpu::Status copies_status();
@@ -203,6 +220,10 @@ private:
 
     MoeWindowShape sh_;
     MoeWindowTier tier_;
+    int64_t staging_blobs_ = kStagingBlobs;
+    int64_t max_ff_ = 0;
+    bool mixed_ = false;
+    bool dyn_scratch_ = false;
     bool segmented_ = false;
     const std::vector<strata::gpu::Graph*>* segs_ = nullptr;
     // the PCIe share's copies (a DMA: --pcie-mode dma): XESTRATA_COPY_PRIO's stream (a high-priority one or not)
@@ -212,6 +233,11 @@ private:
     strata::gpu::Event* ev_wait_ = nullptr;  ///< the launched graph's tail, read by wait_ring (init)
     bool wait_marked_ = false;               ///< mark_done was called since reset
     uint32_t cur_ring_ = 0;
+    mutable std::atomic<bool> released_{false};
+    double last_wait_ms_ = 0.0;
+    double last_answer_ms_ = 0.0;
+    DynamicDeviceScratch hit_scratch_dyn_;
+    DynamicDeviceScratch bih3_scratch_dyn_;
 
     // mapped staging: the host's view (h_) and the device's (m_) of the same bytes
     float *h_x_ = nullptr, *m_x_ = nullptr;

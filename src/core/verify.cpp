@@ -385,8 +385,15 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
 
 namespace {
 std::atomic<const Verifier*> g_diag_verifier{nullptr};
+std::atomic<Verifier*> g_release_verifier{nullptr};
 void diag_active_verifier(std::FILE* f) {
     if (const Verifier* v = g_diag_verifier.load()) v->diag(f);
+}
+void release_active_verifier(std::FILE* f) {
+    if (Verifier* v = g_release_verifier.load()) {
+        if (f != nullptr) std::fprintf(f, "  verify window: releasing GPU waits (WINDOW_REDO)\n");
+        v->release_gpu_waits();
+    }
 }
 }  // namespace
 
@@ -426,6 +433,8 @@ void Verifier::taps_off() {
 Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
+    Verifier* self_mut = this;
+    g_release_verifier.compare_exchange_strong(self_mut, nullptr);
     if (cs_) strata::gpu::stream_sync(cs_);
     for (auto& e : exec_)
         if (e) strata::gpu::graph_destroy(e);
@@ -561,6 +570,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
+    g_release_verifier.store(this);
+    release_gpu_fn().store(&release_active_verifier);
     device_ = current_device();   // a layer split's stage on another GPU: init runs on it (OnDevice)
     rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
     rp_stats_ = route_prior_cfg().stats_on(device_);
@@ -634,6 +645,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
+    max_in_ = max_in;
+    dyn_scratch_ = dynamic_mmvq_scratch_on();
 
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
@@ -689,7 +702,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
+        if (!dyn_scratch_) xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -709,6 +722,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
+        redo_hist_ = b.take<float>(HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
         tap_dev_ = tap_layers_.empty() ? nullptr : b.take<float>(T * tap_layers_.size() * N);
     };
@@ -736,6 +750,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
+    if (dyn_scratch_) {
+        if (!ensure_batch_scratch(1, err)) return false;
+    }
     {
         const int32_t one = 1;
         if (!strata::gpu::copy(one_, &one, sizeof one)) { err = "verify: the arena could not be set"; return false; }
@@ -1852,7 +1869,85 @@ bool Verifier::evict_windows_for(int keep_t, int& evicted_count, std::string& er
     return true;
 }
 
+bool Verifier::ensure_batch_scratch(int batch_t, std::string& err) {
+    const int want_t = std::clamp(batch_t, 1, max_t_);
+    bool moved_xq = false;
+    if (dyn_scratch_ && xq_dyn_.batch_cap() < want_t) {
+        if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+            err = std::string("verify: sync before dynamic MMVQ scratch resize failed: ") + strata::gpu::last_error();
+            return false;
+        }
+        const size_t need = strata::kernels::native_q8_1_bytes(max_in_, want_t);
+        if (!xq_dyn_.ensure(need, err, &moved_xq)) {
+            err = "verify dynamic MMVQ scratch: " + err;
+            return false;
+        }
+        xq_ = xq_dyn_.data();
+        xq_dyn_.set_batch_cap(want_t);
+    }
+    bool moved_win = false;
+    if (!win_.ensure_batch_scratch(want_t, err, &moved_win)) return false;
+    if (moved_xq || moved_win) {
+        int dropped = 0;
+        if (!drop_window_graphs(dropped, err)) return false;
+        for (auto& kv : exec_bm_)
+            if (kv.second != nullptr) strata::gpu::graph_destroy(kv.second);
+        exec_bm_.clear();
+        for (auto& kv : save_bm_)
+            if (kv.second != nullptr) strata::gpu::graph_destroy(kv.second);
+        save_bm_.clear();
+        for (auto& kv : dcommit_bm_)
+            if (kv.second != nullptr) strata::gpu::graph_destroy(kv.second);
+        dcommit_bm_.clear();
+    }
+    return true;
+}
+
+void Verifier::release_gpu_waits() {
+    win_.release_async();
+    if (next_ != nullptr) next_->release_gpu_waits();
+}
+
+bool Verifier::was_released() const {
+    return win_.was_released() || (next_ != nullptr && next_->was_released());
+}
+
+bool Verifier::redo_safe(int T) const {
+    return !(T == 1 && !batch_rec_ && !always_publish_ && one_token_self_commit());
+}
+
+bool Verifier::recover_after_release(std::string& err) {
+    if (!win_.was_released()) return next_ == nullptr || next_->recover_after_release(err);
+    const OnDevice on_device(device_);
+    if (!win_.recover_after_release(cs_, err)) return false;
+    if (g_ != nullptr && ss_ != nullptr) {
+        const strata::kernels::QsaShapes s = shapes_of(*g_);
+        const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
+        int64_t qi = 0;
+        for (int64_t l = 0; l < lb_; ++l)
+            if (is_qsa_layer(*g_, l)) ++qi;
+        for (int64_t l = lb_; l < le_; ++l) {
+            if (!is_qsa_layer(*g_, l)) continue;
+            if (ss_->qsa_states != nullptr && ss_->qsa_states[qi].idx_tail != nullptr && tail_snap_ != nullptr) {
+                strata::kernels::copy_from_mapped(ss_->qsa_states[qi].idx_tail, tail_snap_ + (size_t) qi * TS, TS,
+                                                  cs_);
+            }
+            ++qi;
+        }
+        if (ss_->ple.ready() && ple_stage() && redo_hist_ != nullptr && window_redo_on()) {
+            const int64_t HS = (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
+            strata::kernels::copy_from_mapped(ss_->ple.hist, redo_hist_, HS, cs_);
+        }
+        if (!strata::gpu::stream_sync(cs_)) {
+            err = std::string("verify: restoring state after release failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    return next_ == nullptr || next_->recover_after_release(err);
+}
+
 bool Verifier::capture(int T, std::string& err) {
+    if (!ensure_batch_scratch(T, err)) return false;
     if (exec_[T] != nullptr || !segs_[T].empty()) return true;
     int freed_sizes = 0;
     if (!window_fits(T)) {
@@ -1923,6 +2018,7 @@ bool Verifier::all_resident() const {
 }
 
 bool Verifier::capture_res(int T, std::string& err) {
+    if (!ensure_batch_scratch(T, err)) return false;
     if (exec_res_[T] != nullptr) return true;
     int freed_sizes = 0;
     if (!window_fits(T)) {
@@ -2153,6 +2249,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (rt_replay_ && !route_trace().fill(rt_req_, pos0, T, lb_, le_, ss.k, max_t_, h_rpl_ids_, h_rpl_w_, err))
             return false;
     }
+    if (!ensure_batch_scratch(T, err)) return false;
     const bool kv_cpu_split = qsa_kv_vram() > 0 && (pos0 + T) > qsa_kv_vram() &&
                               ss.qsa_states[ss.qsa_primary()].kv_mode == 2 &&
                               ss.qsa_states[ss.qsa_primary()].host.present();
@@ -2191,6 +2288,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     ms_host += ms_since(t0);
+    last_win_wait_ms_ = 0.0;
+    last_win_pool_ms_ = 0.0;
+    if (do_ple && redo_hist_ != nullptr && window_redo_on()) {
+        const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+        copy_from_mapped(redo_hist_, ss.ple.hist, HS, cs_);
+    }
     if (kv_cpu_split) {
         eager_pool_ = pool;
         eager_user_ = user;
@@ -2233,13 +2336,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_tick();
         // the PCIe share's copies too, then the next segment
         if (win_.segmented() && !win_.next_segment(want, segs_[T][(size_t) k + 1], cs_, "verify", l, err)) return false;
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        const double dw = std::chrono::duration<double, std::milli>(b - a).count();
+        const double dp = ms_since(b);
+        ms_wait += dw;
+        ms_pool += dp;
+        last_win_wait_ms_ += dw;
+        last_win_pool_ms_ += dp;
     }
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const bool se = strata::gpu::stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + strata::gpu::last_error(); return false; }
+    if (win_.was_released()) {
+        ++windows;
+        err = "verify: window GPU waits were released (WINDOW_REDO)";
+        return false;
+    }
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
     if (rt_dump_) route_trace().write(rt_req_, pos0, T, lb_, le_, ss.k, max_t_, h_route_, h_rw_);
@@ -2352,7 +2464,7 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         err = "verify: the tree window runs past the context";
         return false;
     }
-    if (!ensure_tree_bufs(err) || !capture_commit(err)) return false;
+    if (!ensure_batch_scratch(M, err) || !ensure_tree_bufs(err) || !capture_commit(err)) return false;
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < M; ++t) {
         h_tok_[t] = tree.token[t];
@@ -2556,6 +2668,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
+    if (!ensure_batch_scratch(S, err)) return false;
     strata::gpu::Graph*& ex = exec_bm_[batch_key(rows, S, hbase)];
     if (ex != nullptr) return true;
     {   // auto: time the batch window's block scores here, before the graph holds one
@@ -2957,6 +3070,7 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
 
 bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& err) {
     using namespace strata::kernels;
+    if (!ensure_batch_scratch(S, err)) return false;
     const std::vector<int> key = batch_key(rows, S, hbase);
     strata::gpu::Graph*& sex = save_bm_[key];
     strata::gpu::Graph*& cex = dcommit_bm_[key];
@@ -3527,6 +3641,7 @@ bool Verifier::capture_all(std::string& err) {
     if (!always_publish_) { err = "verify: pipelined windows need set_always_publish before init"; return false; }
     if (rt_dump_ || rt_replay_) { err = "XESTRATA_ROUTE_DUMP / XESTRATA_ROUTE_REPLAY: not with pipelined windows"; return false; }
     use_tw_ = ss_->twindex != nullptr && ss_->twindex->ready() && ss_->twindex->force_on();
+    if (!ensure_batch_scratch(max_t_, err)) return false;
     for (int T = 1; T <= max_t_; ++T)
         if (!capture(T, err)) return false;
     if (!capture_commit(err)) return false;
@@ -3822,5 +3937,10 @@ bool InProcessStage::window_logprobs(const int32_t* targets, int T, int64_t pos0
     return next_->window_logprobs(targets, T, pos0, extra_id, out, err);
 }
 const float* InProcessStage::final_R_all() const { return next_->final_R_all(); }
+void InProcessStage::release_gpu_waits() { if (next_ != nullptr) next_->release_gpu_waits(); }
+bool InProcessStage::recover_after_release(std::string& err) {
+    return next_ == nullptr || next_->recover_after_release(err);
+}
+bool InProcessStage::was_released() const { return next_ != nullptr && next_->was_released(); }
 
 }  // namespace strata::core
