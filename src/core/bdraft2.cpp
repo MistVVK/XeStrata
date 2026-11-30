@@ -18,7 +18,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
+#include <map>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace strata::core {
@@ -43,13 +46,7 @@ const VectorDesc& find_vec(const Container& c, const std::string& name, int64_t 
 int draft_workers(int rows, int cols, int64_t lanes) {
     const int G = cols / strata::yskn::kGroup;
     const int want = (int) std::max<int64_t>(1, (lanes + rows - 1) / rows);
-    int nw = 1;
-    for (int c = 1; c <= G; ++c)
-        if (G % c == 0) {
-            nw = c;
-            if (c >= want) break;
-        }
-    return nw;
+    return std::clamp(want, 1, G);
 }
 }  // namespace
 
@@ -121,6 +118,8 @@ bool Bdraft2Weights::load(const std::string& path, const std::string& head, int 
             if (!gpu::copy(p, data, n)) throw std::runtime_error("bdraft2: device copy failed");
             return p;
         };
+        using SignKey = std::tuple<std::string, uint64_t, uint64_t, int>;
+        std::map<SignKey, const int8_t*> sign_cache;
         for (const TensorDesc* t : ts) {
             YsknDev d;
             d.rows = t->physical_rows; d.rows_used = t->rows; d.cols = t->cols; d.bits = t->bits;
@@ -129,11 +128,18 @@ bool Bdraft2Weights::load(const std::string& path, const std::string& head, int 
             std::vector<float> tau;
             strata::yskn::lut8_tau(*c, *t, lut8, tau);
             const auto words = strata::yskn::device_order(*c, *t);
-            const auto signs = strata::yskn::sign_stream(t->rot_in.rule, t->rot_in.sign_seed, t->rot_in.sign_offset, (size_t) d.cols);
             d.words = static_cast<const uint32_t*>(put(words.data(), words.size() * sizeof(uint32_t)));
             d.lut8 = static_cast<const uint16_t*>(put(lut8.data(), lut8.size() * sizeof(uint16_t)));
             d.tau = static_cast<const float*>(put(tau.data(), tau.size() * sizeof(float)));
-            d.sign_in = static_cast<const int8_t*>(put(signs.data(), signs.size()));
+            const SignKey sk{t->rot_in.rule, t->rot_in.sign_seed, t->rot_in.sign_offset, d.cols};
+            if (const auto it = sign_cache.find(sk); it != sign_cache.end()) {
+                d.sign_in = it->second;
+            } else {
+                const auto signs = strata::yskn::sign_stream(t->rot_in.rule, t->rot_in.sign_seed, t->rot_in.sign_offset,
+                                                             (size_t) d.cols);
+                d.sign_in = static_cast<const int8_t*>(put(signs.data(), signs.size()));
+                sign_cache.emplace(sk, d.sign_in);
+            }
             scratch_bytes_ = std::max(scratch_bytes_, strata::kernels::yskn_scratch_bytes(d, m.block));
             matrices_.emplace(t->name, d);
         }
@@ -250,10 +256,25 @@ void Bdraft2Weights::block(const float* anchor_embedding, const float* mask_embe
                                           H, B, model().eps, stream);
         };
         auto proj = [&](const char* name, const float* x, float* y) { project(p + name, x, B, y, w.projection, stream); };
+        auto proj_shared = [&](const float* x, std::initializer_list<std::pair<const char*, float*>> outs) {
+            const int8_t* last_si = nullptr;
+            const int32_t* last_pi = nullptr;
+            int last_cols = 0;
+            for (const auto& [name, y] : outs) {
+                const auto& wm = matrix(p + name);
+                const auto s = strata::kernels::yskn_scratch_parts(wm, w.projection);
+                if (wm.sign_in != last_si || wm.perm_in != last_pi || wm.cols != last_cols) {
+                    strata::kernels::yskn_act(wm, x, wm.cols, B, s.xq, s.alpha, stream);
+                    last_si = wm.sign_in; last_pi = wm.perm_in; last_cols = wm.cols;
+                }
+                strata::kernels::yskn_gemv_auto(wm, s.xq, s.alpha, B, s.part, stream);
+                strata::kernels::yskn_finish(wm, s.part, s.alpha, B, y, wm.rows_used, stream);
+            }
+        };
         norm("ln1");
         proj("akp", w.normalized, w.dynamic);
         strata::kernels::df2_conv(w.normalized, w.dynamic, dyn_stride, abase, nullptr, w.conv, B, H, group, stream);
-        proj("q", w.conv, w.q); proj("k", w.conv, w.k); proj("v", w.conv, w.v);
+        proj_shared(w.conv, {{"q", w.q}, {"k", w.k}, {"v", w.v}});
         strata::kernels::df2_norm_rope_qk(w.q, w.k, static_cast<const float*>(vector(p + "q_norm")),
                                          static_cast<const float*>(vector(p + "k_norm")), rope, w.qnorm, w.knorm,
                                          B, model().heads, model().kv_heads, model().eps, stream);
@@ -265,7 +286,7 @@ void Bdraft2Weights::block(const float* anchor_embedding, const float* mask_embe
         norm("ln2");
         proj("mkp", w.normalized, w.dynamic);
         strata::kernels::df2_conv(w.normalized, w.dynamic, dyn_stride, mbase, nullptr, w.conv, B, H, group, stream);
-        proj("gate", w.conv, w.gate); proj("up", w.conv, w.up);
+        proj_shared(w.conv, {{"gate", w.gate}, {"up", w.up}});
         strata::kernels::native_swiglu_f32(w.gate, w.up, w.glu, model().ffn, B, stream);
         proj("down", w.glu, w.output);
         strata::kernels::df2_conv(w.output, w.dynamic + 2 * H / group, dyn_stride, mbase + 2 * H, w.h, w.h,

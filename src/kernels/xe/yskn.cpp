@@ -8,7 +8,6 @@
 #include "strata/kernels/yskn.hpp"
 
 #include "cuda_intrinsics.hpp"
-#include "hadamard_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/trellis.hpp"
@@ -21,6 +20,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -42,19 +42,50 @@ void check(const YsknDev& w, const char* what) {
     const bool bits_ok = (w.bits >= 4 && w.bits <= 8) || w.bits == 10;
     if (!w.words || !w.lut8 || !w.tau || !w.sign_in || w.rows <= 0 || w.rows % kRowsWg != 0 || w.cols <= 0 ||
         w.cols % kGroup != 0 || w.rows_used <= 0 || w.rows_used > w.rows || !bits_ok ||
-        w.n_workers <= 0 || (w.cols / kGroup) % w.n_workers != 0 || (w.sign_out && w.rows % kGroup != 0))
+        w.n_workers <= 0 || w.n_workers > w.cols / kGroup || (w.sign_out && w.rows % kGroup != 0))
         throw core::DeviceError(std::string(what) + ": invalid .yskn matrix");
 }
 
-// the orthonormal Hadamard transform of buf[0..511]: the shared butterfly (hadamard_device.hpp, the APR experts'
-// hadamard_rows and the CPU's hadamard_rotate), 256 work-items each one pair a stage; the trailing barrier leaves the
-// result ready to read (the caller's barrier after the load is covered by the first stage's own)
-inline void fwht512_local(float* buf, int lane, const sycl::nd_item<1>& it) {
-    xe::hadamard_block(buf, kGroup, lane, 256, it.get_group());
-    sycl::group_barrier(it.get_group());
+// Orthonormal Sylvester 512-point FWHT over 64 work-items (8 contiguous elements per work-item): stages 0..2 run
+// purely in registers; stages 3..8 use sub-group XOR shuffles while d < sg_size and double-buffered SLM only for
+// cross-sub-group stages (0 WG barriers on sg=64, 1 on sg=32, 2 on sg=16, 3 on sg=8; bit-exact butterfly order).
+inline void fwht512_reg8(float (&r)[8], float* buf, int lid, const sycl::nd_item<1>& it) {
+    auto bf = [](float& a, float& b) {
+        const float x = a, y = b;
+        a = x + y;
+        b = x - y;
+    };
+    bf(r[0], r[1]); bf(r[2], r[3]); bf(r[4], r[5]); bf(r[6], r[7]);
+    bf(r[0], r[2]); bf(r[1], r[3]); bf(r[4], r[6]); bf(r[5], r[7]);
+    bf(r[0], r[4]); bf(r[1], r[5]); bf(r[2], r[6]); bf(r[3], r[7]);
+    const auto sg = it.get_sub_group();
+    const int sgs = (int) sg.get_local_linear_range();
+    const auto grp = it.get_group();
+    int ping = 0;
+    for (int d = 1; d < 64; d <<= 1) {
+        if (d < sgs) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float peer = sycl::permute_group_by_xor(sg, r[k], (uint32_t) d);
+                r[k] = (lid & d) == 0 ? (r[k] + peer) : (peer - r[k]);
+            }
+        } else {
+            float* slot = buf + (size_t) ping * kGroup;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) slot[lid * 8 + k] = r[k];
+            sycl::group_barrier(grp);
+            const int pbase = (lid ^ d) * 8;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float peer = slot[pbase + k];
+                r[k] = (lid & d) == 0 ? (r[k] + peer) : (peer - r[k]);
+            }
+            ping ^= 1;
+        }
+    }
 }
 
-using strata::kernels::trellis::state_half;
+using strata::kernels::trellis::state_half_uniform;
 using strata::kernels::trellis::state_of;
 
 // DP4a decode: NT=1 specialization keeps T=1 register usage minimal (no spill even at K=10); NT=kYsknMaxRows handles
@@ -63,7 +94,7 @@ using strata::kernels::trellis::state_of;
 // issued upfront to hide DRAM latency (streaming one chunk at a time regressed T=1 decode 7-15% on RX 9060 XT).
 template<int K, int NT>
 sycl::event gemv_launch(sycl::queue& q, const YsknDev& w, const int8_t* xq, const float* alpha, int T, int64_t* part) {
-    const int rows = w.rows, cols = w.cols, G = cols / kGroup, nw = w.n_workers, gpw = G / nw;
+    const int rows = w.rows, cols = w.cols, G = cols / kGroup, nw = w.n_workers;
     const int lw = nw % 4 == 0 ? 4 : nw % 2 == 0 ? 2 : 1;   // workers a work-group: one table load for more lanes
     const uint32_t* words = w.words;
     const uint16_t* lut8 = w.lut8;
@@ -75,6 +106,7 @@ sycl::event gemv_launch(sycl::queue& q, const YsknDev& w, const int8_t* xq, cons
             for (int i = lid; i < kStates; i += kRowsWg * lw) lut[i] = lut8[i];
             sycl::group_barrier(it.get_group());
             const int wk = (int) it.get_global_id(0), r = (int) it.get_global_id(1);
+            const int g0 = (wk * G) / nw, g1 = ((wk + 1) * G) / nw;
             float fac[NT];
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
@@ -84,7 +116,7 @@ sycl::event gemv_launch(sycl::queue& q, const YsknDev& w, const int8_t* xq, cons
                 fac[t] = ys::fixed_factor(m);
             }
             int64_t acc[NT] = {};
-            for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
+            for (int g = g0; g < g1; ++g) {
                 int dot[NT] = {};
                 for (int s = 2 * g; s < 2 * g + 2; ++s) {
                     uint32_t u[4 * K];
@@ -168,12 +200,11 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
                 if (half == 0) prev[n] = u[2 * K];
                 sycl::group_barrier(it.get_group());
                 u[0] = half != 0 ? prev[n] : 0u;
-                const int bw0 = half * (2 * K);
                 for (int pass = 0; pass < 4; ++pass) {
-                    const int jbase = half * 64 + pass * 16;
+                    const int j0 = pass * 16;
 #pragma unroll
                     for (int jj = 0; jj < 16; ++jj)
-                        tile[tbase + jj] = pack(state_half<K>(u, jbase + jj, bw0));
+                        tile[tbase + jj] = pack(state_half_uniform<K>(u, j0 + jj));
                     sycl::group_barrier(it.get_group());
                     for (int i = 0; i < 2; ++i) {
                         const int idx = lid + i * 128, rr = idx >> 2, cc = idx & 3;
@@ -218,71 +249,91 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
     });
 }
 
-// the output's rotation of T rows of `rows` values: value(t, r) in the rotated basis, then H over each 512 rows, the
-// signs, the engine's rows (perm_out); without signs, the values as they are
-template<class Value>
-sycl::event rotate_out_launch(sycl::queue& q, const YsknDev& w, int T, float* y, int64_t ldy, Value value) {
+// the output's rotation of T rows of `rows` values: prep(t) once per thread, value(t, r, ctx) in the rotated basis,
+// then H over each 512 rows, the signs, the engine's rows (perm_out); without signs, the values as they are
+template<class Prep, class Value>
+sycl::event rotate_out_launch(sycl::queue& q, const YsknDev& w, int T, float* y, int64_t ldy, Prep prep, Value value) {
     const int rows = w.rows, used = w.rows_used;
     const int8_t* so = w.sign_out;
     const int32_t* perm = w.perm_out;
     if (!so)
         return q.parallel_for(sycl::nd_range<1>((size_t) T * rows, kRowsWg), [=](sycl::nd_item<1> it) {
             const int i = (int) it.get_global_id(0), t = i / rows, r = i % rows;
-            if (r < used) y[(size_t) t * ldy + (perm ? perm[r] : r)] = value(t, r);
+            if (r < used) y[(size_t) t * ldy + (perm ? perm[r] : r)] = value(t, r, prep(t));
         });
     const int nb = rows / kGroup;
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>(kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * nb * 256, 256), [=](sycl::nd_item<1> it) {
-            const int lane = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / nb, b = blk % nb;
-            float* x = &buf[0];
-            for (int i = lane; i < kGroup; i += 256) x[i] = value(t, b * kGroup + i);
-            sycl::group_barrier(it.get_group());
-            fwht512_local(x, lane, it);
-            for (int i = lane; i < kGroup; i += 256) {
-                const int r = b * kGroup + i;
-                if (r < used) y[(size_t) t * ldy + (perm ? perm[r] : r)] = (x[i] * kInvSqrt512) * (float) so[r];
+        sycl::local_accessor<float, 1> buf(sycl::range<1>(2 * kGroup), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * nb * 64, 64), [=](sycl::nd_item<1> it) {
+            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / nb, b = blk % nb;
+            const auto ctx = prep(t);
+            float r[8];
+            const int rbase = b * kGroup + lid * 8;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) r[k] = value(t, rbase + k, ctx);
+            fwht512_reg8(r, &buf[0], lid, it);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int rr = rbase + k;
+                if (rr < used) y[(size_t) t * ldy + (perm ? perm[rr] : rr)] = (r[k] * kInvSqrt512) * (float) so[rr];
             }
         });
     });
 }
 
-}  // namespace
-
-void yskn_act(const YsknDev& w, const float* x, int64_t ldx, int T, int8_t* xq, float* alpha, void* stream) {
-    check(w, "yskn_act");
-    if (!x || !xq || !alpha || T <= 0) throw core::DeviceError("yskn_act: invalid arguments");
+template<typename InT>
+void yskn_act_impl(const YsknDev& w, const InT* x, int64_t ldx, int T, int8_t* xq, float* alpha, void* stream,
+                   const char* what) {
+    check(w, what);
+    if (!x || !xq || !alpha || T <= 0) throw core::DeviceError(std::string(what) + ": invalid arguments");
     auto& q = queue_for(stream);
     const int cols = w.cols, G = cols / kGroup;
     const int8_t* si = w.sign_in;
     const int32_t* perm = w.perm_in;
     const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>(kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * G * 256, 256), [=](sycl::nd_item<1> it) {
-            const int lane = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
-            float* v = &buf[0];
-            for (int i = lane; i < kGroup; i += 256) {
-                const int c = g * kGroup + i;
-                v[i] = x[(size_t) t * ldx + (perm ? perm[c] : c)] * (float) si[c];
+        sycl::local_accessor<float, 1> buf(sycl::range<1>(2 * kGroup), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * G * 64, 64), [=](sycl::nd_item<1> it) {
+            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
+            const int cbase = g * kGroup + lid * 8;
+            float r[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int c = cbase + k;
+                const InT raw = x[(size_t) t * ldx + (perm ? perm[c] : c)];
+                const float v = std::is_same_v<InT, float> ? (float) raw : f32_from_f16((uint16_t) raw);
+                r[k] = v * (float) si[c];
             }
-            sycl::group_barrier(it.get_group());
-            fwht512_local(v, lane, it);
-            const float a0 = f32_from_f16(f16_from_f32(v[lane] * kInvSqrt512));
-            const float a1 = f32_from_f16(f16_from_f32(v[lane + 256] * kInvSqrt512));
-            const float amax = sycl::reduce_over_group(it.get_group(), sycl::fmax(sycl::fabs(a0), sycl::fabs(a1)),
-                                                       sycl::maximum<float>());
+            fwht512_reg8(r, &buf[0], lid, it);
+            float lmax = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                r[k] = f32_from_f16(f16_from_f32(r[k] * kInvSqrt512));
+                lmax = sycl::fmax(lmax, sycl::fabs(r[k]));
+            }
+            const float amax = sycl::reduce_over_group(it.get_group(), lmax, sycl::maximum<float>());
             const float a = amax / 127.f;
-            if (lane == 0) alpha[t * G + g] = a;
-            auto qz = [a](float f) {
-                const int i = a > 0.f ? (int) sycl::rint(f / a) : 0;
-                return (int8_t) sycl::clamp(i, -127, 127);
-            };
-            int8_t* out = xq + (size_t) t * cols + (size_t) g * kGroup;
-            out[lane] = qz(a0);
-            out[lane + 256] = qz(a1);
+            if (lid == 0) alpha[t * G + g] = a;
+            uint64_t pack = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int qi = a > 0.f ? (int) sycl::rint(r[k] / a) : 0;
+                const int8_t qb = (int8_t) sycl::clamp(qi, -127, 127);
+                pack |= (uint64_t) (uint8_t) qb << (8 * k);
+            }
+            reinterpret_cast<uint64_t*>(xq + (size_t) t * cols + (size_t) g * kGroup)[lid] = pack;
         });
     });
-    finish_launch(stream, e, "yskn_act");
+    finish_launch(stream, e, what);
+}
+
+}  // namespace
+
+void yskn_act(const YsknDev& w, const float* x, int64_t ldx, int T, int8_t* xq, float* alpha, void* stream) {
+    yskn_act_impl(w, x, ldx, T, xq, alpha, stream, "yskn_act");
+}
+
+void yskn_act_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int T, int8_t* xq, float* alpha, void* stream) {
+    yskn_act_impl(w, x16, ldx, T, xq, alpha, stream, "yskn_act_f16");
 }
 
 void yskn_gemv(const YsknDev& w, const int8_t* xq, const float* alpha, int T, int64_t* part, void* stream) {
@@ -307,13 +358,18 @@ void yskn_finish(const YsknDev& w, const int64_t* part, const float* alpha, int 
     auto& q = queue_for(stream);
     const int rows = w.rows, G = w.cols / kGroup, nw = w.n_workers;
     const float* tau = w.tau;
-    const auto e = rotate_out_launch(q, w, T, y, ldy, [=](int t, int r) {
-        float m = 0.f;
-        for (int g = 0; g < G; ++g) m = sycl::fmax(m, alpha[t * G + g]);
-        int64_t acc = 0;
-        for (int k = 0; k < nw; ++k) acc += part[((size_t) k * T + t) * rows + r];
-        return ys::finish(acc, m, tau[r]);
-    });
+    const auto e = rotate_out_launch(
+        q, w, T, y, ldy,
+        [=](int t) {
+            float m = 0.f;
+            for (int g = 0; g < G; ++g) m = sycl::fmax(m, alpha[t * G + g]);
+            return m;
+        },
+        [=](int t, int r, float m) {
+            int64_t acc = 0;
+            for (int k = 0; k < nw; ++k) acc += part[((size_t) k * T + t) * rows + r];
+            return ys::finish(acc, m, tau[r]);
+        });
     finish_launch(stream, e, "yskn_finish");
 }
 
@@ -327,19 +383,30 @@ size_t yskn_scratch_bytes(const YsknDev& w, int T) {
 
 void yskn_proj(const YsknDev& w, const float* x, int64_t ldx, int T, float* y, int64_t ldy, void* scratch, void* stream) {
     if (T <= 0 || !scratch) throw core::DeviceError("yskn_proj: invalid arguments");
-    if (yskn_mma_take(T, stream)) {
-        for (int t0 = 0; t0 < T; t0 += kYsknMmaRows) {
-            const int n = std::min(kYsknMmaRows, T - t0);
-            yskn_mma_proj(w, x + (size_t) t0 * ldx, ldx, n, y + (size_t) t0 * ldy, ldy, scratch, stream);
-        }
-        return;
-    }
     const YsknScratch s = yskn_scratch_parts(w, scratch);
-    for (int t0 = 0; t0 < T; t0 += kYsknMaxRows) {
-        const int n = std::min(kYsknMaxRows, T - t0);
+    for (int t0 = 0; t0 < T;) {
+        const int rem = T - t0;
+        const int n = yskn_mma_take(std::min(rem, kYsknMmaRows), stream) ? std::min(rem, kYsknMmaRows)
+                                                                        : std::min(rem, kYsknMaxRows);
         yskn_act(w, x + (size_t) t0 * ldx, ldx, n, s.xq, s.alpha, stream);
-        yskn_gemv(w, s.xq, s.alpha, n, s.part, stream);
+        yskn_gemv_auto(w, s.xq, s.alpha, n, s.part, stream);
         yskn_finish(w, s.part, s.alpha, n, y + (size_t) t0 * ldy, ldy, stream);
+        t0 += n;
+    }
+}
+
+void yskn_proj_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int T, float* y, int64_t ldy, void* scratch,
+                   void* stream) {
+    if (T <= 0 || !scratch) throw core::DeviceError("yskn_proj_f16: invalid arguments");
+    const YsknScratch s = yskn_scratch_parts(w, scratch);
+    for (int t0 = 0; t0 < T;) {
+        const int rem = T - t0;
+        const int n = yskn_mma_take(std::min(rem, kYsknMmaRows), stream) ? std::min(rem, kYsknMmaRows)
+                                                                        : std::min(rem, kYsknMaxRows);
+        yskn_act_f16(w, x16 + (size_t) t0 * ldx, ldx, n, s.xq, s.alpha, stream);
+        yskn_gemv_auto(w, s.xq, s.alpha, n, s.part, stream);
+        yskn_finish(w, s.part, s.alpha, n, y + (size_t) t0 * ldy, ldy, stream);
+        t0 += n;
     }
 }
 
@@ -396,18 +463,25 @@ void yskn_rotate_in_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int 
     const int8_t* si = w.sign_in;
     const int32_t* perm = w.perm_in;
     const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>(kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * G * 256, 256), [=](sycl::nd_item<1> it) {
-            const int lane = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
-            float* v = &buf[0];
-            for (int i = lane; i < kGroup; i += 256) {
-                const int c = g * kGroup + i;
-                v[i] = f32_from_f16(x16[(size_t) t * ldx + (perm ? perm[c] : c)]) * (float) si[c];
+        sycl::local_accessor<float, 1> buf(sycl::range<1>(2 * kGroup), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * G * 64, 64), [=](sycl::nd_item<1> it) {
+            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
+            const int cbase = g * kGroup + lid * 8;
+            float r[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int c = cbase + k;
+                r[k] = f32_from_f16(x16[(size_t) t * ldx + (perm ? perm[c] : c)]) * (float) si[c];
             }
-            sycl::group_barrier(it.get_group());
-            fwht512_local(v, lane, it);
-            for (int i = lane; i < kGroup; i += 256)
-                out[(size_t) t * cols + (size_t) g * kGroup + i] = f16_from_f32(v[i] * kInvSqrt512);
+            fwht512_reg8(r, &buf[0], lid, it);
+            u32x4 pack;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint16_t h0 = f16_from_f32(r[2 * k] * kInvSqrt512);
+                const uint16_t h1 = f16_from_f32(r[2 * k + 1] * kInvSqrt512);
+                pack[k] = (uint32_t) h0 | ((uint32_t) h1 << 16);
+            }
+            reinterpret_cast<u32x4*>(out + (size_t) t * cols + (size_t) g * kGroup)[lid] = pack;
         });
     });
     finish_launch(stream, e, "yskn_rotate_in_f16");
@@ -418,7 +492,8 @@ void yskn_rotate_out(const YsknDev& w, const float* y_rot, int T, float* y, int6
     if (!y_rot || !y || T <= 0) throw core::DeviceError("yskn_rotate_out: invalid arguments");
     auto& q = queue_for(stream);
     const int rows = w.rows;
-    const auto e = rotate_out_launch(q, w, T, y, ldy, [=](int t, int r) { return y_rot[(size_t) t * rows + r]; });
+    const auto e = rotate_out_launch(
+        q, w, T, y, ldy, [](int) { return 0; }, [=](int t, int r, int) { return y_rot[(size_t) t * rows + r]; });
     finish_launch(stream, e, "yskn_rotate_out");
 }
 

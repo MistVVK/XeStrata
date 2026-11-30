@@ -48,12 +48,14 @@ struct YsknDev {
     int rows_used = 0;     ///< the matrix's rows (the rest is padding, never written)
     int cols = 0;          ///< a multiple of 512
     int bits = 6;          ///< K: bits a step, in {4, 5, 6, 7, 8, 10} (2 to 5 bpw)
-    int n_workers = 1;     ///< the work-items a row's columns are divided among (a divisor of cols / 512)
+    int n_workers = 1;     ///< the work-items a row's columns are divided among (1 .. cols / 512)
 };
 
 /// The int8 activations of T rows of x (row stride ldx, cols values read through perm_in): q [T][cols], alpha
 /// [T][cols / 512]
 void yskn_act(const YsknDev& w, const float* x, int64_t ldx, int T, int8_t* q, float* alpha, void* stream);
+/// The same from FP16 rows x16 (for compressed short-prompt projections)
+void yskn_act_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int T, int8_t* q, float* alpha, void* stream);
 /// The DP4a form's int64 partial sums of T <= kYsknMaxRows rows: part [n_workers][T][rows]
 void yskn_gemv(const YsknDev& w, const int8_t* q, const float* alpha, int T, int64_t* part, void* stream);
 /// y [T] (row stride ldy, T <= kWindowMaxT) at the engine's rows: the partial sums added, times max alpha * 2^-24 and
@@ -63,6 +65,9 @@ void yskn_finish(const YsknDev& w, const int64_t* part, const float* alpha, int 
 /// kYsknMmaRows; else DP4a in launches of kYsknMaxRows), the finish; the scratch: yskn_scratch_bytes(w, T)
 void yskn_proj(const YsknDev& w, const float* x, int64_t ldx, int T, float* y, int64_t ldy, void* scratch,
                void* stream);
+/// The compressed product of T FP16 rows (for short prompts where dequantizing to FP16 costs more than reading codes)
+void yskn_proj_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int T, float* y, int64_t ldy, void* scratch,
+                   void* stream);
 /// The scratch's bytes: the activations and partial sums of up to kYsknMmaRows rows (either form reads them)
 size_t yskn_scratch_bytes(const YsknDev& w, int T);
 

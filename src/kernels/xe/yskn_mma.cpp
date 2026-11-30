@@ -10,7 +10,7 @@
 // barrier after loading the 8 KiB int8 table and 64 B row factors into SLM):
 // - AMD WMMA (8.1 KiB SLM): register-direct decode via two sub-group XOR shuffles, zero B/A/C SLM staging.
 // - Intel XMX (12.1 KiB Xe2 / 16.1 KiB Xe-HPG): per-sub-group 32-col VNNI micro-tile, skips rows 8..15 when T <= 8.
-// - joint_matrix 16x16x16 (12.1 KiB SLM): per-warp 16x32 micro-tiles with aliased C tile (4x SM occupancy vs 30 KiB).
+// - joint_matrix 16x16x16 (14.1 KiB SLM): per-warp 16x48 padded micro-tiles with aliased C tile (bank-conflict free).
 #include "yskn_mma.hpp"
 
 #include "amd_wmma.hpp"
@@ -66,8 +66,10 @@ constexpr int up128(int b) { return (b + 127) / 128 * 128; }
 constexpr int LUT_OFF = 0;
 constexpr int FAC_OFF = up128(LUT_OFF + kStates * 2);
 constexpr int SG_OFF = up128(FAC_OFF + kYsknMmaRows * 4);
+constexpr int JM_LD = 48;                                // 48 B row stride (16 B pad avoids 4-way SLM bank conflicts)
+constexpr int JM_SG_BYTES = 16 * JM_LD * 2;              // 1,536 B per warp: al (768 B) + bl (768 B), aliased by cp (1024 B)
 constexpr int LOCAL_WM = SG_OFF;                         // 8,320 B (register-direct WMMA: zero B/A/C SLM)
-constexpr int LOCAL_JM = SG_OFF + 4 * 1024;              // 12,416 B (4 warps x 1 KiB aliased al+bl / cp)
+constexpr int LOCAL_JM = SG_OFF + 4 * JM_SG_BYTES;       // 14,464 B (4 warps x 1.5 KiB bank-conflict-free micro-SLM)
 template<int IN> constexpr int LOCAL_IS = SG_OFF + (WN / IN) * 1024;   // 12,416 B (Xe2) / 16,512 B (Xe-HPG)
 
 template<typename T>
@@ -77,7 +79,7 @@ inline auto local_as(sycl::multi_ptr<uint8_t, sycl::access::address_space::local
         static_cast<V>(p));
 }
 
-using strata::kernels::trellis::state_half;
+using strata::kernels::trellis::state_half_uniform;
 using strata::kernels::trellis::state_of;
 
 struct Fields {
@@ -126,7 +128,7 @@ struct KernelWm {
         auto fac = local_as<float>(base + FAC_OFF);
         load_lut_fac<LANES_32>(it, f, lut, fac);
 
-        const int G = f.cols / kGroup, gpw = G / f.nw;
+        const int G = f.cols / kGroup, g0 = (wk * G) / f.nw, g1 = ((wk + 1) * G) / f.nw;
         int64_t acc[8] = {};
         using s8f = xe::wmma::s8f;
         auto pair_w = [&](uint32_t s0, uint32_t s1) -> uint32_t {
@@ -162,7 +164,7 @@ struct KernelWm {
 #endif
         };
 
-        for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
+        for (int g = g0; g < g1; ++g) {
             xe::wmma::iv8 ci{0, 0, 0, 0, 0, 0, 0, 0};
             for (int h = 0; h < 2; ++h) {
                 const int s = 2 * g + h, kbase = g * kGroup + h * KH;
@@ -182,18 +184,10 @@ struct KernelWm {
                     u[0] = hi != 0 ? carry : 0u;
 #pragma unroll
                     for (int p = 0; p < 8; ++p) {
-                        uint32_t w0, w1, w2, w3;
-                        if (hi == 0) {
-                            w0 = pair_w(state_half<K>(u, 8 * p + 0, 0), state_half<K>(u, 8 * p + 1, 0));
-                            w1 = pair_w(state_half<K>(u, 8 * p + 2, 0), state_half<K>(u, 8 * p + 3, 0));
-                            w2 = pair_w(state_half<K>(u, 8 * p + 4, 0), state_half<K>(u, 8 * p + 5, 0));
-                            w3 = pair_w(state_half<K>(u, 8 * p + 6, 0), state_half<K>(u, 8 * p + 7, 0));
-                        } else {
-                            w0 = pair_w(state_half<K>(u, 64 + 8 * p + 0, 2 * K), state_half<K>(u, 64 + 8 * p + 1, 2 * K));
-                            w1 = pair_w(state_half<K>(u, 64 + 8 * p + 2, 2 * K), state_half<K>(u, 64 + 8 * p + 3, 2 * K));
-                            w2 = pair_w(state_half<K>(u, 64 + 8 * p + 4, 2 * K), state_half<K>(u, 64 + 8 * p + 5, 2 * K));
-                            w3 = pair_w(state_half<K>(u, 64 + 8 * p + 6, 2 * K), state_half<K>(u, 64 + 8 * p + 7, 2 * K));
-                        }
+                        const uint32_t w0 = pair_w(state_half_uniform<K>(u, 8 * p + 0), state_half_uniform<K>(u, 8 * p + 1));
+                        const uint32_t w1 = pair_w(state_half_uniform<K>(u, 8 * p + 2), state_half_uniform<K>(u, 8 * p + 3));
+                        const uint32_t w2 = pair_w(state_half_uniform<K>(u, 8 * p + 4), state_half_uniform<K>(u, 8 * p + 5));
+                        const uint32_t w3 = pair_w(state_half_uniform<K>(u, 8 * p + 6), state_half_uniform<K>(u, 8 * p + 7));
                         mma_step(kbase, p, w0, w1, w2, w3, ci);
                     }
                 } else {
@@ -259,37 +253,37 @@ struct KernelJm {
         const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
         auto lut = local_as<uint16_t>(base + LUT_OFF);
         auto fac = local_as<float>(base + FAC_OFF);
-        auto sg_mem = base + SG_OFF + sgid * 1024;
-        auto al = local_as<int8_t>(sg_mem);             // 16 x 32 (512 B): two 16x16 tiles side by side
-        auto bl = local_as<int8_t>(sg_mem + 512);       // 16 x 32 (512 B): two 16x16 col-major tiles side by side
-        auto cp = local_as<int32_t>(sg_mem);            // 16 x 16 (1024 B): aliases al + bl after both halves finish
+        auto sg_mem = base + SG_OFF + sgid * JM_SG_BYTES;
+        auto al = local_as<int8_t>(sg_mem);                     // 16 x 48 (768 B): two 16x16 tiles, 16 B row pad
+        auto bl = local_as<int8_t>(sg_mem + 16 * JM_LD);        // 16 x 48 (768 B): two 16x16 col-major tiles, 16 B pad
+        auto cp = local_as<int32_t>(sg_mem);                    // 16 x 16 (1024 B): aliases al + bl after both halves
         load_lut_fac<LANES_32>(it, f, lut, fac);
 
-        const int G = f.cols / kGroup, gpw = G / f.nw;
+        const int G = f.cols / kGroup, g0 = (wk * G) / f.nw, g1 = ((wk + 1) * G) / f.nw;
         int64_t acc[8] = {};
         auto pair_w = [&](uint32_t s0, uint32_t s1) -> uint32_t {
             return (uint32_t) lut[s0] | ((uint32_t) lut[s1] << 16);
         };
         auto mma_step = [&](int kbase, int p, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
                             mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16>& ci) {
-            *reinterpret_cast<u32x4*>(bl.get() + (size_t) lo * 32 + hi * 16) = u32x4{w0, w1, w2, w3};
+            *reinterpret_cast<u32x4*>(bl.get() + (size_t) lo * JM_LD + hi * 16) = u32x4{w0, w1, w2, w3};
             const u32x4 av = lo < f.T
                 ? *reinterpret_cast<const u32x4*>(f.xq + (size_t) lo * f.cols + kbase + hi * 128 + 16 * p)
                 : u32x4{0u, 0u, 0u, 0u};
-            *reinterpret_cast<u32x4*>(al.get() + (size_t) lo * 32 + hi * 16) = av;
+            *reinterpret_cast<u32x4*>(al.get() + (size_t) lo * JM_LD + hi * 16) = av;
             sycl::group_barrier(sg);
             mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 16, 16, mx::layout::row_major> a;
             mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, 16, 16, mx::layout::col_major> b;
-            mx::joint_matrix_load(sg, a, al, 32);
-            mx::joint_matrix_load(sg, b, bl, 32);
+            mx::joint_matrix_load(sg, a, al, JM_LD);
+            mx::joint_matrix_load(sg, b, bl, JM_LD);
             mx::joint_matrix_mad(sg, ci, a, b, ci);
-            mx::joint_matrix_load(sg, a, al + 16, 32);
-            mx::joint_matrix_load(sg, b, bl + 16, 32);
+            mx::joint_matrix_load(sg, a, al + 16, JM_LD);
+            mx::joint_matrix_load(sg, b, bl + 16, JM_LD);
             mx::joint_matrix_mad(sg, ci, a, b, ci);
             sycl::group_barrier(sg);
         };
 
-        for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
+        for (int g = g0; g < g1; ++g) {
             mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16> ci;
             mx::joint_matrix_fill(sg, ci, 0);
             for (int h = 0; h < 2; ++h) {
@@ -310,18 +304,10 @@ struct KernelJm {
                     u[0] = hi != 0 ? carry : 0u;
 #pragma unroll
                     for (int p = 0; p < 8; ++p) {
-                        uint32_t w0, w1, w2, w3;
-                        if (hi == 0) {
-                            w0 = pair_w(state_half<K>(u, 8 * p + 0, 0), state_half<K>(u, 8 * p + 1, 0));
-                            w1 = pair_w(state_half<K>(u, 8 * p + 2, 0), state_half<K>(u, 8 * p + 3, 0));
-                            w2 = pair_w(state_half<K>(u, 8 * p + 4, 0), state_half<K>(u, 8 * p + 5, 0));
-                            w3 = pair_w(state_half<K>(u, 8 * p + 6, 0), state_half<K>(u, 8 * p + 7, 0));
-                        } else {
-                            w0 = pair_w(state_half<K>(u, 64 + 8 * p + 0, 2 * K), state_half<K>(u, 64 + 8 * p + 1, 2 * K));
-                            w1 = pair_w(state_half<K>(u, 64 + 8 * p + 2, 2 * K), state_half<K>(u, 64 + 8 * p + 3, 2 * K));
-                            w2 = pair_w(state_half<K>(u, 64 + 8 * p + 4, 2 * K), state_half<K>(u, 64 + 8 * p + 5, 2 * K));
-                            w3 = pair_w(state_half<K>(u, 64 + 8 * p + 6, 2 * K), state_half<K>(u, 64 + 8 * p + 7, 2 * K));
-                        }
+                        const uint32_t w0 = pair_w(state_half_uniform<K>(u, 8 * p + 0), state_half_uniform<K>(u, 8 * p + 1));
+                        const uint32_t w1 = pair_w(state_half_uniform<K>(u, 8 * p + 2), state_half_uniform<K>(u, 8 * p + 3));
+                        const uint32_t w2 = pair_w(state_half_uniform<K>(u, 8 * p + 4), state_half_uniform<K>(u, 8 * p + 5));
+                        const uint32_t w3 = pair_w(state_half_uniform<K>(u, 8 * p + 6), state_half_uniform<K>(u, 8 * p + 7));
                         mma_step(kbase, p, w0, w1, w2, w3, ci);
                     }
                 } else {
@@ -397,7 +383,7 @@ struct KernelIs {
         auto cp = local_as<int32_t>(sg_mem);             // 8 x IN accumulators (512 B Xe2 / 256 B Xe-HPG, aliases bl)
         load_lut_fac<LANES_IS>(it, f, lut, fac);
 
-        const int G = f.cols / kGroup, gpw = G / f.nw;
+        const int G = f.cols / kGroup, g0 = (wk * G) / f.nw, g1 = ((wk + 1) * G) / f.nw;
         const bool two_rt = f.T > IM;
         int64_t acc0[IM] = {}, acc1[IM] = {};
         auto load_a = [&](auto dst, int t0, int kbase, int p) {
@@ -412,7 +398,7 @@ struct KernelIs {
             }
         };
 
-        for (int g = wk * gpw; g < (wk + 1) * gpw; ++g) {
+        for (int g = g0; g < g1; ++g) {
             mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci0, ci1;
             mx::joint_matrix_fill(sg, ci0, 0);
             if (two_rt) mx::joint_matrix_fill(sg, ci1, 0);
@@ -587,7 +573,7 @@ sycl::event yskn_mma_gemv(sycl::queue& q, const YsknDev& w, const int8_t* xq, co
     const bool bits_ok = (w.bits >= 4 && w.bits <= 8) || w.bits == 10;
     if (!w.words || !w.lut8 || !xq || !alpha || !part || T <= 0 || T > kYsknMmaRows || w.rows <= 0 ||
         w.rows % WN != 0 || w.cols <= 0 || w.cols % kGroup != 0 || w.n_workers <= 0 ||
-        (w.cols / kGroup) % w.n_workers != 0 || !bits_ok)
+        w.n_workers > w.cols / kGroup || !bits_ok)
         throw core::DeviceError("yskn_mma_gemv: invalid .yskn matrix");
     Fields f{w.words, w.lut8, xq, alpha, part, w.rows, w.cols, T, w.n_workers, {}};
     switch (shape) {

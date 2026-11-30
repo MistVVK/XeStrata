@@ -57,6 +57,19 @@ template<int K, int L = 12> inline uint32_t state_half(const uint32_t* w, int j,
     return v & ((1u << L) - 1u);
 }
 
+/// Uniform half-unit state for even K (4, 6, 8, 10) and relative step j0 in 0..63: since 64 * K is a multiple of 32
+/// and w[0] is 0 in the first half and word 2 * K - 1 in the second, both halves share the same word index and shift
+/// with zero branch divergence across lanes.
+template<int K, int L = 12> inline uint32_t state_half_uniform(const uint32_t* w, int j0) {
+    static_assert(K % 2 == 0, "state_half_uniform requires even K");
+    const int start = K * (j0 + 1) - L;
+    if (start < 0) return ((w[0] >> (32 + start)) | (w[1] << (-start))) & ((1u << L) - 1u);
+    const int word = (start >> 5) + 1, sh = start & 31;
+    uint32_t v = w[word] >> sh;
+    if (sh + L > 32) v |= w[word + 1] << (32 - sh);
+    return v & ((1u << L) - 1u);
+}
+
 /// 64 bits of the stream from bit `at` on, most significant first (Order::Msb): the words big-endian, the read staying
 /// inside the row (the code's last word is followed by the scale's)
 inline uint64_t window_msb(const uint32_t* w, int at) {
