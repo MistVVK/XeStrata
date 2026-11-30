@@ -385,11 +385,14 @@ struct PlainModel::ErnieState {
     // Staging rings & GPU events
     uint8_t* h_ring_raw = nullptr;
     uint8_t* h_ring[RING] = {};
+    uint8_t* h_dram_stage_raw = nullptr;
+    uint8_t* h_dram_stage[RING] = {};
     uint8_t* d_ring[D_RING] = {};
     gpu::Event* ev_copy[RING] = {};
     gpu::Event* ev_comp[D_RING] = {};
     gpu::Event* ev_copyback = nullptr;
     gpu::Event* ev_decode_miss = nullptr;
+    gpu::Event* ev_prefill_evict = nullptr;
     gpu::Event* ev_route = nullptr;
     int32_t* h_route_id = nullptr;
     float* h_route_w = nullptr;

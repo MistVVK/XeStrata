@@ -396,10 +396,10 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
                 throw std::runtime_error("ernie5_5: prefill SSD demand read failed");
         }
         const uint8_t* host_src = pm.dram_ptr;
-        // If DRAM buffer isn't pinned, stage through pinned h_ring for fast async DMA
+        // If DRAM buffer isn't pinned, stage through dedicated pinned h_dram_stage for fast async DMA
         if ((pm.is_dram || pm.dslot >= 0) && !dram_tier.pinned) {
-            std::memcpy(h_ring[pm.ring_i], host_src, L.blob_bytes);
-            host_src = h_ring[pm.ring_i];
+            std::memcpy(h_dram_stage[pm.ring_i], host_src, L.blob_bytes);
+            host_src = h_dram_stage[pm.ring_i];
         }
 
         // Choose VRAM target: prefer empty VRAM slot, then evict unpinned VRAM victim (Order A guarantees
@@ -411,7 +411,12 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
             if (cand >= 0) {
                 vslot = cand;
                 ++stat_swaps;
-                if (evicted_e >= 0) schedule_copyback(ml, evicted_e, vram_tier.ptr(vslot));
+                if (evicted_e >= 0) {
+                    // Ensure compute stream has finished reading the evicted VRAM slot before copy_s overwrites it
+                    gpu::event_record(ev_prefill_evict, cs);
+                    gpu::stream_wait_event(copy_s, ev_prefill_evict);
+                    schedule_copyback(ml, evicted_e, vram_tier.ptr(vslot));
+                }
             }
         }
 
@@ -437,10 +442,16 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
             gpu::event_record(ev_comp[used_dring], cs);
             d_ring_used[used_dring] = true;
         }
-        // Keep pinned h_ring slot alive until copy_s finishes before reusing it for another read
-        if (host_src == h_ring[pm.ring_i]) gpu::event_sync(ev_copy[pm.ring_i]);
+        // Keep pinned staging slot alive until copy_s finishes before reusing it for another read or copy
+        if (host_src == h_ring[pm.ring_i] || host_src == h_dram_stage[pm.ring_i])
+            gpu::event_sync(ev_copy[pm.ring_i]);
 
         enqueue_next_misses();
+    }
+
+    // Ensure the next layer's copy_s waits for any in-flight compute reads from shared d_ring slots
+    for (int i = 0; i < D_RING; ++i) {
+        if (d_ring_used[i]) gpu::stream_wait_event(copy_s, ev_comp[i]);
     }
 
     if (profile) {

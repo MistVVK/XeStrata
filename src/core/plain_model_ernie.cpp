@@ -761,6 +761,7 @@ PlainModel::ErnieState::~ErnieState() {
     vram_tier.arena.close();
     direct_shards.close();
     if (ev_route) gpu::event_destroy(ev_route);
+    if (ev_prefill_evict) gpu::event_destroy(ev_prefill_evict);
     if (ev_decode_miss) gpu::event_destroy(ev_decode_miss);
     if (ev_copyback) gpu::event_destroy(ev_copyback);
     for (int i = 0; i < RING; ++i)
@@ -1698,25 +1699,20 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
     //    shared CPU ExpertPool (for GGUF IQ experts when CPU pool is enabled and expert stays in host RAM).
     if (n_misses > 0) {
         const auto tio0 = Clock::now();
-        if (decode_h_ring_busy && !gpu::event_sync(ev_decode_miss))
-            throw std::runtime_error("ernie5_5: decode miss sync failed");
-
         const int dram_base_ring = static_cast<int>(dram_tier.n_slots);
         // Optional CPU ExpertPool dispatch for GGUF IQ misses that won't be promoted to VRAM (or when pcie_frac == 0).
-        std::vector<int> cpu_idx, gpu_idx;
+        std::vector<uint8_t> is_cpu_miss(static_cast<size_t>(n_misses), 0);
         if (!L.experts_mxfp4 && use_cpu_pool && cpu_pool && vram_tier.n_slots == 0 && pcie_frac == 0.0) {
-            for (int i = 0; i < n_misses; ++i) cpu_idx.push_back(i);
+            std::fill(is_cpu_miss.begin(), is_cpu_miss.end(), 1);
         } else if (!L.experts_mxfp4 && use_cpu_pool && cpu_pool && pcie_frac >= 0.0 && pcie_frac < 1.0) {
             const int n_gpu = static_cast<int>(std::lround(pcie_frac * static_cast<double>(n_misses)));
-            for (int i = 0; i < n_misses; ++i) {
-                if (i < n_gpu) gpu_idx.push_back(i);
-                else cpu_idx.push_back(i);
-            }
-        } else {
-            for (int i = 0; i < n_misses; ++i) gpu_idx.push_back(i);
+            for (int i = n_gpu; i < n_misses; ++i) is_cpu_miss[static_cast<size_t>(i)] = 1;
         }
 
-        // Submit demand reads to TwoPriorityExpertScheduler for all misses not already in DramCache!
+        std::vector<float> cpu_accum;
+        bool cpu_act_ready = false;
+        k::cpu::NativeAct nact{};
+
         struct StagedMiss {
             int orig_i = 0;
             int32_t e = -1;
@@ -1726,169 +1722,192 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
             const uint8_t* host_ptr = nullptr;
             int sched_slot = -1;
             bool wait_sched = false;
-            bool from_dram = false;
+            bool in_dram = false;
             bool run_cpu = false;
         };
-        std::vector<StagedMiss> staged(static_cast<size_t>(n_misses));
-        int ring_cursor = 0;
-        int d_ring_used = 0;
 
-        for (int i = 0; i < n_misses; ++i) {
-            auto& sm = staged[static_cast<size_t>(i)];
-            sm.orig_i = i;
-            sm.e = miss_e[i];
-            sm.w = miss_w[i];
-            sm.run_cpu = std::find(cpu_idx.begin(), cpu_idx.end(), i) != cpu_idx.end();
-            const int32_t key = static_cast<int32_t>(ml * E + sm.e);
+        // Process misses in chunks of at most RING so SSD demand reads never wrap/overwrite an active h_ring slot.
+        for (int chunk_lo = 0; chunk_lo < n_misses; chunk_lo += RING) {
+            const int chunk_hi = std::min(n_misses, chunk_lo + RING);
+            const int chunk_n = chunk_hi - chunk_lo;
+            if (decode_h_ring_busy) {
+                if (!gpu::event_sync(ev_decode_miss))
+                    throw std::runtime_error("ernie5_5: decode miss sync failed");
+                decode_h_ring_busy = false;
+            }
 
-            if (!sm.run_cpu) {
-                int32_t evicted_e = -1;
-                const int32_t vs = vram_tier.admit_lru(ml, sm.e, pinned_exps, static_cast<int>(K), evicted_e);
-                if (vs >= 0) {
-                    sm.vram_slot = vs;
-                    sm.dst_dev = vram_tier.ptr(vs);
-                    ++stat_swaps;
-                    // Step 5a: bidirectional copyback of evicted hot expert to DramCache before H2D overwrites!
-                    if (evicted_e >= 0) schedule_copyback(ml, evicted_e, sm.dst_dev);
+            std::vector<int> chunk_cpu_idx, chunk_gpu_idx;
+            std::vector<StagedMiss> staged(static_cast<size_t>(chunk_n));
+            int ring_cursor = 0;
+
+            for (int ci = 0; ci < chunk_n; ++ci) {
+                const int i = chunk_lo + ci;
+                auto& sm = staged[static_cast<size_t>(ci)];
+                sm.orig_i = i;
+                sm.e = miss_e[i];
+                sm.w = miss_w[i];
+                sm.run_cpu = is_cpu_miss[static_cast<size_t>(i)] != 0;
+                if (sm.run_cpu) chunk_cpu_idx.push_back(ci);
+                else chunk_gpu_idx.push_back(ci);
+                const int32_t key = static_cast<int32_t>(ml * E + sm.e);
+
+                if (!sm.run_cpu) {
+                    int32_t evicted_e = -1;
+                    const int32_t vs = vram_tier.admit_lru(ml, sm.e, pinned_exps, static_cast<int>(K), evicted_e);
+                    if (vs >= 0) {
+                        sm.vram_slot = vs;
+                        sm.dst_dev = vram_tier.ptr(vs);
+                        ++stat_swaps;
+                        // Step 5a: bidirectional copyback of evicted hot expert to DramCache before H2D overwrites!
+                        if (evicted_e >= 0) schedule_copyback(ml, evicted_e, sm.dst_dev);
+                    }
+                }
+
+                // Check Tier 2 DramCache first (if a prefetch for `key` is already in-flight into DramCache,
+                // promote it to demand and wait briefly so we avoid duplicate NVMe I/O).
+                uint8_t* dp = dram_tier.lookup_ptr(key);
+                if (dp == nullptr && dram_tier.n_slots > 0 && ssd_sched.promote_to_demand(key)) {
+                    ssd_sched.wait_all_demand();
+                    dp = dram_tier.lookup_ptr(key);
+                }
+                if (dp != nullptr) {
+                    sm.host_ptr = dp;
+                    sm.in_dram = true;
+                    ++sp.dram_hits;
+                    ++stat_ram_reads;
+                    continue;
+                }
+                // Check OS page cache hit accounting when DramCache is disabled
+                const auto& X = L.experts[static_cast<size_t>(sm.e)];
+                const uint8_t* probe_ptr = L.experts_mxfp4 ? X.mx_codes[0] : X.mmap_ptr[0];
+                const bool in_pc = !drop_os_cache && dram_tier.n_slots == 0 && expert_in_os_page_cache(probe_ptr);
+                if (in_pc) {
+                    ++sp.dram_hits;
+                    ++stat_ram_reads;
                 } else {
-                    sm.dst_dev = d_ring[d_ring_used % D_RING];
-                    ++d_ring_used;
+                    ++sp.ssd_misses;
+                    ++stat_file_reads;
+                    stat_file_bytes += L.blob_bytes;
                 }
-            }
 
-            // Check Tier 2 DramCache first (if a prefetch for `key` is already in-flight into DramCache,
-            // promote it to demand and wait briefly so we avoid duplicate NVMe I/O).
-            uint8_t* dp = dram_tier.lookup_ptr(key);
-            if (dp == nullptr && dram_tier.n_slots > 0 && ssd_sched.promote_to_demand(key)) {
-                ssd_sched.wait_all_demand();
-                dp = dram_tier.lookup_ptr(key);
-            }
-            if (dp != nullptr) {
-                sm.host_ptr = dp;
-                sm.from_dram = true;
-                ++sp.dram_hits;
-                ++stat_ram_reads;
-                continue;
-            }
-            // Check OS page cache hit accounting when DramCache is disabled
-            const auto& X = L.experts[static_cast<size_t>(sm.e)];
-            const uint8_t* probe_ptr = L.experts_mxfp4 ? X.mx_codes[0] : X.mmap_ptr[0];
-            const bool in_pc = !drop_os_cache && dram_tier.n_slots == 0 && expert_in_os_page_cache(probe_ptr);
-            if (in_pc) {
-                ++sp.dram_hits;
-                ++stat_ram_reads;
-            } else {
-                ++sp.ssd_misses;
-                ++stat_file_reads;
-                stat_file_bytes += L.blob_bytes;
-            }
-
-            // Try to allocate a DramCache slot when not promoted to VRAM (or always for CPU misses)
-            int32_t dslot = -1;
-            uint8_t* dst_host = nullptr;
-            if ((sm.vram_slot < 0 || sm.run_cpu) && dram_tier.n_slots > 0) {
-                dst_host = dram_tier.reserve_slot(key, ml, true, false, dslot);
-            }
-            if (dst_host && dslot >= 0) {
-                sm.sched_slot = dslot;
-                sm.host_ptr = dst_host;
-            } else {
-                const int ridx = ring_cursor % RING;
-                ++ring_cursor;
-                sm.sched_slot = dram_base_ring + ridx;
-                dst_host = h_ring[ridx];
-                sm.host_ptr = dst_host;
-            }
-            // Enqueue high-priority demand read (Step 2: atomically resets sm.sched_slot readiness and promotes
-            // any matching queued prefetch without slot-mismatch races).
-            StreamExpertReq req = build_expert_req(ml, sm.e, gen, sm.sched_slot, dst_host);
-            ssd_sched.enqueue_demand(req);
-            sm.wait_sched = true;
-        }
-
-        // Wait for scheduled demand reads and execute GPU H2D + compute / CPU ExpertPool.
-        std::vector<float> cpu_accum;
-        if (!cpu_idx.empty()) {
-            if (helper_picks.empty()) download(h_lat_cpu, lat, static_cast<size_t>(LT) * 4);
-            cpu_accum.assign(static_cast<size_t>(LT), 0.0f);
-            k::cpu::NativeAct nact{};
-            k::cpu::native_quant_act(L.cpu_fmt, h_lat_cpu, nact.bytes);
-            std::vector<k::cpu::ExpertJobMulti> jobs;
-            std::vector<float> weights_cpu;
-            jobs.reserve(cpu_idx.size());
-            weights_cpu.reserve(cpu_idx.size());
-            for (size_t ci = 0; ci < cpu_idx.size(); ++ci) {
-                auto& sm = staged[static_cast<size_t>(cpu_idx[ci])];
-                if (sm.wait_sched) {
-                    const SlotProjState* stp = ssd_sched.slot_state(sm.sched_slot);
-                    if (stp && !stp->wait_all())
-                        throw std::runtime_error("ernie5_5: SSD demand read failed for CPU expert");
+                // Try to allocate a DramCache slot when not promoted to VRAM (or always for CPU misses)
+                int32_t dslot = -1;
+                uint8_t* dst_host = nullptr;
+                if ((sm.vram_slot < 0 || sm.run_cpu) && dram_tier.n_slots > 0) {
+                    dst_host = dram_tier.reserve_slot(key, ml, true, false, dslot);
                 }
-                k::cpu::ExpertJobMulti j{};
-                j.blob = sm.host_ptr;
-                j.nt = 1;
-                j.nact[0] = nact.bytes;
-                j.out[0] = h_cpu_out + ci * static_cast<size_t>(LT);
-                jobs.push_back(j);
-                weights_cpu.push_back(sm.w);
+                if (dst_host && dslot >= 0) {
+                    sm.sched_slot = dslot;
+                    sm.host_ptr = dst_host;
+                    sm.in_dram = true;
+                } else {
+                    const int ridx = ring_cursor++;
+                    sm.sched_slot = dram_base_ring + ridx;
+                    dst_host = h_ring[ridx];
+                    sm.host_ptr = dst_host;
+                }
+                // Enqueue high-priority demand read (Step 2: atomically resets sm.sched_slot readiness and promotes
+                // any matching queued prefetch without slot-mismatch races).
+                StreamExpertReq req = build_expert_req(ml, sm.e, gen, sm.sched_slot, dst_host);
+                ssd_sched.enqueue_demand(req);
+                sm.wait_sched = true;
             }
-            cpu_pool->run_split_multi_native(L.cpu_fmt, jobs.data(), static_cast<int>(jobs.size()));
-            sp.cpu_experts += static_cast<int64_t>(jobs.size());
-            stat_offloaded += static_cast<int64_t>(jobs.size());
-            for (size_t ci = 0; ci < jobs.size(); ++ci) {
-                const float w = weights_cpu[ci];
-                const float* row = h_cpu_out + ci * static_cast<size_t>(LT);
-                for (int64_t d_i = 0; d_i < LT; ++d_i) cpu_accum[static_cast<size_t>(d_i)] += w * row[d_i];
-            }
-        }
 
-        // GPU misses: copy into VRAM (using pinned DramCache directly or h_ring) in batches bounded by D_RING.
-        if (!gpu_idx.empty()) {
-            size_t pos_g = 0;
-            while (pos_g < gpu_idx.size()) {
-                uint64_t b_ptrs[RING] = {};
-                float b_w[RING] = {};
-                int bn = 0;
-                int temp_used = 0;
-                while (pos_g < gpu_idx.size() && bn < RING) {
-                    auto& sm = staged[static_cast<size_t>(gpu_idx[pos_g])];
-                    if (sm.vram_slot < 0 && temp_used >= D_RING) break;
+            // Wait for scheduled demand reads and execute CPU ExpertPool.
+            if (!chunk_cpu_idx.empty()) {
+                if (!cpu_act_ready) {
+                    if (helper_picks.empty()) download(h_lat_cpu, lat, static_cast<size_t>(LT) * 4);
+                    cpu_accum.assign(static_cast<size_t>(LT), 0.0f);
+                    k::cpu::native_quant_act(L.cpu_fmt, h_lat_cpu, nact.bytes);
+                    cpu_act_ready = true;
+                }
+                std::vector<k::cpu::ExpertJobMulti> jobs;
+                std::vector<float> weights_cpu;
+                jobs.reserve(chunk_cpu_idx.size());
+                weights_cpu.reserve(chunk_cpu_idx.size());
+                for (size_t ci = 0; ci < chunk_cpu_idx.size(); ++ci) {
+                    auto& sm = staged[static_cast<size_t>(chunk_cpu_idx[ci])];
                     if (sm.wait_sched) {
                         const SlotProjState* stp = ssd_sched.slot_state(sm.sched_slot);
                         if (stp && !stp->wait_all())
-                            throw std::runtime_error("ernie5_5: SSD demand read failed");
+                            throw std::runtime_error("ernie5_5: SSD demand read failed for CPU expert");
                     }
-                    const uint8_t* src_pin = sm.host_ptr;
-                    if (sm.from_dram && !dram_tier.pinned) {
-                        std::memcpy(h_ring[bn], sm.host_ptr, L.blob_bytes);
-                        src_pin = h_ring[bn];
-                    }
-                    uint8_t* dst_dev = sm.vram_slot >= 0 ? sm.dst_dev : d_ring[temp_used++];
-                    if (!gpu::copy_async(dst_dev, src_pin, L.blob_bytes, copy_s, "ernie5_5 expert"))
-                        throw std::runtime_error(std::string("ernie5_5 expert copy: ") + gpu::last_error());
-                    b_ptrs[bn] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst_dev));
-                    b_w[bn] = sm.w;
-                    ++bn;
-                    ++pos_g;
+                    k::cpu::ExpertJobMulti j{};
+                    j.blob = sm.host_ptr;
+                    j.nt = 1;
+                    j.nact[0] = nact.bytes;
+                    j.out[0] = h_cpu_out + ci * static_cast<size_t>(LT);
+                    jobs.push_back(j);
+                    weights_cpu.push_back(sm.w);
                 }
-                if (!gpu::event_record(ev_decode_miss, copy_s) || !gpu::stream_wait_event(cs, ev_decode_miss))
-                    throw std::runtime_error(std::string("ernie5_5 expert sync: ") + gpu::last_error());
-                if (profile) {
-                    gpu::event_sync(ev_decode_miss);
-                    sp.moe_io_ms += ms_since(tio0);
+                cpu_pool->run_split_multi_native(L.cpu_fmt, jobs.data(), static_cast<int>(jobs.size()));
+                sp.cpu_experts += static_cast<int64_t>(jobs.size());
+                stat_offloaded += static_cast<int64_t>(jobs.size());
+                for (size_t ci = 0; ci < jobs.size(); ++ci) {
+                    const float w = weights_cpu[ci];
+                    const float* row = h_cpu_out + ci * static_cast<size_t>(LT);
+                    for (int64_t d_i = 0; d_i < LT; ++d_i) cpu_accum[static_cast<size_t>(d_i)] += w * row[d_i];
                 }
-                if (L.experts_mxfp4) {
-                    k::ernie5_5_mxfp4_moe_decode(x_lat_in, b_ptrs, b_w, bn, IF, LT, mx_cb, mx_sb, situ_beta,
-                                                 situ_linear_beta, h_moe_dec, r, r_has_data, cs, act_fp8);
-                } else {
-                    run_gguf_gpu_batch(b_ptrs, b_w, bn, r_has_data);
-                }
-                r_has_data = true;
-                if (temp_used > 0 && !gpu::stream_sync(cs)) throw std::runtime_error("ernie5_5 ring sync");
-                if (pos_g < gpu_idx.size() && !gpu::event_sync(ev_decode_miss))
-                    throw std::runtime_error("ernie5_5 decode miss sync");
             }
-            decode_h_ring_busy = !profile;
+
+            // GPU misses: copy into VRAM (using pinned DramCache directly, dedicated h_dram_stage for unpinned
+            // DramCache, or h_ring for SSD reads) in batches bounded by D_RING / RING.
+            if (!chunk_gpu_idx.empty()) {
+                size_t pos_g = 0;
+                while (pos_g < chunk_gpu_idx.size()) {
+                    uint64_t b_ptrs[RING] = {};
+                    float b_w[RING] = {};
+                    int bn = 0;
+                    int temp_used = 0;
+                    while (pos_g < chunk_gpu_idx.size() && bn < RING) {
+                        auto& sm = staged[static_cast<size_t>(chunk_gpu_idx[pos_g])];
+                        if (sm.vram_slot < 0 && temp_used >= D_RING) break;
+                        if (sm.wait_sched) {
+                            const SlotProjState* stp = ssd_sched.slot_state(sm.sched_slot);
+                            if (stp && !stp->wait_all())
+                                throw std::runtime_error("ernie5_5: SSD demand read failed");
+                        }
+                        const uint8_t* src_pin = sm.host_ptr;
+                        if (sm.in_dram && !dram_tier.pinned) {
+                            std::memcpy(h_dram_stage[bn], sm.host_ptr, L.blob_bytes);
+                            src_pin = h_dram_stage[bn];
+                        }
+                        uint8_t* dst_dev = sm.vram_slot >= 0 ? sm.dst_dev : d_ring[temp_used++];
+                        if (!gpu::copy_async(dst_dev, src_pin, L.blob_bytes, copy_s, "ernie5_5 expert"))
+                            throw std::runtime_error(std::string("ernie5_5 expert copy: ") + gpu::last_error());
+                        b_ptrs[bn] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst_dev));
+                        b_w[bn] = sm.w;
+                        ++bn;
+                        ++pos_g;
+                    }
+                    if (!gpu::event_record(ev_decode_miss, copy_s) || !gpu::stream_wait_event(cs, ev_decode_miss))
+                        throw std::runtime_error(std::string("ernie5_5 expert sync: ") + gpu::last_error());
+                    bool copy_synced = false;
+                    if (profile) {
+                        if (!gpu::event_sync(ev_decode_miss))
+                            throw std::runtime_error("ernie5_5 decode miss sync");
+                        sp.moe_io_ms += ms_since(tio0);
+                        copy_synced = true;
+                    }
+                    if (L.experts_mxfp4) {
+                        k::ernie5_5_mxfp4_moe_decode(x_lat_in, b_ptrs, b_w, bn, IF, LT, mx_cb, mx_sb, situ_beta,
+                                                     situ_linear_beta, h_moe_dec, r, r_has_data, cs, act_fp8);
+                    } else {
+                        run_gguf_gpu_batch(b_ptrs, b_w, bn, r_has_data);
+                    }
+                    r_has_data = true;
+                    if (temp_used > 0) {
+                        if (!gpu::stream_sync(cs)) throw std::runtime_error("ernie5_5 ring sync");
+                        copy_synced = true;
+                    }
+                    if ((pos_g < chunk_gpu_idx.size() || chunk_hi < n_misses) && !copy_synced) {
+                        if (!gpu::event_sync(ev_decode_miss))
+                            throw std::runtime_error("ernie5_5 decode miss sync");
+                        copy_synced = true;
+                    }
+                    decode_h_ring_busy = !copy_synced;
+                }
+            }
         }
 
         // Fold CPU + Multi-GPU helper partial sums into `r`
@@ -3546,20 +3565,24 @@ bool PlainModel::load_ernie(std::string& err) {
             prefill::mmq::iota(E.d_mmq_iota, mmq_rows, E.cs);
         }
 
-        // Staging rings (sector-aligned pinned host ring + device ring)
+        // Staging rings (sector-aligned pinned host SSD ring + dedicated pinned DRAM staging ring + device ring)
         E.h_ring_raw = E.host<uint8_t>(static_cast<size_t>(ErnieState::RING) * E.ring_stride + align);
         const uintptr_t base_addr = reinterpret_cast<uintptr_t>(E.h_ring_raw);
         uint8_t* h_ring_aligned = reinterpret_cast<uint8_t*>((base_addr + align - 1) & ~(align - 1));
+        E.h_dram_stage_raw = E.host<uint8_t>(static_cast<size_t>(ErnieState::RING) * E.ring_stride + align);
+        const uintptr_t dram_base_addr = reinterpret_cast<uintptr_t>(E.h_dram_stage_raw);
+        uint8_t* h_dram_aligned = reinterpret_cast<uint8_t*>((dram_base_addr + align - 1) & ~(align - 1));
         for (int i = 0; i < ErnieState::RING; ++i) {
             E.h_ring[i] = h_ring_aligned + static_cast<size_t>(i) * E.ring_stride;
+            E.h_dram_stage[i] = h_dram_aligned + static_cast<size_t>(i) * E.ring_stride;
             if (!gpu::event_create(&E.ev_copy[i])) throw std::runtime_error("ernie5_5: event_create");
         }
         for (int i = 0; i < ErnieState::D_RING; ++i) {
             E.d_ring[i] = E.dev<uint8_t>(E.max_blob_bytes, &E.scratch_bytes);
             if (!gpu::event_create(&E.ev_comp[i])) throw std::runtime_error("ernie5_5: event_create");
         }
-        if (!gpu::event_create(&E.ev_decode_miss) || !gpu::event_create(&E.ev_route) ||
-            !gpu::event_create(&E.ev_copyback))
+        if (!gpu::event_create(&E.ev_decode_miss) || !gpu::event_create(&E.ev_prefill_evict) ||
+            !gpu::event_create(&E.ev_route) || !gpu::event_create(&E.ev_copyback))
             throw std::runtime_error("ernie5_5: event_create");
         E.h_route_id = E.host<int32_t>(16);
         E.h_route_w = E.host<float>(16);
