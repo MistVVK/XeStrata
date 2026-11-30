@@ -256,6 +256,8 @@ struct PlainOptions {
     /// such tokens after the MTP's drafts.  0: off.  The recurrent states' copies for the longer windows are taken then.
     int suffix_draft = 0, lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min: the shortest match --lookup-chain extends on
+    /// --ngram-chain N: append up to N prompt/output n-gram continuation tokens onto MTP/drafter proposals (0: off)
+    int ngram_chain = 0;
     /// --spec-window: how many of the drafts a window checks.  "all": every draft made (the fixed window of spec
     /// tokens); "auto": the drafts kept while the tokens each is expected to add, at its calibrated acceptance, raise
     /// the window's expected tokens per ms at the measured window costs (strata::spec::DraftPolicy, as Qwen3.8-Flash-
@@ -1144,15 +1146,25 @@ private:
     int64_t batch_rows_ = 0;   ///< the batch windows' rows so far (the adaptive rounds' clock in them)
     /// The head over T normed rows `x` into logits_.
     void head_logits(const float* x, int T, strata::gpu::Stream cs);
-    /// The MTP layer's head for its last row (hn_ into logits_): the drafts' token subset or the whole head, at 2 bits
-    /// where that measured faster on this device (int2_); `pos` is that row's position (device).
+    /// The MTP layer's head for its last row (hn_ into logits_): the drafts' token subset, dynamic shortlist, or the
+    /// whole head, at 2 bits where that measured faster on this device (int2_); `pos` is that row's position (device).
     void draft_logits(const int32_t* pos, strata::gpu::Stream cs);
+    /// Exact full-vocabulary draft head projection on hn_ into logits_ (used for low-confidence shortlist fallback).
+    void draft_logits_exact(strata::gpu::Stream cs);
+    /// Seeds or updates the dynamic shortlist (when active on the tail stage) from prompt or accepted tokens.
+    void seed_draft_shortlist(const int32_t* tokens, int64_t n);
+    void observe_draft_shortlist(const int32_t* tokens, int64_t n);
+    /// Dynamic shortlist setup before int2_; returns true if the shortlist won the device benchmark.
+    bool setup_shortlist();
+    /// Whether record_mtp(T) can compute KV-only catch-up for rows 0..T-2 and full block for row T-1 only.
+    bool mtp_tail_only_ok(int T) const;
     /// int2_ from the model file's head rows, kept where it measures faster (a failure keeps the head as it is).
     void setup_int2();
     /// One block over the window's T rows of x_ (MoE layer `ml` of the tiers, ring `ring` + 1): a segmented window's
-    /// graphs go into `segs`.
+    /// graphs go into `segs`.  `tail_only` (record_mtp when T > 1): update K/V for all T rows, then run Q, attention,
+    /// O and FFN/MoE for row T - 1 only.
     bool record_block(const Block& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
-                      strata::gpu::Stream cs, std::string& err);
+                      strata::gpu::Stream cs, std::string& err, bool tail_only = false);
     /// The MTP layer over T rows: the embeddings staged in m_emb_, the trunk's rows in mtp_h_; the last row's normed
     /// output into mtp_h_'s first row (the next draft step's input) and its logits.
     bool record_mtp(int T, strata::gpu::Stream cs, std::string& err);
@@ -1162,7 +1174,8 @@ private:
     /// The window's graph for every routed expert in VRAM (rexec_ / mrexec_, `mtp` the MTP layer's), recorded as first
     /// needed: where res_window says so, in place of launch_serve; the host counts after the window (res_count).
     bool res_window(int64_t rings, const int64_t* layers, std::string& err);
-    bool launch_res(int T, bool mtp, strata::gpu::Graph*& exec, int64_t rings, const int64_t* layers, std::string& err);
+    bool launch_res(int T, bool mtp, strata::gpu::Graph*& exec, int64_t rings, const int64_t* layers, std::string& err,
+                    int res_t = -1);
     bool all_resident(int64_t rings, const int64_t* layers, std::string& err);
     bool capture_res(int T, bool mtp, strata::gpu::Graph*& exec, std::string& err);
     void res_count();
@@ -1685,6 +1698,7 @@ private:
     // the drafts' head over opt_.draft_vocab's subset (null: the whole head); a draft's pick is its index there
     void* dhead_ = nullptr;
     std::unique_ptr<DraftSubset> subset_;   ///< the token subset dhead_, dvocab_ and n_dvocab_ come from
+    std::unique_ptr<DraftShortlist> shortlist_;   ///< dynamic hot-vocabulary shortlist (null: off)
     std::unique_ptr<DraftHeadInt2> int2_;   ///< the drafts' head at 2 bits (null: as it is)
     std::unique_ptr<ForesightSwap> fs_swap_; ///< opt-in XESTRATA_FS_SLOTS VRAM swap slots (root owns)
     RamAdapt2State ram_adapt2_;              ///< opt-in XESTRATA_RAM_ADAPT2 async staged RAM promotions

@@ -93,6 +93,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/plain_generate.hpp"
 #include "strata/program/logits_selection.hpp"
+#include "strata/spec/ngram_chain.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/batch_groups.hpp"
@@ -577,6 +578,7 @@ struct Options {
     /// verify window (the window grows to at most 8).  Greedy verification keeps the output; its own counts are kept.
     int lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
+    int ngram_chain = 0;        ///< --ngram-chain N: append up to N prompt/output n-gram tokens onto MTP proposals
     /// --mtp-hnorm stream (opt-in): the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
     /// its own (llama.cpp's qwen4exp MTP graph) instead of one RMS over all four (the default, tools/mtp_probe.py).
     bool mtp_hnorm_stream = false;
@@ -760,6 +762,7 @@ void usage() {
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
+                 "  --ngram-chain N      after MTP/drafter proposals, chain up to N prompt/output n-gram tokens (0 = off)\n"
                  "  --mtp-hnorm pooled|stream  the draft layer's hidden-input norm: one RMS over all four streams\n"
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --draft mtp|dflash2|auto|off  which drafter proposes (default mtp).  dflash2: the DFlash2 block\n"
@@ -2638,6 +2641,8 @@ int main(int argc, char** argv) {
     shared.lookup_chain_lo = 0; shared.lookup_chain_hi = 7;
     shared.lookup_chain_min = &o.lookup_chain_min;
     shared.lookup_chain_min_lo = 3;
+    shared.ngram_chain = &o.ngram_chain;
+    shared.ngram_chain_lo = 0; shared.ngram_chain_hi = 7;
     shared.pipeline_windows = &o.pipeline_windows;
     shared.pipeline_windows_hi = 2;
     shared.wide_window = true;
@@ -3111,10 +3116,11 @@ int main(int argc, char** argv) {
     // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
     // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
     // from mtp_max_t left K=1 and K=2 with a window identical to not passing the flag at all (upstream ea08bd6e).
-    if (o.lookup_chain > 0 && o.spec >= 2) {
+    if ((o.lookup_chain > 0 || o.ngram_chain > 0) && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         const int chain_base = o.spec;
-        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, spec_rows));
+        const int chain_k = std::max(o.lookup_chain, o.ngram_chain);
+        o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + chain_k, spec_rows));
     }
     // Reserve the wide DFlash2 probe's window before the verifier and tap buffers are allocated. Keep an explicitly
     // numbered --spec as given unless --wide-window on asks for the wider form. A missing pack cannot be measured.
@@ -13429,12 +13435,18 @@ int main(int argc, char** argv) {
             std::vector<float> dprob(DS, 0.0f);
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
+            const bool ngram_on = o.ngram_chain > 0;
+            strata::spec::NgramChain ngram_chain;
             const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
                                       strata::spec::CopyEditDrafter::edit_copy_enabled();
             strata::spec::WideCopyController wide_ctrl(wide_calib, S);
             if (sfx_on) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
+            }
+            if (ngram_on) {
+                ngram_chain.reset();
+                for (int64_t t : ids) ngram_chain.append((int32_t) t);
             }
             if (copy_edit_on) {
                 std::vector<int32_t> p32(ids.size());
@@ -14315,6 +14327,10 @@ int main(int argc, char** argv) {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                 }
+                if (ngram_on && chain_n == 0 && !first_window && !from_sfx && T < S) {
+                    chain_n = ngram_chain.propose_after(drafts.data(), T - 1, std::min(o.ngram_chain, S - T),
+                                                        cbuf.data(), &cm);
+                }
                 if (adapt_period > 0 && adapt_cuts_windows()) {   // the window ends at the adaptive tier's next position
                     const int lim = (int) std::min<int64_t>(S, (p / adapt_period + 1) * adapt_period - p);
                     T = std::min(T, lim);
@@ -14595,6 +14611,7 @@ int main(int argc, char** argv) {
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
+                    if (ngram_on) ngram_chain.append(outv[(size_t) i]);
                     if (copy_edit_on) copy_edit.append(outv[(size_t) i]);
                     if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
@@ -16006,9 +16023,15 @@ int main(int argc, char** argv) {
         std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
         strata::spec::PromptLookupSource lookup_src(sfx);
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
+        const bool ngram_on = o.ngram_chain > 0;
+        strata::spec::NgramChain ngram_chain;
         if (sfx_on) {
             for (int64_t t : o.tokens) sfx.append((int32_t) t);
             for (int64_t t : produced) sfx.append((int32_t) t);
+        }
+        if (ngram_on) {
+            for (int64_t t : o.tokens) ngram_chain.append((int32_t) t);
+            for (int64_t t : produced) ngram_chain.append((int32_t) t);
         }
         if (copy_edit_on || strata::spec::OmegaTreeBuilder::enabled()) {
             std::vector<int32_t> p32;
@@ -16148,6 +16171,10 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
                     chain_n = policy.chain(T, p_mtp, chain_n, cm);
                 }
+            }
+            if (ngram_on && chain_n == 0 && use_mtp && !first_window && !from_sfx && T < room) {
+                chain_n = ngram_chain.propose_after(drafts.data(), T - 1, std::min(o.ngram_chain, room - T),
+                                                    cbuf.data(), &cm);
             }
             const int T_mtp = T;
             T += chain_n;
@@ -16294,6 +16321,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i, ++emitted) {
                 produced.push_back(outv[(size_t) i]);
                 if (sfx_on) sfx.append(outv[(size_t) i]);
+                if (ngram_on) ngram_chain.append(outv[(size_t) i]);
                 if (copy_edit_on) copy_edit.append(outv[(size_t) i]);
                 if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) i]);
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);

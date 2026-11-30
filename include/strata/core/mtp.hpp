@@ -272,12 +272,14 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
-    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
-    uint8_t* dhead_ = nullptr;   ///< subset_'s rows, ids and size, or null (the whole head)
+    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), dynamic shortlist, or whole head
+    uint8_t* dhead_ = nullptr;   ///< subset_ or shortlist_ rows, ids and size, or null (the whole head)
     std::shared_ptr<DraftSubset> subset_;
+    std::shared_ptr<DraftShortlist> shortlist_;
     /// The draft head at 2 bits (DraftHeadInt2), where this device drafts faster with it; shared with --batch-mtp's
     /// drafters as the head itself is.
     std::shared_ptr<DraftHeadInt2> int2_;
+    bool setup_shortlist();
     void setup_int2();
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;

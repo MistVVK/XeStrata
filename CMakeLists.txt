@@ -1865,7 +1865,8 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/ngram_chain.cpp src/spec/controller.cpp
+                             src/spec/draft_policy.cpp
                              src/spec/drafter_policy.cpp src/spec/draft_probe.cpp src/spec/static_drafter.cpp
             src/spec/draft_source.cpp src/spec/guess_gate.cpp
             src/spec/copy_edit.cpp src/spec/wide_copy.cpp src/spec/spec_tree.cpp)

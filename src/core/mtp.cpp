@@ -202,6 +202,7 @@ void MtpDrafter::release_weights(bool keep_head) {
     int2_.reset();
     if (!keep_head) {
         subset_.reset();
+        shortlist_.reset();
         dhead_ = nullptr;
         dvocab_ = nullptr;
     }
@@ -633,6 +634,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             return false;
         }
         subset_ = shared->subset_;
+        shortlist_ = shared->shortlist_;
         dhead_ = shared->dhead_;
         dvocab_ = shared->dvocab_;
         dvocab_host_ = shared->dvocab_host_;
@@ -654,8 +656,44 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         }
     }
     if (shared != nullptr) int2_ = shared->int2_;
-    else if (int2_ == nullptr && !coupled_draft_env()) setup_int2();   // coupled sampling reads the whole head's logits
+    else if (!coupled_draft_env()) {
+        if (DraftShortlist::env_cap() > 0 && dhead_ == nullptr && !full_head_env() && setup_shortlist()) {
+            // Explicit XESTRATA_MTP_SHORTLIST=N requested; skip 2-bit head.
+        } else {
+            if (int2_ == nullptr) setup_int2();   // coupled sampling reads the whole head's logits
+            if (int2_ == nullptr && dhead_ == nullptr && !full_head_env()) (void) setup_shortlist();
+        }
+    }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
+    return true;
+}
+
+bool MtpDrafter::setup_shortlist() {
+    using namespace strata::kernels;
+    if (head_ == nullptr || head_->weights() == nullptr || head_->row_bytes() == 0) return false;
+    strata::gpu::Stream s = strata::gpu::stream_create();
+    if (s == nullptr) return false;
+    auto sl = std::make_shared<DraftShortlist>();
+    std::string e;
+    bool on = false;
+    if (sl->init(n_vocab_, head_->weights(), head_->row_bytes(), s, "xestrata mtp", e)) {
+        const int type = head_->type();
+        const int N = (int) g_->n_embd;
+        if (strata::gpu::memset(sample_, 0, (size_t) N * 4)) {
+            quantize_q8_1(sample_, xq_, N, 1, Q81Rule::Decode, s);
+            on = sl->choose(
+                [&](float* out, void* st) { native_mmvq(type, sl->rows(), xq_, out, N, (int) sl->count(), 1, st); },
+                [&](float* out, void* st) { native_mmvq(type, head_->weights(), xq_, out, N, (int) n_vocab_, 1, st); },
+                head_logits_, s, "xestrata mtp");
+        }
+    }
+    strata::gpu::stream_destroy(s);
+    if (!on) return false;
+    shortlist_ = sl;
+    dhead_ = const_cast<uint8_t*>(sl->rows());
+    dvocab_ = const_cast<int32_t*>(sl->ids_device());
+    n_dvocab_ = sl->count();
+    vram_ += sl->bytes();
     return true;
 }
 
@@ -1143,6 +1181,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int32_t* d_tk = pf_dev_;
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
+        if (shortlist_ && shortlist_->active() && head_ != nullptr)
+            shortlist_->seed_tokens(next_tokens, n, head_->weights(), cs_);
         for (int64_t c = 0; c < n; c += max_t_) {
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= skip_below) continue;
@@ -1236,6 +1276,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    if (shortlist_ && shortlist_->active() && head_ != nullptr)
+        shortlist_->observe_tokens(tokens, a + 1, head_->weights(), cs_);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     // The next verify window's PLE rows are read while the GPU drafts (upstream a36be1db): its first token is tokens[a],

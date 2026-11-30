@@ -1998,7 +1998,7 @@ bool PlainModel::load_qwen(std::string& err) {
     const bool host_spec_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
                               strata::spec::CopyEditDrafter::edit_copy_enabled() ||
                               strata::spec::OmegaTreeBuilder::enabled();
-    const int lookup = (opt_.suffix_draft > 0 || opt_.lookup_chain > 0 ||
+    const int lookup = (opt_.suffix_draft > 0 || opt_.lookup_chain > 0 || opt_.ngram_chain > 0 ||
                         (host_spec_on && widest > 0 && !glm_ && !want_pl)) ? widest : 0;
     const int beside = std::min(opt_.draft_windows, widest);
     if (model_mtp_ || lookup > 0 || beside > 0) {
@@ -5221,7 +5221,7 @@ void PlainModel::pool_fn(void* user, const float* x_f, const int32_t* ids, const
 }
 
 bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
-                              strata::gpu::Stream cs, std::string& err) {
+                              strata::gpu::Stream cs, std::string& err, bool tail_only) {
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, HV = s.ssm_dt_rank, HK = s.ssm_n_group;
     const int64_t ZV = s.ssm_d_inner, S = s.ssm_d_state, C = 2 * HK * S + ZV, E = s.n_expert;
@@ -5327,6 +5327,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     else k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
     // a batch window (row_slot_): each row reads and writes its own slot's state, the rows' products shared
     const bool rows = !row_slot_.empty();
+    const bool tail_cut = tail_only && T > 1 && !rows && !mhc && !b.recurrent && b.attn >= 0 && !sparse_qsa_ &&
+                          tree_cur_ == nullptr && !lr && b.qkv_all.data == nullptr;
     auto slot_of = [&](int t) -> const SlotSession& { return bslots_[(size_t) row_slot_[(size_t) t]]; };
     if (b.recurrent) {
         float* state = gdn_state_[(size_t) b.gdn];
@@ -5432,6 +5434,52 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (q8_out) k::native_mmvq(b.ssm_out.type, b.ssm_out.data, xq_, mix_, (int) ZV, (int) N, T, cs);
         else proj(b.ssm_out, y_, mix_, T, b.ssm_out.hdmd_block > 0);
         if (lr) add_lora(lr->gdn_out, y_, ZV, mix_, N, ZV, N);
+    } else if (tail_cut) {
+        // KV-only catch-up for rows 0..T-2; compute Q, attention, O and FFN/MoE for row T - 1 only.
+        const int64_t a = b.attn;
+        const int64_t t_last = T - 1;
+        proj(b.k, hn_, kraw_, T, false);
+        proj(b.v, hn_, vcur_, T, false);
+        k::native_qsa_rms_norm_rope(kraw_, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
+                                    (int) s.rope_dims, eps, rs, pos_k, cs);
+        if (opt_.kv_tcq != 0) {
+            k::fwht256_signed(kcur_, (int64_t) T * NKV, false, cs);
+            k::fwht256_signed(vcur_, (int64_t) T * NKV, false, cs);
+        } else if (opt_.kv_q4 == 1) {
+            k::fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
+            k::fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
+        } else if (opt_.kv_q4 == 2) {
+            k::fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
+        }
+        for (int t = 0; t < T; ++t)
+            kv_append_cells((size_t) a, -1, step_ + (size_t) t * k::kStepCount, 1,
+                            kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, cs);
+
+        const float* hn_last = hn_ + (size_t) t_last * N;
+        proj(b.q, hn_last, qfull_, 1, true);
+        k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) NH, (int) HD,
+                                    (int) s.rope_dims, eps, rs, pos_q + (size_t) t_last * NH, cs);
+        if (opt_.kv_tcq != 0) k::fwht256_signed(qcur_, NH, false, cs);
+        else if (opt_.kv_q4 == 1) k::fwht256_inplace_cuda(qcur_, NH, cs);
+
+        const int32_t* step_last = step_ + (size_t) t_last * k::kStepCount;
+        if (eager_kv_split_ && kv_streamed((size_t) a)) {
+            if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_last,
+                                        h_step_ + (size_t) t_last * k::kStepCount, opt_.max_cells, qs, attn_scratch_,
+                                        attn_, 1, window_of(b), cs, err))
+                return false;
+        } else {
+            k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_last, opt_.max_cells, qs, attn_scratch_, attn_, 1,
+                                    cs, window_of(b));
+        }
+        if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, NH, true, cs);
+        else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(attn_, NH, cs);
+        if (has_gate_) {
+            k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) NH, (int) HD, cs);
+            proj(b.o, attn32_, mix_, 1, true);
+        } else {
+            proj(b.o, attn_, mix_, 1, true);
+        }
     } else {
         const int64_t a = b.attn;
         // plamo3's fused Q, K and V: one product for one row (its Q, K and V side by side in qfull_, which holds twice
@@ -5577,15 +5625,17 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             if (lr) add_lora(lr->attn_o, attn_, NH * HD, mix_, N, NH * HD, N);
         }
     }
-    steer_block_out(b, T, mix_, cs);
+    const int ffn_t = tail_cut ? 1 : T;
+    float* const ffn_x = tail_cut ? x_ + (size_t) (T - 1) * N : x_;
+    steer_block_out(b, ffn_t, mix_, cs);
     if (mhc) {
         k::glm5_hc_post(mix_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
         route(b.hc_ffn_fn, b.hc_ffn_bias);
     } else if (b.attn_post != nullptr) {   // plamo3: the mixer's output normed before the add
-        k::native_qsa_rms_norm_weighted(mix_, b.attn_post, hn_, (int) N, T, eps, cs);
-        k::add_inplace(x_, hn_, (int64_t) T * N, cs);
+        k::native_qsa_rms_norm_weighted(mix_, b.attn_post, hn_, (int) N, ffn_t, eps, cs);
+        k::add_inplace(ffn_x, hn_, (int64_t) ffn_t * N, cs);
     } else {
-        k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+        k::add_inplace(ffn_x, mix_, (int64_t) ffn_t * N, cs);
     }
 
     if (dense_) {   // qwen35's FFN: the shared expert's products, from the norm's q8_1 rows where the weights take them
@@ -5595,96 +5645,96 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         const bool q8 = q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down) && b.sh_gate.hdmd_block == 0 &&
                         b.sh_up.hdmd_block == 0 && b.sh_down.hdmd_block == 0;
         if (hdmd_ffn) {
-            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
-            k::hadamard_rows(hn_, hdmd_buf_, T, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
-            k::quantize_q8_1(hdmd_buf_, xq_, (int) N, T, k::Q81Rule::Decode, cs);
+            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+            k::hadamard_rows(hn_, hdmd_buf_, ffn_t, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
+            k::quantize_q8_1(hdmd_buf_, xq_, (int) N, ffn_t, k::Q81Rule::Decode, cs);
             if (b.sh_gate.type != b.sh_up.type ||
                 !k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_, (int) N,
-                                     (int) FS, T, cs)) {
-                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
-                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                                     (int) FS, ffn_t, cs)) {
+                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
+                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
             }
             if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
-            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
-            proj(b.sh_down, sh_gate_, moe_out_, T, true);
+            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+            proj(b.sh_down, sh_gate_, moe_out_, ffn_t, true);
             if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
         } else if (!q8) {
             yskn_x_cur = nullptr;
-            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
-            proj(b.sh_gate, hn_, sh_gate_, T, true);   // (each quantizes hn_ again: a file may mix the types)
-            proj(b.sh_up, hn_, sh_up_, T, true);
+            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+            proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);   // (each quantizes hn_ again: a file may mix the types)
+            proj(b.sh_up, hn_, sh_up_, ffn_t, true);
             if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
-            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
-            proj(b.sh_down, sh_gate_, moe_out_, T, true);
+            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+            proj(b.sh_down, sh_gate_, moe_out_, ffn_t, true);
             if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
         } else {
-            k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
+            k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : ffn_x, b.post_norm, hn_, xq_, (int) N, ffn_t, eps, cs);
             float* up = sh_up_;
-            if (b.gu_all.data != nullptr && T == 1) {   // plamo3's fused gate and up: one product for one row
-                k::native_mmvq(b.gu_all.type, b.gu_all.data, xq_, sh_gate_, (int) N, (int) (2 * FS), T, cs);
+            if (b.gu_all.data != nullptr && ffn_t == 1) {   // plamo3's fused gate and up: one product for one row
+                k::native_mmvq(b.gu_all.type, b.gu_all.data, xq_, sh_gate_, (int) N, (int) (2 * FS), ffn_t, cs);
                 up = sh_gate_ + FS;
             } else if (b.sh_gate.type != b.sh_up.type ||
                        !k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_,
-                                            (int) N, (int) FS, T, cs)) {
-                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
-                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                                            (int) N, (int) FS, ffn_t, cs)) {
+                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
+                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
             }
             if (lr) add_lora(lr->mlp_up, hn_, N, up, FS, N, FS);
             if (lr && lr->mlp_down.a) {
-                k::native_swiglu_f32(sh_gate_, up, sh_gate_, (int) FS, T, cs);
-                k::quantize_q8_1(sh_gate_, xq_, (int) FS, T, k::Q81Rule::Decode, cs);
-                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, T, cs);
+                k::native_swiglu_f32(sh_gate_, up, sh_gate_, (int) FS, ffn_t, cs);
+                k::quantize_q8_1(sh_gate_, xq_, (int) FS, ffn_t, k::Q81Rule::Decode, cs);
+                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, ffn_t, cs);
                 add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
             } else {
-                k::native_swiglu_q8_1(sh_gate_, up, xq_, (int) FS, T, cs);
-                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, T, cs);
+                k::native_swiglu_q8_1(sh_gate_, up, xq_, (int) FS, ffn_t, cs);
+                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, ffn_t, cs);
             }
         }
-        steer_block_out(b, T, moe_out_, cs);
+        steer_block_out(b, ffn_t, moe_out_, cs);
         if (mhc) {
             k::glm5_hc_post(moe_out_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
             if (s.physical_layer(visit) == s.mhc_end - 1) k::glm5_hc_mean(g_hs_, x_, N, T, cs, 2);
         } else if (b.ffn_post != nullptr) {   // plamo3: the FFN's output normed before the add
-            k::native_qsa_rms_norm_weighted(moe_out_, b.ffn_post, hn_, (int) N, T, eps, cs);
-            k::add_inplace(x_, hn_, (int64_t) T * N, cs);
+            k::native_qsa_rms_norm_weighted(moe_out_, b.ffn_post, hn_, (int) N, ffn_t, eps, cs);
+            k::add_inplace(ffn_x, hn_, (int64_t) ffn_t * N, cs);
         } else {
-            k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
+            k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
         }
         if (!mhc || s.physical_layer(visit) == s.mhc_end - 1) {
-            steer(b, T, x_, cs);
-            tap_block(b, T, cs);
+            steer(b, ffn_t, ffn_x, cs);
+            if (!tail_cut) tap_block(b, T, cs);
         }
         return true;
     }
 
     // the MoE: route, publish, the shared expert while the host serves, then the experts and the combine
     const bool sh_q8 = has_shared_ && q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down);
-    if (sh_q8) k::native_qsa_rms_norm_weighted_q8_1(x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
-    else k::native_qsa_rms_norm_weighted(x_, b.post_norm, hn_, (int) N, T, eps, cs);
-    k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
-    moe_ring(ml, T, ring, rlog_, cs);
+    if (sh_q8) k::native_qsa_rms_norm_weighted_q8_1(ffn_x, b.post_norm, hn_, xq_, (int) N, ffn_t, eps, cs);
+    else k::native_qsa_rms_norm_weighted(ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+    k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, ffn_t, cs);
+    moe_ring(ml, ffn_t, ring, rlog_, cs);
     if (has_shared_ && !sh_q8) {   // in FP32 between the products
-        proj(b.sh_gate, hn_, sh_gate_, T, true);
-        proj(b.sh_up, hn_, sh_up_, T, true);
-        k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
-        proj(b.sh_down, sh_gate_, shared_, T, true);
-        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, T, cs);
+        proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);
+        proj(b.sh_up, hn_, sh_up_, ffn_t, true);
+        k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+        proj(b.sh_down, sh_gate_, shared_, ffn_t, true);
+        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     } else if (has_shared_) {
         if (!k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_, (int) N,
-                                 (int) FS, T, cs)) {
-            k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
-            k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                                 (int) FS, ffn_t, cs)) {
+            k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
+            k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
         }
-        k::native_swiglu_q8_1(sh_gate_, sh_up_, xq_, (int) FS, T, cs);
-        k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, T, cs);
-        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, T, cs);
+        k::native_swiglu_q8_1(sh_gate_, sh_up_, xq_, (int) FS, ffn_t, cs);
+        k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, ffn_t, cs);
+        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     }
-    if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
-    win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, has_shared_ ? sh_g_ : nullptr, cs);
-    steer_block_out(b, T, moe_out_, cs);
-    k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
-    steer(b, T, x_, cs);
-    tap_block(b, T, cs);
+    if (!moe_experts(ml, ffn_t, ring, segs, cs, err)) return false;
+    win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, has_shared_ ? sh_g_ : nullptr, cs);
+    steer_block_out(b, ffn_t, moe_out_, cs);
+    k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
+    steer(b, ffn_t, ffn_x, cs);
+    if (!tail_cut) tap_block(b, T, cs);
     return true;
 }
 
@@ -5997,6 +6047,7 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
         strata::gpu::free(allocs_[i]);
         allocs_[i] = nullptr;
     }
+    shortlist_.reset();
     int2_.reset();
     if (!keep_head) {   // the drafts' subset (DFlash2 reads it when it stays)
         subset_.reset();
@@ -6212,7 +6263,7 @@ bool PlainModel::record_mtp(int T, strata::gpu::Stream cs, std::string& err) {
         k::native_mmvq(mtp_eh_.type, mtp_eh_.data, xq_, x_, (int) (2 * N), (int) N, T, cs);
     }
     uint32_t ring = 0;
-    if (!record_block(mtp_, n_moe_ - 1, T, ring, msegs_[(size_t) T], cs, err)) return false;
+    if (!record_block(mtp_, n_moe_ - 1, T, ring, msegs_[(size_t) T], cs, err, mtp_tail_only_ok(T))) return false;
     // the last row only: its norm is the next step's trunk row, and its logits pick the draft
     k::native_qsa_rms_norm_weighted(x_ + (size_t) (T - 1) * N, mtp_head_norm_, hn_, (int) N, 1, eps, cs);
     k::copy_from_mapped(mtp_h_, hn_, N, cs);
@@ -6253,10 +6304,36 @@ bool PlainModel::record_mtp_slots(int T, strata::gpu::Stream cs, std::string& er
     return true;
 }
 
+bool PlainModel::mtp_tail_only_ok(int T) const {
+    static const bool on = [] {
+        const char* v = strata::env_get("MTP_KV_CATCHUP");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on && T > 1 && row_slot_.empty() && !glm_ && !mtp_.recurrent && mtp_.attn >= 0 &&
+           mtp_.hc_attn_fn.data == nullptr && !sparse_qsa_ && tree_cur_ == nullptr && mtp_.qkv_all.data == nullptr;
+}
+
+void PlainModel::draft_logits_exact(strata::gpu::Stream cs) {
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    const int n_in = hw.n_in;
+    const void* rows = dhead_ != nullptr ? dhead_ : hw.data;
+    const int n = (int) (dhead_ != nullptr ? n_dvocab_ : hw.n_out);
+    if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
+    if (hw.type == kBF16) {
+        k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(rows), logits_, n, n_in, n, 1, cs);
+    } else if (hw.type == kF32) {
+        k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(rows), logits_, n, n_in, n, 1, cs);
+    } else {
+        k::native_mmvq(hw.type, rows, xq_, logits_, n_in, n, 1, cs);
+    }
+    if (spec_.final_logit_softcap > 0.0)
+        k::logit_softcap(logits_, n, (float) spec_.final_logit_softcap, cs);
+}
+
 void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
     const int n_in = hw.n_in;
-    // the head's own product of n rows in its form (the subset's, the whole head's, or int2_'s candidates)
+    // the head's own product of n rows in its form (the subset's, the shortlist's, the whole head's, or int2_'s)
     auto exact = [this, &hw, n_in](const void* rows, int n, float* y, void* s) {
         if (hw.type == kBF16) {
             k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(rows), y, n, n_in, n, 1, s);
@@ -6266,10 +6343,11 @@ void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
             k::native_mmvq(hw.type, rows, xq_, y, n_in, n, 1, s);
         }
     };
-    const void* rows = dhead_ != nullptr ? dhead_ : hw.data;   // the subset's rows: logits_[i] is token dvocab_[i]'s
-    const int n = (int) (dhead_ != nullptr ? n_dvocab_ : hw.n_out);
+    const bool use_shortlist = shortlist_ != nullptr && shortlist_->active();
+    const void* rows = use_shortlist ? (const void*) shortlist_->rows() : (dhead_ != nullptr ? dhead_ : hw.data);
+    const int n = (int) (use_shortlist ? shortlist_->count() : (dhead_ != nullptr ? n_dvocab_ : hw.n_out));
     if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
-    if (int2_ != nullptr)
+    if (int2_ != nullptr && !use_shortlist)
         int2_->logits(hn_, static_cast<const uint8_t*>(rows),
                       [&](const uint8_t* r, int m, float* y, void* s) { exact(r, m, y, s); }, logits_, cs, pos);
     else
@@ -6278,16 +6356,78 @@ void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
         k::logit_softcap(logits_, n, (float) spec_.final_logit_softcap, cs);
 }
 
+void PlainModel::seed_draft_shortlist(const int32_t* tokens, int64_t n) {
+    PlainModel& t = tail();
+    if (!t.shortlist_ || !t.shortlist_->active() || tokens == nullptr || n <= 0) return;
+    const OnDevice on(t.dev_);
+    const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
+    t.shortlist_->seed_tokens(tokens, n, hw.data, t.cs_);
+}
+
+void PlainModel::observe_draft_shortlist(const int32_t* tokens, int64_t n) {
+    PlainModel& t = tail();
+    if (!t.shortlist_ || !t.shortlist_->active() || tokens == nullptr || n <= 0) return;
+    const OnDevice on(t.dev_);
+    const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
+    t.shortlist_->observe_tokens(tokens, n, hw.data, t.cs_);
+}
+
+bool PlainModel::setup_shortlist() {
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    if (!has_mtp_ || n_mtp_ < 1 || dhead_ != nullptr || opt_.coupled_draft || hw.data == nullptr || hw.yk != nullptr ||
+        hw.hdmd_block > 0)
+        return false;
+    const int gguf = hw.type == k::kNativeQ8Rows ? kQ80 : hw.type == k::kNativeQ6KRows ? kQ6K : hw.type;
+    const size_t row = gguf == kBF16 ? (size_t) hw.n_in * 2
+                       : gguf == kF32 ? (size_t) hw.n_in * 4
+                                      : k::cpu::native_row_bytes(gguf, hw.n_in);
+    if (row == 0) return false;
+    strata::gpu::Stream s = strata::gpu::stream_create();
+    if (s == nullptr) return false;
+    auto sl = std::make_unique<DraftShortlist>();
+    std::string e;
+    bool on = false;
+    if (sl->init(hw.n_out, hw.data, row, s, "xestrata plain", e)) {
+        const int n_in = hw.n_in;
+        auto proj = [this, &hw, n_in](const void* r, int m, float* out, void* st) {
+            if (hw.type == kBF16)
+                k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(r), out, m, n_in, m, 1, st);
+            else if (hw.type == kF32)
+                k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(r), out, m, n_in, m, 1, st);
+            else
+                k::native_mmvq(hw.type, r, xq_, out, n_in, m, 1, st);
+        };
+        if (strata::gpu::memset(hn_, 0, (size_t) n_in * 4)) {
+            if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, s);
+            on = sl->choose([&](float* out, void* st) { proj(sl->rows(), (int) sl->count(), out, st); },
+                            [&](float* out, void* st) { proj(hw.data, (int) hw.n_out, out, st); },
+                            logits_, s, "xestrata plain");
+        }
+    }
+    strata::gpu::stream_destroy(s);
+    if (on) {
+        shortlist_ = std::move(sl);
+        return true;
+    }
+    return false;
+}
+
 void PlainModel::setup_int2() {
+    if (DraftShortlist::env_cap() > 0 && setup_shortlist()) return;
     const char* v = strata::env_get("DRAFT_INT2");
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
     if (!has_mtp_ || n_mtp_ < 1 || hw.n_in % k::kInt2Group != 0 ||
-        (v != nullptr && v[0] != 0 && std::strtol(v, nullptr, 10) == 0))
+        (v != nullptr && v[0] != 0 && std::strtol(v, nullptr, 10) == 0)) {
+        (void) setup_shortlist();
         return;
+    }
     size_t at = 0;
     const char* hname = !mtp_head_name_.empty() ? mtp_head_name_.c_str() : head_name();
     const TensorInfo* t = model_->find(hname, &at);
-    if (t == nullptr) return;
+    if (t == nullptr) {
+        (void) setup_shortlist();
+        return;
+    }
     const auto* src = static_cast<const uint8_t*>(model_->shard(at).tensor_data(*t));
     const int type = (int) t->type;
     const size_t file_row = type == kBF16 ? (size_t) hw.n_in * 2 : k::cpu::native_row_bytes(type, hw.n_in);
@@ -6301,6 +6441,7 @@ void PlainModel::setup_int2() {
             return src + (size_t) (dhead_ != nullptr ? dvocab_[(size_t) i] : i) * file_row;
         }, row, e)) {
         std::fprintf(stderr, "xestrata plain: the drafts' head stays as it is (%s)\n", e.c_str());
+        (void) setup_shortlist();
         return;
     }
     const void* rows = dhead_ != nullptr ? dhead_ : hw.data;
@@ -6319,6 +6460,7 @@ void PlainModel::setup_int2() {
                               logits_, s, "xestrata plain");
     if (s != nullptr) strata::gpu::stream_destroy(s);
     if (on) int2_ = std::move(h);
+    else (void) setup_shortlist();
 }
 
 // The graph of a window of T rows, the trunk's or (`mtp`) the MTP layer's, recorded once.
@@ -6509,14 +6651,14 @@ bool PlainModel::res_window(int64_t rings, const int64_t* layers, std::string& e
 }
 
 bool PlainModel::launch_res(int T, bool mtp, strata::gpu::Graph*& exec, int64_t rings, const int64_t* layers,
-                            std::string& err) {
+                            std::string& err, int res_t) {
     if (!capture_res(T, mtp, exec, err)) return false;
     if (!strata::gpu::graph_launch(exec, cs_)) {
         err = std::string("plain model: launch: ") + strata::gpu::last_error();
         return false;
     }
     res_rings_.assign(layers, layers + rings);
-    res_t_ = T;
+    res_t_ = res_t > 0 ? res_t : T;
     return true;
 }
 
@@ -6593,6 +6735,7 @@ bool PlainModel::forward_run(const int32_t* tokens, int64_t n, int64_t pos, int3
             if (t.prompt_taps_ && !t.prompt_taps_deliver(t.tap_dev_, w.T, pos + w.at, t.cs_, err)) return false;
             if (progress) progress(w.at + w.T);
         }
+        seed_draft_shortlist(tokens, n);
         return true;
     }
     if (pos < 0 || pos + n > opt_.max_cells) { err = "plain model: the window is out of range"; return false; }
@@ -7240,12 +7383,13 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
     if (!stage(tokens, T, pos, err, true, nullptr, true)) return false;   // the swaps: settle_window
     const int64_t rings = mtp_dense_ ? 0 : 1;
     const int64_t ml = mtp_dense_ ? 0 : n_moe_ - 1;
+    const int moe_t = mtp_tail_only_ok(T) ? 1 : T;
     const bool eager = step_form_.form() == 1;
     const bool res = !eager && !mtp_dense_ && res_window(1, &ml, err);
     if (!err.empty() || (!res && !record(T, true, err))) return false;
     if (!(eager ? run_window(T, true, err)
-                : res ? launch_res(T, true, mrexec_[(size_t) T], 1, &ml, err)
-                      : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], rings, &ml, T, err)))
+                : res ? launch_res(T, true, mrexec_[(size_t) T], 1, &ml, err, moe_t)
+                      : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], rings, &ml, moe_t, err)))
         return false;
     // the drafts are greedy; --coupled-draft samples them as the window will (row t at position p + t draws with
     // counter p + t): the draft from the row at pos + T - 1 is checked by the window row at that position, with the
@@ -7253,16 +7397,19 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
     k::SamplerParams sp;
     sp.greedy = true;
     sp.temperature = 0.0f;
-    if (opt_.coupled_draft && !sampler_.greedy) {
+    const bool coupled = opt_.coupled_draft && !sampler_.greedy;
+    if (coupled) {
         sp = sampler_;
         sp.counter = (uint64_t) (pos + T - 1);
         sp.logit_bias = nullptr;
         sp.allowed = nullptr;
     }
-    const int nv = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_);
+    const bool use_shortlist = shortlist_ != nullptr && shortlist_->active();
+    const float fallback_p = use_shortlist && !coupled ? DraftShortlist::fallback_prob_threshold() : 0.0f;
+    const int nv = (int) (use_shortlist ? shortlist_->count() : (dhead_ != nullptr ? n_dvocab_ : n_vocab_));
     k::sample_tokens(logits_, 1, nv, nullptr, 0, sp, m_out_, cs_);
-    // the draft's probability, for the window rule and --pipeline-windows 2's estimate
-    const bool probs = opt_.spec_window != "all" || pipelined_spec();
+    // the draft's probability, for the window rule, --pipeline-windows 2's estimate, and shortlist exact fallback
+    const bool probs = opt_.spec_window != "all" || pipelined_spec() || fallback_p > 0.0f;
     if (probs) k::row_top_prob(logits_, 1, nv, m_out_, m_prob_, cs_);
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("plain model: the MTP layer: ") + strata::gpu::last_error();
@@ -7273,9 +7420,33 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
         err = std::string("plain model: the CPU experts: ") + (disp_.fail ? disp_.fail : "failed");
         return false;
     }
-    *draft = ((volatile int32_t*) h_out_)[0];
-    if (dhead_ != nullptr) *draft = *draft >= 0 && *draft < n_dvocab_ ? dvocab_[(size_t) *draft] : -1;
-    if (h_prob_ != nullptr) dprob_.push_back(probs ? ((volatile float*) h_prob_)[0] : 1.0f);
+    int32_t pick = ((volatile int32_t*) h_out_)[0];
+    float prob = (probs && h_prob_ != nullptr) ? ((volatile float*) h_prob_)[0] : 1.0f;
+    if (use_shortlist) {
+        if (fallback_p > 0.0f && prob < fallback_p) {
+            // Low-confidence shortlist prediction: project exact full head on hn_ and promote exact token.
+            draft_logits_exact(cs_);
+            const int full_nv = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_);
+            k::sample_tokens(logits_, 1, full_nv, nullptr, 0, sp, m_out_, cs_);
+            if (opt_.spec_window != "all" || pipelined_spec())
+                k::row_top_prob(logits_, 1, full_nv, m_out_, m_prob_, cs_);
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = std::string("plain model: the MTP layer exact fallback: ") + strata::gpu::last_error();
+                return false;
+            }
+            pick = ((volatile int32_t*) h_out_)[0];
+            if (dhead_ != nullptr) pick = pick >= 0 && pick < n_dvocab_ ? dvocab_[(size_t) pick] : -1;
+            if ((opt_.spec_window != "all" || pipelined_spec()) && h_prob_ != nullptr)
+                prob = ((volatile float*) h_prob_)[0];
+            if (pick >= 0 && pick < n_vocab_) observe_draft_shortlist(&pick, 1);
+        } else {
+            pick = shortlist_->map_id(pick);
+        }
+    } else if (dhead_ != nullptr) {
+        pick = pick >= 0 && pick < n_dvocab_ ? dvocab_[(size_t) pick] : -1;
+    }
+    *draft = pick;
+    if (h_prob_ != nullptr) dprob_.push_back(prob);
     return true;
 }
 
@@ -7319,6 +7490,7 @@ bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool n
         return false;
     }
     if (pos >= opt_.max_cells) return true;
+    observe_draft_shortlist(&first, 1);
     int32_t d = -1;
     if (!mtp_run(1, &first, pos, &d, err)) return false;
     drafts_.push_back(d);
@@ -7393,11 +7565,17 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         for (int i = 0; i < nd; ++i) win[i + 1] = ext[i];
         from_ext = false;
     } else if (from_ext) {
-        const strata::spec::DraftPolicy::Pick pk = policy_.choose(nd + 1, cap, match);
-        from_ext = pk.lookup && pk.t - 1 > nd;
-        if (from_ext) {
-            nd = std::min(cap, pk.t - 1);
+        if (opt_.ngram_chain > 0 && match > 0) {
+            // Explicit --ngram-chain extension directly appends matched n-gram tokens onto MTP proposals.
+            nd = cap;
             for (int i = 0; i < nd; ++i) win[i + 1] = ext[i];
+        } else {
+            const strata::spec::DraftPolicy::Pick pk = policy_.choose(nd + 1, cap, match);
+            from_ext = pk.lookup && pk.t - 1 > nd;
+            if (from_ext) {
+                nd = std::min(cap, pk.t - 1);
+                for (int i = 0; i < nd; ++i) win[i + 1] = ext[i];
+            }
         }
     }
     const int T = nd + 1;
@@ -7448,6 +7626,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();
         return false;
     }
+    observe_draft_shortlist(out, n + 1);
     int32_t d = -1;
     if (!mtp_run(n + 1, out, pos + 1, &d, err)) return false;
     drafts_.push_back(d);
@@ -8054,6 +8233,7 @@ bool PlainModel::spec_step_pl(const std::vector<int32_t>& stop, int64_t limit, i
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();
         return false;
     }
+    observe_draft_shortlist(out, n + 1);
     int32_t d = -1;
     if (!mtp_run(n + 1, out, pos + 1, &d, err)) return false;
     drafts_.push_back(d);
