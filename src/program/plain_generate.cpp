@@ -1264,6 +1264,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         strata::gpu::mem_info(&fb, &tb);
         probe_free0 = fb;
         if (dr.deferred && want_arms) {
+            if (model.tight_vram() && model.has_cpu_tail()) {
+                std::fprintf(stderr,
+                             "xestrata (%s): tight VRAM profile: omitting optional auxiliary draft head because "
+                             "trunk blocks spilled to CPU (XESTRATA_TIGHT_VRAM=0 overrides)\n",
+                             arch.c_str());
+                dr.release(model);
+            } else {
             // the pack, its buffers and logits (about), and the 8-row window's recurrent copies
             const int64_t need = (int64_t) dr.shape.bytes + (dr.is_bdraft ? (128ll << 20) : (256ll << 20)) +
                                  (int64_t) model.window_drafts_bytes(strata::core::Dflash2Drafter::kDrafts);
@@ -1293,6 +1300,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                          "beside it: it could not stay\n", arch.c_str());
                     dr.release(model);
                 }
+            }
             }
         } else if (dr.deferred) {
             dr.release(model);
@@ -2150,6 +2158,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // less what a parked conversation may need back (XESTRATA_KV_GROW_HOLD, kv_grow_hold.hpp)
         const int64_t kv_hold = strata::core::kv_grow_hold() ? cache.longest() + max_new + opt.max_t : 0;
         if (!model.kv_trim(n + max_new + opt.max_t, kv_hold, err)) {
+            std::printf("FATAL %s\n", err.c_str());
+            std::fflush(stdout);
+            return 1;
+        }
+        model.flush_pcie_auto();
+        if (!model.vram_pressure_tick(true, err)) {
             std::printf("FATAL %s\n", err.c_str());
             std::fflush(stdout);
             return 1;
@@ -3924,6 +3938,7 @@ int plain_main(int argc, char** argv) {
         if (!emit(0)) return 1;
     }
     const Clock::time_point t3 = Clock::now();
+    model.flush_pcie_auto();
     if (const std::string ca = model.idle_arena_report(); !ca.empty())
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
     if (!profile_save.empty() && !model.save_profile(profile_save, err)) {

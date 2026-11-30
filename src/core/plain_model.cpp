@@ -20,6 +20,7 @@
 // in every block and in the MTP layer: no experts, so none of the tiers, the CPU pool or the window protocol.
 #include "strata/core/context_fit.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/gguf_expert_source.hpp"
@@ -1081,6 +1082,9 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
         if (!strata::gpu::mem_info(&f, &t)) { err = "plain model: the device's memory is unknown"; return false; }
     }
     const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);   // (mem_info applies XESTRATA_VRAM_LIMIT_MIB)
+    const VramTierProfile vp = detect_vram_tier_profile(t, free_b);
+    tight_vram_ = vp.tight;
+    tight_omit_mtp_ = false;
     // each block's weights; the head and the final norm; a block's K/V (a sliding-window layer's ring: the window and
     // a prompt chunk) or recurrent state.  When loop_ad_.active, base weights belong only to physical layers (shared
     // across passes), while per-visit GDN state, Full-Attn KV and QSA indexers count for every visit.
@@ -1199,7 +1203,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take (a .yskn model
     // counts its prompt scratch in yskn_scratch_b and open_dense shrinks the chunk when a post-load drafter reserves
     // VRAM beside it)
-    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : (1ull << 30);
+    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vp.prompt_pad_bytes;
     const uint64_t reserve = (opt_.reserve_mib >= 0
                                   ? (uint64_t) opt_.reserve_mib << 20
                                   : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + prompt_pad) +
@@ -1220,6 +1224,28 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     auto_kv_format(fits, kv_row, nl);
     uint64_t total = 0;
     int64_t fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq), &total);
+    // Tight VRAM profile (#18): omit optional built-in MTP head when keeping it would spill trunk blocks onto CPU.
+    if (fit < nl && vp.omit_aux_head_on_spill && mtp && !ext_mtp) {
+        const uint64_t saved_w = mtp_weights, saved_kv = mtp_kv_cells;
+        mtp_weights = 0;
+        mtp_kv_cells = 0;
+        uint64_t total_no_mtp = 0;
+        const int64_t fit_no_mtp = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq), &total_no_mtp);
+        if (fit_no_mtp > fit) {
+            const int64_t fit_before = fit;
+            tight_omit_mtp_ = true;
+            fit = fit_no_mtp;
+            total = total_no_mtp;
+            std::fprintf(stderr,
+                         "xestrata plain: tight VRAM profile (%.1f GiB): omitting optional MTP head to avoid "
+                         "spilling trunk blocks (%lld -> %lld of %lld blocks on GPU; XESTRATA_TIGHT_VRAM=0 keeps it)\n",
+                         static_cast<double>(t) / 1073741824.0, static_cast<long long>(fit_before),
+                         static_cast<long long>(fit_no_mtp), static_cast<long long>(nl));
+        } else {
+            mtp_weights = saved_w;
+            mtp_kv_cells = saved_kv;
+        }
+    }
     // --kv-resident auto: where no K/V format keeps every block on the GPU, plan the streaming ring instead
     // (resolve_kv_resident checks the RAM and plans it): streaming reads the whole non-resident context over PCIe
     // every token, so it is only for the contexts the resident form cannot hold -- where that form fits, streaming
@@ -1688,7 +1714,8 @@ bool PlainModel::load_qwen(std::string& err) {
     const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 && q35;
     {
         const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
-        model_mtp_ = ext_mtp || (opt_.spec >= 2 && q35 && s.n_nextn == 1 && m.find(p + "eh_proj.weight") != nullptr);
+        model_mtp_ = ext_mtp || (!tight_omit_mtp_ && opt_.spec >= 2 && q35 && s.n_nextn == 1 &&
+                                 m.find(p + "eh_proj.weight") != nullptr);
         has_mtp_ = model_mtp_ && last();
     }
     if (opt_.dry) {   // the sizes only (encoder_buffer_bytes takes nkv_ and the blocks' shapes, read above)
@@ -2139,9 +2166,12 @@ bool PlainModel::load_qwen(std::string& err) {
             expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, err)) {
             const auto& lay = k::cpu::expert_layout();
             const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);
+            const VramTierProfile vp = detect_vram_tier_profile(t, free_b, lay.total);
+            tight_vram_ = vp.tight;
             const uint64_t reserve = opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
-                                     : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + (1ull << 30);
-            const uint64_t tier_b = std::min<uint64_t>(lay.total + lay.max_blob, free_b / 2);
+                                     : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + vp.prompt_pad_bytes;
+            const uint64_t tier_cap = vp.prefer_compressed_kv ? (free_b * 3 / 4) : (free_b / 2);
+            const uint64_t tier_b = std::min<uint64_t>(lay.total + lay.max_blob, tier_cap);
             const uint64_t kv_room = free_b > reserve + tier_b ? free_b - reserve - tier_b : 0;
             const int hd = static_cast<int>(qs.head_dim);
             auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
@@ -2378,6 +2408,8 @@ bool PlainModel::load_qwen(std::string& err) {
     attn_scratch_floats_ = (int64_t) k::qsa_decode_attn_scratch_floats(
         sparse_qsa_ ? std::max<int64_t>(opt_.max_cells, 2052) : opt_.max_cells, qs);
     const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, has_mtp_ ? 2 * N : 0});
+    xq_max_in_ = static_cast<int>(max_in);
+    dyn_scratch_ = dynamic_mmvq_scratch_on();
     auto dev = [&](auto** p, uint64_t bytes) {
         void* d = nullptr;
         if (!strata::gpu::alloc_device(&d, (size_t) std::max<uint64_t>(bytes, 256))) return false;
@@ -2386,7 +2418,8 @@ bool PlainModel::load_qwen(std::string& err) {
         return true;
     };
     if (!dev(&step_, T * k::kStepCount * 4) || !dev(&pos_, T * (NH + NKV) * 4) || !dev(&x_, T * N * 4) ||
-        !dev(&hn_, T * N * 4) || !dev(&mix_, T * N * 4) || !dev(&xq_, k::native_q8_1_bytes((int) max_in, (int) T)) ||
+        !dev(&hn_, T * N * 4) || !dev(&mix_, T * N * 4) ||
+        (!dyn_scratch_ && !dev(&xq_, k::native_q8_1_bytes((int) max_in, (int) T))) ||
         (hdmd_block_ > 0 && !dev(&hdmd_buf_, T * max_in * 4)) ||
         !dev(&qkv_, T * (uint64_t) C * 4) || !dev(&hc_, T * (uint64_t) C * 4) || !dev(&z_, T * ZV * 4) ||
         !dev(&beta_, T * HV * 4) || !dev(&gate_, T * HV * 4) || !dev(&y_, T * ZV * 4) || !dev(&counts_, (T + 1) * 4) ||
@@ -2420,6 +2453,7 @@ bool PlainModel::load_qwen(std::string& err) {
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
     init_exec_slots();
+    if (dyn_scratch_ && !ensure_batch_scratch(1, err)) return false;
     return true;
 }
 
@@ -2573,8 +2607,9 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     if (!glm_) { take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4); }
     if (sparse_qsa_) {
         const uint64_t qsa_row_bytes = ((uint64_t) (opt_.max_cells / 4 + 1) + 2052) * 4;
+        const uint64_t qsa_cap_bytes = (tight_vram_ ? 16ull : 32ull) << 20;
         const uint64_t rows = std::min<uint64_t>(
-            U, std::clamp<uint64_t>((32ull << 20) / std::max<uint64_t>(qsa_row_bytes, 1), 64, 512));
+            U, std::clamp<uint64_t>(qsa_cap_bytes / std::max<uint64_t>(qsa_row_bytes, 1), 64, 512));
         b.qsa_rows = (int64_t) rows;
         take(b.qsa_raw, U * 128 * 4); take(b.qsa_query, U * 512 * 4);
         take(b.qsa_scores, rows * (uint64_t) (opt_.max_cells / 4 + 1) * 4);
@@ -2978,7 +3013,11 @@ bool PlainModel::open_experts(std::string& err) {
             prompt_carve(opt_.prompt_chunk, pb_, nullptr, (uint8_t*) prompt_host_, db, hb);
         }
     }
-    const uint64_t window_b = tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay.max_blob);
+    const VramTierProfile vp_win = detect_vram_tier_profile(total_b_, free_b, lay.total);
+    tight_vram_ = vp_win.tight;
+    const uint64_t scratch_pad = dynamic_mmvq_scratch_on() ? (32ull << 20) : (64ull << 20);
+    const uint64_t window_b =
+        tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay.max_blob, vp_win.moe_staging_blobs, scratch_pad);
     uint64_t per_layer_b = 0;
     for (int64_t l : moe_local_) per_layer_b += lay.bytes[(size_t) l];
     // the room, the reserve and the slots a layer takes by the tiers' one rule (plan_tier_room, expert_tier.hpp)
@@ -3136,6 +3175,7 @@ bool PlainModel::open_experts(std::string& err) {
     tier.n_slots = n_slots_;
     if (!win_.init(ws, tier, err)) return false;
     win_.sink()->pcie_mode = 2;   // the PCIe share staged by the copy kernel inside the window (the split's timing)
+    (void) vpr_.init(serve_, cache_.elastic(), "xestrata plain");
     // the windows with every routed expert in VRAM run without the host (resident_plan), as Qwen3.8-Flash-Next's:
     // the residency table on the device, and the ids the host counts after the window (res_count)
     if (win_.device_plans() && MoeWindow::resident_graph_on() && (int64_t) opt_.max_t * s.n_expert_used <= 256) {
@@ -3375,6 +3415,10 @@ void PlainModel::pinned_split() {
     if (fixed) keep = "--pcie-frac is given";
     const bool measured = setup_pcie_split(disp_, n_moe_, split_, false, keep, fixed ? opt_.pcie_frac : 0.0,
                                            "xestrata plain");   // overlap: after the hits
+    const std::string model_key = std::filesystem::path(opt_.gguf).filename().string() + ":L" +
+                                  std::to_string(spec_.n_layer) + ":E" + std::to_string(spec_.n_expert);
+    const int cpu_w = disp_.pool != nullptr ? disp_.pool->workers() : 0;
+    const int pmode = win_.sink() != nullptr ? win_.sink()->pcie_mode : 2;
     if (fixed) {   // --pcie-frac: that share in every window, read where the GPU can read it
         disp_.pcie_split = nullptr;
         disp_.pcie_num = (int) std::lround(std::clamp(opt_.pcie_frac, 0.0, 1.0) * 256.0);
@@ -3387,11 +3431,18 @@ void PlainModel::pinned_split() {
         }
         return;
     }
+    const int gpu_idx = dev_ >= 0 ? dev_ : current_device();
+    pcie_auto_.init(model_key, strata::gpu::device_name(gpu_idx), cpu_w, pmode, /*explicit_frac=*/false, disp_,
+                    measured ? &split_ : nullptr, "xestrata plain");
     if (!measured) return;
     // the decode's PCIe share (its size from the times: pcie_split_m): chosen by the first windows (pcie_probe), which
-    // Qwen3.8-Flash-Next's engine does not do; STRATA_PLAIN_DECODE_PCIE=1 / 0: on / off
+    // Qwen3.8-Flash-Next's engine does not do; STRATA_PLAIN_DECODE_PCIE=1 / 0: on / off.
+    // Warm-start from persisted pcie-share.json when available.
     if (const char* v = strata::env_get("PLAIN_DECODE_PCIE")) {
         disp_.pcie_num = std::strtol(v, nullptr, 10) != 0 ? 256 : 0;
+    } else if (pcie_auto_.saved_decode_pcie() >= 0) {
+        disp_.pcie_num = pcie_auto_.saved_decode_pcie() > 0 ? 256 : 0;
+        pcie_probe_ = -1;
     } else {
         disp_.pcie_num = 256;
         pcie_probe_ = 0;
@@ -4107,7 +4158,9 @@ bool PlainModel::kv_grow_to(int64_t cells, std::string& err) {
         std::string answer;
         if (!vram(reserve + (int64_t) (need >> 20) + 1, answer, err)) return false;
     }
-    if (!kv_map(target, err)) return false;
+    if (!kv_map(target, err)) {
+        if (conversation_park_vram_release_all() == 0 || !kv_map(target, err)) return false;
+    }
     std::fprintf(stderr, "xestrata plain: the K/V grown to %lld cells (%.2f GiB more); the expert tier %lld -> %lld slots, "
                          "in %.0f ms\n", (long long) kv_cells_, (double) need / 1073741824.0, (long long) slots0,
                  (long long) cache_.slots(),
@@ -4130,9 +4183,10 @@ bool PlainModel::kv_trim(int64_t cells, int64_t hold, std::string& err) {
         kv_elastic_unmap(r, keep, r.chunks(), [](VmmChunk h) { vmm_chunk_free(h); });
     }
     const int64_t from = kv_cells_, slots0 = cache_.slots();
-    kv_cells_ = pages * qs.page_size;
+    kv_cells_ = std::min<int64_t>(opt_.max_cells, pages * qs.page_size);
     std::string answer;
     if (cache_.segmented() && !vram(-1, answer, err)) return false;   // the tier takes the VRAM back
+    pcie_auto_.flush();
     std::fprintf(stderr, "xestrata plain: the K/V trimmed from %lld to %lld cells; the expert tier %lld -> %lld slots\n",
                  (long long) from, (long long) kv_cells_, (long long) slots0, (long long) cache_.slots());
     return true;
@@ -6380,8 +6434,81 @@ bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::st
     return true;
 }
 
+void PlainModel::drop_all_window_graphs() {
+    auto drop_vec = [](std::vector<strata::gpu::Graph*>& vec) {
+        for (auto*& g : vec) {
+            if (g != nullptr) { strata::gpu::graph_destroy(g); g = nullptr; }
+        }
+    };
+    auto drop_segs_vec = [](std::vector<std::vector<strata::gpu::Graph*>>& vec) {
+        for (auto& s : vec) {
+            for (auto* g : s) strata::gpu::graph_destroy(g);
+            s.clear();
+        }
+    };
+    drop_vec(exec_);
+    drop_segs_vec(segs_);
+    drop_vec(sexec_);
+    drop_segs_vec(ssegs_);
+    drop_vec(mexec_);
+    drop_segs_vec(msegs_);
+    drop_vec(rexec_);
+    drop_vec(mrexec_);
+    std::fill(exec_tw_.begin(), exec_tw_.end(), int8_t{-1});
+    std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
+}
+
+bool PlainModel::ensure_batch_scratch(int batch_t, std::string& err) {
+    const int want_t = std::clamp(batch_t, 1, opt_.max_t);
+    bool moved_xq = false;
+    if (dyn_scratch_ && xq_max_in_ > 0 && xq_dyn_.batch_cap() < want_t) {
+        if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+            err = std::string("plain model: sync before dynamic MMVQ scratch resize: ") + strata::gpu::last_error();
+            return false;
+        }
+        const size_t need = k::native_q8_1_bytes(xq_max_in_, want_t);
+        if (!xq_dyn_.ensure(need, err, &moved_xq)) {
+            err = "plain model dynamic MMVQ scratch: " + err;
+            return false;
+        }
+        xq_ = xq_dyn_.data();
+        xq_dyn_.set_batch_cap(want_t);
+    }
+    bool moved_win = false;
+    if (!dense_ && !win_.ensure_batch_scratch(want_t, err, &moved_win)) return false;
+    if (moved_xq || moved_win) drop_all_window_graphs();
+    return true;
+}
+
+void PlainModel::flush_pcie_auto() {
+    for (PlainModel* st : chain()) st->pcie_auto_.flush();
+}
+
+bool PlainModel::vram_pressure_tick(bool at_start, std::string& err) {
+    if (!vpr_.active() || !cache_.elastic()) return true;
+    size_t fb = 0, tb = 0;
+    if (!strata::gpu::mem_info(&fb, &tb)) return true;
+    const bool has_shrunk = cache_.mapped_bytes() < cache_.full_bytes();
+    const VramPressureMonitor::Action act = vpr_.tick(fb, has_shrunk, at_start);
+    if (act == VramPressureMonitor::Action::None) return true;
+    const int64_t base_reserve = opt_.reserve_mib >= 0
+                                     ? opt_.reserve_mib
+                                     : static_cast<int64_t>(core::vram_room(total_b_, 1, kTierRoomLeast) >> 20);
+    std::string answer;
+    if (act == VramPressureMonitor::Action::Shrink) {
+        const int64_t target_free = static_cast<int64_t>(fb >> 20) + vpr_.step_mib();
+        if (!vram(std::max(base_reserve, target_free), answer, err)) return false;
+        vpr_.note_shrink();
+    } else if (act == VramPressureMonitor::Action::Grow) {
+        if (!vram(base_reserve, answer, err)) return false;
+        vpr_.note_grow();
+    }
+    return true;
+}
+
 bool PlainModel::capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs,
                          std::string& err) {
+    if (!ensure_batch_scratch(T, err)) return false;
     if (exec != nullptr || !segs.empty()) return true;
     int freed_sizes = 0;
     for (;;) {
@@ -6424,6 +6551,7 @@ bool PlainModel::capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector
 
 // STRATA_PLAIN_EAGER's window: what record() would have put in the graph, onto the stream as it is
 bool PlainModel::run_window(int T, bool mtp, std::string& err) {
+    if (!ensure_batch_scratch(T, err)) return false;
     try {
         return mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err)
                                                                               : record_mtp(T, cs_, err))
@@ -6527,16 +6655,41 @@ bool PlainModel::launch_serve(strata::gpu::Graph* g, std::vector<strata::gpu::Gr
         err = std::string("plain model: launch: ") + strata::gpu::last_error();
         return false;
     }
-    win_.reset();
     const bool seg = win_.segmented();
-    if (!strata::gpu::graph_launch(seg ? segs[0] : g, cs_)) {
-        err = std::string("plain model: launch: ") + strata::gpu::last_error();
-        return false;
-    }
-    (void) strata::gpu::stream_idle(cs_);
+    const bool redo_safe = window_redo_on() && (n_gdn_local_ == 0 || (T > 1 && gdn_rec_qkv_ != nullptr));
+    const int max_redos = redo_safe ? window_redo_max() : 0;
     std::vector<int> grps((size_t) rings, 0), tbs((size_t) rings, 0), ns((size_t) rings, T);
-    if (seg) win_.set_segments(&segs);
-    return win_.serve(rings, layers, grps.data(), 1, tbs.data(), ns.data(), &PlainModel::pool_fn, this, cs_, err);
+    for (int attempt = 0;; ++attempt) {
+        const int64_t misses0 = disp_.multi_misses;
+        const int64_t pcie0 = disp_.pcie_experts;
+        win_.reset();
+        if (!strata::gpu::graph_launch(seg ? segs[0] : g, cs_)) {
+            err = std::string("plain model: launch: ") + strata::gpu::last_error();
+            return false;
+        }
+        (void) strata::gpu::stream_idle(cs_);
+        if (seg) win_.set_segments(&segs);
+        if (win_.serve(rings, layers, grps.data(), 1, tbs.data(), ns.data(), &PlainModel::pool_fn, this, cs_, err)) {
+            if (!pcie_req_ && pcie_probe_ < 0 && pcie_auto_.active()) {
+                pcie_auto_.observe_window(win_.last_answer_ms(), win_.last_wait_ms(), disp_.multi_misses - misses0,
+                                          disp_.pcie_experts - pcie0, disp_);
+            }
+            return true;
+        }
+        if (!win_.was_released() || attempt >= max_redos) return false;
+        std::fprintf(stderr, "xestrata plain: WINDOW_REDO attempt %d/%d after stalled window (%s)\n", attempt + 1,
+                     max_redos, err.c_str());
+        std::string rec_err;
+        if (!win_.recover_after_release(cs_, rec_err)) {
+            err = rec_err;
+            return false;
+        }
+        if (!vram_pressure_tick(true, rec_err)) {
+            err = rec_err;
+            return false;
+        }
+        err.clear();
+    }
 }
 
 bool PlainModel::forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err,
@@ -6742,6 +6895,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
         return false;
     }
     res_count();
+    if (vpr_.active() && !vram_pressure_tick(false, err)) return false;
     const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (qsa_scan_prof_ && !short_qsa) {
         if (qsa_scan_prof_events_) {
@@ -7228,6 +7382,8 @@ void PlainModel::pcie_probe_after(double ms, int T) {
     const double b = pcie_probe_ms_[0] / (double) std::max<int64_t>(pcie_probe_tok_[0], 1);
     disp_.pcie_num = a <= b ? 256 : 0;
     pcie_probe_ = -1;
+    pcie_auto_.record_decode_pcie(a <= b);
+    pcie_auto_.flush();
     std::fprintf(stderr, "xestrata plain: the decode's PCIe share: %.2f ms a token with it, %.2f without: %s\n", a, b,
                  a <= b ? "on" : "off");
 }
@@ -7545,7 +7701,7 @@ bool PlainModel::forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, 
         return false;
     }
     const OnDevice on(dev_);
-    if (!ensure_tree_bufs(err) || !settle_window(err)) return false;
+    if (!ensure_batch_scratch(M, err) || !ensure_tree_bufs(err) || !settle_window(err)) return false;
     if (!dense_ && !all_resident(moe_trunk_, moe_local_.data(), err)) {
         err = "plain model: tree verify requires resident MoE experts";
         return false;

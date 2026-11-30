@@ -41,8 +41,10 @@
 #include "strata/core/graph.hpp"
 #include "strata/core/kv_split_decode.hpp"
 #include "strata/core/moe_window.hpp"
+#include "strata/core/pcie_auto.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
+#include "strata/core/vram_profile.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -481,6 +483,14 @@ public:
     void set_serve(bool on) { for (PlainModel* st : chain()) st->serve_ = on; }
     /// The draft policy of the MTP's windows (--draft-costs fixes its costs, strata::spec::DraftCosts)
     strata::spec::DraftPolicy& draft_policy() { return policy_; }
+    /// Flushes any converged PCIe auto-tuner state to disk (no-op if unchanged or disabled).
+    void flush_pcie_auto();
+    /// Evaluates VRAM pressure and dynamically shrinks/restores the elastic expert cache when needed.
+    bool vram_pressure_tick(bool at_start, std::string& err);
+    /// Whether the tight-VRAM auto profile is active on this device.
+    bool tight_vram() const noexcept { return tight_vram_; }
+    /// Whether any dense trunk blocks spilled onto the CPU tail.
+    bool has_cpu_tail() const noexcept { return cpu_tail_ != nullptr; }
     /// The PCIe share of the missed experts for this request (setup's calibration, pcie_frac=); < 0: the engine's own
     void set_pcie_frac(double f);
     /// Runs each dense product the prompt takes once, so the products' library has loaded its kernels before the
@@ -1844,6 +1854,16 @@ private:
     std::string twindex_extra_hash_;
     std::vector<int64_t> qsa_ord_of_;
     std::unique_ptr<TwindexEngine> twindex_;
+    // 2-point PCIe auto-tuner, tight-VRAM profile, VRAM pressure monitor, and dynamic MMVQ scratch.
+    PcieAutoTuner pcie_auto_;
+    VramPressureMonitor vpr_;
+    DynamicDeviceScratch xq_dyn_;
+    int xq_max_in_ = 0;
+    bool dyn_scratch_ = false;
+    bool tight_vram_ = false;
+    bool tight_omit_mtp_ = false;
+    bool ensure_batch_scratch(int batch_t, std::string& err);
+    void drop_all_window_graphs();
 };
 
 }  // namespace strata::core
