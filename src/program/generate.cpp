@@ -17,6 +17,7 @@
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
+#include "strata/ernie5_5/engine.hpp"
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
 #include "strata/core/runtime.hpp"
@@ -1721,6 +1722,11 @@ int check_model(const std::string& gguf) {
     };
     std::vector<std::string> problems;
     std::string arch, ple, experts;
+    if (std::filesystem::is_directory(gguf) && strata::ernie5_5::is_ernie5_5_dir(gguf)) {
+        std::printf("{\"ok\":true,\"arch\":\"ernie5_5_moe\",\"experts\":[{\"types\":\"MXFP4/MXFP4/MXFP4\","
+                    "\"blocks\":[1]}],\"ple\":\"\",\"problems\":[]}\n");
+        return 0;
+    }
     try {
         const strata::GgufModel model = strata::GgufModel::open(gguf);
         for (size_t i = 0; i < model.size(); ++i)   // a truncated shard (a download cut short); unknown sizes pass
@@ -2526,6 +2532,8 @@ int main(int argc, char** argv) {
     }
     for (int i = 1; i + 1 < argc; ++i)   // setup's --gguf: whether the model runs here, no GPU opened
         if (std::strcmp(argv[i], "--check-model") == 0) return check_model(argv[i + 1]);
+    // ERNIE 5.5 Flash Preview's checkpoint folder: its own engine (src/ernie5_5) on the engine's runtime
+    if (const int r = strata::ernie5_5::ernie5_5_main(argc, argv); r >= 0) return r;
     // a model with one residual stream (Ornith-1.5, Inkling-2-Mini, etc.): plain_generate.cpp runs it
     if (const int r = strata::program::plain_main(argc, argv); r >= 0) return r;
     Options o;

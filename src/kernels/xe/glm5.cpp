@@ -44,7 +44,7 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 
 void glm5_hc_pre(const float* x, const float* mixes, const float* scale, const float* base, float rms_eps, float hc_eps,
                  int iters, float* y, float* post, float* comb, int64_t n_embd, int64_t n_tokens, void* stream,
-                 int streams, float pre_scale) {
+                 int streams, float pre_scale, HcRms rms) {
     if (n_tokens <= 0) return;
     if (streams != 2 && streams != 4) throw core::DeviceError("glm5_hc_pre: unsupported stream count");
     if (n_embd <= 0 || iters < 1) throw core::DeviceError("glm5_hc_pre: n_embd " + std::to_string(n_embd) + ", iters " +
@@ -88,6 +88,7 @@ void glm5_hc_pre(const float* x, const float* mixes, const float* scale, const f
         sync_if_needed(stream, event, "glm5_hc_pre");
         return;
     }
+    const bool outside = rms == HcRms::eps_outside_sqrt;
     const auto event = queue_for(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> pre_l(sycl::range<1>(HC), h);
         h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG), [=](sycl::nd_item<1> it) {
@@ -99,7 +100,8 @@ void glm5_hc_pre(const float* x, const float* mixes, const float* scale, const f
             for (int64_t i = lid; i < HC * N; i += WG) ss += xt[i] * xt[i];
             ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
             if (lid == 0) {
-                const float inv = 1.0f / sycl::sqrt(ss / (float) (HC * N) + rms_eps);
+                const float inv = outside ? 1.0f / (sycl::sqrt(ss / (float) (HC * N)) + rms_eps)
+                                          : 1.0f / sycl::sqrt(ss / (float) (HC * N) + rms_eps);
                 float m[MIX];
                 for (int i = 0; i < MIX; ++i) m[i] = mixes[t * MIX + i] * inv;
                 for (int s = 0; s < HC; ++s) {

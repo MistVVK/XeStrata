@@ -580,6 +580,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/i8_gemm.cpp src/kernels/xe/rows_i8.cpp
                                     src/kernels/xe/sdpa_aotriton.cpp
                                     src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
+                                    src/kernels/xe/ernie5_5.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp src/kernels/xe/shead.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram)
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/main/ggml)
@@ -1041,7 +1042,8 @@ if(STRATA_ENABLE_XE)
   # expert products on the decode kernels' DP4a dots ran at 0.34x and 0.25x of it on the B70 and were dropped.
   add_library(strata_prefill STATIC src/prefill/gemm.cpp src/prefill/kernels.cpp src/prefill/gdn_chunk.cpp
                                     src/prefill/prefill.cpp src/prefill/moe_mmq.cpp src/prefill/plain_prompt.cpp
-                                    src/prefill/plain_prompt_glm5.cpp)
+                                    src/prefill/plain_prompt_glm5.cpp
+                                    src/ernie5_5/model.cpp src/ernie5_5/main.cpp)
   target_include_directories(strata_prefill PUBLIC include)
   target_link_libraries(strata_prefill PUBLIC strata_engine)
   # mmq::swiglu_quantize writes the bytes kernels::iq_mmq_quantize writes, and swiglu feeds both: the same
@@ -1713,6 +1715,9 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(glm5_parity PRIVATE strata_kernels)
     target_include_directories(glm5_parity PRIVATE third_party/main/ggml)   # IQ1_S's block and grid (ggml-common.h)
     add_test(NAME glm5_parity COMMAND glm5_parity --selftest)
+    add_executable(ernie5_5_parity src/kernels/ernie5_5_parity.cpp)
+    target_link_libraries(ernie5_5_parity PRIVATE strata_kernels)
+    add_test(NAME ernie5_5_parity COMMAND ernie5_5_parity)
     # the reads IGC 2.27 to 2.30 miscompile for Xe2 GPUs, through the runtime's workaround (AGENTS.md)
     add_executable(igc_gep_probe src/kernels/igc_gep_probe.cpp)
     target_link_libraries(igc_gep_probe PRIVATE strata_kernels)
@@ -2252,6 +2257,21 @@ if(STRATA_BUILD_TESTS)
   # inside a group as alone.  `--bench` is the micro-benchmark and `--numpy DIR` adds the check against a foreign
   # float64 sum (EmbeddingGemma 2's record `s2/numpy`; without the files the case exits 77).  The second run caps the
   # engine's own choice to scalar (XESTRATA_BF16_GEMM_ISA=scalar), which is the path a CPU without AVX2 takes.
+  # ERNIE 5.5's checkpoint formats (kernels/mxfp4.hpp, kernels/fp8_block.hpp, artifact/safetensors_dir.hpp): every code
+  # against an independent decode, each MXFP4 nibble order against its packer, the BF16 rows exact, the folder reader
+  # on shards it writes.  `_model` reads the real checkpoint (XESTRATA_ERNIE_DIR, read when the test runs; unset, the
+  # case exits 77) and prints the nibble-order statistic.
+  add_executable(mx_formats_parity tests/kernels/mx_formats_parity.cpp)
+  target_link_libraries(mx_formats_parity PRIVATE strata_kernels_cpu)
+  add_test(NAME mx_formats_parity COMMAND mx_formats_parity)
+  add_test(NAME mx_formats_parity_model COMMAND mx_formats_parity --model)
+  set_tests_properties(mx_formats_parity_model PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  add_test(NAME mx_formats_parity_anchor COMMAND mx_formats_parity --model --anchor)
+  set_tests_properties(mx_formats_parity_anchor PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+  add_executable(ernie5_5_layout_check tests/kernels/ernie5_5_layout_check.cpp)
+  target_link_libraries(ernie5_5_layout_check PRIVATE strata_kernels_cpu)
+  add_test(NAME ernie5_5_layout_check COMMAND ernie5_5_layout_check)
+  set_tests_properties(ernie5_5_layout_check PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   add_executable(bf16_gemm_parity tests/kernels/bf16_gemm_parity.cpp)
   target_link_libraries(bf16_gemm_parity PRIVATE strata_kernels_cpu)
   add_test(NAME bf16_gemm_parity COMMAND bf16_gemm_parity)
