@@ -422,6 +422,8 @@ struct PlainModel::LoopState {
 
     // ---- Shared DSpark Drafter (.strata only, U5(a)) ----
     DsparkDrafter dspark;
+    std::unique_ptr<DraftShortlist> dspark_shortlist;
+    const void* dspark_unemb_dev = nullptr;
     float* b_taps4 = nullptr;
     int32_t pending_tok = -1;
     int64_t pending_pos = 0;
@@ -1754,6 +1756,7 @@ bool PlainModel::load_loop(std::string& err) {
             const auto& emb_t = L.strunk.at("model.llm.embed.weight");
             const float* emb_n = reinterpret_cast<const float*>(L.strunk.at("model.llm.embed_norm.weight").dev_ptr);
             const auto& unemb_t = L.strunk.at("model.llm.unembed.weight");
+            L.dspark_unemb_dev = unemb_t.dev_ptr;
             L.dspark.bind_target(
                 [&L, emb_t, emb_n](int32_t tok, float* dst, void* st) {
                     *L.h_dspark_tok = tok;
@@ -1765,6 +1768,49 @@ bool PlainModel::load_loop(std::string& err) {
                     k::strata_linear_decode(unemb_t.fmt, unemb_t.dev_ptr, V_un, (int) unemb_t.rows(), (int) unemb_t.cols(),
                                             x, logits_out, 1, L.xq_s8_dev, L.xsc_dev, st);
                 });
+            // Optional dynamic shortlist for row-contiguous .strata unembed heads (S2_K..S8_K, BF16, F32).
+            size_t unemb_rb = 0;
+            const int64_t ucols = unemb_t.cols();
+            switch (unemb_t.fmt) {
+                case k::kStrataFmtF32: unemb_rb = (size_t) ucols * 4; break;
+                case k::kStrataFmtBf16: unemb_rb = (size_t) ucols * 2; break;
+                case k::kStrataFmtS2: unemb_rb = (size_t) (ucols / 256) * sk::superblock_bytes(sk::SkCode::S2_K); break;
+                case k::kStrataFmtS3: unemb_rb = (size_t) (ucols / 256) * sk::superblock_bytes(sk::SkCode::S3_K); break;
+                case k::kStrataFmtS4: unemb_rb = (size_t) (ucols / 256) * sk::superblock_bytes(sk::SkCode::S4_K); break;
+                case k::kStrataFmtS5: unemb_rb = (size_t) (ucols / 256) * sk::superblock_bytes(sk::SkCode::S5_K); break;
+                case k::kStrataFmtS6: unemb_rb = (size_t) (ucols / 256) * sk::superblock_bytes(sk::SkCode::S6_K); break;
+                case k::kStrataFmtS8: unemb_rb = (size_t) (ucols / 256) * sk::superblock_bytes(sk::SkCode::S8_K); break;
+                default: break;
+            }
+            if (unemb_rb > 0 && unemb_t.dev_ptr != nullptr) {
+                auto sl = std::make_unique<DraftShortlist>();
+                std::string sl_err;
+                if (sl->init(L.V_un, unemb_t.dev_ptr, unemb_rb, cs_, "xestrata dspark", sl_err)) {
+                    (void) strata::gpu::memset(L.b_cur, 0, (size_t) L.D * sizeof(float));
+                    const int sl_rows = (int) sl->count();
+                    const uint8_t* sl_ptr = sl->rows();
+                    const bool on = sl->choose(
+                        [&L, unemb_t, sl_ptr, sl_rows](float* out_l, void* st) {
+                            k::strata_linear_decode(unemb_t.fmt, sl_ptr, sl_rows, sl_rows, (int) unemb_t.cols(),
+                                                    L.b_cur, out_l, 1, L.xq_s8_dev, L.xsc_dev, st);
+                        },
+                        [&L, unemb_t](float* out_l, void* st) {
+                            k::strata_linear_decode(unemb_t.fmt, unemb_t.dev_ptr, L.V_un, (int) unemb_t.rows(),
+                                                    (int) unemb_t.cols(), L.b_cur, out_l, 1, L.xq_s8_dev, L.xsc_dev, st);
+                        },
+                        L.b_logits, cs_, "xestrata dspark");
+                    if (on) {
+                        L.dspark_shortlist = std::move(sl);
+                        L.dspark.bind_shortlist(
+                            L.dspark_shortlist.get(), unemb_t.dev_ptr,
+                            [&L, unemb_t](const float* x, float* logits_out, int sl_cap, void* st) {
+                                k::strata_linear_decode(unemb_t.fmt, L.dspark_shortlist->rows(), sl_cap, sl_cap,
+                                                        (int) unemb_t.cols(), x, logits_out, 1, L.xq_s8_dev, L.xsc_dev,
+                                                        st);
+                            });
+                    }
+                }
+            }
         }
         std::fprintf(stderr, "xestrata (inkling2_loop): loaded .strata (%s) | VRAM experts=%d/%zu (%.2f GiB), Host=%d, "
                              "DSpark=%d, sk_isa=%s\n",
@@ -3331,6 +3377,9 @@ bool PlainModel::loop_prompt(const int32_t* tokens, int64_t n, int64_t pos, int3
         if (prompt_progress_) prompt_progress_(off + M, n);
     }
 
+    if (L.dspark_shortlist && L.dspark_shortlist->active() && L.dspark_unemb_dev != nullptr) {
+        L.dspark_shortlist->seed_tokens(tokens, n, L.dspark_unemb_dev, cs_);
+    }
     if (borrowed && !prompt_return(err)) return false;
     return true;
 }
@@ -3348,15 +3397,41 @@ bool PlainModel::loop_forward_slots(const int32_t* tokens, const int* slot, cons
                             err);
 }
 
+namespace {
+
+void dspark_conf_thresholds(const PlainOptions& opt, float& min_p, float& min_cum_p) {
+    auto parse_env_f = [](const char* name, float def) -> float {
+        const char* v = strata::env_get(name);
+        if (v == nullptr || v[0] == 0) return def;
+        char* end = nullptr;
+        const float f = std::strtof(v, &end);
+        return end == v ? def : std::clamp(f, 0.0f, 1.0f);
+    };
+    min_p = parse_env_f("DSPARK_MIN_P", 0.45f);
+    min_cum_p = parse_env_f("DSPARK_CUM_P", 0.25f);
+    if (opt.spec_window == "min-p" && opt.spec_min_p > 0.0) {
+        min_p = (float) std::clamp(opt.spec_min_p, 0.0, 1.0);
+    }
+}
+
+}  // namespace
+
 bool PlainModel::loop_spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp) {
     LoopState& L = *loop_;
     L.pending_tok = first;
     L.pending_pos = pos;
     L.pending_drafts.clear();
+    if (L.dspark_shortlist && L.dspark_shortlist->active() && L.dspark_unemb_dev != nullptr) {
+        L.dspark_shortlist->observe_tokens(&first, 1, L.dspark_unemb_dev, cs_);
+    }
     if (!no_mtp && L.dspark.loaded() && pos > 0 && pos + L.dspark.config().block_rows < L.max_ctx) {
         const auto t0 = Clock::now();
-        std::vector<int32_t> d((size_t) (L.dspark.config().block_rows - 1));
-        const int nd = L.dspark.draft_block(0, first, (int) pos, d.data());
+        const int max_d = opt_.spec >= 2 ? std::min(L.dspark.config().block_rows - 1, opt_.spec - 1)
+                                         : (L.dspark.config().block_rows - 1);
+        float min_p = 0.0f, min_cum_p = 0.0f;
+        dspark_conf_thresholds(opt_, min_p, min_cum_p);
+        std::vector<int32_t> d((size_t) std::max(1, max_d));
+        const int nd = L.dspark.draft_block(0, first, (int) pos, d.data(), max_d, min_p, min_cum_p);
         L.spec_ms_draft += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         L.pending_drafts.assign(d.begin(), d.begin() + nd);
     }
@@ -3419,10 +3494,10 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
     n_emit = kept;
 
     // O(1) ShortConv + DSpark rollback when any draft was rejected.
+    ++L.spec_windows;
+    L.spec_drafted += nd;
+    L.spec_accepted += kept - 1;
     if (nd > 0) {
-        ++L.spec_windows;
-        L.spec_drafted += nd;
-        L.spec_accepted += kept - 1;
         if (kept <= nd) {
             const int step_idx = kept - 1;
             for (int v = 0; v < L.n_visits; ++v) {
@@ -3440,20 +3515,29 @@ bool PlainModel::loop_spec_step(const std::vector<int32_t>& stop, int64_t limit,
                                         sc_d_bytes, cs_);
             }
             if (L.dspark.loaded()) L.dspark.rollback_slot(0, step_idx);
-            strata::gpu::stream_sync(cs_);
         }
     }
 
     L.pending_pos += kept;
     L.pending_tok = emitted[kept - 1];
     L.pending_drafts.clear();
-    if (!no_mtp && L.dspark.loaded() && !is_stop(L.pending_tok) && kept < limit &&
-        L.pending_pos + L.dspark.config().block_rows < L.max_ctx) {
+    if (L.dspark_shortlist && L.dspark_shortlist->active() && L.dspark_unemb_dev != nullptr && kept > 0) {
+        L.dspark_shortlist->observe_tokens(emitted, kept, L.dspark_unemb_dev, cs_);
+    }
+    const bool will_draft = !no_mtp && L.dspark.loaded() && !is_stop(L.pending_tok) && kept < limit &&
+                            L.pending_pos + L.dspark.config().block_rows < L.max_ctx;
+    if (will_draft) {
         const auto td0 = Clock::now();
-        std::vector<int32_t> d((size_t) (L.dspark.config().block_rows - 1));
-        const int nnew = L.dspark.draft_block(0, L.pending_tok, (int) L.pending_pos, d.data());
+        const int max_d = opt_.spec >= 2 ? std::min(L.dspark.config().block_rows - 1, opt_.spec - 1)
+                                         : (L.dspark.config().block_rows - 1);
+        float min_p = 0.0f, min_cum_p = 0.0f;
+        dspark_conf_thresholds(opt_, min_p, min_cum_p);
+        std::vector<int32_t> d((size_t) std::max(1, max_d));
+        const int nnew = L.dspark.draft_block(0, L.pending_tok, (int) L.pending_pos, d.data(), max_d, min_p, min_cum_p);
         L.spec_ms_draft += std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
         L.pending_drafts.assign(d.begin(), d.begin() + nnew);
+    } else if (nd > 0 && kept <= nd) {
+        strata::gpu::stream_sync(cs_);
     }
     return true;
 }

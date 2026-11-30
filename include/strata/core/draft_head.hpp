@@ -103,4 +103,76 @@ private:
     size_t exact_row_bytes_ = 0;
 };
 
+/// Dynamic hot-vocabulary shortlist for speculative draft heads (MTP and DSpark):
+/// Keeps a fixed-capacity gathered slice [base_cap + dyn_cap] of the target LM head in VRAM:
+/// - Static slots [0, base_cap): lowest token IDs (frequent BPE merges and ASCII/punctuation tokens).
+/// - Dynamic ring [base_cap, cap): distinct tokens observed in the prompt and emitted output, updated in-place on the
+///   GPU via gather_rows so captured graphs keep fixed device pointers and row counts.
+/// When the shortlist's top-1 probability falls below `fallback_prob_threshold()`, the caller can run the exact full
+/// head on the already-computed normed hidden state and promote the exact argmax token into the dynamic ring.
+/// Enabled automatically when `choose()` measures it faster than the full head (`XESTRATA_MTP_SHORTLIST=0` disables;
+/// `XESTRATA_MTP_SHORTLIST=N` forces capacity N).
+class DraftShortlist {
+public:
+    DraftShortlist() = default;
+    ~DraftShortlist();
+    DraftShortlist(const DraftShortlist&) = delete;
+    DraftShortlist& operator=(const DraftShortlist&) = delete;
+
+    static constexpr int64_t kMinVocab = 49152;
+    static constexpr int64_t kDefaultCap = 16384;
+    static constexpr int64_t kMinCap = 4096;
+
+    /// Parsed XESTRATA_MTP_SHORTLIST: -1 = auto, 0 = disabled, >0 = explicit total capacity.
+    static int64_t env_cap();
+    /// Parsed XESTRATA_MTP_SHORTLIST_FALLBACK_P (default 0.35f; <= 0 disables exact fallback).
+    static float fallback_prob_threshold();
+
+    /// Allocates fixed device/host buffers for `cap` rows (0 = auto) and initializes slots [0 .. cap) from `head_rows`.
+    /// Returns false without error when the vocabulary is too small or the device lacks headroom for the shortlist.
+    bool init(int64_t n_vocab, const void* head_rows, size_t row_bytes, void* stream, const char* who,
+              std::string& err, int64_t cap = 0);
+
+    /// Benchmarks `short_proj` (cap rows) vs `full_proj` (n_vocab rows) on `stream`, after warm-up.
+    /// Respects XESTRATA_MTP_SHORTLIST=0|N, sets active(), and logs the timing.
+    bool choose(const std::function<void(float*, void*)>& short_proj,
+                const std::function<void(float*, void*)>& full_proj,
+                float* out, void* stream, const char* who);
+
+    /// Resets dynamic slots to their initial IDs and seeds them with distinct unseen tokens from `tokens[0..n)`.
+    void seed_tokens(const int32_t* tokens, int64_t n, const void* head_rows, void* stream);
+    /// Promotes any unseen tokens in `tokens[0..n)` into the dynamic ring [base_cap .. cap) via gather_rows on `stream`.
+    void observe_tokens(const int32_t* tokens, int64_t n, const void* head_rows, void* stream);
+
+    bool built() const { return rows_ != nullptr && cap_ > 0; }
+    bool active() const { return active_ && built(); }
+    void set_active(bool on) { active_ = on && built(); }
+    const uint8_t* rows() const { return rows_; }
+    const int32_t* ids_device() const { return d_ids_; }
+    const std::vector<int32_t>& ids() const { return ids_; }
+    int64_t count() const { return cap_; }
+    int64_t vocab_size() const { return n_vocab_; }
+    size_t row_bytes() const { return row_bytes_; }
+    uint64_t bytes() const { return bytes_; }
+    int32_t map_id(int32_t idx) const { return idx >= 0 && idx < cap_ ? ids_[(size_t) idx] : -1; }
+    bool contains(int32_t tok) const { return tok >= 0 && tok < n_vocab_ && slot_of_[(size_t) tok] >= 0; }
+
+private:
+    void sync_range(int64_t slot0, int64_t len, const void* head_rows, void* stream);
+
+    uint8_t* rows_ = nullptr;
+    int32_t* d_ids_ = nullptr;
+    int32_t* h_ids_ = nullptr;
+    std::vector<int32_t> ids_;
+    std::vector<int32_t> slot_of_;
+    int64_t n_vocab_ = 0;
+    int64_t cap_ = 0;
+    int64_t base_cap_ = 0;
+    int64_t dyn_cap_ = 0;
+    int64_t dyn_cursor_ = 0;
+    size_t row_bytes_ = 0;
+    uint64_t bytes_ = 0;
+    bool active_ = false;
+};
+
 }  // namespace strata::core

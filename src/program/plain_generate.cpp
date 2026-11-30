@@ -43,6 +43,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/core/control_vector.hpp"
 #include "strata/core/stdin_lines.hpp"
+#include "strata/spec/ngram_chain.hpp"
 #include "strata/core/watchdog.hpp"
 #include "strata/core/window_rows.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -2376,17 +2377,19 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // every one of them but the last, as `live` does.  Under sampling too: a window's row t draws with the counter
         // of its position, as a token a window would, and keeps a draft only where it equals that pick, so the text
         // is the seed's whatever the drafts (as Qwen3.8-Flash-Next's)
-        // --suffix-draft / --lookup-chain: drafts from earlier repeats of the conversation's text (spec_step's `ext`)
+        // --suffix-draft / --lookup-chain / --ngram-chain: drafts from earlier repeats of the conversation's text
         const bool lookup = opt.suffix_draft > 0 || opt.lookup_chain > 0;
+        const bool ngram_on = opt.ngram_chain > 0;
         const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
                                   strata::spec::CopyEditDrafter::edit_copy_enabled();
         static strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : opt.lookup_chain_min, 64,
                                                (size_t) ctx + 4096);
+        static strata::spec::NgramChain ngram_chain;
         static strata::spec::CopyEditDrafter copy_edit;
         static strata::spec::OmegaTreeBuilder omega;
         strata::spec::WideCopyController wide_ctrl(wide_calib, std::min(opt.max_t, model.window_drafts() + 1));
         std::vector<int32_t> ext((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
-        const bool spec = ((model.drafts() > 0 && !req_off) || lookup || req_df2 ||
+        const bool spec = ((model.drafts() > 0 && !req_off) || lookup || ngram_on || req_df2 ||
                            (copy_edit_on && !req_off && model.window_drafts() > 0)) && !constrained;
         // DFlash2's drafts for the next window (bdraft2 can draft right after prompt taps fill its ring)
         constexpr int kD2 = strata::core::Dflash2Drafter::kMaxDrafts;
@@ -2403,6 +2406,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             sfx.reset();
             sfx.append(ids.data(), ids.size());
             sfx.append(next);
+        }
+        if (spec && ngram_on) {
+            ngram_chain.reset();
+            ngram_chain.ingest(ids.data(), (int64_t) ids.size());
+            ngram_chain.append(next);
         }
         if (spec && copy_edit_on) {
             copy_edit.reset(ids.data(), ids.size(), (int) std::min<int64_t>(max_new + 64, ctx));
@@ -2574,6 +2582,20 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         }
                     }
                 }
+                if (n_ext == 0 && ngram_on && wd > 0) {
+                    const std::vector<int32_t>& d = model.pending_drafts();
+                    const int nd = std::min((int) d.size(), wd);
+                    const int room_ext = std::min(opt.ngram_chain, wd - nd);
+                    if (room_ext > 0) {
+                        if (nd > 0) std::copy(d.begin(), d.begin() + nd, ext.begin());
+                        int nm = 0;
+                        const int k = ngram_chain.propose_after(d.data(), nd, room_ext, ext.data() + nd, &nm);
+                        if (k > 0) {
+                            n_ext = nd + k;
+                            match_len = nm;
+                        }
+                    }
+                }
                 bool used_ce = false;
                 if (!ce.tokens.empty() && (ce.is_edit || ce.match_len > match_len || n_ext == 0)) {
                     used_ce = true;
@@ -2641,6 +2663,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 const double pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
                 if (lookup) sfx.append(out.data(), (size_t) n_emit);
+                if (ngram_on) ngram_chain.ingest(out.data(), n_emit);
                 if (copy_edit_on) {
                     copy_edit.append(out.data(), (size_t) n_emit);
                     if (used_ce) {
@@ -2875,6 +2898,7 @@ static void plain_usage(const std::string& arch) {
                  "                       of them where they go past the MTP's (also without an MTP layer; default 0 = off)\n"
                  "  --lookup-chain K     --serve: after the MTP's drafts, up to K lookup drafts that continue them\n"
                  "  --lookup-chain-min M  the shortest match --lookup-chain extends on (default 3)\n"
+                 "  --ngram-chain N      after MTP/drafter proposals, chain up to N prompt/output n-gram tokens (0 = off)\n"
                  "  --window-hashes PATH per verify window, a line with its index, position, size, a 64-bit hash of\n"
                  "                       its final normed rows and its argmaxes: two builds that do the same\n"
                  "                       arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
@@ -3085,6 +3109,8 @@ int plain_main(int argc, char** argv) {
     shared.lookup_chain_lo = 0; shared.lookup_chain_hi = -1;
     shared.lookup_chain_min = &opt.lookup_chain_min;
     shared.lookup_chain_min_lo = 1;
+    shared.ngram_chain = &opt.ngram_chain;
+    shared.ngram_chain_lo = 0; shared.ngram_chain_hi = 16;
     shared.pipeline_windows = &opt.pipeline_windows;
     shared.pipeline_windows_hi = -1;
     shared.wide_window = true;
@@ -3594,6 +3620,11 @@ int plain_main(int argc, char** argv) {
     }
     if (opt.draft == "auto" && dr.is_bdraft && !dr.pack.empty() && opt.draft_reserve_bytes == 0)
         opt.draft_reserve_bytes = dr.shape.bytes + (192ull << 20);
+    if (opt.ngram_chain > 0) {
+        const int want_win = std::min(strata::kernels::kVerifyNarrowT, std::max(2, opt.spec) + opt.ngram_chain);
+        if (opt.max_t < want_win) opt.max_t = want_win;
+        opt.draft_windows = std::max(opt.draft_windows, std::min(opt.max_t - 1, std::max(0, opt.spec - 1) + opt.ngram_chain));
+    }
     if (!model.load(opt, err) || !model.prompt_warm(err)) return start_failed(err);
     if (selfcheck) {
         if (!model.loop_selfcheck(err)) {
@@ -3815,15 +3846,24 @@ int plain_main(int argc, char** argv) {
     }
     const Clock::time_point t2 = Clock::now();
     // with drafts: a window checks them and emits the accepted ones and the token after them
-    const bool copy_edit_on = dump == nullptr && follow.empty() && model.window_drafts() > 0 &&
+    const bool spec_disabled = opt.spec <= 0 && opt.draft == "off";
+    const bool ngram_on = opt.ngram_chain > 0 && dump == nullptr && follow.empty() && model.window_drafts() > 0;
+    const bool copy_edit_on = !spec_disabled && dump == nullptr && follow.empty() && model.window_drafts() > 0 &&
                               (strata::spec::CopyEditDrafter::copy_index_enabled() ||
                                strata::spec::CopyEditDrafter::edit_copy_enabled());
-    const bool omega_on = dump == nullptr && follow.empty() && strata::spec::OmegaTreeBuilder::enabled() &&
-                          model.tree_verify_supported();
-    const bool spec = sp.greedy && (model.drafts() > 0 || (copy_edit_on && opt.max_t >= 2) || omega_on);
+    const bool omega_on = !spec_disabled && dump == nullptr && follow.empty() &&
+                          strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported();
+    const bool spec = sp.greedy && (model.drafts() > 0 || ngram_on || (copy_edit_on && opt.max_t >= 2) || omega_on);
+    strata::spec::NgramChain ngram_chain;
     strata::spec::CopyEditDrafter copy_edit;
     strata::spec::WideCopyController wide_ctrl(wide_calib, std::min(opt.max_t, model.window_drafts() + 1));
     strata::spec::OmegaTreeBuilder omega;
+    std::vector<int32_t> ng_ext((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
+    if (spec && ngram_on) {
+        ngram_chain.reset();
+        ngram_chain.ingest(prompt.data(), (int64_t) prompt.size());
+        ngram_chain.append(produced.back());
+    }
     if (spec && copy_edit_on) {
         copy_edit.reset(prompt.data(), prompt.size(), (int) n_new + 64);
         copy_edit.append(produced.back());
@@ -3852,6 +3892,17 @@ int plain_main(int argc, char** argv) {
                 ce = copy_edit.propose(wd, strata::spec::kWideCopyMaxTokens - 1);
             }
             const bool used_ce = !ce.tokens.empty();
+            int ng_cnt = 0, ng_match = 0;
+            if (ngram_on && !used_ce && !forced && wd > 0 && room_rows > 1) {
+                const std::vector<int32_t>& d = model.pending_drafts();
+                const int nd = std::min((int) d.size(), wd);
+                const int room_ext = std::min(opt.ngram_chain, wd - nd);
+                if (room_ext > 0) {
+                    if (nd > 0) std::copy(d.begin(), d.begin() + nd, ng_ext.begin());
+                    const int k = ngram_chain.propose_after(d.data(), nd, room_ext, ng_ext.data() + nd, &ng_match);
+                    if (k > 0) ng_cnt = nd + k;
+                }
+            }
             int wide_W = 0;
             if (used_ce && room_rows > opt.max_t) {
                 wide_W = ce.is_edit
@@ -3872,8 +3923,9 @@ int plain_main(int argc, char** argv) {
                 ran_wide = true;
                 drafted_rows = n_wide;
             } else {
-                const int ext_cnt = used_ce ? std::min((int) ce.tokens.size(), wd) : 0;
-                const int32_t* ext_ptr = ext_cnt > 0 ? ce.tokens.data() : nullptr;
+                const int ext_cnt = used_ce ? std::min((int) ce.tokens.size(), wd) : ng_cnt;
+                const int32_t* ext_ptr = used_ce ? ce.tokens.data() : (ng_cnt > 0 ? ng_ext.data() : nullptr);
+                const int ext_match = used_ce ? ce.match_len : ng_match;
                 if (omega_on && !forced && room_rows > 1) {
                     const std::vector<int32_t>& mtp_d = model.pending_drafts();
                     const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
@@ -3897,7 +3949,7 @@ int plain_main(int argc, char** argv) {
                 }
                 if (!ran_tree) {
                     if (!model.spec_step(stop, rem, out.data(), n_emit, lg, err,
-                                         forced ? follow.data() + at : nullptr, ext_ptr, ext_cnt, ce.match_len,
+                                         forced ? follow.data() + at : nullptr, ext_ptr, ext_cnt, ext_match,
                                          model.drafts() == 0 && ext_cnt > 0)) {
                         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
                         return 1;
@@ -3906,6 +3958,7 @@ int plain_main(int argc, char** argv) {
                 }
             }
             const double pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
+            if (ngram_on) ngram_chain.ingest(out.data(), n_emit);
             if (copy_edit_on) {
                 copy_edit.append(out.data(), (size_t) n_emit);
                 if (used_ce) {

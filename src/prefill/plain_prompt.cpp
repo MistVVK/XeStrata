@@ -1181,7 +1181,10 @@ bool PlainModel::prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* 
     if (cpu_ != nullptr) return cpu_run(tokens, n, pos, 1, out, logits, err);
     // upstream 711a7e937: the stall report asks this stream (the one the prompt's waits block on) whether its work is done
     const strata::core::WatchedStream watched("the prompt path's compute stream", cs_, strata::core::current_device());
-    return next_.empty() ? prompt_one(tokens, n, pos, out, logits, err) : prompt_split(tokens, n, pos, out, logits, err);
+    const bool ok = next_.empty() ? prompt_one(tokens, n, pos, out, logits, err)
+                                  : prompt_split(tokens, n, pos, out, logits, err);
+    if (ok) seed_draft_shortlist(tokens, n);
+    return ok;
 }
 
 bool PlainModel::product_shape(int64_t layer, ProductHook::Which which, int64_t& n_out, int64_t& n_in) const {

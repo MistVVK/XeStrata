@@ -261,4 +261,212 @@ bool DraftHeadInt2::choose(const float* x, const uint8_t* head_rows, const Exact
     return on;
 }
 
+DraftShortlist::~DraftShortlist() {
+    if (rows_ != nullptr) gpu::free(rows_);
+    if (d_ids_ != nullptr) gpu::free(d_ids_);
+    if (h_ids_ != nullptr) gpu::free(h_ids_);
+}
+
+int64_t DraftShortlist::env_cap() {
+    const char* v = strata::env_get("MTP_SHORTLIST");
+    if (v == nullptr || v[0] == 0) return -1;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v) return -1;
+    return parsed <= 0 ? 0 : (int64_t) parsed;
+}
+
+float DraftShortlist::fallback_prob_threshold() {
+    const char* v = strata::env_get("MTP_SHORTLIST_FALLBACK_P");
+    if (v == nullptr || v[0] == 0) return 0.35f;
+    char* end = nullptr;
+    const float parsed = std::strtof(v, &end);
+    if (end == v) return 0.35f;
+    return std::clamp(parsed, 0.0f, 1.0f);
+}
+
+bool DraftShortlist::init(int64_t n_vocab, const void* head_rows, size_t row_bytes, void* stream, const char* who,
+                          std::string& err, int64_t cap) {
+    err.clear();
+    if (head_rows == nullptr || row_bytes == 0 || n_vocab < kMinCap * 2) return false;
+    const int64_t env = env_cap();
+    if (env == 0) return false;
+    int64_t target = cap > 0 ? cap : (env > 0 ? env : kDefaultCap);
+    if (env < 0 && cap <= 0 && n_vocab < kMinVocab) return false;
+    target = std::min(target, n_vocab / 2);
+    if (target < kMinCap) return false;
+
+    // Respect device VRAM headroom so smaller GPUs shrink or skip the shortlist cleanly.
+    size_t free_b = 0, total_b = 0;
+    if (gpu::mem_info(&free_b, &total_b) && free_b > 0) {
+        constexpr size_t kMinLeave = size_t(256) << 20;
+        if (free_b <= kMinLeave) return false;
+        const size_t budget = std::min(free_b - kMinLeave, free_b / 6);
+        const int64_t max_rows = (int64_t) (budget / (row_bytes + sizeof(int32_t)));
+        if (max_rows < kMinCap) return false;
+        target = std::min(target, max_rows);
+    }
+    // Round down to a multiple of 64 for aligned GEMV row tiling.
+    target = (target / 64) * 64;
+    if (target < kMinCap) return false;
+
+    const int64_t dyn = std::max<int64_t>(256, ((target / 4) / 64) * 64);
+    const int64_t base = target - dyn;
+    if (base < 1024 || dyn < 256) return false;
+
+    const size_t rows_bytes = (size_t) target * row_bytes;
+    const size_t ids_bytes = (size_t) target * sizeof(int32_t);
+    if (!gpu::alloc_device(&rows_, rows_bytes) || !gpu::alloc_device(&d_ids_, ids_bytes) ||
+        !gpu::alloc_host(&h_ids_, ids_bytes)) {
+        if (rows_ != nullptr) { gpu::free(rows_); rows_ = nullptr; }
+        if (d_ids_ != nullptr) { gpu::free(d_ids_); d_ids_ = nullptr; }
+        if (h_ids_ != nullptr) { gpu::free(h_ids_); h_ids_ = nullptr; }
+        err = std::string(who) + ": shortlist allocation failed";
+        return false;
+    }
+    n_vocab_ = n_vocab;
+    cap_ = target;
+    base_cap_ = base;
+    dyn_cap_ = dyn;
+    dyn_cursor_ = 0;
+    row_bytes_ = row_bytes;
+    ids_.resize((size_t) cap_);
+    slot_of_.assign((size_t) n_vocab_, -1);
+    // Reserve the trailing 256 static slots for high-ID special/control tokens [n_vocab - 256 .. n_vocab)
+    // (chat delimiters, thinking tags, EOS) while keeping [0 .. base_cap - 256) for frequent BPE merges.
+    const int64_t tail_special = (n_vocab_ > cap_ + 256 && base_cap_ >= 1024) ? 256 : 0;
+    const int64_t low_base = base_cap_ - tail_special;
+    for (int64_t i = 0; i < low_base; ++i) {
+        ids_[(size_t) i] = (int32_t) i;
+        h_ids_[i] = (int32_t) i;
+        slot_of_[(size_t) i] = (int32_t) i;
+    }
+    for (int64_t i = 0; i < tail_special; ++i) {
+        const int64_t slot = low_base + i;
+        const int32_t tok = (int32_t) (n_vocab_ - tail_special + i);
+        ids_[(size_t) slot] = tok;
+        h_ids_[slot] = tok;
+        slot_of_[(size_t) tok] = (int32_t) slot;
+    }
+    for (int64_t i = 0; i < dyn_cap_; ++i) {
+        const int64_t slot = base_cap_ + i;
+        const int32_t tok = (int32_t) (low_base + i);
+        ids_[(size_t) slot] = tok;
+        h_ids_[slot] = tok;
+        slot_of_[(size_t) tok] = (int32_t) slot;
+    }
+    if (!gpu::copy(d_ids_, h_ids_, ids_bytes)) {
+        err = std::string(who) + ": shortlist id copy failed";
+        return false;
+    }
+    k::gather_rows(static_cast<const uint8_t*>(head_rows), (int64_t) row_bytes_, d_ids_, cap_, rows_, stream);
+    if (!(stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync())) {
+        err = std::string(who) + ": shortlist initial gather failed";
+        return false;
+    }
+    bytes_ = rows_bytes + ids_bytes;
+    active_ = true;
+    return true;
+}
+
+bool DraftShortlist::choose(const std::function<void(float*, void*)>& short_proj,
+                            const std::function<void(float*, void*)>& full_proj,
+                            float* out, void* stream, const char* who) {
+    if (!built()) return false;
+    const int64_t env = env_cap();
+    if (env == 0) {
+        active_ = false;
+        return false;
+    }
+    auto time_us = [&](const std::function<void()>& f) {
+        constexpr int kWarm = 25, kReps = 40;
+        for (int i = 0; i < kWarm; ++i) f();
+        gpu::stream_sync(stream);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kReps; ++i) f();
+        gpu::stream_sync(stream);
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kReps;
+    };
+    const double full_us = time_us([&] { full_proj(out, stream); });
+    const double short_us = time_us([&] { short_proj(out, stream); });
+    // Only auto-enable when the shortlist saves a meaningful absolute latency per draft step (>= 800 us) in addition
+    // to a relative reduction: on already-fast heads (e.g. GigaChat4 332 us on B70), saving 0.3 ms/step cannot offset
+    // even a small shortlist miss rate.
+    const bool on = env > 0 ? true : (short_us < full_us * 0.75 && (full_us - short_us) >= 800.0);
+    active_ = on;
+    std::fprintf(stderr, "%s: draft shortlist (%lld/%lld tokens, %lld+%lld, %.1f MiB): %.0f us vs %.0f us full: %s\n",
+                 who, (long long) cap_, (long long) n_vocab_, (long long) base_cap_, (long long) dyn_cap_,
+                 (double) bytes_ / 1048576.0, short_us, full_us, on ? "on" : "off");
+    return on;
+}
+
+void DraftShortlist::sync_range(int64_t slot0, int64_t len, const void* head_rows, void* stream) {
+    if (len <= 0 || head_rows == nullptr) return;
+    if (stream != nullptr) {
+        (void) gpu::copy_async(d_ids_ + slot0, h_ids_ + slot0, (size_t) len * sizeof(int32_t), stream);
+    } else {
+        (void) gpu::copy(d_ids_ + slot0, h_ids_ + slot0, (size_t) len * sizeof(int32_t));
+    }
+    k::gather_rows(static_cast<const uint8_t*>(head_rows), (int64_t) row_bytes_, d_ids_ + slot0, len,
+                   rows_ + (size_t) slot0 * row_bytes_, stream);
+}
+
+void DraftShortlist::seed_tokens(const int32_t* tokens, int64_t n, const void* head_rows, void* stream) {
+    if (!active() || tokens == nullptr || n <= 0 || head_rows == nullptr) return;
+    // Collect up to dyn_cap_ distinct tokens outside the static base range, favoring recency (scan from tail).
+    std::vector<int32_t> fresh;
+    fresh.reserve((size_t) std::min<int64_t>(n, dyn_cap_));
+    std::vector<uint8_t> seen((size_t) n_vocab_, 0);
+    for (int64_t i = n - 1; i >= 0 && (int64_t) fresh.size() < dyn_cap_; --i) {
+        const int32_t tok = tokens[i];
+        if (tok < 0 || tok >= n_vocab_ || slot_of_[(size_t) tok] >= 0 || seen[(size_t) tok] != 0) continue;
+        seen[(size_t) tok] = 1;
+        fresh.push_back(tok);
+    }
+    if (fresh.empty()) return;
+    std::reverse(fresh.begin(), fresh.end());
+
+    // Place fresh tokens starting at base_cap_, keeping remaining dynamic slots filled with initial base+i tokens
+    // or prior entries that do not collide.
+    int64_t changed = 0;
+    for (int32_t tok : fresh) {
+        if (slot_of_[(size_t) tok] >= 0) continue;
+        const int64_t slot = base_cap_ + dyn_cursor_;
+        const int32_t old = ids_[(size_t) slot];
+        if (old >= 0 && old < n_vocab_ && slot_of_[(size_t) old] == slot) slot_of_[(size_t) old] = -1;
+        ids_[(size_t) slot] = tok;
+        h_ids_[slot] = tok;
+        slot_of_[(size_t) tok] = (int32_t) slot;
+        dyn_cursor_ = (dyn_cursor_ + 1) % dyn_cap_;
+        ++changed;
+    }
+    if (changed == 0) return;
+    const int64_t start = (dyn_cursor_ - changed + dyn_cap_) % dyn_cap_;
+    const int64_t first_len = std::min(changed, dyn_cap_ - start);
+    sync_range(base_cap_ + start, first_len, head_rows, stream);
+    if (first_len < changed) sync_range(base_cap_, changed - first_len, head_rows, stream);
+}
+
+void DraftShortlist::observe_tokens(const int32_t* tokens, int64_t n, const void* head_rows, void* stream) {
+    if (!active() || tokens == nullptr || n <= 0 || head_rows == nullptr) return;
+    int64_t changed = 0;
+    for (int64_t i = 0; i < n && changed < dyn_cap_; ++i) {
+        const int32_t tok = tokens[i];
+        if (tok < 0 || tok >= n_vocab_ || slot_of_[(size_t) tok] >= 0) continue;
+        const int64_t slot = base_cap_ + dyn_cursor_;
+        const int32_t old = ids_[(size_t) slot];
+        if (old >= 0 && old < n_vocab_ && slot_of_[(size_t) old] == slot) slot_of_[(size_t) old] = -1;
+        ids_[(size_t) slot] = tok;
+        h_ids_[slot] = tok;
+        slot_of_[(size_t) tok] = (int32_t) slot;
+        dyn_cursor_ = (dyn_cursor_ + 1) % dyn_cap_;
+        ++changed;
+    }
+    if (changed == 0) return;
+    const int64_t start = (dyn_cursor_ - changed + dyn_cap_) % dyn_cap_;
+    const int64_t first_len = std::min(changed, dyn_cap_ - start);
+    sync_range(base_cap_ + start, first_len, head_rows, stream);
+    if (first_len < changed) sync_range(base_cap_, changed - first_len, head_rows, stream);
+}
+
 }  // namespace strata::core

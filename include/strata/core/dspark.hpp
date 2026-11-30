@@ -6,6 +6,7 @@
 // round-trips across draft steps.
 #pragma once
 
+#include "strata/core/draft_head.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <cstdint>
@@ -27,8 +28,10 @@ struct DsparkConfig {
     int block_rows = 8;
     int n_taps = 4;
     int vocab_unpadded = 0;
+    int noise_token_id = -1;
     float rope_theta = 10000.0f;
     float eps = 1e-6f;
+    float logit_softcap = 0.0f;
     int swa_win = 1024;
     std::vector<int> tap_visits;
     std::vector<uint8_t> is_swa;
@@ -55,6 +58,8 @@ public:
                         int max_slots, int max_ctx, int max_batch, void* stream, std::string& err);
 
     void bind_target(AnchorEmbedFn embed_anchor, UnembedFn unembed);
+    /// Binds an optional dynamic shortlist for fast draft unembed with exact full-head fallback on low confidence.
+    void bind_shortlist(DraftShortlist* shortlist, const void* full_head_rows, UnembedFn shortlist_unembed);
     void release();
 
     bool loaded() const noexcept { return loaded_; }
@@ -78,8 +83,11 @@ public:
     /// Earliest context position read by `draft_block(..., anchor_pos = end_pos)` on an SWA layer.
     int swa_keep_from(int end_pos) const noexcept;
 
-    /// Runs the Block-N transformer + (N-1)-step Markov chain on GPU, writing `block_rows - 1` draft token IDs.
-    int draft_block(int slot, int32_t anchor_tok, int anchor_pos, int32_t* out_drafts);
+    /// Runs the Block-N transformer + up to `max_drafts` (default `block_rows - 1`) Markov chain steps on GPU.
+    /// When `min_prob > 0` or `min_cum_prob > 0`, stops early before emitting a draft whose step probability or
+    /// cumulative probability drops below threshold, saving both unembed calls and verify-window rows.
+    int draft_block(int slot, int32_t anchor_tok, int anchor_pos, int32_t* out_drafts, int max_drafts = -1,
+                    float min_prob = 0.0f, float min_cum_prob = 0.0f);
 
     void reset_slot(int slot);
     void rollback_slot(int slot, int step_idx);
@@ -111,6 +119,9 @@ private:
     prefill::Gemm gemm_;
     AnchorEmbedFn embed_anchor_;
     UnembedFn unembed_;
+    DraftShortlist* shortlist_ = nullptr;
+    const void* shortlist_head_rows_ = nullptr;
+    UnembedFn shortlist_unembed_;
 
     int max_slots_ = 1, max_ctx_ = 0, max_batch_ = 0;
     uint64_t vram_bytes_ = 0;
@@ -139,7 +150,10 @@ private:
     float *mg_ = nullptr, *mu_ = nullptr, *mh_ = nullptr;
     float *state_ = nullptr, *joint_ = nullptr, *rproj_ = nullptr, *latent_ = nullptr;
     float *corr_ = nullptr, *comb_ = nullptr, *logits_ = nullptr, *part_v_ = nullptr;
-    int32_t *part_i_ = nullptr, *tok_chain_ = nullptr;
+    float* d_step_prob_ = nullptr;
+    int32_t *part_i_ = nullptr, *tok_chain_ = nullptr, *d_step_tok_ = nullptr;
+    int32_t* h_step_tok_ = nullptr;
+    float* h_step_prob_ = nullptr;
 };
 
 }  // namespace strata::core

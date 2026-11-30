@@ -123,6 +123,8 @@ struct SharedOptionFields {
     int lookup_chain_lo = 0, lookup_chain_hi = -1;   ///< generate 0..7; plain 0.. (hi < lo: no upper bound)
     int* lookup_chain_min = nullptr;
     int lookup_chain_min_lo = 1;         ///< generate 3; plain 1
+    int* ngram_chain = nullptr;          ///< --ngram-chain N: append up to N prompt/output n-gram tokens onto drafts
+    int ngram_chain_lo = 0, ngram_chain_hi = -1;
     int* pipeline_windows = nullptr;
     int pipeline_windows_hi = -1;        ///< generate 2; plain no upper bound
     bool wide_window = false;            ///< --wide-window auto|off|on (core::set_wide_window, window_rows.hpp)
@@ -405,6 +407,12 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     }
     if (a == "--lookup-chain-min" && f.lookup_chain_min) {
         *f.lookup_chain_min = std::max(f.lookup_chain_min_lo, (int) std::strtol(next(a.c_str()), nullptr, 10));
+        return 1;
+    }
+    if (a == "--ngram-chain" && f.ngram_chain) {
+        const int v = (int) std::strtol(next(a.c_str()), nullptr, 10);
+        *f.ngram_chain = f.ngram_chain_hi < f.ngram_chain_lo ? std::max(f.ngram_chain_lo, v)
+                                                             : std::clamp(v, f.ngram_chain_lo, f.ngram_chain_hi);
         return 1;
     }
     if (a == "--pipeline-windows" && f.pipeline_windows) {
