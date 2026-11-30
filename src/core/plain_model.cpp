@@ -308,9 +308,12 @@ bool yskn_name(const std::string& gguf, std::string& out, int& vorder) {
 // fixes it.  The load's upload and the VRAM estimate (auto_gpu_layers) ask the same question of the same device.
 int yskn_workers(int rows, int cols, int64_t lanes) {
     const int G = cols / strata::yskn::kGroup;
-    int want = 1;
-    if (const char* e = strata::env_get("YSKN_WORKERS"); e != nullptr && std::atoi(e) > 0) want = std::atoi(e);
-    else want = (int) std::max<int64_t>(1, (lanes + rows - 1) / rows);
+    int want = (int) std::max<int64_t>(1, (lanes + rows - 1) / rows);
+    if (const char* e = strata::env_get("YSKN_WORKERS"); e != nullptr) {
+        char* end = nullptr;
+        long v = std::strtol(e, &end, 10);
+        if (end != e && v > 0) want = (int) std::min<long>(v, G);
+    }
     return std::clamp(want, 1, G);
 }
 
@@ -4305,7 +4308,8 @@ bool PlainModel::load_embedding(std::string& err) {
     const GgufModel& m = *model_;
     size_t at = 0;
     const TensorInfo* t = m.find("token_embd.weight", &at);
-    if (t == nullptr && yskn_ != nullptr && (yskn_emb_ = yskn_->find_tensor("embed_tokens")) != nullptr) {
+    if (t == nullptr && yskn_ != nullptr) yskn_emb_ = yskn_->find_tensor("embed_tokens");
+    if (t == nullptr && yskn_emb_ != nullptr) {
         // YASAKANI's coded table (engine35.cpp's checks): rows of the vocabulary, the hidden size, row layout, an H512
         // input rotation; its residual tables (.res, .res2) of the same rotation add before it
         const strata::yskn::TensorDesc& d = *yskn_emb_;
