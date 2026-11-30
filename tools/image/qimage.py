@@ -149,6 +149,8 @@ REVISIONS = {                                       # the `sha` of https://huggi
     "ZhengPeng7/BiRefNet-matting": "eccde0a8cbdce7ac5fecfeb06340fe7b949e85d9",                     # 2026-11-07
     "ZhengPeng7/BiRefNet_HR": "a7a562f6fd16021180f2f4348f4de003a2d3d1e1",                          # 2026-11-07
     "ZhengPeng7/BiRefNet_dynamic": "280306042f57b7a33854319da62fd86aaa89ec4c",                     # 2026-11-07
+    "nvidia/Nemotron-Labs-Image-30B-A3B": "d7c2ba6a59a384080f0bdd5b1e846da03804cdd1",              # 2026-11-29
+    "AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF": "f0d9baa3ead2fcafce876c4f0204fc005ccc4ee7",     # 2026-11-29
 }
 
 # The models' terms (setup.py's MODEL_TERMS has the text models'): for each repository above, the license's name as
@@ -564,6 +566,30 @@ TERMS: dict[str, dict] = {
              "92a7089e0915fc32bc40067560b398f1e6a7a5958abd7d04eda393629a5acefb"),
         ],
     },
+    "nvidia/Nemotron-Labs-Image-30B-A3B": {
+        "license": "NVIDIA License (non-commercial research and evaluation only)",
+        "card": "other (nvidia-non-commercial)",
+        "texts": [
+            ("hf:nvidia/Nemotron-Labs-Image-30B-A3B",
+             "d7c2ba6a59a384080f0bdd5b1e846da03804cdd1", "LICENSE", 4111,
+             "b99df73a4e18b9c6f14011091dbc3e4c937806f583aa032bc777c7c46d796937"),
+            ("hf:nvidia/Nemotron-Labs-Image-30B-A3B",
+             "d7c2ba6a59a384080f0bdd5b1e846da03804cdd1", "NOTICE", 1333,
+             "45ce76fb12a837a7a83f7032e9bf99693696de160974687219188ed4fe0ffd6a"),
+        ],
+    },
+    "AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF": {
+        "license": "NVIDIA License (non-commercial research and evaluation only)",
+        "card": "other (nvidia-non-commercial)",
+        "texts": [
+            ("hf:nvidia/Nemotron-Labs-Image-30B-A3B",
+             "d7c2ba6a59a384080f0bdd5b1e846da03804cdd1", "LICENSE", 4111,
+             "b99df73a4e18b9c6f14011091dbc3e4c937806f583aa032bc777c7c46d796937"),
+            ("hf:nvidia/Nemotron-Labs-Image-30B-A3B",
+             "d7c2ba6a59a384080f0bdd5b1e846da03804cdd1", "NOTICE", 1333,
+             "45ce76fb12a837a7a83f7032e9bf99693696de160974687219188ed4fe0ffd6a"),
+        ],
+    },
 }
 _DIT = "unsloth/Qwen-Image-2.1-Turbo-GGUF"
 _BASE = "unsloth/Qwen-Image-2.1-GGUF"
@@ -601,6 +627,8 @@ _DW = "yzd-v/DWPose"
 _YX = "kadirnar/yolox_l-v0.1.1"   # Megvii's YOLOX-L release file (v0.1.1rc0's yolox_l.pth, the same bytes)
 _MC = "Comfy-Org/MOSS-Image"                    # darask0's color and depth adapter, repackaged
 _M4 = "akhaliq/MOSS-Image-SFT-4-steps"           # MOSS-Image's Euler-native 4-step LoRA
+_NLI = "nvidia/Nemotron-Labs-Image-30B-A3B"      # Nemotron-Labs-Image-30B-A3B L24SQ tokenizer
+_NLI_G = "AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF"   # Nemotron-Labs-Image-30B-A3B GGUF quantizations
 # name -> (repo, path in the repo, bytes, sha256): the Hub's LFS pointers at the pinned revisions
 FILES = {
     # the DiTs, "<dit>-<QUANTS>"
@@ -831,6 +859,25 @@ FILES = {
        for k, v in MOSS_CONTROL_LORAS.items()},
     "moss-control": (_MC, "loras/moss_image_color_depth_control.safetensors", 313_063_368,
                      "e5c0c3efd05e4269207a39de6005798f14c90c6687c89c54eaffe4b76c43a763"),
+    # Nemotron-Labs-Image-30B-A3B: autoregressive hybrid backbone (GGUF) and L24SQ visual decoder (safetensors)
+    "nemotron-labs-image-Q4_0": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-Q4_0.gguf", 18_840_902_560,
+                                 "c968ba0763fb81862defe3f585a0a8144b2849825595dc2e38c01870501523b3"),
+    "nemotron-labs-image-Q5_0": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-Q5_0.gguf", 22_809_057_184,
+                                 "972c8eb6b51e48a475204ea0dc2005d61189a0ba0bab749649bdbcf4afb5c38e"),
+    "nemotron-labs-image-Q4_K_M": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-Q4_K_M.gguf", 25_444_974_496,
+                                   "3ff36f96b39c103cccf3a71fb1fb43bc90f546ef1ed6c2b72078f14c91891413"),
+    "nemotron-labs-image-Q8_0": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-Q8_0.gguf", 34_713_521_056,
+                                 "25da6876d3d2c3980ae5e9be6df37b76e221ab7c4bb6495c383a034e526d5ff4"),
+    "nemotron-labs-image-BF16": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-BF16.gguf", 65_300_434_336,
+                                 "2ae1094f071cb0356dcab0269958b8ad225ef56fcdf7a418e687a3e2f480256d"),
+    "nemotron-labs-image-Q2_K": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-Q2_K.gguf", 18_772_777_888,
+                                 "5fb1ccf72af1ba1bdcf254ae0a1ecf963a20f82447632e296dc1b956c46a5114"),
+    "nemotron-labs-image-Q3_K_S": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-Q3_K_S.gguf", 18_798_496_672,
+                                   "ba3455cba86cc63bb7959835b7a3522ed5e82a64bcccac7499a7825eb00b6f67"),
+    "nemotron-labs-image-Q6_K": (_NLI_G, "Nemotron-Labs-Image-30B-A3B-Q6_K.gguf", 34_636_192_672,
+                                 "c1638cd3c766d283ed77e1cc0f73a5687edd4803800e7fc333eddde83732de44"),
+    "nemotron-labs-image-vae": (_NLI, "Nemotron-Labs-Image-Tokenizer/model.safetensors", 2_569_713_904,
+                                "1d94c3f77f601d7b2c8ccffe87a8851234fb12dd6f25d2070ababfaabedbbb95"),
 }
 # MOSS-Image's bf16 DiT shards, the only files whose blocks the engine quantizes to Q8_0 in RAM
 MOSS_DIT_SHARDS = tuple(k for k in FILES if k.startswith(("moss-sft-", "moss-base-")) and k[-1].isdigit())
@@ -845,6 +892,11 @@ ANIMA_TEXT_QUANTS = ("Q8_0", "F16")   # Anima's Qwen3-0.6B-Base: F16 by default,
 HUNYUANIMAGE3_QUANTS = ("w4a8", "int8")
 HUNYUANIMAGE3_DEFAULT_QUANT = "w4a8"
 HUNYUANIMAGE3_DIR = "hunyuan-image-3"
+NEMOTRON_LABS_IMAGE_QUANTS = ("Q4_0", "Q5_0", "Q4_K_M", "Q8_0")
+NEMOTRON_LABS_IMAGE_EXTRA_QUANTS = ("Q2_K", "Q3_K_S", "Q6_K", "BF16")
+NEMOTRON_LABS_IMAGE_DEFAULT_QUANT = "Q4_K_M"
+NEMOTRON_LABS_IMAGE_DIR = "nemotron-labs-image"
+NEMOTRON_LABS_IMAGE_TEMP = 0.9
 HUNYUANIMAGE3_GUIDANCE = 2.5                       # the distilled model's guidance token (its generation_config)
 HUNYUANIMAGE3_MAX_REFS = 3                         # its edits' reference images at most (serve/images.py)
 HUNYUANIMAGE3_VISION_GB = 0.9                      # what the engine reads of the vision shard (vision_model.*)
@@ -895,7 +947,9 @@ IMAGE_MODELS = {"qwen-image-turbo": ("qwen-image-2.1-turbo", "turbo", "stock"),
                 "anima-base": ("anima-base", "anima-base", "anima-stock"),
                 "anima-aesthetic": ("anima-aesthetic", "anima-aesthetic", "anima-stock"),
                 "anima-turbo": ("anima-turbo", "anima-turbo", "anima-stock"),
-                "anima-2.9b": ("anima-2.9b", "anima-2.9b", "anima-stock")}
+                "anima-2.9b": ("anima-2.9b", "anima-2.9b", "anima-stock"),
+                # Nemotron-Labs-Image-30B-A3B: autoregressive hybrid backbone, no separate text encoder
+                "nemotron-labs-image-30b": ("nemotron-labs-image-30b", "nemotron-labs-image", "")}
 # Training uses the full-step model, not its distilled derivative.  The text encoder's variant is kept.
 TRAINING_BASE = {"qwen-image-turbo": "qwen-image-base", "qwen-image-turbo-uncensored": "qwen-image-base-uncensored",
                  "mage-flow-turbo": "mage-flow", "mage-flow-turbo-uncensored": "mage-flow-uncensored",
@@ -942,7 +996,9 @@ ABOUT = {"qwen-image-turbo": "Everyday images and edits (recommended), 8 steps",
                        "model to train LoRAs on",
          "anima-aesthetic": "Anima tuned to a consistent, polished default style, 30 steps with guidance",
          "anima-turbo": "Anima distilled for speed, 10 steps without guidance",
-         "anima-2.9b": "Anima expanded to 40 blocks (2.9B, a preview), 30 steps with guidance"}
+         "anima-2.9b": "Anima expanded to 40 blocks (2.9B, a preview), 30 steps with guidance",
+         "nemotron-labs-image-30b": "NVIDIA's 30B-A3B autoregressive Mamba-2/MoE image model with L24SQ decoder; "
+                                    "English prompts only, text-to-image only (non-commercial research license)"}
 # the DiT -> its name, its steps (Turbo's are its own 8 sigmas; the base model's, the default of its pipeline,
 # diffusers' QwenImage21Pipeline, sampled without guidance as Qwen meant it), its Hugging Face model
 DITS = {"turbo": ("Qwen-Image-2.1-Turbo", 8, "Qwen/Qwen-Image-2.1-Turbo"),
@@ -966,7 +1022,8 @@ DITS = {"turbo": ("Qwen-Image-2.1-Turbo", 8, "Qwen/Qwen-Image-2.1-Turbo"),
         "anima-base": ("Anima", 30, "circlestone-labs/Anima"),
         "anima-aesthetic": ("Anima-Aesthetic", 30, "circlestone-labs/Anima"),
         "anima-turbo": ("Anima-Turbo", 10, "circlestone-labs/Anima"),
-        "anima-2.9b": ("Anima-2.9B", 30, "Gazingstars123/Anima-2.9B")}
+        "anima-2.9b": ("Anima-2.9B", 30, "Gazingstars123/Anima-2.9B"),
+        "nemotron-labs-image": ("Nemotron-Labs-Image-30B-A3B", 64, _NLI)}
 MF_CFG = {"mf-turbo": 1.0, "mf-rl": 5.0, "mf-base": 5.0, "mf-trail": 5.0}   # Mage-Flow's guidance scale by DiT
 # each Mage-Flow DiT's edit model and its steps (its README: Edit-Turbo 4, Edit (RL) and Edit-Base 30)
 MF_EDIT = {"mf-turbo": ("mf-edit-turbo", 4), "mf-rl": ("mf-edit-rl", 30), "mf-base": ("mf-edit-base", 30)}
@@ -1086,6 +1143,7 @@ FAMILY_CAPABILITIES: dict[str, dict[str, object]] = {
                                      "segmentation": "segmentation"},
                    "chat_text_states": True, "control_ref_resize": True},
     "anima": {"pipeline": "dual_tokenizer"},
+    "nemotron-labs-image": {"pipeline": "autoregressive_vis", "standalone_text": True, "edits": False},
 }
 
 
@@ -1125,6 +1183,10 @@ def is_hunyuanimage3(dit: str) -> bool:
     return dit.startswith("hunyuanimage3")
 
 
+def is_nemotron_labs_image(dit: str) -> bool:
+    return dit.startswith("nemotron-labs-image")
+
+
 @dataclass(frozen=True)
 class DitQuantProfile:
     """Declarative quantization ladder and RAM-fit policy for a DiT family or entry.
@@ -1154,6 +1216,13 @@ DIT_QUANT_PROFILES: dict[str, DitQuantProfile] = {
         standalone_text=True,
         unknown_quant_lowest=True,
         file_gb_overrides=(("hunyuanimage3-vision", HUNYUANIMAGE3_VISION_GB),),
+    ),
+    "nemotron-labs-image": DitQuantProfile(
+        fit_quants=NEMOTRON_LABS_IMAGE_QUANTS,
+        default_quant=NEMOTRON_LABS_IMAGE_DEFAULT_QUANT,
+        extra_quants=NEMOTRON_LABS_IMAGE_EXTRA_QUANTS,
+        standalone_text=True,
+        unknown_quant_lowest=True,
     ),
 }
 
@@ -1351,6 +1420,10 @@ def license_note(dit: str) -> str:
                 "European Union, the United Kingdom or South Korea: "
                 "https://github.com/Tencent-Hunyuan/HunyuanImage-3.0/blob/main/LICENSE - read it and its Acceptable "
                 "Use Policy before you use the images")
+    if is_nemotron_labs_image(dit):
+        return (f"{name} is under the NVIDIA License (non-commercial research and evaluation only; weights are not "
+                f"bundled): https://huggingface.co/{repo}/blob/{REVISIONS[repo]}/LICENSE - read LICENSE and NOTICE "
+                "(the full text: the web app's About > Model terms) before using it")
     if is_anima(dit):
         return (f"{name} is under the CircleStone Labs Non-Commercial License and NVIDIA's Open Model License (it is "
                 f"built on Cosmos-Predict2; not free software): https://huggingface.co/{repo} - read them (the full "
@@ -1388,6 +1461,8 @@ def file_names(quant: str, text_encoder: str = DEFAULT_TEXT_ENCODER, text_quant:
     if is_hunyuanimage3(dit):
         return (f"hunyuanimage3-{quant}", "hunyuanimage3-vae", "hunyuanimage3-tokenizer",
                 "hunyuanimage3-system-prompt", "hunyuanimage3-vision")
+    if is_nemotron_labs_image(dit):
+        return (f"nemotron-labs-image-{quant}", "nemotron-labs-image-vae")
     if dit in MOSS_FEW_STEP:   # the shards, VAE, speed and edit adapters
         sh = moss_shards(dit)
         return (f"{sh}-1", f"{sh}-2", f"{sh}-3", f"{sh}-config", "moss-vae", "moss-4-step-lora", "moss-edit-lora",
@@ -1518,6 +1593,8 @@ def local_path(models_dir: Path, name: str) -> Path:
         return Path(models_dir) / AUX_DIR / LOCAL_NAMES.get(name, Path(FILES[name][1]).name)
     if name.startswith("hunyuanimage3-"):
         folder = HUNYUANIMAGE3_DIR
+    elif name.startswith("nemotron-labs-image-"):
+        folder = NEMOTRON_LABS_IMAGE_DIR
     elif name.startswith(("moss-sft-", "moss-base-")):   # a DiT's transformer folder, its own
         return Path(models_dir) / MOSS_DIR / name.split("-")[1] / Path(FILES[name][1]).name
     elif name.startswith(("moss-", "llm-moss-")):
@@ -1654,6 +1731,13 @@ def image_config(quant: str, exe: Path, models_dir: Path, *, model: str = DEFAUL
                 "ratio_head": str(ratio_head_path(models_dir)),
                 "guidance": HUNYUANIMAGE3_GUIDANCE, "schedule": "hunyuanimage3",
                 "transparency": False, "resolutions": hunyuanimage3_resolutions(),
+                "gpu_policy": policy, "uma": bool(uma), "ssd_offload": bool(ssd_offload)}
+    if is_nemotron_labs_image(dit):
+        return {"model_name": name, "family": "nemotron-labs-image", "exe": str(exe), "quant": quant,
+                "diffusion_model": str(local_path(models_dir, f"nemotron-labs-image-{quant}")),
+                "vae": str(local_path(models_dir, "nemotron-labs-image-vae")),
+                "steps": DITS[dit][1], "schedule": "nemotron-labs-image",
+                "temperature": NEMOTRON_LABS_IMAGE_TEMP, "transparency": False, "english_only": True,
                 "gpu_policy": policy, "uma": bool(uma), "ssd_offload": bool(ssd_offload)}
     loras = {"lora_dir": str(Path(models_dir) / "loras")}   # the folder the models that take adapters read
     if is_anima(dit):

@@ -117,6 +117,18 @@ INKLING2_PATTERN = (
     r"|\s+"
 )
 
+# `tekken` / `pixtral` (Nemotron-Labs-Image-30B-A3B): Tekken single-digit `\p{N}` split with `model.ignore_merges` set.
+# AtomicChat GGUFs tag `tokenizer.ggml.pre = "pixtral"` while HF `tokenizer.json` uses this exact Tekken regex.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
 # `ernie5` (ERNIE 5.5 Flash Preview): not one regex but the chain of Hugging Face pre-tokenizers its `tokenizer.json`
 # carries, each applied to every piece the one before it left (`Sequence`): `Digits` (runs of numeric characters apart
 # from the rest: Rust's `char::is_numeric`, the categories Nd, Nl and No, so "１1" and "١1" stay one run), five `Split`s
@@ -207,6 +219,8 @@ PRE_TYPES = {
     "gigachat4": (INKLING2_PATTERN, False,
                   "ai-sage/GigaChat4-37B-A4B-bf16 tokenizer.json (c1b16435), llama.cpp PR #32767"),
     "ernie5": (ERNIE5_SEQUENCE, False, "baidu/ERNIE-5.5-Flash-Preview's tokenizer.json (ace1100d), 2026-11-24"),
+    "tekken": (TEKKEN_PATTERN, True, "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"),
+    "pixtral": (TEKKEN_PATTERN, True, "Nemotron-Labs-Image-30B-A3B / Tekken GGUF (tokenizer.ggml.pre=pixtral)"),
 }
 
 # The strings a file's pre-tokenizer regex is compared against another shape's on: enough of the classes
@@ -260,29 +274,53 @@ class Tokenizer:
         # token and mine emitted four, and the three disagreements were exactly the type-4 cases while every
         # type-3 case agreed.  Treating both classes alike costs 3 strings in 1229 and silently changes a chat
         # prompt, because `<|im_end|>` decomposed into ordinary pieces is not the token the model expects.
+        self._vis_base: int | None = None
+        self._vis_count = 0
+        self._vis_always = False
+        vis0 = self.ids.get("<|vis_0|>")
+        if vis0 is not None and token_types and vis0 < len(token_types) and token_types[vis0] in (3, 4):
+            vis_ty = token_types[vis0]
+            c = 0
+            n_tok = len(tokens)
+            while vis0 + c < n_tok and token_types[vis0 + c] == vis_ty and tokens[vis0 + c] == f"<|vis_{c}|>":
+                c += 1
+            if c > 0:
+                self._vis_base = vis0
+                self._vis_count = c
+                self._vis_always = vis_ty == 4
+
         self.special_tokens: dict[str, int] = {}
+        vis_lo = self._vis_base if self._vis_base is not None else -1
+        vis_hi = vis_lo + self._vis_count if vis_lo >= 0 else -1
         if token_types:
             for i, ty in enumerate(token_types):
                 if ty in (3, 4):
+                    if vis_lo <= i < vis_hi:
+                        continue
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
+        vis_extra = [r"<\|vis_\d+\|>"] if self._vis_count > 0 else []
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
-        self._always_re = self._alt(always)
-        self._special_re = self._alt(list(self.special_tokens))
+        self._always_re = self._alt(always, vis_extra if self._vis_always else ())
+        self._special_re = self._alt(list(self.special_tokens), vis_extra)
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        if self._vis_count > 0:
+            self.max_special_len = max(self.max_special_len, len(f"<|vis_{self._vis_count - 1}|>"))
 
     @staticmethod
-    def _alt(literals: list[str]):
-        if not literals:
+    def _alt(literals: list[str], extra=()):
+        parts = [regex.escape(s) for s in sorted(literals, key=len, reverse=True)]
+        parts.extend(extra)
+        if not parts:
             return None
-        return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
+        return regex.compile("|".join(parts))
 
     # -------------------------------------------------------------- constructors
     @classmethod
@@ -549,7 +587,18 @@ class Tokenizer:
                 continue
             if start > pos:
                 out.extend(self._encode_plain(text[pos:start]))
-            out.append(self.special_tokens[m.group(0)])
+            tok_text = m.group(0)
+            tid = self.special_tokens.get(tok_text)
+            if tid is None and self._vis_base is not None and tok_text.startswith("<|vis_") and tok_text.endswith("|>"):
+                idx_s = tok_text[6:-2]
+                if idx_s == "0" or (idx_s and not idx_s.startswith("0")):
+                    idx = int(idx_s)
+                    if 0 <= idx < self._vis_count:
+                        tid = self._vis_base + idx
+            if tid is None:
+                out.extend(self._encode_plain(tok_text))
+            else:
+                out.append(tid)
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))

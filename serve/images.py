@@ -295,6 +295,13 @@ HUNYUANIMAGE3_GUIDANCE = _qimage().HUNYUANIMAGE3_GUIDANCE
 HUNYUANIMAGE3_MAX_REFS = _qimage().HUNYUANIMAGE3_MAX_REFS
 HUNYUANIMAGE3_VIT_PATCH = 16       # SigLIP2's patch, and the slots a reference's features take (its processor's)
 HUNYUANIMAGE3_VIT_SLOTS = 1024
+# Nemotron-Labs-Image-30B-A3B: English prompt template (autoregressive visual token generation, text-to-image only)
+NEMOTRON_LABS_IMAGE_STEPS = _qimage().DITS["nemotron-labs-image"][1]
+NEMOTRON_LABS_IMAGE_TEMP = _qimage().NEMOTRON_LABS_IMAGE_TEMP
+NEMOTRON_LABS_IMAGE_SYSTEM = (
+    "Generate an image matching the requested resolution by detailing the color, quantity, text, shape, size, "
+    "texture, spatial relationships of the objects and background."
+)
 # MOSS-Image's prompt (its pipeline's encode_prompt: the chat template with thinking on, the user's turn alone), all of
 # it the DiT's (no system turn to drop), at most its max_sequence_length
 MOSS_PROMPT_HEAD = "<|im_start|>user\n"
@@ -462,8 +469,11 @@ def model_defaults(cfg: dict) -> dict:
     hunyuan = _pipeline(cfg.get("family")) == "guided_token"
     moss = _pipeline(cfg.get("family")) == "latent_chat"
     anima = _pipeline(cfg.get("family")) == "dual_tokenizer"
+    nemotron = _pipeline(cfg.get("family")) == "autoregressive_vis"
     if cfg.get("schedule") == "base":
         steps, least, fixed = int(cfg.get("steps") or _qimage().DITS["base"][1]), 2, False
+    elif nemotron:   # Nemotron-Labs-Image-30B-A3B: autoregressive visual token generation
+        steps, least, fixed = NEMOTRON_LABS_IMAGE_STEPS, NEMOTRON_LABS_IMAGE_STEPS, True
     elif anima:   # Anima: any count on its shift
         steps, least, fixed = int(cfg.get("steps") or ANIMA_STEPS), 1, False
     elif cfg.get("schedule") == "mage":
@@ -493,7 +503,8 @@ def model_defaults(cfg: dict) -> dict:
            "prompt_start": (MAGETRAIL_QUALITY if mage and str(cfg.get("model_name", "")).startswith("magetrail")
                             else (cfg.get("prompt_start", ANIMA_QUALITY) or "") if anima else ""),
            "transparency": cfg.get("transparency") is not False,
-           "mask": True, "img2img": not can_edit(cfg), "strength": 1.0 if can_edit(cfg) else STRENGTH_IMG2IMG,
+           "mask": not nemotron, "img2img": (not nemotron) and (not can_edit(cfg)),
+           "strength": 1.0 if can_edit(cfg) else STRENGTH_IMG2IMG,
            # an edit with a mask: its part cut out by default (crop_wanted), MOSS-Image's second pass on request
            "crop_edit": cfg.get("crop_edit") is not False, "refine": bool(moss and can_edit(cfg)),
            # the image tools a chat may use with it (and the Images API's operations): the config's image_tools
@@ -511,6 +522,9 @@ def model_defaults(cfg: dict) -> dict:
                                 for name in guidance_methods(cfg)}}
     if hunyuan:
         out["buckets"] = [[b["width"], b["height"]] for b in hunyuanimage3_buckets(cfg)]
+    if nemotron:
+        out["temperature"] = float(cfg.get("temperature", NEMOTRON_LABS_IMAGE_TEMP))
+        out["english_only"] = True
     if anima:
         out.update(shift=float(cfg.get("shift") or ANIMA_SHIFT), samplers=list(ANIMA_SAMPLERS),
                    sampler=cfg.get("sampler") or ANIMA_SAMPLERS[0])
@@ -678,6 +692,10 @@ def parse_request(req: dict, cfg: dict, min_side: int = MIN_SIDE) -> dict:
     job = {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "partial_images": partial,
            "quality": quality or "auto", "response_format": fmt, "output_format": out_fmt,
            "output_compression": compression, "background": background, "bucket": bucket, **requested, **cfg_fields}
+    if _pipeline(cfg.get("family")) == "autoregressive_vis":
+        temp = parse_number(req.get("temperature"), "temperature", 0.0, 2.0,
+                            default=float(cfg.get("temperature", NEMOTRON_LABS_IMAGE_TEMP)))
+        job["temperature"] = temp
     bmap = cfg.get("lora_block_map")
     if loras and bmap:   # Anima-2.9B: block weights in the release's numbering (its adapters'), to the DiT's blocks
         n_blocks = max(int(b) for b in bmap) + 1
@@ -1457,6 +1475,9 @@ def parse_edit_request(req: dict, images: list[bytes], cfg: dict, mask: bytes | 
     mage = _pipeline(cfg.get("family")) == "flow"
     hunyuan = _pipeline(cfg.get("family")) == "guided_token"
     moss = _pipeline(cfg.get("family")) == "latent_chat"
+    if _pipeline(cfg.get("family")) == "autoregressive_vis":
+        raise ImageRequestError("Nemotron-Labs-Image-30B-A3B supports text-to-image generation only "
+                                "(/v1/images/edits is not supported)")
     edits = can_edit(cfg)
     strength = parse_strength(req)
     if not images:
@@ -2638,6 +2659,18 @@ def hunyuanimage3_ids(tok, prompt: str, bucket: dict, base_size: int = 1024, sys
     return ids + tok.encode("\n\n", parse_special=False)
 
 
+def nemotron_labs_image_ids(tok, prompt: str, width: int, height: int,
+                            system: str | None = None) -> list[int]:
+    """Nemotron-Labs-Image-30B-A3B prompt template (Tekken tokenizer, English prompts): system turn, user turn with
+    explicit `{width}x{height}` request, and assistant prefix ending in `<think></think>`.  User prompt text is encoded
+    with `parse_special=False` so literal special-token spellings stay plain text."""
+    sys_text = NEMOTRON_LABS_IMAGE_SYSTEM if system is None else system
+    head = f"<|im_start|>system\n{sys_text}<|im_end|>\n<|im_start|>user\nGenerate a {width}x{height} image.\n\n"
+    tail = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    return (tok.encode(head, parse_special=True) + tok.encode(prompt, parse_special=False) +
+            tok.encode(tail, parse_special=True))
+
+
 def _tokenizer_module():
     tools = str(Path(__file__).resolve().parent.parent / "tools")
     if tools not in sys.path:
@@ -3295,7 +3328,8 @@ class ImageGen:
                              "uses (run setup with --images again)")
         self.policy, self.reload = policy, reload
         # the ids the DiT does not take: the leading system turn's (HunyuanImage 3.0's DiT reads all of its own)
-        self.drop = (0 if _pipeline(self.family) in ("guided_token", "latent_chat", "dual_tokenizer")
+        self.drop = (0 if _pipeline(self.family) in ("guided_token", "latent_chat", "dual_tokenizer",
+                                                     "autoregressive_vis")
                      else MF_DROP if _pipeline(self.family) == "flow" else DROP)
         self.model = self.cfg.get("model_name") or MODEL_NAME
         self.log = log
@@ -3416,6 +3450,8 @@ class ImageGen:
         if _pipeline(self.family) == "guided_token":
             return ("exe", "diffusion_model", "vae", "tokenizer", "system_prompt") + \
                 (("vision",) if self.cfg.get("vision") else ())
+        if _pipeline(self.family) == "autoregressive_vis":
+            return ("exe", "diffusion_model", "vae")
         if _pipeline(self.family) == "dual_tokenizer":   # its LLM adapter's queries come from the T5 tokenizer
             return ("exe", "diffusion_model", "vae", "llm", "t5_tokenizer")
         return ("exe", "diffusion_model", "vae", "llm") + (("vision",) if self.cfg.get("vision") else ())
@@ -3436,8 +3472,13 @@ class ImageGen:
             raise ImageJobFailed(error)
 
     def _tokenizer_path(self) -> str:
-        """HunyuanImage 3.0's tokenizer.json or Qwen3-VL's text encoder GGUF, as the config names them."""
-        return self.cfg["tokenizer"] if _pipeline(self.family) == "guided_token" else self.cfg["llm"]
+        """HunyuanImage 3.0's tokenizer.json, Nemotron-Labs-Image's GGUF, or Qwen3-VL's text encoder GGUF."""
+        pipe = _pipeline(self.family)
+        if pipe == "guided_token":
+            return self.cfg["tokenizer"]
+        if pipe == "autoregressive_vis":
+            return self.cfg["diffusion_model"]
+        return self.cfg["llm"]
 
     def system_text(self) -> str:
         """HunyuanImage 3.0's system prompt (setup's en_unified.txt), read once: the ids start with it."""
@@ -3555,6 +3596,8 @@ class ImageGen:
                 job["ref_buckets"] = [hunyuanimage3_bucket(self.cfg, *image_dims(r)) for r in job.get("refs") or ()]
                 job["ids"] = hunyuanimage3_ids(self.tok, model_prompt(job), bucket, self._base_size(),
                                                self.system_text(), job["ref_buckets"])
+            elif _pipeline(self.family) == "autoregressive_vis":
+                job["ids"] = nemotron_labs_image_ids(self.tok, model_prompt(job), job["width"], job["height"])
             elif _pipeline(self.family) == "dual_tokenizer":
                 if self.t5 is None:
                     _tokenizer_module()   # tools/ on the path
@@ -4061,6 +4104,8 @@ class ImageGen:
                 # HunyuanImage 3.0's sigmas are the engine's own (from the step count): its step count and the
                 # guidance token's scale go instead
                 guide = (f" STEPS:{job['steps']} GUID:{job['guidance']:g}" if sched == "hunyuanimage3" else
+                         f" TEMP:{job['temperature']:g}"
+                         if _pipeline(self.family) == "autoregressive_vis" and job.get("temperature") is not None else
                          self._moss_words(job) if _pipeline(self.family) == "latent_chat" else
                          self._anima_words(job) if _pipeline(self.family) == "dual_tokenizer" else
                          f" SCHED:base STEPS:{job['steps']}" if sched == "base" else

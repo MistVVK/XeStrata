@@ -37,7 +37,7 @@ import quantscope as qs  # noqa: E402
 FINGERPRINTS = ROOT / "data" / "gguf_fingerprints.json"
 ARCH = "qwen4exp"                                       # Qwen3.8-Flash-Next's general.architecture
 # the architectures of XeStrata's other models, which the plain engine runs (setup.py's PLAIN_ARCHS)
-PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "gigachat4", "glm5next")
+PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "gigachat4", "glm5next", "nemotron_h_moe", "nemotron_h")
 OWN = "setup --gguf installs it from files on this PC once the engine has checked its types"
 
 # the files setup installs: (family, model, ModelScope repository, file name prefix) - for --fingerprints
