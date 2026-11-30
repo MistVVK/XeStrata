@@ -221,6 +221,7 @@
 #include "strata/image/qi_image_io.hpp"
 #include "strata/image/mf_pipeline.hpp"
 #include "strata/image/moss_pipeline.hpp"
+#include "strata/image/p_h3_image_pipeline.hpp"
 #include "strata/image/qi_pipeline.hpp"
 #include "strata/image/sam3.hpp"
 #include "strata/image/sam3_video.hpp"
@@ -1850,6 +1851,26 @@ int serve(si::ImagePipeline& p) {
                 for (size_t i = 0; i < got.size(); ++i) out += (i ? "," : "") + std::to_string(got[i]);
                 std::printf("FLORENCE florence_s=%.4f vision_s=%.4f encoder_s=%.4f decoder_s=%.4f steps=%d ids=%s\n",
                             seconds_since(t0), t.vision, t.encoder, t.decoder, t.steps, out.c_str());
+            } else if (op == "UPSAMPLE") {   // UPSAMPLE <max new> <ids> [REF:<path>]...
+                auto* ph3 = dynamic_cast<si::PH3ImagePipeline*>(&p);
+                if (ph3 == nullptr) throw std::invalid_argument("UPSAMPLE is only supported for P-H3-Image");
+                int max_new = 1024;
+                std::string ids_s;
+                ls >> max_new >> ids_s;
+                if (!ls || max_new < 1) throw std::invalid_argument("UPSAMPLE <max new> <ids> [REF:<path>]...");
+                std::vector<si::QiRef> urefs;
+                for (std::string word; ls >> word;) {
+                    if (word.rfind("REF:", 0) == 0) urefs.push_back(read_image(word.substr(4)));
+                    else throw std::invalid_argument("UPSAMPLE: unknown word " + word);
+                }
+                std::vector<int32_t> got;
+                std::string uerr;
+                double us = 0.0;
+                if (!ph3->upsample(parse_ids(ids_s), urefs, max_new, got, uerr, &us))
+                    throw std::runtime_error(uerr);
+                std::string out_s;
+                for (size_t i = 0; i < got.size(); ++i) out_s += (i ? "," : "") + std::to_string(got[i]);
+                std::printf("UPSAMPLED upsample_s=%.4f tokens=%zu ids=%s\n", us, got.size(), out_s.c_str());
             } else if (op == "POLYMASK") {   // POLYMASK <width> <height> <out> <x,y,...>...
                 int64_t w = 0, h = 0;
                 std::string out;
@@ -2238,7 +2259,8 @@ int main(int argc, char** argv) {
         WordRead words(r, cli_loras); // the options that are the IMG line's words read through it (one reading)
         uint64_t budget = 0;
         int repeat = 1;
-        std::string edit_dit;
+        std::string edit_dit, upsampler, upsampler_vision, upsample_ids;
+        int upsample_max = 1024;
         int dit_q8 = -1;   // Mage-Flow: by the budget
         bool serving = false, dit_keep = true, ratio = false;
         for (int i = 1; i < argc; ++i) {
@@ -2251,6 +2273,10 @@ int main(int argc, char** argv) {
             else if (a == "--vae") vae = val();
             else if (a == "--text") text = val();
             else if (a == "--vision") vision = val();
+            else if (a == "--upsampler") upsampler = val();
+            else if (a == "--upsampler-vision") upsampler_vision = val();
+            else if (a == "--upsample-ids") upsample_ids = val();
+            else if (a == "--upsample-max") upsample_max = std::stoi(val());
             else if (a == "--ratio-head") ratio_head = val();
             else if (a == "--ratio") ratio = true;
             else if (a == "--ref") ref_paths.push_back(val());
@@ -2278,6 +2304,27 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("unknown option " + a);
             }
         }
+        // Standalone Stage 1 prompt upsampler CLI mode (--upsampler FILE --upsample-ids ...)
+        if (!upsample_ids.empty() && dit.empty()) {
+            if (upsampler.empty()) throw std::invalid_argument("--upsample-ids requires --upsampler");
+            std::vector<si::QiRef> urefs;
+            std::string uerr;
+            for (const std::string& path : ref_paths) {
+                si::QiRef f;
+                f.rgba = si::load_rgba8(path, f.width, f.height, uerr);
+                if (f.rgba.empty()) throw std::runtime_error(uerr);
+                urefs.push_back(std::move(f));
+            }
+            std::vector<int32_t> got;
+            double us = 0.0;
+            if (!si::PH3ImageUpsampler::generate(upsampler, upsampler_vision, parse_ids(upsample_ids), urefs,
+                                                 upsample_max, got, uerr, "", 4096, &us))
+                throw std::runtime_error(uerr);
+            std::string out_s;
+            for (size_t i = 0; i < got.size(); ++i) out_s += (i ? "," : "") + std::to_string(got[i]);
+            std::printf("UPSAMPLED upsample_s=%.4f tokens=%zu ids=%s\n", us, got.size(), out_s.c_str());
+            return 0;
+        }
         // the model is in the DiT's file, not in its extension: both Mage-Flow and HunyuanImage 3.0 are
         // safetensors, and HunyuanImage 3.0's says so in its header (hunyuanimage3_is_dit_file reads the header
         // alone, no weights)
@@ -2285,7 +2332,8 @@ int main(int argc, char** argv) {
         const bool hunyuanimage3 = safetensors && si::hunyuanimage3_is_dit_file(dit);
         const bool moss = !hunyuanimage3 && si::moss_is_dit(dit);
         const bool anima = safetensors && !hunyuanimage3 && !moss && si::anima_is_dit(dit);
-        const bool mage = safetensors && !hunyuanimage3 && !moss && !anima;
+        const bool p_h3_image = safetensors && !hunyuanimage3 && !moss && !anima && si::is_p_h3_image_dit(dit);
+        const bool mage = safetensors && !hunyuanimage3 && !moss && !anima && !p_h3_image;
         const bool need_text = !hunyuanimage3;
         if (dit.empty() || vae.empty() || (need_text && text.empty()) ||
             (!serving && ((out.empty() && !ratio) || (ids.empty() && r.te_rows == 0)))) {
@@ -2331,6 +2379,10 @@ int main(int argc, char** argv) {
             if (!a->open(dit, vae, text, err, dit_q8)) throw std::runtime_error(err);
             a->set_lora_block_map(block_map);
             pipe = std::move(a);
+        } else if (p_h3_image) {
+            auto ph = std::make_unique<si::PH3ImagePipeline>();
+            if (!ph->open(dit, vae, text, err, upsampler, upsampler_vision)) throw std::runtime_error(err);
+            pipe = std::move(ph);
         } else if (mage) {
             auto m = std::make_unique<si::MfPipeline>();
             if (!m->open(dit, vae, text, err, dit_q8, edit_dit, vision, dit_keep)) throw std::runtime_error(err);

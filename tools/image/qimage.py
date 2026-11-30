@@ -1086,6 +1086,7 @@ FAMILY_CAPABILITIES: dict[str, dict[str, object]] = {
                                      "segmentation": "segmentation"},
                    "chat_text_states": True, "control_ref_resize": True},
     "anima": {"pipeline": "dual_tokenizer"},
+    "p-h3-image": {"pipeline": "p_h3_image", "max_refs": 8, "max_pixels": 2912 * 2912, "dedicated_upsampler": True},
 }
 
 
@@ -1154,6 +1155,12 @@ DIT_QUANT_PROFILES: dict[str, DitQuantProfile] = {
         standalone_text=True,
         unknown_quant_lowest=True,
         file_gb_overrides=(("hunyuanimage3-vision", HUNYUANIMAGE3_VISION_GB),),
+    ),
+    "p-h3-image": DitQuantProfile(
+        fit_quants=("w4a8", "int8"),
+        default_quant="w4a8",
+        extra_quants=("bf16",),
+        unknown_quant_lowest=True,
     ),
 }
 

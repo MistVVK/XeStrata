@@ -2470,13 +2470,56 @@ def png_rgba(rgba: bytes, width: int, height: int, made_w: int, made_h: int) -> 
     return out.getvalue()
 
 
+_PH3_EDIT_VERBATIM = re.compile(r"\s*(Edit <Picture \d+>|subject_definitions:)")
+
+
+def p_h3_image_upsample_prompt(tok, request: str, width: int, height: int, refs: int = 0) -> list[int]:
+    """Build Mode C Qwen3.5-9B upsampler token IDs (T2I aspect-ratio template or Edit <Picture N> template)."""
+    if refs > 0:
+        head = "<|im_start|>user\n" + "".join(
+            f"<Picture {i + 1}>: <|vision_start|><|image_pad|><|vision_end|>" for i in range(refs)
+        )
+        body = request.strip() if _PH3_EDIT_VERBATIM.match(request) else f"Edit <Picture 1>. {request}"
+    else:
+        g = math.gcd(max(1, width), max(1, height))
+        head = f"<|im_start|>user\nAspect ratio: {max(1, width) // g}:{max(1, height) // g}\nRequest: "
+        body = request
+    tail = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    text = head + body + tail
+    return tok.encode(text, parse_special=True, plain=[(len(head), len(head) + len(body))])
+
+
+def p_h3_image_strip_think(text: str) -> str:
+    """Strip `<think>...</think>` prefix from dedicated upsampler output."""
+    idx = text.find("</think>")
+    if idx >= 0:
+        return text[idx + 8:].strip()
+    t = text.strip()
+    return "" if t.startswith("<think>") else t
+
+
+def p_h3_image_validate_edit_upsample(text: str) -> bool:
+    """Validate Mode C Edit upsampler output before passing to P-H3-Image text encoder."""
+    t = text.strip()
+    return bool(t and ("subject_definitions:" in t or _PH3_EDIT_VERBATIM.match(t)))
+
+
 def prompt_ids(tok, prompt: str, refs: int = 0, family: str = "qwen-image") -> list[int]:
     """The prompt in the model's chat form, tokenized (Qwen3-VL's tokenizer): the user's text plain, so a special
     token spelled in it stays text; an edit's `refs` reference images before it, one pad each (stable-diffusion.cpp's
     prompt for Qwen-Image-2.1's edits, the pads widened by the engine).  Mage-Flow's in its own forms (MF_PROMPT_HEAD;
     an edit's MF_EDIT_HEAD, each reference "Image j: <pad>" before the instruction); MOSS-Image's in its pipeline's
     (the user's turn and the assistant's opened with <think>, MOSS_PROMPT_HEAD and MOSS_PROMPT_TAIL; Qwen3.5-9B's
-    tokenizer)."""
+    tokenizer); P-H3-Image's raw prompt without chat template (with `<Picture i>: <vision>` blocks for edits)."""
+    if _pipeline(family) == "p_h3_image":
+        if refs > 0:
+            head = "".join(f"<Picture {i + 1}>: <|vision_start|><|image_pad|><|vision_end|>" for i in range(refs))
+            body = prompt.strip() if _PH3_EDIT_VERBATIM.match(prompt) else f"Edit <Picture 1>. {prompt}"
+            text = head + body
+            ids = tok.encode(text, parse_special=True, plain=[(len(head), len(text))])
+        else:
+            ids = tok.encode(prompt, parse_special=False) if prompt else []
+        return ids or [151643]
     # ai-toolkit edit pictures each put "Picture N: <pad>" before the prompt
     if _pipeline(family) == "latent_chat":
         head = MOSS_PROMPT_HEAD + "".join(f"Picture {i + 1}: <|vision_start|><|image_pad|><|vision_end|>"
@@ -3018,6 +3061,10 @@ class ImageEngine:
             cmd += ["--text", str(self.cfg["llm"])]
         if self.cfg.get("vision"):
             cmd += ["--vision", str(self.cfg["vision"])]
+        if self.cfg.get("upsampler"):
+            cmd += ["--upsampler", str(self.cfg["upsampler"])]
+        if self.cfg.get("upsampler_vision"):
+            cmd += ["--upsampler-vision", str(self.cfg["upsampler_vision"])]
         if self.cfg.get("ratio_head"):   # HunyuanImage 3.0's own size choice
             cmd += ["--ratio-head", str(self.cfg["ratio_head"])]
         if self.cfg.get("dit_q8") is not None:   # Mage-Flow's DiT: 8 bits or FP16 as the config says, else by the VRAM
