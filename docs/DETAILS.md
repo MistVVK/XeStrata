@@ -1827,6 +1827,7 @@ A refusal while the engine starts (and the like) is a 503 on OpenAI's routes and
 A PDF goes in as its text page by page and, when the model reads pictures (a setup with vision), each page as a picture, in page order.
 A text file (`text/*`, JSON, XML, YAML, ...; UTF-8) goes in as its text.
 A file is read up to 32 MiB and a PDF up to 100 pages; another format, an encrypted or broken PDF, and a `file_id` (the Files API) are a 400.
+When vision is enabled, PDF pages are rendered at a long side derived from the active reader's effective limit (GPU `low` 1,216 px, `high` 2,432 px, `xhigh` 3,424 px; CPU `low` 640 px, `high` 1,216 px). If a PDF exceeds the per-request cap on newly encoded image tokens (at most 32,768 or the model context's share: up to 32 pages at GPU `low`, 8 at `high`, 4 at `xhigh`), it is refused with a 400 before rendering.
 On Linux a PDF is read with poppler's `pdftotext` and `pdftoppm`, on Windows with pypdf and pypdfium2, which the 7z carries. On Linux without poppler a PDF is a 400; `xestrata --setup` says how to install it.
 
 **Chat Completions**:
@@ -1839,7 +1840,7 @@ On Linux a PDF is read with poppler's `pdftotext` and `pdftoppm`, on Windows wit
 - The usage has `completion_tokens_details.reasoning_tokens`, and responses carry a `system_fingerprint` (made from the engine's version and the model).
 - The old `role: function` and an assistant's `function_call` are read as a tool's result and call. A request with the old `functions` and `function_call` is read as `tools` and `tool_choice` (one call at a time), and answered in the old shape (`function_call`, finish reason `function_call`); they cannot be used with `tools` or `tool_choice`. A null field, and `function_call: "none"` without `functions`, are read as nothing asked.
 - A `user` or `system` message's `name` is written before what it says, followed by a colon. An assistant's `refusal` is read as its text when it has no content.
-- An image with `image_url` `detail: "low"` is read with its longer side brought down to 512.
+- Image `detail` (`image_url.detail`, and Responses' `input_image.detail`) takes `low`, `high` or `xhigh` (`xhigh` is a XeStrata extension); `auto` and unknown values use the model's configured default tier. Per-request `detail` can only lower below the model's configured default tier; the legacy 512 px shrinking is removed.
 - `top_logprobs` is 0 to 20 and only with `logprobs: true`. `input_audio` and audio output (`audio` in `modalities`, or `audio`) are a 400 (the model reads and writes no audio).
 - `max_tokens` and `max_completion_tokens` are whole numbers (2.9 is a 400).
 
@@ -2125,21 +2126,32 @@ With `"vram_elastic": false` the server says so and starts the encoder with the 
 When the engine says it cannot give pieces back (`vram_elastic` 0, above), the first picture starts the encoder first and loads the model again, and from then on the encoder starts with the model.
 
 The GPU encoder's (XeStrata's own vision encoder) build, its precision, and the order in which the server falls back to the CPU are in [XE.md](XE.md#images).
-On the GPU encoder a picture becomes about 1,024 tokens of the context; on the CPU encoder about 300.
-The same picture sent again, as chat apps do on every turn, is encoded only once.
+The same picture sent again, as chat apps do on every turn, is encoded only once for the same reader and budget.
 
-**More image tokens:** `--vision-tokens N` at setup (`./setup.sh --setup --vision cpu --vision-tokens 768`) sets the most tokens a picture becomes.
-It is `"max_tokens"` in the `"vision"` section of `xestrata-<model>.json`, which you can also edit by hand.
-More tokens keep more detail (small text, charts, screenshots) and take longer to encode, on the CPU most of all.
-A setup run again keeps the value for the same encoder place (GPU or CPU).
+**Image detail (`--vision-detail`):** `--vision-detail` at setup (the install page's Image detail field) picks the model's default tier from `low`, `high` and `xhigh`.
+
+| Tier | GPU reader (max / min) | CPU reader (max / min) | PDF long side (GPU / CPU) |
+| --- | --- | --- | --- |
+| `low` | 1,024 / 1,024 | 300 / 0 | 1,216 px / 640 px |
+| `high` | 4,096 / 1,024 | 1,024 / 1,024 | 2,432 px / 1,216 px |
+| `xhigh` | 8,192 / 1,024 | 1,024 / 1,024 (capped at `high`) | 3,424 px / 1,216 px |
+
+- With `--vision-detail` omitted, setup picks `high` from 128K context for both GPU and CPU readers, and `low` below 128K.
+- Re-installing an existing model keeps its saved `detail` (or hand-edited `max_tokens` / `min_tokens`); without either, it uses the context default above.
+- If the chosen GPU tier needs significant VRAM for the card, setup warns and keeps your choice. At run time, the elastic room and `READER_NEEDS_MIB` are derived from `max_tokens`, spilling expert cache to RAM while the GPU reader runs and falling back to the CPU reader only if GPU memory is still short.
+- The API (`detail`) and the Web UI selector (hidden when the default is `low`, omitting `xhigh` on CPU) can lower detail per image below the model's default. Images attached in the Web UI keep their concrete tier and send it on every turn, so changing the selector later does not re-encode earlier images. Older saved chats without a stored tier use the model's current default and are re-read if the default changes and the server restarts.
+- Newly encoded images in a single request are capped at `min(32,768, 75% of context)` tokens (cached images are excluded); requests over the cap return 400.
+
+**Exact token cap (`--vision-tokens`):** `--vision-tokens N` at setup (`./setup.sh --setup --vision cpu --vision-tokens 768`) sets the most tokens a picture becomes directly (cannot be combined with `--vision-detail`, and clears `detail`).
+You can also edit `"max_tokens"` and `"min_tokens"` by hand in the `"vision"` section of `xestrata-<model>.json`.
+More tokens keep more detail (small text, charts, screenshots) and take longer to encode and prefill, on the CPU most of all.
+A setup run again keeps hand-edited values for the same encoder place (GPU or CPU).
 
 **A minimum of image tokens** (upstream #767): the encoder scales a small picture up to at least `"min_tokens"` tokens (mtmd's `image_min_tokens`).
-The default is 1,024 on the GPU encoder and no minimum on the CPU encoder.
+The default is 1,024 on the GPU encoder, and on the CPU encoder no minimum at `low` and 1,024 at `high`.
 With few tokens small text such as a receipt's is misread (an 800x400 receipt at 325 tokens gave a wrong number and total, at 1,024 the right ones; llama.cpp's mtmd recommends at least 1,024 for Qwen-VL models too).
-On the GPU 1,024 takes no more VRAM and at most 1.5 s a picture on the B70.
-To read small text accurately on the CPU too, write `"min_tokens": 1024` and `"max_tokens": 1024` by hand in the `"vision"` section of `xestrata-<model>.json`.
-Encoding then takes 8.9–9.9 s a picture (a Ryzen 7 5700X, 8 threads; 2.4–2.7 s at the default of about 300 tokens).
-A setup run again keeps the values.
+On the GPU, `low` (1,024) takes at most 1.5 s a picture on the B70.
+On the CPU, `high` (1,024 / 1,024) reads small text accurately too; encoding takes 8.9–9.9 s a picture (a Ryzen 7 5700X, 8 threads; 2.4–2.7 s at `low`, about 300 tokens).
 
 **A Q8_0 encoder** (upstream #625): `"mmproj"` in the `"vision"` section can point to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0` makes one).
 The file is smaller (590 MiB against 865 MiB for the BF16 one), but the encoder converts the weights when it loads them, to FP16 on the GPU and to BF16 on the CPU, so it takes the same memory and time as with the BF16 file.

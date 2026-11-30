@@ -1748,6 +1748,7 @@ server がネットワークから届くなら、API キーを設定してくだ
 PDF は、ページごとの文と、モデルが画像を読めるとき（vision を入れた設定）は各ページの画像を、ページの順に入れます。
 文のファイル（`text/*`、JSON、XML、YAML など。UTF-8）は、その文を入れます。
 1 つのファイルは 32 MiB まで、PDF は 100 ページまでで、ほかの形式、暗号化された PDF、壊れた PDF、`file_id`（Files API）は 400 です。
+画像を読む設定の PDF は、動いている読み手の実効上限から決まる長辺（GPU の `low` 1,216 px、`high` 2,432 px、`xhigh` 3,424 px。CPU の `low` 640 px、`high` 1,216 px）で描き、1 要求で新しく符号化する画像トークンの上限（最大 32,768、または文脈の割合。GPU の `low` で最大 32 ページ、`high` で 8 ページ、`xhigh` で 4 ページ）を超えるときは描画の前に 400 で断ります。
 PDF は、Linux では poppler の `pdftotext` と `pdftoppm` で、Windows では 7z に入っている pypdf と pypdfium2 で読みます。Linux で poppler がなければ PDF は 400 で、入れ方は `xestrata --setup` が示します。
 
 **Chat Completions**:
@@ -1760,7 +1761,7 @@ PDF は、Linux では poppler の `pdftotext` と `pdftoppm` で、Windows で�
 - usage には `completion_tokens_details.reasoning_tokens` が入り、応答には `system_fingerprint`（エンジンの版とモデルから作る値）が入ります。
 - 古い形の `role: function` と assistant の `function_call` は、道具の結果と呼び出しとして読みます。古い形の `functions` と `function_call` の要求は `tools` と `tool_choice` として読み（呼び出しは 1 つずつ）、答えも古い形（`function_call`、終わりの理由 `function_call`）で返します。`tools` や `tool_choice` と一緒には使えません。null の項目と、`functions` なしの `function_call: "none"` は、何も指定していないものとして読みます。
 - `user` と `system` の `name` は「名前: 」として発言の前に書きます。assistant の `refusal` は、本文がないときその発言の本文として読みます。
-- `image_url` の `detail: "low"` の画像は、長い辺を 512 に縮めて読みます。
+- 画像の `detail`（`image_url.detail`、Responses の `input_image.detail`）は `low`、`high`、`xhigh`（`xhigh` は XeStrata 独自の拡張）を受け、`auto` とほかの値は無指定（モデルの既定段）として扱います。実効の予算はモデルの既定段以下への引き下げだけが効き、従来の 512 px 縮小は廃止しました。
 - `top_logprobs` は 0〜20 で、`logprobs: true` のときだけです。`input_audio` と、音声の出力（`modalities` の `audio`、`audio`）は 400 です（モデルは音声を読み書きできません）。
 - `max_tokens` と `max_completion_tokens` は整数です（2.9 は 400）。
 
@@ -2035,21 +2036,32 @@ GPU のエンコーダーが VRAM を使うぶん、エキスパートのキャ�
 エンジンがかたまりを返せないと報告したとき（上の `vram_elastic` が 0）は、最初の画像でエンコーダーを先に起動してモデルを読み直し、それからはモデルと一緒に起動します。
 
 GPU のエンコーダー（XeStrata の視覚エンコーダー）のビルド、精度、GPU で動かないときに CPU へ切り替わる順は [XE.ja.md](XE.ja.md#画像) にあります。
-GPU のエンコーダーでは、画像 1 枚は文脈の 1,024 トークン前後になります。CPU のエンコーダーでは約 300 です。
-チャットのアプリが毎回送り直す同じ画像は、一度だけエンコードします。
+チャットのアプリが毎回送り直す同じ画像は、同じ読み手と予算なら一度だけエンコードします。
 
-**画像のトークンを増やす**: setup の `--vision-tokens N`（`./setup.sh --setup --vision cpu --vision-tokens 768`）で、画像 1 枚がなる最大のトークン数を決めます。
-`xestrata-<model>.json` の `"vision"` の `"max_tokens"` で、手で書き換えることもできます。
-トークンが多いほど細かいところ（小さな文字、グラフ、画面の写し）が残り、エンコードに時間がかかります（特に CPU）。
-setup をやり直しても、同じエンコーダーの場所（GPU か CPU）なら値を残します。
+**画像の精細さ（`--vision-detail`）**: setup の `--vision-detail`（導入画面の「画像の精細さ」）で、モデルの既定段を `low`、`high`、`xhigh` から選べます。
+
+| 段 | GPU 読み（max / min） | CPU 読み（max / min） | PDF 描画の長辺（GPU / CPU） |
+| --- | --- | --- | --- |
+| `low` | 1,024 / 1,024 | 300 / 0 | 1,216 px / 640 px |
+| `high` | 4,096 / 1,024 | 1,024 / 1,024 | 2,432 px / 1,216 px |
+| `xhigh` | 8,192 / 1,024 | 1,024 / 1,024（`high` で頭打ち） | 3,424 px / 1,216 px |
+
+- `--vision-detail` を省いたときの既定は、文脈が 128K 以上なら GPU・CPU どちらの読み手でも `high`、128K 未満なら `low` です。
+- すでに設定のあるモデルを入れ直すときは保存済みの `detail`（または手編集の `max_tokens` / `min_tokens`）を残し、どちらもなければ上の文脈に応じた既定を適用します。
+- GPU の読み手が選ぶ段の VRAM がカードに対して大きいときは警告だけを出して設定を残します。実行時は elastic の枠と `READER_NEEDS_MIB` を `max_tokens` から導き、エキスパートキャッシュを RAM へ逃がして VRAM を空け、それでも足りないときだけ CPU の読み手へ切り替えます。
+- API（`detail`）と Web UI のセレクタ（既定段が `low` のときは非表示、CPU 読みでは `xhigh` を出さない）では、モデルの既定段以下へ画像ごとに下げられます。Web UI で添付した画像はそのときの段を記憶して毎ターン送るため、あとからセレクタを変えても過去の画像は再エンコードしません。精細さの記録がない古い履歴の画像は現在の既定段で読まれるため、モデルの既定段を変えてサーバーを再起動すると読み直しになります。
+- 1 つの要求で新しく符号化する画像の合計は `min(32,768, 文脈の 75%)` トークンまでに制限し（キャッシュ済みの画像は数えません）、超えるときは 400 で断ります。
+
+**画像のトークンを数で決める**: setup の `--vision-tokens N`（`./setup.sh --setup --vision cpu --vision-tokens 768`）で、画像 1 枚がなる最大のトークン数を直接決められます（`--vision-detail` と同時には渡せず、渡すと `detail` を消します）。
+`xestrata-<model>.json` の `"vision"` の `"max_tokens"` と `"min_tokens"` で、手で書き換えることもできます。
+トークンが多いほど細かいところ（小さな文字、グラフ、画面の写し）が残り、エンコードと prefill に時間がかかります（特に CPU）。
+setup をやり直しても、同じエンコーダーの場所（GPU か CPU）なら手編集の値を残します。
 
 **画像のトークンの最小**（upstream #767）: エンコーダーは小さな画像を少なくとも `"min_tokens"` のトークンまで拡大します（mtmd の `image_min_tokens`）。
-既定は GPU のエンコーダーで 1,024、CPU のエンコーダーで最小なしです。
+既定は GPU のエンコーダーで 1,024、CPU のエンコーダーは `low` で最小なし、`high` で 1,024 です。
 少ないトークンでは、レシートのような小さな文字を読み違えます（800x400 のレシートが 325 トークンでは番号と合計を誤り、1,024 では正しく読めました。llama.cpp の mtmd も Qwen-VL 系に 1,024 以上を勧めます）。
-GPU では 1,024 にしても VRAM は増えず、B70 で 1 枚 1.5 秒以内です。
-CPU でも細かい文字を正確に読みたいときは、`xestrata-<model>.json` の `"vision"` に `"min_tokens": 1024` と `"max_tokens": 1024` を手で書きます。
-そのときエンコードは 1 枚 8.9〜9.9 秒かかります（Ryzen 7 5700X、8 スレッド。既定の約 300 トークンでは 2.4〜2.7 秒）。
-setup をやり直しても、この値は残ります。
+GPU では `low` の 1,024 でも B70 で 1 枚 1.5 秒以内です。
+CPU で `high`（1,024 / 1,024）にすると細かい文字を正確に読めますが、エンコードは 1 枚 8.9〜9.9 秒かかります（Ryzen 7 5700X、8 スレッド。`low` の約 300 トークンでは 2.4〜2.7 秒）。
 
 **Q8_0 のエンコーダー**（upstream #625）: `"vision"` の `"mmproj"` は、このモデルの別の mmproj のファイル、たとえば Q8_0 のものを指せます（`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0` で作れます）。
 ファイルは小さくなります（BF16 の 865 MiB に対して 590 MiB）が、エンコーダーは読み込むときに重みを GPU では FP16 に、CPU では BF16 にするので、メモリと速さは BF16 のファイルと変わりません。

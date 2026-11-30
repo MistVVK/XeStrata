@@ -596,6 +596,7 @@ function render(m) {
   pillLive = {lanes, idle};
   renderPillPop();
   chatVideoNote(live.video);
+  chatVisionDetail(eng.vision);
   modelButton(live);
   // issue #10: an engine that stopped in a request says why once (the server starts it again for the next one)
   const fail = m.engine_failure;
@@ -2049,7 +2050,7 @@ function apiMessages(partial, msgs = messages, live = busy && busy.msg) {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m) + (m.ctx ? `\n\n${m.ctx}` : "");
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
+        ...imgs.map((i) => ({type: "image_url", image_url: i.detail ? {url: i.url, detail: i.detail} : {url: i.url}}))] : text});
     } else if (m !== live) {                           // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     } else if (partial) {
@@ -2680,8 +2681,9 @@ function addFiles(files) {
     if (f.type.startsWith("image/")) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model was set up for text only.")); continue; }
       if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
+      const detail = currentVisionDetail();
       const r = new FileReader();
-      r.onload = () => { attachments.push({kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result}); renderAttachments(); };
+      r.onload = () => { attachments.push({kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result, detail}); renderAttachments(); };
       r.readAsDataURL(f);
       continue;
     }
@@ -2713,7 +2715,7 @@ function userText(m) {
 function attachChip(a, kind) {
   const c = document.createElement("span"), name = a.name || tr("chat.image", "image");
   c.className = "chip";
-  c.title = name;
+  c.title = a.detail ? `${name} (${visionDetailLabel(a.detail)})` : name;
   c.innerHTML = icon(kind, "st-icon st-icon--sm");
   const can = a.url || typeof a.text === "string";
   const n = document.createElement(can ? "button" : "span");
@@ -3585,6 +3587,59 @@ function fitChatImages() {
 }
 $("chat-images").onchange = () => { store.set("chat_images", $("chat-images").value); fitChatImages(); };
 window.addEventListener("resize", fitChatImages);   // its padding follows the width (app.css)
+// Image detail for newly attached pictures (from /metrics engine.vision.max_tokens):
+// shows the configured default tier and below (hidden when default is low; xhigh omitted on CPU).
+let visionDetailState = {tiers: ["low"], def: "low"};
+function visionDetailRange(v) {
+  if (!v || v.error || !health.images) return {tiers: [], def: "low"};
+  const isCpu = v.kind === "cpu" || /CPU/.test(v.encoder || "");
+  const mt = Number(v.max_tokens);
+  if (isCpu) {
+    return (mt === 0 || mt >= 1024) ? {tiers: ["low", "high"], def: "high"} : {tiers: ["low"], def: "low"};
+  }
+  if (mt === 0 || mt >= 8192) return {tiers: ["low", "high", "xhigh"], def: "xhigh"};
+  if (mt >= 4096) return {tiers: ["low", "high"], def: "high"};
+  return {tiers: ["low"], def: "low"};
+}
+function visionDetailLabel(tier) {
+  if (tier === "xhigh") return tr("chatDetail.xhigh", "Detail: xhigh");
+  if (tier === "high") return tr("chatDetail.high", "Detail: high");
+  return tr("chatDetail.low", "Detail: low");
+}
+function currentVisionDetail() {
+  const sel = $("chat-detail");
+  if (sel && !$("chat-detail-box").hidden && visionDetailState.tiers.includes(sel.value)) return sel.value;
+  return visionDetailState.def || "low";
+}
+function fitChatDetail() {
+  const sel = $("chat-detail"), o = sel && sel.options[sel.selectedIndex];
+  if (!o) return;
+  const cs = getComputedStyle(sel), g = (fitChatImages.c || (fitChatImages.c = document.createElement("canvas"))).getContext("2d");
+  g.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
+  sel.style.width = `${Math.ceil(g.measureText(o.text).width + pad + 24)}px`;
+}
+function chatVisionDetail(v) {
+  const sel = $("chat-detail"), box = $("chat-detail-box");
+  if (!sel || !box) return;
+  const info = visionDetailRange(v === undefined ? (lastMetrics && lastMetrics.engine && lastMetrics.engine.vision) : v);
+  visionDetailState = info;
+  const show = info.tiers.length > 1;
+  box.hidden = !show;
+  if (!show) { sel.replaceChildren(); sel.dataset.key = ""; return; }
+  const saved = store.get("chat_vision_detail", "");
+  const prev = sel.value || saved || info.def;
+  const want = info.tiers.includes(prev) ? prev : info.def;
+  const key = info.tiers.map((t) => `${t}:${visionDetailLabel(t)}`).join("|");
+  if (sel.dataset.key !== key) {
+    sel.replaceChildren(...info.tiers.map((t) => new Option(visionDetailLabel(t), t)));
+    sel.dataset.key = key;
+  }
+  sel.value = want;
+  fitChatDetail();
+}
+$("chat-detail").onchange = () => { store.set("chat_vision_detail", $("chat-detail").value); fitChatDetail(); };
+window.addEventListener("resize", fitChatDetail);
 // the chat's web search (the server's search_url): on or off, kept here; on sends web_search_options
 function chatSearch() {
   const sel = $("chat-search"), was = sel.value || store.get("chat_search", "on");
@@ -3630,6 +3685,7 @@ function gpuMoved(fig) {
 }
 function imgModels() {
   chatImages();
+  chatVisionDetail();
   chatSearch();
   gpuPicks();
   const ms = health.image_models || [], sel = $("img-model"), was = sel.value;

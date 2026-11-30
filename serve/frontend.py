@@ -243,6 +243,7 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+IMAGE_DETAILS = frozenset({"low", "high", "xhigh"})
 
 # Thinking levels.  Qwen3.8-Flash-Next's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto none, low, medium, high and
@@ -350,8 +351,11 @@ def _parts_of(content):
         elif part.get("type") in IMAGE_PARTS:
             item = {"type": "image", "source": _image_source(part)}
             url = part.get("image_url")
-            if (url.get("detail") if isinstance(url, dict) else part.get("detail")) == "low":
-                item["detail"] = "low"               # OpenAI's low detail: read at a smaller size (Service.prepare)
+            raw_detail = url.get("detail") if isinstance(url, dict) else part.get("detail")
+            if isinstance(raw_detail, str):
+                d = raw_detail.strip().lower()
+                if d in IMAGE_DETAILS:
+                    item["detail"] = d               # low / high / xhigh; auto and unknown values stay unspecified
             items.append(item)
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})

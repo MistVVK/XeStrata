@@ -10,7 +10,8 @@
 //                   [--gpu] [--gpu-pci ADDR] [--threads N] [--max-tokens N] [--min-tokens N]
 //
 // Resident: prints "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path>                    ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENCB <max> <min> <image path> <output path>       ->  same, with per-image budget (max <= startup --max-tokens)
 //   QUIT
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd], row i at
 // grid position (x = i % nx, y = i / nx): the format the engines' GENI reads.
@@ -30,6 +31,7 @@
 #include "strata/prefill/gemm.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -69,6 +71,19 @@ Size reader_size(int64_t width, int64_t height, int64_t align, int64_t min_token
     return {w, h};
 }
 
+// Near-square token grid whose area is at least `target` image tokens (exact whenever `target` has a factor within 4x
+// of sqrt(target), e.g. 1152 = 36*32, 4608 = 72*64, 9216 = 96*96).  Used for GPU warm-up so Vision::grow() reserves
+// enough work-buffer rows for the full rejection boundary (max_tokens + max_tokens / 8) before READY.
+Size warm_grid(int64_t target, int64_t align) {
+    const int64_t t = std::max<int64_t>(1, target);
+    const int64_t root = std::max<int64_t>(1, (int64_t) std::floor(std::sqrt((double) t)));
+    for (int64_t h = root; h >= std::max<int64_t>(1, root / 4); --h)
+        if (t % h == 0) return {(t / h) * align, h * align};
+    const int64_t h = std::max<int64_t>(1, (int64_t) std::ceil(std::sqrt((double) t)));
+    const int64_t w = (t + h - 1) / h;
+    return {w * align, h * align};
+}
+
 // The picture's planes [3][h][w] in -1 .. 1, the pixels mtmd's qwen3vl preprocessing makes of the same file: its
 // img_tool::resize with PAD_CEIL (the hparams' default, and qwen3vl does not change it) scales the picture to fit the
 // reader's size with its aspect kept - the sides to their ceilings, never past the target - and centres it on a canvas
@@ -99,6 +114,36 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     if (sp == std::string::npos || sp == 0) return false;
     img = rest.substr(0, sp);
     out = rest.substr(sp + 1);
+    return !img.empty() && !out.empty();
+}
+
+bool parse_nonneg_int64(const std::string& s, int64_t& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end != s.c_str() + s.size() || v < 0) return false;
+    out = (int64_t) v;
+    return true;
+}
+
+// "ENCB <max> <min> <image> <out>": per-image token budget (max > 0, 0 <= min <= max; downward-only from startup max).
+bool parse_encb(const std::string& line, int64_t& req_max, int64_t& req_min, std::string& img, std::string& out) {
+    if (line.rfind("ENCB ", 0) != 0) return false;
+    const std::string rest = line.substr(5);
+    const size_t sp1 = rest.find(' ');
+    if (sp1 == std::string::npos || sp1 == 0) return false;
+    const size_t sp2 = rest.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos || sp2 == sp1 + 1) return false;
+    if (!parse_nonneg_int64(rest.substr(0, sp1), req_max) ||
+        !parse_nonneg_int64(rest.substr(sp1 + 1, sp2 - sp1 - 1), req_min))
+        return false;
+    if (req_max <= 0 || req_min > req_max) return false;
+    const std::string paths = rest.substr(sp2 + 1);
+    const size_t sp3 = paths.rfind(' ');
+    if (sp3 == std::string::npos || sp3 == 0) return false;
+    img = paths.substr(0, sp3);
+    out = paths.substr(sp3 + 1);
     return !img.empty() && !out.empty();
 }
 
@@ -189,27 +234,25 @@ int main(int argc, char** argv) {
                      vision.cpu_i8() ? strata::kernels::cpu::i8_gemm_isa_name(strata::kernels::cpu::i8_gemm_isa())
                                      : strata::kernels::cpu::bf16_gemm_isa_name(strata::kernels::cpu::bf16_gemm_isa()));
     const int64_t align = vision.patch() * vision.merge();
-    // Warm up at the largest picture (well above any cap; the reader's size rule brings it to --max-tokens) before
-    // READY: the encoder's work buffers are allocated now, not at the first real picture, and the server starts this
-    // process before the engine so that the engine sizes its expert cache from what is really left.  The CPU's
-    // buffers are the host's, so it only counts the tokens such a picture becomes (an encode there takes seconds).
+    // Warm up at the rejection boundary (max_tokens + max_tokens / 8 rows; 2048x2048 when max_tokens == 0) before
+    // READY: the encoder's GPU work buffers are sized up front so no accepted picture triggers a reallocation after the
+    // text engine has claimed VRAM.  The CPU's buffers are host memory, so it only verifies the size rule.
+    const Size check_sz = reader_size(2048, 2048, align, min_tokens, max_tokens);
+    const int64_t check_tokens = (check_sz.w / align) * (check_sz.h / align);
     int64_t warm_tokens = 0, n_embd = 0;
     if (!gpu) {
-        const Size sz = reader_size(2048, 2048, align, min_tokens, max_tokens);
-        warm_tokens = (sz.w / align) * (sz.h / align);
+        warm_tokens = check_tokens;
         n_embd = vision.dim();
-        if (max_tokens > 0 && warm_tokens > max_tokens + max_tokens / 8)
+        if (max_tokens > 0 && check_tokens > max_tokens + max_tokens / 8)
             std::fprintf(stderr, "xestrata-vision: WARNING a 2048 x 2048 picture becomes %lld image tokens, over the "
                                  "limit of %lld (--max-tokens): pictures over it are refused\n",
-                         (long long) warm_tokens, (long long) max_tokens);
+                         (long long) check_tokens, (long long) max_tokens);
     } else {
         const auto warm_t0 = std::chrono::steady_clock::now();
-        const int64_t side = 2048;
-        std::vector<uint8_t> gray((size_t) (side * side * 4), 128);
-        const Size sz = reader_size(side, side, align, min_tokens, max_tokens);
+        const Size warm_sz = max_tokens > 0 ? warm_grid(max_tokens + max_tokens / 8, align) : check_sz;
         try {
-            const auto rgb = picture_planes(gray, side, side, sz);
-            const strata::core::VisionOut out = vision.encode(rgb.data(), sz.w, sz.h);
+            const std::vector<float> rgb((size_t) (3 * warm_sz.w * warm_sz.h), 0.f);
+            const strata::core::VisionOut out = vision.encode(rgb.data(), warm_sz.w, warm_sz.h);
             warm_tokens = out.rows;
             n_embd = out.dim;
         } catch (const std::exception& e) {
@@ -221,10 +264,10 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
         // I7 (#3690): a picture that became 93,700 image tokens under --max-tokens 1024: the evidence line the
         // report asks for
-        if (max_tokens > 0 && warm_tokens > max_tokens + max_tokens / 8)
-            std::fprintf(stderr, "xestrata-vision: WARNING the warm-up picture became %lld image tokens, over the limit "
-                                 "of %lld (--max-tokens): pictures over it are refused\n", (long long) warm_tokens,
-                         (long long) max_tokens);
+        if (max_tokens > 0 && check_tokens > max_tokens + max_tokens / 8)
+            std::fprintf(stderr, "xestrata-vision: WARNING a 2048 x 2048 picture became %lld image tokens, over the "
+                                 "limit of %lld (--max-tokens): pictures over it are refused\n",
+                         (long long) check_tokens, (long long) max_tokens);
     }
     if (warm_tokens <= 0 || n_embd <= 0) {
         std::printf("ERR the warm-up encode failed\n");
@@ -239,8 +282,16 @@ int main(int argc, char** argv) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
         std::string img, out_path;
-        if (!parse_enc(line, img, out_path)) {
-            std::printf("ERR expected: ENC <image> <output>\n");
+        int64_t eff_max = max_tokens, eff_min = min_tokens;
+        if (parse_encb(line, eff_max, eff_min, img, out_path)) {
+            if (max_tokens > 0 && eff_max > max_tokens) {
+                std::printf("ERR ENCB max_tokens (%lld) exceeds startup --max-tokens (%lld)\n",
+                            (long long) eff_max, (long long) max_tokens);
+                std::fflush(stdout);
+                continue;
+            }
+        } else if (!parse_enc(line, img, out_path)) {
+            std::printf("ERR expected: ENC <image> <output> or ENCB <max> <min> <image> <output>\n");
             std::fflush(stdout);
             continue;
         }
@@ -252,7 +303,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
-        const Size sz = reader_size(w, h, align, min_tokens, max_tokens);
+        const Size sz = reader_size(w, h, align, eff_min, eff_max);
         strata::core::VisionOut out;
         try {
             const std::vector<float> rgb = picture_planes(rgba, w, h, sz);
@@ -270,9 +321,9 @@ int main(int argc, char** argv) {
         }
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth)
         // the picture is refused, as mtmd's reader refused it
-        if (max_tokens > 0 && n > max_tokens + max_tokens / 8) {
+        if (eff_max > 0 && n > eff_max + eff_max / 8) {
             std::printf("ERR the picture became %lld image tokens, over the limit of %lld (vision.max_tokens); send a "
-                        "smaller picture or raise the limit\n", (long long) n, (long long) max_tokens);
+                        "smaller picture or raise the limit\n", (long long) n, (long long) eff_max);
             std::fflush(stdout);
             continue;
         }
