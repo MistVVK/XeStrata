@@ -89,7 +89,9 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const floa
                  int64_t T, void* stream);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
-void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream);
+/// Layer-major prefill: initialize the super-chunk's MoE output accumulator with the gated shared expert,
+/// `acc[t, d] = shared[t, d] * sigmoid(sg[t])`.  Rows of `width` (0: Qwen3.8-Flash-Next's 2560).
+void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream, int64_t width = 0);
 /// Layer-major prefill: one expert group's rows added into the super-chunk's accumulator, per token in a fixed order
 /// (deterministic, no atomics): for each u < n_u, acc[u_tok[u], :] += sum_{j in [u_off[u], u_off[u+1])} u_w[j] *
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).  Rows of

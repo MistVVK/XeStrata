@@ -1318,6 +1318,12 @@ private:
     /// later stage's from `hand_in`
     bool prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err,
                        int64_t c_begin, int64_t c_end, const float* hand_in);
+    /// Layer-major prefill for small-VRAM long prompts (XESTRATA_PREFILL_LAYER_MAJOR=auto|1|0): runs each layer's
+    /// attention/GDN over sub-chunks in order and stages each routed expert once per super-chunk, borrowing extra
+    /// workspace from `cache_` slots when free VRAM is tight. Sets `ran=false` and returns true to fall back to
+    /// `prompt_chunks`.
+    bool prompt_layer_major(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, bool& ran,
+                            std::string& err);
     bool prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
                             std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in);
     /// prompt() of one stage; with a split, the chunks' agreed length first (prompt_split)
