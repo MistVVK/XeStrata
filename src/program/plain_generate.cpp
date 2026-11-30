@@ -2573,7 +2573,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (spec) {
                 const auto round_t0 = Clock::now();
                 int n_emit = 0, n_ext = 0, match_len = 0;
-                const int wd = model.window_drafts();
+                const int wd = std::min(model.window_drafts(), std::max(0, opt.max_t - 1));
                 const int room_rows = (int) std::min<int64_t>(max_new - produced,
                                                               opt.max_cells - (int64_t) live.size());
                 strata::spec::CopyEditDrafter::Proposal ce;
@@ -3900,7 +3900,7 @@ int plain_main(int argc, char** argv) {
             const bool forced = !follow.empty() && at + (size_t) model.drafts() + 1 <= follow.size();
             const int64_t rem = n_new - (int64_t) produced.size();
             const int room_rows = (int) std::min<int64_t>(rem, opt.max_cells - pos);
-            const int wd = model.window_drafts();
+            const int wd = std::min(model.window_drafts(), std::max(0, opt.max_t - 1));
             strata::spec::CopyEditDrafter::Proposal ce;
             if (copy_edit_on && !forced && wd > 0 && room_rows > 1) {
                 ce = copy_edit.propose(wd, strata::spec::kWideCopyMaxTokens - 1);

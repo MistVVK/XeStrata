@@ -496,6 +496,10 @@ void ErnieDramCache::init(int64_t want_slots, int64_t moe_layers, int64_t n_keys
             if (raw) {
                 const uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
                 aligned_base = reinterpret_cast<uint8_t*>((addr + a - 1u) & ~static_cast<uintptr_t>(a - 1u));
+            } else if (slot_ptrs.empty()) {
+                // Driver refused host USM pinning on the first chunk; fall back to unpinned sector-aligned DRAM.
+                pinned = false;
+                continue;
             }
         } else {
 #if defined(_WIN32)
@@ -765,6 +769,7 @@ PlainModel::ErnieState::~ErnieState() {
     direct_shards.close();
     for (int i = 0; i < GRP_STAGE_SLOTS; ++i)
         if (ev_grp_stage[i]) gpu::event_destroy(ev_grp_stage[i]);
+    if (ev_la) gpu::event_destroy(ev_la);
     if (ev_route) gpu::event_destroy(ev_route);
     if (ev_prefill_evict) gpu::event_destroy(ev_prefill_evict);
     if (ev_decode_miss) gpu::event_destroy(ev_decode_miss);
@@ -1214,18 +1219,32 @@ void PlainModel::ErnieState::stop_schedulers() {
     copyback_q.stop();
 }
 
-void PlainModel::ErnieState::submit_lookahead(int64_t ml, uint64_t gen, const float* x_post_attn_dev,
-                                              const float* shared_out_dev) {
-    if (!lookahead_enabled || !x_post_attn_dev) return;
-    LookaheadJob job;
-    job.ml = ml;
-    job.gen = gen;
-    job.x_post_attn.resize(static_cast<size_t>(d.hidden));
-    download(job.x_post_attn.data(), x_post_attn_dev, static_cast<size_t>(d.hidden) * 4);
-    if (shared_out_dev) {
-        job.shared_out.resize(static_cast<size_t>(d.hidden));
-        download(job.shared_out.data(), shared_out_dev, static_cast<size_t>(d.hidden) * 4);
+void PlainModel::ErnieState::queue_lookahead(int64_t ml, uint64_t gen, const float* x_post_attn_dev,
+                                             const float* shared_out_dev) {
+    if (!lookahead_enabled || !x_post_attn_dev || !ev_la || !h_la_y) return;
+    // All experts already resident in VRAM + DRAM: nothing left on SSD to prefetch.
+    if (vram_tier.n_slots + dram_tier.used >= total_experts) return;
+    if (la_pending) flush_lookahead();
+    const size_t bytes = static_cast<size_t>(d.hidden) * 4;
+    if (!gpu::copy_async(h_la_y, x_post_attn_dev, bytes, cs, "ernie5_5 la y")) return;
+    if (shared_out_dev && h_la_shared) {
+        if (!gpu::copy_async(h_la_shared, shared_out_dev, bytes, cs, "ernie5_5 la shared")) return;
     }
+    if (!gpu::event_record(ev_la, cs)) return;
+    la_pending_ml = ml;
+    la_pending_gen = gen;
+    la_pending = true;
+}
+
+void PlainModel::ErnieState::flush_lookahead() {
+    if (!la_pending) return;
+    la_pending = false;
+    if (!ev_la || !gpu::event_sync(ev_la)) return;
+    LookaheadJob job;
+    job.ml = la_pending_ml;
+    job.gen = la_pending_gen;
+    job.x_post_attn.assign(h_la_y, h_la_y + d.hidden);
+    if (h_la_shared) job.shared_out.assign(h_la_shared, h_la_shared + d.hidden);
     lookahead_mb.submit(std::move(job));
     lookahead_cv.notify_one();
 }
@@ -1581,13 +1600,14 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         k::quantize_q8_1(lat, d_q8_1, LT, 1, k::Q81Rule::Decode, cs);
     }
 
+    // Queue async lookahead D2H right after shared expert on cs (no host sync here so router wait & VRAM hits start
+    // immediately without stalling for shared expert completion!).
+    if (lookahead_enabled && ml + 1 < static_cast<int64_t>(layers.size()) - 1) {
+        queue_lookahead(ml, gen, y, shared);
+    }
+
     if (!gpu::event_sync(ev_route))
         throw std::runtime_error(std::string("ernie5_5 route sync: ") + gpu::last_error());
-
-    // Step 3: submit inter-layer lookahead for ml+1 / ml+2 using post-attn residual + shared expert output!
-    if (lookahead_enabled && ml + 1 < static_cast<int64_t>(layers.size()) - 1) {
-        submit_lookahead(ml, gen, y, shared);
-    }
 
     h_rid.resize(static_cast<size_t>(K));
     h_rw.resize(static_cast<size_t>(K));
@@ -1956,8 +1976,9 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
 
     if (!r_has_data) gpu::memset_async(r, 0, static_cast<size_t>(LT) * 4, cs);
 
-    // Step 2: drop stale prefetches for layers <= ml on this decode generation.
+    // Step 2: drop stale prefetches for layers <= ml on this decode generation, and flush queued lookahead for ml+1/2.
     ssd_sched.drop_stale(ml + 1, gen);
+    if (la_pending) flush_lookahead();
 
     rms(r, L.latent_norm, r, LT, 1);
     mv(L.fc2, r, LT, f, N, 1);
@@ -3103,7 +3124,18 @@ bool try_load_ernie_drafter(PlainModel::ErnieState& E, const PlainOptions& opt) 
         }
         D.n_layers = 0;
         while (D.gguf->find("model.mtp." + std::to_string(D.n_layers) + ".input_layernorm.weight")) ++D.n_layers;
-        if (D.n_layers == 0) D.n_layers = 3;
+        if (D.n_layers > 0) {
+            // Maya-XS-draft-head.gguf bundles the full 3-layer SWA MXFP4 MoE DSpark body (9.56 GiB routed experts
+            // + context_wkv_proj + mhc_contract + confidence_head). Running only feature_projection + markov_head
+            // without the 3 MoE layers yields ~0% acceptance and degrades decode >10x; skip cleanly until the full
+            // 3-layer DSpark body is wired.
+            std::fprintf(stderr,
+                         "xestrata (ernie5.5): skipping DSpark draft head (%s): %d-layer SWA MoE body is not wired "
+                         "(running projection+Markov alone yields 0%% acceptance)\n",
+                         path.c_str(), D.n_layers);
+            D.close();
+            return false;
+        }
         if (D.target_layer_ids.empty()) D.target_layer_ids = {40, 41, 42};
         for (const std::string& name : D.gguf->meta().string_array("ernie55.raw_f8_e4m3"))
             E.raw_f8_e4m3.insert(name);
@@ -3577,15 +3609,21 @@ bool PlainModel::load_ernie(std::string& err) {
             E.upload(E.ones, ones.data(), ones.size() * 4);
         }
 
-        // Determine max routed expert blob size across loaded MoE layers
+        // Determine actual routed expert blob sizes across loaded MoE layers (never pad GGUF IQ slots to MXFP4 size!)
         const int64_t n_moe = std::max<int64_t>(0, nl - 1);
         std::vector<size_t> layer_blob_bytes(static_cast<size_t>(n_moe), 0);
-        E.max_blob_bytes = E.mx_bytes;
+        E.max_blob_bytes = (n_moe > 0) ? 0u : E.mx_bytes;
+        size_t sum_blob_bytes = 0;
         for (int64_t ml = 0; ml < n_moe; ++ml) {
             const size_t bb = E.layers[static_cast<size_t>(ml + 1)].blob_bytes;
             layer_blob_bytes[static_cast<size_t>(ml)] = bb;
             E.max_blob_bytes = std::max(E.max_blob_bytes, bb);
+            sum_blob_bytes += bb;
         }
+        if (E.max_blob_bytes == 0) E.max_blob_bytes = E.mx_bytes;
+        const size_t avg_blob_bytes = (n_moe > 0 && sum_blob_bytes > 0)
+                                          ? (sum_blob_bytes + static_cast<size_t>(n_moe) - 1) / static_cast<size_t>(n_moe)
+                                          : E.max_blob_bytes;
         const size_t align = std::max<size_t>(4096, E.direct_shards.sector_alignment());
         E.ring_stride = ((E.max_blob_bytes + align - 1) / align) * align;
 
@@ -3652,8 +3690,10 @@ bool PlainModel::load_ernie(std::string& err) {
             if (!gpu::event_create(&E.ev_comp[i])) throw std::runtime_error("ernie5_5: event_create");
         }
         if (!gpu::event_create(&E.ev_decode_miss) || !gpu::event_create(&E.ev_prefill_evict) ||
-            !gpu::event_create(&E.ev_route) || !gpu::event_create(&E.ev_copyback))
+            !gpu::event_create(&E.ev_route) || !gpu::event_create(&E.ev_la) || !gpu::event_create(&E.ev_copyback))
             throw std::runtime_error("ernie5_5: event_create");
+        E.h_la_y = E.host<float>(static_cast<size_t>(N));
+        E.h_la_shared = E.host<float>(static_cast<size_t>(N));
         E.h_route_id = E.host<int32_t>(16);
         E.h_route_w = E.host<float>(16);
         E.h_grp_stage = E.host<ErnieState::GrpStageSlot>(ErnieState::GRP_STAGE_SLOTS);
@@ -3769,11 +3809,16 @@ bool PlainModel::load_ernie(std::string& err) {
             else if (opt_.vram_experts_gb >= 0.0)
                 vram_budget = std::min<uint64_t>(vram_budget, static_cast<uint64_t>(opt_.vram_experts_gb * 1073741824.0));
             const int64_t want_vram = (opt_.expert_slots >= 0)
-                                          ? std::min<int64_t>(opt_.expert_slots, static_cast<int64_t>(vram_budget / E.max_blob_bytes))
-                                          : static_cast<int64_t>(vram_budget / E.max_blob_bytes);
+                                          ? std::min<int64_t>(opt_.expert_slots, static_cast<int64_t>(vram_budget / avg_blob_bytes))
+                                          : static_cast<int64_t>(vram_budget / avg_blob_bytes);
             std::string cerr;
             E.vram_tier.init(want_vram, n_moe, E.d.experts, layer_blob_bytes, max_piece, cerr);
-            E.vram_cache_bytes = static_cast<size_t>(E.vram_tier.n_slots) * E.max_blob_bytes;
+            size_t actual_vram_bytes = 0;
+            for (int64_t ml = 0; ml < n_moe; ++ml) {
+                const int64_t cnt = E.vram_tier.hi[static_cast<size_t>(ml)] - E.vram_tier.lo[static_cast<size_t>(ml)];
+                actual_vram_bytes += static_cast<size_t>(cnt) * layer_blob_bytes[static_cast<size_t>(ml)];
+            }
+            E.vram_cache_bytes = actual_vram_bytes;
 
             // Tier 2 DRAM cache (sector-aligned slots for Track H DirectFile + Copyback + Lookahead)
             const int64_t rem_experts = std::max<int64_t>(0, E.total_experts - E.vram_tier.n_slots);
@@ -4095,7 +4140,12 @@ int PlainModel::ernie_drafts() const {
                : 0;
 }
 
-int PlainModel::ernie_window_drafts() const { return ernie_ ? std::max(0, ernie_->max_t - 1) : 0; }
+int PlainModel::ernie_window_drafts() const {
+    // Streamed 512-expert MoE verification expands active experts across all T tokens; only advertise speculative
+    // verify windows when an actual ERNIE drafter is loaded, bounded by the decode verify window cap (opt_.max_t).
+    if (!ernie_ || !ernie_->drafter.loaded) return 0;
+    return std::max(0, std::min(ernie_->max_t, opt_.max_t) - 1);
+}
 
 const std::vector<int32_t>& PlainModel::ernie_pending_drafts() const { return ernie_->pending_drafts; }
 

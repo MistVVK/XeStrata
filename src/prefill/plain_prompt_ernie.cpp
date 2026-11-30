@@ -349,6 +349,7 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
     const uint64_t gen = decode_gen.fetch_add(1, std::memory_order_relaxed) + 1;
     size_t next_miss = 0;
     std::array<PendingMiss, RING> inflight{};
+    bool ring_copy_busy[RING] = {};
     int ring_head = 0;
     int ring_tail = 0;
     int ring_used = 0;
@@ -358,6 +359,10 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
             const int32_t e = ordered_misses[next_miss++];
             const int32_t key = static_cast<int32_t>(ml * E_cnt + e);
             const int rslot = ring_tail % RING;
+            if (ring_copy_busy[rslot]) {
+                gpu::event_sync(ev_copy[rslot]);
+                ring_copy_busy[rslot] = false;
+            }
             PendingMiss pm{};
             pm.e = e;
             pm.ring_i = rslot;
@@ -476,11 +481,17 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
             gpu::event_record(ev_comp[used_dring], cs);
             d_ring_used[used_dring] = true;
         }
-        // Keep pinned staging slot alive until copy_s finishes before reusing it for another read or copy
+        // Mark pinned staging slot busy so it is synced only when that ring slot wraps around (overlaps up to RING
+        // H2D copies with compute instead of serializing every expert).
         if (host_src == h_ring[pm.ring_i] || host_src == h_dram_stage[pm.ring_i])
-            gpu::event_sync(ev_copy[pm.ring_i]);
+            ring_copy_busy[pm.ring_i] = true;
 
         enqueue_next_misses();
+    }
+
+    // Drain any remaining staging-ring copies before the next layer reuses h_ring / h_dram_stage
+    for (int i = 0; i < RING; ++i) {
+        if (ring_copy_busy[i]) gpu::event_sync(ev_copy[i]);
     }
 
     // Ensure the next layer's copy_s waits for any in-flight compute reads from shared d_ring slots

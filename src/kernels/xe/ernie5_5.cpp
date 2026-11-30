@@ -970,6 +970,95 @@ sycl::event launch_hca_attn_ring(sycl::queue& q, const float* qp, const RowT* wi
     constexpr int D = 512, NSG = 8, WG = NSG * WARP, PER = D / WARP;
     constexpr int64_t kRowStride = Fmt == KvFmt::fp8 ? 584 : D;
     const int H = n_heads;
+    // MQA 8-head SLM-tiled path for prefill / multi-token windows: all NSG=8 sub-groups cooperatively load & dequantize
+    // NSG KV rows into SLM once (16 KiB) and share them across NSG query heads, cutting KV bandwidth and FP8 dequant by 8x.
+    const size_t local_mem = q.get_device().get_info<sycl::info::device::local_mem_size>();
+    if (n_tokens >= 8 && (H % NSG) == 0 && local_mem >= (size_t) (NSG * D + 256) * sizeof(float)) {
+        const int64_t h_groups = H / NSG;
+        return q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<float, 1> s_k(sycl::range<1>((size_t) NSG * D), hd),
+                lut(sycl::range<1>(Fmt == KvFmt::fp8 ? 256 : 1), hd);
+            hd.parallel_for(sycl::nd_range<1>((size_t) (n_tokens * h_groups) * WG, WG),
+                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const auto grp = it.get_group();
+                if constexpr (Fmt == KvFmt::fp8) {
+                    const int lid = (int) it.get_local_id(0);
+                    lut[lid] = e4m3_to_f32_dev((uint8_t) lid);
+                    sycl::group_barrier(grp);
+                }
+                const int64_t tg = (int64_t) it.get_group(0), t = tg / h_groups, hg = tg % h_groups;
+                const sycl::sub_group sg = it.get_sub_group();
+                const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+                const int64_t h = hg * NSG + warp;
+                const int64_t th = t * H + h;
+                const int64_t p = pos0 + t;
+                const int64_t n_win = std::min<int64_t>(p + 1, window), first = p + 1 - n_win;
+                const int64_t n_rows = n_win + (p + 1) / ratio;
+                float qr[PER], acc[PER];
+                for (int i = 0; i < PER; ++i) qr[i] = qp[th * D + (int64_t) lane * PER + i], acc[i] = 0.0f;
+                float m = -INFINITY, l = 0.0f;
+                for (int64_t j0 = 0; j0 < n_rows; j0 += NSG) {
+                    const int64_t j = j0 + warp;
+                    if (j < n_rows) {
+                        const RowT* row = nullptr;
+                        if (j < n_win) {
+                            const int64_t q_pos = first + j;
+                            row = q_pos < pos0 ? win_ring + (q_pos % window) * kRowStride
+                                               : chunk_rows + (q_pos - pos0) * kRowStride;
+                        } else {
+                            row = comp + (j - n_win) * kRowStride;
+                        }
+                        float* dst = &s_k[(size_t) warp * D + (size_t) lane * PER];
+                        if constexpr (Fmt == KvFmt::f32) {
+                            const float* rp = row + (int64_t) lane * PER;
+                            for (int i = 0; i < PER; ++i) dst[i] = rp[i];
+                        } else if constexpr (Fmt == KvFmt::bf16) {
+                            const uint16_t* rp = row + (int64_t) lane * PER;
+                            for (int i = 0; i < PER; ++i) dst[i] = f32_from_bf16(rp[i]);
+                        } else {
+                            if (lane < 28) {
+                                const float sc = e8m0_dev(row[576 + (lane >> 2)]);
+                                uint32_t words[4];
+                                std::memcpy(words, row + (int64_t) lane * PER, 16);
+                                for (int u = 0; u < 4; ++u) {
+                                    const uint32_t wd = words[u];
+                                    dst[4 * u + 0] = lut[wd & 0xFFu] * sc;
+                                    dst[4 * u + 1] = lut[(wd >> 8) & 0xFFu] * sc;
+                                    dst[4 * u + 2] = lut[(wd >> 16) & 0xFFu] * sc;
+                                    dst[4 * u + 3] = lut[(wd >> 24) & 0xFFu] * sc;
+                                }
+                            } else {
+                                const uint8_t* rp = row + 448 + (int64_t) (lane - 28) * PER * 2;
+                                for (int64_t i = 0; i < PER; ++i) {
+                                    uint16_t bits = 0;
+                                    std::memcpy(&bits, rp + i * 2, 2);
+                                    dst[i] = f32_from_bf16(bits);
+                                }
+                            }
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                    const int lim = (int) std::min<int64_t>(NSG, n_rows - j0);
+                    for (int k = 0; k < lim; ++k) {
+                        const float* rp = &s_k[(size_t) k * D + (size_t) lane * PER];
+                        float r[PER], d = 0.0f;
+                        for (int i = 0; i < PER; ++i) r[i] = rp[i], d = sycl::fma(qr[i], r[i], d);
+                        const float s = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * scale;
+                        const float mn = sycl::fmax(m, s), corr = sycl::exp(m - mn), e = sycl::exp(s - mn);
+                        l = l * corr + e;
+                        for (int i = 0; i < PER; ++i) acc[i] = acc[i] * corr + e * r[i];
+                        m = mn;
+                    }
+                    sycl::group_barrier(grp);
+                }
+                const float mn = sycl::fmax(m, sink[h]);
+                const float corr = sycl::exp(m - mn);
+                const float denom = l * corr + sycl::exp(sink[h] - mn);
+                const float inv = denom > 0.0f ? corr / denom : 0.0f;
+                for (int i = 0; i < PER; ++i) out[th * D + (int64_t) lane * PER + i] = acc[i] * inv;
+            });
+        });
+    }
     return q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> lm(sycl::range<1>(NSG), hd), ll(sycl::range<1>(NSG), hd),
             lacc(sycl::range<1>((size_t) NSG * D), hd), lut(sycl::range<1>(Fmt == KvFmt::fp8 ? 256 : 1), hd);
@@ -1049,6 +1138,89 @@ sycl::event launch_mla_attn_fmt(sycl::queue& q, const float* q_lat, const float*
     const auto* lat_bf16 = static_cast<const uint16_t*>(kv_a);
     const auto* pe_bf16 = static_cast<const uint16_t*>(kv_b);
     const auto* kv_656 = static_cast<const uint8_t*>(kv_a);
+    // MQA 8-head SLM-tiled path for prefill / multi-token windows (19 KiB SLM): shares dequantized latent+PE rows
+    // across 8 query heads per work-group.
+    const size_t local_mem = q.get_device().get_info<sycl::info::device::local_mem_size>();
+    if (n_tokens >= 8 && (H % NSG) == 0 && local_mem >= (size_t) (NSG * (L + R) + NSG + 256) * sizeof(float)) {
+        const int64_t h_groups = H / NSG;
+        return q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<float, 1> s_lat(sycl::range<1>((size_t) NSG * L), hd),
+                s_pe(sycl::range<1>((size_t) NSG * R), hd), lut(sycl::range<1>(Fmt == KvFmt::fp8 ? 256 : 1), hd);
+            sycl::local_accessor<int32_t, 1> s_valid(sycl::range<1>(NSG), hd);
+            hd.parallel_for(sycl::nd_range<1>((size_t) (n_tokens * h_groups) * WG, WG),
+                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const auto grp = it.get_group();
+                if constexpr (Fmt == KvFmt::fp8) {
+                    const int lid = (int) it.get_local_id(0);
+                    lut[lid] = e4m3_to_f32_dev((uint8_t) lid);
+                    sycl::group_barrier(grp);
+                }
+                const int64_t tg = (int64_t) it.get_group(0), t = tg / h_groups, hg = tg % h_groups;
+                const sycl::sub_group sg = it.get_sub_group();
+                const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+                const int64_t h = hg * NSG + warp;
+                const int64_t th = t * H + h;
+                float ql[PER], qp[PR], acc[PER];
+                for (int i = 0; i < PER; ++i) ql[i] = q_lat[th * L + (int64_t) lane * PER + i], acc[i] = 0.0f;
+                for (int i = 0; i < PR; ++i) qp[i] = q_pe[th * R + (int64_t) lane * PR + i];
+                float m = -INFINITY, l = 0.0f;
+                for (int64_t j0 = 0; j0 < cap; j0 += NSG) {
+                    if (ids[t * cap + j0] < 0) break;   // valid ids precede -1 padding (ernie5_5_dsa_ids)
+                    const int32_t c = (j0 + warp < cap) ? ids[t * cap + j0 + warp] : -1;
+                    if (lane == 0) s_valid[warp] = c >= 0 ? 1 : 0;
+                    if (c >= 0) {
+                        float* dst_l = &s_lat[(size_t) warp * L + (size_t) lane * PER];
+                        float* dst_p = &s_pe[(size_t) warp * R + (size_t) lane * PR];
+                        if constexpr (Fmt == KvFmt::bf16) {
+                            const uint16_t* row = lat_bf16 + (int64_t) c * L + (int64_t) lane * PER;
+                            const uint16_t* rp = pe_bf16 + (int64_t) c * R + (int64_t) lane * PR;
+                            for (int i = 0; i < PER; ++i) dst_l[i] = f32_from_bf16(row[i]);
+                            for (int i = 0; i < PR; ++i) dst_p[i] = f32_from_bf16(rp[i]);
+                        } else {
+                            const uint8_t* row = kv_656 + (int64_t) c * 656;
+                            float sc = 0.0f;
+                            std::memcpy(&sc, row + 512 + (int64_t) (lane >> 3) * 4, 4);
+                            uint32_t words[4];
+                            std::memcpy(words, row + (int64_t) lane * PER, 16);
+                            for (int u = 0; u < 4; ++u) {
+                                const uint32_t wd = words[u];
+                                dst_l[4 * u + 0] = lut[wd & 0xFFu] * sc;
+                                dst_l[4 * u + 1] = lut[(wd >> 8) & 0xFFu] * sc;
+                                dst_l[4 * u + 2] = lut[(wd >> 16) & 0xFFu] * sc;
+                                dst_l[4 * u + 3] = lut[(wd >> 24) & 0xFFu] * sc;
+                            }
+                            const uint8_t* rp = row + 528 + (int64_t) lane * PR * 2;
+                            for (int64_t i = 0; i < PR; ++i) {
+                                uint16_t bits = 0;
+                                std::memcpy(&bits, rp + i * 2, 2);
+                                dst_p[i] = f32_from_bf16(bits);
+                            }
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                    for (int k = 0; k < NSG; ++k) {
+                        if (!s_valid[k]) break;
+                        const float* rl = &s_lat[(size_t) k * L + (size_t) lane * PER];
+                        const float* rp = &s_pe[(size_t) k * R + (size_t) lane * PR];
+                        float r[PER], d = 0.0f;
+                        for (int i = 0; i < PER; ++i) r[i] = rl[i], d = sycl::fma(ql[i], r[i], d);
+                        for (int i = 0; i < PR; ++i) d = sycl::fma(qp[i], rp[i], d);
+                        const float s = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * scale;
+                        const float mn = sycl::fmax(m, s), corr = sycl::exp(m - mn), e = sycl::exp(s - mn);
+                        l = l * corr + e;
+                        for (int i = 0; i < PER; ++i) acc[i] = acc[i] * corr + e * r[i];
+                        m = mn;
+                    }
+                    sycl::group_barrier(grp);
+                }
+                const float mn = sycl::fmax(m, sink[h]);
+                const float corr = sycl::exp(m - mn);
+                const float denom = l * corr + sycl::exp(sink[h] - mn);
+                const float inv = denom > 0.0f ? corr / denom : 0.0f;
+                for (int i = 0; i < PER; ++i) out[th * L + (int64_t) lane * PER + i] = acc[i] * inv;
+            });
+        });
+    }
     return q.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> lm(sycl::range<1>(NSG), hd), ll(sycl::range<1>(NSG), hd),
             lacc(sycl::range<1>((size_t) NSG * L), hd), lut(sycl::range<1>(Fmt == KvFmt::fp8 ? 256 : 1), hd);
