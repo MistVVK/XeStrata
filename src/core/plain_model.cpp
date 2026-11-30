@@ -319,7 +319,7 @@ bool PlainModel::upload_yskn(const std::string& name, W& w, std::string& err) {
             allocs_.push_back(p);
             return strata::gpu::copy(p, src, bytes) ? p : nullptr;
         };
-        auto get_signs = [&](const strata::yskn::RotationDesc& rot, int len) -> const int8_t* {
+        auto get_signs = [&](const strata::yskn::RotDesc& rot, int len) -> const int8_t* {
             const auto key = std::make_tuple(rot.rule, rot.sign_seed, rot.sign_offset, len);
             if (const auto it = yskn_signs_.find(key); it != yskn_signs_.end()) return it->second;
             const std::vector<int8_t> s = strata::yskn::sign_stream(rot.rule, rot.sign_seed, rot.sign_offset, (size_t) len);
