@@ -84,6 +84,13 @@ public:
     const std::string& dir() const { return dir_; }
     bool has(const std::string& name) const { return where_.count(name) != 0; }
     size_t size() const { return where_.size(); }
+    /// Sorted paths of all shards in this directory (for direct unbuffered shard I/O).
+    std::vector<std::string> shard_paths() const {
+        std::vector<std::string> p;
+        p.reserve(shards_.size());
+        for (const auto& s : shards_) p.push_back(s.path);
+        return p;
+    }
     /// Every tensor's name, sorted.
     std::vector<std::string> names() const {
         std::vector<std::string> v;

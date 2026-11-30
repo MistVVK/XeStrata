@@ -27,18 +27,21 @@
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/visit_schedule.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace strata {
 
 enum class ModelArch {
-    Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4
+    Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55
 };
 
 /// llama.cpp's `llama_expert_gating_func_type`
@@ -168,6 +171,17 @@ struct ModelSpec {
         return idx_top_k > 0 && (idx_full.empty() || l < 0 || l >= (int64_t) idx_full.size() || idx_full[(size_t) l]);
     }
 
+    // ERNIE 5.5 Flash Preview (Maya-GGUF `ernie55`, XQ-Uncensored `ernie5_5`, and safetensors `ernie5_5_moe`)
+    int64_t ernie_head_dim_hca = 0;
+    int64_t ernie_o_groups = 0, ernie_o_lora_rank = 0;
+    int64_t ernie_latent_moe = 0;
+    int64_t ernie_vocab_size = 0;
+    std::vector<int> ernie_compress_ratios;   ///< >0: HCA with that ratio (128); <=0: DSA/MLA
+    std::array<float, 4> ernie_multimax_ranges{};
+    std::array<float, 4> ernie_multimax_ts{};
+    bool ernie_has_multimax_kv = false;       ///< true when ranges/ts came from KV metadata (ernie5_5)
+    bool ernie_maya_layout = false;           ///< true for `ernie55` Maya-GGUF (HF tensor names + raw FP8 I8)
+
     /// True when trunk layer `l` routes experts (the MTP layers are not counted here).
     bool layer_routes(int64_t l) const { return n_expert > 0 && l >= n_dense_lead && l < n_layer; }
     /// Trunk layers that route experts.
@@ -251,6 +265,122 @@ inline bool spec_per_layer(const GgufFile& g, const std::string& arch, const cha
 
 }  // namespace detail
 
+/// Populates `ModelSpec` from an ERNIE 5.5 Hugging Face `config.json` string (shared by safetensors directories and
+/// Maya-GGUF `ernie55.config_json`).
+inline bool read_ernie55_config_json(const std::string& cfg, ModelSpec& s, std::string& err,
+                                     const std::string& arch_name = "ernie5_5_moe") {
+    s = ModelSpec{};
+    s.arch = ModelArch::Ernie55;
+    s.arch_name = arch_name;
+    auto req_num = [&](const char* key, double& out) -> bool {
+        std::string v;
+        if (!core::ernie5_5::json_top_value(cfg, key, v)) {
+            err = std::string("ernie5_5 config.json: missing ") + key;
+            return false;
+        }
+        try {
+            out = std::stod(v);
+        } catch (...) {
+            err = std::string("ernie5_5 config.json: invalid ") + key + "=" + v;
+            return false;
+        }
+        return true;
+    };
+    auto opt_num = [&](const char* key, double dflt) -> double {
+        std::string v;
+        if (!core::ernie5_5::json_top_value(cfg, key, v)) return dflt;
+        try { return std::stod(v); } catch (...) { return dflt; }
+    };
+    double n_layer = 0, hidden = 0, vocab = 0, heads = 0, hdim = 0, ql = 0, og = 0, ol = 0;
+    double mla_h = 0, mla_ql = 0, kvl = 0, nope = 0, rope = 0, vh = 0, ih = 0, id = 0;
+    double dff = 0, lat = 0, eff = 0, nexp = 0, kexp = 0, dlead = 0, win = 0, itopk = 0;
+    if (!req_num("num_hidden_layers", n_layer) || !req_num("hidden_size", hidden) ||
+        !req_num("vocab_size", vocab) || !req_num("num_attention_heads", heads) ||
+        !req_num("head_dim", hdim) || !req_num("q_lora_rank", ql) ||
+        !req_num("o_groups", og) || !req_num("o_lora_rank", ol) ||
+        !req_num("hybrid_mla_num_attention_heads", mla_h) || !req_num("hybrid_mla_q_lora_rank", mla_ql) ||
+        !req_num("hybrid_mla_kv_lora_rank", kvl) || !req_num("hybrid_mla_qk_nope_head_dim", nope) ||
+        !req_num("hybrid_mla_qk_rope_head_dim", rope) || !req_num("hybrid_mla_v_head_dim", vh) ||
+        !req_num("index_n_heads", ih) || !req_num("index_head_dim", id) ||
+        !req_num("intermediate_size", dff) || !req_num("moe_latent_size", lat) ||
+        !req_num("moe_intermediate_size", eff) || !req_num("n_routed_experts", nexp) ||
+        !req_num("num_experts_per_tok", kexp) || !req_num("first_k_dense_replace", dlead) ||
+        !req_num("sliding_window", win) || !req_num("index_topk", itopk))
+        return false;
+
+    s.n_layer = (int64_t) n_layer;
+    s.n_embd = (int64_t) hidden;
+    s.ernie_vocab_size = (int64_t) vocab;
+    s.context_length = (int64_t) opt_num("max_position_embeddings", 1048576.0);
+    s.rms_eps = opt_num("rms_norm_eps", 1e-6);
+    s.norm_eps = s.rms_eps;
+    s.n_head = (int64_t) heads;
+    s.n_head_kv.assign((size_t) s.n_layer, 1);
+    s.ernie_head_dim_hca = (int64_t) hdim;
+    s.key_length = (int64_t) (kvl + rope);
+    s.value_length = (int64_t) hdim;
+    s.q_lora_rank = (int64_t) ql;
+    s.kv_lora_rank = (int64_t) kvl;
+    s.key_length_mla = (int64_t) (nope + rope);
+    s.value_length_mla = (int64_t) vh;
+    s.rope_dims = (int64_t) rope;
+    s.rope_base = opt_num("rope_theta", 8000000.0);
+    s.rope_base_swa = opt_num("compress_rope_theta", 160000.0);
+    s.rope_scaling_type = "yarn";
+    s.rope_scaling_factor = 16.0;
+    s.rope_scaling_orig_ctx = 65536.0;
+    s.yarn_beta_fast = 32.0;
+    s.yarn_beta_slow = 1.0;
+    s.swa_window = (int64_t) win;
+    s.ernie_o_groups = (int64_t) og;
+    s.ernie_o_lora_rank = (int64_t) ol;
+    s.idx_n_head = (int64_t) ih;
+    s.idx_key_length = (int64_t) id;
+    s.idx_top_k = (int64_t) itopk;
+    s.n_ff = (int64_t) dff;
+    s.ernie_latent_moe = (int64_t) lat;
+    s.n_ff_exp = (int64_t) eff;
+    s.n_ff_shexp = (int64_t) eff;
+    s.n_expert = (int64_t) nexp;
+    s.n_expert_used = (int64_t) kexp;
+    s.n_expert_shared = (int64_t) opt_num("n_shared_experts", 1.0);
+    s.n_dense_lead = (int64_t) dlead;
+    s.gating = ExpertGating::Sigmoid;
+    s.expert_weights_norm = true;
+    s.hc = (int64_t) opt_num("hc_mult", 4.0);
+    s.hc_sinkhorn_iters = (int64_t) opt_num("hc_sinkhorn_iters", 20.0);
+    s.hc_eps = opt_num("hc_eps", 1e-6);
+    s.situ_beta = opt_num("activation_situ_beta", 4.0);
+    s.situ_linear_beta = opt_num("activation_situ_linear_beta", 25.0);
+
+    std::string ratios;
+    if (!core::ernie5_5::json_top_value(cfg, "compress_ratios", ratios)) {
+        err = "ernie5_5 config.json: missing compress_ratios";
+        return false;
+    }
+    for (char& ch : ratios)
+        if (ch == '[' || ch == ']' || ch == ',') ch = ' ';
+    std::istringstream rs(ratios);
+    s.ernie_compress_ratios.clear();
+    for (int r; rs >> r;) s.ernie_compress_ratios.push_back(r);
+    if ((int64_t) s.ernie_compress_ratios.size() != s.n_layer) {
+        err = "ernie5_5 config.json: compress_ratios length mismatch";
+        return false;
+    }
+    s.swa.assign((size_t) s.n_layer, false);
+    s.idx_full.assign((size_t) s.n_layer, false);
+    for (int64_t i = 0; i < s.n_layer; ++i) {
+        const bool is_hca = s.ernie_compress_ratios[(size_t) i] > 0;
+        s.swa[(size_t) i] = is_hca;
+        s.idx_full[(size_t) i] = !is_hca;
+    }
+    if ((int64_t) mla_h != s.n_head || (int64_t) mla_ql != s.q_lora_rank) {
+        err = "ernie5_5 config.json: hybrid_mla_num_attention_heads / q_lora_rank mismatch";
+        return false;
+    }
+    return true;
+}
+
 /// Reads the shape of the model `g` holds (its first shard, which carries the metadata).  Returns false with a
 /// reason naming the key or value at fault.
 inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
@@ -271,10 +401,28 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "qwen3" || A == "qwen3vl") s.arch = ModelArch::Qwen3;
     else if (A == "inkling2_loop" || A == "inkling2") s.arch = ModelArch::Inkling2Loop;
     else if (A == "gigachat4") s.arch = ModelArch::GigaChat4;
+    else if (A == "ernie55" || A == "ernie5_5") s.arch = ModelArch::Ernie55;
     else {
         err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen35, qwen3moe, glm5-next, plamo3, "
-              "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4)";
+              "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4, ernie55, ernie5_5)";
         return false;
+    }
+
+    // Maya-GGUF (`ernie55`): embeds config.json in `ernie55.config_json` and uses Hugging Face tensor names.
+    if (A == "ernie55") {
+        const MetaValue* fk = g.get("ernie55.file_kind");
+        if (fk && fk->type == MetaType::STRING && fk->s == "draft") {
+            err = "ernie55: this GGUF is a draft head (use --draft-model with the main ERNIE 5.5 GGUF)";
+            return false;
+        }
+        const MetaValue* cj = g.get("ernie55.config_json");
+        if (!cj || cj->type != MetaType::STRING || cj->s.empty()) {
+            err = "missing ernie55.config_json";
+            return false;
+        }
+        if (!read_ernie55_config_json(cj->s, s, err, A)) return false;
+        s.ernie_maya_layout = true;
+        return true;
     }
 
     // the keys every architecture here needs; the experts' all but the dense models'
@@ -496,6 +644,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     case ModelArch::Plamo3:
     case ModelArch::Qwen3:
     case ModelArch::Inkling2Loop:
+    case ModelArch::Ernie55:
         break;
     }
 
@@ -544,9 +693,9 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     s.n_dense_lead = spec_int(g, A, "leading_dense_block_count");
     s.n_ff = spec_int(g, A, "feed_forward_length");
     s.gating = (ExpertGating) spec_int(g, A, "expert_gating_func");
-    if (s.gating == ExpertGating::None)   // llama.cpp's defaults: GLM-5.3-Flash, inkling2 and GigaChat 4 sigmoid
+    if (s.gating == ExpertGating::None)   // llama.cpp's defaults: GLM-5.3-Flash, inkling2, GigaChat 4, ERNIE 5.5 sigmoid
         s.gating = (s.arch == ModelArch::Glm5Next || s.arch == ModelArch::Inkling2Loop ||
-                    s.arch == ModelArch::GigaChat4)
+                    s.arch == ModelArch::GigaChat4 || s.arch == ModelArch::Ernie55)
                        ? ExpertGating::Sigmoid : ExpertGating::Softmax;
     if (s.gating != ExpertGating::Softmax && s.gating != ExpertGating::Sigmoid) {
         err = A + ".expert_gating_func " + std::to_string((uint32_t) s.gating) + " is not supported";
@@ -640,6 +789,44 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
                 s.idx_full.assign((size_t) s.n_layer, false);
                 for (int64_t i = 0; i < s.n_layer; ++i) s.idx_full[(size_t) i] = itypes[(size_t) i] != 0;
             }
+        }
+    } else if (s.arch == ModelArch::Ernie55) {
+        // `ernie5_5` (XQ-Uncensored / llama.cpp-style GGUF)
+        s.ernie_maya_layout = false;
+        s.swa_window = spec_int(g, A, "attention.sliding_window", 128);
+        s.rope_base_swa = spec_num(g, A, "attention.compress_rope_freq_base", 160000.0);
+        s.ernie_head_dim_hca = spec_int(g, A, "attention.key_length_swa", 512);
+        s.ernie_o_groups = spec_int(g, A, "attention.output_group_count", 8);
+        s.ernie_o_lora_rank = spec_int(g, A, "attention.output_lora_rank", 1024);
+        s.ernie_latent_moe = spec_int(g, A, "expert_latent_length", 2048);
+        if (s.n_ff_shexp <= 0) s.n_ff_shexp = s.n_ff_exp;
+        s.situ_beta = spec_num(g, A, "activation.situ_beta", 4.0);
+        s.situ_linear_beta = spec_num(g, A, "activation.situ_linear_beta", 25.0);
+        std::vector<double> ratios;
+        if (!spec_per_layer(g, A, "attention.compress_ratios", s.n_layer, ratios)) {
+            err = A + ".attention.compress_ratios missing or length mismatch";
+            return false;
+        }
+        s.ernie_compress_ratios.resize((size_t) s.n_layer);
+        s.swa.assign((size_t) s.n_layer, false);
+        s.idx_full.assign((size_t) s.n_layer, false);
+        for (int64_t i = 0; i < s.n_layer; ++i) {
+            const int r = (int) ratios[(size_t) i];
+            s.ernie_compress_ratios[(size_t) i] = r;
+            s.swa[(size_t) i] = r > 0;
+            s.idx_full[(size_t) i] = r <= 0;
+        }
+        if (const MetaValue* mm = spec_get(g, A, "logit_multimax"); mm && mm->type == MetaType::ARRAY && mm->items.size() == 8) {
+            for (int i = 0; i < 4; ++i) s.ernie_multimax_ranges[(size_t) i] = (float) mm->items[(size_t) i].num();
+            for (int i = 0; i < 4; ++i) s.ernie_multimax_ts[(size_t) i] = (float) mm->items[(size_t) i + 4u].num();
+            s.ernie_has_multimax_kv = true;
+        }
+        if (const TensorInfo* emb = g.find("token_embd.weight"); emb && emb->shape.size() >= 2)
+            s.ernie_vocab_size = (int64_t) emb->shape[1];
+        if (s.hc != 4 || s.kv_lora_rank <= 0 || s.q_lora_rank <= 0 || s.ernie_head_dim_hca <= 0 ||
+            s.ernie_latent_moe <= 0 || s.ernie_o_groups <= 0 || s.ernie_o_lora_rank <= 0) {
+            err = A + ": invalid ERNIE 5.5 dimensions";
+            return false;
         }
     }
     return true;
