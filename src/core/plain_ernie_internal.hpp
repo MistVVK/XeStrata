@@ -274,6 +274,7 @@ struct ErnieDsparkDrafter {
     float* draft_markov = nullptr;
     std::vector<void*> allocs;
     int64_t ctx_pos = 0;
+    int last_tap_row = 0;
 
     ~ErnieDsparkDrafter() { close(); }
     void close();

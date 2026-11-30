@@ -2114,6 +2114,7 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
                                           static_cast<size_t>(N) * 4, static_cast<size_t>(T), cs);
                     }
                 }
+                drafter.last_tap_row = T - 1;
             }
             if (dump) {
                 std::vector<float> h_st(static_cast<size_t>(T) * HC * static_cast<size_t>(N));
@@ -3082,11 +3083,17 @@ bool try_load_ernie_drafter(PlainModel::ErnieState& E, const PlainOptions& opt) 
         const MetaValue* cj = D.gguf->meta().get("ernie55.config_json");
         if (cj && cj->type == MetaType::STRING) {
             std::string v;
-            if (ernie5_5::json_top_value(cj->s, "num_hidden_layers", v)) D.n_layers = std::stoi(v);
-            if (ernie5_5::json_top_value(cj->s, "block_size", v)) D.block_size = std::stoi(v);
-            if (ernie5_5::json_top_value(cj->s, "markov_rank", v)) D.markov_rank = std::stoi(v);
-            if (ernie5_5::json_top_value(cj->s, "noise_token_id", v)) D.noise_token_id = std::stoi(v);
-            if (ernie5_5::json_top_value(cj->s, "target_layer_ids", v)) {
+            if (ernie5_5::json_top_value(cj->s, "dspark_block_size", v) ||
+                ernie5_5::json_top_value(cj->s, "block_size", v))
+                D.block_size = std::stoi(v);
+            if (ernie5_5::json_top_value(cj->s, "dspark_markov_rank", v) ||
+                ernie5_5::json_top_value(cj->s, "markov_rank", v))
+                D.markov_rank = std::stoi(v);
+            if (ernie5_5::json_top_value(cj->s, "dspark_noise_token_id", v) ||
+                ernie5_5::json_top_value(cj->s, "noise_token_id", v))
+                D.noise_token_id = std::stoi(v);
+            if (ernie5_5::json_top_value(cj->s, "dspark_target_layer_ids", v) ||
+                ernie5_5::json_top_value(cj->s, "target_layer_ids", v)) {
                 for (char& ch : v)
                     if (ch == '[' || ch == ']' || ch == ',') ch = ' ';
                 std::istringstream iss(v);
@@ -3094,14 +3101,19 @@ bool try_load_ernie_drafter(PlainModel::ErnieState& E, const PlainOptions& opt) 
                 while (iss >> lid) D.target_layer_ids.push_back(lid);
             }
         }
+        D.n_layers = 0;
+        while (D.gguf->find("model.mtp." + std::to_string(D.n_layers) + ".input_layernorm.weight")) ++D.n_layers;
+        if (D.n_layers == 0) D.n_layers = 3;
         if (D.target_layer_ids.empty()) D.target_layer_ids = {40, 41, 42};
+        for (const std::string& name : D.gguf->meta().string_array("ernie55.raw_f8_e4m3"))
+            E.raw_f8_e4m3.insert(name);
         std::vector<std::string> spaths;
         spaths.reserve(D.gguf->size());
         for (size_t i = 0; i < D.gguf->size(); ++i) spaths.push_back(D.gguf->shard(i).path());
         std::string derr;
         D.direct_shards.open(spaths, true, false, derr);
 
-        // Load lightweight draft head projections (feature_norm, feature_projection, mhc_contract, norm, markov_w1/2)
+        // Load lightweight draft head projections (feature_projection, feature_norm, norm, markov_w1/2)
         auto ddev = [&](size_t bytes) -> void* {
             void* p = gpu::alloc_device(std::max<size_t>(bytes, 256));
             if (!p) throw std::runtime_error("ernie5_5 drafter: OOM");
@@ -3120,17 +3132,38 @@ bool try_load_ernie_drafter(PlainModel::ErnieState& E, const PlainOptions& opt) 
         D.draft_logits = static_cast<float*>(ddev(static_cast<size_t>(E.d.vocab) * 4));
         D.draft_markov = static_cast<float*>(ddev(static_cast<size_t>(D.markov_rank) * 4));
 
-        // Feature norm & projection + Markov transition head (always present in Maya draft-head.gguf)
-        if (D.gguf->find("model.mtp.feature_norm.weight"))
-            D.feature_norm = gguf_load_vec_f32(E, *D.gguf, "model.mtp.feature_norm.weight", N * n_taps);
+        // Feature projection & post-projection norm + Markov transition head
+        if (D.gguf->find("model.mtp.feature_norm.weight")) {
+            const GgufSpan fn_sp = gguf_require(*D.gguf, "model.mtp.feature_norm.weight");
+            D.feature_norm = gguf_load_vec_f32(E, *D.gguf, "model.mtp.feature_norm.weight",
+                                               static_cast<int64_t>(fn_sp.info->elements()));
+        }
         if (D.gguf->find("model.mtp.feature_projection.weight"))
-            D.feature_proj = gguf_load_lin(E, *D.gguf, "model.mtp.feature_projection.weight", N, N * n_taps, false);
+            D.feature_proj = gguf_load_lin(E, *D.gguf, "model.mtp.feature_projection.weight", N, N * n_taps, true);
         if (D.gguf->find("model.mtp.norm.weight"))
             D.out_norm = gguf_load_vec_f32(E, *D.gguf, "model.mtp.norm.weight", N);
         if (D.gguf->find("model.mtp.markov_head.markov_w1.weight") &&
             D.gguf->find("model.mtp.markov_head.markov_w2.weight")) {
-            // Note: markov_w1 is (vocab, rank) in HF = row-lookup per token id; keep host/device view
-            D.markov_w1 = gguf_load_lin(E, *D.gguf, "model.mtp.markov_head.markov_w1.weight", -1, -1, false);
+            const GgufSpan w1_sp = gguf_require(*D.gguf, "model.mtp.markov_head.markov_w1.weight");
+            const int64_t ne0 = static_cast<int64_t>(w1_sp.info->shape[0]);
+            const int64_t rows = static_cast<int64_t>(w1_sp.info->elements()) / ne0;
+            if (w1_sp.info->type == kBF16 && ne0 == E.d.vocab && rows == D.markov_rank) {
+                // Stored as [rank, vocab] (nn.Linear(vocab, rank)); transpose once to [vocab, rank] for row lookup.
+                std::vector<uint16_t> tr(static_cast<size_t>(E.d.vocab * D.markov_rank));
+                const auto* src = reinterpret_cast<const uint16_t*>(w1_sp.ptr);
+                for (int64_t r = 0; r < D.markov_rank; ++r) {
+                    const uint16_t* srow = src + static_cast<size_t>(r * E.d.vocab);
+                    for (int64_t v = 0; v < E.d.vocab; ++v)
+                        tr[static_cast<size_t>(v * D.markov_rank + r)] = srow[v];
+                }
+                uint16_t* d_w1 = E.dev<uint16_t>(tr.size(), &E.resident_bytes);
+                E.upload(d_w1, tr.data(), tr.size() * 2);
+                gguf_release(w1_sp);
+                D.markov_w1 = {ErnieLin::Kind::Bf16, d_w1, nullptr, nullptr, nullptr, nullptr, -1, E.d.vocab,
+                               D.markov_rank, 0};
+            } else {
+                D.markov_w1 = gguf_load_lin(E, *D.gguf, "model.mtp.markov_head.markov_w1.weight", -1, -1, false);
+            }
             D.markov_w2 = gguf_load_lin(E, *D.gguf, "model.mtp.markov_head.markov_w2.weight", E.d.vocab, D.markov_rank,
                                         false);
         }
@@ -3155,9 +3188,10 @@ void draft_tokens_dspark(PlainModel::ErnieState& E, int32_t anchor_tok, int n_dr
     const int64_t N = E.d.hidden;
     const int64_t n_taps = static_cast<int64_t>(D.target_layer_ids.size());
     const int k_draft = std::min(n_draft, std::max(1, D.block_size - 1));
-    // Project last verified row's tapped hidden states (stored in D.tap_buf[0 .. n_taps*N)) into context feature
-    if (D.feature_norm) E.rms(D.tap_buf, D.feature_norm, D.tap_buf, N * n_taps, 1);
-    E.mv(D.feature_proj, D.tap_buf, N * n_taps, D.ctx_feat, N, 1);
+    // Project last verified row's tapped hidden states into context feature and apply feature_norm (N elems)
+    float* tap_row = D.tap_buf + static_cast<int64_t>(D.last_tap_row) * n_taps * N;
+    E.mv(D.feature_proj, tap_row, N * n_taps, D.ctx_feat, N, 1);
+    if (D.feature_norm) E.rms(D.ctx_feat, D.feature_norm, D.ctx_feat, N, 1);
     if (D.out_norm) E.rms(D.ctx_feat, D.out_norm, D.draft_x, N, 1);
     else gpu::copy_async(D.draft_x, D.ctx_feat, static_cast<size_t>(N) * 4, E.cs);
     // Base distribution from target lm_head + multimax, shifted through Markov transition head per draft step
