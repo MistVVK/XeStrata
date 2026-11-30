@@ -263,7 +263,10 @@ const TwindexConfig& twindex_config() {
         }
         if (const char* m = strata::env_get("TWINDEX_M"); m != nullptr && m[0] != '\0') {
             const long long v = std::strtoll(m, nullptr, 10);
-            if (v > 0) c.cand_m = std::clamp<int64_t>(static_cast<int64_t>(v), 512, 8192);
+            if (v > 0) {
+                c.cand_m = std::clamp<int64_t>(static_cast<int64_t>(v), 512, 8192);
+                c.cand_m_explicit = true;
+            }
         }
         if (const char* h = strata::env_get("TWINDEX_HOT"); h != nullptr && h[0] != '\0') {
             const long long v = std::strtoll(h, nullptr, 10);
@@ -404,8 +407,10 @@ uint64_t twindex_native_pooled_bytes(int64_t active_layers, int64_t max_blocks) 
 }
 
 uint64_t twindex_estimate_vram_bytes(int64_t active_layers, int64_t max_blocks, int64_t max_nq,
-                                     const TwindexConfig& cfg) {
-    return compute_layout_bytes(active_layers, max_blocks, max_nq, cfg.fmt, cfg.cand_m, cfg.hot_cap).total_b;
+                                     const TwindexConfig& cfg, int64_t idx_rot) {
+    return compute_layout_bytes(active_layers, max_blocks, max_nq, cfg.fmt, cfg.effective_cand_m(idx_rot),
+                                cfg.hot_cap)
+        .total_b;
 }
 
 TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, const k::RopeScaling& rope,
@@ -416,9 +421,10 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     if (timing_depth != 0 || (stream != nullptr && strata::gpu::is_capturing(stream))) return out;
 
     const TwindexConfig& cfg = twindex_config();
+    const int64_t cand_m = cfg.effective_cand_m(fit.idx_rot);
     const int dev = current_device();
     static TimedCache<int, CalibKey, TwindexCalibration> cache;
-    const CalibKey key{static_cast<int>(cfg.fmt), cfg.cand_m, cfg.hot_cap, fit.idx_rot, sink_blocks, local_blocks,
+    const CalibKey key{static_cast<int>(cfg.fmt), cand_m, cfg.hot_cap, fit.idx_rot, sink_blocks, local_blocks,
                        with_current, native_use_rows};
     if (const auto hit = cache.get(dev, key)) return *hit;
 
@@ -432,16 +438,16 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     const bool mem_ok = strata::gpu::mem_info(&free_b, &total_b) && free_b > 0;
     if (mem_ok && free_b < 64ull * kMiB) return out;
 
-    int64_t b1 = std::max<int64_t>(8192, cfg.cand_m + 2048);
+    int64_t b1 = std::max<int64_t>(8192, cand_m + 2048);
     int64_t b2 = std::max<int64_t>(32768, b1 * 2);
     if (mem_ok && free_b < 192ull * kMiB) {
-        b1 = std::max<int64_t>(4096, cfg.cand_m + 1024);
+        b1 = std::max<int64_t>(4096, cand_m + 1024);
         b2 = std::max<int64_t>(16384, b1 * 2);
     }
-    int64_t hb1 = std::max<int64_t>(2048, cfg.cand_m + 512);
+    int64_t hb1 = std::max<int64_t>(2048, cand_m + 512);
     int64_t hb2 = std::max<int64_t>(b1, hb1 * 2);
     if (hb2 > b2) hb2 = b2;
-    if (hb1 >= hb2) hb1 = std::max<int64_t>(cfg.cand_m + 256, hb2 / 2);
+    if (hb1 >= hb2) hb1 = std::max<int64_t>(cand_m + 256, hb2 / 2);
 
     // Cycle across enough native VRAM pooled-key copies (~64 MiB at b2=32768) to exceed GPU L2/L3 caches
     // (24-36 MiB on discrete GPUs), matching real multi-layer VRAM streaming instead of L2-cached single-layer replays.
@@ -450,7 +456,7 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     constexpr int64_t kCap = 2052;
     constexpr size_t kQStride = static_cast<size_t>(k::kTwindexHeads) * static_cast<size_t>(k::kTwindexIdxDim);
     const k::QsaShapes qs = k::qsa_real_shapes();
-    const TwindexLayoutBytes lay = compute_layout_bytes(1, b2, kMaxNq, cfg.fmt, cfg.cand_m, cfg.hot_cap);
+    const TwindexLayoutBytes lay = compute_layout_bytes(1, b2, kMaxNq, cfg.fmt, cand_m, cfg.hot_cap);
     const uint64_t pooled_b = align_up64(static_cast<uint64_t>(b2) * static_cast<uint64_t>(k::kTwindexIdxDim) * 4u);
     const uint64_t vram_pooled_total_b = static_cast<uint64_t>(n_vram_slots) * pooled_b;
     const uint64_t dead_b = align_up64(static_cast<uint64_t>(k::kTwindexIdxDim) * 4u);
@@ -517,7 +523,7 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     lb.fmt = cfg.fmt;
 
     k::TwindexScratch sc;
-    k::twindex_scratch_init(kMaxNq, b2, cfg.cand_m, take(lay.scratch_b), sc);
+    k::twindex_scratch_init(kMaxNq, b2, cand_m, take(lay.scratch_b), sc);
     auto* d_vram_pooled = static_cast<float*>(take(vram_pooled_total_b));
     auto* d_dead = static_cast<float*>(take(dead_b));
     auto* d_q = static_cast<float*>(take(q_b));
@@ -609,7 +615,7 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
             k::qsa_block_topk(d_scores, st, nq, b2, kCap, qs, d_ids, scope.cs);
     };
     auto run_tw = [&](int pt_idx, int64_t nq) {
-        k::twindex_select(lb, d_dead, d_q, step_ptr(pt_idx), nq, kCap, cfg.cand_m, with_current, qs, rope_args, sc,
+        k::twindex_select(lb, d_dead, d_q, step_ptr(pt_idx), nq, kCap, cand_m, with_current, qs, rope_args, sc,
                           d_ids, scope.cs, 0, sink_blocks, local_blocks);
     };
 
@@ -694,7 +700,7 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
         return true;
     };
 
-    const int64_t vram_floor = std::max<int64_t>(cfg.cand_m + 512, 2048);
+    const int64_t vram_floor = std::max<int64_t>(cand_m + 512, 2048);
     constexpr int64_t kHostFloor = 513;  // immediately past top_k (2048 cells / 4 = 512 blocks)
     out.b1 = b1;
     out.b2 = b2;
@@ -732,7 +738,7 @@ TwindexCalibration twindex_calibrate(bool with_current, bool native_use_rows, co
     std::fprintf(stderr,
                  "xestrata: twindex calibration (%s, M=%lld, hot=%lld): B_vram*(1..4)=%s/%s/%s/%s, "
                  "B_host*(1..4)=%s/%s/%s/%s blocks (nq=1: %lldK %.1f/%.1f us, %lldK %.1f/%.1f us)\n",
-                 twindex_fmt_name(cfg.fmt), static_cast<long long>(cfg.cand_m), static_cast<long long>(cfg.hot_cap),
+                 twindex_fmt_name(cfg.fmt), static_cast<long long>(cand_m), static_cast<long long>(cfg.hot_cap),
                  fmt_thr(out.vram_breakeven[1]).c_str(), fmt_thr(out.vram_breakeven[2]).c_str(),
                  fmt_thr(out.vram_breakeven[3]).c_str(), fmt_thr(out.vram_breakeven[4]).c_str(),
                  fmt_thr(out.host_breakeven[1]).c_str(), fmt_thr(out.host_breakeven[2]).c_str(),
@@ -753,7 +759,7 @@ TwindexStartupDecision twindex_decide_startup(int64_t active_layers, int64_t max
     if (!cfg.enabled() || active_layers <= 0 || max_blocks <= 0) return dec;
 
     dec.native_bytes = twindex_native_pooled_bytes(active_layers, max_blocks);
-    dec.twindex_bytes = twindex_estimate_vram_bytes(active_layers, max_blocks, max_nq, cfg);
+    dec.twindex_bytes = twindex_estimate_vram_bytes(active_layers, max_blocks, max_nq, cfg, fit.idx_rot);
     dec.saved_bytes = dec.native_bytes > dec.twindex_bytes ? dec.native_bytes - dec.twindex_bytes : 0;
 
     if (cfg.force_on()) {
@@ -844,7 +850,7 @@ bool TwindexEngine::init(const TwindexFit& fit, const std::vector<const float*>&
     sha256_ = fit.indexer_sha256;
     max_blocks_ = max_blocks;
     max_nq_ = max_nq;
-    cand_m_ = cfg.cand_m;
+    cand_m_ = cfg.effective_cand_m(fit.idx_rot);
     hot_cap_ = cfg.hot_cap;
     sink_blocks_ = std::max(0, sink_blocks);
     local_blocks_ = std::max(0, local_blocks);

@@ -22,16 +22,25 @@ enum class TwindexMode : int {
 };
 
 struct TwindexConfig {
+    static constexpr int64_t kDefaultCandMRope = 1280;
+    static constexpr int64_t kDefaultCandMNoPe = 2048;
+
     TwindexMode mode = TwindexMode::Auto;
     std::string spec;                                                     ///< XESTRATA_TWINDEX (ForceOn value/path)
     std::string dir;                                                      ///< XESTRATA_TWINDEX_DIR
     strata::kernels::TwindexFmt fmt = strata::kernels::TwindexFmt::Nvfp4; ///< XESTRATA_TWINDEX_FMT
-    int64_t cand_m = 1280;                                                ///< XESTRATA_TWINDEX_M
+    int64_t cand_m = kDefaultCandMRope;                                   ///< XESTRATA_TWINDEX_M
+    bool cand_m_explicit = false;                                         ///< true when XESTRATA_TWINDEX_M is set
     int64_t hot_cap = 4096;                                               ///< XESTRATA_TWINDEX_HOT
     int64_t native_first = 0;                                             ///< XESTRATA_TWINDEX_NATIVE_FIRST (keep leading QSA layers native in VRAM)
     bool enabled() const { return mode != TwindexMode::Off; }
     bool auto_mode() const { return mode == TwindexMode::Auto; }
     bool force_on() const { return mode == TwindexMode::ForceOn; }
+    /// Effective candidate budget M: explicit XESTRATA_TWINDEX_M overrides; otherwise 2048 for NoPE (idx_rot == 0)
+    /// and 1280 for RoPE indexers (verified on Arc Pro B70, RTX 4070, and RX 9060 XT).
+    int64_t effective_cand_m(int64_t idx_rot) const {
+        return cand_m_explicit ? cand_m : (idx_rot == 0 ? kDefaultCandMNoPe : kDefaultCandMRope);
+    }
 };
 
 /// Reads XESTRATA_TWINDEX / _DIR / _FMT / _M / _HOT via strata::env_get.
@@ -95,7 +104,8 @@ struct TwindexStartupDecision {
 /// Exact VRAM bytes for native FP32 pooled indexer keys vs TwindexEngine across `active_layers` QSA layers.
 uint64_t twindex_native_pooled_bytes(int64_t active_layers, int64_t max_blocks);
 uint64_t twindex_estimate_vram_bytes(int64_t active_layers, int64_t max_blocks, int64_t max_nq,
-                                     const TwindexConfig& cfg);
+                                     const TwindexConfig& cfg,
+                                     int64_t idx_rot = strata::kernels::kTwindexRotDim);
 
 /// Runs (once per device + config + engine mode, cached via TimedCache) a 2-point startup micro-benchmark
 /// comparing native QSA (VRAM and host USM pooled keys) against Twindex for nq in 1..4.
