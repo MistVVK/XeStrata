@@ -68,6 +68,11 @@ bool free_and_cached(uint64_t& free, uint64_t& cached);
 /// Makes the OS free RAM until `bytes` are free (Linux's MemFree), as far as it can give them back (MemAvailable, less
 /// 1 GiB): memory taken, touched and given back, so the file cache leaves it.  Nothing on Windows.
 void make_free_ram(uint64_t bytes);
+/// Startup RAM eviction before page-locking an arena or cache complement (controlled by XESTRATA_STARTUP_RAM_EVICT,
+/// default on, 0 disables). On Linux, reclaims clean OS page cache in bounded 256 MiB steps while MemAvailable stays
+/// above `reserve_bytes` (never forcing anonymous pages or other applications into swap). On Windows, trims only this
+/// process's unlocked working set. Returns bytes reclaimed on Linux (0 when already free, disabled, or on Windows).
+uint64_t prepare_ram_for_pin(uint64_t want_bytes, uint64_t reserve_bytes = 2ull << 30);
 /// Waits until the kernel has stopped migrating host pages (Linux's /proc/vmstat pgmigrate_success: below `quiet_rate`
 /// pages a second for `quiet_s` seconds), at most `cap_s` seconds; the seconds waited, and the highest rate seen in
 /// `peak`.  0 at once where the counter cannot be read (Windows, a kernel without it).

@@ -938,6 +938,56 @@ bool PinnedArena::release_hold() {
 #endif
 }
 
+uint64_t PinnedArena::unpin_tail(uint64_t target_bytes, std::string& out_note) {
+    out_note.clear();
+    if (!layer_base.empty() || reg_.empty() || pieces_.empty()) return 0;
+    namespace sx = sycl::ext::oneapi::experimental;
+    auto& runtime = Runtime::at(owner_);
+    try {
+        runtime.finish();
+        for (auto& o : other_reg_) Runtime::at(o.first).finish();
+    } catch (const std::exception& e) {
+        out_note = std::string("unpin_tail sync failed: ") + e.what();
+        return 0;
+    }
+    const bool had_hold = release_hold();
+    uint64_t freed = 0;
+    size_t dropped = 0;
+    while (!reg_.empty() && !pieces_.empty() && (target_bytes == 0 || freed < target_bytes)) {
+        void* p = reg_.back();
+        const size_t sz = pieces_.back().second;
+        for (auto& o : other_reg_) {
+            auto it = std::find(o.second.begin(), o.second.end(), p);
+            if (it != o.second.end()) {
+                try {
+                    sx::release_from_device_copy(p, Runtime::at(o.first).context());
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "xestrata: unpin_tail: releasing secondary GPU %d piece failed: %s\n",
+                                 o.first, e.what());
+                }
+                o.second.erase(it);
+            }
+        }
+        try {
+            sx::release_from_device_copy(p, runtime.context());
+        } catch (const std::exception& e) {
+            out_note = std::string("unpin_tail release failed: ") + e.what();
+            break;
+        }
+        reg_.pop_back();
+        pieces_.pop_back();
+        freed += static_cast<uint64_t>(sz);
+        g_registered -= std::min<uint64_t>(g_registered.load(), static_cast<uint64_t>(sz));
+        ++dropped;
+    }
+    registered_bytes = piece_bytes(pieces_);
+    if (freed > 0) {
+        out_note = "unregistered " + std::to_string(dropped) + " tail piece(s) (" + gib_text(freed) + ")" +
+                   (had_hold ? " and released hold_in_place" : "") + "; " + gib_text(registered_bytes) + " stays pinned";
+    }
+    return freed;
+}
+
 void PinnedArena::unmap(bool file_view) {
     if (map_ != nullptr) {
 #if defined(_WIN32)

@@ -5666,16 +5666,41 @@ int main(int argc, char** argv) {
         const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, o.shared_expert_arena);
         strata::gpu::pin_reserve_release_soft();
         if (!arena_ok) {
-            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-            return 1;
+            if (strata::core::startup_retry_enabled()) {
+                std::fprintf(stderr,
+                             "xestrata generate: expert arena open failed (%s); relaxing startup to file-backed "
+                             "resident mode (--mmap-experts + what-fits complement; XESTRATA_STARTUP_RETRY=0 disables)\n",
+                             err.c_str());
+                err.clear();
+                o.mmap_experts = true;
+                o.resident_cpu_experts = true;
+                o.resident_pin = true;
+                o.resident_gib = -1;
+                o.shared_expert_arena.clear();
+                if (native_pack &&
+                    !std::ifstream(o.pack + (strata::kernels::cpu::expert_layout().mixed() ? "/experts.v2.bin" : "/experts.bin"),
+                                   std::ios::binary) &&
+                    !o.native_preset.empty()) {
+                    src.set_gguf(o.native_preset);
+                }
+                if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
+                    std::fprintf(stderr, "xestrata generate: relaxed file-tier startup also failed: %s\n", err.c_str());
+                    return 1;
+                }
+                srcp = &src;
+            } else {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
+        } else {
+            if (!arena_src.ram_warning().empty())   // #633: said before the load's numbers, which it explains
+                std::fprintf(stderr, "xestrata generate: WARNING: %s\n", arena_src.ram_warning().c_str());
+            std::fprintf(stderr, "xestrata generate: expert arena: %s\n", arena_src.note().c_str());
+            std::fprintf(stderr, "xestrata generate: loaded %.2f GiB at %.2f GiB/s\n",
+                         (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
+                         arena_src.load_gib_per_second());
+            srcp = &arena_src;
         }
-        if (!arena_src.ram_warning().empty())   // #633: said before the load's numbers, which it explains
-            std::fprintf(stderr, "xestrata generate: WARNING: %s\n", arena_src.ram_warning().c_str());
-        std::fprintf(stderr, "xestrata generate: expert arena: %s\n", arena_src.note().c_str());
-        std::fprintf(stderr, "xestrata generate: loaded %.2f GiB at %.2f GiB/s\n",
-                     (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
-                     arena_src.load_gib_per_second());
-        srcp = &arena_src;
     }
     // --batch-cpu-split (EXPERIMENTAL): the CPU workers in two pools on separate cores, N0 for stage 0 and N1 for
     // stage 1 (a layer split over two GPUs with --batch-groups; anything else keeps the one pool)
@@ -7936,9 +7961,21 @@ int main(int argc, char** argv) {
         const Pin pin = !o.resident_pin || (pin_env != nullptr && std::strcmp(pin_env, "0") == 0) ? Pin::off
                         : pin_env != nullptr && std::strcmp(pin_env, "1") == 0 ? Pin::on
                                                                                : Pin::automatic;
-        if (!src.pin_cache_complement(xcache, err, pin, other_gpus, lend_from,
-                                      strata::core::detail::ram_headroom(8ull << 30), budget,
-                                      stages.empty() ? &profile : &profile_all)) {
+        const uint64_t comp_headroom = strata::core::detail::ram_headroom(8ull << 30);
+        const auto* comp_profile = stages.empty() ? &profile : &profile_all;
+        bool comp_ok = src.pin_cache_complement(xcache, err, pin, other_gpus, lend_from, comp_headroom, budget, comp_profile);
+        if (!comp_ok && pin != Pin::off && strata::core::startup_retry_enabled()) {
+            const uint64_t relaxed_budget = (budget > 0 && budget != strata::core::FileExpertSource::kResidentWhatFits)
+                                                ? (budget / 2)
+                                                : strata::core::FileExpertSource::kResidentWhatFits;
+            std::fprintf(stderr,
+                         "xestrata generate: pinned resident complement failed (%s); retrying pageable with relaxed budget\n",
+                         err.c_str());
+            err.clear();
+            comp_ok = src.pin_cache_complement(xcache, err, Pin::off, other_gpus, lend_from, comp_headroom,
+                                               relaxed_budget, comp_profile);
+        }
+        if (!comp_ok) {
             // upstream #403 / #467: a RAM copy that cannot be made is not a reason to stop - the experts it would have
             // held are read from the files like the ones outside it (pin_cache_complement leaves nothing half-built)
             std::fprintf(stderr, "xestrata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
@@ -10422,10 +10459,14 @@ int main(int argc, char** argv) {
                 res_upload();
             } else if (mapped < xcache.full_bytes()) {
                 std::string gerr;
+                if (std::string unpin_note; strata::core::maybe_unpin_on_ram_pressure(srcp, 0, unpin_note) > 0)
+                    std::fprintf(stderr, "xestrata serve: dynamic unpin under RAM pressure: %s\n", unpin_note.c_str());
                 if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
                 const int64_t live = xcache.slots();
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
+                std::vector<strata::core::ExpertCache::BatchFill> batch;
+                batch.reserve(vram_evicted.size());
                 for (const auto& [i, slot] : vram_evicted) {
                     if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
                     const int64_t layer = i / g.n_expert;

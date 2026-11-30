@@ -2861,24 +2861,42 @@ bool PlainModel::open_experts(std::string& err) {
             strata::gpu::pin_reserve_take();   // the pinned buffers after the arena keep their room (gpu.hpp)
             const bool arena_ok = arena->open(std::string(), L, E, /*threads=*/6, err, opt_.shared_arena);
             strata::gpu::pin_reserve_release_soft();
-            if (!arena_ok) return false;
-            if (!arena->ram_warning().empty())
-                std::fprintf(stderr, "xestrata plain: WARNING: %s\n", arena->ram_warning().c_str());
-            std::fprintf(stderr, "xestrata plain: experts in RAM, %.2f GiB at %.2f GiB/s\n",
-                         (double) lay.total / 1073741824.0, arena->load_gib_per_second());
-            src_own_ = std::move(arena);
-        } else if (stream_req) {
-            auto gguf = std::make_unique<GgufExpertSource>();
-            if (!gguf->open(opt_.gguf, L, E, err)) return false;
-            std::fprintf(stderr, "xestrata plain: experts streamed from GGUF on demand (--stream-experts): no host arena\n");
-            src_own_ = std::move(gguf);
-        } else {
-            auto file = std::make_unique<FileExpertSource>();
-            file->set_gguf(opt_.gguf);
-            if (const char* v = strata::env_get("FETCH_THREADS"))   // the prompt's read-ahead threads, as generate.cpp
-                if (const long n = std::strtol(v, nullptr, 10); n > 0) file->set_fetch_threads((int) std::min<long>(n, 256));
-            if (!file->open(std::string(), L, E, err)) return false;
-            src_own_ = std::move(file);
+            if (!arena_ok) {
+                if (startup_retry_enabled()) {
+                    std::fprintf(stderr,
+                                 "xestrata plain: expert arena open failed (%s); relaxing startup to file-backed "
+                                 "resident mode (XESTRATA_STARTUP_RETRY=0 disables)\n",
+                                 err.c_str());
+                    err.clear();
+                    in_ram_ = false;
+                    opt_.mmap_experts = false;
+                    opt_.resident_gib = 0;
+                    opt_.shared_arena.clear();
+                } else {
+                    return false;
+                }
+            } else {
+                if (!arena->ram_warning().empty())
+                    std::fprintf(stderr, "xestrata plain: WARNING: %s\n", arena->ram_warning().c_str());
+                std::fprintf(stderr, "xestrata plain: experts in RAM, %.2f GiB at %.2f GiB/s\n",
+                             (double) lay.total / 1073741824.0, arena->load_gib_per_second());
+                src_own_ = std::move(arena);
+            }
+        }
+        if (!in_ram_) {
+            if (stream_req) {
+                auto gguf = std::make_unique<GgufExpertSource>();
+                if (!gguf->open(opt_.gguf, L, E, err)) return false;
+                std::fprintf(stderr, "xestrata plain: experts streamed from GGUF on demand (--stream-experts): no host arena\n");
+                src_own_ = std::move(gguf);
+            } else {
+                auto file = std::make_unique<FileExpertSource>();
+                file->set_gguf(opt_.gguf);
+                if (const char* v = strata::env_get("FETCH_THREADS"))   // the prompt's read-ahead threads, as generate.cpp
+                    if (const long n = std::strtol(v, nullptr, 10); n > 0) file->set_fetch_threads((int) std::min<long>(n, 256));
+                if (!file->open(std::string(), L, E, err)) return false;
+                src_own_ = std::move(file);
+            }
         }
         src_ = src_own_.get();
         pool_own_ = std::make_unique<k::cpu::ExpertPool>(opt_.pool_workers, /*pin=*/true, opt_.pool_host_works,
@@ -3022,14 +3040,53 @@ bool PlainModel::open_experts(std::string& err) {
     for (auto& f : free_) std::reverse(f.begin(), f.end());   // taken from the back: the lowest slot first
     cache_.set_max_piece(max_alloc_bytes());   // in pieces where the tier passes the device's largest allocation
     if (opt_.vram_elastic) cache_.set_segment_bytes(opt_.vram_segment_mib << 20);   // (whether it can: above)
-    if (!slot_bytes.empty() && !cache_.open_sized(slot_bytes, L, E, err)) return false;
+    if (!slot_bytes.empty()) {
+        int fake_fails = strata::env_get("TEST_CACHE_FAIL")
+                             ? static_cast<int>(std::strtol(strata::env_get("TEST_CACHE_FAIL"), nullptr, 10))
+                             : 0;
+        const bool can_retry = opt_.expert_slots < 0 && startup_retry_enabled();
+        int failed = 0;
+        for (;;) {
+            bool ok = false;
+            if (fake_fails > 0) {
+                --fake_fails;
+                err = "ExpertCache: device allocation failed: out of memory (XESTRATA_TEST_CACHE_FAIL)";
+            } else {
+                ok = cache_.open_sized(slot_bytes, L, E, err);
+            }
+            if (ok) break;
+            if (!can_retry || failed >= 8 || slot_bytes.size() <= 1) return false;
+            uint64_t total_req = 0;
+            for (const int64_t sb : slot_bytes) total_req += static_cast<uint64_t>((sb + 255) / 256 * 256);
+            uint64_t target = total_req / 4 * 3;
+            size_t fb = 0, tb = 0;
+            if (strata::gpu::mem_info(&fb, &tb)) {
+                const uint64_t now = counted_free(fb, fb, opt_.vram_free_mib);
+                const uint64_t lim = now > window_b + reserve + (64ull << 20) ? now - window_b - reserve - (64ull << 20) : 0;
+                if (lim > 0) target = std::min<uint64_t>(target, lim);
+            }
+            size_t keep = tier_slots_within(slot_bytes, target);
+            if (keep >= slot_bytes.size()) keep = slot_bytes.size() * 3 / 4;
+            if (keep == 0) return false;
+            // Rebuild free_ per-layer queues symmetrically after trimming the tail slots.
+            slot_bytes.resize(keep);
+            slot_layer_.resize(keep);
+            for (auto& fv : free_) fv.clear();
+            for (size_t idx = 0; idx < keep; ++idx) free_[static_cast<size_t>(slot_layer_[idx])].push_back(static_cast<int32_t>(idx));
+            for (auto& fv : free_) std::reverse(fv.begin(), fv.end());
+            ++failed;
+            std::fprintf(stderr, "xestrata plain: %s; retrying a smaller expert tier (%zu slots, attempt %d)\n",
+                         err.c_str(), slot_bytes.size(), failed);
+            err.clear();
+        }
+    }
     n_slots_ = (int64_t) slot_bytes.size();
-    tier_whole_ = q == E;
+    tier_whole_ = (q == E) && (n_slots_ == static_cast<int64_t>(moe_local_.size()) * E);
     if (!opt_.prompt_chunk_given && opt_.prompt_chunk > 0 && prompt_host_ != nullptr && first() && last())
-        auto_prompt_chunk(q == E ? room - per_layer_b * (uint64_t) q : 0);
+        auto_prompt_chunk(tier_whole_ ? room - per_layer_b * (uint64_t) q : 0);
     // every expert has its slot and VRAM is left beside the tier: the prompt's buffers there, for the longest chunk
     // they fit (prompt_borrow then lends no slot, so the prompt reads no expert from RAM)
-    if (q == E && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
+    if (tier_whole_ && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
         const uint64_t left = room - per_layer_b * (uint64_t) q;
         for (int64_t T = opt_.prompt_chunk; T >= 16; T /= 2)
             if (alloc_prompt_dev(T, left)) {
@@ -3560,7 +3617,19 @@ void PlainModel::finish_experts() {
                 std::fprintf(stderr, "xestrata plain: RAM copy reads unbuffered (%s)\n", uwhy.c_str());
         }
 #endif
-        if (!file->pin_complement(n_slots_, held, slots, why, pin, others, lend_from_, headroom, budget, &order)) {
+        bool comp_ok = file->pin_complement(n_slots_, held, slots, why, pin, others, lend_from_, headroom, budget, &order);
+        if (!comp_ok && pin != Pin::off && startup_retry_enabled()) {
+            const uint64_t relaxed_budget = (budget > 0 && budget != FileExpertSource::kResidentWhatFits)
+                                                ? (budget / 2)
+                                                : FileExpertSource::kResidentWhatFits;
+            std::fprintf(stderr,
+                         "xestrata plain: pinned resident complement failed (%s); retrying pageable with relaxed budget\n",
+                         why.c_str());
+            why.clear();
+            comp_ok = file->pin_complement(n_slots_, held, slots, why, Pin::off, others, lend_from_, headroom,
+                                           relaxed_budget, &order);
+        }
+        if (!comp_ok) {
             std::fprintf(stderr, "xestrata plain: the experts outside the VRAM tier do not fit in RAM (%s): read in "
                                  "place\n", why.c_str());
         } else {
@@ -4136,6 +4205,8 @@ bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err
         for (auto& f : free_) f.erase(std::remove_if(f.begin(), f.end(), [&](int32_t s) { return s >= live; }), f.end());
     } else if (mapped < cache_.full_bytes()) {
         const int64_t had = cache_.slots();
+        if (std::string unpin_note; maybe_unpin_on_ram_pressure(src_, 0, unpin_note) > 0)
+            std::fprintf(stderr, "xestrata plain: dynamic unpin under RAM pressure: %s\n", unpin_note.c_str());
         std::string gerr;
         if (!cache_.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = cache_.slots();

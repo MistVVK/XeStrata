@@ -3229,10 +3229,10 @@ bool FileExpertSource::pin_complement(
                      (double) bytes / 1073741824.0, lock ? "page-locked" : "pageable resident");
         std::fflush(stderr);
         if (lock) {
-            // #38, upstream #3681: page-locked memory the driver took while the kernel reclaimed the model files' page
-            // cache came slowly (a 71 GiB copy took 43 minutes after a few starts, 59 s after a reboot) and read slowly
-            // from the GPU; the reclaim done first, on ordinary memory, leaves the driver free pages
-            strata::platform::make_free_ram(bytes + (2ull << 30));
+            // #38, upstream #3681, #24: release our own reclaimable file mappings and reclaim clean OS page cache in
+            // bounded steps before page-locking so the driver receives free pages without stalling in direct reclaim.
+            (void) strata::core::release_all_reclaimable_mappings();
+            (void) strata::platform::prepare_ram_for_pin(bytes + (2ull << 30), headroom_bytes);
             const bool by_device = pin_by_device(offsets, chunks, note);
             const bool allocated = !by_device && strata::gpu::alloc_host(&arena, (size_t) bytes);
             if (by_device) {
@@ -3253,9 +3253,9 @@ bool FileExpertSource::pin_complement(
             } else {
                 // Refused: a single host allocation has a ceiling below the RAM (the B70's Level Zero took 30 GiB and
                 // refused 32, 2026-10-11), so the same bytes in parts, each page-locked and mapped, cut between
-                // blobs; the experts stay where the PCIe share reads them.  Only when the parts are refused too: the
-                // same bytes in ordinary memory, copied by the CPU instead of by DMA, not locked in the working set
-                // (on the B70 the locked copy read a 32K prompt 1.6% slower than the plain one).
+                // blobs; the experts stay where the PCIe share reads them.  Only when the parts are refused too: try
+                // staged page-fault + binary-search prefix registration (PIN_BISECT) on ordinary memory so the hottest
+                // prefix stays pinned for fast DMA while the tail stays resident pageable.
                 note = std::string("page-locking refused (") + strata::gpu::last_error() + ")";
                 arena = nullptr;
                 std::vector<std::pair<uint64_t, uint64_t>> blobs;   // (offset, bytes), in arena order
@@ -3292,6 +3292,73 @@ bool FileExpertSource::pin_complement(
                     pinned_ok = true;
                     note = "page-locked and mapped in " + std::to_string(chunks.size()) + " parts (one " +
                            std::to_string(bytes) + "-byte allocation refused)";
+                } else {
+                    // Staged/paced page-fault + binary-search prefix registration (XESTRATA_PIN_BISECT=0 disables).
+                    const char* bisect_env = strata::env_get("PIN_BISECT");
+                    const bool bisect_on = bisect_env == nullptr || bisect_env[0] != '0';
+                    if (bisect_on && !blobs.empty()) {
+                        void* staged = std::malloc((size_t) bytes);
+                        if (staged != nullptr) {
+                            arena = staged;
+                            heap = true;
+                            constexpr uint64_t kStep = 1ull << 30;
+                            constexpr uint64_t kPage = 4096;
+                            uint64_t touched = 0;
+                            while (touched < bytes) {
+                                const uint64_t step = std::min<uint64_t>(kStep, bytes - touched);
+                                uint64_t avail_now = 0;
+                                if (available_memory_bytes(avail_now) &&
+                                    (avail_now <= headroom_bytes || avail_now - headroom_bytes < step)) {
+                                    break;
+                                }
+                                for (uint64_t at = touched; at < touched + step; at += kPage)
+                                    static_cast<volatile uint8_t*>(arena)[at] = 0;
+                                touched += step;
+                            }
+                            uint64_t cap = touched;
+                            if (const char* cap_env = strata::env_get("PARTIAL_PIN_GIB");
+                                cap_env != nullptr && cap_env[0] != '\0') {
+                                const double gib = std::strtod(cap_env, nullptr);
+                                if (gib > 0.0) cap = std::min<uint64_t>(cap, (uint64_t) (gib * 1073741824.0));
+                            }
+                            auto align_blob = [&](uint64_t limit) -> uint64_t {
+                                uint64_t end = 0;
+                                for (const auto& [off, sz] : blobs) {
+                                    if (off + sz > limit) break;
+                                    end = off + sz;
+                                }
+                                return end;
+                            };
+                            uint64_t hi = align_blob(cap);
+                            if (hi > 0) {
+                                if (strata::gpu::host_register(arena, (size_t) hi)) {
+                                    partial_pin = hi;
+                                } else {
+                                    uint64_t lo = 0;
+                                    uint64_t top = hi;
+                                    for (int probe = 0; probe < 6 && top > lo + (256ull << 20); ++probe) {
+                                        const uint64_t mid = align_blob(lo + (top - lo) / 2);
+                                        if (mid <= lo || mid >= top) break;
+                                        if (strata::gpu::host_register(arena, (size_t) mid)) {
+                                            strata::gpu::host_unregister(arena);
+                                            lo = mid;
+                                        } else {
+                                            top = mid;
+                                        }
+                                    }
+                                    if (lo > 0 && strata::gpu::host_register(arena, (size_t) lo)) partial_pin = lo;
+                                }
+                            }
+                            if (partial_pin > 0) {
+                                device = strata::gpu::kernels_read_registered() ? (const uint8_t*) arena : nullptr;
+                                char pbuf[192];
+                                std::snprintf(pbuf, sizeof pbuf,
+                                              "staged partial pin: %.2f of %.2f GiB registered (hottest prefix)",
+                                              (double) partial_pin / 1073741824.0, (double) bytes / 1073741824.0);
+                                note = pbuf;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4002,6 +4069,77 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
     if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;
+}
+
+uint64_t FileExpertSource::unpin_under_pressure(uint64_t target_bytes, std::string& out_note) {
+    out_note.clear();
+    if (!complement_ready_ || !complement_pinned_) return 0;
+    if (complement_partial_ && complement_arena_ != nullptr) {
+        (void) strata::gpu::device_sync();
+        for (auto& o : stage_reg_) {
+            const OnDevice on(o.first);
+            (void) strata::gpu::device_sync();
+            for (void* p : o.second) strata::gpu::host_unregister_on(o.first, p);
+        }
+        stage_reg_.clear();
+        strata::gpu::host_unregister(complement_arena_);
+        const uint64_t freed = complement_pin_limit_;
+        complement_partial_ = false;
+        complement_pinned_ = false;
+        complement_pin_limit_ = 0;
+        complement_device_ = nullptr;
+        if (complement_locked_ > 0) {
+            strata::platform::unlock_resident(static_cast<uint8_t*>(complement_arena_) + complement_lock_off_,
+                                              complement_locked_);
+            complement_locked_ = 0;
+            complement_lock_off_ = 0;
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "unregistered %.2f GiB partial complement prefix (kept pageable in RAM)",
+                      static_cast<double>(freed) / 1073741824.0);
+        out_note = buf;
+        return freed;
+    }
+    // Multi-chunk host USM complement: drop coldest tail chunks back to file reads when files remain open.
+    if (!complement_chunks_.empty() && (!unmapped_ || !direct_.empty()) && !exchange_storage_.active()) {
+        (void) strata::gpu::device_sync();
+        for (auto& o : stage_reg_) {
+            const OnDevice on(o.first);
+            (void) strata::gpu::device_sync();
+            for (void* p : o.second) strata::gpu::host_unregister_on(o.first, p);
+        }
+        stage_reg_.clear();
+        uint64_t freed = 0;
+        size_t dropped = 0;
+        while (!complement_chunks_.empty() && (target_bytes == 0 || freed < target_bytes)) {
+            const ComplementChunk c = complement_chunks_.back();
+            complement_chunks_.pop_back();
+            for (uint64_t& off : complement_offsets_) {
+                if (off != kNoComplement && off >= c.start && off < c.end) off = kNoComplement;
+            }
+            if (c.host != nullptr) (void) strata::gpu::free(c.host);
+            freed += c.end - c.start;
+            ++dropped;
+        }
+        complement_bytes_ = complement_bytes_ > freed ? complement_bytes_ - freed : 0;
+        complement_pin_limit_ = complement_bytes_;
+        if (complement_chunks_.empty()) {
+            complement_arena_ = nullptr;
+            complement_host_ = nullptr;
+            complement_device_ = nullptr;
+            complement_pinned_ = false;
+            complement_ready_ = false;
+        }
+        if (freed > 0) {
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "released %zu cold pinned complement chunk(s) (%.2f GiB back to OS; %.2f GiB remains)",
+                          dropped, static_cast<double>(freed) / 1073741824.0,
+                          static_cast<double>(complement_bytes_) / 1073741824.0);
+            out_note = buf;
+        }
+        return freed;
+    }
+    return 0;
 }
 
 // ================================ THE ADAPTER ================================
@@ -5880,6 +6018,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     uint64_t pack_hash = 0;
     if (!shared_arena_file.empty() && !shared_arena_pack_hash(pack_dir, path, gguf_, lay, pack_hash, err)) return false;
+    // Release any reclaimable self-mmap pages and clean OS page cache before pinning the expert arena.
+    (void) strata::core::release_all_reclaimable_mappings();
+    (void) strata::platform::prepare_ram_for_pin(want + (2ull << 30));
     PinnedArena* a = nullptr;
     try {
         a = shared_arena_file.empty()
@@ -6082,6 +6223,43 @@ void ArenaExpertSource::close() {
     base_ = nullptr;
     blobs_ = 0;
     n_expert_ = 0;
+}
+
+uint64_t ArenaExpertSource::unpin_under_pressure(uint64_t target_bytes, std::string& out_note) {
+    out_note.clear();
+    if (arena_ == nullptr) return 0;
+    auto* a = static_cast<PinnedArena*>(arena_);
+    const uint64_t freed = a->unpin_tail(target_bytes, out_note);
+    if (freed > 0) pinned_bytes_ = a->registered_bytes;
+    return freed;
+}
+
+uint64_t maybe_unpin_on_ram_pressure(ExpertSource* src, uint64_t need_bytes, std::string& note) {
+    note.clear();
+    if (src == nullptr) return 0;
+    static const uint64_t low_water = [] {
+        const char* e = strata::env_get("RAM_UNPIN_LOW_MIB");
+        if (e != nullptr && e[0] != '\0') {
+            const long long v = std::strtoll(e, nullptr, 10);
+            return v > 0 ? static_cast<uint64_t>(v) << 20 : uint64_t{0};
+        }
+        return uint64_t{2048} << 20;
+    }();
+    if (low_water == 0) return 0;
+    detail::HostMemory hm;
+    if (!detail::host_available_memory(hm) || hm.available == 0) return 0;
+    const uint64_t threshold = low_water + need_bytes;
+    if (hm.available >= threshold) return 0;
+    const uint64_t want = threshold - hm.available;
+    return src->unpin_under_pressure(want, note);
+}
+
+bool startup_retry_enabled() {
+    static const bool on = [] {
+        const char* e = strata::env_get("STARTUP_RETRY");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
 }
 
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
