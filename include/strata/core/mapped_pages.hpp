@@ -90,7 +90,8 @@ inline size_t probe_resident_mapped_bytes(const void* p, size_t n, size_t stride
     const size_t step = stride < kPage ? kPage : ((stride + kPage - 1) / kPage * kPage);
     const uint64_t count = (static_cast<uint64_t>(n) + step - 1) / step;
     if (count == 0 || count > (0x7fffffffull / sizeof(PSAPI_WORKING_SET_EX_INFORMATION))) return 0;
-    using QueryWsExFn = BOOL(WINAPI*)(HANDLE, PVOID, DWORD);
+    // x64 has one calling convention, so omit WINAPI (which expands to __stdcall and warns in SYCL device passes)
+    using QueryWsExFn = BOOL(*)(HANDLE, PVOID, DWORD);
     static const QueryWsExFn query_ws_ex = [] {
         HMODULE k32 = GetModuleHandleA("kernel32.dll");
         return k32 != nullptr ? reinterpret_cast<QueryWsExFn>(reinterpret_cast<void*>(GetProcAddress(k32, "K32QueryWorkingSetEx")))
