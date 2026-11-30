@@ -72,12 +72,13 @@ void GgufExpertSource::close() {
     layer_handle_.clear();
     ring_.clear();
     ring_key_.clear();
+    ring_busy_.clear();
     where_.clear();
     inputs_.clear();
     ring_next_ = 0;
     n_layers_ = 0;
     n_expert_ = 0;
-    reads_ = 0;
+    reads_.store(0, std::memory_order_relaxed);
 }
 
 bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t n_expert, std::string& err) {
@@ -109,6 +110,7 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     ring_.resize(kRing);
     for (auto& b : ring_) b.resize((size_t) lay.max_blob);
     ring_key_.assign(kRing, -1);
+    ring_busy_.assign(kRing, 0);
     record_inputs(std::string(), shard1, lay, true);
     return true;
 }
@@ -206,6 +208,12 @@ bool GgufExpertSource::read_into(int64_t layer, int64_t expert, uint8_t* dst, si
     return true;
 }
 
+bool GgufExpertSource::transient(int64_t layer, int64_t expert) const {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    if (!mirror_ptr_.empty() && mirror_ptr_[(size_t) (layer * n_expert_ + expert)] != nullptr) return false;
+    return true;
+}
+
 const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || ring_.empty()) return nullptr;
     if (!mirror_ptr_.empty()) {
@@ -215,25 +223,44 @@ const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     const uint64_t blob_b = lay.bytes[(size_t) layer];
     const int64_t key = layer * n_expert_ + expert;
-    size_t slot = 0;
+    size_t slot = ring_.size();
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = where_.find(key);
-        if (it != where_.end()) { ++reads_; return ring_[it->second].data(); }
-        slot = ring_next_;
-        ring_next_ = (ring_next_ + 1) % ring_.size();
-        if (ring_key_[slot] >= 0) where_.erase(ring_key_[slot]);
+        if (it != where_.end()) {
+            reads_.fetch_add(1, std::memory_order_relaxed);
+            return ring_[it->second].data();
+        }
+        // Claim an idle ring slot and hide it from `where_` until read_into() finishes, so concurrent callers never
+        // observe a partially populated staging buffer.
+        for (size_t probe = 0; probe < ring_.size(); ++probe) {
+            const size_t cand = ring_next_;
+            ring_next_ = (ring_next_ + 1) % ring_.size();
+            if (ring_busy_[cand] == 0) {
+                slot = cand;
+                if (ring_key_[slot] >= 0) where_.erase(ring_key_[slot]);
+                ring_key_[slot] = -1;
+                ring_busy_[slot] = 1;
+                break;
+            }
+        }
+    }
+    if (slot >= ring_.size()) return nullptr;
+    std::vector<uint8_t>& buf = ring_[slot];
+    const bool ok = read_into(layer, expert, buf.data(), (size_t) blob_b);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ring_busy_[slot] = 0;
+        if (!ok) return nullptr;
+        auto it = where_.find(key);
+        if (it != where_.end()) {
+            reads_.fetch_add(1, std::memory_order_relaxed);
+            return ring_[it->second].data();
+        }
         ring_key_[slot] = key;
         where_[key] = slot;
     }
-    std::vector<uint8_t>& buf = ring_[slot];
-    if (!read_into(layer, expert, buf.data(), (size_t) blob_b)) {
-        std::lock_guard<std::mutex> lk(mu_);
-        where_.erase(key);
-        ring_key_[slot] = -1;
-        return nullptr;
-    }
-    ++reads_;
+    reads_.fetch_add(1, std::memory_order_relaxed);
     return buf.data();
 }
 

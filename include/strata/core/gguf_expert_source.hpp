@@ -12,6 +12,7 @@
 
 #include "strata/core/expert_source.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -34,10 +35,11 @@ public:
     void close();
 
     const uint8_t* blob(int64_t layer, int64_t expert) override;
+    bool transient(int64_t layer, int64_t expert) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     /// Gather one expert blob directly into `dst` (thread-safe, no ring slot).
     bool read_into(int64_t layer, int64_t expert, uint8_t* dst, size_t bytes) const;
-    int64_t reads() const override { return reads_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
 
     /// Mirror up to `cap` bytes of `(layer, expert)` pairs into pinned device-readable host USM chunks (sized from
     /// hardware `max_alloc_bytes()`). Returns count mirrored, or -1 on error.
@@ -67,11 +69,12 @@ private:
     std::vector<int> layer_handle_;                 ///< 3 * layer + role -> index into handles_
     std::vector<std::vector<uint8_t>> ring_;
     std::vector<int64_t> ring_key_;                 ///< (layer * n_expert + expert) per slot, -1 = empty
+    std::vector<uint8_t> ring_busy_;                ///< 1 while a thread is filling ring_[slot] outside mu_
     std::unordered_map<int64_t, size_t> where_;     ///< key -> slot
     size_t ring_next_ = 0;
     mutable std::mutex mu_;
     int64_t n_layers_ = 0, n_expert_ = 0;
-    int64_t reads_ = 0;
+    std::atomic<int64_t> reads_{0};
     struct Chunk { uint8_t* host = nullptr; const uint8_t* device = nullptr; size_t bytes = 0; };
     std::vector<Chunk> mirror_chunks_;              ///< host USM chunks
     uint64_t mirror_bytes_ = 0;
