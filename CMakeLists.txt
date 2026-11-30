@@ -521,7 +521,7 @@ if(STRATA_ENABLE_XE)
                                  src/core/hip_arena.cpp src/core/stream_memop.cpp src/core/batch_copy.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/split_predict.cpp src/core/split_role.cpp src/core/stdin_lines.cpp
-                                 src/core/watchdog.cpp)
+                                 src/core/watchdog.cpp src/core/vram_profile.cpp)
   target_include_directories(strata_core PUBLIC include)
   target_link_libraries(strata_core PUBLIC strata_sycl strata_warnings strata_plan strata_platform)
   if(NOT WIN32)
@@ -708,7 +708,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
                                    src/core/plain_model_ernie.cpp
-                                   src/core/pcie_split.cpp
+                                   src/core/pcie_split.cpp src/core/pcie_auto.cpp
                                    src/artifact/yskn.cpp
                                    src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
                                    src/core/shead.cpp src/core/bdraft2.cpp src/core/bdraft2_runner.cpp

@@ -256,9 +256,11 @@ inline void ram_adapt2_round(RamAdapt2State& st, const float* usage, const int32
 inline constexpr uint64_t kTierRoomLeast = 192ull << 20;
 
 /// What a verify window takes beside a VRAM tier, counted apart from it: its rows (`max_t` tokens of `k` routed
-/// experts, three FP32 rows of `n_embd` each), sixteen experts in staging and 64 MiB.
-inline uint64_t tier_window_bytes(int64_t max_t, int64_t k, int64_t n_embd, uint64_t max_blob) {
-    return (uint64_t) max_t * (uint64_t) k * (uint64_t) n_embd * 4 * 3 + 16 * max_blob + (64ull << 20);
+/// experts, three FP32 rows of `n_embd` each), `staging_blobs` experts in staging and `scratch_pad`.
+inline uint64_t tier_window_bytes(int64_t max_t, int64_t k, int64_t n_embd, uint64_t max_blob,
+                                  int64_t staging_blobs = 16, uint64_t scratch_pad = (64ull << 20)) {
+    return (uint64_t) max_t * (uint64_t) k * (uint64_t) n_embd * 4 * 3 +
+           (uint64_t) staging_blobs * max_blob + scratch_pad;
 }
 
 /// A VRAM tier's room, for every engine that fills one from the free memory (PlainModel's rule).  Of `free_b` (counted_free's) on a device of `total_b`: less `window_b` and less the reserve -
