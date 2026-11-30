@@ -80,6 +80,8 @@
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/spec/copy_edit.hpp"
+#include "strata/spec/spec_tree.hpp"
 #include "strata/spec/window_hash.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -1991,9 +1993,13 @@ bool PlainModel::load_qwen(std::string& err) {
     // (--draft dflash2: DFlash2's windows, draft_windows.  Those past what the MTP layer and the lookup need are the
     // drafter's, as set_window_drafts' are: set_window_drafts may free them, n_snap_load_ marks where they start)
     const int widest = std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1;
-    const int lookup = opt_.suffix_draft > 0 || opt_.lookup_chain > 0 ? widest : 0;
-    const int beside = std::min(opt_.draft_windows, widest);
     const bool want_pl = model_mtp_ && opt_.pipeline_windows >= 2 && !last();
+    const bool host_spec_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                              strata::spec::CopyEditDrafter::edit_copy_enabled() ||
+                              strata::spec::OmegaTreeBuilder::enabled();
+    const int lookup = (opt_.suffix_draft > 0 || opt_.lookup_chain > 0 ||
+                        (host_spec_on && widest > 0 && !glm_ && !want_pl)) ? widest : 0;
+    const int beside = std::min(opt_.draft_windows, widest);
     if (model_mtp_ || lookup > 0 || beside > 0) {
         if (model_mtp_) opt_.spec = std::min({opt_.spec, opt_.max_t, k::kVerifyMaxT + 1});
         n_mtp_ = model_mtp_ ? opt_.spec - 1 : 0;
@@ -3741,6 +3747,10 @@ k::QsaAttnPools PlainModel::kv_pools(size_t a, int slot) const {
         pools.resident = (int32_t) kv_resident_cells_;
         pools.sparse_host = sparse_qsa_;
     }
+    if (slot < 0 && tree_cur_ != nullptr && tree_mask_dev_ != nullptr) {
+        pools.tree_mask = tree_mask_dev_;
+        pools.tree_pos0 = tree_pos0_;
+    }
     return pools;
 }
 
@@ -5273,7 +5283,28 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         } else {
             for (int t0 = 0; t0 < T; t0 += k::kVerifyMaxT) ab(t0, std::min(T - t0, k::kVerifyMaxT));
         }
-        if (rows)
+        if (tree_cur_ != nullptr) {
+            // Speculative tree verify (omega mode): evaluate each tree node in topological order from its parent's
+            // GDN state & conv history, leaving gdn_state_ / gdn_conv_ untouched until commit_tree commits the winning
+            // accepted path (100% bitwise identical to sequential autoregressive GDN recurrence).
+            const strata::spec::SpecTree& tr = *tree_cur_;
+            for (int i = 0; i < T; ++i) {
+                const float* src_s = i == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i]];
+                const float* src_c = i == 0 ? hist : tree_conv_tmp_[(size_t) tr.parent[i]];
+                if (!strata::gpu::copy_async(tree_gdn_tmp_[(size_t) i], src_s, state_bytes_, cs) ||
+                    !strata::gpu::copy_async(tree_conv_tmp_[(size_t) i], src_c, conv_bytes_, cs)) {
+                    err = std::string("plain model: tree GDN parent copy: ") + strata::gpu::last_error();
+                    return false;
+                }
+                k::gdn_conv_l2_multi(tree_conv_tmp_[(size_t) i], qkv_buf + (size_t) i * C, b.conv,
+                                     hc_buf + (size_t) i * C, (int) C, (int) (2 * HK), eps, 1, cs, 0, true, nullptr);
+                k::gdn_step_norm_multi(tree_gdn_tmp_[(size_t) i], hc_buf + (size_t) i * C, (int) C,
+                                       gate_buf + (size_t) i * HV, beta_buf + (size_t) i * HV,
+                                       z_ + (size_t) i * ZV, b.ssm_norm, eps, y_ + (size_t) i * ZV,
+                                       (int) HK, (int) HV, 1, counts_ + 1, cs, 0,
+                                       q8_out ? (void*) (xq_ + (size_t) i * q8_row) : nullptr, nullptr);
+            }
+        } else if (rows)
             for (int t = 0; t < T;) {   // a slot's rows from its own state (--batch-mtp: two, the state after the first kept)
                 const SlotSession& sl = slot_of(t);
                 const int n = first_of_two(t) ? 2 : 1;
@@ -7270,6 +7301,337 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     observe();
     return ok;
+}
+
+bool PlainModel::tree_verify_supported() const {
+    if (ernie_ || loop_ || glm_ || !next_.empty() || cpu_ != nullptr || cpu_tail_ != nullptr ||
+        opt_.kv_tcq != 0 || sparse_qsa_ || opt_.max_t < 2 || loop_ad_.active) {
+        return false;
+    }
+    if (!kv_host_.empty()) {
+        for (size_t a = 0; a < kv_host_.size(); ++a)
+            if (kv_streamed(a)) return false;
+    }
+    if (!dense_) {
+        // MoE tree verify runs eagerly on cs_ when all routed experts of local MoE layers are VRAM-resident.
+        if (res_d_ == nullptr) return false;
+        const int64_t E = spec_.n_expert;
+        for (int64_t r = 0; r < moe_trunk_; ++r)
+            for (int64_t e = 0; e < E; ++e)
+                if (res_[(size_t) (moe_local_[(size_t) r] * E + e)] < 0) return false;
+    }
+    return true;
+}
+
+bool PlainModel::ensure_tree_bufs(std::string& err) {
+    if (tree_mask_dev_ == nullptr) {
+        if (!strata::gpu::alloc_device(&tree_mask_dev_, (size_t) k::kWindowMaxT * sizeof(uint32_t))) {
+            err = std::string("plain model: tree mask allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+        allocs_.push_back(tree_mask_dev_);
+    }
+    if (!gdn_state_.empty()) {
+        if (gdn_rec_qkv_ == nullptr && !alloc_gdn_rec(err)) return false;
+        if (tree_gdn_tmp_.empty()) {
+            tree_gdn_tmp_.assign((size_t) k::kWindowMaxT, nullptr);
+            tree_conv_tmp_.assign((size_t) k::kWindowMaxT, nullptr);
+            for (int i = 0; i < k::kWindowMaxT; ++i) {
+                if (!strata::gpu::alloc_device(&tree_gdn_tmp_[(size_t) i], state_bytes_) ||
+                    !strata::gpu::alloc_device(&tree_conv_tmp_[(size_t) i], conv_bytes_)) {
+                    err = std::string("plain model: tree GDN scratch allocation failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+                allocs_.push_back(tree_gdn_tmp_[(size_t) i]);
+                allocs_.push_back(tree_conv_tmp_[(size_t) i]);
+            }
+        }
+    }
+    return true;
+}
+
+bool PlainModel::promote_kv_cell(size_t a, int64_t src_cell, int64_t dst_cell, std::string& err) {
+    if (src_cell == dst_cell) return true;
+    const k::QsaShapes qs = attn_shapes();
+    const int64_t ps = qs.page_size;
+    const int64_t nkv = qs.n_head_kv;
+    const int64_t hd = qs.head_dim;
+    const int64_t src_blk = src_cell / ps, dst_blk = dst_cell / ps;
+    const int64_t src_in = src_cell % ps, dst_in = dst_cell % ps;
+    const int64_t src_pg = ringed(a) ? (src_blk % ring_pages_) : src_blk;
+    const int64_t dst_pg = ringed(a) ? (dst_blk % ring_pages_) : dst_blk;
+    auto copy_plane = [&](void* base, size_t cell_bytes) -> bool {
+        if (base == nullptr) return true;
+        auto* p = static_cast<uint8_t*>(base);
+        for (int64_t h = 0; h < nkv; ++h) {
+            const size_t src_off = (size_t) ((src_pg * nkv + h) * ps + src_in) * cell_bytes;
+            const size_t dst_off = (size_t) ((dst_pg * nkv + h) * ps + dst_in) * cell_bytes;
+            if (!strata::gpu::copy_async(p + dst_off, p + src_off, cell_bytes, cs_)) {
+                err = std::string("plain model: promoting tree KV cell: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        return true;
+    };
+    const KvPtrs kp = kv_ptrs(a, -1);
+    const size_t fp16_b = (size_t) hd * 2;
+    const size_t q8_b = (size_t) hd;
+    const size_t sc_b = (size_t) (hd / k::KV_Q8_GROUP) * 2;
+    const size_t q4_b = (size_t) k::kv_q4_bytes_per_head((int) hd);
+    return copy_plane(kp.k_pool, fp16_b) && copy_plane(kp.v_pool, fp16_b) &&
+           copy_plane(kp.k_q, q8_b) && copy_plane(kp.v_q, q8_b) &&
+           copy_plane(kp.k_scale, sc_b) && copy_plane(kp.v_scale, sc_b) &&
+           copy_plane(kp.k_q4, q4_b) && copy_plane(kp.v_q4, q4_b);
+}
+
+bool PlainModel::forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, int32_t* out, std::string& err) {
+    const int M = tree.n_nodes;
+    if (M < 1 || M > opt_.max_t || pos0 < 0 || pos0 + M > opt_.max_cells) {
+        err = "plain model: tree verify window out of range";
+        return false;
+    }
+    const OnDevice on(dev_);
+    if (!ensure_tree_bufs(err) || !settle_window(err)) return false;
+    if (!dense_ && !all_resident(moe_trunk_, moe_local_.data(), err)) {
+        err = "plain model: tree verify requires resident MoE experts";
+        return false;
+    }
+    const ModelSpec& s = spec_;
+    const int64_t N = s.n_embd, NH = s.n_head;
+    const k::QsaShapes qs = attn_shapes();
+    for (int t = 0; t < M; ++t) {
+        if (tree.token[t] < 0 || tree.token[t] >= n_vocab_) {
+            err = "plain model: a tree token is out of the vocabulary";
+            return false;
+        }
+        const int64_t rope_p = pos0 + tree.depth[t];
+        if (!embed(tree.token[t], rope_p, h_emb_ + (size_t) t * N, false)) {
+            err = "plain model: tree embedding row could not be dequantized";
+            return false;
+        }
+        // KV cell is stored at logical slot pos0 + t; n_kv = pos0 + t + 1 covers all ancestors (parent[t] < t).
+        k::qsa_step_fill(h_step_ + (size_t) t * k::kStepCount, pos0 + t, qs);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[(size_t) (t * NH + h)] = (int32_t) rope_p;
+        int32_t* pk = h_pos_ + (size_t) opt_.max_t * NH;
+        for (int64_t h = 0; h < qs.n_head_kv; ++h) pk[(size_t) (t * qs.n_head_kv + h)] = (int32_t) rope_p;
+    }
+    if (!strata::gpu::copy_async(tree_mask_dev_, tree.ancestor_mask, (size_t) M * sizeof(uint32_t), cs_)) {
+        err = std::string("plain model: uploading tree ancestor masks: ") + strata::gpu::last_error();
+        return false;
+    }
+    ring_advance(pos0, M);
+    tree_cur_ = &tree;
+    tree_pos0_ = (int32_t) pos0;
+    const bool prev_res_rec = res_rec_;
+    if (!dense_) res_rec_ = true;
+    struct TreeGuard {
+        PlainModel& m;
+        bool prev_res;
+        ~TreeGuard() { m.tree_cur_ = nullptr; m.res_rec_ = prev_res; }
+    } guard{*this, prev_res_rec};
+    if (!run_window(M, false, err)) return false;
+    pick(logits_, M, pos0, m_out_, cs_);
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("plain model: tree verify sync: ") + strata::gpu::last_error();
+        return false;
+    }
+    for (int i = 0; i < M; ++i) out[i] = ((volatile int32_t*) h_out_)[i];
+    last_T_ = M;
+    mtp_h_set_ = false;
+    return true;
+}
+
+bool PlainModel::commit_tree(const strata::spec::SpecTree::WalkResult& walk, int64_t pos0, std::string& err) {
+    const OnDevice on(dev_);
+    const ModelSpec& s = spec_;
+    const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank, S = s.ssm_d_state, ZV = s.ssm_d_inner;
+    const int64_t C = 2 * HK * S + ZV;
+    // 1. Commit winning tree path into GDN recurrent state & conv history.
+    if (gdn_rec_qkv_ != nullptr && n_gdn_local_ > 0) {
+        try {
+            for (size_t g = 0; g < gdn_state_.size(); ++g) {
+                const int64_t idx = gdn_local_idx_[g];
+                if (idx < 0 || gdn_state_[g] == nullptr) continue;
+                for (int d = 0; d < walk.n_rows; ++d) {
+                    const int r = walk.accepted_rows[d];
+                    k::gdn_conv_commit(gdn_conv_[g],
+                                       gdn_rec_qkv_ + idx * gdn_qkv_stride_ + (size_t) r * C,
+                                       (int) C, counts_ + 1, cs_);
+                    k::gdn_step_norm_multi(gdn_state_[g],
+                                           gdn_rec_h_ + idx * gdn_h_stride_ + (size_t) r * C, (int) C,
+                                           gdn_rec_gate_ + idx * gdn_gb_stride_ + (size_t) r * HV,
+                                           gdn_rec_beta_ + idx * gdn_gb_stride_ + (size_t) r * HV,
+                                           z_, gdn_norm_[g], (float) s.rms_eps, y_, (int) HK, (int) HV, 1,
+                                           counts_ + 1, cs_, 0);
+                }
+            }
+        } catch (const std::exception& e) {
+            err = std::string("plain model: committing tree GDN state: ") + e.what();
+            return false;
+        }
+    }
+    // 2. Promote accepted off-trunk KV cells to contiguous positions [pos0, pos0 + n_rows).
+    // Ascending d guarantees src_cell > dst_cell, so in-place compaction never overwrites an unread source cell.
+    if (walk.off_trunk) {
+        const size_t n_attn = std::max({k_pool_.size(), k_q_.size(), k_q4_.size()});
+        for (int d = 1; d < walk.n_rows; ++d) {
+            if (walk.accepted_rows[d] == d) continue;
+            for (size_t a = 0; a < n_attn; ++a) {
+                if (!promote_kv_cell(a, pos0 + walk.accepted_rows[d], pos0 + d, err)) return false;
+            }
+        }
+        // Compact final normed hidden states hn_ and tap_dev_ rows along the accepted path for MTP / DFlash2 / Bdraft2.
+        const size_t h_bytes = (size_t) s.n_embd * sizeof(float);
+        for (int d = 1; d < walk.n_rows; ++d) {
+            if (walk.accepted_rows[d] == d) continue;
+            if (!strata::gpu::copy_async(hn_ + (size_t) d * s.n_embd,
+                                         hn_ + (size_t) walk.accepted_rows[d] * s.n_embd, h_bytes, cs_)) {
+                err = std::string("plain model: compacting tree hidden rows: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (tap_dev_ != nullptr && !tap_req_.empty()) {
+                const size_t t_bytes = tap_req_.size() * (size_t) s.n_embd * sizeof(float);
+                if (!strata::gpu::copy_async(tap_dev_ + (size_t) d * tap_req_.size() * (size_t) s.n_embd,
+                                             tap_dev_ + (size_t) walk.accepted_rows[d] * tap_req_.size() *
+                                                            (size_t) s.n_embd,
+                                             t_bytes, cs_)) {
+                    err = std::string("plain model: compacting tree tap rows: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::vector<int32_t>& stop, int64_t limit,
+                                int32_t* emitted, int& n_emit, strata::spec::SpecTree::WalkResult& walk_out,
+                                std::string& err, bool ext_only) {
+    n_emit = 0;
+    walk_out = strata::spec::SpecTree::WalkResult{};
+    if (cur_ < 0) { err = "plain model: spec_step_tree before spec_start"; return false; }
+    if (!tree.has_branches() || !tree_verify_supported() || window_masks_) {
+        // Fall back to standard linear spec_step over the trunk when there are no branches or tree verify is unsupported.
+        const int nd = std::max(0, tree.trunk_len - 1);
+        int32_t trunk_drafts[k::kVerifyMaxT] = {};
+        for (int i = 0; i < nd; ++i) trunk_drafts[i] = tree.token[i + 1];
+        if (!spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr,
+                       nd > 0 ? trunk_drafts : nullptr, nd, 0, ext_only || nd > 0)) {
+            return false;
+        }
+        walk_out.n_rows = n_emit;
+        walk_out.n_emit = n_emit;
+        walk_out.trunk_matched = std::max(0, n_emit - 1);
+        for (int i = 0; i < n_emit; ++i) {
+            walk_out.accepted_rows[i] = i;
+            walk_out.emitted[i] = emitted[i];
+        }
+        return true;
+    }
+
+    int32_t out[k::kVerifyMaxT] = {};
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!forward_tree(tree, cur_pos_, out, err)) return false;
+    const auto t1 = std::chrono::steady_clock::now();
+    spec_ms_check_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    walk_out = tree.walk_greedy(out, stop, limit);
+    if (walk_out.n_emit <= 0 || walk_out.n_emit > strata::spec::SpecTree::kMaxNodes) {
+        err = "plain model: invalid tree walk output";
+        return false;
+    }
+    const int n_keep = walk_out.n_rows;
+    const int accepted = std::max(0, n_keep - 1);
+    ++spec_windows_;
+    spec_drafted_ += tree.n_nodes - 1;
+    spec_accepted_ += accepted;
+    if (!after_rows(n_keep, cur_pos_, err)) return false;
+    if (!commit_tree(walk_out, cur_pos_, err)) return false;
+
+    for (int i = 0; i < walk_out.n_emit; ++i) emitted[i] = walk_out.emitted[i];
+    n_emit = walk_out.n_emit;
+    const int64_t pos = cur_pos_;
+    cur_ = walk_out.emitted[walk_out.n_emit - 1];
+    cur_pos_ = pos + n_keep;
+    drafts_.clear();
+    dprob_.clear();
+    if (ext_only || cur_pos_ >= opt_.max_cells || !has_mtp_ || n_mtp_ < 1) return true;
+    if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) n_keep * (size_t) spec_.n_embd * 4, cs_)) {
+        err = std::string("plain model: the MTP layer's tree input: ") + strata::gpu::last_error();
+        return false;
+    }
+    int32_t d = -1;
+    if (!mtp_run(n_keep, walk_out.emitted, pos + 1, &d, err)) return false;
+    drafts_.push_back(d);
+    const bool ok = mtp_chain(n_mtp_, cur_pos_ + 1, err);
+    spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    return ok;
+}
+
+bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
+                                int32_t* emitted, int& n_emit, std::string& err, bool ext_only) {
+    n_emit = 0;
+    if (cur_ < 0) { err = "plain model: spec_step_wide before spec_start"; return false; }
+    if (!next_.empty()) {
+        const OnDevice on(tail().dev_);
+        return tail().spec_step_wide(ext, n_ext, stop, limit, emitted, n_emit, err, ext_only);
+    }
+    if (ernie_ || loop_ || n_ext <= window_drafts()) {
+        return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
+    }
+    const int sub_drafts = std::max(1, window_drafts());
+    int offset = 0;
+    while (offset < n_ext && (int64_t) n_emit < limit && cur_pos_ < opt_.max_cells) {
+        const int64_t rem_limit = limit - (int64_t) n_emit;
+        const int64_t rem_ctx = opt_.max_cells - cur_pos_ - 1;
+        const int take = (int) std::min<int64_t>({(int64_t) (n_ext - offset), (int64_t) sub_drafts,
+                                                  rem_limit - 1, rem_ctx});
+        if (take <= 0) {
+            if (n_emit == 0) return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, nullptr, 0, 0, ext_only);
+            break;
+        }
+        const bool is_last_sub = (offset + take + 1 >= n_ext) || ((int64_t) n_emit + take + 1 >= limit);
+        int sub_emit = 0;
+        // Intermediate sub-windows skip MTP drafting (`ext_only = true`); only the final sub-window catches up MTP.
+        if (!spec_step(stop, rem_limit, emitted + n_emit, sub_emit, nullptr, err, nullptr,
+                       ext + offset, take, 8, ext_only || !is_last_sub)) {
+            return false;
+        }
+        n_emit += sub_emit;
+        const bool hit_stop = sub_emit > 0 &&
+            std::find(stop.begin(), stop.end(), emitted[n_emit - 1]) != stop.end();
+        const bool full_sub = (sub_emit == take + 1);
+        const bool bonus_matches_next = full_sub && (offset + take < n_ext) && (cur_ == ext[offset + take]);
+        offset += take + 1;
+        if (!bonus_matches_next || hit_stop || offset >= n_ext) {
+            // Early exit on first mismatch or EOS; run MTP catch-up once if skipped on this sub-window.
+            if (!ext_only && !is_last_sub && !hit_stop && (int64_t) n_emit < limit &&
+                cur_pos_ < opt_.max_cells && has_mtp_ && n_mtp_ >= 1) {
+                const int64_t sub_pos0 = cur_pos_ - sub_emit;
+                if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) sub_emit * (size_t) spec_.n_embd * 4, cs_)) {
+                    err = std::string("plain model: wide MTP catch-up: ") + strata::gpu::last_error();
+                    return false;
+                }
+                int32_t d = -1;
+                if (!mtp_run(sub_emit, emitted + n_emit - sub_emit, sub_pos0 + 1, &d, err)) return false;
+                drafts_.push_back(d);
+                if (!mtp_chain(n_mtp_, cur_pos_ + 1, err)) return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err) {
+    if (ernie_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
+        return {};
+    }
+    auto run_chunk = [&](const int32_t* toks, int n, int64_t pos0, int32_t* out, std::string& e) -> bool {
+        return forward(toks, n, pos0, out, nullptr, e, false);
+    };
+    auto do_reset = [&](std::string& e) -> bool { return reset(e); };
+    return strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err);
 }
 
 bool PlainModel::pipelined_spec() const {

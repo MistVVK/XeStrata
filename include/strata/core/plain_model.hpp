@@ -46,6 +46,8 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/guess_gate.hpp"
+#include "strata/spec/spec_tree.hpp"
+#include "strata/spec/wide_copy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -633,6 +635,18 @@ public:
     bool spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                    std::string& err, const int32_t* follow = nullptr, const int32_t* ext = nullptr, int n_ext = 0,
                    int match = 0, bool ext_only = false);
+    /// Whether this model/config supports single-pass parallel ancestor-mask speculative tree verify (omega mode).
+    bool tree_verify_supported() const;
+    /// Verify a multi-branch / multi-level speculative tree in parallel with ancestor masks and greedy exact walk.
+    bool spec_step_tree(const strata::spec::SpecTree& tree, const std::vector<int32_t>& stop, int64_t limit,
+                        int32_t* emitted, int& n_emit, strata::spec::SpecTree::WalkResult& walk_out,
+                        std::string& err, bool ext_only = false);
+    /// Wide Copy Pass (32/48/64 width): verify up to `n_ext` copy/edit tokens in back-to-back sub-windows with
+    /// immediate early-exit on first mismatch and a single drafter catch-up at the end.
+    bool spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
+                        int32_t* emitted, int& n_emit, std::string& err, bool ext_only = false);
+    /// Startup GPU bitwise width-invariance and latency auto-calibration (no GPU/model name branching).
+    strata::spec::WideCalibResult calibrate_wide_copy(std::string& err);
     /// --window-hashes: this window's fingerprint line (strata/spec/window_hash.hpp), from the last stage's final
     /// normed rows.  Opens the file on the first call; a no-op when --window-hashes was not given.
     bool write_window_hash(int64_t index, int64_t pos, int T, const int32_t* argmax, std::string& err);
@@ -1624,6 +1638,18 @@ private:
     void free_gdn_rec();
     bool commit_gdn_stage(int n_keep, int T, std::string& err);
     bool commit_gdn(int n_keep, int T, std::string& err);
+    // Speculative tree verify (omega mode): per-node ancestor mask and single-layer reusable GDN parent scratch.
+    const strata::spec::SpecTree* tree_cur_ = nullptr;
+    int32_t tree_pos0_ = 0;
+    uint32_t* tree_mask_dev_ = nullptr;
+    std::vector<float*> tree_gdn_tmp_;
+    std::vector<float*> tree_conv_tmp_;
+    float* tree_gdn_work_ = nullptr;
+    float* tree_conv_work_ = nullptr;
+    bool ensure_tree_bufs(std::string& err);
+    bool forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, int32_t* out, std::string& err);
+    bool commit_tree(const strata::spec::SpecTree::WalkResult& walk, int64_t pos0, std::string& err);
+    bool promote_kv_cell(size_t a, int64_t src_cell, int64_t dst_cell, std::string& err);
     /// --pipeline-windows 2, a stage before the last: the rows' copies of the window before a guess and the state that
     /// window left (per GDN block), whether the copies are there, and (the last stage's) the guessed window the first
     /// stage computed: its tokens from position pl_pos_ and the rows it handed on

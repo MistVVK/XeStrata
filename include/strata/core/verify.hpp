@@ -32,6 +32,7 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/spec/spec_tree.hpp"
 
 #include "strata/core/gpu.hpp"
 
@@ -165,6 +166,14 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Whether this verifier can run parallel ancestor-mask speculative tree verification (omega mode).
+    bool tree_verify_supported() const;
+    /// Parallel verify of a multi-branch / multi-level speculative tree with ancestor masks; writes argmax per node.
+    bool run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                  std::string& err);
+    /// Commit the winning greedy path of the last run_tree(), keeping KV, QSA indexer, PLE, and GDN bit-exact.
+    bool commit_tree(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                     PoolMultiFn pool, void* user, std::string& err);
     /// Whether the last run() captured its window's graph: that round's time is mostly the capture's, not the window's
     bool captured_last() const { return captured_last_; }
     size_t captured_graph_bytes() const { return graph_bytes_max_; }
@@ -623,6 +632,14 @@ private:
     bool rt_dump_ = false, rt_replay_ = false;
     int rt_req_ = -1;
     int64_t rt_pos0_ = INT64_MAX;
+    // Speculative tree verify (omega mode): ancestor mask + single-layer reusable GDN parent scratch.
+    const strata::spec::SpecTree* tree_cur_ = nullptr;
+    int32_t tree_pos0_ = 0;
+    uint32_t* tree_mask_dev_ = nullptr;
+    float* tree_save_R_ = nullptr;
+    std::vector<float*> tree_gdn_tmp_;
+    std::vector<float*> tree_conv_tmp_;
+    bool ensure_tree_bufs(std::string& err);
     strata::gpu::Event* commit_done_ = nullptr;   // recorded after an async commit (set_commit_async)
     bool commit_pending_ = false;
     // the routed experts' protocol with the host: the mapped doorbell, ids, weights, CPU rows, flags and plans, the
