@@ -48,6 +48,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -701,7 +702,7 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
 }
 
 bool PlainModel::load_arch(std::string& err) {
-    return spec_.arch == ModelArch::Glm5Next ? load_glm5(err) : load_qwen(err);
+    return (spec_.arch == ModelArch::Glm5Next || spec_.arch == ModelArch::GigaChat4) ? load_glm5(err) : load_qwen(err);
 }
 
 // --kv not given: the FP16 cache unless it leaves blocks off the GPU (whose CPU forward costs far more than the
@@ -1151,7 +1152,11 @@ bool PlainModel::rope_scalings(const ModelSpec& s, const PlainOptions& opt, k::R
         rs.ext_factor = opt.yarn_ext_factor >= 0 ? opt.yarn_ext_factor : rs.type == RST::YaRN ? 1.0 : 0.0;
     }
     rs.attn_factor = opt.yarn_attn_factor;
-    // the file's ramp bounds where it writes them (plamo3), else the options'
+    // MLA with YaRN (GigaChat 4 / DeepSeek): RoPE keeps unit amplitude (cancelling rope_scaled_angle's log term)
+    // while softmax kq_scale carries the full mscale^2 (llama-context.cpp yarn_attn_factor_adjust).
+    if (s.arch == ModelArch::GigaChat4 && rs.type != RST::None && rs.ext_factor != 0.0)
+        rs.attn_factor = opt.yarn_attn_factor / (1.0 + 0.1 * std::log(1.0 / rs.freq_scale()));
+    // the file's ramp bounds where it writes them (plamo3, gigachat4), else the options'
     rs.beta_fast = s.yarn_beta_fast > 0 ? s.yarn_beta_fast : opt.yarn_beta_fast;
     rs.beta_slow = s.yarn_beta_slow > 0 ? s.yarn_beta_slow : opt.yarn_beta_slow;
     if (opt.rope_freq_scale > 0 && rs.type == RST::None) {   // llama.cpp: a linear scaling of 1 / scale
@@ -1211,6 +1216,7 @@ bool PlainModel::load_qwen(std::string& err) {
     if (!rope_scalings(s, opt_, rope_full_, rope_swa_, err)) return false;
     k::rope_scaling_set(rope_full_);
     k::gdn_set_silu_gate(q35);
+    k::gdn_set_grouped_heads(false);
 
     const GgufModel& m = *model_;
     if (!load_hadamard(err)) return false;
@@ -1883,11 +1889,13 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     const uint64_t FF = (uint64_t) s.n_ff_exp;
     // the MTP layer's input rows ([embedding | trunk row], 2 N wide) go through qfull and x16
     const uint64_t U = (uint64_t) T, TK = U * K, QW = std::max<uint64_t>((has_gate_ ? 2u : 1u) * NH * HD, has_mtp_ ? 2 * N : 0);
-    // GLM-5.3-Flash's widest inputs: the four streams (the mHC's mixes), the MLA's output, the dense FFN's down, KDA's
-    const uint64_t gw = glm_ ? std::max<uint64_t>({4 * N, NH * (uint64_t) s.value_length_mla, (uint64_t) s.n_ff,
-                                                   NH * (uint64_t) s.kda_head_dim})
+    // MLA/DSA models' widest inputs: mHC streams (when g_hc_ > 1), MLA output, dense/shared FFN, KDA, LoRA ranks
+    const uint64_t gw = glm_ ? std::max<uint64_t>({(uint64_t) g_hc_ * N, NH * (uint64_t) s.value_length_mla,
+                                                   (uint64_t) s.n_ff, (uint64_t) s.n_ff_shexp,
+                                                   NH * (uint64_t) s.kda_head_dim,
+                                                   (uint64_t) s.q_lora_rank, (uint64_t) s.kv_lora_rank})
                              : 0;
-    const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, FF, has_mtp_ ? 2 * N : 0, gw});
+    const uint64_t max_in = std::max<uint64_t>({N, ZV, glm_ ? uint64_t{0} : NH * HD, FS, FF, has_mtp_ ? 2 * N : 0, gw});
     b.T = T;
     b.gu_elems = (int64_t) (2 * FF * N);
     b.d_elems = (int64_t) (N * FF);
@@ -1907,10 +1915,15 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         for (const W* w : {&bl->qkv, &bl->z, &bl->alpha, &bl->beta, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o,
                            &bl->sh_gate, &bl->sh_up, &bl->sh_down})
             b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
-    for (const GBlock& g : gblocks_)
-        for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b, &g.q_a,
-                           &g.q_b, &g.kv_a, &g.idx_q_b, &g.idx_k, &g.idx_gate, &g.o, &g.ffn_gate, &g.ffn_up, &g.ffn_down})
+    auto scan_gblock = [&](const GBlock& g) {
+        for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b,
+                           &g.gdn_qkv, &g.gdn_z, &g.gdn_alpha, &g.gdn_beta, &g.q_a, &g.q_b, &g.kv_a, &g.attn_gate,
+                           &g.idx_q_b, &g.idx_k, &g.idx_gate, &g.idx_proj_w, &g.o, &g.ffn_gate, &g.ffn_up,
+                           &g.ffn_down})
             b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
+    };
+    for (const GBlock& g : gblocks_) scan_gblock(g);
+    if (glm_ && has_mtp_) scan_gblock(gmtp_);
     b.gemm_elems = std::min<int64_t>(b.gemm_elems, (int64_t) 1 << 25);
     uint64_t at = 0, in = 0;   // in: the bytes taken in piece pi
     size_t pi = 0;
@@ -1938,12 +1951,35 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         at += n;
     };
     take(b.x, U * N * 4); take(b.hn, U * N * 4); take(b.mix, U * N * 4); take(b.x16, U * max_in * 2);
-    take(b.qkv, U * C * 4); take(b.z, U * ZV * 4); take(b.ab, U * 2 * HV * 4); take(b.gate, U * HV * 4);
-    take(b.beta, U * HV * 4); take(b.h, U * C * 4); take(b.y, U * ZV * 4); take(b.y16, U * ZV * 2);
-    take(b.qfull, U * QW * 4); take(b.qcur, U * NH * HD * 4); take(b.kraw, U * NKV * HD * 4);
-    take(b.kcur, U * NKV * HD * 4); take(b.vcur, U * NKV * HD * 4); take(b.attn, U * NH * HD * 4);
-    take(b.attn32, U * NH * HD * 4);
-    take(b.steps, U * k::kStepCount * 4); take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4);
+    // For MLA/DSA models (glm_), two per-chunk ping-pong slabs g_absT / g_abs ([U][NH * KVR]) cover every
+    // mutually disjoint phase scratch (GDN qkv/z/y/h/y16, MLA abs/lat/vo/iq, MoE gu/hh, dense/shared SwiGLU ffg/ffu),
+    // cutting device scratch per token in half so prompt_borrow fits 2x longer chunks with half as many PCIe misses.
+    const uint64_t glm_slab_w = glm_ ? NH * (uint64_t) s.kv_lora_rank : 0;
+    const bool glm_alias_gdn = glm_ && s.kda_head_dim == 0 && C > 0 && (C + 2 * ZV) <= glm_slab_w &&
+                               (C * 4 + ZV * 2) <= glm_slab_w * 4;
+    const bool glm_alias_moe = glm_ && !dense_ && (K * 2 * FF) <= glm_slab_w && (K * FF) <= glm_slab_w;
+    if (glm_) {
+        take(b.g_absT, U * glm_slab_w * 4);
+        take(b.g_abs, U * glm_slab_w * 4);
+    }
+    if (glm_alias_gdn) {
+        b.qkv = b.g_absT;
+        b.z = b.g_absT != nullptr ? b.g_absT + U * C : nullptr;
+        b.y = b.g_absT != nullptr ? b.g_absT + U * (C + ZV) : nullptr;
+        b.h = b.g_abs;
+        b.y16 = b.g_abs != nullptr ? reinterpret_cast<uint16_t*>(b.g_abs + U * C) : nullptr;
+    } else {
+        take(b.qkv, U * C * 4); take(b.z, U * ZV * 4);
+        take(b.h, U * C * 4); take(b.y, U * ZV * 4); take(b.y16, U * ZV * 2);
+    }
+    take(b.ab, U * 2 * HV * 4); take(b.gate, U * HV * 4); take(b.beta, U * HV * 4);
+    if (!glm_) {
+        take(b.qfull, U * QW * 4); take(b.qcur, U * NH * HD * 4); take(b.kraw, U * NKV * HD * 4);
+        take(b.kcur, U * NKV * HD * 4); take(b.vcur, U * NKV * HD * 4); take(b.attn, U * NH * HD * 4);
+        take(b.attn32, U * NH * HD * 4);
+    }
+    take(b.steps, U * k::kStepCount * 4);
+    if (!glm_) { take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4); }
     if (sparse_qsa_) {
         const uint64_t rows = std::min<uint64_t>(U, 64);
         take(b.qsa_raw, U * 128 * 4); take(b.qsa_query, U * 512 * 4);
@@ -1951,7 +1987,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         take(b.qsa_ids, rows * 2052 * 4);
     }
     take(b.rlog, U * E * 4); take(b.ids, TK * 4); take(b.w, TK * 4); take(b.shared, U * N * 4);
-    take(b.sh_g, (U + 4) * 4); take(b.sh_gate, U * FS * 4); take(b.sh_up, U * FS * 4);
+    if (!glm_) { take(b.sh_g, (U + 4) * 4); take(b.sh_gate, U * FS * 4); take(b.sh_up, U * FS * 4); }
     // the FP16 path's: the routed rows and the SwiGLU in FP16, kGroup experts' FP16 weights, the down product's rows
     // in grouped order (the int8 one writes them in routing order, straight into parts); beside the int8 products'
     // where a chunk of T tokens reaches int8_below rows an expert spread over every expert.  They are 0.9 GB at 8192
@@ -1967,7 +2003,14 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     bool any_tail = false;
     for (const auto& f : lay.fmt) any_tail = any_tail || f.tail_off != 0;
     const uint64_t dm_need = (b.f16 || any_tail) ? 1 : 0;
-    take(b.xs16, f16 * TK * N * 2); take(b.gu, TK * 2 * FF * 4); take(b.hh, TK * FF * 4); take(b.h16, f16 * TK * FF * 2);
+    take(b.xs16, f16 * TK * N * 2);
+    if (glm_alias_moe) {
+        b.gu = b.g_absT;
+        b.hh = b.g_abs;
+    } else {
+        take(b.gu, TK * 2 * FF * 4); take(b.hh, TK * FF * 4);
+    }
+    take(b.h16, f16 * TK * FF * 2);
     take(b.dm, dm_need * TK * N * 4); take(b.parts, TK * N * 4); take(b.moe_out, U * N * 4);
     take(b.src, TK * 4); take(b.slot, TK * 4); take(b.bounds, (E + 1) * 4); take(b.entry, TK * 4);
     take(b.dq_gu, f16 * (uint64_t) PromptBufs::kGroup * (uint64_t) b.gu_elems * 2);
@@ -1985,9 +2028,13 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     for (const Block* bl : all)
         for (const W* w : {&bl->qkv, &bl->z, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o})
             dup = dup || k::iq_mmq_type_dup(w->type);
-    for (const GBlock& g : gblocks_)
-        for (const W* w : {&g.q, &g.k, &g.v, &g.o, &g.q_a, &g.q_b, &g.ffn_gate, &g.ffn_down})
+    auto scan_dup = [&](const GBlock& g) {
+        for (const W* w : {&g.q, &g.k, &g.v, &g.gdn_qkv, &g.gdn_z, &g.o, &g.q_a, &g.q_b, &g.kv_a, &g.k_b, &g.v_b,
+                           &g.attn_gate, &g.idx_q_b, &g.idx_k, &g.idx_proj_w, &g.ffn_gate, &g.ffn_up, &g.ffn_down})
             dup = dup || k::iq_mmq_type_dup(w->type);
+    };
+    for (const GBlock& g : gblocks_) scan_dup(g);
+    if (glm_ && has_mtp_) scan_dup(gmtp_);
     dup = dup || (has_mtp_ && k::iq_mmq_type_dup(mtp_eh_.type));
     const uint64_t rep = dup ? 2 : 1;
     const uint64_t xq_cols = rep * std::max<uint64_t>(TK * N, U * max_in);   // the routed rows', or a dense input's
@@ -2018,27 +2065,68 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         take(b.g_comb, U * 4 * 4); take(b.g_y, U * N * 4);
     }
     if (glm_) {   // plain_prompt_glm5.cpp
-        const uint64_t HC = 4, MIX = (2 + HC) * HC, S = (uint64_t) s.kda_head_dim, GC = NH * S;
+        const uint64_t HC = (uint64_t) g_hc_, MIX = HC > 1 ? (2 + HC) * HC : 0;
+        const uint64_t S = (uint64_t) s.kda_head_dim, GC = NH * S;
         const uint64_t QLR = (uint64_t) s.q_lora_rank, KVR = (uint64_t) s.kv_lora_rank;
         const uint64_t QK = (uint64_t) s.key_length_mla, VD = (uint64_t) s.value_length_mla;
         const uint64_t IH = (uint64_t) s.idx_n_head, ID = (uint64_t) s.idx_key_length;
         const uint64_t FW = (uint64_t) std::max<int64_t>(s.n_ff, s.n_ff_shexp);
-        const uint64_t blocks = (uint64_t) (opt_.max_cells / s.idx_kpool + 1);
-        k::QsaShapes qs;
-        qs.idx_block = s.idx_kpool;
-        qs.idx_top_k = s.idx_top_k;
-        const uint64_t cap = (uint64_t) k::qsa_selection_width(k::kTopkMaxCells, qs);
-        take(b.g_hs, U * HC * N * 4); take(b.g_mixes, U * MIX * 4); take(b.g_post, U * HC * 4);
-        take(b.g_comb, U * HC * HC * 4); take(b.g_y, U * N * 4); take(b.g_steps, U * k::kStepCount * 4);
-        for (float** p : {&b.g_q, &b.g_k, &b.g_v, &b.g_qc, &b.g_kc, &b.g_vc, &b.g_f, &b.g_gate, &b.g_g2, &b.g_o, &b.g_oy})
-            take(*p, U * GC * 4);
-        take(b.g_fa, U * S * 4); take(b.g_ga, U * S * 4); take(b.g_beta, U * NH * 4);
-        take(b.g_qa, U * QLR * 4); take(b.g_qr, U * QLR * 4); take(b.g_qb, U * NH * QK * 4); take(b.g_qbT, U * NH * QK * 4);
-        for (float** p : {&b.g_absT, &b.g_abs, &b.g_lat, &b.g_latT}) take(*p, U * NH * KVR * 4);
-        take(b.g_kv, U * KVR * 4); take(b.g_voT, U * NH * VD * 4); take(b.g_vo, U * NH * VD * 4);
-        take(b.g_iq, U * IH * ID * 4); take(b.g_ik, U * ID * 4); take(b.g_ig, U * ID * 4); take(b.g_iw, U * IH * 4);
-        take(b.g_scores, U * blocks * 4); take(b.g_ids, U * cap * 4);
-        take(b.g_ffg, U * FW * 4); take(b.g_ffu, U * FW * 4);
+        const uint64_t blocks = s.idx_kpool > 0 ? (uint64_t) (opt_.max_cells / s.idx_kpool + 1) : 0;
+        const uint64_t score_rows = s.idx_kpool == 1 ? std::min<uint64_t>(U, 64) : U;
+        b.g_score_rows = (int64_t) score_rows;
+        uint64_t cap = 0;
+        if (s.idx_top_k > 0 && s.idx_kpool > 0) {
+            k::QsaShapes qs;
+            qs.idx_block = s.idx_kpool;
+            qs.idx_top_k = s.idx_top_k;
+            cap = (uint64_t) k::qsa_selection_width(k::kTopkMaxCells, qs);
+        }
+        if (HC > 1) {
+            take(b.g_hs, U * HC * N * 4); take(b.g_mixes, U * MIX * 4); take(b.g_post, U * HC * 4);
+            take(b.g_comb, U * HC * HC * 4); take(b.g_y, U * N * 4);
+        }
+        take(b.g_steps, U * k::kStepCount * 4);
+        if (S > 0) {
+            for (float** p : {&b.g_q, &b.g_k, &b.g_v, &b.g_qc, &b.g_kc, &b.g_vc, &b.g_f, &b.g_gate, &b.g_g2, &b.g_o, &b.g_oy})
+                take(*p, U * GC * 4);
+            take(b.g_fa, U * S * 4); take(b.g_ga, U * S * 4); take(b.g_beta, U * NH * 4);
+        }
+        take(b.g_qa, U * QLR * 4); take(b.g_qr, U * QLR * 4); take(b.g_qb, U * NH * QK * 4);
+        take(b.g_qbT, U * std::max<uint64_t>(NH * QK, has_mtp_ ? 2 * N : 0) * 4);
+        b.g_lat = b.g_absT;
+        b.g_latT = b.g_abs;
+        take(b.g_kv, U * KVR * 4);
+        if (VD <= KVR) {
+            b.g_voT = b.g_absT;
+            b.g_vo = b.g_abs;
+        } else {
+            take(b.g_voT, U * NH * VD * 4);
+            take(b.g_vo, U * NH * VD * 4);
+        }
+        if (g_qk_rope_ > 0) {
+            take(b.g_qpe, U * NH * (uint64_t) g_qk_rope_ * 4);
+            take(b.g_kpe, U * (uint64_t) g_qk_rope_ * 4);
+            take(b.g_kvraw, U * (uint64_t) g_lat_w_ * 4);
+        }
+        if (g_gated_attn_) take(b.g_agate, U * NH * VD * 4);
+        if (s.norm_gate_rank > 0) {
+            take(b.g_gn_h, U * (uint64_t) s.norm_gate_rank * 4);
+            take(b.g_gn_g, U * std::max<uint64_t>({N, QLR, KVR}) * 4);
+        }
+        if (s.idx_top_k > 0) {
+            if (IH * ID <= glm_slab_w) b.g_iq = b.g_absT;
+            else take(b.g_iq, U * IH * ID * 4);
+            take(b.g_ik, U * ID * 4);
+            if (s.idx_kpool > 1) take(b.g_ig, U * ID * 4);
+            take(b.g_iw, U * IH * 4);
+            take(b.g_scores, score_rows * blocks * 4); take(b.g_ids, U * cap * 4);
+        }
+        if (FW <= glm_slab_w) {
+            b.g_ffg = b.g_absT;
+            b.g_ffu = b.g_abs;
+        } else {
+            take(b.g_ffg, U * FW * 4); take(b.g_ffu, U * FW * 4);
+        }
     }
     dev_bytes = at;
     at = 0;
@@ -2119,21 +2207,22 @@ uint64_t PlainModel::encoder_buffer_bytes(int64_t T) {
 
 bool PlainModel::open_experts(std::string& err) {
     const ModelSpec& s = spec_;
-    n_moe_ = s.n_moe_layers() + (model_mtp_ ? 1 : 0);
+    const bool mtp_moe = model_mtp_ && !mtp_dense_;
+    n_moe_ = s.n_moe_layers() + (mtp_moe ? 1 : 0);
     const int64_t L = n_moe_, E = s.n_expert;
     // this stage's MoE layers: its blocks', then the MTP layer's (the tiers' last MoE layer)
     moe_local_.clear();
     for (int64_t l = lb_; l < le_; ++l)
         if (s.layer_routes(l)) moe_local_.push_back(s.moe_index(l));
     moe_trunk_ = (int64_t) moe_local_.size();
-    if (has_mtp_) moe_local_.push_back(L - 1);
+    if (has_mtp_ && !mtp_dense_) moe_local_.push_back(L - 1);
     const int64_t LS = (int64_t) moe_local_.size();
     level_zero_ = Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero;
     if (root_ == this) {
         std::vector<int64_t> blocks;
         for (int64_t l = 0; l < s.n_layer; ++l)
             if (s.layer_routes(l)) blocks.push_back(l);
-        if (model_mtp_) blocks.push_back(s.n_layer);   // the MTP layer's experts: the tiers' last MoE layer
+        if (mtp_moe) blocks.push_back(s.n_layer);   // the MTP layer's experts: the tiers' last MoE layer
         if (!expert_layout_from_gguf(opt_.gguf, blocks, E, s.n_embd, s.n_ff_exp, err)) return false;
     }
     const auto& lay = k::cpu::expert_layout();
@@ -3157,7 +3246,7 @@ bool PlainModel::resolve_kv_resident(std::string& err) {
     if (glm_ || opt_.cpu || cpu_tail_ != nullptr || opt_.encoder || opt_.batch_slots > 0) {
         if (opt_.kv_resident > 0 && first())
             std::fprintf(stderr, "xestrata plain: --kv-resident is off: %s\n",
-                         glm_ ? "GLM-5.3-Flash's DSA caches stream with --kv-ram"
+                         glm_ ? "MLA/DSA caches stream with --kv-ram"
                               : opt_.encoder ? "an encoder reads no decode context"
                               : opt_.batch_slots > 0 ? "--batch" : "the CPU's forward");
         opt_.kv_resident = 0;
@@ -3720,14 +3809,19 @@ void PlainModel::set_embeddings(const std::vector<const float*>* rows) {
     for (PlainModel* st : chain()) st->emb_rows_ = rows;
 }
 
-bool PlainModel::embed(int32_t tok, int64_t pos, float* dst) const {
+bool PlainModel::embed(int32_t tok, int64_t pos, float* dst, bool mtp) const {
     if (tok < 0 || tok >= n_vocab_) return false;
-    if (emb_rows_ != nullptr && pos >= 0 && pos < (int64_t) emb_rows_->size() && (*emb_rows_)[(size_t) pos] != nullptr) {
+    if (!mtp && emb_rows_ != nullptr && pos >= 0 && pos < (int64_t) emb_rows_->size() &&
+        (*emb_rows_)[(size_t) pos] != nullptr) {
         std::memcpy(dst, (*emb_rows_)[(size_t) pos], (size_t) spec_.n_embd * 4);
         return true;
     }
-    if (!k::cpu::native_row_to_float(emb_type_, emb_ + (size_t) tok * emb_row_, dst, spec_.n_embd)) return false;
-    if (hdmd_block_ > 0 && hdmd_inv_weights_.count("token_embd.weight") != 0) {
+    const bool use_mtp = mtp && mtp_emb_ != nullptr;
+    const uint8_t* src = use_mtp ? mtp_emb_ : emb_;
+    const int etype = use_mtp ? mtp_emb_type_ : emb_type_;
+    const size_t erow = use_mtp ? mtp_emb_row_ : emb_row_;
+    if (!k::cpu::native_row_to_float(etype, src + (size_t) tok * erow, dst, spec_.n_embd)) return false;
+    if (!use_mtp && hdmd_block_ > 0 && hdmd_inv_weights_.count("token_embd.weight") != 0) {
         k::cpu::hadamard_rotate(dst, (int) spec_.n_embd, hdmd_block_, nullptr);
         if (emb_inv_signs_ != nullptr)
             for (int64_t i = 0; i < spec_.n_embd; ++i) dst[i] *= emb_inv_signs_[i];
@@ -3995,14 +4089,15 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens, bool 
         parts.push_back({ib.block_pos, 4, 4});
     }
     if (recurrent_only && ring_pages_ == 0) return parts;
-    if (glm_) {   // per DSA block: its latent and indexer rows a cell, the pools that the cells close
-        const int64_t KVR = s.kv_lora_rank, ID = s.idx_key_length;
-        const int64_t pools = std::min<int64_t>(g_max_blocks_, tokens / s.idx_kpool + 1);
+    if (glm_) {   // per DSA/MLA block: its latent and indexer rows a cell, the pools that the cells close
+        const int64_t lat_w = g_lat_w_ > 0 ? g_lat_w_ : s.kv_lora_rank;
+        const int64_t ID = s.idx_key_length;
+        const int64_t pools = s.idx_kpool > 0 ? std::min<int64_t>(g_max_blocks_, tokens / s.idx_kpool + 1) : 0;
         for (size_t d = 0; d < g_latent_.size(); ++d) {
             if (g_latent_[d] == nullptr) continue;
-            parts.push_back({g_latent_[d], (size_t) (tokens * KVR) * 2, 2});
-            parts.push_back({g_idx_cache_[d], (size_t) (tokens * 2 * ID) * 4, 4});
-            parts.push_back({g_pooled_[d], (size_t) (pools * ID) * 4, 4});
+            parts.push_back({g_latent_[d], (size_t) (tokens * lat_w) * 2, 2});
+            if (g_idx_cache_[d] != nullptr) parts.push_back({g_idx_cache_[d], (size_t) (tokens * 2 * ID) * 4, 4});
+            if (g_pooled_[d] != nullptr && pools > 0) parts.push_back({g_pooled_[d], (size_t) (pools * ID) * 4, 4});
         }
         return parts;
     }
@@ -4909,6 +5004,9 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
         n_dvocab_ = 0;
     }
     has_mtp_ = false;
+    mtp_dense_ = false;
+    mtp_head_ = W{};
+    mtp_head_name_.clear();
     n_mtp_ = 0;
     drafts_.clear();
     dprob_.clear();
@@ -5008,15 +5106,15 @@ void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
     if (head_.type == kBF16) {
         k::bf16_gemv_fp32_mmvf_multi(x, head_.n_in, static_cast<const uint16_t*>(head_.data), logits_, head_.n_out,
                                      head_.n_in, head_.n_out, T, cs);
-        return;
-    }
-    if (head_.type == kF32) {
+    } else if (head_.type == kF32) {
         k::f32_gemv_fp32_mmvf_multi(x, head_.n_in, static_cast<const float*>(head_.data), logits_, head_.n_out,
                                     head_.n_in, head_.n_out, T, cs);
-        return;
+    } else {
+        k::quantize_q8_1(x, xq_, head_.n_in, T, k::Q81Rule::Decode, cs);
+        k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, T, cs);
     }
-    k::quantize_q8_1(x, xq_, head_.n_in, T, k::Q81Rule::Decode, cs);
-    k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, T, cs);
+    if (spec_.final_logit_softcap > 0.0)
+        k::logit_softcap(logits_, (int64_t) T * head_.n_out, (float) spec_.final_logit_softcap, cs);
 }
 
 bool PlainModel::record_mtp(int T, strata::gpu::Stream cs, std::string& err) {
@@ -5082,56 +5180,61 @@ bool PlainModel::record_mtp_slots(int T, strata::gpu::Stream cs, std::string& er
 }
 
 void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
-    const int n_in = head_.n_in;
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    const int n_in = hw.n_in;
     // the head's own product of n rows in its form (the subset's, the whole head's, or int2_'s candidates)
-    auto exact = [this, n_in](const void* rows, int n, float* y, void* s) {
-        if (head_.type == kBF16) {
+    auto exact = [this, &hw, n_in](const void* rows, int n, float* y, void* s) {
+        if (hw.type == kBF16) {
             k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(rows), y, n, n_in, n, 1, s);
-        } else if (head_.type == kF32) {
+        } else if (hw.type == kF32) {
             k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(rows), y, n, n_in, n, 1, s);
         } else {
-            k::native_mmvq(head_.type, rows, xq_, y, n_in, n, 1, s);
+            k::native_mmvq(hw.type, rows, xq_, y, n_in, n, 1, s);
         }
     };
-    const void* rows = dhead_ != nullptr ? dhead_ : head_.data;   // the subset's rows: logits_[i] is token dvocab_[i]'s
-    const int n = (int) (dhead_ != nullptr ? n_dvocab_ : head_.n_out);
-    if (q8_in(head_)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
+    const void* rows = dhead_ != nullptr ? dhead_ : hw.data;   // the subset's rows: logits_[i] is token dvocab_[i]'s
+    const int n = (int) (dhead_ != nullptr ? n_dvocab_ : hw.n_out);
+    if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
     if (int2_ != nullptr)
         int2_->logits(hn_, static_cast<const uint8_t*>(rows),
                       [&](const uint8_t* r, int m, float* y, void* s) { exact(r, m, y, s); }, logits_, cs, pos);
     else
         exact(rows, n, logits_, cs);
+    if (spec_.final_logit_softcap > 0.0)
+        k::logit_softcap(logits_, n, (float) spec_.final_logit_softcap, cs);
 }
 
 void PlainModel::setup_int2() {
     const char* v = strata::env_get("DRAFT_INT2");
-    if (!has_mtp_ || n_mtp_ < 1 || head_.n_in % k::kInt2Group != 0 ||
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    if (!has_mtp_ || n_mtp_ < 1 || hw.n_in % k::kInt2Group != 0 ||
         (v != nullptr && v[0] != 0 && std::strtol(v, nullptr, 10) == 0))
         return;
     size_t at = 0;
-    const TensorInfo* t = model_->find(head_name(), &at);
+    const char* hname = !mtp_head_name_.empty() ? mtp_head_name_.c_str() : head_name();
+    const TensorInfo* t = model_->find(hname, &at);
     if (t == nullptr) return;
     const auto* src = static_cast<const uint8_t*>(model_->shard(at).tensor_data(*t));
     const int type = (int) t->type;
-    const size_t file_row = type == kBF16 ? (size_t) head_.n_in * 2 : k::cpu::native_row_bytes(type, head_.n_in);
+    const size_t file_row = type == kBF16 ? (size_t) hw.n_in * 2 : k::cpu::native_row_bytes(type, hw.n_in);
     // the head's rows on the GPU keep their GGUF size in the engine's layouts (upload)
-    const size_t row = head_.type == kBF16 ? (size_t) head_.n_in * 2
-                       : head_.type == kF32 ? (size_t) head_.n_in * 4 : file_row;
-    const int64_t n = dhead_ != nullptr ? n_dvocab_ : head_.n_out;
+    const size_t row = hw.type == kBF16 ? (size_t) hw.n_in * 2
+                       : hw.type == kF32 ? (size_t) hw.n_in * 4 : file_row;
+    const int64_t n = dhead_ != nullptr ? n_dvocab_ : hw.n_out;
     auto h = std::make_unique<DraftHeadInt2>();
     std::string e;
-    if (file_row == 0 || !h->build(type, n, head_.n_in, [&](int64_t i) {
+    if (file_row == 0 || !h->build(type, n, hw.n_in, [&](int64_t i) {
             return src + (size_t) (dhead_ != nullptr ? dvocab_[(size_t) i] : i) * file_row;
         }, row, e)) {
         std::fprintf(stderr, "xestrata plain: the drafts' head stays as it is (%s)\n", e.c_str());
         return;
     }
-    const void* rows = dhead_ != nullptr ? dhead_ : head_.data;
-    const int n_in = head_.n_in;
-    auto exact = [this, n_in](const uint8_t* r, int m, float* y, void* s) {
-        if (head_.type == kBF16) k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const uint16_t*>(r), y, m, n_in, m, 1, s);
-        else if (head_.type == kF32) k::f32_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const float*>(r), y, m, n_in, m, 1, s);
-        else k::native_mmvq(head_.type, r, xq_, y, n_in, m, 1, s);
+    const void* rows = dhead_ != nullptr ? dhead_ : hw.data;
+    const int n_in = hw.n_in;
+    auto exact = [this, &hw, n_in](const uint8_t* r, int m, float* y, void* s) {
+        if (hw.type == kBF16) k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const uint16_t*>(r), y, m, n_in, m, 1, s);
+        else if (hw.type == kF32) k::f32_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const float*>(r), y, m, n_in, m, 1, s);
+        else k::native_mmvq(hw.type, r, xq_, y, n_in, m, 1, s);
     };
     // the timing reads hn_ before any window has written it: cleared, so the coarse logits are numbers (left as they
     // were, NaNs made every top-k slot empty, and an RTX 4070 start faulted 7 times in 10, 2026-11-08)
@@ -5228,7 +5331,7 @@ bool PlainModel::capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector
             if (freed_sizes > 0)
                 std::fprintf(stderr, "xestrata plain: no VRAM for the %d-token window graph: freed the graphs of %d "
                                      "other window sizes (they are captured again when used)\n", T, freed_sizes);
-            if (win_.segmented() && !res_rec_) segs.push_back(g);
+            if (win_.segmented() && !res_rec_ && !(mtp && mtp_dense_)) segs.push_back(g);
             else exec = g;
             return true;
         }
@@ -5256,14 +5359,15 @@ bool PlainModel::run_window(int T, bool mtp, std::string& err) {
 }
 
 // The window's inputs in the mapped staging: the tokens' embedding rows, their step records and rotary positions.
-bool PlainModel::stage(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb, const int64_t* rows_pos) {
+bool PlainModel::stage(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb, const int64_t* rows_pos,
+                       bool mtp) {
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head;
     const k::QsaShapes qs = attn_shapes();
     for (int t = 0; t < T; ++t) {
         if (tokens[t] < 0 || tokens[t] >= n_vocab_) { err = "plain model: a token is out of the vocabulary"; return false; }
         const int64_t p = rows_pos != nullptr ? rows_pos[t] : pos + t;
-        if (emb && !embed(tokens[t], p, h_emb_ + (size_t) t * N)) {
+        if (emb && !embed(tokens[t], p, h_emb_ + (size_t) t * N, mtp)) {
             err = "plain model: the embedding row could not be dequantized";
             return false;
         }
@@ -5342,7 +5446,7 @@ bool PlainModel::launch_res(int T, bool mtp, strata::gpu::Graph*& exec, int64_t 
 
 bool PlainModel::launch_serve(strata::gpu::Graph* g, std::vector<strata::gpu::Graph*>& segs, int64_t rings,
                               const int64_t* layers, int T, std::string& err) {
-    if (dense_) {   // no rings to answer: the window's graph alone
+    if (dense_ || rings == 0) {   // no rings to answer: the window's graph alone
         if (strata::gpu::graph_launch(g, cs_)) return true;
         err = std::string("plain model: launch: ") + strata::gpu::last_error();
         return false;
@@ -5916,14 +6020,15 @@ void PlainModel::pcie_probe_after(double ms, int T) {
 }
 
 bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* draft, std::string& err) {
-    if (!stage(tokens, T, pos, err)) return false;   // the swaps: settle_window
-    const int64_t ml = n_moe_ - 1;
+    if (!stage(tokens, T, pos, err, true, nullptr, true)) return false;   // the swaps: settle_window
+    const int64_t rings = mtp_dense_ ? 0 : 1;
+    const int64_t ml = mtp_dense_ ? 0 : n_moe_ - 1;
     const bool eager = step_form_.form() == 1;
-    const bool res = !eager && res_window(1, &ml, err);
+    const bool res = !eager && !mtp_dense_ && res_window(1, &ml, err);
     if (!err.empty() || (!res && !record(T, true, err))) return false;
     if (!(eager ? run_window(T, true, err)
                 : res ? launch_res(T, true, mrexec_[(size_t) T], 1, &ml, err)
-                      : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], 1, &ml, T, err)))
+                      : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], rings, &ml, T, err)))
         return false;
     // the drafts are greedy; --coupled-draft samples them as the window will (row t at position p + t draws with
     // counter p + t): the draft from the row at pos + T - 1 is checked by the window row at that position, with the

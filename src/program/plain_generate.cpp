@@ -3052,6 +3052,7 @@ int plain_main(int argc, char** argv) {
                 return 2;
             }
             opt.kv_ram = v == "on";
+            opt.kv_ram_explicit = true;
         }
         else if (a == "--kv") {   // as Qwen3.8-Flash-Next's (q4 is q4_0); the rotated ones for heads of 256
             std::string v = next("--kv");
@@ -3319,7 +3320,8 @@ int plain_main(int argc, char** argv) {
         }
     }
     if (!cvecs.files.empty()) {   // before the first window records the blocks
-        if (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop) {
+        if (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop ||
+            model.spec().arch == ModelArch::GigaChat4) {
             std::fprintf(stderr, "xestrata (%s): --control-vector is not available for this model yet\n", arch.c_str());
             return 2;
         }

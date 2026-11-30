@@ -127,6 +127,8 @@ PRE_TYPES = {
     HUNYUANIMAGE3_PRE: (QWEN2_PATTERN, True, "tencent/HunyuanImage-3.0*'s tokenizer.json, 2026-10-24"),
     "gpt2": (GPT2_PATTERN, False, "Hugging Face tokenizers' ByteLevel pre-tokenizer (byte_level.rs), GPT-2's"),
     "inkling2": (INKLING2_PATTERN, True, "strata-engine/Inkling-2-Mini-Strata's tokenizer.json (04996a1e), 2026-11-23"),
+    "gigachat4": (INKLING2_PATTERN, False,
+                  "ai-sage/GigaChat4-37B-A4B-bf16 tokenizer.json (c1b16435), llama.cpp PR #32767"),
 }
 
 # The strings a file's pre-tokenizer regex is compared against another shape's on: enough of the classes

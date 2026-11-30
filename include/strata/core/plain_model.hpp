@@ -93,6 +93,8 @@ struct PlainOptions {
     /// of RAM; the RTX 4070 started at all (it had 161 MiB left for the tier), and at 64K went 86 -> 172 slots, its
     /// prompt 3.3 -> 7.1 tok/s and decode 2.32 -> 2.30 (UD-IQ3_XXS, 1K + 256, 2026-10-26).  The other models: off.
     bool kv_ram = true;
+    /// Whether `--kv-ram on|off` was passed explicitly (otherwise MLA latent stays in VRAM when it fits comfortably).
+    bool kv_ram_explicit = false;
     /// --kv-resident N|auto|off: stream the attention layers' K/V (Qwen3.8-Flash-Next's --kv-resident, the same shape).
     /// The authoritative K/V lives in pinned host memory; VRAM keeps a ring of the last N cells a layer, and the decode
     /// attention reads the older cells from the host copy over PCIe (the shared qsa_dense_attn kernel). A prompt chunk
@@ -863,7 +865,7 @@ private:
     /// `emb` false: no embeddings (a later stage's window, which reads the rows handed on).
     /// `rows_pos`: row t at rows_pos[t] instead (a batch window's rows)
     bool stage(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb = true,
-               const int64_t* rows_pos = nullptr);
+               const int64_t* rows_pos = nullptr, bool mtp = false);
     /// `segs`: where a segmented window's graphs go (null: segs_[T])
     bool record_window(int T, strata::gpu::Stream cs, std::string& err, std::vector<strata::gpu::Graph*>* segs = nullptr);
     /// The control vector after block b's FFN write, on T rows of x (kernels/cvec.hpp), where it covers the layer
@@ -1026,8 +1028,8 @@ private:
         int32_t* h_dense_bounds = nullptr;
         uint8_t* h_nact = nullptr;         ///< the CPU's activations: a token's in the layer's native format
         int32_t* h_rbounds = nullptr;
-        // GLM-5.3-Flash's (plain_prompt_glm5.cpp): the four streams, the mHC's mixes, the window's selection steps, the
-        // KDA and DSA intermediates, the dense FFN's gate and up
+        // MLA/DSA hybrid models (GLM-5.3-Flash, GigaChat 4: plain_prompt_glm5.cpp): optional mHC streams, selection
+        // steps, KDA and DSA/MLA intermediates, GatedNorm scratch, dense FFN / shared expert gate and up
         float *g_hs = nullptr, *g_mixes = nullptr, *g_post = nullptr, *g_comb = nullptr, *g_y = nullptr;
         int32_t* g_steps = nullptr;
         float *g_q = nullptr, *g_k = nullptr, *g_v = nullptr, *g_qc = nullptr, *g_kc = nullptr, *g_vc = nullptr,
@@ -1036,6 +1038,9 @@ private:
         float *g_qa = nullptr, *g_qr = nullptr, *g_qb = nullptr, *g_qbT = nullptr, *g_absT = nullptr, *g_abs = nullptr,
               *g_kv = nullptr, *g_lat = nullptr, *g_latT = nullptr, *g_voT = nullptr, *g_vo = nullptr, *g_iq = nullptr,
               *g_ik = nullptr, *g_ig = nullptr, *g_iw = nullptr, *g_scores = nullptr;
+        float *g_qpe = nullptr, *g_kpe = nullptr, *g_kvraw = nullptr, *g_agate = nullptr, *g_gn_h = nullptr,
+              *g_gn_g = nullptr;
+        int64_t g_score_rows = 0;
         int32_t* g_ids = nullptr;
         float *g_ffg = nullptr, *g_ffu = nullptr;
     };
@@ -1126,52 +1131,76 @@ private:
     static void pool_fn(void* user, const float* x_f, const int32_t* ids, const float* w, int64_t n_tok, int64_t k,
                         float* out, int64_t tb, int64_t layer);
 
-    // GLM-5.3-Flash (glm5-next), plain_glm5.cpp
+    // MLA/DSA hybrid models (GLM-5.3-Flash, GigaChat 4), plain_glm5.cpp
+    struct GatedNormW {
+        const float *w = nullptr, *gate_up = nullptr, *gate_down = nullptr;
+        bool gated() const { return gate_up != nullptr && gate_down != nullptr; }
+    };
     struct GBlock {
         bool kda = false;
-        int64_t idx = -1;                     ///< among the KDA blocks, or among the DSA blocks
-        W hc_attn_fn, hc_ffn_fn;              ///< the mHC mixes (Q8_0 [4 n_embd, 24])
+        bool gdn = false;
+        bool indexed = true;                  ///< whether this MLA block uses the sparse DSA indexer
+        int64_t idx = -1;                     ///< among the recurrent (KDA/GDN) blocks, or among the MLA/DSA blocks
+        W hc_attn_fn, hc_ffn_fn;              ///< the mHC mixes (Q8_0 [4 n_embd, 24]) when g_hc_ > 1
         const float *hc_attn_base = nullptr, *hc_attn_scale = nullptr, *hc_ffn_base = nullptr, *hc_ffn_scale = nullptr;
         const float *attn_norm = nullptr, *ffn_norm = nullptr;
+        GatedNormW attn_norm_g, attn_post_g, ffn_norm_g, ffn_post_g, q_a_norm_g, kv_a_norm_g;
         W q, k, v, f_a, f_b, beta, g_a, g_b;  // KDA
         const float *conv_q = nullptr, *conv_k = nullptr, *conv_v = nullptr, *dt = nullptr, *a = nullptr,
                     *o_norm = nullptr;
-        W q_a, q_b, kv_a, k_b, v_b;           // DSA: the MLA (k_b, v_b per head)
+        W gdn_qkv, gdn_z, gdn_alpha, gdn_beta, gdn_alpha_f, gdn_beta_f;   // GDN (GigaChat 4)
+        const float *gdn_conv = nullptr;
+        W q_a, q_b, kv_a, k_b, v_b, attn_gate;   // DSA: the MLA (k_b, v_b per head; optional attn_gate)
         const float *q_a_norm = nullptr, *kv_a_norm = nullptr;
-        W idx_q_b, idx_k, idx_gate;           // DSA: the indexer
-        const float *idx_k_norm = nullptr, *idx_k_norm_b = nullptr, *idx_proj = nullptr, *idx_ape = nullptr;
+        W idx_q_b, idx_k, idx_gate, idx_proj_w;   // DSA: the indexer (idx_proj_w: F32 in GLM-5, quantized in GigaChat 4)
+        const float *idx_k_norm = nullptr, *idx_k_norm_b = nullptr, *idx_ape = nullptr;
         W o;                                  // either mixer's output projection
-        W ffn_gate, ffn_up, ffn_down;         ///< a leading layer's dense FFN, else the shared expert
+        W ffn_gate, ffn_up, ffn_down;         ///< a leading/MTP layer's dense FFN, else the shared expert
         const float *router = nullptr, *router_b = nullptr;   // F32 [n_embd, n_expert], [n_expert]
         float clamp = 0.0f;                   ///< the dense FFN's / shared expert's SwiGLU limit
     };
     bool glm_ = false;
+    int64_t g_hc_ = 4;                        ///< residual streams: 4 for GLM-5 mHC, 1 for plain/pre_post residual
+    int64_t g_qk_rope_ = 0;                   ///< MLA rotary dims (0 for NoPE GLM-5, 64 for GigaChat 4)
+    int64_t g_lat_w_ = 0;                     ///< MLA cache row width: kv_lora_rank + g_qk_rope_
+    bool g_pre_post_ = false;                 ///< pre_post GatedNorm residuals (GigaChat 4)
+    bool g_gated_attn_ = false;               ///< sigmoid output gate on MLA (GigaChat 4)
+    bool g_mla_scale_ = false;                ///< sqrt(n_embd / lora_rank) MLA latent scaling (GigaChat 4)
+    float g_kq_scale_ = 0.0f;                 ///< MLA softmax score scale (YaRN mscale^2 / sqrt(key_length_mla))
+    bool mtp_dense_ = false;                  ///< MTP block has a dense FFN instead of MoE (GigaChat 4)
+    GatedNormW out_norm_g_, mtp_enorm_g_, mtp_hnorm_g_, mtp_head_norm_g_;
     std::function<void(int64_t, int64_t)> prompt_progress_;   ///< set_prompt_progress (the root's only)
     std::vector<GBlock> gblocks_;
-    GBlock gmtp_;                             ///< GLM's MTP layer (has_mtp_): a DSA block of one stream
+    GBlock gmtp_;                             ///< MLA/DSA MTP layer (has_mtp_): a single-stream MLA/DSA block
     bool load_glm5(std::string& err);
     /// `mtp`: the MTP layer's block, without the mHC mixes
     bool load_gblock(const GgufModel& m, int64_t l, GBlock& b, std::string& err, bool mtp = false);
+    bool upload_gated_norm(const GgufModel& m, const std::string& base, uint64_t dim, GatedNormW& out,
+                           std::string& err, bool optional = false);
     bool reset_glm5(std::string& err);
     bool record_window_glm5(int T, strata::gpu::Stream cs, std::string& err);
     bool record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
                        strata::gpu::Stream cs, std::string& err);
-    /// A DSA block's mixer over T rows: hn_ (its q8_1 in g_xq_) into mix_
+    /// A DSA/MLA block's mixer over T rows: hn_ (its q8_1 in g_xq_ when quantized) into mix_
     void record_dsa(const GBlock& b, int T, strata::gpu::Stream cs);
-    /// A MoE block's FFN over T rows from hn_ (its q8_1 in g_xq_): the routed experts of MoE layer `ml` and the shared
-    /// expert into moe_out_
+    /// A GDN block's mixer inside the MLA/DSA hybrid path over T rows: hn_ into mix_
+    void record_gdn_hybrid(const GBlock& b, int T, strata::gpu::Stream cs);
+    /// A MoE block's FFN over T rows from hn_: the routed experts of MoE layer `ml` and the shared expert into moe_out_
     bool record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
                     strata::gpu::Stream cs, std::string& err);
-    /// record_mtp for GLM-5.3-Flash: eh_proj, the DSA block, the MoE, the shared head's norm
+    /// record_mtp for MLA/DSA models: eh_proj, the DSA block, the MoE or dense FFN, the shared head's norm
     bool record_mtp_glm5(int T, strata::gpu::Stream cs, std::string& err);
-    /// x [T][n_in] through w into y [T][n_out] (q8_1 of x into g_xq_ first unless `quantized`)
+    /// x [T][n_in] through w into y [T][n_out] (q8_1 of x into g_xq_ first unless `quantized` or F32/BF16)
     void gproj(const W& w, const float* x, float* y, int T, bool quantized, strata::gpu::Stream cs);
-    // GLM's per-sequence state: per KDA block its recurrence (H S S) and its three convolutions' last inputs (3 C 3);
-    // per DSA block the indexer's key | gate per cell, its pooled keys, the MLA latent per cell (FP16)
+    /// Decode GatedNorm or plain RMSNorm (when !g.gated()), optional in_stride, scale and residual add
+    void gnorm(const GatedNormW& g, const float* plain_w, const float* x, float* out, int64_t dim, int64_t in_stride,
+               int T, float eps, float scale, bool add_to_out, strata::gpu::Stream cs);
+    // MLA/DSA per-sequence state: per recurrent block its state and conv history (gdn_state_/gdn_conv_);
+    // per DSA block the indexer's key|gate per cell (null when idx_kpool == 1), its pooled keys, the MLA latent (FP16)
     std::vector<float*> g_idx_cache_, g_pooled_;
     std::vector<uint16_t*> g_latent_;
     int64_t g_max_blocks_ = 0, g_cap_ = 0;
-    // GLM's window buffers (device)
+    // MLA/DSA window buffers (device)
     float *g_hs_ = nullptr, *g_mixes_ = nullptr, *g_post_ = nullptr, *g_comb_ = nullptr, *g_y_ = nullptr;
     uint8_t* g_xq_ = nullptr;
     float *g_q_ = nullptr, *g_k_ = nullptr, *g_v_ = nullptr, *g_qc_ = nullptr, *g_kc_ = nullptr, *g_vc_ = nullptr,
@@ -1179,6 +1208,7 @@ private:
           *g_o_ = nullptr, *g_oy_ = nullptr;
     float *g_qa_ = nullptr, *g_qr_ = nullptr, *g_qb_ = nullptr, *g_qbT_ = nullptr, *g_absT_ = nullptr, *g_abs_ = nullptr,
           *g_kv_ = nullptr, *g_lat_ = nullptr, *g_latT_ = nullptr, *g_voT_ = nullptr, *g_vo_ = nullptr;
+    float *g_qpe_ = nullptr, *g_kpe_ = nullptr, *g_kvraw_ = nullptr, *g_agate_ = nullptr;
     float *g_iq_ = nullptr, *g_ik_ = nullptr, *g_ig_ = nullptr, *g_iw_ = nullptr, *g_scores_ = nullptr;
     int32_t *g_ids_ = nullptr, *g_steps_ = nullptr;
     float *g_ffg_ = nullptr, *g_ffu_ = nullptr;
@@ -1228,17 +1258,22 @@ private:
     StepForm step_form_{"PLAIN_EAGER"};
     int emb_type_ = -1;
     const uint8_t* emb_ = nullptr;   ///< token_embd in the GGUF mapping (rows dequantized on the host)
+    int mtp_emb_type_ = -1;
+    const uint8_t* mtp_emb_ = nullptr;   ///< optional blk.N.nextn.embed_tokens in the GGUF mapping
+    size_t mtp_emb_row_ = 0;
     const std::vector<const float*>* emb_rows_ = nullptr;   ///< set_embeddings'
     /// The embedding of token `tok` at position `pos` into `dst` (n_embd floats): a picture's row there, else the
-    /// token's; false for a token outside the vocabulary or a row the host cannot dequantize
-    bool embed(int32_t tok, int64_t pos, float* dst) const;
+    /// token's (`mtp` reads mtp_emb_ when present); false for a token outside the vocabulary or a row the host cannot
+    /// dequantize
+    bool embed(int32_t tok, int64_t pos, float* dst, bool mtp = false) const;
     /// The embedding rows of `n` tokens asked of the system ahead, all at once, before embed reads them one at a time
     void embed_ahead(const int32_t* tokens, int64_t n) const;
     /// token_embd.weight's place in the mapping and its row format, for `embed` (every model's load)
     bool load_embedding(std::string& err);
     int32_t* mrope_ = nullptr;       ///< --vision: the cells' (t, h, w), device [max_cells][3]
     size_t emb_row_ = 0;
-    W head_;
+    W head_, mtp_head_;
+    std::string mtp_head_name_;      ///< tensor name of mtp_head_ (empty: shares head_)
     const float* out_norm_ = nullptr;
     std::vector<Block> blocks_;
     // the MTP layer (has_mtp_): its block, the projection of [norm(embedding) | norm(trunk row)], the two norms, the

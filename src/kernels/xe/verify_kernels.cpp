@@ -311,13 +311,14 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
                            const CP sn) {
     q.submit([&](sycl::handler& hd) {
+        const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
             red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * (S / GS_COLS) * GS_COLS * RG, (size_t) GS_COLS * RG),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const int grp = (int) it.get_group(0), head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
             const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS, col = c0 + lc;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;
@@ -407,6 +408,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
                              const float* beta0, int h_k, int h_v, const int32_t* n_keep, int n_layers = 1, int64_t state_stride = 0,
                              int64_t h_stride = 0, int64_t gb_stride = 0) {
     return q.submit([&](sycl::handler& hd) {
+        const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         const int per_layer = h_v * (S / GS_COLS);
         hd.parallel_for(sycl::nd_range<1>((size_t) n_layers * per_layer * GS_COLS * RG, (size_t) GS_COLS * RG),
@@ -420,7 +422,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
             const float* beta = beta0 + (size_t) z * (size_t) gb_stride;
             const int grp = (int) it.get_group(0) % per_layer, head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
             const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS, col = c0 + lc;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;
             float s[RPG];
             float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
@@ -460,6 +462,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1) {
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
+        const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
             red(sycl::range<1>((size_t) RG * S), hd), wsum(sycl::range<1>(S * RG / WARP), hd);
         // one work-group per head; work-item tid = rg * 128 + col, as CUDA's (col, rg) block linearises
@@ -468,7 +471,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
         const auto body = [=](const sycl::nd_item<1>& it) {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0), tid = (int) it.get_local_id(0), col = tid % S, rg = tid / S;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;   // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;
@@ -540,6 +543,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1) {
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
+        const bool grouped = gdn_grouped_heads();
         // sk/sq: two buffers, the next token's staged while the current one runs; red_kv and red_o apart, so a token
         // needs four barriers instead of six
         constexpr size_t two_s = 2 * (size_t) S, rg_s = (size_t) RG * S;
@@ -550,7 +554,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
         const auto body = [=](const sycl::nd_item<1>& it) {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0), tid = (int) it.get_local_id(0), col = tid % S, rg = tid / S;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;   // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;

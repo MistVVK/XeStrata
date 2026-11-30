@@ -11,6 +11,7 @@
 #include "strata/kernels/bf16_to_f16.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/gdn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -495,12 +496,14 @@ struct Gdn {
         const float* beta;
         float* y;
         int64_t T;
+        bool grouped;
         static constexpr int NJ = S / SG;   // the q and k values a work-item holds
         static constexpr int QR = S / 4;    // the D-2 kernel's rows per row group
         void operator()(sycl::nd_item<1> it) const {
             const sycl::sub_group sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id();
-            const int gcol = (int) it.get_global_id(0), head = gcol / S, col = gcol % S, qh = head % HK;
+            const int gcol = (int) it.get_global_id(0), head = gcol / S, col = gcol % S;
+            const int qh = grouped ? head / VPK : head % HK;
             const size_t rs = (size_t) HV * S;
             float* base = state + (size_t) head * S + col;
             float s[S];
@@ -573,6 +576,7 @@ struct Gdn {
         const float* beta;
         float* y;
         int64_t T;
+        bool grouped;
         sycl::local_accessor<float, 1> sq, sk, sv, sgb, rkv, ro;   // [2][TB][S] x2, [2][TB][VPK][CB], [2][2][TB][VPK], ...
 
         // the work-group as an attribute: without it an AMD GPU's compiler sizes a wave's registers for 1,024 work-items
@@ -580,11 +584,12 @@ struct Gdn {
         [[sycl::reqd_work_group_size(NT)]] void operator()(sycl::nd_item<1> it) const {
             const int qh = (int) it.get_group(0) / NCB, cb = (int) it.get_group(0) % NCB;
             const int tid = (int) it.get_local_id(0), c = tid % CB, rg = tid / CB, col = cb * CB + c;
+            auto vhead = [&](int j) { return grouped ? qh * VPK + j : qh + j * HK; };
             float s[VPK][RPG];
             const size_t rs = (size_t) HV * S;
     #pragma unroll
             for (int j = 0; j < VPK; ++j) {
-                const float* base = state + ((size_t) (rg * RPG) * HV + (size_t) (qh + j * HK)) * S + col;
+                const float* base = state + ((size_t) (rg * RPG) * HV + (size_t) vhead(j)) * S + col;
     #pragma unroll
                 for (int r = 0; r < RPG; ++r) s[j][r] = base[r * rs];
             }
@@ -607,12 +612,12 @@ struct Gdn {
                     if (p >= V4) break;
                     const int i = p / (VPK * (CB / 4)), w = p % (VPK * (CB / 4)), j = w / (CB / 4), jj = (w % (CB / 4)) * 4;
                     rv[n] = t0 + i < T ? *reinterpret_cast<const sycl::float4*>(h + (t0 + i) * C +
-                                                                                 (int64_t) (2 * HK * S + (qh + j * HK) * S + cb * CB + jj))
+                                                                                 (int64_t) (2 * HK * S + vhead(j) * S + cb * CB + jj))
                                        : sycl::float4(0.0f);
                 }
                 if (tid < GB) {
                     const int isb = tid / (GDN_TB * VPK), w = tid % (GDN_TB * VPK), i = w / VPK, j = w % VPK;
-                    rgb = t0 + i < T ? (isb ? beta : gate)[(t0 + i) * HV + (int64_t) (qh + j * HK)] : 0.0f;
+                    rgb = t0 + i < T ? (isb ? beta : gate)[(t0 + i) * HV + (int64_t) vhead(j)] : 0.0f;
                 }
             };
             auto store = [&](int bb) {     // the registers into buffer bb
@@ -681,7 +686,7 @@ struct Gdn {
                     for (int j = 0; j < VPK; ++j) ro[(j * RG + rg) * CB + c] = o[j];
                     sycl::group_barrier(it.get_group());
                     if (rg < VPK)   // row group j writes head j's output
-                        y[t * HV * S + (int64_t) (qh + rg * HK) * S + col] =
+                        y[t * HV * S + (int64_t) vhead(rg) * S + col] =
                             (ro[(rg * RG + 0) * CB + c] + ro[(rg * RG + 1) * CB + c] + ro[(rg * RG + 2) * CB + c] +
                              ro[(rg * RG + 3) * CB + c]) * sycl::rsqrt((float) S);
                 }
@@ -691,7 +696,7 @@ struct Gdn {
             }
     #pragma unroll
             for (int j = 0; j < VPK; ++j) {
-                float* base = state + ((size_t) (rg * RPG) * HV + (size_t) (qh + j * HK)) * S + col;
+                float* base = state + ((size_t) (rg * RPG) * HV + (size_t) vhead(j)) * S + col;
     #pragma unroll
                 for (int r = 0; r < RPG; ++r) base[r * rs] = s[j][r];
             }
@@ -745,11 +750,12 @@ struct Gdn {
             const char* v = strata::env_get("GDN_KEYHEAD");
             return v == nullptr || std::strtol(v, nullptr, 10) != 0;
         }();
+        const bool grouped = kernels::gdn_grouped_heads();
         auto launch_kh = [&](float* st, float* yy, const int64_t n) {
             q.submit([&](sycl::handler& hd) {
             using L = sycl::local_accessor<float, 1>;
             hd.parallel_for(sycl::nd_range<1>((size_t) HK * NCB * GdnRecKh::NT, GdnRecKh::NT),
-                            GdnRecKh{st, h, gate, beta, yy, n, L(sycl::range<1>((size_t) 2 * GDN_TB * S), hd),
+                            GdnRecKh{st, h, gate, beta, yy, n, grouped, L(sycl::range<1>((size_t) 2 * GDN_TB * S), hd),
                                      L(sycl::range<1>((size_t) 2 * GDN_TB * S), hd),
                                      L(sycl::range<1>((size_t) 2 * GDN_TB * VPK * CB), hd),
                                      L(sycl::range<1>((size_t) 2 * GdnRecKh::GB), hd),
@@ -764,7 +770,7 @@ struct Gdn {
             hd.parallel_for(sycl::nd_range<1>((size_t) HV * NCB * CB * RG, (size_t) CB * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
                 const int head = (int) it.get_group(0) / NCB, cb = (int) it.get_group(0) % NCB;
                 const int tid = (int) it.get_local_id(0), c = tid % CB, rg = tid / CB, col = cb * CB + c;
-                const int qh = head % HK;
+                const int qh = grouped ? head / VPK : head % HK;
                 float s[RPG];
                 float* base = st + ((size_t) (rg * RPG) * HV + head) * S + col;
                 const size_t rs = (size_t) HV * S;
@@ -865,7 +871,7 @@ struct Gdn {
         // the token-by-token form this device takes, on `st` and `yy` over n tokens
         auto seq = [&](float* st, float* yy, const int64_t n) {
             if (gdn_lane_ok(q))
-                q.parallel_for(sycl::nd_range<1>((size_t) HV * S, 16), GdnRecLane<16>{st, h, gate, beta, yy, n});
+                q.parallel_for(sycl::nd_range<1>((size_t) HV * S, 16), GdnRecLane<16>{st, h, gate, beta, yy, n, grouped});
             else if (kh_on && gp.pick.load(std::memory_order_relaxed) == 1) launch_kh(st, yy, n);
             else launch_d2(st, yy, n);
         };

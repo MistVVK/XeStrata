@@ -43,6 +43,7 @@
 
 #include "strata/core/per_device.hpp"
 #include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/gdn.hpp"
 #include "../kernels/xe/attn_parts.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU prefill_gdn_chunk
 #include "strata/kernels/device_arch_tag.hpp"
@@ -181,6 +182,7 @@ struct GdnChunkPrep {
     float* sc;
     int64_t t0;
     int64_t T;
+    bool grouped;
     sycl::local_accessor<float, 1> lm;
 
     void operator()(sycl::nd_item<1> it) const {
@@ -195,7 +197,7 @@ struct GdnChunkPrep {
             lm[O_Q + (size_t) (t * KF + r)] = ok ? ht[0] : 0.0f;
         }
         if (tid < VPK) {   // past the end: gate 0, beta 0
-            const int vh = qh + tid * HK;
+            const int vh = grouped ? qh * VPK + tid : qh + tid * HK;
             float gm = 0.0f;
             for (int t = 0; t < CK; ++t) {
                 const int64_t tok = tb + t;
@@ -222,7 +224,8 @@ struct GdnChunkPrep {
         }
         sycl::group_barrier(it.get_group());
         for (int e = tid; e < VPK * CK * CK; e += NT) {
-            const int j = e / (CK * CK), t = (e / CK) % CK, i = e % CK, vh = qh + j * HK;
+            const int j = e / (CK * CK), t = (e / CK) % CK, i = e % CK;
+            const int vh = grouped ? qh * VPK + j : qh + j * HK;
             const float gt = lm[O_G + (size_t) (j * CK + t)], gi = lm[O_G + (size_t) (j * CK + i)];
             const float egt = i <= t ? sycl::exp(gt - gi) : 0.0f;
             lm[O_A + (size_t) ((j * CK + t) * GP + i)] =
@@ -231,7 +234,8 @@ struct GdnChunkPrep {
             pv[t * CK + i] = half(i <= t ? egt * lm[O_QK + (size_t) (t * GP + i)] : 0.0f);
         }
         if (tid < VPK * CK) {
-            const int j = tid / CK, t = tid % CK, vh = qh + j * HK;
+            const int j = tid / CK, t = tid % CK;
+            const int vh = grouped ? qh * VPK + j : qh + j * HK;
             const float gt = lm[O_G + (size_t) (j * CK + t)], gl = lm[O_G + (size_t) (j * CK + CK - 1)];
             float* s = sc + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK);
             s[t] = sycl::exp(gt);
@@ -240,7 +244,8 @@ struct GdnChunkPrep {
         }
         sycl::group_barrier(it.get_group());
         if (tid < VPK * CK) {   // column c of T: T[t][c] = [t == c] - sum_{m < t} A[t][m] T[m][c]
-            const int j = tid / CK, c = tid % CK, vh = qh + j * HK;
+            const int j = tid / CK, c = tid % CK;
+            const int vh = grouped ? qh * VPK + j : qh + j * HK;
             half* tv = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK * CK);
             float tc[CK];
 #pragma unroll
@@ -272,6 +277,7 @@ struct GdnChunkPrepWmma {
     float* sc;
     int64_t t0;
     int64_t T;
+    bool grouped;
     sycl::local_accessor<float, 1> lm;
 
     [[sycl::reqd_work_group_size(NT), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
@@ -280,7 +286,7 @@ struct GdnChunkPrepWmma {
         const int ch = (int) it.get_group(0) / HK, qh = (int) it.get_group(0) % HK;
         const sycl::sub_group sg = it.get_sub_group();
         const int w = (int) sg.get_group_linear_id(), l = (int) sg.get_local_linear_id();
-        const int c = l & 15, hi = l >> 4, vh = qh + w * HK;
+        const int c = l & 15, hi = l >> 4, vh = grouped ? qh * VPK + w : qh + w * HK;
         const int64_t tb = t0 + (int64_t) ch * CK;
         kernels::xe::wmma::C kk, qk;
         kernels::xe::wmma::fill(sg, kk, 0.0f);
@@ -413,6 +419,7 @@ struct GdnChunkScan {
     const float* gamma;
     float eps;
     bool silu;
+    bool grouped;
     const uint16_t* coord;
     int64_t t0;
     int nch;
@@ -444,7 +451,7 @@ struct GdnChunkScan {
             (void) pre; (void) tid; (void) vh; (void) cg; (void) tb; (void) ch;
             return;
         } else {
-        const int qh = vh % HK;
+        const int qh = grouped ? vh / (HV / HK) : vh % HK;
 #pragma unroll
         for (int n = 0; n < NK; ++n) {
             const int p = tid + n * NT;
@@ -525,7 +532,7 @@ struct GdnChunkScan {
 
     // direct global -> local staging when PREFETCH is false (keeps register footprint small for narrow work-groups)
     void stage_direct(int tid, int vh, int cg, int64_t tb, int ch) const {
-        const int qh = vh % HK;
+        const int qh = grouped ? vh / (HV / HK) : vh % HK;
         for (int p = tid; p < K4; p += NT) {
             const int t = p / (S / 4), r = (p % (S / 4)) * 4;
             const int64_t tok = tb + t;
@@ -1038,12 +1045,12 @@ const ChunkDev& chunk_dev(sycl::queue& q) {
 
 template<int HK, int HV, int P, int NWI, bool NORM, bool REG_B>
 void launch_scan(sycl::queue& q, const ChunkDev& dv, float* state, const float* h, float* y, const GdnChunkNorm* nm,
-                 int64_t t0, int nch, int64_t T) {
+                 int64_t t0, int nch, int64_t T, bool grouped) {
     using K = GdnChunkScan<HK, HV, P, NWI, NORM, REG_B>;
     q.submit([&](sycl::handler& hd) {
         hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
                         K{state, h, dv.tp, dv.sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
-                          NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, dv.coord, t0, nch, T,
+                          NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, grouped, dv.coord, t0, nch, T,
                           sycl::local_accessor<half, 1>(sycl::range<1>(K::H_ALL), hd),
                           sycl::local_accessor<float, 1>(sycl::range<1>(K::F_ALL), hd)});
     });
@@ -1054,18 +1061,19 @@ bool run(sycl::queue& q, const ChunkDev& dv, int form, float* state, const float
          const float* beta, float* y, const GdnChunkNorm* nm, int64_t T) {
     using Pr = std::conditional_t<REG_B, GdnChunkPrepWmma<HK, HV>, GdnChunkPrep<HK, HV>>;
     const bool fused = nm != nullptr && form == 0 && dv.norm;
+    const bool grouped = kernels::gdn_grouped_heads();
     const int64_t span = (int64_t) dv.nb * CK;
     for (int64_t t0 = 0; t0 < T; t0 += span) {   // the queue is in order: a super-block's prep waits for the last scan
         const int nch = (int) ((std::min<int64_t>(span, T - t0) + CK - 1) / CK);
         q.submit([&](sycl::handler& hd) {
             hd.parallel_for(sycl::nd_range<1>((size_t) nch * HK * Pr::NT, Pr::NT),
-                            Pr{h, gate, beta, dv.tp, dv.sc, t0, T,
+                            Pr{h, gate, beta, dv.tp, dv.sc, t0, T, grouped,
                                sycl::local_accessor<float, 1>(sycl::range<1>(Pr::LOCAL), hd)});
         });
-        if (fused) launch_scan<HK, HV, P, 0, true, REG_B>(q, dv, state, h, y, nm, t0, nch, T);
-        else if (form == 0) launch_scan<HK, HV, P, 0, false, REG_B>(q, dv, state, h, y, nm, t0, nch, T);
-        else if (form == 1) launch_scan<HK, HV, P, 1, false, REG_B>(q, dv, state, h, y, nm, t0, nch, T);
-        else launch_scan<HK, HV, P, 2, false, REG_B>(q, dv, state, h, y, nm, t0, nch, T);
+        if (fused) launch_scan<HK, HV, P, 0, true, REG_B>(q, dv, state, h, y, nm, t0, nch, T, grouped);
+        else if (form == 0) launch_scan<HK, HV, P, 0, false, REG_B>(q, dv, state, h, y, nm, t0, nch, T, grouped);
+        else if (form == 1) launch_scan<HK, HV, P, 1, false, REG_B>(q, dv, state, h, y, nm, t0, nch, T, grouped);
+        else launch_scan<HK, HV, P, 2, false, REG_B>(q, dv, state, h, y, nm, t0, nch, T, grouped);
     }
     return fused;
 }

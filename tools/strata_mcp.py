@@ -242,6 +242,9 @@ FALLBACK_FAMILIES = {
     "glm53": {"title": "GLM-5.3-Flash",
               "about": "320B, 18B active; a large MoE for the PCs whose RAM and VRAM hold 95 GB or more",
               "tag": "glm53-"},
+    "gigachat4": {"title": "GigaChat 4 37B-A4B",
+                  "about": "37B, 4B active; GDN and MLA/DSA hybrid with 1M context and MTP (non-commercial license)",
+                  "tag": "gigachat4-"},
 }
 FALLBACK_CONTEXTS = [8192, 32768, 65536, 131072, 196608, 204800, 262144, 393216, 524288]
 BENCH_PROMPT = ("Write a short story (about 300 words) about a lighthouse keeper who finds a message in a bottle. "

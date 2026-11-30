@@ -65,13 +65,14 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
     }
     const float scale = 1.0f / sycl::sqrt(float(S));
     const int h_k = int(shape.h_k), h_v = int(shape.h_v);
+    const bool grouped = gdn_grouped_heads();
     queue.parallel_for(sycl::nd_range<2>({size_t(h_v), size_t(S) * WARP}, {1, size_t(COLS) * WARP}),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int head = int(it.get_group(0));
         const int lane = int(sg.get_local_linear_id());
         const int col = int(it.get_group(1)) * COLS + int(sg.get_group_linear_id());
-        const int q_head = head % h_k;
+        const int q_head = grouped ? head / (h_v / h_k) : head % h_k;
         float s_shard[4], k_reg[4], q_reg[4];
         for (int r = 0; r < 4; ++r) {
             const int i = r * 32 + lane;

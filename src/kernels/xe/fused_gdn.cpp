@@ -122,13 +122,14 @@ void fused_gdn_step_norm(float* state, const float* q, const float* k, const flo
         sycl::local_accessor<float, 1> red(sycl::range<1>(size_t{RG} * S), hd);
         sycl::local_accessor<float, 1> wsum(sycl::range<1>(S * RG / WARP), hd);
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
+        const bool grouped = gdn_grouped_heads();
         // one work-group per head; work-item tid = rg * 128 + col, as CUDA's (col, rg) block linearises
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * S * RG, size_t{S} * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0);
             const int tid = (int) it.get_local_id(0);
             const int col = tid % S, rg = tid / S;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
             float s[RPG];
             float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
