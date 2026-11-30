@@ -57,6 +57,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/share_rules.hpp"
 #include "strata/platform/env.hpp"
 #include "plain_prompt.hpp"
 
@@ -1521,8 +1522,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 pick(logits_, 1, p0 + T - 1, m_out_, cs);   // the last token's position, as forward counts
             };
             // the MTP layer after the trunk, its K/V a cell ahead: row t pairs the trunk's normed row t with the token
-            // after it (the prompt's last row with a stand-in, rewritten by spec_start once the token is picked)
-            const bool mtp_chunk = has_mtp_ && p0 + T < opt_.max_cells;
+            // after it (the prompt's last row with a stand-in, rewritten by spec_start once the token is picked).
+            // Only its K/V cells are read after prefill, so Q, attention and FFN/MoE are skipped, and when MTP uses
+            // sliding-window attention earlier cells outside the post-prompt window are skipped as well.
+            const auto mtp_sl = strata::prefill::share_rules::mtp_prefill_slice(
+                has_mtp_, pos, n, c0, T, opt_.max_cells, mtp_.swa, s.swa_window);
+            const bool mtp_chunk = mtp_sl.run;
             const int core_len = loop_ad_.active ? (loop_ad_.core_end - loop_ad_.core_start) : 0;
             const size_t loop_row_bytes = (size_t) T * (size_t) N * sizeof(float);
             const int64_t gdn_c = 2 * HK * s.ssm_d_state + s.ssm_d_inner;
@@ -1530,43 +1535,83 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 const bool is_mtp = l == s.n_layer;
                 if (is_mtp) {
                     last_logits();
-                    k::native_qsa_rms_norm_weighted(P.x, out_norm_, P.hn, (int) N, (int) T, eps, cs);
+                    const int64_t t0 = mtp_sl.row0;
+                    const int64_t mT = mtp_sl.rows;
+                    k::native_qsa_rms_norm_weighted(P.x + t0 * N, out_norm_, P.hn, (int) N, (int) mT, eps, cs);
                     if (c0 + T >= n &&
-                        !strata::gpu::copy_async(mtp_h_, P.hn + (T - 1) * N, (size_t) N * 4, cs)) {
+                        !strata::gpu::copy_async(mtp_h_, P.hn + (mT - 1) * N, (size_t) N * 4, cs)) {
                         err = std::string("plain prompt: the MTP layer's input: ") + strata::gpu::last_error();
                         return false;
                     }
-                    k::native_qsa_rms_norm_weighted(P.hn, mtp_hnorm_, P.mix, (int) N, (int) T, eps, cs);
+                    k::native_qsa_rms_norm_weighted(P.hn, mtp_hnorm_, P.mix, (int) N, (int) mT, eps, cs);
                     if (!staged.wait()) {   // the staging again (above)
                         err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                         return false;
                     }
-                    for (int64_t t = 0; t < T; ++t) {
-                        const int32_t tok = c0 + t + 1 < n ? tokens[c0 + t + 1] : tokens[n - 1];
-                        if (!embed(tok, p0 + 1 + t, P.emb + t * N)) {
+                    for (int64_t t = 0; t < mT; ++t) {
+                        const int64_t ci = c0 + t0 + t;
+                        const int64_t pi = p0 + t0 + 1 + t;
+                        const int32_t tok = ci + 1 < n ? tokens[ci + 1] : tokens[n - 1];
+                        if (!embed(tok, pi, P.emb + t * N)) {
                             err = "plain prompt: a token is out of the vocabulary";
                             return false;
                         }
-                        k::qsa_step_fill(P.h_steps + t * k::kStepCount, p0 + 1 + t, qs);
-                        for (int64_t hd = 0; hd < NH; ++hd) P.h_pos[t * NH + hd] = (int32_t) (p0 + 1 + t);
-                        for (int64_t hd = 0; hd < NKV; ++hd) P.h_pos[T * NH + t * NKV + hd] = (int32_t) (p0 + 1 + t);
+                        k::qsa_step_fill(P.h_steps + t * k::kStepCount, pi, qs);
+                        for (int64_t hd = 0; hd < NKV; ++hd) P.h_pos[t * NKV + hd] = (int32_t) pi;
                     }
-                    if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (T * N) * 4, cs) ||
-                        !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (T * k::kStepCount) * 4, cs) ||
-                        !strata::gpu::copy_async(P.pos_q, P.h_pos, (size_t) (T * NH) * 4, cs) ||
-                        !strata::gpu::copy_async(P.pos_k, P.h_pos + T * NH, (size_t) (T * NKV) * 4, cs) ||
+                    if (mT != T) {
+                        P.h_dense_bounds[1] = (int32_t) mT;
+                        if (!strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
+                            err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
+                            return false;
+                        }
+                    }
+                    if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (mT * N) * 4, cs) ||
+                        !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (mT * k::kStepCount) * 4, cs) ||
+                        !strata::gpu::copy_async(P.pos_k, P.h_pos, (size_t) (mT * NKV) * 4, cs) ||
                         !staged.mark(cs)) {
                         err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                         return false;
                     }
-                    k::native_qsa_rms_norm_weighted(P.x, mtp_enorm_, P.hn, (int) N, (int) T, eps, cs);
-                    k::concat_rows(P.qfull, P.hn, P.mix, N, T, cs);
-                    if (!dense(mtp_eh_, P.qfull, 2 * N, P.x, T)) {
-                        f16(P.qfull, T, 2 * N);
-                        proj(mtp_eh_, P.x, T);
+                    k::native_qsa_rms_norm_weighted(P.x, mtp_enorm_, P.hn, (int) N, (int) mT, eps, cs);
+                    k::concat_rows(P.qfull, P.hn, P.mix, N, mT, cs);
+                    if (!dense(mtp_eh_, P.qfull, 2 * N, P.x, mT)) {
+                        f16(P.qfull, mT, 2 * N);
+                        prep_x16(mtp_eh_, P.qfull, mT);
+                        proj(mtp_eh_, P.x, mT);
                     }
+                    const Block& mb = mtp_;
+                    k::native_qsa_rms_norm_weighted(P.x, mb.attn_norm, P.hn, (int) N, (int) mT, eps, cs);
+                    f16(P.hn, mT, N);
+                    auto proj_mtp = [&](const W& w, float* y) {
+                        if (!dense(w, P.hn, N, y, mT)) {
+                            prep_x16(w, P.hn, mT);
+                            proj(w, y, mT, 0, dense_half_sums_);
+                        }
+                    };
+                    proj_mtp(mb.k, P.kraw);
+                    proj_mtp(mb.v, P.vcur);
+                    const int64_t per = 65535 / NKV;
+                    for (int64_t rt = 0; rt < mT; rt += per)
+                        k::native_qsa_rms_norm_rope(P.kraw + rt * NKV * HD, (int) HD, mb.k_norm, P.kcur + rt * NKV * HD,
+                                                    (int) (std::min(per, mT - rt) * NKV), (int) HD, (int) s.rope_dims,
+                                                    eps, rope_of(mb), P.pos_k + rt * NKV, cs);
+                    if (opt_.kv_tcq != 0) {
+                        k::fwht256_signed(P.kcur, mT * NKV, false, cs);
+                        k::fwht256_signed(P.vcur, mT * NKV, false, cs);
+                    } else if (opt_.kv_q4 == 1) {
+                        k::fwht256_inplace_cuda(P.kcur, mT * NKV, cs);
+                        k::fwht256_inplace_cuda(P.vcur, mT * NKV, cs);
+                    } else if (opt_.kv_q4 == 2) {
+                        k::fwht256_inplace_cuda(P.vcur, mT * NKV, cs);
+                    }
+                    // KV-only prefill under --kv-resident (plan A): write directly to VRAM ring + host copy,
+                    // skipping kv_stage_from_host of prior pages [0, pa) since MTP does not run prompt attention.
+                    kv_append_cells((size_t) mb.attn, -1, P.steps, (int) mT, P.kcur, P.vcur, cs);
+                    mark(4, t_mark);
+                    continue;
                 }
-                if (!is_mtp && loop_ad_.active && loop_ad_.visit_pass[(size_t) l] >= 1) {
+                if (loop_ad_.active && loop_ad_.visit_pass[(size_t) l] >= 1) {
                     const int p = loop_ad_.visit_pass[(size_t) l];
                     const int step = loop_ad_.visit_core_step[(size_t) l];
                     if (step == 0) {
@@ -1583,10 +1628,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::loop_cross_pass_mix(P.loop_m_prev, mx.norm_w, mx.mix_a, mx.mix_b, mx.g_eff, mx.dk_eff, P.x, P.hn,
                                            P.loop_rank, P.mix, (int) T, (int) N, mx.rank, 1e-5f, cs);
                 }
-                if (!is_mtp) bind_block(l);   // a streamed block's matrices
-                const Block& b = is_mtp ? mtp_ : blocks_[(size_t) l];
+                bind_block(l);   // a streamed block's matrices
+                const Block& b = blocks_[(size_t) l];
                 const BlockLoopLoras* lr =
-                    (!is_mtp && loop_ad_.active && (size_t) l < loop_ad_.visit_loras.size() &&
+                    (loop_ad_.active && (size_t) l < loop_ad_.visit_loras.size() &&
                      loop_ad_.visit_loras[(size_t) l].any())
                         ? &loop_ad_.visit_loras[(size_t) l]
                         : nullptr;
@@ -1598,7 +1643,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                          p.rank, cs);
                 };
                 auto after_loop_block = [&]() -> bool {
-                    if (is_mtp || !loop_ad_.active) return true;
+                    if (!loop_ad_.active) return true;
                     const int p = loop_ad_.visit_pass[(size_t) l];
                     const int step = loop_ad_.visit_core_step[(size_t) l];
                     if (l == loop_ad_.core_start - 1) {
@@ -1627,9 +1672,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     return true;
                 };
                 auto hook = [&](ProductHook::Which which, const W& w, const uint16_t* x, float* y, int64_t ldy = 0) {
-                    if (hooked && !is_mtp) hook_->after(l - lb_, which, x, T, y, ldy > 0 ? ldy : w.n_out);
+                    if (hooked) hook_->after(l - lb_, which, x, T, y, ldy > 0 ? ldy : w.n_out);
                 };
-                const int64_t pa = is_mtp ? p0 + 1 : p0;   // the rows' first position
+                const int64_t pa = p0;   // the rows' first position
                 const bool mhc = b.hc_attn_fn.data != nullptr;
                 auto route = [&](const W& fn, const float* bias) {
                     k::f32_gemm_rows(P.g_hs, 2 * N, static_cast<const float*>(fn.data), P.g_mixes, 8, 2 * N, 8, T, cs);
@@ -1918,10 +1963,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         proj_h(b.sh_down, P.moe_out);
                         prefill::add_h(P.x, reinterpret_cast<const uint16_t*>(P.moe_out), T * N, cs);
                         steer(b, T, P.x, cs);
-                        if (!is_mtp) tap_rows(l, P.x, 1, T, p0, false, cs);   // DFlash2's prompt taps
+                        tap_rows(l, P.x, 1, T, p0, false, cs);   // DFlash2's prompt taps
                         if (!after_loop_block()) return false;
                         mark(3, t_mark);
-                        if (!is_mtp) unbind_block(l);
+                        unbind_block(l);
                         continue;
                     }
                     proj_hn(b.sh_gate, P.sh_gate);
@@ -1964,11 +2009,11 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     }
                     if (!mhc || s.physical_layer(l) == s.mhc_end - 1) {
                         steer(b, T, P.x, cs);
-                        if (!is_mtp) tap_rows(l, P.x, 1, T, p0, false, cs);
+                        tap_rows(l, P.x, 1, T, p0, false, cs);
                     }
                     if (!after_loop_block()) return false;
                     mark(3, t_mark);
-                    if (!is_mtp) unbind_block(l);
+                    unbind_block(l);
                     continue;
                 }
 
@@ -1983,7 +2028,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
                 }
                 // the routed experts grouped by expert (prompt_routed), into parts in routing order
-                const int64_t ml = is_mtp ? n_moe_ - 1 : s.moe_index(l);
+                const int64_t ml = s.moe_index(l);
                 PromptRouted rst;
                 if (!prompt_routed_tuned(ml, T, cpu_share, routes.empty() ? nullptr : routes.data() + ml * P.T * K,
                                    [&](int stage) { mark(stage, t_mark); }, rst, err))
@@ -2035,8 +2080,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             }
             if (!routes.empty()) {
                 // the counts start from the prompt's routing at the tier's steady state (seed_usage), as Qwen3.8-
-                // Flash-Next's; the rounds themselves are left to the decode
-                for (int64_t ml : moe_local_)   // this stage's layers' routes (seed_usage at the prompt's end)
+                // Flash-Next's; the rounds themselves are left to the decode (MTP is KV-only and not routed here)
+                for (int64_t ml : trunk_layers_)   // this stage's trunk layers' routes (seed_usage at the prompt's end)
                     for (int64_t i = 0; i < T * K; ++i) ++prompt_routed_[(size_t) (ml * E + routes[(size_t) (ml * P.T * K + i)])];
             }
             // the whole prompt on one GPU (a layer split's chunks are told by prompt_split, through every stage)
