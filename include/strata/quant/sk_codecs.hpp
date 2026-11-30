@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-// include/strata/quant/sk_codecs.hpp - Native .strata v1.0 S_K codecs & AVX-512 VNNI / AVX2 / Scalar kernels
-// for Hy4-Flash square [1536, 1536] LatentMoE experts (256-weight super-blocks, 4 x 64-weight sub-groups).
+// include/strata/quant/sk_codecs.hpp - Native .strata v1.0/v1.1 S_K, SF4 & MX8 codecs with runtime
+// AVX-512 VNNI / AVX-VNNI / AVX2 / NEON / Scalar dispatch.
 #pragma once
 
 #include <cstddef>
@@ -71,20 +71,48 @@ void fwht64_f32(const float* in, float* out, size_t n) noexcept;
 // Exact dequantization of n weights (n % 256 == 0) from S_K wire bytes -> float32
 void dequant_sk_row(const uint8_t* raw, SkCode code, float* out, size_t n) noexcept;
 
-// Exact quantized dot product of 1 S_K row with Q8_1_G64 activations (dispatches AVX-512 VNNI -> AVX2 -> scalar)
+// Exact quantized dot product of 1 S_K row with Q8_1_G64 activations (dispatches AVX-512 VNNI -> AVX-VNNI -> AVX2 -> scalar)
 float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, size_t n) noexcept;
 
-// Multi-token GEMM for m tokens x nrows square [1536, 1536] expert matrix (maximizes weight reuse in L1/L2)
+// Multi-token GEMM for m tokens x nrows expert matrix (maximizes weight reuse in L1/L2)
 void gemm_sk_q8_1(
     const uint8_t* weights,
     SkCode code,
-    const BlockQ8_1_G64* xs,  // [m, n/64]
+    const BlockQ8_1_G64* xs,  // [m, ncols/64]
     float* out,               // [m, nrows]
     size_t nrows,
     size_t ncols,
     size_t m) noexcept;
 
-// Runtime ISA name ("avx512-vnni", "avx2", "neon-dotprod", or "scalar")
+// Row-range [r0, r1) GEMM for S_K against contiguous Q8_1 activations xs[m, ncols/64].
+// Writes out[t * ld + (r - r0)] where ld = (out_stride > 0) ? out_stride : (r1 - r0).
+void gemm_sk_q8_1_rows(
+    const uint8_t* weights,
+    SkCode code,
+    const BlockQ8_1_G64* xs,
+    float* out,
+    size_t nrows,
+    size_t ncols,
+    size_t m,
+    size_t r0,
+    size_t r1,
+    size_t out_stride = 0) noexcept;
+
+// Indirect-token row-range [r0, r1) GEMM for S_K (avoids gathering pre-quantized token rows):
+// x_ptrs[t] points to token t's [ncols/64] BlockQ8_1_G64 row.
+void gemm_sk_q8_1_rows_indexed(
+    const uint8_t* weights,
+    SkCode code,
+    const BlockQ8_1_G64* const* x_ptrs,
+    float* out,
+    size_t nrows,
+    size_t ncols,
+    size_t m,
+    size_t r0,
+    size_t r1,
+    size_t out_stride = 0) noexcept;
+
+// Runtime ISA name ("avx512-vnni", "avx-vnni", "avx2", "neon-dotprod", or "scalar")
 const char* active_sk_isa() noexcept;
 
 // --- .strata v1.1 Lossless Native Codecs (SF4=NVFP4 & MX8=MXFP8) & Paired 2-Row Down (SB_0..SB_8) ---
@@ -108,6 +136,23 @@ float dot_sf4_f32_row(
     const float* x,
     size_t ncols) noexcept;
 
+// Multi-token tiled SF4 row-range [r0, r1) GEMM.
+// Reads x_ptrs[t] when x_ptrs != nullptr, else contiguous xs + t * ncols.
+// Writes out[t * ld + (r - r0)] where ld = (out_stride > 0) ? out_stride : (r1 - r0).
+void gemm_sf4_f32_rows(
+    const uint8_t* packed_e2m1,
+    const uint8_t* scales_e4m3,
+    float outer_scale,
+    const float* xs,
+    const float* const* x_ptrs,
+    float* out,
+    size_t nrows,
+    size_t ncols,
+    size_t m,
+    size_t r0,
+    size_t r1,
+    size_t out_stride = 0) noexcept;
+
 // Decode 1 row of ncols (ncols % 32 == 0) MX8 (MXFP8) weights:
 // weights_e4m3: [ncols] uint8 (F8_E4M3FN)
 // scales_ue8m0: [ncols/32] uint8 (2^(e - 127))
@@ -122,6 +167,22 @@ float dot_mx8_f32_row(
     const uint8_t* scales_ue8m0,
     const float* x,
     size_t ncols) noexcept;
+
+// Multi-token tiled MX8 row-range [r0, r1) GEMM.
+// Reads x_ptrs[t] when x_ptrs != nullptr, else contiguous xs + t * ncols.
+// Writes out[t * ld + (r - r0)] where ld = (out_stride > 0) ? out_stride : (r1 - r0).
+void gemm_mx8_f32_rows(
+    const uint8_t* weights_e4m3,
+    const uint8_t* scales_ue8m0,
+    const float* xs,
+    const float* const* x_ptrs,
+    float* out,
+    size_t nrows,
+    size_t ncols,
+    size_t m,
+    size_t r0,
+    size_t r1,
+    size_t out_stride = 0) noexcept;
 
 // Paired 2-row S_K decode/GEMV/GEMM for ncols % 256 == 128 (e.g. Inkling 2 Mini w2 [2304, 1152]):
 // Each pair (2r, 2r+1) packs 2 * ncols weights into (2*ncols)/256 exact super-blocks (SB_0..SB_8).
@@ -148,5 +209,63 @@ void gemm_paired2_sk_q8_1(
     size_t nrows,             // even
     size_t ncols,
     size_t m) noexcept;
+
+// Row-pair range [p0, p1) paired 2-row S_K GEMM (each pair p produces rows 2*p and 2*p+1).
+// Writes out[t * ld + 2*(p - p0)] and out[t * ld + 2*(p - p0) + 1] where ld = (out_stride > 0) ? out_stride : 2*(p1 - p0).
+void gemm_paired2_sk_q8_1_rows(
+    const uint8_t* weights,
+    SkCode code,
+    const BlockQ8_1_G64* xs,
+    float* out,
+    size_t nrows,  // even
+    size_t ncols,
+    size_t m,
+    size_t p0,
+    size_t p1,
+    size_t out_stride = 0) noexcept;
+
+// Apply SiTU activation to interleaved [g0, u0, g1, u1, ...] (2 * n floats) -> out[n],
+// multiplying each out[r] by inv_sq[r] when inv_sq != nullptr.
+void situ_invsq_interleaved_f32(
+    const float* gu_interleaved,
+    const float* inv_sq,
+    float* out,
+    size_t n,
+    float beta,
+    float linear_beta) noexcept;
+
+// Scale float vector in-place: dst[i] *= scale for i in [0, n).
+void scale_f32_inplace(float* dst, size_t n, float scale) noexcept;
+
+#if defined(__x86_64__) || defined(_M_X64)
+namespace sk_detail {
+
+// AVX-512 VNNI kernels (src/quant/sk_codecs_avx512.cpp), reached only behind cpu_avx512_latent_ok().
+void sk_quantize_q8_1_g64_avx512(const float* x, BlockQ8_1_G64* out, size_t n) noexcept;
+void sk_dequant_sk_row_avx512(const uint8_t* raw, SkCode code, float* out, size_t n) noexcept;
+float sk_dot_sk_q8_1_row_avx512(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, size_t n) noexcept;
+void sk_gemm_sk_q8_1_rows_avx512(const uint8_t* weights, SkCode code, const BlockQ8_1_G64* xs,
+                                 const BlockQ8_1_G64* const* x_ptrs, float* out, size_t nrows, size_t ncols, size_t m,
+                                 size_t r0, size_t r1, size_t out_stride) noexcept;
+void sk_gemm_paired2_sk_q8_1_rows_avx512(const uint8_t* weights, SkCode code, const BlockQ8_1_G64* xs, float* out,
+                                         size_t nrows, size_t ncols, size_t m, size_t p0, size_t p1,
+                                         size_t out_stride) noexcept;
+void sk_dequant_sf4_row_avx512(const uint8_t* packed_e2m1, const uint8_t* scales_e4m3, float outer_scale, float* out,
+                               size_t ncols) noexcept;
+float sk_dot_sf4_f32_row_avx512(const uint8_t* packed_e2m1, const uint8_t* scales_e4m3, float outer_scale,
+                                const float* x, size_t ncols) noexcept;
+void sk_gemm_sf4_f32_rows_avx512(const uint8_t* packed_e2m1, const uint8_t* scales_e4m3, float outer_scale,
+                                 const float* xs, const float* const* x_ptrs, float* out, size_t nrows, size_t ncols,
+                                 size_t m, size_t r0, size_t r1, size_t out_stride) noexcept;
+void sk_dequant_mx8_row_avx512(const uint8_t* weights_e4m3, const uint8_t* scales_ue8m0, float* out,
+                               size_t ncols) noexcept;
+float sk_dot_mx8_f32_row_avx512(const uint8_t* weights_e4m3, const uint8_t* scales_ue8m0, const float* x,
+                                size_t ncols) noexcept;
+void sk_gemm_mx8_f32_rows_avx512(const uint8_t* weights_e4m3, const uint8_t* scales_ue8m0, const float* xs,
+                                 const float* const* x_ptrs, float* out, size_t nrows, size_t ncols, size_t m,
+                                 size_t r0, size_t r1, size_t out_stride) noexcept;
+
+}  // namespace sk_detail
+#endif
 
 }  // namespace strata::quant::sk

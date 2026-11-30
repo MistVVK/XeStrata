@@ -20,6 +20,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -93,87 +94,87 @@ inline float f16_bits_to_f32(uint16_t h) noexcept {
     return f;
 }
 
-inline float situ_host(float g, float u, float beta, float linear_beta) noexcept {
-    const float sig = 1.0f / (1.0f + std::exp(-g));
-    const float ga = beta * std::tanh(std::clamp(g / beta, -15.0f, 15.0f)) * sig;
-    const float ua = linear_beta * std::tanh(std::clamp(u / linear_beta, -15.0f, 15.0f));
-    return ga * ua;
-}
-
-// Parameterized CPU evaluator for one heterogeneous .strata expert on host-overflow rows.
-void eval_strata_expert_cpu(const k::StrataExpertDev& ed, const float* x_in, const float* topk_w,
-                            const int32_t* pair_list, int off, int n, int D, int FF, int top_k,
-                            float situ_beta, float situ_linear_beta, float* y_cpu_out, int out_off) {
-    if (n <= 0) return;
+// Compute Gate/Up + SiTU (+ optional precomputed 1/sq_xd_dn) for output rows [ff0, ff1) of one .strata expert.
+// Uses a fixed L1-resident stack tile for interleaved [g, u] values; zero heap allocations.
+void eval_strata_gu_rows(const k::StrataExpertDev& ed, const float* inv_sq, const float* const* xptrs_f32,
+                         const sk::BlockQ8_1_G64* const* xptrs_q8, int n, int D, int FF, int ff0, int ff1,
+                         float situ_beta, float situ_linear_beta, float* h_base) noexcept {
+    if (n <= 0 || ff0 >= ff1) return;
     const uint8_t* body = ed.body_ptr;
-    const bool is_sk_gu = (ed.gu_code != k::kStrataFmtSf4 && ed.gu_code != k::kStrataFmtMx8);
-    const bool is_sk_dn = (ed.dn_code != k::kStrataFmtSf4 && ed.dn_code != k::kStrataFmtMx8);
-
-    std::vector<float> h_buf((size_t) n * (size_t) FF, 0.0f);
-    std::vector<float> inv_sq((size_t) FF, 1.0f);
-    if (is_sk_dn) {
-        for (int r = 0; r < FF; ++r) {
-            uint16_t bits = 0;
-            std::memcpy(&bits, body + (size_t) 2 * (size_t) r, 2);
-            inv_sq[(size_t) r] = 1.0f / f16_bits_to_f32(bits);
-        }
-    }
+    constexpr int kMTile = 16;
+    constexpr int kFfTile = 32;
+    alignas(64) float gu_tile[kMTile * 2 * kFfTile];
 
     if (ed.gu_code == k::kStrataFmtSf4) {
         float hdr[4] = {};
         std::memcpy(hdr, body, 16);
         const float outer = hdr[0] / hdr[1];
-        const size_t pb_sz = (size_t) (2 * FF) * (size_t) (D / 2);
+        const size_t pb_sz = 2u * (size_t) FF * (size_t) (D / 2);
         const uint8_t* pb = body + 16;
         const uint8_t* sb = pb + pb_sz;
-        for (int i = 0; i < n; ++i) {
-            const int tk = pair_list[off + i] / top_k;
-            const float* xp = x_in + (size_t) tk * (size_t) D;
-            float* hp = h_buf.data() + (size_t) i * (size_t) FF;
-            for (int r = 0; r < FF; ++r) {
-                const float g = sk::dot_sf4_f32_row(pb + (size_t) (2 * r) * (size_t) (D / 2),
-                                                    sb + (size_t) (2 * r) * (size_t) (D / 16), outer, xp, (size_t) D);
-                const float u = sk::dot_sf4_f32_row(pb + (size_t) (2 * r + 1) * (size_t) (D / 2),
-                                                    sb + (size_t) (2 * r + 1) * (size_t) (D / 16), outer, xp, (size_t) D);
-                hp[r] = situ_host(g, u, situ_beta, situ_linear_beta) * inv_sq[(size_t) r];
+        for (int f0 = ff0; f0 < ff1; f0 += kFfTile) {
+            const int f1 = std::min(ff1, f0 + kFfTile);
+            const int fc = f1 - f0;
+            const float* isq = (inv_sq != nullptr) ? (inv_sq + (size_t) f0) : nullptr;
+            for (int m0 = 0; m0 < n; m0 += kMTile) {
+                const int mt = std::min(kMTile, n - m0);
+                sk::gemm_sf4_f32_rows(pb, sb, outer, nullptr, xptrs_f32 + (size_t) m0, gu_tile, 2u * (size_t) FF,
+                                      (size_t) D, (size_t) mt, 2u * (size_t) f0, 2u * (size_t) f1, 2u * (size_t) fc);
+                for (int t = 0; t < mt; ++t) {
+                    sk::situ_invsq_interleaved_f32(gu_tile + (size_t) t * (2u * (size_t) fc), isq,
+                                                   h_base + (size_t) (m0 + t) * (size_t) FF + (size_t) f0, (size_t) fc,
+                                                   situ_beta, situ_linear_beta);
+                }
             }
         }
     } else if (ed.gu_code == k::kStrataFmtMx8) {
-        const size_t wb_sz = (size_t) (2 * FF) * (size_t) D;
+        const size_t wb_sz = 2u * (size_t) FF * (size_t) D;
         const uint8_t* wb = body;
         const uint8_t* sb = wb + wb_sz;
-        for (int i = 0; i < n; ++i) {
-            const int tk = pair_list[off + i] / top_k;
-            const float* xp = x_in + (size_t) tk * (size_t) D;
-            float* hp = h_buf.data() + (size_t) i * (size_t) FF;
-            for (int r = 0; r < FF; ++r) {
-                const float g = sk::dot_mx8_f32_row(wb + (size_t) (2 * r) * (size_t) D,
-                                                    sb + (size_t) (2 * r) * (size_t) (D / 32), xp, (size_t) D);
-                const float u = sk::dot_mx8_f32_row(wb + (size_t) (2 * r + 1) * (size_t) D,
-                                                    sb + (size_t) (2 * r + 1) * (size_t) (D / 32), xp, (size_t) D);
-                hp[r] = situ_host(g, u, situ_beta, situ_linear_beta) * inv_sq[(size_t) r];
+        for (int f0 = ff0; f0 < ff1; f0 += kFfTile) {
+            const int f1 = std::min(ff1, f0 + kFfTile);
+            const int fc = f1 - f0;
+            const float* isq = (inv_sq != nullptr) ? (inv_sq + (size_t) f0) : nullptr;
+            for (int m0 = 0; m0 < n; m0 += kMTile) {
+                const int mt = std::min(kMTile, n - m0);
+                sk::gemm_mx8_f32_rows(wb, sb, nullptr, xptrs_f32 + (size_t) m0, gu_tile, 2u * (size_t) FF, (size_t) D,
+                                      (size_t) mt, 2u * (size_t) f0, 2u * (size_t) f1, 2u * (size_t) fc);
+                for (int t = 0; t < mt; ++t) {
+                    sk::situ_invsq_interleaved_f32(gu_tile + (size_t) t * (2u * (size_t) fc), isq,
+                                                   h_base + (size_t) (m0 + t) * (size_t) FF + (size_t) f0, (size_t) fc,
+                                                   situ_beta, situ_linear_beta);
+                }
             }
         }
-    } else if (is_sk_gu) {
+    } else {
         const auto code = static_cast<sk::SkCode>(ed.gu_code);
         const size_t gu_rows = 2u * (size_t) FF;
         const uint8_t* gu = body + gu_rows;
-        std::vector<sk::BlockQ8_1_G64> xq((size_t) n * (size_t) (D / 64));
-        for (int i = 0; i < n; ++i) {
-            const int tk = pair_list[off + i] / top_k;
-            sk::quantize_q8_1_g64(x_in + (size_t) tk * (size_t) D, xq.data() + (size_t) i * (size_t) (D / 64), (size_t) D);
-        }
-        std::vector<float> gu_out((size_t) n * gu_rows);
-        sk::gemm_sk_q8_1(gu, code, xq.data(), gu_out.data(), gu_rows, (size_t) D, (size_t) n);
-        for (int i = 0; i < n; ++i) {
-            const float* gr = gu_out.data() + (size_t) i * gu_rows;
-            float* hp = h_buf.data() + (size_t) i * (size_t) FF;
-            for (size_t r = 0; r < (size_t) FF; ++r)
-                hp[r] = situ_host(gr[2 * r], gr[2 * r + 1], situ_beta, situ_linear_beta) * inv_sq[r];
+        for (int f0 = ff0; f0 < ff1; f0 += kFfTile) {
+            const int f1 = std::min(ff1, f0 + kFfTile);
+            const int fc = f1 - f0;
+            const float* isq = (inv_sq != nullptr) ? (inv_sq + (size_t) f0) : nullptr;
+            for (int m0 = 0; m0 < n; m0 += kMTile) {
+                const int mt = std::min(kMTile, n - m0);
+                sk::gemm_sk_q8_1_rows_indexed(gu, code, xptrs_q8 + (size_t) m0, gu_tile, gu_rows, (size_t) D,
+                                              (size_t) mt, 2u * (size_t) f0, 2u * (size_t) f1, 2u * (size_t) fc);
+                for (int t = 0; t < mt; ++t) {
+                    sk::situ_invsq_interleaved_f32(gu_tile + (size_t) t * (2u * (size_t) fc), isq,
+                                                   h_base + (size_t) (m0 + t) * (size_t) FF + (size_t) f0, (size_t) fc,
+                                                   situ_beta, situ_linear_beta);
+                }
+            }
         }
     }
+}
 
-    std::vector<float> dn_out((size_t) n * (size_t) D, 0.0f);
+// Compute Down projection for output rows [d0, d1) directly into y_base[i * D + d0..d1) and scale in-place by rw[i].
+// For paired 2-row S_K down weights, d0 and d1 must be even.
+void eval_strata_dn_rows(const k::StrataExpertDev& ed, const float* h_base, const sk::BlockQ8_1_G64* hq_base,
+                         const float* rw_base, int n, int D, int FF, int d0, int d1, float* y_base) noexcept {
+    if (n <= 0 || d0 >= d1) return;
+    const uint8_t* body = ed.body_ptr;
+    const size_t dc = (size_t) (d1 - d0);
     if (ed.dn_code == k::kStrataFmtSf4) {
         float hdr[4] = {};
         std::memcpy(hdr, body, 16);
@@ -181,42 +182,21 @@ void eval_strata_expert_cpu(const k::StrataExpertDev& ed, const float* x_in, con
         const size_t pb_sz = (size_t) D * (size_t) (FF / 2);
         const uint8_t* pb = body + ed.dn_off;
         const uint8_t* sb = pb + pb_sz;
-        for (int i = 0; i < n; ++i) {
-            const float* hp = h_buf.data() + (size_t) i * (size_t) FF;
-            float* yp = dn_out.data() + (size_t) i * (size_t) D;
-            for (int r = 0; r < D; ++r) {
-                yp[r] = sk::dot_sf4_f32_row(pb + (size_t) r * (size_t) (FF / 2),
-                                            sb + (size_t) r * (size_t) (FF / 16), outer, hp, (size_t) FF);
-            }
-        }
+        sk::gemm_sf4_f32_rows(pb, sb, outer, h_base, nullptr, y_base + (size_t) d0, (size_t) D, (size_t) FF, (size_t) n,
+                              (size_t) d0, (size_t) d1, (size_t) D);
     } else if (ed.dn_code == k::kStrataFmtMx8) {
         const size_t wb_sz = (size_t) D * (size_t) FF;
         const uint8_t* wb = body + ed.dn_off;
         const uint8_t* sb = wb + wb_sz;
-        for (int i = 0; i < n; ++i) {
-            const float* hp = h_buf.data() + (size_t) i * (size_t) FF;
-            float* yp = dn_out.data() + (size_t) i * (size_t) D;
-            for (int r = 0; r < D; ++r) {
-                yp[r] = sk::dot_mx8_f32_row(wb + (size_t) r * (size_t) FF,
-                                            sb + (size_t) r * (size_t) (FF / 32), hp, (size_t) FF);
-            }
-        }
+        sk::gemm_mx8_f32_rows(wb, sb, h_base, nullptr, y_base + (size_t) d0, (size_t) D, (size_t) FF, (size_t) n,
+                              (size_t) d0, (size_t) d1, (size_t) D);
     } else {
         const auto code = static_cast<sk::SkCode>(ed.dn_code);
-        std::vector<sk::BlockQ8_1_G64> hq((size_t) n * (size_t) (FF / 64));
-        for (int i = 0; i < n; ++i) {
-            sk::quantize_q8_1_g64(h_buf.data() + (size_t) i * (size_t) FF, hq.data() + (size_t) i * (size_t) (FF / 64),
-                                  (size_t) FF);
-        }
-        sk::gemm_paired2_sk_q8_1(body + ed.dn_off, code, hq.data(), dn_out.data(), (size_t) D, (size_t) FF, (size_t) n);
+        sk::gemm_paired2_sk_q8_1_rows(body + ed.dn_off, code, hq_base, y_base + (size_t) d0, (size_t) D, (size_t) FF,
+                                      (size_t) n, (size_t) (d0 / 2), (size_t) (d1 / 2), (size_t) D);
     }
-
     for (int i = 0; i < n; ++i) {
-        const int pid = pair_list[off + i];
-        const float rw = topk_w[pid];
-        const float* src = dn_out.data() + (size_t) i * (size_t) D;
-        float* dst = y_cpu_out + (size_t) (out_off + i) * (size_t) D;
-        for (int d = 0; d < D; ++d) dst[d] = src[d] * rw;
+        sk::scale_f32_inplace(y_base + (size_t) i * (size_t) D + (size_t) d0, dc, rw_base[i]);
     }
 }
 
@@ -361,6 +341,16 @@ struct PlainModel::LoopState {
     struct StrataMoeItem { int e, off, cnt; };
     std::vector<int32_t> s_moe_cnt, s_moe_head, s_moe_next;
     std::vector<StrataMoeItem> s_gemm_items, s_cpu_items;
+    std::vector<uint8_t> layer_has_host;                   // [n_phys]: 1 when any expert in layer resides on host
+    std::vector<int32_t> h_s_inv_sq_idx;                   // [n_phys * E]: index into h_s_inv_sq (x FF), or -1
+    std::vector<float> h_s_inv_sq;                         // precomputed 1.0f / sq_xd_dn for host S_K-down experts
+    std::vector<sk::BlockQ8_1_G64> h_s_xq;                 // [MB, D / 64]: per-layer pre-quantized Q8_1 inputs
+    std::vector<float> h_s_hbuf;                           // [MB * K, FF]: per-pair intermediate SiTU activations
+    std::vector<sk::BlockQ8_1_G64> h_s_hq;                 // [MB * K, FF / 64]: per-pair quantized h for S_K down
+    std::vector<const float*> h_s_xptrs_f32;               // [MB * K]: FP32 input token pointers per CPU pair
+    std::vector<const sk::BlockQ8_1_G64*> h_s_xptrs_q8;    // [MB * K]: Q8_1 input token pointers per CPU pair
+    std::vector<float> h_s_rw;                             // [MB * K]: router weights per CPU pair
+    std::vector<int> h_s_cpu_off, h_s_order, h_s_hq_rows;  // pre-allocated task-planning buffers
     std::vector<int32_t> g_moe_cnt, g_moe_head, g_moe_next, g_cpu_exps;
 
     // ---- Pre-oriented shared device tables ----
@@ -1466,6 +1456,8 @@ bool PlainModel::load_loop(std::string& err) {
             err = "plain loop: uploading expert table failed";
             return false;
         }
+        L.layer_has_host.assign((size_t) L.n_phys, 0);
+        L.h_s_inv_sq_idx.assign(n_total, -1);
         if (L.n_host_experts > 0) {
             L.h_s_xin = L.halloc<float>(MB * (size_t) L.D);
             L.h_s_ycpu = L.halloc<float>(MB * (size_t) L.K * (size_t) L.D);
@@ -1476,6 +1468,46 @@ bool PlainModel::load_loop(std::string& err) {
             if (!L.h_s_xin || !L.h_s_ycpu || !L.d_s_ycpu || !L.h_s_cpairs || !L.d_s_cpairs || !L.h_s_topkw) {
                 err = "plain loop: no memory for host-overflow expert buffers";
                 return false;
+            }
+            const size_t max_pairs = MB * (size_t) L.K;
+            if (L.D >= sk::SUB_G && L.D % sk::SUB_G == 0) {
+                L.h_s_xq.resize(MB * (size_t) (L.D / sk::SUB_G));
+            }
+            L.h_s_hbuf.resize(max_pairs * (size_t) L.FF);
+            if (L.FF >= sk::SUB_G && L.FF % sk::SUB_G == 0) {
+                L.h_s_hq.resize(max_pairs * (size_t) (L.FF / sk::SUB_G));
+            }
+            L.h_s_xptrs_f32.resize(max_pairs);
+            L.h_s_xptrs_q8.resize(max_pairs);
+            L.h_s_rw.resize(max_pairs);
+            L.h_s_cpu_off.reserve((size_t) L.E);
+            L.h_s_order.reserve((size_t) L.E);
+            L.h_s_hq_rows.reserve(max_pairs);
+
+            size_t n_sk_dn_host = 0;
+            for (size_t gid : host_gids) {
+                L.layer_has_host[gid / (size_t) L.E] = 1;
+                const auto& ed = L.h_ed[gid];
+                if (ed.dn_code != k::kStrataFmtSf4 && ed.dn_code != k::kStrataFmtMx8) ++n_sk_dn_host;
+            }
+            L.h_s_inv_sq.reserve(n_sk_dn_host * (size_t) L.FF);
+            for (size_t gid : host_gids) {
+                const auto& ed = L.h_ed[gid];
+                if (ed.dn_code != k::kStrataFmtSf4 && ed.dn_code != k::kStrataFmtMx8) {
+                    const size_t base = L.h_s_inv_sq.size();
+                    L.h_s_inv_sq_idx[gid] = (int32_t) (base / (size_t) L.FF);
+                    L.h_s_inv_sq.resize(base + (size_t) L.FF);
+                    for (int r = 0; r < L.FF; ++r) {
+                        uint16_t bits = 0;
+                        std::memcpy(&bits, ed.body_ptr + 2u * (size_t) r, 2);
+                        L.h_s_inv_sq[base + (size_t) r] = 1.0f / f16_bits_to_f32(bits);
+                    }
+                }
+            }
+            if (pool_ == nullptr) {
+                pool_own_ = std::make_unique<k::cpu::ExpertPool>(opt_.pool_workers, /*pin=*/true, opt_.pool_host_works,
+                                                                 /*first_core=*/0, opt_.pool_tasks);
+                pool_ = pool_own_.get();
             }
         }
         // Bind DSpark target callbacks using .strata device embed & unembed.
@@ -1495,9 +1527,14 @@ bool PlainModel::load_loop(std::string& err) {
                                             x, logits_out, 1, L.xq_s8_dev, L.xsc_dev, st);
                 });
         }
-        std::fprintf(stderr, "xestrata (inkling2_loop): loaded .strata (%s) | VRAM experts=%d/%zu (%.2f GiB), Host=%d, DSpark=%d\n",
+        std::fprintf(stderr, "xestrata (inkling2_loop): loaded .strata (%s) | VRAM experts=%d/%zu (%.2f GiB), Host=%d, "
+                             "DSpark=%d, sk_isa=%s\n",
                      L.build_label.c_str(), L.n_vram_experts, n_total, (double) vram_acc / 1073741824.0,
-                     L.n_host_experts, (int) L.dspark.loaded());
+                     L.n_host_experts, (int) L.dspark.loaded(), sk::active_sk_isa());
+        if (L.n_host_experts > 0 && pool_ != nullptr) {
+            if (const std::string where = pool_->placement_line(); !where.empty())
+                std::fprintf(stderr, "xestrata (inkling2_loop): %s\n", where.c_str());
+        }
     } else {
         // ---- GGUF routed experts through PlainModel's shared ExpertCache + FileExpertSource/Arena + ExpertPool ----
         lb_ = 0;
@@ -1766,14 +1803,15 @@ void loop_linear_strata(PlainModel::LoopState& L, const art::StrataTensorMeta& t
     k::strata_linear_decode(ti.fmt, ti.dev_ptr, N, N_tot, K, X, Y, M, L.xq_s8_dev, L.xsc_dev, cs);
 }
 
-void loop_run_moe_strata(PlainModel::LoopState& L, int ip, int M, strata::gpu::Stream cs,
+void loop_run_moe_strata(PlainModel::LoopState& L, int ip, int M, k::cpu::ExpertPool* pool, strata::gpu::Stream cs,
                          double* cpu_ms_acc = nullptr) {
     const int P = M * L.K;
     const k::StrataExpertDev* ex_layer = L.d_ed + (size_t) ip * (size_t) L.E;
     const k::StrataExpertDev* h_layer = L.h_ed.data() + (size_t) ip * (size_t) L.E;
     const bool single_tok = (M == 1);
+    const bool layer_host = (!L.layer_has_host.empty() && L.layer_has_host[(size_t) ip] != 0);
 
-    if (L.n_host_experts == 0 && !(M >= 32 && k::f16_matrix_engines())) {
+    if (!layer_host && !(M >= 32 && k::f16_matrix_engines())) {
         const int max_uniq = std::min(L.E, P);
         k::strata_moe_plan(L.b_topk_idx, P, L.E, L.s_moe_uexp, L.s_moe_uoff, L.s_moe_ucnt, L.s_moe_pairs,
                            L.s_moe_n_uniq, cs);
@@ -1790,7 +1828,7 @@ void loop_run_moe_strata(PlainModel::LoopState& L, int ip, int M, strata::gpu::S
     // Host binning (for prefill XMX GEMM path and/or host-overflow hybrid execution)
     // All H2D copies stage through pinned LoopState buffers so no stack memory is read asynchronously.
     strata::gpu::copy_async(L.h_s_topk, L.b_topk_idx, (size_t) P * 4, cs);
-    if (L.n_host_experts > 0) {
+    if (layer_host) {
         strata::gpu::copy_async(L.h_s_xin, L.b_mlp_in, (size_t) M * (size_t) L.D * 4, cs);
         strata::gpu::copy_async(L.h_s_topkw, L.b_topk_w, (size_t) P * 4, cs);
     }
@@ -1806,7 +1844,7 @@ void loop_run_moe_strata(PlainModel::LoopState& L, int ip, int M, strata::gpu::S
             ++L.s_moe_cnt[(size_t) e];
         }
     }
-    int n_all_pairs = 0, n_gu = 0, n_cpu_pairs = 0;
+    int n_all_pairs = 0, n_gu = 0;
     L.s_gemm_items.clear();
     L.s_cpu_items.clear();
     const bool use_gemm = (M >= 32 && k::f16_matrix_engines());
@@ -1832,42 +1870,184 @@ void loop_run_moe_strata(PlainModel::LoopState& L, int ip, int M, strata::gpu::S
             L.s_cpu_items.push_back({e, off, cnt});
         }
     }
-    if (n_all_pairs > 0)
-        strata::gpu::copy_async(L.s_moe_pairs, L.h_s_pairs, (size_t) n_all_pairs * 4, cs);
+    if (n_all_pairs < P) {
+        strata::gpu::memset_async(L.s_moe_yp, 0, (size_t) P * (size_t) L.D * 4, cs);
+    }
 
-    for (const auto& it : L.s_gemm_items) {
-        const auto ed = h_layer[it.e];
-        k::strata_dequant_expert_gu_f16(ed, L.D, L.FF, L.s_dq_gu, cs);
-        k::strata_moe_gather_f16(L.b_mlp_in, L.s_moe_pairs, it.off, it.cnt, L.D, L.K, L.s_ex_x16, cs);
-        L.gemm.f16(L.s_ex_x16, L.s_dq_gu, L.s_ex_ygu, it.cnt, (int64_t) 2 * L.FF, L.D, (int64_t) 2 * L.FF);
-        k::strata_moe_situ_invsq_f16(ed, L.s_ex_ygu, it.cnt, L.FF, (float) L.sman.spec.situ_beta,
-                                     (float) L.sman.spec.situ_linear_beta, L.s_ex_h16, cs);
-        k::strata_dequant_expert_dn_f16(ed, L.D, L.FF, L.s_dq_dn, cs);
-        L.gemm.f16(L.s_ex_h16, L.s_dq_dn, L.s_ex_ydn, it.cnt, L.D, L.FF, L.D);
-        k::strata_moe_scatter_w(L.s_ex_ydn, L.b_topk_w, L.s_moe_pairs, it.off, it.cnt, L.D, L.s_moe_yp, cs);
+    const bool has_gpu_work = (n_gu > 0 || !L.s_gemm_items.empty());
+    if (has_gpu_work) {
+        if (n_all_pairs > 0)
+            strata::gpu::copy_async(L.s_moe_pairs, L.h_s_pairs, (size_t) n_all_pairs * 4, cs);
+
+        for (const auto& it : L.s_gemm_items) {
+            const auto ed = h_layer[it.e];
+            k::strata_dequant_expert_gu_f16(ed, L.D, L.FF, L.s_dq_gu, cs);
+            k::strata_moe_gather_f16(L.b_mlp_in, L.s_moe_pairs, it.off, it.cnt, L.D, L.K, L.s_ex_x16, cs);
+            L.gemm.f16(L.s_ex_x16, L.s_dq_gu, L.s_ex_ygu, it.cnt, (int64_t) 2 * L.FF, L.D, (int64_t) 2 * L.FF);
+            k::strata_moe_situ_invsq_f16(ed, L.s_ex_ygu, it.cnt, L.FF, (float) L.sman.spec.situ_beta,
+                                         (float) L.sman.spec.situ_linear_beta, L.s_ex_h16, cs);
+            k::strata_dequant_expert_dn_f16(ed, L.D, L.FF, L.s_dq_dn, cs);
+            L.gemm.f16(L.s_ex_h16, L.s_dq_dn, L.s_ex_ydn, it.cnt, L.D, L.FF, L.D);
+            k::strata_moe_scatter_w(L.s_ex_ydn, L.b_topk_w, L.s_moe_pairs, it.off, it.cnt, L.D, L.s_moe_yp, cs);
+        }
+        if (n_gu > 0) {
+            *L.h_s_n_uniq = n_gu;
+            strata::gpu::copy_async(L.s_moe_uexp, L.h_s_uexp, (size_t) n_gu * 4, cs);
+            strata::gpu::copy_async(L.s_moe_uoff, L.h_s_uoff, (size_t) n_gu * 4, cs);
+            strata::gpu::copy_async(L.s_moe_ucnt, L.h_s_ucnt, (size_t) n_gu * 4, cs);
+            strata::gpu::copy_async(L.s_moe_n_uniq, L.h_s_n_uniq, 4, cs);
+            k::strata_moe_gu_situ(ex_layer, L.b_mlp_in, L.s_moe_uexp, L.s_moe_uoff, L.s_moe_ucnt, L.s_moe_pairs,
+                                  L.s_moe_n_uniq, n_gu, L.D, L.FF, L.K, (float) L.sman.spec.situ_beta,
+                                  (float) L.sman.spec.situ_linear_beta, L.s_moe_h, cs, single_tok);
+            k::strata_moe_down(ex_layer, L.b_topk_w, L.s_moe_uexp, L.s_moe_uoff, L.s_moe_ucnt, L.s_moe_pairs,
+                               L.s_moe_n_uniq, n_gu, L.D, L.FF, L.s_moe_h, L.s_moe_yp, cs, single_tok);
+        }
+        // Flush queued GPU work asynchronously so resident experts execute concurrently with CPU ExpertPool.
+        if (!L.s_cpu_items.empty()) (void) strata::gpu::stream_idle(cs);
     }
-    if (n_gu > 0) {
-        *L.h_s_n_uniq = n_gu;
-        strata::gpu::copy_async(L.s_moe_uexp, L.h_s_uexp, (size_t) n_gu * 4, cs);
-        strata::gpu::copy_async(L.s_moe_uoff, L.h_s_uoff, (size_t) n_gu * 4, cs);
-        strata::gpu::copy_async(L.s_moe_ucnt, L.h_s_ucnt, (size_t) n_gu * 4, cs);
-        strata::gpu::copy_async(L.s_moe_n_uniq, L.h_s_n_uniq, 4, cs);
-        k::strata_moe_gu_situ(ex_layer, L.b_mlp_in, L.s_moe_uexp, L.s_moe_uoff, L.s_moe_ucnt, L.s_moe_pairs,
-                              L.s_moe_n_uniq, n_gu, L.D, L.FF, L.K, (float) L.sman.spec.situ_beta,
-                              (float) L.sman.spec.situ_linear_beta, L.s_moe_h, cs, single_tok);
-        k::strata_moe_down(ex_layer, L.b_topk_w, L.s_moe_uexp, L.s_moe_uoff, L.s_moe_ucnt, L.s_moe_pairs,
-                           L.s_moe_n_uniq, n_gu, L.D, L.FF, L.s_moe_h, L.s_moe_yp, cs, single_tok);
-    }
-    if (!L.s_cpu_items.empty()) {
+
+    const int n_items = (int) L.s_cpu_items.size();
+    if (n_items > 0) {
         const auto tc0 = Clock::now();
+        const int W = (pool != nullptr) ? pool->size() : 1;
+        const size_t xq_stride = (size_t) (L.D / sk::SUB_G);
+        const size_t hq_stride = (size_t) (L.FF / sk::SUB_G);
+        const float situ_beta = (float) L.sman.spec.situ_beta;
+        const float situ_linear_beta = (float) L.sman.spec.situ_linear_beta;
+        const size_t layer_base = (size_t) ip * (size_t) L.E;
+
         int cpu_off = 0;
-        for (const auto& it : L.s_cpu_items) {
-            for (int i = 0; i < it.cnt; ++i) L.h_s_cpairs[n_cpu_pairs++] = L.h_s_pairs[it.off + i];
-            eval_strata_expert_cpu(h_layer[it.e], L.h_s_xin, L.h_s_topkw, L.h_s_pairs, it.off, it.cnt, L.D, L.FF,
-                                   L.K, (float) L.sman.spec.situ_beta, (float) L.sman.spec.situ_linear_beta,
-                                   L.h_s_ycpu, cpu_off);
+        bool any_sk_gu = false;
+        L.h_s_cpu_off.resize((size_t) n_items);
+        for (int idx = 0; idx < n_items; ++idx) {
+            const auto& it = L.s_cpu_items[(size_t) idx];
+            L.h_s_cpu_off[(size_t) idx] = cpu_off;
+            const auto& ed = h_layer[it.e];
+            if (ed.gu_code != k::kStrataFmtSf4 && ed.gu_code != k::kStrataFmtMx8) any_sk_gu = true;
+            for (int i = 0; i < it.cnt; ++i) {
+                const int pid = L.h_s_pairs[it.off + i];
+                const int tk = pid / L.K;
+                const size_t dst_i = (size_t) cpu_off + (size_t) i;
+                L.h_s_cpairs[dst_i] = pid;
+                L.h_s_rw[dst_i] = L.h_s_topkw[pid];
+                L.h_s_xptrs_f32[dst_i] = L.h_s_xin + (size_t) tk * (size_t) L.D;
+                if (!L.h_s_xq.empty()) L.h_s_xptrs_q8[dst_i] = L.h_s_xq.data() + (size_t) tk * xq_stride;
+            }
             cpu_off += it.cnt;
         }
+
+        // Pre-quantize layer inputs once (instead of repeating per expert).
+        if (any_sk_gu && !L.h_s_xq.empty()) {
+            if (W > 1 && M >= 4) {
+                const int q_chunk = std::max(1, M / (2 * W));
+                pool->run_items(M, q_chunk, 4, [&](int m) {
+                    sk::quantize_q8_1_g64(L.h_s_xin + (size_t) m * (size_t) L.D,
+                                          L.h_s_xq.data() + (size_t) m * xq_stride, (size_t) L.D);
+                });
+            } else {
+                for (int m = 0; m < M; ++m) {
+                    sk::quantize_q8_1_g64(L.h_s_xin + (size_t) m * (size_t) L.D,
+                                          L.h_s_xq.data() + (size_t) m * xq_stride, (size_t) L.D);
+                }
+            }
+        }
+
+        auto inv_sq_of = [&](int e) noexcept -> const float* {
+            const int32_t ii = L.h_s_inv_sq_idx[layer_base + (size_t) e];
+            return (ii >= 0) ? (L.h_s_inv_sq.data() + (size_t) ii * (size_t) L.FF) : nullptr;
+        };
+
+        auto run_whole_expert = [&](int idx) noexcept {
+            const auto& it = L.s_cpu_items[(size_t) idx];
+            const auto& ed = h_layer[it.e];
+            const int co = L.h_s_cpu_off[(size_t) idx];
+            float* h_base = L.h_s_hbuf.data() + (size_t) co * (size_t) L.FF;
+            sk::BlockQ8_1_G64* hq_base = L.h_s_hq.empty() ? nullptr : (L.h_s_hq.data() + (size_t) co * hq_stride);
+            eval_strata_gu_rows(ed, inv_sq_of(it.e), L.h_s_xptrs_f32.data() + (size_t) co,
+                                L.h_s_xptrs_q8.data() + (size_t) co, it.cnt, L.D, L.FF, 0, L.FF, situ_beta,
+                                situ_linear_beta, h_base);
+            const bool is_sk_dn = (ed.dn_code != k::kStrataFmtSf4 && ed.dn_code != k::kStrataFmtMx8);
+            if (is_sk_dn && hq_base != nullptr) {
+                for (int i = 0; i < it.cnt; ++i) {
+                    sk::quantize_q8_1_g64(h_base + (size_t) i * (size_t) L.FF, hq_base + (size_t) i * hq_stride,
+                                          (size_t) L.FF);
+                }
+            }
+            eval_strata_dn_rows(ed, h_base, hq_base, L.h_s_rw.data() + (size_t) co, it.cnt, L.D, L.FF, 0, L.D,
+                                L.h_s_ycpu + (size_t) co * (size_t) L.D);
+        };
+
+        if (W <= 1) {
+            for (int idx = 0; idx < n_items; ++idx) run_whole_expert(idx);
+        } else if (n_items >= W) {
+            // Case A: enough host-overflow experts to saturate all threads with expert-level tasks (LPT order).
+            L.h_s_order.resize((size_t) n_items);
+            for (int idx = 0; idx < n_items; ++idx) L.h_s_order[(size_t) idx] = idx;
+            std::sort(L.h_s_order.begin(), L.h_s_order.end(), [&](int a, int b) {
+                return L.s_cpu_items[(size_t) a].cnt > L.s_cpu_items[(size_t) b].cnt;
+            });
+            pool->run(n_items, [&](int tid) { run_whole_expert(L.h_s_order[(size_t) tid]); });
+        } else {
+            // Case B: fewer host-overflow experts than threads (e.g. 1..4 on 12 GiB cards) -> row-chunk parallel.
+            constexpr int kRowGran = 16;  // 64-byte cache-line aligned & even (required for paired2 S_K down)
+            const int ff_blks = (L.FF + kRowGran - 1) / kRowGran;
+            const int k_gu = std::clamp((3 * W + n_items - 1) / n_items, 1, std::max(1, ff_blks));
+            pool->run(n_items * k_gu, [&](int tid) {
+                const int idx = tid / k_gu;
+                const int p = tid % k_gu;
+                const int ff0 = (int) (((int64_t) ff_blks * p / k_gu) * kRowGran);
+                const int ff1 = std::min(L.FF, (int) (((int64_t) ff_blks * (p + 1) / k_gu) * kRowGran));
+                const auto& it = L.s_cpu_items[(size_t) idx];
+                const int co = L.h_s_cpu_off[(size_t) idx];
+                eval_strata_gu_rows(h_layer[it.e], inv_sq_of(it.e), L.h_s_xptrs_f32.data() + (size_t) co,
+                                    L.h_s_xptrs_q8.data() + (size_t) co, it.cnt, L.D, L.FF, ff0, ff1, situ_beta,
+                                    situ_linear_beta, L.h_s_hbuf.data() + (size_t) co * (size_t) L.FF);
+            });
+
+            L.h_s_hq_rows.clear();
+            if (!L.h_s_hq.empty()) {
+                for (int idx = 0; idx < n_items; ++idx) {
+                    const auto& it = L.s_cpu_items[(size_t) idx];
+                    const auto& ed = h_layer[it.e];
+                    if (ed.dn_code != k::kStrataFmtSf4 && ed.dn_code != k::kStrataFmtMx8) {
+                        const int co = L.h_s_cpu_off[(size_t) idx];
+                        for (int i = 0; i < it.cnt; ++i) L.h_s_hq_rows.push_back(co + i);
+                    }
+                }
+            }
+            const int n_hq_rows = (int) L.h_s_hq_rows.size();
+            if (n_hq_rows >= 4) {
+                const int hq_chunk = std::max(1, n_hq_rows / (2 * W));
+                pool->run_items(n_hq_rows, hq_chunk, 4, [&](int j) {
+                    const int row = L.h_s_hq_rows[(size_t) j];
+                    sk::quantize_q8_1_g64(L.h_s_hbuf.data() + (size_t) row * (size_t) L.FF,
+                                          L.h_s_hq.data() + (size_t) row * hq_stride, (size_t) L.FF);
+                });
+            } else {
+                for (int j = 0; j < n_hq_rows; ++j) {
+                    const int row = L.h_s_hq_rows[(size_t) j];
+                    sk::quantize_q8_1_g64(L.h_s_hbuf.data() + (size_t) row * (size_t) L.FF,
+                                          L.h_s_hq.data() + (size_t) row * hq_stride, (size_t) L.FF);
+                }
+            }
+
+            const int d_blks = (L.D + kRowGran - 1) / kRowGran;
+            const int k_dn = std::clamp((3 * W + n_items - 1) / n_items, 1, std::max(1, d_blks));
+            pool->run(n_items * k_dn, [&](int tid) {
+                const int idx = tid / k_dn;
+                const int p = tid % k_dn;
+                const int d0 = (int) (((int64_t) d_blks * p / k_dn) * kRowGran);
+                const int d1 = std::min(L.D, (int) (((int64_t) d_blks * (p + 1) / k_dn) * kRowGran));
+                const auto& it = L.s_cpu_items[(size_t) idx];
+                const int co = L.h_s_cpu_off[(size_t) idx];
+                const sk::BlockQ8_1_G64* hq_base =
+                    L.h_s_hq.empty() ? nullptr : (L.h_s_hq.data() + (size_t) co * hq_stride);
+                eval_strata_dn_rows(h_layer[it.e], L.h_s_hbuf.data() + (size_t) co * (size_t) L.FF, hq_base,
+                                    L.h_s_rw.data() + (size_t) co, it.cnt, L.D, L.FF, d0, d1,
+                                    L.h_s_ycpu + (size_t) co * (size_t) L.D);
+            });
+        }
+
         if (cpu_ms_acc != nullptr)
             *cpu_ms_acc += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
         strata::gpu::copy_async(L.d_s_ycpu, L.h_s_ycpu, (size_t) cpu_off * (size_t) L.D * 4, cs);
@@ -1999,8 +2179,14 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
     const bool gguf_res_ok = !L.is_strata && L.all_gguf_resident && M < 16 &&
                              (int64_t) M * (int64_t) L.K <= std::min<int64_t>(L.res_plan_capx, L.gguf_dec_max_entries);
-    const bool moe_needs_host = L.is_strata ? (L.n_host_experts > 0 || (M >= 32 && k::f16_matrix_engines()))
-                                            : !gguf_res_ok;
+    const bool strata_use_gemm = L.is_strata && (M >= 32 && k::f16_matrix_engines());
+    auto visit_moe_host = [&](int ip) noexcept -> bool {
+        if (L.is_strata) {
+            return strata_use_gemm || (!L.layer_has_host.empty() && L.layer_has_host[(size_t) ip] != 0);
+        }
+        return !gguf_res_ok;
+    };
+    const bool moe_needs_host = L.is_strata ? (L.n_host_experts > 0 || strata_use_gemm) : !gguf_res_ok;
     const bool rec_ds = record_dspark && L.dspark.loaded();
     const bool qsa_sparse = L.qsa.loaded && L.qsa.any_sparse;
     double cpu_ms_acc = 0.0;
@@ -2482,7 +2668,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 loop_linear_strata(L, *sl.wrouter, L.b_mlp_in, L.b_r_logits, M, -1, cs);
                 k::router_sigmoid_bias_topk(L.b_r_logits, sl.router_bias, L.b_topk_idx, L.b_topk_w,
                                             M, L.E, L.K, (float) spec.expert_weights_scale, cs);
-                if (!moe_needs_host) loop_run_moe_strata(L, ip, M, cs);
+                if (!visit_moe_host(ip)) loop_run_moe_strata(L, ip, M, nullptr, cs);
             } else {
                 const auto& gl = L.glayers[(size_t) ip];
                 loop_linear_gguf(L, gl.wrouter.data, gl.wrouter.type, gl.wrouter.n_in, gl.wrouter.n_out, L.b_mlp_in,
@@ -2514,7 +2700,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             return true;
         }
         if (L.is_strata) {
-            loop_run_moe_strata(L, b.ip, M, cs, &cpu_ms_acc);
+            loop_run_moe_strata(L, b.ip, M, pool, cs, &cpu_ms_acc);
             return true;
         }
         if (M > std::max(16, self.options().max_t) && run_gguf_prefill_moe) {
@@ -2527,6 +2713,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     // When !L.qsa.loaded && !moe_needs_host, seg_ranges has a single monolithic segment [0, last_stage].
     std::vector<std::pair<int, int>> seg_ranges;
     std::vector<PlainModel::LoopState::GraphBoundary> boundaries;
+    int64_t graph_moe_visits = 0;
     {
         int seg_start = 0;
         for (int v = 0; v < L.n_visits; ++v) {
@@ -2536,10 +2723,12 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 boundaries.push_back({PlainModel::LoopState::GraphBoundary::kQsa, vm.ip, vm.qsa_f});
                 seg_start = 3 * v + 2;
             }
-            if (moe_needs_host) {
+            if (visit_moe_host(vm.ip)) {
                 seg_ranges.emplace_back(seg_start, 3 * v + 2);
                 boundaries.push_back({PlainModel::LoopState::GraphBoundary::kMoe, vm.ip, -1});
                 seg_start = 3 * v + 3;
+            } else {
+                ++graph_moe_visits;
             }
         }
         seg_ranges.emplace_back(seg_start, last_stage);
@@ -2589,10 +2778,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 }
                 if (si < plan.boundaries.size() && !run_boundary(plan.boundaries[si])) return false;
             }
-            if (!moe_needs_host) {
-                const int64_t total_pairs = (int64_t) L.n_visits * (int64_t) M * (int64_t) L.K;
-                if (L.is_strata) L.strata_hits += total_pairs;
-                else L.gguf_hits += total_pairs;
+            if (graph_moe_visits > 0) {
+                const int64_t graph_pairs = graph_moe_visits * (int64_t) M * (int64_t) L.K;
+                if (L.is_strata) L.strata_hits += graph_pairs;
+                else L.gguf_hits += graph_pairs;
             }
         } else {
             did_graph_setup = true;
