@@ -2348,19 +2348,29 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                                (size_t) ctx + 4096);
         std::vector<int32_t> ext((size_t) opt.max_t + 1);
         const bool spec = ((model.drafts() > 0 && !req_off) || lookup || req_df2) && !constrained;
-        // DFlash2's drafts for the next window (none before the first: its first window is the pending token alone)
+        // DFlash2's drafts for the next window (bdraft2 can draft right after prompt taps fill its ring)
         constexpr int kD2 = strata::core::Dflash2Drafter::kMaxDrafts;
         int32_t d2[kD2] = {};
         float d2p[kD2] = {};
         bool d2_have = false;
         int d2_width = strata::kernels::kVerifyNarrowT;
-        const double d2_conf = opt.draft_conf > 0.0 ? opt.draft_conf : strata::spec::df2_default_conf(model.slots());
+        // Dense models (n_expert == 0) keep every weight resident and share weight reads across the verify window's
+        // rows, so checking all cap - 1 drafts pays; df2_default_conf(slots=0) is the all-CPU MoE floor (0.8).
+        const double d2_conf = opt.draft_conf > 0.0
+                                   ? opt.draft_conf
+                                   : (model.spec().n_expert == 0 ? 0.0 : strata::spec::df2_default_conf(model.slots()));
         if (spec && lookup) {
             sfx.reset();
             sfx.append(ids.data(), ids.size());
             sfx.append(next);
         }
         if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2)) ok = false;
+        if (ok && spec && req_df2 && !req_prefill && dr.is_bdraft && dr.loaded && max_new > 1 &&
+            (int64_t) live.size() + 1 < opt.max_cells && std::find(eos.begin(), eos.end(), next) == eos.end()) {
+            d2_started = Clock::now();
+            if (!dr.bdraft.draft(next, (int64_t) live.size(), d2, d2p, err)) ok = false;
+            else d2_have = true;
+        }
         std::vector<int32_t> pend;
         size_t at = 0;
         std::vector<uint32_t> script_rows;   // the script guard's masks for a spec window's rows

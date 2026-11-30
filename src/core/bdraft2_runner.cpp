@@ -395,6 +395,7 @@ bool Bdraft2Runner::draft(int32_t anchor, int64_t position, int32_t* drafts, flo
     }
     try {
         const OnDevice on(device_);
+        if (!epoch(history_.epoch(), err)) return false;
         const int gi = weights_.uses_shead() ? 1 : 0;
         ensure_block_graph(gi);
         int32_t positions[B];
