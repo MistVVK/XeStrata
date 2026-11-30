@@ -14,6 +14,7 @@
 
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/glm5.hpp"
@@ -387,6 +388,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     dense(b.o, P.g_vo, P.mix, T);
                     mark(1);
                 }
+                if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(P.mix, l, T, N, cs);
                 if (HC > 1) {
                     k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
                 } else if (g_pre_post_) {
@@ -397,7 +399,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
 
                 // the FFN
                 read_norm(b.hc_ffn_fn, b.hc_ffn_scale, b.hc_ffn_base, b.ffn_norm_g, b.ffn_norm);
-                const float* ffn_out = P.mix;
+                float* ffn_out = P.mix;
                 if (l < s.n_dense_lead) {
                     swiglu(b, P.mix);
                     mark(4);
@@ -416,14 +418,17 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     ffn_out = P.moe_out;
                     mark(4);
                 }
+                if (k::cvec().covers_block_out(l)) k::cvec_apply_block_out(ffn_out, l, T, N, cs);
                 if (HC > 1) {
                     k::glm5_hc_post(ffn_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
                     tap_rows(l, P.g_hs, (int) HC, T, p0, false, cs);   // DFlash2's prompt taps: the streams' mean
                 } else if (g_pre_post_) {
                     gnorm_p(b.ffn_post_g, b.ffn_post_g.w, ffn_out, P.x, N, 0, T, 2.0f, true, P.hn);
+                    if (k::cvec().covers(l)) k::cvec_apply(P.x, l, T, N, nullptr, 0, nullptr, 0, false, cs);
                     tap_rows(l, P.x, 1, T, p0, false, cs);
                 } else {
                     k::add_inplace(P.x, ffn_out, T * N, cs);
+                    if (k::cvec().covers(l)) k::cvec_apply(P.x, l, T, N, nullptr, 0, nullptr, 0, false, cs);
                     tap_rows(l, P.x, 1, T, p0, false, cs);
                 }
             }

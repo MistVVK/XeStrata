@@ -666,8 +666,15 @@ public:
     /// --kv-resident: the trailing cells a streamed attention layer keeps in VRAM (0: not streaming)
     int64_t kv_resident() const { return kv_resident_cells_; }
     /// --control-vector: the loaded vector's tables (kernels/cvec.hpp, cvec_upload) on every stage's GPU too, before
-    /// the first window; the blocks then apply it after their FFN (steer)
+    /// the first window; the blocks then apply it on block outputs (block-project) or after their FFN (add/project).
     bool replicate_cvec(std::string& err);
+    /// Physical layer count indexed by control vectors (physical layers when looped adapter expands visits).
+    int64_t cvec_layers() const {
+        if (loop_ad_.active) return loop_ad_.phys_layers;
+        if (spec_.arch == ModelArch::SenseNovaLoop && spec_.loop_count > 1)
+            return spec_.n_layer - (spec_.loop_count - 1) * (spec_.loop_end - spec_.loop_start);
+        return spec_.n_layer;
+    }
     /// STRATA_RAM_ADAPT's moves into the RAM copy so far
     int64_t ram_adapts() const { return complement_ != nullptr ? complement_->ram_adapts() : 0; }
     /// ...of them, copied out of a stage buffer
@@ -979,6 +986,7 @@ private:
     bool record_window(int T, strata::gpu::Stream cs, std::string& err, std::vector<strata::gpu::Graph*>* segs = nullptr);
     /// The control vector after block b's FFN write, on T rows of x (kernels/cvec.hpp), where it covers the layer
     void steer(const Block& b, int64_t T, float* x, strata::gpu::Stream cs) const;
+    void steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs) const;
     void tap_block(const Block& b, int T, strata::gpu::Stream cs);
     /// set_taps' layers on this stage and the window's tap staging (both loads: load_qwen's and load_glm5's)
     bool setup_taps(std::string& err);

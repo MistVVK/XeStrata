@@ -23,6 +23,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -1635,7 +1636,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                      loop_ad_.visit_loras[(size_t) l].any())
                         ? &loop_ad_.visit_loras[(size_t) l]
                         : nullptr;
-                const bool blk_half = half_rows && lr == nullptr;
+                const int64_t cvec_l = phys_layer_of(l);
+                const bool blk_half = half_rows && lr == nullptr && !k::cvec().covers_block_out(cvec_l);
                 auto add_lora = [&](const LoopLoraPair& p, const float* x, int64_t ldx, float* y, int64_t ldy,
                                     int64_t n_in, int64_t n_out) {
                     if (p.a != nullptr)
@@ -1932,6 +1934,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (lr) add_lora(lr->attn_o, ao, NH * HD, P.mix, N, NH * HD, N);
                     }
                 }
+                if (!blk_half) steer_block_out(b, T, P.mix, cs);
                 if (mhc) {
                     k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                     route(b.hc_ffn_fn, b.hc_ffn_bias);
@@ -1998,6 +2001,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (lr && lr->mlp_down.a) add_lora(lr->mlp_down, P.sh_gate, FS, P.moe_out, N, FS, N);
                         hook(ProductHook::kDown, b.sh_down, P.x16, P.moe_out);
                     }
+                    steer_block_out(b, T, P.moe_out, cs);
                     if (mhc) {
                         k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                         if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
@@ -2043,9 +2047,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 }
                 k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K, (int) T,
                                             cs, has_shared_ ? P.sh_g : nullptr);
+                steer_block_out(b, T, P.moe_out, cs);
                 k::add_inplace(P.x, P.moe_out, T * N, cs);
                 steer(b, T, P.x, cs);
-                if (!is_mtp) tap_rows(l, P.x, 1, T, p0, false, cs);
+                tap_rows(l, P.x, 1, T, p0, false, cs);
                 mark(3, t_mark);
             }
             if (!prompt_taps_deliver(ptap_dev_, T, p0, cs, err)) return false;   // the chunk's DFlash2 taps

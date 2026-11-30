@@ -24,6 +24,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -2898,6 +2899,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                 d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, L.b_wo,
                                 n_active_slots, D, 0, 0, cs, save_ring ? L.sc_ring_attn[(size_t) visit] : nullptr,
                                 save_ring ? L.ring_cap : 0);
+            if (k::cvec().covers_block_out(ip)) k::cvec_apply_block_out(L.b_wo, ip, M, D, cs);
 
             if (ip % L.block_size == 0) {
                 strata::gpu::copy_async(L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride, L.b_cur,
@@ -2951,7 +2953,9 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                             d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, L.b_moe_out,
                             n_active_slots, D, 0, 0, cs, save_ring ? L.sc_ring_mlp[(size_t) visit] : nullptr,
                             save_ring ? L.ring_cap : 0);
+        if (k::cvec().covers_block_out(ip)) k::cvec_apply_block_out(L.b_moe_out, ip, M, D, cs);
         k::add_inplace(L.b_cur, L.b_moe_out, M_stride, cs);
+        if (k::cvec().covers(ip)) k::cvec_apply(L.b_cur, ip, M, D, nullptr, 0, nullptr, 0, false, cs);
     };
 
     auto emit_range = [&](int first_st, int last_st) {

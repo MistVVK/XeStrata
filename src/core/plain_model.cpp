@@ -5388,6 +5388,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             if (lr) add_lora(lr->attn_o, attn_, NH * HD, mix_, N, NH * HD, N);
         }
     }
+    steer_block_out(b, T, mix_, cs);
     if (mhc) {
         k::glm5_hc_post(mix_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
         route(b.hc_ffn_fn, b.hc_ffn_bias);
@@ -5450,6 +5451,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, T, cs);
             }
         }
+        steer_block_out(b, T, moe_out_, cs);
         if (mhc) {
             k::glm5_hc_post(moe_out_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
             if (s.physical_layer(visit) == s.mhc_end - 1) k::glm5_hc_mean(g_hs_, x_, N, T, cs, 2);
@@ -5490,6 +5492,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     }
     if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
     win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, has_shared_ ? sh_g_ : nullptr, cs);
+    steer_block_out(b, T, moe_out_, cs);
     k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
     steer(b, T, x_, cs);
     tap_block(b, T, cs);
@@ -5848,8 +5851,16 @@ PlainModel::HeadView PlainModel::draft_head_view() const {
 
 void PlainModel::steer(const Block& b, int64_t T, float* x, strata::gpu::Stream cs) const {
     const int64_t l = &b >= blocks_.data() && &b < blocks_.data() + blocks_.size() ? &b - blocks_.data() : -1;
-    if (l >= 0 && k::cvec().covers(l)) k::cvec_apply(x, l, T, spec_.n_embd, nullptr, 0, nullptr, 0, false, cs);
+    const int64_t cl = l >= 0 ? phys_layer_of(l) : -1;
+    if (cl >= 0 && k::cvec().covers(cl)) k::cvec_apply(x, cl, T, spec_.n_embd, nullptr, 0, nullptr, 0, false, cs);
     if (l >= 0 && block_hook_ != nullptr && enc_out_ != nullptr) block_hook_->after(l, x, enc_row0_, T, cs);
+}
+
+void PlainModel::steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs) const {
+    const int64_t l = &b >= blocks_.data() && &b < blocks_.data() + blocks_.size() ? &b - blocks_.data() : -1;
+    if (l < 0) return;
+    const int64_t cl = phys_layer_of(l);
+    if (k::cvec().covers_block_out(cl)) k::cvec_apply_block_out(bo, cl, T, spec_.n_embd, cs);
 }
 
 bool PlainModel::replicate_cvec(std::string& err) {
