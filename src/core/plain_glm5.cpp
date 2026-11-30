@@ -782,11 +782,11 @@ bool PlainModel::record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring
     } else if (g_pre_post_) {
         gnorm(b.ffn_post_g, b.ffn_post_g.w, ffn_out, x_, N, 0, T, eps, 2.0f, true, cs);
         if (k::cvec().covers(l)) k::cvec_apply(x_, l, T, N, nullptr, 0, nullptr, 0, false, cs);
-        tap_rows(l, x_, 1, T, 0, false, cs);
+        tap_rows(l, x_, 1, T, 0, true, cs);
     } else {
         k::add_inplace(x_, ffn_out, (int64_t) T * N, cs);
         if (k::cvec().covers(l)) k::cvec_apply(x_, l, T, N, nullptr, 0, nullptr, 0, false, cs);
-        tap_rows(l, x_, 1, T, 0, false, cs);
+        tap_rows(l, x_, 1, T, 0, true, cs);
     }
     return true;
 }
