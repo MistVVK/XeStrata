@@ -109,6 +109,7 @@ struct SharedOptionFields {
     std::string* pool_cores = nullptr;
     std::string* shared_expert_arena = nullptr;
     std::string* expert_cache_remote_placement = nullptr;
+    std::string* remote_device = nullptr; ///< --remote-device D[,D2..]|auto: helper GPU(s) for remote expert tier
     int* expert_cache = nullptr;         ///< auto -> -1
     bool gpu_consume = false;            ///< --gpu: applied at startup, before the runtime
     std::vector<std::pair<std::string, float>>* cvec_files = nullptr;
@@ -337,6 +338,9 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--shared-expert-arena" && f.shared_expert_arena) { *f.shared_expert_arena = next(a.c_str()); return 1; }
     if (a == "--expert-cache-remote-placement" && f.expert_cache_remote_placement) {
         *f.expert_cache_remote_placement = next(a.c_str()); return 1;
+    }
+    if (a == "--remote-device" && f.remote_device) {
+        *f.remote_device = next(a.c_str()); return 1;
     }
     if (a == "--expert-cache" && f.expert_cache) {
         const std::string v = next(a.c_str());

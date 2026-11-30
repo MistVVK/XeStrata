@@ -36,6 +36,12 @@ remote_placement(const std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t
 /// measured host<->helper round-trip bandwidth is below 12 GB/s, keeping FP32 on fast PCIe x16 links.
 bool remote_fp16_auto_choose(double link_gbs);
 
+/// Parse `--remote-device D[,D2..]|auto`: resolves engine device ordinals (1..N-1) or PCI bus addresses into up to 3
+/// helper GPU indices, excluding GPU 0 and any device in `exclude_devs` (such as layer-split stages).  `"auto"` selects
+/// all remaining non-integrated GPUs in runtime order (empty if none are available).
+bool parse_remote_devices(const std::string& spec, const std::vector<int>& exclude_devs,
+                          std::vector<int>& out, bool& is_auto, std::string& err);
+
 /// A static, profile-filled expert tier on another GPU. GPU 0 keeps all
 /// dense weights and state; results return through the existing pinned CPU rows.
 class RemoteExperts {
@@ -111,6 +117,8 @@ private:
     ExpertCache cache_;
     void* stream_ = nullptr;
     void* read_stream_ = nullptr;   ///< STRATA_PREFILL_HELPER_SOURCE: cache -> host copies
+    uint8_t* read_stage_ = nullptr; ///< device-owned host staging for cross-backend cache reads
+    size_t read_stage_bytes_ = 0;
     std::mutex read_mu_;            ///< one cache reader at a time (the stager is threaded)
     float* h_x_ = nullptr;     ///< host USM of this GPU's runtime: its kernels read it in place (zero copy)
     float* h_out_ = nullptr;   ///< the same, written in place
