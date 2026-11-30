@@ -806,7 +806,8 @@ bool free_if_owned(const void* p) {
     try {
         if (blk.owner_ordinal >= 0) Runtime::at(blk.owner_ordinal).finish();
         else Runtime::get().finish();
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: hip_arena: sync before free failed: %s\n", e.what());
     }
     release_hip_block(hip_api(), blk);
     return true;
