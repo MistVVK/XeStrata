@@ -163,8 +163,49 @@ inline void reduce_4heads(const sycl::sub_group& sg, int lane, float d0, float d
     h3 = sycl::select_from_group(sg, c, 24);
 }
 
+// Compact RoPE parameters for compression kernels (keeps multi-layer kernel args well below
+// Intel Level Zero IGC's 2048-byte kernel argument limit).
+struct CompressRope {
+    float inv_freq[RPAIRS] = {};
+    float mscale = 1.0f;
+    int32_t pos_base = 0;
+    bool bf16_table = false;
+};
+
+inline CompressRope make_compress_rope(const TwindexRopeArgs& r) {
+    CompressRope cr;
+    for (int i = 0; i < RPAIRS; ++i) cr.inv_freq[i] = r.inv_freq[i];
+    cr.mscale = r.mscale;
+    cr.pos_base = r.pos_base;
+    cr.bf16_table = r.bf16_table;
+    return cr;
+}
+
+struct CompressLayerPtrs {
+    const float* mu = nullptr;
+    const float* proj_a = nullptr;
+    const float* host_pooled = nullptr;
+    void* codes = nullptr;
+    uint32_t* scales = nullptr;
+    float* hot_keys = nullptr;
+    int32_t* hot_tags = nullptr;
+};
+
+struct CompressLayersPacked {
+    CompressLayerPtrs layers[TwindexCompressLayers::kMax] = {};
+    int64_t max_blocks = 0;
+    int64_t hot_cap = 0;
+    TwindexFmt fmt = TwindexFmt::Nvfp4;
+    int n = 0;
+};
+
+inline CompressLayerPtrs pack_compress_layer(const TwindexLayerBufs& layer) {
+    return CompressLayerPtrs{layer.mu, layer.proj_a, layer.host_pooled, layer.codes,
+                             layer.scales, layer.hot_keys, layer.hot_tags};
+}
+
 // Exact RoPE cos/sin for offline/online block compression (matches native_qsa_indexer.cpp).
-inline void rope_pair_cs_exact(int32_t rope_pos, int pair, const TwindexRopeArgs& rope, float& c, float& s) {
+inline void rope_pair_cs_exact(int32_t rope_pos, int pair, const CompressRope& rope, float& c, float& s) {
     const float angle = static_cast<float>(rope_pos) * rope.inv_freq[pair];
     c = sycl::cos(angle) * rope.mscale;
     s = sycl::sin(angle) * rope.mscale;
@@ -218,9 +259,9 @@ inline int64_t lookup_hot_4way(const int32_t* hot_tags, int64_t hot_set_mask, in
 // Shared device helper: compresses one completed block `b` from layer.host_pooled[b] into VRAM codes/scales,
 // optionally populating hot_keys/hot_tags. Any `hot_cap` consecutive blocks map bijectively onto the 4-way
 // sets with zero atomics and zero collisions: set = b & (n_sets - 1), way = (b / n_sets) & 3.
-inline void compress_one_block(const sycl::nd_item<1>& it, const TwindexLayerBufs& layer, int64_t b,
-                               bool write_hot, const TwindexRopeArgs& rope, float* s_res, float* s_code,
-                               uint8_t* s_sc) {
+inline void compress_one_block(const sycl::nd_item<1>& it, const CompressLayerPtrs& layer, int64_t hot_cap,
+                               TwindexFmt fmt, int64_t b, bool write_hot, const CompressRope& rope, float* s_res,
+                               float* s_code, uint8_t* s_sc) {
     const auto grp = it.get_group();
     const sycl::sub_group sg = it.get_sub_group();
     const int t = static_cast<int>(it.get_local_id(0));
@@ -228,8 +269,8 @@ inline void compress_one_block(const sycl::nd_item<1>& it, const TwindexLayerBuf
     const int lane = static_cast<int>(sg.get_local_linear_id());
 
     int64_t hot_slot = -1;
-    if (write_hot && layer.hot_cap > 0) {
-        const int64_t n_sets = layer.hot_cap / HOT_WAYS;
+    if (write_hot && hot_cap > 0) {
+        const int64_t n_sets = hot_cap / HOT_WAYS;
         const int64_t set = b & (n_sets - 1);
         const int64_t way = (b / n_sets) & (HOT_WAYS - 1);
         hot_slot = set * HOT_WAYS + way;
@@ -267,12 +308,12 @@ inline void compress_one_block(const sycl::nd_item<1>& it, const TwindexLayerBuf
     }
     sycl::group_barrier(grp);
 
-    if (layer.fmt == TwindexFmt::Fp16) {
+    if (fmt == TwindexFmt::Fp16) {
         if (t < P) {
             auto* dst = reinterpret_cast<uint16_t*>(layer.codes) + static_cast<size_t>(b) * P;
             dst[t] = f16_from_f32(s_code[t]);
         }
-    } else if (layer.fmt == TwindexFmt::Bf16) {
+    } else if (fmt == TwindexFmt::Bf16) {
         if (t < P) {
             auto* dst = reinterpret_cast<uint16_t*>(layer.codes) + static_cast<size_t>(b) * P;
             dst[t] = bf16_from_f32(s_code[t]);
@@ -1500,6 +1541,10 @@ void twindex_compress_range(const TwindexLayerBufs& layer, int64_t b0, int64_t c
     if (b0 < 0 || b0 + count > layer.max_blocks)
         throw std::invalid_argument("twindex_compress_range: block range out of bounds");
     const int64_t hot_start = (layer.hot_cap > 0 && count > layer.hot_cap) ? (b0 + count - layer.hot_cap) : b0;
+    const CompressLayerPtrs lp = pack_compress_layer(layer);
+    const CompressRope cr = make_compress_rope(rope);
+    const int64_t hot_cap = layer.hot_cap;
+    const TwindexFmt fmt = layer.fmt;
     auto& q = queue_for(stream);
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> s_res(sycl::range<1>(static_cast<size_t>(D)), h);
@@ -1508,7 +1553,7 @@ void twindex_compress_range(const TwindexLayerBufs& layer, int64_t b0, int64_t c
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(count) * WG, WG),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const int64_t b = b0 + static_cast<int64_t>(it.get_group(0));
-            compress_one_block(it, layer, b, layer.hot_cap > 0 && b >= hot_start, rope,
+            compress_one_block(it, lp, hot_cap, fmt, b, hot_cap > 0 && b >= hot_start, cr,
                                &s_res[0], &s_code[0], &s_sc[0]);
         });
     });
@@ -1520,6 +1565,11 @@ void twindex_compress_steps(const TwindexLayerBufs& layer, const int32_t* pos_de
     if (n_steps <= 0) return;
     validate_layer(layer, "twindex_compress_steps");
     if (!pos_dev || max_cells <= 0) throw std::invalid_argument("twindex_compress_steps: invalid pos_dev/max_cells");
+    const CompressLayerPtrs lp = pack_compress_layer(layer);
+    const CompressRope cr = make_compress_rope(rope);
+    const int64_t max_blocks = layer.max_blocks;
+    const int64_t hot_cap = layer.hot_cap;
+    const TwindexFmt fmt = layer.fmt;
     auto& q = queue_for(stream);
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> s_res(sycl::range<1>(static_cast<size_t>(D)), h);
@@ -1531,8 +1581,8 @@ void twindex_compress_steps(const TwindexLayerBufs& layer, const int32_t* pos_de
             const int32_t pos = pos_dev[static_cast<size_t>(step) * static_cast<size_t>(pos_stride)];
             if (pos < R - 1 || (pos % R) != (R - 1) || static_cast<int64_t>(pos) >= max_cells) return;
             const int64_t b = static_cast<int64_t>(pos) / R;
-            if (b >= layer.max_blocks) return;
-            compress_one_block(it, layer, b, layer.hot_cap > 0, rope, &s_res[0], &s_code[0], &s_sc[0]);
+            if (b >= max_blocks) return;
+            compress_one_block(it, lp, hot_cap, fmt, b, hot_cap > 0, cr, &s_res[0], &s_code[0], &s_sc[0]);
         });
     });
     finish(stream, ev, "twindex_compress_steps");
@@ -1544,25 +1594,37 @@ void twindex_compress_steps_layers(const TwindexCompressLayers& batch, const int
     if (batch.n > TwindexCompressLayers::kMax || !pos_dev || max_cells <= 0)
         throw std::invalid_argument("twindex_compress_steps_layers: invalid batch or parameters");
     for (int i = 0; i < batch.n; ++i) validate_layer(batch.layers[i], "twindex_compress_steps_layers");
+    const CompressRope cr = make_compress_rope(rope);
     auto& q = queue_for(stream);
-    const auto ev = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> s_res(sycl::range<1>(static_cast<size_t>(D)), h);
-        sycl::local_accessor<float, 1> s_code(sycl::range<1>(static_cast<size_t>(P)), h);
-        sycl::local_accessor<uint8_t, 1> s_sc(sycl::range<1>(4), h);
-        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(batch.n) * static_cast<size_t>(n_steps) * WG, WG),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-            const int64_t wg_idx = static_cast<int64_t>(it.get_group(0));
-            const int li = static_cast<int>(wg_idx / n_steps);
-            const int step = static_cast<int>(wg_idx % n_steps);
-            const int32_t pos = pos_dev[static_cast<size_t>(step) * static_cast<size_t>(pos_stride)];
-            if (pos < R - 1 || (pos % R) != (R - 1) || static_cast<int64_t>(pos) >= max_cells) return;
-            const TwindexLayerBufs& layer = batch.layers[li];
-            const int64_t b = static_cast<int64_t>(pos) / R;
-            if (b >= layer.max_blocks) return;
-            compress_one_block(it, layer, b, layer.hot_cap > 0, rope, &s_res[0], &s_code[0], &s_sc[0]);
+    sycl::event last_ev;
+    for (int i0 = 0; i0 < batch.n;) {
+        CompressLayersPacked packed;
+        packed.max_blocks = batch.layers[i0].max_blocks;
+        packed.hot_cap = batch.layers[i0].hot_cap;
+        packed.fmt = batch.layers[i0].fmt;
+        while (i0 < batch.n && batch.layers[i0].max_blocks == packed.max_blocks &&
+               batch.layers[i0].hot_cap == packed.hot_cap && batch.layers[i0].fmt == packed.fmt) {
+            packed.layers[packed.n++] = pack_compress_layer(batch.layers[i0++]);
+        }
+        last_ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> s_res(sycl::range<1>(static_cast<size_t>(D)), h);
+            sycl::local_accessor<float, 1> s_code(sycl::range<1>(static_cast<size_t>(P)), h);
+            sycl::local_accessor<uint8_t, 1> s_sc(sycl::range<1>(4), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(packed.n) * static_cast<size_t>(n_steps) * WG, WG),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const int64_t wg_idx = static_cast<int64_t>(it.get_group(0));
+                const int li = static_cast<int>(wg_idx / n_steps);
+                const int step = static_cast<int>(wg_idx % n_steps);
+                const int32_t pos = pos_dev[static_cast<size_t>(step) * static_cast<size_t>(pos_stride)];
+                if (pos < R - 1 || (pos % R) != (R - 1) || static_cast<int64_t>(pos) >= max_cells) return;
+                const int64_t b = static_cast<int64_t>(pos) / R;
+                if (b >= packed.max_blocks) return;
+                compress_one_block(it, packed.layers[li], packed.hot_cap, packed.fmt, b, packed.hot_cap > 0, cr,
+                                   &s_res[0], &s_code[0], &s_sc[0]);
+            });
         });
-    });
-    finish(stream, ev, "twindex_compress_steps_layers");
+    }
+    finish(stream, last_ev, "twindex_compress_steps_layers");
 }
 
 void twindex_select(const TwindexLayerBufs& layer, const float* dead, const float* q_idx, int32_t* steps_dev,
