@@ -239,6 +239,16 @@ B70 では、遅くなるのはキャッシュを仮想メモリに置いた側�
 指定しなければ、デバイスが報告する仮想メモリの粒度で決めます。2 MiB 以上なら有効、それより小さければ（B70 は 64 KiB）無効です。
 `--kv-grow` と `--no-kv-grow`（`XESTRATA_KV_GROW=1` と `0`）は、この判定より優先します。
 
+**Twindex（QSA インデクサの圧縮と 2 段粗探索）**（`XESTRATA_TWINDEX=auto|1|0|<path>`、既定 `auto`）:
+Qwen3.8-Flash-Next や SenseNova-Loop-9B の QSA 層が持つブロック・インデクサのキーを、インデクサ重みの SHA-256 で紐づいたオフライン適合ファイル（`.twx`、`tools/twindex_fit.py` で生成）を用いて 128 次元 FP32 から 64 次元 NVFP4 符号（既定、約 10 分の 1 の大きさ。`bf16`・`fp16` も選択可）へ圧縮して VRAM に置き、元の FP32 行をページ固定 RAM へ退避します。
+検索時は VRAM の圧縮符号で粗探索し、上位候補（既定 `M=1280`）と境界帯域だけを RAM の原行（および VRAM 上の 4-way hot キャッシュ、既定 4,096 ブロック）で厳密再評価してから top-k=512 のアテンションに渡します。
+`auto` では、モデルと同じフォルダや上位の `models/twindex/`、`XESTRATA_TWINDEX_DIR` から一致する `<sha256>.twx` を探し、無ければ何も出さず元の QSA のまま動きます。
+見つかった場合は起動時にその GPU で 2 点（32K・128K 相当）を実測し、ネイティブ VRAM 走査を上回るブロック数 `B_vram*` とホスト退避からの切替点 `B_host*` をウィンドウ幅ごとに決めます。
+`--max-context` が `B_vram*` を超えるとき、またはネイティブ・インデクサを置くと VRAM の余裕が不足するとき（VRAM 節約モード）に自動で有効化し、文脈が `B_host*` に達したタイミングで一度だけ Twindex へ切り替えてグラフを再捕捉します（それ未満の短い文脈は元のインデクサをそのまま走査します）。
+`XESTRATA_TWINDEX=0`（`off`）で常に無効、`1`（`on`）や `.twx` のパス指定で強制有効、ほかに `XESTRATA_TWINDEX_DIR`・`XESTRATA_TWINDEX_FMT`（`nvfp4`・`bf16`・`fp16`）・`XESTRATA_TWINDEX_M`（既定 1280）・`XESTRATA_TWINDEX_HOT`（既定 4096）を持ちます。
+262K 文脈（`nvfp4`、`M=1280`）では、ネイティブ・インデクサと比べ VRAM を Qwen3.8-Flash-Next で 330 MiB、SenseNova-Loop-9B で 386 MiB 減らし、128K での平均 KL は 0.003〜0.009（同一インデクサの別派生・別量子化で `.twx` を共有可）でした。
+単体走査は 262K（`nq=1`）で Arc Pro B70 1.96 倍・RX 9060 XT 1.82〜1.84 倍・RTX 4070 1.49〜1.57 倍速く、実測 decode は 262K の SenseNova-Loop-9B（Arc Pro B70）で 38.64 → 39.39 トークン/秒（+1.9%）、VRAM に余裕の少ない RTX 4070 の 262K Qwen3.8-Flash-Next（`--spec-window 4`）で空いた VRAM がエキスパート・キャッシュ（+197 スロット）に回り 39.91 → 43.24 トークン/秒（+8.3%、prefill +19.6%）でした（2026-11-30）。
+
 **KV キャッシュの精度**: 8K を超える文脈では、setup が KV キャッシュの精度を尋ねます（`--kv`）。
 
 - `int8`（既定）: 8 ビット

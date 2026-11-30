@@ -270,6 +270,16 @@ On the B70 the slow side is the cache in virtual memory: with the K/V alone in i
 Unless asked, the device's reported virtual-memory granularity decides: on at 2 MiB or more, off below (the B70 reports 64 KiB).
 `--kv-grow` and `--no-kv-grow` (`XESTRATA_KV_GROW=1` and `0`) take precedence over it.
 
+**Twindex (QSA indexer compression and two-stage coarse scan)** (`XESTRATA_TWINDEX=auto|1|0|<path>`, default `auto`):
+compresses the block-indexer keys of Qwen3.8-Flash-Next and SenseNova-Loop-9B QSA layers from 128-dim FP32 to 64-dim NVFP4 codes (the default, roughly one-tenth the size; `bf16` and `fp16` are also supported) in VRAM using an offline calibration file (`.twx`, built with `tools/twindex_fit.py`) keyed by the indexer weights' SHA-256, while keeping the original FP32 rows in pinned RAM.
+Each scan runs a coarse search over the VRAM codes and rescores only the top candidates (default `M=1280`) and boundary band against the pinned-RAM rows (plus a 4-way VRAM hot cache, default 4,096 blocks) before handing the exact top-k=512 blocks to attention.
+In `auto` mode, the engine looks for a matching `<sha256>.twx` beside the model, in a parent `models/twindex/` folder, or in `XESTRATA_TWINDEX_DIR`; if none is found, it stays silently on native QSA.
+When found, startup times two points (32K and 128K equivalents) on the active GPU to determine per-window crossover thresholds `B_vram*` (where Twindex beats native VRAM scan) and `B_host*` (where it beats scanning pinned host rows).
+`auto` enables Twindex when `--max-context` reaches `B_vram*` or when holding the native indexer in VRAM would exhaust headroom (VRAM relief mode), and switches once into Twindex with a single graph recapture when context grows past `B_host*` (shorter contexts scan the native indexer directly).
+`XESTRATA_TWINDEX=0` (`off`) forces it off, `1` (`on`) or a `.twx` path forces it on; `XESTRATA_TWINDEX_DIR`, `XESTRATA_TWINDEX_FMT` (`nvfp4`, `bf16`, `fp16`), `XESTRATA_TWINDEX_M` (default 1280) and `XESTRATA_TWINDEX_HOT` (default 4096) override the rest.
+At a 262K context (`nvfp4`, `M=1280`), Twindex frees 330 MiB of VRAM on Qwen3.8-Flash-Next and 386 MiB on SenseNova-Loop-9B, with mean KL 0.003–0.009 at 128K (a single `.twx` is shared across variants and quantizations that keep the same indexer weights).
+Standalone 262K scan (`nq=1`) runs 1.96x faster on Arc Pro B70, 1.82–1.84x on RX 9060 XT and 1.49–1.57x on RTX 4070; live decode at 262K reached 38.64 → 39.39 tokens/s (+1.9%) on SenseNova-Loop-9B (Arc Pro B70), and on the VRAM-constrained RTX 4070 with Qwen3.8-Flash-Next (`--spec-window 4`) the freed VRAM went to expert cache (+197 slots), lifting decode from 39.91 → 43.24 tokens/s (+8.3%, prefill +19.6%; 2026-11-30).
+
 **KV precision**: above an 8K context setup asks for the KV cache's precision (`--kv`).
 
 - `int8` (the default): 8 bits
