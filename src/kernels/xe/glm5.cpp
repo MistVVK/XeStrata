@@ -968,7 +968,9 @@ void glm5_idx_scores(const float* pooled, const float* q, const float* w, int n_
     const int H = n_heads;
     auto& q_dev = queue_for(stream);
     if (H == 32 || H == 64) {
-        if (n_tokens >= 16 && reach >= 64) {
+        // Matrix-engine 128x128 tile (XMX/PTX/WMMA) fills a full 128-row tile whenever n_tokens * H >= 128
+        // (e.g., T >= 2 for H=64 GigaChat 4 / T >= 4 for H=32 GLM-5 speculative verify windows at 32K+).
+        if (n_tokens * H >= 128 && reach >= 64) {
             const int path = xe::attn::path(q_dev.get_device());
             if (path == 0) {
                 launch_idx_scores_mma<0>(q_dev, pooled, q, w, H, steps, n_tokens, max_blocks, reach, scores, stream);

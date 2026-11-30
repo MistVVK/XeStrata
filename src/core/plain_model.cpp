@@ -6445,8 +6445,10 @@ bool PlainModel::mtp_tail_only_ok(int T) const {
         const char* v = strata::env_get("MTP_KV_CATCHUP");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    return on && T > 1 && row_slot_.empty() && !glm_ && !mtp_.recurrent && mtp_.attn >= 0 &&
-           mtp_.hc_attn_fn.data == nullptr && !sparse_qsa_ && tree_cur_ == nullptr && mtp_.qkv_all.data == nullptr;
+    if (!on || T <= 1 || !row_slot_.empty() || tree_cur_ != nullptr) return false;
+    if (glm_) return !gmtp_.kda && !gmtp_.gdn;
+    return !mtp_.recurrent && mtp_.attn >= 0 && mtp_.hc_attn_fn.data == nullptr && !sparse_qsa_ &&
+           mtp_.qkv_all.data == nullptr;
 }
 
 void PlainModel::draft_logits_exact(strata::gpu::Stream cs) {
