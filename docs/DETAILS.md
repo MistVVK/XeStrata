@@ -130,6 +130,12 @@ Set `XESTRATA_DF2_STATIC_TABLE` to a YD1S table for the target model to propose 
 table has no tokenizer identity: the same vocabulary size is not enough. Use a table made for this model's tokenizer.
 The target verifies these proposals too.
 
+For YASAKANI `.yskn` Qwen3.8-27B models, `--draft-model` also accepts `bdraft2_k8.yskn` (an 8-row block drafter used on
+the `original` and `qsa` branches; `loop` and `loop-qsa` use external `model-mtp.safetensors`). When `bdraft2_k8.shead`
+sits beside it, `XESTRATA_BDRAFT_SHEAD=auto|off|on` (default `auto`) controls the low-rank output head: `auto` loads it
+only when VRAM headroom permits and compares it against the target's full head at startup, keeping the faster form
+(falling back cleanly to the full head on tight 12 GB GPUs).
+
 With the route tail skip active (`XESTRATA_ROUTE_TAIL_SKIP`, upstream b4e3407b), in the server's decode a missed expert
 (not in VRAM) routed at a low rank contributes zero to that token, and one that every token of a verify window skips is
 neither read nor computed.
@@ -535,6 +541,14 @@ a GPU ([a PC without a GPU](#a-pc-without-a-gpu)).
   offered; uncensored/abliterated versions have weaker safety filtering, so check what they write. Direct engine flags are
   `--qsa-indexer <path>`, `--loop-ckpt <path>`, `--loop-passes <1|2|3>`, `--mtp-safetensors <path>`, and
   `XESTRATA_QSA_MODE=all|pre_loop|off`.
+- **[Qwen3.8-27B (YASAKANI)](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)** (Qwen and
+  yasakani-dev, Apache-2.0): a 27B dense thinking model packed in `.yskn` v1 2- to 5-bit trellis codes with signed
+  Hadamard rotations, context up to 256K. Four sizes are offered: `max-quality` (15.7 GB, for 24-32 GB GPUs),
+  `quality` (12.4 GB, for 16 GB GPUs), `fastest` (10.3 GB, for 16 GB GPUs) and `lightweight` (8.4 GB, for 12 GB GPUs).
+  setup shares one `.yskn` file and the `bdraft2_k8` drafter across all four branches (`--family qwen38-yasakani`,
+  `qwen38-yasakani-qsa`, `qwen38-yasakani-loop` and `qwen38-yasakani-loop-qsa`) with no duplicate downloads.
+  At runtime, `XESTRATA_YSKN_MMA=auto|0|1` (default `auto`, timed against DP4a at load) and `XESTRATA_YSKN_WORKERS=N`
+  control the kernel path and worker split.
 - **[Ornith-1.5-35B-A3B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)** (Ornith AI, MIT): a Qwen3.5-family
   MoE of 35B with 3B active per token, context up to 256K. The official Q4_K_M to BF16, and pfeifferj's GSQ-RCO 3 and
   3.5 bits (a [community reproduction](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF), not

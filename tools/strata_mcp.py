@@ -293,6 +293,26 @@ FALLBACK_FAMILIES = {
     "qwen38-27b-loop-qsa-concept": {"title": "Qwen3.8-27B (Looped + QSA) (ConceptCountry)",
                                     "about": "ConceptCountry Qwen3.8-27B with 3-pass looped core and block-sparse QSA",
                                     "tag": "qwen38-27b-loop-qsa-concept-"},
+    "qwen38-yasakani": {
+        "title": "Qwen3.8-27B YASAKANI",
+        "about": "27B dense: YASAKANI's trellis-coded .yskn weights with DFlash 2 block drafting",
+        "tag": "qwen3.8-27b-yasakani-", "vision": False,
+    },
+    "qwen38-yasakani-qsa": {
+        "title": "Qwen3.8-27B YASAKANI (QSA)",
+        "about": "27B dense (.yskn) with external long-context QSA indexers and DFlash 2 drafting",
+        "tag": "qwen3.8-27b-yasakani-qsa-", "vision": False,
+    },
+    "qwen38-yasakani-loop": {
+        "title": "Qwen3.8-27B YASAKANI (Looped)",
+        "about": "27B dense (.yskn) with 2-pass Looped adapter and calibrated MTP drafting",
+        "tag": "qwen3.8-27b-yasakani-loop-", "vision": False,
+    },
+    "qwen38-yasakani-loop-qsa": {
+        "title": "Qwen3.8-27B YASAKANI (Looped + QSA)",
+        "about": "27B dense (.yskn) with 2-pass Looped adapter, external QSA indexers and calibrated MTP",
+        "tag": "qwen3.8-27b-yasakani-loop-qsa-", "vision": False,
+    },
 }
 FALLBACK_CONTEXTS = [8192, 32768, 65536, 131072, 196608, 204800, 262144, 393216, 524288]
 BENCH_PROMPT = ("Write a short story (about 300 words) about a lighthouse keeper who finds a message in a bottle. "

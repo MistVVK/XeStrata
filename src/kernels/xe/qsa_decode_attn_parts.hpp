@@ -552,6 +552,262 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
     });
 }
 
+// Multi-query dense decode chunk kernel (ids == nullptr, !ROWS, window == 0): one work-group processes up to QB
+// consecutive queries for one KV head and one chunk-slot, reading each K and V cell ONCE from DRAM (or host copy for
+// streamed KV) for all QB queries (cutting 32K/64K speculative-verify KV bandwidth by up to 8-16x across all 3 GPUs).
+// All run_acc accesses use compile-time constant indices so the accumulators stay in registers (no local-memory spills)
+// while spt keeps scores/weights in cell-major float4 layout (12 KiB SLM for G=6, QB=8 -> 3+ WGs/SM).
+template <int HD, int G, int KV_MODE>
+sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAttnPools pools, const int32_t* step_all,
+                            int n_kv_heads, int page_size, float scale, float* part_acc_all, float* part_m_all,
+                            float* part_l_all, int n_slots, size_t n_q, long long scratch_stride) {
+    static_assert(G >= 1 && G <= 16, "reduce4 handles up to 16 heads");
+    static_assert(HD % 128 == 0 && HD <= 256, "a lane holds HD/32 dimensions inside one Q4_0 half");
+    constexpr int THREADS = HD;
+    constexpr int WARPS = THREADS / WARP;
+    constexpr int N = HD / WARP;
+    constexpr int QB = (G <= 6) ? 8 : (G <= 8) ? 4 : 2;
+    constexpr int QH = QB * G;
+    constexpr int QHP = (QH + 3) / 4 * 4;
+    constexpr int KTILE = (HD == 256) ? 8 : 16;   // 8 KiB SLM K-tile: cuts Q global loads 8-16x
+    const size_t n_q_blocks = (n_q + (size_t) QB - 1) / (size_t) QB;
+    return queue.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> stab(sycl::range<1>(KV_MODE == 4 ? 256 : 1), hd);
+        sycl::local_accessor<sycl::float4, 1> spt(sycl::range<1>((size_t) CHUNK * (QHP / 4)), hd);
+        sycl::local_accessor<float, 1> sk(sycl::range<1>((size_t) KTILE * HD), hd);
+        sycl::local_accessor<long long, 1> srow(sycl::range<1>(CHUNK), hd);
+        sycl::local_accessor<int, 1> sring(sycl::range<1>(KV_MODE == 4 ? CHUNK : 1), hd);
+        sycl::local_accessor<int, 1> shost(sycl::range<1>(CHUNK), hd);
+        sycl::local_accessor<int, 1> snall(sycl::range<1>(QB), hd);
+        sycl::local_accessor<float, 1> srm(sycl::range<1>(QH), hd);
+        sycl::local_accessor<float, 1> srl(sycl::range<1>(QH), hd);
+        sycl::local_accessor<sycl::float4, 1> salpha4(sycl::range<1>(QHP / 4), hd);
+        hd.parallel_for(
+            sycl::nd_range<3>({n_q_blocks, (size_t) n_kv_heads, (size_t) n_slots * THREADS}, {1, 1, THREADS}),
+            [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const auto grp = it.get_group();
+                const sycl::sub_group sg = it.get_sub_group();
+                const QsaAttnPools hp = host_pools(pools.host);
+                float* sp_f = reinterpret_cast<float*>(&spt[0]);
+                float* salpha = reinterpret_cast<float*>(&salpha4[0]);
+                const size_t z0 = it.get_group(0) * (size_t) QB;
+                const int q_here = (int) sycl::min((size_t) QB, n_q - z0);
+                const int kvh = (int) it.get_group(1);
+                const int first = (int) it.get_group(2);
+                const int t = (int) it.get_local_id(2);
+                const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
+                const int slot = kvh * n_slots + first;
+                if (t < QB) snall[t] = t < q_here ? step_all[(z0 + (size_t) t) * kStepCount + kStepNKv] : 0;
+                if constexpr (KV_MODE == 4)
+                    for (int i = t; i < 256; i += THREADS)
+                        stab[i] = (float) tcq::code_of(pools.tc_bits, i) * (1.0f / 256.0f);
+                if (t < QH) { srm[t] = -FLT_MAX; srl[t] = 0.0f; }
+                if (t < QHP) salpha[t] = 0.0f;
+                sycl::group_barrier(grp);
+                int max_all = 0;
+                for (int qb = 0; qb < q_here; ++qb) max_all = sycl::max(max_all, snall[qb]);
+                if (first * CHUNK >= max_all) {
+                    if (t < G) {
+                        for (int qb = 0; qb < q_here; ++qb) {
+                            const size_t z = z0 + (size_t) qb;
+                            part_m_all[z * (size_t) scratch_stride + (size_t) slot * G + t] = -FLT_MAX;
+                            part_l_all[z * (size_t) scratch_stride + (size_t) slot * G + t] = 0.0f;
+                        }
+                    }
+                    return;
+                }
+                const float* tab = KV_MODE == 4 ? &stab[0] : nullptr;
+                const int coded = KV_MODE == 4 && pools.tc_ring != nullptr
+                                      ? tcq::ring_coded(pools.tc_ring, HD, pools.tc_ring_kv)
+                                      : 1 << 30;
+                const int v_ring = kTcqRing * pools.tc_ring_kv;
+                const auto ring_of = [&](int c) -> int {
+                    if constexpr (KV_MODE == 4) return sring[c];
+                    else return -1;
+                };
+                float run_acc[QHP];
+#pragma unroll
+                for (int i = 0; i < QHP; ++i) run_acc[i] = 0.0f;
+                const size_t q_stride = (size_t) (n_kv_heads * G) * HD;
+                const int n_qh = q_here * G;
+                for (int chunk = first; chunk * CHUNK < max_all; chunk += n_slots) {
+                    const int c0 = chunk * CHUNK;
+                    const int n_here = sycl::min(CHUNK, max_all - c0);
+                    if (t < CHUNK) {
+                        long long r = -1;
+                        int rr = -1;
+                        int host = 0;
+                        if (t < n_here) {
+                            const int cell = c0 + t;
+                            if (pools.host.present() && cell < max_all - pools.resident) {
+                                r = ((long long) (cell / page_size) * n_kv_heads + kvh) * page_size + (cell % page_size);
+                                host = 1;
+                            } else {
+                                const long long page = (long long) pools.page_table[cell / page_size];
+                                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                            }
+                            if (!host && cell >= coded) rr = tcq::ring_row(0, cell % kTcqRing, kvh, pools.tc_ring_kv);
+                        }
+                        srow[t] = r;
+                        if constexpr (KV_MODE == 4) sring[t] = rr;
+                        shost[t] = host;
+                    }
+                    sycl::group_barrier(grp);
+                    // Phase 1: cooperatively stage KTILE K cells in lane-coalesced SLM sk (0 bank conflicts), then
+                    // score all n_qh query-heads in parallel (loading each query vector once per KTILE cells via float4).
+                    for (int c_base = 0; c_base < n_here; c_base += KTILE) {
+                        const int k_here = sycl::min(KTILE, n_here - c_base);
+                        for (int k = warp; k < k_here; k += WARPS) {
+                            const int c = c_base + k;
+                            const long long rc = srow[c];
+                            if (rc >= 0) {
+                                float kn[N];
+                                loadn<HD, KV_MODE>(shost[c] ? hp : pools, false, rc, lane * N, kn, tab, ring_of(c));
+#pragma unroll
+                                for (int e = 0; e < N; ++e) sk[((size_t) k * N + (size_t) e) * WARP + (size_t) lane] = kn[e];
+                            }
+                        }
+                        sycl::group_barrier(grp);
+                        for (int qh = warp; qh < n_qh; qh += WARPS) {
+                            const int qb = qh / G;
+                            const int h = qh - qb * G;
+                            const int q_lim = snall[qb];
+                            const float* qz = q_all + (z0 + (size_t) qb) * q_stride + (size_t) (kvh * G + h) * HD +
+                                              (size_t) lane * N;
+                            float qv[N];
+#pragma unroll
+                            for (int e4 = 0; e4 < N / 4; ++e4) {
+                                const sycl::float4 v4 = reinterpret_cast<const sycl::float4*>(qz)[e4];
+                                qv[4 * e4] = v4.x();
+                                qv[4 * e4 + 1] = v4.y();
+                                qv[4 * e4 + 2] = v4.z();
+                                qv[4 * e4 + 3] = v4.w();
+                            }
+#pragma clang loop unroll(disable)
+                            for (int k0 = 0; k0 < k_here; k0 += 4) {
+                                float part[4];
+#pragma unroll
+                                for (int dk = 0; dk < 4; ++dk) {
+                                    const int k = k0 + dk;
+                                    const int c = c_base + k;
+                                    if (k < k_here && srow[c] >= 0 && (c0 + c) < q_lim) {
+                                        float s = sk[((size_t) k * N) * WARP + (size_t) lane] * qv[0];
+#pragma unroll
+                                        for (int e = 1; e < N; ++e)
+                                            s = s + sk[((size_t) k * N + (size_t) e) * WARP + (size_t) lane] * qv[e];
+                                        part[dk] = s;
+                                    } else {
+                                        part[dk] = 0.0f;
+                                    }
+                                }
+                                const float sc = reduce4(sg, part, lane);
+                                const int k_out = k0 + head_of_lane4(lane);
+                                if ((lane & 7) == 0 && k_out < k_here) {
+                                    const int c = c_base + k_out;
+                                    sp_f[(size_t) c * QHP + qh] = (srow[c] >= 0 && (c0 + c) < q_lim) ? sc * scale : -FLT_MAX;
+                                }
+                            }
+                        }
+                        sycl::group_barrier(grp);
+                    }
+                    // Phase 2: online softmax per (qb, h) in place inside cell-major spt, zeroing padded slots
+                    for (int qh = warp; qh < QHP; qh += WARPS) {
+                        constexpr int PER = CHUNK / WARP;
+                        if (qh >= n_qh) {
+#pragma unroll
+                            for (int k = 0; k < PER; ++k) sp_f[(size_t) (lane + WARP * k) * QHP + qh] = 0.0f;
+                            if (lane == 0) salpha[qh] = 0.0f;
+                            continue;
+                        }
+                        const int qb = qh / G;
+                        const int n_q_here = sycl::min(n_here, sycl::max(0, snall[qb] - c0));
+                        float mx = -FLT_MAX;
+#pragma unroll
+                        for (int k = 0; k < PER; ++k) {
+                            const int c = lane + WARP * k;
+                            if (c < n_q_here) mx = sycl::fmax(mx, sp_f[(size_t) c * QHP + qh]);
+                        }
+                        const float m = warp_max(sg, mx);
+                        const float rm = srm[qh];
+                        const float m2 = sycl::fmax(rm, m);
+                        const float alpha_s = (rm == -FLT_MAX) ? 0.0f : sycl::exp(rm - m2);
+                        float sum = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < PER; ++k) {
+                            const int c = lane + WARP * k;
+                            const float e = (c < n_q_here && srow[c] >= 0 && m != -FLT_MAX)
+                                                ? sycl::exp(sp_f[(size_t) c * QHP + qh] - m2)
+                                                : 0.0f;
+                            sp_f[(size_t) c * QHP + qh] = e;
+                            sum += e;
+                        }
+                        const float l_scaled = warp_sum(sg, sum);
+                        if (lane == 0) {
+                            srm[qh] = m2;
+                            srl[qh] = srl[qh] * alpha_s + l_scaled;
+                            salpha[qh] = alpha_s;
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                    // Phase 3: rescale register accumulators and load V[c] once per cell for all (qb, h) via float4
+#pragma unroll
+                    for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                        const sycl::float4 al = salpha4[g4];
+                        run_acc[4 * g4] *= al.x();
+                        run_acc[4 * g4 + 1] *= al.y();
+                        run_acc[4 * g4 + 2] *= al.z();
+                        run_acc[4 * g4 + 3] *= al.w();
+                    }
+                    const auto fold = [&](int c, float v) {
+#pragma unroll
+                        for (int g4 = 0; g4 < QHP / 4; ++g4) {
+                            const sycl::float4 w = spt[(size_t) c * (QHP / 4) + g4];
+                            run_acc[4 * g4] = sycl::fma(w.x(), v, run_acc[4 * g4]);
+                            run_acc[4 * g4 + 1] = sycl::fma(w.y(), v, run_acc[4 * g4 + 1]);
+                            run_acc[4 * g4 + 2] = sycl::fma(w.z(), v, run_acc[4 * g4 + 2]);
+                            run_acc[4 * g4 + 3] = sycl::fma(w.w(), v, run_acc[4 * g4 + 3]);
+                        }
+                    };
+                    int c = 0;
+                    for (; c + 4 <= n_here; c += 4) {
+                        const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+                        if ((r0 | r1 | r2 | r3) < 0) break;
+                        const auto vr = [&](int k) { const int g = ring_of(c + k); return g >= 0 ? g + v_ring : -1; };
+                        const float v0 = load_v1<HD, KV_MODE>(shost[c] ? hp : pools, r0, t, tab, vr(0));
+                        const float v1 = load_v1<HD, KV_MODE>(shost[c + 1] ? hp : pools, r1, t, tab, vr(1));
+                        const float v2 = load_v1<HD, KV_MODE>(shost[c + 2] ? hp : pools, r2, t, tab, vr(2));
+                        const float v3 = load_v1<HD, KV_MODE>(shost[c + 3] ? hp : pools, r3, t, tab, vr(3));
+                        fold(c, v0);
+                        fold(c + 1, v1);
+                        fold(c + 2, v2);
+                        fold(c + 3, v3);
+                    }
+                    for (; c < n_here; ++c) {
+                        if (srow[c] < 0) continue;
+                        const int g = ring_of(c);
+                        fold(c, load_v1<HD, KV_MODE>(shost[c] ? hp : pools, srow[c], t, tab, g >= 0 ? g + v_ring : -1));
+                    }
+                    sycl::group_barrier(grp);
+                }
+#pragma unroll
+                for (int qb = 0; qb < QB; ++qb) {
+                    if (qb < q_here) {
+                        const size_t z = z0 + (size_t) qb;
+                        float* p_acc = part_acc_all + z * (size_t) scratch_stride;
+                        float* p_m = part_m_all + z * (size_t) scratch_stride;
+                        float* p_l = part_l_all + z * (size_t) scratch_stride;
+#pragma unroll
+                        for (int h = 0; h < G; ++h) p_acc[((size_t) slot * G + h) * HD + t] = run_acc[qb * G + h];
+                        if (t < G) {
+                            p_m[slot * G + t] = srm[qb * G + t];
+                            p_l[slot * G + t] = srl[qb * G + t];
+                        }
+                    }
+                }
+            });
+    });
+}
+
 // steps_all (with `dense` and `window` as launch_chunk's): only the slots the query's cells reached are read (the others
 // hold no cells); null: every slot
 template <int HD, int G, bool PREFETCH>
@@ -866,6 +1122,43 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     const int kv_mode = kv_mode_of(pools);
     auto& queue = queue_for(stream);
     const int nkv = (int) s.n_head_kv * split, ps = (int) s.page_size;
+    constexpr bool kMqInst = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
+                             (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
+    if constexpr (kMqInst) {
+        if (ids == nullptr && row_pools.n == 0 && n_q > 1 && split == 1 && window == 0) {
+            constexpr int QB = (G <= 6) ? 8 : (G <= 8) ? 4 : 2;
+            const size_t n_q_blocks = (n_q + (size_t) QB - 1) / (size_t) QB;
+            const int n_slots = slots_for(queue, cap, nkv, n_q_blocks);
+            float* part_acc = scratch;
+            float* part_m = scratch + (size_t) n_slots * s.n_head * HD;
+            float* part_l = part_m + (size_t) n_slots * s.n_head;
+            const float scale = 1.0f / std::sqrt((float) HD);
+            if (kv_mode == 4)
+                launch_chunk_mq<HD, G, 4>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
+                                          n_q, stride);
+            else if (kv_mode == 3)
+                launch_chunk_mq<HD, G, 3>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
+                                          n_q, stride);
+            else if (kv_mode == 2)
+                launch_chunk_mq<HD, G, 2>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
+                                          n_q, stride);
+            else if (kv_mode == 1)
+                launch_chunk_mq<HD, G, 1>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
+                                          n_q, stride);
+            else
+                launch_chunk_mq<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
+                                          n_q, stride);
+            static const int merge_mode = strata::env_auto("ATTN_MERGE_PREFETCH");
+            const bool prefetch = merge_mode >= 0 ? merge_mode == 1 : merge_prefetch<HD, G>(queue, n_slots, (size_t) s.n_head);
+            const auto e = prefetch
+                ? launch_merge<HD, G, true>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
+                                            stride, steps, true, 0, CHUNK)
+                : launch_merge<HD, G, false>(queue, part_acc, part_m, part_l, n_slots, attn, (size_t) s.n_head, n_q,
+                                             stride, steps, true, 0, CHUNK);
+            if (!stream) core::Runtime::get().wait(e, "qsa_decode_attn");
+            return;
+        }
+    }
     // a batch window's rows keep one row's slot count, so each row's sums are its own 1-row call's bits
     const int n_slots = slots_for(queue, cap, nkv, row_pools.n > 0 ? 1 : n_q);
     float* part_acc = scratch;

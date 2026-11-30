@@ -74,6 +74,8 @@
 #include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/yskn.hpp"
+#include "strata/artifact/yskn.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -254,6 +256,7 @@ PlainModel::~PlainModel() {
             strata::gpu::free(gdn_snap_[g][t]);
             strata::gpu::free(conv_snap_[g][t]);
         }
+    free_gdn_rec();
     strata::gpu::free(hist_dev_);
     twindex_.reset();
     for (void* p : allocs_) strata::gpu::free(p);
@@ -268,11 +271,227 @@ PlainModel::~PlainModel() {
     if (cs_ != nullptr) strata::gpu::stream_destroy(cs_);
 }
 
-bool PlainModel::q8_in(const W& w) { return w.type != kBF16 && w.type != kF32; }
+// ---- .yskn matrices (strata/artifact/yskn.hpp, strata/kernels/yskn.hpp)
+
+namespace {
+
+// The .yskn's name of a GGUF matrix (YASAKANI's engine35.cpp names, llama.cpp's qwen35 ones), and how the GDN's V heads
+// lie: 0 as they are, 1 the rows past q and k grouped (in_proj_qkv), 2 every row grouped (in_proj_z), 3 the columns
+// grouped (out_proj).  llama.cpp's converter puts the V heads in tiled order (_LinearAttentionVReorderBase); YASAKANI
+// keeps Hugging Face's grouped order, and the rotations mix the rows of a 512-block, so the order is mapped at the
+// product's input or output instead of moving the codes.
+bool yskn_name(const std::string& gguf, std::string& out, int& vorder) {
+    vorder = 0;
+    if (gguf == "output.weight") { out = "lm_head"; return true; }
+    if (gguf.rfind("blk.", 0) != 0) return false;
+    const size_t dot = gguf.find('.', 4);
+    if (dot == std::string::npos) return false;
+    const std::string l = gguf.substr(4, dot - 4), w = gguf.substr(dot + 1);
+    static const struct { const char* g; const char* y; int v; } kMap[] = {
+        {"attn_q.weight", "self_attn.q_proj", 0},       {"attn_k.weight", "self_attn.k_proj", 0},
+        {"attn_v.weight", "self_attn.v_proj", 0},       {"attn_output.weight", "self_attn.o_proj", 0},
+        {"attn_qkv.weight", "linear_attn.in_proj_qkv", 1}, {"attn_gate.weight", "linear_attn.in_proj_z", 2},
+        {"ssm_out.weight", "linear_attn.out_proj", 3},  {"ffn_gate.weight", "mlp.gate_proj", 0},
+        {"ffn_up.weight", "mlp.up_proj", 0},            {"ffn_down.weight", "mlp.down_proj", 0},
+    };
+    for (const auto& e : kMap)
+        if (w == e.g) {
+            out = "layers." + l + "." + e.y;
+            vorder = e.v;
+            return true;
+        }
+    return false;
+}
+
+// the work-items a row's columns are divided among: enough rows x workers to fill the device (its compute units times
+// 256 lanes), clamped to 1 .. G (workers split the 512-groups unevenly when G is not divisible); XESTRATA_YSKN_WORKERS
+// fixes it.  The load's upload and the VRAM estimate (auto_gpu_layers) ask the same question of the same device.
+int yskn_workers(int rows, int cols, int64_t lanes) {
+    const int G = cols / strata::yskn::kGroup;
+    int want = 1;
+    if (const char* e = strata::env_get("YSKN_WORKERS"); e != nullptr && std::atoi(e) > 0) want = std::atoi(e);
+    else want = (int) std::max<int64_t>(1, (lanes + rows - 1) / rows);
+    return std::clamp(want, 1, G);
+}
+
+int64_t yskn_prompt_rows_for(uint64_t total_b) {
+    return total_b > 0 && total_b <= (14ull << 30) ? 512 : kYsknPromptRows;
+}
+
+// the prompt scratch's three buffers (prompt_yskn, yskn_scratch): the FP16 matrix of the largest matrix but the head,
+// the rotated input rows of the widest one, the rotated output rows of the tallest one (`prompt_rows` rows; the head
+// takes the decode's product).  From the container's header, so the VRAM estimate (auto_gpu_layers, before the upload)
+// and the load's allocation take the same bytes
+void yskn_prompt_sizes(const strata::yskn::Container& c, int64_t prompt_rows, size_t& w16, size_t& x16, size_t& yrot) {
+    size_t wmax = 0, cmax = 0, rmax = 0;
+    for (const strata::yskn::TensorDesc& t : c.tensors()) {
+        if (t.role == "embedding" || t.name == "lm_head") continue;
+        wmax = std::max(wmax, (size_t) t.physical_rows * t.cols);
+        cmax = std::max(cmax, (size_t) t.cols);
+        rmax = std::max(rmax, (size_t) t.physical_rows);
+    }
+    w16 = wmax * 2;
+    x16 = (size_t) prompt_rows * cmax * 2;
+    yrot = (size_t) prompt_rows * rmax * 4;
+}
+
+}  // namespace
+
+bool PlainModel::open_yskn(std::string& err) {
+    const MetaValue* mv = model_->meta().get("xestrata.yskn.file");
+    if (mv == nullptr || mv->type != MetaType::STRING || mv->s.empty()) return true;
+    const std::string path = (std::filesystem::path(opt_.gguf).parent_path() / mv->s).string();
+    try {
+        yskn_ = std::make_unique<strata::yskn::Container>(path);
+    } catch (const std::exception& e) {
+        err = std::string("plain model: ") + e.what();
+        return false;
+    }
+    const strata::yskn::ModelDesc& d = yskn_->model();
+    if (d.arch != "qwen3_5" || spec_.arch != ModelArch::Qwen35 || d.hidden != spec_.n_embd || d.layers != spec_.n_layer ||
+        d.ffn != spec_.n_ff) {
+        err = "plain model: " + path + " is another model than its skeleton (" + d.arch + ", hidden " +
+              std::to_string(d.hidden) + ", " + std::to_string(d.layers) + " layers)";
+        return false;
+    }
+    if (opt_.cpu || opt_.encoder || opt_.vision) {
+        err = "plain model: a .yskn model runs on the GPU, as a chat model (no --device cpu, encoder or pictures)";
+        return false;
+    }
+    std::fprintf(stderr, "xestrata plain: the matrices from %s (%zu coded)\n", path.c_str(), yskn_->tensors().size());
+    return true;
+}
+
+bool PlainModel::upload_yskn(const std::string& name, W& w, std::string& err) {
+    std::string yn;
+    int vorder = 0;
+    if (!yskn_name(name, yn, vorder)) return false;
+    const strata::yskn::TensorDesc* t = yskn_->find_tensor(yn);
+    if (t == nullptr) return false;
+    if (t->role == "embedding") {
+        err = "plain model: " + yn + " is an embedding table, not a matrix";
+        return false;
+    }
+    auto dev = std::make_unique<k::YsknDev>();
+    k::YsknDev& d = *dev;
+    d.rows = t->physical_rows;
+    d.rows_used = t->rows;
+    d.cols = t->cols;
+    d.bits = t->bits;
+    std::vector<uint16_t> lut8;
+    std::vector<float> tau;
+    std::vector<int32_t> perm;
+    try {
+        strata::yskn::lut8_tau(*yskn_, *t, lut8, tau);
+        if (vorder != 0) {   // grouped (k head, v per k, dim) -> tiled (v per k, k head, dim): llama.cpp's index map
+            const int64_t nk = spec_.ssm_n_group, nv = spec_.ssm_dt_rank, dv = spec_.ssm_d_inner / nv,
+                          vpk = nv / nk, qk = 2 * nk * spec_.ssm_d_state;
+            const int64_t n = vorder == 3 ? d.cols : d.rows_used, base = vorder == 1 ? qk : 0;
+            if (nv % nk != 0 || n - base != nv * dv) {
+                err = "plain model: " + yn + "'s V heads are not the GDN's (" + std::to_string(n) + " rows)";
+                return false;
+            }
+            perm.resize((size_t) n);
+            for (int64_t i = 0; i < n; ++i) perm[(size_t) i] = (int32_t) i;
+            for (int64_t i = 0; i < nk; ++i)
+                for (int64_t j = 0; j < vpk; ++j)
+                    for (int64_t c = 0; c < dv; ++c)
+                        perm[(size_t) (base + (i * vpk + j) * dv + c)] = (int32_t) (base + (j * nk + i) * dv + c);
+        }
+        const std::vector<uint32_t> words = strata::yskn::device_order(*yskn_, *t);
+        auto put = [&](const void* src, size_t bytes) -> void* {
+            void* p = strata::gpu::alloc_device(bytes);
+            if (p == nullptr) return nullptr;
+            allocs_.push_back(p);
+            return strata::gpu::copy(p, src, bytes) ? p : nullptr;
+        };
+        auto get_signs = [&](const strata::yskn::RotDesc& rot, int len) -> const int8_t* {
+            const auto key = std::make_tuple(rot.rule, rot.sign_seed, rot.sign_offset, len);
+            if (const auto it = yskn_signs_.find(key); it != yskn_signs_.end()) return it->second;
+            const std::vector<int8_t> s = strata::yskn::sign_stream(rot.rule, rot.sign_seed, rot.sign_offset, (size_t) len);
+            const auto* p = static_cast<const int8_t*>(put(s.data(), s.size()));
+            if (p != nullptr) yskn_signs_.emplace(key, p);
+            return p;
+        };
+        d.words = static_cast<const uint32_t*>(put(words.data(), words.size() * 4));
+        d.lut8 = static_cast<const uint16_t*>(put(lut8.data(), lut8.size() * 2));
+        d.lut16 = static_cast<const uint16_t*>(put(yskn_->lut16(*t), (size_t) strata::yskn::kStates * 4));
+        d.tau = static_cast<const float*>(put(tau.data(), tau.size() * 4));
+        d.scale16 = static_cast<const uint16_t*>(put(yskn_->scale16(*t), (size_t) d.rows * 2));
+        d.sign_in = get_signs(t->rot_in, d.cols);
+        const bool ok_out = !t->has_rot_out || (d.sign_out = get_signs(t->rot_out, d.rows)) != nullptr;
+        bool ok_perm = true;
+        if (!perm.empty()) {
+            const int32_t* p = nullptr;
+            if (const auto it = yskn_perms_.find(vorder); it != yskn_perms_.end()) {
+                p = it->second;
+            } else {
+                p = static_cast<const int32_t*>(put(perm.data(), perm.size() * 4));
+                if (p != nullptr) yskn_perms_.emplace(vorder, p);
+            }
+            ok_perm = p != nullptr;
+            (vorder == 3 ? d.perm_in : d.perm_out) = p;
+        }
+        if (!d.words || !d.lut8 || !d.lut16 || !d.tau || !d.scale16 || !d.sign_in || !ok_out || !ok_perm) {
+            err = "plain model: no VRAM for " + yn + " (" + strata::gpu::last_error() + ")";
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = "plain model: " + yn + ": " + e.what();
+        return false;
+    }
+    // the work-items a row's columns are divided among (yskn_workers): the device's lanes from its compute units
+    const int64_t lanes =
+        (int64_t) Runtime::get().stream(cs_).get_device().get_info<sycl::info::device::max_compute_units>() * 256;
+    d.n_workers = yskn_workers(d.rows, d.cols, lanes);
+    w.type = -1;   // no GGUF type: every reader of w checks yk first
+    w.data = d.words;
+    w.n_in = d.cols;
+    w.n_out = d.rows_used;
+    w.hdmd_block = 0;
+    w.hdmd_signs = nullptr;
+    w.hdmd_gdn_v_perm = false;
+    w.yk = dev.get();
+    yskn_devs_.push_back(std::move(dev));
+    return true;
+}
+
+bool PlainModel::yskn_scratch(std::string& err) {
+    if (yskn_devs_.empty()) return true;
+    size_t bytes = 0;
+    for (const auto& d : yskn_devs_) bytes = std::max(bytes, k::yskn_scratch_bytes(*d, opt_.max_t));
+    // the prompt's scratch too, taken here (not at the first prompt): the VRAM the load leaves for the K/V pool and
+    // the context's guidance (auto_gpu_layers counts the same bytes) must not hold it
+    size_t fb = 0, tb = 0;
+    strata::gpu::mem_info(&fb, &tb);
+    yskn_prompt_rows_ = yskn_prompt_rows_for(tb);
+    size_t w16 = 0, x16 = 0, yrot = 0;
+    yskn_prompt_sizes(*yskn_, yskn_prompt_rows_, w16, x16, yrot);
+    auto take = [&](size_t b) -> void* {
+        void* p = strata::gpu::alloc_device(b);
+        if (p != nullptr) allocs_.push_back(p);
+        return p;
+    };
+    yskn_scratch_ = take(bytes);
+    yskn_w16_ = static_cast<uint16_t*>(take(w16));
+    yskn_x16_ = static_cast<uint16_t*>(take(x16));
+    yskn_yrot_ = static_cast<float*>(take(yrot));
+    if (yskn_scratch_ == nullptr || yskn_w16_ == nullptr || yskn_x16_ == nullptr || yskn_yrot_ == nullptr) {
+        err = "plain model: no VRAM for the .yskn products' scratch";
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::q8_in(const W& w) { return w.type != kBF16 && w.type != kF32 && w.yk == nullptr; }
 
 bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::string& err, bool f32, bool widen) {
     size_t at = 0;
     const TensorInfo* t = m.find(name, &at);
+    if (t == nullptr && yskn_) {
+        if (upload_yskn(name, w, err)) return true;
+        if (!err.empty()) return false;
+    }
     if (t == nullptr || t->shape.size() < 2 || !m.in_bounds(*t, at)) {
         err = "plain model: " + name + " is missing, not a matrix, or truncated";
         return false;
@@ -381,6 +600,7 @@ bool PlainModel::tune_uploaded(std::string& err) {
 
 const char* PlainModel::head_name() const {
     size_t at = 0;
+    if (yskn_ && yskn_->find_tensor("lm_head") != nullptr) return "output.weight";
     return model_->find("output.weight", &at) != nullptr ? "output.weight" : "token_embd.weight";
 }
 
@@ -643,7 +863,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         err = std::string("plain model: ") + e.what();
         return false;
     }
-    if (!read_model_spec(model_->meta(), spec_, err)) return false;
+    if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
     if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
     if (!prepare_loop_adapter(err)) return false;
     if (spec_.arch == ModelArch::SenseNovaLoop) {
@@ -699,6 +919,11 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
               " visits resident on GPU (refusing CPU offload across loop core layers " +
               std::to_string(loop_ad_.core_start) + ".." + std::to_string(loop_ad_.core_end - 1) +
               "; try --kv int8 / --kv tcq4, --kv-resident auto, shorter --max-cells, or --loop-passes 1)";
+        return false;
+    }
+    if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl && yskn_) {
+        err = "plain model: a .yskn model's matrices run on the GPU only: every block on it (--gpu-layers, the free "
+              "VRAM)";
         return false;
     }
     if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
@@ -789,7 +1014,7 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
         err = std::string("plain model: ") + e.what();
         return false;
     }
-    if (!read_model_spec(model_->meta(), spec_, err)) return false;
+    if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
     return load_arch(err);
 }
 
@@ -871,6 +1096,35 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
         const uint64_t ckpt_b = file_size_or_zero(opt_.loop_ckpt);
         head += ckpt_b + (uint64_t) std::max(0, loop_ad_.num_passes - 1) * (100ull << 20);
     }
+    uint64_t yskn_scratch_b = 0;
+    if (yskn_) {   // the matrices the skeleton lacks: their codes, tables, scales and signs, and the products' scratch
+        const int64_t lanes = (int64_t) Runtime::get().device().get_info<sycl::info::device::max_compute_units>() * 256;
+        for (const strata::yskn::TensorDesc& t : yskn_->tensors()) {
+            if (t.role == "embedding") continue;
+            // the codes in the device order, the int8 and FP16 tables (24 KiB), tau and the scale (6 a row), the
+            // signs, the GDN's V-head order (upload_yskn)
+            uint64_t b = t.stream_bytes + 24576 + (uint64_t) t.physical_rows * 6 + (uint64_t) t.cols +
+                         (t.has_rot_out ? (uint64_t) t.physical_rows : 0);
+            if (t.name.find("linear_attn.out_proj") != std::string::npos) b += (uint64_t) t.cols * 4;
+            else if (t.name.find("linear_attn.in_proj_qkv") != std::string::npos ||
+                     t.name.find("linear_attn.in_proj_z") != std::string::npos)
+                b += (uint64_t) t.rows * 4;
+            if (t.name.rfind("layers.", 0) == 0) {
+                const int64_t l = std::strtoll(t.name.c_str() + 7, nullptr, 10);
+                if (l >= 0 && l < nl) block[(size_t) l] += b;
+            } else if (t.name == "lm_head") {
+                head += b;
+            }
+            k::YsknDev d;
+            d.rows = t.physical_rows;
+            d.cols = t.cols;
+            d.n_workers = yskn_workers(d.rows, d.cols, lanes);
+            yskn_scratch_b = std::max<uint64_t>(yskn_scratch_b, k::yskn_scratch_bytes(d, opt_.max_t));
+        }
+        size_t w16 = 0, x16 = 0, yrot = 0;
+        yskn_prompt_sizes(*yskn_, yskn_prompt_rows_for(t), w16, x16, yrot);
+        yskn_scratch_b += w16 + x16 + yrot;
+    }
     const int64_t nkv = std::max<int64_t>(1, s.n_head_kv.empty() ? 1 : *std::max_element(s.n_head_kv.begin(), s.n_head_kv.end()));
     const int64_t chunk = std::max<int64_t>(opt_.prompt_chunk, opt_.max_t);
     // a cell's K and V of one KV head in the --kv format (int8, q4: kv_q4 1 or 2, tcq: its bits)
@@ -895,6 +1149,9 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     if (qsa_q35_sidecar) head += file_size_or_zero(opt_.qsa_indexer);
     const int64_t qsa_cut = loop_ad_.active ? loop_ad_.core_start : 24;
     const int64_t snap_mult = 1 + (mtp ? std::min<int64_t>(opt_.spec - 1, opt_.max_t - 1) : 0);
+    const bool gdn_defer_auto = !glm_ && !(mtp && opt_.pipeline_windows >= 2);
+    uint64_t rec_snap_b = 0;
+    int64_t n_gdn_auto = 0;
     for (int64_t l = 0; l < nl; ++l) {
         const int64_t pl = phys_layer_of(l);
         if (!loop_ad_.active || loop_ad_.visit_pass[(size_t) l] <= 0)
@@ -908,22 +1165,34 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
             block[(size_t) l] += (uint64_t) (opt_.max_cells / 4 + 1) * 128 * 4 +
                                  (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
         const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(opt_.max_cells, s.swa_window + chunk) : opt_.max_cells;
-        if (s.recurrent[(size_t) l])
-            block[(size_t) l] += (uint64_t) snap_mult *
-                                 (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
-                                             (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
-        else
+        if (s.recurrent[(size_t) l]) {
+            const uint64_t rb = (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
+                                            (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
+            block[(size_t) l] += (gdn_defer_auto ? uint64_t{1} : (uint64_t) snap_mult) * rb;
+            rec_snap_b += rb;
+            ++n_gdn_auto;
+        } else {
             kv_cells[(size_t) l] = (uint64_t) (cells * nkv);
+        }
     }
+    const uint64_t gdn_rec_b = (uint64_t) n_gdn_auto * (uint64_t) opt_.max_t *
+                               (uint64_t) (2 * (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) + 2 * s.ssm_dt_rank) * 4;
+    const uint64_t draft_snap_b = opt_.draft_windows > 0
+                                      ? (gdn_defer_auto ? gdn_rec_b : (uint64_t) opt_.draft_windows * rec_snap_b)
+                                      : (mtp && gdn_defer_auto ? gdn_rec_b : 0);
     uint64_t mtp_kv_cells = mtp ? (uint64_t) opt_.max_cells * (uint64_t) nkv : 0;
     // the window's and the prompt's buffers and the driver's share: the layer split's reserve (split_auto_points)
-    // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take
-    const uint64_t reserve = opt_.reserve_mib >= 0
-                                 ? (uint64_t) opt_.reserve_mib << 20
-                                 : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + (1ull << 30);
+    // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take (a .yskn model
+    // counts its prompt scratch in yskn_scratch_b and open_dense shrinks the chunk when a post-load drafter reserves
+    // VRAM beside it)
+    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : (1ull << 30);
+    const uint64_t reserve = (opt_.reserve_mib >= 0
+                                  ? (uint64_t) opt_.reserve_mib << 20
+                                  : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + prompt_pad) +
+                             draft_snap_b + opt_.draft_reserve_bytes;
     // the blocks the GPU holds in order with the K/V's rows of `row` bytes, and the bytes they take
     const auto fits = [&](uint64_t row, uint64_t* bytes) {
-        uint64_t used = head + reserve + mtp_weights + mtp_kv_cells * row;
+        uint64_t used = head + reserve + yskn_scratch_b + mtp_weights + mtp_kv_cells * row;
         int64_t n = 0;
         while (n < nl && used + block[(size_t) n] + kv_cells[(size_t) n] * row <= free_b) {
             used += block[(size_t) n] + kv_cells[(size_t) n] * row;
@@ -967,13 +1236,15 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
                              "visits (head+adapter+reserve %.2f GiB, blocks+KV+state %.2f GiB; only %lld visits fit); "
                              "not offloading loop core layers %d..%d onto CPU\n",
                      static_cast<double>(free_b) / 1073741824.0, loop_ad_.num_passes,
-                     static_cast<double>(head + reserve + total) / 1073741824.0, (long long) nl,
-                     static_cast<double>(head + reserve) / 1073741824.0, static_cast<double>(total) / 1073741824.0,
+                     static_cast<double>(head + reserve + yskn_scratch_b + total) / 1073741824.0, (long long) nl,
+                     static_cast<double>(head + reserve + yskn_scratch_b) / 1073741824.0,
+                     static_cast<double>(total) / 1073741824.0,
                      (long long) fit, loop_ad_.core_start, loop_ad_.core_end - 1);
     }
-    opt_.gpu_layers = head + reserve > free_b ? 0 : fit;   // below the head and the reserve: the CPU alone
+    opt_.gpu_layers = head + reserve + yskn_scratch_b > free_b ? 0 : fit;   // below the head and the reserve: the CPU alone
     std::fprintf(stderr, "xestrata plain: %.2f GiB of VRAM free, the head and a reserve %.2f GiB, the blocks %.2f GiB: %s\n",
-                 static_cast<double>(free_b) / 1073741824.0, static_cast<double>(head + reserve) / 1073741824.0,
+                 static_cast<double>(free_b) / 1073741824.0,
+                 static_cast<double>(head + reserve + yskn_scratch_b) / 1073741824.0,
                  static_cast<double>(total) / 1073741824.0,
                  opt_.gpu_layers == 0 ? "the CPU alone" : ("the first " + std::to_string(fit) + " blocks on the GPU").c_str());
     return true;
@@ -1442,7 +1713,17 @@ bool PlainModel::load_qwen(std::string& err) {
               "are " + std::to_string((long long) s.key_length) + " wide";
         return false;
     }
-    if (!tune_uploaded(err)) return false;
+    if (!tune_uploaded(err) || !yskn_scratch(err)) return false;
+    if (yskn_ != nullptr && !yskn_devs_.empty()) {
+        // the decode's matrix form: time its row boundary on the largest body matrix (once a GPU, before any graph)
+        const k::YsknDev* big = nullptr;
+        for (const auto& d : yskn_devs_) {
+            if (d.get() == head_.yk) continue;
+            if (big == nullptr || (int64_t) d->rows * d->cols > (int64_t) big->rows * big->cols) big = d.get();
+        }
+        if (big == nullptr) big = yskn_devs_.front().get();
+        k::yskn_mma_tune(*big, yskn_scratch_, cs_);
+    }
     // the BF16 projections' two GEMV forms timed for each shape a window takes, before any graph is recorded; the
     // head is left to the default form (its timing would allocate a second copy of it)
     try {
@@ -1471,19 +1752,48 @@ bool PlainModel::load_qwen(std::string& err) {
     const k::QsaShapes qs = attn_shapes();
     gdn_state_.assign((size_t) n_gdn, nullptr);
     gdn_conv_.assign((size_t) n_gdn, nullptr);
+    gdn_local_idx_.assign((size_t) n_gdn, -1);
+    gdn_norm_.assign((size_t) n_gdn, nullptr);
+    n_gdn_local_ = 0;
     for (int64_t l = lb_; l < le_; ++l) {
         const Block& b = blocks_[(size_t) l];
         if (b.recurrent) {
-            float *st = nullptr, *cv = nullptr;
-            if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
-                !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
-                err = "plain model: no VRAM for the recurrent states";
-                return false;
+            gdn_local_idx_[(size_t) b.gdn] = n_gdn_local_++;
+            gdn_norm_[(size_t) b.gdn] = b.ssm_norm;
+        }
+    }
+    gdn_conv_off_ = (int64_t) (state_bytes_ / 4);
+    gdn_slab_stride_ = ((gdn_conv_off_ + (int64_t) (conv_bytes_ / 4) + 63) / 64) * 64;
+    gdn_qkv_stride_ = (int64_t) opt_.max_t * C;
+    gdn_h_stride_ = (int64_t) opt_.max_t * C;
+    gdn_gb_stride_ = (int64_t) opt_.max_t * s.ssm_dt_rank;
+    gdn_slab_ = nullptr;
+    if (n_gdn_local_ > 0 &&
+        strata::gpu::alloc_device(&gdn_slab_, (size_t) n_gdn_local_ * (size_t) gdn_slab_stride_ * 4)) {
+        allocs_.push_back(gdn_slab_);
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (!b.recurrent) continue;
+            const int64_t idx = gdn_local_idx_[(size_t) b.gdn];
+            gdn_state_[(size_t) b.gdn] = gdn_slab_ + idx * gdn_slab_stride_;
+            gdn_conv_[(size_t) b.gdn] = gdn_slab_ + idx * gdn_slab_stride_ + gdn_conv_off_;
+        }
+    } else {
+        gdn_slab_ = nullptr;
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (b.recurrent) {
+                float *st = nullptr, *cv = nullptr;
+                if (!strata::gpu::alloc_device(&st, state_bytes_) || !strata::gpu::alloc_device(&cv, conv_bytes_)) {
+                    strata::gpu::free(st);
+                    err = "plain model: no VRAM for the recurrent states";
+                    return false;
+                }
+                allocs_.push_back(st);
+                allocs_.push_back(cv);
+                gdn_state_[(size_t) b.gdn] = st;
+                gdn_conv_[(size_t) b.gdn] = cv;
             }
-            allocs_.push_back(st);
-            allocs_.push_back(cv);
-            gdn_state_[(size_t) b.gdn] = st;
-            gdn_conv_[(size_t) b.gdn] = cv;
         }
     }
     if (sparse_qsa_) {
@@ -1628,29 +1938,34 @@ bool PlainModel::load_qwen(std::string& err) {
     const int widest = std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1;
     const int lookup = opt_.suffix_draft > 0 || opt_.lookup_chain > 0 ? widest : 0;
     const int beside = std::min(opt_.draft_windows, widest);
+    const bool want_pl = model_mtp_ && opt_.pipeline_windows >= 2 && !last();
     if (model_mtp_ || lookup > 0 || beside > 0) {
         if (model_mtp_) opt_.spec = std::min({opt_.spec, opt_.max_t, k::kVerifyMaxT + 1});
         n_mtp_ = model_mtp_ ? opt_.spec - 1 : 0;
         n_snap_load_ = std::max(n_mtp_, lookup);
         n_snap_ = std::max(n_snap_load_, beside);
-        gdn_snap_.assign(gdn_state_.size(), {});
-        conv_snap_.assign(gdn_state_.size(), {});
-        for (size_t g = 0; g < gdn_state_.size(); ++g)
-            for (int t = 0; t < n_snap_ && gdn_state_[g] != nullptr; ++t) {
-                float *st = nullptr, *cv = nullptr;
-                if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
-                    !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
-                    strata::gpu::free(st);
-                    err = "plain model: no VRAM for the recurrent states' copies (--spec)";
-                    return false;
+        if (!glm_ && !want_pl && n_gdn_local_ > 0) {
+            if (n_snap_ > 0 && !alloc_gdn_rec(err)) return false;
+        } else {
+            gdn_snap_.assign(gdn_state_.size(), {});
+            conv_snap_.assign(gdn_state_.size(), {});
+            for (size_t g = 0; g < gdn_state_.size(); ++g)
+                for (int t = 0; t < n_snap_ && gdn_state_[g] != nullptr; ++t) {
+                    float *st = nullptr, *cv = nullptr;
+                    if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
+                        !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
+                        strata::gpu::free(st);
+                        err = "plain model: no VRAM for the recurrent states' copies (--spec)";
+                        return false;
+                    }
+                    if (t < n_snap_load_) {
+                        allocs_.push_back(st);
+                        allocs_.push_back(cv);
+                    }
+                    gdn_snap_[g].push_back(st);
+                    conv_snap_[g].push_back(cv);
                 }
-                if (t < n_snap_load_) {
-                    allocs_.push_back(st);
-                    allocs_.push_back(cv);
-                }
-                gdn_snap_[g].push_back(st);
-                conv_snap_[g].push_back(cv);
-            }
+        }
     }
     // the CPU tail's recurrent layers keep the same row copies in RAM (its blocks run row by row to take them)
     if (cpu_tail_ != nullptr) cpu_tail_->set_snap_rows(n_snap_);
@@ -2819,9 +3134,11 @@ bool PlainModel::open_dense(std::string& err) {
         total_b_ = t;
         free_b = counted_free(free_b, free_b, opt_.vram_free_mib);   // (mem_info applies STRATA_VRAM_LIMIT_MIB)
     }
-    // what is allocated after (the products' libraries, the graphs) and the driver's margin, as open_experts leaves
-    const uint64_t reserve = opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
-                                                   : core::vram_room(total_b_, /*parts*/ 1, kTierRoomLeast);
+    // what is allocated after (the products' libraries, the graphs, and any post-load drafter) and the driver's
+    // margin, as open_experts leaves
+    const uint64_t reserve = (opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
+                                                    : core::vram_room(total_b_, /*parts*/ 1, kTierRoomLeast)) +
+                             opt_.draft_reserve_bytes;
     const uint64_t room = free_b > reserve ? free_b - reserve : 0;
     if (opt_.prompt_chunk > 0) {
         const int64_t asked = opt_.prompt_chunk;
@@ -3988,6 +4305,29 @@ bool PlainModel::load_embedding(std::string& err) {
     const GgufModel& m = *model_;
     size_t at = 0;
     const TensorInfo* t = m.find("token_embd.weight", &at);
+    if (t == nullptr && yskn_ != nullptr && (yskn_emb_ = yskn_->find_tensor("embed_tokens")) != nullptr) {
+        // YASAKANI's coded table (engine35.cpp's checks): rows of the vocabulary, the hidden size, row layout, an H512
+        // input rotation; its residual tables (.res, .res2) of the same rotation add before it
+        const strata::yskn::TensorDesc& d = *yskn_emb_;
+        if (d.role != "embedding" || d.layout != "row" || d.cols != spec_.n_embd || d.has_rot_out) {
+            err = "plain model: the .yskn's embed_tokens is not the coded embedding this engine reads";
+            return false;
+        }
+        for (const char* r : {"embed_tokens.res", "embed_tokens.res2"})
+            if (const strata::yskn::TensorDesc* e = yskn_->find_tensor(r)) {
+                if (e->layout != "row" || e->rows != d.rows || e->cols != d.cols ||
+                    e->rot_in.sign_offset != d.rot_in.sign_offset || e->rot_in.sign_seed != d.rot_in.sign_seed) {
+                    err = std::string("plain model: the .yskn's ") + r + " is not a residual of embed_tokens";
+                    return false;
+                }
+                yskn_emb_extra_.push_back(e);
+            }
+        yskn_emb_signs_ = strata::yskn::sign_stream(d.rot_in.rule, d.rot_in.sign_seed, d.rot_in.sign_offset, (size_t) d.cols);
+        n_vocab_ = d.rows;
+        emb_ = nullptr;
+        emb_row_ = 0;
+        return true;
+    }
     if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) spec_.n_embd || !m.in_bounds(*t, at)) {
         err = "plain model: token_embd.weight is missing or of another width";
         return false;
@@ -4012,6 +4352,11 @@ bool PlainModel::embed(int32_t tok, int64_t pos, float* dst, bool mtp) const {
         return true;
     }
     const bool use_mtp = mtp && mtp_emb_ != nullptr;
+    if (!use_mtp && yskn_emb_ != nullptr) {   // decoded on the host, rounded to BF16 as YASAKANI's embedding kernel writes it
+        strata::yskn::embedding_row(*yskn_, *yskn_emb_, yskn_emb_extra_, yskn_emb_signs_, tok, dst);
+        for (int64_t i = 0; i < spec_.n_embd; ++i) dst[i] = k::f32_from_bf16(k::bf16_from_f32(dst[i]));
+        return true;
+    }
     const uint8_t* src = use_mtp ? mtp_emb_ : emb_;
     const int etype = use_mtp ? mtp_emb_type_ : emb_type_;
     const size_t erow = use_mtp ? mtp_emb_row_ : emb_row_;
@@ -4627,6 +4972,10 @@ bool PlainModel::reset(std::string& err) {
         if (!st->reset(err)) return false;
     }
     if (glm_) return reset_glm5(err);
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = std::string("plain model: ") + strata::gpu::last_error();
+        return false;
+    }
     if (cpu_tail_ != nullptr) cpu_tail_->reset();
     bool ok = true;
     for (float* p : gdn_state_) ok = ok && (p == nullptr || strata::gpu::memset(p, 0, state_bytes_));
@@ -4687,7 +5036,31 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const int32_t* pos_q = pos_;
     const int32_t* pos_k = pos_ + (size_t) opt_.max_t * NH;
     bool xq_is_rot = false;
+    const float* yskn_x_cur = nullptr;
+    const int8_t* yskn_si_cur = nullptr;
+    const int32_t* yskn_pi_cur = nullptr;
+    int yskn_cols_cur = 0, yskn_t_cur = 0;
     auto proj = [&](const W& w, const float* x, float* y, int ncols, bool quantize) {
+        if (w.yk != nullptr) {   // a .yskn matrix: from the FP32 rows (its own rotation and int8, reused across shared inputs)
+            const k::YsknDev& d = *w.yk;
+            if (ncols <= k::kYsknMaxRows || (ncols <= k::kYsknMmaRows && k::yskn_mma_take(ncols, cs))) {
+                const k::YsknScratch ys = k::yskn_scratch_parts(d, yskn_scratch_);
+                const bool reuse = x == yskn_x_cur && d.sign_in == yskn_si_cur && d.perm_in == yskn_pi_cur &&
+                                   d.cols == yskn_cols_cur && ncols == yskn_t_cur;
+                if (!reuse) k::yskn_act(d, x, w.n_in, ncols, ys.xq, ys.alpha, cs);
+                k::yskn_gemv_auto(d, ys.xq, ys.alpha, ncols, ys.part, cs);
+                k::yskn_finish(d, ys.part, ys.alpha, ncols, y, w.n_out, cs);
+                yskn_x_cur = x == hn_ ? x : nullptr;
+                yskn_si_cur = d.sign_in;
+                yskn_pi_cur = d.perm_in;
+                yskn_cols_cur = d.cols;
+                yskn_t_cur = ncols;
+            } else {
+                yskn_x_cur = nullptr;
+                k::yskn_proj(d, x, w.n_in, ncols, y, w.n_out, yskn_scratch_, cs);
+            }
+            return;
+        }
         if (w.hdmd_block > 0) {
             if (!quantize && xq_is_rot && !w.hdmd_gdn_v_perm && x == hn_ && w.type != kBF16 && w.type != kF32) {
                 k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
@@ -4751,21 +5124,29 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (s.physical_layer(visit) == s.mhc_start) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
         route(b.hc_attn_fn, b.hc_attn_bias);
     }
-    // the norm writes the q8_1 rows the projections read as well
-    k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    // the norm writes the q8_1 rows the projections read as well (not needed when every matrix is .yskn)
+    yskn_x_cur = nullptr;
+    if (yskn_) k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
+    else k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
     // a batch window (row_slot_): each row reads and writes its own slot's state, the rows' products shared
     const bool rows = !row_slot_.empty();
     auto slot_of = [&](int t) -> const SlotSession& { return bslots_[(size_t) row_slot_[(size_t) t]]; };
     if (b.recurrent) {
         float* state = gdn_state_[(size_t) b.gdn];
         float* hist = gdn_conv_[(size_t) b.gdn];
-        proj(b.qkv, hn_, qkv_, T, false);
-        if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_, C, N, C);
+        const bool defer_gdn = !rows && T > 1 && gdn_rec_qkv_ != nullptr && gdn_local_idx_[(size_t) b.gdn] >= 0;
+        const int64_t gidx = defer_gdn ? gdn_local_idx_[(size_t) b.gdn] : 0;
+        float* qkv_buf = defer_gdn ? gdn_rec_qkv_ + gidx * gdn_qkv_stride_ : qkv_;
+        float* hc_buf = defer_gdn ? gdn_rec_h_ + gidx * gdn_h_stride_ : hc_;
+        float* gate_buf = defer_gdn ? gdn_rec_gate_ + gidx * gdn_gb_stride_ : gate_;
+        float* beta_buf = defer_gdn ? gdn_rec_beta_ + gidx * gdn_gb_stride_ : beta_;
+        proj(b.qkv, hn_, qkv_buf, T, false);
+        if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
         proj(b.z, hn_, z_, T, false);
         // Qwen3.8's verify-window kernels (verify_kernels.hpp), at most kVerifyMaxT rows a launch: alpha/beta with their
         // gates in one; the conv, SiLU and q/k norms of every row in one; the recurrence and the output norm in one,
-        // writing ssm_out's q8_1 input as well.  The conv history and the state go on over the rows (counts_[n]: the
-        // kernels' count of rows kept), and the drafts' rows to go back to are written beside (spec_step).
+        // writing ssm_out's q8_1 input as well.  With defer_gdn (T > 1), state and conv history stay untouched during
+        // verify and commit_gdn commits only the accepted rows via gdn_commit_layers.
         const bool q8_out = q8_in(b.ssm_out) && b.ssm_out.hdmd_block == 0;
         const size_t q8_row = (size_t) (ZV / 32) * 36;
         const W& wa = b.alpha_f.type >= 0 ? b.alpha_f : b.alpha;
@@ -4773,26 +5154,28 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         auto ab = [&](int t0, int n) {
             if (wa.type == kBF16)
                 k::gdn_ab_multi(hn_ + (size_t) t0 * N, static_cast<const uint16_t*>(wa.data),
-                                static_cast<const uint16_t*>(wb.data), b.dt, b.a, gate_ + (size_t) t0 * HV,
-                                beta_ + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
+                                static_cast<const uint16_t*>(wb.data), b.dt, b.a, gate_buf + (size_t) t0 * HV,
+                                beta_buf + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
             else
                 k::gdn_ab_multi(hn_ + (size_t) t0 * N, static_cast<const float*>(wa.data),
-                                static_cast<const float*>(wb.data), b.dt, b.a, gate_ + (size_t) t0 * HV,
-                                beta_ + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
+                                static_cast<const float*>(wb.data), b.dt, b.a, gate_buf + (size_t) t0 * HV,
+                                beta_buf + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
         };
-        // rows [t0, t0 + n) from the conv history `hist` and the state `st`, both left after the n rows; conv_snaps /
-        // st_snaps: the history and the state after rows t0 .. (t0 + n_snaps - 1)
+        // rows [t0, t0 + n) from the conv history `hist` and the state `st`, both left after the n rows unless
+        // defer_gdn holds them for commit_gdn; conv_snaps / st_snaps: per-row copies when not deferred
         auto run = [&](float* hist, float* st, int t0, int n, const k::GdnRowCopies& conv_snaps,
                        const k::GdnRowCopies& st_snaps) {
-            const float* q = qkv_ + (size_t) t0 * C;
-            k::gdn_conv_l2_multi(hist, q, b.conv, hc_ + (size_t) t0 * C, (int) C, (int) (2 * HK), eps, n, cs, 0, n == 1,
-                                 &conv_snaps);
-            if (n > 1) k::gdn_conv_commit(hist, q, (int) C, counts_ + n, cs);
-            k::gdn_step_norm_multi(st, hc_ + (size_t) t0 * C, (int) C, gate_ + (size_t) t0 * HV, beta_ + (size_t) t0 * HV,
-                                   z_ + (size_t) t0 * ZV, b.ssm_norm, eps, y_ + (size_t) t0 * ZV, (int) HK, (int) HV, n,
-                                   counts_ + n, cs, 0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr, &st_snaps);
+            const float* q = qkv_buf + (size_t) t0 * C;
+            k::gdn_conv_l2_multi(hist, q, b.conv, hc_buf + (size_t) t0 * C, (int) C, (int) (2 * HK), eps, n, cs, 0,
+                                 n == 1, defer_gdn ? nullptr : &conv_snaps);
+            if (n > 1 && !defer_gdn) k::gdn_conv_commit(hist, q, (int) C, counts_ + n, cs);
+            k::gdn_step_norm_multi(st, hc_buf + (size_t) t0 * C, (int) C, gate_buf + (size_t) t0 * HV,
+                                   beta_buf + (size_t) t0 * HV, z_ + (size_t) t0 * ZV, b.ssm_norm, eps,
+                                   y_ + (size_t) t0 * ZV, (int) HK, (int) HV, n, defer_gdn ? nullptr : counts_ + n, cs,
+                                   0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr,
+                                   defer_gdn ? nullptr : &st_snaps);
         };
-        const int n_snaps = rows ? 0 : std::min(T - 1, n_snap_);   // the states after rows 0 .. n_snaps - 1, for spec_step
+        const int n_snaps = (rows || defer_gdn) ? 0 : std::min(T - 1, n_snap_);
         if (lr && (lr->gdn_a.a || lr->gdn_b.a)) {
             float* araw = qfull_;
             float* braw = qfull_ + (size_t) T * (size_t) HV;
@@ -4800,7 +5183,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(wb, hn_, braw, T, false);
             add_lora(lr->gdn_a, hn_, N, araw, HV, N, HV);
             add_lora(lr->gdn_b, hn_, N, braw, HV, N, HV);
-            k::loop_gdn_ab_gates(araw, braw, b.dt, b.a, gate_, beta_, T, (int) HV, cs);
+            k::loop_gdn_ab_gates(araw, braw, b.dt, b.a, gate_buf, beta_buf, T, (int) HV, cs);
         } else {
             for (int t0 = 0; t0 < T; t0 += k::kVerifyMaxT) ab(t0, std::min(T - t0, k::kVerifyMaxT));
         }
@@ -4988,6 +5371,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(b.sh_down, sh_gate_, moe_out_, T, true);
             if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
         } else if (!q8) {
+            yskn_x_cur = nullptr;
             k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
             proj(b.sh_gate, hn_, sh_gate_, T, true);   // (each quantizes hn_ again: a file may mix the types)
             proj(b.sh_up, hn_, sh_up_, T, true);
@@ -5151,16 +5535,29 @@ bool PlainModel::set_prompt_taps(int64_t first_pos, int64_t cap_rows,
         prompt_taps_ = nullptr;
         return true;
     }
-    if (ptap_dev_ == nullptr || ptap_cap_ != cap_rows) {
+    // Windowed prefill (prompt_chunk <= 0) delivers taps directly through tap_dev_ and needs no ptap_dev_; chunked
+    // prefill delivers at most opt_.prompt_chunk rows per chunk.
+    const int64_t want_cap = opt_.prompt_chunk > 0 ? std::min<int64_t>(cap_rows, opt_.prompt_chunk) : 0;
+    if (want_cap <= 0) {
+        if (ptap_dev_ != nullptr) {
+            if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+            strata::gpu::free(ptap_dev_);
+            ptap_dev_ = nullptr;
+            ptap_cap_ = 0;
+        }
+        prompt_taps_ = std::move(on);
+        return true;
+    }
+    if (ptap_dev_ == nullptr || ptap_cap_ != want_cap) {
         if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
         strata::gpu::free(ptap_dev_);
         ptap_dev_ = nullptr;
         ptap_cap_ = 0;
-        if (!strata::gpu::alloc_device(&ptap_dev_, (size_t) cap_rows * tap_local_.size() * (size_t) spec_.n_embd * 4)) {
+        if (!strata::gpu::alloc_device(&ptap_dev_, (size_t) want_cap * tap_local_.size() * (size_t) spec_.n_embd * 4)) {
             err = "plain model: the DFlash2 prompt taps' staging does not fit";
             return false;
         }
-        ptap_cap_ = cap_rows;
+        ptap_cap_ = want_cap;
     }
     prompt_taps_ = std::move(on);
     return true;
@@ -5194,12 +5591,78 @@ void PlainModel::drop_window_graphs() {
     std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
 }
 
+uint64_t PlainModel::gdn_rec_bytes() const {
+    if (n_gdn_local_ <= 0) return 0;
+    return (uint64_t) n_gdn_local_ *
+           ((uint64_t) gdn_qkv_stride_ + (uint64_t) gdn_h_stride_ + 2 * (uint64_t) gdn_gb_stride_) * 4;
+}
+
+bool PlainModel::alloc_gdn_rec(std::string& err) {
+    if (n_gdn_local_ <= 0 || gdn_rec_qkv_ != nullptr) return true;
+    const size_t qb = (size_t) n_gdn_local_ * (size_t) gdn_qkv_stride_ * 4;
+    const size_t hb = (size_t) n_gdn_local_ * (size_t) gdn_h_stride_ * 4;
+    const size_t gb = (size_t) n_gdn_local_ * (size_t) gdn_gb_stride_ * 4;
+    if (!strata::gpu::alloc_device(&gdn_rec_qkv_, qb) || !strata::gpu::alloc_device(&gdn_rec_h_, hb) ||
+        !strata::gpu::alloc_device(&gdn_rec_gate_, gb) || !strata::gpu::alloc_device(&gdn_rec_beta_, gb)) {
+        free_gdn_rec();
+        err = "plain model: no VRAM for the recurrent verify buffers (--spec)";
+        return false;
+    }
+    return true;
+}
+
+void PlainModel::free_gdn_rec() {
+    for (float** p : {&gdn_rec_qkv_, &gdn_rec_h_, &gdn_rec_gate_, &gdn_rec_beta_}) {
+        strata::gpu::free(*p);
+        *p = nullptr;
+    }
+}
+
+bool PlainModel::commit_gdn_stage(int n_keep, int T, std::string& err) {
+    if (gdn_rec_qkv_ == nullptr || n_gdn_local_ <= 0 || T <= 1) return true;
+    const ModelSpec& s = spec_;
+    const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank, S = s.ssm_d_state, ZV = s.ssm_d_inner;
+    const int64_t C = 2 * HK * S + ZV;
+    try {
+        if (gdn_slab_ != nullptr &&
+            k::gdn_commit_layers(gdn_slab_, gdn_slab_stride_, gdn_conv_off_, gdn_rec_qkv_, gdn_qkv_stride_,
+                                 gdn_rec_h_, gdn_h_stride_, gdn_rec_gate_, gdn_rec_beta_, gdn_gb_stride_,
+                                 (int) C, (int) HK, (int) HV, T, n_gdn_local_, counts_ + n_keep, cs_)) {
+            return true;
+        }
+        for (size_t g = 0; g < gdn_state_.size(); ++g) {
+            const int64_t idx = gdn_local_idx_[g];
+            if (idx < 0 || gdn_state_[g] == nullptr) continue;
+            k::gdn_conv_commit(gdn_conv_[g], gdn_rec_qkv_ + idx * gdn_qkv_stride_, (int) C, counts_ + n_keep, cs_);
+            k::gdn_step_norm_multi(gdn_state_[g], gdn_rec_h_ + idx * gdn_h_stride_, (int) C,
+                                   gdn_rec_gate_ + idx * gdn_gb_stride_, gdn_rec_beta_ + idx * gdn_gb_stride_,
+                                   z_, gdn_norm_[g], (float) s.rms_eps, y_, (int) HK, (int) HV, T,
+                                   counts_ + n_keep, cs_, T);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("plain model: committing the recurrent states: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::commit_gdn(int n_keep, int T, std::string& err) {
+    if (T <= 1) return true;
+    for (PlainModel* st : chain()) {
+        if (st->gdn_rec_qkv_ == nullptr) continue;
+        const OnDevice on(st->dev_);
+        if (!st->commit_gdn_stage(n_keep, T, err)) return false;
+    }
+    return true;
+}
+
 uint64_t PlainModel::window_drafts_bytes(int drafts) const {
     if (!next_.empty()) return 0;
     drafts = std::max(drafts, n_snap_load_ < 0 ? n_snap_ : n_snap_load_);   // set_window_drafts' bounds
     drafts = std::min(drafts, std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1);
     if (glm_) drafts = std::min(drafts, k::kGlm5MaxSnaps);
     if (drafts <= n_snap_) return 0;
+    if (!glm_ && !pl_ready_ && n_gdn_local_ > 0) return gdn_rec_qkv_ != nullptr ? 0 : gdn_rec_bytes();
     const int64_t states = std::count_if(gdn_state_.begin(), gdn_state_.end(), [](const float* p) { return p != nullptr; });
     return (uint64_t) states * (uint64_t) (drafts - n_snap_) * (state_bytes_ + conv_bytes_);
 }
@@ -5212,6 +5675,14 @@ bool PlainModel::set_window_drafts(int drafts, std::string& err) {
     if (glm_) drafts = std::min(drafts, k::kGlm5MaxSnaps);
     if (drafts == n_snap_) return true;
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    if (!glm_ && !pl_ready_ && n_gdn_local_ > 0) {
+        if (drafts > 0 && gdn_rec_qkv_ == nullptr && !alloc_gdn_rec(err)) return false;
+        if (drafts == 0 && gdn_rec_qkv_ != nullptr) free_gdn_rec();
+        n_snap_ = drafts;
+        if (cpu_tail_ != nullptr) cpu_tail_->set_snap_rows(drafts);
+        drop_window_graphs();
+        return true;
+    }
     if (drafts > n_snap_) {
         std::vector<void*> made;
         for (size_t g = 0; g < gdn_state_.size(); ++g) {
@@ -5306,6 +5777,10 @@ bool PlainModel::setup_taps(std::string& err) {
     return true;
 }
 
+
+const strata::kernels::YsknDev* PlainModel::yskn_draft_head() const {
+    return tail().head_.yk;
+}
 
 PlainModel::HeadView PlainModel::draft_head_view() const {
     const PlainModel& t = tail();
@@ -5429,6 +5904,10 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
 }
 
 void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
+    if (head_.yk != nullptr) {
+        k::yskn_proj(*head_.yk, x, head_.n_in, T, logits_, head_.n_out, yskn_scratch_, cs);
+        return;
+    }
     if (head_.hdmd_block > 0) {
         k::hadamard_rows(x, hdmd_buf_, T, head_.n_in, head_.hdmd_block, head_.hdmd_signs, cs);
         x = hdmd_buf_;
@@ -5974,6 +6453,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     qsa_short_ = false;   // (the batch windows and the MTP layer record the full form)
     qsa_use_tw_ = false;
     if (!ok) return false;
+    if (T > 1 && !defer && gdn_rec_qkv_ != nullptr && !commit_gdn_stage(T, T, err)) return false;
     if (cpu_tail_ != nullptr && !tail_and_head(T, pos, err)) return false;
     if (last()) pick(logits_, T, pos, m_out_, cs_);
     if (!strata::gpu::stream_sync(cs_)) {
@@ -6648,7 +7128,8 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     if (opt_.spec_window == "auto" && !from_ext && !ext_only) policy_.observe_mtp_drafts(probs, T, n);
     for (int j = 0; j <= n; ++j) emitted[j] = out[j];
     n_emit = n + 1;
-    // the recurrent states back to the last accepted row's (the attention's later cells are rewritten in turn)
+    // commit deferred GDN states to the n + 1 accepted rows; roll back snapshots where present
+    if (T > 1 && !root_->commit_gdn(n + 1, T, err)) return false;
     if (n < T - 1 && !root_->rollback(n, err)) return false;
     // the MTP layer catches up over the accepted rows (row t: the window's trunk row t and the token after it), whose
     // last row drafts the token after the new pending one; then the chain
@@ -6956,6 +7437,7 @@ bool PlainModel::spec_step_pl(const std::vector<int32_t>& stop, int64_t limit, i
 
 bool PlainModel::rollback(int n, std::string& err) {
     for (PlainModel* st : chain()) {
+        if (st->gdn_rec_qkv_ != nullptr) continue;   // committed directly to n + 1 rows by commit_gdn
         const OnDevice on(st->dev_);
         for (size_t g = 0; g < st->gdn_state_.size(); ++g)
             if (st->gdn_state_[g] != nullptr &&

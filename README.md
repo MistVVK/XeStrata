@@ -131,7 +131,7 @@ Every version and size, and the other families including Edge0, are in [the mode
 | 5 | **SenseNova-Loop-9B (QSA)** | 9B (dense) | reads images; Q5_K_M on a 20 GB card |
 | 6 | **Qwen3.5 2B** | 2B (dense) | a small GPU or a PC without one (runs on the CPU alone) |
 
-Ornith-1.5, llm-jp-4.1, Qwen3.6-35B-A3B, Qwen3.5 9B and 0.8B and GLM-5.3-Flash can be chosen too
+Qwen3.8-27B (including YASAKANI `.yskn`), Ornith-1.5, llm-jp-4.1, Qwen3.6-35B-A3B, Qwen3.5 9B and 0.8B and GLM-5.3-Flash can be chosen too
 ([the list](docs/MODELS.md#other-text-models)). GGUF files you already have can be installed with
 `xestrata --setup --gguf <file> --name <name>` ([DETAILS](docs/DETAILS.md#installing-from-your-own-gguf-files---gguf)).
 The low-RAM mode is in [DETAILS](docs/DETAILS.md#less-ram-than-the-model-the-low-ram-mode).

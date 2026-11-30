@@ -119,6 +119,28 @@ def ready(d: Drafter, out: Path):
     return None
 
 
+# The YASAKANI conversion is already in its runtime format, not a DF2P pack. It lives beside the target weights;
+# setup shares the two files across the targets. The yskn engine consumes both paths (SHEAD is optional when VRAM is
+# tight).
+YASAKANI_TARGETS = {
+    "qwen38_27b_max_quality.yskn",
+    "qwen38_27b_quality.yskn",
+    "qwen38_27b_speed.yskn",
+    "qwen38_27b_light.yskn",
+}
+
+
+def yasakani_draft(target: Path):
+    """Return the block draft and optional SHEAD beside a known target, or None."""
+    if target.name not in YASAKANI_TARGETS:
+        return None
+    draft = target.parent / "bdraft2_k8.yskn"
+    head = target.parent / "bdraft2_k8.shead"
+    if not draft.is_file():
+        return None
+    return (draft, head if head.is_file() else None)
+
+
 def plan(d: Drafter, out: Path):
     got = ready(d, out)
     if got:

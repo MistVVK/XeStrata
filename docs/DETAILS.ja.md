@@ -124,6 +124,12 @@ MTP のまま）。plain エンジンの `--draft dflash2` は `--serve` だけ�
 表には tokenizer の識別子がないため、同じ語彙数だけでは足りません。対象モデルと同じ tokenizer の表を指定してください。
 表の候補も target が検証します。
 
+Qwen3.8-27B の YASAKANI `.yskn` モデルでは、`--draft-model` に `bdraft2_k8.yskn` を渡せます（8 行窓のブロック drafter。
+`original` と `qsa` の系統で使用し、`loop` と `loop-qsa` では外部の `model-mtp.safetensors` を使います）。
+同じフォルダに `bdraft2_k8.shead` がある場合、`XESTRATA_BDRAFT_SHEAD=auto|off|on`（既定 `auto`）で低ランク出力ヘッドの
+使用を選びます。`auto` は VRAM の余裕があるときだけ読み込み、起動時の測りで full head と比べて速い方を残します
+（12 GB 級の GPU など VRAM が厳しいときは自動的に full head へフォールバックします）。
+
 サーバーの decode で route tail skip（`XESTRATA_ROUTE_TAIL_SKIP`、upstream b4e3407b）が効くと、VRAM にないエキスパートを低い順位で選んだトークンではその寄与を 0 にし、検証の窓のどのトークンも飛ばすものは読まず計算もしません。
 既定は `auto`（未設定または `auto`）です。`auto` は順位 8 以下（上位 10 のうち重みの小さい 9〜10 番目）を対象に、1 トークンあたり切り捨てるルーター重みの合計を 0.15 以下に制限し、先頭 4 層と末尾 4 層は飛ばしません。ただし、全エキスパートが VRAM にあるとき、エキスパートの 90% 以上が VRAM にあるとき（upstream #1884: 外れがわずかで、読み飛ばしの得より推測の当たりの減りが大きい。V100 32 GB・Coder IQ1_M・94.8% で decode −1〜2%）、または `--batch` のときは入れません。`XESTRATA_TAIL_SKIP_MAX_CACHED=<割合>` で 90% の線を動かせます（101 で常に働く）。
 残りのエキスパートの重みは正規化し直しません。そのぶん答えが少し変わります。upstream は窓のほかのトークンがそのエキスパートを使わないときだけ 0 にするので、トークンの出力が窓のほかの行で変わりました。XeStrata はトークンごとに決めます。
@@ -494,6 +500,14 @@ Qwen3.5 の 9B・2B・0.8B は、重みをすべて GPU の VRAM に置きます
   `original`（通常）・`qsa`（[higa2515 の外部 QSA indexer](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-indexer-mix64k)）・`loop`（[sliderforthewin の Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) の 3 周アダプターと較正済み MTP）・`loop-qsa`（両方の併用）の 4 系統があり、量子化系統ごとにベース GGUF を共有します。
   Unsloth の版に加え、HauhauCS の拒否を外した版（[HauhauCS](https://huggingface.co/HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF)）、huihui-ai の abliterated 版（[huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF)）、および ConceptCountry の重み編集版（[ConceptCountry](https://huggingface.co/ConceptCountry/qwen-concept-27b)、Q4_K_M・Q8_0）も選べます。拒否を外した版は安全のための絞り込みが弱いため、出力を確かめてください。
   `xestrata-engine` を直接呼ぶ場合は `--qsa-indexer <path>`、`--loop-ckpt <path>`、`--loop-passes <1|2|3>`、`--mtp-safetensors <path>`、および `XESTRATA_QSA_MODE=all|pre_loop|off` を使えます。
+- **[Qwen3.8-27B（YASAKANI）](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)**（Qwen・yasakani-dev、Apache-2.0）:
+  27B の密な思考するモデルを `.yskn` v1 の 2〜5 ビット・トレリス量子化と符号付き Hadamard 回転で収めた版です（文脈は 256K まで）。
+  `max-quality`（15.7 GB、24〜32 GB GPU 向け）、`quality`（12.4 GB、16 GB GPU 向け）、`fastest`（10.3 GB、16 GB GPU 向け）、
+  `lightweight`（8.4 GB、12 GB GPU 向け）の 4 つの大きさがあり、setup は `original`（`--family qwen38-yasakani`）・
+  `qsa`（`--family qwen38-yasakani-qsa`）・`loop`（`--family qwen38-yasakani-loop`）・
+  `loop-qsa`（`--family qwen38-yasakani-loop-qsa`）の 4 系統で同じ `.yskn` ファイルと `bdraft2_k8` を共有します（重複ダウンロードなし）。
+  実行時は `XESTRATA_YSKN_MMA=auto|0|1`（既定 `auto`、起動時に DP4a と行列積を比較して選択）と
+  `XESTRATA_YSKN_WORKERS=N` で並列数を調整できます。
 - **[Ornith-1.5-35B-A3B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)**（Ornith AI、MIT）: 35B、1 トークンで使うのは 3B の Qwen3.5 系の MoE です。文脈は 256K まで。
   公式の Q4_K_M〜BF16 と、pfeifferj による GSQ-RCO の 3 ビットと 3.5 ビット（[コミュニティの再現](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF)で、ISTA-DASLab のものではありません）があります。
   dealignai による拒否を外した版の [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)（MIT、Q4_K_M・Q5_K_M・Q6_K・Q8_0。テンソルの型は公式の同じ版と同じです）も選べます（`--family ornith-uncensored`）。拒否がずっと少なく、安全のための絞り込みも弱いので、書いたものを確かめてください。

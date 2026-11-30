@@ -126,7 +126,7 @@ setup はモデル、版、量子化、大きさの順に尋ねます（[尋ね�
 | 5 | **SenseNova-Loop-9B (QSA)** | 90 億（密） | 画像を読む。20 GB のカードで Q5_K_M |
 | 6 | **Qwen3.5 2B** | 20 億（密） | 小さな GPU か GPU のない PC（CPU だけでも動く） |
 
- Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5 9B・0.8B、GLM-5.3-Flash も選べます
+Qwen3.8-27B（YASAKANI の `.yskn` を含む）、Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5 9B・0.8B、GLM-5.3-Flash も選べます
 （[一覧](docs/MODELS.ja.md#そのほかの文章のモデル)）。手元の GGUF は
 `xestrata --setup --gguf <ファイル> --name <名前>` で入れられます
 （[DETAILS](docs/DETAILS.ja.md#手元の-gguf-から入れる--gguf)）。RAM が足りないときの省 RAM モードも
