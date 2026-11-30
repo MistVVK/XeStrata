@@ -2137,7 +2137,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                              int32_t* out_toks, float* out_logits, bool record_dspark,
                              const k::SamplerParams* sp_rows,
                              const std::function<bool(int, int, std::string&)>& run_gguf_prefill_moe,
-                             std::string& err) {
+                             std::string& err, int dspark_prompt_end = -1, bool dspark_is_last = false) {
     if (M <= 0 || M > L.max_batch) { err = "plain loop: batch size out of range"; return false; }
     const int D = L.D, kv_dim = L.NKV * L.HD;
     const int block_stride = L.max_batch * D;
@@ -2955,7 +2955,12 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
     // 6. Optional DSpark context update (kept outside the static graph: slot_ids_host and gemm_ vary per step)
     if (rec_ds) {
-        L.dspark.record_context(L.b_taps4, d_slot_ids, d_pos, slot_ids, M);
+        if (dspark_prompt_end >= 0) {
+            L.dspark.record_context_prefill(L.b_taps4, d_slot_ids, d_pos, slot_ids, M, positions[0], dspark_prompt_end,
+                                            dspark_is_last);
+        } else {
+            L.dspark.record_context(L.b_taps4, d_slot_ids, d_pos, slot_ids, M);
+        }
     }
 
     // 7. Unembed + softcap + sample
@@ -3079,10 +3084,15 @@ bool PlainModel::loop_prompt(const int32_t* tokens, int64_t n, int64_t pos, int3
         return true;
     };
 
-    const bool rec = L.dspark.loaded();
+    const bool ds_loaded = L.dspark.loaded();
+    const bool ds_all_swa = ds_loaded && L.dspark.all_layers_swa();
+    const int ds_end = (int) (pos + n);
+    const int ds_keep = ds_loaded ? L.dspark.swa_keep_from(ds_end) : 0;
     for (int64_t off = 0; off < n; off += chunk_cap) {
         const int M = (int) std::min<int64_t>(chunk_cap, n - off);
         const bool is_last = (off + M == n);
+        const int chunk_pos0 = (int) (pos + off);
+        const bool rec = ds_loaded && (!ds_all_swa || is_last || chunk_pos0 + M > ds_keep);
         std::vector<int32_t> sids((size_t) M, 0), posv((size_t) M);
         for (int i = 0; i < M; ++i) posv[(size_t) i] = (int32_t) (pos + off + i);
         const bool ok = run_loop_forward(*this, L, spec_, cache_, res_, src_, pool_, emb_rows_, cs_, step_form_,
@@ -3091,7 +3101,7 @@ bool PlainModel::loop_prompt(const int32_t* tokens, int64_t n, int64_t pos, int3
                                          nullptr,
                                          borrowed ? std::function<bool(int, int, std::string&)>(gguf_prefill_moe)
                                                   : std::function<bool(int, int, std::string&)>{},
-                                         err);
+                                         err, ds_end, is_last);
         if (!ok) {
             if (borrowed) { std::string rerr; (void) prompt_return(rerr); }
             return false;

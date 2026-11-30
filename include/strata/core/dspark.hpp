@@ -65,6 +65,19 @@ public:
     void record_context(const float* taps_dev, const int32_t* slot_ids_dev, const int32_t* pos_dev,
                         const int32_t* slot_ids_host, int M);
 
+    /// Prefill-optimized context recording for a contiguous single-slot chunk `[chunk_pos0, chunk_pos0 + M)` inside a
+    /// prompt ending at `prompt_end_pos`: skips context K/V outside the post-prompt SWA window on SWA layers, and only
+    /// computes `frnn_slot_` for the final row of the final prompt chunk.
+    void record_context_prefill(const float* taps_dev, const int32_t* slot_ids_dev, const int32_t* pos_dev,
+                                const int32_t* slot_ids_host, int M, int chunk_pos0, int prompt_end_pos,
+                                bool is_last_chunk);
+
+    /// True when every drafter layer uses sliding-window attention with `swa_win > 0`.
+    bool all_layers_swa() const noexcept;
+
+    /// Earliest context position read by `draft_block(..., anchor_pos = end_pos)` on an SWA layer.
+    int swa_keep_from(int end_pos) const noexcept;
+
     /// Runs the Block-N transformer + (N-1)-step Markov chain on GPU, writing `block_rows - 1` draft token IDs.
     int draft_block(int slot, int32_t anchor_tok, int anchor_pos, int32_t* out_drafts);
 
