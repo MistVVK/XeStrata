@@ -174,6 +174,7 @@ struct ErnieHelperGpu {
     int32_t* d_dst = nullptr;
     int32_t* d_tok = nullptr;
     int32_t* d_count = nullptr;
+    unsigned long long* h_ptr = nullptr;
     float* h_x = nullptr;
     float* h_out = nullptr;
     int64_t n_exp = 0;
@@ -309,6 +310,18 @@ struct PlainModel::ErnieState {
     static constexpr int EXP_MICRO = 1024;
     static constexpr int RING = 10;
     static constexpr int D_RING = 4;
+    static constexpr int GRP_STAGE_SLOTS = 64;
+
+    /// Pinned host staging slot for async grouped-expert / MMQ metadata copies (avoids stack-lifetime DMA faults).
+    struct GrpStageSlot {
+        unsigned long long ptrs[16];
+        int32_t starts[17];
+        int32_t dsts[16];
+        int32_t toks[16];
+        int32_t cnt;
+        int32_t mmq_bounds[2];
+        float ws[16];
+    };
 
     ErnieSourceKind src_kind = ErnieSourceKind::MayaGguf;
     ErnieKvMode kv_mode = ErnieKvMode::fp8;
@@ -396,6 +409,10 @@ struct PlainModel::ErnieState {
     gpu::Event* ev_route = nullptr;
     int32_t* h_route_id = nullptr;
     float* h_route_w = nullptr;
+    GrpStageSlot* h_grp_stage = nullptr;
+    gpu::Event* ev_grp_stage[GRP_STAGE_SLOTS] = {};
+    bool grp_stage_busy[GRP_STAGE_SLOTS] = {};
+    int grp_stage_cursor = 0;
 
     // Reusable GEMM / MMQ / native_mmvq / native_expert_grouped scratch
     int64_t w_bf16_elems = 0, x_bf16_elems = 0, x_pack_elems = 0;
@@ -505,6 +522,8 @@ struct PlainModel::ErnieState {
     size_t hca_row_bytes() const noexcept;
     void upload(void* dst, const void* src, size_t bytes);
     void download(void* dst, const void* src, size_t bytes);
+    GrpStageSlot& acquire_grp_stage(int& out_slot);
+    void release_grp_stage(int slot);
     void rms(const float* in, const float* w, float* out, int64_t n, int64_t T);
     void mv(const ErnieLin& W, const float* X, int64_t ldx, float* Y, int64_t ldy, int64_t T);
     void sync_for_prof();

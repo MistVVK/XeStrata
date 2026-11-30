@@ -105,19 +105,23 @@ void PlainModel::ErnieState::compute_expert_prefill_gguf(const ErnieLayer& L, co
     if (m <= 8) {
         k::ernie5_5_gather_rows(lat, d_tok_idx, m, LT, xs, cs);
         k::quantize_q8_1(xs, d_q8_1, LT, m, k::Q81Rule::Decode, cs);
-        const unsigned long long ptr0 = reinterpret_cast<unsigned long long>(blob);
-        const int32_t starts[2] = {0, static_cast<int32_t>(m)};
-        int32_t dsts[8], toks[8];
+        int stage_slot = 0;
+        GrpStageSlot& st = acquire_grp_stage(stage_slot);
+        st.ptrs[0] = reinterpret_cast<unsigned long long>(blob);
+        st.starts[0] = 0;
+        st.starts[1] = static_cast<int32_t>(m);
         for (int64_t i = 0; i < m; ++i) {
-            dsts[i] = static_cast<int32_t>(i);
-            toks[i] = static_cast<int32_t>(i);
+            st.dsts[i] = static_cast<int32_t>(i);
+            st.toks[i] = static_cast<int32_t>(i);
         }
-        const int32_t n_grp = 1;
-        gpu::copy_async(d_grp_ptr, &ptr0, sizeof ptr0, cs);
-        gpu::copy_async(d_grp_start, starts, sizeof starts, cs);
-        gpu::copy_async(d_grp_dst, dsts, static_cast<size_t>(m) * sizeof(int32_t), cs);
-        gpu::copy_async(d_grp_tok, toks, static_cast<size_t>(m) * sizeof(int32_t), cs);
-        gpu::copy_async(d_grp_cnt, &n_grp, sizeof n_grp, cs);
+        st.cnt = 1;
+        if (!gpu::copy_async(d_grp_ptr, st.ptrs, sizeof(unsigned long long), cs) ||
+            !gpu::copy_async(d_grp_start, st.starts, 2 * sizeof(int32_t), cs) ||
+            !gpu::copy_async(d_grp_dst, st.dsts, static_cast<size_t>(m) * sizeof(int32_t), cs) ||
+            !gpu::copy_async(d_grp_tok, st.toks, static_cast<size_t>(m) * sizeof(int32_t), cs) ||
+            !gpu::copy_async(d_grp_cnt, &st.cnt, sizeof(int32_t), cs))
+            throw std::runtime_error(std::string("ernie5_5 prefill grp copy: ") + gpu::last_error());
+        release_grp_stage(stage_slot);
         k::native_expert_grouped(L.dev_fmt, d_grp_ptr, d_grp_start, d_grp_cnt, d_grp_dst, d_grp_tok, 1, m, d_q8_1,
                                  d_exp_scratch, ys, cs);
         k::ernie5_5_moe_scatter_add(ys, d_tok_idx, d_w, m, LT, r, cs);
@@ -129,8 +133,13 @@ void PlainModel::ErnieState::compute_expert_prefill_gguf(const ErnieLayer& L, co
         prefill::mmq::supported(d_type)) {
         for (int64_t r0 = 0; r0 < m; r0 += EXP_MICRO) {
             const int64_t rm = std::min<int64_t>(EXP_MICRO, m - r0);
-            const int32_t bnd[2] = {0, static_cast<int32_t>(rm)};
-            gpu::copy_async(d_mmq_bounds, bnd, sizeof bnd, cs);
+            int stage_slot = 0;
+            GrpStageSlot& st = acquire_grp_stage(stage_slot);
+            st.mmq_bounds[0] = 0;
+            st.mmq_bounds[1] = static_cast<int32_t>(rm);
+            if (!gpu::copy_async(d_mmq_bounds, st.mmq_bounds, 2 * sizeof(int32_t), cs))
+                throw std::runtime_error(std::string("ernie5_5 prefill mmq bounds copy: ") + gpu::last_error());
+            release_grp_stage(stage_slot);
 
             prefill::mmq::quantize(lat, d_tok_idx + r0, d_mmq_xq, gu_type, LT, LT, rm, cs);
             if (gu_type == up_type) {
@@ -225,15 +234,40 @@ void PlainModel::ErnieState::compute_expert_prefill_gguf(const ErnieLayer& L, co
 void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp) {
     const auto tm0 = Clock::now();
     const ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t N = d.hidden;
     const int64_t ml = l - 1;
     const int64_t E_cnt = d.experts;
     const int64_t LT = d.latent;
     constexpr int K = 10;
 
-    h_rid.resize(static_cast<size_t>(T) * K);
-    h_rw.resize(static_cast<size_t>(T) * K);
-    download(h_rid.data(), d_rid, static_cast<size_t>(T) * K * 4);
-    download(h_rw.data(), rw, static_cast<size_t>(T) * K * 4);
+    // Launch router first and queue async D2H to pinned h_grp_tok / h_grp_w so host sync overlaps
+    // shared expert + fc1 projection on the compute stream (cs ordering also ensures prior layer's
+    // H2D copies from h_grp_tok / h_grp_w have completed before D2H writes them).
+    mv(L.router, x, N, rlog, 2 * E_cnt, T);
+    k::ernie5_5_router(rlog, L.r_bias, L.r_scale, T, static_cast<int>(E_cnt), K, d_rid, rw, cs);
+    const size_t route_elems = static_cast<size_t>(T) * K;
+    if (!gpu::copy_async(h_grp_tok, d_rid, route_elems * sizeof(int32_t), cs, "ernie5_5 prefill rid") ||
+        !gpu::copy_async(h_grp_w, rw, route_elems * sizeof(float), cs, "ernie5_5 prefill rw") ||
+        !gpu::event_record(ev_route, cs))
+        throw std::runtime_error(std::string("ernie5_5 prefill route copy: ") + gpu::last_error());
+
+    // Shared expert (microbatched by GLU_MICRO) + fc1 latent projection while router D2H completes
+    const int64_t SW = L.f_gate.n_out;
+    for (int64_t t0 = 0; t0 < T; t0 += GLU_MICRO) {
+        const int64_t nt = std::min<int64_t>(GLU_MICRO, T - t0);
+        mv(L.f_gate, x + t0 * N, N, gu, 2 * SW, nt);
+        mv(L.f_up, x + t0 * N, N, gu + SW, 2 * SW, nt);
+        k::ernie5_5_situ_glu(gu, act, SW, nt, situ_beta, situ_linear_beta, cs);
+        mv(L.f_down, act, SW, shared + t0 * N, N, nt);
+    }
+    mv(L.fc1, x, N, lat, LT, T);
+
+    if (!gpu::event_sync(ev_route))
+        throw std::runtime_error(std::string("ernie5_5 prefill route sync: ") + gpu::last_error());
+    h_rid.resize(route_elems);
+    h_rw.resize(route_elems);
+    std::memcpy(h_rid.data(), h_grp_tok, route_elems * sizeof(int32_t));
+    std::memcpy(h_rw.data(), h_grp_w, route_elems * sizeof(float));
 
     // Group token occurrences per active expert and update IdlePreloader frequency table
     std::vector<std::vector<int32_t>> exp_toks(static_cast<size_t>(E_cnt));
@@ -453,6 +487,10 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
     for (int i = 0; i < D_RING; ++i) {
         if (d_ring_used[i]) gpu::stream_wait_event(copy_s, ev_comp[i]);
     }
+
+    rms(r, L.latent_norm, r, LT, T);
+    mv(L.fc2, r, LT, f, N, T);
+    k::add_inplace(f, shared, static_cast<int64_t>(T) * N, cs);
 
     if (profile) {
         sync_for_prof();

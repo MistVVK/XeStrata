@@ -752,6 +752,9 @@ void ErnieDsparkDrafter::close() {
 
 PlainModel::ErnieState::~ErnieState() {
     stop_schedulers();
+    if (cs) gpu::stream_sync(cs);
+    if (copy_s) gpu::stream_sync(copy_s);
+    if (copyback_s) gpu::stream_sync(copyback_s);
     drafter.close();
     for (auto& h : helpers)
         if (h) h->close();
@@ -760,6 +763,8 @@ PlainModel::ErnieState::~ErnieState() {
     dram_tier.close();
     vram_tier.arena.close();
     direct_shards.close();
+    for (int i = 0; i < GRP_STAGE_SLOTS; ++i)
+        if (ev_grp_stage[i]) gpu::event_destroy(ev_grp_stage[i]);
     if (ev_route) gpu::event_destroy(ev_route);
     if (ev_prefill_evict) gpu::event_destroy(ev_prefill_evict);
     if (ev_decode_miss) gpu::event_destroy(ev_decode_miss);
@@ -798,6 +803,24 @@ void PlainModel::ErnieState::download(void* dst, const void* src, size_t bytes) 
             throw std::runtime_error(std::string("ernie5_5 download: ") + gpu::last_error());
         std::memcpy(static_cast<uint8_t*>(dst) + at, stage, n);
     }
+}
+
+PlainModel::ErnieState::GrpStageSlot& PlainModel::ErnieState::acquire_grp_stage(int& out_slot) {
+    const int s = grp_stage_cursor;
+    grp_stage_cursor = (grp_stage_cursor + 1) % GRP_STAGE_SLOTS;
+    if (grp_stage_busy[s]) {
+        if (!gpu::event_sync(ev_grp_stage[s]))
+            throw std::runtime_error(std::string("ernie5_5 grp stage sync: ") + gpu::last_error());
+        grp_stage_busy[s] = false;
+    }
+    out_slot = s;
+    return h_grp_stage[s];
+}
+
+void PlainModel::ErnieState::release_grp_stage(int slot) {
+    if (!gpu::event_record(ev_grp_stage[slot], cs))
+        throw std::runtime_error(std::string("ernie5_5 grp stage record: ") + gpu::last_error());
+    grp_stage_busy[slot] = true;
 }
 
 void PlainModel::ErnieState::rms(const float* in, const float* w, float* out, int64_t n, int64_t T) {
@@ -1626,29 +1649,33 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
     }
 
     auto run_gguf_gpu_batch = [&](const uint64_t* ptrs, const float* ws, int cnt, bool accum_r) {
-        if (cnt <= 0 || cnt > 16) return;
-        int32_t starts[17] = {};
-        int32_t dsts[16] = {};
-        int32_t toks[16] = {};
+        if (cnt <= 0 || cnt > 15) return;
+        int stage_slot = 0;
+        GrpStageSlot& st = acquire_grp_stage(stage_slot);
         for (int i = 0; i < cnt; ++i) {
-            starts[i] = i;
-            dsts[i] = i;
-            toks[i] = 0;
+            st.ptrs[i] = static_cast<unsigned long long>(ptrs[i]);
+            st.starts[i] = i;
+            st.dsts[i] = i;
+            st.toks[i] = 0;
+            st.ws[i] = ws[i];
         }
-        starts[cnt] = cnt;
-        const int32_t ng = cnt;
-        gpu::copy_async(d_grp_ptr, ptrs, static_cast<size_t>(cnt) * sizeof(uint64_t), cs);
-        gpu::copy_async(d_grp_start, starts, static_cast<size_t>(cnt + 1) * sizeof(int32_t), cs);
-        gpu::copy_async(d_grp_dst, dsts, static_cast<size_t>(cnt) * sizeof(int32_t), cs);
-        gpu::copy_async(d_grp_tok, toks, static_cast<size_t>(cnt) * sizeof(int32_t), cs);
-        gpu::copy_async(d_grp_cnt, &ng, sizeof(int32_t), cs);
-        gpu::copy_async(d_tok_w, ws, static_cast<size_t>(cnt) * sizeof(float), cs);
+        st.starts[cnt] = cnt;
+        st.cnt = cnt;
+        if (!gpu::copy_async(d_grp_ptr, st.ptrs, static_cast<size_t>(cnt) * sizeof(unsigned long long), cs) ||
+            !gpu::copy_async(d_grp_start, st.starts, static_cast<size_t>(cnt + 1) * sizeof(int32_t), cs) ||
+            !gpu::copy_async(d_grp_dst, st.dsts, static_cast<size_t>(cnt) * sizeof(int32_t), cs) ||
+            !gpu::copy_async(d_grp_tok, st.toks, static_cast<size_t>(cnt) * sizeof(int32_t), cs) ||
+            !gpu::copy_async(d_grp_cnt, &st.cnt, sizeof(int32_t), cs) ||
+            !gpu::copy_async(d_tok_w, st.ws, static_cast<size_t>(cnt) * sizeof(float), cs))
+            throw std::runtime_error(std::string("ernie5_5 decode grp copy: ") + gpu::last_error());
+        release_grp_stage(stage_slot);
         k::native_expert_grouped(L.dev_fmt, d_grp_ptr, d_grp_start, d_grp_cnt, d_grp_dst, d_grp_tok, cnt, cnt, d_q8_1,
                                  d_exp_scratch, d_grp_out, cs);
         if (!accum_r) {
             k::native_moe_combine(d_grp_out, d_tok_w, nullptr, r, LT, cnt, cs);
         } else {
-            k::native_moe_combine(d_grp_out, d_tok_w, r, r, LT, cnt, cs);
+            k::native_moe_combine(d_grp_out, d_tok_w, nullptr, ys, LT, cnt, cs);
+            k::add_inplace(r, ys, LT, cs);
         }
     };
 
@@ -1672,20 +1699,12 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         for (const auto& hp : helper_picks) {
             ErnieHelperGpu& H = *helpers[hp.h_idx];
             const int32_t hslot = H.exp_to_slot[static_cast<size_t>(ml * E + hp.e)];
-            const uint64_t ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(H.cache.device_slot(hslot)));
-            const int32_t starts[2] = {0, 1};
-            const int32_t dsts[1] = {0};
-            const int32_t toks[1] = {0};
-            const int32_t ng = 1;
             const OnDevice on(H.device);
+            *H.h_ptr = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(H.cache.device_slot(hslot)));
             std::memcpy(H.h_x, h_lat_cpu, static_cast<size_t>(LT) * 4);
             gpu::copy_async(H.d_x, H.h_x, static_cast<size_t>(LT) * 4, H.stream);
             k::quantize_q8_1(H.d_x, H.d_q8, LT, 1, k::Q81Rule::Decode, H.stream);
-            gpu::copy_async(H.d_ptr, &ptr, sizeof ptr, H.stream);
-            gpu::copy_async(H.d_start, starts, sizeof starts, H.stream);
-            gpu::copy_async(H.d_dst, dsts, sizeof dsts, H.stream);
-            gpu::copy_async(H.d_tok, toks, sizeof toks, H.stream);
-            gpu::copy_async(H.d_count, &ng, sizeof ng, H.stream);
+            gpu::copy_async(H.d_ptr, H.h_ptr, sizeof(unsigned long long), H.stream);
             k::native_expert_grouped(L.dev_fmt, H.d_ptr, H.d_start, H.d_count, H.d_dst, H.d_tok, 1, 1, H.d_q8,
                                      H.d_scratch, H.d_out, H.stream);
             gpu::copy_async(H.h_out, H.d_out, static_cast<size_t>(LT) * 4, H.stream);
@@ -3233,12 +3252,28 @@ void init_ernie_helpers(PlainModel::ErnieState& E, const PlainOptions& opt, int6
         H->d_count = static_cast<int32_t*>(hdev_alloc(sizeof(int32_t)));
         H->d_out = static_cast<float*>(hdev_alloc(static_cast<size_t>(16 * E.d.latent) * 4));
         H->d_x = static_cast<float*>(hdev_alloc(static_cast<size_t>(E.d.latent) * 4));
+        H->h_ptr = static_cast<unsigned long long*>(hhost_alloc(sizeof(unsigned long long)));
         H->h_x = static_cast<float*>(hhost_alloc(static_cast<size_t>(E.d.latent) * 4));
         H->h_out = static_cast<float*>(hhost_alloc(static_cast<size_t>(16 * E.d.latent) * 4));
         H->exp_to_slot.assign(static_cast<size_t>(total_keys), -1);
 
+        // Upload static single-expert grouped dispatch metadata once via pinned staging
+        int32_t* h_meta = static_cast<int32_t*>(hhost_alloc(5 * sizeof(int32_t)));
+        h_meta[0] = 0;   // starts[0]
+        h_meta[1] = 1;   // starts[1]
+        h_meta[2] = 0;   // dsts[0]
+        h_meta[3] = 0;   // toks[0]
+        h_meta[4] = 1;   // count
+        gpu::copy_async(H->d_start, h_meta, 2 * sizeof(int32_t), H->stream);
+        gpu::copy_async(H->d_dst, h_meta + 2, sizeof(int32_t), H->stream);
+        gpu::copy_async(H->d_tok, h_meta + 3, sizeof(int32_t), H->stream);
+        gpu::copy_async(H->d_count, h_meta + 4, sizeof(int32_t), H->stream);
+        gpu::stream_sync(H->stream);
+
         // Pre-populate helper GPU slots across MoE layers (stripe across layers or layer-by-layer)
-        std::vector<uint8_t> tmp(E.max_blob_bytes);
+        uint8_t* h_blob = nullptr;
+        if (!gpu::alloc_host(&h_blob, std::max<size_t>(E.max_blob_bytes, 256)))
+            throw std::runtime_error("ernie helper blob stage OOM");
         int64_t placed = 0;
         const bool by_layer = (opt.expert_cache_remote_placement == "layer");
         for (int64_t idx = 0; idx < total_keys && placed < cap; ++idx) {
@@ -3250,12 +3285,13 @@ void init_ernie_helpers(PlainModel::ErnieState& E, const PlainOptions& opt, int6
             for (const auto& prev : E.helpers)
                 if (prev && prev->exp_to_slot[static_cast<size_t>(key)] >= 0) dup = true;
             if (dup) continue;
-            if (!E.read_expert_blob(ml, e, tmp.data())) continue;
+            if (!E.read_expert_blob(ml, e, h_blob)) continue;
             const int32_t slot = static_cast<int32_t>(placed++);
-            gpu::copy_async(H->cache.device_slot(slot), tmp.data(), layer_bytes[static_cast<size_t>(ml)], H->stream);
+            gpu::copy_async(H->cache.device_slot(slot), h_blob, layer_bytes[static_cast<size_t>(ml)], H->stream);
+            gpu::stream_sync(H->stream);
             H->exp_to_slot[static_cast<size_t>(key)] = slot;
         }
-        gpu::stream_sync(H->stream);
+        gpu::free(h_blob);
         std::fprintf(stderr, "xestrata (ernie5.5): helper GPU %d holds %lld routed experts (%.2f GiB)\n", hdev,
                      static_cast<long long>(placed),
                      static_cast<double>(placed * static_cast<int64_t>(E.max_blob_bytes)) / 1073741824.0);
@@ -3586,6 +3622,11 @@ bool PlainModel::load_ernie(std::string& err) {
             throw std::runtime_error("ernie5_5: event_create");
         E.h_route_id = E.host<int32_t>(16);
         E.h_route_w = E.host<float>(16);
+        E.h_grp_stage = E.host<ErnieState::GrpStageSlot>(ErnieState::GRP_STAGE_SLOTS);
+        for (int i = 0; i < ErnieState::GRP_STAGE_SLOTS; ++i) {
+            E.grp_stage_busy[i] = false;
+            if (!gpu::event_create(&E.ev_grp_stage[i])) throw std::runtime_error("ernie5_5: event_create");
+        }
 
         // Window & micro-batch scratch
         const int64_t K = 10, P = T * K, W = std::max(E.d.dense_ffn, E.d.shared_ffn);
