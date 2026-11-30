@@ -64,10 +64,13 @@ MoeWindow::~MoeWindow() {
         strata::gpu::stream_sync(c);
         strata::gpu::stream_destroy(c);
     }
-    for (void* p : {(void*) h_x_, (void*) h_ids_, (void*) h_w_, (void*) h_ymiss_, (void*) h_seq_, (void*) h_flag_,
-                    (void*) h_flagA_, (void*) h_flagB_, (void*) h_plan_, arena_, (void*) skip_, (void*) slot_off_d_,
+    for (void* p : {(void*) h_x_, (void*) h_ids_, (void*) h_w_, (void*) h_ymiss_, (void*) h_seq_,
+                    (void*) h_plan_, arena_, (void*) skip_, (void*) slot_off_d_,
                     (void*) h_latxl_, (void*) h_latact0_, (void*) h_xlseq_, (void*) lat_labels_dev_})
         if (p != nullptr) strata::gpu::free(p);
+    strata::gpu::free_signal_u32(h_flag_);
+    strata::gpu::free_signal_u32(h_flagA_);
+    strata::gpu::free_signal_u32(h_flagB_);
     if (lat_du_owned_) {
         if (lat_d_ != nullptr) strata::gpu::free(lat_d_);
         if (lat_u_ != nullptr) strata::gpu::free(lat_u_);
@@ -215,9 +218,9 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+              strata::gpu::alloc_signal_u32(&h_flag_, &m_flag_) &&
+              strata::gpu::alloc_signal_u32(&h_flagA_, &m_flagA_) &&
+              strata::gpu::alloc_signal_u32(&h_flagB_, &m_flagB_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (ok && latent_) {
         const uint64_t ELL = (uint64_t) lat_ELL_, G = (uint64_t) lat_G_;
@@ -457,7 +460,8 @@ void MoeWindow::raise_flag_b_ordered(uint32_t want) {
     // in stream order behind the copies, as fetch_dma raises it: once the stream holds copies every raise goes
     // through it, so the stores land in ring order and flag B only rises
     try {
-        strata::kernels::mapped_flag_store(m_flagB_, want, copy_);
+        if (!strata::gpu::stream_write_u32(m_flagB_, want, copy_))
+            strata::kernels::mapped_flag_store(m_flagB_, want, copy_);
     } catch (const std::exception& e) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
         std::fprintf(stderr, "xestrata DMA: ordered flag B completion failed: %s\n", e.what());
@@ -475,9 +479,10 @@ void MoeWindow::fetch_dma(void* ctx, const uint8_t* const* src, int n, const siz
     uint8_t* stage = (uint8_t*) w->sink_.staging;   // this group's half in a split window
     for (int i = 0; i < n; ++i) strata::gpu::copy_async(stage + (size_t) i * stride, src[i], bytes[i], w->copy_);
     w->copy_used_ = true;
-    // flag B by a kernel behind the copies on the same in-order stream: a host function there cost the RTX 4070's
-    // SYCL ~0.2 ms of the pool's time a layer (Edge0-120B-q3k, 32K: 0.23 of 0.73 ms a layer's call, 2026-11-15)
-    strata::kernels::mapped_flag_store(w->m_flagB_, want, w->copy_);
+    // flag B in stream order behind the copies: hardware stream write op where usable, else a 1-thread store kernel
+    // (a host function there cost the RTX 4070's SYCL ~0.2 ms of the pool's time a layer, 2026-11-15)
+    if (!strata::gpu::stream_write_u32(w->m_flagB_, want, w->copy_))
+        strata::kernels::mapped_flag_store(w->m_flagB_, want, w->copy_);
 }
 
 void MoeWindow::publish_plan(void* ctx) {
@@ -662,6 +667,10 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
     const int64_t N = sh_.n_embd, K = sh_.k;
     const int64_t cap = (int64_t) n * K, capx = (int64_t) sh_.max_t * K;
     const auto stamp = [&](int i) { if (mode.stamp) mode.stamp(i); };
+    const auto wait_flag = [](const uint32_t* flag, uint32_t want, strata::gpu::Stream on) {
+        if (!strata::gpu::stream_wait_u32_ge(flag, want, on))
+            wait_flag_ge(flag, want, on);
+    };
     int32_t* pl = plan_dev(grp);
     uint32_t* skip = skip_ != nullptr ? skip_ + grp : nullptr;
     const bool dp = mode.device_plan && skip != nullptr;
@@ -674,7 +683,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
         wait_flag_ge_or(m_flagA_, ring, skip, cs);
         copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip, ring, cs);
     } else {
-        wait_flag_ge(m_flagA_, ring, cs);   // the pool published this group's GPU plan
+        wait_flag(m_flagA_, ring, cs);   // the pool published this group's GPU plan
         copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
     }
     stamp(19);
@@ -731,7 +740,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
     auto pcie_share = [&](strata::gpu::Stream on) {
         if (segmented_) {}                                  // landed before the host launched this segment
         else if (dp) wait_flag_ge_or(m_flagB_, ring, skip, on);
-        else wait_flag_ge(m_flagB_, ring, on);              // the PCIe share is in staging (DMA) or mapped
+        else wait_flag(m_flagB_, ring, on);                 // the PCIe share is in staging (DMA) or mapped
         if (sink_.pcie_mode == 2) {                         // stage it with a copy kernel, then point at staging
             const int64_t per = groups == 2 ? kStagingBlobs / 2 : kStagingBlobs;
             uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -823,14 +832,14 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             } else if (lat_u_gpu_) {
                 // the pool's q8_1 rows of h are in the mapped buffer (its U on the GPU, into parts; the GPU's own
                 // rows zeroed there, the hit path adds their U product)
-                if (!segmented_) wait_flag_ge(m_flag_, ring, cs);
+                if (!segmented_) wait_flag(m_flag_, ring, cs);
                 stamp(23);
                 // ylq (this group's rows) holds the pool's rows on the device: the GPU's U above read it before,
                 // in stream order
                 latent_u_matvec(lat_u_at(layer, u_bytes), reinterpret_cast<const uint8_t*>(ymiss), ylq,
                                 ids, labels, p_dst, p_counts + 1, lay.n_expert, cap, (int) ELL, (int) N, parts, cs, lat_fmt_);
             } else {
-                if (!segmented_) wait_flag_ge(m_flag_, ring, cs);   // the CPU's H-wide contributions
+                if (!segmented_) wait_flag(m_flag_, ring, cs);   // the CPU's H-wide contributions
                 stamp(23);
                 if (mode.rows_only)
                     copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
@@ -875,7 +884,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             if (!segmented_) wait_flag_ge_or(m_flag_, ring, skip, cs);
             copy_or_zero_from_mapped(parts, ymiss, (long long) n * K * N, skip, ring, cs);
         } else {
-            if (!segmented_) wait_flag_ge(m_flag_, ring, cs);   // the CPU's share is in the mapped rows
+            if (!segmented_) wait_flag(m_flag_, ring, cs);   // the CPU's share is in the mapped rows
             stamp(23);
             if (mode.rows_only)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                 copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs);

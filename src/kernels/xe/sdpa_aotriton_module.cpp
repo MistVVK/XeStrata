@@ -16,9 +16,10 @@
 
 #include <cmath>
 #include <cstdio>
-#include <map>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -31,9 +32,13 @@ namespace {
 
 std::mutex g_mu;
 
+using Shape = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t>;
+using TrainShape = std::tuple<int64_t, int64_t, int64_t, int64_t, bool>;
 struct Aot {
-    bool failed = false;
     int32_t* counter = nullptr;   // the persistent kernels' work counter, zeroed before each call
+    std::set<Shape> failed_shapes;
+    std::list<Shape> failed_lru;
+    std::set<TrainShape> failed_train;
 };
 std::unordered_map<sycl::device, Aot> g_aot;
 
@@ -44,10 +49,22 @@ std::unordered_map<sycl::device, Aot> g_aot;
 bool aotriton(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t rows, int64_t keys,
               int64_t heads, int64_t kv_heads, int64_t hd, uint16_t* out16, bool causal, int64_t window) {
     namespace ao = aotriton;
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (!causal) window = 0;
+    if (causal && window > 0 && keys - rows >= window) return false;
+    const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
+#if HIP_VERSION < 60200000
+    if (recording) return false;   // the engine's own kernel, which the graph records
+#endif
     std::lock_guard<std::mutex> lock(g_mu);
     Aot& d = g_aot[q.get_device()];
-    if (d.failed) return false;
-    if (d.counter == nullptr) d.counter = sycl::malloc_device<int32_t>(1, q);
+    const Shape key = std::make_tuple(rows, keys, heads, kv_heads, hd, causal, window);
+    if (d.failed_shapes.count(key) != 0) return false;
+    if (d.counter == nullptr) {
+        if (recording) return false;
+        d.counter = sycl::malloc_device<int32_t>(1, q);
+        if (d.counter == nullptr) return false;
+    }
     auto view = [&](const uint16_t* p, int64_t n, int64_t h) {
         const uint64_t row = (uint64_t) (h * hd);
         return ao::TensorView<4>(reinterpret_cast<intptr_t>(p),
@@ -76,7 +93,6 @@ bool aotriton(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const ui
     // else a window of every key before and keys - rows after, the bottom-right diagonal; with a sliding window
     // window - 1 - (keys - rows) before (the caller keeps keys - rows below the window)
     p.causal_type = causal ? ao::v3::flash::CausalType::WindowedAttention : ao::v3::flash::CausalType::None;
-    if (causal && window > 0 && keys - rows >= window) return false;
     const bool square = rows == keys && window <= 0;
     p.window_left = !causal ? 0
                     : square ? ao::v3::flash::WindowValue::TopLeftAligned
@@ -86,8 +102,7 @@ bool aotriton(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const ui
     p.Max_seqlen_q = (int32_t) rows;
     p.Max_seqlen_k = (int32_t) keys;
     q.memset(d.counter, 0, sizeof(int32_t));
-    namespace sx = sycl::ext::oneapi::experimental;
-    if (q.ext_oneapi_get_state() == sx::queue_state::recording) {
+    if (recording) {
         // called on the queue's stream straight, the kernel would run once, at the recording, and not at the replays:
         // a native command whose stream is taken into the graph's HIP graph, as oneMath's backends do (HIP 6.2)
 #if HIP_VERSION >= 60200000
@@ -108,16 +123,23 @@ bool aotriton(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const ui
             });
         });
         return true;
-#else
-        return false;   // the engine's own kernel, which the graph records
 #endif
     }
     const hipStream_t hs = sycl::get_native<sycl::backend::ext_oneapi_hip>(q);
     const hipError_t e = ao::v3::flash::attn_fwd(p, ao::v3::flash::attn_fwd_params::kVersion, ao::Stream(hs));
     if (e != hipSuccess) {
-        std::fprintf(stderr, "xestrata-image: aotriton's attention is not taken on this GPU (HIP error %d): the engine's "
-                             "own kernel\n", (int) e);
-        d.failed = true;
+        std::fprintf(stderr,
+                     "xestrata: aotriton does not take an attention of %lld x %lld (%lld/%lld heads of %lld) (HIP "
+                     "error %d): the engine's own kernel for it\n",
+                     (long long) rows, (long long) keys, (long long) heads, (long long) kv_heads, (long long) hd,
+                     (int) e);
+        if (d.failed_shapes.insert(key).second) {
+            if (d.failed_lru.size() >= 64) {
+                d.failed_shapes.erase(d.failed_lru.back());
+                d.failed_lru.pop_back();
+            }
+            d.failed_lru.push_front(key);
+        }
         return false;
     }
     return true;
@@ -136,8 +158,12 @@ bool aotriton_train(sycl::queue& q, bool bwd, const uint16_t* q16, const uint16_
     if (q.ext_oneapi_get_state() == sx::queue_state::recording) return false;   // a training step records no graph
     std::lock_guard<std::mutex> lock(g_mu);
     Aot& d = g_aot[q.get_device()];
-    if (d.failed) return false;
-    if (d.counter == nullptr) d.counter = sycl::malloc_device<int32_t>(1, q);
+    const TrainShape key = std::make_tuple(rows, keys, heads, hd, bwd);
+    if (d.failed_train.count(key) != 0) return false;
+    if (!bwd && d.counter == nullptr) {
+        d.counter = sycl::malloc_device<int32_t>(1, q);
+        if (d.counter == nullptr) return false;
+    }
     const uint64_t row = (uint64_t) (heads * hd);
     auto view = [&](const void* p, int64_t n, ao::DType t) {
         return ao::TensorView<4>(reinterpret_cast<intptr_t>(p),
@@ -204,8 +230,11 @@ bool aotriton_train(sycl::queue& q, bool bwd, const uint16_t* q16, const uint16_
         e = ao::v3::flash::attn_bwd(p, ao::v3::flash::attn_bwd_params::kVersion, ao::Stream(hs));
     }
     if (e != hipSuccess) {
-        std::fprintf(stderr, "xestrata-image: aotriton's training attention is not taken on this GPU (HIP error %d)\n",
-                     (int) e);
+        std::fprintf(stderr,
+                     "xestrata-image: aotriton does not take a training attention of %lld x %lld (%lld heads of %lld) "
+                     "(HIP error %d): the engine's own kernel for it\n",
+                     (long long) rows, (long long) keys, (long long) heads, (long long) hd, (int) e);
+        d.failed_train.insert(key);
         return false;
     }
     return true;

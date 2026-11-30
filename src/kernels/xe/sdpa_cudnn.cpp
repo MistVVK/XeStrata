@@ -62,12 +62,13 @@ namespace fe = cudnn_frontend;
 
 struct Cudnn {
     bool failed = false, conv_failed = false;   // conv_failed: cuDNN not opened for the convolutions
+    CUcontext ctx = nullptr;
     cudnnHandle_t handle = nullptr;
-    // (rows, keys, heads, kv heads, hd, batch, causal, window) -> its graph
+    // (rows, keys, heads, kv heads, hd, batch, causal, window) -> its graph (null: no plan for the shape)
     using Key = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t>;
     std::map<Key, std::shared_ptr<fe::graph::Graph>> graphs;
     std::list<Key> graph_lru;
-    // a training step's: (rows, keys, heads, hd, backward) -> its graph
+    // a training step's: (rows, keys, heads, hd, backward) -> its graph (null: no plan for the shape)
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>, std::shared_ptr<fe::graph::Graph>> train;
     std::map<std::vector<int64_t>, std::shared_ptr<fe::graph::Graph>> convs;   // null: no plan for the shape
 };
@@ -91,16 +92,44 @@ struct CudnnWs {
     int64_t ws_bytes = 0;
 };
 
+bool ensure_ws(sycl::queue& q, int64_t ws, void*& out) {
+    if (ws <= 0) {
+        out = nullptr;
+        return true;
+    }
+    CudnnWs& w = core::Runtime::of_queue(q).queue_item<CudnnWs>(q);
+    if (ws > w.ws_bytes) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        if (q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
+        q.wait();   // this queue's work alone reads its workspace
+        if (w.ws != nullptr) {
+            sycl::free(w.ws, q);
+            w.ws = nullptr;
+            w.ws_bytes = 0;
+            core::graph_epoch_bump();   // a recorded step may hold the old one
+        }
+        w.ws = sycl::malloc_device((size_t) ws, q);
+        if (w.ws == nullptr) return false;
+        w.ws_bytes = ws;
+    }
+    out = w.ws;
+    return true;
+}
+
 constexpr int64_t kQ = 1, kK = 2, kV = 3, kO = 4;   // the tensors' ids in the variant pack
 constexpr int64_t kStats = 5, kDO = 6, kDQ = 7, kDK = 8, kDV = 9;   // a training step's
 
-// The driver's stream capture into a given CUDA graph (CUDA 12.3), from the driver the SYCL runtime has loaded
-struct Capture {
+// The driver's context helpers and stream capture into a given CUDA graph (CUDA 12.3), from the driver the SYCL
+// runtime has loaded
+struct CudaDriver {
+    CUresult (*retain)(CUcontext*, CUdevice) = nullptr;
+    CUresult (*push)(CUcontext) = nullptr;
+    CUresult (*pop)(CUcontext*) = nullptr;
 #if CUDA_VERSION >= 12030
     CUresult (*begin)(CUstream, CUgraph, const CUgraphNode*, const CUgraphEdgeData*, size_t, CUstreamCaptureMode) = nullptr;
     CUresult (*end)(CUstream, CUgraph*) = nullptr;
 #endif
-    bool ok() const {
+    bool capture_ok() const {
 #if CUDA_VERSION >= 12030
         return begin != nullptr && end != nullptr;
 #else
@@ -109,10 +138,9 @@ struct Capture {
     }
 };
 
-const Capture& capture() {
-    static const Capture c = [] {
-        Capture r;
-#if CUDA_VERSION >= 12030
+const CudaDriver& cuda_driver() {
+    static const CudaDriver c = [] {
+        CudaDriver r;
 #if defined(_WIN32)
         HMODULE h = GetModuleHandleW(L"nvcuda.dll");
         auto sym = [h](const char* n) { return h != nullptr ? (void*) GetProcAddress(h, n) : nullptr; };
@@ -120,6 +148,10 @@ const Capture& capture() {
         void* h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
         auto sym = [h](const char* n) { return h != nullptr ? dlsym(h, n) : nullptr; };
 #endif
+        r.retain = reinterpret_cast<decltype(r.retain)>(sym("cuDevicePrimaryCtxRetain"));
+        r.push = reinterpret_cast<decltype(r.push)>(sym("cuCtxPushCurrent_v2"));
+        r.pop = reinterpret_cast<decltype(r.pop)>(sym("cuCtxPopCurrent_v2"));
+#if CUDA_VERSION >= 12030
         r.begin = reinterpret_cast<decltype(r.begin)>(sym("cuStreamBeginCaptureToGraph"));
         r.end = reinterpret_cast<decltype(r.end)>(sym("cuStreamEndCapture"));
 #endif
@@ -128,13 +160,36 @@ const Capture& capture() {
     return c;
 }
 
+// Push the SYCL device's primary CUDA context while creating a cuDNN handle or building a graph, so a second NVIDIA GPU
+// does not bind its handle/plans to device 0's context.
+struct CtxGuard {
+    bool pushed = false;
+    CtxGuard(const sycl::device& dev, CUcontext& ctx) {
+        const CudaDriver& dr = cuda_driver();
+        if (dr.retain == nullptr || dr.push == nullptr || dr.pop == nullptr) return;
+        if (ctx == nullptr) {
+            const CUdevice cdev = sycl::get_native<sycl::backend::ext_oneapi_cuda>(dev);
+            if (dr.retain(&ctx, cdev) != CUDA_SUCCESS) return;
+        }
+        if (dr.push(ctx) == CUDA_SUCCESS) pushed = true;
+    }
+    ~CtxGuard() {
+        if (pushed) {
+            CUcontext prev = nullptr;
+            cuda_driver().pop(&prev);
+        }
+    }
+    CtxGuard(const CtxGuard&) = delete;
+    CtxGuard& operator=(const CtxGuard&) = delete;
+};
+
 // cuDNN's work (`run`, on `handle`) onto the queue as a native command, as oneMath's cuBLAS backend puts its own: while
 // the queue records a SYCL graph, the command's stream is captured into the graph's CUDA graph.  Called on the queue's
 // stream straight, the work ran once at the recording and never at the replays (Florence-2's decoder, 2026-11-07).
 // False, and nothing submitted, where a recording cannot take it.
 bool on_queue(sycl::queue& q, cudnnHandle_t handle, std::function<void()> run) {
     namespace sx = sycl::ext::oneapi::experimental;
-    if (q.ext_oneapi_get_state() == sx::queue_state::recording && !capture().ok()) return false;
+    if (q.ext_oneapi_get_state() == sx::queue_state::recording && !cuda_driver().capture_ok()) return false;
     q.submit([&](sycl::handler& h) {
         h.ext_codeplay_enqueue_native_command([handle, run](const sycl::interop_handle& ih) {
             std::lock_guard<std::mutex> exec(g_exec_mu);
@@ -143,10 +198,10 @@ bool on_queue(sycl::queue& q, cudnnHandle_t handle, std::function<void()> run) {
 #if CUDA_VERSION >= 12030
             const bool rec = ih.ext_codeplay_has_graph();
             CUgraph g = rec ? ih.ext_codeplay_get_native_graph<sycl::backend::ext_oneapi_cuda>() : nullptr;
-            if (rec && capture().begin(cs, g, nullptr, nullptr, 0, CU_STREAM_CAPTURE_MODE_GLOBAL) != CUDA_SUCCESS)
+            if (rec && cuda_driver().begin(cs, g, nullptr, nullptr, 0, CU_STREAM_CAPTURE_MODE_GLOBAL) != CUDA_SUCCESS)
                 throw std::runtime_error("cuStreamBeginCaptureToGraph");
             run();
-            if (rec && capture().end(cs, &g) != CUDA_SUCCESS) throw std::runtime_error("cuStreamEndCapture");
+            if (rec && cuda_driver().end(cs, &g) != CUDA_SUCCESS) throw std::runtime_error("cuStreamEndCapture");
 #else
             run();
 #endif
@@ -393,45 +448,56 @@ namespace {
 bool run_sdpa(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t rows, int64_t T,
               int64_t heads, int64_t kv_heads, int64_t hd, uint16_t* out16, int64_t batch, bool causal,
               int64_t window, const char* who) {
+    if (q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     Cudnn& d = g_cudnn[q.get_device()];
     if (d.failed) return false;
     try {
-        if (d.handle == nullptr) open_cudnn(d.handle);
-        const auto key = std::make_tuple(rows, T, heads, kv_heads, hd, batch, causal, window);
-        auto it = d.graphs.find(key);
-        if (it == d.graphs.end()) {
-            it = d.graphs.emplace(key, cudnn_graph(d.handle, rows, T, heads, kv_heads, hd, batch, causal, window)).first;
-            if (d.graph_lru.size() >= 64) {
-                d.graphs.erase(d.graph_lru.back());
-                d.graph_lru.pop_back();
-            }
-        } else {
-            d.graph_lru.remove(key);
+        if (d.handle == nullptr) {
+            CtxGuard ctx(q.get_device(), d.ctx);
+            open_cudnn(d.handle);
         }
-        d.graph_lru.push_front(key);
-        CudnnWs& w = core::Runtime::of_queue(q).queue_item<CudnnWs>(q);
-        int64_t ws = 0;
-        if (!it->second->get_workspace_size(ws).is_good()) throw std::runtime_error("cuDNN's workspace");
-        if (ws > w.ws_bytes) {
-            q.wait();   // this queue's work alone reads its workspace
-            if (w.ws != nullptr) {
-                sycl::free(w.ws, q);
-                core::graph_epoch_bump();   // a recorded step may hold the old one
-            }
-            w.ws = sycl::malloc_device(ws, q);
-            w.ws_bytes = w.ws != nullptr ? ws : 0;
-        }
-        std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> pack = {
-            {kQ, const_cast<uint16_t*>(q16)}, {kK, const_cast<uint16_t*>(k16)}, {kV, const_cast<uint16_t*>(v16)},
-            {kO, out16}};
-        return on_queue(q, d.handle, [g = it->second, handle = d.handle, pack, ws = w.ws]() mutable {
-            if (!g->execute(handle, pack, ws).is_good()) throw std::runtime_error("cuDNN's SDPA failed");
-        });
     } catch (const std::exception& e) {
         platform::downgrade("image.attn.cudnn", std::string(who) + ": cuDNN's attention is not taken on this GPU (" +
                                                 e.what() + "): the engine's own kernel");
         d.failed = true;
+        return false;
+    }
+    const auto key = std::make_tuple(rows, T, heads, kv_heads, hd, batch, causal, window);
+    auto touch_lru = [&] {
+        d.graph_lru.remove(key);
+        if (d.graph_lru.size() >= 64) {
+            d.graphs.erase(d.graph_lru.back());
+            d.graph_lru.pop_back();
+        }
+        d.graph_lru.push_front(key);
+    };
+    try {
+        auto it = d.graphs.find(key);
+        if (it == d.graphs.end()) {
+            CtxGuard ctx(q.get_device(), d.ctx);
+            it = d.graphs.emplace(key, cudnn_graph(d.handle, rows, T, heads, kv_heads, hd, batch, causal, window)).first;
+        }
+        touch_lru();
+        if (!it->second) return false;
+        int64_t ws = 0;
+        if (!it->second->get_workspace_size(ws).is_good()) throw std::runtime_error("cuDNN's workspace");
+        void* ws_ptr = nullptr;
+        if (!ensure_ws(q, ws, ws_ptr)) return false;
+        std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> pack = {
+            {kQ, const_cast<uint16_t*>(q16)}, {kK, const_cast<uint16_t*>(k16)}, {kV, const_cast<uint16_t*>(v16)},
+            {kO, out16}};
+        return on_queue(q, d.handle, [g = it->second, handle = d.handle, pack, ws_ptr]() mutable {
+            if (!g->execute(handle, pack, ws_ptr).is_good()) throw std::runtime_error("cuDNN's SDPA failed");
+        });
+    } catch (const std::exception& e) {   // this shape on the engine's own kernel from now on
+        std::fprintf(stderr,
+                     "%s: cuDNN does not take an attention of %lld x %lld (%lld/%lld heads of %lld) (%s): the engine's "
+                     "own kernel for it\n",
+                     who, (long long) rows, (long long) T, (long long) heads, (long long) kv_heads, (long long) hd,
+                     e.what());
+        d.graphs[key] = nullptr;
+        touch_lru();
         return false;
     }
 }
@@ -439,34 +505,58 @@ bool run_sdpa(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const ui
 }  // namespace
 
 bool cudnn(sycl::queue& q, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t q0, int64_t q1,
-                int64_t T, int64_t heads, int64_t hd, uint16_t* out16, int64_t batch) {
-    return run_sdpa(q, q16 + q0 * heads * hd, k16, v16, q1 - q0, T, heads, heads, hd, out16, batch, false, 0,
+                int64_t T, int64_t heads, int64_t hd, uint16_t* out16, int64_t batch, bool causal) {
+    return run_sdpa(q, q16 + q0 * heads * hd, k16, v16, q1 - q0, T, heads, heads, hd, out16, batch, causal, 0,
                     "xestrata-image");
+}
+
+void drop_causal(sycl::queue& q) {
+    if (q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return;
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_cudnn.find(q.get_device());
+    if (it == g_cudnn.end()) return;
+    Cudnn& d = it->second;
+    q.wait();
+    for (auto p = d.graphs.begin(); p != d.graphs.end();) {
+        if (std::get<6>(p->first)) {
+            d.graph_lru.remove(p->first);
+            p = d.graphs.erase(p);
+        } else {
+            ++p;
+        }
+    }
 }
 
 bool cudnn_train(sycl::queue& q, bool bwd, const uint16_t* q16, const uint16_t* k16, const uint16_t* v16,
                  const uint16_t* o16, const uint16_t* do16, float* stats, int64_t rows, int64_t keys, int64_t heads,
                  int64_t hd, uint16_t* out16, uint16_t* dq16, uint16_t* dk16, uint16_t* dv16) {
+    if (q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     Cudnn& d = g_cudnn[q.get_device()];
     if (d.failed) return false;
     try {
-        if (d.handle == nullptr) open_cudnn(d.handle);
-        const auto key = std::make_tuple(rows, keys, heads, hd, bwd);
+        if (d.handle == nullptr) {
+            CtxGuard ctx(q.get_device(), d.ctx);
+            open_cudnn(d.handle);
+        }
+    } catch (const std::exception& e) {
+        platform::downgrade("image.attn.cudnn", std::string("xestrata-image: cuDNN's attention is not taken on this GPU (") +
+                                                e.what() + "): the engine's own kernel");
+        d.failed = true;
+        return false;
+    }
+    const auto key = std::make_tuple(rows, keys, heads, hd, bwd);
+    try {
         auto it = d.train.find(key);
-        if (it == d.train.end()) it = d.train.emplace(key, train_graph(d.handle, rows, keys, heads, hd, bwd)).first;
-        CudnnWs& w = core::Runtime::of_queue(q).queue_item<CudnnWs>(q);
+        if (it == d.train.end()) {
+            CtxGuard ctx(q.get_device(), d.ctx);
+            it = d.train.emplace(key, train_graph(d.handle, rows, keys, heads, hd, bwd)).first;
+        }
+        if (!it->second) return false;
         int64_t ws = 0;
         if (!it->second->get_workspace_size(ws).is_good()) throw std::runtime_error("cuDNN's workspace");
-        if (ws > w.ws_bytes) {
-            q.wait();   // this queue's work alone reads its workspace
-            if (w.ws != nullptr) {
-                sycl::free(w.ws, q);
-                core::graph_epoch_bump();
-            }
-            w.ws = sycl::malloc_device(ws, q);
-            w.ws_bytes = w.ws != nullptr ? ws : 0;
-        }
+        void* ws_ptr = nullptr;
+        if (!ensure_ws(q, ws, ws_ptr)) return false;
         std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> pack = {
             {kQ, const_cast<uint16_t*>(q16)}, {kK, const_cast<uint16_t*>(k16)}, {kV, const_cast<uint16_t*>(v16)},
             {kStats, stats}};
@@ -479,11 +569,14 @@ bool cudnn_train(sycl::queue& q, bool bwd, const uint16_t* q16, const uint16_t* 
             pack.emplace(kDK, dk16);
             pack.emplace(kDV, dv16);
         }
-        return on_queue(q, d.handle, [g = it->second, handle = d.handle, pack, ws = w.ws]() mutable {
-            if (!g->execute(handle, pack, ws).is_good()) throw std::runtime_error("cuDNN's SDPA training failed");
+        return on_queue(q, d.handle, [g = it->second, handle = d.handle, pack, ws_ptr]() mutable {
+            if (!g->execute(handle, pack, ws_ptr).is_good()) throw std::runtime_error("cuDNN's SDPA training failed");
         });
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "xestrata-image: cuDNN's training attention is not taken on this GPU (%s)\n", e.what());
+        std::fprintf(stderr, "xestrata-image: cuDNN's training attention is not taken for %lld x %lld (%s): the "
+                             "engine's own kernel for it\n",
+                     (long long) rows, (long long) keys, e.what());
+        d.train[key] = nullptr;
         return false;
     }
 }
@@ -504,12 +597,16 @@ namespace {
 bool run_conv(sycl::queue& q, const std::vector<int64_t>& key,
               const std::function<std::shared_ptr<cudnn_frontend::graph::Graph>(cudnnHandle_t)>& make,
               const uint16_t* x, const uint16_t* w, const float* bias, bool add, void* y, const std::string& what) {
+    if (q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return false;
     namespace fe = cudnn_frontend;
     std::lock_guard<std::mutex> lock(sdpa::g_mu);
     sdpa::Cudnn& d = sdpa::g_cudnn[q.get_device()];
     if (d.conv_failed) return false;
     try {
-        if (d.handle == nullptr) sdpa::open_cudnn(d.handle);
+        if (d.handle == nullptr) {
+            sdpa::CtxGuard ctx(q.get_device(), d.ctx);
+            sdpa::open_cudnn(d.handle);
+        }
     } catch (const std::exception& e) {
         platform::downgrade("image.conv.cudnn", std::string("cuDNN's convolution is not taken on this GPU (") + e.what() +
                                                 "): the engine's own path");
@@ -518,26 +615,21 @@ bool run_conv(sycl::queue& q, const std::vector<int64_t>& key,
     }
     try {
         auto it = d.convs.find(key);
-        if (it == d.convs.end()) it = d.convs.emplace(key, make(d.handle)).first;
+        if (it == d.convs.end()) {
+            sdpa::CtxGuard ctx(q.get_device(), d.ctx);
+            it = d.convs.emplace(key, make(d.handle)).first;
+        }
         if (!it->second) return false;
-        sdpa::CudnnWs& cw = core::Runtime::of_queue(q).queue_item<sdpa::CudnnWs>(q);
         int64_t ws = 0;
         if (!it->second->get_workspace_size(ws).is_good()) throw std::runtime_error("cuDNN's workspace");
-        if (ws > cw.ws_bytes) {
-            q.wait();   // this queue's work alone reads its workspace
-            if (cw.ws != nullptr) {
-                sycl::free(cw.ws, q);
-                core::graph_epoch_bump();
-            }
-            cw.ws = sycl::malloc_device(ws, q);
-            cw.ws_bytes = cw.ws != nullptr ? ws : 0;
-        }
+        void* ws_ptr = nullptr;
+        if (!sdpa::ensure_ws(q, ws, ws_ptr)) return false;
         std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> pack = {
             {sdpa::kX, const_cast<uint16_t*>(x)}, {sdpa::kW, const_cast<uint16_t*>(w)}, {sdpa::kY, y}};
         if (bias != nullptr) pack.emplace(sdpa::kB, const_cast<float*>(bias));
         if (add) pack.emplace(sdpa::kR, y);
-        return sdpa::on_queue(q, d.handle, [g = it->second, handle = d.handle, pack, ws = cw.ws]() mutable {
-            if (!g->execute(handle, pack, ws).is_good()) throw std::runtime_error("cuDNN's convolution failed");
+        return sdpa::on_queue(q, d.handle, [g = it->second, handle = d.handle, pack, ws_ptr]() mutable {
+            if (!g->execute(handle, pack, ws_ptr).is_good()) throw std::runtime_error("cuDNN's convolution failed");
         });
     } catch (const std::exception& e) {   // this shape on the engine's own path from now on
         std::fprintf(stderr,
@@ -587,6 +679,10 @@ bool cudnn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, i
     if (q.get_device().get_backend() != sycl::backend::ext_oneapi_cuda) return false;
     return image::sdpa::run_sdpa(q, q16, k16, v16, rows, keys, heads, kv_heads, hd, out16, 1, causal, window,
                                  "xestrata");
+}
+
+void cudnn_sdpa_drop_causal(void* stream) {
+    image::sdpa::drop_causal(core::Runtime::get().stream(stream));
 }
 
 }  // namespace strata::kernels

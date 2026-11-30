@@ -22,6 +22,8 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_tcq.hpp"
+#include "strata/kernels/kv_tcq_tables.hpp"
 #include "strata/platform/env.hpp"
 #include "parity_device.hpp"
 
@@ -45,7 +47,35 @@ template <typename T> T* up(par::Device& dev, const std::vector<T>& h) {
 }
 
 // The pools overload's formats (prompt_attn.hpp); -1: the FP16 pools of the plain overload
-enum { kPlain = -1, kF16 = 0, kI8 = 1, kQ4 = 2, kK8V4 = 3 };
+enum { kPlain = -1, kF16 = 0, kI8 = 1, kQ4 = 2, kK8V4 = 3, kTcq4 = 4, kTcq5 = 5 };
+
+// synthetic trellis-coded pool rows (kv_tcq.hpp) decoded to FP64 reference values
+void to_tcq(int64_t rows, int64_t hd, int bits, std::mt19937& rng, std::vector<uint8_t>& pool,
+            std::vector<double>& deq) {
+    const size_t row_b = (size_t) k::kv_tcq_bytes_per_head((int) hd, bits);
+    const size_t stream_b = row_b - 4;
+    pool.assign((size_t) rows * row_b, 0);
+    deq.assign((size_t) (rows * hd), 0.0);
+    std::uniform_int_distribution<uint32_t> ub(0, 255);
+    std::uniform_real_distribution<float> us(0.5f, 2.0f);
+    for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* dst = pool.data() + (size_t) r * row_b;
+        for (size_t i = 0; i < stream_b; ++i) dst[i] = (uint8_t) ub(rng);
+        const float sc = us(rng);
+        std::memcpy(dst + stream_b, &sc, 4);
+        for (int d = 0; d < (int) hd; ++d) {
+            const int end = bits * (d + 1), first = bits * (d / k::kTcqChain * k::kTcqChain);
+            int st = 0;
+            for (int b = std::max(end - 8, first); b < end; ++b) {
+                uint32_t w = 0;
+                std::memcpy(&w, dst + (size_t) 4 * (size_t) (b / 32), 4);
+                st = (st << 1) | (int) ((w >> (31 - b % 32)) & 1);
+            }
+            const int16_t cv = bits == 4 ? k::tcq::kCode4[st] : k::tcq::kCode5[st];
+            deq[(size_t) (r * hd + d)] = (double) ((float) cv * (sc / 256.0f));
+        }
+    }
+}
 
 // a pool plane as INT8 codes and FP16 scales per 64 (as kv_q8.hpp rounds them), into `deq`
 void to_q8(const std::vector<float>& x, std::vector<int8_t>& codes, std::vector<uint16_t>& scales,
@@ -115,15 +145,52 @@ int check(const char* name, int64_t nh, int64_t nkv, int64_t hd, int64_t pos0, i
     }
     std::vector<int8_t> kq, vq;
     std::vector<uint16_t> ksc, vsc;
-    std::vector<uint8_t> k4, v4;
+    std::vector<uint8_t> k4, v4, ktc, vtc, tc_ring;
+    const int tc_bits = fmt == kTcq4 ? 4 : fmt == kTcq5 ? 5 : 0;
     if (fmt == kI8 || fmt == kK8V4) to_q8(kf, kq, ksc, kd);
     if (fmt == kI8) to_q8(vf, vq, vsc, vd);
     if (fmt == kQ4) to_q4(kf, k4, kd);
     if (fmt == kQ4 || fmt == kK8V4) to_q4(vf, v4, vd);
+    if (tc_bits != 0) {
+        to_tcq(rows, hd, tc_bits, rng, ktc, kd);
+        to_tcq(rows, hd, tc_bits, rng, vtc, vd);
+    }
     std::vector<int32_t> perm((size_t) held), table((size_t) pages);
     for (int64_t i = 0; i < held; ++i) perm[(size_t) i] = (int32_t) i;
     std::shuffle(perm.begin(), perm.end(), rng);
     for (int64_t i = 0; i < pages; ++i) table[(size_t) i] = perm[(size_t) (i % held)];
+    if (tc_bits != 0 && ring == 0 && cells > k::kTcqBlock) {
+        // exercise deferred coding ring alongside coded TCQ cells: last (< kTcqRing) cells live in tc_ring
+        const int coded = (int) (cells / k::kTcqBlock * k::kTcqBlock);
+        const size_t ring_b = (size_t) k::kv_tcq_ring_bytes((int) hd, (int) nkv);
+        const size_t scales_at = 2ull * k::kTcqRing * (size_t) nkv * (size_t) hd;
+        tc_ring.assign(ring_b, 0);
+        std::memcpy(tc_ring.data() + ring_b - 64, &coded, 4);
+        for (int64_t c = coded; c < cells; ++c) {
+            for (int64_t g = 0; g < nkv; ++g) {
+                const int64_t row = ((int64_t) table[(size_t) (c / PS)] * nkv + g) * PS + c % PS;
+                for (int plane = 0; plane < 2; ++plane) {
+                    const size_t rr = ((size_t) plane * k::kTcqRing + (size_t) (c % k::kTcqRing)) * (size_t) nkv +
+                                      (size_t) g;
+                    const float* src = (plane ? vf : kf).data() + (size_t) (row * hd);
+                    double* dref = (plane ? vd : kd).data() + (size_t) (row * hd);
+                    for (int64_t grp = 0; grp < hd / 64; ++grp) {
+                        float amax = 0.f;
+                        for (int i = 0; i < 64; ++i) amax = std::max(amax, std::fabs(src[grp * 64 + i]));
+                        const uint16_t sb = k::f16_from_f32(amax / 127.0f);
+                        const float sf = k::f32_from_f16(sb);
+                        std::memcpy(tc_ring.data() + scales_at + (rr * (size_t) (hd / 64) + (size_t) grp) * 2, &sb, 2);
+                        for (int i = 0; i < 64; ++i) {
+                            const int qv = sf > 0.f ? std::clamp((int) std::nearbyint(src[grp * 64 + i] / sf), -127, 127)
+                                                    : 0;
+                            tc_ring[rr * (size_t) hd + (size_t) (grp * 64 + i)] = (uint8_t) (int8_t) qv;
+                            dref[grp * 64 + i] = (double) qv * sf;
+                        }
+                    }
+                }
+            }
+        }
+    }
     std::vector<float> q((size_t) (T * nh * hd));
     for (auto& x : q) x = nd(rng) * 2.0f;
 
@@ -172,6 +239,15 @@ int check(const char* name, int64_t nh, int64_t nkv, int64_t hd, int64_t pos0, i
     if (!vq.empty()) { pools.v_q = up(dev, vq); pools.v_scale = up(dev, vsc); }
     if (!k4.empty()) pools.k_q4 = up(dev, k4);
     if (!v4.empty()) pools.v_q4 = up(dev, v4);
+    if (!ktc.empty()) {
+        pools.k_tc = up(dev, ktc);
+        pools.v_tc = up(dev, vtc);
+        pools.tc_bits = tc_bits;
+        if (!tc_ring.empty()) {
+            pools.tc_ring = up(dev, tc_ring);
+            pools.tc_ring_kv = (int) nkv;
+        }
+    }
     const char* mma = strata::env_get("PROMPT_ATTN_MMA");
     const bool fma = mma != nullptr && std::strtol(mma, nullptr, 10) == 0;
     const bool took = fmt == kPlain ? k::prompt_attn(d_q, pools.k_pool, pools.v_pool, d_table, pos0, T, s, d_attn, nullptr,
@@ -207,6 +283,10 @@ int main() {
     bad += check("pools INT8 (16/4 x 256)", 16, 4, 256, 37, 45, kI8);
     bad += check("pools Q4_0 (16/4 x 256)", 16, 4, 256, 37, 45, kQ4);
     bad += check("pools K8V4 (16/4 x 256)", 16, 4, 256, 37, 45, kK8V4);
+    bad += check("pools TCQ4 (16/4 x 256)", 16, 4, 256, 37, 45, kTcq4);
+    bad += check("pools TCQ5 (16/4 x 256)", 16, 4, 256, 37, 45, kTcq5);
+    bad += check("pools TCQ4 (16/4 x 128)", 16, 4, 128, 37, 45, kTcq4);
+    bad += check("pools TCQ5 (16/4 x 128)", 16, 4, 128, 37, 45, kTcq5);
     // a window of 96 cells (whole pages and not), 300 cells before 70 queries; a ring of 3 pages (192 cells: the
     // window and a chunk of 70, the page the window starts in)
     bad += check("PLaMo 2B window (24/4 x 128)", 24, 4, 128, 300, 70, kPlain, 96);

@@ -40,7 +40,7 @@
    "reads": [
     "serve/server.py:13215",
     "serve/server.py:13521",
-    "setup.py:9065"
+    "setup.py:9075"
    ]
   },
   "ARENA_HOST_USM": {
@@ -100,7 +100,7 @@
   },
   "ATTN_FWD_FORM": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:828"
+    "src/kernels/xe/flash_attn.cpp:841"
    ]
   },
   "ATTN_MERGE_PREFETCH": {
@@ -131,8 +131,8 @@
   },
   "BATCH_ATTN_ROWS": {
    "reads": [
-    "src/core/verify.cpp:1296",
-    "src/core/verify.cpp:2145"
+    "src/core/verify.cpp:1297",
+    "src/core/verify.cpp:2146"
    ]
   },
   "BATCH_DECODE_SHARE": {
@@ -257,12 +257,12 @@
   },
   "COMMIT_BATCH": {
    "reads": [
-    "src/core/verify.cpp:1795"
+    "src/core/verify.cpp:1796"
    ]
   },
   "COMMIT_SYNC": {
    "reads": [
-    "src/core/verify.cpp:3017"
+    "src/core/verify.cpp:3018"
    ]
   },
   "CONTEXT_COMPRESS": {
@@ -282,7 +282,7 @@
   },
   "COPY_PRIO": {
    "reads": [
-    "src/core/moe_window.cpp:407"
+    "src/core/moe_window.cpp:410"
    ]
   },
   "CPU_PROFILE": {
@@ -297,7 +297,7 @@
   },
   "CUDNN_LIB": {
    "reads": [
-    "src/kernels/xe/sdpa_cudnn.cpp:303"
+    "src/kernels/xe/sdpa_cudnn.cpp:358"
    ]
   },
   "CVEC_FUSE": {
@@ -313,7 +313,7 @@
   },
   "DBG_NAN": {
    "reads": [
-    "src/core/verify.cpp:2006",
+    "src/core/verify.cpp:2007",
     "src/prefill/prefill.cpp:4595",
     "src/prefill/prefill.cpp:4761"
    ]
@@ -401,12 +401,12 @@
   },
   "DF_PLE": {
    "reads": [
-    "src/core/verify.cpp:948"
+    "src/core/verify.cpp:949"
    ]
   },
   "DF_QB_Q4": {
    "reads": [
-    "src/core/verify.cpp:1134"
+    "src/core/verify.cpp:1135"
    ]
   },
   "DISJOINT_ADAPT": {
@@ -421,7 +421,7 @@
   },
   "DL_CONNECTIONS": {
    "reads": [
-    "setup.py:4192",
+    "setup.py:4202",
     "tools/mtp_fetch.py:254"
    ]
   },
@@ -577,7 +577,7 @@
   },
   "FORCE_FAULT": {
    "reads": [
-    "src/core/verify.cpp:2958"
+    "src/core/verify.cpp:2959"
    ]
   },
   "FREE_MISSES": {
@@ -592,7 +592,7 @@
   },
   "GDN_CHUNKED": {
    "reads": [
-    "src/prefill/kernels.cpp:925"
+    "src/prefill/kernels.cpp:930"
    ]
   },
   "GDN_COMMIT_SPLIT": {
@@ -603,22 +603,22 @@
   },
   "GDN_CONVL2": {
    "reads": [
-    "src/prefill/kernels.cpp:393"
+    "src/prefill/kernels.cpp:394"
    ]
   },
   "GDN_KEYHEAD": {
    "reads": [
-    "src/prefill/kernels.cpp:744"
+    "src/prefill/kernels.cpp:745"
    ]
   },
   "GDN_PIPELINE": {
    "reads": [
-    "src/prefill/kernels.cpp:737"
+    "src/prefill/kernels.cpp:738"
    ]
   },
   "GDN_REC_LANE": {
    "reads": [
-    "src/prefill/kernels.cpp:707"
+    "src/prefill/kernels.cpp:708"
    ]
   },
   "GDN_STEP": {
@@ -882,23 +882,24 @@
   },
   "IQ_MMQ_F16": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:276"
+    "src/kernels/xe/iq_mmq.cpp:277"
    ]
   },
   "IQ_MMQ_FUSE": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:519"
+    "src/kernels/xe/iq_mmq.cpp:529",
+    "src/kernels/xe/iq_mmq.cpp:593"
    ]
   },
   "IQ_MMQ_FX_SPLIT": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:309"
+    "src/kernels/xe/iq_mmq.cpp:319"
    ]
   },
   "IQ_MMQ_SUB_GROUP": {
    "reads": [
-    "src/kernels/xe/iq_mmq.cpp:260",
-    "src/kernels/xe/iq_mmq.cpp:538"
+    "src/kernels/xe/iq_mmq.cpp:261",
+    "src/kernels/xe/iq_mmq.cpp:548"
    ]
   },
   "IQ_MT_MIN": {
@@ -1044,7 +1045,7 @@
   },
   "LATENT_A": {
    "reads": [
-    "src/core/moe_window.cpp:162",
+    "src/core/moe_window.cpp:165",
     "src/prefill/prefill.cpp:2007",
     "src/program/generate.cpp:2103"
    ]
@@ -1061,12 +1062,12 @@
   },
   "LATENT_A_MODE8": {
    "reads": [
-    "src/core/moe_window.cpp:304"
+    "src/core/moe_window.cpp:307"
    ]
   },
   "LATENT_DENSE": {
    "reads": [
-    "src/core/moe_window.cpp:135",
+    "src/core/moe_window.cpp:138",
     "src/program/generate.cpp:2080"
    ]
   },
@@ -1088,14 +1089,14 @@
   },
   "LATENT_U_GPU": {
    "reads": [
-    "src/core/moe_window.cpp:180",
+    "src/core/moe_window.cpp:183",
     "src/program/generate.cpp:6500"
    ]
   },
   "LATENT_U_MMU": {
    "reads": [
-    "src/core/moe_window.cpp:183",
-    "src/core/moe_window.cpp:305"
+    "src/core/moe_window.cpp:186",
+    "src/core/moe_window.cpp:308"
    ]
   },
   "LAYER_SPLIT": {
@@ -1108,7 +1109,7 @@
   },
   "LFUSE_GATE": {
    "reads": [
-    "src/core/verify.cpp:1391"
+    "src/core/verify.cpp:1392"
    ]
   },
   "LFUSE_PAIR": {
@@ -1139,7 +1140,7 @@
   },
   "LOGPOS_TOPK": {
    "reads": [
-    "src/core/verify.cpp:2977"
+    "src/core/verify.cpp:2978"
    ]
   },
   "LOOKAHEAD": {
@@ -1290,12 +1291,12 @@
   },
   "NAN_GUARD": {
    "reads": [
-    "src/core/verify.cpp:2883"
+    "src/core/verify.cpp:2884"
    ]
   },
   "NAN_INJECT": {
    "reads": [
-    "src/core/verify.cpp:2894"
+    "src/core/verify.cpp:2895"
    ]
   },
   "NO_ARENA_THP": {
@@ -1561,7 +1562,7 @@
   },
   "PLE_BATCH": {
    "reads": [
-    "src/core/verify.cpp:921",
+    "src/core/verify.cpp:922",
     "src/prefill/prefill.cpp:2737",
     "src/prefill/prefill.cpp:5197"
    ]
@@ -1792,16 +1793,16 @@
   },
   "PROBE_REPEAT": {
    "reads": [
-    "src/image/aux_probe.cpp:224",
-    "src/image/aux_probe.cpp:258",
-    "src/image/aux_probe.cpp:295",
+    "src/image/aux_probe.cpp:229",
+    "src/image/aux_probe.cpp:263",
+    "src/image/aux_probe.cpp:300",
     "src/image/sam3_track_probe.cpp:116",
     "src/upscale/seedvr2_probe.cpp:237"
    ]
   },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2951"
+    "src/kernels/xe/flash_attn.cpp:3063"
    ]
   },
   "PROMPT_ATTN_FLASH": {
@@ -1811,39 +1812,39 @@
   },
   "PROMPT_ATTN_IMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2898"
+    "src/kernels/xe/flash_attn.cpp:3012"
    ]
   },
   "PROMPT_ATTN_MMA": {
    "reads": [
-    "src/kernels/prompt_attn_parity.cpp:175",
-    "src/kernels/xe/prompt_attn.cpp:519",
-    "src/kernels/xe/prompt_attn.cpp:555"
+    "src/kernels/prompt_attn_parity.cpp:251",
+    "src/kernels/xe/prompt_attn.cpp:522",
+    "src/kernels/xe/prompt_attn.cpp:562"
    ]
   },
   "PROMPT_ATTN_PICK": {
    "reads": [
-    "src/kernels/xe/prompt_attn.cpp:497"
+    "src/kernels/xe/prompt_attn.cpp:500"
    ]
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2893"
+    "src/kernels/xe/flash_attn.cpp:3007"
    ]
   },
   "PROMPT_ATTN_Q4": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2933"
+    "src/kernels/xe/flash_attn.cpp:2920"
    ]
   },
   "PROMPT_ATTN_SELECT": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:3052"
+    "src/kernels/xe/flash_attn.cpp:3164"
    ]
   },
   "PROMPT_ATTN_WMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:2903"
+    "src/kernels/xe/flash_attn.cpp:3017"
    ]
   },
   "PROMPT_PROFILE": {
@@ -1860,7 +1861,7 @@
   },
   "QFUSE": {
    "reads": [
-    "src/core/verify.cpp:1071"
+    "src/core/verify.cpp:1072"
    ]
   },
   "QSA_896_FIXTURES": {
@@ -1896,7 +1897,7 @@
   },
   "QSA_ROWS": {
    "reads": [
-    "src/core/verify.cpp:1341"
+    "src/core/verify.cpp:1342"
    ]
   },
   "QSA_SPLIT": {
@@ -1965,7 +1966,7 @@
   },
   "ROUTER_PUBLISH": {
    "reads": [
-    "src/core/moe_window.cpp:500"
+    "src/core/moe_window.cpp:505"
    ]
   },
   "ROUTE_DUMP": {
@@ -2273,6 +2274,11 @@
     "src/program/generate.cpp:14321"
    ]
   },
+  "STREAM_MEMOP": {
+   "reads": [
+    "src/core/stream_memop.cpp:67"
+   ]
+  },
   "SUB_GROUP_32": {
    "reads": [
     "src/kernels/xe/dp4a_gemm.cpp:125"
@@ -2400,7 +2406,7 @@
   },
   "VERIFY_NODES": {
    "reads": [
-    "src/core/verify.cpp:1723"
+    "src/core/verify.cpp:1724"
    ]
   },
   "VERIFY_PROFILE": {
@@ -2410,18 +2416,18 @@
   },
   "VERIFY_QDEDUP": {
    "reads": [
-    "src/core/verify.cpp:1479",
+    "src/core/verify.cpp:1480",
     "src/kernels/xe/shared_expert.cpp:93"
    ]
   },
   "VERIFY_RESIDENT_GRAPH": {
    "reads": [
-    "src/core/moe_window.cpp:82"
+    "src/core/moe_window.cpp:85"
    ]
   },
   "VERIFY_SEGMENTED": {
    "reads": [
-    "src/core/moe_window.cpp:418"
+    "src/core/moe_window.cpp:421"
    ]
   },
   "VISION_CPU_I8": {
@@ -2458,7 +2464,7 @@
   },
   "WINDOW_TIMES": {
    "reads": [
-    "src/core/moe_window.cpp:1044"
+    "src/core/moe_window.cpp:1053"
    ]
   },
   "WSL_PCIE_SPLIT": {
