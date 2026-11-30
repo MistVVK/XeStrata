@@ -2,36 +2,28 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """serve/ernie5_5_kind.py - ERNIE 5.5 Flash Preview's engine integration for serve/server.py.
 
-Detects ERNIE 5.5 checkpoint folders (`config.json` `model_type == "ernie5_5_moe"`), filters engine arguments to
-those `src/ernie5_5/main.cpp` accepts, renders prompts via `encoding_ernie.py` (`serve/ernie5_5_dialect.segments`),
-and wraps `frontend.OutputParser` with `ernie5_5_dialect.Reader` so streamed reasoning, content, and schema-typed
-tool calls flow through the server's standard OpenAI/Anthropic handlers.
+Detects ERNIE 5.5 GGUF files (`general.architecture` in `{"ernie55", "ernie5_5"}`) and secondary checkpoint folders
+(`config.json` `model_type == "ernie5_5_moe"`), passes plain-engine options through unchanged now that ERNIE 5.5 runs
+inside `PlainModel`, renders prompts via `encoding_ernie.py` (`serve/ernie5_5_dialect.segments`), and wraps
+`frontend.OutputParser` with `ernie5_5_dialect.Reader` so streamed reasoning, content, and schema-typed tool calls flow
+through the server's standard OpenAI/Anthropic handlers.
 """
 from __future__ import annotations
 
 import json
 import os
+import struct
 from pathlib import Path
 from typing import Any
 
 from serve import envvars, ernie5_5_dialect
 
 ARCH = "ernie5_5_moe"
+ARCH_NAMES = frozenset((ARCH, "ernie55", "ernie5_5"))
 EOS_IDS = frozenset((2, 8))
 END_TEXTS = (ernie5_5_dialect.MASK, ernie5_5_dialect.END)
 REASONING_EFFORTS = ("low", "medium", "high")
 
-# Options src/ernie5_5/main.cpp accepts (value-taking flags vs bare flags)
-_VAL_FLAGS = frozenset((
-    "--native", "--gpu", "--max-context", "--window", "--prompt-chunk", "--kv-format",
-    "--vram-reserve-mib", "--expert-vram-mib", "--expert-ram-mib", "--eos-ids",
-    "--temperature", "--top-p", "--top-k", "--min-p", "--seed",
-    "--penalty-repeat", "--penalty-freq", "--penalty-present", "--penalty-last-n",
-    "--layers", "--dump",
-))
-_BARE_FLAGS = frozenset((
-    "--fp8", "--quant", "--fp-base", "--profile", "--do-sample", "--stop-eos",
-))
 _RENDER_KWARGS = frozenset((
     "continue_final_message", "enable_thinking", "reasoning_effort", "system_settings",
     "agent_storage", "examples", "options", "chat_template_kwargs", "sort_keys",
@@ -50,6 +42,62 @@ def is_ernie5_5_dir(path: str | Path | None) -> bool:
     except (OSError, ValueError):
         return False
     return isinstance(data, dict) and data.get("model_type") == ARCH
+
+
+def _gguf_architecture(path: str | Path | None) -> str:
+    """Read `general.architecture` from a GGUF file header without loading tensors."""
+    if not path:
+        return ""
+    p = Path(path)
+    if not p.is_file() or p.suffix.lower() != ".gguf":
+        return ""
+    try:
+        with p.open("rb") as f:
+            hdr = f.read(24)
+            if len(hdr) < 24 or hdr[:4] != b"GGUF":
+                return ""
+            _, _, n_kv = struct.unpack("<IQQ", hdr[4:24])
+            # Scan the first KV entries for general.architecture (always near the start of the metadata table)
+            for _ in range(min(int(n_kv), 64)):
+                kl_b = f.read(8)
+                if len(kl_b) < 8:
+                    return ""
+                (kl,) = struct.unpack("<Q", kl_b)
+                if kl > 4096:
+                    return ""
+                key = f.read(kl).decode("utf-8", errors="ignore")
+                vt_b = f.read(4)
+                if len(vt_b) < 4:
+                    return ""
+                (vt,) = struct.unpack("<I", vt_b)
+                if key == "general.architecture" and vt == 8:
+                    sl_b = f.read(8)
+                    if len(sl_b) < 8:
+                        return ""
+                    (sl,) = struct.unpack("<Q", sl_b)
+                    if sl > 256:
+                        return ""
+                    return f.read(sl).decode("utf-8", errors="ignore")
+                # Skip scalar/string/simple values; stop on nested arrays if we have not seen general.architecture yet
+                scalar_sz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+                if vt in scalar_sz:
+                    f.seek(scalar_sz[vt], os.SEEK_CUR)
+                elif vt == 8:
+                    sl_b = f.read(8)
+                    if len(sl_b) < 8:
+                        return ""
+                    (sl,) = struct.unpack("<Q", sl_b)
+                    f.seek(sl, os.SEEK_CUR)
+                else:
+                    return ""
+    except OSError:
+        return ""
+    return ""
+
+
+def is_ernie5_5_gguf(path: str | Path | None) -> bool:
+    """Whether `path` is an ERNIE 5.5 GGUF file (`ernie55` Maya-GGUF or `ernie5_5` XQ-Uncensored)."""
+    return _gguf_architecture(path) in ("ernie55", "ernie5_5")
 
 
 def native_dir(cfg: dict | None) -> Path | None:
@@ -71,36 +119,21 @@ def native_dir(cfg: dict | None) -> Path | None:
 
 
 def is_ernie5_5(cfg: dict | None) -> bool:
-    """Whether a run config targets ERNIE 5.5 Flash Preview."""
+    """Whether a run config targets ERNIE 5.5 Flash Preview (GGUF or safetensors directory)."""
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("arch") == ARCH or cfg.get("model_type") == ARCH:
+    if cfg.get("arch") in ARCH_NAMES or cfg.get("model_type") in ARCH_NAMES:
         return True
-    if is_ernie5_5_dir(native_dir(cfg)):
+    nd = native_dir(cfg)
+    if is_ernie5_5_dir(nd) or is_ernie5_5_gguf(nd):
         return True
     tok = cfg.get("tokenizer")
     return isinstance(tok, (str, Path)) and is_ernie5_5_dir(tok)
 
 
 def engine_args(cfg: dict) -> list[str]:
-    """Filter cfg['args'] to options ERNIE 5.5's engine accepts (dropping unsupported plain-engine flags)."""
-    raw = [str(x) for x in (cfg.get("args") or ())]
-    out: list[str] = []
-    i = 0
-    while i < len(raw):
-        flag = raw[i]
-        if flag in _VAL_FLAGS and i + 1 < len(raw):
-            out.extend((flag, raw[i + 1]))
-            i += 2
-        elif flag in _BARE_FLAGS:
-            out.append(flag)
-            i += 1
-        elif flag.startswith("--"):
-            # Skip unknown option and its argument if the next token is a value (not another flag)
-            i += 2 if (i + 1 < len(raw) and not raw[i + 1].startswith("--")) else 1
-        else:
-            i += 1
-    return out
+    """Return cfg['args'] intact: ERNIE 5.5 runs through the unified PlainModel plain-engine CLI."""
+    return [str(x) for x in (cfg.get("args") or ())]
 
 
 def end_ids(tokenizer) -> set[int]:

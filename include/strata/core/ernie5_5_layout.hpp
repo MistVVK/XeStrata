@@ -10,11 +10,60 @@
 // `weight_scale_inv` F8_E8M0 [n, k/32]).  The DSpark draft (`model.mtp.*`) is not read (the plan's policy 7).
 #pragma once
 
+#include <cctype>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 namespace strata::core::ernie5_5 {
+
+/// Extracts a top-level (depth 1) JSON value for `key` from `j`.
+inline bool json_top_value(const std::string& j, const std::string& key, std::string& out) {
+    const std::string needle = "\"" + key + "\"";
+    for (size_t p = 0; (p = j.find(needle, p)) != std::string::npos; p += needle.size()) {
+        int depth = 0;
+        bool in = false;
+        for (size_t i = 0; i < p; ++i) {
+            if (j[i] == '"' && (i == 0 || j[i - 1] != '\\')) in = !in;
+            if (!in) depth += (j[i] == '{') - (j[i] == '}');
+        }
+        if (depth != 1) continue;
+        size_t b = j.find(':', p + needle.size());
+        if (b == std::string::npos) return false;
+        ++b;
+        while (b < j.size() && std::isspace(static_cast<unsigned char>(j[b]))) ++b;
+        size_t e = b;
+        if (b < j.size() && j[b] == '"') {
+            for (e = b + 1; e < j.size() && (j[e] != '"' || j[e - 1] == '\\'); ++e) {}
+            out = j.substr(b + 1, e - b - 1);
+            return true;
+        }
+        int d = 0;
+        for (; e < j.size(); ++e) {
+            if (j[e] == '[' || j[e] == '{') ++d;
+            else if (j[e] == ']' || j[e] == '}') {
+                if (d == 0) break;
+                --d;
+            } else if (d == 0 && j[e] == ',') break;
+        }
+        out = j.substr(b, e - b);
+        while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) out.pop_back();
+        return true;
+    }
+    return false;
+}
+
+/// Whether `dir` is an ERNIE 5.5 Flash Preview checkpoint folder (config.json's model_type `ernie5_5_moe`).
+inline bool is_ernie5_5_dir(const std::string& dir) {
+    if (dir.empty()) return false;
+    std::ifstream f(dir + "/config.json", std::ios::binary);
+    if (!f) return false;
+    const std::string cfg((std::istreambuf_iterator<char>(f)), {});
+    std::string type;
+    return json_top_value(cfg, "model_type", type) && type == "ernie5_5_moe";
+}
 
 /// The shapes the layout is written for (config.json of baidu/ERNIE-5.5-Flash-Preview, ace1100d).
 struct Dims {
