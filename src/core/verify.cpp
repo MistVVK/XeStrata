@@ -5,6 +5,7 @@
 #include "strata/core/verify.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/core/constraint_upload.hpp"
+#include "strata/core/window_evict.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -1686,49 +1687,138 @@ bool Verifier::window_fits(int T) const {
     return free_b >= graph_bytes_max_ / 2 * 3 + ((size_t) 64 << 20);
 }
 
+bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+    dropped = 0;
+    if (fl_active_) {
+        err = "verify: a pipelined window is in flight; its graph cannot be dropped";
+        return false;
+    }
+    const OnDevice dev(device_);
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = "verify: synchronizing before dropping the window graphs failed";
+        return false;
+    }
+    for (int t = 1; t <= strata::kernels::kWindowMaxT; ++t) {
+        if (exec_[t] != nullptr) {
+            strata::gpu::graph_destroy(exec_[t]);
+            exec_[t] = nullptr;
+            ++dropped;
+        }
+        if (!segs_[t].empty()) {
+            for (auto* e : segs_[t]) strata::gpu::graph_destroy(e);
+            segs_[t].clear();
+            ++dropped;
+        }
+        if (exec_res_[t] != nullptr) {
+            strata::gpu::graph_destroy(exec_res_[t]);
+            exec_res_[t] = nullptr;
+            ++dropped;
+        }
+    }
+    return true;
+}
+
+bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+    evicted = false;
+    if (no_window_eviction_ || keep_t < 1) return true;
+    bool have[strata::kernels::kWindowMaxT + 1] = {};
+    const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+    for (int t = 1; t <= top; ++t)
+        have[t] = exec_[t] != nullptr || !segs_[t].empty() || exec_res_[t] != nullptr;
+    const int pinned = fl_active_ ? fl_T_ : 0;
+    const int victim = strata::core::pick_window_victim(have, top, keep_t, pinned);
+    if (victim == 0) return true;
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = "verify: synchronizing before window graph eviction failed";
+        return false;
+    }
+    if (exec_[victim] != nullptr) {
+        strata::gpu::graph_destroy(exec_[victim]);
+        exec_[victim] = nullptr;
+    }
+    for (auto* e : segs_[victim]) strata::gpu::graph_destroy(e);
+    segs_[victim].clear();
+    if (exec_res_[victim] != nullptr) {
+        strata::gpu::graph_destroy(exec_res_[victim]);
+        exec_res_[victim] = nullptr;
+    }
+    evicted = true;
+    return true;
+}
+
+bool Verifier::evict_windows_for(int keep_t, int& evicted_count, std::string& err) {
+    evicted_count = 0;
+    if (no_window_eviction_ || keep_t < 1 || keep_t > max_t_) return true;
+    const OnDevice dev(device_);
+    while (!window_fits(keep_t)) {
+        bool evicted = false;
+        if (!evict_window_graph(keep_t, evicted, err)) return false;
+        if (!evicted) break;
+        ++evicted_count;
+    }
+    return true;
+}
+
 bool Verifier::capture(int T, std::string& err) {
     if (exec_[T] != nullptr || !segs_[T].empty()) return true;
-    size_t free0 = 0;
-    {   // said before the capture: a process that exits inside it leaves this line as the trace (upstream 0f931943)
-        size_t total_b = 0;
-        if (strata::gpu::mem_info(&free0, &total_b))
-            std::fprintf(stderr, "xestrata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free0 >> 20);
+    int freed_sizes = 0;
+    if (!window_fits(T)) {
+        if (!evict_windows_for(T, freed_sizes, err)) return false;
     }
-    if (!strata::gpu::begin_capture(cs_)) {
-        err = "verify: begin capture failed";
-        return false;
-    }
-    std::string rerr;
-    bool ok = false;
-    seg_out_ = &segs_[T];
-    try {
-        ok = record_window(T, cs_, rerr);
-    } catch (const std::exception& e) {
-        rerr = std::string("verify: window capture: ") + e.what();
-    }
-    seg_out_ = nullptr;
-    if (!ok) {
-        strata::gpu::abandon_capture(cs_);
+    for (;;) {
+        size_t free0 = 0;
+        {   // said before the capture: a process that exits inside it leaves this line as the trace (upstream 0f931943)
+            size_t total_b = 0;
+            if (strata::gpu::mem_info(&free0, &total_b))
+                std::fprintf(stderr, "xestrata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free0 >> 20);
+        }
+        if (!strata::gpu::begin_capture(cs_)) {
+            err = "verify: begin capture failed";
+            return false;
+        }
+        std::string rerr;
+        bool ok = false;
+        seg_out_ = &segs_[T];
+        try {
+            ok = record_window(T, cs_, rerr);
+        } catch (const std::exception& e) {
+            rerr = std::string("verify: window capture: ") + e.what();
+        }
+        seg_out_ = nullptr;
+        if (!ok) {
+            strata::gpu::abandon_capture(cs_);
+            for (auto* e : segs_[T]) strata::gpu::graph_destroy(e);
+            segs_[T].clear();
+            err = rerr;
+            return false;
+        }
+        strata::gpu::Graph* last = nullptr;
+        if (strata::gpu::end_capture(cs_, &last)) {
+            if (freed_sizes > 0)
+                std::fprintf(stderr, "xestrata verify: no VRAM for the %d-token window graph: freed the graphs of %d "
+                                     "other window sizes (they are captured again when used; a larger "
+                                     "--vram-reserve-mib or --vram-reserve-later-mib keeps them)\n", T, freed_sizes);
+            if (win_.segmented()) segs_[T].push_back(last);
+            else exec_[T] = last;
+            if (strata::env_get("VERIFY_NODES") != nullptr)   // what the window graph holds (SYCL names no kernels)
+                std::fprintf(stderr, "xestrata verify: the %d-token window graph has %zu nodes\n", T,
+                             strata::gpu::graph_nodes(win_.segmented() ? segs_[T].back() : exec_[T]));
+            const bool synced = strata::gpu::stream_sync(cs_);
+            std::fprintf(stderr, "xestrata verify: captured the %d-token window (sync %s)\n", T,
+                         synced ? "ok" : strata::gpu::last_error());
+            graph_free0_ = free0;   // what the graph takes shows at its first run, measured once run() has the window's tokens
+            return true;
+        }
         for (auto* e : segs_[T]) strata::gpu::graph_destroy(e);
         segs_[T].clear();
-        err = rerr;
-        return false;
+        const std::string cap_err = std::string("verify: end capture: ") + strata::gpu::last_error();
+        // #3702: free another window size's graph and retry once per evicted victim
+        bool evicted = false;
+        std::string eerr;
+        if (!evict_window_graph(T, evicted, eerr)) { err = eerr; return false; }
+        if (!evicted) { err = cap_err; return false; }
+        ++freed_sizes;
     }
-    strata::gpu::Graph* last = nullptr;
-    if (!strata::gpu::end_capture(cs_, &last)) {
-        err = std::string("verify: end capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    if (win_.segmented()) segs_[T].push_back(last);
-    else exec_[T] = last;
-    if (strata::env_get("VERIFY_NODES") != nullptr)   // what the window graph holds (SYCL names no kernels)
-        std::fprintf(stderr, "xestrata verify: the %d-token window graph has %zu nodes\n", T,
-                     strata::gpu::graph_nodes(win_.segmented() ? segs_[T].back() : exec_[T]));
-    const bool synced = strata::gpu::stream_sync(cs_);
-    std::fprintf(stderr, "xestrata verify: captured the %d-token window (sync %s)\n", T,
-                 synced ? "ok" : strata::gpu::last_error());
-    graph_free0_ = free0;   // what the graph takes shows at its first run, measured once run() has the window's tokens
-    return true;
 }
 
 bool Verifier::all_resident() const {
@@ -1740,32 +1830,45 @@ bool Verifier::all_resident() const {
 
 bool Verifier::capture_res(int T, std::string& err) {
     if (exec_res_[T] != nullptr) return true;
-    if (!strata::gpu::begin_capture(cs_)) {
-        err = "verify: begin capture failed";
-        return false;
+    int freed_sizes = 0;
+    if (!window_fits(T)) {
+        if (!evict_windows_for(T, freed_sizes, err)) return false;
     }
-    std::string rerr;
-    bool ok = false;
-    recording_res_ = true;
-    try {
-        ok = record_window(T, cs_, rerr);
-    } catch (const std::exception& e) {
-        rerr = std::string("verify: window capture: ") + e.what();
+    for (;;) {
+        if (!strata::gpu::begin_capture(cs_)) {
+            err = "verify: begin capture failed";
+            return false;
+        }
+        std::string rerr;
+        bool ok = false;
+        recording_res_ = true;
+        try {
+            ok = record_window(T, cs_, rerr);
+        } catch (const std::exception& e) {
+            rerr = std::string("verify: window capture: ") + e.what();
+        }
+        recording_res_ = false;
+        if (!ok) {
+            strata::gpu::abandon_capture(cs_);
+            err = rerr;
+            return false;
+        }
+        if (strata::gpu::end_capture(cs_, &exec_res_[T])) {
+            if (freed_sizes > 0)
+                std::fprintf(stderr, "xestrata verify: no VRAM for the %d-token resident window graph: freed the graphs "
+                                     "of %d other window sizes\n", T, freed_sizes);
+            const bool synced = strata::gpu::stream_sync(cs_);
+            std::fprintf(stderr, "xestrata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
+                         synced ? "ok" : strata::gpu::last_error());
+            return true;
+        }
+        const std::string cap_err = std::string("verify: end capture: ") + strata::gpu::last_error();
+        bool evicted = false;
+        std::string eerr;
+        if (!evict_window_graph(T, evicted, eerr)) { err = eerr; return false; }
+        if (!evicted) { err = cap_err; return false; }
+        ++freed_sizes;
     }
-    recording_res_ = false;
-    if (!ok) {
-        strata::gpu::abandon_capture(cs_);
-        err = rerr;
-        return false;
-    }
-    if (!strata::gpu::end_capture(cs_, &exec_res_[T])) {
-        err = std::string("verify: end capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    const bool synced = strata::gpu::stream_sync(cs_);
-    std::fprintf(stderr, "xestrata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
-                 synced ? "ok" : strata::gpu::last_error());
-    return true;
 }
 
 bool Verifier::capture_commit(std::string& err) {

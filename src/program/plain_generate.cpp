@@ -2791,6 +2791,7 @@ int plain_main(int argc, char** argv) {
     shared.draft_costs = &opt.draft_costs;
     shared.draft_costs_key = &opt.draft_costs_key;
     shared.mmap_experts = &opt.mmap_experts;
+    shared.stream_experts = &opt.stream_experts;
     shared.vram_free_mib = &opt.vram_free_mib;
     shared.vram_elastic = &opt.vram_elastic;
     shared.vram_segment_mib = &opt.vram_segment_mib;
@@ -3175,9 +3176,14 @@ int plain_main(int argc, char** argv) {
     model.set_sampler(sp);
     model.set_serve(serve);
     std::string err;
-    if (!opt.shared_arena.empty() && (opt.mmap_experts || opt.resident_gib != 0)) {
-        std::fprintf(stderr, "xestrata (%s): --shared-expert-arena shares the experts' RAM copy: not with --mmap-experts or "
-                             "the resident RAM mode\n", arch.c_str());
+    if (!opt.shared_arena.empty() && (opt.mmap_experts || opt.stream_experts || opt.resident_gib != 0)) {
+        std::fprintf(stderr, "xestrata (%s): --shared-expert-arena shares the experts' RAM copy: not with --mmap-experts, "
+                             "--stream-experts or the resident RAM mode\n", arch.c_str());
+        return 2;
+    }
+    if (opt.stream_experts && (opt.mmap_experts || opt.resident_gib != 0)) {
+        std::fprintf(stderr, "xestrata (%s): --stream-experts cannot be combined with --mmap-experts or the resident RAM "
+                             "mode\n", arch.c_str());
         return 2;
     }
     if (!serve) opt.kv_grow = 0;   // it grows between requests

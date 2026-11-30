@@ -46,6 +46,9 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/foresight_swap.hpp"
+#include "strata/core/gguf_expert_source.hpp"
+#include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/core/latent.hpp"
 #include "strata/core/latent_share.hpp"
 #include "strata/core/pinned.hpp"
@@ -309,6 +312,7 @@ struct Options {
     /// is reserved for a host thread that has nothing to do while the drain runs.
     bool no_host_worker = false;
     bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile
+    bool stream_experts = false;  ///< Stream experts on demand from GGUF shards without allocating a host arena
     /// The low-RAM mode's resident copy: GiB of RAM for the experts the GPU cache does not hold (0 = none; < 0 =
     /// --resident-experts: as much as the free RAM allows)
     double resident_gib = 0;
@@ -2548,6 +2552,7 @@ int main(int argc, char** argv) {
     shared.draft_costs = &o.draft_costs;
     shared.draft_costs_key = &o.draft_costs_key;
     shared.mmap_experts = &o.mmap_experts;
+    shared.stream_experts = &o.stream_experts;
     shared.vram_free_mib = &o.vram_free_mib;
     shared.vram_elastic = &o.vram_elastic;
     shared.vram_segment_mib = &o.vram_segment_mib;
@@ -2778,12 +2783,6 @@ int main(int argc, char** argv) {
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
-            if (a == "--stream-experts") {   // upstream's sycl/ engine's flag, in configs carried over from it
-                std::fprintf(stderr, "unknown argument: %s (an option of upstream's SYCL port; the nearest here is "
-                                     "--mmap-experts, the experts read from the files through the OS page cache)\n",
-                             a.c_str());
-                return 2;
-            }
             std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
             usage();
             return 2;
@@ -2917,8 +2916,16 @@ int main(int argc, char** argv) {
         }
     }
     strata::core::set_coupled_draft(o.coupled_draft);
-    if (o.mmap_experts && !o.shared_expert_arena.empty()) {
-        std::fprintf(stderr, "xestrata generate: --shared-expert-arena cannot use --mmap-experts\n"); return 2;
+    if (!o.stream_experts && !o.mmap_experts && o.resident_gib == 0 && strata::env_auto("STREAM_EXPERTS") == 1)
+        o.stream_experts = true;
+    if ((o.mmap_experts || o.stream_experts) && !o.shared_expert_arena.empty()) {
+        std::fprintf(stderr, "xestrata generate: --shared-expert-arena cannot use --mmap-experts or --stream-experts\n");
+        return 2;
+    }
+    if (o.stream_experts && (o.mmap_experts || o.resident_gib != 0)) {
+        std::fprintf(stderr, "xestrata generate: --stream-experts cannot be combined with --mmap-experts or the resident "
+                             "RAM mode\n");
+        return 2;
     }
     if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty() || !split_devs.empty())) {
         std::fprintf(stderr, "xestrata generate: --resident-cpu-experts needs --mmap-experts and a static --expert-profile\n");
@@ -5403,6 +5410,7 @@ int main(int argc, char** argv) {
     strata::core::FileExpertSource src;
     bool io_pf_by_default = false;   // the file tier's Linux defaults turned io prefetch on (no XESTRATA_IO_PREFETCH given)
     strata::core::ArenaExpertSource arena_src;
+    strata::core::GgufExpertSource gguf_src;
     strata::core::ExpertSource* srcp = nullptr;
     FillBuf fill_tmp;   // blob_to_copy's buffer for a blob the GPU's runtime must not read in place
     bool in_tmp = false;
@@ -5417,7 +5425,7 @@ int main(int argc, char** argv) {
     // before the first start) is, and a start without the room does not share it.
     const bool shared_empty = !o.shared_expert_arena.empty() &&
                               !strata::core::PinnedArena::shared_filled(o.shared_expert_arena);
-    if (!o.mmap_experts && (o.shared_expert_arena.empty() || shared_empty) &&
+    if (!o.mmap_experts && !o.stream_experts && (o.shared_expert_arena.empty() || shared_empty) &&
         !(native_pack && !std::ifstream(o.pack + (strata::kernels::cpu::expert_layout().mixed() ? "/experts.v2.bin" : "/experts.bin"), std::ios::binary) && o.native_preset.empty())) {
         const char* keep = strata::env_get("ARENA_LOW_RAM");
         strata::core::detail::HostMemory hm;
@@ -5468,7 +5476,19 @@ int main(int argc, char** argv) {
             }
         }
     }
-    if (o.mmap_experts) {
+    if (o.stream_experts) {
+        if (!native_pack || o.native_preset.empty()) {
+            std::fprintf(stderr, "xestrata generate: --stream-experts needs a native (IQ) pack and --native SHARD1\n");
+            return 2;
+        }
+        if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, err)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "xestrata generate: experts streamed from the GGUF on demand (--stream-experts): no host "
+                             "arena\n");
+        srcp = &gguf_src;
+    } else if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
         // built with `tools/iq_pack.py --experts-bin` (per-layer blob sizes, upstream de159b5).  The low-RAM mode:
         // the experts come from the file through the OS cache instead of a copy in RAM, for a PC whose GPU holds
@@ -5487,6 +5507,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(_WIN32)
+        if ((o.resident_cpu_experts || o.resident_gib != 0) && !src.unbuffered()) {
+            std::string why;
+            if (src.begin_startup_unbuffered(why))
+                std::fprintf(stderr, "xestrata generate: startup fills read unbuffered (%s)\n", why.c_str());
+        }
+#endif
         std::fprintf(stderr, "xestrata generate: experts via mmap (--mmap-experts: %s, through the OS file cache)\n",
                      src.gguf_mode() ? "the GGUF files in place" : "experts.bin");
         if (const char* v = strata::env_get("FETCH_THREADS")) {
@@ -7575,7 +7602,7 @@ int main(int argc, char** argv) {
         // STRATA_BIG_CHUNK=1 takes the bigger chunks anyway.
         auto big_chunk_fits = [&](int64_t c) {
             static const bool force = [] { const char* v = strata::env_get("BIG_CHUNK"); return v && v[0] == '1'; }();
-            if (force || srcp != &src) return true;
+            if (force || srcp == &arena_src) return true;
             strata::core::detail::HostMemory hm;
             if (!strata::core::detail::host_available_memory(hm) || hm.available == 0) return true;
             const auto& lay = strata::kernels::cpu::expert_layout();
@@ -7654,6 +7681,97 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata batch: XESTRATA_PIPE_ADAPT_EVERY=%d: the pipelined groups run an adaptive-tier round "
                                  "every %d group windows (the pipeline empties for it)%s\n", every, every,
                          o.adapt_every <= 0 || o.adapt_swaps <= 0 ? " - but the adaptive tier is off" : "");
+    }
+    struct MirrorTableGuard {
+        unsigned long long* d = nullptr;
+        ~MirrorTableGuard() {
+            if (d != nullptr) {
+                strata::kernels::resident_plan_set_mirror(nullptr, nullptr);
+                strata::gpu::free(d);
+            }
+        }
+    } mirror_guard;
+    if (srcp == &gguf_src && !host_res.empty()) {
+        std::vector<uint8_t> queued((size_t) (g.n_layers * g.n_expert), 0);
+        std::vector<std::pair<int64_t, int64_t>> miss;
+        auto push_miss = [&](int64_t l, int64_t e) {
+            if (l < 0 || l >= g.n_layers || e < 0 || e >= g.n_expert) return;
+            const size_t idx = (size_t) (l * g.n_expert + e);
+            if (host_res[idx] != strata::core::kNotResident || queued[idx] != 0) return;
+            queued[idx] = 1;
+            miss.emplace_back(l, e);
+        };
+        const auto& prof = stages.empty() ? profile : profile_all;
+        for (const auto& [l, e] : prof) push_miss(l, e);
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e) push_miss(l, e);
+        const size_t n_true_miss = miss.size();
+        if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res && xcache.slots() > 0) {
+            int64_t chunk = o.prefill_chunk;
+            const int64_t slots = plan_lend(chunk);
+            if (slots > 0) {
+                const int64_t first_tail = xcache.slots() - slots;
+                const int64_t l_end = stages.empty() ? g.n_layers : split_at[0];
+                for (int64_t l = 0; l < l_end; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (const int64_t sl = xcache.slot_of(l, e);
+                            sl != strata::core::kNotResident && sl >= first_tail)
+                            miss.emplace_back(l, e);
+            }
+        }
+        uint64_t cap = 0;
+        const char* mv = strata::env_get("MIRROR_MIB");
+        if (mv != nullptr && mv[0] != '\0') {
+            const long long mib = std::strtoll(mv, nullptr, 10);
+            cap = mib > 0 ? (uint64_t) mib << 20 : 0;
+        } else if (!strata::core::device_info(0).integrated) {
+            strata::core::detail::HostMemory hm;
+            const uint64_t headroom = strata::core::detail::ram_headroom(4ull << 30);
+            if (strata::core::detail::host_available_memory(hm)) {
+                const uint64_t cma = strata::platform::cma_free_bytes();
+                const uint64_t avail = std::min(hm.available - std::min(hm.available, cma), hm.cgroup_limit);
+                cap = avail > headroom ? avail - headroom : 0;
+            }
+        }
+        if (!miss.empty() && cap > 0) {
+            const auto tm = Clock::now();
+            std::string merr;
+            const int64_t got = gguf_src.mirror(miss, cap, 8, merr);
+            if (got < 0) {
+                std::fprintf(stderr, "xestrata generate: mirroring experts outside VRAM: %s (stay on SSD)\n",
+                             merr.c_str());
+            } else if (got > 0) {
+                std::fprintf(stderr, "xestrata generate: %lld of %zu experts outside VRAM (+ %zu in prompt-loan slots) "
+                                     "mirrored in pinned host memory (%.2f GiB, %.1f s)\n",
+                             (long long) got, n_true_miss, miss.size() - n_true_miss,
+                             (double) gguf_src.mirrored_bytes() / 1073741824.0,
+                             std::chrono::duration<double>(Clock::now() - tm).count());
+                if (thits.d_res != nullptr) {
+                    std::vector<unsigned long long> tab((size_t) (g.n_layers * g.n_expert), 0ull);
+                    bool any_readable = false;
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        for (int64_t e = 0; e < g.n_expert; ++e) {
+                            const unsigned long long addr = gguf_src.mirror_address(l, e);
+                            if (addr != 0ull && strata::gpu::kernels_read_host(reinterpret_cast<const void*>(addr))) {
+                                tab[(size_t) (l * g.n_expert + e)] = addr;
+                                any_readable = true;
+                            }
+                        }
+                    if (any_readable) {
+                        void* td = nullptr;
+                        if (strata::gpu::alloc_device(&td, tab.size() * sizeof(unsigned long long)) &&
+                            strata::gpu::copy(td, tab.data(), tab.size() * sizeof(unsigned long long))) {
+                            mirror_guard.d = static_cast<unsigned long long*>(td);
+                            strata::kernels::resident_plan_set_mirror(
+                                thits.d_res, mirror_guard.d, nullptr,
+                                static_cast<long long>(g.n_layers) * static_cast<long long>(g.n_expert));
+                        } else if (td != nullptr) {
+                            strata::gpu::free(td);
+                        }
+                    }
+                }
+            }
+        }
     }
     if ((o.resident_cpu_experts || o.resident_gib != 0) && srcp == &src) {
         const uint64_t budget = o.resident_gib < 0 ? strata::core::FileExpertSource::kResidentWhatFits
@@ -7744,13 +7862,21 @@ int main(int argc, char** argv) {
                          (double) src.resident_bytes() / 1073741824.0, (long long) src.resident_count());
             mem_mark("the resident experts");
         }
+#if defined(_WIN32)
+        {
+            std::string ewhy;
+            if (!src.end_startup_unbuffered(ewhy))
+                std::fprintf(stderr, "xestrata generate: startup unbuffered end: %s\n", ewhy.c_str());
+        }
+#endif
     }
     // The experts the GPU does not hold read from the model files (--mmap-experts, no RAM copy): the window rule is
     // min-p unless --spec-window was given.  A round's time there swings with how many of its experts the SSD reads,
     // and the auto rule's measured costs priced the wider windows out: on the RX 9060 XT in a 32 GiB cgroup (IQ3_XXS,
     // the page cache emptied before each run, 2026-10-24) auto took one-token windows in half the rounds at 32K and
     // decoded 16.1-16.2 tok/s, min-p 17.0; at 1K 26.0-26.3 against 26.1.
-    if (!o.spec_window_given && o.spec_window == "auto" && srcp == &src && !src.complement_ready()) {
+    if (!o.spec_window_given && o.spec_window == "auto" &&
+        ((srcp == &src && !src.complement_ready()) || (srcp == &gguf_src && gguf_src.mirrored_bytes() == 0))) {
         o.spec_window = "min-p";
         std::fprintf(stderr, "xestrata generate: the verify window takes the min-p rule (the experts are read from the "
                              "files; --spec-window auto keeps the measured costs)\n");
@@ -8592,7 +8718,7 @@ int main(int argc, char** argv) {
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+                in.mtp = o.mtp;
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 if (lat_tab.latent) {
@@ -8609,10 +8735,8 @@ int main(int argc, char** argv) {
                     if (srcp == nullptr) files.push_back({"pack experts", o.pack + (strata::kernels::cpu::expert_layout().mixed() ?
                                                                             "/experts.v2.bin" : "/experts.bin"), true});
                 }
-                if (!o.mtp.empty()) {
-                    for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
-                    files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
-                }
+                for (auto& m : strata::core::session_mtp_pack_files(o.mtp))
+                    files.push_back(std::move(m));
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
@@ -9081,6 +9205,28 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.plan = ver.plan_sink();
+        // 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, opt-in)
+        strata::core::RamAdapt2State ram_adapt2;
+        ram_adapt2.init_from_env();
+        // Foresight swap space (XESTRATA_FS_SLOTS > 0, opt-in; unset = null and unchanged)
+        std::unique_ptr<strata::core::ForesightSwap> fs_swap;
+        if (o.batch == 0 && !lat_tab.latent) {
+            std::vector<int> fs_devs{0};
+            for (const auto& st : stages) fs_devs.push_back(st->dev);
+            std::vector<int> fs_card((size_t) g.n_layers, 0);
+            for (size_t si = 0; si < stages.size(); ++si)
+                for (int64_t l = stages[si]->lb; l < stages[si]->le; ++l) fs_card[(size_t) l] = (int) si + 1;
+            fs_swap.reset(strata::core::foresight_swap_from_env(g.n_layers, g.n_expert, fs_card, fs_devs));
+            drive.d.fs = fs_swap.get();
+            if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
+            src.set_foresight_swap(fs_swap.get());
+        }
+        struct FsDetach {
+            strata::core::RouterLookahead* la;
+            strata::core::FileExpertSource* src;
+            ~FsDetach() { la->set_foresight(nullptr); src->set_foresight_swap(nullptr); }
+        } fs_detach{&lookahead, &src};
+        (void) fs_detach;
         drive.d.lat_xl = ver.latent_xl_mapped();
         drive.d.lat_xlseq = ver.latent_xlseq();
         drive.d.lat_act0 = ver.latent_act0_mapped();
@@ -9772,8 +9918,10 @@ int main(int argc, char** argv) {
                 strata::gpu::mem_info(&free_b, &total_b);
                 // #11: arena_mib is what the experts take in RAM as they were placed (the server's RAM warning): the whole
                 // arena, or the resident copy of those the GPU does not hold, none when they are read from the files
-                const bool arena = srcp != &src;
-                const uint64_t ram_experts = arena ? strata::kernels::cpu::expert_layout().total : src.resident_bytes();
+                const bool arena = srcp == &arena_src;
+                const uint64_t ram_experts = arena ? strata::kernels::cpu::expert_layout().total
+                                           : srcp == &gguf_src ? gguf_src.mirrored_bytes()
+                                                               : src.resident_bytes();
                 const char* experts_ram = arena ? "arena" : ram_experts > 0 ? "resident" : "none";
                 // Intel's compiler 2.27 to 2.30: the version whose GEP simplification the runtime turned off (the server's
                 // notice), "none" otherwise
@@ -13930,8 +14078,12 @@ int main(int argc, char** argv) {
                 if (ram_adapt_n > 0 && !first_window && !probe_running && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu &&
                     drive.d.remote_count == 0 && o.batch == 0) {
-                    strata::core::ram_adapt_round(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, src,
-                                                  ram_adapt_n);
+                    if (ram_adapt2.on)
+                        strata::core::ram_adapt2_round(ram_adapt2, drive.d.usage.data(), host_res.data(), g.n_layers,
+                                                       g.n_expert, src, ram_adapt_n);
+                    else
+                        strata::core::ram_adapt_round(drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert,
+                                                      src, ram_adapt_n);
                 }
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
@@ -13976,6 +14128,8 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
+                if (fs_swap) fs_swap->completed.fetch_add(1, std::memory_order_release);
+                if (drive.d.lookahead != nullptr) drive.d.lookahead->next_window();
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
                 if (first_window) {
@@ -14047,7 +14201,10 @@ int main(int argc, char** argv) {
                     for (int st = 0; st < n_stages; ++st) stage_ver(st).add_routing(drive.d.usage.data(), g.n_expert, a + 1);
                 if (adapt_auto && !probe_running && produced_n >= kAdaptDecideAt) {
                     adapt_auto = false;
-                    adapt_period = auto_adapt_period(ver, adapt_period, srcp == &src && !src.complement_ready(), "xestrata serve");
+                    adapt_period = auto_adapt_period(
+                        ver, adapt_period,
+                        (srcp == &src && !src.complement_ready()) || (srcp == &gguf_src && gguf_src.mirrored_bytes() == 0),
+                        "xestrata serve");
                 }
                 if (!drive.d.usage.empty() && !ajob && !probe_running &&
                     (adapt_period > 0 ? (p + a + 1) / adapt_period > p / adapt_period : ((rounds + 1) % o.adapt_every) == 0))
@@ -14509,8 +14666,10 @@ int main(int argc, char** argv) {
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
             if (src.ram_adapts() > 0)   // STRATA_RAM_ADAPT, cumulative
                 std::fprintf(stderr, "xestrata serve: resident RAM: %lld experts moved in in place of unused ones, %lld of "
-                                     "them out of a stage buffer (XESTRATA_RAM_ADAPT)\n", (long long) src.ram_adapts(),
-                             (long long) src.ram_staged());
+                                     "them out of a stage buffer (XESTRATA_RAM_ADAPT%s)\n", (long long) src.ram_adapts(),
+                             (long long) src.ram_staged(), ram_adapt2.on ? "2" : "");
+            if (fs_swap)
+                std::fprintf(stderr, "xestrata serve: %s\n", fs_swap->report().c_str());
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
                 std::fprintf(stderr, "xestrata serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
                                      "%.1f ms per round (start to flip, between windows)%s\n",
@@ -15129,6 +15288,28 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        // 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, opt-in)
+        strata::core::RamAdapt2State ram_adapt2;
+        ram_adapt2.init_from_env();
+        // Foresight swap space (XESTRATA_FS_SLOTS > 0, opt-in; unset = null and unchanged)
+        std::unique_ptr<strata::core::ForesightSwap> fs_swap;
+        if (o.batch == 0 && !lat_tab.latent) {
+            std::vector<int> fs_devs{0};
+            for (const auto& st : stages) fs_devs.push_back(st->dev);
+            std::vector<int> fs_card((size_t) g.n_layers, 0);
+            for (size_t si = 0; si < stages.size(); ++si)
+                for (int64_t l = stages[si]->lb; l < stages[si]->le; ++l) fs_card[(size_t) l] = (int) si + 1;
+            fs_swap.reset(strata::core::foresight_swap_from_env(g.n_layers, g.n_expert, fs_card, fs_devs));
+            drive.d.fs = fs_swap.get();
+            if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
+            src.set_foresight_swap(fs_swap.get());
+        }
+        struct FsDetach {
+            strata::core::RouterLookahead* la;
+            strata::core::FileExpertSource* src;
+            ~FsDetach() { la->set_foresight(nullptr); src->set_foresight_swap(nullptr); }
+        } fs_detach{&lookahead, &src};
+        (void) fs_detach;
         drive.d.lat_xl = ver.latent_xl_mapped();
         drive.d.lat_xlseq = ver.latent_xlseq();
         drive.d.lat_act0 = ver.latent_act0_mapped();
@@ -15379,9 +15560,15 @@ int main(int argc, char** argv) {
                 room = (int) std::min<int64_t>(room, (p / adapt_period + 1) * adapt_period - p);
             T = std::min(T, room);
             // A window size whose graph is not captured yet takes VRAM to capture.  Where too little is free (the
-            // expert cache fills the card, the reserve held the smaller windows' graphs) the largest size that fits
-            // runs instead: the B70 at 262K had 22 MiB left when its 6-token window was captured, and the capture
-            // ran it out of memory.
+            // expert cache fills the card, the reserve held the smaller windows' graphs) first evict larger unused
+            // window graphs (#3702); if T still does not fit, run the largest size that does.
+            if (T > 1 && !ver.window_fits(T)) {
+                int freed = 0;
+                std::string eerr;
+                if (ver.evict_windows_for(T, freed, eerr) && freed > 0)
+                    std::fprintf(stderr, "xestrata verify: low VRAM for the %d-token window: freed %d other window "
+                                         "graph(s)\n", T, freed);
+            }
             while (T > 1 && !ver.window_fits(T)) --T;
             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
             int chain_n = 0, cm = 0;
@@ -15437,6 +15624,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                 return 1;
             }
+            if (fs_swap) fs_swap->completed.fetch_add(1, std::memory_order_release);
+            if (drive.d.lookahead != nullptr) drive.d.lookahead->next_window();
+            (void) ram_adapt2;
             if (drive.d.failed) {
                 std::fprintf(stderr, "xestrata generate: the expert pool failed at layer %lld expert %lld: %s\n",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
@@ -15474,7 +15664,10 @@ int main(int argc, char** argv) {
             if (adapt_period > 0) ver.add_routing(drive.d.usage.data(), g.n_expert, a + 1);
             if (adapt_auto && (int64_t) produced.size() >= kAdaptDecideAt) {
                 adapt_auto = false;
-                adapt_period = auto_adapt_period(ver, adapt_period, srcp == &src && !src.complement_ready(), "xestrata generate");
+                adapt_period = auto_adapt_period(
+                    ver, adapt_period,
+                    (srcp == &src && !src.complement_ready()) || (srcp == &gguf_src && gguf_src.mirrored_bytes() == 0),
+                    "xestrata generate");
             }
             if (adapt_period > 0 && (p + a + 1) / adapt_period > p / adapt_period)
                 adapt_thr = std::thread([&] {

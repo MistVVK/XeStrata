@@ -268,6 +268,22 @@ if(STRATA_BUILD_TESTS)
   add_executable(gpu_pause_time_test tests/core/gpu_pause_time_test.cpp)
   target_include_directories(gpu_pause_time_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME gpu_pause_time_test COMMAND gpu_pause_time_test)
+  # 3-tier NVMe streaming primitives (TwoPriorityExpertScheduler, MoeWavePlan, VramCopybackQueue, IdlePreloader,
+  # RouterLookahead v2; upstream 1f6bd2d34b): header-only, no GPU
+  add_executable(ssd_stream_test tests/core/ssd_stream_test.cpp)
+  target_include_directories(ssd_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ssd_stream_test PRIVATE strata_warnings Threads::Threads)
+  add_test(NAME ssd_stream_test COMMAND ssd_stream_test)
+  # #3702 (upstream): which captured window graph to free first under VRAM pressure; header-only, no GPU
+  add_executable(window_evict_test src/core/window_evict_test.cpp)
+  target_include_directories(window_evict_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(window_evict_test PRIVATE strata_warnings)
+  add_test(NAME window_evict_test COMMAND window_evict_test)
+  # upstream 8c2afbc2bf: releasing copied-out mmap ranges drops them from RSS while keeping neighbour pages
+  add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
+  target_include_directories(mapped_pages_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mapped_pages_test PRIVATE strata_warnings)
+  add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
 endif()
 
 add_executable(platform_memory_test src/platform/memory_test.cpp)
@@ -681,6 +697,7 @@ if(STRATA_ENABLE_XE)
   # ---- strata_engine (P2.S5): the composed layer, the session loop, the expert sources and caches, the
   # verify window and the MTP drafter.  Host code over strata_core's GPU operations (strata/core/gpu.hpp).
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
+                                   src/core/gguf_expert_source.cpp src/core/elastic_kv_ssd.cpp
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp src/core/native_head.cpp
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp

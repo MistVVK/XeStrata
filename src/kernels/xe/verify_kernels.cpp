@@ -10,6 +10,7 @@
 // the 2026-09-30-xe-doorbell record: a volatile read followed by a system-scope acquire fence.  gpu_stamp writes
 // device-clock ticks, not the nanoseconds of CUDA's %globaltimer.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/core/runtime.hpp"
 #include "device_caps.hpp"
@@ -921,6 +922,16 @@ bool doorbell_visible(void* stream) {
 }
 
 namespace {
+const int32_t* g_mirror_res = nullptr;
+const unsigned long long* g_mirror_table = nullptr;
+int32_t* g_mirror_usage = nullptr;
+long long g_mirror_entries = 0;
+
+bool in_mirror_table(const int32_t* res_layer) {
+    if (g_mirror_res == nullptr || res_layer < g_mirror_res) return false;
+    return g_mirror_entries <= 0 || res_layer - g_mirror_res < g_mirror_entries;
+}
+
 // One work-item per entry (one work-item alone grouped them in ~70 us a layer, upstream 882764d).  The plan is the host
 // loop's exactly: groups in order of first occurrence, entries in a group in index order.  Entry i: L = its expert's
 // first index; its group = the first occurrences before L; the group starts at the number of entries whose leader is
@@ -929,7 +940,8 @@ namespace {
 template <int WG>
 sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
                                  const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
-                                 int32_t* pl, long long capx, uint32_t* skip, uint32_t ring) {
+                                 int32_t* pl, long long capx, uint32_t* skip, uint32_t ring,
+                                 const unsigned long long* mir, int32_t* usage) {
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> s_ids(sycl::range<1>(WG), h);
         sycl::local_accessor<int32_t, 1> s_excl(sycl::range<1>(WG), h);
@@ -940,7 +952,13 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             if (t < n) {
                 const int32_t ex = ids[t];
                 s_ids[t] = ex;
-                bad = ex < 0 || ex >= n_expert || res[ex] < 0;
+                const int32_t slot = ex >= 0 && ex < n_expert ? res[ex] : -1;
+                const unsigned long long maddr =
+                    slot < 0 && ex >= 0 && ex < n_expert && mir != nullptr ? mir[ex] : 0ull;
+                if (usage != nullptr && ex >= 0 && ex < n_expert)
+                    sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>(usage[ex]).fetch_add(1);
+                bad = ex < 0 || ex >= n_expert || (slot < 0 && maddr == 0ull);
             }
             if (sycl::any_of_group(grp, bad)) {
                 if (t == 0) *skip = 0;
@@ -977,7 +995,9 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
                 tok[gstart + pos] = t / k;
                 if (L == t) {
                     const int32_t slot = res[s_ids[t]];
-                    ptr[g] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+                    ptr[g] = slot >= 0
+                        ? (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob))
+                        : mir[s_ids[t]];
                     start[g] = gstart;
                 }
             }
@@ -996,16 +1016,28 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
 }
 }  // namespace
 
+void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mirror_table, int32_t* usage,
+                              long long entries) {
+    g_mirror_entries = entries;
+    g_mirror_usage = usage;
+    g_mirror_res = d_res;
+    g_mirror_table = mirror_table;
+}
+
 void resident_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert, const uint8_t* cache_base,
                    const unsigned long long* slot_off, long long blob, int32_t* pl, long long capx, uint32_t* skip,
                    uint32_t ring, void* stream) {
     constexpr int kNarrow = 128;   // a narrow window's 8 rows of 10 experts
     if (n > 2 * kNarrow) throw std::invalid_argument("resident_plan: more entries than a work-group");
+    const unsigned long long* mir =
+        g_mirror_table != nullptr && in_mirror_table(res) ? g_mirror_table + (res - g_mirror_res) : nullptr;
+    int32_t* use =
+        g_mirror_usage != nullptr && in_mirror_table(res) ? g_mirror_usage + (res - g_mirror_res) : nullptr;
     auto& q = Q(stream);
     const auto e = n <= kNarrow ? resident_plan_launch<kNarrow>(q, ids, n, k, res, n_expert, cache_base, slot_off, blob,
-                                                                pl, capx, skip, ring)
+                                                                pl, capx, skip, ring, mir, use)
                                 : resident_plan_launch<2 * kNarrow>(q, ids, n, k, res, n_expert, cache_base, slot_off,
-                                                                    blob, pl, capx, skip, ring);
+                                                                    blob, pl, capx, skip, ring, mir, use);
     done(stream, e, "resident_plan");
 }
 

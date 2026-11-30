@@ -20,10 +20,15 @@
 // in every block and in the MTP layer: no experts, so none of the tiers, the CPU pool or the window protocol.
 #include "strata/core/context_fit.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/foresight_swap.hpp"
+#include "strata/core/gguf_expert_source.hpp"
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
+#include "strata/core/mapped_pages.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/window_evict.hpp"
 #include "strata/core/constraint_upload.hpp"
+#include "strata/kernels/resident_plan_mirror.hpp"
 
 #include "strata/core/plain_cpu.hpp"
 
@@ -140,6 +145,10 @@ PlainModel::~PlainModel() {
     }
     next_.clear();   // the later stages read the root's experts and pool
     const OnDevice on(dev_);
+    if (complement_ != nullptr && root_ == this) complement_->set_foresight_swap(nullptr);
+    disp_.fs = nullptr;
+    fs_swap_.reset();
+    if (mirror_table_d_ != nullptr) k::resident_plan_set_mirror(nullptr, nullptr);
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
     if (swap_cs_ != nullptr) strata::gpu::stream_sync(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
@@ -223,8 +232,10 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
     uint64_t rows = 1;
     for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
     w.n_out = (int) rows;
-    const void* src = m.shard(at).tensor_data(*t);
-    uint64_t bytes = tensor_payload_bytes(*t);
+    const void* raw_src = m.shard(at).tensor_data(*t);
+    const uint64_t raw_bytes = tensor_payload_bytes(*t);
+    const void* src = raw_src;
+    uint64_t bytes = raw_bytes;
     std::vector<float> wide;
     if (w.type == kF16 || (widen && w.type != kBF16 && w.type != kF32)) {
         f32 = true;
@@ -259,6 +270,8 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
         err = "plain model: uploading " + name + " failed";
         return false;
     }
+    // Keep token_embd.weight resident when tied with the output head: emb_ reads it from the mapping on CPU.
+    if (name != "token_embd.weight") strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     if (w.type == kQ6K && k::native_q6_k_rows_ok(w.n_in)) {   // the same results, each row's loads aligned
         k::native_q6_k_to_rows(d, w.n_in, w.n_out, cs_);
         w.type = k::kNativeQ6KRows;
@@ -302,7 +315,9 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
         err = "plain model: " + name + " is missing, not F32 or BF16 or not " + std::to_string(elements) + " values";
         return false;
     }
-    const void* src = m.shard(at).tensor_data(*t);
+    const void* raw_src = m.shard(at).tensor_data(*t);
+    const uint64_t raw_bytes = tensor_payload_bytes(*t);
+    const void* src = raw_src;
     std::vector<float> wide;
     if (t->type == kBF16) {
         wide.resize(elements);
@@ -323,6 +338,7 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
         err = "plain model: uploading " + name + " failed";
         return false;
     }
+    strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     out = (const float*) d;
     return true;
 }
@@ -2133,7 +2149,9 @@ bool PlainModel::open_experts(std::string& err) {
     // with 85 GiB and 29 GiB left, 24 GiB of them ran (2026-10-19).  So the room there counts the VRAM as well (every
     // Level Zero GPU's, with a layer split).  The root opens the tier; the later stages read from it.
     if (root_ == this) {
-        in_ram_ = !opt_.mmap_experts && opt_.resident_gib == 0;
+        const bool stream_req = (opt_.stream_experts || strata::env_auto("STREAM_EXPERTS") == 1) &&
+                                !opt_.mmap_experts && opt_.resident_gib == 0;
+        in_ram_ = !opt_.mmap_experts && !stream_req && opt_.resident_gib == 0;
         // a shared arena an engine before this one filled (the server's, across an image job's unload) is in RAM
         // already, and counted as used: its RAM is not asked for again
         if (in_ram_ && !(!opt_.shared_arena.empty() && PinnedArena::shared_filled(opt_.shared_arena))) {
@@ -2173,6 +2191,11 @@ bool PlainModel::open_experts(std::string& err) {
             std::fprintf(stderr, "xestrata plain: experts in RAM, %.2f GiB at %.2f GiB/s\n",
                          (double) lay.total / 1073741824.0, arena->load_gib_per_second());
             src_own_ = std::move(arena);
+        } else if (stream_req) {
+            auto gguf = std::make_unique<GgufExpertSource>();
+            if (!gguf->open(opt_.gguf, L, E, err)) return false;
+            std::fprintf(stderr, "xestrata plain: experts streamed from GGUF on demand (--stream-experts): no host arena\n");
+            src_own_ = std::move(gguf);
         } else {
             auto file = std::make_unique<FileExpertSource>();
             file->set_gguf(opt_.gguf);
@@ -2731,8 +2754,89 @@ void PlainModel::finish_experts() {
         return;
     }
     const int64_t E = spec_.n_expert;
-    if (!in_ram_ && (!opt_.mmap_experts || opt_.resident_gib != 0)) {
-        auto* file = static_cast<FileExpertSource*>(src_);
+    if (auto* gguf = dynamic_cast<GgufExpertSource*>(src_); gguf != nullptr) {
+        std::vector<uint8_t> in_vram((size_t) (n_moe_ * E), 0);
+        std::vector<uint8_t> queued((size_t) (n_moe_ * E), 0);
+        for (PlainModel* st : chain())
+            for (int64_t l : st->moe_local_)
+                for (int64_t e = 0; e < E; ++e)
+                    if (st->res_[(size_t) (l * E + e)] >= 0) in_vram[(size_t) (l * E + e)] = 1;
+        std::vector<std::pair<int64_t, int64_t>> miss;
+        auto push_miss = [&](int64_t l, int64_t e) {
+            if (l < 0 || l >= n_moe_ || e < 0 || e >= E) return;
+            const size_t idx = (size_t) (l * E + e);
+            if (in_vram[idx] != 0 || queued[idx] != 0) return;
+            queued[idx] = 1;
+            miss.emplace_back(l, e);
+        };
+        for (const auto& [l, e] : prior_) push_miss(l, e);
+        for (int64_t e = 0; e < E; ++e)
+            for (int64_t l = 0; l < n_moe_; ++l) push_miss(l, e);
+        const size_t n_true_miss = miss.size();
+        if (lend_from_ >= 0) {
+            for (int64_t l : moe_local_)
+                for (int64_t e = 0; e < E; ++e)
+                    if (const int32_t sl = res_[(size_t) (l * E + e)]; sl >= lend_from_)
+                        miss.emplace_back(l, e);
+        }
+        uint64_t cap = 0;
+        const char* mv = strata::env_get("MIRROR_MIB");
+        if (mv != nullptr && mv[0] != '\0') {
+            const long long mib = std::strtoll(mv, nullptr, 10);
+            cap = mib > 0 ? (uint64_t) mib << 20 : 0;
+        } else if (!integrated_gpu(Runtime::get().device())) {
+            detail::HostMemory hm;
+            uint64_t headroom = 8ull << 30;
+            for (PlainModel* st : chain())
+                if (st->level_zero_) headroom += st->total_b_ / 2;
+            headroom = detail::ram_headroom(headroom);
+            if (detail::host_available_memory(hm)) {
+                const uint64_t cma = strata::platform::cma_free_bytes();
+                const uint64_t avail = std::min(hm.available - std::min(hm.available, cma), hm.cgroup_limit);
+                cap = avail > headroom ? avail - headroom : 0;
+            }
+        }
+        if (!miss.empty() && cap > 0) {
+            std::string merr;
+            const auto tm = std::chrono::steady_clock::now();
+            const int64_t got = gguf->mirror(miss, cap, 8, merr);
+            if (got < 0) {
+                std::fprintf(stderr, "xestrata plain: mirroring experts outside VRAM: %s (read from GGUF)\n",
+                             merr.c_str());
+            } else if (got > 0) {
+                std::fprintf(stderr, "xestrata plain: %lld of %zu experts outside VRAM (+ %zu lent) mirrored in pinned "
+                                     "host memory (%.2f GiB, %.1f s)\n",
+                             (long long) got, n_true_miss, miss.size() - n_true_miss,
+                             (double) gguf->mirrored_bytes() / 1073741824.0,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count());
+                if (res_d_ != nullptr) {
+                    std::vector<unsigned long long> tab((size_t) (n_moe_ * E), 0ull);
+                    bool any_readable = false;
+                    for (int64_t l = 0; l < n_moe_; ++l)
+                        for (int64_t e = 0; e < E; ++e) {
+                            const unsigned long long addr = gguf->mirror_address(l, e);
+                            if (addr != 0ull && strata::gpu::kernels_read_host(reinterpret_cast<const void*>(addr))) {
+                                tab[(size_t) (l * E + e)] = addr;
+                                any_readable = true;
+                            }
+                        }
+                    if (any_readable) {
+                        void* td = nullptr;
+                        if (strata::gpu::alloc_device(&td, tab.size() * sizeof(unsigned long long)) &&
+                            strata::gpu::copy(td, tab.data(), tab.size() * sizeof(unsigned long long))) {
+                            allocs_.push_back(td);
+                            mirror_table_d_ = static_cast<unsigned long long*>(td);
+                            k::resident_plan_set_mirror(res_d_, mirror_table_d_, nullptr,
+                                                        static_cast<long long>(n_moe_) * static_cast<long long>(E));
+                        } else if (td != nullptr) {
+                            strata::gpu::free(td);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (auto* file = dynamic_cast<FileExpertSource*>(src_);
+               file != nullptr && !in_ram_ && (!opt_.mmap_experts || opt_.resident_gib != 0)) {
         std::vector<std::pair<int32_t, int32_t>> held, others;
         std::vector<int32_t> slots;
         uint64_t headroom = 8ull << 30;
@@ -2771,6 +2875,13 @@ void PlainModel::finish_experts() {
         // --resident-budget-gib: at most that much, still within what the RAM allows
         const uint64_t budget = opt_.resident_gib > 0 ? (uint64_t) (opt_.resident_gib * 1073741824.0)
                                                       : FileExpertSource::kResidentWhatFits;
+#if defined(_WIN32)
+        if (!file->unbuffered()) {
+            std::string uwhy;
+            if (file->begin_startup_unbuffered(uwhy))
+                std::fprintf(stderr, "xestrata plain: RAM copy reads unbuffered (%s)\n", uwhy.c_str());
+        }
+#endif
         if (!file->pin_complement(n_slots_, held, slots, why, pin, others, lend_from_, headroom, budget, &order)) {
             std::fprintf(stderr, "xestrata plain: the experts outside the VRAM tier do not fit in RAM (%s): read in "
                                  "place\n", why.c_str());
@@ -2783,6 +2894,13 @@ void PlainModel::finish_experts() {
                          file->complement_pinned() ? ", pinned" : "");
             for (PlainModel* st : chain()) st->complement_ = file;
         }
+#if defined(_WIN32)
+        {
+            std::string ewhy;
+            if (!file->end_startup_unbuffered(ewhy))
+                std::fprintf(stderr, "xestrata plain: startup unbuffered end: %s\n", ewhy.c_str());
+        }
+#endif
     }
     // a later stage's GPU copies from the root's RAM copy as from its own pinned memory once it is registered there.
     // Where it cannot be (one maker's pinned host memory on another's GPU: the B70's on the RTX 4070), each copy is a
@@ -2808,8 +2926,28 @@ void PlainModel::finish_experts() {
     }
     for (PlainModel* st : chain()) {   // the GPU reads its share of the misses from the pinned RAM
         const OnDevice on(st->dev_);
-        if ((st->complement_ != nullptr && st->complement_->complement_pinned()) || (in_ram_ && st != this))
+        const auto* gguf_mirror = dynamic_cast<const GgufExpertSource*>(src_);
+        const bool gguf_can_pcie = gguf_mirror != nullptr && gguf_mirror->mirrored_bytes() > 0 &&
+                                   (st == this || gguf_mirror->registered_on(st->dev_));
+        if ((st->complement_ != nullptr && st->complement_->complement_pinned()) || (in_ram_ && st != this) ||
+            gguf_can_pcie)
             st->pinned_split();
+    }
+    ram_adapt2_.init_from_env();
+    if (!opt_.cpu && n_moe_ > 0 && opt_.batch_slots <= 0) {
+        std::vector<int> fs_devs;
+        std::vector<int> fs_card((size_t) n_moe_, 0);
+        const auto ch = chain();
+        for (size_t ci = 0; ci < ch.size(); ++ci) {
+            fs_devs.push_back(ch[ci]->dev_);
+            for (int64_t l : ch[ci]->moe_local_)
+                if (l >= 0 && l < n_moe_) fs_card[(size_t) l] = (int) ci;
+        }
+        fs_swap_.reset(foresight_swap_from_env(n_moe_, E, fs_card, fs_devs));
+        if (fs_swap_) {
+            for (PlainModel* st : ch) st->disp_.fs = fs_swap_.get();
+            if (complement_ != nullptr) complement_->set_foresight_swap(fs_swap_.get());
+        }
     }
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
@@ -2837,13 +2975,21 @@ std::vector<int> PlainModel::pool_worker_cpus() const {
 }
 
 const char* PlainModel::experts_ram() const {
-    return dense_ ? "none" : in_ram_ ? "arena" : complement_ != nullptr && complement_->resident_count() > 0 ? "resident" : "none";
+    if (dense_) return "none";
+    if (in_ram_) return "arena";
+    if (complement_ != nullptr && complement_->resident_count() > 0) return "resident";
+    if (const auto* gguf = dynamic_cast<const GgufExpertSource*>(src_); gguf != nullptr && gguf->mirrored_bytes() > 0)
+        return "resident";
+    return "none";
 }
 
 uint64_t PlainModel::experts_ram_bytes() const {
     if (dense_) return 0;
     if (in_ram_) return (uint64_t) k::cpu::expert_layout().total;
-    return complement_ != nullptr ? (uint64_t) complement_->resident_bytes() : 0;
+    if (complement_ != nullptr) return (uint64_t) complement_->resident_bytes();
+    if (const auto* gguf = dynamic_cast<const GgufExpertSource*>(src_); gguf != nullptr)
+        return gguf->mirrored_bytes();
+    return 0;
 }
 
 int64_t PlainModel::slots() const {
@@ -3385,17 +3531,24 @@ int64_t PlainModel::offloaded() const {
 int64_t PlainModel::ram_reads() const {
     if (loop_) return loop_ram_reads();
     if (src_ == nullptr) return 0;   // a dense model
-    return in_ram_ ? src_->reads() : static_cast<const FileExpertSource*>(src_)->ram_reads();
+    if (in_ram_) return src_->reads();
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->ram_reads();
+    return 0;
 }
 
 int64_t PlainModel::file_reads() const {
     if (loop_) return loop_file_reads();
-    return in_ram_ || src_ == nullptr ? 0 : static_cast<const FileExpertSource*>(src_)->file_reads();
+    if (in_ram_ || src_ == nullptr) return 0;
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->file_reads();
+    if (const auto* gguf = dynamic_cast<const GgufExpertSource*>(src_)) return gguf->reads();
+    return 0;
 }
 
 uint64_t PlainModel::file_read_bytes() const {
     if (loop_) return loop_file_read_bytes();
-    return in_ram_ || src_ == nullptr ? 0 : static_cast<const FileExpertSource*>(src_)->file_read_bytes();
+    if (in_ram_ || src_ == nullptr) return 0;
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->file_read_bytes();
+    return 0;
 }
 
 k::QsaShapes PlainModel::attn_shapes() const {
@@ -4998,34 +5151,96 @@ bool PlainModel::record(int T, bool mtp, std::string& err) {
                    (mtp ? msegs_ : qsa_short_ ? ssegs_ : segs_)[(size_t) T], err);
 }
 
+bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::string& err) {
+    evicted = false;
+    const int top = std::min<int>(opt_.max_t, strata::kernels::kWindowMaxT);
+    if (keep_t < 1 || top < 1) return true;
+    bool have[strata::kernels::kWindowMaxT + 1] = {};
+    for (int t = 1; t <= top; ++t) {
+        const size_t i = (size_t) t;
+        if (mtp) {
+            have[t] = (i < mexec_.size() && mexec_[i] != nullptr) || (i < msegs_.size() && !msegs_[i].empty()) ||
+                      (i < mrexec_.size() && mrexec_[i] != nullptr);
+        } else {
+            have[t] = (i < exec_.size() && exec_[i] != nullptr) || (i < segs_.size() && !segs_[i].empty()) ||
+                      (i < sexec_.size() && sexec_[i] != nullptr) || (i < ssegs_.size() && !ssegs_[i].empty()) ||
+                      (i < rexec_.size() && rexec_[i] != nullptr);
+        }
+    }
+    const int victim = strata::core::pick_window_victim(have, top, keep_t, 0);
+    if (victim == 0) return true;
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = "plain model: synchronizing before window graph eviction failed";
+        return false;
+    }
+    const size_t v = (size_t) victim;
+    auto drop = [](std::vector<strata::gpu::Graph*>& vec, size_t idx) {
+        if (idx < vec.size() && vec[idx] != nullptr) {
+            strata::gpu::graph_destroy(vec[idx]);
+            vec[idx] = nullptr;
+        }
+    };
+    auto drop_segs = [](std::vector<std::vector<strata::gpu::Graph*>>& vec, size_t idx) {
+        if (idx < vec.size()) {
+            for (auto* g : vec[idx]) strata::gpu::graph_destroy(g);
+            vec[idx].clear();
+        }
+    };
+    if (mtp) {
+        drop(mexec_, v);
+        drop_segs(msegs_, v);
+        drop(mrexec_, v);
+    } else {
+        drop(exec_, v);
+        drop_segs(segs_, v);
+        drop(sexec_, v);
+        drop_segs(ssegs_, v);
+        drop(rexec_, v);
+    }
+    evicted = true;
+    return true;
+}
+
 bool PlainModel::capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs,
                          std::string& err) {
     if (exec != nullptr || !segs.empty()) return true;
-    if (!strata::gpu::begin_capture(cs_)) {
-        err = std::string("plain model: begin capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    bool ok = false;
-    try {
-        ok = mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err) : record_mtp(T, cs_, err))
-                 : record_window(T, cs_, err, &segs);
-    } catch (const std::exception& e) {
-        err = std::string("plain model: recording the window: ") + e.what();
-    }
-    if (!ok) {
-        strata::gpu::abandon_capture(cs_);
-        for (auto* g : segs) strata::gpu::graph_destroy(g);
+    int freed_sizes = 0;
+    for (;;) {
+        if (!strata::gpu::begin_capture(cs_)) {
+            err = std::string("plain model: begin capture: ") + strata::gpu::last_error();
+            return false;
+        }
+        bool ok = false;
+        try {
+            ok = mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err) : record_mtp(T, cs_, err))
+                     : record_window(T, cs_, err, &segs);
+        } catch (const std::exception& e) {
+            err = std::string("plain model: recording the window: ") + e.what();
+        }
+        if (!ok) {
+            strata::gpu::abandon_capture(cs_);
+            for (auto* g : segs) strata::gpu::graph_destroy(g);
+            segs.clear();
+            return false;
+        }
+        strata::gpu::Graph* g = nullptr;
+        if (strata::gpu::end_capture(cs_, &g)) {
+            if (freed_sizes > 0)
+                std::fprintf(stderr, "xestrata plain: no VRAM for the %d-token window graph: freed the graphs of %d "
+                                     "other window sizes (they are captured again when used)\n", T, freed_sizes);
+            if (win_.segmented() && !res_rec_) segs.push_back(g);
+            else exec = g;
+            return true;
+        }
+        for (auto* sg : segs) strata::gpu::graph_destroy(sg);
         segs.clear();
-        return false;
+        const std::string cap_err = std::string("plain model: end capture: ") + strata::gpu::last_error();
+        bool evicted = false;
+        std::string eerr;
+        if (!evict_window_graph(T, mtp, evicted, eerr)) { err = eerr; return false; }
+        if (!evicted) { err = cap_err; return false; }
+        ++freed_sizes;
     }
-    strata::gpu::Graph* g = nullptr;
-    if (!strata::gpu::end_capture(cs_, &g)) {
-        err = std::string("plain model: end capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    if (win_.segmented() && !res_rec_) segs.push_back(g);
-    else exec = g;
-    return true;
 }
 
 // STRATA_PLAIN_EAGER's window: what record() would have put in the graph, onto the stream as it is
@@ -5286,6 +5501,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     pool_ms_ += disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run - pool0;
     win_ms_ += win_ms;
     ++windows_;
+    if (root_->fs_swap_) root_->fs_swap_->completed.fetch_add(1, std::memory_order_release);
     progress_beat();   // the serve watchdog: a window (decode or prompt) is still moving
     progress_tick();   // plain's windows run as one graph launch: the tick counts windows, not their layers
     return defer || after_rows(T, pos, err);
@@ -5644,7 +5860,10 @@ void PlainModel::ram_adapt() {
     if (n <= 0 || complement_ == nullptr || !complement_->complement_ready() || disp_.usage.empty() ||
         !next_.empty() || root_ != this || !pending_.empty() || windows_ < 2)
         return;
-    ram_adapt_round(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
+    if (ram_adapt2_.on)
+        ram_adapt2_round(ram_adapt2_, disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
+    else
+        ram_adapt_round(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
 }
 
 // The decode's PCIe share, measured: whether the GPU reading a share of the missed experts over PCIe beats the CPU

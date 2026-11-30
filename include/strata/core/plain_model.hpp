@@ -172,6 +172,9 @@ struct PlainOptions {
     /// The experts read from the GGUF in place (the page cache, the drive) instead of loaded into pinned RAM: the
     /// low-RAM mode, taken by itself when the RAM available is less than the experts.  It has no PCIe share.
     bool mmap_experts = false;
+    /// --stream-experts (XESTRATA_STREAM_EXPERTS=1): stream experts on demand straight from the GGUF shards without
+    /// allocating a host arena; experts outside the VRAM tier can be mirrored into bounded host USM chunks for PCIe.
+    bool stream_experts = false;
     /// generate.cpp's resident low-RAM mode: the experts read in place, and those no VRAM tier holds copied into RAM
     /// in the profile's order (finish_experts) while they fit `resident_gib` GiB (< 0: --resident-experts, as many as
     /// the RAM allows; 0: none beyond what the RAM's own shortage picks); `resident_pageable` (--resident-cpu-experts):
@@ -853,6 +856,8 @@ private:
     bool record(int T, bool mtp, std::string& err);
     /// The window (record_window, or the MTP layer's) captured into `exec`, or its segments into `segs`
     bool capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs, std::string& err);
+    /// Free the largest other single-request window graph when `capture` runs out of VRAM (#3702).
+    bool evict_window_graph(int keep_t, bool mtp, bool& evicted, std::string& err);
     bool run_window(int T, bool mtp, std::string& err);
     /// The window's inputs (embeddings, steps, positions) for `tokens` at pos .. pos + T - 1 into the mapped staging;
     /// `emb` false: no embeddings (a later stage's window, which reads the rows handed on).
@@ -1381,6 +1386,8 @@ private:
     void* dhead_ = nullptr;
     std::unique_ptr<DraftSubset> subset_;   ///< the token subset dhead_, dvocab_ and n_dvocab_ come from
     std::unique_ptr<DraftHeadInt2> int2_;   ///< the drafts' head at 2 bits (null: as it is)
+    std::unique_ptr<ForesightSwap> fs_swap_; ///< opt-in XESTRATA_FS_SLOTS VRAM swap slots (root owns)
+    RamAdapt2State ram_adapt2_;              ///< opt-in XESTRATA_RAM_ADAPT2 async staged RAM promotions
     /// --kv-ram: a window's gathered latent rows [max_t][g_gather_stride_][L] and a prompt chunk's layer of cells
     uint16_t *g_lat_gather_ = nullptr, *g_lat_stage_ = nullptr;
     int64_t g_gather_stride_ = 0;
@@ -1453,6 +1460,7 @@ private:
     std::vector<strata::gpu::Graph*> rexec_, mrexec_;            ///< per T: the two with every routed expert in VRAM
     bool res_rec_ = false;                                       ///< recording rexec_ / mrexec_
     int32_t* res_d_ = nullptr;                                   ///< res_ on the device (null: no resident graphs)
+    unsigned long long* mirror_table_d_ = nullptr;               ///< device mirror table for resident_plan_set_mirror
     std::vector<int32_t> res_shadow_;                            ///< res_ as res_d_ holds it
     int32_t *h_rroute_ = nullptr, *m_rroute_ = nullptr;          ///< mapped: a resident window's ids, max_t x k a ring
     std::vector<int64_t> res_rings_;                             ///< the MoE layers of the resident window to count
