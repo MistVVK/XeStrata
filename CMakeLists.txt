@@ -1867,7 +1867,8 @@ endif()
 # Plan v0.3 P6: speculation components that need no GPU.
 add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
                              src/spec/drafter_policy.cpp src/spec/draft_probe.cpp src/spec/static_drafter.cpp
-            src/spec/draft_source.cpp src/spec/guess_gate.cpp)
+            src/spec/draft_source.cpp src/spec/guess_gate.cpp
+            src/spec/copy_edit.cpp src/spec/wide_copy.cpp src/spec/spec_tree.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)

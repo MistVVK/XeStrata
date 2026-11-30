@@ -55,11 +55,14 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/spec/copy_edit.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_probe.hpp"
 #include "strata/spec/drafter_policy.hpp"
+#include "strata/spec/spec_tree.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/static_drafter.hpp"
+#include "strata/spec/wide_copy.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/platform/downgrade.hpp"
 #include "strata/platform/env.hpp"
@@ -781,7 +784,7 @@ struct PlainDrafters {
 static int plain_serve(strata::core::PlainModel& model, const strata::core::PlainOptions& opt, const std::string& arch,
                        const std::vector<int32_t>& eos, const std::string& profile_save, double save_min,
                        ConversationCache& cache, ConversationFolder& folder, const ControlVectors& cvecs,
-                       PlainDrafters& dr) {
+                       PlainDrafters& dr, const strata::spec::WideCalibResult& wide_calib) {
     // the reader thread outlives this function (it is detached and ends with the process), so what it shares is
     // owned by both (strata/core/stdin_lines.hpp, the three engines' one reader)
     strata::core::StdinLines in;
@@ -1089,7 +1092,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         else std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), serr.c_str());
     };
     auto folder_expired_at = Clock::now();
-    std::vector<int32_t> out((size_t) opt.max_t);
+    std::vector<int32_t> out((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
     std::string err;
     // the start's measurement of the drafters (below, before READY)
     std::deque<std::string> probe_lines;
@@ -2372,10 +2375,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // is the seed's whatever the drafts (as Qwen3.8-Flash-Next's)
         // --suffix-draft / --lookup-chain: drafts from earlier repeats of the conversation's text (spec_step's `ext`)
         const bool lookup = opt.suffix_draft > 0 || opt.lookup_chain > 0;
+        const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                                  strata::spec::CopyEditDrafter::edit_copy_enabled();
         static strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : opt.lookup_chain_min, 64,
                                                (size_t) ctx + 4096);
-        std::vector<int32_t> ext((size_t) opt.max_t + 1);
-        const bool spec = ((model.drafts() > 0 && !req_off) || lookup || req_df2) && !constrained;
+        static strata::spec::CopyEditDrafter copy_edit;
+        static strata::spec::OmegaTreeBuilder omega;
+        strata::spec::WideCopyController wide_ctrl(wide_calib, std::min(opt.max_t, model.window_drafts() + 1));
+        std::vector<int32_t> ext((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
+        const bool spec = ((model.drafts() > 0 && !req_off) || lookup || req_df2 ||
+                           (copy_edit_on && !req_off && model.window_drafts() > 0)) && !constrained;
         // DFlash2's drafts for the next window (bdraft2 can draft right after prompt taps fill its ring)
         constexpr int kD2 = strata::core::Dflash2Drafter::kMaxDrafts;
         int32_t d2[kD2] = {};
@@ -2392,7 +2401,15 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             sfx.append(ids.data(), ids.size());
             sfx.append(next);
         }
-        if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2)) ok = false;
+        if (spec && copy_edit_on) {
+            copy_edit.reset(ids.data(), ids.size(), (int) std::min<int64_t>(max_new + 64, ctx));
+            copy_edit.append(next);
+        }
+        if (spec && strata::spec::OmegaTreeBuilder::enabled()) {
+            omega.reset(ids.data(), ids.size());
+            omega.observe_committed(next);
+        }
+        if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
         if (ok && spec && req_df2 && !req_prefill && dr.is_bdraft && dr.loaded && max_new > 1 &&
             (int64_t) live.size() + 1 < opt.max_cells && std::find(eos.begin(), eos.end(), next) == eos.end()) {
             d2_started = Clock::now();
@@ -2438,23 +2455,61 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 checkpoint_at((int64_t) live.size(), false, false, true, true);
                 reply_ck = (int64_t) live.size();
             }
-            if (spec && req_df2) {   // DFlash2: its window (its own rule over its selector's probabilities), then its next
+            if (spec && req_df2) {   // DFlash2 / Bdraft2: its window (+ EditCopy / omega tree), then its next
                 int n_emit = 0;
-                int n_ext = d2_have ? strata::spec::df2_window(d2p, std::min(d2_width, dr.window), d2_conf) - 1 : 0;
+                const int df2_cap = std::min(d2_width, dr.window);
+                int n_ext = d2_have ? strata::spec::df2_window(d2p, df2_cap, d2_conf) - 1 : 0;
                 const int32_t* candidate = d2;
                 bool static_window = false;
-                if (req_static && d2_have) {
+                strata::spec::CopyEditDrafter::Proposal ce;
+                bool used_ce = false;
+                if (copy_edit_on && df2_cap > 1) {
+                    ce = copy_edit.propose(df2_cap - 1, df2_cap - 1);
+                    if (ce.is_edit && !ce.tokens.empty()) {
+                        candidate = ce.tokens.data();
+                        n_ext = std::min((int) ce.tokens.size(), df2_cap - 1);
+                        used_ce = true;
+                        static_window = true;
+                    }
+                }
+                if (!used_ce && req_static && d2_have) {
                     const int32_t prev = live.empty() ? -1 : live.back();
-                    const int count = static_drafter.propose(prev, next, std::min(d2_width, dr.window) - 1, ext.data());
+                    const int count = static_drafter.propose(prev, next, df2_cap - 1, ext.data());
                     if (count > 0) { candidate = ext.data(); n_ext = count; static_window = true; }
                 }
                 const int64_t p0 = model.pending_pos();
                 const int32_t pending = next;
-                if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate, n_ext, 0,
-                                     true)) {
+                const int room_rows = (int) std::min<int64_t>(max_new - produced,
+                                                              opt.max_cells - (int64_t) live.size());
+                bool ran_tree = false;
+                if (sp.greedy && !script.active() && strata::spec::OmegaTreeBuilder::enabled() &&
+                    model.tree_verify_supported() && room_rows > 1) {
+                    const int32_t* alt = (!used_ce && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
+                    const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), df2_cap - 1) : 0;
+                    strata::spec::SpecTree tree;
+                    omega.build(tree, next, candidate, n_ext, used_ce ? nullptr : d2p, alt, n_alt,
+                                df2_cap, room_rows - 1);
+                    if (tree.has_branches()) {
+                        strata::spec::SpecTree::WalkResult walk;
+                        if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err, true)) {
+                            ok = false;
+                            break;
+                        }
+                        omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                        ran_tree = true;
+                    }
+                }
+                if (!ran_tree &&
+                    !model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate,
+                                     n_ext, used_ce ? ce.match_len : 0, true)) {
                     ok = false;
                     break;
                 }
+                if (copy_edit_on) {
+                    copy_edit.append(out.data(), (size_t) n_emit);
+                    if (used_ce) copy_edit.observe(std::max(0, n_emit - 1), n_ext, ce);
+                }
+                if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(out.data(), (size_t) n_emit);
                 if (req_block == 2 && d2_have && !static_window && produced + n_emit < max_new &&
                     std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) == eos.end()) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - d2_started).count();
@@ -2491,24 +2546,109 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 continue;
             }
             if (spec) {
-                int n_emit = 0, n_ext = 0;
+                const auto round_t0 = Clock::now();
+                int n_emit = 0, n_ext = 0, match_len = 0;
+                const int wd = model.window_drafts();
+                const int room_rows = (int) std::min<int64_t>(max_new - produced,
+                                                              opt.max_cells - (int64_t) live.size());
+                strata::spec::CopyEditDrafter::Proposal ce;
+                if (copy_edit_on && wd > 0 && room_rows > 1) {
+                    ce = copy_edit.propose(wd, strata::spec::kWideCopyMaxTokens - 1);
+                }
                 if (lookup) {
-                    const int wd = model.window_drafts();
-                    if (opt.suffix_draft > 0) n_ext = sfx.propose(wd, ext.data());
+                    if (opt.suffix_draft > 0) {
+                        n_ext = sfx.propose(wd, ext.data());
+                        match_len = sfx.last_match();
+                    }
                     if (n_ext == 0 && opt.lookup_chain > 0) {   // after the MTP's drafts, what followed them before
                         const std::vector<int32_t>& d = model.pending_drafts();
                         const int nd = std::min((int) d.size(), wd);
                         std::copy(d.begin(), d.begin() + nd, ext.begin());
                         const int k = sfx.propose_after(d.data(), nd, std::min(opt.lookup_chain, wd - nd), ext.data() + nd);
-                        if (k > 0) n_ext = nd + k;
+                        if (k > 0) {
+                            n_ext = nd + k;
+                            match_len = sfx.last_match();
+                        }
                     }
                 }
-                if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr,
-                                     n_ext > 0 ? ext.data() : nullptr, n_ext, sfx.last_match())) {
-                    ok = false;
-                    break;
+                bool used_ce = false;
+                if (!ce.tokens.empty() && (ce.is_edit || ce.match_len > match_len || n_ext == 0)) {
+                    used_ce = true;
+                    match_len = ce.match_len;
                 }
+                int wide_W = 0;
+                if (used_ce && !script.active() && room_rows > opt.max_t) {
+                    wide_W = ce.is_edit
+                        ? wide_ctrl.choose_edit_width((int) ce.tokens.size(), ce.first_edit, copy_edit.edit_hit_rate(),
+                                                      copy_edit.edit_last_hit(), room_rows)
+                        : wide_ctrl.choose_copy_width((int) ce.tokens.size(), room_rows);
+                }
+                bool ran_wide = false;
+                bool ran_tree = false;
+                int drafted_rows = 0;
+                if (wide_W > opt.max_t) {
+                    const int n_wide = std::min((int) ce.tokens.size(), wide_W - 1);
+                    if (!model.spec_step_wide(ce.tokens.data(), n_wide, eos, max_new - produced, out.data(), n_emit,
+                                              err, model.drafts() == 0)) {
+                        ok = false;
+                        break;
+                    }
+                    ran_wide = true;
+                    drafted_rows = n_wide;
+                } else {
+                    const int32_t* ext_ptr = nullptr;
+                    int ext_cnt = 0;
+                    if (used_ce) {
+                        ext_cnt = std::min((int) ce.tokens.size(), wd);
+                        ext_ptr = ce.tokens.data();
+                    } else if (n_ext > 0) {
+                        ext_cnt = n_ext;
+                        ext_ptr = ext.data();
+                    }
+                    if (sp.greedy && !script.active() && strata::spec::OmegaTreeBuilder::enabled() &&
+                        model.tree_verify_supported() && room_rows > 1) {
+                        const std::vector<int32_t>& mtp_d = model.pending_drafts();
+                        const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
+                        const int n_prim = !mtp_d.empty() ? std::min((int) mtp_d.size(), wd) : ext_cnt;
+                        const int32_t* alt = (!mtp_d.empty() && ext_cnt > 0) ? ext_ptr : nullptr;
+                        const int n_alt = alt != nullptr ? ext_cnt : 0;
+                        strata::spec::SpecTree tree;
+                        omega.build(tree, next, prim, n_prim, nullptr, alt, n_alt,
+                                    std::min(opt.max_t, wd + 1), room_rows - 1);
+                        if (tree.has_branches()) {
+                            strata::spec::SpecTree::WalkResult walk;
+                            if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err,
+                                                      model.drafts() == 0)) {
+                                ok = false;
+                                break;
+                            }
+                            omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                            ran_tree = true;
+                            drafted_rows = tree.n_nodes - 1;
+                        }
+                    }
+                    if (!ran_tree) {
+                        if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr,
+                                             ext_ptr, ext_cnt, match_len, model.drafts() == 0 && ext_cnt > 0)) {
+                            ok = false;
+                            break;
+                        }
+                        drafted_rows = ext_cnt;
+                    }
+                }
+                const double pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
                 if (lookup) sfx.append(out.data(), (size_t) n_emit);
+                if (copy_edit_on) {
+                    copy_edit.append(out.data(), (size_t) n_emit);
+                    if (used_ce) {
+                        copy_edit.observe(std::max(0, n_emit - 1), drafted_rows, ce);
+                        wide_ctrl.observe(ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1),
+                                          std::max(0, n_emit - 1), drafted_rows, ce.is_edit, pass_ms);
+                    } else {
+                        wide_ctrl.note_non_copy();
+                    }
+                }
+                if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(out.data(), (size_t) n_emit);
                 script.commit(out.data(), n_emit);
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
@@ -3527,10 +3667,19 @@ int plain_main(int argc, char** argv) {
     }
     if (serve && !opt.draft_costs.empty())
         opt.draft_costs_key = strata::spec::draft_costs_key(argc, argv, strata::core::devices_key_text(), opt.draft_costs_key);
+    strata::spec::WideCalibResult wide_calib;
+    if (strata::spec::wide_copy_enabled() && opt.max_t >= 4 && !selfcheck &&
+        (serve || opt.suffix_draft > 0 || opt.lookup_chain > 0 || model.drafts() > 0 || dr.loaded ||
+         strata::spec::CopyEditDrafter::copy_index_enabled())) {
+        std::string cerr;
+        wide_calib = model.calibrate_wide_copy(cerr);
+        if (!cerr.empty())
+            std::fprintf(stderr, "xestrata (%s): wide-copy calibration skipped: %s\n", arch.c_str(), cerr.c_str());
+    }
     if (serve) {
         std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf) : eos;
         if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
-        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr);
+        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib);
     }
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump_file(nullptr, &std::fclose);
@@ -3544,7 +3693,7 @@ int plain_main(int argc, char** argv) {
     std::FILE* const dump = dump_file.get();
     const int T = opt.max_t;
     const int64_t V = model.vocab();
-    std::vector<int32_t> out((size_t) T);
+    std::vector<int32_t> out((size_t) std::max(T, strata::spec::kWideCopyMaxTokens) + 2);
     std::vector<float> logits((size_t) T * (size_t) V);
     std::vector<int32_t> produced;
     auto emit = [&](int row) -> bool {
@@ -3659,23 +3808,108 @@ int plain_main(int argc, char** argv) {
     }
     const Clock::time_point t2 = Clock::now();
     // with drafts: a window checks them and emits the accepted ones and the token after them
-    const bool spec = model.drafts() > 0 && sp.greedy;
+    const bool copy_edit_on = dump == nullptr && follow.empty() && model.window_drafts() > 0 &&
+                              (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                               strata::spec::CopyEditDrafter::edit_copy_enabled());
+    const bool omega_on = dump == nullptr && follow.empty() && strata::spec::OmegaTreeBuilder::enabled() &&
+                          model.tree_verify_supported();
+    const bool spec = sp.greedy && (model.drafts() > 0 || (copy_edit_on && opt.max_t >= 2) || omega_on);
+    strata::spec::CopyEditDrafter copy_edit;
+    strata::spec::WideCopyController wide_ctrl(wide_calib, std::min(opt.max_t, model.window_drafts() + 1));
+    strata::spec::OmegaTreeBuilder omega;
+    if (spec && copy_edit_on) {
+        copy_edit.reset(prompt.data(), prompt.size(), (int) n_new + 64);
+        copy_edit.append(produced.back());
+    }
+    if (spec && omega_on) {
+        omega.reset(prompt.data(), prompt.size());
+        omega.observe_committed(produced.back());
+    }
     if (spec && (int64_t) produced.size() < n_new && !at_eos(produced.back()) &&
-        !model.spec_start(produced.back(), pos, err)) {
+        !model.spec_start(produced.back(), pos, err, model.drafts() == 0)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;
     }
     const std::vector<int32_t> stop = stop_eos ? eos : std::vector<int32_t>();
     while ((int64_t) produced.size() < n_new && !at_eos(produced.back())) {
         if (spec) {
+            const auto round_t0 = Clock::now();
             int n_emit = 0;
             const size_t at = produced.size();   // the continuation's tokens after the pending one
             const bool forced = !follow.empty() && at + (size_t) model.drafts() + 1 <= follow.size();
-            if (!model.spec_step(stop, n_new - (int64_t) produced.size(), out.data(), n_emit, lg, err,
-                                 forced ? follow.data() + at : nullptr)) {
-                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
-                return 1;
+            const int64_t rem = n_new - (int64_t) produced.size();
+            const int room_rows = (int) std::min<int64_t>(rem, opt.max_cells - pos);
+            const int wd = model.window_drafts();
+            strata::spec::CopyEditDrafter::Proposal ce;
+            if (copy_edit_on && !forced && wd > 0 && room_rows > 1) {
+                ce = copy_edit.propose(wd, strata::spec::kWideCopyMaxTokens - 1);
             }
+            const bool used_ce = !ce.tokens.empty();
+            int wide_W = 0;
+            if (used_ce && room_rows > opt.max_t) {
+                wide_W = ce.is_edit
+                    ? wide_ctrl.choose_edit_width((int) ce.tokens.size(), ce.first_edit, copy_edit.edit_hit_rate(),
+                                                  copy_edit.edit_last_hit(), room_rows)
+                    : wide_ctrl.choose_copy_width((int) ce.tokens.size(), room_rows);
+            }
+            bool ran_wide = false;
+            bool ran_tree = false;
+            int drafted_rows = 0;
+            if (wide_W > opt.max_t) {
+                const int n_wide = std::min((int) ce.tokens.size(), wide_W - 1);
+                if (!model.spec_step_wide(ce.tokens.data(), n_wide, stop, rem, out.data(), n_emit, err,
+                                          model.drafts() == 0)) {
+                    std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                    return 1;
+                }
+                ran_wide = true;
+                drafted_rows = n_wide;
+            } else {
+                const int ext_cnt = used_ce ? std::min((int) ce.tokens.size(), wd) : 0;
+                const int32_t* ext_ptr = ext_cnt > 0 ? ce.tokens.data() : nullptr;
+                if (omega_on && !forced && room_rows > 1) {
+                    const std::vector<int32_t>& mtp_d = model.pending_drafts();
+                    const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
+                    const int n_prim = !mtp_d.empty() ? std::min((int) mtp_d.size(), wd) : ext_cnt;
+                    const int32_t* alt = (!mtp_d.empty() && ext_cnt > 0) ? ext_ptr : nullptr;
+                    const int n_alt = alt != nullptr ? ext_cnt : 0;
+                    strata::spec::SpecTree tree;
+                    omega.build(tree, produced.back(), prim, n_prim, nullptr, alt, n_alt,
+                                std::min(opt.max_t, wd + 1), room_rows - 1);
+                    if (tree.has_branches()) {
+                        strata::spec::SpecTree::WalkResult walk;
+                        if (!model.spec_step_tree(tree, stop, rem, out.data(), n_emit, walk, err,
+                                                  model.drafts() == 0)) {
+                            std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                            return 1;
+                        }
+                        omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                        ran_tree = true;
+                        drafted_rows = tree.n_nodes - 1;
+                    }
+                }
+                if (!ran_tree) {
+                    if (!model.spec_step(stop, rem, out.data(), n_emit, lg, err,
+                                         forced ? follow.data() + at : nullptr, ext_ptr, ext_cnt, ce.match_len,
+                                         model.drafts() == 0 && ext_cnt > 0)) {
+                        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                        return 1;
+                    }
+                    drafted_rows = ext_cnt;
+                }
+            }
+            const double pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
+            if (copy_edit_on) {
+                copy_edit.append(out.data(), (size_t) n_emit);
+                if (used_ce) {
+                    copy_edit.observe(std::max(0, n_emit - 1), drafted_rows, ce);
+                    wide_ctrl.observe(ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1),
+                                      std::max(0, n_emit - 1), drafted_rows, ce.is_edit, pass_ms);
+                } else {
+                    wide_ctrl.note_non_copy();
+                }
+            }
+            if (omega_on) omega.observe_committed(out.data(), (size_t) n_emit);
             for (int j = 0; j < n_emit; ++j)
                 if (!emit(j)) return 1;
             pos += n_emit;

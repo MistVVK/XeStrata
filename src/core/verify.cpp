@@ -452,6 +452,12 @@ Verifier::~Verifier() {
     if (slot_params_d_) strata::gpu::free(slot_params_d_);
     if (allowed_device_) strata::gpu::free(allowed_device_);
     if (rp_lambda_d_) strata::gpu::free(rp_lambda_d_);
+    if (tree_mask_dev_) strata::gpu::free(tree_mask_dev_);
+    if (tree_save_R_) strata::gpu::free(tree_save_R_);
+    for (float* p : tree_gdn_tmp_)
+        if (p != nullptr) strata::gpu::free(p);
+    for (float* p : tree_conv_tmp_)
+        if (p != nullptr) strata::gpu::free(p);
     if (cs_ && cs_ != ext_stream_) strata::gpu::stream_destroy(cs_);   // set_stream: the stage's stream, shared
     kv_split_.free_all();
     if (ev_done_) strata::gpu::event_destroy(ev_done_);
@@ -1051,7 +1057,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 }
                 native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
-                if (batch_rec_) {   // each slot's rows from its own conv history (--batch-mtp: a slot's rows are contiguous)
+                if (tree_cur_ != nullptr) {
+                    // Tree GDN conv runs in the topological parent loop below once gate/beta/z are ready.
+                } else if (batch_rec_) {   // each slot's rows from its own conv history (--batch-mtp: a slot's rows are contiguous)
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1083,7 +1091,28 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (batch_rec_) {   // each slot's recurrence over its own rows, from its own state
+                if (tree_cur_ != nullptr) {
+                    const strata::spec::SpecTree& tr = *tree_cur_;
+                    const size_t state_b = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * 4;
+                    const size_t conv_b = ((size_t) gdn_floats - state_b / 4) * 4;
+                    const size_t q8_row = (size_t) (ZV / 32) * 36;
+                    for (int i = 0; i < te; ++i) {
+                        const float* src_s = i == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i]];
+                        const float* src_c = i == 0 ? conv : tree_conv_tmp_[(size_t) tr.parent[i]];
+                        if (!strata::gpu::copy_async(tree_gdn_tmp_[(size_t) i], src_s, state_b, cs) ||
+                            !strata::gpu::copy_async(tree_conv_tmp_[(size_t) i], src_c, conv_b, cs)) {
+                            err = std::string("verify: tree GDN parent copy: ") + strata::gpu::last_error();
+                            return false;
+                        }
+                        gdn_conv_l2_multi(tree_conv_tmp_[(size_t) i], qkv + (size_t) i * C, (const float*) wc->data,
+                                          hb + (size_t) i * C, (int) C, (int) (2 * HK), EPS, 1, cs, 0, true);
+                        gdn_step_norm_multi(tree_gdn_tmp_[(size_t) i], hb + (size_t) i * C, (int) C,
+                                            gate + (size_t) i * HV, beta + (size_t) i * HV, z_ + (size_t) i * ZV,
+                                            (const float*) wnm->data, EPS, y_ + (size_t) i * ZV, (int) HK, (int) HV,
+                                            1, one_, cs, 0,
+                                            qfuse ? (void*) (reinterpret_cast<uint8_t*>(xq_) + (size_t) i * q8_row) : nullptr);
+                    }
+                } else if (batch_rec_) {   // each slot's recurrence over its own rows, from its own state
                     GdnGroups gg;
                     for (int t = tb; t < te; ++t) {
                         if (t == tb || brow_[t] != brow_[t - 1]) {
@@ -1381,7 +1410,11 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + (size_t) tb * kStepCount, n, cap_, cs);
                 stamp(l, 12, grp);
-                const QsaAttnPools pools = qsa_attn_pools(st);
+                QsaAttnPools pools = qsa_attn_pools(st);
+                if (tree_cur_ != nullptr && tree_mask_dev_ != nullptr) {
+                    pools.tree_mask = tree_mask_dev_;
+                    pools.tree_pos0 = tree_pos0_;
+                }
                 if (qbr && !join(0)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
                 if (eager_kv && st.kv_mode == 2 && st.host.present() && qsa_kv_vram() > 0) {
                     if (!kv_split_.attend_sparse(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
@@ -2263,6 +2296,156 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     ++windows;
     progress_at("decode");
     progress_beat();
+    return true;
+}
+
+bool Verifier::tree_verify_supported() const {
+    return g_ != nullptr && ss_ != nullptr && next_ == nullptr && lb_ == 0 && le_ == g_->n_layers &&
+           res_graph_ && all_resident() && max_t_ >= 2 && !rt_dump_ && !rt_replay_;
+}
+
+bool Verifier::ensure_tree_bufs(std::string& err) {
+    if (tree_mask_dev_ == nullptr) {
+        if (!strata::gpu::alloc_device(&tree_mask_dev_, (size_t) strata::kernels::kWindowMaxT * sizeof(uint32_t))) {
+            err = std::string("verify: tree mask allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (tree_save_R_ == nullptr && g_ != nullptr) {
+        const size_t rb = (size_t) max_t_ * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+        if (!strata::gpu::alloc_device(&tree_save_R_, rb)) {
+            err = std::string("verify: tree R scratch allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (tree_gdn_tmp_.empty() && g_ != nullptr) {
+        const ModelGeometry& g = *g_;
+        const size_t state_b = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * 4;
+        const size_t conv_b = (size_t) (g.ssm_d_conv - 1) * (size_t) g.ssm_conv_channels * 4;
+        tree_gdn_tmp_.assign((size_t) strata::kernels::kWindowMaxT, nullptr);
+        tree_conv_tmp_.assign((size_t) strata::kernels::kWindowMaxT, nullptr);
+        for (int i = 0; i < strata::kernels::kWindowMaxT; ++i) {
+            if (!strata::gpu::alloc_device(&tree_gdn_tmp_[(size_t) i], state_b) ||
+                !strata::gpu::alloc_device(&tree_conv_tmp_[(size_t) i], conv_b)) {
+                err = std::string("verify: tree GDN scratch allocation failed: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                        std::string& err) {
+    using namespace strata::kernels;
+    if (!tree.has_branches() || !tree_verify_supported() || !sampling_.greedy || hist_d_ != nullptr ||
+        sampling_.logit_bias != nullptr || sampling_.allowed != nullptr) {
+        return run(tree.trunk_len, tree.token, pos0, pool, user, out, err);
+    }
+    const OnDevice on_device(device_);
+    last_batch_ = false;
+    const int M = tree.n_nodes;
+    if (M < 1 || M > max_t_) { err = "verify: tree window size out of range"; return false; }
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    if (pos0 + M > ss.qsa_states[ss.qsa_primary()].max_cells) {
+        err = "verify: the tree window runs past the context";
+        return false;
+    }
+    if (!ensure_tree_bufs(err) || !capture_commit(err)) return false;
+    const QsaShapes s = shapes_of(g);
+    for (int t = 0; t < M; ++t) {
+        h_tok_[t] = tree.token[t];
+        qsa_step_fill(h_step_ + (size_t) t * kStepCount, pos0 + t, s);
+        const int32_t rope_p = (int32_t) (pos0 + tree.depth[t]);
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_p;
+        int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
+        int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_p;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_p;
+    }
+    if (ss.ple.ready() && ple_stage()) {
+        uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
+        for (int t = 0; t < M; ++t) {
+            int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+            const int par = tree.parent[t];
+            if (par >= 0) {
+                const int gpar = tree.parent[par];
+                prev[0] = gpar >= 0 ? tree.token[gpar] : ss.ple_prev[1];
+                prev[1] = tree.token[par];
+            }
+            ngram_rows(&tree.token[t], prev, 1, ss.ple.consts, ple_rows + (size_t) t * PLE_N_HEADS);
+        }
+        if (!ss.ple.table->gather_batch(ple_rows, (size_t) M, h_ple_, err)) return false;
+    }
+    if (!strata::gpu::copy_async(tree_mask_dev_, tree.ancestor_mask, (size_t) M * sizeof(uint32_t), cs_)) {
+        err = std::string("verify: uploading tree ancestor masks: ") + strata::gpu::last_error();
+        return false;
+    }
+    last_t_ = M;
+    last_pos0_ = pos0;
+    for (int t = 0; t < M; ++t) last_tokens_[t] = tree.token[t];
+    tree_cur_ = &tree;
+    tree_pos0_ = (int32_t) pos0;
+    const bool prev_res_rec = recording_res_;
+    recording_res_ = true;
+    struct TreeGuard {
+        Verifier& v;
+        bool prev_res;
+        ~TreeGuard() { v.tree_cur_ = nullptr; v.recording_res_ = prev_res; }
+    } guard{*this, prev_res_rec};
+    if (!record_window(M, cs_, err)) return false;
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("verify: tree window sync: ") + strata::gpu::last_error();
+        return false;
+    }
+    for (int t = 0; t < M; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    note_nonfinite(M, nullptr);
+    ++windows;
+    progress_at("decode");
+    progress_beat();
+    return true;
+}
+
+bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                           PoolMultiFn pool, void* user, std::string& err) {
+    if (!walk.off_trunk) return commit(walk.n_rows, err);
+    // Find first off-trunk position d_split; commit the contiguous trunk prefix, then replay the accepted off-trunk
+    // branch tokens sequentially so QSA indexer blocks/tails, PLE history, KV cells, and GDN state stay bit-exact.
+    int d_split = walk.n_rows;
+    for (int d = 0; d < walk.n_rows; ++d) {
+        if (walk.accepted_rows[d] != d) {
+            d_split = d;
+            break;
+        }
+    }
+    const int64_t pos0 = last_pos0_;
+    const size_t row_bytes = (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+    if (d_split > 0 && tree_save_R_ != nullptr) {
+        if (!strata::gpu::copy_async(tree_save_R_, R_, (size_t) d_split * row_bytes, cs_)) {
+            err = std::string("verify: saving trunk R rows: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (d_split > 0 && !commit(d_split, err)) return false;
+    const int n_br = walk.n_rows - d_split;
+    if (n_br <= 0) return true;
+    int32_t br_toks[strata::kernels::kWindowMaxT] = {};
+    int32_t br_out[strata::kernels::kWindowMaxT] = {};
+    for (int i = 0; i < n_br; ++i) br_toks[i] = tree.token[walk.accepted_rows[d_split + i]];
+    if (!run(n_br, br_toks, pos0 + d_split, pool, user, br_out, err)) return false;
+    if (!commit(n_br, err)) return false;
+    if (d_split > 0 && tree_save_R_ != nullptr) {
+        // Restore contiguous accepted final_R_all() rows [0..walk.n_rows-1] for MTP catch-up.
+        if (!wait_commit(err)) return false;
+        if (!strata::gpu::copy_async(tree_save_R_ + (size_t) d_split * (size_t) (g_->hc * g_->n_embd), R_,
+                                     (size_t) n_br * row_bytes, cs_) ||
+            !strata::gpu::copy_async(R_, tree_save_R_, (size_t) walk.n_rows * row_bytes, cs_) ||
+            !strata::gpu::stream_sync(cs_)) {
+            err = std::string("verify: restoring accepted tree R rows: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
     return true;
 }
 

@@ -53,7 +53,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
                 }
             }
         }
-        const float dx = h2f(u16(blk)) * Fmt32<TY>::K;
+        const float dx = block_d<TY>(blk) * Fmt32<TY>::K;
         for (int t = 0; t < NT; ++t)
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
     }
@@ -502,7 +502,11 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
         case 5: gu_rows<TY, 5>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 6: gu_rows<TY, 6>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 7: gu_rows<TY, 7>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 8: gu_rows<TY, 8>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            gu_rows_nt<TY>(k, blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
+        }
     }
 }
 
@@ -657,7 +661,11 @@ void canon_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const int8
         case 5: canon_rows<TY, 5>(w, row_bytes, n, xq, xd, out, r0, r1); break;
         case 6: canon_rows<TY, 6>(w, row_bytes, n, xq, xd, out, r0, r1); break;
         case 7: canon_rows<TY, 7>(w, row_bytes, n, xq, xd, out, r0, r1); break;
-        default: canon_rows<TY, 8>(w, row_bytes, n, xq, xd, out, r0, r1); break;
+        case 8: canon_rows<TY, 8>(w, row_bytes, n, xq, xd, out, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            canon_rows_nt<TY>(k, w, row_bytes, n, xq + t0, xd + t0, out + t0, r0, r1);
+        }
     }
 }
 
@@ -703,6 +711,7 @@ void gu_type(int type, int nt, const uint8_t* blob, size_t gu_row, size_t up_off
         case 21: gu_rows_nt<G ? 121 : 21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<G ? 122 : 22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 23: gu_rows_nt<23>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 29: gu_rows_nt<29>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 12: gu_rows_nt<12>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 13: gu_rows_nt<13>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 14: gu_rows_nt<14>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -723,6 +732,7 @@ void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const
         case 21: dot_rows_nt<G ? 121 : 21>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<G ? 122 : 22>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 23: dot_rows_nt<23>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 29: dot_rows_nt<29>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 12: dot_rows_nt<12>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 13: dot_rows_nt<13>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 14: dot_rows_nt<14>(nt, w, row_bytes, n, act, out, r0, r1); break;

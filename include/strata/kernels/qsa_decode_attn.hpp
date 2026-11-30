@@ -46,6 +46,10 @@ struct QsaAttnPools {
     int32_t resident = 0;
     bool sparse_host = false;   ///< selected cells outside the ring read the authoritative host copy as dense does
     bool vram_only = false;     ///< split GPU+CPU decode: skip cells outside the VRAM ring (the CPU computes them)
+    /// Speculative tree verify (omega mode): when non-null, cell c >= tree_pos0 is visible to query z iff bit
+    /// (c - tree_pos0) of tree_mask[z] is set; non-ancestor sibling cells are masked out (-FLT_MAX score, 0 weight).
+    const uint32_t* tree_mask = nullptr;
+    int32_t tree_pos0 = 0;
 };
 
 /// A batch window's queries, each with its own slot's pools (upstream 7a9245b6c): query z reads rows.p[z].
