@@ -569,10 +569,12 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
     constexpr int QB = (G <= 6) ? 8 : (G <= 8) ? 4 : 2;
     constexpr int QH = QB * G;
     constexpr int QHP = (QH + 3) / 4 * 4;
+    constexpr int KTILE = (HD == 256) ? 8 : 16;   // 8 KiB SLM K-tile: cuts Q global loads 8-16x
     const size_t n_q_blocks = (n_q + (size_t) QB - 1) / (size_t) QB;
     return queue.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> stab(sycl::range<1>(KV_MODE == 4 ? 256 : 1), hd);
         sycl::local_accessor<sycl::float4, 1> spt(sycl::range<1>((size_t) CHUNK * (QHP / 4)), hd);
+        sycl::local_accessor<float, 1> sk(sycl::range<1>((size_t) KTILE * HD), hd);
         sycl::local_accessor<long long, 1> srow(sycl::range<1>(CHUNK), hd);
         sycl::local_accessor<int, 1> sring(sycl::range<1>(KV_MODE == 4 ? CHUNK : 1), hd);
         sycl::local_accessor<int, 1> shost(sycl::range<1>(CHUNK), hd);
@@ -651,40 +653,62 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                         shost[t] = host;
                     }
                     sycl::group_barrier(grp);
-                    // Phase 1: load K[c] once per cell and score all q_here queries x G heads via reduce4
-                    for (int i = 0; i < (n_here + WARPS - 1) / WARPS; ++i) {
-                        const int c = warp + WARPS * i;
-                        if (c >= n_here) continue;
-                        const long long rc = srow[c];
-                        const int cell = c0 + c;
-                        if (rc < 0) {
-                            for (int qh = lane; qh < n_qh; qh += WARP) sp_f[(size_t) c * QHP + qh] = -FLT_MAX;
-                            continue;
-                        }
-                        float kn[N];
-                        loadn<HD, KV_MODE>(shost[c] ? hp : pools, false, rc, lane * N, kn, tab, ring_of(c));
-                        for (int qb = 0; qb < q_here; ++qb) {
-                            if (cell >= snall[qb]) {
-                                if (lane < G) sp_f[(size_t) c * QHP + qb * G + lane] = -FLT_MAX;
-                                continue;
+                    // Phase 1: cooperatively stage KTILE K cells in lane-coalesced SLM sk (0 bank conflicts), then
+                    // score all n_qh query-heads in parallel (loading each query vector once per KTILE cells via float4).
+                    for (int c_base = 0; c_base < n_here; c_base += KTILE) {
+                        const int k_here = sycl::min(KTILE, n_here - c_base);
+                        for (int k = warp; k < k_here; k += WARPS) {
+                            const int c = c_base + k;
+                            const long long rc = srow[c];
+                            if (rc >= 0) {
+                                float kn[N];
+                                loadn<HD, KV_MODE>(shost[c] ? hp : pools, false, rc, lane * N, kn, tab, ring_of(c));
+#pragma unroll
+                                for (int e = 0; e < N; ++e) sk[((size_t) k * N + (size_t) e) * WARP + (size_t) lane] = kn[e];
                             }
-                            const float* qz = q_all + (z0 + (size_t) qb) * q_stride + (size_t) (kvh * G) * HD + lane * N;
+                        }
+                        sycl::group_barrier(grp);
+                        for (int qh = warp; qh < n_qh; qh += WARPS) {
+                            const int qb = qh / G;
+                            const int h = qh - qb * G;
+                            const int q_lim = snall[qb];
+                            const float* qz = q_all + (z0 + (size_t) qb) * q_stride + (size_t) (kvh * G + h) * HD + lane * N;
+                            float qv[N];
+#pragma unroll
+                            for (int e4 = 0; e4 < N / 4; ++e4) {
+                                const sycl::float4 v4 = reinterpret_cast<const sycl::float4*>(qz)[e4];
+                                qv[4 * e4] = v4.x();
+                                qv[4 * e4 + 1] = v4.y();
+                                qv[4 * e4 + 2] = v4.z();
+                                qv[4 * e4 + 3] = v4.w();
+                            }
 #pragma clang loop unroll(disable)
-                            for (int h0 = 0; h0 < G; h0 += 4) {
+                            for (int k0 = 0; k0 < k_here; k0 += 4) {
                                 float part[4];
 #pragma unroll
-                                for (int dh = 0; dh < 4; ++dh) {
-                                    const int h = h0 + dh;
-                                    part[dh] = h < G ? dotn<N>(kn, qz + (size_t) h * HD) : 0.0f;
+                                for (int dk = 0; dk < 4; ++dk) {
+                                    const int k = k0 + dk;
+                                    const int c = c_base + k;
+                                    if (k < k_here && srow[c] >= 0 && (c0 + c) < q_lim) {
+                                        float s = sk[((size_t) k * N) * WARP + (size_t) lane] * qv[0];
+#pragma unroll
+                                        for (int e = 1; e < N; ++e)
+                                            s = s + sk[((size_t) k * N + (size_t) e) * WARP + (size_t) lane] * qv[e];
+                                        part[dk] = s;
+                                    } else {
+                                        part[dk] = 0.0f;
+                                    }
                                 }
                                 const float sc = reduce4(sg, part, lane);
-                                const int h_out = h0 + head_of_lane4(lane);
-                                if ((lane & 7) == 0 && h_out < G)
-                                    sp_f[(size_t) c * QHP + qb * G + h_out] = sc * scale;
+                                const int k_out = k0 + head_of_lane4(lane);
+                                if ((lane & 7) == 0 && k_out < k_here) {
+                                    const int c = c_base + k_out;
+                                    sp_f[(size_t) c * QHP + qh] = (srow[c] >= 0 && (c0 + c) < q_lim) ? sc * scale : -FLT_MAX;
+                                }
                             }
                         }
+                        sycl::group_barrier(grp);
                     }
-                    sycl::group_barrier(grp);
                     // Phase 2: online softmax per (qb, h) in place inside cell-major spt, zeroing padded slots
                     for (int qh = warp; qh < QHP; qh += WARPS) {
                         constexpr int PER = CHUNK / WARP;
