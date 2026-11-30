@@ -7504,9 +7504,12 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
     if (this == root_ && adapt_auto_ && adapt_rows_ >= kAdaptDecideAt) {   // the whole chain's windows
         adapt_auto_ = false;
         double pool = 0, win = 0;
+        int64_t cpu_misses = 0, pcie_misses = 0;
         for (PlainModel* st : chain()) {
             pool += st->pool_ms_;
             win += st->win_ms_;
+            cpu_misses += st->disp_.multi_misses;
+            pcie_misses += st->disp_.pcie_experts;
         }
         // the experts the GPU does not hold are read from the files, some or all (no RAM copy, or one that does not
         // hold them all): a swap's blob is a file read too, and the period stays.  llm-jp-4.1 Q4_K_M at 20 GB of RAM
@@ -7522,7 +7525,7 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
         // each, 2026-10-26) every 4 tokens decoded 31.7 / 31.9 / 40.7 tok/s against 42.5 / 42.7 / 42.5 at 16 (the
         // engine before these rounds: 43.3 / 43.2 / 42.9); the counts the prompt seeded decay away 4 times as fast
         // a token, and scaling the decay to the period gave 36.3-37.9
-        const double share = win > 0.0 ? pool / win : 0.0;
+        const double share = adapt_miss_share(win > 0.0 ? pool / win : 0.0, cpu_misses, pcie_misses);
         if (spec_.arch == ModelArch::Qwen3Moe)
             std::fprintf(stderr, "xestrata plain: adaptive tier every %lld tokens: the CPU pool took %.0f%% of the verify "
                                  "windows, and this model keeps the period (--adapt-every sets it)\n",

@@ -18,6 +18,8 @@
 #include "tq_states.hpp"
 
 #include <immintrin.h>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 
@@ -136,13 +138,40 @@ void tq_rows_avx2(int ty, const uint8_t* w, size_t row_bytes, int n, const TqAct
 
 
 namespace {
-// `code` has its first two bytes appended, so a wrapped 15-bit window never reads past the block.
-inline uint32_t bih3_state_padded(const uint8_t* code, int k, int step) {
-    if (k == 8) return (((uint32_t) code[(step + 31) & 31] << 8) | code[step]) & 0x7fffu;
-    const int bit = (31 - step) * k, i = bit / 8;
-    const uint32_t window = (uint32_t) code[i] | ((uint32_t) code[i + 1] << 8) | ((uint32_t) code[i + 2] << 16);
-    return (window >> (bit % 8)) & 0x7fffu;
+// Precomputed AVX2 vpshufb + vpsrlvd extraction plans for bih3 K = 2..14.
+// Each 8-state group spans at most 15 bytes in `padded` (at K=14: (7*14+7)/8 + 2 = 15 <= 16), so every
+// group loads via one 128-bit load broadcast to 256 bits, one vpshufb, and one vpsrlvd with zero scalar loop.
+struct Bih3Plan {
+    alignas(32) uint8_t shuf[4][32];
+    alignas(32) uint32_t shift[4][8];
+    int base[4];
+};
+
+constexpr Bih3Plan make_bih3_plan(int k) {
+    Bih3Plan p{};
+    for (int g = 0; g < 4; ++g) {
+        const int bmin = ((31 - (8 * g + 7)) * k) / 8;
+        p.base[g] = bmin;
+        for (int j = 0; j < 8; ++j) {
+            const int bit = (31 - (8 * g + j)) * k;
+            const int off = bit / 8 - bmin;
+            p.shuf[g][4 * j + 0] = (uint8_t) off;
+            p.shuf[g][4 * j + 1] = (uint8_t) (off + 1);
+            p.shuf[g][4 * j + 2] = (uint8_t) (off + 2);
+            p.shuf[g][4 * j + 3] = 0x80u;
+            p.shift[g][j] = (uint32_t) (bit % 8);
+        }
+    }
+    return p;
 }
+
+constexpr std::array<Bih3Plan, 13> make_bih3_plans() {
+    std::array<Bih3Plan, 13> a{};
+    for (int i = 0; i < 13; ++i) a[(size_t) i] = make_bih3_plan(i + 2);
+    return a;
+}
+
+alignas(64) constexpr std::array<Bih3Plan, 13> kBih3Plans = make_bih3_plans();
 
 namespace bih3_avx2 {
 #define BIH3_MODE 0
@@ -177,6 +206,25 @@ void bih3_rows_x86(Bih3Isa isa, int type, const uint8_t* w, size_t row_bytes, in
         case Bih3Isa::avxvnni: bih3_avxvnni::rows(type, w, row_bytes, n, a, nt, out, r0, r1, scales); return;
 #endif
         case Bih3Isa::avx2: bih3_avx2::rows(type, w, row_bytes, n, a, nt, out, r0, r1, scales); return;
+        default: std::abort();
+    }
+}
+
+void bih3_gu_rows_x86(Bih3Isa isa, int type, const uint8_t* blob, size_t row_bytes, size_t up_off, int n,
+                       const TqAct* const* a, int nt, float* const* ff, int r0, int r1,
+                       const TqR1q2Scales& gate, const TqR1q2Scales& up) {
+    switch (isa) {
+        case Bih3Isa::avx512vnni:
+            bih3_avx512vnni::gu_rows(type, blob, row_bytes, up_off, n, a, nt, ff, r0, r1, gate, up);
+            return;
+#if STRATA_AVXVNNI
+        case Bih3Isa::avxvnni:
+            bih3_avxvnni::gu_rows(type, blob, row_bytes, up_off, n, a, nt, ff, r0, r1, gate, up);
+            return;
+#endif
+        case Bih3Isa::avx2:
+            bih3_avx2::gu_rows(type, blob, row_bytes, up_off, n, a, nt, ff, r0, r1, gate, up);
+            return;
         default: std::abort();
     }
 }

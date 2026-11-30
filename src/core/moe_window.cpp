@@ -294,7 +294,7 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
     real.base = (uint8_t*) arena_;
     carve(real);
     if (dyn_scratch_) {
-        if (!ensure_batch_scratch(1, err)) return false;
+        if (!ensure_batch_scratch(std::min(shape.max_t, 4), err)) return false;
     }
     if (lay.mixed()) {
         std::vector<uint8_t> types((size_t) lay.n_layers * (size_t) lay.n_expert * 2);

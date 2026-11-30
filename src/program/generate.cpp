@@ -921,13 +921,30 @@ void usage() {
 }
 
 /// The buffer `blob_to_copy` copies a blob into: host USM (page-locked), ordinary memory where that cannot be had.
+/// Also owns a lazily-allocated 8-slot pinned ring so bulk refills of unpinned/transient experts overlap CPU copies
+/// with asynchronous PCIe DMA instead of blocking after every blob.
 struct FillBuf {
+    static constexpr int kRingSlots = 8;
     uint8_t* p = nullptr;
     std::vector<uint8_t> pageable;
+    uint8_t* ring_base = nullptr;
+    size_t ring_stride = 0;
+    int ring_count = 0;
+    int ring_dev = -1;
+    strata::gpu::Event* ring_ev[kRingSlots]{};
+    bool ring_armed[kRingSlots]{};
     FillBuf() = default;
     FillBuf(const FillBuf&) = delete;
     FillBuf& operator=(const FillBuf&) = delete;
-    ~FillBuf() { if (pageable.empty()) strata::gpu::free(p); }
+    ~FillBuf() {
+        if (ring_dev >= 0) {
+            const strata::core::OnDevice on(ring_dev);
+            for (int i = 0; i < kRingSlots; ++i)
+                if (ring_ev[i] != nullptr) strata::gpu::event_destroy(ring_ev[i]);
+            if (ring_base != nullptr) strata::gpu::free(ring_base);
+        }
+        if (pageable.empty()) strata::gpu::free(p);
+    }
     uint8_t* get() {
         if (p == nullptr) {
             const size_t n = (size_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -935,7 +952,116 @@ struct FillBuf {
         }
         return p;
     }
+    int init_ring() {
+        const int cur = strata::core::current_device();
+        if (ring_count > 0) return cur == ring_dev ? ring_count : 1;
+        const size_t n = (size_t) strata::kernels::cpu::expert_layout().max_blob;
+        if (n == 0) return 0;
+        const size_t stride = (n + 255) & ~(size_t) 255;
+        if (strata::gpu::alloc_host(&ring_base, stride * (size_t) kRingSlots)) {
+            ring_stride = stride;
+            bool ev_ok = true;
+            for (int i = 0; i < kRingSlots; ++i) {
+                if (!strata::gpu::event_create(&ring_ev[i])) { ev_ok = false; break; }
+            }
+            if (ev_ok) {
+                ring_dev = cur;
+                ring_count = kRingSlots;
+                return ring_count;
+            }
+            for (int i = 0; i < kRingSlots; ++i) {
+                if (ring_ev[i] != nullptr) { strata::gpu::event_destroy(ring_ev[i]); ring_ev[i] = nullptr; }
+            }
+            strata::gpu::free(ring_base);
+            ring_base = nullptr;
+        }
+        ring_dev = cur;
+        ring_count = 1;
+        return ring_count;
+    }
+    uint8_t* ring_slot(int idx) {
+        if (ring_base != nullptr && idx >= 0 && idx < ring_count)
+            return ring_base + (size_t) idx * ring_stride;
+        return get();
+    }
+    void reset_ring_armed() {
+        for (bool& a : ring_armed) a = false;
+    }
 };
+
+/// Pipelined bulk cache refill: directly copyable (pinned / host USM) blobs go through `fill_slots_queued_batch`;
+/// unpinned or transient blobs stage through `fill_tmp`'s pinned ring with per-slot GPU events so CPU copy and PCIe
+/// DMA overlap without passing pageable memory to the GPU runtime.
+struct StagedFillItem {
+    int64_t layer = 0;
+    int64_t expert = 0;
+    int32_t slot = -1;
+};
+
+bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<StagedFillItem>& items,
+                       strata::core::ExpertSource* srcp, FillBuf& fill_tmp, std::string& err,
+                       uint64_t* bytes_out = nullptr) {
+    if (items.empty()) return true;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    std::vector<strata::core::ExpertCache::BatchFill> direct;
+    direct.reserve(items.size());
+    int ring_n = 0;
+    int ring_idx = 0;
+    fill_tmp.reset_ring_armed();
+    auto flush_direct = [&]() -> bool {
+        if (direct.empty()) return true;
+        if (!cache.fill_slots_queued_batch(direct, err)) return false;
+        direct.clear();
+        return true;
+    };
+    for (const StagedFillItem& it : items) {
+        const int64_t nb = (int64_t) lay.blob_bytes(it.layer, it.expert);
+        const bool tr = srcp->transient(it.layer, it.expert);
+        const uint8_t* b = tr ? nullptr : srcp->blob(it.layer, it.expert);
+        if (!tr && b == nullptr) {
+            err = "null host blob";
+            return false;
+        }
+        if (!tr && (srcp->pinned(it.layer, it.expert) || strata::gpu::is_host_usm(b))) {
+            direct.push_back({it.slot, b, nb});
+        } else {
+            if (!flush_direct()) return false;
+            if (ring_n == 0) ring_n = fill_tmp.init_ring();
+            if (ring_n <= 1) {
+                uint8_t* dst = fill_tmp.get();
+                if (tr) {
+                    if (!srcp->copy_blob(it.layer, it.expert, dst)) { err = "copy_blob failed"; return false; }
+                } else {
+                    std::memcpy(dst, b, (size_t) nb);
+                }
+                if (!cache.fill_slot_blocking(it.slot, dst, err, nb)) return false;
+            } else {
+                if (fill_tmp.ring_armed[ring_idx] && !strata::gpu::event_sync(fill_tmp.ring_ev[ring_idx])) {
+                    err = std::string("FillBuf ring event sync failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+                uint8_t* dst = fill_tmp.ring_slot(ring_idx);
+                if (tr) {
+                    if (!srcp->copy_blob(it.layer, it.expert, dst)) { err = "copy_blob failed"; return false; }
+                } else {
+                    std::memcpy(dst, b, (size_t) nb);
+                }
+                if (!cache.fill_slot_queued(it.slot, dst, err, nb)) return false;
+                if (!strata::gpu::event_record(fill_tmp.ring_ev[ring_idx], nullptr)) {
+                    err = std::string("FillBuf ring event record failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+                fill_tmp.ring_armed[ring_idx] = true;
+                ring_idx = (ring_idx + 1) % ring_n;
+            }
+        }
+        if (bytes_out != nullptr) *bytes_out += (uint64_t) nb;
+    }
+    if (!flush_direct()) return false;
+    if (!cache.sync_queued(err)) return false;
+    fill_tmp.reset_ring_armed();
+    return true;
+}
 
 /// A blob for a copy to the device.  The source's own pointer where the GPU's runtime can keep reading it: page-locked
 /// RAM the source reports (`pinned`), or host USM.  Any other blob - the model file's mapping, a RAM copy the PC could
@@ -955,6 +1081,43 @@ const uint8_t* blob_to_copy(strata::core::ExpertSource* src, int64_t layer, int6
     if (tr) return src->copy_blob(layer, expert, t) ? t : nullptr;
     std::memcpy(t, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert));
     return t;
+}
+
+/// Stage an adaptive swap blob to `dst` on `stream`: pinned/host-USM blobs copy asynchronously directly; unpinned or
+/// transient blobs stage through `tmp`'s pinned ring on `stream` with per-slot events instead of blocking the default
+/// stream on every swap.  Falls back to synchronous `gpu::copy` if the pinned ring cannot be used on this device.
+bool copy_swap_to_device(strata::core::ExpertSource* src, int64_t layer, int64_t expert, void* dst, size_t sn,
+                         strata::gpu::Stream stream, FillBuf& tmp, int& ring_idx, bool& used_sync) {
+    used_sync = false;
+    const bool tr = src->transient(layer, expert);
+    const uint8_t* b = tr ? nullptr : src->blob(layer, expert);
+    if (!tr && b == nullptr) return false;
+    if (!tr && (src->pinned(layer, expert) || strata::gpu::is_host_usm(b)))
+        return strata::gpu::copy_async(dst, b, sn, stream);
+    const int rn = tmp.init_ring();
+    if (rn > 1 && tmp.ring_base != nullptr && sn <= tmp.ring_stride) {
+        const int idx = ring_idx % rn;
+        if (tmp.ring_armed[idx] && !strata::gpu::event_sync(tmp.ring_ev[idx])) return false;
+        uint8_t* slot = tmp.ring_slot(idx);
+        if (tr) {
+            if (!src->copy_blob(layer, expert, slot)) return false;
+        } else {
+            std::memcpy(slot, b, sn);
+        }
+        if (!strata::gpu::copy_async(dst, slot, sn, stream)) return false;
+        if (!strata::gpu::event_record(tmp.ring_ev[idx], stream)) return false;
+        tmp.ring_armed[idx] = true;
+        ring_idx = (idx + 1) % rn;
+        return true;
+    }
+    used_sync = true;
+    uint8_t* t = tmp.get();
+    if (tr) {
+        if (!src->copy_blob(layer, expert, t)) return false;
+    } else {
+        std::memcpy(t, b, sn);
+    }
+    return strata::gpu::copy(dst, t, sn);
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -1259,6 +1422,10 @@ bool adapt_cuts_windows() {
         if (p == strata::core::Pick::On) return true;
         for (const auto& pair : strata::core::latent_shared_table())
             if (pair.on()) return false;
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        if (lay.mixed()) return false;
+        for (const auto& f : lay.fmt)
+            if (f.gu_type >= 182 && f.gu_type <= 194) return false;
         return !strata::core::adapt_layers_round_alike();
     }();
     return v;
@@ -2095,9 +2262,11 @@ int64_t adapt_round_cap(int64_t adapt_swaps, int64_t adapt_every, int64_t mib_pe
     return strata::core::adapt_swap_budget(adapt_swaps, mib_per_token, std::max<int64_t>(adapt_every, 1));
 }
 
-int64_t auto_adapt_period(const strata::core::Verifier& v, int64_t period, bool from_files, const char* who) {
+int64_t auto_adapt_period(const strata::core::Verifier& v, const strata::core::ExpertDispatch& d, int64_t period,
+                          bool from_files, const char* who) {
     const double all = v.ms_wait + v.ms_pool + v.ms_host + v.ms_commit;
-    return strata::core::auto_adapt_period(all > 0.0 ? v.ms_pool / all : 0.0, period, from_files, who);
+    const double share = strata::core::adapt_miss_share(all > 0.0 ? v.ms_pool / all : 0.0, d.multi_misses, d.pcie_experts);
+    return strata::core::auto_adapt_period(share, period, from_files, who);
 }
 
 // After a prompt, the adaptive tier's counts start from the prompt's routing (core/expert_tier's seed_usage, which
@@ -9657,40 +9826,46 @@ int main(int argc, char** argv) {
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         int64_t adapt_swaps_n = 0, adapt_sync_n = 0;   // STRATA_DECODE_TIMING: swaps issued, of them synchronous
+        int adapt_ring_idx = 0;
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             using Swap = strata::core::TierSwap;
-            std::vector<Swap> swaps = strata::core::choose_swaps(
-                drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain, [](int64_t) { return 0; },
-                [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); });
-            if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
-                (int64_t) swaps.size() > cap)
-                swaps.resize((size_t) cap);
-            bool main_live = false;
             auto swap_home = [&](int32_t layer) {   // the cache that owns the layer, on its card's stream
                 const int stn = multi_gpu ? stage_of(layer) : 0;
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 return SwapHome{gs ? &gs->cache : &xcache, gs ? gs->adapt_stream : adapt_stream, gs ? gs->dev : -1};
             };
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            std::vector<Swap> swaps = strata::core::choose_swaps_sized(
+                drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain, [](int64_t) { return 0; },
+                [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); }, lay.mixed(),
+                [&](int64_t l, int32_t in_e, int32_t out_e) {
+                    const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                    return sl >= 0 && lay.blob_bytes(l, in_e) <= swap_home((int32_t) l).cache->slot_capacity(sl);
+                },
+                [&](int64_t l, int32_t out_e) -> uint64_t {
+                    const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                    return sl >= 0 ? swap_home((int32_t) l).cache->slot_capacity(sl) : 0;
+                });
+            if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
+                (int64_t) swaps.size() > cap)
+                swaps.resize((size_t) cap);
+            bool main_live = false;
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, swap_home)) return false;
             for (const Swap& s : swaps) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
-                // a blob copied into fill_tmp (blob_to_copy: not page-locked, or the GGUF read in place): that swap is
-                // synchronous
-                bool tb = false;
-                const uint8_t* b = blob_to_copy(srcp, s.layer, s.in, fill_tmp, tb);
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
                 uint8_t* sdst = gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot);
                 const size_t sn = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in);
+                bool tb = false;
                 ++adapt_swaps_n;
-                if (tb) ++adapt_sync_n;
-                if (slot < 0 || b == nullptr ||
-                    !(tb ? strata::gpu::copy(sdst, b, sn)
-                         : strata::gpu::copy_async(sdst, b, sn, gs ? gs->adapt_stream : adapt_stream)))
+                if (slot < 0 || !copy_swap_to_device(srcp, s.layer, s.in, sdst, sn, gs ? gs->adapt_stream : adapt_stream,
+                                                     fill_tmp, adapt_ring_idx, tb))
                     return false;
+                if (tb) ++adapt_sync_n;
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
@@ -9831,22 +10006,36 @@ int main(int argc, char** argv) {
         };
         auto a_pick = [&]() {   // step 1's choice (host work)
             using C = strata::core::TierSwap;
-            const std::vector<C> all =
-                strata::core::choose_swaps(a_usage.data(), a_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain);
+            const auto& layout = strata::kernels::cpu::expert_layout();
+            auto cache_of = [&](int64_t l) {
+                const int home = multi_gpu ? stage_of(l) : 0;
+                return ahomes[(size_t) home].cache;
+            };
+            const std::vector<C> all = strata::core::choose_swaps_sized(
+                a_usage.data(), a_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain, [](int64_t) { return 0; },
+                [](int64_t, int32_t) { return false; }, layout.mixed(),
+                [&](int64_t l, int32_t in_e, int32_t out_e) {
+                    const int32_t sl = a_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                    return sl >= 0 && layout.blob_bytes(l, in_e) <= cache_of(l)->slot_capacity(sl);
+                },
+                [&](int64_t l, int32_t out_e) -> uint64_t {
+                    const int32_t sl = a_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                    return sl >= 0 ? cache_of(l)->slot_capacity(sl) : 0;
+                });
             aswaps.clear();
             for (const C& c : all) {
                 if ((int64_t) aswaps.size() >= a_cap) break;
                 const int32_t slot = a_res[(size_t) c.layer * g.n_expert + c.out];
                 if (slot < 0) continue;
-                const auto& layout = strata::kernels::cpu::expert_layout();
                 const int home = multi_gpu ? stage_of(c.layer) : 0;
                 const auto* cache = ahomes[(size_t) home].cache;
                 if (layout.blob_bytes(c.layer, c.in) > cache->slot_capacity(slot)) continue;
                 // an exchange (as resident_stage_swaps): `in` from the RAM copy, `out` held by its slot alone takes its
-                // place there; otherwise `out` is in the copy already (the lend region) or `in` is not (a RAM budget)
-                const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.layer, c.out);
-                aswaps.push_back({c.layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
-                                  nullptr});
+                // place there; otherwise `out` is in the copy already (the lend region) or `in` is not (a RAM budget).
+                // On mixed-size packs without exchange rotation, keep the packed RAM complement read-only (H2D-only).
+                const bool ram_fits = !layout.mixed() || src.exchange_rotation();
+                const bool x = !a_arena && ram_fits && src.has_resident(c.layer, c.in) && !src.has_resident(c.layer, c.out);
+                aswaps.push_back({c.layer, c.in, c.out, slot, home, (int64_t) aswaps.size(), x, nullptr});
             }
         };
         auto a_back = [&](int hi) {   // step 1's copies back (D2H) from home hi's cache, then its event
@@ -13126,28 +13315,14 @@ int main(int argc, char** argv) {
                 for (int st = -1; st < (int) stages.size(); ++st) {
                     strata::core::ExpertCache& c = st < 0 ? xcache : stages[(size_t) st]->cache;
                     const strata::core::OnDevice on(st < 0 ? -1 : stages[(size_t) st]->dev);
-                    bool any = false;
-                    std::vector<strata::core::ExpertCache::BatchFill> batch;
-                    batch.reserve(lent_now.size());
-                    for (const auto& [i, slot] : lent_now) {   // D-4: queued/batched, one wait
+                    std::vector<StagedFillItem> stage_items;
+                    stage_items.reserve(lent_now.size());
+                    for (const auto& [i, slot] : lent_now) {
                         if (stage_at(i) != st) continue;
-                        // a blob copied into fill_tmp (blob_to_copy): each such fill must be over before the next
-                        bool tb = false;
-                        const uint8_t* b = blob_to_copy(srcp, i / g.n_expert, i % g.n_expert, fill_tmp, tb);
-                        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
-                        if (b == nullptr) { e = "refill: null host blob"; return false; }
-                        if (tb) {
-                            if (!batch.empty() && !c.fill_slots_queued_batch(batch, e)) return false;
-                            batch.clear();
-                            if (!c.fill_slot_blocking(slot, b, e, nb)) return false;
-                        } else {
-                            batch.push_back({slot, b, nb});
-                        }
+                        stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
                         host_res[(size_t) i] = slot;
-                        any = true;
                     }
-                    if (!batch.empty() && !c.fill_slots_queued_batch(batch, e)) return false;
-                    if (any && !c.sync_queued(e)) return false;
+                    if (!fill_slots_staged(c, stage_items, srcp, fill_tmp, e)) return false;
                 }
                 res_upload();
                 lent_now.clear();
@@ -14757,7 +14932,7 @@ int main(int argc, char** argv) {
                 if (adapt_auto && !probe_running && produced_n >= kAdaptDecideAt) {
                     adapt_auto = false;
                     adapt_period = auto_adapt_period(
-                        ver, adapt_period,
+                        ver, drive.d, adapt_period,
                         (srcp == &src && !src.complement_ready()) || (srcp == &gguf_src && gguf_src.mirrored_bytes() == 0),
                         "xestrata serve");
                 }
@@ -15692,36 +15867,13 @@ int main(int argc, char** argv) {
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
-            std::vector<strata::core::ExpertCache::BatchFill> batch;
-            batch.reserve(lent.size());
-            for (const auto& [i, slot] : lent) {   // D-4: queued/batched, one wait
-                bool tb = false;   // see the serve loop's refill
-                const uint8_t* b = blob_to_copy(srcp, i / g.n_expert, i % g.n_expert, fill_tmp, tb);
-                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
-                if (b == nullptr) {
-                    std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: null host blob\n");
-                    return 1;
-                }
-                if (tb) {
-                    if (!batch.empty() && !xcache.fill_slots_queued_batch(batch, err)) {
-                        std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: %s\n", err.c_str());
-                        return 1;
-                    }
-                    batch.clear();
-                    if (!xcache.fill_slot_blocking(slot, b, err, nb)) {
-                        std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: %s\n", err.c_str());
-                        return 1;
-                    }
-                } else {
-                    batch.push_back({slot, b, nb});
-                }
+            std::vector<StagedFillItem> stage_items;
+            stage_items.reserve(lent.size());
+            for (const auto& [i, slot] : lent) {
+                stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
                 host_res[(size_t) i] = slot;
             }
-            if (!batch.empty() && !xcache.fill_slots_queued_batch(batch, err)) {
-                std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: %s\n", err.c_str());
-                return 1;
-            }
-            if (!xcache.sync_queued(err)) {
+            if (!fill_slots_staged(xcache, stage_items, srcp, fill_tmp, err)) {
                 std::fprintf(stderr, "xestrata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
@@ -16122,6 +16274,7 @@ int main(int argc, char** argv) {
         strata::gpu::Event* adapt_ev = nullptr;
         strata::gpu::event_create(&adapt_ev);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
+        int adapt_ring_idx = 0;
         // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table, and why an
         // adapt round did or did not swap
         static const bool trace_adapt = strata::env_get("TRACE_ADAPT") != nullptr;
@@ -16160,9 +16313,18 @@ int main(int argc, char** argv) {
             }
             if (trace_adapt) std::fprintf(stderr, "xestrata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
             using Swap = strata::core::TierSwap;
-            std::vector<Swap> swaps = strata::core::choose_swaps(
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            std::vector<Swap> swaps = strata::core::choose_swaps_sized(
                 drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain, [](int64_t) { return 0; },
-                [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); });
+                [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); }, lay.mixed(),
+                [&](int64_t l, int32_t in_e, int32_t out_e) {
+                    const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                    return sl >= 0 && lay.blob_bytes(l, in_e) <= xcache.slot_capacity(sl);
+                },
+                [&](int64_t l, int32_t out_e) -> uint64_t {
+                    const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                    return sl >= 0 ? xcache.slot_capacity(sl) : 0;
+                });
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -16172,14 +16334,10 @@ int main(int argc, char** argv) {
             for (const Swap& s : swaps) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
-                // asynchronous: the copies run while the MTP drafts; the next window waits for them (a blob copied
-                // into fill_tmp - not page-locked, or the GGUF read in place - makes that swap synchronous)
-                bool tb = false;
-                const uint8_t* b = blob_to_copy(srcp, s.layer, s.in, fill_tmp, tb);
                 const size_t sn = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.in);
-                if (slot < 0 || b == nullptr ||
-                    !(tb ? strata::gpu::copy(xcache.device_slot(slot), b, sn)
-                         : strata::gpu::copy_async(xcache.device_slot(slot), b, sn, adapt_stream))) {
+                bool tb = false;
+                if (slot < 0 || !copy_swap_to_device(srcp, s.layer, s.in, xcache.device_slot(slot), sn, adapt_stream,
+                                                     fill_tmp, adapt_ring_idx, tb)) {
                     std::fprintf(stderr, "xestrata generate: an adaptive refill failed\n");
                     return false;
                 }
@@ -16550,7 +16708,7 @@ int main(int argc, char** argv) {
             if (adapt_auto && (int64_t) produced.size() >= kAdaptDecideAt) {
                 adapt_auto = false;
                 adapt_period = auto_adapt_period(
-                    ver, adapt_period,
+                    ver, drive.d, adapt_period,
                     (srcp == &src && !src.complement_ready()) || (srcp == &gguf_src && gguf_src.mirrored_bytes() == 0),
                     "xestrata generate");
             }
