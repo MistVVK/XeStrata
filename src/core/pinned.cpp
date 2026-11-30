@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_arena.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/device.hpp"
 #include "strata/platform/memory.hpp"
@@ -297,13 +298,22 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, ui
     }
     if (bounds.size() < 2 || bounds.back() > bytes) throw DeviceError("the expert arena's layer bounds are invalid");
     auto& runtime = Runtime::get();
+    const int hip_mode = hip_arena::active() ? hip_arena::choose((size_t) bytes) : hip_arena::kCoherent;
+    int hip_taken = hip_arena::kCoherent;
     layer_base.reserve(bounds.size() - 1);
     pieces_.reserve(bounds.size() - 1);
     slice_starts.reserve(bounds.size() - 1);
     try {
         for (size_t l = 0; l + 1 < bounds.size(); ++l) {
             const uint64_t n = bounds[l + 1] - bounds[l] + pad;
-            void* p = sycl::malloc_host((size_t) n, runtime.context());
+            void* p = nullptr;
+            if (hip_mode != hip_arena::kCoherent) {
+                int taken = hip_arena::kCoherent;
+                if (hip_arena::alloc(&p, (size_t) n, hip_mode, &taken) && taken != hip_arena::kCoherent)
+                    hip_taken = taken;
+            } else {
+                p = sycl::malloc_host((size_t) n, runtime.context());
+            }
             if (!p) throw DeviceError("host USM for the expert arena refused at layer " + std::to_string(l) + " (" +
                                       std::to_string(n) + " B)");
             layer_base.push_back((uint8_t*) p);
@@ -311,7 +321,9 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, ui
             slice_starts.push_back(bounds[l]);
         }
     } catch (...) {
-        for (uint8_t* q : layer_base) runtime.free(q);
+        for (uint8_t* q : layer_base) {
+            if (!hip_arena::free_if_owned(q)) runtime.free(q);
+        }
         throw;
     }
     base = layer_base[0];
@@ -320,6 +332,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, ui
     slice_bytes = 1;                      // nonzero: one device alias per layer
     registered_slices = (int) layer_base.size();
     note = "host USM, one block per layer (" + std::to_string(layer_base.size()) +
+           (hip_taken != hip_arena::kCoherent ? std::string(", HIP ") + hip_arena::mode_name(hip_taken) : std::string()) +
            "): pinned and readable by GPU kernels";
 }
 
@@ -706,6 +719,9 @@ bool PinnedArena::to_host_usm(uint64_t pad, std::string& err, const std::functio
         err = std::string("releasing the arena's registrations: ") + e.what();
         return false;
     }
+    const OnDevice on_owner(owner_);
+    const int hip_mode = hip_arena::active() ? hip_arena::choose((size_t) capacity) : hip_arena::kCoherent;
+    int hip_taken = hip_arena::kCoherent;
     std::vector<uint8_t*> blocks;
     const size_t layers = bounds_.size() - 1;
     for (size_t l = 0; l < layers; ++l) {
@@ -719,11 +735,20 @@ bool PinnedArena::to_host_usm(uint64_t pad, std::string& err, const std::functio
         }();
         const uint64_t avail = ram_available ? ram_available() : UINT64_MAX;   // the caller's reading of the RAM
         const bool room = avail >= n + pad + reserve;
-        void* q = room ? sycl::malloc_host((size_t) (n + pad), runtime.context()) : nullptr;
+        void* q = nullptr;
+        if (room) {
+            if (hip_mode != hip_arena::kCoherent) {
+                int taken = hip_arena::kCoherent;
+                if (hip_arena::alloc(&q, (size_t) (n + pad), hip_mode, &taken) && taken != hip_arena::kCoherent)
+                    hip_taken = taken;
+            } else {
+                q = sycl::malloc_host((size_t) (n + pad), runtime.context());
+            }
+        }
         if (q == nullptr) {   // back as it was: the moved layers into the mapping, then its registrations
             for (size_t k = 0; k < blocks.size(); ++k) {
                 std::memcpy((uint8_t*) base + bounds_[k], blocks[k], (size_t) (bounds_[k + 1] - bounds_[k]));
-                runtime.free(blocks[k]);
+                if (!hip_arena::free_if_owned(blocks[k])) runtime.free(blocks[k]);
             }
             try {
                 for (const auto& pc : pieces_) {
@@ -768,6 +793,7 @@ bool PinnedArena::to_host_usm(uint64_t pad, std::string& err, const std::functio
     slice_bytes = 1;
     registered_slices = (int) layers;
     note = "host USM, one block per layer (" + std::to_string(layers) +
+           (hip_taken != hip_arena::kCoherent ? std::string(", HIP ") + hip_arena::mode_name(hip_taken) : std::string()) +
            "), moved from the registered mapping: readable by GPU kernels for the PCIe share";
     return true;
 }
@@ -973,7 +999,9 @@ PinnedArena::~PinnedArena() {
         }
     }
     if (!layer_base.empty()) {
-        for (uint8_t* p : layer_base) Runtime::at(owner_).free(p);
+        for (uint8_t* p : layer_base) {
+            if (!hip_arena::free_if_owned(p)) Runtime::at(owner_).free(p);
+        }
         return;
     }
     if (!base) return;
