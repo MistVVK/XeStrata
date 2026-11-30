@@ -69,6 +69,8 @@ public:
     /// rows over the subset are gathered once (core/draft_head, the MTP drafter's shared part).
     bool bind(const WeightTable& wt, const ModelGeometry& g, const NativeHead* head, const std::string& vocab_file,
               std::string& err);
+    /// XESTRATA_DF2_HEAD=native: skip gathering a pruned draft-vocabulary head copy and share the target's whole head.
+    static bool head_native();
     /// The MTP drafter's gathered draft-head rows and vocabulary (it keeps owning them) when they are the same bytes
     /// this drafter would gather (the same head and vocabulary file): bind then uses them instead of a second copy.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; int64_t n = 0; int type = -1; };

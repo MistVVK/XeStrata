@@ -22,7 +22,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <set>
 #include <stdexcept>
 
 namespace strata::core {
@@ -403,10 +402,21 @@ bool Dflash2Drafter::alloc(std::string& err) {
     return strata::gpu::stream_sync(cs_);
 }
 
+bool Dflash2Drafter::head_native() {
+    const char* e = strata::env_get("DF2_HEAD");
+    return e != nullptr && std::strcmp(e, "native") == 0;
+}
+
 uint64_t Dflash2Drafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, const std::string& vocab_file) const {
-    int64_t dv = DraftSubset::file_tokens(vocab_file);
-    if (dv <= 0 || dv > n_vocab) dv = n_vocab;
-    return (uint64_t) dv * head_row_bytes + (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) dv * 4 + (uint64_t) dv * 4;
+    if (head_native()) return (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) std::max<int64_t>(0, n_vocab) * 4;
+    if (shared_.rows != nullptr && shared_.n > 0)
+        return (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) shared_.n * 4;
+    const int64_t sub = DraftSubset::file_tokens(vocab_file);
+    const bool gathered = sub > 0 && sub < n_vocab;
+    const int64_t dv = gathered ? sub : n_vocab;
+    uint64_t bytes = (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) dv * 4;
+    if (gathered) bytes += (uint64_t) dv * head_row_bytes + (uint64_t) dv * 4;
+    return bytes;
 }
 
 bool Dflash2Drafter::bind_raw(EmbedFn embed, HeadFn head, int head_type, int64_t head_rows,
@@ -475,7 +485,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
     HeadFn head_fn = [this](const uint8_t* rows, const uint8_t* xq, const float*, int n, float* y, void* s) {
         strata::kernels::native_mmvq(head_type_, rows, xq, y, N_, (int) n_dvocab_, n, s);
     };
-    if (shared_.rows != nullptr && shared_.n > 0) {   // the MTP drafter's gathered head: the same bytes, no second copy
+    if (!head_native() && shared_.rows != nullptr && shared_.n > 0) {   // the MTP drafter's gathered head: the same bytes, no second copy
         head_w_ = shared_.rows;
         dvocab_ = shared_.vocab_dev;
         n_dvocab_ = shared_.n;
@@ -493,7 +503,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
                      (long long) n_dvocab_, (double) vram_ / 1048576.0);
         return true;
     }
-    if (DraftSubset::file_tokens(vocab_file) > 0) {
+    if (!head_native() && DraftSubset::file_tokens(vocab_file) > 0) {
         auto sub = std::make_shared<DraftSubset>();
         if (!sub->load(vocab_file, head_rows, head->weights(), head->row_bytes(), cs_, "xestrata dflash2", err))
             return false;
@@ -507,8 +517,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
     if (!bind_raw(std::move(embed), std::move(head_fn), head->type(), subset_ ? subset_->size() : head_rows, {}, err))
         return false;
     if (subset_) dvocab_ = subset_->ids_device();   // the subset's own device ids (it owns them)
-    std::fprintf(stderr, "xestrata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n",
-                 (long long) n_dvocab_, (double) ((int64_t) n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
+    if (subset_) {
+        std::fprintf(stderr, "xestrata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n",
+                     (long long) n_dvocab_, (double) ((int64_t) n_dvocab_ * row_bytes) / 1048576.0,
+                     (double) vram_ / 1048576.0);
+    } else {
+        std::fprintf(stderr, "xestrata dflash2: %lld-token draft head (shared target head), drafter %.0f MiB of VRAM\n",
+                     (long long) n_dvocab_, (double) vram_ / 1048576.0);
+    }
     return true;
 }
 
@@ -682,30 +698,35 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    // Graph recording cannot time a candidate.  Warm the Q4 shapes with zero activations before capturing so the
-    // measured choice also reaches every captured window.  The scratch is private to this drafter and is overwritten
-    // by the first real window.  One tensor per shape is enough; the choice is per device and shape.
-    const char* pair = strata::env_get("DF2_GEMM_PAIR16");
-    if (!pair || !*pair || std::strcmp(pair, "auto") == 0) {
-        if (!strata::gpu::memset_async(xqc_, 0, (size_t) 5 * N_ * kRows, cs_) ||
-            !strata::gpu::memset_async(xdc_, 0, (size_t) 5 * N_ / 32 * kRows * sizeof(float), cs_)) {
+    // Graph recording cannot time a candidate.  Warm the actual fused GEMM shapes (both Q4_0 and Q8_0) with zero
+    // activations before capturing so the measured warp row-split choice reaches every captured window.  The scratch
+    // is private to this drafter and is overwritten by the first real window.
+    {
+        if (!strata::gpu::memset_async(xqc_, 0, (size_t) in_max_ * kRows, cs_) ||
+            !strata::gpu::memset_async(xdc_, 0, (size_t) in_max_ / 32 * kRows * sizeof(float), cs_)) {
             err = "dflash2: GEMM timing activation init";
             return false;
         }
-        std::set<std::pair<int64_t, int64_t>> shapes;
-        try {
-            for (const Tensor& t : tensors_) {
-                if (t.dtype != "q4_0" || !t.name.ends_with(".weight") || t.rows <= 0 || t.rows > I_ ||
-                    t.cols <= 0 || t.cols > (int64_t) 5 * N_ || t.rows % 16 || t.cols % 512 ||
-                    !shapes.emplace(t.rows, t.cols).second) continue;
-                strata::kernels::Df2Mat mat{blob_ + t.off, gate_, (int) t.rows, true};
-                for (int n = 1; n <= kRows; ++n)
-                    strata::kernels::df2_gemm(&mat, 1, xqc_, xdc_, (int) t.cols, n, cs_);
-            }
-        } catch (const std::exception& e) {
-            err = std::string("dflash2: GEMM timing: ") + e.what();
-            return false;
+        auto warm = [&](std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols) {
+            return gemm(names, outs, ncols, xqc_, xdc_, err);
+        };
+        for (int n = 1; n <= kRows; ++n) {
+            if (!warm({"fc.weight"}, {fcy_}, n) ||
+                !warm({"layers.0.self_attn.k_proj.weight", "layers.0.self_attn.v_proj.weight"}, {kc_, vc_}, n))
+                return false;
         }
+        if (!warm({"layers.0.attention_conv.kernel_projection.weight"}, {dyn_}, kRows) ||
+            !warm({"layers.0.self_attn.q_proj.weight", "layers.0.self_attn.k_proj.weight",
+                   "layers.0.self_attn.v_proj.weight"},
+                  {q_, k_, v_}, kRows) ||
+            !warm({"layers.0.self_attn.o_proj.weight"}, {o_}, kRows) ||
+            !warm({"layers.0.mlp.gate_proj.weight", "layers.0.mlp.up_proj.weight"}, {gate_, up_}, kRows) ||
+            !warm({"layers.0.mlp.down_proj.weight"}, {mlp_}, kRows) ||
+            !warm({"candidate_selector.hidden_projection.weight"}, {hsel_}, std::min(ndraft_, kDrafts)))
+            return false;
+        if (ndraft_ > kDrafts && ndraft_ - kRows > 0 &&
+            !warm({"candidate_selector.hidden_projection.weight"}, {hsel_}, std::min(kRows, ndraft_ - kRows)))
+            return false;
     }
     const int saved_rows = block_rows_;
     const int max_context_rows = ndraft_ > kDrafts ? kMaxRows : kRows;

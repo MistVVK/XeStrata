@@ -5994,8 +5994,19 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
     strata::gpu::mem_info(&fb0, &tb);
     // the layer's own weights: the allocations its load made (the K/V pool stays: a saved state carries it)
     for (size_t i = mtp_allocs_[0]; i < mtp_allocs_[1] && i < allocs_.size(); ++i) {
-        strata::gpu::free(allocs_[i]);
-        allocs_[i] = nullptr;
+        void* p = allocs_[i];
+        if (p != nullptr) {
+            for (size_t j = 0; j < weight_at_.size();) {
+                if (weight_at_[j] == p) {
+                    weight_at_.erase(weight_at_.begin() + (ptrdiff_t) j);
+                    weight_bytes_.erase(weight_bytes_.begin() + (ptrdiff_t) j);
+                } else {
+                    ++j;
+                }
+            }
+            strata::gpu::free(p);
+            allocs_[i] = nullptr;
+        }
     }
     int2_.reset();
     if (!keep_head) {   // the drafts' subset (DFlash2 reads it when it stays)
@@ -6006,6 +6017,10 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
     }
     has_mtp_ = false;
     mtp_dense_ = false;
+    mtp_eh_ = W{};
+    mtp_enorm_ = nullptr;
+    mtp_hnorm_ = nullptr;
+    mtp_head_norm_ = nullptr;
     mtp_head_ = W{};
     mtp_head_name_.clear();
     n_mtp_ = 0;
