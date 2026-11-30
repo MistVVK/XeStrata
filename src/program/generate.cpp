@@ -10443,12 +10443,28 @@ int main(int argc, char** argv) {
                     if (pick < 0) continue;
                     const uint8_t* b = blob_to_copy(srcp, layer, pick % g.n_expert, fill_tmp, in_tmp);
                     const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, pick % g.n_expert);
-                    if (b == nullptr || !(in_tmp ? xcache.fill_slot_blocking(slot, b, ferr, nb)
-                                                 : xcache.fill_slot_queued(slot, b, ferr, nb))) {
-                        e = "VRAM: refilling the cache failed: " + ferr;
+                    if (b == nullptr) {
+                        e = "VRAM: refilling the cache failed: null host blob";
                         return false;
                     }
+                    if (in_tmp) {
+                        if (!batch.empty() && !xcache.fill_slots_queued_batch(batch, ferr)) {
+                            e = "VRAM: refilling the cache failed: " + ferr;
+                            return false;
+                        }
+                        batch.clear();
+                        if (!xcache.fill_slot_blocking(slot, b, ferr, nb)) {
+                            e = "VRAM: refilling the cache failed: " + ferr;
+                            return false;
+                        }
+                    } else {
+                        batch.push_back({slot, b, nb});
+                    }
                     host_res[(size_t) pick] = slot;
+                }
+                if (!batch.empty() && !xcache.fill_slots_queued_batch(batch, ferr)) {
+                    e = "VRAM: refilling the cache failed: " + ferr;
+                    return false;
                 }
                 vram_evicted.swap(keep_out);
                 if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
@@ -12817,18 +12833,26 @@ int main(int argc, char** argv) {
                     strata::core::ExpertCache& c = st < 0 ? xcache : stages[(size_t) st]->cache;
                     const strata::core::OnDevice on(st < 0 ? -1 : stages[(size_t) st]->dev);
                     bool any = false;
-                    for (const auto& [i, slot] : lent_now) {   // D-4: queued, one wait
+                    std::vector<strata::core::ExpertCache::BatchFill> batch;
+                    batch.reserve(lent_now.size());
+                    for (const auto& [i, slot] : lent_now) {   // D-4: queued/batched, one wait
                         if (stage_at(i) != st) continue;
                         // a blob copied into fill_tmp (blob_to_copy): each such fill must be over before the next
                         bool tb = false;
                         const uint8_t* b = blob_to_copy(srcp, i / g.n_expert, i % g.n_expert, fill_tmp, tb);
                         const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
-                        if (b == nullptr || !(tb ? c.fill_slot_blocking(slot, b, e, nb)
-                                                 : c.fill_slot_queued(slot, b, e, nb)))
-                            return false;
+                        if (b == nullptr) { e = "refill: null host blob"; return false; }
+                        if (tb) {
+                            if (!batch.empty() && !c.fill_slots_queued_batch(batch, e)) return false;
+                            batch.clear();
+                            if (!c.fill_slot_blocking(slot, b, e, nb)) return false;
+                        } else {
+                            batch.push_back({slot, b, nb});
+                        }
                         host_res[(size_t) i] = slot;
                         any = true;
                     }
+                    if (!batch.empty() && !c.fill_slots_queued_batch(batch, e)) return false;
                     if (any && !c.sync_queued(e)) return false;
                 }
                 res_upload();
@@ -15077,16 +15101,34 @@ int main(int argc, char** argv) {
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
-            for (const auto& [i, slot] : lent) {   // D-4: queued, one wait
+            std::vector<strata::core::ExpertCache::BatchFill> batch;
+            batch.reserve(lent.size());
+            for (const auto& [i, slot] : lent) {   // D-4: queued/batched, one wait
                 bool tb = false;   // see the serve loop's refill
                 const uint8_t* b = blob_to_copy(srcp, i / g.n_expert, i % g.n_expert, fill_tmp, tb);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert, i % g.n_expert);
-                if (b == nullptr || !(tb ? xcache.fill_slot_blocking(slot, b, err, nb)
-                                         : xcache.fill_slot_queued(slot, b, err, nb))) {
-                    std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: %s\n", err.c_str());
+                if (b == nullptr) {
+                    std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: null host blob\n");
                     return 1;
                 }
+                if (tb) {
+                    if (!batch.empty() && !xcache.fill_slots_queued_batch(batch, err)) {
+                        std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    batch.clear();
+                    if (!xcache.fill_slot_blocking(slot, b, err, nb)) {
+                        std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                } else {
+                    batch.push_back({slot, b, nb});
+                }
                 host_res[(size_t) i] = slot;
+            }
+            if (!batch.empty() && !xcache.fill_slots_queued_batch(batch, err)) {
+                std::fprintf(stderr, "xestrata generate: refilling a lent slot failed: %s\n", err.c_str());
+                return 1;
             }
             if (!xcache.sync_queued(err)) {
                 std::fprintf(stderr, "xestrata generate: refilling the lent slots failed: %s\n", err.c_str());

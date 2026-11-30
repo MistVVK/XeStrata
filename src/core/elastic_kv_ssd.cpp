@@ -830,27 +830,33 @@ bool ElasticKvSsd::store_batch(int visit, const float* k_in, const float* v_in, 
                 const int len = std::min(kPageTokens, hi - pos0 + 1);
                 const int l0 = pos0 - dev_cap_;
                 const size_t copy_b = static_cast<size_t>(len) * kv_dim * sizeof(uint16_t);
+                std::vector<strata::gpu::CopyOp> h2d_ops;
+                h2d_ops.reserve(static_cast<size_t>(max_slots_) * 2);
                 for (int sl = 0; sl < max_slots_; ++sl) {
                     const size_t h_off = (static_cast<size_t>(sl) * static_cast<size_t>(tier1_alloc_ctx_) +
                                           static_cast<size_t>(l0)) * kv_dim;
                     const size_t d_off = static_cast<size_t>(sl) * static_cast<size_t>(len) * kv_dim;
-                    if (!strata::gpu::copy_async(dev_stage_k_ + d_off, hk + h_off, copy_b, cs) ||
-                        !strata::gpu::copy_async(dev_stage_v_ + d_off, hv + h_off, copy_b, cs)) {
-                        err = std::string("ElasticKvSsd: Tier-1 stage H2D: ") + strata::gpu::last_error();
-                        return false;
-                    }
+                    h2d_ops.push_back({dev_stage_k_ + d_off, hk + h_off, copy_b});
+                    h2d_ops.push_back({dev_stage_v_ + d_off, hv + h_off, copy_b});
+                }
+                if (!strata::gpu::copy_batch_async(h2d_ops.data(), h2d_ops.size(), cs, "ElasticKvSsd Tier-1 H2D")) {
+                    err = std::string("ElasticKvSsd: Tier-1 stage H2D: ") + strata::gpu::last_error();
+                    return false;
                 }
                 kernels::kv_clip_rms_store_f16_range(k_in, v_in, dev_stage_k_, dev_stage_v_, d_slot_ids, d_pos, M,
                                                      n_head_kv_, head_dim_, qk_clip, eps, pos0, len, cs);
+                std::vector<strata::gpu::CopyOp> d2h_ops;
+                d2h_ops.reserve(static_cast<size_t>(max_slots_) * 2);
                 for (int sl = 0; sl < max_slots_; ++sl) {
                     const size_t h_off = (static_cast<size_t>(sl) * static_cast<size_t>(tier1_alloc_ctx_) +
                                           static_cast<size_t>(l0)) * kv_dim;
                     const size_t d_off = static_cast<size_t>(sl) * static_cast<size_t>(len) * kv_dim;
-                    if (!strata::gpu::copy_async(hk + h_off, dev_stage_k_ + d_off, copy_b, cs) ||
-                        !strata::gpu::copy_async(hv + h_off, dev_stage_v_ + d_off, copy_b, cs)) {
-                        err = std::string("ElasticKvSsd: Tier-1 stage D2H: ") + strata::gpu::last_error();
-                        return false;
-                    }
+                    d2h_ops.push_back({hk + h_off, dev_stage_k_ + d_off, copy_b});
+                    d2h_ops.push_back({hv + h_off, dev_stage_v_ + d_off, copy_b});
+                }
+                if (!strata::gpu::copy_batch_async(d2h_ops.data(), d2h_ops.size(), cs, "ElasticKvSsd Tier-1 D2H")) {
+                    err = std::string("ElasticKvSsd: Tier-1 stage D2H: ") + strata::gpu::last_error();
+                    return false;
                 }
                 pos0 += len;
             }

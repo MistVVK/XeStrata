@@ -115,6 +115,20 @@ bool copy_async(void* dst, const void* src, size_t bytes, Stream s, const char* 
 /// submissions a copy filled the RTX 4070's stream when the prompt path queued its ring's 384 copies, and each copy
 /// held its issuer for about 160 us (the 2026-10-09-xe-event-record record).
 bool copy_async_after(void* dst, const void* src, size_t bytes, Stream s, const Event* after, Event* done);
+/// One independent copy in a batched async DMA submission (`copy_batch_async`).
+struct CopyOp {
+    void* dst = nullptr;
+    const void* src = nullptr;
+    size_t bytes = 0;
+};
+/// Whether the current device uses native batched DMA (CUDA 13+ cuMemcpyBatchAsync_v2 / 12.8+ cuMemcpyBatchAsync in
+/// contrib-llvm; controlled by XESTRATA_CUDA_BATCH_DMA=0/1/auto, default auto). Always false in free builds and on
+/// non-CUDA backends.
+bool copy_batch_native_usable();
+/// Submits `count` independent async copies on `s` in stream order relative to prior/later work on `s` (copies within
+/// the batch must not overlap). Uses CUDA cuMemcpyBatchAsync on non-capturing CUDA streams in contrib-llvm when
+/// available, otherwise submits individual `copy_async` calls.
+bool copy_batch_async(const CopyOp* ops, size_t count, Stream s, const char* what = "GPU batch copy", int layer = -1);
 /// `height` rows of `width` bytes between pitched buffers (cudaMemcpy2DAsync).
 bool copy2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, Stream s);
 bool memset(void* dst, int value, size_t bytes);

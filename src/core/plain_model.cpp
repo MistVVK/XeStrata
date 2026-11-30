@@ -4873,11 +4873,14 @@ bool PlainModel::copy_session(int from, int to, int64_t tokens, bool recurrent_o
         if (!st->settle_swaps(true, err)) return false;
         const std::vector<StatePart> src = st->state_parts(tokens, recurrent_only, from);
         const std::vector<StatePart> dst = st->state_parts(tokens, recurrent_only, to);
+        std::vector<strata::gpu::CopyOp> ops;
+        ops.reserve(src.size());
         for (size_t i = 0; i < src.size(); ++i)
-            if (src[i].bytes > 0 && !strata::gpu::copy_async(dst[i].dev, src[i].dev, src[i].bytes, st->cs_)) {
-                err = std::string("plain model: copying a session: ") + strata::gpu::last_error();
-                return false;
-            }
+            if (src[i].bytes > 0) ops.push_back({dst[i].dev, src[i].dev, src[i].bytes});
+        if (!ops.empty() && !strata::gpu::copy_batch_async(ops.data(), ops.size(), st->cs_, "plain session copy")) {
+            err = std::string("plain model: copying a session: ") + strata::gpu::last_error();
+            return false;
+        }
         if (!strata::gpu::stream_sync(st->cs_)) {
             err = std::string("plain model: copying a session: ") + strata::gpu::last_error();
             return false;
