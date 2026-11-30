@@ -42,7 +42,9 @@
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/core/conversation_disk.hpp"
 #include "strata/core/prefix_cache.hpp"
+#include "strata/core/pcie_auto.hpp"
 #include "strata/core/twindex.hpp"
+#include "strata/core/vram_profile.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/logit_bias.hpp"
@@ -280,6 +282,7 @@ struct Options {
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+    bool kv_given = false;             ///< --kv was passed explicitly on CLI
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     int kv_grow = -1;                  ///< the elastic K/V (--kv-grow 1, --no-kv-grow 0, STRATA_KV_GROW; -1: by the device)
     std::string dump_residual;
@@ -2743,7 +2746,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-inflight") o.ple_inflight = (int) std::strtol(next("--ple-inflight"), nullptr, 10);
         else if (a == "--ple-delay-us") o.ple_delay_us = std::strtod(next("--ple-delay-us"), nullptr);
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
-        else if (a == "--kv") o.kv = next("--kv");
+        else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::strtoll(next("--kv-resident"), nullptr, 10);
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
@@ -3362,9 +3365,11 @@ int main(int argc, char** argv) {
     // the VRAM free before the engine takes any: setup's warm-up reads it from the log (--vram-free-mib), so an
     // unknown one is not written as 0 (the warm-up kept a 0 in the config, and every start had no expert cache)
     size_t start_free_b = 0;
+    strata::core::VramTierProfile vram_profile;
     {
         size_t total_b = 0;
         if (strata::gpu::mem_info(&start_free_b, &total_b)) {
+            vram_profile = strata::core::detect_vram_tier_profile(total_b, start_free_b);
             // the auto cache's reserve, from this device's memory: the one rule every engine and stage sizes its
             // room by (core::vram_room), floored at the room this engine measured for its graphs, the hit
             // scratch and the head.  A --vram-reserve-mib on the command line keeps its own value (#496).
@@ -3372,6 +3377,19 @@ int main(int argc, char** argv) {
                 o.vram_reserve_mib =
                     (int) (strata::core::vram_room(total_b, /*parts*/ 1,
                                                    (uint64_t) Options::kVramReserveFloorMib << 20) >> 20);
+            // Tight VRAM profile (#18): when VRAM is tight (<= 13 GiB class) and --kv was not explicitly chosen at
+            // long context (>= 32K, no KV streaming), switch to rotated 4-bit K/V so the expert cache keeps headroom.
+            if (!o.kv_given && vram_profile.prefer_compressed_kv && o.max_context >= 32768 && o.kv_resident <= 0 &&
+                o.kv == "fp16") {
+                o.kv = "q4_0";
+                strata::core::qsa_set_kv_int8(false);
+                strata::core::qsa_set_kv_q4(true);
+                strata::core::qsa_set_kv_hybrid(false);
+                std::fprintf(stderr,
+                             "xestrata generate: tight VRAM profile (%.1f GiB): selecting --kv q4_0 at --max-context "
+                             "%lld to preserve expert cache headroom (--kv fp16 or XESTRATA_TIGHT_VRAM=0 overrides)\n",
+                             static_cast<double>(total_b) / 1073741824.0, static_cast<long long>(o.max_context));
+            }
             std::fprintf(stderr, "xestrata generate: %llu MiB of VRAM free at the start%s\n",
                          (unsigned long long) (start_free_b >> 20),
                          o.vram_free_mib >= 0 ? (" (the cache counts at most " + std::to_string(o.vram_free_mib) +
@@ -7392,24 +7410,42 @@ int main(int argc, char** argv) {
     // --max-context cells always fit, the cache simply holds fewer experts while a long one is live.
     struct KvGrow {
         bool on = false;
+        bool fresh_only = false;          // #19: elastic K/V active even when cache is at/below floor (new VRAM only)
         int64_t top = 0, lo = 0;          // slots [lo, top) hold no expert; their whole chunks may be with the K/V
         int64_t floor = 128;              // the cache keeps at least these slots
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
+        int64_t vram_out = 0;             // #19: VMM chunks released back to driver under VRAM pressure
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
+    strata::core::VramPressureMonitor vpr;
     auto kvg_start = [&](int64_t top) {
-        kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
-                 !host_res.empty() && srcp != nullptr && top > kvg.floor;
-        if (!kvg.on) return;
-        kvg.top = kvg.lo = top;
-        kvg.cells = strata::core::qsa_kv_elastic_cells();
         if (const char* v = strata::env_get("KV_GROW_STEP"); v != nullptr && std::strtoll(v, nullptr, 10) > 0)
             kvg.step = std::strtoll(v, nullptr, 10);
         // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
         if (const char* v = strata::env_get("KV_GROW_FLOOR"); v != nullptr && std::strtoll(v, nullptr, 10) > 0)
             kvg.floor = std::strtoll(v, nullptr, 10);
+        kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
+                 !host_res.empty() && srcp != nullptr && top > kvg.floor;
+        if (!kvg.on) {
+            // #19 KV floor fix: qsa_set_kv_elastic already left the K/V partially mapped (KV_GROW_INIT cells).
+            // When the cache is at or below kvg.floor (e.g. tight 8-12 GB cards), leaving kvg.on = false skipped all
+            // K/V growth and caused an illegal memory access past KV_GROW_INIT.  Grow into new VRAM only instead.
+            if (!strata::core::qsa_kv_elastic()) return;
+            kvg.on = kvg.fresh_only = true;
+            kvg.top = kvg.lo = top;
+            kvg.cells = strata::core::qsa_kv_elastic_cells();
+            std::fprintf(stderr, "xestrata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the "
+                                 "expert cache (%lld slots, floor %lld) has none to give: K/V grows into new VRAM only\n",
+                         (long long) kvg.cells, (long long) o.max_context,
+                         (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
+                         (double) strata::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) xcache.slots(),
+                         (long long) kvg.floor);
+            return;
+        }
+        kvg.top = kvg.lo = top;
+        kvg.cells = strata::core::qsa_kv_elastic_cells();
         std::fprintf(stderr, "xestrata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
                              "cache (%lld slots) gives the K/V room below slot %lld as the context grows; a parked "
                              "conversation's cells %s\n",
@@ -7419,14 +7455,33 @@ int main(int argc, char** argv) {
                      (long long) top,
                      strata::core::kv_grow_hold() ? "stay while it waits" : "go back after each request");
     };
-    // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
-    // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
-    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
-        if (!kvg.on || cells <= kvg.cells) return true;
-        const int64_t target = std::min<int64_t>(o.max_context, strata::core::kv_elastic_target(cells, kvg.step));
-        const int64_t need = strata::core::qsa_kv_elastic_need(target);
+    // Room for `cells` cells (rounded up to a step), or when `release > 0`, release that many VMM chunks from the
+    // expert cache back to the driver under VRAM pressure (#19).  `quiesce` must leave nothing running on the device.
+    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce, int64_t release = 0) -> bool {
+        if (release > 0 && (!kvg.on || kvg.fresh_only)) return false;
+        if (release <= 0 && (!kvg.on || cells <= kvg.cells)) return true;
+        const int64_t target = release > 0 ? kvg.cells
+                                           : std::min<int64_t>(o.max_context, strata::core::kv_elastic_target(cells, kvg.step));
+        const int64_t need = release > 0 ? release : strata::core::qsa_kv_elastic_need(target);
         if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
         quiesce();
+        if (kvg.fresh_only) {
+            int64_t fresh = 0;
+            auto take_new = [&]() -> strata::core::VmmChunk { ++fresh; return 0; };
+            bool ok = strata::core::qsa_kv_elastic_grow(target, take_new);
+            if (!ok && strata::core::conversation_park_vram_release_all() > 0)
+                ok = strata::core::qsa_kv_elastic_grow(target, take_new);
+            kvg.fresh += fresh;
+            kvg.cells = strata::core::qsa_kv_elastic_cells();
+            ++kvg.grows;
+            if (ok)
+                std::fprintf(stderr, "xestrata: K/V grown to %lld cells (%.2f GiB) in new VRAM (cache at/below floor)\n",
+                             (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0);
+            else
+                std::fprintf(stderr, "xestrata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
+                             strata::gpu::last_error());
+            return ok;
+        }
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
         std::vector<int32_t> owner;   // slot -> residency index
@@ -7500,6 +7555,25 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata: the residency table upload failed: %s\n", strata::gpu::last_error());
             return false;
         }
+        if (release > 0) {
+            int64_t freed = 0;
+            while (!kvg.spare.empty() && freed < release) {
+                strata::core::vmm_chunk_free(kvg.spare.back());
+                kvg.spare.pop_back();
+                ++freed;
+            }
+            kvg.vram_out += freed;
+            if (freed > 0) {
+                const int64_t live_slots = kvg.lo + (xcache.slots() - kvg.top);
+                std::fprintf(stderr,
+                             "xestrata: VRAM pressure: expert cache released %lld MiB (%lld chunks, %lld slots) back "
+                             "to driver (%lld of %lld slots hold experts)\n",
+                             static_cast<long long>((static_cast<uint64_t>(freed) * G) >> 20),
+                             static_cast<long long>(freed), static_cast<long long>(gave),
+                             static_cast<long long>(live_slots), static_cast<long long>(xcache.slots()));
+            }
+            return freed > 0;
+        }
         int64_t fresh = 0;
         auto grow_take = [&]() -> strata::core::VmmChunk {
             if (kvg.spare.empty()) { ++fresh; return 0; }   // the cache is at its floor: new memory
@@ -7525,10 +7599,38 @@ int main(int argc, char** argv) {
                          strata::gpu::last_error());
         return ok;
     };
-    // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
-    // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
-    auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
+    // A request that needs far fewer cells than the K/V holds gives the rest back, or when `back > 0`, maps that
+    // many fresh chunks back into the expert cache once VRAM pressure eases (#19).  Run on a quiet device.
+    auto kvg_trim = [&](int64_t cells, int64_t hold, int64_t back = 0) -> bool {
         if (!kvg.on) return true;
+        if (kvg.fresh_only) {
+            if (back > 0) return true;
+            const int64_t want = std::max<int64_t>(cells, hold);
+            const int64_t target = strata::core::kv_elastic_target(want, kvg.step);
+            if (kvg.cells < target + 2 * kvg.step) return true;
+            strata::core::qsa_kv_elastic_shrink(target, [](strata::core::VmmChunk h) { strata::core::vmm_chunk_free(h); });
+            kvg.cells = strata::core::qsa_kv_elastic_cells();
+            ++kvg.trims;
+            return true;
+        }
+        if (back > 0) {
+            if (kvg.lo >= kvg.top || kvg.vram_out <= 0) return true;
+            const int64_t take = std::min<int64_t>(back, kvg.vram_out);
+            strata::core::VmmRange& r = *xcache.vmm_range();
+            const uint64_t G = strata::core::vmm_granularity();
+            const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
+            const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
+            int64_t cend = c0, rem = take, mapped_new = 0;
+            while (cend < c1 && rem > 0) rem -= r.mapped(cend++) ? 0 : 1;
+            if (!r.map_range(c0, cend, [&]() -> strata::core::VmmChunk {
+                    const strata::core::VmmChunk h = strata::core::vmm_chunk_new();
+                    if (h != 0) ++mapped_new;
+                    return h;
+                })) {
+                if (mapped_new == 0) return true;   // driver could not back new chunks yet
+            }
+            kvg.vram_out = std::max<int64_t>(0, kvg.vram_out - mapped_new);
+        } else {
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: with
         // STRATA_KV_GROW_HOLD=1 the K/V keeps the longest parked conversation's cells while it is parked
@@ -7552,6 +7654,9 @@ int main(int argc, char** argv) {
                 }))
                 std::fprintf(stderr, "xestrata: the expert cache could not take its VRAM back from the K/V\n");
         }
+        }
+        strata::core::VmmRange& r = *xcache.vmm_range();
+        const uint64_t G = strata::core::vmm_granularity();
         const int64_t lo0 = kvg.lo;
         while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
             const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
@@ -9437,6 +9542,16 @@ int main(int argc, char** argv) {
         strata::core::PcieSplitTimes pcie_split;   // the measured split, kept for the requests that set no share
         setup_pcie_split(drive.d, g.n_layers, o, pcie_given, !split_devs.empty(), ver.fetch_branch(), pcie_split);
         strata::core::PcieSplitTimes* const pcie_split_ptr = drive.d.pcie_split;
+        strata::core::PcieAutoTuner pcie_auto;
+        {
+            const std::string pack_src = !o.native_preset.empty() ? o.native_preset : o.pack;
+            const std::string mkey = std::filesystem::path(pack_src).filename().string() + ":L" +
+                                     std::to_string(g.n_layers) + ":E" + std::to_string(g.n_expert);
+            const int pmode = ver.plan_sink() != nullptr ? ver.plan_sink()->pcie_mode : 2;
+            pcie_auto.init(mkey, strata::gpu::device_name(0), pool.workers(), pmode,
+                           pcie_given || !split_devs.empty(), drive.d, pcie_split_ptr, "xestrata serve");
+        }
+        (void) vpr.init(o.serve, (kvg.on && !kvg.fresh_only) || xcache.elastic(), "xestrata serve");
         bool pcie_move_decided = false;   // the arena's move into host USM: decided once, after a prompt is read
         std::vector<int64_t> routed_seen;   // the prompts' routings already given to the adaptive tier's counts
         {   // STRATA_ROUTE_TAIL_SKIP: ON BY DEFAULT via the quality-gated auto policy (unset or =auto).
@@ -10379,6 +10494,12 @@ int main(int argc, char** argv) {
                 (o.draft == "auto" || o.spec_auto || (df2_loaded && static_mode < 0 && static_drafter.loaded()) ||
                  (df2_loaded && S >= strata::kernels::kWindowMaxT && strata::core::wide_window() == strata::core::WideWindow::Auto));
             if (df2_deferred && want_arms) {
+                if (vram_profile.omit_aux_head_on_spill && (small_card_final || reserve_adapted)) {
+                    std::fprintf(stderr,
+                                 "xestrata serve: tight VRAM profile: omitting optional auxiliary DFlash2 head to "
+                                 "preserve expert cache headroom (XESTRATA_TIGHT_VRAM=0 overrides)\n");
+                    df2_drop(nullptr);
+                } else {
                 // DFlash2 beside everything else, where the VRAM it takes leaves kProbeFreeMib free; its pack must be
                 // this model's
                 size_t fb = 0, tb = 0;
@@ -10426,6 +10547,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+                }
                 }
             } else if (df2_deferred) {
                 df2_drop(nullptr);
@@ -10610,6 +10732,38 @@ int main(int argc, char** argv) {
                         (long long) xcache.slots(), (long long) xcache.full_slots(),
                         (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
                         (long long) (free_b >> 20), (long long) o.prefill_chunk);
+            return true;
+        };
+        auto vpr_tick = [&](bool at_start, const std::function<void()>& quiesce) -> bool {
+            if (!vpr.active()) return true;
+            size_t fb = 0, tb = 0;
+            if (!strata::gpu::mem_info(&fb, &tb)) return true;
+            const bool use_kvg = kvg.on && !kvg.fresh_only && strata::core::vmm_granularity() > 0;
+            const bool has_shrunk = use_kvg ? (kvg.vram_out > 0)
+                                            : (xcache.elastic() && xcache.mapped_bytes() < xcache.full_bytes());
+            const auto act = vpr.tick(fb, has_shrunk, at_start);
+            if (act == strata::core::VramPressureMonitor::Action::None) return true;
+            if (use_kvg) {
+                const int64_t step_chunks = std::max<int64_t>(
+                    1, static_cast<int64_t>((static_cast<uint64_t>(vpr.step_mib()) << 20) /
+                                            strata::core::vmm_granularity()));
+                if (act == strata::core::VramPressureMonitor::Action::Shrink) {
+                    if (kvg_ensure(0, quiesce, step_chunks)) vpr.note_shrink();
+                } else if (act == strata::core::VramPressureMonitor::Action::Grow) {
+                    quiesce();
+                    if (!kvg_trim(0, 0, step_chunks)) return false;
+                    vpr.note_grow();
+                }
+            } else if (xcache.elastic()) {
+                std::string ve;
+                if (act == strata::core::VramPressureMonitor::Action::Shrink) {
+                    const long long want = std::max<long long>(o.vram_reserve_mib,
+                                                               static_cast<long long>(fb >> 20) + vpr.step_mib());
+                    if (vram_command("VRAM " + std::to_string(want), ve)) vpr.note_shrink();
+                } else if (act == strata::core::VramPressureMonitor::Action::Grow) {
+                    if (vram_command("VRAM", ve)) vpr.note_grow();
+                }
+            }
             return true;
         };
         // ---- --batch (upstream PR #559, #465): the slots of the batch windows
@@ -12636,6 +12790,12 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            pcie_auto.flush();
+            if (!vpr_tick(true, kv_quiesce)) {
+                std::printf("ERR VRAM pressure recovery failed\n");
+                std::fflush(stdout);
+                return 1;
+            }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
                 strata::core::session_zero(ss, g, nullptr, main_cs);
@@ -14479,9 +14639,45 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!ran_tree && (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed)) {
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
-                    return 1;
+                if (!ran_tree) {
+                    const int max_redos = (strata::core::window_redo_on() && ver.redo_safe(T))
+                                              ? strata::core::window_redo_max() : 0;
+                    for (int redo = 0;; ++redo) {
+                        const int64_t w_misses0 = drive.d.multi_misses;
+                        const int64_t w_pcie0 = drive.d.pcie_experts;
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        const bool ok_win = ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err);
+                        if (ok_win && !drive.d.failed) {
+                            if (!req_pcie_set && !probe_running && pcie_auto.active()) {
+                                pcie_auto.observe_window(ver.last_window_pool_ms(), ver.last_window_wait_ms(),
+                                                         drive.d.multi_misses - w_misses0,
+                                                         drive.d.pcie_experts - w_pcie0, drive.d);
+                            }
+                            break;
+                        }
+                        if (drive.d.failed || !ver.was_released() || redo >= max_redos) {
+                            std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                            return 1;
+                        }
+                        std::fprintf(stderr, "xestrata serve: WINDOW_REDO attempt %d/%d after stalled window (%s)\n",
+                                     redo + 1, max_redos, err.c_str());
+                        std::string rec_err;
+                        if (!ver.recover_after_release(rec_err)) {
+                            std::printf("ERR %s\n", rec_err.c_str());
+                            return 1;
+                        }
+                        if (!vpr_tick(true, adapt_quiesce)) {
+                            std::printf("ERR VRAM pressure recovery failed during WINDOW_REDO\n");
+                            return 1;
+                        }
+                        err.clear();
+                    }
+                    if (!vpr_tick(false, adapt_quiesce)) {
+                        std::printf("ERR VRAM pressure update failed\n");
+                        return 1;
+                    }
                 }
                 if (fs_swap) fs_swap->completed.fetch_add(1, std::memory_order_release);
                 if (drive.d.lookahead != nullptr) drive.d.lookahead->next_window();
@@ -15883,6 +16079,15 @@ int main(int argc, char** argv) {
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         strata::core::PcieSplitTimes pcie_split;   // the measured split
         setup_pcie_split(drive.d, g.n_layers, o, pcie_given, !split_devs.empty(), ver.fetch_branch(), pcie_split);
+        strata::core::PcieAutoTuner pcie_auto;
+        {
+            const std::string pack_src = !o.native_preset.empty() ? o.native_preset : o.pack;
+            const std::string mkey = std::filesystem::path(pack_src).filename().string() + ":L" +
+                                     std::to_string(g.n_layers) + ":E" + std::to_string(g.n_expert);
+            const int pmode = ver.plan_sink() != nullptr ? ver.plan_sink()->pcie_mode : 2;
+            pcie_auto.init(mkey, strata::gpu::device_name(0), pool.workers(), pmode,
+                           pcie_given || !split_devs.empty(), drive.d, drive.d.pcie_split, "xestrata generate");
+        }
         // what a swapped-in expert costs on the CPU against the GPU (the split probe's times): what a window the lag
         // keeps it on the CPU costs (auto_pick.hpp's ADAPT_LAG); 0.04 ms when the probe could not run
         const double per_expert_ms = pcie_split.c > 0.0 ? std::max(0.0, pcie_split.c - pcie_split.q) : 0.04;
@@ -16269,9 +16474,36 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!ran_tree && !ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
-                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-                return 1;
+            if (!ran_tree) {
+                const int max_redos = (strata::core::window_redo_on() && ver.redo_safe(T))
+                                          ? strata::core::window_redo_max() : 0;
+                for (int redo = 0;; ++redo) {
+                    const int64_t w_misses0 = drive.d.multi_misses;
+                    const int64_t w_pcie0 = drive.d.pcie_experts;
+                    drive.d.layers = 0;
+                    drive.d.experts = 0;
+                    drive.d.failed = false;
+                    if (ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
+                        if (pcie_auto.active()) {
+                            pcie_auto.observe_window(ver.last_window_pool_ms(), ver.last_window_wait_ms(),
+                                                     drive.d.multi_misses - w_misses0,
+                                                     drive.d.pcie_experts - w_pcie0, drive.d);
+                        }
+                        break;
+                    }
+                    if (drive.d.failed || !ver.was_released() || redo >= max_redos) {
+                        std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    std::fprintf(stderr, "xestrata generate: WINDOW_REDO attempt %d/%d after stalled window (%s)\n",
+                                 redo + 1, max_redos, err.c_str());
+                    std::string rec_err;
+                    if (!ver.recover_after_release(rec_err)) {
+                        std::fprintf(stderr, "xestrata generate: %s\n", rec_err.c_str());
+                        return 1;
+                    }
+                    err.clear();
+                }
             }
             if (fs_swap) fs_swap->completed.fetch_add(1, std::memory_order_release);
             if (drive.d.lookahead != nullptr) drive.d.lookahead->next_window();
@@ -16512,6 +16744,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
+        pcie_auto.flush();
         if (hashes != nullptr) std::fclose(hashes);
         if (const std::string pr = ver.profile_report(); !pr.empty())   // STRATA_VERIFY_PROFILE=1: the stages' device time
             std::printf("%-24s%s\n", "verify profile", pr.c_str());

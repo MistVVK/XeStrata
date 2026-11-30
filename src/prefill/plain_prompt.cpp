@@ -716,7 +716,9 @@ bool PlainModel::prompt_split_reserve() {
     for (const W* w : {&b.qkv, &b.z, &b.ssm_out, &b.q, &b.k, &b.v, &b.o, &b.qkv_all, &b.gu_all, &b.sh_gate, &b.sh_up,
                        &b.sh_down})
         if (w->data != nullptr) n_out = std::max<int64_t>(n_out, w->n_out);
-    return prefill::mmq::split_reserve(k::kIqMmqSplitRows, n_out, cs_);
+    const int64_t split_rows =
+        (pb_.T > 0 && dynamic_mmvq_scratch_on()) ? std::min<int64_t>(pb_.T, k::kIqMmqSplitRows) : k::kIqMmqSplitRows;
+    return prefill::mmq::split_reserve(split_rows, n_out, cs_);
 }
 
 namespace {

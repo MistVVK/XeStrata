@@ -108,6 +108,11 @@ public:
                                  std::string& err) = 0;
     /// Same process: the last stage's final rows on its device (the drafter's input).
     virtual const float* final_R_all() const = 0;
+    /// Soft-releases GPU spin waits on this stage and downstream stages (watchdog / WINDOW_REDO).
+    virtual void release_gpu_waits() {}
+    /// Recovers stream and in-place window state after a soft release so the window can be retried.
+    virtual bool recover_after_release(std::string& err) { (void) err; return true; }
+    virtual bool was_released() const { return false; }
 };
 
 /// The next stage in this process: the calls go to its Verifier, and the rows are copied into its hand-off when it
@@ -139,6 +144,9 @@ public:
     bool window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                          std::string& err) override;
     const float* final_R_all() const override;
+    void release_gpu_waits() override;
+    bool recover_after_release(std::string& err) override;
+    bool was_released() const override;
 
 private:
     Verifier* next_ = nullptr;
@@ -188,6 +196,17 @@ public:
     /// Drop every captured single-request window graph; each size captures again on its next use (#5188).
     bool drop_window_graphs(int& dropped, std::string& err);
     void set_no_window_eviction(bool on) { no_window_eviction_ = on; }
+    /// Watchdog-safe soft release of this stage's and downstream stages' GPU waits (WINDOW_REDO).
+    void release_gpu_waits();
+    /// Whether this stage (or a downstream stage) was soft-released since the last recovery.
+    bool was_released() const;
+    /// Whether a T-token window can be safely retried after a soft release (not a 1-token self-committing window).
+    bool redo_safe(int T) const;
+    /// Drains streams, resets handshake flags, restores in-place QSA idx_tail and PLE history, and clears release state.
+    bool recover_after_release(std::string& err);
+    /// Per-window timing from the most recent `run()` call (for PcieAutoTuner).
+    double last_window_wait_ms() const noexcept { return last_win_wait_ms_; }
+    double last_window_pool_ms() const noexcept { return last_win_pool_ms_; }
     /// The head's raw logits for the first `rows` tokens of the last window (the last stage's head):
     /// `rows` x n_vocab floats into `host`.  For --dump-logits; call after `run`, before the next window.
     bool read_logits(int rows, float* host, std::string& err) const;
@@ -678,7 +697,14 @@ private:
     float* ple_val_ = nullptr;   ///< device 1: a one-token window's n_keep (it commits itself)
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    float* redo_hist_ = nullptr;                              // WINDOW_REDO: PLE history snapshot before launch
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    int max_in_ = 0;
+    bool dyn_scratch_ = false;
+    DynamicDeviceScratch xq_dyn_;
+    double last_win_wait_ms_ = 0.0;
+    double last_win_pool_ms_ = 0.0;
+    bool ensure_batch_scratch(int batch_t, std::string& err);
 };
 
 }  // namespace strata::core

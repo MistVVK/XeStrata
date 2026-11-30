@@ -9,6 +9,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/gpu_pause_time.hpp"
 #include "strata/core/stream_watch.hpp"
+#include "strata/core/vram_profile.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/env.hpp"
 #include "strata/platform/thread_name.hpp"
@@ -399,13 +400,14 @@ void start_serve_watchdog() {
             uint64_t ticks_seen = ticks_at;
             auto tick_at = since;        // the last second a layer finished
             bool io_noted = false, tick_noted = false;
+            bool redo_released = false;
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 const auto now = std::chrono::steady_clock::now();
                 const uint64_t b = p.beats.load();
                 if (!p.busy.load() || b != last) {
                     last = b; ticks_at = ticks_seen = p.ticks.load(); since = io_since = io_active_at = tick_at = now;
-                    io_noted = tick_noted = false; io_last = file_tier_activity();
+                    io_noted = tick_noted = redo_released = false; io_last = file_tier_activity();
                     continue;
                 }
                 if (const uint64_t tk = p.ticks.load(); tk != ticks_seen) { ticks_seen = tk; tick_at = now; }
@@ -441,6 +443,21 @@ void start_serve_watchdog() {
                 // a blocking step's explicit allowance (session files): still within it, not yet stuck
                 if (progress_now_ms() < p.allow_until_ms.load()) continue;
                 const auto secs = [&](auto t) { return (long long) std::chrono::duration_cast<std::chrono::seconds>(now - t).count(); };
+                // WINDOW_REDO (#19): on a stalled verify window, soft-release GPU waits once so the engine can recover
+                // and retry the window instead of immediately aborting.
+                const char* cur_where = p.where.load(std::memory_order_relaxed);
+                if (window_redo_on() && !redo_released && cur_where != nullptr &&
+                    std::strncmp(cur_where, "verify window", 13) == 0 && release_gpu_fn().load() != nullptr) {
+                    redo_released = true;
+                    since = now;
+                    std::fprintf(stderr,
+                                 "xestrata serve: verify window stalled for %lld s (%s) - soft-releasing GPU waits "
+                                 "for WINDOW_REDO\n",
+                                 secs(io_since), stage_text().c_str());
+                    release_gpu_waits(stderr);
+                    std::fflush(stderr);
+                    continue;
+                }
                 // #44: how long it was, and why the allowance ended where there was one
                 std::string why;
                 if (io_limit > limit)
@@ -452,6 +469,7 @@ void start_serve_watchdog() {
                                      "the engine so the server starts it again (issue #29)\n",
                              secs(since), stage_text().c_str(), why.c_str());
                 stall_report(stderr, p.ticks.load() - ticks_at);
+                release_gpu_waits(stderr);
                 std::fflush(stderr);
                 std::abort();
             }
