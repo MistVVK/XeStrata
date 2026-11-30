@@ -1839,7 +1839,7 @@ bool LoraLayer::bakeable() const {
 }
 
 void LoraLayer::bake(int type, void* w, int64_t n, int64_t k, prefill::Gemm& gemm, float* tmp, uint16_t* at16,
-                     void* stream) const {
+                     void* stream, bool regular) const {
     sycl::queue& q = strata::core::Runtime::get().stream(stream);
     for (const LoraPart& p : parts) {
         const LoraDeviceEntry& e = *p.entry;
@@ -1881,14 +1881,32 @@ void LoraLayer::bake(int type, void* w, int64_t n, int64_t k, prefill::Gemm& gem
                         const auto lane = static_cast<int64_t>(it.get_local_linear_id());
                         const int64_t row = row0 + rr;
                         for (int64_t c = lane; c < k; c += L) v[c] = s * tmp[rr * k + c];
-                        for (int64_t m = 1; m < G; m <<= 1) {
-                            sycl::group_barrier(it.get_group());
-                            for (int64_t i = lane; i < k / 2; i += L) {   // pair i: group g, its j in the half below m
-                                const int64_t g = i / (G / 2), o = i - g * (G / 2), lo = (o / m) * 2 * m + o % m;
-                                const int64_t j = g * G + lo;
-                                const float x = v[j], y = v[j + m];
-                                v[j] = x + y;
-                                v[j + m] = x - y;
+                        if (regular) {
+                            for (int64_t g = 0; g < k / G; ++g) {
+                                const int64_t off = g * G;
+                                for (int stride = 64; stride >= 1; stride /= 4) {
+                                    const int i = (static_cast<int>(lane) / stride) % 4;
+                                    const int first = static_cast<int>(lane) - i * stride;
+                                    sycl::group_barrier(it.get_group());
+                                    float sum = 0.f;
+                                    for (int j = 0; j < 4; ++j) {
+                                        const int64_t idx = off + first + static_cast<int64_t>(j) * stride;
+                                        sum += i + j == 3 ? -v[idx] : v[idx];
+                                    }
+                                    sycl::group_barrier(it.get_group());
+                                    v[off + lane] = sum;
+                                }
+                            }
+                        } else {
+                            for (int64_t m = 1; m < G; m <<= 1) {
+                                sycl::group_barrier(it.get_group());
+                                for (int64_t i = lane; i < k / 2; i += L) {   // pair i: group g, its j in the half below m
+                                    const int64_t g = i / (G / 2), o = i - g * (G / 2), lo = (o / m) * 2 * m + o % m;
+                                    const int64_t j = g * G + lo;
+                                    const float x = v[j], y = v[j + m];
+                                    v[j] = x + y;
+                                    v[j + m] = x - y;
+                                }
                             }
                         }
                         sycl::group_barrier(it.get_group());
@@ -1926,14 +1944,32 @@ void LoraLayer::bake(int type, void* w, int64_t n, int64_t k, prefill::Gemm& gem
                             const int64_t count = sycl::min(width, k - base);
                             sycl::group_barrier(it.get_group());
                             for (int64_t c = lane; c < count; c += L) v[c] = s * tmp[rr * k + base + c];
-                            for (int64_t m = 1; m < G; m <<= 1) {
-                                sycl::group_barrier(it.get_group());
-                                for (int64_t i = lane; i < count / 2; i += L) {
-                                    const int64_t g = i / (G / 2), o = i - g * (G / 2), lo = (o / m) * 2 * m + o % m;
-                                    const int64_t j = g * G + lo;
-                                    const float x = v[j], y = v[j + m];
-                                    v[j] = x + y;
-                                    v[j + m] = x - y;
+                            if (regular) {
+                                for (int64_t g = 0; g < count / G; ++g) {
+                                    const int64_t off = g * G;
+                                    for (int stride = 64; stride >= 1; stride /= 4) {
+                                        const int i = (static_cast<int>(lane) / stride) % 4;
+                                        const int first = static_cast<int>(lane) - i * stride;
+                                        sycl::group_barrier(it.get_group());
+                                        float sum = 0.f;
+                                        for (int j = 0; j < 4; ++j) {
+                                            const int64_t idx = off + first + static_cast<int64_t>(j) * stride;
+                                            sum += i + j == 3 ? -v[idx] : v[idx];
+                                        }
+                                        sycl::group_barrier(it.get_group());
+                                        v[off + lane] = sum;
+                                    }
+                                }
+                            } else {
+                                for (int64_t m = 1; m < G; m <<= 1) {
+                                    sycl::group_barrier(it.get_group());
+                                    for (int64_t i = lane; i < count / 2; i += L) {
+                                        const int64_t g = i / (G / 2), o = i - g * (G / 2), lo = (o / m) * 2 * m + o % m;
+                                        const int64_t j = g * G + lo;
+                                        const float x = v[j], y = v[j + m];
+                                        v[j] = x + y;
+                                        v[j + m] = x - y;
+                                    }
                                 }
                             }
                             sycl::group_barrier(it.get_group());

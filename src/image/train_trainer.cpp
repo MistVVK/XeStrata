@@ -163,32 +163,32 @@ double Trainer::update(const AdamW& o, float gscale) {
     return norm;
 }
 
-void Trainer::dgrad_scratch(const Product* p, int n, bool int8) {
+void Trainer::dgrad_scratch(const Product* p, int n, bool int8, bool w4a8) {
     const bool rows = gemm.f16_batch_ex_ok();
-    dgrad_tmp_.assign((size_t) n, nullptr);
     int64_t most = 0;
-    for (int i = 0; i < n; ++i) {
-        if (!rows || int8) dgrad_tmp_[(size_t) i] = get<uint16_t>(p[i].N * p[i].K);
-        most = std::max(most, p[i].N * p[i].K);
-    }
-    if (!rows && int8) w8tmp_ = get<uint16_t>(most);
+    for (int i = 0; i < n; ++i) most = std::max(most, p[i].N * p[i].K);
+    if ((!rows || int8 || w4a8) && most > 0) dgrad_one_ = get<uint16_t>(most);
+    if (!rows && (int8 || w4a8) && most > 0) w8tmp_ = get<uint16_t>(most);
+    if (w4a8 && most > 0) w4tmp_ = get<int8_t>(most);
 }
 
 void Trainer::dgrad_weights(Product* p, int n) {
     const bool rows = gemm.f16_batch_ex_ok();
     for (int i = 0; i < n; ++i) {
         Product& pr = p[i];
-        uint16_t* tmp = dgrad_tmp_.at((size_t) i);
-        if (rows) {
-            if (pr.w8 != nullptr) w8_dequant_rows(pr.w8, pr.sw, pr.N, pr.K, tmp, s);
-            pr.wr = pr.w8 != nullptr ? tmp : pr.w;
+        const bool quant = pr.w8 != nullptr || pr.w4_codes != nullptr;
+        pr.w8_scratch = pr.w4_codes != nullptr ? w4tmp_ : nullptr;
+        if (rows && !quant) {
+            pr.wr = pr.w;
             pr.wt = nullptr;
+            pr.dgrad_buf = nullptr;
+            pr.dgrad_tmp = nullptr;
             continue;
         }
-        if (pr.w8 != nullptr) w8_dequant_t(pr.w8, pr.sw, pr.N, pr.K, w8tmp_, tmp, s);
-        else transpose_f16(pr.w, pr.N, pr.K, tmp, s);
-        pr.wt = tmp;
         pr.wr = nullptr;
+        pr.wt = nullptr;
+        pr.dgrad_buf = dgrad_one_;
+        pr.dgrad_tmp = w8tmp_;
     }
 }
 
@@ -449,8 +449,9 @@ void Trainer::resume() {
         mv(a.dW2a);
         mv(a.dW2b);
     }
-    for (uint16_t*& p : dgrad_tmp_) mv(p);
+    mv(dgrad_one_);
     mv(w8tmp_);
+    mv(w4tmp_);
     remap();   // the model's own persistent pointers
     paused_ = false;
     replan_ = true;

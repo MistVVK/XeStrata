@@ -271,7 +271,8 @@ def cache_one(args, tok, uncond: np.ndarray, img: Path, work: Path) -> tuple[str
         for f in work.iterdir():
             f.unlink()
         dump(work, "pix", vae_input(img, bw, bh, (cw, ch), (left, t, r, b)))
-        run_pre(args, "anima-vae" if args.cache == "an" else "vae", args.vae, work)
+        vae_op = {"an": "anima-vae", "p_h3_image": "p-h3-image-vae"}.get(args.cache, "vae")
+        run_pre(args, vae_op, args.vae, work)
         lat = undump(work, "latent", np.float32)
         # the posterior's standard deviation beside the mean: a training step draws its latent from them
         sd = {"latents_sd": undump(work, "latent_sd", np.float32)} if (work / "latent_sd.json").is_file() else {}
@@ -291,7 +292,8 @@ def cache_one(args, tok, uncond: np.ndarray, img: Path, work: Path) -> tuple[str
     dump(work, "uncond_ids", uncond)
     if args.cache == "ms":   # MOSS-Image's text rows: every image's at once afterwards (text_cache, moss-text)
         return " ".join(tags), n, len(ids)
-    run_pre(args, "text", args.text, work)
+    text_op = "p-h3-image-text" if args.cache == "p_h3_image" else "text"
+    run_pre(args, text_op, args.text, work)
     return " ".join(tags), n, text_cache(args, img, work)
 
 
@@ -609,10 +611,13 @@ def main() -> int:
                          "encoder's mean) and 3.2e-2 (the text states) on these two runs")
     ap.add_argument("--stub-pre", metavar="OP_DIR", help="act as the engine's tool without a GPU: OP DIR (test only)")
     ap.add_argument("--selftest", action="store_true", help="the host-side rules and the cache path, no GPU")
-    ap.add_argument("--cache", default="mf", choices=("mf", "mt", "ms", "an", "qi"),
+    ap.add_argument("--cache", default="mf", choices=("mf", "mt", "ms", "an", "qi", "p_h3_image"),
                     help="the cache files' model tag: mf for Mage-Flow (Mage-VAE), mt for MageTrail (the Flux2 VAE), "
                          "ms for MOSS-Image (its VAE, Qwen3.5-9B and its DiT's text embedder: --dit), an for Anima "
-                         "(Wan 2.1's VAE, Qwen3-0.6B and its DiT's LLM adapter: --dit, --t5)")
+                         "(Wan 2.1's VAE, Qwen3-0.6B and its DiT's LLM adapter: --dit, --t5), p_h3_image for "
+                         "P-H3-Image (its VAE, distilled Qwen3-VL-4B text encoder+connector)")
+    ap.add_argument("--tokenizer",
+                    help="tokenizer file/GGUF when --text is a safetensors checkpoint (--cache p_h3_image)")
     ap.add_argument("--dit",
                     help="MOSS-Image's DiT folder or Anima's DiT file (--cache ms, an): the text rows' last part")
     ap.add_argument("--out", help="Qwen-Image-2.1's caches and items.txt (--cache qi)")
@@ -621,7 +626,9 @@ def main() -> int:
     a = ap.parse_args()
     global LATENT_TAG, TEXT_TAG
     LATENT_TAG, TEXT_TAG = f"_{a.cache}.npz", f"_{a.cache}_te.npz"
-    a.family = {"ms": "moss-image", "an": "anima"}.get(a.cache, "mage-flow")
+    a.family = {"ms": "moss-image", "an": "anima", "p_h3_image": "p-h3-image"}.get(a.cache, "mage-flow")
+    if a.cache == "p_h3_image":
+        a.step = max(a.step, 32)
     if a.cache in ("ms", "an") and not a.check and not a.selftest and not a.dit:
         raise SystemExit(f"--cache {a.cache} needs --dit (the DiT whose text part makes the text rows)")
     if a.cache == "an" and not a.check and not a.selftest and not a.t5:
@@ -657,7 +664,7 @@ def main() -> int:
     if not a.dir:
         raise SystemExit("--dir or a [datasets.subsets].image_dir is needed")
     d = Path(a.dir)
-    tok = load_tokenizer(a.text, a.family)
+    tok = load_tokenizer(a.tokenizer or a.text, a.family)
     if a.cache == "an":
         import strata_unigram   # the T5 tokenizer serve reads (tools/strata_unigram.py)
         a.t5tok = strata_unigram.UnigramTokenizer.from_hf_json(a.t5)

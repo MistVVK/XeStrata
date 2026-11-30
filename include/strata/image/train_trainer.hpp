@@ -71,14 +71,12 @@ public:
     /// The trained LoRAs, in the order add_lora made them.
     const std::deque<Lora>& loras() const { return loras_; }
 
-    /// The scratch dgrad_weights writes for a block's products p[0 .. n) (every block's the same shapes), `int8` an int8
-    /// base's: none where the products read a 16-bit weight's rows as they are.
-    void dgrad_scratch(const Product* p, int n, bool int8);
-    /// The weights a block's backward reads for its products' dgrads, p[0 .. n) as the block is bound: where the GPU's
-    /// products read a transposed operand (Gemm::f16_batch_ex_ok), the rows as they are (Product::wr: w itself, an
-    /// int8 base's straight-through weight rotated back) and no transposed copy, a block each step; else transposed
-    /// (Product::wt).
+    /// The single-matrix on-demand scratch dgrad_weights attaches to a block's products p[0 .. n) (sized for
+    /// max_i(N_i * K_i) instead of sum_i): `int8` an int8/w4a8 base's, `w4a8` also allocates the INT8 unpack scratch.
+    void dgrad_scratch(const Product* p, int n, bool int8, bool w4a8 = false);
+    /// Attaches the on-demand dgrad scratch (or direct FP16 pointer where Gemm::f16_batch_ex_ok() holds) to p[0 .. n).
     void dgrad_weights(Product* p, int n);
+    int8_t* w8_scratch() const { return w4tmp_; }
 
     // ---- the memory of a step
     /// The VRAM the blocks' weights (ws) take, set when a step brings more rows than any before and once after the
@@ -213,8 +211,9 @@ private:
     std::vector<std::pair<void*, size_t>> owned_;
     uint64_t owned_bytes_ = 0;
     std::deque<Lora> loras_;
-    std::vector<uint16_t*> dgrad_tmp_;   // dgrad_weights' [N][K] or [K][N] FP16 a product
-    uint16_t* w8tmp_ = nullptr;          // an int8 base's rows before their transpose
+    uint16_t* dgrad_one_ = nullptr;      // single-matrix on-demand [max(N*K)] FP16 scratch shared across products
+    uint16_t* w8tmp_ = nullptr;          // an int8 base's rows before their transpose (!f16_batch_ex_ok)
+    int8_t* w4tmp_ = nullptr;            // a w4a8 base's unpacked INT8 rows [max(N*K)]
     std::vector<Param> params_;
     int64_t budget_rows_ = 0;
     bool budget_stepped_ = false;

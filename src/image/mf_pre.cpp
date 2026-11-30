@@ -27,6 +27,8 @@
 #include "strata/image/anima_dit.hpp"
 #include "strata/image/anima_pipeline.hpp"
 #include "strata/image/moss_dit.hpp"
+#include "strata/image/p_h3_image_text.hpp"
+#include "strata/image/p_h3_image_vae.hpp"
 #include "strata/image/qi_vae.hpp"
 #include "strata/image/text_encoder.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -452,6 +454,80 @@ int qi_prep(const std::string& vae_path, const std::string& te_path, const std::
     return 0;
 }
 
+int p_h3_image_vae(const std::string& vae_path, const std::string& dir) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const Var pix = load(dir, "pix");
+    if (pix.shape.size() != 3 || pix.dim(0) != 3) throw std::runtime_error("pix is not [3][H][W]");
+    const int64_t H = pix.dim(1), W = pix.dim(2);
+    if (H % 32 != 0 || W % 32 != 0) throw std::runtime_error("p-h3-image-vae: H and W must be multiples of 32");
+    std::vector<uint8_t> rgba((size_t) (H * W * 4), 255u);
+    const float* p = pix.f();
+    for (int64_t y = 0; y < H; ++y)
+        for (int64_t x = 0; x < W; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const float v = std::clamp((p[(c * H + y) * W + x] * 0.5f + 0.5f) * 255.f, 0.f, 255.f);
+                rgba[(size_t) ((y * W + x) * 4 + c)] = (uint8_t) std::lrint(v);
+            }
+    void* s = strata::core::Runtime::get().create_stream();
+    strata::image::PH3ImageVae vae;
+    std::string err;
+    if (!vae.open(vae_path, s, err)) throw std::runtime_error(err);
+    std::vector<float> z_norm, logvar;
+    vae.encode(rgba.data(), W, H, z_norm, /*sample_posterior=*/false, &logvar, /*tiled=*/true);
+    vae.drop_all();
+    const int64_t lh = H / 16, lw = W / 16, ph = lh / 2, pw = lw / 2;
+    // Patchify 2x2 into [96][ph][pw] (channel c*4 + {00,01,10,11})
+    std::vector<float> lat((size_t) (96 * ph * pw)), sd((size_t) (96 * ph * pw));
+    const auto& lstd = vae.latents_std();
+    for (int64_t c = 0; c < 24; ++c) {
+        const float inv_s = c < (int64_t) lstd.size() && lstd[(size_t) c] > 0.f ? 1.f / lstd[(size_t) c] : 1.f;
+        for (int64_t ih = 0; ih < ph; ++ih) {
+            for (int64_t iw = 0; iw < pw; ++iw) {
+                for (int dy = 0; dy < 2; ++dy) {
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int64_t src = (c * lh + ih * 2 + dy) * lw + (iw * 2 + dx);
+                        const int64_t ch = c * 4 + static_cast<int64_t>(dy) * 2 + dx;
+                        const int64_t dst = (ch * ph + ih) * pw + iw;
+                        lat[(size_t) dst] = z_norm[(size_t) src];
+                        sd[(size_t) dst] = std::exp(0.5f * std::clamp(logvar[(size_t) src], -30.f, 20.f)) * inv_s;
+                    }
+                }
+            }
+        }
+    }
+    save(dir, "latent", lat.data(), (int64_t) (lat.size() * 4), "f32", {pw, ph, 96});
+    save(dir, "latent_sd", sd.data(), (int64_t) (sd.size() * 4), "f32", {pw, ph, 96});
+    std::printf("p-h3-image-vae: %lldx%lld -> [96,%lld,%lld] in %.2f s\n", (long long) W, (long long) H,
+                (long long) ph, (long long) pw, seconds_since(t0));
+    return 0;
+}
+
+int p_h3_image_text(const std::string& te_path, const std::string& dir) {
+    const auto t0 = std::chrono::steady_clock::now();
+    void* s = strata::core::Runtime::get().create_stream();
+    strata::image::PH3ImageTextEncoder te;
+    std::string err;
+    if (!te.open(te_path, s, err)) throw std::runtime_error(err);
+    auto encode_one = [&](const char* in_name, const char* out_name, bool opt) {
+        const Var ids_v = load(dir, in_name, opt);
+        if (ids_v.raw.empty()) return;
+        const int64_t n = (int64_t) (ids_v.raw.size() / 4);
+        std::vector<int32_t> ids(ids_v.i(), ids_v.i() + n);
+        strata::image::PH3ImageTextOutput out;
+        if (!te.encode(ids, {}, out, err)) throw std::runtime_error(err);
+        const int64_t D = strata::image::PH3ImageTextEncoder::kConnectorOut;
+        std::vector<uint16_t> bf((size_t) (out.rows * D));
+        for (size_t i = 0; i < bf.size(); ++i) bf[i] = strata::kernels::bf16_from_f32(out.states[i]);
+        save(dir, out_name, bf.data(), (int64_t) (bf.size() * 2), "bf16", {D, out.rows});
+        save(dir, std::string(out_name) + "32", out.states.data(), (int64_t) (out.states.size() * 4), "f32",
+             {D, out.rows});
+    };
+    encode_one("prompt_ids", "prompt_embeds", false);
+    encode_one("uncond_ids", "uncond_embeds", true);
+    std::printf("p-h3-image-text: %.2f s\n", seconds_since(t0));
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -462,6 +538,8 @@ int main(int argc, char** argv) {
         if (what == "moss-text" && argc == 5) return moss_text(argv[2], argv[3], argv[4]);
         if (what == "anima-vae" && argc == 4) return anima_vae(argv[2], argv[3]);
         if (what == "anima-text" && argc == 5) return anima_text(argv[2], argv[3], argv[4]);
+        if (what == "p-h3-image-vae" && argc == 4) return p_h3_image_vae(argv[2], argv[3]);
+        if (what == "p-h3-image-text" && argc == 4) return p_h3_image_text(argv[2], argv[3]);
         if (what == "qi-prep" && argc == 5) return qi_prep(argv[2], argv[3], argv[4]);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xestrata-image-mf-pre: %s\n", e.what());
@@ -470,6 +548,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: %s vae VAE.safetensors DIR | text TEXT_ENCODER.gguf DIR [DROP] | "
                  "moss-text TEXT_ENCODER.gguf DIT_DIR LIST | anima-vae VAE.safetensors DIR | "
-                 "anima-text TEXT_ENCODER.gguf DIT.safetensors LIST | qi-prep VAE TEXT_ENCODER.gguf LIST\n", argv[0]);
+                 "anima-text TEXT_ENCODER.gguf DIT.safetensors LIST | p-h3-image-vae VAE.safetensors DIR | "
+                 "p-h3-image-text TEXT_ENCODER.safetensors DIR | qi-prep VAE TEXT_ENCODER.gguf LIST\n", argv[0]);
     return 2;
 }

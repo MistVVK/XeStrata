@@ -210,7 +210,7 @@ void ImageVitRunner::run_linear(const ImageVitLinear& l, const uint16_t* x16, fl
     if (l.is_w8()) {
         if (x8_ == nullptr || sx_ == nullptr)
             throw std::runtime_error("ImageVitRunner: W8A8 weight requires w8_regular scratch enabled");
-        if (!reuse_x8) kernels::rows_i8(x16, cfg_.w8_regular, T, l.in, x8_, sx_, nullptr, s_);
+        if (!reuse_x8) kernels::rows_i8(x16, false, T, l.in, x8_, sx_, nullptr, s_, cfg_.w8_regular);
         prefill::Gemm::w8a8(x8_, sx_, l.w8, l.sw, add_bias ? l.bias : nullptr, y32, T, l.out, l.in, stride, false, s_);
         kernels::i8_scale(y32, T, l.out, stride, sx_, l.sw, add_bias ? l.bias : nullptr, nullptr, s_);
         return;
