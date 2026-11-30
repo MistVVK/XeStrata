@@ -1928,8 +1928,12 @@ target_include_directories(strata_kernels_cpu PUBLIC include)
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 # `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
 set(STRATA_AVX512_FLAGS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-set_source_files_properties(src/kernels/cpu/expert.cpp src/quant/sk_codecs_avx512.cpp
+set_source_files_properties(src/kernels/cpu/expert.cpp
                             PROPERTIES COMPILE_OPTIONS "${STRATA_AVX512_FLAGS}")
+# .strata S_K / SF4 / MX8 AVX-512 VNNI kernels use F+BW+VL+VNNI+F16C+FMA (no VBMI or DQ),
+# matching cpu_avx512_latent_ok() so Cascade Lake servers also take the AVX-512 VNNI path.
+set_source_files_properties(src/quant/sk_codecs_avx512.cpp
+                            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mf16c;-mfma")
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 # The CPU forwards' matrix products (EmbeddingGemma 2, the plain dense model on the CPU): the BF16 x FP32 one

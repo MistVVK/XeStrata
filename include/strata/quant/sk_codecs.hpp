@@ -240,7 +240,7 @@ void scale_f32_inplace(float* dst, size_t n, float scale) noexcept;
 #if defined(__x86_64__) || defined(_M_X64)
 namespace sk_detail {
 
-// AVX-512 VNNI kernels (src/quant/sk_codecs_avx512.cpp), reached only behind cpu_avx512_ok().
+// AVX-512 VNNI kernels (src/quant/sk_codecs_avx512.cpp), reached only behind cpu_avx512_latent_ok().
 void sk_quantize_q8_1_g64_avx512(const float* x, BlockQ8_1_G64* out, size_t n) noexcept;
 void sk_dequant_sk_row_avx512(const uint8_t* raw, SkCode code, float* out, size_t n) noexcept;
 float sk_dot_sk_q8_1_row_avx512(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, size_t n) noexcept;

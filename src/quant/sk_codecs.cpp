@@ -1868,8 +1868,7 @@ SkIsa sk_isa() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
         const char* force_env = strata::env_get("FORCE_AVX2");
         const bool force_avx2 = (force_env != nullptr && force_env[0] == '1');
-        if (!force_avx2 && strata::kernels::cpu::cpu_avx2_ok() &&
-            strata::kernels::cpu::cpu_avx512_ok() && strata::kernels::cpu::cpu_avx512vnni_ok()) {
+        if (!force_avx2 && strata::kernels::cpu::cpu_avx512_latent_ok()) {
             return SkIsa::Avx512Vnni;
         }
 #if defined(STRATA_SK_X86_SIMD) && STRATA_AVXVNNI
