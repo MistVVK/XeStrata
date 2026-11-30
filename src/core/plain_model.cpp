@@ -5902,6 +5902,7 @@ void PlainModel::steer_block_out(const Block& b, int64_t T, float* bo, strata::g
 }
 
 bool PlainModel::replicate_cvec(std::string& err) {
+    if (cpu_ != nullptr) return true;
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
         if (!k::cvec_replicate(err)) return false;

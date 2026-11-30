@@ -28,13 +28,15 @@
 namespace strata::kernels {
 
 struct Cvec {
-    const float* dir = nullptr;   ///< device, n_layers * n_embd: project/block-project = unit v_l, add = d_l; zero elsewhere
-    const float* s = nullptr;     ///< device, n_layers: project/block-project = s_l, add = 1; 0 = the layer is not steered
-    const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
-    int mode = 0;                 ///< 0 = project, 1 = add, 2 = block-project
-    int first = 0, last = -1;     ///< the steered layers, inclusive
+    const float* dir = nullptr;      ///< device, n_layers * n_embd: project/block-project = unit v_l, add = d_l; zero elsewhere
+    const float* s = nullptr;        ///< device, n_layers: project/block-project = s_l, add = 1; 0 = the layer is not steered
+    const int* on = nullptr;         ///< device int: 0 = this request runs the stock model
+    const float* host_dir = nullptr; ///< host copy of `dir`, for CPU-offloaded layers (`PlainCpu`)
+    const float* host_s = nullptr;   ///< host copy of `s`, for CPU-offloaded layers (`PlainCpu`)
+    int mode = 0;                    ///< 0 = project, 1 = add, 2 = block-project
+    int first = 0, last = -1;        ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
-    bool loaded() const { return dir != nullptr; }
+    bool loaded() const { return dir != nullptr || host_dir != nullptr; }
     /// Layer l's FFN write is followed by the vector on the residual stream (`project` / `add` only, with a real
     /// direction there).  Decided at load time, never per request: it changes where the residual write happens, so
     /// the graphs depend on it.

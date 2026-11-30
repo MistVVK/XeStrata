@@ -223,11 +223,22 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_dir_host = dir;
     g_s_host = s;
     g_on_host = true;
-    if (!upload_here(err)) return false;
-    const DevTables& t = here();
-    g_cvec.dir = t.dir;
-    g_cvec.s = t.s;
-    g_cvec.on = t.on;
+    if (core::Runtime::count() > 0) {
+        if (!upload_here(err)) {
+            g_cvec = Cvec{};
+            return false;
+        }
+        const DevTables& t = here();
+        g_cvec.dir = t.dir;
+        g_cvec.s = t.s;
+        g_cvec.on = t.on;
+    } else {
+        g_cvec.dir = nullptr;
+        g_cvec.s = nullptr;
+        g_cvec.on = nullptr;
+    }
+    g_cvec.host_dir = g_dir_host.data();
+    g_cvec.host_s = g_s_host.data();
     g_cvec.mode = mode;
     g_cvec.first = first;
     g_cvec.last = last;

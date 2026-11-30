@@ -24,6 +24,7 @@
 #include "strata/core/plain_model.hpp"
 #include "strata/kernels/cpu/cpu_ops.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/platform/env.hpp"
@@ -130,6 +131,7 @@ struct PlainCpu::Impl {
     k::RopeScaling rope_full, rope_swa;
     float theta_swa = 1.0f;
     int64_t max_cells = 0, chunk = 2048;
+    int64_t l0 = 0;   ///< model layer index of layers[0] (non-zero for a GPU's CPU tail)
     std::vector<Layer> layers;
     std::vector<float> out_norm;
     Mat head;
@@ -287,6 +289,7 @@ bool PlainCpu::load(const GgufModel& m, const ModelSpec& s, const PlainOptions& 
     Impl& P = *p_;
     P.s = s;
     P.m = &m;
+    P.l0 = l0;
     const bool plamo = s.arch == ModelArch::Plamo3;
     if (s.arch != ModelArch::Qwen35 && !plamo) {
         err = "plain cpu: the CPU runs the dense models (qwen35, plamo3) only, not " + s.arch_name;
@@ -789,14 +792,50 @@ void PlainCpu::Impl::blocks(int T, int64_t pos) {
             for (int64_t i = 0; i < N; ++i) xr[i] += mr[i];
         });
     };
-    for (Layer& L : layers) {
+    const k::Cvec& cv = k::cvec();
+    const bool cv_on = k::cvec_enabled() && cv.host_dir != nullptr && cv.host_s != nullptr && cv.n_embd == N;
+    // block-project on attention/GDN and FFN outputs before post-norm and residual add (matches GPU steer_block_out)
+    auto steer_block_out = [&](int64_t cl) {
+        if (!cv_on || !cv.covers_block_out(cl)) return;
+        const float sv = cv.host_s[(size_t) cl];
+        if (sv == 0.0f) return;
+        const float* v = cv.host_dir + (size_t) cl * (size_t) N;
+        pool->run(T, [&](int t) {
+            float* b = mix.data() + (size_t) t * (size_t) N;
+            const float c = dot(b, v, (int) N) * sv;
+            for (int64_t i = 0; i < N; ++i) b[i] = std::fmaf(-c, v[i], b[i]);
+        });
+    };
+    // project / add on residual stream after FFN write (matches GPU steer)
+    auto steer = [&](int64_t cl) {
+        if (!cv_on || !cv.covers(cl)) return;
+        const float sv = cv.host_s[(size_t) cl];
+        if (sv == 0.0f) return;
+        const float* v = cv.host_dir + (size_t) cl * (size_t) N;
+        const int mode = cv.mode;
+        pool->run(T, [&](int t) {
+            float* r = x.data() + (size_t) t * (size_t) N;
+            if (mode == 0) {
+                const float c = dot(r, v, (int) N) * sv;
+                for (int64_t i = 0; i < N; ++i) r[i] = std::fmaf(-c, v[i], r[i]);
+            } else {
+                for (int64_t i = 0; i < N; ++i) r[i] += v[i];
+            }
+        });
+    };
+    for (size_t li = 0; li < layers.size(); ++li) {
+        Layer& L = layers[li];
+        const int64_t cl = s.physical_layer(l0 + (int64_t) li);
         norm(L.attn_norm);
         if (L.rec) block_gdn(L, T);
         else block_attn(L, T, pos);
+        steer_block_out(cl);
         add(L.attn_post);
         norm(L.post_norm);
         ffn(L, T);
+        steer_block_out(cl);
         add(L.ffn_post);
+        steer(cl);
     }
 }
 
