@@ -39,6 +39,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
 #include "strata/core/moe_window.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -663,6 +664,8 @@ public:
     /// Writes what this run learned as a profile (rank_learned_profile: the experts in VRAM now, then by the routing
     /// counted since the load, then by the profile it started from), for the next load's `profile`.
     bool save_profile(const std::string& path, std::string& err) const;
+    /// XESTRATA_QSA_SCAN_PROFILE=1: QSA index scan (block scores + top-k) and attention timing share over decode windows.
+    std::string qsa_scan_profile_report() const;
 
     /// Inkling2Loop: per-request QSA indexer toggle (no reload), embedded DSpark query, and selfcheck.
     struct LoopState;
@@ -827,6 +830,8 @@ private:
     /// This window's rows all within the indexer's budget, where the selection is every cell: the QSA layers append
     /// their indexer keys and attend densely, without the query, the scores and the top-k (stage_forward; sexec_)
     bool qsa_short_ = false;
+    /// Active selection mode for the window being recorded/run when twindex_ is ready (Stage 3b guard).
+    bool qsa_use_tw_ = false;
     std::vector<QsaWeights> qsa_weights_;
     std::vector<strata::kernels::QsaIndexerBuffers> qsa_index_;
     std::vector<std::vector<float*>> qsa_tail_snap_;
@@ -1563,6 +1568,7 @@ private:
     std::vector<std::vector<strata::gpu::Graph*>> ssegs_;        ///< per T: its segments
     std::vector<strata::gpu::Graph*> mexec_;                     ///< per T: the MTP layer
     std::vector<strata::gpu::Graph*> rexec_, mrexec_;            ///< per T: the two with every routed expert in VRAM
+    std::vector<int8_t> exec_tw_, rexec_tw_;                     ///< per T: captured QSA mode (-1 none, 0 native, 1 twindex)
     bool res_rec_ = false;                                       ///< recording rexec_ / mrexec_
     int32_t* res_d_ = nullptr;                                   ///< res_ on the device (null: no resident graphs)
     unsigned long long* mirror_table_d_ = nullptr;               ///< device mirror table for resident_plan_set_mirror
@@ -1626,6 +1632,21 @@ private:
     std::map<int, const float*> hdmd_dev_signs_;
     const float* emb_inv_signs_ = nullptr;
     float* hdmd_buf_ = nullptr;
+    // XESTRATA_QSA_SCAN_PROFILE=1: per-window QSA scan (scores + top-k) and attention timing
+    bool qsa_scan_prof_ = false;
+    bool qsa_scan_prof_events_ = false;
+    unsigned long long* qsa_prof_dev_ = nullptr;
+    std::vector<unsigned long long> qsa_prof_host_;
+    std::array<strata::gpu::Event*, 2> qsa_prof_win_ev_{nullptr, nullptr};
+    std::vector<std::array<strata::gpu::Event*, 4>> qsa_prof_layer_ev_;
+    double qsa_prof_scores_ = 0.0, qsa_prof_topk_ = 0.0, qsa_prof_attn_ = 0.0, qsa_prof_win_ = 0.0;
+    double qsa_prof_wall_ms_ = 0.0;
+    int64_t qsa_prof_wins_ = 0, qsa_prof_toks_ = 0;
+    // Twindex model-independent indexer SHA-256 (blk.<l>.indexer.* in layer order) and optional metadata hash
+    std::string twindex_indexer_hash_;
+    std::string twindex_extra_hash_;
+    std::vector<int64_t> qsa_ord_of_;
+    std::unique_ptr<TwindexEngine> twindex_;
 };
 
 }  // namespace strata::core

@@ -39,6 +39,7 @@
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
 #include "strata/core/split_role.hpp"
+#include "strata/core/twindex_capture.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -254,11 +255,15 @@ PlainModel::~PlainModel() {
             strata::gpu::free(conv_snap_[g][t]);
         }
     strata::gpu::free(hist_dev_);
+    twindex_.reset();
     for (void* p : allocs_) strata::gpu::free(p);
     for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_prob_, (void*) fill_tmp_,
                     (void*) hand_host_, (void*) h_rroute_})
         strata::gpu::free(p);
     if (swap_ev_ != nullptr) strata::gpu::event_destroy(swap_ev_);
+    for (auto* e : qsa_prof_win_ev_) if (e != nullptr) strata::gpu::event_destroy(e);
+    for (auto& arr : qsa_prof_layer_ev_)
+        for (auto* e : arr) if (e != nullptr) strata::gpu::event_destroy(e);
     if (swap_cs_ != nullptr) strata::gpu::stream_destroy(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_destroy(cs_);
 }
@@ -1484,25 +1489,134 @@ bool PlainModel::load_qwen(std::string& err) {
     if (sparse_qsa_) {
         qsa_index_.resize((size_t) n_attn);
         qsa_tail_snap_.resize((size_t) n_attn);
+        qsa_ord_of_.assign((size_t) n_attn, -1);
+        int64_t total_qsa = 0;
+        const int64_t pre_loop_cut = loop_ad_.active ? loop_ad_.core_start : 24;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (!b.recurrent && b.attn >= 0 && (size_t) b.attn < qsa_ord_of_.size() &&
+                !(qsa_mode_ == QsaMode::PreLoop && phys_layer_of(l) >= pre_loop_cut))
+                qsa_ord_of_[(size_t) b.attn] = total_qsa++;
+        }
+        // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
+        const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
+        const int64_t qsa_blocks = cells / 4 + 1;
+        const int64_t tw_max_nq = std::max<int64_t>(16, opt_.max_t);
+        TwindexFit tw_fit;
+        TwindexStartupDecision tw_dec;
+        bool tw_want = false;
+        if (twindex_requested() && total_qsa > 0) {
+            const auto& tw_cfg = twindex_config();
+            std::string tw_err;
+            bool tw_not_found = false;
+            std::vector<std::string> tw_hints;
+            if (!opt_.gguf.empty()) tw_hints.push_back(opt_.gguf);
+            if (twindex_load_fit(twindex_indexer_hash_, total_qsa, tw_fit, tw_err, tw_hints, &tw_not_found)) {
+                int64_t stage_qsa = 0;
+                for (size_t a = 0; a < qsa_weights_.size(); ++a)
+                    if (qsa_weights_[a].q.data) ++stage_qsa;
+                int64_t stage_attn = 0;
+                for (int64_t i = 0; i < n_attn; ++i) {
+                    bool mine = has_mtp_ && i == mtp_.attn;
+                    for (int64_t l = lb_; l < le_ && !mine; ++l) mine = blocks_[(size_t) l].attn == i;
+                    if (mine && !(opt_.encoder && i > 0)) ++stage_attn;
+                }
+                const uint64_t hd = static_cast<uint64_t>(qs.head_dim);
+                const uint64_t i8_row = hd + hd / k::KV_Q8_GROUP * 2;
+                const uint64_t kv_row =
+                    opt_.kv_tcq != 0 ? 2 * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
+                    : opt_.kv_q4 == 1 ? 2 * static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd))
+                    : opt_.kv_q4 == 2 ? (i8_row + static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd)))
+                    : opt_.kv_int8 ? 2 * i8_row : 4 * hd;
+                const uint64_t est_kv = static_cast<uint64_t>(stage_attn) * static_cast<uint64_t>(cells) *
+                                        static_cast<uint64_t>(qs.n_head_kv) * kv_row;
+                const uint64_t reserve_b =
+                    opt_.reserve_mib >= 0 ? (static_cast<uint64_t>(opt_.reserve_mib) << 20) : (512ull << 20);
+                size_t f_vram = 0, t_vram = 0;
+                const bool vram_ok = strata::gpu::mem_info(&f_vram, &t_vram) && f_vram > 0;
+                const uint64_t free_b = vram_ok ? counted_free(f_vram, f_vram, opt_.vram_free_mib) : 0;
+                const uint64_t avail_vram =
+                    (vram_ok && free_b > est_kv + reserve_b) ? (free_b - est_kv - reserve_b) : 0;
+                tw_dec = twindex_decide_startup(stage_qsa, qsa_blocks, tw_max_nq, avail_vram, vram_ok,
+                                                /*with_current=*/true, /*native_use_rows=*/false, rope_full_,
+                                                qsa_bf16_table_, tw_fit, "xestrata plain", cs_);
+                tw_want = tw_dec.enable;
+            } else if (!tw_not_found || tw_cfg.force_on()) {
+                std::fprintf(stderr, "xestrata plain: twindex disabled: %s (falling back to native QSA)\n",
+                             tw_err.c_str());
+            }
+        }
         auto take = [&](auto*& p, size_t bytes) {
             if (!strata::gpu::alloc_device(&p, bytes)) return false;
             allocs_.push_back(p);
             return strata::gpu::memset(p, 0, bytes);
         };
-        // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
-        const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
+        std::vector<const float*> tw_pooled((size_t) std::max<int64_t>(total_qsa, 0), nullptr);
         for (size_t a = 0; a < qsa_weights_.size(); ++a) {
             if (!qsa_weights_[a].q.data) continue;
             auto& ib = qsa_index_[a];
+            bool pool_ok = false;
+            if (tw_want) {
+                const size_t pbytes = (size_t) qsa_blocks * 128 * 4;
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (strata::gpu::alloc_host(&hp, pbytes) && strata::gpu::device_pointer(&dp, hp)) {
+                    std::memset(hp, 0, pbytes);
+                    ib.pooled = static_cast<float*>(dp);
+                    allocs_.push_back(dp);
+                    pool_ok = true;
+                } else {
+                    std::fprintf(stderr, "xestrata plain: twindex: cannot pin %.1f MiB of host RAM (falling back to VRAM)\n",
+                                 (double) pbytes / 1048576.0);
+                    tw_want = false;
+                }
+            }
+            if (!pool_ok) pool_ok = take(ib.pooled, (size_t) qsa_blocks * 128 * 4);
             if (!take(ib.tail, size_t(3) * 128 * 4) || !take(ib.dead, size_t(128) * 4) ||
-                !take(ib.pooled, (size_t) (cells / 4 + 1) * 128 * 4) || !take(ib.block_pos, 4)) {
+                !pool_ok || !take(ib.block_pos, 4)) {
                 err = "plain model: no VRAM for the QSA indexer state";
                 return false;
             }
+            if (tw_want && a < qsa_ord_of_.size() && qsa_ord_of_[a] >= 0)
+                tw_pooled[(size_t) qsa_ord_of_[a]] = ib.pooled;
             for (int t = 0; t < opt_.max_t - 1; ++t) {
                 float* copy = nullptr;
                 if (!take(copy, size_t(3) * 128 * 4)) { err = "plain model: no VRAM for QSA tail copies"; return false; }
                 qsa_tail_snap_[a].push_back(copy);
+            }
+        }
+        if (tw_want) {
+            auto tw = std::make_unique<TwindexEngine>();
+            std::string tw_err;
+            if (tw->init(tw_fit, tw_pooled, qsa_blocks, tw_max_nq, rope_full_, qsa_bf16_table_, tw_err, 0, true, &tw_dec)) {
+                twindex_ = std::move(tw);
+            } else {
+                std::fprintf(stderr, "xestrata plain: twindex init failed: %s (falling back to native QSA)\n",
+                             tw_err.c_str());
+            }
+        }
+        if (const char* pe = strata::env_get("QSA_SCAN_PROFILE"); pe != nullptr && pe[0] != '\0' && std::strtol(pe, nullptr, 10) != 0) {
+            qsa_scan_prof_ = true;
+            const bool want_events = !k::gpu_stamp_available() || step_form_.form() == 1;
+            if (!want_events) {
+                const size_t n_stamps = 2 + (size_t) n_attn * 4;
+                if (take(qsa_prof_dev_, n_stamps * sizeof(unsigned long long))) {
+                    qsa_prof_host_.assign(n_stamps, 0);
+                } else {
+                    qsa_scan_prof_ = false;
+                }
+            } else {
+                qsa_scan_prof_events_ = true;
+                step_form_.fix(1);
+                bool ok_ev = strata::gpu::event_create(&qsa_prof_win_ev_[0], true) &&
+                             strata::gpu::event_create(&qsa_prof_win_ev_[1], true);
+                qsa_prof_layer_ev_.assign((size_t) n_attn, {nullptr, nullptr, nullptr, nullptr});
+                for (size_t a = 0; ok_ev && a < qsa_weights_.size(); ++a) {
+                    if (!qsa_weights_[a].q.data) continue;
+                    for (int k = 0; ok_ev && k < 4; ++k)
+                        ok_ev = strata::gpu::event_create(&qsa_prof_layer_ev_[a][(size_t) k], true);
+                }
+                if (!ok_ev) { qsa_scan_prof_ = false; qsa_scan_prof_events_ = false; }
             }
         }
     }
@@ -1736,8 +1850,11 @@ bool PlainModel::load_qwen(std::string& err) {
                 bool mine2 = has_mtp_ && i2 == mtp_.attn;
                 for (int64_t l = lb_; l < le_ && !mine2; ++l) mine2 = blocks_[(size_t) l].attn == i2;
                 if (!mine2 || (opt_.encoder && i2 > 0)) continue;   // an encoder's layers share the first's cells
-                if (sparse_qsa_ && (size_t) i2 < qsa_index_.size() && qsa_index_[(size_t) i2].tail)
-                    total += (uint64_t) (want / 4 + 1) * 128 * 4 + (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
+                if (sparse_qsa_ && (size_t) i2 < qsa_index_.size() && qsa_index_[(size_t) i2].tail) {
+                    if (!(twindex_ && twindex_->ready()))
+                        total += (uint64_t) (want / 4 + 1) * 128 * 4;
+                    total += (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
+                }
                 if (kv_streamed((size_t) i2))   // streamed: the ring's VRAM, fixed (the rest is the host copy, in RAM)
                     total += kv_block_bytes(kv_stream_slots_ * qs.page_size);
                 else
@@ -1926,6 +2043,8 @@ bool PlainModel::load_qwen(std::string& err) {
     msegs_.assign((size_t) opt_.max_t + 1, {});
     rexec_.assign((size_t) opt_.max_t + 1, nullptr);
     mrexec_.assign((size_t) opt_.max_t + 1, nullptr);
+    exec_tw_.assign((size_t) opt_.max_t + 1, int8_t{-1});
+    rexec_tw_.assign((size_t) opt_.max_t + 1, int8_t{-1});
     return true;
 }
 
@@ -4492,6 +4611,7 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
                     k::kv_ring_restore(st->kv_pools(a), st->kv_host_[a], fmt, b0, pages, st->kv_stream_slots_, qs,
                                        st->cs_);
         }
+        if (st->twindex_ && st->twindex_->ready()) st->twindex_->recompress_all(snap.tokens / 4, st->cs_);
     }
     return true;
 }
@@ -4530,6 +4650,7 @@ bool PlainModel::reset(std::string& err) {
              strata::gpu::memset(ib.pooled, 0, (size_t) (opt_.max_cells / 4 + 1) * 128 * 4) &&
              strata::gpu::memset(ib.block_pos, 0, 4);
     }
+    if (twindex_ && twindex_->ready()) twindex_->reset_all(nullptr);
     ring_end_ = ring_from_ = 0;
     cur_ = -1;
     drafts_.clear();
@@ -4764,6 +4885,11 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
+            if (twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() && qsa_ord_of_[(size_t) a] >= 0) {
+                const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0);
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &rp);
+            }
             k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs,
                                     window_of(b));
         } else if (sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
@@ -4782,10 +4908,35 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
+            const bool tw_ready =
+                twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() && qsa_ord_of_[(size_t) a] >= 0;
+            const k::TwindexRopeArgs tw_rp =
+                tw_ready ? k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0) : k::TwindexRopeArgs{};
+            if (tw_ready)
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &tw_rp);
+            const bool use_tw = tw_ready && qsa_use_tw_;
             const int64_t blocks = opt_.max_cells / 4 + 1;
-            k::qsa_block_scores(ib.pooled, ib.dead, qsa_query_, step_, T, blocks, qs, qsa_scores_, cs);
-            k::qsa_block_topk_with_current(qsa_scores_, step_, T, blocks, 2052, qs, qsa_ids_, cs);
+            const bool prof = qsa_scan_prof_ && !qsa_short_;
+            auto prof_mark = [&](int slot) {
+                if (!prof) return;
+                if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_layer_ev_[(size_t) a][(size_t) slot], cs);
+                else k::gpu_stamp(qsa_prof_dev_, (int) (2 + (size_t) a * 4 + (size_t) slot), cs);
+            };
+            prof_mark(0);
+            if (use_tw) {
+                twindex_->select(qsa_ord_of_[(size_t) a], ib.dead, qsa_query_, step_, T, 2052, true, qs, qsa_ids_, cs,
+                                 0, &tw_rp);
+                prof_mark(1);
+                prof_mark(2);
+            } else {
+                k::qsa_block_scores(ib.pooled, ib.dead, qsa_query_, step_, T, blocks, qs, qsa_scores_, cs);
+                prof_mark(1);
+                k::qsa_block_topk_with_current(qsa_scores_, step_, T, blocks, 2052, qs, qsa_ids_, cs);
+                prof_mark(2);
+            }
             k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_, T, cs);
+            prof_mark(3);
         } else if (rows) {   // each row over its own slot's cells
             for (int t = 0; t < T; ++t)
                 k::qsa_dense_attn_batch(qcur_ + (size_t) t * NH * HD, kv_pools((size_t) a, row_slot_[(size_t) t]),
@@ -5039,6 +5190,8 @@ void PlainModel::drop_window_graphs() {
         }
     for (auto& g : rexec_)
         if (g) { strata::gpu::graph_destroy(g); g = nullptr; }
+    std::fill(exec_tw_.begin(), exec_tw_.end(), int8_t{-1});
+    std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
 }
 
 uint64_t PlainModel::window_drafts_bytes(int drafts) const {
@@ -5192,6 +5345,11 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
     const float eps = (float) s.rms_eps;
     const int64_t NKV = attn_shapes().n_head_kv;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
+    const bool prof = qsa_scan_prof_ && !qsa_short_;
+    if (prof) {
+        if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_win_ev_[0], cs);
+        else k::gpu_stamp(qsa_prof_dev_, 0, cs);
+    }
     if (loop && !first()) {
         k::copy_from_mapped(g_hs_, m_in_, (int64_t) T * 2 * N, cs);
         if (!s.mhc_active_before(lb_)) k::glm5_hc_mean(g_hs_, x_, N, T, cs, 2);
@@ -5255,10 +5413,18 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
         } else {
             k::copy_from_mapped(m_hand_, x_, (int64_t) T * N, cs);
         }
+        if (prof) {
+            if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_win_ev_[1], cs);
+            else k::gpu_stamp(qsa_prof_dev_, 1, cs);
+        }
         return true;
     }
     k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N, T, eps, cs);
     head_logits(hn_, T, cs);   // the tokens are picked after the graph (forward), with the run's sampler
+    if (prof) {
+        if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_win_ev_[1], cs);
+        else k::gpu_stamp(qsa_prof_dev_, 1, cs);
+    }
     return true;
 }
 
@@ -5463,6 +5629,8 @@ bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::st
         drop(sexec_, v);
         drop_segs(ssegs_, v);
         drop(rexec_, v);
+        if (v < exec_tw_.size()) exec_tw_[v] = -1;
+        if (v < rexec_tw_.size()) rexec_tw_[v] = -1;
     }
     evicted = true;
     return true;
@@ -5743,15 +5911,68 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
     // the last row within the budget (or runtime QSA disabled, e.g. multimodal dense policy): keep indexer keys current
     // while attending densely (sexec_ / ssegs_)
-    qsa_short_ = sparse_qsa_ && !res && (!qsa_runtime_on_ || pos + T <= attn_shapes().idx_top_k);
+    const bool short_qsa = sparse_qsa_ && !res && (!qsa_runtime_on_ || pos + T <= attn_shapes().idx_top_k);
+    const bool has_tw = sparse_qsa_ && twindex_ && twindex_->ready();
+    const bool want_tw = !short_qsa && has_tw && twindex_->should_select(pos + T, T, attn_shapes().idx_top_k);
+    qsa_short_ = short_qsa;
+    qsa_use_tw_ = want_tw;
+    if (!eager && !short_qsa && has_tw) {
+        const int8_t target = want_tw ? int8_t{1} : int8_t{0};
+        if (res) {
+            if (rexec_[(size_t) T] != nullptr && rexec_tw_[(size_t) T] != target) {
+                if (!strata::gpu::stream_sync(cs_)) {
+                    qsa_short_ = false;
+                    qsa_use_tw_ = false;
+                    err = std::string("plain model: twindex switch sync: ") + strata::gpu::last_error();
+                    return false;
+                }
+                strata::gpu::graph_destroy(rexec_[(size_t) T]);
+                rexec_[(size_t) T] = nullptr;
+                rexec_tw_[(size_t) T] = -1;
+                if (want_tw)
+                    std::fprintf(stderr,
+                                 "xestrata plain: twindex switched on for %d-token resident window at pos %lld "
+                                 "(%lld blocks >= %lld)\n",
+                                 T, (long long) pos, (long long) ((pos + T) / 4),
+                                 (long long) twindex_->runtime_threshold(T));
+            }
+        } else if ((exec_[(size_t) T] != nullptr || !segs_[(size_t) T].empty()) && exec_tw_[(size_t) T] != target) {
+            if (!strata::gpu::stream_sync(cs_)) {
+                qsa_short_ = false;
+                qsa_use_tw_ = false;
+                err = std::string("plain model: twindex switch sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (exec_[(size_t) T] != nullptr) {
+                strata::gpu::graph_destroy(exec_[(size_t) T]);
+                exec_[(size_t) T] = nullptr;
+            }
+            for (auto* g : segs_[(size_t) T]) strata::gpu::graph_destroy(g);
+            segs_[(size_t) T].clear();
+            exec_tw_[(size_t) T] = -1;
+            if (want_tw)
+                std::fprintf(stderr,
+                             "xestrata plain: twindex switched on for %d-token window at pos %lld "
+                             "(%lld blocks >= %lld)\n",
+                             T, (long long) pos, (long long) ((pos + T) / 4),
+                             (long long) twindex_->runtime_threshold(T));
+        }
+    }
     auto& ex = qsa_short_ ? sexec_ : exec_;
     auto& sg = qsa_short_ ? ssegs_ : segs_;
-    if (!err.empty() || (!res && !record(T, false, err))) { qsa_short_ = false; return false; }
+    if (!err.empty() || (!res && !record(T, false, err))) {
+        qsa_short_ = false;
+        qsa_use_tw_ = false;
+        return false;
+    }
+    if (!eager && !short_qsa && !res) exec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = eager ? run_window(T, false, err)
                     : res ? launch_res(T, false, rexec_[(size_t) T], moe_trunk_, moe_local_.data(), err)
                           : launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
+    if (ok && !eager && !short_qsa && res) rexec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
     qsa_short_ = false;   // (the batch windows and the MTP layer record the full form)
+    qsa_use_tw_ = false;
     if (!ok) return false;
     if (cpu_tail_ != nullptr && !tail_and_head(T, pos, err)) return false;
     if (last()) pick(logits_, T, pos, m_out_, cs_);
@@ -5761,6 +5982,52 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     }
     res_count();
     const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (qsa_scan_prof_ && !short_qsa) {
+        if (qsa_scan_prof_events_) {
+            float wms = 0.0f;
+            if (strata::gpu::event_elapsed_ms(&wms, qsa_prof_win_ev_[0], qsa_prof_win_ev_[1])) {
+                double sc = 0.0, tk = 0.0, at = 0.0;
+                for (size_t a = 0; a < qsa_weights_.size(); ++a) {
+                    if (!qsa_weights_[a].q.data) continue;
+                    float ms0 = 0.0f, ms1 = 0.0f, ms2 = 0.0f;
+                    if (strata::gpu::event_elapsed_ms(&ms0, qsa_prof_layer_ev_[a][0], qsa_prof_layer_ev_[a][1])) sc += ms0;
+                    if (strata::gpu::event_elapsed_ms(&ms1, qsa_prof_layer_ev_[a][1], qsa_prof_layer_ev_[a][2])) tk += ms1;
+                    if (strata::gpu::event_elapsed_ms(&ms2, qsa_prof_layer_ev_[a][2], qsa_prof_layer_ev_[a][3])) at += ms2;
+                }
+                qsa_prof_scores_ += sc;
+                qsa_prof_topk_ += tk;
+                qsa_prof_attn_ += at;
+                qsa_prof_win_ += (double) wms;
+                qsa_prof_wall_ms_ += win_ms;
+                ++qsa_prof_wins_;
+                qsa_prof_toks_ += T;
+            }
+        } else if (qsa_prof_dev_ != nullptr &&
+                   strata::gpu::copy(qsa_prof_host_.data(), qsa_prof_dev_,
+                                     qsa_prof_host_.size() * sizeof(unsigned long long))) {
+            const auto diff = [](unsigned long long b, unsigned long long a) {
+                return (a != 0 && b >= a) ? (double) (b - a) : 0.0;
+            };
+            const double w = diff(qsa_prof_host_[1], qsa_prof_host_[0]);
+            if (w > 0.0) {
+                double sc = 0.0, tk = 0.0, at = 0.0;
+                for (size_t a = 0; a < qsa_weights_.size(); ++a) {
+                    if (!qsa_weights_[a].q.data) continue;
+                    const size_t base = 2 + a * 4;
+                    sc += diff(qsa_prof_host_[base + 1], qsa_prof_host_[base + 0]);
+                    tk += diff(qsa_prof_host_[base + 2], qsa_prof_host_[base + 1]);
+                    at += diff(qsa_prof_host_[base + 3], qsa_prof_host_[base + 2]);
+                }
+                qsa_prof_scores_ += sc;
+                qsa_prof_topk_ += tk;
+                qsa_prof_attn_ += at;
+                qsa_prof_win_ += w;
+                qsa_prof_wall_ms_ += win_ms;
+                ++qsa_prof_wins_;
+                qsa_prof_toks_ += T;
+            }
+        }
+    }
     if (timing) step_form_.timed(win_ms, "xestrata plain", "the decode windows");
     pcie_probe_after(win_ms, T);
     if (disp_.failed) {
@@ -5924,10 +6191,15 @@ bool PlainModel::mtp_slots(const int* slot, const int* rows, const int32_t* toke
         }
     const uint64_t key = slots_key(slot, T) | (uint64_t{1} << 63);   // (a key apart from a pattern of two rows a slot)
     row_slot_.assign(slot, slot + T);
+    qsa_use_tw_ = sparse_qsa_ && twindex_ && twindex_->ready();
     struct Clear {
         std::vector<int>& v;
-        ~Clear() { v.clear(); }
-    } clear{row_slot_};
+        bool& tw;
+        ~Clear() {
+            v.clear();
+            tw = false;
+        }
+    } clear{row_slot_, qsa_use_tw_};
     const bool eager = step_form_.form() == 1;
     if ((!eager && !capture(T, true, mbexec_[key], mbsegs_[key], err)) || !stage(tokens, T, 0, err, true, pos))
         return false;
@@ -5968,10 +6240,15 @@ bool PlainModel::stage_slots(const int32_t* tokens, const int* slot, const int64
                              int T, const float* hand_in, std::string& err) {
     const uint64_t set = slots_key(slot, T);
     row_slot_.assign(slot, slot + T);
+    qsa_use_tw_ = sparse_qsa_ && twindex_ && twindex_->ready();
     struct Clear {
         std::vector<int>& v;
-        ~Clear() { v.clear(); }
-    } clear{row_slot_};
+        bool& tw;
+        ~Clear() {
+            v.clear();
+            tw = false;
+        }
+    } clear{row_slot_, qsa_use_tw_};
     const bool eager = step_form_.form() == 1;
     if ((!eager && !capture(T, false, bexec_[set], bsegs_[set], err)) || !settle_window(err) ||
         !stage(tokens, T, 0, err, first(), pos))
@@ -7035,6 +7312,10 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
         sparse_qsa_ = true;
         qsa_bf16_table_ = true;
         qsa_runtime_on_ = opt_.qsa_default_set ? opt_.qsa_default : true;
+        twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
+        if (const auto* tw_h = m.meta().get("sensenova_loop.qsa.indexer_sha256");
+            tw_h && tw_h->type == MetaType::STRING)
+            twindex_extra_hash_ = tw_h->s;
         qsa_weights_.resize((size_t) n_attn);
         for (int64_t l = lb_; l < le_; ++l) {
             const Block& b = blocks_[(size_t) l];
@@ -7195,6 +7476,7 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
         sparse_qsa_ = true;
         qsa_bf16_table_ = false;
         qsa_runtime_on_ = opt_.qsa_default_set ? opt_.qsa_default : true;
+        if (!use_sidecar) twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
         std::fprintf(stderr, "xestrata plain: QSA enabled (%s, mode=%s, %d/%lld attention visits, %zu unique layers, "
                              "FP32 RoPE, default=%s)\n",
                      use_sidecar ? "sidecar safetensors" : "embedded GGUF",
@@ -7525,6 +7807,33 @@ bool PlainModel::load_mtp_safetensors(std::string& err) {
         return false;
     }
     return true;
+}
+
+std::string PlainModel::qsa_scan_profile_report() const {
+    if (!qsa_scan_prof_ || qsa_prof_wins_ <= 0 || qsa_prof_win_ <= 0.0) return std::string();
+    const double n = (double) qsa_prof_wins_;
+    const double sc = qsa_prof_scores_ / n;
+    const double tk = qsa_prof_topk_ / n;
+    const double scan = sc + tk;
+    const double at = qsa_prof_attn_ / n;
+    const double win = qsa_prof_win_ / n;
+    const double wall = qsa_prof_wall_ms_ / n;
+    const double scan_pct = 100.0 * scan / win;
+    const double attn_pct = 100.0 * at / win;
+    char buf[320];
+    if (qsa_scan_prof_events_) {
+        std::snprintf(buf, sizeof buf,
+                      "qsa scan profile (events): scores %.3f + topk %.3f = scan %.3f ms (%.2f%%), "
+                      "attn %.3f ms (%.2f%%) of %.3f ms/win GPU (%.3f ms wall) over %lld windows",
+                      sc, tk, scan, scan_pct, at, attn_pct, win, wall, (long long) qsa_prof_wins_);
+    } else {
+        std::snprintf(buf, sizeof buf,
+                      "qsa scan profile (stamps): scores %.2f + topk %.2f = scan %.2f (%.2f%%), "
+                      "attn %.2f (%.2f%%) of %.2f M ticks/win (%.3f ms wall) over %lld windows",
+                      sc / 1e6, tk / 1e6, scan / 1e6, scan_pct, at / 1e6, attn_pct, win / 1e6, wall,
+                      (long long) qsa_prof_wins_);
+    }
+    return buf;
 }
 
 }  // namespace strata::core

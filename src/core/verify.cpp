@@ -9,6 +9,7 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -410,6 +411,8 @@ void Verifier::taps_off() {
         if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
     for (auto& e : exec_res_)
         if (e) { strata::gpu::graph_destroy(e); e = nullptr; }
+    std::fill_n(exec_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    std::fill_n(exec_res_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
     for (auto& v : segs_) {
         for (auto* e : v) strata::gpu::graph_destroy(e);
         v.clear();
@@ -598,6 +601,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last
     tap_layers_.clear();
     tap_slot_.assign((size_t) g.n_layers, -1);
+    std::fill_n(exec_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    std::fill_n(exec_res_tw_, strata::kernels::kWindowMaxT + 1, int8_t{-1});
+    use_tw_ = false;
     for (int l : tap_req_)
         if (l >= lb_ && l < le_ && l < g.n_layers - 1) {
             tap_slot_[(size_t) l] = (int) tap_layers_.size();
@@ -1248,6 +1254,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + (ptrdiff_t) tb * kStepCount + kStepPos,
                                                     (int) kStepCount, n, 0, (const float*) wikn->data, EPS, ib, s,
                                                     st.max_cells, rope_scaling(), cs);
+                    if (st.twindex != nullptr && st.twindex_layer >= 0)
+                        st.twindex->compress_steps(st.twindex_layer, step_ + (ptrdiff_t) tb * kStepCount + kStepPos,
+                                                   (int) kStepCount, n, st.max_cells, cs);
                 } else
                 for (int t = tb; t < te; ++t) {
                     const QsaState& sx = slot_ss(t).qsa_states[qi];
@@ -1255,6 +1264,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     native_qsa_indexer_append(idx_raw + t * ID, step_ + (size_t) t * kStepCount + kStepPos, 0,
                                               (const float*) wikn->data, EPS, ib, s, sx.max_cells,
                                               rope_scaling(), cs);
+                    if (sx.twindex != nullptr && sx.twindex_layer >= 0)
+                        sx.twindex->compress_steps(sx.twindex_layer, step_ + (size_t) t * kStepCount + kStepPos, 0, 1,
+                                                   sx.max_cells, cs);
                 }
                 stamp(l, 9, grp);
                 if (!qbr)
@@ -1290,7 +1302,7 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     bool same = nrows > 1;
                     for (int t = tb; same && t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
-                        same = sx.kv_mode != 1 &&  // a streamed slot resolves its blocks before its attention
+                        same = sx.kv_mode != 1 && sx.twindex == nullptr &&  // a streamed/twindex slot runs per row
                                qsa_kv_format(sx) == qsa_kv_format(slot_ss(tb).qsa_states[qi]);
                     }
                     // every slot's rows in one launch (upstream 7a9245b6c); auto times the scores' two forms.  A
@@ -1325,10 +1337,15 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         const int32_t* step_t = step_ + (size_t) t * kStepCount;
-                        qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_t, 1,
-                                         max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
-                        qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_t, 1, max_blocks_, cap_, s,
-                                       sel_ + (size_t) t * cap_, cs);
+                        if (sx.twindex != nullptr && sx.twindex_layer >= 0) {
+                            sx.twindex->select_const_steps(sx.twindex_layer, sx.idx_dead, qidx_ + (size_t) t * IQ * ID,
+                                                           step_t, 1, cap_, s, sel_ + (size_t) t * cap_, cs);
+                        } else {
+                            qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) t * IQ * ID, step_t, 1,
+                                             max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs);
+                            qsa_block_topk(scores_ + (size_t) t * max_blocks_, step_t, 1, max_blocks_, cap_, s,
+                                           sel_ + (size_t) t * cap_, cs);
+                        }
                         qsa_kv_resolve(sx, *g_, sel_ + (size_t) t * cap_, step_t, 1, cap_, cs);
                         const QsaAttnPools px = qsa_attn_pools(sx);
                         qsa_decode_attn_batch(qcur_ + (size_t) t * NH * HD, px, sel_ + (size_t) t * cap_, step_t,
@@ -1346,12 +1363,17 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 const float* q_win = qidx_ + (ptrdiff_t) tb * IQ * ID;
                 const int32_t* st_win = step_ + (ptrdiff_t) tb * kStepCount;
                 float* sc_win = scores_ + (size_t) tb * max_blocks_;
-                if (qsa_rows && n > 1)
-                    qsa_block_scores_rows(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win, cs);
-                else
-                    qsa_block_scores(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win, cs);
-                qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + (size_t) tb * kStepCount, n, max_blocks_, cap_, s,
-                               sel_ + (size_t) tb * cap_, cs);
+                if (use_tw_ && st.twindex != nullptr && st.twindex_layer >= 0) {
+                    st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, q_win, st_win, n, cap_, s,
+                                                   sel_ + (size_t) tb * cap_, cs);
+                } else {
+                    if (qsa_rows && n > 1)
+                        qsa_block_scores_rows(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win, cs);
+                    else
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, q_win, st_win, n, max_blocks_, s, sc_win, cs);
+                    qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + (size_t) tb * kStepCount, n,
+                                   max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, cs);
+                }
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + (size_t) tb * kStepCount, n, cap_, cs);
@@ -1714,6 +1736,8 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
             exec_res_[t] = nullptr;
             ++dropped;
         }
+        exec_tw_[t] = -1;
+        exec_res_tw_[t] = -1;
     }
     return true;
 }
@@ -1738,10 +1762,12 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     }
     for (auto* e : segs_[victim]) strata::gpu::graph_destroy(e);
     segs_[victim].clear();
+    exec_tw_[victim] = -1;
     if (exec_res_[victim] != nullptr) {
         strata::gpu::graph_destroy(exec_res_[victim]);
         exec_res_[victim] = nullptr;
     }
+    exec_res_tw_[victim] = -1;
     evicted = true;
     return true;
 }
@@ -1800,6 +1826,7 @@ bool Verifier::capture(int T, std::string& err) {
                                      "--vram-reserve-mib or --vram-reserve-later-mib keeps them)\n", T, freed_sizes);
             if (win_.segmented()) segs_[T].push_back(last);
             else exec_[T] = last;
+            exec_tw_[T] = use_tw_ ? int8_t{1} : int8_t{0};
             if (strata::env_get("VERIFY_NODES") != nullptr)   // what the window graph holds (SYCL names no kernels)
                 std::fprintf(stderr, "xestrata verify: the %d-token window graph has %zu nodes\n", T,
                              strata::gpu::graph_nodes(win_.segmented() ? segs_[T].back() : exec_[T]));
@@ -1857,6 +1884,7 @@ bool Verifier::capture_res(int T, std::string& err) {
             if (freed_sizes > 0)
                 std::fprintf(stderr, "xestrata verify: no VRAM for the %d-token resident window graph: freed the graphs "
                                      "of %d other window sizes\n", T, freed_sizes);
+            exec_res_tw_[T] = use_tw_ ? int8_t{1} : int8_t{0};
             const bool synced = strata::gpu::stream_sync(cs_);
             std::fprintf(stderr, "xestrata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
                          synced ? "ok" : strata::gpu::last_error());
@@ -1869,6 +1897,53 @@ bool Verifier::capture_res(int T, std::string& err) {
         if (!evicted) { err = cap_err; return false; }
         ++freed_sizes;
     }
+}
+
+bool Verifier::prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err) {
+    const auto& tw = ss_->twindex;
+    const bool has_tw = tw != nullptr && tw->ready();
+    const bool want_tw = has_tw && tw->should_select(pos0 + T, T, shapes_of(*g_).idx_top_k);
+    use_tw_ = want_tw;
+    if (!has_tw) return true;
+    const int8_t target = want_tw ? int8_t{1} : int8_t{0};
+    if (res) {
+        if (exec_res_[T] != nullptr && exec_res_tw_[T] != target) {
+            if (!wait_commit(err)) return false;
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = std::string("verify: twindex switch sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            strata::gpu::graph_destroy(exec_res_[T]);
+            exec_res_[T] = nullptr;
+            exec_res_tw_[T] = -1;
+            if (want_tw)
+                std::fprintf(stderr,
+                             "xestrata verify: twindex switched on for %d-token resident window at pos %lld "
+                             "(%lld blocks >= %lld)\n",
+                             T, (long long) pos0, (long long) ((pos0 + T) / 4), (long long) tw->runtime_threshold(T));
+        }
+    } else {
+        if ((exec_[T] != nullptr || !segs_[T].empty()) && exec_tw_[T] != target) {
+            if (!wait_commit(err)) return false;
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = std::string("verify: twindex switch sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (exec_[T] != nullptr) {
+                strata::gpu::graph_destroy(exec_[T]);
+                exec_[T] = nullptr;
+            }
+            for (auto* e : segs_[T]) strata::gpu::graph_destroy(e);
+            segs_[T].clear();
+            exec_tw_[T] = -1;
+            if (want_tw)
+                std::fprintf(stderr,
+                             "xestrata verify: twindex switched on for %d-token window at pos %lld "
+                             "(%lld blocks >= %lld)\n",
+                             T, (long long) pos0, (long long) ((pos0 + T) / 4), (long long) tw->runtime_threshold(T));
+        }
+    }
+    return true;
 }
 
 bool Verifier::capture_commit(std::string& err) {
@@ -1939,6 +2014,11 @@ bool Verifier::capture_commit(std::string& err) {
             if (ok && fits && nq > 0) {
                 native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, commit_ + 2, 1,
                                                        (int) MT, 0, EPS, il, nq, s, mc, rope_scaling(), cs_);
+                if (ss.twindex && ss.twindex->ready()) {
+                    int64_t tw_layers[QsaIndexerLayers::kMax] = {};
+                    for (int i = 0; i < nq; ++i) tw_layers[i] = qsa_index + i;
+                    ss.twindex->compress_steps_layers(tw_layers, nq, commit_ + 2, 1, (int) MT, mc, cs_);
+                }
                 qsa_batched = true;
             }
         }
@@ -1967,6 +2047,8 @@ bool Verifier::capture_commit(std::string& err) {
                 native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qsa_index * MT * ID, commit_ + 2, 1, (int) MT, 0,
                                                 (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                 rope_scaling(), cs_);
+                if (st.twindex != nullptr && st.twindex_layer >= 0)
+                    st.twindex->compress_steps(st.twindex_layer, commit_ + 2, 1, (int) MT, st.max_cells, cs_);
                 ++qsa_index;
             }
         }
@@ -2005,6 +2087,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
     }
     const bool res = res_graph_ && all_resident();
+    if (!prepare_twindex_graph(T, pos0, res, err)) return false;
     captured_last_ = res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty();
     if (!(res ? capture_res(T, err) : capture(T, err)) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
@@ -2340,6 +2423,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                         native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
                                                   commitb_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
                                                   (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), cs_);
+                    if (st.twindex != nullptr && st.twindex_layer >= 0)
+                        st.twindex->compress_steps(st.twindex_layer, commitb_ + (size_t) rows[first] * CB + 2, 1,
+                                                   t - first, st.max_cells, cs_);
                 }
                 ++qsa_index;
             }
@@ -2747,6 +2833,9 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                                       commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
                                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                       rope_scaling(), cs_);
+                        if (st.twindex != nullptr && st.twindex_layer >= 0)
+                            st.twindex->compress_steps(st.twindex_layer, commitd_ + (size_t) rows[first] * CB + 2, 1,
+                                                       t - first, st.max_cells, cs_);
                     }
                     ++qsa_index;
                 }
@@ -3207,6 +3296,7 @@ bool Verifier::capture_all(std::string& err) {
     if (win_.segmented()) { err = "verify: pipelined windows need a GPU whose running kernels see the host's writes"; return false; }
     if (!always_publish_) { err = "verify: pipelined windows need set_always_publish before init"; return false; }
     if (rt_dump_ || rt_replay_) { err = "XESTRATA_ROUTE_DUMP / XESTRATA_ROUTE_REPLAY: not with pipelined windows"; return false; }
+    use_tw_ = ss_->twindex != nullptr && ss_->twindex->ready() && ss_->twindex->force_on();
     for (int T = 1; T <= max_t_; ++T)
         if (!capture(T, err)) return false;
     if (!capture_commit(err)) return false;
@@ -3289,6 +3379,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         if (!wait_commit_event("the previous commit", ev_commit_, err)) return false;
         commit_live_ = false;
     }
+    if (!prepare_twindex_graph(T, pos0, /*res=*/false, err) || !capture(T, err)) return false;
     win_.reset();
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
