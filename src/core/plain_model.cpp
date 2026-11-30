@@ -8555,9 +8555,20 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
     if (!settle_swaps(max_swaps > 0, err)) return false;
     if (!pending_.empty()) return true;   // the last round's copies are still landing: no new round yet
     using Swap = TierSwap;   // out < 0: a free slot
-    std::vector<Swap> swaps = choose_swaps(
-        disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
-        [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
+    const bool use_lecar = expert_evict_lecar();
+    if (use_lecar) {
+        if (lecar_.n_layers != L || lecar_.n_expert != E) lecar_.init(L, E);
+        ++lecar_step_;
+        lecar_.observe_usage(disp_.usage.data(), res_.data(), lecar_step_);
+    }
+    std::vector<Swap> swaps =
+        use_lecar
+            ? choose_swaps_lecar(
+                  disp_.usage.data(), res_.data(), lecar_, L, E, opt_.adapt_min_gain,
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; })
+            : choose_swaps(
+                  disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
     // with the RAM copy of what VRAM does not hold (complement_), an expert evicted for one the RAM has goes back into
     // the RAM in its place through an exchange buffer; past the buffers it would be read from the files from then on
     // while the one that came in is held twice, so such a swap waits for a round with room.  The round after a prompt
@@ -8595,6 +8606,7 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
         if (w.out < 0) {
             if (free_[(size_t) w.layer].empty()) continue;
         } else {   // the evicted expert's slot becomes the layer's free one, which the fill takes
+            if (use_lecar) lecar_.record_eviction(w.layer, w.out, w.by_lru, lecar_step_);
             const int32_t slot = res_[(size_t) (w.layer * E + w.out)];
             res_[(size_t) (w.layer * E + w.out)] = -1;
             free_[(size_t) w.layer].push_back(slot);

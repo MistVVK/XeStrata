@@ -1637,6 +1637,8 @@ private:
     int64_t adapt_period_ = 0;
     bool adapt_auto_ = false;
     int64_t adapt_rows_ = 0;
+    LecarState lecar_;
+    uint64_t lecar_step_ = 0;
     bool serve_ = false;   ///< --serve: the window probes that change when a swap is applied stay off (set_serve)
     double pool_ms_ = 0, win_ms_ = 0;   ///< this stage's windows: the CPU pool's host time and the whole
     /// The root's period and the stages' phases from it: the rounds in turn, a share of the period apart.

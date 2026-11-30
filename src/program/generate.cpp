@@ -9657,12 +9657,26 @@ int main(int argc, char** argv) {
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         int64_t adapt_swaps_n = 0, adapt_sync_n = 0;   // STRATA_DECODE_TIMING: swaps issued, of them synchronous
+        strata::core::LecarState lecar_state;
+        uint64_t lecar_step = 0;
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             using Swap = strata::core::TierSwap;
-            std::vector<Swap> swaps = strata::core::choose_swaps(
-                drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain, [](int64_t) { return 0; },
-                [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); });
+            const bool use_lecar = strata::core::expert_evict_lecar();
+            if (use_lecar) {
+                if (lecar_state.n_layers != g.n_layers || lecar_state.n_expert != g.n_expert)
+                    lecar_state.init(g.n_layers, g.n_expert);
+                ++lecar_step;
+                lecar_state.observe_usage(drive.d.usage.data(), host_res.data(), lecar_step);
+            }
+            std::vector<Swap> swaps =
+                use_lecar
+                    ? strata::core::choose_swaps_lecar(
+                          drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert, o.adapt_min_gain,
+                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); })
+                    : strata::core::choose_swaps(
+                          drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
+                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); });
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -9693,6 +9707,7 @@ int main(int argc, char** argv) {
                     return false;
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
+                if (use_lecar) lecar_state.record_eviction(s.layer, s.out, s.by_lru, lecar_step);
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
@@ -16149,6 +16164,8 @@ int main(int argc, char** argv) {
         // Plan v0.3 P6: the VRAM tier follows the conversation.  Candidates are missing experts routed at least
         // twice (decayed); each is paired with its layer's least-routed resident expert and swapped when it was
         // routed clearly more often.  Copies run between rounds, when the GPU is idle.
+        strata::core::LecarState lecar_state;
+        uint64_t lecar_step = 0;
         auto adapt = [&]() -> bool {
             const Clock::time_point ta = Clock::now();
             ++adapt_rounds;
@@ -16160,9 +16177,21 @@ int main(int argc, char** argv) {
             }
             if (trace_adapt) std::fprintf(stderr, "xestrata: ADAPT round=%lld considering\n", (long long) adapt_rounds);
             using Swap = strata::core::TierSwap;
-            std::vector<Swap> swaps = strata::core::choose_swaps(
-                drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain, [](int64_t) { return 0; },
-                [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); });
+            const bool use_lecar = strata::core::expert_evict_lecar();
+            if (use_lecar) {
+                if (lecar_state.n_layers != g.n_layers || lecar_state.n_expert != g.n_expert)
+                    lecar_state.init(g.n_layers, g.n_expert);
+                ++lecar_step;
+                lecar_state.observe_usage(drive.d.usage.data(), host_res.data(), lecar_step);
+            }
+            std::vector<Swap> swaps =
+                use_lecar
+                    ? strata::core::choose_swaps_lecar(
+                          drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert, o.adapt_min_gain,
+                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); })
+                    : strata::core::choose_swaps(
+                          drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
+                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); });
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -16183,6 +16212,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata generate: an adaptive refill failed\n");
                     return false;
                 }
+                if (use_lecar) lecar_state.record_eviction(s.layer, s.out, s.by_lru, lecar_step);
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
