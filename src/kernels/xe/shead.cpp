@@ -131,7 +131,7 @@ void shead_top512(const float* h, const float* bt, const int8_t* a, const float*
         qu.parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) vocab * wg}, {1, (size_t) wg}), [=](sycl::nd_item<2> it) {
             const int r = (int) it.get_group(0), token = (int) it.get_group(1), t = (int) it.get_local_id(1);
             float v = 0;
-            for (int j = t; j < rank; j += wg) v += q[(size_t) r * rank + j] * a[(size_t) token * rank + j];
+            for (int j = t; j < rank; j += wg) v += q[(size_t) r * rank + j] * (float) a[(size_t) token * rank + j];
             v = sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>());
             if (t == 0) {
                 const float value = v * as[token];

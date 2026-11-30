@@ -672,7 +672,8 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                             const int qb = qh / G;
                             const int h = qh - qb * G;
                             const int q_lim = snall[qb];
-                            const float* qz = q_all + (z0 + (size_t) qb) * q_stride + (size_t) (kvh * G + h) * HD + lane * N;
+                            const float* qz = q_all + (z0 + (size_t) qb) * q_stride + (size_t) (kvh * G + h) * HD +
+                                              (size_t) lane * N;
                             float qv[N];
 #pragma unroll
                             for (int e4 = 0; e4 < N / 4; ++e4) {

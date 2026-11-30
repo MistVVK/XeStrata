@@ -58,7 +58,7 @@ std::vector<uint8_t> container(std::vector<Mat>& mats) {
     };
     std::string tensors;
     for (Mat& m : mats) {
-        std::vector<uint16_t> lut(2 * y::kStates), sc((size_t) m.rows);
+        std::vector<uint16_t> lut((size_t) 2 * y::kStates), sc((size_t) m.rows);
         for (auto& v : lut) v = k::f16_from_f32(gauss(rng));
         for (auto& v : sc) v = k::f16_from_f32(0.01f + 0.02f * std::fabs(gauss(rng)));
         const int S = m.cols / 256, wps = 4 * m.bits;
@@ -145,7 +145,7 @@ struct DevMat {
         y::lut8_tau(c, t, l8, tv);
         words = Buf<uint32_t>(y::device_order(c, t));
         lut8 = Buf<uint16_t>(l8);
-        lut16 = Buf<uint16_t>(std::vector<uint16_t>(c.lut16(t), c.lut16(t) + 2 * y::kStates));
+        lut16 = Buf<uint16_t>(std::vector<uint16_t>(c.lut16(t), c.lut16(t) + (ptrdiff_t) 2 * y::kStates));
         tau = Buf<float>(tv);
         sc16 = Buf<uint16_t>(std::vector<uint16_t>(c.scale16(t), c.scale16(t) + d.rows));
         si = Buf<int8_t>(y::sign_stream(t.rot_in.rule, t.rot_in.sign_seed, t.rot_in.sign_offset, (size_t) d.cols));
@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
                     for (int k0 = 0; k0 < chunks && ok; ++k0)
                         for (int q = 0; q < 4; ++q)
                             if (dev[(((size_t) s * chunks + k0) * t.physical_rows + r) * 4 + q] !=
-                                m.units[((size_t) r * S + s) * wps + k0 * 4 + q])
+                                m.units[((size_t) r * S + s) * wps + (size_t) k0 * 4 + q])
                                 ok = false;
             check(ok, m.name + " warp->device_order exact");
         }

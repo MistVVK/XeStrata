@@ -91,7 +91,8 @@ inline uint32_t state_msb(const uint32_t* w, int end, int first) {
 inline uint32_t pair8(const uint16_t* lut8, uint32_t st) { return lut8[st]; }
 /// The FP16 pair a state picks (the .yskn prompt's dequantization, lut16): the two halves as one word
 inline uint32_t pair16(const uint16_t* lut16, uint32_t st) {
-    return (uint32_t) lut16[2 * st] | ((uint32_t) lut16[2 * st + 1] << 16);
+    const size_t i = (size_t) st * 2;
+    return (uint32_t) lut16[i] | ((uint32_t) lut16[i + 1] << 16);
 }
 
 }  // namespace strata::kernels::trellis

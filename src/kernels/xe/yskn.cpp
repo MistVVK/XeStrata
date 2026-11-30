@@ -170,7 +170,7 @@ sycl::event dequant_f16_slm(sycl::queue& q, const YsknDev& w, uint16_t* out) {
     auto* out_u4 = reinterpret_cast<u32x4*>(out);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> lut32(sycl::range<1>(kStates), h);
-        sycl::local_accessor<uint32_t, 1> tile(sycl::range<1>(kRowsWg * 33), h);
+        sycl::local_accessor<uint32_t, 1> tile(sycl::range<1>((size_t) kRowsWg * 33), h);
         sycl::local_accessor<uint32_t, 1> prev(sycl::range<1>(kRowsWg), h);
         h.parallel_for(sycl::nd_range<1>((size_t) ntiles * (size_t) S * 128, 128), [=](sycl::nd_item<1> it) {
             const int lid = (int) it.get_local_id(0);
@@ -263,7 +263,7 @@ sycl::event rotate_out_launch(sycl::queue& q, const YsknDev& w, int T, float* y,
         });
     const int nb = rows / kGroup;
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>(2 * kGroup), h);
+        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * nb * 64, 64), [=](sycl::nd_item<1> it) {
             const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / nb, b = blk % nb;
             const auto ctx = prep(t);
@@ -291,7 +291,7 @@ void yskn_act_impl(const YsknDev& w, const InT* x, int64_t ldx, int T, int8_t* x
     const int8_t* si = w.sign_in;
     const int32_t* perm = w.perm_in;
     const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>(2 * kGroup), h);
+        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * G * 64, 64), [=](sycl::nd_item<1> it) {
             const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
             const int cbase = g * kGroup + lid * 8;
@@ -448,8 +448,9 @@ void yskn_dequant_f16(const YsknDev& w, uint16_t* out, void* stream) {
             st = v & 0xFFFu;
         }
         const float sc = f32_from_f16(sc16[r]);
-        const uint16_t h0 = f16_from_f32(f32_from_f16(lut16[2 * st]) * sc);
-        const uint16_t h1 = f16_from_f32(f32_from_f16(lut16[2 * st + 1]) * sc);
+        const size_t st2 = (size_t) st * 2;
+        const uint16_t h0 = f16_from_f32(f32_from_f16(lut16[st2]) * sc);
+        const uint16_t h1 = f16_from_f32(f32_from_f16(lut16[st2 + 1]) * sc);
         reinterpret_cast<uint32_t*>(out)[((size_t) r * cols + (size_t) s * 256) / 2 + (size_t) j] = (uint32_t) h0 | ((uint32_t) h1 << 16);
     });
     finish_launch(stream, e, "yskn_dequant_f16");
@@ -463,7 +464,7 @@ void yskn_rotate_in_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int 
     const int8_t* si = w.sign_in;
     const int32_t* perm = w.perm_in;
     const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>(2 * kGroup), h);
+        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * G * 64, 64), [=](sycl::nd_item<1> it) {
             const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
             const int cbase = g * kGroup + lid * 8;
@@ -477,8 +478,9 @@ void yskn_rotate_in_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int 
             u32x4 pack;
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint16_t h0 = f16_from_f32(r[2 * k] * kInvSqrt512);
-                const uint16_t h1 = f16_from_f32(r[2 * k + 1] * kInvSqrt512);
+                const size_t k2 = (size_t) k * 2;
+                const uint16_t h0 = f16_from_f32(r[k2] * kInvSqrt512);
+                const uint16_t h1 = f16_from_f32(r[k2 + 1] * kInvSqrt512);
                 pack[k] = (uint32_t) h0 | ((uint32_t) h1 << 16);
             }
             reinterpret_cast<u32x4*>(out + (size_t) t * cols + (size_t) g * kGroup)[lid] = pack;

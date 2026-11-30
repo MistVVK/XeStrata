@@ -253,10 +253,10 @@ struct KernelJm {
         const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
         auto lut = local_as<uint16_t>(base + LUT_OFF);
         auto fac = local_as<float>(base + FAC_OFF);
-        auto sg_mem = base + SG_OFF + sgid * JM_SG_BYTES;
-        auto al = local_as<int8_t>(sg_mem);                     // 16 x 48 (768 B): two 16x16 tiles, 16 B row pad
-        auto bl = local_as<int8_t>(sg_mem + 16 * JM_LD);        // 16 x 48 (768 B): two 16x16 col-major tiles, 16 B pad
-        auto cp = local_as<int32_t>(sg_mem);                    // 16 x 16 (1024 B): aliases al + bl after both halves
+        auto sg_mem = base + SG_OFF + (ptrdiff_t) sgid * JM_SG_BYTES;
+        auto al = local_as<int8_t>(sg_mem);                         // 16 x 48 (768 B): two 16x16 tiles, 16 B row pad
+        auto bl = local_as<int8_t>(sg_mem + (ptrdiff_t) 16 * JM_LD);  // 16 x 48 (768 B): two 16x16 col-major tiles, 16 B pad
+        auto cp = local_as<int32_t>(sg_mem);                        // 16 x 16 (1024 B): aliases al + bl after both halves
         load_lut_fac<LANES_32>(it, f, lut, fac);
 
         const int G = f.cols / kGroup, g0 = (wk * G) / f.nw, g1 = ((wk + 1) * G) / f.nw;
@@ -266,11 +266,12 @@ struct KernelJm {
         };
         auto mma_step = [&](int kbase, int p, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
                             mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16>& ci) {
-            *reinterpret_cast<u32x4*>(bl.get() + (size_t) lo * JM_LD + hi * 16) = u32x4{w0, w1, w2, w3};
+            *reinterpret_cast<u32x4*>(bl.get() + (size_t) lo * JM_LD + (size_t) hi * 16) = u32x4{w0, w1, w2, w3};
             const u32x4 av = lo < f.T
-                ? *reinterpret_cast<const u32x4*>(f.xq + (size_t) lo * f.cols + kbase + hi * 128 + 16 * p)
+                ? *reinterpret_cast<const u32x4*>(f.xq + (size_t) lo * f.cols + (size_t) kbase + (size_t) hi * 128 +
+                                                  (size_t) 16 * p)
                 : u32x4{0u, 0u, 0u, 0u};
-            *reinterpret_cast<u32x4*>(al.get() + (size_t) lo * JM_LD + hi * 16) = av;
+            *reinterpret_cast<u32x4*>(al.get() + (size_t) lo * JM_LD + (size_t) hi * 16) = av;
             sycl::group_barrier(sg);
             mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 16, 16, mx::layout::row_major> a;
             mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, 16, 16, mx::layout::col_major> b;
@@ -375,7 +376,7 @@ struct KernelIs {
         const auto base = f.lm.template get_multi_ptr<sycl::access::decorated::no>();
         auto lut = local_as<uint16_t>(base + LUT_OFF);
         auto fac = local_as<float>(base + FAC_OFF);
-        auto sg_mem = base + SG_OFF + sgid * 1024;
+        auto sg_mem = base + SG_OFF + (ptrdiff_t) sgid * 1024;
         auto bl = local_as<int8_t>(sg_mem);              // 32 x IN VNNI (512 B Xe2 / 256 B Xe-HPG)
         auto bw = local_as<uint32_t>(sg_mem);
         auto al0 = local_as<int8_t>(sg_mem + 512);       // 8 x 32 activations for rows 0..7 (256 B)
@@ -392,9 +393,10 @@ struct KernelIs {
             for (int v = lane; v < VECS; v += IN) {
                 const int rr = v >> 1, cc = (v & 1) * 16, tr = t0 + rr;
                 const u32x4 val = tr < f.T
-                    ? *reinterpret_cast<const u32x4*>(f.xq + (size_t) tr * f.cols + kbase + p * IK + cc)
+                    ? *reinterpret_cast<const u32x4*>(f.xq + (size_t) tr * f.cols + (size_t) kbase + (size_t) p * IK +
+                                                      (size_t) cc)
                     : u32x4{0u, 0u, 0u, 0u};
-                *reinterpret_cast<u32x4*>(dst.get() + (size_t) rr * IK + cc) = val;
+                *reinterpret_cast<u32x4*>(dst.get() + (size_t) rr * IK + (size_t) cc) = val;
             }
         };
 
@@ -485,13 +487,17 @@ sycl::event launch(sycl::queue& q, const Fields& f) {
     });
 }
 
-#define YSKN_MMA_K(KT)                                                                  \
-    case 4: return launch<KT<4>>(q, f);                                                 \
-    case 5: return launch<KT<5>>(q, f);                                                 \
-    case 6: return launch<KT<6>>(q, f);                                                 \
-    case 7: return launch<KT<7>>(q, f);                                                 \
-    case 10: return launch<KT<10>>(q, f);                                               \
-    default: return launch<KT<8>>(q, f)
+template<template<int> class KT>
+sycl::event dispatch_k(sycl::queue& q, const Fields& f, int bits) {
+    switch (bits) {
+        case 4: return launch<KT<4>>(q, f);
+        case 5: return launch<KT<5>>(q, f);
+        case 6: return launch<KT<6>>(q, f);
+        case 7: return launch<KT<7>>(q, f);
+        case 10: return launch<KT<10>>(q, f);
+        default: return launch<KT<8>>(q, f);
+    }
+}
 
 // the form's kernel builds for this device (its registers, its sub-group size), asked once
 template<class KT>
@@ -577,14 +583,11 @@ sycl::event yskn_mma_gemv(sycl::queue& q, const YsknDev& w, const int8_t* xq, co
         throw core::DeviceError("yskn_mma_gemv: invalid .yskn matrix");
     Fields f{w.words, w.lut8, xq, alpha, part, w.rows, w.cols, T, w.n_workers, {}};
     switch (shape) {
-        case 1: switch (w.bits) { YSKN_MMA_K(KernelIs16); }
-        case 2: switch (w.bits) { YSKN_MMA_K(KernelIs8); }
+        case 1: return dispatch_k<KernelIs16>(q, f, w.bits);
+        case 2: return dispatch_k<KernelIs8>(q, f, w.bits);
         default:
-            if (xe::amd_wmma(q.get_device())) {
-                switch (w.bits) { YSKN_MMA_K(KernelWm); }
-            } else {
-                switch (w.bits) { YSKN_MMA_K(KernelJm); }
-            }
+            return xe::amd_wmma(q.get_device()) ? dispatch_k<KernelWm>(q, f, w.bits)
+                                                : dispatch_k<KernelJm>(q, f, w.bits);
     }
 }
 
