@@ -105,8 +105,8 @@
   },
   "ATTN_MERGE_PREFETCH": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:1150",
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:1185"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:1151",
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:1186"
    ]
   },
   "ATTN_TRAIN_FWD": {
@@ -1890,17 +1890,17 @@
   },
   "QSA_MIN_CHUNK": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:954"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:955"
    ]
   },
   "QSA_NC": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:946"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:947"
    ]
   },
   "QSA_PERCELL": {
    "reads": [
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:1168"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:1169"
    ]
   },
   "QSA_ROWS": {
@@ -1911,7 +1911,7 @@
   "QSA_SPLIT": {
    "reads": [
     "src/kernels/xe/qsa_decode_attn.cpp:51",
-    "src/kernels/xe/qsa_decode_attn_parts.hpp:950"
+    "src/kernels/xe/qsa_decode_attn_parts.hpp:951"
    ]
   },
   "QUANT_GATHER": {
@@ -2599,7 +2599,7 @@
   },
   "YSKN_MMA": {
    "reads": [
-    "src/kernels/xe/yskn_mma.cpp:537"
+    "src/kernels/xe/yskn_mma.cpp:543"
    ]
   },
   "YSKN_WORKERS": {
