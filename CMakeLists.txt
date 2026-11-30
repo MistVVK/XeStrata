@@ -1702,6 +1702,7 @@ if(STRATA_ENABLE_XE)
     add_test(NAME qsa_parity COMMAND qsa_parity --selftest)
     add_executable(qsa_scan_bench src/kernels/qsa_scan_bench.cpp)
     target_link_libraries(qsa_scan_bench PRIVATE strata_kernels)
+    add_test(NAME twindex_selftest COMMAND qsa_scan_bench --selftest)
     # QSA selection against the 14 recorded reference fixtures (64 sampled positions each = 896).  The five
     # accepted deviations are listed by visit, position and block size in qsa_parity; any other deviation fails.
     # The fixtures live outside the tree: XESTRATA_QSA_896_FIXTURES names their directory, and the test skips
