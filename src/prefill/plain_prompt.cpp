@@ -1828,8 +1828,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     // a chunk whose last row is within the indexer's budget (or dense runtime override) selects every
                     // cell: keep indexer keys current, attend densely
                     const bool qsa = sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data;
-                    const bool use_tw = qsa && twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() &&
-                                        qsa_ord_of_[(size_t) a] >= 0;
+                    const bool use_tw =
+                        qsa && twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a]);
                     const k::TwindexRopeArgs tw_rp =
                         use_tw ? k::twindex_make_rope_args(rope_of(b), 64, qsa_bf16_table_, 0) : k::TwindexRopeArgs{};
                     if (qsa && (!qsa_runtime_on_ || pa + T <= qs.idx_top_k)) {

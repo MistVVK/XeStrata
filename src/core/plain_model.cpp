@@ -1803,13 +1803,26 @@ bool PlainModel::load_qwen(std::string& err) {
         qsa_index_.resize((size_t) n_attn);
         qsa_tail_snap_.resize((size_t) n_attn);
         qsa_ord_of_.assign((size_t) n_attn, -1);
+        std::vector<int64_t> phys_qsa;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if (s.recurrent[(size_t) l]) continue;
+            const int64_t pl = phys_layer_of(l);
+            if (std::find(phys_qsa.begin(), phys_qsa.end(), pl) == phys_qsa.end()) phys_qsa.push_back(pl);
+        }
+        std::sort(phys_qsa.begin(), phys_qsa.end());
+        const int64_t unique_qsa = (int64_t) phys_qsa.size();
         int64_t total_qsa = 0;
+        std::vector<int64_t> visit_phys_idx;
         const int64_t pre_loop_cut = loop_ad_.active ? loop_ad_.core_start : 24;
         for (int64_t l = 0; l < s.n_layer; ++l) {
             const Block& b = blocks_[(size_t) l];
-            if (!b.recurrent && b.attn >= 0 && (size_t) b.attn < qsa_ord_of_.size() &&
-                !(qsa_mode_ == QsaMode::PreLoop && phys_layer_of(l) >= pre_loop_cut))
+            if (!s.recurrent[(size_t) l] && b.attn >= 0 && (size_t) b.attn < qsa_ord_of_.size() &&
+                !(qsa_mode_ == QsaMode::PreLoop && phys_layer_of(l) >= pre_loop_cut)) {
                 qsa_ord_of_[(size_t) b.attn] = total_qsa++;
+                const int64_t pl = phys_layer_of(l);
+                const auto it = std::lower_bound(phys_qsa.begin(), phys_qsa.end(), pl);
+                visit_phys_idx.push_back((int64_t) (it - phys_qsa.begin()));
+            }
         }
         // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
         const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
@@ -1818,16 +1831,44 @@ bool PlainModel::load_qwen(std::string& err) {
         TwindexFit tw_fit;
         TwindexStartupDecision tw_dec;
         bool tw_want = false;
-        if (twindex_requested() && total_qsa > 0) {
+        int64_t tw_native_first = 0;
+        if (twindex_requested() && total_qsa > 0 && unique_qsa > 0 && !twindex_indexer_hash_.empty()) {
             const auto& tw_cfg = twindex_config();
+            tw_native_first = std::clamp<int64_t>(tw_cfg.native_first, 0, total_qsa);
             std::string tw_err;
             bool tw_not_found = false;
             std::vector<std::string> tw_hints;
             if (!opt_.gguf.empty()) tw_hints.push_back(opt_.gguf);
-            if (twindex_load_fit(twindex_indexer_hash_, total_qsa, tw_fit, tw_err, tw_hints, &tw_not_found)) {
+            if (!opt_.qsa_indexer.empty()) tw_hints.push_back(opt_.qsa_indexer);
+            TwindexFit base_fit;
+            if (twindex_load_fit(twindex_indexer_hash_, unique_qsa, base_fit, tw_err, tw_hints, &tw_not_found)) {
+                bool identity_map = (total_qsa == unique_qsa);
+                for (int64_t i = 0; identity_map && i < unique_qsa; ++i)
+                    identity_map = (visit_phys_idx[(size_t) i] == i);
+                if (identity_map) {
+                    tw_fit = std::move(base_fit);
+                } else {
+                    tw_fit.path = base_fit.path;
+                    tw_fit.indexer_sha256 = base_fit.indexer_sha256;
+                    tw_fit.n_layers = total_qsa;
+                    tw_fit.idx_dim = base_fit.idx_dim;
+                    tw_fit.proj_dim = base_fit.proj_dim;
+                    tw_fit.idx_rot = base_fit.idx_rot;
+                    tw_fit.flags = base_fit.flags;
+                    tw_fit.mu.resize((size_t) total_qsa);
+                    tw_fit.proj_a.resize((size_t) total_qsa);
+                    tw_fit.proj_bt.resize((size_t) total_qsa);
+                    for (int64_t qi = 0; qi < total_qsa; ++qi) {
+                        const size_t pi = (size_t) visit_phys_idx[(size_t) qi];
+                        tw_fit.mu[(size_t) qi] = base_fit.mu[pi];
+                        tw_fit.proj_a[(size_t) qi] = base_fit.proj_a[pi];
+                        tw_fit.proj_bt[(size_t) qi] = base_fit.proj_bt[pi];
+                    }
+                }
                 int64_t stage_qsa = 0;
                 for (size_t a = 0; a < qsa_weights_.size(); ++a)
-                    if (qsa_weights_[a].q.data) ++stage_qsa;
+                    if (qsa_weights_[a].q.data && a < qsa_ord_of_.size() && qsa_ord_of_[a] >= tw_native_first)
+                        ++stage_qsa;
                 int64_t stage_attn = 0;
                 for (int64_t i = 0; i < n_attn; ++i) {
                     bool mine = has_mtp_ && i == mtp_.attn;
@@ -1850,10 +1891,12 @@ bool PlainModel::load_qwen(std::string& err) {
                 const uint64_t free_b = vram_ok ? counted_free(f_vram, f_vram, opt_.vram_free_mib) : 0;
                 const uint64_t avail_vram =
                     (vram_ok && free_b > est_kv + reserve_b) ? (free_b - est_kv - reserve_b) : 0;
-                tw_dec = twindex_decide_startup(stage_qsa, qsa_blocks, tw_max_nq, avail_vram, vram_ok,
-                                                /*with_current=*/true, /*native_use_rows=*/false, rope_full_,
-                                                qsa_bf16_table_, tw_fit, "xestrata plain", cs_);
-                tw_want = tw_dec.enable;
+                if (stage_qsa > 0) {
+                    tw_dec = twindex_decide_startup(stage_qsa, qsa_blocks, tw_max_nq, avail_vram, vram_ok,
+                                                    /*with_current=*/true, /*native_use_rows=*/false, rope_full_,
+                                                    qsa_bf16_table_, tw_fit, "xestrata plain", cs_);
+                    tw_want = tw_dec.enable;
+                }
             } else if (!tw_not_found || tw_cfg.force_on()) {
                 std::fprintf(stderr, "xestrata plain: twindex disabled: %s (falling back to native QSA)\n",
                              tw_err.c_str());
@@ -1868,8 +1911,10 @@ bool PlainModel::load_qwen(std::string& err) {
         for (size_t a = 0; a < qsa_weights_.size(); ++a) {
             if (!qsa_weights_[a].q.data) continue;
             auto& ib = qsa_index_[a];
+            const int64_t qi = a < qsa_ord_of_.size() ? qsa_ord_of_[a] : -1;
+            const bool layer_tw = tw_want && qi >= tw_native_first;
             bool pool_ok = false;
-            if (tw_want) {
+            if (layer_tw) {
                 const size_t pbytes = (size_t) qsa_blocks * 128 * 4;
                 void* hp = nullptr;
                 void* dp = nullptr;
@@ -1890,8 +1935,7 @@ bool PlainModel::load_qwen(std::string& err) {
                 err = "plain model: no VRAM for the QSA indexer state";
                 return false;
             }
-            if (tw_want && a < qsa_ord_of_.size() && qsa_ord_of_[a] >= 0)
-                tw_pooled[(size_t) qsa_ord_of_[a]] = ib.pooled;
+            if (tw_want && qi >= tw_native_first) tw_pooled[(size_t) qi] = ib.pooled;
             for (int t = 0; t < opt_.max_t - 1; ++t) {
                 float* copy = nullptr;
                 if (!take(copy, size_t(3) * 128 * 4)) { err = "plain model: no VRAM for QSA tail copies"; return false; }
@@ -5272,7 +5316,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
-            if (twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() && qsa_ord_of_[(size_t) a] >= 0) {
+            if (twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a])) {
                 const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0);
                 twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
                                          cs, &rp);
@@ -5296,7 +5340,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 }
             }
             const bool tw_ready =
-                twindex_ && twindex_->ready() && (size_t) a < qsa_ord_of_.size() && qsa_ord_of_[(size_t) a] >= 0;
+                twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a]);
             const k::TwindexRopeArgs tw_rp =
                 tw_ready ? k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0) : k::TwindexRopeArgs{};
             if (tw_ready)
@@ -7861,16 +7905,23 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
     if (use_sidecar) {
         try {
             strata::image::SafeTensors st(opt_.qsa_indexer);
-            for (int64_t l = lb_; l < le_; ++l) {
-                const Block& b = blocks_[(size_t) l];
-                if (b.recurrent) continue;
+            // Collect all unique physical attention layers in ascending order so sidecar SHA-256 matches
+            // twindex_indexer_sha256_gguf(m) bit-for-bit across T=1, Looped (T=2/3), pre_loop, and split loads.
+            std::vector<int64_t> all_phys;
+            for (int64_t l = 0; l < s.n_layer; ++l) {
+                if (s.recurrent[(size_t) l]) continue;
                 const int64_t pl = phys_layer_of(l);
-                if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) continue;
-                if (auto it = by_phys.find(pl); it != by_phys.end()) {
-                    qsa_weights_[(size_t) b.attn] = it->second;
-                    ++active_visits;
-                    continue;
-                }
+                if (std::find(all_phys.begin(), all_phys.end(), pl) == all_phys.end()) all_phys.push_back(pl);
+            }
+            std::sort(all_phys.begin(), all_phys.end());
+            auto needs_upload = [&](int64_t pl) {
+                if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) return false;
+                for (int64_t l = lb_; l < le_; ++l)
+                    if (!s.recurrent[(size_t) l] && phys_layer_of(l) == pl) return true;
+                return false;
+            };
+            strata::artifact::manifest_detail::Sha256 hasher;
+            for (int64_t pl : all_phys) {
                 std::string pfx = "model.language_model.layers." + std::to_string(pl) + ".self_attn._qsa_indexer.";
                 if (st.find(pfx + "q_proj.weight") == nullptr)
                     pfx = "model.layers." + std::to_string(pl) + ".self_attn._qsa_indexer.";
@@ -7892,6 +7943,14 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
                 for (float& v : qn) v += 1.0f;
                 for (float& v : kn) v += 1.0f;
                 for (float& v : kbn) v += 1.0f;
+                // Hash in exact GGUF alphabetical suffix order:
+                // k_norm.pre_weight, k_norm.weight (=k_block_norm), k_proj.weight, q_norm.weight, q_proj.weight
+                hasher.update(reinterpret_cast<const uint8_t*>(kn.data()), kn.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(kbn.data()), kbn.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(kp.data()), kp.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(qn.data()), qn.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(qp.data()), qp.size() * sizeof(float));
+                if (!needs_upload(pl)) continue;
                 QsaWeights w;
                 const float *qd = nullptr, *kd = nullptr;
                 if (!upload_vec_f32(qp, qd, pfx + "q_proj.weight") ||
@@ -7903,7 +7962,20 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
                 w.q = {qd, kF32, (int) s.n_embd, 512};
                 w.k = {kd, kF32, (int) s.n_embd, 128};
                 by_phys[pl] = w;
-                qsa_weights_[(size_t) b.attn] = w;
+            }
+            const auto dig = hasher.finish();
+            static const char kHex[] = "0123456789abcdef";
+            twindex_indexer_hash_.assign(64, '0');
+            for (size_t i = 0; i < 32; ++i) {
+                twindex_indexer_hash_[2 * i] = kHex[dig[i] >> 4];
+                twindex_indexer_hash_[2 * i + 1] = kHex[dig[i] & 0x0fu];
+            }
+            for (int64_t l = lb_; l < le_; ++l) {
+                const Block& b = blocks_[(size_t) l];
+                if (b.recurrent) continue;
+                const int64_t pl = phys_layer_of(l);
+                if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) continue;
+                qsa_weights_[(size_t) b.attn] = by_phys.at(pl);
                 ++active_visits;
             }
         } catch (const std::exception& e) {
@@ -7912,6 +7984,7 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
         }
     } else {
         // Embedded GGUF indexers (higa2515 Qwen3.8-27B-QSA-GGUF)
+        twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
         const struct { const char* key; uint64_t value; } opt_fields[] = {
             {"head_count", 4}, {"key_length", 128}, {"top_k", 2048}};
         for (const auto& f : opt_fields) {
@@ -7962,12 +8035,11 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
         sparse_qsa_ = true;
         qsa_bf16_table_ = false;
         qsa_runtime_on_ = opt_.qsa_default_set ? opt_.qsa_default : true;
-        if (!use_sidecar) twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
         std::fprintf(stderr, "xestrata plain: QSA enabled (%s, mode=%s, %d/%lld attention visits, %zu unique layers, "
-                             "FP32 RoPE, default=%s)\n",
+                             "FP32 RoPE, default=%s, sha256=%.12s)\n",
                      use_sidecar ? "sidecar safetensors" : "embedded GGUF",
                      qsa_mode_ == QsaMode::PreLoop ? "pre_loop" : "all", active_visits, (long long) n_attn,
-                     by_phys.size(), qsa_runtime_on_ ? "on" : "off");
+                     by_phys.size(), qsa_runtime_on_ ? "on" : "off", twindex_indexer_hash_.c_str());
     }
     return true;
 }
