@@ -705,6 +705,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
+                                   src/core/plain_model_ernie.cpp
                                    src/core/pcie_split.cpp
                                    src/artifact/yskn.cpp
                                    src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
@@ -1042,8 +1043,7 @@ if(STRATA_ENABLE_XE)
   # expert products on the decode kernels' DP4a dots ran at 0.34x and 0.25x of it on the B70 and were dropped.
   add_library(strata_prefill STATIC src/prefill/gemm.cpp src/prefill/kernels.cpp src/prefill/gdn_chunk.cpp
                                     src/prefill/prefill.cpp src/prefill/moe_mmq.cpp src/prefill/plain_prompt.cpp
-                                    src/prefill/plain_prompt_glm5.cpp
-                                    src/ernie5_5/model.cpp src/ernie5_5/main.cpp)
+                                    src/prefill/plain_prompt_glm5.cpp src/prefill/plain_prompt_ernie.cpp)
   target_include_directories(strata_prefill PUBLIC include)
   target_link_libraries(strata_prefill PUBLIC strata_engine)
   # mmq::swiglu_quantize writes the bytes kernels::iq_mmq_quantize writes, and swiglu feeds both: the same

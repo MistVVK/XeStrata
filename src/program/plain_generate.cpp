@@ -30,6 +30,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/grammar.hpp"
 #include "strata/core/script_guard.hpp"
 #include "strata/core/logit_bias.hpp"
@@ -113,6 +114,7 @@ bool parse_ids(const std::string& text, std::vector<int32_t>& out) {
 // Throws when the file cannot be opened (missing, unreadable, or refused by the reader, as a GGUF or .strata with
 // bytes after its data).
 std::string architecture(const std::string& path) {
+    if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return "ernie5_5_moe";
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -128,11 +130,15 @@ std::string architecture(const std::string& path) {
     return a->s == "inkling2" ? std::string("inkling2_loop") : a->s;
 }
 
+bool is_ernie_arch(const std::string& arch) {
+    return arch == "ernie55" || arch == "ernie5_5" || arch == "ernie5_5_moe";
+}
+
 // Whether the model has no experts (a dense model): its structure, read from the GGUF's expert_count before the
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
-    if (arch.empty() || strata::artifact::is_strata_file(path)) return false;
+    if (arch.empty() || is_ernie_arch(arch) || strata::artifact::is_strata_file(path)) return false;
     try {
         const GgufModel m = GgufModel::open(path);
         const MetaValue* e = m.meta().get(arch + ".expert_count");
@@ -146,6 +152,7 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
 // The tokens that end a generation: the GGUF's end-of-sequence, end-of-turn and end-of-message tokens it names
 std::vector<int32_t> eos_tokens(const std::string& path) {
     std::vector<int32_t> ids;
+    if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -3055,10 +3062,26 @@ int plain_main(int argc, char** argv) {
         else if (a == "--draft-model") opt.draft_model = next("--draft-model");
         else if (a == "--draft-conf") opt.draft_conf = std::strtod(next("--draft-conf"), nullptr);
         else if (a == "--draft-rule") opt.draft_rule = next("--draft-rule");
-        else if (a == "--prompt-chunk" || a == "--chunk") {
+        else if (a == "--prompt-chunk" || a == "--chunk" || a == "--window") {
             opt.prompt_chunk = std::strtoll(next(a.c_str()), nullptr, 10);
             opt.prompt_chunk_given = true;
         }
+        else if (a == "--fp8" || a == "--quant") opt.ernie_fp8_quant = true;
+        else if (a == "--fp-base") opt.ernie_fp8_quant = false;
+        else if (a == "--act-fp8") opt.ernie_act_fp8 = true;
+        else if (a == "--kv-format") opt.ernie_kv_format = next("--kv-format");
+        else if (a == "--expert-vram-mib") opt.ernie_expert_vram_mib = std::strtoll(next("--expert-vram-mib"), nullptr, 10);
+        else if (a == "--expert-ram-mib") opt.ernie_expert_ram_mib = std::strtoll(next("--expert-ram-mib"), nullptr, 10);
+        else if (a == "--profile") opt.ernie_profile = true;
+        else if (a == "--layers") opt.ernie_layers = std::strtoll(next("--layers"), nullptr, 10);
+        else if (a == "--dump") opt.ernie_dump = next("--dump");
+        else if (a == "--logits-out") dump_path = next("--logits-out");
+        else if (a == "--do-sample") sp.greedy = false;
+        else if (a == "--min-p") sp.min_p = std::strtof(next("--min-p"), nullptr);
+        else if (a == "--penalty-repeat") sp.penalty_repeat = std::strtof(next("--penalty-repeat"), nullptr);
+        else if (a == "--penalty-freq") sp.penalty_freq = std::strtof(next("--penalty-freq"), nullptr);
+        else if (a == "--penalty-present") sp.penalty_present = std::strtof(next("--penalty-present"), nullptr);
+        else if (a == "--penalty-last-n") sp.penalty_last_n = std::max(0, (int) std::strtol(next("--penalty-last-n"), nullptr, 10));
         else if (a == "--vram-experts-gb") opt.vram_experts_gb = std::strtod(next("--vram-experts-gb"), nullptr);
         else if (a == "--ram-experts-gb") opt.ram_experts_gb = std::strtod(next("--ram-experts-gb"), nullptr);
         else if (a == "--threads") opt.pool_workers = std::max(0, (int) std::strtol(next("--threads"), nullptr, 10));
@@ -3215,7 +3238,10 @@ int plain_main(int argc, char** argv) {
         opt.max_cells = (int64_t) prompt.size() + n_new + opt.max_t;
 
     if (sp.greedy) sp.temperature = 0.0f;
-    if (stop_eos && eos.empty()) eos = eos_tokens(gguf);
+    if (stop_eos && eos.empty()) {
+        eos = eos_tokens(gguf);
+        if (eos.empty() && is_ernie_arch(arch)) eos = {2, 8};
+    }
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" && arch != "inkling2_loop") {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop and inkling2_loop\n", arch.c_str());
         opt.vision = false;
@@ -3320,8 +3346,9 @@ int plain_main(int argc, char** argv) {
     // alone and stays so when the MTP wins.  auto without --serve: the MTP.
     PlainDrafters dr;
     {
-        const bool want = (opt.draft == "dflash2" || opt.draft == "auto") && !opt.draft_model.empty() &&
-                          opt.split_at.empty() && !opt.split_auto && opt.batch_slots == 0 && !opt.cpu;
+        const bool want = !is_ernie_arch(arch) && (opt.draft == "dflash2" || opt.draft == "auto") &&
+                          !opt.draft_model.empty() && opt.split_at.empty() && !opt.split_auto &&
+                          opt.batch_slots == 0 && !opt.cpu;
         if (opt.draft == "dflash2" && (!want || !serve)) {
             std::fprintf(stderr, "xestrata (%s): --draft dflash2 needs --serve, --draft-model PACK, one GPU and no "
                                  "--batch\n", arch.c_str());
@@ -3429,7 +3456,7 @@ int plain_main(int argc, char** argv) {
     }
     if (!cvecs.files.empty()) {   // before the first window records the blocks
         if (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop ||
-            model.spec().arch == ModelArch::GigaChat4) {
+            model.spec().arch == ModelArch::GigaChat4 || model.spec().arch == ModelArch::Ernie55) {
             std::fprintf(stderr, "xestrata (%s): --control-vector is not available for this model yet\n", arch.c_str());
             return 2;
         }
@@ -3480,9 +3507,11 @@ int plain_main(int argc, char** argv) {
     }
     if (serve && !opt.draft_costs.empty())
         opt.draft_costs_key = strata::spec::draft_costs_key(argc, argv, strata::core::devices_key_text(), opt.draft_costs_key);
-    if (serve)
-        return plain_serve(model, opt, arch, eos.empty() ? eos_tokens(gguf) : eos, profile_save, save_min, cache,
-                           folder, cvecs, dr);
+    if (serve) {
+        std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf) : eos;
+        if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
+        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr);
+    }
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump_file(nullptr, &std::fclose);
     if (!dump_path.empty()) {
@@ -3604,6 +3633,7 @@ int plain_main(int argc, char** argv) {
                      (long long) model.pl_gate().held(), model.pl_gate().threshold(false));
     if (const std::string qp = model.qsa_scan_profile_report(); !qp.empty())
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), qp.c_str());
+    if (model.is_ernie() && opt.ernie_profile) model.ernie_print_profile();
     return 0;
 }
 

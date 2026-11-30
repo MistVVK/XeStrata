@@ -17,7 +17,7 @@
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
-#include "strata/ernie5_5/engine.hpp"
+#include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
 #include "strata/core/runtime.hpp"
@@ -1722,7 +1722,7 @@ int check_model(const std::string& gguf) {
     };
     std::vector<std::string> problems;
     std::string arch, ple, experts;
-    if (std::filesystem::is_directory(gguf) && strata::ernie5_5::is_ernie5_5_dir(gguf)) {
+    if (std::filesystem::is_directory(gguf) && strata::core::ernie5_5::is_ernie5_5_dir(gguf)) {
         std::printf("{\"ok\":true,\"arch\":\"ernie5_5_moe\",\"experts\":[{\"types\":\"MXFP4/MXFP4/MXFP4\","
                     "\"blocks\":[1]}],\"ple\":\"\",\"problems\":[]}\n");
         return 0;
@@ -1752,7 +1752,28 @@ int check_model(const std::string& gguf) {
             if (!blocks.empty() && q35 && s.n_nextn == 1 &&
                 model.find("blk." + std::to_string(s.n_layer) + ".nextn.eh_proj.weight") != nullptr)
                 blocks.push_back(s.n_layer);
-            if (!blocks.empty()) {
+            if (!blocks.empty() && s.arch == strata::ModelArch::Ernie55) {
+                std::vector<std::pair<std::string, std::string>> groups;
+                const bool maya = (s.arch_name == "ernie55");
+                for (int64_t l : blocks) {
+                    const std::string p = maya ? ("model.layers." + std::to_string(l) + ".block_sparse_moe.experts.0.")
+                                               : ("blk." + std::to_string(l) + ".");
+                    const strata::TensorInfo* wg = model.find(p + (maya ? "w1.weight" : "ffn_gate_exps.weight"));
+                    const strata::TensorInfo* wu = model.find(p + (maya ? "w3.weight" : "ffn_up_exps.weight"));
+                    const strata::TensorInfo* wd = model.find(p + (maya ? "w2.weight" : "ffn_down_exps.weight"));
+                    if (!wg || !wu || !wd) {
+                        problems.push_back("ERNIE 5.5 layer " + std::to_string(l) + " is missing routed expert tensors");
+                        continue;
+                    }
+                    const std::string t = std::string(wg->type_name()) + "/" + wu->type_name() + "/" + wd->type_name();
+                    auto it = std::find_if(groups.begin(), groups.end(), [&](const auto& e) { return e.first == t; });
+                    if (it == groups.end()) it = groups.insert(groups.end(), {t, std::string()});
+                    it->second += (it->second.empty() ? "" : ",") + std::to_string(l);
+                }
+                for (const auto& e : groups)
+                    experts += std::string(experts.empty() ? "" : ",") + "{\"types\":" + quote(e.first) +
+                               ",\"blocks\":[" + e.second + "]}";
+            } else if (!blocks.empty()) {
                 if (!strata::core::expert_layout_from_gguf(gguf, blocks, s.n_expert, s.n_embd, s.n_ff_exp, err, q38)) {
                     problems.push_back(err);
                 } else {
@@ -2532,9 +2553,7 @@ int main(int argc, char** argv) {
     }
     for (int i = 1; i + 1 < argc; ++i)   // setup's --gguf: whether the model runs here, no GPU opened
         if (std::strcmp(argv[i], "--check-model") == 0) return check_model(argv[i + 1]);
-    // ERNIE 5.5 Flash Preview's checkpoint folder: its own engine (src/ernie5_5) on the engine's runtime
-    if (const int r = strata::ernie5_5::ernie5_5_main(argc, argv); r >= 0) return r;
-    // a model with one residual stream (Ornith-1.5, Inkling-2-Mini, etc.): plain_generate.cpp runs it
+    // a model with one residual stream (Ornith-1.5, Inkling-2-Mini, ERNIE 5.5, etc.): plain_generate.cpp runs it
     if (const int r = strata::program::plain_main(argc, argv); r >= 0) return r;
     Options o;
     bool have_tokens = false;
