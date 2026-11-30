@@ -1111,6 +1111,8 @@ if(STRATA_ENABLE_XE)
                            src/image/anima_dit.cpp src/image/anima_pipeline.cpp src/image/flow_sampler.cpp
                            src/image/guidance.cpp
                            src/image/qi_stream.cpp src/image/qi_image_io.cpp
+                           src/image/comfy_quant_file.cpp src/image/comfy_quant_kernels.cpp
+                           src/image/image_preprocess.cpp
                            src/image/hunyuanimage3_file.cpp
                            src/image/hunyuanimage3_host.cpp src/image/hunyuanimage3_kernels.cpp
                            src/image/hunyuanimage3_gpu.cpp src/image/hunyuanimage3_dit.cpp

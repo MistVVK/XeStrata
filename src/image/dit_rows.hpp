@@ -706,12 +706,13 @@ template <class F> inline void col_sum(int64_t rows, int64_t cols, float* out, F
 inline void qk_rope_bwd(const float* q, const float* k, const float* wq, const float* wk, const float* cos,
                         const float* sin, bool rope, const float* dgq, const float* dgk, int64_t T, int64_t heads,
                         int64_t hd, float* dq, float* dk, float* dwq, float* dwk, void* s, bool neox,
-                        float eps = 1e-6f) {
+                        float eps = 1e-6f, int64_t n_rot = 0) {
     kernels::qk::Shape sh{T, heads, heads, hd};
     sh.wq = wq;
     sh.wk = wk;
     sh.eps = eps;
     sh.neox = neox;
+    sh.n_rot = n_rot;
     float* rs = nullptr;
     if ((dwq != nullptr || dwk != nullptr) && !gpu::alloc_device(&rs, (size_t) (2 * T * heads) * 4))
         throw std::runtime_error("image engine: the QK norm's backward scales");

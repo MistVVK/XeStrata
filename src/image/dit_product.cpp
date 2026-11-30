@@ -91,7 +91,7 @@ float* DitI8Input::take(const uint16_t* x16, const float* rs, int64_t T, int64_t
     // the rows' (rs)
     if (same_input) return reinterpret_cast<float*>(q + rows * cols) + next * rows;
     float* sx = slot();
-    kernels::rows_i8(x16, false, T, K, q, sx, rs, stream);
+    kernels::rows_i8(x16, regular, T, K, q, sx, rs, stream);
     return sx;
 }
 
@@ -103,7 +103,7 @@ void glora_weight(const DitW& w, const uint8_t* d, const uint16_t* v, int64_t r0
                   float* y, int64_t ldy, int64_t row0, prefill::Gemm& gemm, const DitLoraScratch& ls, void* s) {
     if (w.int8_rows()) {   // (Qwen-Image's w8t weights keep their blocks: the native path below)
         // the input's own int8 quantization (its buffer, not the product's: that one's is the other products' input)
-        kernels::rows_i8(v, false, nt, w.k, ls.glora_x8, ls.glora_sx, nullptr, s);
+        kernels::rows_i8(v, w.regular, nt, w.k, ls.glora_x8, ls.glora_sx, nullptr, s);
         const auto* sw = reinterpret_cast<const float*>(d + w.n * w.k) + r0;
         prefill::Gemm::w8a8(ls.glora_x8, ls.glora_sx, reinterpret_cast<const int8_t*>(d) + r0 * w.k, sw, nullptr,
                             ls.glora_y, nt, n, w.k, n, false, s);
