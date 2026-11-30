@@ -102,6 +102,9 @@ void native_vec_quant(int type, const float* x, void* dst, int64_t n);
 /// y[r] = row r . act for the rows [r0, r1) of `rows` (row_bytes apart, n values each).
 void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n, int64_t r0, int64_t r1,
                      const void* act, float* y);
+/// ys[t][r] = row r . acts[t] for rows [r0, r1) and `nt` tokens, sharing weight decode across tokens (n_tok = 1..16+).
+void native_vec_rows_multi(int type, const uint8_t* rows, size_t row_bytes, int64_t n, int64_t r0, int64_t r1,
+                           const void* const* acts, int nt, float* const* ys);
 
 /// x (n_embd floats) -> the gate/up activation the layer's rows read (act_bytes), rotated first when the layer is
 /// Hadamard-folded: a Q2_0 layer's is Strata's ActQ, any other layer's its vec_dot_type.  Every caller gets the right one from here, so none chooses by type.  `dst` is

@@ -259,15 +259,14 @@ void PlainCpu::Impl::linear(const Mat& w, const float* xin, size_t ldx, int n, f
             act[(size_t) t].resize(ab);
             kc::native_vec_quant(p.type, xin + (size_t) t * ldx, act[(size_t) t].data(), n_in);
         }
+        const void* act_ptrs[kNativeRows] = {};
+        for (int t = 0; t < n; ++t) act_ptrs[t] = act[(size_t) t].data();
         constexpr int64_t kRows = 64;
         pool->run((int) ((p.rows + kRows - 1) / kRows), [&](int i) {
             const int64_t r0 = i * kRows, r1 = std::min(p.rows, r0 + kRows);
-            float tmp[kRows];
-            for (int t = 0; t < n; ++t) {
-                kc::native_vec_rows(p.type, p.src + (size_t) r0 * p.rb, p.rb, n_in, 0, r1 - r0, act[(size_t) t].data(),
-                                    tmp);
-                std::memcpy(out + (size_t) t * ldo + off + r0, tmp, (size_t) (r1 - r0) * 4);
-            }
+            float* out_ptrs[kNativeRows] = {};
+            for (int t = 0; t < n; ++t) out_ptrs[t] = out + (size_t) t * ldo + off;
+            kc::native_vec_rows_multi(p.type, p.src, p.rb, n_in, r0, r1, act_ptrs, n, out_ptrs);
         });
         off += p.rows;
     }

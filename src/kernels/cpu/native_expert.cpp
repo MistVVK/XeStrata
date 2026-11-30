@@ -72,11 +72,13 @@ static bool iq4xs_512_on() {
 }
 
 bool iq512_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || (type == 23 && iq4xs_512_on());
+    return type == 16 || type == 17 || type == 18 || type == 19 || type == 21 || type == 22 ||
+           (type == 23 && iq4xs_512_on()) || type == 29;
 }
 
 bool iq256_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 19 || type == 21 || type == 22 || type == 23;
+    return type == 16 || type == 17 || type == 18 || type == 19 || type == 21 || type == 22 || type == 23 ||
+           type == 29;
 }
 
 bool kq256_supported(int type) noexcept { return type == 10 || type == 11 || type == 12 || type == 13 || type == 14; }
@@ -99,6 +101,8 @@ size_t native_vec_act_bytes(int type, int64_t n) {
 void native_vec_quant(int type, const float* x, void* dst, int64_t n) {
     const int vt = (int) traits(type)->vec_dot_type;
     if (vt == GGML_TYPE_F32) std::memcpy(dst, x, (size_t) n * 4);
+    else if (vt == (int) GGML_TYPE_Q8_K && cpu_avx2_ok() && strata::env_get("NO_Q8K_AVX2") == nullptr)
+        q8k_quant_avx2(x, dst, n);
     else traits(vt)->from_float(x, dst, n);
 }
 
@@ -349,6 +353,24 @@ namespace {
 // and the group is large enough, else ggml-cpu's dot)
 void part_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                int r0, int r1, int mt_min) {
+    static const bool cpu512 = cpu_avx512_ok();
+    static const bool avx512 = cpu512 && strata::env_get("NO_IQ512") == nullptr;
+    static const bool avx2 = cpu_avx2_ok() && strata::env_get("NO_IQ256") == nullptr;
+    static const bool iq4nl_mt = cpu_avx2_ok() && strata::env_get("NO_IQ4NL") == nullptr;
+    if (nt >= mt_min && (iq512_supported(type) || (!cpu512 && iq256_supported(type)))) {
+        if (avx512 && iq512_supported(type)) {
+            iq512_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+            return;
+        }
+        if (avx2 && iq256_supported(type)) {
+            iq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+            return;
+        }
+    }
+    if (nt >= mt_min && type == 20 && iq4nl_mt) {
+        iq4nl256_down_rows(w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
     if (nt >= kq_mt_min(type, mt_min) && kq_on(type)) {
         if (type == (int) GGML_TYPE_Q8_0) q80_256_rows(w, row_bytes, n, act, nt, out, r0, r1);
         else kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
@@ -360,24 +382,29 @@ void part_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* 
 }
 }  // namespace
 
+void native_vec_rows_multi(int type, const uint8_t* rows, size_t row_bytes, int64_t n, int64_t r0, int64_t r1,
+                           const void* const* acts, int nt, float* const* ys) {
+    if (nt <= 0 || r0 >= r1) return;
+    part_rows(type, rows, row_bytes, (int) n, acts, nt, ys, (int) r0, (int) r1, native_gu_mt_min(type));
+}
+
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (f.act == kActSitu) {
         const float sg = nvfp4::tail_scale(blob, f.tail_off, 0), su = nvfp4::tail_scale(blob, f.tail_off, 1);
         const int up_t = f.up_type >= 0 ? f.up_type : f.gu_type;
         const size_t up_row = f.up_row > 0 ? f.up_row : f.gu_row;
-        const ggml_vec_dot_t dot_g = traits(f.gu_type)->vec_dot;
-        const ggml_vec_dot_t dot_u = traits(up_t)->vec_dot;
-        const int n = (int) f.n_embd;
-        for (int r = r0; r < r1; ++r) {
-            const uint8_t* gr = blob + (size_t) r * f.gu_row;
-            const uint8_t* ur = blob + f.up_off + (size_t) r * up_row;
-            for (int t = 0; t < nt; ++t) {
-                float g = 0.f, u = 0.f;
-                dot_g(n, &g, 0, gr, 0, act[t], 0, 1);
-                dot_u(n, &u, 0, ur, 0, act[t], 0, 1);
-                ff[t][r] = situ(g * sg, u * su, f.situ_beta, f.situ_linear_beta);
-            }
+        const int mt = native_gu_mt_min(f.gu_type);
+        thread_local float ub[MAXT][kNativeMaxFF];
+        for (int t0 = 0; t0 < nt; t0 += MAXT) {
+            const int k = std::min(MAXT, nt - t0);
+            float* up[MAXT] = {};
+            for (int t = 0; t < k; ++t) up[t] = ub[t];
+            part_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, k, ff + t0, r0, r1, mt);
+            part_rows(up_t, blob + f.up_off, up_row, (int) f.n_embd, act + t0, k, up, r0, r1, mt);
+            for (int t = 0; t < k; ++t)
+                for (int r = r0; r < r1; ++r)
+                    ff[t0 + t][r] = situ(ff[t0 + t][r] * sg, up[t][r] * su, f.situ_beta, f.situ_linear_beta);
         }
         return;
     }
@@ -390,30 +417,37 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (canon_layer(f)) { canon_gu_rows(f, blob, act, nt, ff, r0, r1); return; }
     if (f.gu_type == 42) {   // Q2_0: Strata's GGUF-layout kernels on the ActQ native_quant_act wrote
         thread_local float ub[MAXT][kNativeMaxFF];
-        float* up[MAXT] = {};
-        const ActQ* qa[MAXT] = {};
-        for (int t = 0; t < nt; ++t) {
-            up[t] = ub[t];
-            qa[t] = std::launder(static_cast<const ActQ*>(act[t]));
-        }
         const int nbk = (int) (f.n_embd / 64);
-        q2_rows_any(blob, f.gu_row, nbk, qa, nt, ff, r0, r1);
-        q2_rows_any(blob + f.up_off, f.gu_row, nbk, qa, nt, up, r0, r1);
-        for (int t = 0; t < nt; ++t)
-            for (int r = r0; r < r1; ++r) ff[t][r] = (ff[t][r] / (1.f + std::exp(-ff[t][r]))) * up[t][r];
+        for (int t0 = 0; t0 < nt; t0 += MAXT) {
+            const int k = std::min(MAXT, nt - t0);
+            float* up[MAXT] = {};
+            const ActQ* qa[MAXT] = {};
+            for (int t = 0; t < k; ++t) {
+                up[t] = ub[t];
+                qa[t] = std::launder(static_cast<const ActQ*>(act[t0 + t]));
+            }
+            q2_rows_any(blob, f.gu_row, nbk, qa, k, ff + t0, r0, r1);
+            q2_rows_any(blob + f.up_off, f.gu_row, nbk, qa, k, up, r0, r1);
+            for (int t = 0; t < k; ++t)
+                for (int r = r0; r < r1; ++r)
+                    ff[t0 + t][r] = (ff[t0 + t][r] / (1.f + std::exp(-ff[t0 + t][r]))) * up[t][r];
+        }
         return;
     }
     if (native_mixed_gu(f)) {   // gate and up of different types: each part on its own, then the SwiGLU
         thread_local float ub[MAXT][kNativeMaxFF];
-        float* up[MAXT] = {};
-        for (int t = 0; t < nt; ++t) up[t] = ub[t];
         const int mt = native_gu_mt_min(f.gu_type);
-        part_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, mt);
-        part_rows(f.up_type, blob + f.up_off, f.up_row, (int) f.n_embd, act, nt, up, r0, r1, mt);
         const float lim = expert_swiglu_limit();
         const float sg = nvfp4::tail_scale(blob, f.tail_off, 0), su = nvfp4::tail_scale(blob, f.tail_off, 1);
-        for (int t = 0; t < nt; ++t)
-            for (int r = r0; r < r1; ++r) ff[t][r] = swiglu_host(ff[t][r] * sg, up[t][r] * su, lim);
+        for (int t0 = 0; t0 < nt; t0 += MAXT) {
+            const int k = std::min(MAXT, nt - t0);
+            float* up[MAXT] = {};
+            for (int t = 0; t < k; ++t) up[t] = ub[t];
+            part_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, k, ff + t0, r0, r1, mt);
+            part_rows(f.up_type, blob + f.up_off, f.up_row, (int) f.n_embd, act + t0, k, up, r0, r1, mt);
+            for (int t = 0; t < k; ++t)
+                for (int r = r0; r < r1; ++r) ff[t0 + t][r] = swiglu_host(ff[t0 + t][r] * sg, up[t][r] * su, lim);
+        }
         return;
     }
     // NVFP4 (Edge0's latent experts): rows that decode a block once for every token, ggml's arithmetic, from one token
@@ -437,7 +471,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // AVX-2 kernel, STRATA_NO_IQ256 drops the AVX-2 kernel; ggml-cpu's single-token vec_dot is reached only with
     // both set (and on a CPU without AVX-512, STRATA_NO_IQ512 changes nothing).
     static const bool avx512 = cpu_avx512_ok() && strata::env_get("NO_IQ512") == nullptr;
-    static const bool avx2 = strata::env_get("NO_IQ256") == nullptr;
+    static const bool avx2 = cpu_avx2_ok() && strata::env_get("NO_IQ256") == nullptr;
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     // The trellis types (TQ2_T / TQK6 / TQK7 / TQP5-7): Strata's own kernels (tq_cpu.hpp), for every group size - they
     // decode a block once for all the tokens and give each token the same bits whatever the group (no #152 rule needed).
@@ -491,7 +525,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.  From one
     // token on as the gate/up rows (#152): 0.062 / 0.065 ms a row set against ggml-cpu (i7-14700, one thread).
-    static const bool iq4nl_mt = strata::env_get("NO_IQ4NL") == nullptr;
+    static const bool iq4nl_mt = cpu_avx2_ok() && strata::env_get("NO_IQ4NL") == nullptr;
     const int mt_min = native_gu_mt_min(f.gu_type);
     if (tq_rows_own(f.d_type)) {   // the trellis types, as in native_gu_rows
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
@@ -514,14 +548,19 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    // the i-quant down rows (GLM-5.3-Flash's IQ3_S, IQ3_XXS, IQ2_XXS) by the gate/up rows' AVX-2 kernel on its Q8_K
-    // rows, on AVX-2 CPUs only, as the gate/up rows' formats with no AVX-512 kernel (an AVX-512 CPU keeps ggml-cpu for
-    // them).  i7-14700, one thread, 4096 x 2048: IQ3_S 0.770 -> 0.423 ms an expert at one token, 3.05 -> 0.66 at four
-    static const bool avx2 = strata::env_get("NO_IQ256") == nullptr;
+    // the i-quant down rows (IQ1_S, IQ1_M, IQ2_*, IQ3_*, IQ4_XS): AVX-512 first, then AVX-2
     static const bool cpu512 = cpu_avx512_ok();
-    if (nt >= mt_min && avx2 && !cpu512 && iq256_supported(f.d_type)) {
-        iq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
-        return;
+    static const bool avx512 = cpu512 && strata::env_get("NO_IQ512") == nullptr;
+    static const bool avx2 = cpu_avx2_ok() && strata::env_get("NO_IQ256") == nullptr;
+    if (nt >= mt_min && (iq512_supported(f.d_type) || (!cpu512 && iq256_supported(f.d_type)))) {
+        if (avx512 && iq512_supported(f.d_type)) {
+            iq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+        if (avx2 && iq256_supported(f.d_type)) {
+            iq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
     }
     if (nt >= kq_mt_min(f.d_type, mt_min) && kq_on(f.d_type)) {   // the K-quant and Q8_0 down rows: the same rule
         if (f.d_type == (int) GGML_TYPE_Q8_0) q80_256_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

@@ -12,8 +12,7 @@
 // with one, `vpsignb`.  The arithmetic is ggml's (ggml-cpu/quants.c, the `_generic` references) - only the
 // order of the float additions differs.
 //
-// Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19), IQ3_S (21), IQ2_S (22), IQ4_XS (23).  IQ1_M stays
-// on ggml-cpu.
+// Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29).
 // The K-quants Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14) and Q8_0 (8) take the same scheme (kq256_*, q80_256_*): their values are
 // unpacked once per block, every token applies them; the mins and Q6_K's offset of 32 come from the activation's
 // bsums, as in ggml's own dots.
@@ -63,6 +62,16 @@ inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si1
 inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+// IQ1_M stores its FP16 block scale across the top nibbles of its four 16-bit scale words (offset 48..55).
+inline uint16_t iq1m_d_u16(const uint8_t* b) {
+    const uint16_t s0 = u16(b + 48), s1 = u16(b + 50), s2 = u16(b + 52), s3 = u16(b + 54);
+    return (uint16_t) ((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+}
+template <int TY>
+inline float block_d(const uint8_t* b) {
+    if constexpr (TY == 29) return h2f(iq1m_d_u16(b));
+    else return h2f(u16(b));
+}
 
 // 32 sign bits -> 32 bytes of -1 (bit set) / +1: ggml's bit_selector pattern, shared by all tokens.
 inline __m256i sgn_vec(uint32_t m) {
@@ -272,6 +281,35 @@ template <> struct Fmt32<19> {   // IQ1_S: d, qs[32] (8-bit grid indices), qh[8]
         g = _mm256_abs_epi8(v8);
         sgn = v8;   // never 0: vpsignb takes its sign
         sc = sc32(2 * (int) ((h >> 12) & 7) + 1);
+    }
+};
+
+template <> struct Fmt32<29> {   // IQ1_M: qs[32], qh[16], scales[8] (56 B; FP16 d spread in scales[0..3] top nibbles)
+    // Like IQ1_S, each value is d * (2*s + 1) * (grid + delta) with grid in {-1, 0, 1} and delta +-1/8 (IQ1M_DELTA),
+    // except each 8-value group has its own delta bit in qh and each 16-value sub-block has its own 3-bit scale.
+    static constexpr int bytes = 56;
+    static constexpr float K = 0.125f;
+    static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+        const int ib = 2 * j + half;
+        const uint8_t* q = b + 4 * (ptrdiff_t) ib;
+        const uint8_t h0 = b[32 + 2 * ib];
+        const uint8_t h1 = b[32 + 2 * ib + 1];
+        const __m256i v = _mm256_set_epi64x((long long) iq1s_grid[q[3] | (((h1 >> 4) & 7) << 8)],
+                                            (long long) iq1s_grid[q[2] | ((h1 & 7) << 8)],
+                                            (long long) iq1s_grid[q[1] | (((h0 >> 4) & 7) << 8)],
+                                            (long long) iq1s_grid[q[0] | ((h0 & 7) << 8)]);
+        constexpr uint64_t kPos = 0x0101010101010101ull;
+        constexpr uint64_t kNeg = 0xFFFFFFFFFFFFFFFFull;
+        const __m256i dv = _mm256_set_epi64x((long long) ((h1 & 0x80u) ? kNeg : kPos),
+                                             (long long) ((h1 & 0x08u) ? kNeg : kPos),
+                                             (long long) ((h0 & 0x80u) ? kNeg : kPos),
+                                             (long long) ((h0 & 0x08u) ? kNeg : kPos));
+        const __m256i v2 = _mm256_add_epi8(v, v), v4 = _mm256_add_epi8(v2, v2);
+        const __m256i v8 = _mm256_add_epi8(_mm256_add_epi8(v4, v4), dv);
+        g = _mm256_abs_epi8(v8);
+        sgn = v8;   // odd byte in {-9, -7, -1, 1, 7, 9}, never 0
+        const int tmp = (int) (u16(b + 48 + 2 * (ptrdiff_t) j) >> (6 * half));
+        sc = sc16(2 * (tmp & 7) + 1, 2 * ((tmp >> 3) & 7) + 1);
     }
 };
 
@@ -557,16 +595,19 @@ void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1) {
-    const block_q8_0* y[8];
-    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_0*) hq[t];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = std::min(8, nt - t0);
+        const block_q8_0* y[8];
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
 #if STRATA_AVXVNNI
-    if (variant & kIq256Vnni) {
-        vnni::iq4nl_nt(w, row_bytes, n, y, nt, out, r0, r1);
-        return;
-    }
+        if (variant & kIq256Vnni) {
+            vnni::iq4nl_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+            continue;
+        }
 #endif
-    (void) variant;
-    plain::iq4nl_nt(w, row_bytes, n, y, nt, out, r0, r1);
+        (void) variant;
+        plain::iq4nl_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+    }
 }
 
 void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
@@ -610,30 +651,36 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 
 void q80_256_gu_rows_v(int variant, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                        int nt, float* const* ff, int r0, int r1) {
-    const block_q8_0* y[8];
-    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_0*) act[t];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = std::min(8, nt - t0);
+        const block_q8_0* y[8];
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) act[t0 + t];
 #if STRATA_AVXVNNI
-    if (variant & kIq256Vnni) {
-        vnni::q80_gu_nt(blob, gu_row, up_off, n, y, nt, ff, r0, r1);
-        return;
-    }
+        if (variant & kIq256Vnni) {
+            vnni::q80_gu_nt(blob, gu_row, up_off, n, y, k, ff + t0, r0, r1);
+            continue;
+        }
 #endif
-    (void) variant;
-    plain::q80_gu_nt(blob, gu_row, up_off, n, y, nt, ff, r0, r1);
+        (void) variant;
+        plain::q80_gu_nt(blob, gu_row, up_off, n, y, k, ff + t0, r0, r1);
+    }
 }
 
 void q80_256_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                     float* const* out, int r0, int r1) {
-    const block_q8_0* y[8];
-    for (int t = 0; t < nt; ++t) y[t] = (const block_q8_0*) act[t];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = std::min(8, nt - t0);
+        const block_q8_0* y[8];
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) act[t0 + t];
 #if STRATA_AVXVNNI
-    if (variant & kIq256Vnni) {
-        vnni::q80_rows_nt(w, row_bytes, n, y, nt, out, r0, r1);
-        return;
-    }
+        if (variant & kIq256Vnni) {
+            vnni::q80_rows_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+            continue;
+        }
 #endif
-    (void) variant;
-    plain::q80_rows_nt(w, row_bytes, n, y, nt, out, r0, r1);
+        (void) variant;
+        plain::q80_rows_nt(w, row_bytes, n, y, k, out + t0, r0, r1);
+    }
 }
 
 void q80_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
