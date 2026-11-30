@@ -319,7 +319,12 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
                     int host = 0;
                     if (t < n_here) {
                         const int cell = dense ? lo + c0 + t : ids[c0 + t];
-                        if ((dense || p.sparse_host) && p.host.present() && cell < step[kStepNKv] - p.resident) {
+                        const bool tree_ok =
+                            p.tree_mask == nullptr || cell < p.tree_pos0 ||
+                            (cell - p.tree_pos0 < 32 && ((p.tree_mask[z] >> (unsigned) (cell - p.tree_pos0)) & 1u) != 0u);
+                        if (!tree_ok) {
+                            // non-ancestor tree sibling: keep r = -1 so its score is -FLT_MAX and weight is 0
+                        } else if ((dense || p.sparse_host) && p.host.present() && cell < step[kStepNKv] - p.resident) {
                             // the host copy, identity layout: block cell / page_size, its own KV head's run
                             r = ((long long) (cell / page_size) * n_kv_real + kv_real) * page_size + (cell % page_size);
                             host = 1;
@@ -1125,7 +1130,7 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     constexpr bool kMqInst = (HD == 256 && (G == 12 || G == 8 || G == 6 || G == 4)) ||
                              (HD == 128 && (G == 16 || G == 10 || G == 8 || G == 6));
     if constexpr (kMqInst) {
-        if (ids == nullptr && row_pools.n == 0 && n_q > 1 && split == 1 && window == 0) {
+        if (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && window == 0) {
             constexpr int QB = (G <= 6) ? 8 : (G <= 8) ? 4 : 2;
             const size_t n_q_blocks = (n_q + (size_t) QB - 1) / (size_t) QB;
             const int n_slots = slots_for(queue, cap, nkv, n_q_blocks);
