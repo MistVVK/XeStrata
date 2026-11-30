@@ -45,12 +45,17 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
               const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window,
               const QsaAttnPoolsRows& rows = {}) {
     const Form f = form_of<HD, G>(queue_for(stream));
+    // Multi-query dense windows (n_q > 1, no selection, single pool) share KV reads across queries in launch_chunk_mq
+    // without splitting a KV head across work-groups (splitting multiplies KV DRAM traffic when queries already fill
+    // the device).  Keep an explicit XESTRATA_QSA_SPLIT override for A/B tests.
+    const int eff_split = (n_q > 1 && ids == nullptr && rows.n == 0 && strata::env_get("QSA_SPLIT") == nullptr)
+                              ? 1 : f.split;
     // streamed dense attention reads the host copy with the SAME form as a resident layer (the split, the cells a
     // step, the chunk size): the chunk distribution sets the online-softmax folding order, so a different form would
     // change the answer's bits. A split > 1 reads each host cell once per group (the traffic the form costs); the
     // long contexts streaming engages usually time split 1.
-    const bool ok = with_split<HD>(G / f.split, [&]<int GS>() {
-        qsa_xe::shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, f.split,
+    const bool ok = with_split<HD>(G / eff_split, [&]<int GS>() {
+        qsa_xe::shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, eff_split,
                               f.min_chunk, rows);
     });
     if (!ok) qsa_xe::shape<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, 1, CHUNK, rows);
