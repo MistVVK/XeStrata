@@ -2436,6 +2436,15 @@ bool PlainModel::load_qwen(std::string& err) {
     for (size_t i = 0; i < counts.size(); ++i) counts[i] = (int32_t) i;
     if (!strata::gpu::copy(counts_, counts.data(), counts.size() * 4)) { err = "plain model: the uploads failed"; return false; }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
+    if (dyn_scratch_ && xq_max_in_ > 0) {
+        const size_t need = k::native_q8_1_bytes(xq_max_in_, 1);
+        if (!xq_dyn_.ensure(need, err)) {
+            err = "plain model dynamic MMVQ scratch: " + err;
+            return false;
+        }
+        xq_ = xq_dyn_.data();
+        xq_dyn_.set_batch_cap(1);
+    }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
     init_exec_slots();
@@ -6590,10 +6599,13 @@ void PlainModel::setup_int2() {
     // the timing reads hn_ before any window has written it: cleared, so the coarse logits are numbers (left as they
     // were, NaNs made every top-k slot empty, and an RTX 4070 start faulted 7 times in 10, 2026-11-08)
     strata::gpu::Stream s = strata::gpu::stream_create();
-    const bool on = s != nullptr && strata::gpu::memset(hn_, 0, (size_t) n_in * 4) &&
-                    h->choose(hn_, static_cast<const uint8_t*>(rows), exact,
-                              [&](float* out, void* st) { exact(static_cast<const uint8_t*>(rows), (int) n, out, st); },
-                              logits_, s, "xestrata plain");
+    bool on = false;
+    if (s != nullptr && strata::gpu::memset(hn_, 0, (size_t) n_in * 4)) {
+        if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, s);
+        on = h->choose(hn_, static_cast<const uint8_t*>(rows), exact,
+                       [&](float* out, void* st) { exact(static_cast<const uint8_t*>(rows), (int) n, out, st); },
+                       logits_, s, "xestrata plain");
+    }
     if (s != nullptr) strata::gpu::stream_destroy(s);
     if (on) int2_ = std::move(h);
     else (void) setup_shortlist();
