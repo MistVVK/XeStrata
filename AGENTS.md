@@ -118,6 +118,14 @@ Every file starts with its SPDX header (the [REUSE](https://reuse.software) spec
 
 <!-- REUSE-IgnoreEnd -->
 
+## Model-artifact scripts and Hugging Face distribution
+
+Scripts that create, convert, augment, calibrate, or extract model weights or model-derived auxiliary files (such as QSA GGUF exporters, refusal-direction extractors, and Twindex `.twx` fit generators) live in the separate 0BSD repository [MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools) (local checkout path: `LOCAL.md`), not under `tools/` in this repository.
+
+Model-derived artifacts (such as augmented GGUFs, refusal-removal control vectors, and Twindex `.twx` fits) are never bundled into this repository, `data/`, or Debian `main` packages. Publish them on Hugging Face as separate repositories per model family and license, matching `MistVVK/SenseNova-Loop-9B-QSA-GGUF`: generate each artifact twice and verify a byte-for-byte match, list exact byte sizes and SHA-256 digests in the model card table, record verified engine checks (and verified Hub LFS/fetched SHA-256 hashes), include the base model license, and attribute both the upstream model and `MistVVK/llm-weight-tools`.
+
+`setup.py` fetches published artifacts from Hugging Face using pinned revisions, exact byte sizes, and SHA-256 verification into the data folder (`<data>: LOCAL.md`, such as `<data>/models/cvec/` and `<data>/models/twindex/`).
+
 ## Names
 
 ### XeStrata's name, not upstream's, where a user reads it
