@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "strata/core/conversation_disk.hpp"
 #include "conversation_checked.hpp"
+#include "strata/core/prefix_cache.hpp"
 #include "strata/kernels/kv_stream.hpp"
 
 #ifdef STRATA_HAVE_BLOSC2
@@ -296,7 +297,8 @@ std::array<const std::vector<uint8_t>*, 5> state_parts(const ConversationCheckpo
 // the indexer rows, FP16 K/V) go through c-blosc2's ZSTD at level 1 after a byte shuffle; 1-byte K/V codes gain
 // 4-7% and the small parts nothing, so they stay as they are (the 2026-10-04-conversation-save-compress record).
 struct Writer {
-    std::FILE* f = nullptr;
+    DirectStreamWriter* out = nullptr;
+    std::string io_err;
     Hash hash;
     bool ok = true;
     bool compress = false;
@@ -306,8 +308,8 @@ struct Writer {
 #endif
     void write(const void* p, size_t n) {
         if (!ok || n == 0) return;
-        ok = std::fwrite(p, 1, n, f) == n;
-        hash.update(p, n);
+        ok = out->write(p, n, io_err);
+        if (ok) hash.update(p, n);
     }
     template<class T> void value(const T& v) { write(&v, sizeof v); }
     // typesize: the element size the shuffle groups bytes by (2 or 4), 0 for a part stored as it is
@@ -362,15 +364,11 @@ struct Writer {
 constexpr size_t kPartHeader = sizeof(uint64_t) + sizeof(uint8_t);
 constexpr size_t kLayerHeader = sizeof(int32_t) + 6 * sizeof(int64_t);
 
-// a whole read, with the stream still good for the next one
-bool read_exact(std::FILE* f, void* p, size_t n) {
-    return std::fread(p, 1, n, f) == n && !std::ferror(f) && !std::feof(f);
-}
-
 // The checksum covers the stored bytes, so a compressed chunk is decompressed before the file's checksum is known:
 // its sizes are checked first, and c-blosc2 checks the rest of a chunk itself.
 struct FileReader {
-    std::FILE* f = nullptr;
+    DirectStreamReader* in = nullptr;
+    std::string io_err;
     Hash hash;
     uint64_t left = 0;            // payload bytes the header promised and the body has not used yet
     const char* why = nullptr;    // a reason more useful than "damaged", when there is one
@@ -380,7 +378,7 @@ struct FileReader {
 #endif
     bool read(void* p, size_t n) {
         if (n == 0) return true;
-        if (!read_exact(f, p, n)) return false;
+        if (!in->read_exact(p, n, io_err)) return false;
         hash.update(p, n);
         return true;
     }
@@ -447,15 +445,6 @@ std::string hex(uint64_t v) {
     return s;
 }
 
-// fs::path's native string is UTF-16 on Windows, where fopen would take the ANSI code page
-std::FILE* open_read(const fs::path& path) {
-#if defined(_WIN32)
-    return ::_wfopen(path.c_str(), L"rb");
-#else
-    return std::fopen(path.c_str(), "rb");
-#endif
-}
-
 struct Found {
     fs::path path;
     fs::file_time_type time;
@@ -478,21 +467,37 @@ std::vector<Found> scan(const fs::path& dir, bool both = false) {
     return out;
 }
 
-bool read_header(std::FILE* f, Header& h) {
+bool read_header(DirectStreamReader& r, Header& h) {
     char magic[4];
     uint32_t version = 0;
     uint64_t length = 0, stored = 0;
-    if (!read_exact(f, magic, 4) || std::memcmp(magic, kMagic, 4) != 0 ||
-        !read_exact(f, &version, sizeof version) || version != kVersion ||
-        !read_exact(f, &length, sizeof length) || length == 0 || length > kMaxHeader) return false;
+    std::string io_err;
+    if (!r.read_exact(magic, 4, io_err) || std::memcmp(magic, kMagic, 4) != 0 ||
+        !r.read_exact(&version, sizeof version, io_err) || version != kVersion ||
+        !r.read_exact(&length, sizeof length, io_err) || length == 0 || length > kMaxHeader) return false;
     // the header and its checksum, in one read
     std::vector<uint8_t> raw((size_t) length + sizeof stored);
-    if (!read_exact(f, raw.data(), raw.size())) return false;
+    if (!r.read_exact(raw.data(), raw.size(), io_err)) return false;
     std::memcpy(&stored, raw.data() + length, sizeof stored);
     raw.resize((size_t) length);
     Hash hash;
     hash.update(raw.data(), raw.size());
     return hash.digest() == stored && decode(raw, h);
+}
+
+std::vector<uint8_t> build_prefix_frame(const std::vector<uint8_t>& header) {
+    const uint64_t length = header.size();
+    Hash hh;
+    hh.update(header.data(), header.size());
+    const uint64_t header_hash = hh.digest();
+    std::vector<uint8_t> frame;
+    frame.reserve(4 + 4 + 8 + header.size() + 8);
+    frame.insert(frame.end(), kMagic, kMagic + 4);
+    put(frame, kVersion);
+    put(frame, length);
+    frame.insert(frame.end(), header.begin(), header.end());
+    put(frame, header_hash);
+    return frame;
 }
 
 ConversationCheckpoint prefix_of(const Header& h, const Header::Checkpoint& c) {
@@ -589,23 +594,15 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
     enabled_ = false;
     entries_.clear();
     options_ = std::move(options);
+    if (!ensure_secure_cache_dir(options_.dir, error)) return false;
     std::error_code ec;
-    if (!fs::exists(options_.dir, ec)) {
-        if (!fs::create_directories(options_.dir, ec) || ec) {
-            error = "cannot create " + options_.dir.string() + ": " + ec.message();
-            return false;
-        }
-        // the files hold what was computed from the conversations: the owner's only
-        fs::permissions(options_.dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-    }
-    if (!fs::is_directory(options_.dir, ec)) {
-        error = options_.dir.string() + " is not a folder";
-        return false;
-    }
     // a write cut short by a crash leaves its .tmp; nothing reads one
     for (fs::directory_iterator it(options_.dir, ec), end; !ec && it != end; it.increment(ec)) {
         const auto name = it->path().filename().string();
-        if (name.size() > 8 && name.compare(name.size() - 8, 8, ".xsc.tmp") == 0) {
+        const bool old_tmp = name.size() > 8 && name.compare(name.size() - 8, 8, ".xsc.tmp") == 0;
+        const bool new_tmp = !name.empty() && name[0] == '.' && name.size() > 4 &&
+                             name.compare(name.size() - 4, 4, ".tmp") == 0;
+        if (old_tmp || new_tmp) {
             std::error_code e;
             fs::remove(it->path(), e);
         }
@@ -620,11 +617,12 @@ bool ConversationDisk::open(ConversationDiskOptions options, std::string& error)
     enabled_ = true;
     expire();
     for (const Found& found : scan(options_.dir)) {
-        std::FILE* f = open_read(found.path);
-        if (f == nullptr) continue;
+        DirectStreamReader reader;
+        std::string io_err;
+        if (!reader.open(found.path, io_err, /*header_only=*/true)) continue;
         Header h;
-        const bool ok = read_header(f, h);
-        std::fclose(f);
+        const bool ok = read_header(reader, h);
+        reader.close();
         // another model, engine or setting (kept until it expires: its own engine may still use it), or damaged
         if (!ok || h.fingerprint != options_.fingerprint) continue;
         Entry e;
@@ -711,16 +709,16 @@ bool ConversationDisk::load(size_t index, SavedConversation& image, std::string&
         remove_file(path);
         return false;
     };
-    std::FILE* f = open_read(path);
-    if (f == nullptr) return reject("cannot open");
-    struct Close { std::FILE* f; ~Close() { std::fclose(f); } } close{f};
+    DirectStreamReader reader;
+    std::string io_err;
+    if (!reader.open(path, io_err, /*header_only=*/false)) return reject("cannot open");
     Header h;
-    if (!read_header(f, h) || h.fingerprint != options_.fingerprint) return reject("unreadable header");
+    if (!read_header(reader, h) || h.fingerprint != options_.fingerprint) return reject("unreadable header");
 #ifdef STRATA_HAVE_BLOSC2
     const WideAffinity wide;
 #endif
     FileReader r;
-    r.f = f;
+    r.in = &reader;
     r.left = h.payload;
     SavedConversation out;
     out.geometry = h.geometry;
@@ -753,9 +751,10 @@ bool ConversationDisk::load(size_t index, SavedConversation& image, std::string&
         if (!ok) break;
     }
     if (!ok) return reject(r.why != nullptr ? r.why : "short or damaged body");
-    char extra;
-    if (r.left != 0 || std::fread(&extra, 1, 1, f) != 0) return reject("unexpected length");
+    if (r.left != 0 || !reader.at_eof()) return reject("unexpected length");
     if (r.hash.digest() != h.body_hash) return reject("checksum differs");
+    last_io_direct_ = reader.used_direct();
+    reader.close();
     image = std::move(out);
     return true;
 }
@@ -824,40 +823,19 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     const uint8_t cvec = h.cvec;
     name.update(&cvec, 1);
     const fs::path path = options_.dir / (hex(name.digest()) + kExtension);
-    const fs::path tmp = path.string() + ".tmp";
-#if defined(_WIN32)
-    const int fd = ::_wopen(tmp.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT,
-                            _S_IREAD | _S_IWRITE);
-    std::FILE* f = fd < 0 ? nullptr : ::_fdopen(fd, "wb");
-    if (f == nullptr) {
-        if (fd >= 0) ::_close(fd);
-#else
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    std::FILE* f = fd < 0 ? nullptr : ::fdopen(fd, "wb");
-    if (f == nullptr) {
-        if (fd >= 0) ::close(fd);
-#endif
-        error = "cannot create " + tmp.string();
-        return false;
-    }
+    DirectStreamWriter dw;
+    if (!dw.open(path, error)) return false;
     const uint64_t length = header.size();
-    auto prefix = [&]() {
-        Hash hh;
-        hh.update(header.data(), header.size());
-        const uint64_t header_hash = hh.digest();
-        return std::fwrite(kMagic, 1, 4, f) == 4 && std::fwrite(&kVersion, 4, 1, f) == 1 &&
-               std::fwrite(&length, 8, 1, f) == 1 && std::fwrite(header.data(), 1, header.size(), f) == header.size() &&
-               std::fwrite(&header_hash, 8, 1, f) == 1;
-    };
-    // the body's checksum is in the header: write the header, the body, then the header again with it
+    std::vector<uint8_t> prefix_frame = build_prefix_frame(header);
+    // the body's checksum is in the header: write the placeholder header, the body, then rewrite the header at 0
 #ifdef STRATA_HAVE_BLOSC2
     std::optional<WideAffinity> wide;
     if (options_.compress) wide.emplace();
 #endif
     Writer w;
-    w.f = f;
+    w.out = &dw;
     w.compress = options_.compress;
-    w.ok = prefix();
+    w.ok = dw.write(prefix_frame.data(), prefix_frame.size(), w.io_err);
     auto write_one = [&](const ConversationCheckpoint& c) {
         w.part(c.gdn.data(), c.gdn.size(), sizeof(float));   // the DeltaNet states; the rest is about 1 MiB
         for (const auto* p : state_parts(c))
@@ -878,31 +856,23 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
         w.part(kv.k, kv_type); w.part(kv.v, kv_type); w.part(kv.k_scale); w.part(kv.v_scale);
         w.part(kv.pooled, sizeof(float));
     }
-#if defined(_WIN32)
-    const long long end = ::_ftelli64(f);   // the file's length: the body ends it (ftell's long is 32 bits here)
-#else
-    const long end = std::ftell(f);   // the file's length: the body ends it
-#endif
+    const uint64_t end = dw.bytes_written();
     bool ok = w.ok && end > 0;
     if (ok) {
         h.body_hash = w.hash.digest();
         header = encode(h);
-        ok = header.size() == length && std::fseek(f, 0, SEEK_SET) == 0 && prefix();
+        ok = header.size() == length;
+        if (ok) {
+            prefix_frame = build_prefix_frame(header);
+            ok = dw.finish_and_publish(error, prefix_frame.data(), prefix_frame.size());
+        }
     }
-    ok = std::fflush(f) == 0 && ok;
-#if defined(_WIN32)
-    ok = ::_commit(::_fileno(f)) == 0 && ok;
-#else
-    ok = ::fsync(::fileno(f)) == 0 && ok;
-#endif
-    ok = std::fclose(f) == 0 && ok;
-    std::error_code ec;
-    if (ok) fs::rename(tmp, path, ec);
-    if (!ok || ec) {
-        fs::remove(tmp, ec);
-        error = "cannot write " + path.string();
+    if (!ok) {
+        if (error.empty()) error = !w.io_err.empty() ? w.io_err : ("cannot write " + path.string());
+        dw.abort();
         return false;
     }
+    last_io_direct_ = dw.used_direct();
     written = (size_t) end;
     // #342 as the RAM cache applies it: a file whose deepest checkpoint this conversation's chain holds is the same
     // chat a turn (or a restart) back

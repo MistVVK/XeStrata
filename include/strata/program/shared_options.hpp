@@ -101,6 +101,8 @@ struct SharedOptionFields {
     /// --kv-vram N|off: simultaneous GPU+CPU split KV decode (keep N trailing cells per layer in VRAM, attend older
     /// cells from pinned host RAM on parallel CPU threads and merge via log-sum-exp partial/finalize). 0: off.
     int64_t* kv_vram = nullptr;
+    /// --prefix-cache DIR: persistent exact prefix cache folder (0700, page-cache-bypass direct I/O across restarts).
+    std::string* prefix_cache = nullptr;
     std::string* conversation_save = nullptr;
     std::string* dump_logits = nullptr;
     std::string* dump_routing = nullptr;
@@ -327,6 +329,7 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         }
         return 1;
     }
+    if (a == "--prefix-cache" && f.prefix_cache) { *f.prefix_cache = next(a.c_str()); return 1; }
     if (a == "--conversation-save" && f.conversation_save) { *f.conversation_save = next(a.c_str()); return 1; }
     if (a == "--dump-logits" && f.dump_logits) { *f.dump_logits = next(a.c_str()); return 1; }
     if (a == "--dump-routing" && f.dump_routing) { *f.dump_routing = next(a.c_str()); return 1; }
