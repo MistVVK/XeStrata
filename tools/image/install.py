@@ -49,7 +49,7 @@ import setup as S  # noqa: E402
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--quant", choices=["Q4_K_M", "Q6_K", "Q8_0", *QI.HUNYUANIMAGE3_QUANTS])
+    ap.add_argument("--quant", choices=list(QI.all_quant_choices()))
     ap.add_argument("--auto-largest", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--models-dir", help="where the model files go (default: the data folder's models)")
     ap.add_argument("--config", help="a run config (xestrata-<model>.json) to write the \"images\" section into")

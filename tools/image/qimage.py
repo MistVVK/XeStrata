@@ -63,6 +63,8 @@ own, anima:<its name> (anima_user_dits): setup sets it up beside the release's f
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 import json
 import os
 import struct
@@ -1075,7 +1077,8 @@ CNET_KINDS = {"canny": (), "gray": (), "scribble": (), "scribble_xdog": (), "scr
 FAMILY_CAPABILITIES: dict[str, dict[str, object]] = {
     "qwen-image": {"pipeline": "qwen", "control": "controlnet"},
     "mage-flow": {"pipeline": "flow", "max_refs": 3, "control_reference": True, "guidance_methods": True},
-    "hunyuan-image-3": {"pipeline": "guided_token", "max_refs": HUNYUANIMAGE3_MAX_REFS, "control_reference": True},
+    "hunyuan-image-3": {"pipeline": "guided_token", "max_refs": HUNYUANIMAGE3_MAX_REFS, "control_reference": True,
+                        "standalone_text": True},
     "moss-image": {"pipeline": "latent_chat", "max_refs": 4, "control": "moss", "control_reference": True,
                    "control_loras": {"canny": "canny", "depth": "depth", "pose": "pose", "lineart": "lineart",
                                      "lineart_coarse": "lineart", "hed": "scribble", "scribble_hed": "scribble",
@@ -1122,6 +1125,55 @@ def is_hunyuanimage3(dit: str) -> bool:
     return dit.startswith("hunyuanimage3")
 
 
+@dataclass(frozen=True)
+class DitQuantProfile:
+    """Declarative quantization ladder and RAM-fit policy for a DiT family or entry.
+
+    `fit_quants` lists quantizations smallest-first that `fit_ram` may step down through.
+    `extra_quants` lists additional explicit `:quant` choices accepted by `size_choices` / `parse_choices`
+    without participating in automatic RAM downgrade (e.g. reference BF16 or extra GGUF quants).
+    `standalone_text` marks models that carry no separate text encoder (HunyuanImage 3.0, Nemotron-Labs-Image).
+    """
+
+    fit_quants: tuple[str, ...]
+    default_quant: str
+    extra_quants: tuple[str, ...] = ()
+    standalone_text: bool = False
+    unknown_quant_lowest: bool = False
+    text_quants: tuple[str, ...] | None = None
+    default_text_quant: str | None = None
+    file_gb_overrides: tuple[tuple[str, float], ...] = ()
+    host_gb: float = HOST_GB
+
+
+# Prefix/name-keyed quantization profiles shared by fit_ram, ram_need_gb, dit_quants, default_quant and size_choices.
+DIT_QUANT_PROFILES: dict[str, DitQuantProfile] = {
+    "hunyuanimage3": DitQuantProfile(
+        fit_quants=HUNYUANIMAGE3_QUANTS,
+        default_quant=HUNYUANIMAGE3_DEFAULT_QUANT,
+        standalone_text=True,
+        unknown_quant_lowest=True,
+        file_gb_overrides=(("hunyuanimage3-vision", HUNYUANIMAGE3_VISION_GB),),
+    ),
+}
+
+
+def dit_quant_profile(dit: str) -> DitQuantProfile | None:
+    """Return the DitQuantProfile matching `dit` (exact key first, then longest prefix match), or None."""
+    if dit in DIT_QUANT_PROFILES:
+        return DIT_QUANT_PROFILES[dit]
+    for key in sorted(DIT_QUANT_PROFILES, key=len, reverse=True):
+        if dit.startswith(key):
+            return DIT_QUANT_PROFILES[key]
+    return None
+
+
+def is_standalone_text(dit: str) -> bool:
+    """True for image models that read their own prompt without a separate text encoder."""
+    prof = dit_quant_profile(dit)
+    return prof.standalone_text if prof is not None else False
+
+
 def is_moss(dit: str) -> bool:
     return dit.startswith("moss-")
 
@@ -1145,37 +1197,65 @@ def engine_quantized(dit: str) -> bool:
 
 
 def text_quants(dit: str) -> tuple[str, ...]:
-    """The text encoder's sizes for a DiT, smallest first: MOSS-Image's Qwen3.5-9B's, Anima's Qwen3-0.6B-Base's, the
-    others' TEXT_QUANTS."""
+    """The text encoder's sizes for a DiT, smallest first: profiled overrides, MOSS-Image's Qwen3.5-9B's,
+    Anima's Qwen3-0.6B-Base's, or the default TEXT_QUANTS (empty for standalone-text models)."""
+    prof = dit_quant_profile(dit)
+    if prof is not None:
+        if prof.standalone_text:
+            return ()
+        if prof.text_quants is not None:
+            return prof.text_quants
     return MOSS_TEXT_QUANTS if is_moss(dit) else ANIMA_TEXT_QUANTS if is_anima(dit) else TEXT_QUANTS
 
 
 def default_text_quant(dit: str) -> str:
     """The text encoder's size setup starts from: Anima's F16 (the encoder is small), the others' DEFAULT_TEXT_QUANT."""
+    prof = dit_quant_profile(dit)
+    if prof is not None:
+        if prof.standalone_text:
+            return ""
+        if prof.default_text_quant is not None:
+            return prof.default_text_quant
     return ANIMA_TEXT_QUANTS[-1] if is_anima(dit) else DEFAULT_TEXT_QUANT
 
 
 def dit_quants(dit: str) -> tuple[str, ...]:
-    """The sizes a DiT comes in (smallest first): HunyuanImage 3.0's two quantizations, Mage-Flow's one bf16 file,
-    Qwen-Image's QUANTS."""
-    if is_hunyuanimage3(dit):
-        return HUNYUANIMAGE3_QUANTS
+    """The automatic RAM-fit sizes a DiT comes in (smallest first)."""
+    prof = dit_quant_profile(dit)
+    if prof is not None:
+        return prof.fit_quants
     return ("bf16",) if engine_quantized(dit) else QUANTS
 
 
+def extra_quants(dit: str) -> tuple[str, ...]:
+    """Explicit-only `:quant` sizes accepted for `dit` outside the automatic `fit_ram` ladder."""
+    prof = dit_quant_profile(dit)
+    return prof.extra_quants if prof is not None else ()
+
+
 def default_quant(dit: str = "turbo") -> str:
-    """The size setup takes when --image-quant is not given: HunyuanImage 3.0's w4a8, Qwen-Image's Q8_0 (Mage-Flow's
-    one size is its DiT's)."""
-    return HUNYUANIMAGE3_DEFAULT_QUANT if is_hunyuanimage3(dit) else dit_quants(dit)[-1]
+    """The size setup takes when --image-quant is not given."""
+    prof = dit_quant_profile(dit)
+    if prof is not None:
+        return prof.default_quant
+    return dit_quants(dit)[-1]
 
 
 def size_choices(dit: str) -> tuple[str, ...]:
-    """The sizes one can ask for after a model's name: Qwen-Image-2.1's files (QUANTS); Mage-Flow's and MOSS-Image's
-    one bf16 file turned to 8 bits as the engine reads it (int8: always, as --image-dit-q8 on) or kept 16-bit (bf16:
-    as off); HunyuanImage 3.0's two quantizations."""
-    if is_hunyuanimage3(dit):
-        return HUNYUANIMAGE3_QUANTS
+    """The sizes one can ask for after a model's name (automatic ladder plus any explicit-only quants)."""
+    prof = dit_quant_profile(dit)
+    if prof is not None:
+        return tuple(dict.fromkeys((*prof.fit_quants, *prof.extra_quants)))
     return ("int8", "bf16") if engine_quantized(dit) else QUANTS
+
+
+def all_quant_choices() -> tuple[str, ...]:
+    """Ordered union of quantization names accepted by CLI `--quant` across all registered DiT profiles."""
+    seen: dict[str, None] = dict.fromkeys(QUANTS)
+    for prof in DIT_QUANT_PROFILES.values():
+        for q in (*prof.fit_quants, *prof.extra_quants):
+            seen.setdefault(q, None)
+    return tuple(seen)
 
 
 def mage_q8(size: str | None) -> bool | None:
@@ -1325,6 +1405,62 @@ def file_names(quant: str, text_encoder: str = DEFAULT_TEXT_ENCODER, text_quant:
     return (f"{dit}-{quant}", "vae", text_file(text_encoder, text_quant), "mmproj")
 
 
+def estimate_files_ram_gb(names: Iterable[str], *,
+                          file_sizes: Mapping[str, tuple[str, str, int, str]] = FILES,
+                          overrides: Mapping[str, float] | None = None,
+                          scale_fn: Callable[[str], float] | None = None,
+                          host_gb: float = HOST_GB) -> float:
+    """Generic host-RAM footprint (GB) for a set of FILES keys, optional per-file GB overrides (partial-shard reads),
+    optional per-file scale factors (e.g. on-read quantization share), and engine `host_gb` overhead."""
+    ov = overrides or {}
+    total = host_gb
+    for key in names:
+        if key in ov:
+            total += ov[key]
+        else:
+            scale = scale_fn(key) if scale_fn is not None else 1.0
+            total += file_sizes[key][2] * scale / 1e9
+    return total
+
+
+def estimate_stage_peak_gb(stages_gb: Iterable[float], *, host_gb: float = HOST_GB) -> float:
+    """Peak memory footprint (GB) for sequential-unload pipelines where stages do not stay resident together."""
+    return max(stages_gb, default=0.0) + host_gb
+
+
+def fit_ram_ladder(ram_left_gb: float, quants: tuple[str, ...], need_fn: Callable[[str, str], float], *,
+                   quant: str, text_quants_ladder: tuple[str, ...] = (), text_quant: str = "",
+                   extra_quants_allowed: tuple[str, ...] = (),
+                   unknown_quant_lowest: bool = False) -> tuple[str, str, bool]:
+    """Generic RAM-budget fitter over a DiT quantization ladder (`quants`, smallest first) and an optional text
+    encoder ladder (`text_quants_ladder`, smallest first; empty for standalone-text models).
+
+    When `text_quants_ladder` is non-empty, the text encoder is lowered first and the DiT only when the smallest
+    encoder does not fit.  When `quant` is an explicit non-ladder choice in `extra_quants_allowed`, it is checked first
+    before stepping down through `quants`.  Returns `(chosen_quant, chosen_text_quant, fits)`.
+    """
+    if not quants:
+        raise ValueError("fit_ram_ladder: quants must not be empty")
+    extra_first = quant in extra_quants_allowed and quant not in quants
+    if extra_first:
+        dit_order: tuple[str, ...] = (quant, *reversed(quants))
+    else:
+        start_q = quant if quant in quants else (quants[0] if unknown_quant_lowest else quants[-1])
+        dit_order = tuple(reversed(quants[:quants.index(start_q) + 1]))
+    if not text_quants_ladder:
+        for q in dit_order:
+            if need_fn(q, "") <= ram_left_gb:
+                return q, "", True
+        return quants[0], "", False
+    start_t = text_quant if text_quant in text_quants_ladder else text_quants_ladder[-1]
+    text_order = tuple(reversed(text_quants_ladder[:text_quants_ladder.index(start_t) + 1]))
+    for q in dit_order:
+        for t in text_order:
+            if need_fn(q, t) <= ram_left_gb:
+                return q, t, True
+    return quants[0], text_quants_ladder[0], False
+
+
 def ram_need_gb(quant: str, text_encoder: str = DEFAULT_TEXT_ENCODER, text_quant: str = DEFAULT_TEXT_QUANT,
                 dit: str = "turbo", keep: bool = True, q8: bool | None = None) -> float:
     """The RAM (GB) an image job keeps busy with that DiT at `quant` and that text encoder: the files, read through
@@ -1333,16 +1469,18 @@ def ram_need_gb(quant: str, text_encoder: str = DEFAULT_TEXT_ENCODER, text_quant
     Mage-Flow's edit model's too with `keep` (else one DiT at a time)."""
     share = 1.0 if q8 is False else MF_Q8_SHARE
     names = file_names(quant, text_encoder, text_quant, dit)
-    if is_hunyuanimage3(dit):   # no text encoder: the files (of the vision shard, the read part) and the engine's own
-        return sum(FILES[k][2] for k in names if k != "hunyuanimage3-vision") / 1e9 + HUNYUANIMAGE3_VISION_GB \
-            + HOST_GB
+    prof = dit_quant_profile(dit)
+    if prof is not None:
+        return estimate_files_ram_gb(names, overrides=dict(prof.file_gb_overrides), host_gb=prof.host_gb)
     if is_mage(dit) and not keep and dit in MF_EDIT:
         names = tuple(k for k in names if k != f"{MF_EDIT[dit][0]}-bf16")
     if is_moss(dit):   # its shards: the blocks' weights, all but a few hundred MB of them.  The text encoder is a
         # GGUF already: its bytes are what they are, not bf16 blocks to be quantized again
-        return sum(FILES[k][2] * (share if k in MOSS_DIT_SHARDS else 1) for k in names) / 1e9 + HOST_GB
-    return sum(FILES[k][2] * (share if k.endswith("-bf16") and engine_quantized(dit) else 1) for k in names) / 1e9 \
-        + HOST_GB
+        return estimate_files_ram_gb(names, scale_fn=lambda k: share if k in MOSS_DIT_SHARDS else 1.0)
+    return estimate_files_ram_gb(
+        names,
+        scale_fn=lambda k: share if k.endswith("-bf16") and engine_quantized(dit) else 1.0,
+    )
 
 
 def fit_ram(ram_left_gb: float, text_encoder: str = DEFAULT_TEXT_ENCODER, quant: str = DEFAULT_QUANT,
@@ -1351,25 +1489,23 @@ def fit_ram(ram_left_gb: float, text_encoder: str = DEFAULT_TEXT_ENCODER, quant:
     """The DiT and text encoder quants whose files fit `ram_left_gb` (the RAM the text model leaves), from `quant`
     and `text_quant` down -> (quant, text_quant, fits): the encoder is lowered first and the DiT only when the
     smallest encoder does not fit, the encoder then the largest that fits beside that DiT.  The smallest of both, not
-    fitting, when nothing does.  Mage-Flow's and MOSS-Image's DiT has one size: only its encoder is lowered (its
-    text_quants).  HunyuanImage 3.0 has no text encoder: its two quantizations are lowered (int8 to w4a8) and "" is
-    the text quant returned."""
+    fitting, when nothing does.  Standalone-text models (such as HunyuanImage 3.0) lower only their own quant ladder
+    and return "" as the text quant."""
+    prof = dit_quant_profile(dit)
     quants = dit_quants(dit)
-    if quant not in quants:
-        quant = quants[-1] if not is_hunyuanimage3(dit) else quants[0]
-    if is_hunyuanimage3(dit):
-        for q in reversed(quants[:quants.index(quant) + 1]):
-            if ram_need_gb(q, "", "", dit) <= ram_left_gb:
-                return q, "", True
-        return quants[0], "", False
+    extras = extra_quants(dit)
     tq = text_quants(dit)
-    if text_quant not in tq:
-        text_quant = tq[-1]
-    for q in reversed(quants[:quants.index(quant) + 1]):
-        for t in reversed(tq[:tq.index(text_quant) + 1]):
-            if ram_need_gb(q, text_encoder, t, dit, keep, q8) <= ram_left_gb:
-                return q, t, True
-    return quants[0], tq[0], False
+    standalone = is_standalone_text(dit)
+    return fit_ram_ladder(
+        ram_left_gb,
+        quants,
+        lambda q, t: ram_need_gb(q, "" if standalone else text_encoder, t, dit, keep, q8),
+        quant=quant,
+        text_quants_ladder=() if standalone else tq,
+        text_quant="" if standalone else text_quant,
+        extra_quants_allowed=extras,
+        unknown_quant_lowest=prof.unknown_quant_lowest if prof is not None else False,
+    )
 
 
 def file_url(name: str, endpoint: str = "https://huggingface.co") -> str:
