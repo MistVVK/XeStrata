@@ -417,7 +417,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                 }
                 if (HC > 1) {
                     k::glm5_hc_post(ffn_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
-                    tap_rows(l, P.g_hs, HC, T, p0, false, cs);   // DFlash2's prompt taps: the streams' mean
+                    tap_rows(l, P.g_hs, (int) HC, T, p0, false, cs);   // DFlash2's prompt taps: the streams' mean
                 } else if (g_pre_post_) {
                     gnorm_p(b.ffn_post_g, b.ffn_post_g.w, ffn_out, P.x, N, 0, T, 2.0f, true, P.hn);
                     tap_rows(l, P.x, 1, T, p0, false, cs);

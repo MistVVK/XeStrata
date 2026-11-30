@@ -523,7 +523,9 @@ struct IdxScoresMma {
     static constexpr int WG = NSG * SG;           // 256 on Xe2/AMD/NV
     static constexpr int LD = BK + 8;             // 40 halves (16-byte aligned rows, bank-conflict-free)
     static_assert(TN == 16 && TK == 16 && WG == 256, "IdxScoresMma tile invariants");
-    static_assert(BM * LD * sizeof(sycl::half) >= NSG * TM * TN * sizeof(float), "s_q aliases s_c in epilogue");
+    static_assert((size_t) BM * (size_t) LD * sizeof(sycl::half) >=
+                      (size_t) NSG * (size_t) TM * (size_t) TN * sizeof(float),
+                  "s_q aliases s_c in epilogue");
 
     const float* pooled;
     const float* q;
@@ -700,7 +702,7 @@ struct IdxScoresMma {
                     auto* dst2 = reinterpret_cast<sycl::half2*>(sq_raw + (size_t) r * LD + (size_t) k4 * 4);
                     if (r0 + r < total_rows) {
                         const sycl::float4 v =
-                            *reinterpret_cast<const sycl::float4*>(q + (t0 * H + r0 + r) * D + k0 + k4 * 4);
+                            *reinterpret_cast<const sycl::float4*>(q + (t0 * H + r0 + r) * D + k0 + (int64_t) k4 * 4);
                         dst2[0] = sycl::half2(v.x(), v.y());
                         dst2[1] = sycl::half2(v.z(), v.w());
                     } else {
@@ -710,7 +712,7 @@ struct IdxScoresMma {
                     auto* kdst2 = reinterpret_cast<sycl::half2*>(sk_raw + (size_t) r * LD + (size_t) k4 * 4);
                     if (b0 + r < reach) {
                         const sycl::float4 v =
-                            *reinterpret_cast<const sycl::float4*>(pooled + (b0 + r) * D + k0 + k4 * 4);
+                            *reinterpret_cast<const sycl::float4*>(pooled + (b0 + r) * D + k0 + (int64_t) k4 * 4);
                         kdst2[0] = sycl::half2(v.x(), v.y());
                         kdst2[1] = sycl::half2(v.z(), v.w());
                     } else {
@@ -891,7 +893,8 @@ void launch_idx_scores_simt(sycl::queue& q_dev, const float* pooled, const float
                         const int r = idx / (BK / 4), k4 = idx % (BK / 4);
                         sycl::float4 v(0.0f);
                         if (r0 + r < total_rows)
-                            v = *reinterpret_cast<const sycl::float4*>(q + (t0 * H + r0 + r) * D + kc + k4 * 4);
+                            v = *reinterpret_cast<const sycl::float4*>(q + (t0 * H + r0 + r) * D + kc +
+                                                                       (int64_t) k4 * 4);
                         qs[(size_t) (k4 * 4 + 0) * Q_LD + r] = v.x();
                         qs[(size_t) (k4 * 4 + 1) * Q_LD + r] = v.y();
                         qs[(size_t) (k4 * 4 + 2) * Q_LD + r] = v.z();
@@ -901,7 +904,7 @@ void launch_idx_scores_simt(sycl::queue& q_dev, const float* pooled, const float
                         const int c = idx / (BK / 4), k4 = idx % (BK / 4);
                         sycl::float4 v(0.0f);
                         if (b0 + c < reach)
-                            v = *reinterpret_cast<const sycl::float4*>(pooled + (b0 + c) * D + kc + k4 * 4);
+                            v = *reinterpret_cast<const sycl::float4*>(pooled + (b0 + c) * D + kc + (int64_t) k4 * 4);
                         ks[(size_t) (k4 * 4 + 0) * K_LD + c] = v.x();
                         ks[(size_t) (k4 * 4 + 1) * K_LD + c] = v.y();
                         ks[(size_t) (k4 * 4 + 2) * K_LD + c] = v.z();
@@ -910,8 +913,8 @@ void launch_idx_scores_simt(sycl::queue& q_dev, const float* pooled, const float
                     sycl::group_barrier(grp);
                     for (int k = 0; k < BK; ++k) {
                         float qr[RM], kr[RN];
-                        for (int i = 0; i < RM; ++i) qr[i] = qs[(size_t) k * Q_LD + ty * RM + i];
-                        for (int j = 0; j < RN; ++j) kr[j] = ks[(size_t) k * K_LD + tx * RN + j];
+                        for (int i = 0; i < RM; ++i) qr[i] = qs[(size_t) k * Q_LD + (size_t) ty * RM + (size_t) i];
+                        for (int j = 0; j < RN; ++j) kr[j] = ks[(size_t) k * K_LD + (size_t) tx * RN + (size_t) j];
                         for (int i = 0; i < RM; ++i)
                             for (int j = 0; j < RN; ++j) acc[i][j] = sycl::fma(qr[i], kr[j], acc[i][j]);
                     }
@@ -924,7 +927,7 @@ void launch_idx_scores_simt(sycl::queue& q_dev, const float* pooled, const float
                     for (int j = 0; j < RN; ++j) part[j] = sycl::fma(acc[i][j] > 0.0f ? acc[i][j] : 0.0f, wt, part[j]);
                 }
                 // Reuse qs as [16][BN] reduction scratch (16 * BN <= BK * Q_LD for both (64,64,32) and (128,128,16)).
-                for (int j = 0; j < RN; ++j) qs[(size_t) ty * BN + tx * RN + j] = part[j];
+                for (int j = 0; j < RN; ++j) qs[(size_t) ty * BN + (size_t) tx * RN + (size_t) j] = part[j];
                 sycl::group_barrier(grp);
                 const int toks_in_wg = BM / H;
                 const int rows_per_tok = 16 / toks_in_wg;
@@ -1075,12 +1078,12 @@ sycl::event launch_mla_merge(sycl::queue& q_dev, const float* split_o, const flo
             if (lid == 0) {
                 float mx = -INFINITY;
                 for (int sp = 0; sp < n_splits; ++sp) {
-                    if (ml[sp * 2 + 1] > 0.0f) mx = sycl::fmax(mx, ml[sp * 2]);
+                    if (ml[(size_t) sp * 2 + 1] > 0.0f) mx = sycl::fmax(mx, ml[(size_t) sp * 2]);
                 }
                 float sum = 0.0f;
                 for (int sp = 0; sp < n_splits; ++sp) {
-                    const float l = ml[sp * 2 + 1];
-                    const float w = (l > 0.0f && mx > -INFINITY) ? sycl::exp(ml[sp * 2] - mx) : 0.0f;
+                    const float l = ml[(size_t) sp * 2 + 1];
+                    const float w = (l > 0.0f && mx > -INFINITY) ? sycl::exp(ml[(size_t) sp * 2] - mx) : 0.0f;
                     s_w[sp] = w;
                     sum += l * w;
                 }
@@ -1429,8 +1432,8 @@ struct MlaMmaKernel {
 #pragma unroll
                 for (int kk = 0; kk < K_PER; ++kk) {
                     typename Ops::Bc bf0, bf1;
-                    Ops::load(sg, bf0, xe::attn::at(s_kv, (size_t) (k_start + kk * TK)), LD);
-                    Ops::load(sg, bf1, xe::attn::at(s_kv, (size_t) 16 * LD + (size_t) (k_start + kk * TK)), LD);
+                    Ops::load(sg, bf0, xe::attn::at(s_kv, (size_t) k_start + (size_t) kk * TK), LD);
+                    Ops::load(sg, bf1, xe::attn::at(s_kv, (size_t) 16 * LD + (size_t) k_start + (size_t) kk * TK), LD);
                     Ops::mad(sg, qk_c0, q_frag[kk], bf0);
                     Ops::mad(sg, qk_c1, q_frag[kk], bf1);
                 }
@@ -1523,8 +1526,8 @@ struct MlaMmaKernel {
 #pragma unroll
                 for (int n = 0; n < N_PER; ++n) {
                     typename Ops::Br vf0, vf1;
-                    Ops::load(sg, vf0, xe::attn::at(s_kv, (size_t) (col0 + n * TN)), LD);
-                    Ops::load(sg, vf1, xe::attn::at(s_kv, (size_t) 16 * LD + (size_t) (col0 + n * TN)), LD);
+                    Ops::load(sg, vf0, xe::attn::at(s_kv, (size_t) col0 + (size_t) n * TN), LD);
+                    Ops::load(sg, vf1, xe::attn::at(s_kv, (size_t) 16 * LD + (size_t) col0 + (size_t) n * TN), LD);
                     Ops::mad(sg, o_acc[n], pf0, vf0);
                     Ops::mad(sg, o_acc[n], pf1, vf1);
                 }
@@ -1654,13 +1657,13 @@ sycl::event launch_mla_simt(sycl::queue& q_dev, const float* q, const uint16_t* 
             if (active_h) {
                 const float* qh = q + th * L;
                 for (int i = 0; i < 8; ++i) {
-                    qr[2 * i] = qh[64 * i + 2 * lane];
-                    qr[2 * i + 1] = qh[64 * i + 2 * lane + 1];
+                    qr[(size_t) i * 2] = qh[(size_t) i * 64 + (size_t) lane * 2];
+                    qr[(size_t) i * 2 + 1] = qh[(size_t) i * 64 + (size_t) lane * 2 + 1];
                 }
                 if constexpr (ROPE > 0) {
                     const float* qph = q_pe + th * ROPE;
-                    qpr[0] = qph[2 * lane];
-                    qpr[1] = qph[2 * lane + 1];
+                    qpr[0] = qph[(size_t) lane * 2];
+                    qpr[1] = qph[(size_t) lane * 2 + 1];
                 }
             }
 
@@ -1690,8 +1693,9 @@ sycl::event launch_mla_simt(sycl::queue& q_dev, const float* q, const uint16_t* 
                         float d = 0.0f;
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const sycl::half2 h2 = kv_h2[32 * i + lane];
-                            d = sycl::fma(qr[2 * i], (float) h2.x(), sycl::fma(qr[2 * i + 1], (float) h2.y(), d));
+                            const sycl::half2 h2 = kv_h2[(size_t) i * 32 + lane];
+                            d = sycl::fma(qr[(size_t) i * 2], (float) h2.x(),
+                                          sycl::fma(qr[(size_t) i * 2 + 1], (float) h2.y(), d));
                         }
                         if constexpr (ROPE > 0) {
                             const sycl::half2 r2 = kv_h2[256 + lane];
@@ -1714,9 +1718,9 @@ sycl::event launch_mla_simt(sycl::queue& q_dev, const float* q, const uint16_t* 
                         const auto* kv_h2 = reinterpret_cast<const sycl::half2*>(s_kv_raw + (size_t) k * ROW);
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const sycl::half2 h2 = kv_h2[32 * i + lane];
-                            acc[2 * i] = sycl::fma(p, (float) h2.x(), acc[2 * i]);
-                            acc[2 * i + 1] = sycl::fma(p, (float) h2.y(), acc[2 * i + 1]);
+                            const sycl::half2 h2 = kv_h2[(size_t) i * 32 + lane];
+                            acc[(size_t) i * 2] = sycl::fma(p, (float) h2.x(), acc[(size_t) i * 2]);
+                            acc[(size_t) i * 2 + 1] = sycl::fma(p, (float) h2.y(), acc[(size_t) i * 2 + 1]);
                         }
                     }
                     l_sum = l_sum * alpha + lb;
@@ -1728,8 +1732,8 @@ sycl::event launch_mla_simt(sycl::queue& q_dev, const float* q, const uint16_t* 
             if constexpr (SPLIT) {
                 float* dst = scr.o + (th * n_splits + sp) * L;
                 for (int i = 0; i < 8; ++i) {
-                    dst[64 * i + 2 * lane] = acc[2 * i];
-                    dst[64 * i + 2 * lane + 1] = acc[2 * i + 1];
+                    dst[(size_t) i * 64 + (size_t) lane * 2] = acc[(size_t) i * 2];
+                    dst[(size_t) i * 64 + (size_t) lane * 2 + 1] = acc[(size_t) i * 2 + 1];
                 }
                 if (lane == 0) {
                     const int64_t idx = (th * n_splits + sp) * 2;
@@ -1740,8 +1744,8 @@ sycl::event launch_mla_simt(sycl::queue& q_dev, const float* q, const uint16_t* 
                 const float inv = l_sum > 0.0f ? 1.0f / l_sum : 0.0f;
                 float* oh = out + th * L;
                 for (int i = 0; i < 8; ++i) {
-                    oh[64 * i + 2 * lane] = acc[2 * i] * inv;
-                    oh[64 * i + 2 * lane + 1] = acc[2 * i + 1] * inv;
+                    oh[(size_t) i * 64 + (size_t) lane * 2] = acc[(size_t) i * 2] * inv;
+                    oh[(size_t) i * 64 + (size_t) lane * 2 + 1] = acc[(size_t) i * 2 + 1] * inv;
                 }
             }
         });
@@ -1765,7 +1769,7 @@ sycl::event dispatch_mla_attn(sycl::queue& q_dev, const float* q, const uint16_t
             const int64_t max_sp_mem = kMlaMaxSplitRows / (n_tokens * H);
             const int64_t want = (64 + n_tokens * n_hg - 1) / (n_tokens * n_hg);
             int sp = 1;
-            while (sp * 2 <= kMlaMaxSplits && sp * 2 <= max_sp_mem && sp < want) sp *= 2;
+            while ((int64_t) sp * 2 <= kMlaMaxSplits && (int64_t) sp * 2 <= max_sp_mem && sp < want) sp *= 2;
             n_splits = sp;
         }
     }
@@ -1970,10 +1974,10 @@ void glm5_mla_split_rope_q(const float* q, const int32_t* steps, int64_t n_token
             const float theta = (pos > 0 ? (float) pos : 0.0f) * sycl::pow(base, inv_r * (float) p);
             float c = 1.0f, s = 0.0f;
             rope_cos_sin(theta, scaled, rargs, p, c, s);
-            const float x0 = src[qk_nope + 2 * p], x1 = src[qk_nope + 2 * p + 1];
+            const float x0 = src[qk_nope + (int64_t) p * 2], x1 = src[qk_nope + (int64_t) p * 2 + 1];
             float* dst = q_pe + row * qk_rope;
-            dst[2 * p] = x0 * c - x1 * s;
-            dst[2 * p + 1] = x0 * s + x1 * c;
+            dst[(size_t) p * 2] = x0 * c - x1 * s;
+            dst[(size_t) p * 2 + 1] = x0 * s + x1 * c;
         });
     sync_if_needed(stream, event, "glm5_mla_split_rope_q");
 }
