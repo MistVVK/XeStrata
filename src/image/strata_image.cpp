@@ -221,6 +221,8 @@
 #include "strata/image/qi_image_io.hpp"
 #include "strata/image/mf_pipeline.hpp"
 #include "strata/image/moss_pipeline.hpp"
+#include "strata/image/nemotron_labs_image_decoder.hpp"
+#include "strata/image/nemotron_labs_image_pipeline.hpp"
 #include "strata/image/qi_pipeline.hpp"
 #include "strata/image/sam3.hpp"
 #include "strata/image/sam3_video.hpp"
@@ -550,6 +552,7 @@ bool read_word(const std::string& w, WordRead& t) {
     else if (w.rfind("STRENGTH:", 0) == 0) r.strength = std::stod(w.substr(9));
     else if (w.rfind("CFG:", 0) == 0) r.cfg = std::stof(w.substr(4));
     else if (w.rfind("GUID:", 0) == 0) r.guidance = std::stof(w.substr(5));
+    else if (w.rfind("TEMP:", 0) == 0) r.temperature = std::stof(w.substr(5));
     else if (w.rfind("STEPS:", 0) == 0) r.steps = std::stoll(w.substr(6));
     else if (w.rfind("PREVIEW:", 0) == 0)
         for (const int64_t k : parse_ids(w.substr(8))) r.preview.push_back((int) k);
@@ -637,7 +640,8 @@ bool cli_word(const std::string& a, std::string& word) {
     static const std::pair<const char*, const char*> same[] = {
         {"--mask", "MASK:"},           {"--init", "INIT:"},          {"--strength", "STRENGTH:"},
         {"--neg-ids", "NEG:"},         {"--cfg", "CFG:"},            {"--sigmas", "SIGMAS:"},
-        {"--steps", "STEPS:"},         {"--guidance", "GUID:"},      {"--shift", "SHIFT:"},
+        {"--steps", "STEPS:"},         {"--guidance", "GUID:"},      {"--temp", "TEMP:"},
+        {"--shift", "SHIFT:"},
         {"--uncond-skip", "USKIP:"},   {"--slg-layers", "SLG:"},     {"--slg-scale", "SLGSCALE:"},
         {"--slg-start", "SLGSTART:"},  {"--slg-stop", "SLGSTOP:"},   {"--sched", "SCHED:"},   {"--t5", "T5:"},
         {"--t5-weights", "T5W:"},      {"--neg-t5", "NEGT5:"},       {"--neg-t5-weights", "NEGT5W:"},
@@ -2238,7 +2242,7 @@ int main(int argc, char** argv) {
         WordRead words(r, cli_loras); // the options that are the IMG line's words read through it (one reading)
         uint64_t budget = 0;
         int repeat = 1;
-        std::string edit_dit;
+        std::string edit_dit, decode_codes;
         int dit_q8 = -1;   // Mage-Flow: by the budget
         bool serving = false, dit_keep = true, ratio = false;
         for (int i = 1; i < argc; ++i) {
@@ -2249,6 +2253,7 @@ int main(int argc, char** argv) {
             };
             if (a == "--dit") dit = val();
             else if (a == "--vae") vae = val();
+            else if (a == "--decode-codes") decode_codes = val();
             else if (a == "--text") text = val();
             else if (a == "--vision") vision = val();
             else if (a == "--ratio-head") ratio_head = val();
@@ -2278,15 +2283,41 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("unknown option " + a);
             }
         }
+        if (!decode_codes.empty()) {
+            if (vae.empty() || out.empty() || r.width <= 0 || r.height <= 0 || r.width % 16 != 0 || r.height % 16 != 0)
+                throw std::invalid_argument("--decode-codes requires --vae, --out, and positive 16-multiple --width/--height");
+            const int64_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
+            std::ifstream cf(decode_codes, std::ios::binary);
+            if (!cf) throw std::runtime_error("cannot open " + decode_codes);
+            std::vector<int32_t> codes(static_cast<size_t>(n));
+            if (!cf.read(reinterpret_cast<char*>(codes.data()), static_cast<std::streamsize>(n * 4)))
+                throw std::runtime_error(decode_codes + ": expected " + std::to_string(n * 4) + " bytes of int32 codes");
+            strata::prefill::Gemm::prepare();
+            void* s = strata::core::Runtime::get().create_stream();
+            si::NemotronLabsImageDecoder dec;
+            std::string derr;
+            if (!dec.open(vae, s, derr, false)) throw std::runtime_error(derr);
+            std::vector<uint8_t> rgba;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!dec.decode_codes(codes.data(), gh, gw, rgba, derr)) throw std::runtime_error(derr);
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            write_file(out, rgba);
+            std::printf("DECODE width=%lld height=%lld decode_s=%.4f weight_mib=%.2f scratch_mib=%.2f\n",
+                        static_cast<long long>(r.width), static_cast<long long>(r.height), dt,
+                        static_cast<double>(dec.weight_bytes()) / (1024.0 * 1024.0),
+                        static_cast<double>(dec.scratch_bytes(gh, gw)) / (1024.0 * 1024.0));
+            return 0;
+        }
         // the model is in the DiT's file, not in its extension: both Mage-Flow and HunyuanImage 3.0 are
         // safetensors, and HunyuanImage 3.0's says so in its header (hunyuanimage3_is_dit_file reads the header
         // alone, no weights)
         const bool safetensors = dit.size() > 12 && dit.compare(dit.size() - 12, 12, ".safetensors") == 0;
         const bool hunyuanimage3 = safetensors && si::hunyuanimage3_is_dit_file(dit);
-        const bool moss = !hunyuanimage3 && si::moss_is_dit(dit);
+        const bool nemotron = !safetensors && si::nemotron_labs_image_is_dit(dit);
+        const bool moss = !hunyuanimage3 && !nemotron && si::moss_is_dit(dit);
         const bool anima = safetensors && !hunyuanimage3 && !moss && si::anima_is_dit(dit);
         const bool mage = safetensors && !hunyuanimage3 && !moss && !anima;
-        const bool need_text = !hunyuanimage3;
+        const bool need_text = !hunyuanimage3 && !nemotron;
         if (dit.empty() || vae.empty() || (need_text && text.empty()) ||
             (!serving && ((out.empty() && !ratio) || (ids.empty() && r.te_rows == 0)))) {
             std::fprintf(stderr, "usage: %s --dit F --vae F --text F [--vision F] [--budget-mib M] (--ids 1,2,3 "
@@ -2322,6 +2353,10 @@ int main(int argc, char** argv) {
             auto h = std::make_unique<si::HunyuanImage3Pipeline>();
             if (!h->open(dit, vae, err, 0, vision, ratio_head)) throw std::runtime_error(err);
             pipe = std::move(h);
+        } else if (nemotron) {
+            auto n = std::make_unique<si::NemotronLabsImagePipeline>();
+            if (!n->open(dit, vae, err)) throw std::runtime_error(err);
+            pipe = std::move(n);
         } else if (moss) {
             auto m = std::make_unique<si::MossPipeline>();
             if (!m->open(dit, vae, text, err, dit_q8, vision)) throw std::runtime_error(err);
