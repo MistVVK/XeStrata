@@ -3018,6 +3018,7 @@ int plain_main(int argc, char** argv) {
     // The official Q4_K_M MTP accepted 52.8% of 123 drafts on the B70; keep it available with --spec.
     if (arch == "sensenova_loop") opt.spec = 0;
     if (arch == "inkling2_loop") { opt.spec = 0; opt.draft = "off"; }
+    if (arch == "nemotron_h_moe" || arch == "nemotron_h") { opt.spec = 0; opt.draft = "off"; opt.max_t = 1; }
     opt.coupled_draft = strata::core::coupled_draft_env();   // STRATA_SPEC_COUPLED=1, as Qwen3.8-Flash-Next's
     // XESTRATA_BATCH_MTP: auto (the default) keeps the option (on by default where the slots allow it); 0 and 1 turn
     // it off and on, as --no-batch-mtp / --batch-mtp do.

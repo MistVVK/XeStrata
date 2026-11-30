@@ -675,6 +675,58 @@ bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || loop;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
     const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".";
+    if (nemotron_) {
+        if (!upload_f32(m, p + "attn_norm.weight", N, b.attn_norm, err)) return false;
+        if (b.kind == BlockKind::Mamba2) {
+            const k::Mamba2Params mp = mamba2_params();
+            const uint64_t C = (uint64_t) mp.conv_channels();
+            if (!upload(m, p + "ssm_in.weight", b.ssm_in, err) ||
+                !upload(m, p + "ssm_out.weight", b.ssm_out, err) ||
+                !upload_f32(m, p + "ssm_conv1d.weight", C * (uint64_t) s.ssm_d_conv, b.conv, err) ||
+                !upload_f32(m, p + "ssm_dt.bias", (uint64_t) s.ssm_dt_rank, b.dt, err) ||
+                !upload_f32(m, p + "ssm_a", (uint64_t) s.ssm_dt_rank, b.a, err) ||
+                !upload_f32(m, p + "ssm_d", (uint64_t) s.ssm_dt_rank, b.ssm_d, err) ||
+                !upload_f32(m, p + "ssm_norm.weight", (uint64_t) s.ssm_d_inner, b.ssm_norm, err))
+                return false;
+            if (m.find(p + "ssm_conv1d.bias") != nullptr &&
+                !upload_f32(m, p + "ssm_conv1d.bias", C, b.conv_bias, err))
+                return false;
+            if (b.ssm_in.n_in != s.n_embd || b.ssm_in.n_out != mp.proj_dim() ||
+                b.ssm_out.n_in != s.ssm_d_inner || b.ssm_out.n_out != s.n_embd) {
+                err = "plain model: block " + std::to_string(l) + "'s Mamba-2 projections have unexpected shapes";
+                return false;
+            }
+            return true;
+        }
+        if (b.kind == BlockKind::Attention) {
+            const int64_t nkv = s.n_head_kv[(size_t) l], hd = s.key_length;
+            if (!upload(m, p + "attn_q.weight", b.q, err) || !upload(m, p + "attn_k.weight", b.k, err) ||
+                !upload(m, p + "attn_v.weight", b.v, err) || !upload(m, p + "attn_output.weight", b.o, err))
+                return false;
+            if (b.q.n_out != s.n_head * hd || b.k.n_out != nkv * hd || b.v.n_out != nkv * hd ||
+                b.o.n_in != s.n_head * hd || nkv <= 0 || s.n_head % nkv != 0 || (nkv_ != 0 && nkv != nkv_)) {
+                err = "plain model: block " + std::to_string(l) + "'s attention projections have unexpected shapes";
+                return false;
+            }
+            nkv_ = nkv;
+            return true;
+        }
+        if (!upload_f32(m, p + "ffn_gate_inp.weight", N * E, b.router, err)) return false;
+        if (m.find(p + "exp_probs_b.bias") != nullptr &&
+            !upload_f32(m, p + "exp_probs_b.bias", E, b.router_b, err))
+            return false;
+        if (has_shared_) {
+            if (!upload(m, p + "ffn_up_shexp.weight", b.sh_up, err) ||
+                !upload(m, p + "ffn_down_shexp.weight", b.sh_down, err))
+                return false;
+            if (b.sh_up.n_in != s.n_embd || b.sh_up.n_out != s.n_ff_shexp ||
+                b.sh_down.n_in != s.n_ff_shexp || b.sh_down.n_out != s.n_embd) {
+                err = "plain model: block " + std::to_string(l) + "'s shared expert has unexpected shapes";
+                return false;
+            }
+        }
+        return true;
+    }
     if (!upload_f32(m, p + "attn_norm.weight", N, b.attn_norm, err) ||
         !upload_f32(m, p + (q35 ? "post_attention_norm.weight" : "ffn_norm.weight"), N, b.post_norm, err))
         return false;
@@ -1565,6 +1617,11 @@ bool PlainModel::split_auto_role(std::string& err) {
 
 bool PlainModel::rope_scalings(const ModelSpec& s, const PlainOptions& opt, k::RopeScaling& full, k::RopeScaling& swa,
                                std::string& err) {
+    if (s.no_rope) {
+        full = k::RopeScaling{};
+        swa = k::RopeScaling{};
+        return true;
+    }
     using RST = k::RopeScalingType;
     k::RopeScaling rs;
     rs.freq_base = opt.rope_freq_base > 0 ? opt.rope_freq_base : s.rope_base;
@@ -1605,13 +1662,15 @@ bool PlainModel::rope_scalings(const ModelSpec& s, const PlainOptions& opt, k::R
 bool PlainModel::load_qwen(std::string& err) {
     const ModelSpec& s = spec_;
     if (s.arch != ModelArch::Qwen35Moe && s.arch != ModelArch::Qwen3Moe && s.arch != ModelArch::Qwen35 &&
-        s.arch != ModelArch::Plamo3 && s.arch != ModelArch::Qwen3 && s.arch != ModelArch::SenseNovaLoop) {
+        s.arch != ModelArch::Plamo3 && s.arch != ModelArch::Qwen3 && s.arch != ModelArch::SenseNovaLoop &&
+        s.arch != ModelArch::NemotronH) {
         err = "plain model: " + s.arch_name + " is not run by this engine yet";
         return false;
     }
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop;
     dense_ = s.dense();
     plamo_ = s.arch == ModelArch::Plamo3;
+    nemotron_ = s.arch == ModelArch::NemotronH;
     // a dense model's decode windows with a graph or straight onto the stream, whichever is faster on this GPU
     // (StepForm, timed in stage_forward).  The other models keep their graphs: their windows answer the CPU's rings
     // between graph segments
@@ -1625,15 +1684,18 @@ bool PlainModel::load_qwen(std::string& err) {
         err = "plain model: plamo3 is not an encoder, has no pictures and keeps its K/V in FP16 or int8";
         return false;
     }
-    if (opt_.encoder) opt_.spec = 0;   // no decode: no MTP layer, no drafts
+    if (opt_.encoder || nemotron_) opt_.spec = 0;   // no decode / stateless v1: no MTP layer, no drafts
     has_gate_ = q35;
-    has_shared_ = q35 && !dense_;
+    has_shared_ = (q35 && !dense_) || (nemotron_ && s.n_ff_shexp > 0);
     bool shape_ok = s.key_length == s.value_length && (s.key_length == 128 || s.key_length == 256) &&
-                    (s.rope_dims == 64 || s.rope_dims == s.key_length) && s.n_expert_used <= 15 && s.n_dense_lead == 0;
+                    (s.no_rope || s.rope_dims == 64 || s.rope_dims == s.key_length) && s.n_expert_used <= 15 && s.n_dense_lead == 0;
     if (q35)
         shape_ok = shape_ok && s.ssm_d_state == 128 && s.ssm_d_conv == 4 && s.ssm_n_group > 0 && s.n_embd % 8 == 0 &&
                    s.ssm_dt_rank % s.ssm_n_group == 0 && s.ssm_d_inner == s.ssm_dt_rank * s.ssm_d_state &&
                    (dense_ ? s.n_ff > 0 : s.n_ff_shexp > 0);
+    if (nemotron_)
+        shape_ok = shape_ok && s.n_embd % 32 == 0 && s.n_ff_exp % 32 == 0 &&
+                   (s.n_ff_shexp == 0 || s.n_ff_shexp % 32 == 0);
     if (!shape_ok) {
         err = "plain model: a shape this engine's kernels are not built for";
         return false;
@@ -1664,13 +1726,16 @@ bool PlainModel::load_qwen(std::string& err) {
     blocks_.resize((size_t) s.n_layer);
     // the attention's K/V heads, the same in every block (checked as the blocks load)
     for (int64_t l = 0; l < s.n_layer && nkv_ == 0; ++l)
-        if (!s.recurrent[(size_t) l]) nkv_ = s.n_head_kv[(size_t) l];
+        if (s.single_mixer ? s.block_kind[(size_t) l] == BlockKind::Attention : !s.recurrent[(size_t) l])
+            nkv_ = s.n_head_kv[(size_t) l];
     int64_t n_gdn = 0, n_attn = 0;
     for (int64_t l = 0; l < s.n_layer; ++l) {   // the indices count every block; this stage loads its own
         Block& b = blocks_[(size_t) l];
+        b.kind = s.single_mixer ? s.block_kind[(size_t) l]
+                                : (s.recurrent[(size_t) l] ? BlockKind::Gdn : BlockKind::Attention);
         b.recurrent = s.recurrent[(size_t) l];
         if (b.recurrent) b.gdn = n_gdn++;
-        else b.attn = n_attn++;
+        else if (!s.single_mixer || b.kind == BlockKind::Attention) b.attn = n_attn++;
         if (opt_.stream_blocks) {
             streamed_.resize((size_t) s.n_layer);
             stream_into_ = &streamed_[(size_t) l];
@@ -1755,13 +1820,13 @@ bool PlainModel::load_qwen(std::string& err) {
     // head is left to the default form (its timing would allocate a second copy of it)
     try {
         auto tune = [&](const Block& b) {
-            for (const W* w : {&b.qkv, &b.z, &b.alpha, &b.beta, &b.ssm_out, &b.q, &b.k, &b.v, &b.o, &b.sh_gate, &b.sh_up,
-                               &b.sh_down})
+            for (const W* w : {&b.qkv, &b.z, &b.alpha, &b.beta, &b.ssm_in, &b.ssm_out, &b.q, &b.k, &b.v, &b.o,
+                               &b.sh_gate, &b.sh_up, &b.sh_down})
                 if (w->type == kBF16) k::bf16_gemv_fp32_mmvf_multi_tune(w->n_in, w->n_out, cs_);
         };
         for (int64_t l = lb_; l < le_; ++l) tune(blocks_[(size_t) l]);
         // the GDN recurrence's forms (Qwen3.8's verify-window kernel), one a window size
-        if (std::any_of(blocks_.begin() + lb_, blocks_.begin() + le_, [](const Block& b) { return b.recurrent; }))
+        if (!nemotron_ && std::any_of(blocks_.begin() + lb_, blocks_.begin() + le_, [](const Block& b) { return b.recurrent; }))
             k::gdn_step_tune((int) (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner), (int) s.ssm_n_group,
                              (int) s.ssm_dt_rank, cs_);
         if (has_mtp_) {
@@ -1772,9 +1837,9 @@ bool PlainModel::load_qwen(std::string& err) {
         err = std::string("plain model: timing the BF16 products and the GDN recurrence: ") + e.what();
         return false;
     }
-    // per-sequence state
+    // per-sequence state (for GDN: ssm_d_inner == ssm_dt_rank * ssm_d_state; for Mamba-2: H * P * S == ssm_d_inner * ssm_d_state)
     const int64_t C = 2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner;
-    state_bytes_ = (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4;
+    state_bytes_ = (size_t) (s.ssm_d_inner * s.ssm_d_state) * 4;
     conv_bytes_ = (size_t) (C * (s.ssm_d_conv - 1)) * 4;
     const k::QsaShapes qs = attn_shapes();
     gdn_state_.assign((size_t) n_gdn, nullptr);
@@ -2014,7 +2079,7 @@ bool PlainModel::load_qwen(std::string& err) {
     const int lookup = (opt_.suffix_draft > 0 || opt_.lookup_chain > 0 || opt_.ngram_chain > 0 ||
                         (host_spec_on && widest > 0 && !glm_ && !want_pl)) ? widest : 0;
     const int beside = std::min(opt_.draft_windows, widest);
-    if (model_mtp_ || lookup > 0 || beside > 0) {
+    if (!nemotron_ && (model_mtp_ || lookup > 0 || beside > 0)) {
         if (model_mtp_) opt_.spec = std::min({opt_.spec, opt_.max_t, k::kVerifyMaxT + 1});
         n_mtp_ = model_mtp_ ? opt_.spec - 1 : 0;
         n_snap_load_ = std::max(n_mtp_, lookup);
@@ -2407,6 +2472,7 @@ bool PlainModel::load_qwen(std::string& err) {
         !dev(&hn_, T * N * 4) || !dev(&mix_, T * N * 4) ||
         (!dyn_scratch_ && !dev(&xq_, k::native_q8_1_bytes((int) max_in, (int) T))) ||
         (hdmd_block_ > 0 && !dev(&hdmd_buf_, T * max_in * 4)) ||
+        (nemotron_ && !dev(&m2_proj_, T * (uint64_t) mamba2_params().proj_dim() * 4)) ||
         !dev(&qkv_, T * (uint64_t) C * 4) || !dev(&hc_, T * (uint64_t) C * 4) || !dev(&z_, T * ZV * 4) ||
         !dev(&beta_, T * HV * 4) || !dev(&gate_, T * HV * 4) || !dev(&y_, T * ZV * 4) || !dev(&counts_, (T + 1) * 4) ||
         !dev(&qfull_, T * std::max(NH * 2 * HD, 2 * N) * 4) ||
@@ -2468,6 +2534,7 @@ void PlainModel::init_exec_slots() {
 }
 
 bool PlainModel::prompt_int8() const {
+    if (!spec_.moe_has_gate) return false;
     const char* v = strata::env_get("PLAIN_MMQ");
     if (v != nullptr && std::strtol(v, nullptr, 10) == 0) return false;
     if (!prefill::mmq::chosen()) return false;
@@ -2518,7 +2585,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
                              : 0;
     const uint64_t max_in = std::max<uint64_t>({N, ZV, glm_ ? uint64_t{0} : NH * HD, FS, FF, has_mtp_ ? 2 * N : 0, gw});
     b.T = T;
-    b.gu_elems = (int64_t) (2 * FF * N);
+    b.gu_elems = (int64_t) ((s.moe_has_gate ? 2 : 1) * FF * N);
     b.d_elems = (int64_t) (N * FF);
     b.int8 = prompt_int8();
     b.int8_below = b.int8 ? prompt_int8_below() : INT64_MAX;
@@ -2533,8 +2600,8 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     for (const Block& bl : blocks_) all.push_back(&bl);
     if (has_mtp_) all.push_back(&mtp_);
     for (const Block* bl : all)
-        for (const W* w : {&bl->qkv, &bl->z, &bl->alpha, &bl->beta, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o,
-                           &bl->sh_gate, &bl->sh_up, &bl->sh_down})
+        for (const W* w : {&bl->qkv, &bl->z, &bl->alpha, &bl->beta, &bl->ssm_in, &bl->ssm_out, &bl->q, &bl->k, &bl->v,
+                           &bl->o, &bl->sh_gate, &bl->sh_up, &bl->sh_down})
             b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
     auto scan_gblock = [&](const GBlock& g) {
         for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b,
@@ -2590,10 +2657,16 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         b.h = b.g_abs;
         b.y16 = b.g_abs != nullptr ? reinterpret_cast<uint16_t*>(b.g_abs + U * C) : nullptr;
     } else {
-        take(b.qkv, U * C * 4); take(b.z, U * ZV * 4);
+        take(b.qkv, nemotron_ ? 0 : U * C * 4); take(b.z, nemotron_ ? 0 : U * ZV * 4);
         take(b.h, U * C * 4); take(b.y, U * ZV * 4); take(b.y16, U * ZV * 2);
+        if (nemotron_) {
+            const k::Mamba2Params mp = mamba2_params();
+            take(b.m2_proj, U * (uint64_t) mp.proj_dim() * 4);
+            take(b.m2_ssd, k::mamba2_ssd_scratch_bytes(mp));
+        }
     }
-    take(b.ab, U * 2 * HV * 4); take(b.gate, U * HV * 4); take(b.beta, U * HV * 4);
+    take(b.ab, nemotron_ ? 0 : U * 2 * HV * 4); take(b.gate, nemotron_ ? 0 : U * HV * 4);
+    take(b.beta, nemotron_ ? 0 : U * HV * 4);
     if (!glm_) {
         take(b.qfull, U * QW * 4); take(b.qcur, U * NH * HD * 4); take(b.kraw, U * NKV * HD * 4);
         take(b.kcur, U * NKV * HD * 4); take(b.vcur, U * NKV * HD * 4); take(b.attn, U * NH * HD * 4);
@@ -2640,7 +2713,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         b.gu = b.g_absT;
         b.hh = b.g_abs;
     } else {
-        take(b.gu, TK * 2 * FF * 4); take(b.hh, TK * FF * 4);
+        take(b.gu, TK * (s.moe_has_gate ? 2 : 1) * FF * 4); take(b.hh, TK * FF * 4);
     }
     take(b.h16, f16 * TK * FF * 2);
     take(b.dm, dm_need * TK * N * 4); take(b.parts, TK * N * 4); take(b.moe_out, U * N * 4);
@@ -2856,6 +2929,11 @@ bool PlainModel::open_experts(std::string& err) {
             if (s.layer_routes(l)) blocks.push_back(l);
         if (mtp_moe) blocks.push_back(s.n_layer);   // the MTP layer's experts: the tiers' last MoE layer
         if (!expert_layout_from_gguf(opt_.gguf, blocks, E, s.n_embd, s.n_ff_exp, err)) return false;
+        if (s.moe_act != 0) {
+            auto lay_copy = k::cpu::expert_layout();
+            for (auto& f : lay_copy.fmt) f.act = s.moe_act;
+            k::cpu::expert_layout_set(lay_copy);
+        }
     }
     const auto& lay = k::cpu::expert_layout();
     if (const std::vector<std::string> bad = native_layer_problems(true); !bad.empty()) {
@@ -3248,15 +3326,29 @@ bool PlainModel::open_experts(std::string& err) {
     if (!opt_.profile.empty())
         std::fprintf(stderr, "xestrata plain: the VRAM tier filled from %s: %lld experts\n", opt_.profile.c_str(),
                      (long long) filled);
-    // the slots the prompt path lends for its longest chunk (prompt_borrow): their experts are kept in RAM too
+    // the slots the prompt path lends for its longest chunk (prompt_borrow): their experts are kept in RAM too.
+    // When lendable VRAM cannot even hold prompt_carve(16), fall back automatically to decode-window prefill (--prompt-chunk 0).
     lend_from_ = -1;
-    if (opt_.prompt_chunk > 0 && prompt_dev_.at.empty() && n_slots_ > 1) {
-        uint64_t db = 0, hb = 0;
-        prompt_carve(opt_.prompt_chunk, pb_, nullptr, nullptr, db, hb);
+    if (opt_.prompt_chunk > 0 && prompt_dev_.at.empty()) {
         const uint64_t* off = cache_.slot_offsets();
-        const int64_t lowest = lend_lowest(n_slots_);
-        lend_from_ = n_slots_;
-        while (off != nullptr && lend_from_ > lowest && off[n_slots_] - off[lend_from_] < db) --lend_from_;
+        const int64_t lowest = n_slots_ > 1 ? lend_lowest(n_slots_) : n_slots_;
+        const uint64_t lendable =
+            (off != nullptr && n_slots_ > 1 && lowest < n_slots_) ? (off[n_slots_] - off[lowest]) : 0;
+        uint64_t min_db = 0, min_hb = 0;
+        prompt_carve(16, pb_, nullptr, nullptr, min_db, min_hb);
+        if (lendable < min_db) {
+            std::fprintf(stderr, "xestrata plain: lendable VRAM (%.1f MiB) < prompt_carve(16) (%.1f MiB): "
+                                 "prompts fall back to decode windows (--prompt-chunk 0)\n",
+                         (double) lendable / 1048576.0, (double) min_db / 1048576.0);
+            if (prompt_host_ != nullptr) { strata::gpu::free(prompt_host_); prompt_host_ = nullptr; }
+            if (hand_host_ != nullptr) { strata::gpu::free(hand_host_); hand_host_ = nullptr; }
+            opt_.prompt_chunk = 0;
+        } else {
+            uint64_t db = 0, hb = 0;
+            prompt_carve(opt_.prompt_chunk, pb_, nullptr, nullptr, db, hb);
+            lend_from_ = n_slots_;
+            while (lend_from_ > lowest && off[n_slots_] - off[lend_from_] < db) --lend_from_;
+        }
     }
     if (!prompt_dev_.at.empty())
         std::fprintf(stderr, "xestrata plain: the prompt's buffers beside the tier, chunks of up to %lld tokens\n",
@@ -5050,6 +5142,7 @@ bool PlainModel::tail_and_head(int T, int64_t pos, std::string& err) {
 }
 
 bool PlainModel::save_state(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, true, snap); return true; }
@@ -5057,6 +5150,7 @@ bool PlainModel::save_state(int64_t tokens, Snapshot& snap, std::string& err) {
 }
 
 bool PlainModel::restore_state(const Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, true, err);
@@ -5064,6 +5158,7 @@ bool PlainModel::restore_state(const Snapshot& snap, std::string& err) {
 }
 
 bool PlainModel::save_recurrent(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, false, snap); return true; }
@@ -5071,6 +5166,7 @@ bool PlainModel::save_recurrent(int64_t tokens, Snapshot& snap, std::string& err
 }
 
 bool PlainModel::restore_recurrent(const Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, false, err);
@@ -5443,6 +5539,58 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     yskn_x_cur = nullptr;
     if (yskn_) k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
     else k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    if (nemotron_) {
+        if (b.kind == BlockKind::Mamba2) {
+            proj(b.ssm_in, hn_, m2_proj_, T, false);
+            k::mamba2_step(mamba2_params(), m2_proj_, b.conv, b.conv_bias, b.dt, b.a, b.ssm_d, b.ssm_norm,
+                           gdn_conv_[(size_t) b.gdn], gdn_state_[(size_t) b.gdn], hc_, y_, nullptr, y_, nullptr, T, cs);
+            proj(b.ssm_out, y_, mix_, T, true);
+            steer_block_out(b, T, mix_, cs);
+            k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+        } else if (b.kind == BlockKind::Attention) {
+            const int64_t a = b.attn;
+            proj(b.q, hn_, qcur_, T, false);
+            proj(b.k, hn_, kcur_, T, false);
+            proj(b.v, hn_, vcur_, T, false);
+            for (int t = 0; t < T; ++t)
+                kv_append_cells((size_t) a, -1, step_ + (size_t) t * k::kStepCount, 1,
+                                kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, cs);
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_, h_step_, opt_.max_cells, qs,
+                                            attn_scratch_, attn_, T, window_of(b), cs, err))
+                    return false;
+            } else {
+                k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T,
+                                        cs, window_of(b));
+            }
+            proj(b.o, attn_, mix_, T, true);
+            steer_block_out(b, T, mix_, cs);
+            k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+        } else {
+            k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
+            k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) s.n_expert_used, s.expert_weights_norm,
+                                   (float) s.expert_weights_scale, ids_, w_, cs);
+            moe_ring(ml, T, ring, nullptr, cs);
+            if (has_shared_) {
+                if (q8_in(b.sh_up) && q8_in(b.sh_down)) {
+                    k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                    k::relu2_q8_1(sh_up_, xq_, (int) FS, T, cs);
+                    k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, T, cs);
+                } else {
+                    proj(b.sh_up, hn_, sh_up_, T, true);
+                    k::relu2_f32(sh_up_, sh_up_, (int64_t) T * FS, cs);
+                    proj(b.sh_down, sh_up_, shared_, T, true);
+                }
+            }
+            if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
+            win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, nullptr, cs);
+            steer_block_out(b, T, moe_out_, cs);
+            k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
+        }
+        steer(b, T, x_, cs);
+        tap_block(b, T, cs);
+        return true;
+    }
     // a batch window (row_slot_): each row reads and writes its own slot's state, the rows' products shared
     const bool rows = !row_slot_.empty();
     const bool tail_cut = tail_only && T > 1 && !rows && !mhc && !b.recurrent && b.attn >= 0 && !sparse_qsa_ &&

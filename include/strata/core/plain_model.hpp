@@ -46,6 +46,7 @@
 #include "strata/core/vmm.hpp"
 #include "strata/core/vram_profile.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/mamba2.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -946,15 +947,18 @@ private:
     /// Whether w's products read the q8_1 rows the norms and kernels write (not BF16, F32 or .yskn matrices)
     static bool q8_in(const W& w);
     struct Block {
+        BlockKind kind = BlockKind::Attention;
         bool recurrent = false;
-        int64_t gdn = -1, attn = -1;    ///< index among the GDN / attention blocks
+        int64_t gdn = -1, attn = -1;    ///< index among the GDN / Mamba-2 / attention blocks
         const float *attn_norm = nullptr, *post_norm = nullptr;
         W qkv, z, alpha, beta, ssm_out;                       // GDN
+        W ssm_in;                                             // Mamba-2 fused [z | x | B | C | dt] projection
         // alpha and beta widened to F32 for the decode's fused kernel (gdn_ab_multi reads BF16 or F32) where the file
         // has another type; the prompt keeps the file's (its F32 product cost Qwen3.5-9B Q4_K_M's 1K and 32K prompts
         // 3 to 5% on the B70, 2026-11-12).  Unset (data null): the decode reads alpha and beta.
         W alpha_f, beta_f;
-        const float *conv = nullptr, *dt = nullptr, *a = nullptr, *ssm_norm = nullptr;
+        const float *conv = nullptr, *conv_bias = nullptr, *dt = nullptr, *a = nullptr, *ssm_d = nullptr,
+                    *ssm_norm = nullptr;
         W q, k, v, o;                                         // attention
         const float *q_norm = nullptr, *k_norm = nullptr;
         /// plamo3: the RMSNorms after the attention and after the FFN (their outputs normed before the residual's add),
@@ -966,6 +970,7 @@ private:
         const float *hc_attn_bias = nullptr, *hc_ffn_bias = nullptr;
         bool swa = false;
         const float* router = nullptr;                        // F32 [n_embd, n_expert]
+        const float* router_b = nullptr;                      // F32 [n_expert] (optional sigmoid router bias)
         const float* sh_gate_inp = nullptr;                   // F32 [n_embd]
         W sh_gate, sh_up, sh_down;                            // the shared expert, or qwen35's dense FFN
     };
@@ -1244,6 +1249,7 @@ private:
         float *x = nullptr, *hn = nullptr, *mix = nullptr;
         uint16_t* x16 = nullptr;           ///< T rows of the widest projection input, FP16
         float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *h = nullptr, *y = nullptr;
+        float *m2_proj = nullptr, *m2_ssd = nullptr;   ///< Mamba-2 fused projection [T, proj_dim] and chunk-128 SSD scratch
         uint16_t* y16 = nullptr;
         float *qfull = nullptr, *qcur = nullptr, *kraw = nullptr, *kcur = nullptr, *vcur = nullptr, *attn = nullptr,
               *attn32 = nullptr;
@@ -1513,6 +1519,18 @@ private:
     bool has_shared_ = false;        ///< the gated shared expert (qwen35moe)
     bool dense_ = false;             ///< a dense FFN in every block and no experts (qwen35, plamo3)
     bool plamo_ = false;             ///< plamo3: fused products, norms after the mixer and the FFN, sliding windows
+    bool nemotron_ = false;          ///< nemotron_h / nemotron_h_moe: single-mixer Mamba-2 + NoPE Attention + 2-proj ReLU^2 MoE
+    strata::kernels::Mamba2Params mamba2_params() const {
+        strata::kernels::Mamba2Params p;
+        p.d_inner = spec_.ssm_d_inner;
+        p.n_heads = spec_.ssm_dt_rank;
+        p.head_dim = spec_.ssm_dt_rank > 0 ? spec_.ssm_d_inner / spec_.ssm_dt_rank : 0;
+        p.d_state = spec_.ssm_d_state;
+        p.n_groups = spec_.ssm_n_group;
+        p.d_conv = spec_.ssm_d_conv;
+        p.rms_eps = (float) spec_.rms_eps;
+        return p;
+    }
     /// the rotation of the full-attention layers (the file's scaling) and of the sliding-window ones (their own base,
     /// no scaling: llama.cpp's freq_base_swa with freq_scale_swa 1)
     strata::kernels::RopeScaling rope_full_, rope_swa_;
@@ -1856,6 +1874,7 @@ private:
     float *x_ = nullptr, *hn_ = nullptr, *mix_ = nullptr;
     uint8_t* xq_ = nullptr;
     float *qkv_ = nullptr, *hc_ = nullptr, *z_ = nullptr, *beta_ = nullptr, *gate_ = nullptr, *y_ = nullptr;
+    float* m2_proj_ = nullptr;       ///< Mamba-2 decode window fused projection [max_t, proj_dim]
     int32_t* counts_ = nullptr;   ///< 0 .. max_t on the device: a window's rows, as the GDN kernels read their count
     float *qfull_ = nullptr, *qcur_ = nullptr, *kraw_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr,
           *attn32_ = nullptr, *attn_scratch_ = nullptr;

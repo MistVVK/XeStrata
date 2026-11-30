@@ -415,6 +415,29 @@ bool PlainModel::prompt_warm_products(std::string& err) {
         }
         for (const Block* bp : all) {
             const Block& b = *bp;
+            if (nemotron_) {
+                const bool need =
+                    b.kind == BlockKind::Mamba2 ? (cold(b.ssm_in) || cold(b.ssm_out))
+                    : b.kind == BlockKind::Attention ? (cold(b.q) || cold(b.k) || cold(b.v) || cold(b.o))
+                    : (has_shared_ && (cold(b.sh_up) || cold(b.sh_down)));
+                if (!need) continue;
+                const int64_t l = bp - blocks_.data();
+                bind_block(l);
+                if (b.kind == BlockKind::Mamba2) {
+                    warm(b.ssm_in, P.m2_proj);
+                    warm(b.ssm_out, P.mix);
+                } else if (b.kind == BlockKind::Attention) {
+                    warm(b.q, P.qcur);
+                    warm(b.k, P.kcur);
+                    warm(b.v, P.vcur);
+                    warm(b.o, P.mix);
+                } else if (has_shared_) {
+                    warm(b.sh_up, P.sh_up);
+                    warm(b.sh_down, P.shared);
+                }
+                unbind_block(l);
+                continue;
+            }
             const bool shared = has_shared_ || dense_;
             if (!(b.recurrent ? cold(b.qkv) || cold(b.z) || cold(b.alpha, 2 * HV) || cold(b.beta, 2 * HV) ||
                                     cold(b.ssm_out)
@@ -827,7 +850,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         const char* v = strata::env_get("PREFILL_FUSED");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    const bool fuse_res = fused_on && !use_mmq && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
+    const bool fuse_res = fused_on && !use_mmq && f.has_gate && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
                           f.up_off == (size_t) FF * f.gu_row && k::has_form(k::MatrixForm::f16_from_blocks) &&
                           k::iq_gemm_grouped_ok(f.gu_type, 2 * FF, N) && k::iq_gemm_grouped_ok(f.d_type, N, FF);
     auto fusable = [&](int64_t e) {
@@ -1041,7 +1064,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     // A layer the int8 products could take (their types) has its gate and up rows dequantized interleaved, with down's,
     // in one launch an expert (iq_dequant_expert_f16, Qwen3.8-Flash-Next's layout and launch; three launches an expert
     // before), the SwiGLU reading them so; else gate rows then up rows (the GGUF order)
-    const bool il = P.int8 && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) && N % 256 == 0;
+    const bool il = P.int8 && f.has_gate && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) && N % 256 == 0;
     // the fusable experts, kIqGemmGroup a launch, from their cache slots
     std::vector<const void*> fgu, fd;
     for (size_t j0 = 0; !use_mmq && j0 < nf; j0 += (size_t) k::kIqGemmGroup) {
@@ -1095,7 +1118,9 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                                          cs);
                 continue;
             }
-            if (k::cpu::native_mixed_gu(f)) {   // gate and up of different types: each by its own
+            if (!f.has_gate) {
+                k::dequant_f16(f.up_type >= 0 ? f.up_type : f.gu_type, blob + f.up_off, 0, FF, N, dq, cs);
+            } else if (k::cpu::native_mixed_gu(f)) {   // gate and up of different types: each by its own
                 k::dequant_f16(f.gu_type, blob, 0, FF, N, dq, cs);
                 k::dequant_f16(f.up_type, blob + f.up_off, 0, FF, N, dq + FF * N, cs);
             } else {
@@ -1115,18 +1140,19 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
             return false;
         }
-        if (!prefill::Gemm::f16_groups(P.xs16, P.dq_gu, P.gu_elems, P.gu, hbnd, G, 2 * FF, N, cs))
-            k::xmx_gemm_grouped(P.xs16, P.dq_gu, P.gu_elems, P.gu, dbnd, G, maxr, 2 * FF, N, cs);
-        // h = silu(gate) * up (or SiTU), then FP16 for the down product
+        const int64_t gu_rows = f.has_gate ? 2 * FF : FF;
+        if (!prefill::Gemm::f16_groups(P.xs16, P.dq_gu, P.gu_elems, P.gu, hbnd, G, gu_rows, N, cs))
+            k::xmx_gemm_grouped(P.xs16, P.dq_gu, P.gu_elems, P.gu, dbnd, G, maxr, gu_rows, N, cs);
+        // h = silu(gate) * up (or SiTU or ReLU^2), then FP16 for the down product
         prefill::mmq::TailAt ta{};
         if (f.tail_off != 0) {
             prefill::mmq::Product dn{};
             dn.type = f.d_type; dn.w_rows = N; dn.w_cols = FF; dn.wtab = P.wtab + g0; dn.woff = f.down_off;
             ta = prefill::mmq::tails_of(dn, f.tail_off - f.down_off);
-            prefill::mmq::swiglu_tails(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, P.bounds + g0, G, ta, cs,
+            prefill::mmq::swiglu_tails(P.gu + r0 * gu_rows, P.hh + r0 * FF, r1 - r0, FF, P.bounds + g0, G, ta, cs,
                                        f.act, f.situ_beta, f.situ_linear_beta);
         } else {
-            prefill::mmq::swiglu(P.gu + r0 * 2 * FF, P.hh + r0 * FF, r1 - r0, FF, il, cs, false, f.act, f.situ_beta,
+            prefill::mmq::swiglu(P.gu + r0 * gu_rows, P.hh + r0 * FF, r1 - r0, FF, il, cs, false, f.act, f.situ_beta,
                                  f.situ_linear_beta);
         }
         kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
@@ -1775,6 +1801,104 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 }
                 k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
                 f16(P.hn, T, N);
+                if (nemotron_) {
+                    if (b.kind == BlockKind::Mamba2) {
+                        proj_hn(b.ssm_in, P.m2_proj);
+                        k::mamba2_step(mamba2_params(), P.m2_proj, b.conv, b.conv_bias, b.dt, b.a, b.ssm_d, b.ssm_norm,
+                                       gdn_conv_[(size_t) b.gdn], gdn_state_[(size_t) b.gdn], P.h, P.y, P.m2_ssd, P.y,
+                                       P.y16, T, cs);
+                        if (!dense(b.ssm_out, P.y, s.ssm_d_inner, P.mix, T))
+                            gm.native(P.y16, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in,
+                                      0, dense_half_sums_);
+                        steer_block_out(b, T, P.mix, cs);
+                        k::add_inplace(P.x, P.mix, T * N, cs);
+                        mark(0, t_mark);
+                    } else if (b.kind == BlockKind::Attention) {
+                        const int64_t a = b.attn;
+                        proj_hn(b.q, P.qcur);
+                        proj_hn(b.k, P.kcur);
+                        proj_hn(b.v, P.vcur);
+                        const bool streamed = kv_streamed((size_t) a);
+                        k::QsaAttnPools pools = kv_pools((size_t) a);
+                        if (streamed) {
+                            const int fmt = opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                                          : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
+                            k::QsaAttnPools stage;
+                            stage.k_pool = P.kv_stage.k_pool; stage.v_pool = P.kv_stage.v_pool;
+                            stage.k_q = P.kv_stage.k_q; stage.v_q = P.kv_stage.v_q;
+                            stage.k_scale = P.kv_stage.k_scale; stage.v_scale = P.kv_stage.v_scale;
+                            stage.k_q4 = P.kv_stage.k_q4; stage.v_q4 = P.kv_stage.v_q4;
+                            stage.page_table = page_table_;
+                            k::kv_stage_from_host(stage, kv_host_[(size_t) a], fmt,
+                                                  (pa + qs.page_size - 1) / qs.page_size, qs, cs);
+                            const bool host_by_dma =
+                                opt_.kv_tcq == 0 &&
+                                strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true, P.kv_stage.present());
+                            kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
+                                            host_by_dma);
+                            if (host_by_dma)
+                                k::kv_unstage_to_host(stage, kv_host_[(size_t) a], fmt, pa / qs.page_size,
+                                                      (pa + T + qs.page_size - 1) / qs.page_size, qs, cs);
+                            if (kv_stream_slots_ > 0 &&
+                                (pa + T - 1) / qs.page_size - pa / qs.page_size >= kv_stream_slots_) {
+                                const int64_t b1 = (pa + T + qs.page_size - 1) / qs.page_size;
+                                const int64_t b0 = std::max<int64_t>(0, b1 - kv_stream_slots_);
+                                k::kv_ring_restore(kv_pools((size_t) a), kv_host_[(size_t) a], fmt, b0, b1,
+                                                   kv_stream_slots_, qs, cs);
+                            }
+                            pools = stage;
+                        } else {
+                            kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs);
+                        }
+                        const int64_t cap = std::min<int64_t>(opt_.max_cells, pa + T);
+                        const int64_t per_q = (int64_t) k::qsa_decode_attn_scratch_floats(cap, qs);
+                        const int64_t nq_max =
+                            std::max<int64_t>(1, std::min<int64_t>((int64_t) opt_.max_t * attn_scratch_floats_ / per_q,
+                                                                   4096));
+                        const bool batched =
+                            prompt_attn_on && k::prompt_attn(P.qcur, pools, pa, T, qs, P.attn, cs, window_of(b));
+                        for (int64_t t = 0; !batched && t < T; t += nq_max) {
+                            const int nq = (int) std::min<int64_t>(nq_max, T - t);
+                            k::qsa_dense_attn_batch(P.qcur + t * NH * HD, pools, P.steps + t * k::kStepCount, cap, qs,
+                                                    attn_scratch_, P.attn + t * NH * HD, nq, cs, window_of(b));
+                        }
+                        if (!dense(b.o, P.attn, NH * HD, P.mix, T)) {
+                            f16(P.attn, T, NH * HD);
+                            proj(b.o, P.mix, T, 0, dense_half_sums_);
+                        }
+                        steer_block_out(b, T, P.mix, cs);
+                        k::add_inplace(P.x, P.mix, T * N, cs);
+                        mark(4, t_mark);
+                    } else {
+                        k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
+                        k::glm5_router_sigmoid(P.rlog, b.router_b, (int) T, (int) E, (int) K, s.expert_weights_norm,
+                                               (float) s.expert_weights_scale, P.ids, P.w, cs);
+                        if (has_shared_) proj_hn(b.sh_up, P.sh_up);
+                        const int64_t ml = s.moe_index(l);
+                        PromptRouted rst;
+                        if (!prompt_routed_tuned(ml, T, cpu_share,
+                                                 routes.empty() ? nullptr : routes.data() + ml * P.T * K,
+                                                 [&](int stage) { mark(stage, t_mark); }, rst, err))
+                            return false;
+                        cpu_n += rst.cpu_n;
+                        cpu_rows += rst.cpu_rows;
+                        miss_n += rst.miss_n;
+                        if (has_shared_) {
+                            k::relu2_f32(P.sh_up, P.sh_up, T * FS, cs);
+                            f16(P.sh_up, T, FS);
+                            proj(b.sh_down, P.shared, T);
+                        }
+                        k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K,
+                                                    (int) T, cs, nullptr);
+                        steer_block_out(b, T, P.moe_out, cs);
+                        k::add_inplace(P.x, P.moe_out, T * N, cs);
+                        mark(3, t_mark);
+                    }
+                    steer(b, T, P.x, cs);
+                    tap_rows(l, P.x, 1, T, p0, false, cs);
+                    unbind_block(l);
+                    continue;
+                }
                 if (b.recurrent) {
                     auto part = [&](int stage) {   // the profile's GDN parts, summed into stage 0 as well
                         if (!profile) return;
@@ -2240,7 +2364,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     if (mode == PlainLmMode::Off) return true;
     // Single-GPU standard MoE models only (no dense, GLM-5/MLA, loop, ERNIE, layer split, encoder, CPU tail, or DFlash2
     // tap staging across sub-chunks).
-    if (dense_ || glm_ || loop_ || ernie_ || !next_.empty() || cpu_tail_ != nullptr || enc_out_ != nullptr ||
+    if (dense_ || glm_ || loop_ || ernie_ || nemotron_ || !next_.empty() || cpu_tail_ != nullptr || enc_out_ != nullptr ||
         opt_.encoder || opt_.stream_blocks || loop_ad_.active || spec_.arch == ModelArch::SenseNovaLoop ||
         hook_ != nullptr || ptap_dev_ != nullptr || spec_.n_dense_lead != 0 || n_moe_ <= 0 || src_ == nullptr)
         return true;

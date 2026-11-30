@@ -580,6 +580,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/i8_gemm.cpp src/kernels/xe/rows_i8.cpp
                                     src/kernels/xe/sdpa_aotriton.cpp
                                     src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
+                                    src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp src/kernels/xe/shead.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram)
