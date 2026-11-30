@@ -22,6 +22,7 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -539,7 +540,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
                 if (st == gpu::Status::Failed) { err = failed(device_, "finish"); return false; }
                 if (st == gpu::Status::Done) { done = true; break; }
                 if (std::chrono::steady_clock::now() > bound) break;
-                for (int i = 0; i < 16; ++i) _mm_pause();
+                strata::platform::spin_pause(4096, 16);
             }
         }
         if (!done && !gpu::stream_sync(stream_)) { err = failed(device_, "finish"); return false; }

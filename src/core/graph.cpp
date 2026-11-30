@@ -4,8 +4,7 @@
 // src/core/graph.cpp - P2.S5: the GraphRegistry implementation, on SYCL command graphs (strata/core/gpu.hpp).
 #include "strata/core/graph.hpp"
 #include "strata/platform/env.hpp"
-
-#include <immintrin.h>
+#include "strata/platform/spin_wait.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -94,7 +93,7 @@ bool CapturedGraph::wait_ms(int timeout_ms, std::string& err) const {
             err = "launch: timed out waiting for the graph to complete";
             return false;
         }
-        for (int i = 0; i < 64; ++i) _mm_pause();
+        strata::platform::spin_pause(4096, 64);
     }
 }
 
