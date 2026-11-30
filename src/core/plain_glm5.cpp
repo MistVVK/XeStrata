@@ -597,8 +597,12 @@ bool PlainModel::load_glm5(std::string& err) {
     if (!open_experts(err)) return false;
     exec_.assign((size_t) opt_.max_t + 1, nullptr);
     segs_.assign((size_t) opt_.max_t + 1, {});
+    sexec_.assign((size_t) opt_.max_t + 1, nullptr);
+    ssegs_.assign((size_t) opt_.max_t + 1, {});
     mexec_.assign((size_t) opt_.max_t + 1, nullptr);
     msegs_.assign((size_t) opt_.max_t + 1, {});
+    rexec_.assign((size_t) opt_.max_t + 1, nullptr);
+    mrexec_.assign((size_t) opt_.max_t + 1, nullptr);
     if (root_ == this)
         std::fprintf(stderr, "xestrata plain: %s, %lld %s and %lld MLA/DSA blocks, %lld cells; the prompt in chunks "
                              "of %lld%s\n", s.arch_name.c_str(), (long long) n_rec, has_kda ? "KDA" : "GDN",
