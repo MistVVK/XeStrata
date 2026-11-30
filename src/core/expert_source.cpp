@@ -302,9 +302,13 @@ const uint8_t* map_read_only(int fd, uint64_t bytes) {
     if (mapping == nullptr) return nullptr;
     void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, (SIZE_T) bytes);
     CloseHandle(mapping);   // the view keeps the mapping
+    if (view != nullptr) strata::core::register_reclaimable_mapping(view, (size_t) bytes);
     return (const uint8_t*) view;
 }
-void unmap_read_only(const uint8_t* view, uint64_t) { UnmapViewOfFile(view); }
+void unmap_read_only(const uint8_t* view, uint64_t) {
+    strata::core::unregister_reclaimable_mapping(view);
+    UnmapViewOfFile(view);
+}
 void close_file(int fd) { ::_close(fd); }
 #else
 int open_read_only(const std::string& path) { return ::open(path.c_str(), O_RDONLY); }
@@ -316,9 +320,14 @@ bool file_bytes(int fd, uint64_t& bytes) {
 }
 const uint8_t* map_read_only(int fd, uint64_t bytes) {
     void* view = mmap(nullptr, (size_t) bytes, PROT_READ, MAP_SHARED, fd, 0);
-    return view == MAP_FAILED ? nullptr : (const uint8_t*) view;
+    if (view == MAP_FAILED) return nullptr;
+    strata::core::register_reclaimable_mapping(view, (size_t) bytes);
+    return (const uint8_t*) view;
 }
-void unmap_read_only(const uint8_t* view, uint64_t bytes) { munmap((void*) view, (size_t) bytes); }
+void unmap_read_only(const uint8_t* view, uint64_t bytes) {
+    strata::core::unregister_reclaimable_mapping(view);
+    munmap((void*) view, (size_t) bytes);
+}
 void close_file(int fd) { ::close(fd); }
 #endif
 
@@ -375,7 +384,12 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (!GlobalMemoryStatusEx(&status)) return false;
-    m.available = (uint64_t) status.ullAvailPhys;
+    // Windows GlobalMemoryStatusEx::ullAvailPhys counts free + standby pages, excluding this process's own unlocked
+    // buffered-mmap working-set pages. Credit resident reclaimable buffered mappings capped by total physical RAM.
+    m.reclaimable_self_mmap = strata::core::reclaimable_self_mapped_bytes();
+    const uint64_t avail = (uint64_t) status.ullAvailPhys;
+    const uint64_t total = (uint64_t) status.ullTotalPhys;
+    m.available = total > 0 ? std::min<uint64_t>(total, avail + m.reclaimable_self_mmap) : (avail + m.reclaimable_self_mmap);
     return m.available > 0;
 #else
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
@@ -462,6 +476,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
             path = path.parent_path();
         }
     }
+    m.reclaimable_self_mmap = strata::core::reclaimable_self_mapped_bytes();
     m.available = bytes;
     return true;
 #endif
@@ -1936,11 +1951,33 @@ bool FileExpertSource::open_direct(std::string& why) {
         std::lock_guard<std::mutex> lk(stage_mu_);
         for (uint64_t b : layer_blob_bytes_) stage_blob_ = std::max(stage_blob_, b);
     }
+    // Switching to unbuffered direct I/O means this source no longer reads through its buffered mmap views.
+    if (!maps_.empty()) {
+        for (const Map& m : maps_)
+            if (m.base != nullptr) strata::core::unregister_reclaimable_mapping(m.base);
+    } else if (base_ != nullptr) {
+        strata::core::unregister_reclaimable_mapping(base_);
+    }
     return true;
 #else
     (void) why;
     return false;
 #endif
+}
+
+uint64_t FileExpertSource::reclaimable_mapped_bytes() const {
+    if (!direct_.empty() || unmapped_) return 0;
+    uint64_t total = 0;
+    if (maps_.empty()) {
+        if (base_ != nullptr && mapped_bytes_ > 0)
+            total += static_cast<uint64_t>(strata::core::probe_resident_mapped_bytes(base_, static_cast<size_t>(mapped_bytes_)));
+    } else {
+        for (const Map& m : maps_) {
+            if (!m.closed && m.base != nullptr && m.bytes > 0)
+                total += static_cast<uint64_t>(strata::core::probe_resident_mapped_bytes(m.base, static_cast<size_t>(m.bytes)));
+        }
+    }
+    return total;
 }
 
 bool FileExpertSource::set_unbuffered(uint64_t ram_bytes, std::string& why, bool force) {

@@ -81,6 +81,7 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t reclaimable_self_mmap = 0;  ///< resident buffered file-tier self-mmap bytes reclaimable on demand
 };
 
 /// Linux reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; the
@@ -852,6 +853,8 @@ public:
     /// beside `ram_bytes` (or when `force` is true).  `why` says what decided.
     bool set_unbuffered(uint64_t ram_bytes, std::string& why, bool force = false);
     bool unbuffered() const { return !direct_.empty(); }
+    /// Resident reclaimable bytes held in this source's buffered file mappings (0 when unbuffered or unmapped).
+    uint64_t reclaimable_mapped_bytes() const;
     /// Windows startup fill: close the views and read unbuffered during profile fill and complement build so pages do
     /// not double-populate the working set; `end_startup_unbuffered` remaps and releases experts.bin stage buffers
     /// while keeping the GGUF-in-place stage pool (upstream 34cf13848e).

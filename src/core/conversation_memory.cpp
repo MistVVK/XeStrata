@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/mapped_pages.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -358,6 +359,10 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
             std::ostringstream text;
             text << status.rdbuf();
             own_mapped = own_evictable_mapped_bytes(text.str(), locked_own_file_bytes());
+            if (own_mapped) {
+                const uint64_t self_reclaim = reclaimable_self_mapped_bytes();
+                *own_mapped = *own_mapped > self_reclaim ? *own_mapped - self_reclaim : 0;
+            }
         }
     }
     return combine(available, total, cg, explicit_limit, mem_credit_inactive_only(strata::env_get("MEM_CREDIT_INACTIVE")), own_mapped);
@@ -369,7 +374,12 @@ std::optional<HostMemoryReading> sample_host_memory() {
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof status;
     if (!GlobalMemoryStatusEx(&status)) return {};
-    return combine((uint64_t) status.ullAvailPhys, (uint64_t) status.ullTotalPhys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
+    const uint64_t self_reclaim = reclaimable_self_mapped_bytes();
+    const uint64_t total_phys = (uint64_t) status.ullTotalPhys;
+    const uint64_t avail_phys = total_phys > 0
+                                    ? std::min<uint64_t>(total_phys, (uint64_t) status.ullAvailPhys + self_reclaim)
+                                    : (uint64_t) status.ullAvailPhys + self_reclaim;
+    return combine(avail_phys, total_phys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
 #else
     return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
 #endif
