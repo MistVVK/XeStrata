@@ -174,6 +174,7 @@ PlainModel::~PlainModel() {
             strata::gpu::free(gdn_snap_[g][t]);
             strata::gpu::free(conv_snap_[g][t]);
         }
+    free_gdn_rec();
     strata::gpu::free(hist_dev_);
     for (void* p : allocs_) strata::gpu::free(p);
     for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_prob_, (void*) fill_tmp_,
@@ -1019,6 +1020,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     const char* qsa_dense = strata::env_get("SENSENOVA_QSA_DENSE");
     const bool qsa = s.arch == ModelArch::SenseNovaLoop && !(qsa_dense && std::strtol(qsa_dense, nullptr, 10) != 0);
     uint64_t rec_snap_b = 0;
+    int64_t n_gdn_auto = 0;
     for (int64_t l = 0; l < nl; ++l) {
         if (qsa && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight"))
             block[(size_t) l] += (uint64_t) (opt_.max_cells / 4 + 1) * 128 * 4 +
@@ -1029,17 +1031,23 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
                                             (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
             block[(size_t) l] += rb;
             rec_snap_b += rb;
+            ++n_gdn_auto;
         } else {
             kv_cells[(size_t) l] = (uint64_t) (cells * nkv);
         }
     }
-    const uint64_t draft_snap_b = (uint64_t) std::max(0, opt_.draft_windows) * rec_snap_b;
+    const bool gdn_defer_auto = !glm_ && !(mtp && opt_.pipeline_windows >= 2);
+    const uint64_t gdn_rec_b = (uint64_t) n_gdn_auto * (uint64_t) opt_.max_t *
+                               (uint64_t) (2 * (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) + 2 * s.ssm_dt_rank) * 4;
+    const uint64_t draft_snap_b = opt_.draft_windows > 0
+                                      ? (gdn_defer_auto ? gdn_rec_b : (uint64_t) opt_.draft_windows * rec_snap_b)
+                                      : 0;
     uint64_t mtp_kv_cells = mtp ? (uint64_t) opt_.max_cells * (uint64_t) nkv : 0;
     // the window's and the prompt's buffers and the driver's share: the layer split's reserve (split_auto_points)
     // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take (a .yskn model
     // counts its prompt scratch in yskn_scratch_b and open_dense shrinks the chunk when a post-load drafter reserves
     // VRAM beside it)
-    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (640ull << 20) : (1ull << 30);
+    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : (1ull << 30);
     const uint64_t reserve = (opt_.reserve_mib >= 0
                                   ? (uint64_t) opt_.reserve_mib << 20
                                   : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + prompt_pad) +
@@ -1641,19 +1649,48 @@ bool PlainModel::load_qwen(std::string& err) {
     const k::QsaShapes qs = attn_shapes();
     gdn_state_.assign((size_t) n_gdn, nullptr);
     gdn_conv_.assign((size_t) n_gdn, nullptr);
+    gdn_local_idx_.assign((size_t) n_gdn, -1);
+    gdn_norm_.assign((size_t) n_gdn, nullptr);
+    n_gdn_local_ = 0;
     for (int64_t l = lb_; l < le_; ++l) {
         const Block& b = blocks_[(size_t) l];
         if (b.recurrent) {
-            float *st = nullptr, *cv = nullptr;
-            if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
-                !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
-                err = "plain model: no VRAM for the recurrent states";
-                return false;
+            gdn_local_idx_[(size_t) b.gdn] = n_gdn_local_++;
+            gdn_norm_[(size_t) b.gdn] = b.ssm_norm;
+        }
+    }
+    gdn_conv_off_ = (int64_t) (state_bytes_ / 4);
+    gdn_slab_stride_ = ((gdn_conv_off_ + (int64_t) (conv_bytes_ / 4) + 63) / 64) * 64;
+    gdn_qkv_stride_ = (int64_t) opt_.max_t * C;
+    gdn_h_stride_ = (int64_t) opt_.max_t * C;
+    gdn_gb_stride_ = (int64_t) opt_.max_t * s.ssm_dt_rank;
+    gdn_slab_ = nullptr;
+    if (n_gdn_local_ > 0 &&
+        strata::gpu::alloc_device(&gdn_slab_, (size_t) n_gdn_local_ * (size_t) gdn_slab_stride_ * 4)) {
+        allocs_.push_back(gdn_slab_);
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (!b.recurrent) continue;
+            const int64_t idx = gdn_local_idx_[(size_t) b.gdn];
+            gdn_state_[(size_t) b.gdn] = gdn_slab_ + idx * gdn_slab_stride_;
+            gdn_conv_[(size_t) b.gdn] = gdn_slab_ + idx * gdn_slab_stride_ + gdn_conv_off_;
+        }
+    } else {
+        gdn_slab_ = nullptr;
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (b.recurrent) {
+                float *st = nullptr, *cv = nullptr;
+                if (!strata::gpu::alloc_device(&st, state_bytes_) || !strata::gpu::alloc_device(&cv, conv_bytes_)) {
+                    strata::gpu::free(st);
+                    err = "plain model: no VRAM for the recurrent states";
+                    return false;
+                }
+                allocs_.push_back(st);
+                allocs_.push_back(cv);
+                gdn_state_[(size_t) b.gdn] = st;
+                gdn_conv_[(size_t) b.gdn] = cv;
             }
-            allocs_.push_back(st);
-            allocs_.push_back(cv);
-            gdn_state_[(size_t) b.gdn] = st;
-            gdn_conv_[(size_t) b.gdn] = cv;
         }
     }
     if (sparse_qsa_) {
@@ -1689,29 +1726,34 @@ bool PlainModel::load_qwen(std::string& err) {
     const int widest = std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1;
     const int lookup = opt_.suffix_draft > 0 || opt_.lookup_chain > 0 ? widest : 0;
     const int beside = std::min(opt_.draft_windows, widest);
+    const bool want_pl = model_mtp_ && opt_.pipeline_windows >= 2 && !last();
     if (model_mtp_ || lookup > 0 || beside > 0) {
         if (model_mtp_) opt_.spec = std::min({opt_.spec, opt_.max_t, k::kVerifyMaxT + 1});
         n_mtp_ = model_mtp_ ? opt_.spec - 1 : 0;
         n_snap_load_ = std::max(n_mtp_, lookup);
         n_snap_ = std::max(n_snap_load_, beside);
-        gdn_snap_.assign(gdn_state_.size(), {});
-        conv_snap_.assign(gdn_state_.size(), {});
-        for (size_t g = 0; g < gdn_state_.size(); ++g)
-            for (int t = 0; t < n_snap_ && gdn_state_[g] != nullptr; ++t) {
-                float *st = nullptr, *cv = nullptr;
-                if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
-                    !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
-                    strata::gpu::free(st);
-                    err = "plain model: no VRAM for the recurrent states' copies (--spec)";
-                    return false;
+        if (!glm_ && !want_pl && n_gdn_local_ > 0) {
+            if (n_snap_ > 0 && !alloc_gdn_rec(err)) return false;
+        } else {
+            gdn_snap_.assign(gdn_state_.size(), {});
+            conv_snap_.assign(gdn_state_.size(), {});
+            for (size_t g = 0; g < gdn_state_.size(); ++g)
+                for (int t = 0; t < n_snap_ && gdn_state_[g] != nullptr; ++t) {
+                    float *st = nullptr, *cv = nullptr;
+                    if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
+                        !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
+                        strata::gpu::free(st);
+                        err = "plain model: no VRAM for the recurrent states' copies (--spec)";
+                        return false;
+                    }
+                    if (t < n_snap_load_) {
+                        allocs_.push_back(st);
+                        allocs_.push_back(cv);
+                    }
+                    gdn_snap_[g].push_back(st);
+                    conv_snap_[g].push_back(cv);
                 }
-                if (t < n_snap_load_) {
-                    allocs_.push_back(st);
-                    allocs_.push_back(cv);
-                }
-                gdn_snap_[g].push_back(st);
-                conv_snap_[g].push_back(cv);
-            }
+        }
     }
     // the CPU tail's recurrent layers keep the same row copies in RAM (its blocks run row by row to take them)
     if (cpu_tail_ != nullptr) cpu_tail_->set_snap_rows(n_snap_);
@@ -4487,6 +4529,10 @@ bool PlainModel::reset(std::string& err) {
         if (!st->reset(err)) return false;
     }
     if (glm_) return reset_glm5(err);
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = std::string("plain model: ") + strata::gpu::last_error();
+        return false;
+    }
     if (cpu_tail_ != nullptr) cpu_tail_->reset();
     bool ok = true;
     for (float* p : gdn_state_) ok = ok && (p == nullptr || strata::gpu::memset(p, 0, state_bytes_));
@@ -4624,20 +4670,28 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (s.physical_layer(visit) == s.mhc_start) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
         route(b.hc_attn_fn, b.hc_attn_bias);
     }
-    // the norm writes the q8_1 rows the projections read as well
-    k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    // the norm writes the q8_1 rows the projections read as well (not needed when every matrix is .yskn)
+    yskn_x_cur = nullptr;
+    if (yskn_) k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
+    else k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
     // a batch window (row_slot_): each row reads and writes its own slot's state, the rows' products shared
     const bool rows = !row_slot_.empty();
     auto slot_of = [&](int t) -> const SlotSession& { return bslots_[(size_t) row_slot_[(size_t) t]]; };
     if (b.recurrent) {
         float* state = gdn_state_[(size_t) b.gdn];
         float* hist = gdn_conv_[(size_t) b.gdn];
-        proj(b.qkv, hn_, qkv_, T, false);
+        const bool defer_gdn = !rows && T > 1 && gdn_rec_qkv_ != nullptr && gdn_local_idx_[(size_t) b.gdn] >= 0;
+        const int64_t gidx = defer_gdn ? gdn_local_idx_[(size_t) b.gdn] : 0;
+        float* qkv_buf = defer_gdn ? gdn_rec_qkv_ + gidx * gdn_qkv_stride_ : qkv_;
+        float* hc_buf = defer_gdn ? gdn_rec_h_ + gidx * gdn_h_stride_ : hc_;
+        float* gate_buf = defer_gdn ? gdn_rec_gate_ + gidx * gdn_gb_stride_ : gate_;
+        float* beta_buf = defer_gdn ? gdn_rec_beta_ + gidx * gdn_gb_stride_ : beta_;
+        proj(b.qkv, hn_, qkv_buf, T, false);
         proj(b.z, hn_, z_, T, false);
         // Qwen3.8's verify-window kernels (verify_kernels.hpp), at most kVerifyMaxT rows a launch: alpha/beta with their
         // gates in one; the conv, SiLU and q/k norms of every row in one; the recurrence and the output norm in one,
-        // writing ssm_out's q8_1 input as well.  The conv history and the state go on over the rows (counts_[n]: the
-        // kernels' count of rows kept), and the drafts' rows to go back to are written beside (spec_step).
+        // writing ssm_out's q8_1 input as well.  With defer_gdn (T > 1), state and conv history stay untouched during
+        // verify and commit_gdn commits only the accepted rows via gdn_commit_layers.
         const bool q8_out = q8_in(b.ssm_out) && b.ssm_out.hdmd_block == 0;
         const size_t q8_row = (size_t) (ZV / 32) * 36;
         const W& wa = b.alpha_f.type >= 0 ? b.alpha_f : b.alpha;
@@ -4645,26 +4699,28 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         auto ab = [&](int t0, int n) {
             if (wa.type == kBF16)
                 k::gdn_ab_multi(hn_ + (size_t) t0 * N, static_cast<const uint16_t*>(wa.data),
-                                static_cast<const uint16_t*>(wb.data), b.dt, b.a, gate_ + (size_t) t0 * HV,
-                                beta_ + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
+                                static_cast<const uint16_t*>(wb.data), b.dt, b.a, gate_buf + (size_t) t0 * HV,
+                                beta_buf + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
             else
                 k::gdn_ab_multi(hn_ + (size_t) t0 * N, static_cast<const float*>(wa.data),
-                                static_cast<const float*>(wb.data), b.dt, b.a, gate_ + (size_t) t0 * HV,
-                                beta_ + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
+                                static_cast<const float*>(wb.data), b.dt, b.a, gate_buf + (size_t) t0 * HV,
+                                beta_buf + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
         };
-        // rows [t0, t0 + n) from the conv history `hist` and the state `st`, both left after the n rows; conv_snaps /
-        // st_snaps: the history and the state after rows t0 .. (t0 + n_snaps - 1)
+        // rows [t0, t0 + n) from the conv history `hist` and the state `st`, both left after the n rows unless
+        // defer_gdn holds them for commit_gdn; conv_snaps / st_snaps: per-row copies when not deferred
         auto run = [&](float* hist, float* st, int t0, int n, const k::GdnRowCopies& conv_snaps,
                        const k::GdnRowCopies& st_snaps) {
-            const float* q = qkv_ + (size_t) t0 * C;
-            k::gdn_conv_l2_multi(hist, q, b.conv, hc_ + (size_t) t0 * C, (int) C, (int) (2 * HK), eps, n, cs, 0, n == 1,
-                                 &conv_snaps);
-            if (n > 1) k::gdn_conv_commit(hist, q, (int) C, counts_ + n, cs);
-            k::gdn_step_norm_multi(st, hc_ + (size_t) t0 * C, (int) C, gate_ + (size_t) t0 * HV, beta_ + (size_t) t0 * HV,
-                                   z_ + (size_t) t0 * ZV, b.ssm_norm, eps, y_ + (size_t) t0 * ZV, (int) HK, (int) HV, n,
-                                   counts_ + n, cs, 0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr, &st_snaps);
+            const float* q = qkv_buf + (size_t) t0 * C;
+            k::gdn_conv_l2_multi(hist, q, b.conv, hc_buf + (size_t) t0 * C, (int) C, (int) (2 * HK), eps, n, cs, 0,
+                                 n == 1, defer_gdn ? nullptr : &conv_snaps);
+            if (n > 1 && !defer_gdn) k::gdn_conv_commit(hist, q, (int) C, counts_ + n, cs);
+            k::gdn_step_norm_multi(st, hc_buf + (size_t) t0 * C, (int) C, gate_buf + (size_t) t0 * HV,
+                                   beta_buf + (size_t) t0 * HV, z_ + (size_t) t0 * ZV, b.ssm_norm, eps,
+                                   y_ + (size_t) t0 * ZV, (int) HK, (int) HV, n, defer_gdn ? nullptr : counts_ + n, cs,
+                                   0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr,
+                                   defer_gdn ? nullptr : &st_snaps);
         };
-        const int n_snaps = rows ? 0 : std::min(T - 1, n_snap_);   // the states after rows 0 .. n_snaps - 1, for spec_step
+        const int n_snaps = (rows || defer_gdn) ? 0 : std::min(T - 1, n_snap_);
         for (int t0 = 0; t0 < T; t0 += k::kVerifyMaxT) ab(t0, std::min(T - t0, k::kVerifyMaxT));
         if (rows)
             for (int t = 0; t < T;) {   // a slot's rows from its own state (--batch-mtp: two, the state after the first kept)
@@ -5014,12 +5070,78 @@ void PlainModel::drop_window_graphs() {
         if (g) { strata::gpu::graph_destroy(g); g = nullptr; }
 }
 
+uint64_t PlainModel::gdn_rec_bytes() const {
+    if (n_gdn_local_ <= 0) return 0;
+    return (uint64_t) n_gdn_local_ *
+           ((uint64_t) gdn_qkv_stride_ + (uint64_t) gdn_h_stride_ + 2 * (uint64_t) gdn_gb_stride_) * 4;
+}
+
+bool PlainModel::alloc_gdn_rec(std::string& err) {
+    if (n_gdn_local_ <= 0 || gdn_rec_qkv_ != nullptr) return true;
+    const size_t qb = (size_t) n_gdn_local_ * (size_t) gdn_qkv_stride_ * 4;
+    const size_t hb = (size_t) n_gdn_local_ * (size_t) gdn_h_stride_ * 4;
+    const size_t gb = (size_t) n_gdn_local_ * (size_t) gdn_gb_stride_ * 4;
+    if (!strata::gpu::alloc_device(&gdn_rec_qkv_, qb) || !strata::gpu::alloc_device(&gdn_rec_h_, hb) ||
+        !strata::gpu::alloc_device(&gdn_rec_gate_, gb) || !strata::gpu::alloc_device(&gdn_rec_beta_, gb)) {
+        free_gdn_rec();
+        err = "plain model: no VRAM for the recurrent verify buffers (--spec)";
+        return false;
+    }
+    return true;
+}
+
+void PlainModel::free_gdn_rec() {
+    for (float** p : {&gdn_rec_qkv_, &gdn_rec_h_, &gdn_rec_gate_, &gdn_rec_beta_}) {
+        strata::gpu::free(*p);
+        *p = nullptr;
+    }
+}
+
+bool PlainModel::commit_gdn_stage(int n_keep, int T, std::string& err) {
+    if (gdn_rec_qkv_ == nullptr || n_gdn_local_ <= 0 || T <= 1) return true;
+    const ModelSpec& s = spec_;
+    const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank, S = s.ssm_d_state, ZV = s.ssm_d_inner;
+    const int64_t C = 2 * HK * S + ZV;
+    try {
+        if (gdn_slab_ != nullptr &&
+            k::gdn_commit_layers(gdn_slab_, gdn_slab_stride_, gdn_conv_off_, gdn_rec_qkv_, gdn_qkv_stride_,
+                                 gdn_rec_h_, gdn_h_stride_, gdn_rec_gate_, gdn_rec_beta_, gdn_gb_stride_,
+                                 (int) C, (int) HK, (int) HV, T, n_gdn_local_, counts_ + n_keep, cs_)) {
+            return true;
+        }
+        for (size_t g = 0; g < gdn_state_.size(); ++g) {
+            const int64_t idx = gdn_local_idx_[g];
+            if (idx < 0 || gdn_state_[g] == nullptr) continue;
+            k::gdn_conv_commit(gdn_conv_[g], gdn_rec_qkv_ + idx * gdn_qkv_stride_, (int) C, counts_ + n_keep, cs_);
+            k::gdn_step_norm_multi(gdn_state_[g], gdn_rec_h_ + idx * gdn_h_stride_, (int) C,
+                                   gdn_rec_gate_ + idx * gdn_gb_stride_, gdn_rec_beta_ + idx * gdn_gb_stride_,
+                                   z_, gdn_norm_[g], (float) s.rms_eps, y_, (int) HK, (int) HV, T,
+                                   counts_ + n_keep, cs_, T);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("plain model: committing the recurrent states: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::commit_gdn(int n_keep, int T, std::string& err) {
+    if (T <= 1) return true;
+    for (PlainModel* st : chain()) {
+        if (st->gdn_rec_qkv_ == nullptr) continue;
+        const OnDevice on(st->dev_);
+        if (!st->commit_gdn_stage(n_keep, T, err)) return false;
+    }
+    return true;
+}
+
 uint64_t PlainModel::window_drafts_bytes(int drafts) const {
     if (!next_.empty()) return 0;
     drafts = std::max(drafts, n_snap_load_ < 0 ? n_snap_ : n_snap_load_);   // set_window_drafts' bounds
     drafts = std::min(drafts, std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1);
     if (glm_) drafts = std::min(drafts, k::kGlm5MaxSnaps);
     if (drafts <= n_snap_) return 0;
+    if (!glm_ && !pl_ready_ && n_gdn_local_ > 0) return gdn_rec_qkv_ != nullptr ? 0 : gdn_rec_bytes();
     const int64_t states = std::count_if(gdn_state_.begin(), gdn_state_.end(), [](const float* p) { return p != nullptr; });
     return (uint64_t) states * (uint64_t) (drafts - n_snap_) * (state_bytes_ + conv_bytes_);
 }
@@ -5032,6 +5154,14 @@ bool PlainModel::set_window_drafts(int drafts, std::string& err) {
     if (glm_) drafts = std::min(drafts, k::kGlm5MaxSnaps);
     if (drafts == n_snap_) return true;
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    if (!glm_ && !pl_ready_ && n_gdn_local_ > 0) {
+        if (drafts > 0 && gdn_rec_qkv_ == nullptr && !alloc_gdn_rec(err)) return false;
+        if (drafts == 0 && gdn_rec_qkv_ != nullptr) free_gdn_rec();
+        n_snap_ = drafts;
+        if (cpu_tail_ != nullptr) cpu_tail_->set_snap_rows(drafts);
+        drop_window_graphs();
+        return true;
+    }
     if (drafts > n_snap_) {
         std::vector<void*> made;
         for (size_t g = 0; g < gdn_state_.size(); ++g) {
@@ -5619,6 +5749,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
                           : launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
     qsa_short_ = false;   // (the batch windows and the MTP layer record the full form)
     if (!ok) return false;
+    if (T > 1 && !defer && gdn_rec_qkv_ != nullptr && !commit_gdn_stage(T, T, err)) return false;
     if (cpu_tail_ != nullptr && !tail_and_head(T, pos, err)) return false;
     if (last()) pick(logits_, T, pos, m_out_, cs_);
     if (!strata::gpu::stream_sync(cs_)) {
@@ -6232,7 +6363,8 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     if (opt_.spec_window == "auto" && !from_ext && !ext_only) policy_.observe_mtp_drafts(probs, T, n);
     for (int j = 0; j <= n; ++j) emitted[j] = out[j];
     n_emit = n + 1;
-    // the recurrent states back to the last accepted row's (the attention's later cells are rewritten in turn)
+    // commit deferred GDN states to the n + 1 accepted rows; roll back snapshots where present
+    if (T > 1 && !root_->commit_gdn(n + 1, T, err)) return false;
     if (n < T - 1 && !root_->rollback(n, err)) return false;
     // the MTP layer catches up over the accepted rows (row t: the window's trunk row t and the token after it), whose
     // last row drafts the token after the new pending one; then the chain
@@ -6540,6 +6672,7 @@ bool PlainModel::spec_step_pl(const std::vector<int32_t>& stop, int64_t limit, i
 
 bool PlainModel::rollback(int n, std::string& err) {
     for (PlainModel* st : chain()) {
+        if (st->gdn_rec_qkv_ != nullptr) continue;   // committed directly to n + 1 rows by commit_gdn
         const OnDevice on(st->dev_);
         for (size_t g = 0; g < st->gdn_state_.size(); ++g)
             if (st->gdn_state_[g] != nullptr &&

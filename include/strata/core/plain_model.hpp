@@ -1402,6 +1402,20 @@ private:
     size_t mtp_allocs_[2] = {0, 0};    ///< allocs_[0] .. [1]: the MTP layer's own weights (release_mtp)
     bool frozen_ = false;              ///< set_frozen (the root's)
     std::vector<std::vector<float*>> gdn_snap_, conv_snap_;
+    // Compact verify-then-commit GDN state (replaces n_snap_ full copies with per-layer verify inputs for
+    // gdn_commit_layers, saving ~1 GiB VRAM at 7 drafts and avoiding writing state snapshots during verify):
+    float* gdn_slab_ = nullptr;
+    int64_t gdn_slab_stride_ = 0, gdn_conv_off_ = 0;
+    int n_gdn_local_ = 0;
+    std::vector<int64_t> gdn_local_idx_;
+    std::vector<const float*> gdn_norm_;
+    float *gdn_rec_qkv_ = nullptr, *gdn_rec_h_ = nullptr, *gdn_rec_gate_ = nullptr, *gdn_rec_beta_ = nullptr;
+    int64_t gdn_qkv_stride_ = 0, gdn_h_stride_ = 0, gdn_gb_stride_ = 0;
+    uint64_t gdn_rec_bytes() const;
+    bool alloc_gdn_rec(std::string& err);
+    void free_gdn_rec();
+    bool commit_gdn_stage(int n_keep, int T, std::string& err);
+    bool commit_gdn(int n_keep, int T, std::string& err);
     /// --pipeline-windows 2, a stage before the last: the rows' copies of the window before a guess and the state that
     /// window left (per GDN block), whether the copies are there, and (the last stage's) the guessed window the first
     /// stage computed: its tokens from position pl_pos_ and the rows it handed on
