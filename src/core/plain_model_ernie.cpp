@@ -3281,12 +3281,8 @@ bool PlainModel::load_ernie(std::string& err) {
             E.src_kind = spec_.ernie_maya_layout ? ErnieSourceKind::MayaGguf : ErnieSourceKind::XqGguf;
             compress_ratios = spec_.ernie_compress_ratios;
             if (E.src_kind == ErnieSourceKind::MayaGguf) {
-                if (const MetaValue* rf = E.gguf->meta().get("ernie55.raw_f8_e4m3")) {
-                    if (rf->type == MetaType::ARRAY) {
-                        for (const auto& it : rf->items)
-                            if (it.type == MetaType::STRING) E.raw_f8_e4m3.insert(it.s);
-                    }
-                }
+                for (const std::string& name : E.gguf->meta().string_array("ernie55.raw_f8_e4m3"))
+                    E.raw_f8_e4m3.insert(name);
             } else if (spec_.ernie_has_multimax_kv) {
                 mm_ranges_h = spec_.ernie_multimax_ranges;
                 mm_ts_h = spec_.ernie_multimax_ts;

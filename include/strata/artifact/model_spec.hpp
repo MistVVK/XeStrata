@@ -253,8 +253,14 @@ inline bool spec_per_layer(const GgufFile& g, const std::string& arch, const cha
     const MetaValue* v = spec_get(g, arch, key);
     if (!v) return false;
     if (v->type == MetaType::ARRAY) {
-        if ((int64_t) v->items.size() != n) return false;
-        for (const MetaValue& e : v->items) out.push_back(e.num());
+        if ((int64_t) v->count != n) return false;
+        if (v->items.size() == (size_t) v->count) {
+            out.reserve(v->items.size());
+            for (const MetaValue& e : v->items) out.push_back(e.num());
+        } else {
+            out = g.number_array(arch + "." + key);
+            if ((int64_t) out.size() != n) return false;
+        }
     } else if (v->is_num()) {
         out.assign((size_t) n, v->num());
     } else {
