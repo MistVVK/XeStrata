@@ -307,6 +307,15 @@ struct PlainOptions {
     double ram_experts_gb = -1.0;
     /// Optional explicit vision shard / mmproj path (--vision FILE)
     std::string vision_path;
+    /// ERNIE 5.5 Flash Preview options (Maya-GGUF / XQ-Uncensored / secondary MXFP4 safetensors)
+    bool ernie_fp8_quant = true;       ///< default FP8 quantized weights/KV (false for --fp-base / --quant fp)
+    bool ernie_act_fp8 = false;        ///< --act-fp8: dynamic per-token 128-wide FP8 UE8M0 activation quantization
+    std::string ernie_kv_format;       ///< --kv-format fp8|bf16|f32 (empty: auto from ernie_fp8_quant)
+    int64_t ernie_expert_vram_mib = -1;  ///< --expert-vram-mib (-1: auto from free VRAM)
+    int64_t ernie_expert_ram_mib = -1;   ///< --expert-ram-mib (-1: auto, 0: drop OS cache / pure SSD)
+    bool ernie_profile = false;        ///< --profile: stage & Track H scheduler timing breakdown
+    int64_t ernie_layers = -1;         ///< --layers N: cap loaded layers for parity/smoke tests (-1: all)
+    std::string ernie_dump;            ///< --dump DIR: parity tensor dump directory
 };
 
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): one object, its members grouped by what they serve
@@ -531,7 +540,10 @@ public:
     int64_t prompt_int8_below() const;
 
     /// Drafts a window can check (0: no speculative decoding): spec - 1 when the model has its MTP layer.
-    int drafts() const { return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0); }
+    int drafts() const {
+        if (ernie_) return ernie_drafts();
+        return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0);
+    }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
     /// startup summary reads it.  A GLM-5.3-Flash (nope MLA) keeps the identity (its rotation is none).
     const strata::kernels::RopeScaling& rope_full() const { return tail().rope_full_; }
@@ -575,12 +587,16 @@ public:
     uint64_t release_mtp(bool keep_head);
     /// The most drafts a window can check (spec_step's `ext`): the recurrent states' copies, else a window less one
     int window_drafts() const {
+        if (ernie_) return ernie_window_drafts();
         if (loop_) return loop_window_drafts();
         const PlainModel& t = tail();
         return recurrent() || t.glm_ ? t.n_snap_ : t.opt_.max_t - 1;
     }
     /// The MTP layer's drafts after the pending token (spec_step checks them next)
-    const std::vector<int32_t>& pending_drafts() const { return loop_ ? loop_pending_drafts() : tail().drafts_; }
+    const std::vector<int32_t>& pending_drafts() const {
+        if (ernie_) return ernie_pending_drafts();
+        return loop_ ? loop_pending_drafts() : tail().drafts_;
+    }
     /// After prompt() (or the windows of a prompt): `first`, the token picked after it, at position `pos`, the next
     /// window's first token; the MTP layer reads it and drafts the tokens after it.
     /// `no_mtp`: an outside drafter (DFlash2) drafts this request: the MTP layer makes no draft.
@@ -595,7 +611,10 @@ public:
     /// made on its windows (a start without it makes them on the first request's)
     void set_frozen(bool on) { root_->frozen_ = on; }
     /// A token's embedding row on the host (n_embd floats; DFlash2's anchor and mask rows)
-    bool embed_token(int32_t tok, float* dst) const { return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst); }
+    bool embed_token(int32_t tok, float* dst) const {
+        if (ernie_) return ernie_embed_token(tok, dst);
+        return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst);
+    }
     /// --pipeline-windows 2: a guessed window the first stage computed for a next window that will not come (the
     /// request ended) is given back, so the state holds the accepted tokens only.  Before the next use of the state.
     bool spec_end(std::string& err);
@@ -618,14 +637,32 @@ public:
     /// normed rows.  Opens the file on the first call; a no-op when --window-hashes was not given.
     bool write_window_hash(int64_t index, int64_t pos, int T, const int32_t* argmax, std::string& err);
     /// The position of the pending token (spec_start's, then each window's).
-    int64_t pending_pos() const { return loop_ ? loop_pending_pos() : tail().cur_pos_; }
+    int64_t pending_pos() const {
+        if (ernie_) return ernie_pending_pos();
+        return loop_ ? loop_pending_pos() : tail().cur_pos_;
+    }
     /// The windows and the drafts they checked and accepted since the load, for the report.
-    int64_t spec_windows() const { return loop_ ? loop_spec_windows() : tail().spec_windows_; }
-    int64_t spec_drafted() const { return loop_ ? loop_spec_drafted() : tail().spec_drafted_; }
-    int64_t spec_accepted() const { return loop_ ? loop_spec_accepted() : tail().spec_accepted_; }
+    int64_t spec_windows() const {
+        if (ernie_) return ernie_spec_windows();
+        return loop_ ? loop_spec_windows() : tail().spec_windows_;
+    }
+    int64_t spec_drafted() const {
+        if (ernie_) return ernie_spec_drafted();
+        return loop_ ? loop_spec_drafted() : tail().spec_drafted_;
+    }
+    int64_t spec_accepted() const {
+        if (ernie_) return ernie_spec_accepted();
+        return loop_ ? loop_spec_accepted() : tail().spec_accepted_;
+    }
     /// The time spent in the windows that checked drafts, and in making the drafts (ms, since the load).
-    double spec_ms_check() const { return loop_ ? loop_spec_ms_check() : tail().spec_ms_check_; }
-    double spec_ms_draft() const { return loop_ ? loop_spec_ms_draft() : tail().spec_ms_draft_; }
+    double spec_ms_check() const {
+        if (ernie_) return ernie_spec_ms_check();
+        return loop_ ? loop_spec_ms_check() : tail().spec_ms_check_;
+    }
+    double spec_ms_draft() const {
+        if (ernie_) return ernie_spec_ms_draft();
+        return loop_ ? loop_spec_ms_draft() : tail().spec_ms_draft_;
+    }
     /// --pipeline-windows 2: the guessed windows started and held
     const strata::spec::GuessGate& pl_gate() const { return tail().pl_gate_; }
 
@@ -693,7 +730,52 @@ public:
     std::string loop_build() const;
     std::vector<int32_t> loop_eos_tokens() const;
 
+    /// ERNIE 5.5 Flash Preview (Maya-GGUF / XQ-Uncensored / secondary MXFP4 safetensors) inside PlainModel.
+    struct ErnieState;
+    bool is_ernie() const noexcept { return ernie_ != nullptr; }
+    void ernie_print_profile() const;
+
 private:
+    static void ernie_free(ErnieState*);
+    std::unique_ptr<ErnieState, void (*)(ErnieState*)> ernie_{nullptr, &ernie_free};
+    bool load_ernie(std::string& err);
+    bool ernie_reset(std::string& err);
+    bool ernie_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool ernie_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool ernie_prompt_warm(std::string& err);
+    bool ernie_spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp);
+    bool ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
+                         std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, bool ext_only);
+    bool ernie_save_state(int64_t tokens, Snapshot& snap, std::string& err);
+    bool ernie_restore_state(const Snapshot& snap, std::string& err);
+    size_t ernie_state_bytes(int64_t tokens) const;
+    int ernie_drafts() const;
+    int ernie_window_drafts() const;
+    const std::vector<int32_t>& ernie_pending_drafts() const;
+    int64_t ernie_pending_pos() const;
+    bool ernie_embed_token(int32_t tok, float* dst) const;
+    void ernie_set_sampler(const strata::kernels::SamplerParams& sp);
+    bool ernie_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool ernie_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
+    bool ernie_set_history(const int32_t* tokens, int n, std::string& err);
+    void ernie_set_pcie_frac(double f);
+    int64_t ernie_slots() const;
+    int64_t ernie_resident() const;
+    int64_t ernie_hits() const;
+    int64_t ernie_misses() const;
+    int64_t ernie_swaps() const;
+    int64_t ernie_offloaded() const;
+    int64_t ernie_ram_reads() const;
+    int64_t ernie_file_reads() const;
+    uint64_t ernie_file_read_bytes() const;
+    int64_t ernie_experts_ram() const;
+    uint64_t ernie_experts_ram_bytes() const;
+    int64_t ernie_spec_windows() const;
+    int64_t ernie_spec_drafted() const;
+    int64_t ernie_spec_accepted() const;
+    double ernie_spec_ms_check() const;
+    double ernie_spec_ms_draft() const;
+
     static void loop_free(LoopState*);
     std::unique_ptr<LoopState, void (*)(LoopState*)> loop_{nullptr, &loop_free};
     bool load_loop(std::string& err);

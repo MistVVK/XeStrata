@@ -20,6 +20,7 @@
 // in every block and in the MTP layer: no experts, so none of the tiers, the CPU pool or the window protocol.
 #include "strata/core/context_fit.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/gguf_expert_source.hpp"
 #include "strata/core/kv_elastic.hpp"
@@ -227,6 +228,7 @@ PlainModel::~PlainModel() {
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
     if (swap_cs_ != nullptr) strata::gpu::stream_sync(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    ernie_.reset();
     loop_.reset();
     strata::gpu::free(tap_dev_);
     strata::gpu::free(ptap_dev_);
@@ -855,6 +857,8 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     }
     // .strata v1.1 container (Inkling-2-Mini): dispatch directly to load_loop without opening as GGUF.
     if (strata::artifact::is_strata_file(opt_.gguf)) return load_loop(err);
+    // Secondary ERNIE 5.5 safetensors directory (`ernie5_5_moe`): dispatch directly to load_ernie.
+    if (ernie5_5::is_ernie5_5_dir(opt_.gguf)) return load_ernie(err);
     // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
     // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
     // allocation (B70, 2026-10-19).  So the model's own files leave the cache first; they are read from the drive.
@@ -867,6 +871,10 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         return false;
     }
     if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
+    if (spec_.arch == ModelArch::Ernie55) {
+        model_.reset();
+        return load_ernie(err);
+    }
     if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
     if (!prepare_loop_adapter(err)) return false;
     if (spec_.arch == ModelArch::SenseNovaLoop) {
@@ -3581,6 +3589,7 @@ void PlainModel::finish_experts() {
 }
 
 int64_t PlainModel::resident() const {
+    if (ernie_) return ernie_resident();
     if (loop_) return loop_resident();
     int64_t n = 0;
     for (int32_t r : res_) n += r >= 0;
@@ -3596,6 +3605,7 @@ std::vector<int> PlainModel::pool_worker_cpus() const {
 }
 
 const char* PlainModel::experts_ram() const {
+    if (ernie_) return ernie_experts_ram() > 0 ? "resident" : "none";
     if (dense_) return "none";
     if (in_ram_) return "arena";
     if (complement_ != nullptr && complement_->resident_count() > 0) return "resident";
@@ -3605,6 +3615,7 @@ const char* PlainModel::experts_ram() const {
 }
 
 uint64_t PlainModel::experts_ram_bytes() const {
+    if (ernie_) return ernie_experts_ram_bytes();
     if (dense_) return 0;
     if (in_ram_) return (uint64_t) k::cpu::expert_layout().total;
     if (complement_ != nullptr) return (uint64_t) complement_->resident_bytes();
@@ -3614,6 +3625,7 @@ uint64_t PlainModel::experts_ram_bytes() const {
 }
 
 int64_t PlainModel::slots() const {
+    if (ernie_) return ernie_slots();
     if (loop_) return loop_slots();
     int64_t n = cache_.slots();   // the live ones: --vram-elastic's shrinks give the tail back
     for (const auto& st : next_) n += st->slots();
@@ -3621,6 +3633,7 @@ int64_t PlainModel::slots() const {
 }
 
 int64_t PlainModel::hits() const {
+    if (ernie_) return ernie_hits();
     if (loop_) return loop_hits();
     int64_t n = disp_.cache_hits;
     for (const auto& st : next_) n += st->hits();
@@ -3628,6 +3641,7 @@ int64_t PlainModel::hits() const {
 }
 
 int64_t PlainModel::misses() const {
+    if (ernie_) return ernie_misses();
     if (loop_) return loop_misses();
     int64_t n = disp_.cache_refused;
     for (const auto& st : next_) n += st->misses();
@@ -3635,6 +3649,7 @@ int64_t PlainModel::misses() const {
 }
 
 int64_t PlainModel::swaps() const {
+    if (ernie_) return ernie_swaps();
     if (loop_) return loop_swaps();
     int64_t n = swaps_total_;
     for (const auto& st : next_) n += st->swaps();
@@ -4125,6 +4140,7 @@ bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err
 }
 
 int64_t PlainModel::offloaded() const {
+    if (ernie_) return ernie_offloaded();
     if (loop_) return loop_offloaded();
     int64_t n = disp_.offload_entries;
     for (const auto& st : next_) n += st->offloaded();
@@ -4133,6 +4149,7 @@ int64_t PlainModel::offloaded() const {
 
 // the arena holds every expert in RAM; read in place, the RAM copy and the files count apart (FileExpertSource)
 int64_t PlainModel::ram_reads() const {
+    if (ernie_) return ernie_ram_reads();
     if (loop_) return loop_ram_reads();
     if (src_ == nullptr) return 0;   // a dense model
     if (in_ram_) return src_->reads();
@@ -4141,6 +4158,7 @@ int64_t PlainModel::ram_reads() const {
 }
 
 int64_t PlainModel::file_reads() const {
+    if (ernie_) return ernie_file_reads();
     if (loop_) return loop_file_reads();
     if (in_ram_ || src_ == nullptr) return 0;
     if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->file_reads();
@@ -4149,6 +4167,7 @@ int64_t PlainModel::file_reads() const {
 }
 
 uint64_t PlainModel::file_read_bytes() const {
+    if (ernie_) return ernie_file_read_bytes();
     if (loop_) return loop_file_read_bytes();
     if (in_ram_ || src_ == nullptr) return 0;
     if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->file_read_bytes();
@@ -4175,6 +4194,7 @@ std::vector<int64_t> PlainModel::split_points() const {
 
 bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err) {
     if (n < 0 || n > opt_.max_cells) { err = "plain model: positions past the context"; return false; }
+    if (ernie_) return true;
     if (loop_) return true;   // Inkling2Loop uses 1D relative positions, not 3D M-RoPE
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
@@ -4386,6 +4406,7 @@ void PlainModel::embed_ahead(const int32_t* tokens, int64_t n) const {
 
 void PlainModel::set_sampler(const strata::kernels::SamplerParams& sp) {
     sampler_ = sp;
+    if (ernie_) ernie_set_sampler(sp);
     if (loop_) loop_set_sampler(sp);
     for (auto& st : next_) st->sampler_ = sp;
 }
@@ -4440,6 +4461,7 @@ bool PlainModel::cpu_run(const int32_t* tokens, int64_t n, int64_t pos, int rows
 }
 
 bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err) {
+    if (ernie_) return ernie_set_logit_bias(bias, err);
     if (loop_) return loop_set_logit_bias(bias, err);
     if (cpu_ != nullptr) {
         if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
@@ -4465,6 +4487,7 @@ bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err
 }
 
 bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
+    if (ernie_) return ernie_set_allowed_rows(row, row != nullptr ? 1 : 0, err);
     if (loop_) return loop_set_allowed(row, err);
     if (cpu_ != nullptr) {   // the same row for each of a window's rows
         const size_t words = (size_t) (n_vocab_ + 31) / 32;
@@ -4493,6 +4516,7 @@ bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
 }
 
 bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err) {
+    if (ernie_) return ernie_set_allowed_rows(rows, T, err);
     if (loop_) return loop_set_allowed_rows(rows, T, err);
     if (cpu_ != nullptr) {
         if (rows != nullptr && (T < 1 || T > opt_.max_t)) { err = "plain model: mask rows out of range"; return false; }
@@ -4520,6 +4544,7 @@ bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err)
 }
 
 bool PlainModel::set_history(const int32_t* tokens, int n, std::string& err) {
+    if (ernie_) return ernie_set_history(tokens, n, err);
     if (loop_) return loop_set_history(tokens, n, err);
     if (cpu_ != nullptr) {   // the same history for each of a window's rows
         cpu_hist_len_ = std::max(0, n);
@@ -4685,6 +4710,7 @@ size_t PlainModel::Snapshot::bytes() const {
 }
 
 size_t PlainModel::state_bytes(int64_t tokens) const {
+    if (ernie_) return ernie_state_bytes(tokens);
     if (loop_) return loop_state_bytes(tokens);
     if (cpu_ != nullptr) return cpu_->state_bytes(tokens, true);
     size_t n = 0;
@@ -4703,6 +4729,7 @@ static void cpu_snapshot(const PlainCpu& c, int64_t tokens, bool kv, PlainModel:
 }
 
 bool PlainModel::recurrent() const {
+    if (ernie_) return true;   // HCA ring buffer + compressor tail
     if (loop_) return true;
     if (cpu_ != nullptr || (cpu_tail_ != nullptr && cpu_tail_->recurrent())) return true;
     for (const PlainModel* st : const_cast<PlainModel*>(this)->chain())
@@ -4711,6 +4738,7 @@ bool PlainModel::recurrent() const {
 }
 
 bool PlainModel::can_rewind(int64_t to, int64_t end) const {
+    if (ernie_) return false;
     if (loop_) return false;
     if (cpu_ != nullptr) return !cpu_->recurrent() && to >= 0;   // its K/V keeps every cell
     if (cpu_tail_ != nullptr && cpu_tail_->recurrent()) return false;
@@ -4747,24 +4775,28 @@ bool PlainModel::tail_and_head(int T, int64_t pos, std::string& err) {
 }
 
 bool PlainModel::save_state(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (ernie_) return ernie_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, true, snap); return true; }
     return save_parts(tokens, false, snap, err);
 }
 
 bool PlainModel::restore_state(const Snapshot& snap, std::string& err) {
+    if (ernie_) return ernie_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, true, err);
     return restore_parts(snap, false, err);
 }
 
 bool PlainModel::save_recurrent(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (ernie_) return ernie_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, false, snap); return true; }
     return save_parts(tokens, true, snap, err);
 }
 
 bool PlainModel::restore_recurrent(const Snapshot& snap, std::string& err) {
+    if (ernie_) return ernie_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, false, err);
     return restore_parts(snap, true, err);
@@ -4966,6 +4998,7 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
 }
 
 bool PlainModel::reset(std::string& err) {
+    if (ernie_) return ernie_reset(err);
     if (loop_) return loop_reset(err);
     if (cpu_ != nullptr) {
         cpu_->reset();
@@ -6280,6 +6313,7 @@ bool PlainModel::launch_serve(strata::gpu::Graph* g, std::vector<strata::gpu::Gr
 
 bool PlainModel::forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err,
                          bool defer) {
+    if (ernie_) return ernie_forward(tokens, T, pos, out, logits, err);
     if (loop_) return loop_forward(tokens, T, pos, out, logits, err, defer);
     if (T < 1 || T > opt_.max_t || pos < 0 || pos + T > opt_.max_cells) {
         err = "plain model: the window is out of range";
@@ -6906,6 +6940,7 @@ constexpr int kPcieBlock = 8, kPcieRounds = 3;
 }
 
 void PlainModel::set_pcie_frac(double f) {
+    if (ernie_) { ernie_set_pcie_frac(f); return; }
     for (PlainModel* st : chain()) {
         if (f >= 0.0) {
             if (!st->pcie_req_) {   // (the decode's first windows' choice waits for the next request)
@@ -7009,6 +7044,7 @@ bool PlainModel::mtp_chain(int want, int64_t pos, std::string& err, bool all) {
 }
 
 bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp) {
+    if (ernie_) return ernie_spec_start(first, pos, err, no_mtp);
     if (loop_) return loop_spec_start(first, pos, err, no_mtp);
     if (!next_.empty()) {   // the MTP layer is the last stage's
         const OnDevice on(tail().dev_);
@@ -7059,6 +7095,7 @@ bool PlainModel::write_window_hash(int64_t index, int64_t pos, int T, const int3
 bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                            std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, int match,
                            bool ext_only) {
+    if (ernie_) return ernie_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, ext_only);
     if (loop_) return loop_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, match, ext_only);
     if (!next_.empty()) {   // the drafts are the last stage's; its window goes through every stage (root_->forward)
         const OnDevice on(tail().dev_);
