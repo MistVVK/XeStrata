@@ -2405,17 +2405,22 @@ bool PlainModel::load_qwen(std::string& err) {
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
-    exec_.assign((size_t) opt_.max_t + 1, nullptr);
-    segs_.assign((size_t) opt_.max_t + 1, {});
-    sexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    ssegs_.assign((size_t) opt_.max_t + 1, {});
-    mexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    msegs_.assign((size_t) opt_.max_t + 1, {});
-    rexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    mrexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    exec_tw_.assign((size_t) opt_.max_t + 1, int8_t{-1});
-    rexec_tw_.assign((size_t) opt_.max_t + 1, int8_t{-1});
+    init_exec_slots();
     return true;
+}
+
+void PlainModel::init_exec_slots() {
+    const size_t n = (size_t) opt_.max_t + 1;
+    exec_.assign(n, nullptr);
+    segs_.assign(n, {});
+    sexec_.assign(n, nullptr);
+    ssegs_.assign(n, {});
+    mexec_.assign(n, nullptr);
+    msegs_.assign(n, {});
+    rexec_.assign(n, nullptr);
+    mrexec_.assign(n, nullptr);
+    exec_tw_.assign(n, int8_t{-1});
+    rexec_tw_.assign(n, int8_t{-1});
 }
 
 bool PlainModel::prompt_int8() const {
@@ -6472,6 +6477,12 @@ bool PlainModel::forward_run(const int32_t* tokens, int64_t n, int64_t pos, int3
 
 bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const float* hand_in, std::string& err,
                                bool defer) {
+    if (T < 1 || (size_t) T >= exec_.size() || (size_t) T >= segs_.size() || (size_t) T >= sexec_.size() ||
+        (size_t) T >= ssegs_.size() || (size_t) T >= rexec_.size() || (size_t) T >= exec_tw_.size() ||
+        (size_t) T >= rexec_tw_.size()) {
+        err = "plain model: window graph slots are not initialized for T=" + std::to_string(T);
+        return false;
+    }
     if (!settle_window(err) || !stage(tokens, T, pos, err, first())) return false;
     if (hand_in != nullptr) std::memcpy(h_in_, hand_in, (size_t) T * (size_t) hand_w_ * 4);
     ring_advance(pos, T);
@@ -7036,6 +7047,10 @@ void PlainModel::pcie_probe_after(double ms, int T) {
 }
 
 bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* draft, std::string& err) {
+    if (T < 1 || (size_t) T >= mexec_.size() || (size_t) T >= msegs_.size() || (size_t) T >= mrexec_.size()) {
+        err = "plain model: MTP window graph slots are not initialized for T=" + std::to_string(T);
+        return false;
+    }
     if (!stage(tokens, T, pos, err, true, nullptr, true)) return false;   // the swaps: settle_window
     const int64_t rings = mtp_dense_ ? 0 : 1;
     const int64_t ml = mtp_dense_ ? 0 : n_moe_ - 1;

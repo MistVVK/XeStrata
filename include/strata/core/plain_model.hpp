@@ -1053,6 +1053,9 @@ private:
     bool open_experts(std::string& err);
     /// qwen35's in place of open_experts: no tiers, the prompt's buffers beside the weights
     bool open_dense(std::string& err);
+    /// Size every per-window-length graph slot vector (`exec_`, `segs_`, `sexec_`, `ssegs_`, `mexec_`, `msegs_`,
+    /// `rexec_`, `mrexec_`, `exec_tw_`, `rexec_tw_`) to `opt_.max_t + 1` (shared by `load_qwen` and `load_glm5`).
+    void init_exec_slots();
     bool record(int T, bool mtp, std::string& err);
     /// The window (record_window, or the MTP layer's) captured into `exec`, or its segments into `segs`
     bool capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs, std::string& err);
