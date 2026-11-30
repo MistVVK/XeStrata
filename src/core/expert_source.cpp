@@ -13,6 +13,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_arena.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/thread_name.hpp"
@@ -1273,7 +1274,9 @@ bool FileExpertSource::pin_by_device(std::vector<uint64_t>& offsets, std::vector
         const OnDevice on(owners[k]);
         void* h = nullptr;
         void* d = nullptr;
-        ok = strata::gpu::alloc_host(&h, (size_t) (at - start));
+        const int hip_mode = hip_arena::active() ? hip_arena::choose((size_t) (at - start)) : hip_arena::kCoherent;
+        ok = hip_mode != hip_arena::kCoherent ? hip_arena::alloc(&h, (size_t) (at - start), hip_mode)
+                                              : strata::gpu::alloc_host(&h, (size_t) (at - start));
         if (h != nullptr) got.push_back({start, at, (uint8_t*) h, nullptr, owners[k]});
         ok = ok && strata::gpu::device_pointer(&d, h) && d != nullptr;
         if (ok) got.back().device = (const uint8_t*) d;
@@ -3197,7 +3200,13 @@ bool FileExpertSource::pin_complement(
             // from the GPU; the reclaim done first, on ordinary memory, leaves the driver free pages
             strata::platform::make_free_ram(bytes + (2ull << 30));
             const bool by_device = pin_by_device(offsets, chunks, note);
-            const bool allocated = !by_device && strata::gpu::alloc_host(&arena, (size_t) bytes);
+            const int hip_mode = !by_device && hip_arena::active() ? hip_arena::choose((size_t) bytes)
+                                                                   : hip_arena::kCoherent;
+            int hip_taken = hip_arena::kCoherent;
+            const bool allocated =
+                !by_device && (hip_mode != hip_arena::kCoherent
+                                   ? hip_arena::alloc(&arena, (size_t) bytes, hip_mode, &hip_taken)
+                                   : strata::gpu::alloc_host(&arena, (size_t) bytes));
             if (by_device) {
                 pinned_ok = true;
             } else if (allocated == true) {
@@ -3206,7 +3215,9 @@ bool FileExpertSource::pin_complement(
                 if (aliased == true && alias != nullptr) {
                     device = (const uint8_t*) alias;
                     pinned_ok = true;
-                    note = "page-locked and mapped";
+                    note = hip_taken != hip_arena::kCoherent
+                               ? std::string("page-locked and mapped (HIP ") + hip_arena::mode_name(hip_taken) + ")"
+                               : std::string("page-locked and mapped");
                 } else {
                     note = std::string("no device alias (") + strata::gpu::last_error() + ")";
 
@@ -3228,10 +3239,12 @@ bool FileExpertSource::pin_complement(
                 std::sort(blobs.begin(), blobs.end());
                 const char* parts_env = strata::env_get("PIN_PARTS");   // 0: one allocation or none (A/B)
                 const int max_parts = parts_env != nullptr ? (int) std::strtol(parts_env, nullptr, 10) : 32;
+                int parts_hip_taken = hip_arena::kCoherent;
                 for (int parts = 2; parts <= max_parts && chunks.empty(); ++parts) {
                     std::vector<ComplementChunk> got;
                     uint64_t start = 0;
                     bool ok = true;
+                    int round_hip = hip_arena::kCoherent;
                     for (size_t b = 0; b <= blobs.size() && ok; ++b) {
                         const uint64_t at = b < blobs.size() ? blobs[b].first : bytes;
                         const bool cut = b == blobs.size() ||
@@ -3240,21 +3253,33 @@ bool FileExpertSource::pin_complement(
                         ComplementChunk c{start, at, nullptr, nullptr};
                         void* h = nullptr;
                         void* d = nullptr;
-                        ok = strata::gpu::alloc_host(&h, (size_t) (at - start));
+                        if (hip_mode != hip_arena::kCoherent) {
+                            int t = hip_arena::kCoherent;
+                            ok = hip_arena::alloc(&h, (size_t) (at - start), hip_mode, &t);
+                            if (ok && t != hip_arena::kCoherent) round_hip = t;
+                        } else {
+                            ok = strata::gpu::alloc_host(&h, (size_t) (at - start));
+                        }
                         if (ok) c.host = (uint8_t*) h;
                         ok = ok && strata::gpu::device_pointer(&d, h) && d != nullptr;
                         if (h != nullptr) got.push_back(c);
                         if (ok) got.back().device = (const uint8_t*) d;
                         start = at;
                     }
-                    if (ok) chunks.swap(got);
-                    else
+                    if (ok) {
+                        chunks.swap(got);
+                        parts_hip_taken = round_hip;
+                    } else {
                         for (const ComplementChunk& c : got) (void) strata::gpu::free(c.host);
+                    }
                 }
                 if (!chunks.empty()) {
                     pinned_ok = true;
-                    note = "page-locked and mapped in " + std::to_string(chunks.size()) + " parts (one " +
-                           std::to_string(bytes) + "-byte allocation refused)";
+                    note = "page-locked and mapped in " + std::to_string(chunks.size()) + " parts" +
+                           (parts_hip_taken != hip_arena::kCoherent
+                                ? std::string(" (HIP ") + hip_arena::mode_name(parts_hip_taken) + ")"
+                                : std::string()) +
+                           " (one " + std::to_string(bytes) + "-byte allocation refused)";
                 }
             }
         }
