@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // tests/core/ssd_stream_test.cpp - unit tests for 3-tier NVMe streaming primitives:
 //   1. TwoPriorityExpertScheduler: q_demand preempts 512 KiB chunked q_prefetch, late slot binding,
 //      promote_to_demand deduplication, drop_stale cancellation, and proj_ready[3] overlap + slot-reuse reset
@@ -33,8 +34,8 @@ namespace {
 using namespace strata::core;
 
 void test_proj_ready_overlap_and_slot_reuse() {
-    constexpr size_t kBlob = 1536 * 1024;  // 1.5 MiB: gate+up = 1.0 MiB, down = 512 KiB
-    constexpr size_t kDnOff = 1024 * 1024;
+    constexpr size_t kBlob = size_t{1536} * 1024u;  // 1.5 MiB: gate+up = 1.0 MiB, down = 512 KiB
+    constexpr size_t kDnOff = size_t{1024} * 1024u;
     std::vector<uint8_t> disk(kBlob * 4);
     for (size_t i = 0; i < disk.size(); ++i) disk[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFFu);
     std::vector<uint8_t> slot_mem(kBlob * 2, 0);
@@ -144,7 +145,7 @@ void test_demand_preempts_chunked_prefetch_and_drop_stale() {
 }
 
 void test_promote_to_demand() {
-    constexpr size_t kBlob = 64 * 1024;
+    constexpr size_t kBlob = size_t{64} * 1024u;
     std::vector<uint8_t> slot_mem(2 * kBlob, 0);
     std::atomic<int> read_calls{0};
     std::atomic<bool> hold{true};
@@ -178,7 +179,7 @@ void test_promote_to_demand() {
 void test_moe_wave_plan_pe128() {
     // Prompt of T=512 tokens, top_k=2, 32 experts; cache S=12 slots, 4 already resident.
     constexpr int T = 512, K = 2, E = 32;
-    std::vector<int32_t> ids(T * K);
+    std::vector<int32_t> ids(static_cast<size_t>(T) * static_cast<size_t>(K));
     for (int t = 0; t < T; ++t) {
         // Early tokens use low expert IDs; prompt-end tokens concentrate on experts 28..31!
         ids[t * K + 0] = (t < 384) ? (t % 20) : (28 + (t % 4));
@@ -242,11 +243,11 @@ void test_copyback_and_idle_preloader() {
 void test_router_lookahead_v2() {
     constexpr int D = 16, E = 8;
     float x_attn[D], sh[D], x_pred[D];
-    for (int i = 0; i < D; ++i) { x_attn[i] = 0.1f * i; sh[i] = (i == 3) ? 5.0f : 0.0f; }
+    for (int i = 0; i < D; ++i) { x_attn[i] = 0.1f * static_cast<float>(i); sh[i] = (i == 3) ? 5.0f : 0.0f; }
     build_lookahead_residual_input(x_attn, sh, x_pred, D, 1.0f);
     CHECK(std::fabs(x_pred[3] - 5.3f) < 1e-5f);
 
-    std::vector<float> rw(E * D, 0.0f);
+    std::vector<float> rw(static_cast<size_t>(E) * static_cast<size_t>(D), 0.0f);
     // Expert 6 aligns strongly with dim 3 (shared expert signal!)
     rw[6 * D + 3] = 2.0f;
     rw[2 * D + 3] = 1.0f;

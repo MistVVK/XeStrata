@@ -7762,8 +7762,9 @@ int main(int argc, char** argv) {
                         if (strata::gpu::alloc_device(&td, tab.size() * sizeof(unsigned long long)) &&
                             strata::gpu::copy(td, tab.data(), tab.size() * sizeof(unsigned long long))) {
                             mirror_guard.d = static_cast<unsigned long long*>(td);
-                            strata::kernels::resident_plan_set_mirror(thits.d_res, mirror_guard.d, nullptr,
-                                                                      (long long) (g.n_layers * g.n_expert));
+                            strata::kernels::resident_plan_set_mirror(
+                                thits.d_res, mirror_guard.d, nullptr,
+                                static_cast<long long>(g.n_layers) * static_cast<long long>(g.n_expert));
                         } else if (td != nullptr) {
                             strata::gpu::free(td);
                         }

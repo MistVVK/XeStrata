@@ -2826,7 +2826,8 @@ void PlainModel::finish_experts() {
                             strata::gpu::copy(td, tab.data(), tab.size() * sizeof(unsigned long long))) {
                             allocs_.push_back(td);
                             mirror_table_d_ = static_cast<unsigned long long*>(td);
-                            k::resident_plan_set_mirror(res_d_, mirror_table_d_, nullptr, (long long) (n_moe_ * E));
+                            k::resident_plan_set_mirror(res_d_, mirror_table_d_, nullptr,
+                                                        static_cast<long long>(n_moe_) * static_cast<long long>(E));
                         } else if (td != nullptr) {
                             strata::gpu::free(td);
                         }

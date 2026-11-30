@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-FileCopyrightText: 2026 Harin Mani Karri
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // Copyright (c) 2023-2026 The ggml authors
 // Copyright (c) 2026 Harin Mani Karri
 // Copyright (c) 2026 Strata Contributors
@@ -129,19 +130,17 @@ inline MoeWavePlan plan_moe_waves(
     const int nR = static_cast<int>(R.size());
     const int nM = static_cast<int>(M.size());
 
-    // Compute minimum wave count W >= 2 when U > S, else W = 1 (all fit in S simultaneously!).
-    int W = 1;
+    // Compute pin budget P: when U <= S all active experts fit in one wave; else choose W >= 2 waves.
     int P = 0;
     if (U <= S) {
         // Every active expert (R + M) fits simultaneously in S! Pin all residents R.
         P = nR;
-        W = 1;
     } else {
         // Choose W >= 2 waves; pin budget P = floor((W * S - U) / (W - 1)) clamped to [0, min(nR, S - 1)].
         // Ensure at least 1 unpinned slot exists for streaming misses.
         const int wave_cap_hint = (max_wave_slots > 0) ? std::min(S, max_wave_slots) : S;
         const int min_waves_for_m = std::max(1, (nM + wave_cap_hint - 1) / wave_cap_hint);
-        W = std::max(2, min_waves_for_m + (nR > 0 ? 1 : 0));
+        const int W = std::max(2, min_waves_for_m + (nR > 0 ? 1 : 0));
         // Pinning formula: across W total waves (1 resident wave + (W-1) cold waves),
         // keeping P residents pinned leaves (S - P) slots per cold wave, holding (W-1)*(S - P) >= nM ->
         // P <= floor(((W-1)*S - nM) / (W - 1)) = S - ceil(nM / (W-1)), equivalently when W includes wave0:

@@ -47,7 +47,7 @@ namespace strata::core {
 
 /// 512 KiB chunk size for speculative prefetch reads so a demand read arriving mid-prefetch
 /// preempts within ~50-100 us on PCIe Gen4/Gen5 NVMe.
-inline constexpr size_t kPrefetchChunkBytes = 512u * 1024u;
+inline constexpr size_t kPrefetchChunkBytes = size_t{512} * 1024u;
 
 /// Per-projection readiness states (gate=0, up=1, down=2).
 inline constexpr uint8_t kProjPending = 0;
@@ -291,7 +291,7 @@ public:
             for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ) {
                 if (it->req.key == req.key) {
                     if (it->req.slot >= 0 && it->req.slot != req.slot) {
-                        dropped_bound.push_back(std::move(it->req));
+                        dropped_bound.push_back(it->req);
                     }
                     it = q_prefetch_.erase(it);
                     pending_prefetch_.fetch_sub(1, std::memory_order_relaxed);
@@ -300,7 +300,7 @@ public:
                     ++it;
                 }
             }
-            q_demand_.push_back(std::move(req));
+            q_demand_.push_back(req);
             demand_waiting_.fetch_add(1, std::memory_order_release);
             pending_demand_.fetch_add(1, std::memory_order_release);
             stats_.demand_submitted++;
@@ -332,8 +332,8 @@ public:
                 slots_[req.slot].reset_for_load(req.key);
             }
             PrefetchItem item{};
-            item.req = std::move(req);
-            q_prefetch_.push_back(std::move(item));
+            item.req = req;
+            q_prefetch_.push_back(item);
             pending_prefetch_.fetch_add(1, std::memory_order_release);
             stats_.prefetch_submitted++;
             notify = true;
@@ -356,7 +356,7 @@ public:
         }
         for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ++it) {
             if (it->req.key == key) {
-                StreamExpertReq req = std::move(it->req);
+                StreamExpertReq req = it->req;
                 q_prefetch_.erase(it);
                 pending_prefetch_.fetch_sub(1, std::memory_order_relaxed);
                 if (req.slot < 0 && bound_slot >= 0) {
@@ -366,7 +366,7 @@ public:
                 if (req.slot >= 0 && req.slot < n_slots_) {
                     slots_[req.slot].reset_for_load(req.key);
                 }
-                q_demand_.push_back(std::move(req));
+                q_demand_.push_back(req);
                 demand_waiting_.fetch_add(1, std::memory_order_release);
                 pending_demand_.fetch_add(1, std::memory_order_release);
                 stats_.prefetch_promoted++;
@@ -390,7 +390,7 @@ public:
             };
             for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ) {
                 if (is_stale(it->req.layer, it->req.gen)) {
-                    if (it->req.slot >= 0) dropped_bound.push_back(std::move(it->req));
+                    if (it->req.slot >= 0) dropped_bound.push_back(it->req);
                     it = q_prefetch_.erase(it);
                     pending_prefetch_.fetch_sub(1, std::memory_order_relaxed);
                     stats_.prefetch_dropped++;
@@ -511,13 +511,13 @@ private:
                 // STRICT PRIORITY: q_demand ALWAYS preempts q_prefetch!
                 if (!q_demand_.empty()) {
                     is_demand = true;
-                    dreq = std::move(q_demand_.front());
+                    dreq = q_demand_.front();
                     q_demand_.pop_front();
                     demand_waiting_.fetch_sub(1, std::memory_order_relaxed);
                     inflight_[dreq.key] = {dreq.slot, dreq.layer, dreq.gen, false, true, false};
                 } else {
                     is_demand = false;
-                    pitem = std::move(q_prefetch_.front());
+                    pitem = q_prefetch_.front();
                     q_prefetch_.pop_front();
                     inflight_[pitem.req.key] = {pitem.req.slot, pitem.req.layer, pitem.req.gen, true, false, false};
                 }
@@ -633,7 +633,7 @@ private:
                         stats_.prefetch_preempted++;
                         stats_.prefetch_chunks += chunks;
                         stats_.bytes_read += bytes;
-                        q_prefetch_.push_front(std::move(item));
+                        q_prefetch_.push_front(item);
                     }
                     cv_.notify_one();
                     return;

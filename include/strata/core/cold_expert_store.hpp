@@ -330,7 +330,7 @@ public:
             const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
             auto req = StreamExpertReq::make_contiguous_split(
                 key, layer, gen, slot, base, 0, aligned_off, read_len, dn_split, align);
-            sched_.enqueue_demand(std::move(req));
+            sched_.enqueue_demand(req);
         }
         return pool_ + static_cast<size_t>(slot) * slot_stride_ + head_pad;
     }
@@ -379,7 +379,7 @@ public:
         const size_t dn_split = (d.dn_off > 0 && d.dn_off < d.body_bytes) ? (head_pad + d.dn_off) : 0;
         auto req = StreamExpertReq::make_contiguous_split(
             key, layer, gen, -1, nullptr, 0, aligned_off, read_len, dn_split, align);
-        sched_.enqueue_prefetch(std::move(req));
+        sched_.enqueue_prefetch(req);
     }
 
     bool insert_from_copyback(int key, const uint8_t* src, size_t bytes) {

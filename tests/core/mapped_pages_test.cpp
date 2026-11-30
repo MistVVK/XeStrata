@@ -6,6 +6,7 @@
 #include "strata/core/mapped_pages.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -25,8 +26,14 @@ long rss_kb() {
     if (!f) return -1;
     char line[256];
     long v = -1;
-    while (std::fgets(line, sizeof line, f))
-        if (std::strncmp(line, "VmRSS:", 6) == 0) { std::sscanf(line + 6, "%ld", &v); break; }
+    while (std::fgets(line, sizeof line, f)) {
+        if (std::strncmp(line, "VmRSS:", 6) == 0) {
+            char* end = nullptr;
+            const long parsed = std::strtol(line + 6, &end, 10);
+            if (end != line + 6) v = parsed;
+            break;
+        }
+    }
     std::fclose(f);
     return v;
 }
@@ -63,7 +70,7 @@ int main() {
     for (size_t i = 0; i < kSize; i += 4096) sum = sum + d[i];
     const long touched = rss_kb();
     const size_t got = release_mapped_pages(d + 4096 + 100, kSize - 8192);   // unaligned both ends: rounded inward
-    CHECK(got >= kSize - 3 * 4096 && got <= kSize);
+    CHECK(got >= kSize - size_t{3} * 4096u && got <= kSize);
     const long after = rss_kb();
     if (touched > 0 && after > 0) {
         std::printf("RSS touched %ld kB, after release %ld kB\n", touched, after);

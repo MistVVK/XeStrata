@@ -6139,10 +6139,19 @@ const uint8_t* ArenaExpertSource::blob_at(int64_t layer, int64_t expert) const {
 
 bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                          const std::vector<int>& devices, std::string& err) {
+    if (slots_per_layer <= 0 || slots_per_layer > 1024 || layers <= 0 || layers > 4096 ||
+        experts <= 0 || experts > 65536) {
+        err = "ForesightSwap: invalid dimensions";
+        return false;
+    }
     slots = slots_per_layer;
     n_layers = layers;
     n_expert = experts;
-    const size_t ns = (size_t) (layers * slots);
+    const size_t ns = static_cast<size_t>(layers) * static_cast<size_t>(slots_per_layer);
+    if (ns == 0 || ns > size_t{4096} * 1024u) {
+        err = "ForesightSwap: slot count out of bounds";
+        return false;
+    }
     slot.reset(new Slot[ns]);
     where.assign((size_t) (layers * experts), -1);
     miss_cnt.assign((size_t) (layers * experts), 0);

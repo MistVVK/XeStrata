@@ -64,15 +64,24 @@ ProcMemStats query_proc_mem_stats() noexcept {
         s.rss_anon_bytes = static_cast<uint64_t>(pmc.PagefileUsage);
     }
 #else
+    auto parse_status_kb = [](const char* line, const char* prefix, size_t plen, uint64_t& dst) {
+        if (std::strncmp(line, prefix, plen) != 0) return false;
+        const char* p = line + plen;
+        while (*p == ' ' || *p == '\t') ++p;
+        char* end = nullptr;
+        const unsigned long long kb = std::strtoull(p, &end, 10);
+        if (end == p) return false;
+        dst = static_cast<uint64_t>(kb) * 1024ull;
+        return true;
+    };
     if (FILE* f = std::fopen("/proc/self/status", "r")) {
         char line[256];
-        unsigned long long kb = 0;
         while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "VmRSS: %llu kB", &kb) == 1) s.vm_rss_bytes = kb * 1024ull;
-            else if (std::sscanf(line, "VmHWM: %llu kB", &kb) == 1) s.vm_hwm_bytes = kb * 1024ull;
-            else if (std::sscanf(line, "RssAnon: %llu kB", &kb) == 1) s.rss_anon_bytes = kb * 1024ull;
-            else if (std::sscanf(line, "RssFile: %llu kB", &kb) == 1) s.rss_file_bytes = kb * 1024ull;
-            else if (std::sscanf(line, "RssShmem: %llu kB", &kb) == 1) s.rss_shmem_bytes = kb * 1024ull;
+            if (parse_status_kb(line, "VmRSS:", 6, s.vm_rss_bytes)) continue;
+            if (parse_status_kb(line, "VmHWM:", 6, s.vm_hwm_bytes)) continue;
+            if (parse_status_kb(line, "RssAnon:", 8, s.rss_anon_bytes)) continue;
+            if (parse_status_kb(line, "RssFile:", 8, s.rss_file_bytes)) continue;
+            (void) parse_status_kb(line, "RssShmem:", 9, s.rss_shmem_bytes);
         }
         std::fclose(f);
     }
@@ -608,7 +617,7 @@ bool ElasticKvSsd::ensure_cap(int needed_pos, strata::gpu::Stream cs, bool& grew
 
     const int need_t1 = std::min(tier1_max_ctx_, std::max(0, needed_pos - dev_cap_));
     if (need_t1 > tier1_alloc_ctx_) {
-        int want_t1 = need_t1;
+        int want_t1;
         if (needed_pos > ssd_base_) {
             want_t1 = tier1_max_ctx_;
         } else {
