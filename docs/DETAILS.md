@@ -514,6 +514,17 @@ handled as for Qwen3.8-Flash-Next).
 Qwen3.5's 9B, 2B and 0.8B keep every weight in the GPU's VRAM; 2B and 0.8B also run on the CPU alone, on a PC without
 a GPU ([a PC without a GPU](#a-pc-without-a-gpu)).
 
+- **[Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)** (Qwen, Apache-2.0): a 27B dense thinking model
+  that reads images too, context up to 256K. Available in four branches sharing one base GGUF per quantizer:
+  `original` (stock dense), `qsa` ([higa2515 external QSA indexers](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-indexer-mix64k)),
+  `loop` ([sliderforthewin Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) 3-pass adapter
+  and calibrated MTP), and `loop-qsa` (both combined). Unsloth, HauhauCS uncensored
+  ([HauhauCS](https://huggingface.co/HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF)), huihui-ai
+  abliterated ([huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF)), and ConceptCountry
+  weight-edited ([ConceptCountry](https://huggingface.co/ConceptCountry/qwen-concept-27b), Q4_K_M and Q8_0) GGUFs are
+  offered; uncensored/abliterated versions have weaker safety filtering, so check what they write. Direct engine flags are
+  `--qsa-indexer <path>`, `--loop-ckpt <path>`, `--loop-passes <1|2|3>`, `--mtp-safetensors <path>`, and
+  `XESTRATA_QSA_MODE=all|pre_loop|off`.
 - **[Ornith-1.5-35B-A3B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)** (Ornith AI, MIT): a Qwen3.5-family
   MoE of 35B with 3B active per token, context up to 256K. The official Q4_K_M to BF16, and pfeifferj's GSQ-RCO 3 and
   3.5 bits (a [community reproduction](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF), not

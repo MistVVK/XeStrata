@@ -34,6 +34,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/strata_manifest.hpp"
+#include "strata/image/safetensors.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
@@ -69,6 +70,7 @@
 #include "strata/kernels/kv_tcq.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -95,6 +97,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <type_traits>
 #include <thread>
 #include <utility>
@@ -132,6 +136,73 @@ bool mapped(size_t bytes, void** h, void** d) {
 // ran as they always had.  The untimed choices: the maker's attention, the int8 products at every size.
 bool timings_left_out(bool kv_streams) {
     return kv_streams && Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_hip;
+}
+
+int clamp_loop_slot(int idx, int n_slots, int max_slot) {
+    int cap = n_slots - 1;
+    if (max_slot >= 0) cap = std::min(cap, std::max(0, max_slot));
+    return std::max(0, std::min(idx, cap));
+}
+
+bool json_find_val(const std::string& text, const std::string& key, size_t& pos) {
+    const std::string pat = "\"" + key + "\"";
+    size_t at = 0;
+    while ((at = text.find(pat, at)) != std::string::npos) {
+        size_t i = at + pat.size();
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+        if (i < text.size() && text[i] == ':') {
+            ++i;
+            while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+            pos = i;
+            return true;
+        }
+        at += pat.size();
+    }
+    return false;
+}
+
+bool json_get_int(const std::string& text, const std::string& key, int& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos)) return false;
+    char* end = nullptr;
+    const long v = std::strtol(text.c_str() + pos, &end, 10);
+    if (end == text.c_str() + pos) return false;
+    out = (int) v;
+    return true;
+}
+
+bool json_get_float(const std::string& text, const std::string& key, float& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos)) return false;
+    char* end = nullptr;
+    const double v = std::strtod(text.c_str() + pos, &end);
+    if (end == text.c_str() + pos || !std::isfinite(v)) return false;
+    out = (float) v;
+    return true;
+}
+
+bool json_get_bool(const std::string& text, const std::string& key, bool& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos)) return false;
+    if (text.compare(pos, 4, "true") == 0) { out = true; return true; }
+    if (text.compare(pos, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+bool json_get_string(const std::string& text, const std::string& key, std::string& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos) || pos >= text.size() || text[pos] != '"') return false;
+    const size_t end = text.find('"', pos + 1);
+    if (end == std::string::npos) return false;
+    out = text.substr(pos + 1, end - pos - 1);
+    return true;
+}
+
+uint64_t file_size_or_zero(const std::string& path) {
+    if (path.empty()) return 0;
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    return ec ? 0 : (uint64_t) sz;
 }
 
 }  // namespace
@@ -356,12 +427,20 @@ PlainModel::W PlainModel::row_view(const W& all, int64_t r0, int64_t r1) {
     return v;
 }
 
+int64_t PlainModel::phys_layer_of(int64_t l) const {
+    if (loop_ad_.active) {
+        if (l >= 0 && l < (int64_t) loop_ad_.visit_phys.size()) return loop_ad_.visit_phys[(size_t) l];
+        if (l == spec_.n_layer) return loop_ad_.phys_layers;
+    }
+    return spec_.tensor_layer(l);
+}
+
 bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string& err) {
     const ModelSpec& s = spec_;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || loop;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
-    const std::string p = "blk." + std::to_string(s.tensor_layer(l)) + ".";
+    const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".";
     if (!upload_f32(m, p + "attn_norm.weight", N, b.attn_norm, err) ||
         !upload_f32(m, p + (q35 ? "post_attention_norm.weight" : "ffn_norm.weight"), N, b.post_norm, err))
         return false;
@@ -561,6 +640,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     }
     if (!read_model_spec(model_->meta(), spec_, err)) return false;
     if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
+    if (!prepare_loop_adapter(err)) return false;
     if (spec_.arch == ModelArch::SenseNovaLoop) {
         if (opt_.cpu || opt_.encoder || opt_.stream_blocks || !tap_req_.empty() ||
             (opt_.gpu_layers >= 0 && opt_.gpu_layers < spec_.n_layer)) {
@@ -608,6 +688,13 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         return false;
     if (spec_.arch == ModelArch::SenseNovaLoop && opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
         err = "plain model: SenseNova-Loop does not run blocks on the CPU"; return false;
+    }
+    if (loop_ad_.active && opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
+        err = "plain model: Looped Qwen3.8 requires all " + std::to_string(nl) +
+              " visits resident on GPU (refusing CPU offload across loop core layers " +
+              std::to_string(loop_ad_.core_start) + ".." + std::to_string(loop_ad_.core_end - 1) +
+              "; try --kv int8 / --kv tcq4, --kv-resident auto, shorter --max-cells, or --loop-passes 1)";
+        return false;
     }
     if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
         if (!spec_.dense() || !at.empty() || opt_.split_auto || opt_.batch_slots > 0 || opt_.encoder || opt_.vision) {
@@ -751,23 +838,34 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     }
     const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);   // (mem_info applies XESTRATA_VRAM_LIMIT_MIB)
     // each block's weights; the head and the final norm; a block's K/V (a sliding-window layer's ring: the window and
-    // a prompt chunk) or recurrent state
+    // a prompt chunk) or recurrent state.  When loop_ad_.active, base weights belong only to physical layers (shared
+    // across passes), while per-visit GDN state, Full-Attn KV and QSA indexers count for every visit.
+    const int64_t phys_nl = loop_ad_.active ? loop_ad_.phys_layers : nl;
+    std::vector<uint64_t> phys_block((size_t) phys_nl, 0);
     std::vector<uint64_t> block((size_t) nl, 0);
     uint64_t head = 0, mtp_weights = 0;
-    const bool mtp = opt_.spec >= 2 && s.n_nextn == 1 &&
-                     (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop) &&
-                     model_->find("blk." + std::to_string(nl) + ".nextn.eh_proj.weight") != nullptr;
+    const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 &&
+                         (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop);
+    const bool mtp = ext_mtp || (opt_.spec >= 2 && s.n_nextn == 1 &&
+                                 (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop) &&
+                                 model_->find("blk." + std::to_string(phys_nl) + ".nextn.eh_proj.weight") != nullptr);
     for (size_t i = 0; i < model_->size(); ++i)
         for (const TensorInfo& ti : model_->shard(i).tensors()) {
             const uint64_t b = uploaded_bytes(ti);
             if (ti.name.rfind("blk.", 0) == 0) {
                 const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
-                if (l >= 0 && l < nl) block[(size_t) l] += b;
-                else if (mtp && l == nl) mtp_weights += b;
+                if (l >= 0 && l < phys_nl) phys_block[(size_t) l] += b;
+                else if (mtp && !ext_mtp && l == phys_nl) mtp_weights += b;
             } else if (ti.name == head_name() || ti.name == "output_norm.weight") {
                 head += b;
             }
         }
+    if (ext_mtp) mtp_weights = file_size_or_zero(opt_.mtp_safetensors);
+    if (loop_ad_.active) {
+        // Pre-folded WorkspaceEntry, CrossPassMixer and per-pass LoRAs beside base weights
+        const uint64_t ckpt_b = file_size_or_zero(opt_.loop_ckpt);
+        head += ckpt_b + (uint64_t) std::max(0, loop_ad_.num_passes - 1) * (100ull << 20);
+    }
     const int64_t nkv = std::max<int64_t>(1, s.n_head_kv.empty() ? 1 : *std::max_element(s.n_head_kv.begin(), s.n_head_kv.end()));
     const int64_t chunk = std::max<int64_t>(opt_.prompt_chunk, opt_.max_t);
     // a cell's K and V of one KV head in the --kv format (int8, q4: kv_q4 1 or 2, tcq: its bits)
@@ -780,15 +878,35 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
         return i8 ? 2 * i8_row : 4 * (uint64_t) hd;
     };
     std::vector<uint64_t> kv_cells((size_t) nl, 0);
+    const char* qsa_mode_env = strata::env_get("QSA_MODE");
+    const std::string qsa_mode_s = qsa_mode_env ? std::string(qsa_mode_env) : std::string();
+    const bool qsa_env_off = qsa_mode_s == "off";
+    const bool qsa_pre_loop = qsa_mode_s == "pre_loop";
     const char* qsa_dense = strata::env_get("SENSENOVA_QSA_DENSE");
-    const bool qsa = s.arch == ModelArch::SenseNovaLoop && !(qsa_dense && std::strtol(qsa_dense, nullptr, 10) != 0);
+    const bool qsa_sn = s.arch == ModelArch::SenseNovaLoop && !qsa_env_off &&
+                        !(qsa_dense && std::strtol(qsa_dense, nullptr, 10) != 0);
+    const bool qsa_q35_sidecar = s.arch == ModelArch::Qwen35 && !qsa_env_off && !opt_.qsa_indexer.empty();
+    const bool qsa_q35_gguf = s.arch == ModelArch::Qwen35 && !qsa_env_off && opt_.qsa_indexer.empty();
+    if (qsa_q35_sidecar) head += file_size_or_zero(opt_.qsa_indexer);
+    const int64_t qsa_cut = loop_ad_.active ? loop_ad_.core_start : 24;
+    const int64_t snap_mult = 1 + (mtp ? std::min<int64_t>(opt_.spec - 1, opt_.max_t - 1) : 0);
     for (int64_t l = 0; l < nl; ++l) {
-        if (qsa && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight"))
+        const int64_t pl = phys_layer_of(l);
+        if (!loop_ad_.active || loop_ad_.visit_pass[(size_t) l] <= 0)
+            block[(size_t) l] += phys_block[(size_t) pl];
+        const bool has_qsa_here =
+            !s.recurrent[(size_t) l] && (!qsa_pre_loop || pl < qsa_cut) &&
+            ((qsa_sn && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight") != nullptr) ||
+             qsa_q35_sidecar ||
+             (qsa_q35_gguf && model_->find("blk." + std::to_string(pl) + ".indexer.q_proj.weight") != nullptr));
+        if (has_qsa_here)
             block[(size_t) l] += (uint64_t) (opt_.max_cells / 4 + 1) * 128 * 4 +
                                  (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
         const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(opt_.max_cells, s.swa_window + chunk) : opt_.max_cells;
         if (s.recurrent[(size_t) l])
-            block[(size_t) l] += (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state + (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
+            block[(size_t) l] += (uint64_t) snap_mult *
+                                 (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
+                                             (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
         else
             kv_cells[(size_t) l] = (uint64_t) (cells * nkv);
     }
@@ -839,6 +957,15 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
                                  "(auto), the last 32768 cells a layer in VRAM\n");
     }
     if (fit == nl) return true;   // every block on the GPU (gpu_layers stays -1)
+    if (loop_ad_.active) {
+        std::fprintf(stderr, "xestrata plain: WARNING: %.2f GiB VRAM free, Looped (T=%d) needs %.2f GiB for all %lld "
+                             "visits (head+adapter+reserve %.2f GiB, blocks+KV+state %.2f GiB; only %lld visits fit); "
+                             "not offloading loop core layers %d..%d onto CPU\n",
+                     static_cast<double>(free_b) / 1073741824.0, loop_ad_.num_passes,
+                     static_cast<double>(head + reserve + total) / 1073741824.0, (long long) nl,
+                     static_cast<double>(head + reserve) / 1073741824.0, static_cast<double>(total) / 1073741824.0,
+                     (long long) fit, loop_ad_.core_start, loop_ad_.core_end - 1);
+    }
     opt_.gpu_layers = head + reserve > free_b ? 0 : fit;   // below the head and the reserve: the CPU alone
     std::fprintf(stderr, "xestrata plain: %.2f GiB of VRAM free, the head and a reserve %.2f GiB, the blocks %.2f GiB: %s\n",
                  static_cast<double>(free_b) / 1073741824.0, static_cast<double>(head + reserve) / 1073741824.0,
@@ -1249,8 +1376,8 @@ bool PlainModel::load_qwen(std::string& err) {
         bool ok = true;
         if (l >= lb_ && l < le_) {
             int64_t prior = lb_;
-            if (s.arch == ModelArch::SenseNovaLoop)
-                while (prior < l && s.tensor_layer(prior) != s.tensor_layer(l)) ++prior;
+            if (s.arch == ModelArch::SenseNovaLoop || loop_ad_.active)
+                while (prior < l && phys_layer_of(prior) != phys_layer_of(l)) ++prior;
             else prior = l;
             if (prior < l) {
                 const int64_t gdn = b.gdn, attn = b.attn;
@@ -1263,69 +1390,15 @@ bool PlainModel::load_qwen(std::string& err) {
         stream_into_ = nullptr;
         if (!ok) return false;
     }
-    if (s.arch == ModelArch::SenseNovaLoop) {
-        const char* const names[] = {"q_proj.weight", "k_proj.weight", "q_norm.weight", "k_norm.weight",
-                                     "k_block_norm.weight"};
-        bool any_indexer = m.meta().get("sensenova_loop.qsa.head_count") != nullptr;
-        for (int64_t l = 0; l < s.n_layer; ++l) {
-            if (s.recurrent[(size_t) l]) continue;
-            const std::string p = "blk." + std::to_string(l) + ".indexer.";
-            for (const char* name : names) any_indexer = any_indexer || m.find(p + name) != nullptr;
-        }
-        if (any_indexer) {
-            for (int64_t l = 0; l < s.n_layer; ++l) {
-                if (s.recurrent[(size_t) l]) continue;
-                const std::string p = "blk." + std::to_string(l) + ".indexer.";
-                for (const char* name : names)
-                    if (!m.find(p + name)) { err = "plain model: missing QSA tensor " + p + name; return false; }
-            }
-            const struct { const char* key; uint64_t value; } fields[] = {
-                {"head_count", 4}, {"key_length", 128}, {"rope_length", 64}, {"block_size", 4}, {"budget", 2048}};
-            for (const auto& field : fields) {
-                const auto* v = m.meta().get(std::string("sensenova_loop.qsa.") + field.key);
-                if (!v || v->type != MetaType::U32 || v->u != field.value) {
-                    err = std::string("plain model: invalid QSA metadata ") + field.key; return false;
-                }
-            }
-            const auto* dtype = m.meta().get("sensenova_loop.qsa.rope_table_dtype");
-            if (!dtype || dtype->type != MetaType::STRING || dtype->s != "bf16") {
-                err = "plain model: unsupported QSA rotary table dtype"; return false;
-            }
-            const auto* hash = m.meta().get("sensenova_loop.qsa.indexer_sha256");
-            if (!hash || hash->type != MetaType::STRING || hash->s.size() != 64 ||
-                hash->s.find_first_not_of("0123456789abcdef") != std::string::npos) {
-                err = "plain model: invalid QSA indexer SHA-256"; return false;
-            }
-        }
-        const char* dense = strata::env_get("SENSENOVA_QSA_DENSE");
-        sparse_qsa_ = any_indexer && !(dense && std::strtol(dense, nullptr, 10) != 0);
-        if (sparse_qsa_) {
-            if (opt_.batch_slots > 0) { err = "plain model: QSA does not yet support --batch"; return false; }
-            qsa_weights_.resize((size_t) n_attn);
-            for (int64_t l = lb_; l < le_; ++l) {
-                const Block& b = blocks_[(size_t) l];
-                if (b.recurrent) continue;
-                QsaWeights& w = qsa_weights_[(size_t) b.attn];
-                const std::string p = "blk." + std::to_string(l) + ".indexer.";
-                if (!upload(m, p + "q_proj.weight", w.q, err, true) ||
-                    !upload(m, p + "k_proj.weight", w.k, err, true) ||
-                    !upload_f32(m, p + "q_norm.weight", 128, w.q_norm, err) ||
-                    !upload_f32(m, p + "k_norm.weight", 128, w.k_norm, err) ||
-                    !upload_f32(m, p + "k_block_norm.weight", 128, w.block_norm, err)) return false;
-                if (w.q.type != kF32 || w.k.type != kF32 || w.q.n_in != s.n_embd || w.k.n_in != s.n_embd ||
-                    w.q.n_out != 512 || w.k.n_out != 128) {
-                    err = "plain model: invalid QSA indexer at visit " + std::to_string(l);
-                    return false;
-                }
-            }
-        }
-    }
+    if (!load_qsa_indexers(m, n_attn, err)) return false;
+    if (loop_ad_.active && !load_loop_adapter(err)) return false;
     if (!setup_taps(err)) return false;
-    // the MTP layer, when the window checks drafts and the file has it (its K/V the last attention block's): the last
-    // stage's
+    // the MTP layer, when the window checks drafts and either --mtp-safetensors or the GGUF has it (its K/V the last
+    // attention block's): the last stage's
+    const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 && q35;
     {
-        const std::string p = "blk." + std::to_string(s.n_layer) + ".nextn.";
-        model_mtp_ = opt_.spec >= 2 && q35 && s.n_nextn == 1 && m.find(p + "eh_proj.weight") != nullptr;
+        const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
+        model_mtp_ = ext_mtp || (opt_.spec >= 2 && q35 && s.n_nextn == 1 && m.find(p + "eh_proj.weight") != nullptr);
         has_mtp_ = model_mtp_ && last();
     }
     if (opt_.dry) {   // the sizes only (encoder_buffer_bytes takes nkv_ and the blocks' shapes, read above)
@@ -1336,21 +1409,25 @@ bool PlainModel::load_qwen(std::string& err) {
         return true;
     }
     if (has_mtp_) {
-        const std::string p = "blk." + std::to_string(s.n_layer) + ".nextn.";
         mtp_allocs_[0] = allocs_.size();   // the layer's own weights (release_mtp)
         mtp_.attn = n_attn++;
-        if (!load_block(m, s.n_layer, mtp_, err) || !upload(m, p + "eh_proj.weight", mtp_eh_, err) ||
-            !upload_f32(m, p + "enorm.weight", N, mtp_enorm_, err) ||
-            !upload_f32(m, p + "hnorm.weight", N, mtp_hnorm_, err))
-            return false;
-        if (mtp_eh_.n_in != 2 * s.n_embd || mtp_eh_.n_out != s.n_embd) {
-            err = "plain model: the MTP layer's eh_proj has another shape";
-            return false;
+        if (ext_mtp) {
+            if (!load_mtp_safetensors(err)) return false;
+        } else {
+            const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
+            if (!load_block(m, s.n_layer, mtp_, err) || !upload(m, p + "eh_proj.weight", mtp_eh_, err) ||
+                !upload_f32(m, p + "enorm.weight", N, mtp_enorm_, err) ||
+                !upload_f32(m, p + "hnorm.weight", N, mtp_hnorm_, err))
+                return false;
+            if (mtp_eh_.n_in != 2 * s.n_embd || mtp_eh_.n_out != s.n_embd) {
+                err = "plain model: the MTP layer's eh_proj has another shape";
+                return false;
+            }
+            mtp_head_norm_ = out_norm_;
+            if (m.find(p + "shared_head_norm.weight") != nullptr &&
+                !upload_f32(m, p + "shared_head_norm.weight", N, mtp_head_norm_, err))
+                return false;
         }
-        mtp_head_norm_ = out_norm_;
-        if (m.find(p + "shared_head_norm.weight") != nullptr &&
-            !upload_f32(m, p + "shared_head_norm.weight", N, mtp_head_norm_, err))
-            return false;
         mtp_allocs_[1] = allocs_.size();
     }
 
@@ -1830,6 +1907,11 @@ bool PlainModel::load_qwen(std::string& err) {
                  !dev(&g_post_, T * 2 * 4) || !dev(&g_comb_, T * 4 * 4) || !dev(&g_y_, T * N * 4))) {
         err = "plain model: no VRAM for the loop's mHC buffers"; return false;
     }
+    if (loop_ad_.active &&
+        (!dev(&loop_ad_.anchor, T * N * 4) || !dev(&loop_ad_.m0, T * N * 4) || !dev(&loop_ad_.m_prev, T * N * 4) ||
+         !dev(&loop_ad_.m_penult, T * N * 4) || !dev(&loop_ad_.rank_buf, T * (uint64_t) loop_ad_.max_rank * 4))) {
+        err = "plain model: no VRAM for the looped adapter window buffers"; return false;
+    }
     std::vector<int32_t> counts((size_t) T + 1);
     for (size_t i = 0; i < counts.size(); ++i) counts[i] = (int32_t) i;
     if (!strata::gpu::copy(counts_, counts.data(), counts.size() * 4)) { err = "plain model: the uploads failed"; return false; }
@@ -1888,7 +1970,8 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     const uint64_t K = (uint64_t) s.n_expert_used, FS = (uint64_t) (dense_ ? s.n_ff : s.n_ff_shexp);
     const uint64_t FF = (uint64_t) s.n_ff_exp;
     // the MTP layer's input rows ([embedding | trunk row], 2 N wide) go through qfull and x16
-    const uint64_t U = (uint64_t) T, TK = U * K, QW = std::max<uint64_t>((has_gate_ ? 2u : 1u) * NH * HD, has_mtp_ ? 2 * N : 0);
+    const uint64_t U = (uint64_t) T, TK = U * K,
+                   QW = std::max<uint64_t>((has_gate_ ? 2u : 1u) * NH * HD, (has_mtp_ || loop_ad_.active) ? 2 * N : 0);
     // MLA/DSA models' widest inputs: mHC streams (when g_hc_ > 1), MLA output, dense/shared FFN, KDA, LoRA ranks
     const uint64_t gw = glm_ ? std::max<uint64_t>({(uint64_t) g_hc_ * N, NH * (uint64_t) s.value_length_mla,
                                                    (uint64_t) s.n_ff, (uint64_t) s.n_ff_shexp,
@@ -1981,10 +2064,20 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     take(b.steps, U * k::kStepCount * 4);
     if (!glm_) { take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4); }
     if (sparse_qsa_) {
-        const uint64_t rows = std::min<uint64_t>(U, 64);
+        const uint64_t qsa_row_bytes = ((uint64_t) (opt_.max_cells / 4 + 1) + 2052) * 4;
+        const uint64_t rows = std::min<uint64_t>(
+            U, std::clamp<uint64_t>((32ull << 20) / std::max<uint64_t>(qsa_row_bytes, 1), 64, 512));
+        b.qsa_rows = (int64_t) rows;
         take(b.qsa_raw, U * 128 * 4); take(b.qsa_query, U * 512 * 4);
         take(b.qsa_scores, rows * (uint64_t) (opt_.max_cells / 4 + 1) * 4);
         take(b.qsa_ids, rows * 2052 * 4);
+    }
+    if (loop_ad_.active) {
+        take(b.loop_anchor, U * N * 4);
+        take(b.loop_m0, U * N * 4);
+        take(b.loop_m_prev, U * N * 4);
+        take(b.loop_m_penult, U * N * 4);
+        take(b.loop_rank, U * (uint64_t) loop_ad_.max_rank * 4);
     }
     take(b.rlog, U * E * 4); take(b.ids, TK * 4); take(b.w, TK * 4); take(b.shared, U * N * 4);
     if (!glm_) { take(b.sh_g, (U + 4) * 4); take(b.sh_gate, U * FS * 4); take(b.sh_up, U * FS * 4); }
@@ -3196,9 +3289,9 @@ uint64_t PlainModel::kv_host_bytes() const {
     return per * layers;
 }
 
-// Does the whole context's K/V fit the VRAM beside this stage's own weights (the dense part and the head; the
-// expert tier is elastic, its partial residency normal)?  The auto rule's VRAM half (resolve_kv_resident): the
-// weights from the metadata, nothing allocated yet, the same reserve auto_gpu_layers takes.
+// Does the whole context's K/V fit the remaining VRAM at the point resolve_kv_resident runs (all dense weights, head,
+// MTP, Looped adapter, QSA indexers, GDN states and draft head are already allocated in VRAM and reflected in
+// mem_info's free memory; only the elastic MoE expert tier and prompt scratch are allocated afterward)?
 bool PlainModel::kv_resident_fits_vram() const {
     size_t f = 0, t = 0;
     {
@@ -3206,23 +3299,6 @@ bool PlainModel::kv_resident_fits_vram() const {
         if (!strata::gpu::mem_info(&f, &t)) return true;   // unknown: the RAM rule alone decides
     }
     const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);
-    const ModelSpec& s = spec_;
-    const bool last = le_ == s.n_layer;
-    uint64_t weights = 0;
-    for (size_t i = 0; i < model_->size(); ++i)
-        for (const TensorInfo& ti : model_->shard(i).tensors()) {
-            if (ti.name.rfind("blk.", 0) == 0) {
-                if (ti.name.find("_exps.") != std::string::npos) continue;   // the expert tier: elastic
-                const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
-                if ((l >= lb_ && l < le_) || (has_mtp_ && l == s.n_layer)) weights += uploaded_bytes(ti);
-            } else if (last && (ti.name == head_name() || ti.name == "output_norm.weight")) {
-                weights += uploaded_bytes(ti);
-            }
-        }
-    for (int64_t l = lb_; l < le_; ++l)
-        if (s.recurrent[(size_t) l])
-            weights += (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
-                                   (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
     const uint64_t reserve = opt_.reserve_mib >= 0
                                  ? (uint64_t) opt_.reserve_mib << 20
                                  : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + (1ull << 30);
@@ -3238,7 +3314,7 @@ bool PlainModel::kv_resident_fits_vram() const {
     for (int64_t l = lb_; l < le_; ++l)
         if (blocks_[(size_t) l].attn >= 0 && !attn_swa_[(size_t) blocks_[(size_t) l].attn]) kv += one;
     if (has_mtp_ && !attn_swa_[(size_t) mtp_.attn]) kv += one;
-    return weights + reserve + kv <= free_b;
+    return reserve + kv <= free_b;
 }
 
 bool PlainModel::resolve_kv_resident(std::string& err) {
@@ -4534,7 +4610,17 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
     };
     const bool mhc = b.hc_attn_fn.data != nullptr;
-    const int64_t visit = mhc ? &b - blocks_.data() : -1;
+    const int64_t visit = (&b >= blocks_.data() && &b < blocks_.data() + blocks_.size()) ? &b - blocks_.data() : -1;
+    const BlockLoopLoras* lr =
+        (loop_ad_.active && visit >= 0 && (size_t) visit < loop_ad_.visit_loras.size() &&
+         loop_ad_.visit_loras[(size_t) visit].any())
+            ? &loop_ad_.visit_loras[(size_t) visit]
+            : nullptr;
+    auto add_lora = [&](const LoopLoraPair& p, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in,
+                        int64_t n_out) {
+        if (p.a != nullptr)
+            k::loop_lora_add(x, ldx, p.a, p.b_eff, y, ldy, loop_ad_.rank_buf, T, (int) n_in, (int) n_out, p.rank, cs);
+    };
     auto route = [&](const W& fn, const float* bias) {
         k::f32_gemv_fp32_mmvf_multi(g_hs_, 2 * N, static_cast<const float*>(fn.data), g_mixes_, 8, 2 * N, 8, T, cs);
         k::glm5_hc_pre(g_hs_, g_mixes_, nullptr, bias, 1e-6f, 0, (int) s.mhc_iterations,
@@ -4553,6 +4639,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         float* state = gdn_state_[(size_t) b.gdn];
         float* hist = gdn_conv_[(size_t) b.gdn];
         proj(b.qkv, hn_, qkv_, T, false);
+        if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_, C, N, C);
         proj(b.z, hn_, z_, T, false);
         // Qwen3.8's verify-window kernels (verify_kernels.hpp), at most kVerifyMaxT rows a launch: alpha/beta with their
         // gates in one; the conv, SiLU and q/k norms of every row in one; the recurrence and the output norm in one,
@@ -4585,7 +4672,17 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                    counts_ + n, cs, 0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr, &st_snaps);
         };
         const int n_snaps = rows ? 0 : std::min(T - 1, n_snap_);   // the states after rows 0 .. n_snaps - 1, for spec_step
-        for (int t0 = 0; t0 < T; t0 += k::kVerifyMaxT) ab(t0, std::min(T - t0, k::kVerifyMaxT));
+        if (lr && (lr->gdn_a.a || lr->gdn_b.a)) {
+            float* araw = qfull_;
+            float* braw = qfull_ + (size_t) T * (size_t) HV;
+            proj(wa, hn_, araw, T, false);
+            proj(wb, hn_, braw, T, false);
+            add_lora(lr->gdn_a, hn_, N, araw, HV, N, HV);
+            add_lora(lr->gdn_b, hn_, N, braw, HV, N, HV);
+            k::loop_gdn_ab_gates(araw, braw, b.dt, b.a, gate_, beta_, T, (int) HV, cs);
+        } else {
+            for (int t0 = 0; t0 < T; t0 += k::kVerifyMaxT) ab(t0, std::min(T - t0, k::kVerifyMaxT));
+        }
         if (rows)
             for (int t = 0; t < T;) {   // a slot's rows from its own state (--batch-mtp: two, the state after the first kept)
                 const SlotSession& sl = slot_of(t);
@@ -4612,6 +4709,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             }
         if (q8_out) k::native_mmvq(b.ssm_out.type, b.ssm_out.data, xq_, mix_, (int) ZV, (int) N, T, cs);
         else proj(b.ssm_out, y_, mix_, T, b.ssm_out.hdmd_block > 0);
+        if (lr) add_lora(lr->gdn_out, y_, ZV, mix_, N, ZV, N);
     } else {
         const int64_t a = b.attn;
         // plamo3's fused Q, K and V: one product for one row (its Q, K and V side by side in qfull_, which holds twice
@@ -4625,6 +4723,12 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(b.q, hn_, qfull_, T, false);
             proj(b.k, hn_, kraw_, T, false);
             proj(b.v, hn_, vcur_, T, false);
+        }
+        if (lr) {
+            const int64_t qw = (has_gate_ ? 2 : 1) * NH * HD;
+            add_lora(lr->attn_q, hn_, N, qfull_, qw, N, qw);
+            add_lora(lr->attn_k, hn_, N, kr, NKV * HD, N, NKV * HD);
+            add_lora(lr->attn_v, hn_, N, vc, NKV * HD, N, NKV * HD);
         }
         k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) (T * NH), (int) HD,
                                     (int) s.rope_dims, eps, rs, pos_q, cs);
@@ -4647,13 +4751,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             kv_append_cells((size_t) a, rows ? row_slot_[(size_t) t] : -1, step_ + (size_t) t * k::kStepCount, 1,
                             kcur_ + (size_t) t * NKV * HD, vc + (size_t) t * NKV * HD, cs);
         if (sparse_qsa_ && qsa_short_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
-            // every cell selected: the keys for the later windows, the attention as the dense one's
+            // every cell selected (or dense runtime override): keep indexer keys current, attend densely
             const QsaWeights& w = qsa_weights_[(size_t) a];
             const auto& ib = qsa_index_[(size_t) a];
             proj(w.k, hn_, qsa_raw_, T, false);
             for (int t = 0; t < T; ++t) {
                 k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
-                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm, true);
+                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
+                                             qsa_bf16_table_);
                 if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
                     !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
                     err = "plain model: copying the QSA tail"; return false;
@@ -4666,10 +4771,12 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             const auto& ib = qsa_index_[(size_t) a];
             proj(w.q, hn_, qsa_query_, T, false);
             proj(w.k, hn_, qsa_raw_, T, false);
-            k::native_qsa_rms_norm_rope(qsa_query_, 128, w.q_norm, qsa_query_, T * 4, 128, 64, eps, rs, pos_k, cs, true);
+            k::native_qsa_rms_norm_rope(qsa_query_, 128, w.q_norm, qsa_query_, T * 4, 128, 64, eps, rs, pos_k, cs,
+                                        qsa_bf16_table_);
             for (int t = 0; t < T; ++t) {
                 k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
-                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm, true);
+                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
+                                             qsa_bf16_table_);
                 if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
                     !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
                     err = "plain model: copying the QSA tail"; return false;
@@ -4693,8 +4800,10 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (has_gate_) {
             k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
             proj(b.o, attn32_, mix_, T, true);
+            if (lr) add_lora(lr->attn_o, attn32_, NH * HD, mix_, N, NH * HD, N);
         } else {
             proj(b.o, attn_, mix_, T, true);
+            if (lr) add_lora(lr->attn_o, attn_, NH * HD, mix_, N, NH * HD, N);
         }
     }
     if (mhc) {
@@ -4723,14 +4832,18 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
                 k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
             }
+            if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
             k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
             proj(b.sh_down, sh_gate_, moe_out_, T, true);
+            if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
         } else if (!q8) {
             k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
             proj(b.sh_gate, hn_, sh_gate_, T, true);   // (each quantizes hn_ again: a file may mix the types)
             proj(b.sh_up, hn_, sh_up_, T, true);
+            if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
             k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
             proj(b.sh_down, sh_gate_, moe_out_, T, true);
+            if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
         } else {
             k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
             float* up = sh_up_;
@@ -4743,8 +4856,16 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
                 k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
             }
-            k::native_swiglu_q8_1(sh_gate_, up, xq_, (int) FS, T, cs);
-            k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, T, cs);
+            if (lr) add_lora(lr->mlp_up, hn_, N, up, FS, N, FS);
+            if (lr && lr->mlp_down.a) {
+                k::native_swiglu_f32(sh_gate_, up, sh_gate_, (int) FS, T, cs);
+                k::quantize_q8_1(sh_gate_, xq_, (int) FS, T, k::Q81Rule::Decode, cs);
+                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, T, cs);
+                add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
+            } else {
+                k::native_swiglu_q8_1(sh_gate_, up, xq_, (int) FS, T, cs);
+                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, T, cs);
+            }
         }
         if (mhc) {
             k::glm5_hc_post(moe_out_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
@@ -5080,10 +5201,53 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
     k::copy_i32_from_mapped(step_, m_step_, (int64_t) T * k::kStepCount, cs);
     k::copy_i32_from_mapped(pos_, m_pos_, (int64_t) opt_.max_t * (NH + NKV), cs);
     uint32_t ring = 0;
-    for (int64_t l = lb_; l < le_; ++l)
+    const int core_len = loop_ad_.active ? (loop_ad_.core_end - loop_ad_.core_start) : 0;
+    const size_t row_bytes = (size_t) T * (size_t) N * sizeof(float);
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (loop_ad_.active && loop_ad_.visit_pass[(size_t) l] >= 1) {
+            const int p = loop_ad_.visit_pass[(size_t) l];
+            const int step = loop_ad_.visit_core_step[(size_t) l];
+            if (step == 0) {
+                if (!strata::gpu::copy_async(loop_ad_.m_penult, loop_ad_.m_prev, row_bytes, cs)) {
+                    err = "plain model: copying looped m_penult"; return false;
+                }
+                const auto& we = loop_ad_.workspace_entries[(size_t) (p - 1)];
+                k::loop_workspace_entry(loop_ad_.anchor, loop_ad_.m_prev, we.norm_a, we.norm_s, we.gs_eff, we.gm_eff,
+                                        we.entry_a, we.entry_b, x_, qfull_, loop_ad_.rank_buf, hn_, T, (int) N,
+                                        we.rank, 1e-5f, 1e-6f, cs);
+            }
+            const auto& mx = loop_ad_.cross_pass_mixers[(size_t) (p - 1)][(size_t) step];
+            k::loop_cross_pass_mix(loop_ad_.m_prev, mx.norm_w, mx.mix_a, mx.mix_b, mx.g_eff, mx.dk_eff, x_, hn_,
+                                   loop_ad_.rank_buf, mix_, T, (int) N, mx.rank, 1e-5f, cs);
+        }
         if (!record_block(blocks_[(size_t) l], s.moe_index(l), T, ring, segs != nullptr ? *segs : segs_[(size_t) T], cs,
                           err))
             return false;
+        if (loop_ad_.active) {
+            const int p = loop_ad_.visit_pass[(size_t) l];
+            const int step = loop_ad_.visit_core_step[(size_t) l];
+            if (l == loop_ad_.core_start - 1) {
+                if (!strata::gpu::copy_async(loop_ad_.anchor, x_, row_bytes, cs)) {
+                    err = "plain model: copying looped anchor"; return false;
+                }
+            } else if (p == 0 && step == core_len - 1) {
+                if (!strata::gpu::copy_async(loop_ad_.m0, x_, row_bytes, cs) ||
+                    !strata::gpu::copy_async(loop_ad_.m_prev, x_, row_bytes, cs) ||
+                    !strata::gpu::copy_async(loop_ad_.m_penult, x_, row_bytes, cs)) {
+                    err = "plain model: copying looped m0"; return false;
+                }
+            } else if (p >= 1 && step == core_len - 1) {
+                if (!strata::gpu::copy_async(loop_ad_.m_prev, x_, row_bytes, cs)) {
+                    err = "plain model: copying looped m_prev"; return false;
+                }
+                if (p == loop_ad_.num_passes - 1 && loop_ad_.cd_omega != 0.0f) {
+                    const float* m_ref = loop_ad_.cd_ref_first ? loop_ad_.m0 : loop_ad_.m_penult;
+                    k::loop_cd_hidden(x_, m_ref, loop_ad_.cd_omega, loop_ad_.cd_rms_match, loop_ad_.cd_outlier_thresh,
+                                      1e-6f, T, (int) N, cs);
+                }
+            }
+        }
+    }
     if (!last()) {   // the rows to the next stage
         if (loop) {
             if (!s.mhc_active_before(le_)) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
@@ -5577,8 +5741,9 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     const bool timing = step_form_.form() == -1 && T == 1;
     const bool eager = step_form_.form() == 1 || (timing && step_form_.straight());
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
-    // the last row within the budget: every row's selection is all its cells (qsa_block_topk_with_current)
-    qsa_short_ = sparse_qsa_ && !res && pos + T <= attn_shapes().idx_top_k;
+    // the last row within the budget (or runtime QSA disabled, e.g. multimodal dense policy): keep indexer keys current
+    // while attending densely (sexec_ / ssegs_)
+    qsa_short_ = sparse_qsa_ && !res && (!qsa_runtime_on_ || pos + T <= attn_shapes().idx_top_k);
     auto& ex = qsa_short_ ? sexec_ : exec_;
     auto& sg = qsa_short_ ? ssegs_ : segs_;
     if (!err.empty() || (!res && !record(T, false, err))) { qsa_short_ = false; return false; }
@@ -6690,6 +6855,675 @@ bool PlainModel::settle_swaps(bool wait, std::string& err) {
     for (const PendingSwap& p : pending_) res_[(size_t) (p.layer * spec_.n_expert + p.expert)] = p.slot;
     pending_.clear();
     if (complement_ != nullptr) complement_->commit_exchanges();
+    return true;
+}
+
+bool PlainModel::prepare_loop_adapter(std::string& err) {
+    loop_ad_ = LoopAdapterState{};
+    if (opt_.loop_ckpt.empty()) {
+        if (opt_.loop_passes > 1) {
+            err = "plain model: --loop-passes " + std::to_string(opt_.loop_passes) + " requires --loop-ckpt";
+            return false;
+        }
+        return true;
+    }
+    const int T = opt_.loop_passes > 0 ? opt_.loop_passes : 3;
+    if (T <= 1) {
+        std::fprintf(stderr, "xestrata plain: --loop-passes 1: exact T=1 identity (loop adapter bypassed)\n");
+        return true;
+    }
+    if (spec_.arch != ModelArch::Qwen35) {
+        err = "plain model: --loop-ckpt is only supported on qwen35 models (got " + spec_.arch_name + ")";
+        return false;
+    }
+    if (opt_.cpu || opt_.encoder || opt_.stream_blocks || opt_.batch_slots > 0 || !opt_.split_at.empty() ||
+        opt_.split_auto) {
+        err = "plain model: --loop-ckpt requires single-GPU resident dense inference (no --device cpu, --batch, "
+              "--layer-split or encoder mode)";
+        return false;
+    }
+    if (!std::filesystem::is_regular_file(opt_.loop_ckpt)) {
+        err = "plain model: --loop-ckpt file not found: " + opt_.loop_ckpt;
+        return false;
+    }
+    loop_ad_.num_passes = T;
+    loop_ad_.cd_omega = T >= 3 ? 0.15f : 0.0f;
+    // Read sibling .json metadata if present (matching jasontitus/loopedqwen resolve_loop_config)
+    std::filesystem::path jp(opt_.loop_ckpt);
+    jp.replace_extension(".json");
+    if (std::filesystem::is_regular_file(jp)) {
+        std::ifstream jf(jp);
+        const std::string text((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+        json_get_int(text, "core_start", loop_ad_.core_start);
+        json_get_int(text, "core_end", loop_ad_.core_end);
+        json_get_int(text, "mixer_rank", loop_ad_.mixer_rank);
+        loop_ad_.entry_rank = loop_ad_.mixer_rank;
+        json_get_int(text, "entry_rank", loop_ad_.entry_rank);
+        json_get_int(text, "lora_rank", loop_ad_.lora_rank);
+        json_get_float(text, "lora_alpha", loop_ad_.lora_alpha);
+        json_get_int(text, "coda_lora_layers", loop_ad_.coda_lora_layers);
+        json_get_bool(text, "per_pass_conditioning", loop_ad_.per_pass_conditioning);
+        int t_max = 0;
+        if ((json_get_int(text, "T_max", t_max) || json_get_int(text, "t_max", t_max)) && t_max >= 2)
+            loop_ad_.max_slot = std::max(0, t_max - 2);
+        int clamp_idx = -1;
+        if (json_get_int(text, "clamp_pass_idx", clamp_idx) && clamp_idx >= 0)
+            loop_ad_.max_slot = loop_ad_.max_slot < 0 ? clamp_idx : std::min(loop_ad_.max_slot, clamp_idx);
+        json_get_float(text, "loop_cd_omega", loop_ad_.cd_omega);
+        std::string cd_ref;
+        if (json_get_string(text, "loop_cd_ref", cd_ref)) loop_ad_.cd_ref_first = (cd_ref == "first");
+        json_get_bool(text, "loop_cd_rms_match", loop_ad_.cd_rms_match);
+        json_get_float(text, "loop_cd_outlier_thresh", loop_ad_.cd_outlier_thresh);
+    }
+    const int64_t phys = spec_.n_layer;
+    if (loop_ad_.core_start < 0 || loop_ad_.core_end <= loop_ad_.core_start || loop_ad_.core_end > phys) {
+        err = "plain model: invalid loop core [" + std::to_string(loop_ad_.core_start) + ", " +
+              std::to_string(loop_ad_.core_end) + ") for " + std::to_string(phys) + " physical layers";
+        return false;
+    }
+    const int64_t core_len = loop_ad_.core_end - loop_ad_.core_start;
+    const int64_t n_visits = phys + (int64_t) (T - 1) * core_len;
+    loop_ad_.phys_layers = phys;
+    loop_ad_.visit_phys.reserve((size_t) n_visits);
+    loop_ad_.visit_pass.reserve((size_t) n_visits);
+    loop_ad_.visit_core_step.reserve((size_t) n_visits);
+    for (int64_t i = 0; i < loop_ad_.core_start; ++i) {
+        loop_ad_.visit_phys.push_back(i);
+        loop_ad_.visit_pass.push_back(-1);
+        loop_ad_.visit_core_step.push_back(-1);
+    }
+    for (int p = 0; p < T; ++p) {
+        for (int64_t i = 0; i < core_len; ++i) {
+            loop_ad_.visit_phys.push_back(loop_ad_.core_start + i);
+            loop_ad_.visit_pass.push_back(p);
+            loop_ad_.visit_core_step.push_back((int) i);
+        }
+    }
+    for (int64_t i = loop_ad_.core_end; i < phys; ++i) {
+        loop_ad_.visit_phys.push_back(i);
+        loop_ad_.visit_pass.push_back(-1);
+        loop_ad_.visit_core_step.push_back(-1);
+    }
+    // Expand per-layer spec vectors from physical layers to visits, preserving trailing MTP entries
+    std::vector<bool> v_rec((size_t) (n_visits + spec_.n_nextn), false);
+    std::vector<int64_t> v_kv((size_t) (n_visits + spec_.n_nextn), 0);
+    std::vector<bool> v_swa((size_t) (n_visits + spec_.n_nextn), false);
+    for (int64_t v = 0; v < n_visits; ++v) {
+        const size_t pl = (size_t) loop_ad_.visit_phys[(size_t) v];
+        if (pl < spec_.recurrent.size()) v_rec[(size_t) v] = spec_.recurrent[pl];
+        if (pl < spec_.n_head_kv.size()) v_kv[(size_t) v] = spec_.n_head_kv[pl];
+        if (pl < spec_.swa.size()) v_swa[(size_t) v] = spec_.swa[pl];
+    }
+    for (int64_t k = 0; k < spec_.n_nextn; ++k) {
+        const size_t src = (size_t) (phys + k);
+        const size_t dst = (size_t) (n_visits + k);
+        if (src < spec_.recurrent.size()) v_rec[dst] = spec_.recurrent[src];
+        if (src < spec_.n_head_kv.size()) v_kv[dst] = spec_.n_head_kv[src];
+        if (src < spec_.swa.size()) v_swa[dst] = spec_.swa[src];
+    }
+    spec_.n_layer = n_visits;
+    spec_.recurrent = std::move(v_rec);
+    spec_.n_head_kv = std::move(v_kv);
+    spec_.swa = std::move(v_swa);
+    loop_ad_.max_rank = std::max({loop_ad_.entry_rank, loop_ad_.mixer_rank, loop_ad_.lora_rank, 16});
+    loop_ad_.active = true;
+    return true;
+}
+
+bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::string& err) {
+    const ModelSpec& s = spec_;
+    sparse_qsa_ = false;
+    qsa_runtime_on_ = false;
+    qsa_bf16_table_ = false;
+    qsa_weights_.clear();
+
+    // Parse XESTRATA_QSA_MODE=all|pre_loop|off (default: all)
+    qsa_mode_ = QsaMode::All;
+    if (const char* mv = strata::env_get("QSA_MODE"); mv != nullptr && mv[0] != '\0') {
+        const std::string ms(mv);
+        if (ms == "all") qsa_mode_ = QsaMode::All;
+        else if (ms == "pre_loop") qsa_mode_ = QsaMode::PreLoop;
+        else if (ms == "off") qsa_mode_ = QsaMode::Off;
+        else {
+            err = "plain model: XESTRATA_QSA_MODE takes all, pre_loop or off (got \"" + ms + "\")";
+            return false;
+        }
+    }
+    if (s.arch == ModelArch::SenseNovaLoop) {
+        const char* dense = strata::env_get("SENSENOVA_QSA_DENSE");
+        if (dense && std::strtol(dense, nullptr, 10) != 0) qsa_mode_ = QsaMode::Off;
+    }
+    if (qsa_mode_ == QsaMode::Off) return true;
+
+    const int64_t pre_loop_cut = loop_ad_.active ? loop_ad_.core_start : 24;
+
+    if (s.arch == ModelArch::SenseNovaLoop) {
+        const char* const names[] = {"q_proj.weight", "k_proj.weight", "q_norm.weight", "k_norm.weight",
+                                     "k_block_norm.weight"};
+        bool any_indexer = m.meta().get("sensenova_loop.qsa.head_count") != nullptr;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if (s.recurrent[(size_t) l]) continue;
+            const std::string p = "blk." + std::to_string(l) + ".indexer.";
+            for (const char* name : names) any_indexer = any_indexer || m.find(p + name) != nullptr;
+        }
+        if (!any_indexer) return true;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if (s.recurrent[(size_t) l]) continue;
+            const std::string p = "blk." + std::to_string(l) + ".indexer.";
+            for (const char* name : names)
+                if (!m.find(p + name)) { err = "plain model: missing QSA tensor " + p + name; return false; }
+        }
+        const struct { const char* key; uint64_t value; } fields[] = {
+            {"head_count", 4}, {"key_length", 128}, {"rope_length", 64}, {"block_size", 4}, {"budget", 2048}};
+        for (const auto& field : fields) {
+            const auto* v = m.meta().get(std::string("sensenova_loop.qsa.") + field.key);
+            if (!v || v->type != MetaType::U32 || v->u != field.value) {
+                err = std::string("plain model: invalid QSA metadata ") + field.key; return false;
+            }
+        }
+        const auto* dtype = m.meta().get("sensenova_loop.qsa.rope_table_dtype");
+        if (!dtype || dtype->type != MetaType::STRING || dtype->s != "bf16") {
+            err = "plain model: unsupported QSA rotary table dtype"; return false;
+        }
+        const auto* hash = m.meta().get("sensenova_loop.qsa.indexer_sha256");
+        if (!hash || hash->type != MetaType::STRING || hash->s.size() != 64 ||
+            hash->s.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            err = "plain model: invalid QSA indexer SHA-256"; return false;
+        }
+        if (opt_.batch_slots > 0) { err = "plain model: QSA does not yet support --batch"; return false; }
+        if (nkv_ != 4) { err = "plain model: QSA requires 4 KV heads (got " + std::to_string(nkv_) + ")"; return false; }
+        sparse_qsa_ = true;
+        qsa_bf16_table_ = true;
+        qsa_runtime_on_ = opt_.qsa_default_set ? opt_.qsa_default : true;
+        qsa_weights_.resize((size_t) n_attn);
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (b.recurrent) continue;
+            QsaWeights& w = qsa_weights_[(size_t) b.attn];
+            const std::string p = "blk." + std::to_string(l) + ".indexer.";
+            if (!upload(m, p + "q_proj.weight", w.q, err, true) ||
+                !upload(m, p + "k_proj.weight", w.k, err, true) ||
+                !upload_f32(m, p + "q_norm.weight", 128, w.q_norm, err) ||
+                !upload_f32(m, p + "k_norm.weight", 128, w.k_norm, err) ||
+                !upload_f32(m, p + "k_block_norm.weight", 128, w.block_norm, err))
+                return false;
+            if (w.q.type != kF32 || w.k.type != kF32 || w.q.n_in != s.n_embd || w.k.n_in != s.n_embd ||
+                w.q.n_out != 512 || w.k.n_out != 128) {
+                err = "plain model: invalid QSA indexer at visit " + std::to_string(l);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (s.arch != ModelArch::Qwen35) return true;
+
+    // Qwen35: prefer external sidecar --qsa-indexer (.safetensors), else check embedded GGUF blk.*.indexer.*
+    const bool use_sidecar = !opt_.qsa_indexer.empty();
+    bool has_gguf_idx = false;
+    if (!use_sidecar) {
+        for (int64_t l = lb_; l < le_ && !has_gguf_idx; ++l) {
+            if (blocks_[(size_t) l].recurrent) continue;
+            const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".indexer.q_proj.weight";
+            has_gguf_idx = m.find(p) != nullptr;
+        }
+    }
+    if (!use_sidecar && !has_gguf_idx) return true;
+    if (opt_.batch_slots > 0) { err = "plain model: QSA does not yet support --batch"; return false; }
+    if (nkv_ != 4) { err = "plain model: QSA requires 4 KV heads (got " + std::to_string(nkv_) + ")"; return false; }
+
+    auto upload_vec_f32 = [&](const std::vector<float>& v, const float*& out, const std::string& label) -> bool {
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, v.size() * sizeof(float))) {
+            err = "plain model: no VRAM for " + label;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, v.data(), v.size() * sizeof(float))) {
+            err = "plain model: uploading " + label + " failed";
+            return false;
+        }
+        out = static_cast<const float*>(d);
+        return true;
+    };
+
+    qsa_weights_.resize((size_t) n_attn);
+    std::map<int64_t, QsaWeights> by_phys;
+    int active_visits = 0;
+
+    if (use_sidecar) {
+        try {
+            strata::image::SafeTensors st(opt_.qsa_indexer);
+            for (int64_t l = lb_; l < le_; ++l) {
+                const Block& b = blocks_[(size_t) l];
+                if (b.recurrent) continue;
+                const int64_t pl = phys_layer_of(l);
+                if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) continue;
+                if (auto it = by_phys.find(pl); it != by_phys.end()) {
+                    qsa_weights_[(size_t) b.attn] = it->second;
+                    ++active_visits;
+                    continue;
+                }
+                std::string pfx = "model.language_model.layers." + std::to_string(pl) + ".self_attn._qsa_indexer.";
+                if (st.find(pfx + "q_proj.weight") == nullptr)
+                    pfx = "model.layers." + std::to_string(pl) + ".self_attn._qsa_indexer.";
+                if (st.find(pfx + "q_proj.weight") == nullptr) {
+                    err = "plain model: QSA sidecar missing layer " + std::to_string(pl) + " (" + pfx + "q_proj.weight)";
+                    return false;
+                }
+                std::vector<float> qp = st.f32(pfx + "q_proj.weight");
+                std::vector<float> kp = st.f32(pfx + "k_proj.weight");
+                std::vector<float> qn = st.f32(pfx + "q_norm");
+                std::vector<float> kn = st.f32(pfx + "k_norm");
+                std::vector<float> kbn = st.f32(pfx + "k_block_norm");
+                if ((int64_t) qp.size() != 512 * s.n_embd || (int64_t) kp.size() != 128 * s.n_embd ||
+                    qn.size() != 128 || kn.size() != 128 || kbn.size() != 128) {
+                    err = "plain model: invalid QSA sidecar tensor shape at layer " + std::to_string(pl);
+                    return false;
+                }
+                // higa2515 safetensors stores zero-centered RMSNorm weights (1 + weight at run time)
+                for (float& v : qn) v += 1.0f;
+                for (float& v : kn) v += 1.0f;
+                for (float& v : kbn) v += 1.0f;
+                QsaWeights w;
+                const float *qd = nullptr, *kd = nullptr;
+                if (!upload_vec_f32(qp, qd, pfx + "q_proj.weight") ||
+                    !upload_vec_f32(kp, kd, pfx + "k_proj.weight") ||
+                    !upload_vec_f32(qn, w.q_norm, pfx + "q_norm") ||
+                    !upload_vec_f32(kn, w.k_norm, pfx + "k_norm") ||
+                    !upload_vec_f32(kbn, w.block_norm, pfx + "k_block_norm"))
+                    return false;
+                w.q = {qd, kF32, (int) s.n_embd, 512};
+                w.k = {kd, kF32, (int) s.n_embd, 128};
+                by_phys[pl] = w;
+                qsa_weights_[(size_t) b.attn] = w;
+                ++active_visits;
+            }
+        } catch (const std::exception& e) {
+            err = std::string("plain model: loading --qsa-indexer: ") + e.what();
+            return false;
+        }
+    } else {
+        // Embedded GGUF indexers (higa2515 Qwen3.8-27B-QSA-GGUF)
+        const struct { const char* key; uint64_t value; } opt_fields[] = {
+            {"head_count", 4}, {"key_length", 128}, {"top_k", 2048}};
+        for (const auto& f : opt_fields) {
+            if (const auto* v = m.meta().get(std::string("qwen35.attention.indexer.") + f.key);
+                v && v->type == MetaType::U32 && v->u != f.value) {
+                err = std::string("plain model: unsupported qwen35 QSA metadata ") + f.key;
+                return false;
+            }
+        }
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (b.recurrent) continue;
+            const int64_t pl = phys_layer_of(l);
+            if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) continue;
+            if (auto it = by_phys.find(pl); it != by_phys.end()) {
+                qsa_weights_[(size_t) b.attn] = it->second;
+                ++active_visits;
+                continue;
+            }
+            const std::string p = "blk." + std::to_string(pl) + ".indexer.";
+            if (m.find(p + "q_proj.weight") == nullptr) {
+                err = "plain model: missing embedded QSA tensor " + p + "q_proj.weight";
+                return false;
+            }
+            QsaWeights w;
+            // higa2515 GGUF names pre-pooling k_norm as k_norm.pre_weight and post-pooling block norm as k_norm.weight
+            const bool higa_names = m.find(p + "k_norm.pre_weight") != nullptr;
+            const std::string kn_name = higa_names ? (p + "k_norm.pre_weight") : (p + "k_norm.weight");
+            const std::string kbn_name = higa_names ? (p + "k_norm.weight") : (p + "k_block_norm.weight");
+            if (!upload(m, p + "q_proj.weight", w.q, err, true) ||
+                !upload(m, p + "k_proj.weight", w.k, err, true) ||
+                !upload_f32(m, p + "q_norm.weight", 128, w.q_norm, err) ||
+                !upload_f32(m, kn_name, 128, w.k_norm, err) ||
+                !upload_f32(m, kbn_name, 128, w.block_norm, err))
+                return false;
+            if (w.q.type != kF32 || w.k.type != kF32 || w.q.n_in != s.n_embd || w.k.n_in != s.n_embd ||
+                w.q.n_out != 512 || w.k.n_out != 128) {
+                err = "plain model: invalid embedded QSA indexer at layer " + std::to_string(pl);
+                return false;
+            }
+            by_phys[pl] = w;
+            qsa_weights_[(size_t) b.attn] = w;
+            ++active_visits;
+        }
+    }
+
+    if (active_visits > 0) {
+        sparse_qsa_ = true;
+        qsa_bf16_table_ = false;
+        qsa_runtime_on_ = opt_.qsa_default_set ? opt_.qsa_default : true;
+        std::fprintf(stderr, "xestrata plain: QSA enabled (%s, mode=%s, %d/%lld attention visits, %zu unique layers, "
+                             "FP32 RoPE, default=%s)\n",
+                     use_sidecar ? "sidecar safetensors" : "embedded GGUF",
+                     qsa_mode_ == QsaMode::PreLoop ? "pre_loop" : "all", active_visits, (long long) n_attn,
+                     by_phys.size(), qsa_runtime_on_ ? "on" : "off");
+    }
+    return true;
+}
+
+bool PlainModel::load_loop_adapter(std::string& err) {
+    const ModelSpec& s = spec_;
+    const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_;
+    const int64_t HV = s.ssm_dt_rank, HK = s.ssm_n_group, ZV = s.ssm_d_inner;
+    const int64_t C = 2 * HK * s.ssm_d_state + ZV, FS = s.n_ff;
+    const int64_t qw = (has_gate_ ? 2 : 1) * NH * HD;
+    const int T = loop_ad_.num_passes;
+    const int core_len = loop_ad_.core_end - loop_ad_.core_start;
+
+    auto upload_vec = [&](const std::vector<float>& v, const float*& out, const std::string& label) -> bool {
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, v.size() * sizeof(float))) {
+            err = "plain model: no VRAM for loop adapter tensor " + label;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, v.data(), v.size() * sizeof(float))) {
+            err = "plain model: uploading loop adapter tensor " + label + " failed";
+            return false;
+        }
+        out = static_cast<const float*>(d);
+        return true;
+    };
+
+    try {
+        strata::image::SafeTensors st(opt_.loop_ckpt);
+        // 1. WorkspaceEntry shared tensors + per-pass pre-folded gs_eff / gm_eff
+        const float *we_na = nullptr, *we_ns = nullptr, *we_a = nullptr, *we_b = nullptr;
+        const auto* st_ea = st.find("workspace_entry.entry_a");
+        if (!st_ea || st_ea->shape.size() != 2 || st_ea->shape[1] != 2 * N) {
+            err = "plain model: loop ckpt workspace_entry.entry_a shape mismatch";
+            return false;
+        }
+        const int entry_rank = (int) st_ea->shape[0];
+        loop_ad_.entry_rank = entry_rank;
+        loop_ad_.max_rank = std::max(loop_ad_.max_rank, entry_rank);
+        const std::vector<float> v_na = st.f32("workspace_entry.norm_a.weight");
+        const std::vector<float> v_ns = st.f32("workspace_entry.norm_s.weight");
+        const std::vector<float> v_ea = st.f32("workspace_entry.entry_a");
+        const std::vector<float> v_eb = st.f32("workspace_entry.entry_b");
+        if ((int64_t) v_na.size() != N || (int64_t) v_ns.size() != N ||
+            (int64_t) v_eb.size() != N * entry_rank) {
+            err = "plain model: loop ckpt workspace_entry tensor size mismatch";
+            return false;
+        }
+        if (!upload_vec(v_na, we_na, "workspace_entry.norm_a.weight") ||
+            !upload_vec(v_ns, we_ns, "workspace_entry.norm_s.weight") ||
+            !upload_vec(v_ea, we_a, "workspace_entry.entry_a") ||
+            !upload_vec(v_eb, we_b, "workspace_entry.entry_b"))
+            return false;
+
+        const std::vector<float> gs_base = st.f32("workspace_entry.g_state_base");
+        const std::vector<float> gm_base = st.f32("workspace_entry.g_mix_base");
+        const bool has_we_pass = loop_ad_.per_pass_conditioning && st.find("workspace_entry.g_state_pass") != nullptr;
+        std::vector<float> gs_pass, gs_rem, gm_pass, gm_rem;
+        int we_nslots = 0;
+        if (has_we_pass) {
+            we_nslots = (int) st.find("workspace_entry.g_state_pass")->shape[0];
+            gs_pass = st.f32("workspace_entry.g_state_pass");
+            gs_rem = st.f32("workspace_entry.g_state_rem");
+            gm_pass = st.f32("workspace_entry.g_mix_pass");
+            gm_rem = st.f32("workspace_entry.g_mix_rem");
+        }
+        loop_ad_.workspace_entries.resize((size_t) (T - 1));
+        for (int p = 1; p < T; ++p) {
+            const int p_idx = p - 1, rem_idx = T - 1 - p;
+            std::vector<float> gs = gs_base, gm = gm_base;
+            if (has_we_pass) {
+                const int pi = clamp_loop_slot(p_idx, we_nslots, loop_ad_.max_slot);
+                const int ri = clamp_loop_slot(rem_idx, we_nslots, loop_ad_.max_slot);
+                for (int64_t d = 0; d < N; ++d) {
+                    gs[(size_t) d] += gs_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                      gs_rem[(size_t) ri * (size_t) N + (size_t) d];
+                    gm[(size_t) d] += gm_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                      gm_rem[(size_t) ri * (size_t) N + (size_t) d];
+                }
+            }
+            for (float& v : gs) v = std::tanh(v);
+            LoopWorkspaceEntryW& we = loop_ad_.workspace_entries[(size_t) (p - 1)];
+            we.norm_a = we_na;
+            we.norm_s = we_ns;
+            we.entry_a = we_a;
+            we.entry_b = we_b;
+            we.rank = entry_rank;
+            if (!upload_vec(gs, we.gs_eff, "workspace_entry.gs_eff") ||
+                !upload_vec(gm, we.gm_eff, "workspace_entry.gm_eff"))
+                return false;
+        }
+
+        // 2. CrossPassMixers: shared (norm, mix_a, mix_b) per step + pre-folded (g_eff, dk_eff) per pass
+        loop_ad_.cross_pass_mixers.assign((size_t) (T - 1), std::vector<LoopCrossPassMixerW>((size_t) core_len));
+        for (int i = 0; i < core_len; ++i) {
+            const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
+            const auto* st_ma = st.find(pfx + "mix_a");
+            if (!st_ma || st_ma->shape.size() != 2 || st_ma->shape[1] != N) {
+                err = "plain model: loop ckpt " + pfx + "mix_a shape mismatch";
+                return false;
+            }
+            const int mrank = (int) st_ma->shape[0];
+            loop_ad_.max_rank = std::max(loop_ad_.max_rank, mrank);
+            const float *mw_n = nullptr, *mw_a = nullptr, *mw_b = nullptr;
+            if (!upload_vec(st.f32(pfx + "norm.weight"), mw_n, pfx + "norm.weight") ||
+                !upload_vec(st.f32(pfx + "mix_a"), mw_a, pfx + "mix_a") ||
+                !upload_vec(st.f32(pfx + "mix_b"), mw_b, pfx + "mix_b"))
+                return false;
+            const std::vector<float> g_base = st.f32(pfx + "gamma");
+            const std::vector<float> dk_base = st.f32(pfx + "delta_kappa");
+            const bool has_mp = loop_ad_.per_pass_conditioning && st.find(pfx + "gamma_pass") != nullptr;
+            std::vector<float> g_pass, g_rem, dk_pass, dk_rem;
+            int ns = 0;
+            if (has_mp) {
+                ns = (int) st.find(pfx + "gamma_pass")->shape[0];
+                g_pass = st.f32(pfx + "gamma_pass");
+                g_rem = st.f32(pfx + "gamma_rem");
+                dk_pass = st.f32(pfx + "dkappa_pass");
+                dk_rem = st.f32(pfx + "dkappa_rem");
+            }
+            for (int p = 1; p < T; ++p) {
+                const int p_idx = p - 1, rem_idx = T - 1 - p;
+                std::vector<float> g = g_base, dk = dk_base;
+                if (has_mp) {
+                    const int pi = clamp_loop_slot(p_idx, ns, loop_ad_.max_slot);
+                    const int ri = clamp_loop_slot(rem_idx, ns, loop_ad_.max_slot);
+                    for (int64_t d = 0; d < N; ++d) {
+                        g[(size_t) d] += g_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                         g_rem[(size_t) ri * (size_t) N + (size_t) d];
+                        dk[(size_t) d] += dk_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                          dk_rem[(size_t) ri * (size_t) N + (size_t) d];
+                    }
+                }
+                LoopCrossPassMixerW& mx = loop_ad_.cross_pass_mixers[(size_t) (p - 1)][(size_t) i];
+                mx.norm_w = mw_n;
+                mx.mix_a = mw_a;
+                mx.mix_b = mw_b;
+                mx.rank = mrank;
+                if (!upload_vec(g, mx.g_eff, pfx + "g_eff") || !upload_vec(dk, mx.dk_eff, pfx + "dk_eff"))
+                    return false;
+            }
+        }
+
+        // 3. Pre-folded LoRAs for extra core passes (p >= 1) and coda layers (core_end .. core_end + coda_lora_layers - 1)
+        std::map<std::string, std::pair<const float*, int>> cached_a;
+        int total_loras = 0;
+        auto load_lora = [&](const std::string& pfx, int p_idx, int rem_idx, bool per_pass, int64_t expect_in,
+                             int64_t expect_out, LoopLoraPair& out) -> bool {
+            const std::string ka = pfx + ".lora_a", kb = pfx + ".lora_b";
+            const auto* ta = st.find(ka);
+            const auto* tb = st.find(kb);
+            if (!ta || !tb) return true;
+            if (ta->shape.size() != 2 || tb->shape.size() != 2 || ta->shape[1] != expect_in ||
+                tb->shape[0] != expect_out || ta->shape[0] != tb->shape[1]) {
+                err = "plain model: loop LoRA shape mismatch for " + pfx;
+                return false;
+            }
+            const int r = (int) ta->shape[0];
+            loop_ad_.max_rank = std::max(loop_ad_.max_rank, r);
+            const float* dev_a = nullptr;
+            if (auto it = cached_a.find(ka); it != cached_a.end()) {
+                dev_a = it->second.first;
+            } else {
+                if (!upload_vec(st.f32(ka), dev_a, ka)) return false;
+                cached_a[ka] = {dev_a, r};
+            }
+            const float scale = (r > 0 && loop_ad_.lora_alpha > 0.0f) ? (loop_ad_.lora_alpha / (float) r) : 1.0f;
+            std::vector<float> gate((size_t) r, 1.0f);
+            if (per_pass && p_idx >= 0 && rem_idx >= 0) {
+                const std::string kp = pfx + ".pass_delta", kr = pfx + ".rem_delta";
+                const auto* tp = st.find(kp);
+                const auto* tr = st.find(kr);
+                if (tp && tr && tp->shape.size() == 2 && tr->shape.size() == 2 && tp->shape[1] == r &&
+                    tr->shape[1] == r) {
+                    const int ns = (int) tp->shape[0];
+                    const int pi = clamp_loop_slot(p_idx, ns, loop_ad_.max_slot);
+                    const int ri = clamp_loop_slot(rem_idx, ns, loop_ad_.max_slot);
+                    const std::vector<float> vp = st.f32(kp), vr = st.f32(kr);
+                    for (int k = 0; k < r; ++k)
+                        gate[(size_t) k] += vp[(size_t) pi * (size_t) r + (size_t) k] +
+                                            vr[(size_t) ri * (size_t) r + (size_t) k];
+                }
+            }
+            std::vector<float> b_eff = st.f32(kb);   // [expect_out, r]
+            for (int64_t o = 0; o < expect_out; ++o)
+                for (int k = 0; k < r; ++k)
+                    b_eff[(size_t) o * (size_t) r + (size_t) k] *= gate[(size_t) k] * scale;
+            const float* dev_b = nullptr;
+            if (!upload_vec(b_eff, dev_b, kb)) return false;
+            out = {dev_a, dev_b, r};
+            ++total_loras;
+            return true;
+        };
+
+        loop_ad_.visit_loras.resize((size_t) s.n_layer);
+        for (int64_t l = lb_; l < le_; ++l) {
+            const int p = loop_ad_.visit_pass[(size_t) l];
+            const int step = loop_ad_.visit_core_step[(size_t) l];
+            const int64_t pl = loop_ad_.visit_phys[(size_t) l];
+            std::string pfx;
+            int p_idx = -1, rem_idx = -1;
+            bool per_pass = false;
+            if (p >= 1 && step >= 0) {
+                pfx = "core_steps." + std::to_string(step) + ".layer";
+                p_idx = p - 1;
+                rem_idx = T - 1 - p;
+                per_pass = loop_ad_.per_pass_conditioning;
+            } else if (p < 0 && pl >= loop_ad_.core_end && pl < loop_ad_.core_end + loop_ad_.coda_lora_layers) {
+                pfx = "coda." + std::to_string(pl - loop_ad_.core_end);
+            } else {
+                continue;
+            }
+            BlockLoopLoras& bl = loop_ad_.visit_loras[(size_t) l];
+            if (blocks_[(size_t) l].recurrent) {
+                if (!load_lora(pfx + ".linear_attn.in_proj_qkv", p_idx, rem_idx, per_pass, N, C, bl.gdn_qkv) ||
+                    !load_lora(pfx + ".linear_attn.in_proj_a", p_idx, rem_idx, per_pass, N, HV, bl.gdn_a) ||
+                    !load_lora(pfx + ".linear_attn.in_proj_b", p_idx, rem_idx, per_pass, N, HV, bl.gdn_b) ||
+                    !load_lora(pfx + ".linear_attn.out_proj", p_idx, rem_idx, per_pass, ZV, N, bl.gdn_out))
+                    return false;
+            } else {
+                if (!load_lora(pfx + ".self_attn.q_proj", p_idx, rem_idx, per_pass, N, qw, bl.attn_q) ||
+                    !load_lora(pfx + ".self_attn.k_proj", p_idx, rem_idx, per_pass, N, NKV * HD, bl.attn_k) ||
+                    !load_lora(pfx + ".self_attn.v_proj", p_idx, rem_idx, per_pass, N, NKV * HD, bl.attn_v) ||
+                    !load_lora(pfx + ".self_attn.o_proj", p_idx, rem_idx, per_pass, NH * HD, N, bl.attn_o))
+                    return false;
+            }
+            if (!load_lora(pfx + ".mlp.up_proj", p_idx, rem_idx, per_pass, N, FS, bl.mlp_up) ||
+                !load_lora(pfx + ".mlp.down_proj", p_idx, rem_idx, per_pass, FS, N, bl.mlp_down))
+                return false;
+        }
+        std::fprintf(stderr, "xestrata plain: loaded Looped Qwen3.8 adapter %s (T=%d, core=[%d,%d), visits=%lld, "
+                             "%d pre-folded LoRAs, max_slot=%d, cd_omega=%.3f, cd_ref=%s, cd_rms=%d)\n",
+                     opt_.loop_ckpt.c_str(), T, loop_ad_.core_start, loop_ad_.core_end, (long long) s.n_layer,
+                     total_loras, loop_ad_.max_slot, (double) loop_ad_.cd_omega,
+                     loop_ad_.cd_ref_first ? "first" : "prev", loop_ad_.cd_rms_match ? 1 : 0);
+    } catch (const std::exception& e) {
+        err = std::string("plain model: loading --loop-ckpt: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::load_mtp_safetensors(std::string& err) {
+    const ModelSpec& s = spec_;
+    const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_, FS = s.n_ff;
+    const int64_t qw = (has_gate_ ? 2 : 1) * NH * HD;
+    try {
+        strata::image::SafeTensors st(opt_.mtp_safetensors);
+        auto upload_bf16 = [&](const std::string& name, int64_t expect_in, int64_t expect_out, W& w) -> bool {
+            const auto* t = st.find(name);
+            if (!t || t->dtype != "BF16" || t->shape.size() != 2 || t->shape[0] != expect_out ||
+                t->shape[1] != expect_in) {
+                err = "plain model: --mtp-safetensors " + name + " missing, not BF16, or shape mismatch";
+                return false;
+            }
+            const std::vector<uint8_t> raw = st.raw_bytes(name);
+            void* d = nullptr;
+            if (!strata::gpu::alloc_device(&d, raw.size())) {
+                err = "plain model: no VRAM for MTP tensor " + name;
+                return false;
+            }
+            allocs_.push_back(d);
+            if (!strata::gpu::copy(d, raw.data(), raw.size())) {
+                err = "plain model: uploading MTP tensor " + name + " failed";
+                return false;
+            }
+            w = {d, kBF16, (int) expect_in, (int) expect_out};
+            weight_at_.push_back(d);
+            weight_bytes_.push_back(raw.size());
+            return true;
+        };
+        int folded_norms = 0;
+        auto upload_norm = [&](const std::string& name, int64_t expect_n, const float*& out) -> bool {
+            std::vector<float> v = st.f32(name);
+            if ((int64_t) v.size() != expect_n) {
+                err = "plain model: --mtp-safetensors " + name + " size mismatch";
+                return false;
+            }
+            // Per-tensor zero-centered RMSNorm detection (sliderforthewin/Looped-Qwen3.8-27B model-mtp.safetensors
+            // stores q_norm, k_norm, and mtp.norm zero-centered while layernorms/pre_fc_norms are 1-centered).
+            const float min_v = *std::min_element(v.begin(), v.end());
+            if (min_v < 0.0f) {
+                for (float& x : v) x += 1.0f;
+                ++folded_norms;
+            }
+            void* d = nullptr;
+            if (!strata::gpu::alloc_device(&d, v.size() * sizeof(float))) {
+                err = "plain model: no VRAM for MTP norm " + name;
+                return false;
+            }
+            allocs_.push_back(d);
+            if (!strata::gpu::copy(d, v.data(), v.size() * sizeof(float))) {
+                err = "plain model: uploading MTP norm " + name + " failed";
+                return false;
+            }
+            out = static_cast<const float*>(d);
+            return true;
+        };
+
+        mtp_.recurrent = false;
+        mtp_.swa = false;
+        if (!upload_bf16("mtp.fc.weight", 2 * N, N, mtp_eh_) ||
+            !upload_norm("mtp.pre_fc_norm_embedding.weight", N, mtp_enorm_) ||
+            !upload_norm("mtp.pre_fc_norm_hidden.weight", N, mtp_hnorm_) ||
+            !upload_norm("mtp.norm.weight", N, mtp_head_norm_) ||
+            !upload_norm("mtp.layers.0.input_layernorm.weight", N, mtp_.attn_norm) ||
+            !upload_norm("mtp.layers.0.post_attention_layernorm.weight", N, mtp_.post_norm) ||
+            !upload_bf16("mtp.layers.0.self_attn.q_proj.weight", N, qw, mtp_.q) ||
+            !upload_bf16("mtp.layers.0.self_attn.k_proj.weight", N, NKV * HD, mtp_.k) ||
+            !upload_bf16("mtp.layers.0.self_attn.v_proj.weight", N, NKV * HD, mtp_.v) ||
+            !upload_bf16("mtp.layers.0.self_attn.o_proj.weight", NH * HD, N, mtp_.o) ||
+            !upload_norm("mtp.layers.0.self_attn.q_norm.weight", HD, mtp_.q_norm) ||
+            !upload_norm("mtp.layers.0.self_attn.k_norm.weight", HD, mtp_.k_norm) ||
+            !upload_bf16("mtp.layers.0.mlp.gate_proj.weight", N, FS, mtp_.sh_gate) ||
+            !upload_bf16("mtp.layers.0.mlp.up_proj.weight", N, FS, mtp_.sh_up) ||
+            !upload_bf16("mtp.layers.0.mlp.down_proj.weight", FS, N, mtp_.sh_down))
+            return false;
+        std::fprintf(stderr, "xestrata plain: loaded external BF16 MTP %s (%d/7 norms +1-folded)\n",
+                     opt_.mtp_safetensors.c_str(), folded_norms);
+    } catch (const std::exception& e) {
+        err = std::string("plain model: loading --mtp-safetensors: ") + e.what();
+        return false;
+    }
     return true;
 }
 

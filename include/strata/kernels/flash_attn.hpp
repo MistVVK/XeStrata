@@ -72,7 +72,7 @@ int flash_attn_nsg_most(const void* sycl_device, int64_t head_dim);
 /// Launches the attention of `a` on `stream` (the runtime's queue) with `nsg` sub-groups a work-group (0: the most),
 /// not waiting for it.  False, nothing launched, where no form takes the shape (head_dim 128 or 256; a paged layout's
 /// page_size a multiple of 64 on Intel's and NVIDIA's matrix engines; without matrix engines FP16 K and V and 1, 2,
-/// 4, 8 and 10 or 12 query heads a KV head).
+/// 4, 6, 8 and 10 or 12 query heads a KV head).
 bool flash_attn(const FlashAttnArgs& a, void* stream, int nsg = 0);
 
 /// Choose the sub-group count by device and shape on substantial matrix-engine work.

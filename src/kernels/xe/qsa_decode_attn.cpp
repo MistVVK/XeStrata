@@ -5,7 +5,8 @@
 // decode attention over the selected cells for fp16, INT8 and Q4_0 KV, then a merge of the chunk partials.
 //
 // The head size HD and the query heads per KV head G are template parameters: (256, 12) is Qwen3.8's QSA, (256, 8)
-// Ornith-1.5's, (128, 10) llm-jp-4.1's and (128, 6), (128, 16) and (128, 8) PLaMo 3 Translate's (2B, 0.8B and 8B)
+// Ornith-1.5's, (256, 6) Qwen3.8-27B's QSA and full attention, (256, 4) Qwen3.5-9B's, (128, 10) llm-jp-4.1's and
+// (128, 6), (128, 16) and (128, 8) PLaMo 3 Translate's (2B, 0.8B and 8B)
 // full attention, which read EVERY cell (`qsa_dense_attn_*`: no selection, cell c of the cache for slot c), or with a
 // window the last `window` cells only (cell lo + c for slot c, lo = max(0, n_kv - window): PLaMo 3's sliding-window
 // layers).  A work-group has HD work-items, one per dimension in the value loop; a lane holds HD/32 dimensions in the
@@ -30,9 +31,9 @@ bool with_split(int heads_per_group, auto&& f) {
     case 12: if constexpr (HD == 256) { f.template operator()<12>(); return true; } return false;
     case 10: if constexpr (HD == 128) { f.template operator()<10>(); return true; } return false;
     case 8: f.template operator()<8>(); return true;
-    case 6: if constexpr (HD == 128) { f.template operator()<6>(); return true; } return false;
+    case 6: f.template operator()<6>(); return true;
     case 4: f.template operator()<4>(); return true;
-    case 3: if constexpr (HD == 128) { f.template operator()<3>(); return true; } return false;
+    case 3: f.template operator()<3>(); return true;
     case 2: f.template operator()<2>(); return true;
     case 1: f.template operator()<1>(); return true;
     default: return false;
@@ -60,7 +61,8 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
 bool shape_ok(const QsaShapes& s) {
     if (s.n_head_kv <= 0 || s.n_head % s.n_head_kv) return false;
     const int64_t g = s.n_head / s.n_head_kv;
-    return (s.head_dim == 256 && (g == 12 || g == 8 || g == 4)) || (s.head_dim == 128 && (g == 10 || g == 6 || g == 16 || g == 8));
+    return (s.head_dim == 256 && (g == 12 || g == 8 || g == 6 || g == 4)) ||
+           (s.head_dim == 128 && (g == 10 || g == 6 || g == 16 || g == 8));
 }
 
 // `f` on the shape's (head_dim, query heads per KV head)
@@ -68,6 +70,7 @@ bool with_shape(const QsaShapes& s, auto&& f) {
     const int64_t g = s.n_head / s.n_head_kv;
     if (s.head_dim == 256 && g == 12) f.template operator()<256, 12>();
     else if (s.head_dim == 256 && g == 8) f.template operator()<256, 8>();
+    else if (s.head_dim == 256 && g == 6) f.template operator()<256, 6>();
     else if (s.head_dim == 256 && g == 4) f.template operator()<256, 4>();
     else if (g == 6) f.template operator()<128, 6>();
     else if (g == 16) f.template operator()<128, 16>();
@@ -155,7 +158,7 @@ int split_for(int g, int64_t n_kv, int hd) {
     for (int split = 2; split <= g && n_kv * pick < 8; ++split) {
         const int gs = g / split;
         const bool inst = gs == 8 || gs == 4 || (hd == 128 && (gs == 16 || gs == 10 || gs == 6 || gs == 3)) ||
-                          (hd == 256 && gs == 12);
+                          (hd == 256 && (gs == 12 || gs == 6 || gs == 3));
         if (g % split == 0 && gs >= 3 && inst) pick = split;
     }
     return pick;

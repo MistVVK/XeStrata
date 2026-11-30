@@ -274,12 +274,19 @@ struct PlainOptions {
     bool split_auto = false;
     /// The engine's GPUs the later stages take (--split-device), in order; empty: the other cards
     std::vector<int> split_devices;
-    /// Inkling2Loop / external QSA indexer (QSAW v1): path, default on/off, budget/local/sink token counts
+    /// External QSA indexer (QSAW v1 for Inkling2Loop, or qsa-indexers.safetensors for Qwen35): path, default on/off,
+    /// budget/local/sink token counts
     std::string qsa_indexer;
     bool qsa_default = false;
+    bool qsa_default_set = false;   ///< true when --qsa on|off was given explicitly on the command line
     int qsa_budget = 2048;
     int qsa_local = 256;
     int qsa_sink = 16;
+    /// Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it), loop pass count (0: auto,
+    /// 3 when loop_ckpt is set else 1), and optional calibrated BF16 1-layer MTP safetensors (--mtp-safetensors)
+    std::string loop_ckpt;
+    int loop_passes = 0;
+    std::string mtp_safetensors;
     /// Explicit VRAM/RAM expert budget overrides in GiB (< 0: automatic from free VRAM / RAM)
     double vram_experts_gb = -1.0;
     double ram_experts_gb = -1.0;
@@ -812,7 +819,11 @@ private:
         W q, k;
         const float *q_norm = nullptr, *k_norm = nullptr, *block_norm = nullptr;
     };
+    enum class QsaMode { All, PreLoop, Off };
+    QsaMode qsa_mode_ = QsaMode::All;
     bool sparse_qsa_ = false;
+    bool qsa_runtime_on_ = true;
+    bool qsa_bf16_table_ = false;
     /// This window's rows all within the indexer's budget, where the selection is every cell: the QSA layers append
     /// their indexer keys and attend densely, without the query, the scores and the top-k (stage_forward; sexec_)
     bool qsa_short_ = false;
@@ -821,6 +832,62 @@ private:
     std::vector<std::vector<float*>> qsa_tail_snap_;
     float *qsa_raw_ = nullptr, *qsa_query_ = nullptr, *qsa_scores_ = nullptr;
     int32_t* qsa_ids_ = nullptr;
+
+    // Looped-Qwen3.8-27B adapter state (non-exclusive with QSA: per-visit KV, GDN and QSA indexers share base weights)
+    struct LoopLoraPair {
+        const float* a = nullptr;      // [rank, n_in]
+        const float* b_eff = nullptr;  // [n_out, rank], pre-folded with scale * (1 + pass_delta + rem_delta)
+        int rank = 0;
+    };
+    struct BlockLoopLoras {
+        LoopLoraPair gdn_qkv, gdn_a, gdn_b, gdn_out;
+        LoopLoraPair attn_q, attn_k, attn_v, attn_o;
+        LoopLoraPair mlp_up, mlp_down;
+        bool any() const {
+            return gdn_qkv.a || gdn_a.a || gdn_b.a || gdn_out.a || attn_q.a || attn_k.a || attn_v.a || attn_o.a ||
+                   mlp_up.a || mlp_down.a;
+        }
+    };
+    struct LoopWorkspaceEntryW {
+        const float *norm_a = nullptr, *norm_s = nullptr;
+        const float *entry_a = nullptr, *entry_b = nullptr;
+        const float *gs_eff = nullptr, *gm_eff = nullptr;
+        int rank = 0;
+    };
+    struct LoopCrossPassMixerW {
+        const float *norm_w = nullptr, *mix_a = nullptr, *mix_b = nullptr;
+        const float *g_eff = nullptr, *dk_eff = nullptr;
+        int rank = 0;
+    };
+    struct LoopAdapterState {
+        bool active = false;
+        int64_t phys_layers = 0;
+        int core_start = 24, core_end = 40;
+        int num_passes = 1;
+        int entry_rank = 128, mixer_rank = 128;
+        int lora_rank = 16, coda_lora_layers = 12;
+        float lora_alpha = 32.0f;
+        bool per_pass_conditioning = true;
+        int max_slot = -1;
+        float cd_omega = 0.0f;
+        bool cd_ref_first = false;
+        bool cd_rms_match = true;
+        float cd_outlier_thresh = 0.0f;
+        std::vector<int64_t> visit_phys;
+        std::vector<int> visit_pass;
+        std::vector<int> visit_core_step;
+        std::vector<LoopWorkspaceEntryW> workspace_entries;
+        std::vector<std::vector<LoopCrossPassMixerW>> cross_pass_mixers;
+        std::vector<BlockLoopLoras> visit_loras;
+        float *anchor = nullptr, *m0 = nullptr, *m_prev = nullptr, *m_penult = nullptr, *rank_buf = nullptr;
+        int max_rank = 128;
+    };
+    LoopAdapterState loop_ad_;
+    int64_t phys_layer_of(int64_t l) const;
+    bool prepare_loop_adapter(std::string& err);
+    bool load_loop_adapter(std::string& err);
+    bool load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::string& err);
+    bool load_mtp_safetensors(std::string& err);
 
     /// stream_blocks: each block's matrices in the mapped file (W::data set as the block is bound), and their source
     struct Streamed {
@@ -993,6 +1060,9 @@ private:
         int32_t *steps = nullptr, *pos_q = nullptr, *pos_k = nullptr;
         float *qsa_raw = nullptr, *qsa_query = nullptr, *qsa_scores = nullptr;
         int32_t* qsa_ids = nullptr;
+        int64_t qsa_rows = 64;
+        float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_m_prev = nullptr, *loop_m_penult = nullptr,
+              *loop_rank = nullptr;
         float *rlog = nullptr, *w = nullptr, *shared = nullptr, *sh_g = nullptr, *sh_gate = nullptr, *sh_up = nullptr;
         int32_t* ids = nullptr;
         uint16_t* xs16 = nullptr;          ///< the routed rows grouped by expert, FP16 [T * k, n_embd]

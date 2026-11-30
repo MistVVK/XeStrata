@@ -160,6 +160,14 @@ HF_REVISIONS = {
     "sensenova/SenseNova-Loop-9B-GGUF": "11c121055062d33647348cf236a8c543138b282e",                 # 2026-11-20
     # GigaChat 4 37B-A4B (SaluteDevices / ai-sage)
     "ai-sage/GigaChat4-37B-A4B-GGUF": "67a25353c47fd2900865916af388a0cc6ff94699",                   # 2026-11-29
+    # Qwen3.8-27B (27B dense): base GGUFs (Unsloth, HauhauCS uncensored, huihui-ai abliterated) + QSA & Looped sidecars
+    "unsloth/Qwen3.8-27B-GGUF": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",                         # 2026-11-29
+    "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF":
+        "993a5971fda8f30dd1b7eb2654792ba4415c7460",                                                  # 2026-11-29
+    "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF": "c4b90228246aef7ecc6cb2be9d80575a911a0f3a",     # 2026-11-29
+    "ConceptCountry/qwen-concept-27b": "4c96373036dd26a8023ffe4149ad941d85f4a36d",                  # 2026-11-30
+    "higa2515/Qwen3.8-27B-QSA-indexer-mix64k": "78860bf8be8dc80fce28ab07ef57af1431271de2",           # 2026-11-29
+    "sliderforthewin/Looped-Qwen3.8-27B": "8ffad8cf77378e3dba3577eb33bcb58b50228339",                # 2026-11-29
 }
 
 # The models' terms, the one place About > Model terms reads them from (serve/model_terms.py): for each repository
@@ -450,6 +458,22 @@ MODEL_TERMS: dict[str, dict] = {
 for _sync_repo in ("hiru2005/Sync-XS", "hiru2005/Sync-S", "sync-strata/Sync-M", "hiru2005/Sync-shared"):
     MODEL_TERMS[_sync_repo] = {"license": "Qwen Community License 1.0", "card": None,
                                "texts": MODEL_TERMS["ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"]["texts"]}
+# Qwen3.8-27B base GGUFs, QSA indexers and Looped adapter + MTP are all under Apache-2.0.
+for _q27_repo in ("unsloth/Qwen3.8-27B-GGUF",
+                  "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF",
+                  "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+                  "ConceptCountry/qwen-concept-27b",
+                  "higa2515/Qwen3.8-27B-QSA-indexer-mix64k",
+                  "sliderforthewin/Looped-Qwen3.8-27B"):
+    MODEL_TERMS[_q27_repo] = {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:Qwen/Qwen3.8-27B",
+             "37561816e66b5b9153b1b64c10968c18c1e6f4a0", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+        ],
+    }
 
 
 HF_DEFAULT = download_core.HF_DEFAULT
@@ -2082,6 +2106,152 @@ PLAIN_FAMILIES["gigachat4"] = {
                  "size": sum(x["size"] for x in _GIGACHAT4_BF16),
                  "about": "the unquantized weights"},
     }}
+# Qwen3.8-27B (qwen35): dense 27B, 64 layers (48 GDN + 16 full attention, 24 Q / 4 KV heads of 256: 16 x 2 x 4 x 256 x
+# 2 = 65536 B/tok FP16 KV; with Looped T=3 core 24..39 looped twice, 24 full-attn visits = 98304 B/tok FP16 KV).
+# All 4 branches (original, qsa, loop, loop-qsa) share one base GGUF folder per quantizer (files_tag) and Unsloth's
+# mmproj-BF16.gguf; QSA attaches higa2515's external qsa-indexers.safetensors (~210 MB) and Looped attaches
+# sliderforthewin's v3.1/ckpt_200 adapter (~251 MB) + calibrated model-mtp.safetensors (~849 MB).
+_QWEN38_27B = "unsloth/Qwen3.8-27B-GGUF"
+_QWEN38_27B_HAU = "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF"
+_QWEN38_27B_HUI = "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF"
+_QWEN38_27B_CONCEPT = "ConceptCountry/qwen-concept-27b"
+_QWEN38_27B_QSA = "higa2515/Qwen3.8-27B-QSA-indexer-mix64k"
+_QWEN38_27B_LOOP = "sliderforthewin/Looped-Qwen3.8-27B"
+_QWEN38_27B_MMPROJ = {"repo": _QWEN38_27B, "path": "mmproj-BF16.gguf", "size": 931146432,
+                      "sha256": "83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53"}
+QWEN38_27B_QSA_FILE = "qsa-indexers.safetensors"
+QWEN38_27B_LOOP_CKPT = "ckpt_200.safetensors"
+QWEN38_27B_LOOP_MTP = "model-mtp.safetensors"
+QWEN38_27B_QSA_SIDE = [
+    (_QWEN38_27B_QSA, QWEN38_27B_QSA_FILE, QWEN38_27B_QSA_FILE, 209750584,
+     "985345467f60a2c0ae6cf9d8c875ce36d6a6da4aef4aa7428e04e457e4aad6d4"),
+]
+QWEN38_27B_LOOP_SIDE = [
+    (_QWEN38_27B_LOOP, "v3.1/ckpt_200.safetensors", QWEN38_27B_LOOP_CKPT, 251489886,
+     "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6"),
+    (_QWEN38_27B_LOOP, "v3.1/ckpt_200.json", "ckpt_200.json", 528,
+     "01e3d0977358d94aa873de978c932cde40e03293b8e870198fc62dff06801fb"),
+    (_QWEN38_27B_LOOP, QWEN38_27B_LOOP_MTP, QWEN38_27B_LOOP_MTP, 849400409,
+     "e058c2481ca8b8fcad2b08b96022d6b6b50254acfcfd47efdb9ea2001fa5b77a"),
+]
+_QWEN38_27B_UNSLOTH_FILES = (
+    ("UD-IQ4_XS", "Qwen3.8-27B-UD-IQ4_XS.gguf", 14352911264,
+     "4b194b34ecec99fdfb74caef84445ccd01c987de87d96ae8ca50dc434b4b0a38", "4-bit (Unsloth Dynamic), smaller", False),
+    ("UD-Q4_K_M", "Qwen3.8-27B-UD-Q4_K_M.gguf", 16564259744,
+     "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529", "4-bit (Unsloth Dynamic)", True),
+    ("UD-Q4_K_XL", "Qwen3.8-27B-UD-Q4_K_XL.gguf", 17659407264,
+     "2a5f3565f39cf885103da591182c1266da64745737b42b452fd3e675369f1211", "4-bit (Unsloth Dynamic XL)", False),
+    ("UD-Q5_K_XL", "Qwen3.8-27B-UD-Q5_K_XL.gguf", 20976962464,
+     "a9c4a1d9f7298dfb00c95dd83241530bc07b141ee01ec6962cd31b39d746837c", "5-bit (Unsloth Dynamic XL)", False),
+    ("UD-Q6_K_XL", "Qwen3.8-27B-UD-Q6_K_XL.gguf", 25299061664,
+     "701d8fa9ed214ab21bfc130cd2a7df19ca89bbef7713e2dfb19f3c63696aa917", "6-bit (Unsloth Dynamic XL)", False),
+    ("Q8_0", "Qwen3.8-27B-Q8_0.gguf", 29047086048,
+     "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348", "8-bit, the closest to the full model", False),
+)
+_QWEN38_27B_HAU_FILES = (
+    ("IQ4_XS", "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-IQ4_XS.gguf", 15705860224,
+     "034b4c6b7c5cd9f4a2f99570d5097698f9d1e265a0fb000207223cbf9f9bd0b0", "4-bit (IQ4_XS)", False),
+    ("Q4_K_P", "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf", 17923393664,
+     "ba36dc3c2b2ff5e0aa5d71092a8894546996a6a119ae391803dda07cdc08516d", "4-bit (HauhauCS Q4_K_P)", False),
+    ("Q5_K_P", "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q5_K_P.gguf", 20218177664,
+     "a21e22af885bd2f7c430a72b550a78f5445966e6a72d3143b0950baa0bd6d411", "5-bit (HauhauCS Q5_K_P)", False),
+    ("Q6_K_P", "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q6_K_P.gguf", 25924151424,
+     "70c8139f4dcd05d3818bc9843cde7301faa44f66321e5966965929baa9c24a6a", "6-bit (HauhauCS Q6_K_P)", False),
+    ("Q8_K_P", "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q8_K_P.gguf", 31457990784,
+     "4e7735df4d1e2ec721f2551f531b815702a2f89123238c564797eda4b0304bc2", "8-bit (HauhauCS Q8_K_P)", False),
+)
+_QWEN38_27B_HUI_FILES = (
+    ("UD-IQ4_XS", "Huihui-Qwen3.8-27B-abliterated-UD-IQ4_XS.gguf", 14403496864,
+     "d83adbbbaace8acdfcfe28004f779326176b9df00b4ec99dc6c24d749723d3b9", "4-bit (UD-IQ4_XS)", False),
+    ("Q4_K", "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf", 16810714400,
+     "6c2c13cef89238c3604d756b07b3ef5fafebbd61095feb8553ff449c95e4c1c6", "4-bit", False),
+    ("UD-Q4_K_XL", "Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf", 17378626464,
+     "ebbc66b45cf36bf47dc052d560337ff047a8b4eef851c8919d83d623703b6aa4", "4-bit (UD-Q4_K_XL)", False),
+    ("Q5_K", "Huihui-Qwen3.8-27B-abliterated-Q5_K.gguf", 19535701280,
+     "917453854fc640903f89bda0b29eb7ea661cb13b9c5c9efd20a68f3ff2e9277f", "5-bit", False),
+    ("Q6_K_L", "Huihui-Qwen3.8-27B-abliterated-Q6_K_L.gguf", 24945124640,
+     "20b1214a23f0f5f401b6117cbd63336cfff6c07be4df93bd6e374d8fd8d12938", "6-bit (Q6_K_L)", False),
+    ("Q8_0", "Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf", 29047084320,
+     "427b9416c2aba9d21da4e90ddac50a2bc8b6d0bfef675af3580a43aa38e000c3", "8-bit, the closest to the full model", False),
+)
+_QWEN38_27B_CONCEPT_FILES = (
+    ("Q4_K_M", "gguf/qwen-concept-27b-Q4_K_M.gguf", 16810714624,
+     "80f86009f95a2964dbe040be866114747f24c0e19de4a3a48bb33a4dd0cff771", "4-bit", False),
+    ("Q8_0", "gguf/qwen-concept-27b-Q8_0.gguf", 28595763552,
+     "67a13b54251278cb30f841d41fe16288cabd9e58fe05ab7b5e9288171f712dec", "8-bit, the closest to the full model", False),
+)
+
+
+def qwen38_27b_models(repo: str, files: tuple, qsa: bool = False, loop: bool = False) -> dict:
+    """Qwen3.8-27B sizes for one GGUF provider, optionally paired with external QSA indexers and/or Looped + MTP."""
+    side = (QWEN38_27B_QSA_SIDE if qsa else []) + (QWEN38_27B_LOOP_SIDE if loop else [])
+    out = {}
+    for name, fname, sz, sha, about, tested in files:
+        entry: dict[str, Any] = {"repo": repo, "file": fname, "size": sz, "sha256": sha, "about": about}
+        if tested:
+            entry["tested"] = True
+        if side:
+            entry["parts"] = [{"path": fname, "size": sz, "sha256": sha},
+                              *({"repo": r, "path": p, "local": loc, "size": n, "sha256": h}
+                                for r, p, loc, n, h in side)]
+        out[name] = entry
+    return out
+
+
+for _prov, _repo, _files, _prov_by, _prov_note, _base_tag in (
+    ("unsloth", _QWEN38_27B, _QWEN38_27B_UNSLOTH_FILES, "Qwen (Apache-2.0), GGUFs by Unsloth",
+     "27B, dense, reads images: for a GPU of 16 GB or more, every weight in its VRAM", "qwen38-27b-"),
+    ("hauhaucs", _QWEN38_27B_HAU, _QWEN38_27B_HAU_FILES, "HauhauCS (Apache-2.0), from Qwen's Qwen3.8-27B",
+     "Qwen3.8-27B with its refusals removed (HauhauCS's Aggressive): far fewer refusals, and its safety filtering is "
+     "reduced, so check what it writes", "qwen38-27b-hauhaucs-"),
+    ("huihui", _QWEN38_27B_HUI, _QWEN38_27B_HUI_FILES, "huihui-ai (Apache-2.0), from Qwen's Qwen3.8-27B",
+     "Qwen3.8-27B with its refusals removed (abliterated by huihui-ai): far fewer refusals, and its safety filtering "
+     "is reduced, so check what it writes", "qwen38-27b-huihui-"),
+    ("concept", _QWEN38_27B_CONCEPT, _QWEN38_27B_CONCEPT_FILES, "ConceptCountry (Apache-2.0), from Qwen's Qwen3.8-27B",
+     "Qwen3.8-27B with nine down-projections rewritten by weight-space programming for shorter thinking",
+     "qwen38-27b-concept-"),
+):
+    _sfx = "" if _prov == "unsloth" else f"-{_prov}"
+    _title_sfx = {"unsloth": "", "hauhaucs": " (HauhauCS)", "huihui": " (huihui-ai)",
+                  "concept": " (ConceptCountry)"}[_prov]
+    PLAIN_FAMILIES[f"qwen38-27b{_sfx}"] = {
+        "title": f"Qwen3.8-27B{_title_sfx}", "by": _prov_by, "about": _prov_note,
+        "tag": _base_tag, "name": f"qwen3.8-27b{_sfx}", "max_context": 262144, "plain": True, "dense": True,
+        "kv_bytes": 65536, "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ,
+        "models": qwen38_27b_models(_repo, _files),
+    }
+    PLAIN_FAMILIES[f"qwen38-27b-qsa{_sfx}"] = {
+        "title": f"Qwen3.8-27B (QSA){_title_sfx}",
+        "by": f"{_prov_by}; QSA indexers by higa2515 (Apache-2.0)",
+        "about": f"{_prov_note}; block-sparse QSA attention for faster long-context chats (shares the base GGUF)",
+        "tag": f"qwen38-27b-qsa{_sfx}-", "files_tag": _base_tag, "name": f"qwen3.8-27b-qsa{_sfx}",
+        "max_context": 262144, "plain": True, "dense": True, "kv_bytes": 65536, "extra_vram_gb": 0.35,
+        "qsa": QWEN38_27B_QSA_FILE, "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ,
+        "models": qwen38_27b_models(_repo, _files, qsa=True),
+    }
+    PLAIN_FAMILIES[f"qwen38-27b-loop{_sfx}"] = {
+        "title": f"Qwen3.8-27B (Looped){_title_sfx}",
+        "by": f"{_prov_by}; Looped adapter and calibrated MTP by sliderforthewin (Apache-2.0)",
+        "about": f"{_prov_note}; 3-pass looped core (layers 24..39) with calibrated MTP for shorter reasoning (shares "
+                 "the base GGUF)",
+        "tag": f"qwen38-27b-loop{_sfx}-", "files_tag": _base_tag, "name": f"qwen3.8-27b-loop{_sfx}",
+        "max_context": 262144, "plain": True, "dense": True, "kv_bytes": 98304, "extra_vram_gb": 1.2,
+        "loop_ckpt": QWEN38_27B_LOOP_CKPT, "loop_passes": 3, "mtp_safetensors": QWEN38_27B_LOOP_MTP,
+        "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ,
+        "models": qwen38_27b_models(_repo, _files, loop=True),
+    }
+    PLAIN_FAMILIES[f"qwen38-27b-loop-qsa{_sfx}"] = {
+        "title": f"Qwen3.8-27B (Looped + QSA){_title_sfx}",
+        "by": f"{_prov_by}; Looped adapter by sliderforthewin and QSA indexers by higa2515 (Apache-2.0)",
+        "about": f"{_prov_note}; experimental combination of 3-pass Looped core and block-sparse QSA (shares the base "
+                 "GGUF)",
+        "tag": f"qwen38-27b-loop-qsa{_sfx}-", "files_tag": _base_tag, "name": f"qwen3.8-27b-loop-qsa{_sfx}",
+        "max_context": 262144, "plain": True, "dense": True, "kv_bytes": 98304, "extra_vram_gb": 1.5,
+        "qsa": QWEN38_27B_QSA_FILE, "loop_ckpt": QWEN38_27B_LOOP_CKPT, "loop_passes": 3,
+        "mtp_safetensors": QWEN38_27B_LOOP_MTP, "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ,
+        "models": qwen38_27b_models(_repo, _files, qsa=True, loop=True),
+    }
+
 FAMILIES.update(PLAIN_FAMILIES)
 
 # How setup's questions and the launcher's window list the families: the model, its version (the original, or whose
@@ -2090,6 +2260,7 @@ FAMILIES.update(PLAIN_FAMILIES)
 # kept; Ornith-1.5's sizes are of two quantizations (a size's own "quantizer").  BASES in the order setup lists them:
 # Qwen3.8-Flash-Next, the model of FIRST_CHOICE's first families, first.
 BASES = {"qwen3.8-flash-next": "Qwen3.8-Flash-Next",
+         "qwen3.8-27b": "Qwen3.8-27B",
          "ornith-1.5": "Ornith-1.5-35B-A3B",
          "qwen3.6": "Qwen3.6-35B-A3B", "qwen3.5-9b": "Qwen3.5-9B", "qwen3.5-2b": "Qwen3.5-2B",
          "llm-jp-4.1": "llm-jp-4.1-32b-a3b-thinking", "glm-5.3-flash": "GLM-5.3-Flash",
@@ -2101,12 +2272,17 @@ VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)
             "swift-sc117": "Swift 1.5, abliterated by SC117", "huihui-ai": "abliterated by huihui-ai",
             "swift-huihui-ai": "Swift 1.5, abliterated by huihui-ai", "dealignai": "uncensored by dealignai",
             "llmfan46": "uncensored by llmfan46", "hauhaucs": "uncensored by HauhauCS",
-            "signal-2": "Signal-2, agentionai's fine-tune"}
+            "signal-2": "Signal-2, agentionai's fine-tune",
+            "qsa": "QSA (block-sparse long-context attention)",
+            "loop": "Looped (3-pass looped reasoning)",
+            "loop-qsa": "Looped + QSA (3-pass + block-sparse attention)"}
 QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "gyro": "Gyro by agentionai", "sync": "Sync by hiruhiru2005",
               "ad": "AD by AtomicChat", "ornith-ai": "GGUFs by Ornith AI", "gsq-rco-pfeifferj": "GSQ-RCO by pfeifferj",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
-              "hauhaucs": "GGUFs by HauhauCS", "inkling-sq": "SQ files by strata-engine",
+              "hauhaucs": "GGUFs by HauhauCS", "huihui": "abliterated GGUFs by huihui-ai",
+              "concept": "weight-edited GGUFs by ConceptCountry",
+              "inkling-sq": "SQ files by strata-engine",
               "inkling-qsa": "SQ files by strata-engine, with a QSA indexer",
               "fit": "FIT GGUFs by SC117", "fit-qsa": "FIT GGUFs by SC117, with a QSA indexer",
               "qsa": "SenseNova QSA indexers", "ai-sage": "GGUFs by SaluteDevices (ai-sage)",
@@ -2125,6 +2301,22 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "sc117-swift": ("qwen3.8-flash-next", "swift-sc117", "gsq-rco"),
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
+    "qwen38-27b": ("qwen3.8-27b", "original", "unsloth"),
+    "qwen38-27b-hauhaucs": ("qwen3.8-27b", "original", "hauhaucs"),
+    "qwen38-27b-huihui": ("qwen3.8-27b", "original", "huihui"),
+    "qwen38-27b-concept": ("qwen3.8-27b", "original", "concept"),
+    "qwen38-27b-qsa": ("qwen3.8-27b", "qsa", "unsloth"),
+    "qwen38-27b-qsa-hauhaucs": ("qwen3.8-27b", "qsa", "hauhaucs"),
+    "qwen38-27b-qsa-huihui": ("qwen3.8-27b", "qsa", "huihui"),
+    "qwen38-27b-qsa-concept": ("qwen3.8-27b", "qsa", "concept"),
+    "qwen38-27b-loop": ("qwen3.8-27b", "loop", "unsloth"),
+    "qwen38-27b-loop-hauhaucs": ("qwen3.8-27b", "loop", "hauhaucs"),
+    "qwen38-27b-loop-huihui": ("qwen3.8-27b", "loop", "huihui"),
+    "qwen38-27b-loop-concept": ("qwen3.8-27b", "loop", "concept"),
+    "qwen38-27b-loop-qsa": ("qwen3.8-27b", "loop-qsa", "unsloth"),
+    "qwen38-27b-loop-qsa-hauhaucs": ("qwen3.8-27b", "loop-qsa", "hauhaucs"),
+    "qwen38-27b-loop-qsa-huihui": ("qwen3.8-27b", "loop-qsa", "huihui"),
+    "qwen38-27b-loop-qsa-concept": ("qwen3.8-27b", "loop-qsa", "concept"),
     "ornith": ("ornith-1.5", "original", "ornith-ai"),
     "ornith-uncensored": ("ornith-1.5", "dealignai", "dealignai"),
     "qwen36": ("qwen3.6", "original", "unsloth"),
@@ -9781,10 +9973,11 @@ DENSE_RAM_GB = 8
 
 
 def dense_vram_gb(fam: dict, d: dict, ctx: int, streaming: bool = False) -> float:
-    """The VRAM (GB) a dense model of PLAIN_FAMILIES needs at a context of `ctx`: its weights, its K/V and the margin.
-    With KV streaming (--kv-resident) the K/V's VRAM is the resident cells a layer, not the whole context."""
+    """The VRAM (GB) a dense model of PLAIN_FAMILIES needs at a context of `ctx`: its weights, any sidecar weights
+    (QSA indexers, Looped adapter, external MTP), its K/V and the margin.  With KV streaming (--kv-resident) the K/V's
+    VRAM is the resident cells a layer, not the whole context."""
     kv_cells = PLAIN_KV_RESIDENT if streaming else ctx
-    return d["size"] / 1e9 + fam["kv_bytes"] * kv_cells / 1e9 + DENSE_MARGIN_GB
+    return d["size"] / 1e9 + fam.get("extra_vram_gb", 0.0) + fam["kv_bytes"] * kv_cells / 1e9 + DENSE_MARGIN_GB
 
 
 PLAIN_KV_RESIDENT = 32768   # the resident cells a layer --kv-resident auto keeps in VRAM (resolve_kv_resident)
@@ -9814,7 +10007,7 @@ def plain_kv_streaming_wanted(fam: dict, d: dict, ctx: int, ram: float, kv: str,
         return False
     if vram <= 0:
         return True   # the GPU's size unknown: the RAM rule alone
-    weights = d["size"] / 1e9 if fam.get("dense") else MOE_DENSE_GB
+    weights = (d["size"] / 1e9 + fam.get("extra_vram_gb", 0.0)) if fam.get("dense") else MOE_DENSE_GB
     return weights + fam.get("kv_bytes", 0) * ctx / 1e9 + DENSE_MARGIN_GB > vram
 
 
@@ -10057,7 +10250,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
                 break
     gguf = models_dir / names_of[0]
     have = all_there(models_dir)
-    left = 0 if have else d["size"] / 1e9
+    left = 0.0 if have else sum(x["size"] for x, n in zip(parts, names_of)
+                                if not ((models_dir / n).exists() and (done(models_dir / n) or own))) / 1e9
     mm = fam.get("mmproj") if vision != "none" else None
     mmproj = models_dir / Path(mm["path"]).name if mm else None   # the picture reader, beside the model
     if mm is not None and mmproj is not None and not mmproj.exists():
@@ -10127,9 +10321,14 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     # ---- 7. the settings
     step(7, "writing the model's settings" if PACKAGED else "writing the start script")
     args = ["--native", str(gguf), "--max-context", str(ctx)]
-    if fam.get("qsa"):   # Inkling-2-Mini (QSA): the indexer on for every request; its budget, local and sink are the
-        # engine's (--qsa-budget, --qsa-local, --qsa-sink: provisional until the MODEL check measures them)
-        args += ["--qsa-indexer", str(models_dir / INKLING_QSA_FILE), "--qsa", "on"]
+    if fam.get("qsa"):   # Inkling-2-Mini / Qwen3.8-27B (QSA): external QSA indexer sidecar
+        qsa_file = fam["qsa"] if isinstance(fam["qsa"], str) else INKLING_QSA_FILE
+        args += ["--qsa-indexer", str(models_dir / qsa_file), "--qsa", "on"]
+    if fam.get("loop_ckpt"):   # Looped-Qwen3.8-27B adapter sidecar
+        args += ["--loop-ckpt", str(models_dir / fam["loop_ckpt"]),
+                 "--loop-passes", str(fam.get("loop_passes", 3))]
+    if fam.get("mtp_safetensors"):   # external calibrated BF16 MTP sidecar
+        args += ["--mtp-safetensors", str(models_dir / fam["mtp_safetensors"])]
     if scaling is not None:     # the resolved rope configuration: the explicit flags, or yarn and the derived factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
     if on_cpu:

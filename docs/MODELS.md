@@ -122,6 +122,27 @@ attention. It reads text and images and takes a 512K context, with the official 
 indexers. It is fifth in the first-install order; setup picks the size from the RAM and VRAM.
 Its license is Apache-2.0.
 
+## Qwen3.8-27B (original, QSA, Looped, Looped + QSA)
+
+Qwen's 27B dense model (64 layers: 48 GatedDeltaNet + 16 full attention, 24 Q / 4 KV heads of 256).
+It reads text and images (Unsloth's `mmproj-BF16.gguf`) and takes a 256K context under Apache-2.0.
+
+Under `qwen3.8-27b` in `xestrata --setup`, four branches share the same base GGUF file without duplicate downloads
+(available across Unsloth, HauhauCS uncensored, huihui-ai abliterated, and ConceptCountry weight-edited GGUFs):
+
+| Branch | Mode | Sidecars | Summary |
+| --- | --- | --- | --- |
+| **original** | Stock 64-layer dense model | None | Dense baseline (uses embedded MTP layer where present) |
+| **qsa** | Block-sparse QSA on 16 full-attention layers | `qsa-indexers.safetensors` (~210 MB) | Faster long-context prefill and decode (higa2515 external indexers) |
+| **loop** | 3-pass looped core (layers 24..39) | `ckpt_200.safetensors` + `model-mtp.safetensors` | Looped-Qwen3.8-27B adapter and calibrated MTP (sliderforthewin) |
+| **loop-qsa** | Combined 3-pass Looped + QSA | Both of the above | Independent per-pass KV, GDN, and QSA index caches (experimental) |
+
+- When running the engine directly, pass `--qsa-indexer <path>`, `--loop-ckpt <path>`, `--loop-passes <1|2|3>`,
+  `--mtp-safetensors <path>`, and `XESTRATA_QSA_MODE=all|pre_loop|off`.
+- Looped mode (`T=3`) shares the 64 base layers without weight duplication and allocates independent per-pass KV and
+  GDN states (24 full-attention visits, +50% KV) plus adapter and MTP weights (~1.2-1.5 GB) in VRAM. When a long
+  context exceeds VRAM beside the weights, `--kv-resident auto` streams older KV pages in pinned host RAM.
+
 ## Other text models
 
 All can be chosen with `xestrata --setup`. Whether they read images is also listed in
@@ -129,6 +150,7 @@ All can be chosen with `xestrata --setup`. Whether they read images is also list
 
 | Model | Parameters | RAM (about) | Good for |
 | --- | --- | ---: | --- |
+| **Qwen3.8-27B** | 27B (dense) | 8 GB (VRAM 16-32 GB) | a 27B dense model that reads images; QSA, Looped, and Looped + QSA share one base GGUF |
 | **Ornith-1.5** | 35B (3B a token) | 21-80 GB | reads images too; a PC with less RAM |
 | **llm-jp-4.1** | 32B (3B a token) | 30-73 GB | a thinking model for Japanese and English |
 | **Qwen3.6-35B-A3B** | 35B (3B a token) | 31-46 GB | a thinking model that reads images; a PC with less RAM |
@@ -137,7 +159,7 @@ All can be chosen with `xestrata --setup`. Whether they read images is also list
 | **GLM-5.3-Flash** | 320B (18B a token) | 101-165 GB of RAM and VRAM | a large thinking model; a PC with a lot of RAM |
 | **GigaChat 4 37B-A4B** | 37B (4B a token) | 24-77 GB | GDN and MLA/DSA hybrid thinking model with 1M context and MTP (non-commercial license for individuals) |
 
-Ornith-1.5, Qwen3.6-35B-A3B, Qwen3.5's 9B, 2B and 0.8B and SenseNova-Loop-9B read images (2B and 0.8B only
+Qwen3.8-27B, Ornith-1.5, Qwen3.6-35B-A3B, Qwen3.5's 9B, 2B and 0.8B and SenseNova-Loop-9B read images (2B and 0.8B only
 on a GPU). With a GPU, image generation can be added too ([image generation](../README.md#image-generation-optional)).
 
 ## Edge0

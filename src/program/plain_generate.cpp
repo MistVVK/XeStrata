@@ -2082,7 +2082,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::printf("RESUME %lld\n", (long long) resume);
         std::fflush(stdout);
         model.set_sampler(sp);
-        if (model.has_qsa()) model.set_qsa_enabled(req_qsa >= 0 ? (req_qsa != 0) : opt.qsa_default);
+        if (model.has_qsa()) {
+            const bool qsa_def = opt.qsa_default_set ? opt.qsa_default : (arch != "inkling2_loop");
+            // multimodal_policy: dense for Qwen3.8-27B QSA when image embeddings are active
+            const bool qsa_on = (geni && arch == "qwen35") ? false : (req_qsa >= 0 ? (req_qsa != 0) : qsa_def);
+            model.set_qsa_enabled(qsa_on);
+        }
         const Clock::time_point t0 = Clock::now();
         const int64_t hits0 = model.hits(), look0 = model.hits() + model.misses();
         const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted();
@@ -2632,6 +2637,11 @@ static void plain_usage(const std::string& arch) {
                  "                       auto: --serve measures the MTP, DFlash2 and none at its start and keeps the\n"
                  "                       fastest; without --serve the MTP\n"
                  "  --draft-model FILE   the model's DFlash2 pack\n"
+                 "  --qsa-indexer PATH   external QSA indexer weights (QSAW v1 or qsa-indexers.safetensors)\n"
+                 "  --qsa on|off         initial runtime QSA sparse attention state (default on for qwen35/sensenova_loop)\n"
+                 "  --loop-ckpt PATH     Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it)\n"
+                 "  --loop-passes N      Looped-Qwen3.8-27B pass count (1 = exact identity, 2 or 3; default 3 with --loop-ckpt)\n"
+                 "  --mtp-safetensors PATH  external BF16 1-layer MTP weights (model-mtp.safetensors)\n"
                  "  --suffix-draft N     --serve: drafts from an earlier repeat of the context's last N+ tokens, a window\n"
                  "                       of them where they go past the MTP's (also without an MTP layer; default 0 = off)\n"
                  "  --lookup-chain K     --serve: after the MTP's drafts, up to K lookup drafts that continue them\n"
@@ -2993,10 +3003,14 @@ int plain_main(int argc, char** argv) {
         else if (a == "--qsa") {
             const std::string v = next("--qsa");
             opt.qsa_default = (v == "on" || v == "1" || v == "true");
+            opt.qsa_default_set = true;
         }
         else if (a == "--qsa-budget") opt.qsa_budget = std::max(1, (int) std::strtol(next("--qsa-budget"), nullptr, 10));
         else if (a == "--qsa-local") opt.qsa_local = std::max(0, (int) std::strtol(next("--qsa-local"), nullptr, 10));
         else if (a == "--qsa-sink") opt.qsa_sink = std::max(0, (int) std::strtol(next("--qsa-sink"), nullptr, 10));
+        else if (a == "--loop-ckpt") opt.loop_ckpt = next("--loop-ckpt");
+        else if (a == "--loop-passes") opt.loop_passes = std::max(1, (int) std::strtol(next("--loop-passes"), nullptr, 10));
+        else if (a == "--mtp-safetensors") opt.mtp_safetensors = next("--mtp-safetensors");
         else if (a == "--draft-beam") (void) next("--draft-beam");
         else if (a == "--draft-adapt") {}
         else if (a == "--vision-reader") (void) next("--vision-reader");
@@ -3402,7 +3416,8 @@ int plain_main(int argc, char** argv) {
         return true;
     };
     float* lg = dump != nullptr ? logits.data() : nullptr;
-    if (model.has_qsa()) model.set_qsa_enabled(opt.qsa_default);
+    if (model.has_qsa() && (opt.qsa_default_set || arch == "inkling2_loop"))
+        model.set_qsa_enabled(opt.qsa_default);
     const Clock::time_point t1 = Clock::now();
     int64_t pos = 0;
     // the prompt through the batched products (all but nothing left for the windows), else in windows

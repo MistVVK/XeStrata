@@ -122,12 +122,34 @@ SenseNova の 9B dense モデルです。32 層を 2 筋の mHC で 56 回通し
 初回の梯子では 5 番目に勧めます（setup が RAM と VRAM から大きさを選びます）。
 ライセンスは Apache-2.0 です。
 
+## Qwen3.8-27B（通常・QSA・Looped・Looped + QSA）
+
+Qwen の 27B 密モデル（64 層: GatedDeltaNet 48 層 + 全注意 16 層、24 Q / 4 KV ヘッド、head_dim 256）です。
+文章と画像を読み（Unsloth の `mmproj-BF16.gguf`）、256K の文脈を受けます。ライセンスは Apache-2.0 です。
+
+`xestrata --setup` の `qwen3.8-27b` の下で、同じベース GGUF を共有する 4 つの系統を選べます
+（Unsloth、HauhauCS の拒否を外した版、huihui-ai の abliterated 版、ConceptCountry の重み編集版に対応）。
+
+| 系統 | 構成 | 追加ファイル | 特徴 |
+| --- | --- | --- | --- |
+| **original** | 通常の 64 層密モデル | なし | ベースライン（GGUF 内蔵の MTP 層を使用可） |
+| **qsa** | 全注意 16 層に QSA を適用 | `qsa-indexers.safetensors`（約 210 MB） | 長文の prefill / decode を高速化（higa2515 の外部 indexer） |
+| **loop** | 核の 16 層（24..39）を 3 周実行 | `ckpt_200.safetensors` + `model-mtp.safetensors` | Looped-Qwen3.8-27B アダプター + 較正済み MTP 層（sliderforthewin） |
+| **loop-qsa** | Looped（3 周）と QSA の併用 | 上の両方 | pass 独立の KV・GDN・QSA インデクサ状態で併用（実験的） |
+
+- 直接エンジンを呼ぶ場合は `--qsa-indexer <path>`、`--loop-ckpt <path>`、`--loop-passes <1|2|3>`、
+  `--mtp-safetensors <path>`、および `XESTRATA_QSA_MODE=all|pre_loop|off` で制御できます。
+- Looped モード（`T=3`）は重みを複製せず 64 層を共有し、追加の KV・GDN 状態（全注意 24 訪問、KV 約 +50%）と
+  アダプター・MTP の重み（約 1.2〜1.5 GB）を VRAM 上に確保します。長文脈で収まらない場合は
+  `--kv-resident auto` による KV ストリーミングを使います。
+
 ## そのほかの文章のモデル
 
 どれも `xestrata --setup` で選べます。画像を読むかどうかは [DETAILS](DETAILS.ja.md#qwen38-flash-next-以外のモデルornith-15llm-jp-41qwen36-35b-a3bqwen35-9bglm-53-flash) にも書いてあります。
 
 | モデル | パラメーター | RAM の目安 | 向いていること |
 | --- | --- | ---: | --- |
+| **Qwen3.8-27B** | 270 億（密） | 8 GB（VRAM は 16〜32 GB） | 画像も読む 27B 密モデル。QSA・Looped・Looped + QSA を同一 GGUF で切替可能 |
 | **Ornith-1.5** | 350 億（1 トークンで 30 億） | 21〜80 GB | 画像も読む。RAM の少ない PC 向け |
 | **llm-jp-4.1** | 320 億（1 トークンで 30 億） | 30〜73 GB | 日本語と英語の思考するモデル |
 | **Qwen3.6-35B-A3B** | 350 億（1 トークンで 30 億） | 31〜46 GB | 画像も読む思考するモデル。RAM の少ない PC 向け |
@@ -136,7 +158,7 @@ SenseNova の 9B dense モデルです。32 層を 2 筋の mHC で 56 回通し
 | **GLM-5.3-Flash** | 3,200 億（1 トークンで 180 億） | RAM と VRAM で 101〜165 GB | 思考する大きなモデル。RAM の多い PC 向け |
 | **GigaChat 4 37B-A4B** | 370 億（1 トークンで 40 億） | 24〜77 GB | GDN と MLA/DSA 混在の思考モデル。1M 文脈と MTP に対応（個人非商用ライセンス） |
 
-画像を読ませられるのは Ornith-1.5、Qwen3.6-35B-A3B、Qwen3.5 の 9B・2B・0.8B、SenseNova-Loop-9B です
+画像を読ませられるのは Qwen3.8-27B、Ornith-1.5、Qwen3.6-35B-A3B、Qwen3.5 の 9B・2B・0.8B、SenseNova-Loop-9B です
 （2B と 0.8B は GPU で動かすときだけ）。GPU があれば画像の生成も足せます
 （[画像の生成](../README.ja.md#画像の生成任意)）。
 

@@ -5,6 +5,7 @@
 // because strata_kernels builds with -fno-fast-math -ffp-contract=off.
 #include "strata/kernels/loop_ops.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/expert_act.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_loop_ops
 #include "strata/kernels/device_arch_tag.hpp"
@@ -541,6 +542,265 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                        });
     });
     finish(stream, ev, "router_sigmoid_bias_topk");
+}
+
+namespace {
+
+void matmul_f32(const float* x, int64_t ldx, const float* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
+                int M, void* stream) {
+    const uintptr_t ax = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w);
+    const bool mmvf_ok = M >= 1 && M <= 16 && (n_in & 1) == 0 && (ldx & 1) == 0 && (ax & 7u) == 0 &&
+                         (reinterpret_cast<uintptr_t>(y) & 3u) == 0;
+    if (mmvf_ok) f32_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, M, stream);
+    else f32_gemm_rows(x, ldx, w, y, ldy, n_in, n_out, M, stream);
+}
+
+}  // namespace
+
+void loop_workspace_entry(const float* anchor, const float* s_prev, const float* norm_a, const float* norm_s,
+                          const float* gs_eff, const float* gm_eff, const float* entry_a, const float* entry_b,
+                          float* out, float* cat_scratch, float* rank_scratch, float* delta_scratch, int M, int D,
+                          int rank, float eps_norm, float eps_match, void* stream) {
+    if (M <= 0 || D <= 0 || rank <= 0) return;
+    if (!anchor || !s_prev || !norm_a || !norm_s || !gs_eff || !gm_eff || !entry_a || !entry_b || !out ||
+        !cat_scratch || !rank_scratch || !delta_scratch)
+        throw core::DeviceError("loop_workspace_entry: null pointer");
+    constexpr int kWg = 256;
+    auto& q = queue_for(stream);
+    // Step 1: norm_s(s_prev), norm_a(anchor) -> cat_scratch [M, 2*D], and out = anchor + gs_eff * (rms_match(ns, anchor) - anchor)
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0);
+                           const int tid = (int) it.get_local_id(0);
+                           const float* ap = anchor + (size_t) m * (size_t) D;
+                           const float* sp = s_prev + (size_t) m * (size_t) D;
+                           float* cat = cat_scratch + (size_t) m * (2 * (size_t) D);
+                           float* op = out + (size_t) m * (size_t) D;
+                           float ss_a = 0.0f, ss_s = 0.0f;
+                           for (int d = tid; d < D; d += kWg) {
+                               const float av = ap[d], sv = sp[d];
+                               ss_a = sycl::fma(av, av, ss_a);
+                               ss_s = sycl::fma(sv, sv, ss_s);
+                           }
+                           const float tot_a = wg_sum16<kWg>(it, ss_a, sh);
+                           sycl::group_barrier(it.get_group());
+                           const float tot_s = wg_sum16<kWg>(it, ss_s, sh);
+                           const float inv_a = sycl::rsqrt(tot_a / (float) D + eps_norm);
+                           const float inv_s = sycl::rsqrt(tot_s / (float) D + eps_norm);
+                           const float rms_a = sycl::sqrt(tot_a / (float) D + eps_match);
+                           float ss_ns = 0.0f;
+                           for (int d = tid; d < D; d += kWg) {
+                               const float ns_d = sp[d] * inv_s * norm_s[d];
+                               const float na_d = ap[d] * inv_a * norm_a[d];
+                               cat[d] = ns_d;
+                               cat[D + d] = na_d;
+                               ss_ns = sycl::fma(ns_d, ns_d, ss_ns);
+                           }
+                           sycl::group_barrier(it.get_group());
+                           const float tot_ns = wg_sum16<kWg>(it, ss_ns, sh);
+                           const float match_scale = rms_a * sycl::rsqrt(tot_ns / (float) D + eps_match);
+                           for (int d = tid; d < D; d += kWg) {
+                               const float s_hat = cat[d] * match_scale;
+                               const float av = ap[d];
+                               op[d] = av + gs_eff[d] * (s_hat - av);
+                           }
+                       });
+    });
+    // Step 2: delta = (cat([ns, na]) @ entry_a^T) @ entry_b^T
+    matmul_f32(cat_scratch, 2 * (int64_t) D, entry_a, rank_scratch, rank, 2 * (int64_t) D, rank, M, &q);
+    matmul_f32(rank_scratch, rank, entry_b, delta_scratch, D, rank, D, M, &q);
+    // Step 3: out += gm_eff * delta
+    const int64_t total = (int64_t) M * (int64_t) D;
+    const auto ev = q.parallel_for(sycl::range<1>((size_t) total), [=](sycl::id<1> idx) {
+        const int64_t i = (int64_t) idx[0];
+        const int d = (int) (i % (int64_t) D);
+        out[i] += gm_eff[d] * delta_scratch[i];
+    });
+    finish(stream, ev, "loop_workspace_entry");
+}
+
+void loop_cross_pass_mix(const float* m_prev, const float* norm_w, const float* mix_a, const float* mix_b,
+                         const float* g_eff, const float* dk_eff, float* x, float* u_scratch, float* rank_scratch,
+                         float* delta_scratch, int M, int D, int rank, float eps_norm, void* stream) {
+    if (M <= 0 || D <= 0 || rank <= 0) return;
+    if (!m_prev || !norm_w || !mix_a || !mix_b || !g_eff || !dk_eff || !x || !u_scratch || !rank_scratch ||
+        !delta_scratch)
+        throw core::DeviceError("loop_cross_pass_mix: null pointer");
+    constexpr int kWg = 256;
+    auto& q = queue_for(stream);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0);
+                           const int tid = (int) it.get_local_id(0);
+                           const float* mp = m_prev + (size_t) m * (size_t) D;
+                           float* up = u_scratch + (size_t) m * (size_t) D;
+                           float ss = 0.0f;
+                           for (int d = tid; d < D; d += kWg) ss = sycl::fma(mp[d], mp[d], ss);
+                           const float tot = wg_sum16<kWg>(it, ss, sh);
+                           const float inv = sycl::rsqrt(tot / (float) D + eps_norm);
+                           for (int d = tid; d < D; d += kWg) up[d] = mp[d] * inv * norm_w[d];
+                       });
+    });
+    matmul_f32(u_scratch, D, mix_a, rank_scratch, rank, D, rank, M, &q);
+    matmul_f32(rank_scratch, rank, mix_b, delta_scratch, D, rank, D, M, &q);
+    const int64_t total = (int64_t) M * (int64_t) D;
+    const auto ev = q.parallel_for(sycl::range<1>((size_t) total), [=](sycl::id<1> idx) {
+        const int64_t i = (int64_t) idx[0];
+        const int d = (int) (i % (int64_t) D);
+        const float xf = x[i];
+        x[i] = (xf + dk_eff[d] * xf) + g_eff[d] * delta_scratch[i];
+    });
+    finish(stream, ev, "loop_cross_pass_mix");
+}
+
+void loop_lora_add(const float* x, int64_t ldx, const float* lora_a, const float* lora_b_eff, float* y, int64_t ldy,
+                   float* rank_scratch, int M, int n_in, int n_out, int rank, void* stream) {
+    if (M <= 0 || n_in <= 0 || n_out <= 0 || rank <= 0) return;
+    if (!x || !lora_a || !lora_b_eff || !y || !rank_scratch)
+        throw core::DeviceError("loop_lora_add: null pointer");
+    auto& q = queue_for(stream);
+    matmul_f32(x, ldx, lora_a, rank_scratch, rank, n_in, rank, M, &q);
+    sycl::event ev;
+    if (M <= 16 && rank <= 64) {
+        constexpr int kWg = 256;
+        const size_t go = (size_t) ((n_out + kWg - 1) / kWg) * kWg;
+        ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sr((size_t) M * (size_t) rank, h);
+            h.parallel_for(sycl::nd_range<1>(sycl::range<1>(go), sycl::range<1>(kWg)), [=](sycl::nd_item<1> it) {
+                const int tid = (int) it.get_local_id(0);
+                const int j = (int) it.get_global_id(0);
+                const int mr = M * rank;
+                for (int idx = tid; idx < mr; idx += kWg) sr[idx] = rank_scratch[idx];
+                sycl::group_barrier(it.get_group());
+                if (j >= n_out) return;
+                float acc[16] = {};
+                const float* bw = lora_b_eff + (size_t) j * (size_t) rank;
+                for (int r = 0; r < rank; ++r) {
+                    const float bv = bw[r];
+                    for (int m = 0; m < M; ++m) acc[m] = sycl::fma(sr[(size_t) m * (size_t) rank + r], bv, acc[m]);
+                }
+                for (int m = 0; m < M; ++m) y[(size_t) m * (size_t) ldy + j] += acc[m];
+            });
+        });
+    } else {
+        constexpr int TS = 16;
+        const size_t gt = (size_t) ((M + TS - 1) / TS) * TS;
+        const size_t go = (size_t) ((n_out + TS - 1) / TS) * TS;
+        ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 2> xs(sycl::range<2>(TS, TS + 1), h);
+            sycl::local_accessor<float, 2> ws(sycl::range<2>(TS, TS + 1), h);
+            h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gt, go), sycl::range<2>(TS, TS)), [=](sycl::nd_item<2> it) {
+                const int li = (int) it.get_local_id(0), lj = (int) it.get_local_id(1);
+                const int t = (int) it.get_group(0) * TS + li;
+                const int o = (int) it.get_group(1) * TS + lj;
+                const int ro = (int) it.get_group(1) * TS + li;
+                float acc = 0.0f;
+                for (int k0 = 0; k0 < rank; k0 += TS) {
+                    const int k = k0 + lj;
+                    xs[li][lj] = t < M && k < rank ? rank_scratch[(size_t) t * (size_t) rank + k] : 0.0f;
+                    ws[li][lj] = ro < n_out && k < rank ? lora_b_eff[(size_t) ro * (size_t) rank + k] : 0.0f;
+                    sycl::group_barrier(it.get_group());
+                    for (int kk = 0; kk < TS; ++kk) acc = sycl::fma(xs[li][kk], ws[lj][kk], acc);
+                    sycl::group_barrier(it.get_group());
+                }
+                if (t < M && o < n_out) y[(size_t) t * (size_t) ldy + o] += acc;
+            });
+        });
+    }
+    finish(stream, ev, "loop_lora_add");
+}
+
+void loop_cd_hidden(float* m_prev, const float* m_ref, float omega, bool rms_match_enabled, float outlier_rms_thresh,
+                    float eps, int M, int D, void* stream) {
+    if (M <= 0 || D <= 0 || omega == 0.0f) return;
+    if (!m_prev || !m_ref) throw core::DeviceError("loop_cd_hidden: null pointer");
+    constexpr int kWg = 256;
+    auto& q = queue_for(stream);
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0);
+                           const int tid = (int) it.get_local_id(0);
+                           float* mp = m_prev + (size_t) m * (size_t) D;
+                           const float* rp = m_ref + (size_t) m * (size_t) D;
+                           float ss_ref = 0.0f;
+                           for (int d = tid; d < D; d += kWg) {
+                               const float v = mp[d];
+                               ss_ref = sycl::fma(v, v, ss_ref);
+                           }
+                           const float tot_ref = wg_sum16<kWg>(it, ss_ref, sh);
+                           const float cutoff =
+                               outlier_rms_thresh > 0.0f ? outlier_rms_thresh * sycl::sqrt(tot_ref / (float) D + eps) : 0.0f;
+                           float ss_kept_src = 0.0f, ss_kept_ref = 0.0f, keep_cnt = 0.0f;
+                           for (int d = tid; d < D; d += kWg) {
+                               const float mv = mp[d];
+                               const bool keep = outlier_rms_thresh <= 0.0f || sycl::fabs(mv) <= cutoff;
+                               const float h_cd = keep ? mv + omega * (mv - rp[d]) : mv;
+                               if (keep) {
+                                   ss_kept_src = sycl::fma(h_cd, h_cd, ss_kept_src);
+                                   ss_kept_ref = sycl::fma(mv, mv, ss_kept_ref);
+                                   keep_cnt += 1.0f;
+                               }
+                           }
+                           float scale = 1.0f;
+                           if (rms_match_enabled) {
+                               sycl::group_barrier(it.get_group());
+                               const float tot_kept_src = wg_sum16<kWg>(it, ss_kept_src, sh);
+                               sycl::group_barrier(it.get_group());
+                               const float tot_kept_ref = wg_sum16<kWg>(it, ss_kept_ref, sh);
+                               sycl::group_barrier(it.get_group());
+                               const float tot_cnt = wg_sum16<kWg>(it, keep_cnt, sh);
+                               if (tot_cnt > 0.0f) {
+                                   const float denom = tot_cnt < 1.0f ? 1.0f : tot_cnt;
+                                   scale = sycl::sqrt(tot_kept_ref / denom + eps) *
+                                           sycl::rsqrt(tot_kept_src / denom + eps);
+                               }
+                           }
+                           for (int d = tid; d < D; d += kWg) {
+                               const float mv = mp[d];
+                               const bool keep = outlier_rms_thresh <= 0.0f || sycl::fabs(mv) <= cutoff;
+                               if (keep) {
+                                   const float h_cd = mv + omega * (mv - rp[d]);
+                                   mp[d] = rms_match_enabled ? h_cd * scale : h_cd;
+                               }
+                           }
+                       });
+    });
+    finish(stream, ev, "loop_cd_hidden");
+}
+
+void loop_gdn_ab_gates(const float* alpha_raw, const float* beta_raw, const float* dt, const float* ssm_a,
+                       float* gate_out, float* beta_out, int M, int HV, void* stream) {
+    if (M <= 0 || HV <= 0) return;
+    if (!alpha_raw || !beta_raw || !dt || !ssm_a || !gate_out || !beta_out)
+        throw core::DeviceError("loop_gdn_ab_gates: null pointer");
+    auto& q = queue_for(stream);
+    const size_t total = (size_t) M * (size_t) HV;
+    const auto ev = q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const int h = (int) (i % (size_t) HV);
+        const float v = alpha_raw[i] + dt[h];
+        const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
+        gate_out[i] = sp * ssm_a[h];
+        beta_out[i] = 1.0f / (1.0f + sycl::exp(-beta_raw[i]));
+    });
+    finish(stream, ev, "loop_gdn_ab_gates");
+}
+
+void loop_f16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if (!src || !dst) throw core::DeviceError("loop_f16_to_f32: null pointer");
+    auto& q = queue_for(stream);
+    const auto* hs = reinterpret_cast<const sycl::half*>(src);
+    const auto ev = q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> idx) {
+        dst[idx[0]] = static_cast<float>(hs[idx[0]]);
+    });
+    finish(stream, ev, "loop_f16_to_f32");
 }
 
 }  // namespace strata::kernels

@@ -3338,16 +3338,23 @@ size_t PlainModel::loop_state_bytes(int64_t tokens) const {
 int PlainModel::loop_batch_slot_count() const { return loop_->batch_slots; }
 int PlainModel::loop_drafts() const { return loop_->dspark.loaded() ? (loop_->dspark.config().block_rows - 1) : 0; }
 int PlainModel::loop_window_drafts() const { return loop_->ring_cap - 1; }
-bool PlainModel::has_qsa() const noexcept { return loop_ != nullptr && loop_->qsa.loaded; }
+bool PlainModel::has_qsa() const noexcept {
+    return (loop_ != nullptr && loop_->qsa.loaded) || sparse_qsa_;
+}
 bool PlainModel::has_dspark() const noexcept { return loop_ != nullptr && loop_->dspark.loaded(); }
 
 void PlainModel::set_qsa_enabled(bool on, int slot) {
-    if (!loop_ || !loop_->qsa.loaded) return;
-    if (slot < -1) {
-        std::fill(loop_->qsa.slot_on.begin(), loop_->qsa.slot_on.end(), on ? 1 : 0);
-    } else {
-        loop_->qsa.slot_on[(size_t) loop_->map_slot(slot)] = on ? 1 : 0;
+    if (loop_ != nullptr && loop_->qsa.loaded) {
+        if (slot < -1) {
+            std::fill(loop_->qsa.slot_on.begin(), loop_->qsa.slot_on.end(), on ? 1 : 0);
+        } else {
+            loop_->qsa.slot_on[(size_t) loop_->map_slot(slot)] = on ? 1 : 0;
+        }
+        return;
     }
+    if (!sparse_qsa_) return;
+    qsa_runtime_on_ = on;
+    for (auto& st : next_) st->qsa_runtime_on_ = on;
 }
 
 std::string PlainModel::loop_build() const { return loop_ ? loop_->build_label : std::string(); }
