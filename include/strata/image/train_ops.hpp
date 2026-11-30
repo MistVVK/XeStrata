@@ -226,6 +226,16 @@ void row_lora_fwd(const float* A, const float* B, const float* x, float scale, i
 void row_lora_bwd(const float* A, const float* B, const float* x, const float* dy, float scale, int64_t rank,
                   int64_t N, int64_t K, float* dA, float* dB, float* h, float* g, void* stream);
 
+/// A frozen training assistant LoRA (e.g. P-H3-Image's distilled training adapter): added live to the product's
+/// forward output and propagated into dX on backward, with no parameter gradients accumulated.
+struct FrozenLora {
+    int64_t rank = 0;
+    float scale = 0.f;                 // alpha / rank
+    const uint16_t* a = nullptr;       // [rank][K] FP16
+    const uint16_t* b = nullptr;       // [N][rank] FP16
+    const uint16_t* bt = nullptr;      // [rank][N] FP16 (only when !Gemm::f16_batch_ex_ok())
+};
+
 /// One frozen product a block takes gradients through: Y[T,N] = X[T,K] . W^T + b, its weight as the forward reads it
 /// (w [N][K] FP16) and transposed (wt [K][N], dgrad's view), and the base's own gradients (null: frozen, not taken).
 struct Product {
@@ -243,6 +253,19 @@ struct Product {
     /// W's rows [N][K] FP16 the dgrad reads as they are where wt is null (a GPU Gemm::f16_batch_ex takes): w itself,
     /// or an int8 base's straight-through weight (w8_dequant_rows), with no transposed copy made
     const uint16_t* wr = nullptr;
+    /// Optional on-demand single-matrix dgrad scratch (shared across all products of a block, filled in ad_product_bwd
+    /// right before dgrad so only max(N*K) is held instead of sum(N*K)).
+    uint16_t* dgrad_buf = nullptr;
+    uint16_t* dgrad_tmp = nullptr;     // int8 -> FP16 intermediate before transpose when !f16_batch_ex_ok
+    /// Optional w4a8 base weight (`asym_w4a8_int8` with regular Hadamard 256): unpacked on demand into w8_scratch
+    /// (`sw` carries `s_channel`).
+    const int8_t* w4_codes = nullptr;
+    const uint8_t* w4_s_rel = nullptr;
+    const float* w4_codebook = nullptr;
+    int64_t w4_group = 16;
+    int8_t* w8_scratch = nullptr;
+    /// Optional frozen assistant LoRA applied live beside this product.
+    const FrozenLora* assist = nullptr;
 };
 
 /// A weight's rows [N][K] (FP16) as a QLoRA's base: q [N][K] int8 and s [N] (Product::w8, sw).
@@ -292,8 +315,19 @@ AdSizes ad_sizes(const Product* const* p, const Adapter* const* ad, int n, Rows 
     AdSizes s;
     for (int i = 0; i < n; ++i) {
         const Adapter* a = ad[i];
+        const FrozenLora* fl = p[i]->assist;
+        const int64_t T = rows_of_product(i), N = p[i]->N, K = p[i]->K;
+        if (fl != nullptr && fl->rank > 0 && fl->scale != 0.f) {
+            const int64_t rk = fl->rank;
+            s.rows = std::max(s.rows, T);
+            s.n = std::max(s.n, N);
+            s.rank = std::max(s.rank, rk);
+            s.scratch = std::max(s.scratch, T * rk + N * rk + rk * K);
+            s.tmp = std::max(s.tmp, T * N + T * rk);
+            s.map = std::max(s.map, T * N);
+        }
         if (a == nullptr) continue;
-        const int64_t T = rows_of_product(i), N = p[i]->N, K = p[i]->K, rk = a->rank;
+        const int64_t rk = a->rank;
         s.rows = std::max(s.rows, T);
         s.n = std::max(s.n, N);
         s.rank = std::max(s.rank, rk);
@@ -328,7 +362,8 @@ AdScratch take_ad_scratch(Pool& pool, const AdSizes& s);
 /// keeps h = x A^T as FP16 rows with their own scales for the backward, adds before the row scales and the bias, and
 /// reads a DoRA's magnitude and a LoKr's factors as they are trained.
 void ad_product_fwd(const Adapter* ad, const uint16_t* x16, const float* rsx, float* y, const float* bias, int64_t R,
-                    int64_t N, int64_t K, const AdKeep& keep, const AdScratch& sc, prefill::Gemm& gemm, void* stream);
+                    int64_t N, int64_t K, const AdKeep& keep, const AdScratch& sc, prefill::Gemm& gemm, void* stream,
+                    const FrozenLora* assist = nullptr);
 
 /// The same product backwards: dYv [R][N] is the gradient reaching its rows (consumed: a DoRA scales it), dxv [R][K]
 /// the input's gradient (written, or added into with `accumulate`), the base weight's own dw and db where P has them,
