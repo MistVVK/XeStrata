@@ -17,6 +17,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
 #include "strata/core/mapped_pages.hpp"
+#include "strata/core/remote_experts.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/visit_schedule.hpp"
@@ -38,6 +39,7 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/strata_experts.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include "strata/platform/env.hpp"
 #include "strata/platform/memory.hpp"
@@ -1777,6 +1779,7 @@ bool PlainModel::load_loop(std::string& err) {
         lb_ = 0;
         le_ = spec_.n_layer;
         nkv_ = L.NKV;
+        if (!preflight_helpers({}, err)) return false;
         if (opt_.vram_experts_gb >= 0.0 && opt_.expert_slots < 0) {
             // Translate explicit --vram-experts-gb into an upper bound on free VRAM seen by open_experts.
             opt_.vram_free_mib = (int64_t) std::llround(opt_.vram_experts_gb * 1024.0) + 512;
@@ -1827,6 +1830,7 @@ bool PlainModel::load_loop(std::string& err) {
             }
         }
         finish_experts();
+        if (!open_helpers(err)) return false;
 
         // Allocate compact GGUF decode MoE buffers for direct native_expert_grouped / gguf_moe_*_f32 + CPU fallback.
         const int max_dec_t = L.gguf_f32_situ ? L.max_batch : std::max(16, opt_.max_t);
@@ -2527,6 +2531,35 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         if (any_miss) {
             strata::gpu::copy(L.h_res_xin, L.b_mlp_in, (size_t) M_stride * 4);
         }
+        // Optional helper GPUs (--remote-device / --expert-cache-device1..3): claim misses they hold and run in
+        // parallel with GPU 0 hits and CPU misses.
+        std::vector<RemoteExperts*> active_helpers;
+        if (any_miss) {
+            for (const auto& hp : self.remote_helpers()) {
+                if (hp != nullptr && hp->resident() > 0) active_helpers.push_back(hp.get());
+            }
+        }
+        std::vector<uint8_t> remote_owned;
+        std::vector<int32_t> remote_kind;
+        const bool helper_single_pass = !active_helpers.empty() && M <= k::kWindowMaxT && P <= k::kWindowMaxT * 10;
+        if (helper_single_pass) {
+            remote_owned.assign((size_t) P, 0);
+            remote_kind.assign((size_t) P, -1);
+            for (int pid = 0; pid < P; ++pid) {
+                const int e = L.h_res_topk[pid];
+                if (res_table[(size_t) ip * (size_t) L.E + (size_t) e] >= 0) remote_kind[(size_t) pid] = 0;
+            }
+            for (RemoteExperts* h : active_helpers) {
+                if (!h->begin(ip, L.h_res_xin, L.h_res_topk, M, L.K, remote_kind.data(), res_table.data(), err))
+                    return false;
+                for (int pid = 0; pid < P; ++pid) {
+                    if (h->owns(pid)) {
+                        remote_owned[(size_t) pid] = 1;
+                        remote_kind[(size_t) pid] = 0;
+                    }
+                }
+            }
+        }
         int ng = 0, n_ent = 0, n_gemm_pairs = 0;
         L.s_gemm_items.clear();
         L.g_cpu_exps.clear();
@@ -2555,8 +2588,12 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                     }
                 }
             } else {
-                L.gguf_misses += (int64_t) cnt;
-                L.g_cpu_exps.push_back(e);
+                const int head_pid = L.g_moe_head[(size_t) e];
+                const bool by_remote = helper_single_pass && head_pid >= 0 && remote_owned[(size_t) head_pid] != 0;
+                if (!by_remote) {
+                    L.gguf_misses += (int64_t) cnt;
+                    L.g_cpu_exps.push_back(e);
+                }
             }
         }
         L.h_grp_start_p[ng] = n_ent;
@@ -2654,6 +2691,17 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             }
             cpu_ms_acc += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
             (void) pool;
+        }
+        if (helper_single_pass) {
+            for (RemoteExperts* h : active_helpers) {
+                if (!h->finish(L.h_res_parts, err)) return false;
+            }
+            for (int pid = 0; pid < P; ++pid) {
+                if (remote_owned[(size_t) pid] != 0) {
+                    strata::gpu::copy_async(L.d_exp_parts + (size_t) pid * (size_t) D,
+                                            L.h_res_parts + (size_t) pid * (size_t) D, (size_t) D * 4, cs);
+                }
+            }
         }
         k::native_moe_combine_multi(L.d_exp_parts, L.b_topk_w, nullptr, L.b_moe_raw, D, L.K, M, cs);
         return true;

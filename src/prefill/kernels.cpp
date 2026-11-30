@@ -1141,11 +1141,12 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     if (T <= 0) return;
     kernels::native_moe_combine_multi(Dm, w, shared, bo, N, 10, (int) T, stream, sg, slot);
 }
-void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
+void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream, int64_t width) {
     if (T <= 0) return;
-    Q(stream).parallel_for(sycl::range<1>((size_t) (T * N)), [=](sycl::id<1> id) {
+    const int64_t W = width > 0 ? width : N;
+    Q(stream).parallel_for(sycl::range<1>((size_t) (T * W)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0];
-        acc[i] = shared[i] * sigm(sg[i / N]);
+        acc[i] = shared[i] * sigm(sg[i / W]);
     });
 }
 // one work-item per (token of the group, column): the token's rows summed in the group's row order

@@ -211,6 +211,10 @@ struct PlainOptions {
     /// (--expert-cache-remote-placement)
     std::array<int, 3> expert_cache_remote{};
     std::string expert_cache_remote_placement = "stripe";
+    /// --remote-device D[,D2..]|auto: explicit helper GPU(s) (engine index or PCI address, or "auto" for all other
+    /// discrete GPUs) used as static remote expert tiers; auto-sizes slots to fit free VRAM when
+    /// --expert-cache-deviceN is not set for that helper.
+    std::string remote_device;
     /// --split-roles any|helper and --split-skip-if-fits: the second GPU's role in --layer-split auto (a stage of the
     /// split, a helper expert cache, or none), as Qwen3.8-Flash-Next's (core/split_role.hpp)
     bool split_roles_helper = false;
@@ -764,6 +768,10 @@ public:
     bool is_ernie() const noexcept { return ernie_ != nullptr; }
     void ernie_print_profile() const;
 
+    /// Secondary remote expert tiers (core/remote_experts.hpp), opened on helper GPUs by --remote-device /
+    /// --expert-cache-device1..3.
+    const std::array<std::unique_ptr<RemoteExperts>, 3>& remote_helpers() const { return helpers_; }
+
 private:
     static void ernie_free(ErnieState*);
     std::unique_ptr<ErnieState, void (*)(ErnieState*)> ernie_{nullptr, &ernie_free};
@@ -857,9 +865,11 @@ private:
     int64_t lb_ = 0, le_ = 0;
     int dev_ = -1;
     std::vector<int> split_devs_;   ///< the root's: the engine's GPUs the stages take, in order
-    /// the root's --expert-cache-device1..3: each helper's GPU (-1: none) and its cache, every stage's dispatch's
+    /// the root's --remote-device / --expert-cache-device1..3: each helper's GPU (-1: none) and its cache
     std::array<int, 3> helper_dev_{-1, -1, -1};
+    std::array<bool, 3> helper_fit_{false, false, false};
     std::array<std::unique_ptr<RemoteExperts>, 3> helpers_;
+    bool preflight_helpers(const std::vector<int>& exclude_devs, std::string& err);
     bool open_helpers(std::string& err);
     /// The free slots of each layer take `want`'s (layer, expert) pairs in order, read in parallel; `filled`: how many
     bool fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want, int64_t& filled, std::string& err);
@@ -1308,6 +1318,12 @@ private:
     /// later stage's from `hand_in`
     bool prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err,
                        int64_t c_begin, int64_t c_end, const float* hand_in);
+    /// Layer-major prefill for small-VRAM long prompts (XESTRATA_PREFILL_LAYER_MAJOR=auto|1|0): runs each layer's
+    /// attention/GDN over sub-chunks in order and stages each routed expert once per super-chunk, borrowing extra
+    /// workspace from `cache_` slots when free VRAM is tight. Sets `ran=false` and returns true to fall back to
+    /// `prompt_chunks`.
+    bool prompt_layer_major(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, bool& ran,
+                            std::string& err);
     bool prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
                             std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in);
     /// prompt() of one stage; with a split, the chunks' agreed length first (prompt_split)

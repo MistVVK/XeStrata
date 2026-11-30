@@ -2900,6 +2900,8 @@ static void plain_usage(const std::string& arch) {
                  "                       virtual memory pages are 2 MiB or more)\n"
                  "  --batch N, --slots N --serve: decode up to N conversations together, a row each in a window\n"
                  "                       (docs/BATCHING.md; at most --max-t, as many as half the free VRAM holds)\n"
+                 "  --remote-device D[,D2..]|auto  helper GPU(s) (engine numbers, PCI addresses, or auto) dedicated to a\n"
+                 "                       secondary expert tier (auto-fits free VRAM unless --expert-cache-deviceN sets N)\n"
                  "  --expert-cache-device1 N (2, 3)  N more experts on a helper GPU (the first ones no stage runs on),\n"
                  "                       which computes the rows routed to them instead of the CPU\n"
                  "  --expert-cache-remote-placement stripe|layer  the helpers' experts dealt out in turn (default), or\n"
@@ -3070,6 +3072,7 @@ int plain_main(int argc, char** argv) {
     shared.pool_cores = &pool_cores;
     shared.shared_expert_arena = &opt.shared_arena;
     shared.expert_cache_remote_placement = &opt.expert_cache_remote_placement;
+    shared.remote_device = &opt.remote_device;
     shared.gpu_consume = true;
     shared.cvec_files = &cvecs.files;
     shared.cvec_first = &cvecs.first;

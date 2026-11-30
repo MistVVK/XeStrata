@@ -346,6 +346,7 @@ struct Options {
     int expert_cache = -1;
     std::array<int, 3> expert_cache_remote{}; ///< CUDA1..3 slots; CUDA0 keeps dense/state/MTP
     std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
+    std::string remote_device; ///< --remote-device D[,D2..]|auto: explicit helper GPU(s) for remote expert tier
     bool expert_cache_cpu_order = false;
     /// **R4.2g.  ROUND 328 MEASURED THAT THE GLOBAL ADMISSION POLICY CANNOT WORK, AND THIS IS THE FIX.**
     /// The default policy hands out slots in arrival order from one counter shared by all 48 layers, so the
@@ -834,6 +835,8 @@ void usage() {
                  "  --vram-free-mib N    size the auto expert cache as if at most N MiB of VRAM were free at the\n"
                  "                       start (setup writes what its warm-up saw, less 32: the free VRAM moves a\n"
                  "                       few MiB between starts, the cache's slots with it, and the answers' bits)\n"
+                 "  --remote-device D[,D2..]|auto  helper GPU(s) (engine numbers, PCI addresses, or auto) dedicated to a\n"
+                 "                       secondary expert tier (auto-fits free VRAM unless --expert-cache-deviceN sets N)\n"
                  "  --expert-cache-device1 N  pre-fill N experts on CUDA1 (experimental)\n"
                  "  --expert-cache-device2 N  pre-fill N more experts on CUDA2\n"
                  "  --expert-cache-device3 N  pre-fill N more experts on CUDA3\n"
@@ -2625,6 +2628,7 @@ int main(int argc, char** argv) {
     shared.pool_cores = &o.pool_cores;
     shared.shared_expert_arena = &o.shared_expert_arena;
     shared.expert_cache_remote_placement = &o.expert_cache_remote_placement;
+    shared.remote_device = &o.remote_device;
     shared.expert_cache = &o.expert_cache;
     shared.gpu_consume = true;
     shared.cvec_files = &o.cvec_files;
@@ -2979,25 +2983,47 @@ int main(int argc, char** argv) {
     // the helper-GPU expert caches (--expert-cache-remote, upstream's docs/SECOND_GPU.md): CUDA1..3 on one GPU; with a layer
     // split, the visible GPUs no stage runs on, in order
     int remote_dev[3] = {1, 2, 3};
-    // --layer-split auto's helper of a mixed pack: its count is from the experts' mean size, so it takes what fits
+    // --layer-split auto's helper of a mixed pack, or --remote-device without explicit slot counts: takes what fits
     bool remote_fit = false;
+    if (!o.remote_device.empty()) {
+        std::vector<int> rdevs;
+        bool is_auto = false;
+        std::string rerr;
+        if (!strata::core::parse_remote_devices(o.remote_device, split_devs, rdevs, is_auto, rerr)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", rerr.c_str());
+            return 2;
+        }
+        if (rdevs.empty() && is_auto) {
+            std::fprintf(stderr, "xestrata generate: --remote-device auto: no secondary discrete GPU available\n");
+        } else {
+            for (size_t r = 0; r < rdevs.size() && r < 3; ++r) {
+                remote_dev[r] = rdevs[r];
+                if (o.expert_cache_remote[r] <= 0) {
+                    o.expert_cache_remote[r] = INT32_MAX;
+                    remote_fit = true;
+                }
+            }
+        }
+    }
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
             std::fprintf(stderr, "xestrata generate: a layer split across GPUs needs --expert-profile\n");
             return 2;
         }
-        const int n_vis = strata::core::Runtime::count();
-        int next_free = 1;
-        for (int r = 0; r < 3; ++r) {
-            if (o.expert_cache_remote[(size_t) r] <= 0) continue;
-            while (next_free < n_vis &&
-                   std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end()) ++next_free;
-            if (next_free >= n_vis) {
-                std::fprintf(stderr, "xestrata generate: --expert-cache-remote with a layer split needs a GPU that runs no "
-                                     "stage (%d visible, %zu used by the split)\n", n_vis, split_devs.size() + 1);
-                return 2;
+        if (o.remote_device.empty()) {
+            const int n_vis = strata::core::Runtime::count();
+            int next_free = 1;
+            for (int r = 0; r < 3; ++r) {
+                if (o.expert_cache_remote[(size_t) r] <= 0) continue;
+                while (next_free < n_vis &&
+                       std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end()) ++next_free;
+                if (next_free >= n_vis) {
+                    std::fprintf(stderr, "xestrata generate: --expert-cache-remote with a layer split needs a GPU that runs no "
+                                         "stage (%d visible, %zu used by the split)\n", n_vis, split_devs.size() + 1);
+                    return 2;
+                }
+                remote_dev[r] = next_free++;
             }
-            remote_dev[r] = next_free++;
         }
         std::string devs;
         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
@@ -6626,7 +6652,7 @@ int main(int argc, char** argv) {
                 for (const auto& pr : st->profile)
                     if (st->cache.slot_of(pr.first, pr.second) < 0) ranked.push_back(pr);
         }
-        if (multi_remote) {
+        if (multi_remote || remote_fit) {
             // the shipped frequency profile names only 8000 of 24576 experts: once it is exhausted the rest of the VRAM
             // fills from the unranked pairs, expert by expert across the layers (remote_ranking)
             ranked = strata::core::remote_ranking(ranked, g.n_layers, g.n_expert);

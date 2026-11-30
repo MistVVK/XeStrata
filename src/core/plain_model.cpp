@@ -961,28 +961,12 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         std::fprintf(stderr, "xestrata plain: blocks %lld .. %lld on the CPU (%s), the first %lld and the head on the GPU\n",
                      (long long) le_, (long long) (nl - 1), cpu_tail_->describe().c_str(), (long long) le_);
     }
-    // --expert-cache-device1..3: the first GPUs no stage runs on, their contexts made before the experts' RAM copy is
-    // registered with any GPU (RemoteExperts::preflight, as generate.cpp's)
-    if (opt_.expert_cache_remote_placement != "stripe" && opt_.expert_cache_remote_placement != "layer") {
-        err = "plain model: --expert-cache-remote-placement takes stripe or layer";
-        return false;
-    }
-    for (int r = 0, next = 1; r < 3; ++r) {
-        if (opt_.expert_cache_remote[(size_t) r] <= 0) continue;
-        while (next < Runtime::count() && !at.empty() &&
-               std::find(split_devs_.begin(), split_devs_.begin() + (std::ptrdiff_t) at.size() + 1, next) !=
-                   split_devs_.begin() + (std::ptrdiff_t) at.size() + 1)
-            ++next;
-        double free_gib = 0;
-        if (next >= Runtime::count() || !RemoteExperts::preflight(next, free_gib, err)) {
-            err = "plain model: --expert-cache-device" + std::to_string(r + 1) + ": " +
-                  (next >= Runtime::count() ? std::string("no GPU left that runs no stage") : err);
-            return false;
-        }
-        std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy\n", next,
-                     strata::gpu::device_name(next).c_str(), free_gib);
-        helper_dev_[(size_t) r] = next++;
-    }
+    // --remote-device / --expert-cache-device1..3: helper GPUs no stage runs on, their contexts made before the
+    // experts' RAM copy is registered with any GPU (RemoteExperts::preflight, as generate.cpp's)
+    std::vector<int> split_excl;
+    if (!at.empty())
+        split_excl.assign(split_devs_.begin(), split_devs_.begin() + (std::ptrdiff_t) at.size() + 1);
+    if (!preflight_helpers(split_excl, err)) return false;
     {
         const OnDevice on(dev_);
         if (!load_arch(err)) return false;
@@ -1322,7 +1306,9 @@ bool PlainModel::split_auto_points(std::string& err) {
 bool PlainModel::split_auto_role(std::string& err) {
     const int n = (int) split_devs_.size();
     if (n != 2) return true;
-    if (opt_.expert_cache_remote[0] > 0 || opt_.expert_cache_remote[1] > 0 || opt_.expert_cache_remote[2] > 0) return true;
+    if (opt_.expert_cache_remote[0] > 0 || opt_.expert_cache_remote[1] > 0 || opt_.expert_cache_remote[2] > 0 ||
+        !opt_.remote_device.empty())
+        return true;
     const ModelSpec& s = spec_;
     const int64_t L = s.n_layer, E = s.n_expert, M = s.n_moe_layers();
     if (M < 1 || E < 1 || opt_.profile.empty()) return true;
@@ -3466,27 +3452,95 @@ bool PlainModel::fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want,
     return true;
 }
 
+bool PlainModel::preflight_helpers(const std::vector<int>& exclude_devs, std::string& err) {
+    helper_dev_.fill(-1);
+    helper_fit_.fill(false);
+    if (opt_.expert_cache_remote_placement != "stripe" && opt_.expert_cache_remote_placement != "layer") {
+        err = "plain model: --expert-cache-remote-placement takes stripe or layer";
+        return false;
+    }
+    if (!opt_.remote_device.empty()) {
+        std::vector<int> rdevs;
+        bool is_auto = false;
+        if (!parse_remote_devices(opt_.remote_device, exclude_devs, rdevs, is_auto, err)) {
+            err.insert(0, "plain model: ");
+            return false;
+        }
+        if (rdevs.empty() && is_auto) {
+            std::fprintf(stderr, "xestrata plain: --remote-device auto: no secondary discrete GPU available\n");
+            return true;
+        }
+        for (size_t r = 0; r < rdevs.size() && r < 3; ++r) {
+            double free_gib = 0;
+            if (!RemoteExperts::preflight(rdevs[r], free_gib, err)) {
+                err.insert(0, "plain model: --remote-device GPU " + std::to_string(rdevs[r]) + ": ");
+                return false;
+            }
+            helper_dev_[r] = rdevs[r];
+            helper_fit_[r] = opt_.expert_cache_remote[r] <= 0;
+            std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy%s\n",
+                         rdevs[r], strata::gpu::device_name(rdevs[r]).c_str(), free_gib,
+                         helper_fit_[r] ? " (auto-fit)" : "");
+        }
+        return true;
+    }
+    for (int r = 0, next = 1; r < 3; ++r) {
+        if (opt_.expert_cache_remote[(size_t) r] <= 0) continue;
+        while (next < Runtime::count() &&
+               std::find(exclude_devs.begin(), exclude_devs.end(), next) != exclude_devs.end())
+            ++next;
+        double free_gib = 0;
+        if (next >= Runtime::count() || !RemoteExperts::preflight(next, free_gib, err)) {
+            err = "plain model: --expert-cache-device" + std::to_string(r + 1) + ": " +
+                  (next >= Runtime::count() ? std::string("no GPU left that runs no stage") : err);
+            return false;
+        }
+        std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy\n", next,
+                     strata::gpu::device_name(next).c_str(), free_gib);
+        helper_dev_[(size_t) r] = next++;
+    }
+    return true;
+}
+
 bool PlainModel::open_helpers(std::string& err) {
     if (dense_ || std::all_of(helper_dev_.begin(), helper_dev_.end(), [](int d) { return d < 0; })) return true;
     const int64_t L = n_moe_, E = spec_.n_expert;
+    if (L <= 0 || E <= 0 || src_ == nullptr) return true;
     std::vector<uint8_t> claimed((size_t) (L * E), 0);
     for (PlainModel* st : chain())
         for (size_t i = 0; i < st->res_.size() && i < claimed.size(); ++i)
             if (st->res_[i] >= 0) claimed[i] = 1;
     std::array<int, 3> caps{};
-    for (int r = 0; r < 3; ++r) caps[(size_t) r] = helper_dev_[(size_t) r] >= 0 ? opt_.expert_cache_remote[(size_t) r] : 0;
+    const int max_slots = (int) std::min<int64_t>(INT32_MAX, L * E);
+    for (int r = 0; r < 3; ++r) {
+        if (helper_dev_[(size_t) r] < 0) continue;
+        caps[(size_t) r] = helper_fit_[(size_t) r] ? max_slots : opt_.expert_cache_remote[(size_t) r];
+    }
     const auto by = remote_placement(remote_ranking(prior_, L, E), L, E, caps,
                                      opt_.expert_cache_remote_placement == "layer",
                                      [&](int32_t l, int32_t e) { return claimed[(size_t) (l * E + e)] != 0; });
     for (int r = 0; r < 3; ++r) {
         if (helper_dev_[(size_t) r] < 0) continue;
+        if (by[(size_t) r].empty()) {
+            if (helper_fit_[(size_t) r]) {
+                std::fprintf(stderr,
+                             "xestrata plain: helper GPU %d skipped (all experts already resident on GPU 0)\n",
+                             helper_dev_[(size_t) r]);
+                continue;
+            }
+            err = "plain model: GPU" + std::to_string(helper_dev_[(size_t) r]) +
+                  " experts: no unclaimed experts remain";
+            return false;
+        }
         auto h = std::make_unique<RemoteExperts>();
-        if (!h->open(helper_dev_[(size_t) r], caps[(size_t) r], L, E, by[(size_t) r], cache_, *src_, claimed, err)) {
+        if (!h->open(helper_dev_[(size_t) r], caps[(size_t) r], L, E, by[(size_t) r], cache_, *src_, claimed, err,
+                     helper_fit_[(size_t) r])) {
             err.insert(0, "plain model: ");
             return false;
         }
-        std::fprintf(stderr, "xestrata plain: helper GPU %d holds %lld more experts (%.2f GiB), placed %s\n",
-                     helper_dev_[(size_t) r], (long long) h->resident(), h->gib(),
+        std::fprintf(stderr, "xestrata plain: helper GPU %d (%s) holds %lld more experts (%.2f GiB), placed %s\n",
+                     helper_dev_[(size_t) r], strata::gpu::device_name(helper_dev_[(size_t) r]).c_str(),
+                     (long long) h->resident(), h->gib(),
                      opt_.expert_cache_remote_placement.c_str());
         for (PlainModel* st : chain())
             if (st->disp_.remote_count < 3) st->disp_.remote[st->disp_.remote_count++] = h.get();
