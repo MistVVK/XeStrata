@@ -23,7 +23,8 @@ struct ControlVectorLoad {
 
 /// `files`: (path, scale) pairs.  `hint_expected`: the architecture the files should name (a mismatch is a warning,
 /// not an error); `who`: the engine's name in that warning; `hint_named`: the warning also names the expected
-/// architecture (generate's form).  `hc`: cvec_upload's head-count argument.  `mode`: 0 project, 1 add.
+/// architecture (generate's form).  `hc`: cvec_upload's head-count argument.  `mode`: 0 project, 1 add, 2 block-project
+/// (allows layer 0 / `direction.0` and `single:0`).
 bool load_control_vectors(const std::vector<std::pair<std::string, float>>& files, int64_t L, int64_t N, int64_t hc,
                           int first, int last, int mode, int single, const std::string& hint_expected,
                           const std::string& who, bool hint_named, ControlVectorLoad& out, std::string& err);

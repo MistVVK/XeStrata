@@ -91,6 +91,7 @@ CvecTables cvec_tables() {
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
                  int64_t n_embd, int64_t hc, std::string& err) {
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
+    if (first < 0) { err = "control vector: negative first layer"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
     free_tables();   // a new vector replaces the old one (free drains the queues first)
     g_dir_host = dir;
@@ -187,6 +188,58 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
         });
     });
     if (!stream) core::Runtime::get().wait(e, "cvec_apply");
+}
+
+void cvec_apply_block_out(float* bo, int64_t layer, int64_t T, int64_t bo_ld, void* stream) {
+    if (!g_cvec.loaded() || g_cvec.mode != 2 || T < 1) return;
+    if (bo == nullptr) throw std::runtime_error("cvec_apply_block_out: null block_out");
+    if (layer < 0 || layer >= (int64_t) g_cvec.steered.size())
+        throw std::runtime_error("cvec_apply_block_out: layer out of range");
+    const CvecTables tb = cvec_tables();
+    auto& q = core::Runtime::get().stream(stream);
+    const float* dir = tb.dir;
+    const float* s_l = tb.s;
+    const int* on = tb.on;
+    const int n = (int) g_cvec.n_embd;
+    const auto e = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(THREADS / WARP), h);
+        // one work-group per token: bo[t] <- bo[t] - s_l (bo[t] . v_l) v_l when enabled, untouched when off
+        h.parallel_for(sycl::nd_range<1>((size_t) T * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t t = (int64_t) it.get_group(0);
+            const int tid = (int) it.get_local_id(0);
+            const float sv = s_l[layer];
+            if (*on == 0 || sv == 0.0f) return;   // uniform over the group: bitwise no-op when off
+            float* b = bo + t * bo_ld;
+            const float* v = dir + layer * n;
+            float x[MAXK];
+            float dot = 0.0f;
+            for (int k = 0; k < MAXK; ++k) {
+                const int d = tid + k * THREADS;
+                if (d < n) {
+                    const float xv = b[d];
+                    x[k] = xv;
+                    dot = sycl::fma(xv, v[d], dot);
+                }
+            }
+            for (int o = 16; o > 0; o >>= 1) dot += sycl::permute_group_by_xor(sg, dot, o);
+            if ((tid & 31) == 0) part[tid >> 5] = dot;
+            sycl::group_barrier(it.get_group());
+            if (tid < 32) {
+                float p = tid < THREADS / 32 ? part[tid] : 0.0f;
+                for (int o = 16; o > 0; o >>= 1) p += sycl::permute_group_by_xor(sg, p, o);
+                if (tid == 0) part[0] = p;
+            }
+            sycl::group_barrier(it.get_group());
+            dot = part[0] * sv;   // s (bo . v)
+            for (int k = 0; k < MAXK; ++k) {
+                const int d = tid + k * THREADS;
+                if (d < n) b[d] = sycl::fma(-dot, v[d], x[k]);
+            }
+        });
+    });
+    if (!stream) core::Runtime::get().wait(e, "cvec_apply_block_out");
 }
 
 }  // namespace strata::kernels

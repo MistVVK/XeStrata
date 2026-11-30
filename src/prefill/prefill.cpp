@@ -4674,7 +4674,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
-                // control vector)
+                // residual-stream control vector)
+                if (strata::kernels::cvec().covers_block_out(l)) {
+                    try {
+                        strata::kernels::cvec_apply_block_out(m.bo, l, T, N, m.cs);
+                    } catch (const std::exception& e) {
+                        err = std::string("prefill: ") + e.what();
+                        return false;
+                    }
+                }
                 const int64_t nl = half == 0 ? l : l + 1;
                 pt.mark(kPfHcWrite, cs);   // (after layer 0's: the wait for the PLE rows, ple_land)
                 // a steered layer's write, vector and next norm as one pass too (upstream 6448f0f7; the same bits);
@@ -5739,6 +5747,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
                     pt.mark(kPfHcWrite, cs);
+                    if (strata::kernels::cvec().covers_block_out(l - 1)) {
+                        try {
+                            strata::kernels::cvec_apply_block_out(acc, l - 1, T, N, cs);
+                        } catch (const std::exception& e) {
+                            err = std::string("prefill (layer-major): ") + e.what();
+                            return false;
+                        }
+                    }
                     gr_write(m.R, acc, m.inj, HC, T, cs);
                     if (strata::kernels::cvec().covers(l - 1))   // --control-vector-scaled
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
@@ -6049,6 +6065,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     const core::WeightRef* wnn = need(v, "hc_ffn_norm.weight", err);
                     if (!wnn) return false;
                     pt.mark(kPfHcWrite, cs);
+                    if (strata::kernels::cvec().covers_block_out(l)) {
+                        try {
+                            strata::kernels::cvec_apply_block_out(m.bo, l, T, N, cs);
+                        } catch (const std::exception& e) {
+                            err = std::string("prefill (layer-major): ") + e.what();
+                            return false;
+                        }
+                    }
                     gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                 }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done

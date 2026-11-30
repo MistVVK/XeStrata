@@ -1395,6 +1395,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, Q81Rule::Decode, cs);
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
             }
+            if (cvec().covers_block_out(l))
+                cvec_apply_block_out(bo_ + tb * N, l, n, N, cs);
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
@@ -1554,6 +1556,14 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 MoEBuffers mb = ss.moe;
                 mb.weights = w_ + t * K; mb.shared = shared_ + t * N;
                 if (!moe_combine_parts(g, l, K, mb, win_.parts(t), bo_ + t * N, cs, err)) return false;
+            }
+        }
+        if (cvec().covers_block_out(l)) {
+            try {
+                cvec_apply_block_out(bo_ + tb * N, l, n, N, cs);
+            } catch (const std::exception& e) {
+                err = "verify layer " + std::to_string(l) + ": " + e.what();
+                return false;
             }
         }
         stamp(l, 24, grp);

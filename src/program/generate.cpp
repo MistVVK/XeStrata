@@ -591,13 +591,15 @@ struct Options {
     /// the driver, the engine, the model, the settings: draft_costs_key) is built again.  --draft-costs-key TEXT: more
     /// of the key from the server (the engine file's size).
     std::string draft_costs, draft_costs_key;
-    /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
-    /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
-    /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
+    /// A control vector (strata/kernels/cvec.hpp), with llama.cpp's flags: `add` and `project` apply on the residual
+    /// stream after each covered layer's FFN write; `block-project` projects out a direction from each covered layer's
+    /// attention and FFN block outputs before the hyper-connection write (e.g. `--control-vector-scaled FILE:1.0
+    /// --control-vector-layer-range 0 47 --cvec-mode block-project --cvec-dir single:0`).  None by default; --serve
+    /// switches a loaded one per request.
     std::vector<std::pair<std::string, float>> cvec_files;
-    int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
-    int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
-    int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    int cvec_first = -1, cvec_last = -1;   ///< defaults: 1 .. the last layer (0 .. the last in block-project mode)
+    int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default), 2 = block-project
+    int cvec_single = -1;                  ///< --cvec-dir single:L (project / block-project): layer L's direction everywhere
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -765,11 +767,12 @@ void usage() {
                  "  --draft-costs FILE   --serve: the window costs a table built on this machine from its requests,\n"
                  "                       then fixed (the same request, the same windows on every start); off: live\n"
                  "  --draft-costs-key TEXT  more of what the table is valid for (the server's)\n"
-                 "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
-                 "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
-                 "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
-                 "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
-                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF (llama.cpp's format;\n"
+                 "                       --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
+                 "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last, or 0 .. the last for block-project)\n"
+                 "  --cvec-mode add|project|block-project  h += s v (default), h -= s (h.v) v on the residual stream,\n"
+                 "                       or bo -= s (bo.v) v on each attention/FFN block output (v unit)\n"
+                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project/block-project)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -1399,9 +1402,10 @@ bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss,
 }
 
 // --control-vector-scaled: llama.cpp's `common_control_vector_load` (every file's `direction.<l>` times its scale,
-// summed; layer 0 has none) and `llama_adapter_cvec::apply` with the projection-mode patch (project: the unit
-// direction and its norm as the scale), into the tables `cvec_upload` takes.  `summary` is what INFO reports;
-// `digest` identifies the uploaded tables, mode and range exactly (a session file is bound to it).
+// summed; residual-stream modes skip layer 0, block-project allows layer 0) and `llama_adapter_cvec::apply` with the
+// projection-mode extensions (project / block-project: the unit direction and its norm as the scale), into the tables
+// `cvec_upload` takes.  `summary` is what INFO reports; `digest` identifies the uploaded tables, mode and range
+// exactly (a session file is bound to it).
 bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g, std::string& summary,
                           uint64_t& digest, std::string& err) {
     strata::core::ControlVectorLoad cv;
@@ -1420,9 +1424,10 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         if (digest == 0) digest = 1;   // 0 means "none loaded"
     }
     summary = cv.summary;
+    const char* mode_name = o.cvec_mode == 0 ? "project" : o.cvec_mode == 2 ? "block-project" : "add";
     // the line llama.cpp's patched build prints, so a log shows the same thing
     std::fprintf(stderr, "xestrata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
-                 o.cvec_mode == 0 ? "project" : "add", cv.single >= 0 ? "single" : "per-layer", cv.first, cv.last,
+                 mode_name, cv.single >= 0 ? "single" : "per-layer", cv.first, cv.last,
                  cv.steered);
     return true;
 }
