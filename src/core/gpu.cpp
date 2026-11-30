@@ -3,6 +3,7 @@
 // src/core/gpu.cpp - see include/strata/core/gpu.hpp.
 #include "strata/core/gpu.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/hip_arena.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/platform/memory.hpp"
@@ -442,6 +443,7 @@ void pin_reserve_release() {
 }
 
 void free(const void* p) {
+    if (core::hip_arena::free_if_owned(p)) return;
     {
         std::lock_guard<std::mutex> lock(g_live_mu);
         if (auto it = g_live.find(p); it != g_live.end()) {
@@ -641,6 +643,7 @@ void vmem_delete(VmemSegment* seg) { delete seg; }
 
 bool is_host_usm(const void* p) {
     if (!p) return false;
+    if (core::hip_arena::contains(p, nullptr)) return true;
     try {
         const core::Runtime* owner = core::Runtime::owner(p);
         return owner && sycl::get_pointer_type(p, owner->context()) == sycl::usm::alloc::host;
@@ -650,6 +653,8 @@ bool is_host_usm(const void* p) {
 
 bool kernels_read_host(const void* p) {
     if (!p) return false;
+    int hip_owner = -1;
+    if (core::hip_arena::contains(p, &hip_owner)) return hip_owner == rt().ordinal();
     try { return core::Runtime::owner(p) == &rt() && sycl::get_pointer_type(p, rt().context()) == sycl::usm::alloc::host; }
     catch (const std::exception&) { return false; }
 }
