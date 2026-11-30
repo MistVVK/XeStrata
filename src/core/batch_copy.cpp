@@ -52,14 +52,14 @@ BatchEnvMode batch_env_mode() {
     return mode;
 }
 
+#if defined(STRATA_CUDA_MEMOP) && SYCL_EXT_ONEAPI_BACKEND_CUDA
+
 sycl::queue* queue_of(Stream s) {
     if (s == nullptr) return &core::Runtime::get().compute();
     core::Runtime* owner = core::Runtime::owner_of_stream(s);
     if (owner == nullptr) return nullptr;
     return &owner->stream(s);
 }
-
-#if defined(STRATA_CUDA_MEMOP) && SYCL_EXT_ONEAPI_BACKEND_CUDA
 
 void* open_loaded(const char* name) {
 #if defined(_WIN32)
