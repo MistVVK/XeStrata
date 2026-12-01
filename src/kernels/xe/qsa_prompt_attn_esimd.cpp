@@ -24,6 +24,7 @@
 // headers), and the run-time check (int8_dpas16) never launches it there.
 #include "qsa_prompt_attn_esimd.hpp"
 
+#include "strata/core/per_device.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/platform/env.hpp"
@@ -47,6 +48,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <type_traits>
 
 namespace strata::kernels::xe {
 namespace {
@@ -443,6 +446,397 @@ sycl::event launch(sycl::queue& q, const Args a, int64_t n_q) {
                        EsimdAttn<QL, PL>{a});
     });
 }
+
+// ---- Clean-room Xe2 native s4 DPAS + 2-byte-plane (s8 hi + u8 lo) 16-bit activation kernels & named_barrier prototype
+#if STRATA_ESIMD_BODY
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int, 128> dpas_s4_s8(const simd<int, 128>& acc,
+                                                                      const simd<int, 64>& b,
+                                                                      const simd<int, 64>& a) {
+    return xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8>(acc, b, a);
+}
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int, 128> dpas_s4_u8(const simd<int, 128>& acc,
+                                                                      const simd<int, 64>& b,
+                                                                      const simd<int, 64>& a) {
+    return xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8>(acc, b, a);
+}
+
+// Repack 16 raw Q4_0 blocks (one 32-value K-block across 16 output columns) into Xe2 s4 VNNI layout:
+// B_u32[g * 16 + col] holds 8 signed 4-bit nibbles (code - 8 == code ^ 8) for k = 8*g .. 8*g + 7 (g = 0..3).
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void load_q4_0_tile_s4(const uint8_t* wx, size_t row_bytes, int64_t n0,
+                                                                   int64_t n_out, int64_t b, simd<int, 64>& b_s4,
+                                                                   simd<float, 16>& ws) {
+    auto b_u32 = b_s4.template bit_cast_view<uint32_t>();
+    simd<uint16_t, 16> sc16 = 0;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        if (n0 + c < n_out) {
+            const uint8_t* blk = wx + (size_t) (n0 + c) * row_bytes + (size_t) b * 18u;
+            sc16[c] = *reinterpret_cast<const uint16_t*>(blk);
+            // block_q4_0 is 18 bytes, so blk + 2 is only 2-byte aligned on even blocks; gather<uint16_t, 8> is safe.
+            const simd<uint32_t, 8> off16(0u, 2u);
+            simd<uint16_t, 8> q16 = gather<uint16_t, 8>(reinterpret_cast<const uint16_t*>(blk + 2), off16);
+            simd<uint32_t, 4> q32 = q16.template bit_cast_view<uint32_t>() ^ 0x88888888u;
+            simd<uint32_t, 4> lp = (q32 & 0x000F000Fu) | ((q32 >> 4) & 0x00F000F0u);
+            simd<uint32_t, 4> lo16 = (lp & 0xFFu) | ((lp >> 8) & 0xFF00u);
+            simd<uint32_t, 4> qh = q32 >> 4;
+            simd<uint32_t, 4> hp = (qh & 0x000F000Fu) | ((qh >> 4) & 0x00F000F0u);
+            simd<uint32_t, 4> hi16 = (hp & 0xFFu) | ((hp >> 8) & 0xFF00u);
+            b_u32[c] = lo16[0] | (lo16[1] << 16);
+            b_u32[16 + c] = lo16[2] | (lo16[3] << 16);
+            b_u32[32 + c] = hi16[0] | (hi16[1] << 16);
+            b_u32[48 + c] = hi16[2] | (hi16[3] << 16);
+        } else {
+            b_u32[c] = 0u;
+            b_u32[16 + c] = 0u;
+            b_u32[32 + c] = 0u;
+            b_u32[48 + c] = 0u;
+        }
+    }
+    simd<sycl::half, 16> sch = sc16.template bit_cast_view<sycl::half>();
+    ws = sch;
+}
+#endif
+
+// 1-work-item runtime self-check for Xe2 native s4 x s8 and s4 x u8 DPAS packing and signed arithmetic.
+struct S4DpasCheck {
+    int* out;
+    void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) id; (void) out;
+#else
+        (void) id;
+        simd<int, 64> a_hi = 0, a_lo = 0, b_s4 = 0;
+        auto ah_b = a_hi.template bit_cast_view<int8_t>();
+        auto al_b = a_lo.template bit_cast_view<uint8_t>();
+        auto b_u32 = b_s4.template bit_cast_view<uint32_t>();
+        // Row m: A_hi(m, k) = (m - 3), A_lo(m, k) = (k == 0 ? 200 : 1); B_s4(k, n): s4 value ((n % 16) - 8)
+        for (int m = 0; m < 8; ++m) {
+            for (int k = 0; k < 32; ++k) {
+                ah_b[m * 32 + k] = (int8_t) (m - 3);
+                al_b[m * 32 + k] = (uint8_t) (k == 0 ? 200 : 1);
+            }
+        }
+        for (int n = 0; n < 16; ++n) {
+            const uint32_t nib = (uint32_t) ((n - 8) & 0xF);
+            const uint32_t w8 = nib * 0x11111111u;
+            for (int g = 0; g < 4; ++g) b_u32[g * 16 + n] = w8;
+        }
+        simd<int, 128> z = 0;
+        simd<int, 128> r_hi = dpas_s4_s8(z, b_s4, a_hi);
+        simd<int, 128> r_lo = dpas_s4_u8(z, b_s4, a_lo);
+        int ok = 1;
+        for (int m = 0; m < 8; ++m) {
+            for (int n = 0; n < 16; ++n) {
+                const int wv = n - 8;
+                const int exp_hi = 32 * (m - 3) * wv;
+                const int exp_lo = (200 + 31) * wv;
+                if (r_hi[m * 16 + n] != exp_hi || r_lo[m * 16 + n] != exp_lo) ok = 0;
+            }
+        }
+        *out = ok;
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+struct Q4S4GroupedArgs {
+    const uint8_t* w;
+    const uint8_t* const* wtab;
+    size_t woff, expert_bytes, row_bytes;
+    const int8_t* x8;
+    const float* xs;
+    const int32_t* bounds;
+    const int32_t* ids;
+    float* dst;
+    int64_t K, n_out, ld_dst, tiles_m, tiles_n;
+};
+
+// Direct iq_mmq_grouped Q4_0 kernel on Xe2 native s4 x s8 DPAS: 4 HW threads/WG (WN=64 outputs, WM rows).
+template <int WM>
+struct Q4S4GroupedEsimd {
+    static constexpr int WG_T = 4, WN = WG_T * 16, TPS = WM / 8;
+    Q4S4GroupedArgs a;
+
+    void operator()(sycl::nd_item<1> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        const int64_t g = (int64_t) ndi.get_group(0);
+        const int t = (int) ndi.get_local_id(0);
+        const int64_t per = a.tiles_m * a.tiles_n, e = g / per, r = g % per;
+        const int64_t m0 = (r % a.tiles_m) * WM, n0 = (r / a.tiles_m) * WN + (int64_t) t * 16;
+        const int64_t row0 = a.bounds[e], rows = a.bounds[e + 1] - row0;
+        if (m0 >= rows || n0 >= a.n_out) return;
+        const uint8_t* wx = a.wtab != nullptr ? a.wtab[e] + a.woff : a.w + (size_t) e * a.expert_bytes;
+        const int64_t live = rows - m0 < WM ? rows - m0 : WM;
+        const int64_t nb = a.K / 32;
+
+        simd<float, 128> acc[TPS];
+#pragma unroll
+        for (int tp = 0; tp < TPS; ++tp) acc[tp] = 0.0f;
+
+        for (int64_t b = 0; b < nb; ++b) {
+            simd<int, 64> b_s4;
+            simd<float, 16> ws;
+            load_q4_0_tile_s4(wx, a.row_bytes, n0, a.n_out, b, b_s4, ws);
+#pragma unroll
+            for (int tp = 0; tp < TPS; ++tp) {
+                const int64_t base_r = (int64_t) tp * 8;
+                if (base_r >= live) break;
+                simd<int, 64> a_s8 = 0;
+                float xsc[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int64_t rr = base_r + i;
+                    if (rr < live) {
+                        const int64_t grow = row0 + m0 + rr;
+                        a_s8.template select<8, 1>(i * 8) =
+                            block_load<int, 8>(reinterpret_cast<const int*>(a.x8 + grow * a.K + b * 32));
+                        xsc[i] = a.xs[grow * nb + b];
+                    } else {
+                        xsc[i] = 0.0f;
+                    }
+                }
+                simd<int, 128> z = 0;
+                simd<int, 128> ci = dpas_s4_s8(z, b_s4, a_s8);
+                simd<float, 128> cf = ci;
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    acc[tp].template select<16, 1>(i * 16) += cf.template select<16, 1>(i * 16) * (ws * xsc[i]);
+            }
+        }
+#pragma unroll
+        for (int tp = 0; tp < TPS; ++tp) {
+            for (int i = 0; i < 8; ++i) {
+                const int64_t rr = (int64_t) tp * 8 + i;
+                if (rr >= live) break;
+                const int64_t dst_row = (int64_t) a.ids[row0 + m0 + rr];
+                float* out = a.dst + dst_row * a.ld_dst + n0;
+                simd<float, 16> v = acc[tp].template select<16, 1>(i * 16);
+                if (n0 + 16 <= a.n_out) {
+                    block_store<float, 16>(out, v);
+                } else {
+                    for (int c = 0; c < 16 && n0 + c < a.n_out; ++c) out[c] = v[c];
+                }
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+struct Q4S4RepackedArgs {
+    const uint8_t* w_vnni;   // [N / 16][K / 32] tiles of 288 bytes (16 fp16 scales + 64 int32 s4 VNNI)
+    const float* x;          // [M, K] FP32
+    float* y;                // [M, N] FP32
+    int64_t M, N, K;
+};
+
+// Load-time-repacked s4 DPAS + 2-byte-plane (x = 256*hi + lo, s8 hi + u8 lo) 16-bit activation kernel.
+// TWO_PLANE=false runs 1-plane s8 on the same repacked s4 VNNI layout for clean A/B comparison.
+template <int WM, bool TWO_PLANE>
+struct Q4S4RepackedEsimd {
+    static constexpr int WG_T = 4, WN = WG_T * 16, TPS = WM / 8;
+    Q4S4RepackedArgs a;
+
+    void operator()(sycl::nd_item<2> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        const int64_t m0 = (int64_t) ndi.get_group(0) * WM;
+        const int64_t n0 = (int64_t) ndi.get_group(1) * WN + (int64_t) ndi.get_local_id(1) * 16;
+        if (m0 >= a.M || n0 >= a.N) return;
+        const int64_t live = a.M - m0 < WM ? a.M - m0 : WM;
+        const int64_t nb = a.K / 32;
+        const uint8_t* tile_base = a.w_vnni + (size_t) (n0 / 16) * (size_t) nb * 288u;
+
+        simd<float, 128> acc[TPS];
+#pragma unroll
+        for (int tp = 0; tp < TPS; ++tp) acc[tp] = 0.0f;
+
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* tp_ptr = tile_base + (size_t) b * 288u;
+            simd<uint16_t, 16> sc16 = block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(tp_ptr));
+            simd<sycl::half, 16> sch = sc16.template bit_cast_view<sycl::half>();
+            simd<float, 16> ws = sch;
+            simd<int, 64> b_s4 = block_load<int, 64>(reinterpret_cast<const int*>(tp_ptr + 32));
+#pragma unroll
+            for (int tp = 0; tp < TPS; ++tp) {
+                const int64_t base_r = (int64_t) tp * 8;
+                if (base_r >= live) break;
+                simd<int, 64> a_hi = 0, a_lo = 0;
+                float xsc[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int64_t rr = base_r + i;
+                    if (rr < live) {
+                        simd<float, 32> xf = block_load<float, 32>(a.x + (m0 + rr) * a.K + b * 32);
+                        const float amax = hmax<float>(abs(xf));
+                        if constexpr (TWO_PLANE) {
+                            xsc[i] = amax * (1.0f / 32767.0f);
+                            const float inv = amax > 0.0f ? 32767.0f / amax : 0.0f;
+                            simd<int, 32> qi = rnde<float>(xf * inv);
+                            simd<int8_t, 32> hi = qi >> 8;
+                            simd<uint8_t, 32> lo = qi & 0xFF;
+                            a_hi.template select<8, 1>(i * 8) = hi.template bit_cast_view<int>();
+                            a_lo.template select<8, 1>(i * 8) = lo.template bit_cast_view<int>();
+                        } else {
+                            xsc[i] = amax * (1.0f / 127.0f);
+                            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                            simd<int8_t, 32> q8 = rnde<float>(xf * inv);
+                            a_hi.template select<8, 1>(i * 8) = q8.template bit_cast_view<int>();
+                        }
+                    } else {
+                        xsc[i] = 0.0f;
+                    }
+                }
+                simd<int, 128> z = 0;
+                simd<int, 128> ci = dpas_s4_s8(z, b_s4, a_hi);
+                if constexpr (TWO_PLANE) {
+                    simd<int, 128> cl = dpas_s4_u8(z, b_s4, a_lo);
+                    ci = (ci << 8) + cl;
+                }
+                simd<float, 128> cf = ci;
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    acc[tp].template select<16, 1>(i * 16) += cf.template select<16, 1>(i * 16) * (ws * xsc[i]);
+            }
+        }
+#pragma unroll
+        for (int tp = 0; tp < TPS; ++tp) {
+            for (int i = 0; i < 8; ++i) {
+                const int64_t rr = (int64_t) tp * 8 + i;
+                if (rr >= live) break;
+                block_store<float, 16>(a.y + (m0 + rr) * a.N + n0, acc[tp].template select<16, 1>(i * 16));
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+// Producer/consumer named_barrier GEMM prototype on Xe2 ESIMD (double-buffered SLM tiles, 4 producers + 4 consumers).
+// Kept opt-in unless measured faster than Q4S4RepackedEsimd under intel/llvm on cold weights.
+template <int WM, bool TWO_PLANE>
+struct Q4S4NamedBarrierEsimd {
+    static constexpr int PROD_T = 4, WN = PROD_T * 16, TPS = WM / 8;
+    static constexpr uint32_t TILE_BYTES = 288u;   // 32 B scales + 256 B s4 VNNI
+    static constexpr uint32_t STAGE_BYTES = (uint32_t) PROD_T * TILE_BYTES;
+    static constexpr uint32_t SLM_BYTES = 2u * STAGE_BYTES;
+    Q4S4RepackedArgs a;
+
+    void operator()(sycl::nd_item<2> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        slm_init<SLM_BYTES>();
+        named_barrier_init<5>();
+        const int64_t m0 = (int64_t) ndi.get_group(0) * WM;
+        const int t = (int) ndi.get_local_id(1);
+        const bool is_prod = t < PROD_T;
+        const int lane_t = is_prod ? t : t - PROD_T;
+        const int64_t n0 = (int64_t) ndi.get_group(1) * WN + (int64_t) lane_t * 16;
+        const int64_t nb = a.K / 32;
+        const bool live_col = m0 < a.M && n0 < a.N;
+        const uint8_t* tile_base = live_col ? a.w_vnni + (size_t) (n0 / 16) * (size_t) nb * 288u : a.w_vnni;
+
+        if (is_prod) {
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t st = (uint8_t) (b & 1);
+                if (b >= 2) {
+                    named_barrier_signal<false>((uint8_t) (3 + st), 2, PROD_T, PROD_T);
+                    named_barrier_wait((uint8_t) (3 + st));
+                }
+                const uint32_t dst_off = st * STAGE_BYTES + (uint32_t) lane_t * TILE_BYTES;
+                const uint8_t* tp_ptr = tile_base + (size_t) b * 288u;
+                simd<uint16_t, 16> sc16 = block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(tp_ptr));
+                simd<int, 64> b_s4 = block_load<int, 64>(reinterpret_cast<const int*>(tp_ptr + 32));
+                slm_block_store<uint16_t, 16>(dst_off, sc16);
+                slm_block_store<int, 64>(dst_off + 32u, b_s4);
+                named_barrier_signal<true>((uint8_t) (1 + st), 1, PROD_T, PROD_T);
+            }
+            return;
+        }
+
+        const int64_t live = m0 < a.M ? (a.M - m0 < WM ? a.M - m0 : WM) : 0;
+        simd<float, 128> acc[TPS];
+#pragma unroll
+        for (int tp = 0; tp < TPS; ++tp) acc[tp] = 0.0f;
+
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t st = (uint8_t) (b & 1);
+            named_barrier_signal<false>((uint8_t) (1 + st), 2, PROD_T, PROD_T);
+            named_barrier_wait((uint8_t) (1 + st));
+            const uint32_t src_off = st * STAGE_BYTES + (uint32_t) lane_t * TILE_BYTES;
+            simd<uint16_t, 16> sc16 = slm_block_load<uint16_t, 16>(src_off);
+            simd<int, 64> b_s4 = slm_block_load<int, 64>(src_off + 32u);
+            if (b + 2 < nb) named_barrier_signal<false>((uint8_t) (3 + st), 1, PROD_T, PROD_T);
+            if (!live_col) continue;
+            simd<sycl::half, 16> sch = sc16.template bit_cast_view<sycl::half>();
+            simd<float, 16> ws = sch;
+#pragma unroll
+            for (int tp = 0; tp < TPS; ++tp) {
+                const int64_t base_r = (int64_t) tp * 8;
+                if (base_r >= live) break;
+                simd<int, 64> a_hi = 0, a_lo = 0;
+                float xsc[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int64_t rr = base_r + i;
+                    if (rr < live) {
+                        simd<float, 32> xf = block_load<float, 32>(a.x + (m0 + rr) * a.K + b * 32);
+                        const float amax = hmax<float>(abs(xf));
+                        if constexpr (TWO_PLANE) {
+                            xsc[i] = amax * (1.0f / 32767.0f);
+                            const float inv = amax > 0.0f ? 32767.0f / amax : 0.0f;
+                            simd<int, 32> qi = rnde<float>(xf * inv);
+                            simd<int8_t, 32> hi = qi >> 8;
+                            simd<uint8_t, 32> lo = qi & 0xFF;
+                            a_hi.template select<8, 1>(i * 8) = hi.template bit_cast_view<int>();
+                            a_lo.template select<8, 1>(i * 8) = lo.template bit_cast_view<int>();
+                        } else {
+                            xsc[i] = amax * (1.0f / 127.0f);
+                            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                            simd<int8_t, 32> q8 = rnde<float>(xf * inv);
+                            a_hi.template select<8, 1>(i * 8) = q8.template bit_cast_view<int>();
+                        }
+                    } else {
+                        xsc[i] = 0.0f;
+                    }
+                }
+                simd<int, 128> z = 0;
+                simd<int, 128> ci = dpas_s4_s8(z, b_s4, a_hi);
+                if constexpr (TWO_PLANE) {
+                    simd<int, 128> cl = dpas_s4_u8(z, b_s4, a_lo);
+                    ci = (ci << 8) + cl;
+                }
+                simd<float, 128> cf = ci;
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    acc[tp].template select<16, 1>(i * 16) += cf.template select<16, 1>(i * 16) * (ws * xsc[i]);
+            }
+        }
+        if (!live_col) return;
+#pragma unroll
+        for (int tp = 0; tp < TPS; ++tp) {
+            for (int i = 0; i < 8; ++i) {
+                const int64_t rr = (int64_t) tp * 8 + i;
+                if (rr >= live) break;
+                block_store<float, 16>(a.y + (m0 + rr) * a.N + n0, acc[tp].template select<16, 1>(i * 16));
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
 }  // namespace
 
 bool int8_dpas16(const sycl::device& d) {
@@ -452,6 +846,112 @@ bool int8_dpas16(const sycl::device& d) {
             (c.nsize == 16 || (c.nsize == 0 && c.max_nsize >= 16)) && (c.ksize == 32 || (c.ksize == 0 && c.max_ksize >= 32)))
             return true;
     return false;
+}
+
+bool s4_dpas16(sycl::queue& q) {
+    static core::PerDevice<bool> per_device;
+    return per_device.get(q.get_device(), [&q] {
+        const sycl::device d = q.get_device();
+        if (no_xmx() || !int8_dpas16(d)) return false;
+        const auto bk = d.get_backend();
+        if (bk != sycl::backend::ext_oneapi_level_zero && bk != sycl::backend::opencl) return false;
+        int* out = sycl::malloc_device<int>(1, q);
+        if (out == nullptr) return false;
+        int ok = 0;
+        try {
+            q.submit([&](sycl::handler& h) { h.parallel_for(sycl::range<1>(1), S4DpasCheck{out}); });
+            q.memcpy(&ok, out, sizeof(int)).wait();
+        } catch (const sycl::exception&) {
+            ok = 0;
+        }
+        sycl::free(out, q);
+        return ok == 1;
+    });
+}
+
+bool iq_mmq_q4_0_esimd(sycl::queue& q, const uint8_t* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
+                       int64_t w_rows, int64_t w_cols, int n, const int8_t* x8, const float* xs, int64_t total_rows,
+                       const int32_t* bounds, int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst,
+                       sycl::event& e) {
+    (void) total_rows;
+    if (n <= 0 || w_rows <= 0 || w_cols <= 0 || w_cols % 32 != 0 || max_rows <= 0 || !s4_dpas16(q)) return false;
+    const size_t row_bytes = (size_t) (w_cols / 32) * 18u;
+    const auto launch_wm = [&](auto wm_tag) {
+        constexpr int WM = decltype(wm_tag)::value;
+        using K = Q4S4GroupedEsimd<WM>;
+        const int64_t tiles_m = (max_rows + WM - 1) / WM;
+        const int64_t tiles_n = (w_rows + K::WN - 1) / K::WN;
+        Q4S4GroupedArgs args{w, wtab, woff, expert_bytes, row_bytes, x8, xs, bounds, ids, dst, w_cols, w_rows, ld_dst,
+                             tiles_m, tiles_n};
+        e = q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>((size_t) n * (size_t) (tiles_m * tiles_n) * K::WG_T, K::WG_T), K{args});
+        });
+    };
+    if (max_rows <= 16) launch_wm(std::integral_constant<int, 16>{});
+    else launch_wm(std::integral_constant<int, 32>{});
+    return true;
+}
+
+sycl::event repack_q4_0_s4_vnni(sycl::queue& q, const uint8_t* w_q4_0, uint8_t* w_vnni, int64_t N, int64_t K) {
+    const int64_t nb = K / 32, ntiles = N / 16;
+    const size_t row_bytes = (size_t) nb * 18u;
+    return q.parallel_for(sycl::range<3>((size_t) ntiles, (size_t) nb, 16), [=](sycl::id<3> id) {
+        const int64_t nt = (int64_t) id[0], b = (int64_t) id[1], c = (int64_t) id[2];
+        const uint8_t* src = w_q4_0 + (size_t) (nt * 16 + c) * row_bytes + (size_t) b * 18u;
+        uint8_t* dst = w_vnni + ((size_t) nt * (size_t) nb + (size_t) b) * 288u;
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, src, 2);
+        std::memcpy(dst + (size_t) c * 2u, &d_bits, 2);
+        uint32_t* vnni_u32 = reinterpret_cast<uint32_t*>(dst + 32u);
+        uint32_t lo16[4], hi16[4];
+        for (int j = 0; j < 4; ++j) {
+            uint32_t w = 0;
+            std::memcpy(&w, src + 2u + (size_t) j * 4u, 4);
+            const uint32_t s = w ^ 0x88888888u;
+            const uint32_t lp = (s & 0x000F000Fu) | ((s >> 4) & 0x00F000F0u);
+            lo16[j] = (lp & 0xFFu) | ((lp >> 8) & 0xFF00u);
+            const uint32_t sh = s >> 4;
+            const uint32_t hp = (sh & 0x000F000Fu) | ((sh >> 4) & 0x00F000F0u);
+            hi16[j] = (hp & 0xFFu) | ((hp >> 8) & 0xFF00u);
+        }
+        vnni_u32[c] = lo16[0] | (lo16[1] << 16);
+        vnni_u32[16 + c] = lo16[2] | (lo16[3] << 16);
+        vnni_u32[32 + c] = hi16[0] | (hi16[1] << 16);
+        vnni_u32[48 + c] = hi16[2] | (hi16[3] << 16);
+    });
+}
+
+bool gemm_q4_0_s4_esimd(sycl::queue& q, const uint8_t* w_vnni, const float* x, float* y, int64_t M, int64_t N,
+                        int64_t K, bool two_plane, bool named_barrier, sycl::event& e) {
+    if (M <= 0 || N <= 0 || K <= 0 || N % 16 != 0 || K % 32 != 0 || !s4_dpas16(q)) return false;
+    Q4S4RepackedArgs args{w_vnni, x, y, M, N, K};
+    auto go = [&](auto wm_tag, auto tp_tag) {
+        constexpr int WM = decltype(wm_tag)::value;
+        constexpr bool TP = decltype(tp_tag)::value;
+        const size_t gm = (size_t) ((M + WM - 1) / WM);
+        if (named_barrier) {
+            using K = Q4S4NamedBarrierEsimd<WM, TP>;
+            const size_t gn = (size_t) ((N + K::WN - 1) / K::WN);
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<2>({gm, gn * (size_t) (2 * K::PROD_T)}, {1, (size_t) (2 * K::PROD_T)}),
+                               K{args});
+            });
+        } else {
+            using K = Q4S4RepackedEsimd<WM, TP>;
+            const size_t gn = (size_t) ((N + K::WN - 1) / K::WN);
+            e = q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<2>({gm, gn * (size_t) K::WG_T}, {1, (size_t) K::WG_T}), K{args});
+            });
+        }
+    };
+    if (M <= 16) {
+        if (two_plane) go(std::integral_constant<int, 16>{}, std::true_type{});
+        else go(std::integral_constant<int, 16>{}, std::false_type{});
+    } else {
+        if (two_plane) go(std::integral_constant<int, 32>{}, std::true_type{});
+        else go(std::integral_constant<int, 32>{}, std::false_type{});
+    }
+    return true;
 }
 
 bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* ids,

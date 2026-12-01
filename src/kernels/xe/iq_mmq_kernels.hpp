@@ -54,6 +54,11 @@ bool f16_ep_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, i
 bool wmma_tall_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K,
                      const std::function<sycl::event()>& tall, const std::function<sycl::event()>& mid);
 bool fx_split();
+int64_t core_spread_target(const sycl::device& d, int is);
+bool want_small_wg(sycl::queue& q, int is, int n, int64_t w_rows, int64_t max_rows);
+bool s4_esimd_try(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
+                  int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
+                  int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, sycl::event& e);
 
 // iq_mmq_grouped's arguments
 struct Product {
@@ -107,6 +112,9 @@ using iq_mmq_xe::f16_first;
 using iq_mmq_xe::f16_ep_first;
 using iq_mmq_xe::wmma_tall_first;
 using iq_mmq_xe::fx_split;
+using iq_mmq_xe::core_spread_target;
+using iq_mmq_xe::want_small_wg;
+using iq_mmq_xe::s4_esimd_try;
 
 namespace mx = sycl::ext::oneapi::experimental::matrix;
 namespace ix = sycl::ext::intel::experimental::matrix;
@@ -867,9 +875,10 @@ constexpr int up128(int b) { return (b + 127) / 128 * 128; }
 // outputs are 64 gate/up pairs, read side by side (the Strata pack) or, for split rows (GGUF), 64 gate rows and the
 // 64 up rows ff further (wrow); the tile goes to local memory over the step's tiles (a barrier before the bodies' last
 // step), its rows' h then rounded into the down product's activations.
-template<int TY, int SGM, int NSGM, bool DP4A = false, bool TAIL = false, int IS = 0, bool REG = false, bool EP = false>
+template<int TY, int SGM, int NSGM, bool DP4A = false, bool TAIL = false, int IS = 0, bool REG = false, bool EP = false,
+         int NSGN_ = 4>
 struct Kernel {
-    static constexpr int SGN = 2, NSGN = 4, NSG = NSGM * NSGN;
+    static constexpr int SGN = 2, NSGN = NSGN_, NSG = NSGM * NSGN;
     static constexpr int WM = NSGM * SGM * TM, WN = NSGN * SGN * TN;
     static constexpr bool HALF = half_scales<TY>();
     static constexpr bool MIN = has_min<TY>();
@@ -1887,12 +1896,12 @@ struct Kernel {
 
 // EP (ep set): the product with its SwiGLU and rounding (iq_mmq_grouped_swiglu), declined (*declined, nothing
 // launched) where the kernel would take K in parts or the GPU lacks the local memory for its tile.
-template<int TY, int SGM, int NSGM, bool DP4A, bool TAIL, int IS, bool REG = false, bool EP = false>
+template<int TY, int SGM, int NSGM, bool DP4A, bool TAIL, int IS, bool REG = false, bool EP = false, int NSGN_ = 4>
 sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
                    int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
                    int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, const float* xs_in = nullptr,
                    const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
-    using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG, EP>;
+    using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG, EP, NSGN_>;
     const int64_t tiles_m = (max_rows + KT::WM - 1) / KT::WM, tiles_n = (w_rows + KT::WN - 1) / KT::WN;
     const size_t row_bytes = dec_row_bytes<TY>(w_cols);
     const auto* x8 = static_cast<const int8_t*>(xq);
@@ -1919,8 +1928,11 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
     // 4070 (Qwen3.5-9B's 52 tokens 1127 -> 1083 tok/s, PLaMo 3 Translate 2B's 64 3810 -> 3372, 2026-11-11).
     int64_t kspan = steps * KC, ksplit = 1;
     float* part = nullptr;
+    // When small work-group core-spreading (WN=64) already places >=2 WGs per compute core/CU/SM, skip Split-K to
+    // avoid global partial-buffer traffic and the extra combine pass while keeping full core occupancy.
+    const bool spread_full = KT::WN < 128 && (tiles_m * tiles_n >= 2 * core_spread_target(q.get_device(), IS));
     // (the fixed-point sums take K whole: a part's int64 sums would need a pass of their own)
-    if (!KT::FX && n == 1 && total_rows <= kIqMmqSplitRows && steps >= 4) {
+    if (!KT::FX && !spread_full && n == 1 && total_rows <= kIqMmqSplitRows && steps >= 4) {
         const int64_t want = std::min<int64_t>(kIqMmqSplitMax, steps / 2);
         const int64_t span = (steps + want - 1) / want * KC, parts = (steps * KC + span - 1) / span;
         part = part_buffer(q, (size_t) (parts * total_rows * w_rows));
@@ -1982,28 +1994,33 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
                     int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
                     int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, int64_t rows,
                     const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
-#define STRATA_MMQ_LAUNCH(SGM, NSGM, DP4A, TAIL, IS)                                                                 \
-    launch<TY, SGM, NSGM, DP4A, TAIL, IS, false, EP>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,         \
-                                                     total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, ep,   \
-                                                     declined)
-#define STRATA_MMQ_ROWS(DP4A, TAIL, IS)                                                        \
-    do {                                                                                        \
-        if (max_rows <= 16) return STRATA_MMQ_LAUNCH(1, 1, DP4A, TAIL, IS);                     \
-        if constexpr (fx_form<TY>())                                                            \
-            if (fx_split()) {                                                                   \
-                if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(1, 2, DP4A, TAIL, IS); \
-                if (takes_work_group<Kernel<TY, 1, 4, DP4A, TAIL, (IS), false, EP>>(q))                    \
-                    return STRATA_MMQ_LAUNCH(1, 4, DP4A, TAIL, IS);                             \
-            }                                                                                   \
-        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(2, 1, DP4A, TAIL, IS);  \
-        if constexpr (!(DP4A))                                                                  \
-            if (mean_rows > 64 && xe::amd_wmma(q.get_device()) &&                               \
-                takes_work_group<Kernel<TY, 2, 4, DP4A, TAIL, (IS), false, EP>>(q)) {          \
-                const auto big = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 4, DP4A, TAIL, IS); }; \
-                const auto mid = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS); }; \
-                return wmma_tall_first(q, TY, mean_rows, n, w_rows, w_cols, big, mid) ? big() : mid(); \
-            }                                                                                   \
-        return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS);                                         \
+#define STRATA_MMQ_LAUNCH_N(SGM, NSGM, DP4A, TAIL, IS, NSGN_)                                                         \
+    launch<TY, SGM, NSGM, DP4A, TAIL, IS, false, EP, NSGN_>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,   \
+                                                            total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, \
+                                                            ep, declined)
+#define STRATA_MMQ_LAUNCH(SGM, NSGM, DP4A, TAIL, IS) STRATA_MMQ_LAUNCH_N(SGM, NSGM, DP4A, TAIL, IS, 4)
+#define STRATA_MMQ_ROWS(DP4A, TAIL, IS)                                                                              \
+    do {                                                                                                             \
+        if (max_rows <= 16) {                                                                                        \
+            if constexpr (!EP && !fx_form<TY>())                                                                     \
+                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_N(1, 1, DP4A, TAIL, IS, 2);  \
+            return STRATA_MMQ_LAUNCH(1, 1, DP4A, TAIL, IS);                                                          \
+        }                                                                                                            \
+        if constexpr (fx_form<TY>())                                                                                 \
+            if (fx_split()) {                                                                                        \
+                if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(1, 2, DP4A, TAIL, IS);               \
+                if (takes_work_group<Kernel<TY, 1, 4, DP4A, TAIL, (IS), false, EP>>(q))                              \
+                    return STRATA_MMQ_LAUNCH(1, 4, DP4A, TAIL, IS);                                                  \
+            }                                                                                                        \
+        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(2, 1, DP4A, TAIL, IS);                       \
+        if constexpr (!(DP4A))                                                                                       \
+            if (mean_rows > 64 && xe::amd_wmma(q.get_device()) &&                                                    \
+                takes_work_group<Kernel<TY, 2, 4, DP4A, TAIL, (IS), false, EP>>(q)) {                                \
+                const auto big = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 4, DP4A, TAIL, IS); };           \
+                const auto mid = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS); };           \
+                return wmma_tall_first(q, TY, mean_rows, n, w_rows, w_cols, big, mid) ? big() : mid();               \
+            }                                                                                                        \
+        return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS);                                                              \
     } while (0)
     // EP: not on Intel's XMX forms, where the kernel's own last step was the slower (B70, 2026-11-26, 16 experts, us at
     // 256 / 512 / 1024 rows with the step against the three steps: the 1280 x 2560 IQ3_XXS gate/up 755 / 1512 / 3005
@@ -2033,27 +2050,42 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     // the kernel to take 512 work-items (the large register file halves the work-group's limit), asked of the GPU,
     // and 16-lane tiles (Xe2): on Xe-HPG's 8-lane ones its work-group is 64 sub-groups, and the A380 lost the device
     // on it, with the kernel's limits and local memory reported as enough.
-#define STRATA_MMQ_ROWS_INTEL(TAIL, IS)                                                     \
-    do {                                                                                    \
-        if (max_rows <= 16) return STRATA_MMQ_LAUNCH(1, 1, false, TAIL, IS);                \
-        if ((IS) == 1 && mean_rows > 64 && takes_work_group<Kernel<TY, 2, 4, false, (TAIL), (IS), false, EP>>(q)) \
-            return STRATA_MMQ_LAUNCH(2, 4, false, TAIL, IS);                                \
-        return STRATA_MMQ_LAUNCH(2, 2, false, TAIL, IS);                                    \
+#define STRATA_MMQ_ROWS_INTEL(TAIL, IS)                                                                             \
+    do {                                                                                                            \
+        if (max_rows <= 16) {                                                                                       \
+            if constexpr (!EP && !fx_form<TY>())                                                                    \
+                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_N(1, 1, false, TAIL, IS, 2); \
+            return STRATA_MMQ_LAUNCH(1, 1, false, TAIL, IS);                                                        \
+        }                                                                                                           \
+        if ((IS) == 1 && mean_rows > 64 && takes_work_group<Kernel<TY, 2, 4, false, (TAIL), (IS), false, EP>>(q))   \
+            return STRATA_MMQ_LAUNCH(2, 4, false, TAIL, IS);                                                        \
+        return STRATA_MMQ_LAUNCH(2, 2, false, TAIL, IS);                                                            \
     } while (0)
-#define STRATA_MMQ_ROWS_SG(IS)                                                                         \
-    do {                                                                                               \
-        if (max_rows <= 16) return STRATA_MMQ_LAUNCH_SG(1, 1, IS);                                     \
-        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                  \
-        return STRATA_MMQ_LAUNCH_SG(2, 2, IS);                                                         \
+#define STRATA_MMQ_ROWS_SG(IS)                                                                                      \
+    do {                                                                                                            \
+        if (max_rows <= 16) {                                                                                       \
+            if constexpr (!EP && !fx_form<TY>())                                                                    \
+                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_SG_N(1, 1, IS, 2);          \
+            return STRATA_MMQ_LAUNCH_SG(1, 1, IS);                                                                  \
+        }                                                                                                           \
+        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                               \
+        return STRATA_MMQ_LAUNCH_SG(2, 2, IS);                                                                      \
     } while (0)
-#define STRATA_MMQ_LAUNCH_SG(SGM, NSGM, IS)                                                                          \
-    launch<TY, SGM, NSGM, false, false, IS, true, EP>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,         \
-                                                      total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, ep,   \
-                                                      declined)
+#define STRATA_MMQ_LAUNCH_SG_N(SGM, NSGM, IS, NSGN_)                                                                \
+    launch<TY, SGM, NSGM, false, false, IS, true, EP, NSGN_>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, \
+                                                             total_rows, bounds, max_rows, ids, dst, ld_dst,        \
+                                                             nullptr, ep, declined)
+#define STRATA_MMQ_LAUNCH_SG(SGM, NSGM, IS) STRATA_MMQ_LAUNCH_SG_N(SGM, NSGM, IS, 4)
     // the sub-group form needs no K tail of its own (it walks the blocks of 32, not the steps), nor more local memory
     // than a few KiB
     // (EP declined on Intel's XMX above: none of its kernels built, the device image as it was)
-    if constexpr (!EP)
+    if constexpr (!EP) {
+    if constexpr (TY == 2) {
+        sycl::event ev;
+        if (s4_esimd_try(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids, dst,
+                         ld_dst, ev))
+            return ev;
+    }
     if (const int is = intel_shape_of(q); is != 0) {
         const auto wg = [&]() -> sycl::event {
             if (is == 1) {
@@ -2069,8 +2101,10 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
         };
         return intel_sub_group_first(q, TY, mean_rows, n, w_rows, w_cols, sg, wg) ? sg() : wg();
     }
+    }
 #undef STRATA_MMQ_ROWS_SG
 #undef STRATA_MMQ_LAUNCH_SG
+#undef STRATA_MMQ_LAUNCH_SG_N
 #undef STRATA_MMQ_ROWS_INTEL
     // RDNA3 and RDNA4: an expert group's product in FP16 where it was timed faster for its class of rows (f16_first);
     // EP compares the full 3-step FP16 + SwiGLU + quantize path against the fused int8 kernel (f16_ep_first) instead
@@ -2098,6 +2132,7 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     STRATA_MMQ_ROWS(false, false, 0);
 #undef STRATA_MMQ_ROWS
 #undef STRATA_MMQ_LAUNCH
+#undef STRATA_MMQ_LAUNCH_N
 }
 
 // one type's product (iq_mmq_grouped), or with ep its gate/up product's last step (iq_mmq_grouped_swiglu): not
