@@ -29,6 +29,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/xmx_gemm.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -1331,6 +1332,42 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             L.tail_len = new_tail;
 
             const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+            const bool use_hca_gemm =
+                (Ta >= 16) && (kv_mode != ErnieKvMode::f32) && k::f16_matrix_engines();
+            auto run_hca_gemm = [&](const uint16_t* cr16, const uint8_t* cr8) {
+                const int64_t M = static_cast<int64_t>(Ta) * H;
+                const int64_t win_base = std::max<int64_t>(0, p0 + 1 - WINDOW);
+                const int64_t n_win = (p0 + Ta) - win_base;
+                const int64_t n_comp = (p0 + Ta) / RATIO;
+                const int64_t n_total = n_win + n_comp;
+                int64_t b_k = std::min<int64_t>(x_pack_elems / M, w_bf16_elems / (M + 2 * D));
+                b_k = std::max<int64_t>(32, b_k & ~31ll);
+                k::f32_to_f16_bulk(q, x_bf16, M * D, cs);
+                float* m_buf = tr_a;
+                float* l_buf = tr_a + M;
+                for (int64_t j0 = 0; j0 < n_total; j0 += b_k) {
+                    const int64_t nk = std::min<int64_t>(b_k, n_total - j0);
+                    const int64_t pad_nk = (nk + 31) & ~31ll;
+                    uint16_t* k_tile = w_bf16;
+                    uint16_t* v_t_tile = w_bf16 + pad_nk * D;
+                    uint16_t* p_tile = w_bf16 + 2 * pad_nk * D;
+                    if (cr8 != nullptr) {
+                        k::ernie5_5_hca_unpack_kv_tile_fp8(static_cast<const uint8_t*>(L.win_ring), cr8,
+                                                           static_cast<const uint8_t*>(L.comp), p0, win_base, n_win,
+                                                           j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
+                    } else {
+                        k::ernie5_5_hca_unpack_kv_tile_bf16(static_cast<const uint16_t*>(L.win_ring), cr16,
+                                                            static_cast<const uint16_t*>(L.comp), p0, win_base, n_win,
+                                                            j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
+                    }
+                    gemm.f16(x_bf16, k_tile, x_pack, M, pad_nk, D, pad_nk);
+                    k::ernie5_5_hca_tile_softmax(x_pack, L.sink, p0, win_base, n_win, j0, nk, pad_nk,
+                                                 static_cast<int>(H), WINDOW, RATIO, sc, Ta, j0 == 0, m_buf, l_buf, o,
+                                                 p_tile, cs);
+                    gemm.f16(p_tile, v_t_tile, o, M, D, pad_nk, D, /*half_sums=*/false, j0 > 0);
+                }
+                k::ernie5_5_hca_inv_scale_rows(o, l_buf, M, D, cs);
+            };
             if (kv_mode == ErnieKvMode::f32) {
                 k::ernie5_5_hca_attn_ring_f32(q, static_cast<const float*>(L.win_ring), chunk_crows,
                                               static_cast<const float*>(L.comp), L.sink, p0, Ta, static_cast<int>(H),
@@ -1339,16 +1376,24 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             } else if (kv_mode == ErnieKvMode::bf16) {
                 auto* cr16 = static_cast<uint16_t*>(chunk_crows_p);
                 k::ernie5_5_f32_to_bf16(chunk_crows, cr16, static_cast<int64_t>(Ta) * D, cs);
-                k::ernie5_5_hca_attn_ring_bf16(q, static_cast<const uint16_t*>(L.win_ring), cr16,
-                                               static_cast<const uint16_t*>(L.comp), L.sink, p0, Ta, static_cast<int>(H),
-                                               WINDOW, RATIO, sc, o, cs);
+                if (use_hca_gemm) {
+                    run_hca_gemm(cr16, nullptr);
+                } else {
+                    k::ernie5_5_hca_attn_ring_bf16(q, static_cast<const uint16_t*>(L.win_ring), cr16,
+                                                   static_cast<const uint16_t*>(L.comp), L.sink, p0, Ta,
+                                                   static_cast<int>(H), WINDOW, RATIO, sc, o, cs);
+                }
                 k::ernie5_5_hca_ring_update_bytes(cr16, L.win_ring, p0, Ta, WINDOW, static_cast<size_t>(D) * 2, cs);
             } else {
                 auto* cr8 = static_cast<uint8_t*>(chunk_crows_p);
                 k::ernie5_5_hca_quant_584(chunk_crows, cr8, Ta, cs);
-                k::ernie5_5_hca_attn_ring_fp8(q, static_cast<const uint8_t*>(L.win_ring), cr8,
-                                              static_cast<const uint8_t*>(L.comp), L.sink, p0, Ta, static_cast<int>(H),
-                                              WINDOW, RATIO, sc, o, cs);
+                if (use_hca_gemm) {
+                    run_hca_gemm(nullptr, cr8);
+                } else {
+                    k::ernie5_5_hca_attn_ring_fp8(q, static_cast<const uint8_t*>(L.win_ring), cr8,
+                                                  static_cast<const uint8_t*>(L.comp), L.sink, p0, Ta,
+                                                  static_cast<int>(H), WINDOW, RATIO, sc, o, cs);
+                }
                 k::ernie5_5_hca_ring_update_bytes(cr8, L.win_ring, p0, Ta, WINDOW, 584, cs);
             }
 
@@ -3628,6 +3673,15 @@ bool PlainModel::load_ernie(std::string& err) {
         E.ring_stride = ((E.max_blob_bytes + align - 1) / align) * align;
 
         // Reusable GEMM / dequant / MMQ / native_expert_grouped scratch
+        // Scale attention micro-batch to 256 on GPUs with ample free VRAM (>6 GiB after weights+KV) so FP8 projection
+        // weight dequantization and batched MLA head GEMMs run at half the launch/bandwidth overhead.
+        {
+            size_t free_pre = 0, total_pre = 0;
+            gpu::mem_info(&free_pre, &total_pre);
+            if (E.max_t >= 256 && free_pre >= (6ull << 30)) {
+                E.attn_t = 256;
+            }
+        }
         const int64_t T = E.max_t;
         const int T_a = E.attn_t;
         const int T_i = E.idx_t;
