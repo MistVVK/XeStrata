@@ -35,6 +35,7 @@
 #include "strata/core/plain_cpu.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/safetensors_dir.hpp"
 #include "strata/artifact/strata_manifest.hpp"
 #include "strata/image/safetensors.hpp"
 #include "strata/core/device.hpp"
@@ -120,6 +121,180 @@ constexpr int kQ80 = 8;
 constexpr int kBF16 = 30;   // a BF16 file's projections: bf16_gemv_fp32_mmvf_multi on the FP32 rows
 constexpr int kF32 = 0;
 constexpr int kF16 = 1;
+
+bool build_safetensors_expert_layout(const ModelSpec& s, std::string& err) {
+    k::cpu::ExpertLayout lay{};
+    const int64_t L = s.n_moe_layers();
+    const int64_t E = s.n_expert;
+    if (L <= 0 || E <= 0) {
+        err = "plain model: safetensors model has no MoE layers";
+        return false;
+    }
+    k::cpu::NativeFmt f{};
+    if (!k::cpu::native_fmt(kBF16, kBF16, s.n_embd, s.n_ff_exp, f, err)) return false;
+    lay.native = true;
+    lay.n_layers = L;
+    lay.n_expert = E;
+    lay.fmt.assign((size_t) L, f);
+    lay.bytes.assign((size_t) L, f.bytes);
+    lay.offset.resize((size_t) L);
+    for (int64_t l = 0; l < L; ++l)
+        lay.offset[(size_t) l] = (uint64_t) l * (uint64_t) E * f.bytes;
+    lay.block.clear();
+    lay.block.reserve((size_t) L);
+    for (int64_t l = 0; l < s.n_layer; ++l)
+        if (s.layer_routes(l)) lay.block.push_back(l);
+    lay.max_blob = f.bytes;
+    lay.total = (uint64_t) L * (uint64_t) E * f.bytes;
+    k::cpu::expert_layout_set(lay);
+    return true;
+}
+
+/// ExpertSource backed by a mapped SafeTensorsDir (BF16 gate/up/down tensors per expert).
+/// When host RAM permits, assembles all experts into one pinned (or pageable) arena for fast H2D / PCIe;
+/// otherwise serves transient assembled blobs directly from the mapped safetensors shards.
+class SafeTensorsExpertSource final : public ExpertSource {
+public:
+    bool open(artifact::SafeTensorsDir& dir, const ModelSpec& s, bool want_ram, std::string& err) {
+        const auto& lay = k::cpu::expert_layout();
+        n_layers_ = lay.n_layers;
+        n_expert_ = lay.n_expert;
+        if (n_layers_ <= 0 || n_expert_ <= 0 || lay.fmt.empty()) {
+            err = "SafeTensorsExpertSource: invalid expert layout";
+            return false;
+        }
+        const auto& f = lay.fmt[0];
+        up_off_ = f.up_off;
+        down_off_ = f.down_off;
+        blob_bytes_ = f.bytes;
+        gu_bytes_ = f.up_off;
+        up_bytes_ = f.down_off - f.up_off;
+        down_bytes_ = f.bytes - f.down_off;
+        refs_.resize((size_t) (n_layers_ * n_expert_));
+        try {
+            for (int64_t ml = 0; ml < n_layers_; ++ml) {
+                const int64_t blk = lay.block_of(ml);
+                const std::string pfx = "model.layers." + std::to_string(blk) + ".mlp.experts.";
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    const std::string ep = pfx + std::to_string(e) + ".";
+                    const auto vg = dir.view(ep + "gate_proj.weight", "BF16", {s.n_ff_exp, s.n_embd});
+                    const auto vu = dir.view(ep + "up_proj.weight", "BF16", {s.n_ff_exp, s.n_embd});
+                    const auto vd = dir.view(ep + "down_proj.weight", "BF16", {s.n_embd, s.n_ff_exp});
+                    if (vg.bytes != gu_bytes_ || vu.bytes != up_bytes_ || vd.bytes != down_bytes_) {
+                        err = "SafeTensorsExpertSource: byte size mismatch at " + ep;
+                        return false;
+                    }
+                    refs_[(size_t) (ml * n_expert_ + e)] = Ref{vg.data, vu.data, vd.data};
+                }
+            }
+        } catch (const std::exception& ex) {
+            err = std::string("SafeTensorsExpertSource: ") + ex.what();
+            return false;
+        }
+        if (want_ram) {
+            const size_t total = (size_t) lay.total;
+            strata::gpu::pin_reserve_take();
+            void* p = nullptr;
+            const bool pin_ok = strata::gpu::alloc_host(&p, total);
+            strata::gpu::pin_reserve_release_soft();
+            if (pin_ok && p != nullptr) {
+                pinned_buf_ = static_cast<uint8_t*>(p);
+                arena_base_ = pinned_buf_;
+                is_pinned_ = true;
+            } else {
+                try {
+                    pageable_buf_.resize(total);
+                    arena_base_ = pageable_buf_.data();
+                } catch (...) {
+                    arena_base_ = nullptr;
+                }
+            }
+            if (arena_base_ != nullptr) {
+                const int64_t n_total = n_layers_ * n_expert_;
+                const int nt = (int) std::max<unsigned>(1u, std::min<unsigned>(6u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> ts;
+                ts.reserve((size_t) nt);
+                for (int t = 0; t < nt; ++t) {
+                    const int64_t i0 = n_total * t / nt;
+                    const int64_t i1 = n_total * (t + 1) / nt;
+                    ts.emplace_back([&, i0, i1] {
+                        for (int64_t idx = i0; idx < i1; ++idx) {
+                            const Ref& r = refs_[(size_t) idx];
+                            uint8_t* dst = arena_base_ + (size_t) idx * blob_bytes_;
+                            std::memcpy(dst, r.g, gu_bytes_);
+                            std::memcpy(dst + up_off_, r.u, up_bytes_);
+                            std::memcpy(dst + down_off_, r.d, down_bytes_);
+                        }
+                    });
+                }
+                for (auto& th : ts) th.join();
+                return true;
+            }
+        }
+        // Fallback: transient ring buffer for CPU pool / on-demand reads without duplicating 4.5 GiB in RAM.
+        ring_slots_ = 32;
+        ring_buf_.resize((size_t) ring_slots_ * blob_bytes_);
+        return true;
+    }
+
+    ~SafeTensorsExpertSource() override {
+        if (pinned_buf_ != nullptr) {
+            strata::gpu::free(pinned_buf_);
+            pinned_buf_ = nullptr;
+        }
+    }
+
+    const uint8_t* blob(int64_t layer, int64_t expert) override {
+        if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+        const size_t idx = (size_t) (layer * n_expert_ + expert);
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        if (arena_base_ != nullptr) return arena_base_ + idx * blob_bytes_;
+        const size_t slot = ring_next_.fetch_add(1, std::memory_order_relaxed) % (size_t) ring_slots_;
+        uint8_t* dst = ring_buf_.data() + slot * blob_bytes_;
+        const Ref& r = refs_[idx];
+        std::memcpy(dst, r.g, gu_bytes_);
+        std::memcpy(dst + up_off_, r.u, up_bytes_);
+        std::memcpy(dst + down_off_, r.d, down_bytes_);
+        return dst;
+    }
+
+    bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override {
+        if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || dst == nullptr) return false;
+        const size_t idx = (size_t) (layer * n_expert_ + expert);
+        if (arena_base_ != nullptr) {
+            std::memcpy(dst, arena_base_ + idx * blob_bytes_, blob_bytes_);
+            return true;
+        }
+        const Ref& r = refs_[idx];
+        std::memcpy(dst, r.g, gu_bytes_);
+        std::memcpy(dst + up_off_, r.u, up_bytes_);
+        std::memcpy(dst + down_off_, r.d, down_bytes_);
+        return true;
+    }
+
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
+    bool pinned(int64_t, int64_t) const override { return is_pinned_; }
+    const uint8_t* device_alias(int64_t layer, int64_t expert) const override {
+        if (!is_pinned_ || arena_base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
+            return nullptr;
+        return arena_base_ + (size_t) (layer * n_expert_ + expert) * blob_bytes_;
+    }
+    bool transient(int64_t, int64_t) const override { return arena_base_ == nullptr; }
+
+private:
+    struct Ref { const uint8_t *g = nullptr, *u = nullptr, *d = nullptr; };
+    int64_t n_layers_ = 0, n_expert_ = 0;
+    size_t up_off_ = 0, down_off_ = 0, blob_bytes_ = 0, gu_bytes_ = 0, up_bytes_ = 0, down_bytes_ = 0;
+    std::vector<Ref> refs_;
+    uint8_t* pinned_buf_ = nullptr;
+    std::vector<uint8_t> pageable_buf_;
+    uint8_t* arena_base_ = nullptr;
+    bool is_pinned_ = false;
+    int64_t ring_slots_ = 0;
+    std::vector<uint8_t> ring_buf_;
+    std::atomic<size_t> ring_next_{0};
+    std::atomic<int64_t> reads_{0};
+};
 
 // Matrices loaded by upload keep F16's exact values in F32; routed experts keep their file layout.
 uint64_t uploaded_bytes(const TensorInfo& t) {
@@ -275,6 +450,7 @@ PlainModel::~PlainModel() {
         for (auto* e : arr) if (e != nullptr) strata::gpu::event_destroy(e);
     if (swap_cs_ != nullptr) strata::gpu::stream_destroy(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_destroy(cs_);
+    src_own_.reset();   // release mapped pointers into st_dir_ before st_dir_ closes
 }
 
 // ---- .yskn matrices (strata/artifact/yskn.hpp, strata/kernels/yskn.hpp)
@@ -610,6 +786,7 @@ bool PlainModel::tune_uploaded(std::string& err) {
 }
 
 const char* PlainModel::head_name() const {
+    if (st_dir_ != nullptr) return "lm_head.weight";
     size_t at = 0;
     if (yskn_ && yskn_->find_tensor("lm_head") != nullptr) return "output.weight";
     return model_->find("output.weight", &at) != nullptr ? "output.weight" : "token_embd.weight";
@@ -648,6 +825,103 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
     }
     strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     out = (const float*) d;
+    return true;
+}
+
+bool PlainModel::upload_st_bf16(const std::string& name, int64_t expect_out, int64_t expect_in, W& out,
+                                std::string& err) {
+    try {
+        const auto v = st_dir_->view(name, "BF16", {expect_out, expect_in});
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, (size_t) v.bytes)) {
+            err = "plain model: no VRAM for " + name;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, v.data, (size_t) v.bytes)) {
+            err = "plain model: uploading " + name + " failed";
+            return false;
+        }
+        strata::core::release_mapped_pages(v.data, (size_t) v.bytes);
+        out = W{};
+        out.data = d;
+        out.type = kBF16;
+        out.n_in = (int) expect_in;
+        out.n_out = (int) expect_out;
+        weight_at_.push_back(d);
+        weight_bytes_.push_back(v.bytes);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("plain model: ") + e.what();
+        return false;
+    }
+}
+
+bool PlainModel::upload_st_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err) {
+    try {
+        const auto v = st_dir_->view(name);
+        if ((uint64_t) v.elements() != elements || (v.dtype != "BF16" && v.dtype != "F32")) {
+            err = "plain model: " + name + ": unexpected dtype " + v.dtype + " or element count";
+            return false;
+        }
+        std::vector<float> wide;
+        const void* src = v.data;
+        if (v.dtype == "BF16") {
+            wide.resize((size_t) elements);
+            const auto* h = reinterpret_cast<const uint16_t*>(v.data);
+            for (uint64_t i = 0; i < elements; ++i) {
+                const uint32_t u = (uint32_t) h[i] << 16;
+                std::memcpy(&wide[(size_t) i], &u, 4);
+            }
+            src = wide.data();
+        }
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, (size_t) elements * 4)) {
+            err = "plain model: no VRAM for " + name;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, src, (size_t) elements * 4)) {
+            err = "plain model: uploading " + name + " failed";
+            return false;
+        }
+        strata::core::release_mapped_pages(v.data, (size_t) v.bytes);
+        out = static_cast<const float*>(d);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("plain model: ") + e.what();
+        return false;
+    }
+}
+
+bool PlainModel::load_block_st(int64_t l, Block& b, std::string& err) {
+    const ModelSpec& s = spec_;
+    const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
+    const int64_t nkv = s.n_head_kv[(size_t) l], hd = s.key_length;
+    const std::string p = "model.layers." + std::to_string(l) + ".";
+    if (!upload_st_f32(p + "input_layernorm.weight", N, b.attn_norm, err) ||
+        !upload_st_f32(p + "post_attention_layernorm.weight", N, b.post_norm, err))
+        return false;
+    if (!upload_st_bf16(p + "self_attn.q_proj.weight", s.n_head * hd, s.n_embd, b.q, err) ||
+        !upload_st_bf16(p + "self_attn.k_proj.weight", nkv * hd, s.n_embd, b.k, err) ||
+        !upload_st_bf16(p + "self_attn.v_proj.weight", nkv * hd, s.n_embd, b.v, err) ||
+        !upload_st_bf16(p + "self_attn.o_proj.weight", s.n_embd, s.n_head * hd, b.o, err))
+        return false;
+    b.q_norm = nullptr;
+    b.k_norm = nullptr;
+    nkv_ = nkv;
+    if (b.dense_ffn) {
+        return upload_st_bf16(p + "mlp.gate_proj.weight", s.n_ff, s.n_embd, b.sh_gate, err) &&
+               upload_st_bf16(p + "mlp.up_proj.weight", s.n_ff, s.n_embd, b.sh_up, err) &&
+               upload_st_bf16(p + "mlp.down_proj.weight", s.n_embd, s.n_ff, b.sh_down, err);
+    }
+    if (!upload_st_f32(p + "mlp.gate.weight", N * E, b.router, err)) return false;
+    if (has_shared_) {
+        if (!upload_st_bf16(p + "mlp.shared_experts.gate_proj.weight", s.n_ff_shexp, s.n_embd, b.sh_gate, err) ||
+            !upload_st_bf16(p + "mlp.shared_experts.up_proj.weight", s.n_ff_shexp, s.n_embd, b.sh_up, err) ||
+            !upload_st_bf16(p + "mlp.shared_experts.down_proj.weight", s.n_embd, s.n_ff_shexp, b.sh_down, err))
+            return false;
+    }
     return true;
 }
 
@@ -917,24 +1191,44 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     if (strata::artifact::is_strata_file(opt_.gguf)) return load_loop(err);
     // Secondary ERNIE 5.5 safetensors directory (`ernie5_5_moe`): dispatch directly to load_ernie.
     if (ernie5_5::is_ernie5_5_dir(opt_.gguf)) return load_ernie(err);
-    // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
-    // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
-    // allocation (B70, 2026-10-19).  So the model's own files leave the cache first; they are read from the drive.
-    try {
-        if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
-            for (const std::string& path : gguf_split_paths(opt_.gguf)) strata::platform::drop_file_cache(path);
-        model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
-    } catch (const std::exception& e) {
-        err = std::string("plain model: ") + e.what();
-        return false;
+    // Non-MLA DeepSeek-V2 safetensors directory (e.g. Unlimited-SVG): load config.json + SafeTensorsDir directly.
+    if (is_deepseek_v2_safetensors_dir(opt_.gguf)) {
+        try {
+            const std::filesystem::path cfg_path = std::filesystem::path(opt_.gguf) / "config.json";
+            std::ifstream cf(cfg_path, std::ios::binary);
+            if (!cf) {
+                err = "plain model: cannot open " + cfg_path.string();
+                return false;
+            }
+            const std::string cfg((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+            if (!read_deepseek_v2_config_json(cfg, spec_, err)) return false;
+            st_dir_ = std::make_unique<artifact::SafeTensorsDir>(opt_.gguf);
+            if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+                for (const std::string& sp : st_dir_->shard_paths()) strata::platform::drop_file_cache(sp);
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
+            return false;
+        }
+    } else {
+        // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
+        // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
+        // allocation (B70, 2026-10-19).  So the model's own files leave the cache first; they are read from the drive.
+        try {
+            if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+                for (const std::string& path : gguf_split_paths(opt_.gguf)) strata::platform::drop_file_cache(path);
+            model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
+            return false;
+        }
+        if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
+        if (spec_.arch == ModelArch::Ernie55) {
+            model_.reset();
+            return load_ernie(err);
+        }
+        if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
+        if (!prepare_loop_adapter(err)) return false;
     }
-    if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
-    if (spec_.arch == ModelArch::Ernie55) {
-        model_.reset();
-        return load_ernie(err);
-    }
-    if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
-    if (!prepare_loop_adapter(err)) return false;
     if (spec_.arch == ModelArch::SenseNovaLoop) {
         if (opt_.cpu || opt_.encoder || opt_.stream_blocks || !tap_req_.empty() ||
             (opt_.gpu_layers >= 0 && opt_.gpu_layers < spec_.n_layer)) {
@@ -1665,11 +1959,12 @@ bool PlainModel::load_qwen(std::string& err) {
     const ModelSpec& s = spec_;
     if (s.arch != ModelArch::Qwen35Moe && s.arch != ModelArch::Qwen3Moe && s.arch != ModelArch::Qwen35 &&
         s.arch != ModelArch::Plamo3 && s.arch != ModelArch::Qwen3 && s.arch != ModelArch::SenseNovaLoop &&
-        s.arch != ModelArch::NemotronH) {
+        s.arch != ModelArch::NemotronH && s.arch != ModelArch::DeepseekV2) {
         err = "plain model: " + s.arch_name + " is not run by this engine yet";
         return false;
     }
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop;
+    const bool ds2 = s.arch == ModelArch::DeepseekV2;
     dense_ = s.dense();
     plamo_ = s.arch == ModelArch::Plamo3;
     nemotron_ = s.arch == ModelArch::NemotronH;
@@ -1686,16 +1981,17 @@ bool PlainModel::load_qwen(std::string& err) {
         err = "plain model: plamo3 is not an encoder, has no pictures and keeps its K/V in FP16 or int8";
         return false;
     }
-    if (opt_.encoder || nemotron_) opt_.spec = 0;   // no decode / stateless v1: no MTP layer, no drafts
+    if (opt_.encoder || nemotron_ || ds2) opt_.spec = 0;   // no decode / stateless v1: no MTP layer, no drafts
     has_gate_ = q35;
-    has_shared_ = (q35 && !dense_) || (nemotron_ && s.n_ff_shexp > 0);
+    has_shared_ = (q35 && !dense_) || (nemotron_ && s.n_ff_shexp > 0) || (ds2 && s.n_ff_shexp > 0);
     bool shape_ok = s.key_length == s.value_length && (s.key_length == 128 || s.key_length == 256) &&
-                    (s.no_rope || s.rope_dims == 64 || s.rope_dims == s.key_length) && s.n_expert_used <= 15 && s.n_dense_lead == 0;
+                    (s.no_rope || s.rope_dims == 64 || s.rope_dims == s.key_length) && s.n_expert_used <= 15 &&
+                    (s.n_dense_lead == 0 || (ds2 && s.n_dense_lead > 0 && s.n_dense_lead < s.n_layer && s.n_ff > 0));
     if (q35)
         shape_ok = shape_ok && s.ssm_d_state == 128 && s.ssm_d_conv == 4 && s.ssm_n_group > 0 && s.n_embd % 8 == 0 &&
                    s.ssm_dt_rank % s.ssm_n_group == 0 && s.ssm_d_inner == s.ssm_dt_rank * s.ssm_d_state &&
                    (dense_ ? s.n_ff > 0 : s.n_ff_shexp > 0);
-    if (nemotron_)
+    if (nemotron_ || ds2)
         shape_ok = shape_ok && s.n_embd % 32 == 0 && s.n_ff_exp % 32 == 0 &&
                    (s.n_ff_shexp == 0 || s.n_ff_shexp % 32 == 0);
     if (!shape_ok) {
@@ -1711,16 +2007,38 @@ bool PlainModel::load_qwen(std::string& err) {
     k::gdn_set_silu_gate(q35);
     k::gdn_set_grouped_heads(false);
 
-    const GgufModel& m = *model_;
-    if (!load_hadamard(err)) return false;
-    if (!load_embedding(err)) return false;
-    if (last() || cpu_tail_ != nullptr) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here)
-        if ((!opt_.encoder && !upload(m, head_name(), head_, err)) ||
-            !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err))
+    if (st_dir_ != nullptr) {
+        try {
+            const auto ev = st_dir_->view("model.embed_tokens.weight", "BF16");
+            if (ev.shape.size() != 2 || ev.shape[1] != s.n_embd) {
+                err = "plain model: model.embed_tokens.weight has unexpected shape";
+                return false;
+            }
+            n_vocab_ = ev.shape[0];
+            emb_type_ = kBF16;
+            emb_row_ = (size_t) s.n_embd * 2;
+            emb_ = ev.data;
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
             return false;
-        if (!opt_.encoder && (head_.n_in != s.n_embd || head_.n_out != n_vocab_)) {
-            err = std::string("plain model: ") + head_name() + "'s shape";
-            return false;
+        }
+        if (last() || cpu_tail_ != nullptr) {
+            if (!upload_st_bf16("lm_head.weight", n_vocab_, s.n_embd, head_, err) ||
+                !upload_st_f32("model.norm.weight", (uint64_t) s.n_embd, out_norm_, err))
+                return false;
+        }
+    } else {
+        const GgufModel& m = *model_;
+        if (!load_hadamard(err)) return false;
+        if (!load_embedding(err)) return false;
+        if (last() || cpu_tail_ != nullptr) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here)
+            if ((!opt_.encoder && !upload(m, head_name(), head_, err)) ||
+                !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err))
+                return false;
+            if (!opt_.encoder && (head_.n_in != s.n_embd || head_.n_out != n_vocab_)) {
+                err = std::string("plain model: ") + head_name() + "'s shape";
+                return false;
+            }
         }
     }
 
@@ -1736,6 +2054,7 @@ bool PlainModel::load_qwen(std::string& err) {
         b.kind = s.single_mixer ? s.block_kind[(size_t) l]
                                 : (s.recurrent[(size_t) l] ? BlockKind::Gdn : BlockKind::Attention);
         b.recurrent = s.recurrent[(size_t) l];
+        b.dense_ffn = (!dense_ && l < s.n_dense_lead);
         if (b.recurrent) b.gdn = n_gdn++;
         else if (!s.single_mixer || b.kind == BlockKind::Attention) b.attn = n_attn++;
         if (opt_.stream_blocks) {
@@ -1744,31 +2063,38 @@ bool PlainModel::load_qwen(std::string& err) {
         }
         bool ok = true;
         if (l >= lb_ && l < le_) {
-            int64_t prior = lb_;
-            if (s.arch == ModelArch::SenseNovaLoop || loop_ad_.active)
-                while (prior < l && phys_layer_of(prior) != phys_layer_of(l)) ++prior;
-            else prior = l;
-            if (prior < l) {
-                const int64_t gdn = b.gdn, attn = b.attn;
-                b = blocks_[(size_t) prior];
-                b.gdn = gdn; b.attn = attn;
+            if (st_dir_ != nullptr) {
+                ok = load_block_st(l, b, err);
             } else {
-                ok = load_block(m, l, b, err);
+                int64_t prior = lb_;
+                if (s.arch == ModelArch::SenseNovaLoop || loop_ad_.active)
+                    while (prior < l && phys_layer_of(prior) != phys_layer_of(l)) ++prior;
+                else prior = l;
+                if (prior < l) {
+                    const int64_t gdn = b.gdn, attn = b.attn;
+                    b = blocks_[(size_t) prior];
+                    b.gdn = gdn; b.attn = attn;
+                } else {
+                    ok = load_block(*model_, l, b, err);
+                }
             }
         }
         stream_into_ = nullptr;
         if (!ok) return false;
     }
-    if (!load_qsa_indexers(m, n_attn, err)) return false;
-    if (loop_ad_.active && !load_loop_adapter(err)) return false;
+    if (st_dir_ == nullptr) {
+        if (!load_qsa_indexers(*model_, n_attn, err)) return false;
+        if (loop_ad_.active && !load_loop_adapter(err)) return false;
+    }
     if (!setup_taps(err)) return false;
     // the MTP layer, when the window checks drafts and either --mtp-safetensors or the GGUF has it (its K/V the last
     // attention block's): the last stage's
     const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 && q35;
     {
         const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
-        model_mtp_ = ext_mtp || (!tight_omit_mtp_ && opt_.spec >= 2 && q35 && s.n_nextn == 1 &&
-                                 m.find(p + "eh_proj.weight") != nullptr);
+        model_mtp_ = st_dir_ == nullptr &&
+                     (ext_mtp || (!tight_omit_mtp_ && opt_.spec >= 2 && q35 && s.n_nextn == 1 &&
+                                  model_->find(p + "eh_proj.weight") != nullptr));
         has_mtp_ = model_mtp_ && last();
     }
     if (opt_.dry) {   // the sizes only (encoder_buffer_bytes takes nkv_ and the blocks' shapes, read above)
@@ -1779,6 +2105,7 @@ bool PlainModel::load_qwen(std::string& err) {
         return true;
     }
     if (has_mtp_) {
+        const GgufModel& m = *model_;
         mtp_allocs_[0] = allocs_.size();   // the layer's own weights (release_mtp)
         mtp_.attn = n_attn++;
         if (ext_mtp) {
@@ -2216,7 +2543,8 @@ bool PlainModel::load_qwen(std::string& err) {
             if (s.layer_routes(l)) moe_blocks.push_back(l);
         if (model_mtp_) moe_blocks.push_back(s.n_layer);
         if (strata::gpu::mem_info(&f, &t) &&
-            expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, err)) {
+            (st_dir_ != nullptr ? build_safetensors_expert_layout(s, err)
+                                : expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, err))) {
             const auto& lay = k::cpu::expert_layout();
             const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);
             const VramTierProfile vp = detect_vram_tier_profile(t, free_b, lay.total);
@@ -2446,7 +2774,8 @@ bool PlainModel::load_qwen(std::string& err) {
     // the window's buffers
     const uint64_t T = (uint64_t) opt_.max_t, NH = (uint64_t) s.n_head, HD = (uint64_t) s.key_length;
     const uint64_t NKV = (uint64_t) qs.n_head_kv, HV = (uint64_t) s.ssm_dt_rank, ZV = (uint64_t) s.ssm_d_inner;
-    const uint64_t K = (uint64_t) s.n_expert_used, FS = (uint64_t) (dense_ ? s.n_ff : s.n_ff_shexp);
+    const uint64_t K = (uint64_t) s.n_expert_used,
+                   FS = (uint64_t) (dense_ ? s.n_ff : std::max<int64_t>(s.n_ff_shexp, s.n_dense_lead > 0 ? s.n_ff : 0));
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
     hand_w_ = loop ? 2 * s.n_embd : s.n_embd;
     if (!mapped(T * N * 4, (void**) &h_emb_, (void**) &m_emb_) ||
@@ -2574,7 +2903,8 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     const uint64_t HV = (uint64_t) s.ssm_dt_rank, ZV = (uint64_t) s.ssm_d_inner;
     const uint64_t C = (uint64_t) (2 * s.ssm_n_group * s.ssm_d_state) + ZV, E = (uint64_t) s.n_expert;
     // FS: the shared expert's width, or qwen35's dense FFN's (its products go through the same buffers)
-    const uint64_t K = (uint64_t) s.n_expert_used, FS = (uint64_t) (dense_ ? s.n_ff : s.n_ff_shexp);
+    const uint64_t K = (uint64_t) s.n_expert_used,
+                   FS = (uint64_t) (dense_ ? s.n_ff : std::max<int64_t>(s.n_ff_shexp, s.n_dense_lead > 0 ? s.n_ff : 0));
     const uint64_t FF = (uint64_t) s.n_ff_exp;
     // the MTP layer's input rows ([embedding | trunk row], 2 N wide) go through qfull and x16
     const uint64_t U = (uint64_t) T, TK = U * K,
@@ -2926,11 +3256,15 @@ bool PlainModel::open_experts(std::string& err) {
     const int64_t LS = (int64_t) moe_local_.size();
     level_zero_ = Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero;
     if (root_ == this) {
-        std::vector<int64_t> blocks;
-        for (int64_t l = 0; l < s.n_layer; ++l)
-            if (s.layer_routes(l)) blocks.push_back(l);
-        if (mtp_moe) blocks.push_back(s.n_layer);   // the MTP layer's experts: the tiers' last MoE layer
-        if (!expert_layout_from_gguf(opt_.gguf, blocks, E, s.n_embd, s.n_ff_exp, err)) return false;
+        if (st_dir_ != nullptr) {
+            if (!build_safetensors_expert_layout(s, err)) return false;
+        } else {
+            std::vector<int64_t> blocks;
+            for (int64_t l = 0; l < s.n_layer; ++l)
+                if (s.layer_routes(l)) blocks.push_back(l);
+            if (mtp_moe) blocks.push_back(s.n_layer);   // the MTP layer's experts: the tiers' last MoE layer
+            if (!expert_layout_from_gguf(opt_.gguf, blocks, E, s.n_embd, s.n_ff_exp, err)) return false;
+        }
         if (s.moe_act != 0) {
             auto lay_copy = k::cpu::expert_layout();
             for (auto& f : lay_copy.fmt) f.act = s.moe_act;
@@ -2980,7 +3314,12 @@ bool PlainModel::open_experts(std::string& err) {
                 in_ram_ = false;
             }
         }
-        if (in_ram_) {
+        if (st_dir_ != nullptr) {
+            auto st_src = std::make_unique<SafeTensorsExpertSource>();
+            if (!st_src->open(*st_dir_, s, in_ram_, err)) return false;
+            in_ram_ = !st_src->transient(0, 0);
+            src_own_ = std::move(st_src);
+        } else if (in_ram_) {
             auto arena = std::make_unique<ArenaExpertSource>();
             arena->set_gguf(opt_.gguf);
             strata::gpu::pin_reserve_take();   // the pinned buffers after the arena keep their room (gpu.hpp)
@@ -3008,7 +3347,7 @@ bool PlainModel::open_experts(std::string& err) {
                 src_own_ = std::move(arena);
             }
         }
-        if (!in_ram_) {
+        if (st_dir_ == nullptr && !in_ram_) {
             if (stream_req) {
                 auto gguf = std::make_unique<GgufExpertSource>();
                 if (!gguf->open(opt_.gguf, L, E, err)) return false;
@@ -4753,7 +5092,15 @@ bool PlainModel::embed(int32_t tok, int64_t pos, float* dst, bool mtp) const {
     const uint8_t* src = use_mtp ? mtp_emb_ : emb_;
     const int etype = use_mtp ? mtp_emb_type_ : emb_type_;
     const size_t erow = use_mtp ? mtp_emb_row_ : emb_row_;
-    if (!k::cpu::native_row_to_float(etype, src + (size_t) tok * erow, dst, spec_.n_embd)) return false;
+    if (etype == kBF16) {
+        const auto* h = reinterpret_cast<const uint16_t*>(src + (size_t) tok * erow);
+        for (int64_t i = 0; i < spec_.n_embd; ++i) {
+            const uint32_t u = (uint32_t) h[i] << 16;
+            std::memcpy(&dst[i], &u, 4);
+        }
+    } else if (!k::cpu::native_row_to_float(etype, src + (size_t) tok * erow, dst, spec_.n_embd)) {
+        return false;
+    }
     if (!use_mtp && hdmd_block_ > 0 && hdmd_inv_weights_.count("token_embd.weight") != 0) {
         k::cpu::hadamard_rotate(dst, (int) spec_.n_embd, hdmd_block_, nullptr);
         if (emb_inv_signs_ != nullptr)
@@ -5441,7 +5788,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, HV = s.ssm_dt_rank, HK = s.ssm_n_group;
     const int64_t ZV = s.ssm_d_inner, S = s.ssm_d_state, C = 2 * HK * S + ZV, E = s.n_expert;
-    const int64_t FS = dense_ ? s.n_ff : s.n_ff_shexp;
+    const int64_t FS = (dense_ || b.dense_ffn) ? s.n_ff : s.n_ff_shexp;
     const float eps = (float) s.rms_eps;
     const k::QsaShapes qs = attn_shapes();
     const int64_t NKV = qs.n_head_kv;
@@ -5708,8 +6055,11 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         const int64_t t_last = T - 1;
         proj(b.k, hn_, kraw_, T, false);
         proj(b.v, hn_, vcur_, T, false);
-        k::native_qsa_rms_norm_rope(kraw_, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
-                                    (int) s.rope_dims, eps, rs, pos_k, cs);
+        if (b.k_norm != nullptr)
+            k::native_qsa_rms_norm_rope(kraw_, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_k, cs);
+        else
+            k::native_rope_apply(kraw_, kcur_, (int) (T * NKV), (int) HD, (int) s.rope_dims, rs, pos_k, cs);
         if (opt_.kv_tcq != 0) {
             k::fwht256_signed(kcur_, (int64_t) T * NKV, false, cs);
             k::fwht256_signed(vcur_, (int64_t) T * NKV, false, cs);
@@ -5725,8 +6075,12 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
 
         const float* hn_last = hn_ + (size_t) t_last * N;
         proj(b.q, hn_last, qfull_, 1, true);
-        k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) NH, (int) HD,
-                                    (int) s.rope_dims, eps, rs, pos_q + (size_t) t_last * NH, cs);
+        if (b.q_norm != nullptr)
+            k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) NH, (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_q + (size_t) t_last * NH, cs);
+        else
+            k::native_rope_apply(qfull_, qcur_, (int) NH, (int) HD, (int) s.rope_dims, rs,
+                                 pos_q + (size_t) t_last * NH, cs);
         if (opt_.kv_tcq != 0) k::fwht256_signed(qcur_, NH, false, cs);
         else if (opt_.kv_q4 == 1) k::fwht256_inplace_cuda(qcur_, NH, cs);
 
@@ -5768,10 +6122,16 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             add_lora(lr->attn_k, hn_, N, kr, NKV * HD, N, NKV * HD);
             add_lora(lr->attn_v, hn_, N, vc, NKV * HD, N, NKV * HD);
         }
-        k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) (T * NH), (int) HD,
-                                    (int) s.rope_dims, eps, rs, pos_q, cs);
-        k::native_qsa_rms_norm_rope(kr, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
-                                    (int) s.rope_dims, eps, rs, pos_k, cs);
+        if (b.q_norm != nullptr)
+            k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) (T * NH), (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_q, cs);
+        else
+            k::native_rope_apply(qfull_, qcur_, (int) (T * NH), (int) HD, (int) s.rope_dims, rs, pos_q, cs);
+        if (b.k_norm != nullptr)
+            k::native_qsa_rms_norm_rope(kr, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_k, cs);
+        else
+            k::native_rope_apply(kr, kcur_, (int) (T * NKV), (int) HD, (int) s.rope_dims, rs, pos_k, cs);
         // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5: all three with the signs
         // (kv_tcq.hpp); the output back below
         if (opt_.kv_tcq != 0) {
@@ -5906,7 +6266,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::add_inplace(ffn_x, mix_, (int64_t) ffn_t * N, cs);
     }
 
-    if (dense_) {   // qwen35's FFN: the shared expert's products, from the norm's q8_1 rows where the weights take them
+    if (dense_ || b.dense_ffn) {   // qwen35's FFN or a leading dense block: the shared expert's products, from the norm's q8_1 rows where the weights take them
         const bool hdmd_ffn = b.sh_gate.hdmd_block > 0 && b.sh_gate.hdmd_block == b.sh_up.hdmd_block &&
                               b.sh_gate.hdmd_signs == b.sh_up.hdmd_signs && q8_in(b.sh_gate) && q8_in(b.sh_up) &&
                               q8_in(b.sh_down);
@@ -6027,12 +6387,13 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     else k::native_qsa_rms_norm_weighted(ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
     k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, ffn_t, cs);
     moe_ring(ml, ffn_t, ring, rlog_, cs);
+    const bool gated_sh = has_shared_ && s.shared_expert_gated;
     if (has_shared_ && !sh_q8) {   // in FP32 between the products
         proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);
         proj(b.sh_up, hn_, sh_up_, ffn_t, true);
         k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
         proj(b.sh_down, sh_gate_, shared_, ffn_t, true);
-        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
+        if (gated_sh) k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     } else if (has_shared_) {
         if (!k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_, (int) N,
                                  (int) FS, ffn_t, cs)) {
@@ -6041,10 +6402,10 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         }
         k::native_swiglu_q8_1(sh_gate_, sh_up_, xq_, (int) FS, ffn_t, cs);
         k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, ffn_t, cs);
-        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
+        if (gated_sh) k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     }
     if (!moe_experts(ml, ffn_t, ring, segs, cs, err)) return false;
-    win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, has_shared_ ? sh_g_ : nullptr, cs);
+    win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, gated_sh ? sh_g_ : nullptr, cs);
     steer_block_out(b, ffn_t, moe_out_, cs);
     k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
     steer(b, ffn_t, ffn_x, cs);
@@ -6058,13 +6419,15 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
 // doorbell in the same launch where that takes the shape); null: ids_ / w_ routed already (GLM's sigmoid router).
 void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, strata::gpu::Stream cs) {
     const int64_t E = spec_.n_expert, K = spec_.n_expert_used;
+    const bool rnorm = softmax_router_norm();
+    const float rscale = (float) spec_.routed_scaling_factor;
     ++ring;
     if (res_rec_) {
-        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs);
+        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale);
         win_.resident_plan(res_d_ + ml * E, 0, T, ids_, ring, cs);
         k::copy_i32_from_mapped(m_rroute_ + (size_t) (ring - 1) * (size_t) (opt_.max_t * K), ids_, (int64_t) T * K, cs);
-    } else if (rlog == nullptr || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
-        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs);
+    } else if (rlog == nullptr || !rnorm || rscale != 1.0f || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
+        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale);
         win_.doorbell(0, T, hn_, ids_, w_, cs);
     }
     win_.expert_input(0, T, hn_, cs);
@@ -6757,6 +7120,7 @@ bool PlainModel::setup_shortlist() {
 }
 
 void PlainModel::setup_int2() {
+    if (st_dir_ != nullptr || model_ == nullptr) return;
     if (DraftShortlist::env_cap() > 0 && setup_shortlist()) return;
     const char* v = strata::env_get("DRAFT_INT2");
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;

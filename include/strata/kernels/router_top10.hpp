@@ -18,7 +18,8 @@ namespace strata::kernels {
 // `stream` may be null, in which case the call synchronises before returning.  `ids` is (n_tokens, k) int32 and
 // `weights` is (n_tokens, k) f32, both device pointers.  k must be <= 32
 // and below n_expert, n_expert <= 1,024.
+// `norm`: renormalize top-k softmax weights to sum to 1 (default true); `scale`: multiply final weights by this.
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream);
+                  void* stream, bool norm = true, float scale = 1.0f);
 
 }  // namespace strata::kernels
