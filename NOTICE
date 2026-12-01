@@ -142,9 +142,11 @@ Every copyright holder whose work is in this repository, its license and where t
   (include/strata/spec/traversal_verify.hpp), the .rad v2 container reader (include/strata/artifact/rad_reader.hpp,
   src/artifact/rad_reader.cpp), and the IQR-V4 computed-trellis, rotated-int8, vhead, and fused fwht128
   activation-quantization shared kernels (include/strata/kernels/iqr.hpp, src/kernels/xe/iqr_parts.hpp,
-  src/kernels/xe/iqr.cpp, src/kernels/xe/iqr_mma.cpp, src/kernels/cpu/iqr_cpu.cpp), written after radiance's
-  abi/rad_*.h, core/format/radfile.{h,cpp}, libr4d/r4d_{iqr,iqr_dec,iqr_layout,gemm_iqr,logits_vocab,fwht,had_quant_act_i8}.*,
-  and libref/ref_{quant,gemm}.cpp (https://codeberg.org/StillDeadcode/radiance); that code stays under Apache-2.0,
+  src/kernels/xe/iqr.cpp, src/kernels/xe/iqr_mma.cpp, src/kernels/cpu/iqr_cpu.cpp), and the grouped IQR MoE kernels
+  and CPU offload/reference (include/strata/kernels/iqr_moe.hpp, src/kernels/xe/iqr_moe.cpp,
+  src/kernels/cpu/iqr_moe_cpu.cpp), written after radiance's
+  abi/rad_*.h, core/format/radfile.{h,cpp}, libr4d/r4d_{iqr,iqr_dec,iqr_layout,gemm_iqr,moe_iqr,logits_vocab,fwht,had_quant_act_i8}.*,
+  and libref/ref_{quant,gemm,moe}.cpp (https://codeberg.org/StillDeadcode/radiance); that code stays under Apache-2.0,
   the files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
