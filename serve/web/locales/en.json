@@ -1255,5 +1255,19 @@
   "monitor.title": "API Monitor",
   "monitor.truncated": "Monitor capture truncated at 256K chars. API response was not truncated.",
   "monitor.unload": "Unload text model",
-  "monitor.updated": "Live · Updated {time}"
+  "monitor.updated": "Live · Updated {time}",
+  "tool.vectorize": "Vectorize (SVG)",
+  "tool.aboutVectorize": "Converts a raster image into an editable SVG vector (Unlimited-SVG). Transparent images are composited onto white.",
+  "tool.vecPreset": "Preset",
+  "tool.vecExact": "Exact / Logo & Diagram (0.0)",
+  "tool.vecBalanced": "Balanced (0.2)",
+  "tool.vecPhoto": "Photo / Illustration (0.6)",
+  "tool.vecCustom": "Custom",
+  "tool.vecTemp": "Temperature",
+  "tool.vecMaxTokens": "Max tokens",
+  "tool.vecCopySvg": "Copy SVG",
+  "tool.vecSource": "SVG source",
+  "info.vecPreset": "Quick temperature presets for Unlimited-SVG: 0.0 (greedy) for logos, icons and diagrams; 0.2 for balanced graphics; 0.6 for photos and rich illustrations.",
+  "info.vecTemp": "Sampling temperature (0 to 1). 0 is deterministic greedy decoding; 0.5 to 0.8 works better for photographs and complex illustrations.",
+  "info.vecMaxTokens": "Maximum number of SVG tokens generated (64 to 30000). Keep 30000 for intricate illustrations."
 }

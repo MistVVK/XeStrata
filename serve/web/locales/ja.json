@@ -1247,5 +1247,19 @@
   "monitor.title": "API モニター",
   "monitor.truncated": " モニタの捕捉は 256K 文字で打ち切り。API 応答は短縮されていない。",
   "monitor.unload": "テキストモデルを解放",
-  "monitor.updated": "ライブ · {time} 更新"
+  "monitor.updated": "ライブ · {time} 更新",
+  "tool.vectorize": "SVG 化",
+  "tool.aboutVectorize": "ラスター画像を編集可能な SVG ベクターへ変換します（Unlimited-SVG）。透過画像は白背景に合成してから変換します。",
+  "tool.vecPreset": "プリセット",
+  "tool.vecExact": "厳密・ロゴ・図表 (0.0)",
+  "tool.vecBalanced": "バランス (0.2)",
+  "tool.vecPhoto": "写真・イラスト (0.6)",
+  "tool.vecCustom": "カスタム",
+  "tool.vecTemp": "Temperature",
+  "tool.vecMaxTokens": "最大トークン数",
+  "tool.vecCopySvg": "SVG をコピー",
+  "tool.vecSource": "SVG ソース",
+  "info.vecPreset": "Unlimited-SVG の温度プリセット: ロゴ・アイコン・図表は 0.0（決定的）、一般的なグラフィックは 0.2、写真や複雑なイラストは 0.6 を選びます。",
+  "info.vecTemp": "サンプリング温度（0〜1）。0 は決定論的な greedy 生成。写真や複雑なイラストには 0.5〜0.8 が適しています。",
+  "info.vecMaxTokens": "生成する SVG トークン数の上限（64〜30000）。複雑なイラストでは 30000 のままにしてください。"
 }

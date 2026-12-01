@@ -589,6 +589,7 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 .tool-found{display:flex;flex-direction:column;gap:2px}
 .tool-found__swatch{flex:none;width:14px;height:14px;border-radius:4px}
 #tool-bg-color{width:44px;height:28px;padding:0;border:1px solid var(--st-line);border-radius:6px;background:none}
+.tool-svg-code{max-height:260px;overflow:auto;margin:6px 0 0}
 /* the Video tab: the source, the result, or the two side by side (data-show); the jobs under them */
 .vid-view{gap:var(--st-s-2);padding:var(--st-s-2)}
 .vid-view video{display:block;min-width:0;max-width:100%;max-height:calc(100vh - 260px);background:#000;border-radius:var(--st-r-sm)}

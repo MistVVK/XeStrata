@@ -1485,5 +1485,19 @@
   },
   "monitor.updated": {
     "pending": "ライブ · {time} 更新"
-  }
+  },
+  "tool.vectorize": "Vektorisieren (SVG)",
+  "tool.aboutVectorize": "Wandelt ein Rasterbild in eine bearbeitbare SVG-Vektorgrafik um (Unlimited-SVG). Transparente Bilder werden auf Weiß zusammengesetzt.",
+  "tool.vecPreset": "Voreinstellung",
+  "tool.vecExact": "Exakt / Logo & Diagramm (0.0)",
+  "tool.vecBalanced": "Ausgewogen (0.2)",
+  "tool.vecPhoto": "Foto / Illustration (0.6)",
+  "tool.vecCustom": "Benutzerdefiniert",
+  "tool.vecTemp": "Temperatur",
+  "tool.vecMaxTokens": "Max. Tokens",
+  "tool.vecCopySvg": "SVG kopieren",
+  "tool.vecSource": "SVG-Quelltext",
+  "info.vecPreset": "Schnelle Temperatur-Voreinstellungen für Unlimited-SVG: 0,0 (deterministisch) für Logos, Symbole und Diagramme; 0,2 für ausgewogene Grafiken; 0,6 für Fotos und detaillierte Illustrationen.",
+  "info.vecTemp": "Sampling-Temperatur (0 bis 1). 0 ist deterministisches Greedy-Decoding; 0,5 bis 0,8 eignet sich besser für Fotos und komplexe Illustrationen.",
+  "info.vecMaxTokens": "Maximale Anzahl erzeugter SVG-Tokens (64 bis 30000). Für detailreiche Illustrationen bei 30000 belassen."
 }
