@@ -320,8 +320,14 @@ void yskn_sibling_ids(const std::string& model_path, int32_t& eos) {
     try {
         art::manifest_detail::JsonParser p{text.data(), text.size(), 0};
         const art::manifest_detail::JsonVal root = p.parse_val();
-        if (const auto* v = root.get("eos_token_id"); v != nullptr && v->kind == art::manifest_detail::JsonVal::Int)
-            eos = (int32_t) v->as_i64(eos);
+        if (const auto* v = root.get("eos_token_id"); v != nullptr) {
+            if (v->kind == art::manifest_detail::JsonVal::Int) {
+                eos = (int32_t) v->as_i64(eos);
+            } else if (v->kind == art::manifest_detail::JsonVal::Arr && !v->av.empty() &&
+                       v->av[0].kind == art::manifest_detail::JsonVal::Int) {
+                eos = (int32_t) v->av[0].as_i64(eos);
+            }
+        }
     } catch (const std::exception&) {
         // a config.json the parser does not take leaves the default, as a .strata manifest without the key does
         return;
@@ -351,7 +357,9 @@ bool yskn_trunk_meta(const art::YsknV2TensorDesc& t, art::StrataTensorMeta& m, s
     m = art::StrataTensorMeta{};
     m.name = t.name;
     m.shape = t.shape;
-    if (!yskn_keeps_code(t.name) || t.encoding == Enc::F32) {
+    // strata_embed_lookup handles BF16 / Q8Row / MX8 / F32 (not SF4); decode an NVFP4 embed table to FP32 at load.
+    if (!yskn_keeps_code(t.name) || t.encoding == Enc::F32 ||
+        (t.name == "model.llm.embed.weight" && t.encoding == Enc::Nvfp4)) {
         m.fmt = k::kStrataFmtF32;
         m.bytes = (uint64_t) t.numel() * 4u;
         return true;
@@ -392,7 +400,10 @@ void yskn_trunk_bytes(const art::YsknFile& c, const art::YsknV2TensorDesc& t, co
     }
     size_t at = 0;
     if (m.fmt == k::kStrataFmtSf4) {
-        const float hdr[4] = {c.dense_nvfp4_amax(t), c.tensor_denominator(t), 0.0f, 0.0f};
+        const float denom = c.tensor_denominator(t);
+        if (!(denom > 0.0f) || !std::isfinite(denom))
+            throw std::runtime_error("invalid NVFP4 denominator (" + std::to_string(denom) + ")");
+        const float hdr[4] = {c.dense_nvfp4_amax(t), denom, 0.0f, 0.0f};
         std::memcpy(dst, hdr, sizeof(hdr));
         at = sizeof(hdr);
     }
@@ -1856,15 +1867,23 @@ bool PlainModel::load_loop(std::string& err) {
                 const std::filesystem::path cand = std::filesystem::path(opt_.gguf).parent_path() / "mtp_d4.yskn";
                 if (std::filesystem::is_regular_file(cand, ec)) dp = cand.string();
             }
-            if (!dp.empty() && strata::yskn::probe_kind(dp) == art::YsknModelKind::Inkling2Drafter) {
-                std::string fp;
-                try {
-                    fp = yf->unembed_fingerprint(L.V_un);
-                } catch (const std::exception& e) {
-                    std::fprintf(stderr, "xestrata (inkling2_loop): unembed fingerprint skipped (%s)\n", e.what());
+            if (!dp.empty()) {
+                const art::YsknModelKind dk = strata::yskn::probe_kind(dp);
+                if (dk == art::YsknModelKind::Inkling2Drafter) {
+                    std::string fp;
+                    try {
+                        fp = yf->unembed_fingerprint(L.V_un);
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "xestrata (inkling2_loop): unembed fingerprint skipped (%s)\n", e.what());
+                    }
+                    ds_ok = L.dspark.load_from_yskn(dp, L.V_un, (float) spec_.final_logit_softcap, fp, L.total_slots,
+                                                    L.max_ctx, L.max_batch, cs_, err);
+                } else if (!opt_.draft_model.empty()) {
+                    std::fprintf(stderr,
+                                 "xestrata (inkling2_loop): --draft-model %s is not an inkling2-drafter .yskn "
+                                 "(kind=%s); skipping MTP drafter\n",
+                                 dp.c_str(), art::model_kind_name(dk));
                 }
-                ds_ok = L.dspark.load_from_yskn(dp, L.V_un, (float) spec_.final_logit_softcap, fp, L.total_slots,
-                                                L.max_ctx, L.max_batch, cs_, err);
             }
         }
         if (!ds_ok) {
@@ -1972,8 +1991,11 @@ bool PlainModel::load_loop(std::string& err) {
             const auto& [w13, w2] = ybank[gid / (size_t) L.E];
             const int e = (int) (gid % (size_t) L.E);
             try {
-                const float hdr[4] = {yf->expert_amax(*w13, e), yf->tensor_denominator(*w13), yf->expert_amax(*w2, e),
-                                      yf->tensor_denominator(*w2)};
+                const float d13 = yf->tensor_denominator(*w13);
+                const float d2 = yf->tensor_denominator(*w2);
+                if (!(d13 > 0.0f) || !std::isfinite(d13) || !(d2 > 0.0f) || !std::isfinite(d2))
+                    throw std::runtime_error("invalid NVFP4 expert denominator");
+                const float hdr[4] = {yf->expert_amax(*w13, e), d13, yf->expert_amax(*w2, e), d2};
                 std::memcpy(dst, hdr, sizeof(hdr));
                 size_t at = sizeof(hdr);
                 for (const art::YsknV2TensorDesc* t : {w13, w2}) {
