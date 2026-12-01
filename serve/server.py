@@ -31,6 +31,7 @@ talks to it over stdin/stdout; `MockEngine` is a scripted stand-in that makes ev
 """
 from __future__ import annotations
 
+import _thread
 import argparse
 import contextlib
 import contextvars
@@ -50,6 +51,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import stat
 import struct
 import subprocess
 import sys
@@ -62,7 +64,7 @@ import uuid
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator, Protocol, cast
+from typing import Any, Callable, Iterator, Protocol, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1376,41 +1378,58 @@ class StrataEngine:
         work_base = None
         work_window = min(x for x in (ENGINE_STALL_S, ENGINE_READY_S) if x is not None) if ENGINE_STALL_S else None
         start_err = None                                # an ERR line before READY: the engine said it cannot start
-        while True:
-            left = None if ready_deadline is None else ready_deadline - time.monotonic()
-            if left is not None and left <= 0:
-                now = self._activity() if work_window else None
-                if work_window and now is not None and (work_base is None or not engine_frozen(work_base, now)):
-                    if work_base is None:
-                        print(f"[xestrata] the engine has not reported READY within {ENGINE_READY_S:.0f} s but is "
-                              "still loading (CPU or disk at work): waiting while it works (XESTRATA_ENGINE_READY_S, "
-                              "XESTRATA_ENGINE_STALL_S)", flush=True)
-                    work_base, ready_deadline = now, time.monotonic() + work_window
+        try:
+            while True:
+                left = None if ready_deadline is None else ready_deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    now = self._activity() if work_window else None
+                    if work_window and now is not None and (work_base is None or not engine_frozen(work_base, now)):
+                        if work_base is None:
+                            print(f"[xestrata] the engine has not reported READY within {ENGINE_READY_S:.0f} s but is "
+                                  "still loading (CPU or disk at work): waiting while it works "
+                                  "(XESTRATA_ENGINE_READY_S, XESTRATA_ENGINE_STALL_S)", flush=True)
+                        work_base, ready_deadline = now, time.monotonic() + work_window
+                        continue
+                    timed_out = True
+                    break
+                # Poll in <=1 s slices so SIGINT / _thread.interrupt_main() wakes Windows too while loading.
+                wait_s = 1.0 if left is None else min(left, 1.0)
+                try:
+                    line = ready_q.get(timeout=wait_s)
+                except queue.Empty:
                     continue
-                timed_out = True
-                break
+                if line is None:
+                    break
+                if downgrades.from_info_line(line, "text engine"):
+                    continue
+                if line.startswith("INFO "):
+                    for kv in line.split()[1:]:
+                        k, _, v = kv.partition("=")
+                        self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                if line.startswith("READY"):
+                    f = line.split()
+                    self.max_context = int(f[1])
+                    self.can_stop = "stop" in f[2:]
+                    break
+                if line.startswith("ERR"):
+                    # not waited for to exit: a process that failed to load and then hung in its clean-up (two engines
+                    # on one pair of GPUs, 2026-11-01) kept a CPU busy, which the READY wait reads as still loading
+                    start_err = line[3:].strip()
+                    break
+        except KeyboardInterrupt:
+            loading.set()
+            end_gpu_process(proc)
             try:
-                line = ready_q.get(timeout=left)
-            except queue.Empty:
-                continue
-            if line is None:
-                break
-            if downgrades.from_info_line(line, "text engine"):
-                continue
-            if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
-            if line.startswith("READY"):
-                f = line.split()
-                self.max_context = int(f[1])
-                self.can_stop = "stop" in f[2:]
-                break
-            if line.startswith("ERR"):
-                # not waited for to exit: a process that failed to load and then hung in its clean-up (two engines on
-                # one pair of GPUs, 2026-11-01) kept a CPU busy, which the READY wait above reads as still loading
-                start_err = line[3:].strip()
-                break
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if log and not isinstance(self.log, int):
+                    self.log.close()
+            except OSError:
+                pass
+            self.proc = None
+            raise
         loading.set()
         if self.max_context <= 0:
             if timed_out or start_err is not None:      # still loading, hung or failed: end it, so the turn is not held
@@ -3690,6 +3709,9 @@ class Vision:
         strays: list[str] = []
         try:
             line = self._await_ready(VISION_READY_S, strays)
+        except KeyboardInterrupt:
+            self._stop("interrupted")
+            raise
         except RuntimeError as e:                  # silent for VISION_READY_S: it was ended, not left half-started
             self._stop(str(e))
             message, room = self._start_failure(str(e), strays, log, since)
@@ -4447,6 +4469,19 @@ class Translation:
                     self._stop()
             finally:
                 self.lock.release()
+
+    def close(self) -> None:
+        """End the translation engine on server shutdown, waiting briefly for any in-flight translation."""
+        if self.lock.acquire(timeout=5.0):
+            try:
+                self._stop()
+            finally:
+                self.lock.release()
+        else:
+            eng = self.engine
+            if eng is not None:
+                with contextlib.suppress(EngineStuck):
+                    eng.close()
 
     def complete(self, prompts: list) -> list:
         """Translate for the APIs that return the text alone: a cut-off translation is an error, not an answer.
@@ -14011,6 +14046,113 @@ def tool_call_recovery_setting(cfg: dict) -> bool:
     return recovery
 
 
+def _stdin_is_pipe() -> bool:
+    """True when stdin is a live pipe (not a tty, /dev/null, NUL or a regular file)."""
+    stdin = sys.stdin
+    if stdin is None or stdin.closed:
+        return False
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import msvcrt
+            handle = msvcrt.get_osfhandle(fd)
+            return int(ctypes.windll.kernel32.GetFileType(ctypes.c_void_p(handle))) == 3   # FILE_TYPE_PIPE
+        except (OSError, ValueError, AttributeError):
+            return False
+    try:
+        return stat.S_ISFIFO(os.fstat(fd).st_mode)
+    except OSError:
+        return False
+
+
+def _start_stdin_eof_watcher(on_eof: Callable[[], None]) -> bool:
+    """Watch redirected stdin for EOF when launched by the GUI (XESTRATA_STOP_ON_STDIN_EOF=1).
+
+    Only armed when the launcher opts in AND stdin is a real pipe, so CLI runs, systemd services and
+    backgrounded servers (such as setup.py warm_up with stdin=DEVNULL) are never affected.
+    """
+    if (envvars.get("STOP_ON_STDIN_EOF") or "").strip() != "1" or not _stdin_is_pipe():
+        return False
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+
+    def watch() -> None:
+        while True:
+            try:
+                chunk = os.read(fd, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+        on_eof()
+
+    threading.Thread(target=watch, daemon=True, name="stdin-eof-watch").start()
+    return True
+
+
+def _force_kill_engines(engine: Any, vision: Any) -> None:
+    """Immediate kill fallback when the user interrupts graceful shutdown a second time."""
+    targets = [engine, vision]
+    for sub in getattr(engine, "engines", None) or ():
+        targets.append(sub)
+    for attr in ("prefill", "decode"):
+        sub = getattr(engine, attr, None)
+        if sub is not None:
+            targets.append(sub)
+    for item in targets:
+        proc = getattr(item, "proc", None)
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+
+def _shutdown_resources(state: dict[str, Any], *, shutdown_images: bool = False) -> None:
+    """Drain the HTTP server and cleanly close every child engine (text, vision, translation, image, MCP)."""
+    svc = state.get("svc")
+    httpd = state.get("httpd")
+    engine = state.get("engine")
+    vision = state.get("vision")
+    hub = state.get("hub")
+    if not any((svc, httpd, engine, vision, hub)):
+        return
+    print("\n[xestrata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
+    if svc is not None:
+        svc.begin_drain()                   # 台帳 0589: refuse new requests while the engine is closing
+    images_closer: Callable[[], Any] | None = None
+    if svc is not None and svc.images is not None:
+        images_closer = (lambda: svc.images.close(shutdown=True)) if shutdown_images else svc.images.close
+    closers: list[Callable[[], Any] | None] = [
+        httpd.shutdown if httpd is not None else None,
+        httpd.server_close if httpd is not None else None,
+        getattr(engine, "close", None) if engine is not None else None,
+        vision.shutdown if vision is not None else None,
+        svc.translation.close if svc is not None and svc.translation is not None else None,
+        svc.lora_jobs.close if svc is not None and svc.lora_jobs is not None else None,
+        images_closer,
+        hub.close if hub is not None and getattr(svc, "mcp", None) is not None else None,
+    ]
+    for close in filter(None, closers):
+        try:
+            close()
+        except KeyboardInterrupt:           # a second Ctrl+C: don't wait for the engine to free its memory
+            _force_kill_engines(engine, vision)
+        except Exception as e:              # noqa: BLE001 - keep closing the remaining children
+            print(f"[xestrata] warning while stopping: {e}", flush=True)
+    if engine is not None:
+        try:
+            from serve import cache_drop
+            cache_drop.drop_after_exit(engine)   # opt-in (XESTRATA_DROP_CACHE_ON_EXIT=1), default unchanged
+        except Exception as e:              # noqa: BLE001 - never block the exit
+            print(f"[xestrata] could not release the model files' cache: {e}", flush=True)
+    print("[xestrata] stopped", flush=True)
+
+
 def main() -> int:
     """The server.  Its console output goes through a bounded queue (serve/nonblocking_out.py, upstream b776e1cd0): a
     console that stops taking output must not hold a request's turn, a cancel or an admission.
@@ -14023,6 +14165,49 @@ def main() -> int:
 
 
 def _main() -> int:
+    # #96: docker stop sends SIGTERM, which Python ignores by default, so the container's PID 1 would be killed after
+    # the grace period with the engine still running. SIGTERM takes Ctrl+C's path below (QUIT to the engine).
+    # SIGHUP (the terminal closed) ended Python without that path, so it is taken as well (not on Windows).
+    # SIGINT keeps Python's own handler, so Ctrl+C and a second Ctrl+C work as before.
+    # Register before loading vision/engine so a Stop/SIGTERM during startup also tears them down cleanly.
+    state: dict[str, Any] = {"engine": None, "vision": None, "svc": None, "httpd": None, "hub": None}
+    stop_requested = threading.Event()
+    from_launcher = threading.Event()
+
+    def on_sigterm(signum, frame):
+        if stop_requested.is_set():
+            return
+        stop_requested.set()
+        raise KeyboardInterrupt
+
+    def on_stdin_eof() -> None:
+        from_launcher.set()
+        if stop_requested.is_set():
+            return
+        stop_requested.set()
+        _thread.interrupt_main()
+
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        try:
+            if sig is not None:
+                signal.signal(sig, on_sigterm)
+        except (ValueError, OSError, AttributeError):     # not the main thread
+            pass
+    _start_stdin_eof_watcher(on_stdin_eof)
+    cleaned = False
+    try:
+        return _run_main(state, stop_requested)
+    except KeyboardInterrupt:
+        stop_requested.set()
+        cleaned = True
+        _shutdown_resources(state, shutdown_images=from_launcher.is_set())
+        return 0
+    finally:
+        if not cleaned and any(state.values()):
+            _shutdown_resources(state, shutdown_images=from_launcher.is_set())
+
+
+def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "xestrata", "strata"], default="mock")   # strata: upstream's name
     ap.add_argument("--config", help="xestrata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
@@ -14214,6 +14399,7 @@ def _main() -> int:
                         if isinstance(v_env, dict) else env)
                 vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
                                 env=venv, lazy=lazy)
+                state["vision"] = vision
             except (OSError, RuntimeError) as e:        # the model still serves text
                 vision_error = f"{vision_label(vcfg)}: {e}"
                 print(f"[xestrata] images are off: {vision_error}", flush=True)
@@ -14221,6 +14407,8 @@ def _main() -> int:
                 if vision.fallback_why:
                     vision_fallback = vision.fallback_why
                     print(f"[xestrata] images: {vision.label} serves them ({vision_fallback})", flush=True)
+        if stop_requested.is_set():
+            raise KeyboardInterrupt
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         try:
@@ -14272,6 +14460,7 @@ def _main() -> int:
             engine.kept_arena = kept                    # an attribute of its own: restart() keeps it
             engine.ledger_key = images_api.gpu_key(env)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        state["engine"] = engine
         warn_tight_ram(engine.info.get("arena_mib"), engine.info.get("experts_ram"))
         note = None if groups or split_serve else desktop_vram_note(amd_card(cfg.get("gpu_pci")),
                                                                     engine.info.get("vram_free_mib"),
@@ -14303,6 +14492,7 @@ def _main() -> int:
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens
                                                       and cfg.get("fit_max_tokens") is not False))
+    state["svc"] = svc
     svc.vision_error = vision_error
     svc.vision_fallback = vision_fallback
     eargs = [str(x) for x in cfg.get("args", [])]
@@ -14628,6 +14818,7 @@ def _main() -> int:
     svc.skills = skills_api.Skills(cfg.get("skills_dir") or skills_api.default_dir())
     if hub is not None:
         import atexit
+        state["hub"] = hub
         svc.mcp = hub
         if hub.settings["image_results"]:
             hub.media_dir = Path(a.config).with_suffix(".tool-media") if a.config else Path.cwd() / ".tool-media"
@@ -14638,6 +14829,7 @@ def _main() -> int:
     disk_watch.start(svc.disk_paths,
                      say=lambda line: print(f"[xestrata] {disk_watch.severity(line)}: {line}", flush=True))
     httpd = serve(svc, host=a.host, port=a.port)
+    state["httpd"] = httpd
     svc.start_idle_unload()
     svc.deep_sleep.start_idle_sleep()
     svc.start_vision_idle()
@@ -14669,41 +14861,9 @@ def _main() -> int:
     if a.open and cfg.get("open_browser") is not False:   # #609: the config's "open_browser": false wins (an older
         import webbrowser                                  # run-<model>.sh still passes --open)
         webbrowser.open(f"http://{here}:{a.port}/")
-    # #96: docker stop sends SIGTERM, which Python ignores by default, so the container's PID 1 would be killed after
-    # the grace period with the engine still running. SIGTERM takes Ctrl+C's path below (QUIT to the engine).
-    # SIGHUP (the terminal closed) ended Python without that path, so it is taken as well (not on Windows).
-    # SIGINT keeps Python's own handler, so Ctrl+C and a second Ctrl+C work as before.
-
-    def on_sigterm(signum, frame):
-        raise KeyboardInterrupt
-    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-        try:
-            if sig is not None:
-                signal.signal(sig, on_sigterm)
-        except (ValueError, OSError, AttributeError):     # not the main thread
-            pass
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        print("\n[xestrata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
-        svc.begin_drain()                   # 台帳 0589: refuse new requests while the engine is closing
-        closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
-        for close in filter(None, closers):
-            try:
-                close()
-            except KeyboardInterrupt:                   # a second Ctrl+C: don't wait for the engine to free its memory
-                proc = getattr(engine, "proc", None)
-                if proc:
-                    proc.kill()
-        try:
-            from serve import cache_drop
-            cache_drop.drop_after_exit(engine)           # opt-in (XESTRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-        except Exception as e:  # noqa: BLE001 - never block the exit
-            print(f"[xestrata] could not release the model files' cache: {e}", flush=True)
-        print("[xestrata] stopped", flush=True)
-    return 0
+    while not stop_requested.is_set():
+        time.sleep(0.5)
+    raise KeyboardInterrupt
 
 
 if __name__ == "__main__":
