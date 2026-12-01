@@ -2567,9 +2567,100 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 }
 
 namespace {
-// APR (prism.hadamard): y = H_block (signs * x) per block of each row, a work-group a block.  Each butterfly is the
-// CPU's (hadamard.cpp: a + c, a - c in the same order, then the scale), so the rotated values are the same floats; a
-// work-group smaller than the block's pairs (the device's limit) takes several pairs a work-item.
+// APR (prism.hadamard): y = H_block (signs * x) per block of each row.  Each butterfly is the CPU's
+// (hadamard.cpp: a + c, a - c in the same order, then the scale), so the rotated values are the same floats.
+// Supported power-of-two blocks (16..1024) run register-resident in one sub-group (0 B local memory, 0 work-group
+// barriers); other sizes or devices fall back to the local-memory work-group kernel.
+template<typename T, int BLOCK, int SG>
+struct HadamardRowsSgKernel {
+    static constexpr int NV = (BLOCK >= SG) ? (BLOCK / SG) : 1;
+    static constexpr int BPS = (BLOCK < SG) ? (SG / BLOCK) : 1;   // blocks processed per sub-group
+    static constexpr int WG_ITEMS = 64;
+    static constexpr int SG_PER_WG = WG_ITEMS / SG;
+    static constexpr int WG_BLOCKS = SG_PER_WG * BPS;
+    static_assert(WG_ITEMS % SG == 0);
+    const T* x;
+    T* y;
+    const float* signs;
+    int64_t width;
+    int64_t nb;
+    int64_t total_blocks;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+            return;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t sg_blk0 =
+                ((int64_t) it.get_group(0) * SG_PER_WG + (int64_t) sg.get_group_linear_id()) * BPS;
+            if (sg_blk0 >= total_blocks) return;   // uniform across the sub-group
+            const int64_t blk = sg_blk0 + (BLOCK < SG ? lane / BLOCK : 0);
+            const bool valid = (BLOCK >= SG) ? true : (blk < total_blocks);
+            const int64_t row = valid ? (blk / nb) : 0;
+            const int64_t col0 = valid ? (blk % nb) * BLOCK : 0;
+            const int64_t base = row * width + col0;
+            const int lane_elem = (BLOCK < SG) ? (lane % BLOCK) : lane;
+            float v[NV];
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < NV; ++j) {
+                    const int idx = j * SG + lane_elem;
+                    float val = (float) x[base + idx];
+                    if (signs) val *= signs[col0 + idx];
+                    v[j] = val;
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < NV; ++j) v[j] = 0.0f;
+            }
+            xe::hadamard_sub_group_block<BLOCK, SG>(sg, lane, v);
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < NV; ++j) {
+                    const int idx = j * SG + lane_elem;
+                    y[base + idx] = (T) (v[j] * scale);
+                }
+            }
+        }
+    }
+};
+
+template<typename T, int BLOCK, int SG>
+sycl::event launch_hadamard_rows_sg(sycl::queue& q, const T* x, T* y, int64_t rows, int64_t width,
+                                    const float* signs) {
+    using K = HadamardRowsSgKernel<T, BLOCK, SG>;
+    const int64_t nb = width / BLOCK;
+    const int64_t total_blocks = rows * nb;
+    const size_t groups = (size_t) ((total_blocks + K::WG_BLOCKS - 1) / K::WG_BLOCKS);
+    const float scale = 1.0f / std::sqrt((float) BLOCK);
+    return q.parallel_for(sycl::nd_range<1>(groups * (size_t) K::WG_ITEMS, (size_t) K::WG_ITEMS),
+                          K{x, y, signs, width, nb, total_blocks, scale});
+}
+
+template<typename T, int SG>
+bool try_launch_hadamard_rows_sg(sycl::queue& q, const T* x, T* y, int64_t rows, int64_t width, int block,
+                                 const float* signs, sycl::event& ev) {
+    switch (block) {
+        case 16: ev = launch_hadamard_rows_sg<T, 16, SG>(q, x, y, rows, width, signs); return true;
+        case 32: ev = launch_hadamard_rows_sg<T, 32, SG>(q, x, y, rows, width, signs); return true;
+        case 64: ev = launch_hadamard_rows_sg<T, 64, SG>(q, x, y, rows, width, signs); return true;
+        case 128: ev = launch_hadamard_rows_sg<T, 128, SG>(q, x, y, rows, width, signs); return true;
+        case 256: ev = launch_hadamard_rows_sg<T, 256, SG>(q, x, y, rows, width, signs); return true;
+        case 512: ev = launch_hadamard_rows_sg<T, 512, SG>(q, x, y, rows, width, signs); return true;
+        case 1024:
+            if constexpr (SG >= 32) {
+                ev = launch_hadamard_rows_sg<T, 1024, SG>(q, x, y, rows, width, signs);
+                return true;
+            }
+            return false;
+        default: return false;
+    }
+}
+
 template<typename T>
 sycl::event launch_hadamard_rows(sycl::queue& q, const T* x, T* y, int64_t rows, int64_t width, int block,
                                  const float* signs, const char* what) {
@@ -2752,6 +2843,11 @@ void bih3_r1q2_expand_mmq(const void* x_q8_1, void* dst, int n_in, int ncols, vo
 }
 
 namespace {
+    const int sg = xe::hadamard_sub_group_width(q.get_device(), block);
+    sycl::event ev;
+    if (sg == 16 && try_launch_hadamard_rows_sg<T, 16>(q, x, y, rows, width, block, signs, ev)) return ev;
+    if (sg == 32 && try_launch_hadamard_rows_sg<T, 32>(q, x, y, rows, width, block, signs, ev)) return ev;
+    if (sg == 64 && try_launch_hadamard_rows_sg<T, 64>(q, x, y, rows, width, block, signs, ev)) return ev;
 // One group's gathered weights and entry buffers. Each allocation starts on a 256-byte boundary for the matrix loads.
 struct Bih3GroupedScratch {
     int32_t* bounds = nullptr;
