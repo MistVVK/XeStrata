@@ -153,9 +153,50 @@ void ernie5_5_fp8_dequant_bf16(const uint8_t* w_fp8, const float* w_scale, uint1
                                int64_t n_rows, int64_t k, int64_t s_cols, void* stream);
 
 /// Direct block-FP8 E4M3 matrix-vector product (small-T decode/prefill): Y[t, r] = sum_c X[t, c] * e4m3(W[r, c]) *
-/// S[r/128, c/128].  `t` <= 8 (loops in chunks of up to 8 for larger `t`).
+/// S[r/128, c/128].  `t` <= 8 (loops in chunks of up to 8 for larger `t`).  When `add_vec` is non-null (for `t == 1`),
+/// stores `sum + add_vec[r]` instead of `sum` (fusing residual/shared add).
 void ernie5_5_fp8_gemv(const float* x, int64_t ldx, const uint8_t* w_fp8, const float* w_scale, float* y, int64_t ldy,
-                       int64_t n, int64_t k, int64_t t, void* stream, bool accumulate = false);
+                       int64_t n, int64_t k, int64_t t, void* stream, bool accumulate = false,
+                       const float* add_vec = nullptr);
+
+/// Single-token fused block-FP8 E4M3 gate+up+SiTU-GLU GEMV: out[r] = situ(w1[r] . x, w3[r] . x, beta, linear_beta).
+/// Reads `x` once for both matrices and skips the intermediate gate/up buffer (`k % 16 == 0`).
+void ernie5_5_fp8_situ_gemv(const float* x, const uint8_t* w1_fp8, const float* w1_scale, const uint8_t* w3_fp8,
+                            const float* w3_scale, float* out, int64_t n, int64_t k, float beta, float linear_beta,
+                            void* stream);
+
+/// Single-token fused block-FP8 E4M3 gate GEMV + sigmoid multiply: y_inout[r] *= sigmoid(w_fp8[r] . x) (`k % 16 == 0`).
+void ernie5_5_fp8_gemv_sigmoid_mul(const float* x, const uint8_t* w_fp8, const float* w_scale, float* y_inout,
+                                   int64_t n, int64_t k, void* stream);
+
+/// Single-token fused mHC pre-mix + Sinkhorn + RMSNorm (`HC = 4`, `n_embd % 128 == 0`): computes `mixes = hc_fn . hs`,
+/// 4-stream Sinkhorn (`iters` rounds, `eps_outside_sqrt`), `y = sum_s pre[s] * hs[s]`, and `x_out = rms_norm(y, norm_w)`
+/// in two launches using `partials_buf` (at least `32 * 32` floats on the device).
+void ernie5_5_hc_pre_rms_t1(const float* hs, const float* hc_fn, const float* scale, const float* base,
+                            const float* norm_w, float rms_eps, float hc_eps, int iters, float* partials_buf,
+                            float* y_out, float* x_out, float* post_out, float* comb_out, int64_t n_embd, void* stream);
+
+/// Single-token fused 2-matrix block-FP8 E4M3 GEMV sharing input `x` (`k % 16 == 0`):
+/// computes `y0 = w0 . x` [n0] and `y1 = w1 . x` [n1] in one launch.
+void ernie5_5_fp8_pair_gemv_t1(const float* x, const uint8_t* w0_fp8, const float* w0_scale, float* y0, int64_t n0,
+                               const uint8_t* w1_fp8, const float* w1_scale, float* y1, int64_t n1, int64_t k,
+                               void* stream);
+
+/// Single-token fused 2-matrix BF16 GEMV sharing input `x` (`k % 8 == 0`):
+/// computes `y0 = w0 . x` [n0] and `y1 = w1 . x` [n1] in one launch.
+void ernie5_5_bf16_pair_gemv_t1(const float* x, const uint16_t* w0, float* y0, int64_t n0, const uint16_t* w1,
+                                float* y1, int64_t n1, int64_t k, void* stream);
+
+/// Single-token vectorized F32 GEMV (`k % 16 == 0`, zero SLM/barriers): Y[r] = sum_c X[c] * W[r, c].
+void ernie5_5_f32_gemv_t1(const float* x, const float* w, float* y, int64_t n, int64_t k, void* stream);
+
+/// Single-token vectorized mHC post-mix (`HC = 4`, `n_embd % 4 == 0`): out[d, n] = f[n]*post[d] + sum_s res[s, n]*comb[s, d].
+void ernie5_5_hc_post_t1(const float* f, const float* residual, const float* post, const float* comb, float* out,
+                         int64_t n_embd, void* stream);
+
+/// Gather `k` device expert pointers (`out_ptrs[i] = layer_ptrs[rid[i]]`) on the GPU for zero-host-sync MoE decode.
+void ernie5_5_gather_exp_ptrs(const int32_t* rid, const uint64_t* layer_ptrs, unsigned long long* out_ptrs, int k,
+                              void* stream);
 
 /// Grouped direct block-FP8 E4M3 GEMV for `groups` slices in one launch (HCA wo_a: 8 groups x [1024, 4096]):
 /// group g reads X[t, g * x_g_stride + c] and W[g * n_per_g + r, c], writes Y[t, g * y_g_stride + r].
