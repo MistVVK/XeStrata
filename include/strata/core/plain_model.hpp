@@ -681,7 +681,8 @@ public:
     /// Verify a multi-branch / multi-level speculative tree in parallel with ancestor masks and greedy exact walk.
     bool spec_step_tree(const strata::spec::SpecTree& tree, const std::vector<int32_t>& stop, int64_t limit,
                         int32_t* emitted, int& n_emit, strata::spec::SpecTree::WalkResult& walk_out,
-                        std::string& err, bool ext_only = false);
+                        std::string& err, bool ext_only = false,
+                        const strata::spec::DraftDist* node_states = nullptr);
     /// Wide Copy Pass (32/48/64 width): verify up to `n_ext` copy/edit tokens in back-to-back sub-windows with
     /// immediate early-exit on first mismatch and a single drafter catch-up at the end.
     bool spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
@@ -1790,6 +1791,7 @@ private:
     int64_t cur_pos_ = 0;
     std::vector<int32_t> drafts_;
     std::vector<float> dprob_;   ///< drafts_[j]'s probability under the MTP layer, for the window rule
+    std::vector<strata::spec::DraftDist> draft_dists_;   ///< top-K draft distributions for Traversal Verification
     strata::spec::DraftPolicy policy_{strata::kernels::kVerifyNarrowT};   ///< (load: the window, max_t)
     /// Whether the window rule keeps another draft after the n drafts made (opt_.spec_window).
     bool draft_more(int n) const;
@@ -1891,6 +1893,9 @@ private:
     int32_t *h_step_ = nullptr, *m_step_ = nullptr;              ///< mapped: T x kStepCount
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr;                ///< mapped: T x n_head, then T x n_head_kv
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;                ///< mapped: T picked tokens
+    strata::kernels::SampleCandidates *h_cand_ = nullptr, *m_cand_ = nullptr;   ///< mapped: T filtered candidates
+    bool capture_cands_ = false;
+    bool ensure_cand_buf(std::string& err);
     float *h_prob_ = nullptr, *m_prob_ = nullptr;                ///< mapped: the last draft's probability
     // the picks' constraints (set_logit_bias, set_allowed, set_history) on the device, and whether each is set
     float* bias_dev_ = nullptr;

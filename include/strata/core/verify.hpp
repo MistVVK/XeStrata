@@ -83,6 +83,7 @@ public:
     virtual bool commit_slot_prefixes(const int* keep, std::string& err) = 0;
     virtual bool wait_commit(std::string& err) = 0;
     virtual void set_sampling(const strata::kernels::SamplerParams& sp) = 0;
+    virtual void set_draft_dists(const strata::spec::DraftDist* dists, int n) { (void) dists; (void) n; }
     virtual void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) = 0;
     /// A slot's reply tail for its penalty window and its own logit bias (same process: the pointer is copied).
     virtual void set_slot_history(int slot, const int32_t* tail, int64_t n) = 0;
@@ -128,6 +129,7 @@ public:
     bool commit_slot_prefixes(const int* keep, std::string& err) override;
     bool wait_commit(std::string& err) override;
     void set_sampling(const strata::kernels::SamplerParams& sp) override;
+    void set_draft_dists(const strata::spec::DraftDist* dists, int n) override;
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) override;
     void set_slot_history(int slot, const int32_t* tail, int64_t n) override;
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) override;
@@ -217,7 +219,19 @@ public:
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         sampling_.allowed = allowed_on_ ? allowed_device_ : nullptr;
+        draft_dists_n_ = 0;
         if (next_) next_->set_sampling(sp);
+    }
+    /// Bind top-K draft distributions for the next sampled verify window (Traversal Verification / RRS).
+    /// Consumed by the next sampled `run()` / `run_tree()` / `pl_finish()`; pass `(nullptr, 0)` to clear.
+    void set_draft_dists(const strata::spec::DraftDist* dists, int n) {
+        if (dists != nullptr && n > 0) {
+            draft_dists_n_ = n < strata::kernels::kWindowMaxT ? n : strata::kernels::kWindowMaxT;
+            for (int i = 0; i < draft_dists_n_; ++i) draft_dists_[i] = dists[i];
+        } else {
+            draft_dists_n_ = 0;
+        }
+        if (next_) next_->set_draft_dists(dists, n);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
@@ -640,6 +654,12 @@ private:
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
+    strata::kernels::SampleCandidates* h_cand_ = nullptr;       // mapped: T filtered candidate rows (traversal)
+    strata::kernels::SampleCandidates* m_cand_ = nullptr;
+    strata::spec::DraftDist draft_dists_[strata::kernels::kWindowMaxT] = {};
+    int draft_dists_n_ = 0;
+    bool ensure_cand_buf(std::string& err);
+    bool try_traversal_verify(int T, const int32_t* tokens, int64_t pos0, int32_t* out, std::string& err);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyNarrowT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()

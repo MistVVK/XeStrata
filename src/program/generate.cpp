@@ -15215,6 +15215,10 @@ int main(int argc, char** argv) {
                         drive.d.layers = 0;
                         drive.d.experts = 0;
                         drive.d.failed = false;
+                        if (!from_sfx && !first_window && cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0)
+                            ver.set_draft_dists(mtp.draft_dists(), mtp.n_draft_dists());
+                        else
+                            ver.set_draft_dists(nullptr, 0);
                         const bool ok_win = ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err);
                         if (ok_win && !drive.d.failed) {
                             if (!req_pcie_set && !probe_running && pcie_auto.active()) {
@@ -17234,6 +17238,11 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
+                    if (!from_sfx && !first_window && cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0 &&
+                        o.spec_corrupt == 0)
+                        ver.set_draft_dists(mtp.draft_dists(), mtp.n_draft_dists());
+                    else
+                        ver.set_draft_dists(nullptr, 0);
                     if (ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                         if (pcie_auto.active()) {
                             pcie_auto.observe_window(ver.last_window_pool_ms(), ver.last_window_wait_ms(),
