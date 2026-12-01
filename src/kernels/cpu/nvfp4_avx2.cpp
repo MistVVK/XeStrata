@@ -65,7 +65,7 @@ constexpr int kMaxW = 8;
 struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once per call, reused by every row
     int nt = 0, nb = 0;
     const block_q8_0* y[kMaxW] = {};
-    float dy[kMaxW * kMaxBlocks * 2];
+    float dy[kMaxW * kMaxBlocks * 2] = {};
     Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
         for (int t = 0; t < nt; ++t) {
             y[t] = (const block_q8_0*) act[t];
@@ -105,6 +105,146 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = hsum8(acc[t]);
+}
+
+// Single-token (T == 1) dual-row zero-spill NVFP4 dot: reads Q8_0 activation once for two weight rows, keeps tight
+// register pressure via scoped halves, and prefetches at half frequency (100% bit-exact with row_dot<NT>).
+inline void row_dot2_t1(const uint8_t* row0, const uint8_t* row1, const Acts& a, float& out0, float& out1) {
+    const __m128i kv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_fp4));
+    const __m256i ones = _mm256_set1_epi16(1);
+    const float* hv = nvfp4::kHalf.v;
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    const block_nvfp4* x0 = reinterpret_cast<const block_nvfp4*>(row0);
+    const block_nvfp4* x1 = reinterpret_cast<const block_nvfp4*>(row1);
+    const block_q8_0* y0 = a.y[0];
+    const float* dy_base = a.dy;
+    const int nb = a.nb;
+    const int pf = prefetch_distance();
+    for (int ib = 0; ib < nb; ++ib) {
+        if (pf > 0 && (ib & 1) == 0) {
+            _mm_prefetch(reinterpret_cast<const char*>(x0 + ib) + pf, _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(x1 + ib) + pf, _MM_HINT_T0);
+        }
+        const block_q8_0* yb = y0 + (ptrdiff_t) 2 * ib;
+        {
+            const __m256i q01 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(yb[0].qs));
+            const __m256 dy0 = _mm256_broadcast_ss(dy_base + (ptrdiff_t) 2 * ib);
+            auto step01 = [&](const block_nvfp4& bx, __m256& acc) {
+                const __m256i v = values32(bx.qs, kv);
+                const __m256i av = _mm256_sign_epi8(v, v);
+                const __m256 u = _mm256_set_m128(_mm_set1_ps(hv[bx.d[1]]), _mm_set1_ps(hv[bx.d[0]]));
+                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(av, _mm256_sign_epi8(q01, v)), ones);
+                acc = _mm256_fmadd_ps(_mm256_mul_ps(u, dy0), _mm256_cvtepi32_ps(p), acc);
+            };
+            step01(x0[ib], acc0);
+            step01(x1[ib], acc1);
+        }
+        {
+            const __m256i q23 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(yb[1].qs));
+            const __m256 dy1 = _mm256_broadcast_ss(dy_base + (ptrdiff_t) 2 * ib + 1);
+            auto step23 = [&](const block_nvfp4& bx, __m256& acc) {
+                const __m256i v = values32(bx.qs + 16, kv);
+                const __m256i av = _mm256_sign_epi8(v, v);
+                const __m256 u = _mm256_set_m128(_mm_set1_ps(hv[bx.d[3]]), _mm_set1_ps(hv[bx.d[2]]));
+                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(av, _mm256_sign_epi8(q23, v)), ones);
+                acc = _mm256_fmadd_ps(_mm256_mul_ps(u, dy1), _mm256_cvtepi32_ps(p), acc);
+            };
+            step23(x0[ib], acc0);
+            step23(x1[ib], acc1);
+        }
+    }
+    out0 = hsum8(acc0);
+    out1 = hsum8(acc1);
+}
+
+// Single-token (T == 1) 4-row unrolled zero-spill NVFP4 dot: splits Half-0 (q01/dy0) then Half-1 (q23/dy1) across 4
+// weight rows (peak <= 13 YMM, 0 spills, 100% bit-exact with row_dot<NT>).
+inline void row_dot4_t1(const uint8_t* row0, const uint8_t* row1, const uint8_t* row2, const uint8_t* row3,
+                        const Acts& a, float& out0, float& out1, float& out2, float& out3) {
+    const __m128i kv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_fp4));
+    const __m256i ones = _mm256_set1_epi16(1);
+    const float* hv = nvfp4::kHalf.v;
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    const block_nvfp4* x0 = reinterpret_cast<const block_nvfp4*>(row0);
+    const block_nvfp4* x1 = reinterpret_cast<const block_nvfp4*>(row1);
+    const block_nvfp4* x2 = reinterpret_cast<const block_nvfp4*>(row2);
+    const block_nvfp4* x3 = reinterpret_cast<const block_nvfp4*>(row3);
+    const block_q8_0* y0 = a.y[0];
+    const float* dy_base = a.dy;
+    const int nb = a.nb;
+    const int pf = prefetch_distance();
+    for (int ib = 0; ib < nb; ++ib) {
+        if (pf > 0 && (ib & 1) == 0) {
+            _mm_prefetch(reinterpret_cast<const char*>(x0 + ib) + pf, _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(x1 + ib) + pf, _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(x2 + ib) + pf, _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(x3 + ib) + pf, _MM_HINT_T0);
+        }
+        const block_q8_0* yb = y0 + (ptrdiff_t) 2 * ib;
+        {
+            const __m256i q01 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(yb[0].qs));
+            const __m256 dy0 = _mm256_broadcast_ss(dy_base + (ptrdiff_t) 2 * ib);
+            auto step01 = [&](const block_nvfp4& bx, __m256& acc) {
+                const __m256i v = values32(bx.qs, kv);
+                const __m256i av = _mm256_sign_epi8(v, v);
+                const __m256 u = _mm256_set_m128(_mm_set1_ps(hv[bx.d[1]]), _mm_set1_ps(hv[bx.d[0]]));
+                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(av, _mm256_sign_epi8(q01, v)), ones);
+                acc = _mm256_fmadd_ps(_mm256_mul_ps(u, dy0), _mm256_cvtepi32_ps(p), acc);
+            };
+            step01(x0[ib], acc0);
+            step01(x1[ib], acc1);
+            step01(x2[ib], acc2);
+            step01(x3[ib], acc3);
+        }
+        {
+            const __m256i q23 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(yb[1].qs));
+            const __m256 dy1 = _mm256_broadcast_ss(dy_base + (ptrdiff_t) 2 * ib + 1);
+            auto step23 = [&](const block_nvfp4& bx, __m256& acc) {
+                const __m256i v = values32(bx.qs + 16, kv);
+                const __m256i av = _mm256_sign_epi8(v, v);
+                const __m256 u = _mm256_set_m128(_mm_set1_ps(hv[bx.d[3]]), _mm_set1_ps(hv[bx.d[2]]));
+                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(av, _mm256_sign_epi8(q23, v)), ones);
+                acc = _mm256_fmadd_ps(_mm256_mul_ps(u, dy1), _mm256_cvtepi32_ps(p), acc);
+            };
+            step23(x0[ib], acc0);
+            step23(x1[ib], acc1);
+            step23(x2[ib], acc2);
+            step23(x3[ib], acc3);
+        }
+    }
+    out0 = hsum8(acc0);
+    out1 = hsum8(acc1);
+    out2 = hsum8(acc2);
+    out3 = hsum8(acc3);
+}
+
+void dot_rows_t1(const uint8_t* w, size_t row_bytes, const Acts& a, float* out0, int r0, int r1, float scale) {
+    int r = r0;
+    for (; r + 3 < r1; r += 4) {
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        row_dot4_t1(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes,
+                    w + (size_t) (r + 2) * row_bytes, w + (size_t) (r + 3) * row_bytes,
+                    a, s0, s1, s2, s3);
+        out0[r]     = s0 * scale;
+        out0[r + 1] = s1 * scale;
+        out0[r + 2] = s2 * scale;
+        out0[r + 3] = s3 * scale;
+    }
+    for (; r + 1 < r1; r += 2) {
+        float s0 = 0.f, s1 = 0.f;
+        row_dot2_t1(w + (size_t) r * row_bytes, w + (size_t) (r + 1) * row_bytes, a, s0, s1);
+        out0[r]     = s0 * scale;
+        out0[r + 1] = s1 * scale;
+    }
+    for (; r < r1; ++r) {
+        float res[1];
+        row_dot<1>(w + (size_t) r * row_bytes, a, res);
+        out0[r] = res[0] * scale;
+    }
 }
 
 template <int NT>
@@ -167,7 +307,7 @@ void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
         const Acts a(act + t0, k, n / QK_NVFP4);
         float* const* o = out + t0;
         switch (k) {
-            case 1: dot_rows<1>(w, row_bytes, a, o, r0, r1, scale); break;
+            case 1: dot_rows_t1(w, row_bytes, a, o[0], r0, r1, scale); break;
             case 2: dot_rows<2>(w, row_bytes, a, o, r0, r1, scale); break;
             case 3: dot_rows<3>(w, row_bytes, a, o, r0, r1, scale); break;
             case 4: dot_rows<4>(w, row_bytes, a, o, r0, r1, scale); break;

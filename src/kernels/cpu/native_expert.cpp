@@ -11,6 +11,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
+#include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -331,10 +332,13 @@ namespace {
 // a Ryzen 7 5700X (AVX2 alone, one thread, 2 to 4 tokens) its gate/up took 0.185 / 0.289 / 0.340 ms an expert of
 // Ornith's shape against ggml-cpu's 0.170 / 0.235 / 0.309, and llm-jp's down 0.275 / 0.334 / 0.383 against 0.171 /
 // 0.240 / 0.317; the K-quants were 1.3 to 1.6 times ggml-cpu's there.
-bool kq_on(int type) {
+bool kq_avx2_on() {
     static const bool on = cpu_avx2_ok() && strata::env_get("NO_KQ256") == nullptr;
-    static const bool q80 = on && cpu_avxvnni_ok();
-    return type == (int) GGML_TYPE_Q8_0 ? q80 : on && kq256_supported(type);
+    return on;
+}
+bool kq_on(int type) {
+    static const bool q80 = kq_avx2_on() && cpu_avxvnni_ok();
+    return type == (int) GGML_TYPE_Q8_0 ? q80 : kq_avx2_on() && kq256_supported(type);
 }
 // From how many tokens a K-quant or Q8_0 part takes the multi-token kernel, the same at every token count (#152, as
 // native_gu_mt_min): Q4_K, Q5_K and Q6_K from one token (one thread, Ornith's shape, an expert's gate/up + down,
@@ -371,6 +375,22 @@ void part_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* 
     }
     if (n % 32 == 0 && nt >= mt_min && type == 20 && iq4nl_mt) {
         iq4nl256_down_rows(w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
+    if (type == nvfp4::kType) {
+        static const bool nv512 = cpu_avx512_ok() && strata::env_get("NO_NVFP4_512") == nullptr;
+        static const bool nv256 = cpu_avx2_ok() && strata::env_get("NO_NVFP4_256") == nullptr;
+        if (nv512 && nvfp4_512_fits(n)) {
+            nvfp4_512_rows(w, row_bytes, n, act, nt, out, r0, r1, 1.0f);
+            return;
+        }
+        if (nv256 && nvfp4_256_fits(n)) {
+            nvfp4_256_rows(w, row_bytes, n, act, nt, out, r0, r1, 1.0f);
+            return;
+        }
+    }
+    if (nt == 1 && type == (int) GGML_TYPE_Q5_0 && n % 32 == 0 && n <= 8192 && kq_avx2_on()) {
+        kq256_down_t1_q5_0(w, row_bytes, n, act[0], out[0], r0, r1);
         return;
     }
     if (n % 256 == 0 && nt >= kq_mt_min(type, mt_min) && kq_on(type)) {
@@ -509,7 +529,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (nt >= kq_mt_min(f.gu_type, mt_min) && kq_on(f.gu_type)) {
+    // Mixed experts (e.g. Q4_K/Q5_K gate/up + NVFP4 down) have tail_off != 0 with sg == su == 1.0f: still take KQ.
+    if (sg == 1.0f && su == 1.0f && nt >= kq_mt_min(f.gu_type, mt_min) && kq_on(f.gu_type)) {
         if (f.gu_type == (int) GGML_TYPE_Q8_0) q80_256_gu_rows(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         else kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -578,7 +599,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
             return;
         }
     }
-    if (f.n_ff % 256 == 0 && nt >= kq_mt_min(f.d_type, mt_min) && kq_on(f.d_type)) {   // the K-quant and Q8_0 down rows: the same rule
+    if (sd == 1.0f && nt == 1 && f.d_type == (int) GGML_TYPE_Q5_0 && f.n_ff % 32 == 0 && f.n_ff <= 8192 &&
+        kq_avx2_on()) {
+        kq256_down_t1_q5_0(blob + f.down_off, f.d_row, (int) f.n_ff, hq[0], out[0], r0, r1);
+        return;
+    }
+    if (sd == 1.0f && f.n_ff % 256 == 0 && nt >= kq_mt_min(f.d_type, mt_min) && kq_on(f.d_type)) {   // the K-quant and Q8_0 down rows: the same rule
         if (f.d_type == (int) GGML_TYPE_Q8_0) q80_256_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         else kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
