@@ -306,18 +306,40 @@ struct ConversationCache {
         std::vector<Checkpoint> checks;
     };
     std::list<Entry> parked;      // most recent first
+    std::optional<Entry> head;    // Candidate 8: protected system-prompt/tools snapshot outside LRU slots
+    static int64_t entry_bytes(const Entry& e) {
+        int64_t n = (int64_t) e.snap.bytes();
+        for (const Checkpoint& c : e.checks) n += (int64_t) c.snap->bytes();
+        return n;
+    }
     int64_t longest() const {     // --kv-grow's hold: the longest parked conversation, in tokens
         int64_t n = 0;
         for (const Entry& e : parked) n = std::max(n, (int64_t) e.ids.size());
+        if (head) n = std::max(n, (int64_t) head->ids.size());
         return n;
     }
     int64_t used() const {
         int64_t n = 0;
-        for (const Entry& e : parked) {
-            n += (int64_t) e.snap.bytes();
-            for (const Checkpoint& c : e.checks) n += (int64_t) c.snap->bytes();
-        }
+        for (const Entry& e : parked) n += entry_bytes(e);
+        if (head) n += entry_bytes(*head);
         return n;
+    }
+    bool put_head(Entry&& e, const std::function<void(const Entry&)>& on_evict = {}) {
+        if (budget <= 0) return false;
+        const int64_t need = entry_bytes(e);
+        if (need > budget) return false;
+        int64_t cur = used() - (head ? entry_bytes(*head) : 0);
+        bool dropped = false;
+        while (!parked.empty() && cur + need > budget) {
+            if (on_evict) on_evict(parked.back());
+            cur -= entry_bytes(parked.back());
+            parked.pop_back();
+            dropped = true;
+        }
+        if (dropped) strata::core::release_free_heap();
+        if (cur + need > budget) return false;
+        head = std::move(e);
+        return true;
     }
 };
 
@@ -1591,6 +1613,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::vector<uint64_t> img_keys;   // #2228: the server's key of each picture, in prompt order
         bool req_ckpt = true;             // ckpt=0: a one-shot request, no checkpoint at its turn nor every N tokens
         int64_t req_pin = 0;              // pin=N: a checkpoint at N kept for good (one at a time)
+        int64_t req_head = 0;             // head=N: Candidate 8 system-prompt/tools boundary protected outside LRU slots
         // Qwen3.8-Flash-Next's request keys (generate.cpp): logprobs=K (an LP line after each T: the token's
         // log-probability and the K likeliest, from the logits before the sampler), allowed= (those ids instead of
         // the K), grammar=<base64 JSON> (the reply follows it, src/core/grammar.cpp), logit_bias=, the penalties,
@@ -1615,6 +1638,20 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
         std::string emb_path;   // GENI: the embeddings file, the first word after the keys (the shared reader)
         {   // the sampling keys between max_new and the ids (strata/program/gen_keys.hpp, the two engines' one)
+            if (endp != nullptr) {
+                const char* q = endp;
+                for (;;) {
+                    while (*q == ' ') ++q;
+                    const char* s = q;
+                    while (*q != '\0' && *q != ' ') ++q;
+                    if (q == s) break;
+                    const std::string tok(s, (size_t) (q - s));
+                    const size_t eq = tok.find('=');
+                    if (eq == std::string::npos) break;
+                    if (tok.compare(0, eq, "head") == 0)
+                        req_head = std::max<int64_t>(0, std::strtoll(tok.c_str() + eq + 1, nullptr, 10));
+                }
+            }
             strata::program::GenKeyFields kf;
             kf.temperature = &sp.temperature; kf.top_p = &sp.top_p; kf.top_k = &sp.top_k; kf.min_p = &sp.min_p;
             kf.seed = &sp.seed;
@@ -1721,6 +1758,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             live.clear();
             checks.clear();
             cache.parked.clear();
+            cache.head.reset();
             for (BSlot& b : bs) b.held = false;
         }
         // the picks' constraints of this request (constrain, below): its bias, its grammar, its penalties' history
@@ -2052,6 +2090,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             // (one that extends it whole, or one of its checkpoints: then it stays parked, and the request reads
             // on from a copy of it)
             auto best = cache.parked.end();
+            bool from_head = false;
             int64_t best_r = resume;
             int best_ck = -1;
             for (auto it = cache.parked.begin(); it != cache.parked.end(); ++it) {
@@ -2059,6 +2098,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const int64_t r = takes_at(it->ids, it->checks, ck);
                 if (r > best_r && (r == (int64_t) it->ids.size() || ck >= 0)) {
                     best = it;
+                    best_r = r;
+                    best_ck = ck;
+                }
+            }
+            if (cache.head) {
+                int ck = -1;
+                const int64_t r = takes_at(cache.head->ids, cache.head->checks, ck);
+                if (r > best_r && (r == (int64_t) cache.head->ids.size() || ck >= 0)) {
+                    from_head = true;
+                    best = cache.parked.end();
                     best_r = r;
                     best_ck = ck;
                 }
@@ -2079,6 +2128,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     file_ck = ck;
                     best_r = r;
                     best = cache.parked.end();
+                    from_head = false;
                     best_ck = -1;
                 }
             }
@@ -2110,6 +2160,20 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     std::fprintf(stderr, "xestrata (%s): conversation save: %s; reading the prompt\n", arch.c_str(),
                                  ferr.c_str());
                 }
+            } else if (from_head && cache.head) {
+                park_live(cache.parked.end());
+                if (!model.restore_state(cache.head->snap, err) ||
+                    (best_ck >= 0 && !model.restore_recurrent(*cache.head->checks[(size_t) best_ck].snap, err))) {
+                    std::printf("FATAL %s\n", err.c_str());
+                    std::fflush(stdout);
+                    return 1;
+                }
+                from_check.reset();
+                live = cache.head->ids;
+                checks = cache.head->checks;
+                resume = best_r;
+                std::fprintf(stderr, "xestrata (%s): borrowed protected head snapshot (%lld tokens)\n", arch.c_str(),
+                             (long long) best_r);
             } else if (best != cache.parked.end()) {
                 park_live(best);   // the live conversation first
                 if (!model.restore_state(best->snap, err) ||
@@ -2202,8 +2266,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             strata::core::progress_beat();
         };
         // --prompt-cache: where the prompt is cut for a checkpoint (Checkpoint), in order; n ends the last part
-        struct Cut { int64_t to; bool root, pin, tail = false; };
+        struct Cut { int64_t to; bool root, pin, tail = false, head = false; };
         std::vector<Cut> cuts;
+        const bool want_head = req_head > 0 && req_head < n - 1 && cache.budget > 0 && req_ckpt && !geni &&
+            !(cache.head && (int64_t) cache.head->ids.size() == req_head &&
+              std::equal(cache.head->ids.begin(), cache.head->ids.end(), keys.begin()));
         if (cache.checkpoints > 0) {
             int64_t turn_at = strata::program::last_turn_boundary(ids, resume, cache.turn, cache.tail_role);
             const int64_t root_at = resume == 0
@@ -2241,16 +2308,37 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const int64_t p = resume + (n - 1 - resume) / chunk * chunk;
                 if (p > resume && p != turn_at) cuts.push_back({p, false, false, true});
             }
+        }
+        if (want_head && req_head > resume) cuts.push_back({req_head, false, false, false, true});
+        if (!cuts.empty()) {
             std::sort(cuts.begin(), cuts.end(), [](const Cut& a, const Cut& b) { return a.to < b.to; });
             for (size_t i = 1; i < cuts.size(); ++i)   // one place, one checkpoint
                 if (cuts[i].to == cuts[i - 1].to) {
                     cuts[i].root = cuts[i].root || cuts[i - 1].root;
                     cuts[i].pin = cuts[i].pin || cuts[i - 1].pin;
                     cuts[i].tail = cuts[i].tail && cuts[i - 1].tail;
+                    cuts[i].head = cuts[i].head || cuts[i - 1].head;
                     cuts[i - 1].to = -1;
                 }
             cuts.erase(std::remove_if(cuts.begin(), cuts.end(), [](const Cut& c) { return c.to < 0; }), cuts.end());
         }
+        auto save_head_at = [&](int64_t L) {
+            if (L <= 0 || L >= n - 1 || cache.budget <= 0) return;
+            const int64_t need = (int64_t) model.state_bytes(L);
+            const auto avail = strata::core::available_host_bytes();
+            if (need <= 0 || need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) return;
+            ConversationCache::Entry he;
+            std::string herr;
+            if (!model.save_state(L, he.snap, herr)) return;
+            he.ids.assign(keys.begin(), keys.begin() + (std::ptrdiff_t) L);
+            if (cache.put_head(std::move(he), [&](const ConversationCache::Entry& ev) {
+                    to_folder(ev.ids, ev.snap, ev.checks, "evicted");
+                })) {
+                std::fprintf(stderr, "xestrata (%s): protected head snapshot at %lld tokens (%zu MiB)\n", arch.c_str(),
+                             (long long) L, cache.head ? cache.head->snap.bytes() >> 20 : 0u);
+            }
+        };
+        if (want_head && req_head == resume) save_head_at(req_head);
         const int64_t n_end = req_prefill ? n - 1 : n;   // where the read stops
         cuts.push_back({n_end, false, false});
         // the recurrent states after the first L tokens, kept in RAM while it leaves the floor free; the least
@@ -2373,7 +2461,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             }
             if (!ok) break;
             read_to = c.to;
-            if (c.to < n_end) checkpoint_at(c.to, c.root, c.pin, c.tail);
+            if (c.to < n_end && (cache.checkpoints > 0 && (c.root || c.pin || c.tail || !c.head)))
+                checkpoint_at(c.to, c.root, c.pin, c.tail);
+            if (c.head) save_head_at(c.to);
         }
         model.set_embeddings(nullptr);
         if (!ok) {   // the state is the device's, half written: the next request starts over

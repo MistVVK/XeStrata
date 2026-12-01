@@ -921,10 +921,10 @@ void usage() {
 }
 
 /// The buffer `blob_to_copy` copies a blob into: host USM (page-locked), ordinary memory where that cannot be had.
-/// Also owns a lazily-allocated 8-slot pinned ring so bulk refills of unpinned/transient experts overlap CPU copies
-/// with asynchronous PCIe DMA instead of blocking after every blob.
+/// Also owns a lazily-allocated pinned ring (up to 16 slots, falling back to 8 then 1) so bulk refills of
+/// unpinned/transient experts overlap parallel CPU copies with asynchronous PCIe DMA instead of blocking per blob.
 struct FillBuf {
-    static constexpr int kRingSlots = 8;
+    static constexpr int kRingSlots = 16;
     uint8_t* p = nullptr;
     std::vector<uint8_t> pageable;
     uint8_t* ring_base = nullptr;
@@ -958,18 +958,19 @@ struct FillBuf {
         const size_t n = (size_t) strata::kernels::cpu::expert_layout().max_blob;
         if (n == 0) return 0;
         const size_t stride = (n + 255) & ~(size_t) 255;
-        if (strata::gpu::alloc_host(&ring_base, stride * (size_t) kRingSlots)) {
+        for (int want : {kRingSlots, 8}) {
+            if (!strata::gpu::alloc_host(&ring_base, stride * (size_t) want)) continue;
             ring_stride = stride;
             bool ev_ok = true;
-            for (int i = 0; i < kRingSlots; ++i) {
+            for (int i = 0; i < want; ++i) {
                 if (!strata::gpu::event_create(&ring_ev[i])) { ev_ok = false; break; }
             }
             if (ev_ok) {
                 ring_dev = cur;
-                ring_count = kRingSlots;
+                ring_count = want;
                 return ring_count;
             }
-            for (int i = 0; i < kRingSlots; ++i) {
+            for (int i = 0; i < want; ++i) {
                 if (ring_ev[i] != nullptr) { strata::gpu::event_destroy(ring_ev[i]); ring_ev[i] = nullptr; }
             }
             strata::gpu::free(ring_base);
@@ -990,8 +991,9 @@ struct FillBuf {
 };
 
 /// Pipelined bulk cache refill: directly copyable (pinned / host USM) blobs go through `fill_slots_queued_batch`;
-/// unpinned or transient blobs stage through `fill_tmp`'s pinned ring with per-slot GPU events so CPU copy and PCIe
-/// DMA overlap without passing pageable memory to the GPU runtime.
+/// unpinned or transient blobs stage through `fill_tmp`'s double-buffered pinned ring with parallel CPU copies for
+/// non-transient mmap blobs so page faults, host copies, and PCIe DMA overlap without passing pageable memory to the
+/// GPU runtime.
 struct StagedFillItem {
     int64_t layer = 0;
     int64_t expert = 0;
@@ -1003,17 +1005,16 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                        uint64_t* bytes_out = nullptr) {
     if (items.empty()) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    std::vector<strata::core::ExpertCache::BatchFill> direct;
-    direct.reserve(items.size());
-    int ring_n = 0;
-    int ring_idx = 0;
-    fill_tmp.reset_ring_armed();
-    auto flush_direct = [&]() -> bool {
-        if (direct.empty()) return true;
-        if (!cache.fill_slots_queued_batch(direct, err)) return false;
-        direct.clear();
-        return true;
+    struct StageJob {
+        StagedFillItem item;
+        const uint8_t* blob = nullptr;
+        int64_t nb = 0;
+        bool transient = false;
     };
+    std::vector<strata::core::ExpertCache::BatchFill> direct;
+    std::vector<StageJob> staged;
+    direct.reserve(items.size());
+    bool any_transient = false;
     for (const StagedFillItem& it : items) {
         const int64_t nb = (int64_t) lay.blob_bytes(it.layer, it.expert);
         const bool tr = srcp->transient(it.layer, it.expert);
@@ -1025,28 +1026,100 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
         if (!tr && (srcp->pinned(it.layer, it.expert) || strata::gpu::is_host_usm(b))) {
             direct.push_back({it.slot, b, nb});
         } else {
-            if (!flush_direct()) return false;
-            if (ring_n == 0) ring_n = fill_tmp.init_ring();
-            if (ring_n <= 1) {
+            any_transient = any_transient || tr;
+            staged.push_back({it, b, nb, tr});
+        }
+        if (bytes_out != nullptr) *bytes_out += (uint64_t) nb;
+    }
+    if (!direct.empty() && !cache.fill_slots_queued_batch(direct, err)) return false;
+    if (!staged.empty()) {
+        const int ring_n = fill_tmp.init_ring();
+        fill_tmp.reset_ring_armed();
+        if (ring_n <= 1) {
+            for (const StageJob& j : staged) {
                 uint8_t* dst = fill_tmp.get();
-                if (tr) {
-                    if (!srcp->copy_blob(it.layer, it.expert, dst)) { err = "copy_blob failed"; return false; }
+                if (j.transient) {
+                    if (!srcp->copy_blob(j.item.layer, j.item.expert, dst)) { err = "copy_blob failed"; return false; }
                 } else {
-                    std::memcpy(dst, b, (size_t) nb);
+                    std::memcpy(dst, j.blob, (size_t) j.nb);
                 }
-                if (!cache.fill_slot_blocking(it.slot, dst, err, nb)) return false;
-            } else {
+                if (!cache.fill_slot_blocking(j.item.slot, dst, err, j.nb)) return false;
+            }
+        } else if (staged.size() >= 4 && ring_n >= 4) {
+            // Double-buffered halves: copy batch N into half (N & 1) in parallel while GPU DMA transfers half ((N-1) & 1).
+            const size_t half = (size_t) (ring_n / 2);
+            const unsigned hw = std::thread::hardware_concurrency();
+            const size_t n_thr = !any_transient ? (size_t) std::clamp(hw / 4u, 1u, 4u) : 1u;
+            bool half_armed[2] = {false, false};
+            std::vector<strata::core::ExpertCache::BatchFill> batch;
+            batch.reserve(half);
+            std::vector<std::thread> workers;
+            if (n_thr > 1) workers.reserve(n_thr - 1);
+            for (size_t off = 0, step = 0; off < staged.size(); off += half, ++step) {
+                const size_t h = step & 1u;
+                const size_t cnt = std::min(half, staged.size() - off);
+                if (half_armed[h] && !strata::gpu::event_sync(fill_tmp.ring_ev[h])) {
+                    err = std::string("FillBuf ring event sync failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+                std::atomic<bool> copy_ok{true};
+                auto run_range = [&](size_t b0, size_t b1) {
+                    for (size_t k = b0; k < b1; ++k) {
+                        const StageJob& j = staged[off + k];
+                        uint8_t* dst = fill_tmp.ring_slot((int) (h * half + k));
+                        if (j.transient) {
+                            if (!srcp->copy_blob(j.item.layer, j.item.expert, dst)) {
+                                copy_ok.store(false, std::memory_order_relaxed);
+                                return;
+                            }
+                        } else {
+                            std::memcpy(dst, j.blob, (size_t) j.nb);
+                        }
+                    }
+                };
+                if (n_thr > 1 && cnt > 1) {
+                    const size_t use_t = std::min(n_thr, cnt);
+                    workers.clear();
+                    for (size_t t = 1; t < use_t; ++t) {
+                        const size_t b0 = (cnt * t) / use_t;
+                        const size_t b1 = (cnt * (t + 1)) / use_t;
+                        workers.emplace_back([&, b0, b1] { run_range(b0, b1); });
+                    }
+                    run_range(0, cnt / use_t);
+                    for (std::thread& w : workers) w.join();
+                } else {
+                    run_range(0, cnt);
+                }
+                if (!copy_ok.load(std::memory_order_relaxed)) {
+                    err = "copy_blob failed";
+                    return false;
+                }
+                batch.clear();
+                for (size_t k = 0; k < cnt; ++k) {
+                    const StageJob& j = staged[off + k];
+                    batch.push_back({j.item.slot, fill_tmp.ring_slot((int) (h * half + k)), j.nb});
+                }
+                if (!cache.fill_slots_queued_batch(batch, err)) return false;
+                if (!strata::gpu::event_record(fill_tmp.ring_ev[h], nullptr)) {
+                    err = std::string("FillBuf ring event record failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+                half_armed[h] = true;
+            }
+        } else {
+            int ring_idx = 0;
+            for (const StageJob& j : staged) {
                 if (fill_tmp.ring_armed[ring_idx] && !strata::gpu::event_sync(fill_tmp.ring_ev[ring_idx])) {
                     err = std::string("FillBuf ring event sync failed: ") + strata::gpu::last_error();
                     return false;
                 }
                 uint8_t* dst = fill_tmp.ring_slot(ring_idx);
-                if (tr) {
-                    if (!srcp->copy_blob(it.layer, it.expert, dst)) { err = "copy_blob failed"; return false; }
+                if (j.transient) {
+                    if (!srcp->copy_blob(j.item.layer, j.item.expert, dst)) { err = "copy_blob failed"; return false; }
                 } else {
-                    std::memcpy(dst, b, (size_t) nb);
+                    std::memcpy(dst, j.blob, (size_t) j.nb);
                 }
-                if (!cache.fill_slot_queued(it.slot, dst, err, nb)) return false;
+                if (!cache.fill_slot_queued(j.item.slot, dst, err, j.nb)) return false;
                 if (!strata::gpu::event_record(fill_tmp.ring_ev[ring_idx], nullptr)) {
                     err = std::string("FillBuf ring event record failed: ") + strata::gpu::last_error();
                     return false;
@@ -1055,9 +1128,7 @@ bool fill_slots_staged(strata::core::ExpertCache& cache, const std::vector<Stage
                 ring_idx = (ring_idx + 1) % ring_n;
             }
         }
-        if (bytes_out != nullptr) *bytes_out += (uint64_t) nb;
     }
-    if (!flush_direct()) return false;
     if (!cache.sync_queued(err)) return false;
     fill_tmp.reset_ring_armed();
     return true;
@@ -9845,23 +9916,24 @@ int main(int argc, char** argv) {
                 ++lecar_step;
                 lecar_state.observe_usage(drive.d.usage.data(), host_res.data(), lecar_step);
             }
+            auto swap_fits = [&](int64_t l, int32_t in_e, int32_t out_e) {
+                const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                return sl >= 0 && lay.blob_bytes(l, in_e) <= swap_home((int32_t) l).cache->slot_capacity(sl);
+            };
+            auto swap_cap = [&](int64_t l, int32_t out_e) -> uint64_t {
+                const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                return sl >= 0 ? swap_home((int32_t) l).cache->slot_capacity(sl) : 0;
+            };
             std::vector<Swap> swaps =
                 use_lecar
-                    ? strata::core::choose_swaps_lecar(
+                    ? strata::core::choose_swaps_lecar_sized(
                           drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert, o.adapt_min_gain,
-                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); })
+                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
+                          lay.mixed(), swap_fits, swap_cap)
                     : strata::core::choose_swaps_sized(
                           drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
                           [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(),
-                          [&](int64_t l, int32_t in_e, int32_t out_e) {
-                              const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
-                              return sl >= 0 && lay.blob_bytes(l, in_e) <= swap_home((int32_t) l).cache->slot_capacity(sl);
-                          },
-                          [&](int64_t l, int32_t out_e) -> uint64_t {
-                              const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
-                              return sl >= 0 ? swap_home((int32_t) l).cache->slot_capacity(sl) : 0;
-                          });
+                          lay.mixed(), swap_fits, swap_cap);
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -12316,6 +12388,8 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // head=N (Candidate 8): system prompt / tool definitions boundary length protected outside normal LRU slots
+            int64_t req_head = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -12351,6 +12425,20 @@ int main(int argc, char** argv) {
             std::string emb_path;
             {   // GENI takes the same keys (#75: image requests were always greedy); its embedding file path is
                 // the first token without an = (strata/program/gen_keys.hpp, the two engines' one reader)
+                if (endp != nullptr) {
+                    const char* q = endp;
+                    for (;;) {
+                        while (*q == ' ') ++q;
+                        const char* s = q;
+                        while (*q != '\0' && *q != ' ') ++q;
+                        if (q == s) break;
+                        const std::string tok(s, (size_t) (q - s));
+                        const size_t eq = tok.find('=');
+                        if (eq == std::string::npos) break;
+                        if (tok.compare(0, eq, "head") == 0)
+                            req_head = std::max<int64_t>(0, std::strtoll(tok.c_str() + eq + 1, nullptr, 10));
+                    }
+                }
                 strata::program::GenKeyFields kf;
                 kf.temperature = &req_temperature; kf.top_p = &req_top_p; kf.top_k = &req_top_k; kf.min_p = &req_min_p;
                 kf.seed = &req_seed;
@@ -12756,7 +12844,8 @@ int main(int argc, char** argv) {
             // and a batch slot that holds a longer start of this prompt win as before.)
             bool borrow = !multi_gpu && !incoming && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
-            if (!incoming && !borrow && parked.tokens > std::max(resume, slot_tokens)) {
+            if (!incoming && !borrow && parked.tokens > std::max(resume, slot_tokens) &&
+                parked.index != strata::core::ConversationCache::kHeadIndex) {
                 incoming.emplace(conversations.take(parked.index));
                 in_tokens = parked.tokens;
                 in_live = parked.live;
@@ -12922,6 +13011,15 @@ int main(int argc, char** argv) {
                     if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
+                if (parked.index == strata::core::ConversationCache::kHeadIndex &&
+                    (int64_t) donor->live.ids.size() == parked.tokens &&
+                    std::none_of(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
+                        return (int64_t) c.ids.size() == parked.tokens;
+                    })) {
+                    checks.push_back(donor->live);
+                    live = donor->live.ids;
+                    live_imgs = donor->live.imgs;
+                }
                 cvec_cached = donor->cvec;
                 resume = parked.tokens;
                 from_live = false;
@@ -13705,11 +13803,48 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
-            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0) {
-                cuts.push_back(pin_at);
-                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            int64_t head_at = -1;
+            const bool want_head = req_head > 0 && req_head < n - 1 && req_ckpt && conversations.enabled() && !multi_gpu &&
+                req_imgs.empty();
+            if (want_head) {
+                std::vector<int32_t> want_head_ids((size_t) req_head);
+                for (int64_t i = 0; i < req_head; ++i) want_head_ids[(size_t) i] = (int32_t) ids[(size_t) i];
+                const strata::core::SavedConversation* cur_head = conversations.head();
+                const bool have_head = cur_head != nullptr && cur_head->cvec == cvec_cached &&
+                    strata::core::conversation_covers(cur_head->live, want_head_ids, {});
+                if (!have_head && req_head >= read_from) head_at = req_head;
             }
+            auto save_head_at = [&](int64_t L) {
+                if (L <= 0 || L >= n - 1 || !conversations.enabled() || multi_gpu) return;
+                std::vector<int32_t> hids((size_t) L);
+                for (int64_t i = 0; i < L; ++i) hids[(size_t) i] = (int32_t) ids[(size_t) i];
+                const std::vector<ImgKey> himgs;
+                const std::vector<ConvCheckpoint> hchecks;
+                const strata::core::ConversationView hview{hids, himgs, hchecks, cvec_cached};
+                size_t hest = 0;
+                std::string herr;
+                if (!strata::core::conversation_snapshot_bytes(hview, ss, g, mtp.kv_state(), hest, herr)) return;
+                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                const auto hmem = strata::core::sample_host_memory();
+                if (!strata::core::conversation_memory_admit(
+                        hmem ? std::optional<uint64_t>(hmem->available) : std::nullopt, hest, floor))
+                    return;
+                strata::core::SavedConversation himg;
+                if (!strata::core::conversation_snapshot_save(himg, hview, ss, g, mtp.kv_state(), herr)) return;
+                const size_t hbytes = himg.bytes();
+                const bool stored = conversations.put_head(std::move(himg), 0, disk.enabled() ? &evicted : nullptr);
+                save_evicted();
+                if (stored)
+                    std::fprintf(stderr, "xestrata serve: conversation cache: protected head %lld tokens (%zu MiB); "
+                                         "parked=%zu bytes=%zu\n",
+                                 (long long) L, hbytes >> 20, conversations.size(), conversations.bytes());
+            };
+            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            if (pin_at >= 0) cuts.push_back(pin_at);
+            if (head_at > read_from) cuts.push_back(head_at);
+            if (pin_at >= 0 || head_at > read_from)
+                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            if (head_at == read_from && head_at > 0) save_head_at(head_at);
             int64_t at = read_from;
             int64_t bat_tokens = 0;   // this request's batched parts, for sr_cost: their tokens and ms (lend, refill)
             double bat_ms = 0;
@@ -13772,6 +13907,7 @@ int main(int argc, char** argv) {
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "xestrata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                if (to == head_at && head_at > 0) save_head_at(head_at);
                 if (trace && to == message_at)
                     std::fprintf(stderr, "xestrata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
@@ -14945,7 +15081,7 @@ int main(int argc, char** argv) {
                 // the start's measurement moves no expert and decides nothing once (see probe_lines)
                 if (adapt_period > 0 && !probe_running)
                     for (int st = 0; st < n_stages; ++st) stage_ver(st).add_routing(drive.d.usage.data(), g.n_expert, a + 1);
-                if (adapt_auto && !probe_running && produced_n >= kAdaptDecideAt) {
+                if (adapt_auto && !probe_running && produced_n + a + 1 >= kAdaptDecideAt) {
                     adapt_auto = false;
                     adapt_period = auto_adapt_period(
                         ver, drive.d, adapt_period,
@@ -16339,23 +16475,24 @@ int main(int argc, char** argv) {
                 ++lecar_step;
                 lecar_state.observe_usage(drive.d.usage.data(), host_res.data(), lecar_step);
             }
+            auto swap_fits = [&](int64_t l, int32_t in_e, int32_t out_e) {
+                const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                return sl >= 0 && lay.blob_bytes(l, in_e) <= xcache.slot_capacity(sl);
+            };
+            auto swap_cap = [&](int64_t l, int32_t out_e) -> uint64_t {
+                const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
+                return sl >= 0 ? xcache.slot_capacity(sl) : 0;
+            };
             std::vector<Swap> swaps =
                 use_lecar
-                    ? strata::core::choose_swaps_lecar(
+                    ? strata::core::choose_swaps_lecar_sized(
                           drive.d.usage.data(), host_res.data(), lecar_state, g.n_layers, g.n_expert, o.adapt_min_gain,
-                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); })
+                          [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
+                          lay.mixed(), swap_fits, swap_cap)
                     : strata::core::choose_swaps_sized(
                           drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
                           [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
-                          lay.mixed(),
-                          [&](int64_t l, int32_t in_e, int32_t out_e) {
-                              const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
-                              return sl >= 0 && lay.blob_bytes(l, in_e) <= xcache.slot_capacity(sl);
-                          },
-                          [&](int64_t l, int32_t out_e) -> uint64_t {
-                              const int32_t sl = host_res[(size_t) l * (size_t) g.n_expert + (size_t) out_e];
-                              return sl >= 0 ? xcache.slot_capacity(sl) : 0;
-                          });
+                          lay.mixed(), swap_fits, swap_cap);
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -16737,7 +16874,7 @@ int main(int argc, char** argv) {
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (adapt_period > 0) ver.add_routing(drive.d.usage.data(), g.n_expert, a + 1);
-            if (adapt_auto && (int64_t) produced.size() >= kAdaptDecideAt) {
+            if (adapt_auto && (int64_t) produced.size() + a + 1 >= kAdaptDecideAt) {
                 adapt_auto = false;
                 adapt_period = auto_adapt_period(
                     ver, drive.d, adapt_period,

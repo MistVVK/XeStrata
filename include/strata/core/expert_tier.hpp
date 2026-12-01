@@ -419,7 +419,10 @@ inline int adapt_lag(int windows = 2) {
 /// swap's blob is a file read too: there the period stays.  Measured 2026-10-24 on the RX 9060 XT in a 32 GiB cgroup
 /// (IQ3_XXS, the page cache emptied before each run, decode): every 4 tokens 23.6-24.2 tok/s at 1K and 14.7 at 32K,
 /// every 16 25.5 and 16.9, every 32 25.3-26.5 and 16.4, every 64 25.8 and 15.9 - the pool's share was 0.85.
-inline constexpr int64_t kAdaptDecideAt = 32;
+// Decide after 4 output tokens (2-4 verify windows, ~100-200 MoE layer evaluations, excluding graph capture) so
+// miss-heavy 12-16 GiB GPUs switch to every-window adaptation before short replies finish, while low-miss GPUs stay
+// at 16 tokens.
+inline constexpr int64_t kAdaptDecideAt = 4;
 inline constexpr double kAdaptPoolShare = 0.3;
 
 /// Effective miss-driven share of verify windows for `auto_adapt_period`: when PCIe split shifts a share of missed
@@ -732,11 +735,13 @@ struct LecarState {
     }
 };
 
-/// Deterministic LeCaR swap selector: pairs the hottest missing experts with the coldest resident victims ranked by
-/// `w_lru * recency_rank + (1 - w_lru) * freq_rank`.  Sets `TierSwap::by_lru` so the caller can feed `record_eviction`.
-template <class FreeSlots, class Skip>
-std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res, const LecarState& st, int64_t layers,
-                                         int64_t n_expert, float min_gain, FreeSlots free_slots, Skip skip) {
+/// Deterministic LeCaR swap selector with optional per-pair capacity filtering for mixed-size packs.
+/// Pairs the hottest missing experts with the coldest resident victims ranked by `w_lru * recency_rank +
+/// (1 - w_lru) * freq_rank`.  Sets `TierSwap::by_lru` so the caller can feed `record_eviction`.
+template <class FreeSlots, class Skip, class Fits, class SlotCap>
+std::vector<TierSwap> choose_swaps_lecar_sized(const float* usage, const int32_t* res, const LecarState& st,
+                                               int64_t layers, int64_t n_expert, float min_gain, FreeSlots free_slots,
+                                               Skip skip, bool mixed_size, Fits fits, SlotCap slot_cap) {
     constexpr float kRouted = 2.0f;
     std::vector<TierSwap> swaps;
     std::vector<std::pair<float, int32_t>> cand;
@@ -748,6 +753,7 @@ std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res,
         bool by_lru = false;
     };
     std::vector<Vict> vict;
+    std::vector<uint8_t> used;
     for (int64_t l = 0; l < layers; ++l) {
         cand.clear();
         vict.clear();
@@ -797,22 +803,58 @@ std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res,
         size_t keep = 0;
         while (keep < cand.size() && (keep < n_free || cand[keep].first >= kRouted)) ++keep;
         cand.resize(keep);
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [](const Vict& a, const Vict& b) {
+        if (cand.empty()) continue;
+        if (!mixed_size) {
+            const size_t nc = std::min(cand.size(), vict.size());
+            std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [](const Vict& a, const Vict& b) {
+                if (a.score != b.score) return a.score < b.score;
+                if (a.usage != b.usage) return a.usage < b.usage;
+                if (a.last != b.last) return a.last < b.last;
+                return a.expert < b.expert;
+            });
+            for (size_t i = 0; i < nc; ++i) {
+                const bool recency_override = vict[i].expert >= 0 && w_lru >= 0.6f && ls[cand[i].second] > vict[i].last;
+                if (!recency_override && cand[i].first < vict[i].usage + min_gain) continue;
+                const float gain = std::max(cand[i].first - vict[i].usage, 0.01f);
+                swaps.push_back({gain, (int32_t) l, cand[i].second, vict[i].expert, vict[i].by_lru});
+            }
+            continue;
+        }
+        std::sort(vict.begin(), vict.end(), [&](const Vict& a, const Vict& b) {
             if (a.score != b.score) return a.score < b.score;
             if (a.usage != b.usage) return a.usage < b.usage;
+            if (a.expert < 0 || b.expert < 0) return a.expert < b.expert;
+            const uint64_t ca = slot_cap(l, a.expert), cb = slot_cap(l, b.expert);
+            if (ca != cb) return ca < cb;
             if (a.last != b.last) return a.last < b.last;
             return a.expert < b.expert;
         });
-        for (size_t i = 0; i < nc; ++i) {
-            const bool recency_override = vict[i].expert >= 0 && w_lru >= 0.6f && ls[cand[i].second] > vict[i].last;
-            if (!recency_override && cand[i].first < vict[i].usage + min_gain) continue;
-            const float gain = std::max(cand[i].first - vict[i].usage, 0.01f);
-            swaps.push_back({gain, (int32_t) l, cand[i].second, vict[i].expert, vict[i].by_lru});
+        used.assign(vict.size(), 0);
+        for (const auto& c : cand) {
+            for (size_t j = 0; j < vict.size(); ++j) {
+                if (used[j]) continue;
+                const bool recency_override = vict[j].expert >= 0 && w_lru >= 0.6f && ls[c.second] > vict[j].last;
+                if (!recency_override && c.first < vict[j].usage + min_gain) continue;
+                if (vict[j].expert < 0 || fits(l, c.second, vict[j].expert)) {
+                    used[j] = 1;
+                    const float gain = std::max(c.first - vict[j].usage, 0.01f);
+                    swaps.push_back({gain, (int32_t) l, c.second, vict[j].expert, vict[j].by_lru});
+                    break;
+                }
+            }
         }
     }
     std::sort(swaps.begin(), swaps.end(), [](const TierSwap& a, const TierSwap& b) { return a.gain > b.gain; });
     return swaps;
+}
+
+/// Deterministic LeCaR swap selector for uniform-size packs.
+template <class FreeSlots, class Skip>
+std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res, const LecarState& st, int64_t layers,
+                                         int64_t n_expert, float min_gain, FreeSlots free_slots, Skip skip) {
+    return choose_swaps_lecar_sized(usage, res, st, layers, n_expert, min_gain, free_slots, skip, false,
+                                    [](int64_t, int32_t, int32_t) { return true; },
+                                    [](int64_t, int32_t) -> uint64_t { return 0; });
 }
 
 }  // namespace strata::core
