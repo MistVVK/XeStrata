@@ -28,7 +28,8 @@ Ubuntu 26.04 と Fedora 44・45 には deb と rpm のパッケージ、Windows 
 
 - **1 回の導入で全部**: `xestrata --setup`（窓では導入の画面）が、PC に合う文章のモデルを尋ね、画像を読むかどうかと
   画像のモデルを選ばせ、まとめてダウンロードします。画像のモデルは、Enter で Mage-Flow-Turbo、
-  Qwen-Image-2.1-Turbo、MOSS-Image の 3 つが選ばれます。入れたものはすべて
+  Qwen-Image-2.1-Turbo、MOSS-Image の 3 つが選ばれます。文章のモデルを入れずに画像生成・道具・動画だけを使う
+  `image-only`（画像生成専用・LLM なし）モードも選べます。入れたものはすべて
   `http://127.0.0.1:8095` で使えます。
 - **同じ GPU で文章と画像**: 文章のモデルと画像のモデルは VRAM を分け合います。既定の `gpu_policy auto` が、
   画像に要る VRAM と空きを見て、モデルを残す (`keep`)、一時的に空ける (`shrink`)、層を RAM から流す、
@@ -36,8 +37,8 @@ Ubuntu 26.04 と Fedora 44・45 には deb と rpm のパッケージ、Windows 
 - **空いている GPU には画像を回す**: 既定の `--image-gpu auto` は、文章のモデルが使っていない、
   CPU 内蔵でない GPU のうち VRAM の最も大きいものを画像用に選びます。画像を作る間もチャットは答えます
   （[複数 GPU](docs/MULTIGPU.ja.md)）。
-- **画面と API**: ブラウザには Chat、Images、Tools、Video、Translate、Monitor、About の 7 つのタブがあります。
-  端末の会話、OpenAI 互換と Anthropic 互換の API、画像・動画の API（vLLM-Omni 互換）、
+- **画面と API**: ブラウザには Chat、Images、Tools（拡大・修復・マスク・背景除去・SVG ベクター化の 5 道具）、Video、Translate、Monitor、About の 7 つのタブがあります。
+  端末の会話、OpenAI 互換と Anthropic 互換の API、画像・SVG ベクター化・動画の API（vLLM-Omni 互換）、
   DeepL・LibreTranslate 互換の翻訳 API も同じアドレスで使えます（[使い方](#使い方)）。
 - **道具としても使う**: 同梱のスキルはチャットの `load_skill` と `GET /v1/skills` で読み、
   MCP のツールも呼べます。Web 検索、LoRA の学習、動画の中の物体の追跡も同じサーバーで動きます
@@ -110,23 +111,24 @@ AMD 自身の ROCm（amdrocm のパッケージ、`/opt/rocm/core-<版>`）が�
 
 ## モデルの選び方
 
-**迷ったら `xestrata --setup` の質問で Enter を押してください。** この PC で動く最初のものを、
-SC117 Swift → Signal-2 → Sync → Inkling-2-Mini（QSA） → SenseNova-Loop-9B（QSA） → Qwen3.5 2B の順に選びます。
-Hugging Face が 401 を返す系統は飛ばして次を勧めます。大きさは品質で選びます
-（GSQ-RCO の版は入れば **IQ3_S**、次に **IQ3_XXS**、どちらも入らなければ入るうちで品質の高いもの）。
-setup はモデル、版、量子化、大きさの順に尋ねます（[尋ね方の決まり](docs/DETAILS.ja.md#setup-の尋ね方と勧め方)）。
-すべての版と大きさ、Edge0 を含むほかの系統は [モデルの一覧](docs/MODELS.ja.md) にあります。
+**迷ったら `xestrata --setup` の質問で Enter を押してください。** 複数 GPU 構成（2 枚以上で収容可能なとき）は
+**SC117 Swift**（`IQ3_S` / `IQ3_XXS`）を最優先し、通常の構成ではこの PC で動く最初のものを
+Sync → Qwen3.8-27B YASAKANI Loop QSA → SenseNova-Loop-9B（QSA） → Qwen3.5-2B の順に選びます。
+Hugging Face が 401 を返す系統は飛ばして次を勧めます。適用可能なモデルでは、QSA・Loop・LLKV・拒否の方向の除去（`--refusal-removal`）・Twindex（`.twx`）の自動調整がいずれも既定で有効になります。
+大きさは品質で選びます（GSQ-RCO の版は入れば **IQ3_S**、次に **IQ3_XXS**、どちらも入らなければ入るうちで品質の高いもの）。
+setup のモデル一覧は **`[画像入力対応]`** / **`[テキスト専用]`** / **`[画像生成専用・LLMなし]`** の 3 バッジで対応を示し、モデル、版、量子化、大きさの順に尋ねます（[尋ね方の決まり](docs/DETAILS.ja.md#setup-の尋ね方と勧め方)）。
+文章のモデルを使わずに画像生成・道具・動画だけを使う **`image-only`**（`[画像生成専用・LLMなし]`）も選べます。
+すべての版と大きさ、手動選択モデル（Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2)）は [モデルの一覧](docs/MODELS.ja.md) にあります。
 
 | 勧めの順 | モデル | パラメーター | 目安 |
 | --- | --- | --- | --- |
-| 1 | **SC117 Swift** | 1,250 億 | RAM 32〜62 GB。IQ3_S が入ればそれを、次に IQ3_XXS |
-| 2 | **Signal-2-Flash-Next (Gyro)** | 1,250 億 | RAM 36 GB（RAM と VRAM で 38 GB）。初回の勧めでは読み込み時のピーク RAM 約 74 GiB |
-| 3 | **Sync**（XS / S / M） | 1,250 億 | RAM 24 GiB から。bih3 の混合ビットの pack |
-| 4 | **Inkling-2-Mini (QSA)** | 18 億稼働 / 128 エキスパート | 12〜24 GB のカード、RAM 8 GB 以上。文字だけ |
-| 5 | **SenseNova-Loop-9B (QSA)** | 90 億（密） | 画像を読む。20 GB のカードで Q5_K_M |
-| 6 | **Qwen3.5 2B** | 20 億（密） | 小さな GPU か GPU のない PC（CPU だけでも動く） |
+| 複数 GPU 最優先 | **SC117 Swift** | 1,250 億 | GPU 2 枚以上で収容可能なとき。IQ3_S が入ればそれを、次に IQ3_XXS |
+| 1 | **Sync**（XS / S / M） | 1,250 億 | RAM 24 GiB から（例: VRAM 12 GB + RAM 64 GB で Sync-M）。bih3 の混合ビット pack |
+| 2 | **Qwen3.8-27B YASAKANI Loop QSA** | 270 億（密・3 周ループ + QSA） | VRAM 12〜32 GB、RAM 8 GB 以上。画像入力・MTP・拒否除去 `cvec` 既定 ON |
+| 3 | **SenseNova-Loop-9B (QSA)** | 90 億（密） | 画像入力対応。20 GB のカードで Q5_K_M |
+| 4 | **Qwen3.5-2B** | 20 億（密） | 小さな GPU か GPU のない PC（CPU だけでも動く） |
 
-Qwen3.8-27B（YASAKANI の `.yskn` を含む）、Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5 9B・0.8B、GLM-5.3-Flash も選べます
+ほかに Inkling-2-Mini（YASAKANI `.yskn` v2・Unsloth・ISTA-DASLab・公式 `.strata`）、Usuzumi-Inkling-2-Mini-A2.5B (v2)（Apache-2.0、CED-MoE・LLKV + QSA v3）、ERNIE-5.5（Maya-XS/S/M・IndrasMirror・公式 MXFP4）、GigaChat 4 37B-A4B、Edge0、Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5-9B・0.8B、GLM-5.3-Flash も選べます
 （[一覧](docs/MODELS.ja.md#そのほかの文章のモデル)）。手元の GGUF は
 `xestrata --setup --gguf <ファイル> --name <名前>` で入れられます
 （[DETAILS](docs/DETAILS.ja.md#手元の-gguf-から入れる--gguf)）。RAM が足りないときの省 RAM モードも
@@ -134,12 +136,12 @@ Qwen3.8-27B（YASAKANI の `.yskn` を含む）、Ornith-1.5、llm-jp-4.1、Qwen
 
 ### 画像の生成（任意）
 
-文章のモデルと一緒に、Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima から
-画像のモデルを入れられます。`xestrata --setup` で選ぶか、`xestrata --setup --images qwen-image-turbo` のように指定します。
+文章のモデルと一緒に（または `image-only` モードで単独で）、Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、P-H3-Image（Mode C 既定 ON）、Nemotron-Labs-Image-30B-A3B（英語特化・NVIDIA 非商用ライセンス）から画像のモデルを入れられます。`xestrata --setup` で選ぶか、`xestrata --setup --images qwen-image-turbo` のように指定します。
 画像のモデルには文章のモデルとは別に 16〜20 GB の RAM が要ります（HunyuanImage 3.0 は約 50 GB）。
+Tools タブの 5 番目の道具として、画像を編集可能な SVG へ変換する **Unlimited-SVG**（MIT、`POST /v1/images/vectorize`、内蔵スキル `vectorize-image`）も使えます。
 LoRA の学習もブラウザからできます（[LORA_TRAIN](docs/LORA_TRAIN.ja.md#ブラウザからの作成)）。
 既定の組み合わせは -uncensored 版です。
-選び方、使い方、API は [docs/IMAGE.ja.md](docs/IMAGE.ja.md) にあります。
+選び方、使い方、API、内蔵スキル（`p-h3-image`・`nemotron-labs-image`・`vectorize-image` 等）は [docs/IMAGE.ja.md](docs/IMAGE.ja.md) にあります。
 
 ### 翻訳（任意）
 
@@ -197,8 +199,7 @@ podman compose up -d                         # http://127.0.0.1:8095（止める
 - **画像**: 画像も読ませるかどうか。精細さは `--vision-detail low|high|xhigh` で選べます（既定は文脈 128K 以上で `high`、それ以外は `low`。既定以下なら Web UI や API で画像ごとに下げられます。[詳細](docs/DETAILS.ja.md#画像)）。
 - **画像を作るモデル**: どのモデルを入れるか。既定は 3 つ（ダウンロードは合わせて約 60 GB）で、none で入れません（[画像の生成](docs/IMAGE.ja.md)）。
 - **翻訳のモデル**: 既定は auto（RAM に合わせて PLaMo 3 Translate の 2B か 0.8B）で、no で入れません（[翻訳](docs/TRANSLATE.ja.md)）。
-- **実験的な速度向上用の射影**: 答え方が変わる実験的な機能で、既定ではオフです。使う前に
-  [説明](docs/DETAILS.ja.md#実験的な速度向上用の射影実験的既定はオフ)を読んでください。
+- **拒否の方向の除去（`--refusal-removal`）**: 適用可能な非検閲未済のモデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini）では既定で有効になり、対応する制御ベクトルを Hugging Face からリビジョン固定・SHA-256 検証付きで自動取得します。すでに非検閲済みのモデルでは 4 層ガードで二重適用を自動防止します（[説明](docs/DETAILS.ja.md#拒否の方向の除去--refusal-removal)）。
 
 ドライバーが古いときや、速くするために入れられるもの（oneMKL、cuBLAS、cuDNN）があるときは、setup がそのことと入れるコマンドを示します。
 そのあとモデルをダウンロードして起動し、ブラウザで `http://127.0.0.1:8095` が開きます。
@@ -268,10 +269,10 @@ sudo dnf remove xestrata-contrib-cuda13.4    # Fedora（同じ）
 - **端末で会話**: `xestrata chat`。`/think low` で思考の深さを、`/image <パス>` で画像を渡せます。
 - **アプリやコーディングエージェント**: OpenAI 互換のベース URL に **`http://127.0.0.1:8095/v1`** を指定します。
   API キーとモデル名は任意です。Responses API（`/v1/responses`）と Anthropic 互換（`/v1/messages`）もあります。
-- **画像・動画・翻訳**: `/v1/images/generations`、`/v1/videos`、`/v2/translate` のほか、LoRA の学習は
+- **画像・動画・翻訳**: `/v1/images/generations`、`/v1/images/vectorize`、`/v1/videos`、`/v2/translate` のほか、LoRA の学習は
   `/v1/lora/jobs` から使えます（[IMAGE](docs/IMAGE.ja.md#api)、[TRANSLATE](docs/TRANSLATE.ja.md)、
   [LORA_TRAIN](docs/LORA_TRAIN.ja.md)）。
-- **スキルと MCP**: 同梱のスキルは `GET /v1/skills`、`GET /v1/skills/<name>` で外から読み、
+- **スキルと MCP**: 同梱のスキル（`p-h3-image`・`nemotron-labs-image`・`vectorize-image` 等を含む）は `GET /v1/skills`、`GET /v1/skills/<name>` で外から読み、
   XeStrata は MCP のツールを呼び、MCP サーバーとしても動きます（[DETAILS](docs/DETAILS.ja.md#api)）。
 - **思考の深さ**: **Off、Low、Medium、High** から選びます。Off がいちばん速く、難しい質問には High が向きます。
 - **スマートフォンや別の PC から**: `xestrata --host 0.0.0.0 --api-key <秘密の文字列>` を実行し、
@@ -341,8 +342,9 @@ XMX なしでも動きますが prefill は約 1.6 倍時間がかかります�
   決めるのは大きなモデルなので、答えの品質は変わりません。
 - **長い文章は大きな塊で読みます**（一度に最大 32,768 トークン）。
 
-文章の 2 つのエンジンも、画像の DiT や VAE も、行列積・注意・エキスパートの配分などの部品を共通しています。
+文章の 2 つのエンジンも、画像の DiT や VAE も、行列積・注意（XeFlash 共有 KV 復号）・レジスタ完結の Walsh-Hadamard 変換・エキスパートの配分・64 行適応 Copy+Hybrid 推測などの部品を共通しています。
 Intel の XMX、AMD の WMMA、NVIDIA の Tensor Core を使い、ない GPU では DP4a などの整数の内積を使います。
+実行時ドライバからのレジスタスピル検査（`--spill-scan`）と GPU ハング保護（GPU フェイルセーフ）も 3 社の GPU で共通です。
 詳しくは [DETAILS](docs/DETAILS.ja.md#しくみ) と [XE](docs/XE.ja.md) にあります。
 
 ## 開発する人へ
@@ -364,9 +366,10 @@ GPL 第 7 条の追加の許可、取り込む変更の条件、報告の仕方�
 ## クレジット
 
 - **元のソフトウェア**: Niko1221 と Strata の貢献者による [Strata](https://github.com/Niko1221/Strata)。
-- **モデル**: Qwen チームの Qwen3.8-Flash-Next と Qwen3.5 系、ISTA-DASLab、UkisAI、Unsloth、agentionai、
-  hiruhiru2005、SC117、Ornith AI、LLM-jp、SenseNova、Z.ai、Preferred Networks、
-  Qwen・Microsoft・Tencent・OpenMOSS・CircleStone Labs ほかの画像のモデルの作者。
+- **モデル**: Qwen チームの Qwen3.8-Flash-Next・Qwen3.8-27B と Qwen3.5 系、ISTA-DASLab、UkisAI、Unsloth、agentionai、
+  hiruhiru2005、SC117、yasakani-dev、Thinking Machines、shibadogcap、Edge0、Baidu（ERNIE-5.5・Unlimited-SVG）、
+  SaluteDevices（GigaChat 4 37B-A4B）、Ornith AI、LLM-jp、SenseNova、Z.ai、Preferred Networks、
+  Qwen・Microsoft・Tencent・OpenMOSS・CircleStone Labs・PrunaAI・NVIDIA ほかの画像のモデルの作者。
   個別の名前とライセンスは [モデルの一覧](docs/MODELS.ja.md) と
   [DETAILS のクレジット](docs/DETAILS.ja.md#クレジットとライセンス) にあります。
 - **部品**: llama.cpp / ggml、oneMath、intel/llvm、YASAKANI、Sync-Strata、vLLM-Omni など。
