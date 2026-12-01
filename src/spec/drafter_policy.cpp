@@ -8,6 +8,10 @@
 
 namespace strata::spec {
 
+DrafterPolicy DrafterPolicy::make_copy_hybrid_policy() {
+    return DrafterPolicy(1.005, 32);
+}
+
 uint64_t DrafterPolicy::kind_of(const int64_t* ids, int64_t n) {
     uint64_t key = 1469598103934665603ull;
     const int64_t lim = std::min<int64_t>(n, 33);

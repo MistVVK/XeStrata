@@ -103,6 +103,92 @@ private:
     size_t exact_row_bytes_ = 0;
 };
 
+/// 2-stage exact sketch LM head for large vocabularies (vocab >= 64K):
+/// - Stage 1 scores all vocabulary rows in `id mod 64` stratified layout using a full-dimension 1-bit sign+scale
+///   sketch (per-128-group mean & scale, 400 B/row at n_in=2560, cosine similarity ~0.80 across all dimensions; falls
+///   back to an orthonormal rank-64 INT8 projection when n_in is not a multiple of 128), then selects the top-K
+///   candidates per stratum (~2,560 candidates total, auto-derived from vocab size) in one register-resident pass.
+/// - Stage 2 gathers those candidate rows from the real target LM head (`head_rows`), runs exact `native_mmvq`, and
+///   computes exact block argmax + softmax probability (plus optional Cauchy-Schwarz exactness certificate).
+/// Hardware-independent (Intel Arc / NVIDIA CUDA / AMD ROCm); automatically chosen at bind time when measured faster
+/// than the full head (`XESTRATA_DRAFT_SKETCH=0|1` overrides).
+class DraftHeadSketch {
+public:
+    using Exact = DraftHeadInt2::Exact;
+
+    static constexpr int64_t kMinVocab = 65536;
+
+    DraftHeadSketch() = default;
+    ~DraftHeadSketch();
+    DraftHeadSketch(const DraftHeadSketch&) = delete;
+    DraftHeadSketch& operator=(const DraftHeadSketch&) = delete;
+
+    /// Parsed XESTRATA_DRAFT_SKETCH: -1 = auto, 0 = disabled, 1 = forced on.
+    static int env_mode();
+    /// Candidates per stratum (id mod 64), auto-derived from `n_rows` (40 -> 2,560 candidates for 64K..262K).
+    static int derive_per_stratum(int64_t n_rows);
+    /// Upper-bound device memory in bytes for VRAM planning (`MtpDrafter::bind_bytes`).
+    static uint64_t estimate_bytes(int64_t n_rows, int n_in, size_t exact_row_bytes);
+
+    /// Builds the stratum-major 1-bit sign+scale sketch (or rank-64 INT8 fallback) + FP16 residual bounds from host rows.
+    bool build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
+               size_t exact_row_bytes, std::string& err);
+    bool built() const { return codes_i1_ != nullptr || codes_ != nullptr; }
+    bool is_i1() const { return use_i1_; }
+    uint64_t bytes() const { return bytes_; }
+    int rank() const { return rank_; }
+    int num_candidates() const { return n_cand_; }
+    int64_t num_rows() const { return n_rows_; }
+
+    /// Fast graph-capturable 2-stage greedy pick: produces exact candidate argmax `out_id` (mapped through `vocab_map`
+    /// when non-null) and exact softmax probability `out_prob` over all `num_candidates()` verified rows.
+    void greedy_pick(const float* x, const uint8_t* head_rows, const Exact& exact, const int32_t* vocab_map,
+                     int32_t* out_id, float* out_prob, void* stream, bool compute_bounds = false) const;
+
+    /// Full-logits form (populates `out[0..n_rows)` with sketch scores and scatters all verified exact logits over
+    /// them), for diagnostics (`XESTRATA_MTP_TOP2=1`) or callers requiring a full logit vector.
+    void logits(const float* x, const uint8_t* head_rows, const Exact& exact, float* out, void* stream,
+                const int32_t* pos = nullptr) const;
+
+    /// Host-callable 100% mathematically certified exact greedy argmax: runs `greedy_pick` with Cauchy-Schwarz bounds
+    /// and invokes `full_exact` if the exactness certificate did not clear every partition.
+    bool exact_greedy_verified(const float* x, const uint8_t* head_rows, const Exact& exact,
+                               const std::function<void(int32_t*, float*, void*)>& full_greedy,
+                               const int32_t* vocab_map, int32_t* out_id, float* out_prob, void* stream,
+                               bool* used_fallback = nullptr) const;
+
+    /// Benchmarks `greedy_pick` vs `full_greedy` on `stream` after warm-up; respects XESTRATA_DRAFT_SKETCH=0|1.
+    bool choose(const float* x, const uint8_t* head_rows, const Exact& exact,
+                const std::function<void(int32_t*, float*, void*)>& full_greedy, const int32_t* vocab_map,
+                int32_t* out_id, float* out_prob, void* stream, const char* who);
+
+private:
+    uint16_t* codes_i1_ = nullptr;      // [64, stride, n_in / 16] 1-bit sign words (stratum-major)
+    uint16_t* scales_i1_ = nullptr;     // [64, stride, (n_in / 128) * 2] FP16 (mean, scale) pairs
+    float* basis_ = nullptr;            // [rank, n_in] FP32 orthonormal basis (low-rank fallback)
+    int8_t* codes_ = nullptr;           // [64, stride, rank] INT8 stratum-major sketch (low-rank fallback)
+    float* scales_ = nullptr;           // [64, stride] FP32 per-row sketch scale (low-rank fallback)
+    uint16_t* res_norm_f16_ = nullptr;  // [64, stride] FP16 (rounded up) ||w - w_hat||_2 or ||w_perp||_2
+    uint16_t* err_norm_f16_ = nullptr;  // [64, stride] FP16 (rounded up) ||delta||_2 (low-rank fallback)
+    float* q_ = nullptr;                // [rank] projected input (low-rank fallback)
+    float* norms_ = nullptr;            // [2]: (0, ||x||_2) for 1-bit, or (||q||_2, ||x_perp||_2) for low-rank
+    float* stratum_scores_ = nullptr;   // [64, stride] stage-1 scores
+    int32_t* cand_ = nullptr;           // [n_cand] original token indices
+    uint8_t* cand_rows_ = nullptr;      // [n_cand, exact_row_bytes] gathered real lm_head rows
+    float* cand_y_ = nullptr;           // [n_cand] exact verified logits
+    float* part_bounds_ = nullptr;      // [64] per-stratum Cauchy-Schwarz upper bounds
+    int32_t* certified_ = nullptr;      // [1] device exactness certificate flag
+    uint64_t bytes_ = 0;
+    int64_t n_rows_ = 0;
+    int64_t stride_ = 0;
+    int n_in_ = 0;
+    int rank_ = 0;
+    int k_per_stratum_ = 0;
+    int n_cand_ = 0;
+    size_t exact_row_bytes_ = 0;
+    bool use_i1_ = false;
+};
+
 /// Dynamic hot-vocabulary shortlist for speculative draft heads (MTP and DSpark):
 /// Keeps a fixed-capacity gathered slice [base_cap + dyn_cap] of the target LM head in VRAM:
 /// - Static slots [0, base_cap): lowest token IDs (frequent BPE merges and ASCII/punctuation tokens).
