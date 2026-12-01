@@ -2630,7 +2630,8 @@ PLAIN_FAMILIES["qwen38-yasakani"] = {
     "about": "27B dense: YASAKANI's trellis-coded .yskn weights with DFlash 2 block drafting",
     "tag": "qwen3.8-27b-yasakani-", "files_tag": "qwen3.8-27b-yasakani-",
     "name": "qwen3.8-27b-yasakani", "max_context": 262144,
-    "plain": True, "dense": True, "yskn": True, "kv_bytes": 65536, "refusal_cvec": "qwen38-27b",
+    "plain": True, "dense": True, "yskn": True, "kv_bytes": 65536, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b",
     "models": YASAKANI_MODELS,
 }
 PLAIN_FAMILIES["qwen38-yasakani-qsa"] = {
@@ -2639,7 +2640,8 @@ PLAIN_FAMILIES["qwen38-yasakani-qsa"] = {
     "tag": "qwen3.8-27b-yasakani-qsa-", "files_tag": "qwen3.8-27b-yasakani-",
     "name": "qwen3.8-27b-yasakani-qsa", "max_context": 262144,
     "plain": True, "dense": True, "yskn": True, "qwen38_qsa": True,
-    "kv_bytes": 65536, "extra_vram_gb": 0.25, "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "kv_bytes": 65536, "extra_vram_gb": 0.25, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
     "models": YASAKANI_MODELS,
 }
 PLAIN_FAMILIES["qwen38-yasakani-loop"] = {
@@ -2648,7 +2650,8 @@ PLAIN_FAMILIES["qwen38-yasakani-loop"] = {
     "tag": "qwen3.8-27b-yasakani-loop-", "files_tag": "qwen3.8-27b-yasakani-",
     "name": "qwen3.8-27b-yasakani-loop", "max_context": 262144,
     "plain": True, "dense": True, "yskn": True, "qwen38_loop": True,
-    "kv_bytes": 81920, "extra_vram_gb": 1.15, "refusal_cvec": "qwen38-27b", "models": YASAKANI_MODELS,
+    "kv_bytes": 81920, "extra_vram_gb": 1.15, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b", "models": YASAKANI_MODELS,
 }
 PLAIN_FAMILIES["qwen38-yasakani-loop-qsa"] = {
     "title": "Qwen3.8-27B YASAKANI (Looped + QSA)",
@@ -2657,7 +2660,8 @@ PLAIN_FAMILIES["qwen38-yasakani-loop-qsa"] = {
     "tag": "qwen3.8-27b-yasakani-loop-qsa-", "files_tag": "qwen3.8-27b-yasakani-",
     "name": "qwen3.8-27b-yasakani-loop-qsa", "max_context": 262144,
     "plain": True, "dense": True, "yskn": True, "qwen38_qsa": True, "qwen38_loop": True,
-    "kv_bytes": 81920, "extra_vram_gb": 1.40, "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "kv_bytes": 81920, "extra_vram_gb": 1.40, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
     "models": YASAKANI_MODELS,
 }
 FAMILIES.update(PLAIN_FAMILIES)

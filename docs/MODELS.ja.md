@@ -158,7 +158,7 @@ Baidu の **ERNIE-5.5**（`ERNIE-5.5-Flash-Preview`）は、手動選択専用�
 | モデル | パラメーター | RAM の目安 | 向いていること |
 | --- | --- | ---: | --- |
 | **Qwen3.8-27B** | 270 億（密） | 8 GB（VRAM は 16〜32 GB） | 画像も読む 27B 密モデル。QSA・Looped・Looped + QSA を同一ベースで切替可能 |
-| **Qwen3.8-27B（YASAKANI）** | 270 億（密） | 8 GB（VRAM は 12〜32 GB） | `.yskn` トレリス量子化（`lightweight` 8.4 GB・`fastest` 10.3 GB・`quality` 12.4 GB・`max-quality` 15.7 GB）。`Loop QSA` は初回おすすめ 2 位 |
+| **Qwen3.8-27B（YASAKANI）** | 270 億（密） | 8 GB（VRAM は 12〜32 GB） | 画像も読む `.yskn` トレリス量子化（`lightweight` 8.4 GB・`fastest` 10.3 GB・`quality` 12.4 GB・`max-quality` 15.7 GB）。`Loop QSA` は初回おすすめ 2 位 |
 | **Ornith-1.5** | 350 億（1 トークンで 30 億） | 21〜80 GB | 画像も読む。RAM の少ない PC 向け |
 | **llm-jp-4.1** | 320 億（1 トークンで 30 億） | 30〜73 GB | 日本語と英語の思考するモデル |
 | **Qwen3.6-35B-A3B** | 350 億（1 トークンで 30 億） | 31〜46 GB | 画像も読む思考するモデル。RAM の少ない PC 向け |
