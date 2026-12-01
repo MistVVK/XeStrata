@@ -21,6 +21,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/artifact/yskn.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -86,6 +87,27 @@ bool is_strata_file(const std::string& path) {
     std::fclose(f);
     static constexpr uint8_t kMagic[6] = {'S', 'T', 'R', 'A', 'T', 'A'};
     return n == 6 && std::memcmp(magic, kMagic, 6) == 0;
+}
+
+bool is_yskn_file(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    uint8_t magic[4]{};
+    const size_t n = std::fread(magic, 1, 4, f);
+    std::fclose(f);
+    static constexpr uint8_t kMagic[4] = {'Y', 'S', 'K', 'N'};
+    return n == 4 && std::memcmp(magic, kMagic, 4) == 0;
+}
+
+uint64_t type_bytes(int type) { return type == kTypeF32 ? 4 : 2; }
+
+uint64_t elements(const std::vector<int64_t>& shape) {
+    uint64_t n = 1;
+    for (int64_t d : shape) {
+        if (d < 0) throw std::runtime_error("vision: a negative tensor dimension");
+        n *= (uint64_t) d;
+    }
+    return n;
 }
 
 // Minimal reader for .strata vision shard manifest JSON ("vision_config" numbers + "tensors" entries).
@@ -317,6 +339,19 @@ bool Vision::open_cpu(const std::string& path, int threads, std::string& err) {
     return read(path, err);
 }
 
+// Inkling-2-Mini's ViT shape (its vision_config), before a file's own values replace it.
+int64_t Vision::inkling_defaults() {
+    C_ = 1024;
+    heads_ = 16;
+    ffn_ = 4096;
+    patch_ = 20;
+    merge_ = 2;
+    out_dim_ = 2304;
+    grid_ = 32;
+    eps_ = 1e-5f;
+    return 23;
+}
+
 // Reads an Inkling-2-Mini .strata vision shard (Section 0 JSON manifest + Section 1 BF16/F16/F32 weights) into the
 // same Vision structs used for GGUF mmproj files.
 bool Vision::read_strata(const std::string& path, std::string& err) {
@@ -327,15 +362,7 @@ bool Vision::read_strata(const std::string& path, std::string& err) {
             err = "vision: " + path + " is not a vision shard";
             return false;
         }
-        int64_t layers = 23;
-        C_ = 1024;
-        heads_ = 16;
-        ffn_ = 4096;
-        patch_ = 20;
-        merge_ = 2;
-        out_dim_ = 2304;
-        grid_ = 32;
-        eps_ = 1e-5f;
+        int64_t layers = inkling_defaults();
         std::unordered_map<std::string, StrataVitTensor> tensors;
         JsonCursor jc{rd.manifest_json()};
         if (!jc.eat('{')) throw std::runtime_error("vision: invalid shard manifest JSON");
@@ -399,106 +426,16 @@ bool Vision::read_strata(const std::string& path, std::string& err) {
             } while (jc.eat(','));
             jc.eat('}');
         }
-        if (C_ <= 0 || heads_ <= 0 || patch_ <= 0) throw std::runtime_error("vision: bad shape in " + path);
-        hd_ = C_ / heads_;
-        if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
-        has_cls_ = true;
-        neox_rope_ = false;
-        gelu_erf_mlp_ = true;
-        align_corners_ = false;
-
         std::vector<uint8_t> s1;
         if (!rd.read_section(1, s1, err)) return false;
-        auto get_f32 = [&](const std::string& name) -> std::vector<float> {
-            const auto it = tensors.find(name);
-            if (it == tensors.end()) throw std::runtime_error("vision: missing shard tensor " + name);
-            const StrataVitTensor& vt = it->second;
-            size_t n = 1;
-            for (int64_t d : vt.shape) n *= (size_t) d;
+        std::unordered_map<std::string, VitTensor> view;
+        for (auto& [name, vt] : tensors) {
             if (vt.off + vt.bytes > s1.size()) throw std::runtime_error("vision: shard tensor out of range: " + name);
-            std::vector<float> out(n);
-            const void* src = s1.data() + vt.off;
-            for (size_t i = 0; i < n; ++i) out[i] = weight_at(src, vt.type, i);
-            return out;
-        };
-        auto s_norm = [&](const std::string& pfx) -> Norm {
-            const std::vector<float> w = get_f32(pfx + ".weight");
-            const std::vector<float> b = get_f32(pfx + ".bias");
-            return {upload_f32(w.data(), (int64_t) w.size()), upload_f32(b.data(), (int64_t) b.size())};
-        };
-        auto s_lin = [&](const std::string& pfx, bool has_b) -> W {
-            const auto it = tensors.find(pfx + ".weight");
-            if (it == tensors.end() || it->second.shape.size() != 2)
-                throw std::runtime_error("vision: bad shard linear " + pfx);
-            const int64_t n = it->second.shape[0], k = it->second.shape[1];
-            const std::vector<float> w = get_f32(pfx + ".weight");
-            std::vector<float> b;
-            if (has_b) b = get_f32(pfx + ".bias");
-            return linear_from_f32(n, k, w.data(), has_b ? b.data() : nullptr);
-        };
-
-        // Patch embedding in .strata is HWC [C, patch, patch, 3]; transpose to CHW [C, 3, patch, patch] for layout()
-        const int64_t pk = 3 * patch_ * patch_;
-        const std::vector<float> pw_hwc = get_f32("model.visual.backbone.embeddings.patch_embedding.weight");
-        if ((int64_t) pw_hwc.size() != C_ * pk) throw std::runtime_error("vision: patch_embedding size mismatch");
-        std::vector<float> pw_chw((size_t) (C_ * pk));
-        for (int64_t oc = 0; oc < C_; ++oc)
-            for (int64_t ky = 0; ky < patch_; ++ky)
-                for (int64_t kx = 0; kx < patch_; ++kx)
-                    for (int64_t c = 0; c < 3; ++c)
-                        pw_chw[(size_t) (oc * pk + (c * patch_ + ky) * patch_ + kx)] =
-                            pw_hwc[(size_t) (oc * pk + (ky * patch_ + kx) * 3 + c)];
-        if (pool_) {
-            patch16_ = linear_from_f32(C_, pk, pw_chw.data(), nullptr);
-        } else {
-            weight_bytes_ += (uint64_t) (C_ * pk) * 2;
-            if (!dry_) {
-                std::vector<uint16_t> h((size_t) (C_ * pk));
-                for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw_chw[i]);
-                uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
-                put(d, h.data(), h.size() * 2);
-                patch_w_ = d;
-            }
+            if (vt.bytes < elements(vt.shape) * type_bytes(vt.type))
+                throw std::runtime_error("vision: shard tensor shorter than its shape: " + name);
+            view[name] = {vt.type, std::move(vt.shape), s1.data() + vt.off};
         }
-        const std::vector<float> ce = get_f32("model.visual.backbone.embeddings.class_embedding");
-        const std::vector<float> cp = get_f32("model.visual.backbone.embeddings.cls_position_embedding");
-        cls_emb_.resize((size_t) C_);
-        for (int64_t i = 0; i < C_; ++i) cls_emb_[(size_t) i] = ce[(size_t) i] + cp[(size_t) i];
-        pos_ = get_f32("model.visual.backbone.embeddings.position_embedding");
-        if ((int64_t) pos_.size() < grid_ * grid_ * C_) throw std::runtime_error("vision: position_embedding short");
-        pre_ln_ = s_norm("model.visual.backbone.ln_pre");
-
-        for (int64_t i = 0; i < layers; ++i) {
-            const std::string p = "model.visual.backbone.layers." + std::to_string(i);
-            Layer l;
-            l.ln1 = s_norm(p + ".ln_1");
-            l.ln2 = s_norm(p + ".ln_2");
-            const std::vector<float> qw = get_f32(p + ".self_attn.q_proj.weight");
-            const std::vector<float> kw = get_f32(p + ".self_attn.k_proj.weight");
-            const std::vector<float> vw = get_f32(p + ".self_attn.v_proj.weight");
-            const std::vector<float> qb = get_f32(p + ".self_attn.q_proj.bias");
-            const std::vector<float> kb = get_f32(p + ".self_attn.k_proj.bias");
-            const std::vector<float> vb = get_f32(p + ".self_attn.v_proj.bias");
-            std::vector<float> qkvw((size_t) (3 * C_ * C_));
-            std::memcpy(qkvw.data(), qw.data(), qw.size() * 4);
-            std::memcpy(qkvw.data() + C_ * C_, kw.data(), kw.size() * 4);
-            std::memcpy(qkvw.data() + 2 * C_ * C_, vw.data(), vw.size() * 4);
-            std::vector<float> qkvb((size_t) (3 * C_));
-            std::memcpy(qkvb.data(), qb.data(), qb.size() * 4);
-            std::memcpy(qkvb.data() + C_, kb.data(), kb.size() * 4);
-            std::memcpy(qkvb.data() + 2 * C_, vb.data(), vb.size() * 4);
-            l.qkv = linear_from_f32(3 * C_, C_, qkvw.data(), qkvb.data());
-            l.o = s_lin(p + ".self_attn.out_proj", true);
-            l.up = s_lin(p + ".mlp.c_fc", true);
-            l.down = s_lin(p + ".mlp.c_proj", true);
-            const std::vector<float> g1 = get_f32(p + ".ls_1.gamma");
-            const std::vector<float> g2 = get_f32(p + ".ls_2.gamma");
-            l.ls1 = upload_f32(g1.data(), C_);
-            l.ls2 = upload_f32(g2.data(), C_);
-            layers_.push_back(l);
-        }
-        final_ = {Norm{}, s_lin("model.visual.proj_in", false), s_lin("model.visual.proj_out", false)};
-        if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
+        build_inkling_vit(view, layers, path);
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -506,9 +443,168 @@ bool Vision::read_strata(const std::string& path, std::string& err) {
     }
 }
 
+// Reads YASAKANI's Inkling-2-Mini vision container (.yskn version 2 whose header says inkling2_vision): the published
+// BF16 model.visual.* tensors as they are, the same names and layout as the .strata shard's (the patch embedding
+// [C][patch * patch * 3] in (row, column, channel) order), read in place from the mapped file.
+bool Vision::read_yskn(const std::string& path, std::string& err) {
+    try {
+        const yskn::Container c(path);
+        if (!c.is_v2() || c.kind() != yskn::ModelKind::Inkling2Vision) {
+            err = "vision: " + path + " is a .yskn container of kind " + yskn::model_kind_name(c.kind()) +
+                  ", not an Inkling-2 vision tower";
+            return false;
+        }
+        int64_t layers = inkling_defaults();
+        const yskn::V2ModelDesc& m = c.v2_model();
+        if (m.has_vision_config) {
+            const yskn::V2VisionConfig& vc = m.vision_config;
+            if (vc.hidden_size > 0) C_ = vc.hidden_size;
+            if (vc.num_hidden_layers > 0) layers = vc.num_hidden_layers;
+            if (vc.num_attention_heads > 0) heads_ = vc.num_attention_heads;
+            if (vc.native_patch_size > 0) patch_ = vc.native_patch_size;
+            if (vc.adapter_merge_size > 0) merge_ = vc.adapter_merge_size;
+            if (vc.posemb_grid_size > 0) grid_ = vc.posemb_grid_size;
+            if (vc.layer_norm_eps > 0.f) eps_ = vc.layer_norm_eps;
+            if (vc.mlp_ratio > 0.f) ffn_ = (int64_t) std::llround((double) C_ * (double) vc.mlp_ratio);
+            if (vc.text_hidden_size > 0) out_dim_ = vc.text_hidden_size;
+        }
+        if (m.header_text_hidden_size > 0) out_dim_ = m.header_text_hidden_size;
+        std::unordered_map<std::string, VitTensor> view;
+        for (const yskn::V2TensorDesc& t : c.v2_tensors()) {
+            int type = -1;
+            if (t.encoding == yskn::V2Encoding::Bf16) type = kTypeBF16;
+            else if (t.encoding == yskn::V2Encoding::F32) type = kTypeF32;
+            else
+                throw std::runtime_error("vision: " + t.name + " is " + yskn::v2_encoding_name(t.encoding) +
+                                         " (the vision tower takes bf16 or f32)");
+            const yskn::V2PartDesc* p = t.find_part("data");
+            if (p == nullptr || p->nbytes < elements(t.shape) * type_bytes(type))
+                throw std::runtime_error("vision: " + t.name + " has no data part of its shape");
+            view[t.name] = {type, t.shape, c.part_data(*p)};
+        }
+        build_inkling_vit(view, layers, path);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+// Inkling-2-Mini's ViT from its 422 model.visual.* tensors (a .strata shard's or a .yskn container's): class token,
+// interleaved 2D RoPE, GELU (erf) MLP, LayerScale, position embeddings resized without aligned corners, and the 2 x 2
+// merge's projector (proj_in, proj_out) without a norm.
+void Vision::build_inkling_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
+                               const std::string& path) {
+    if (C_ <= 0 || heads_ <= 0 || patch_ <= 0) throw std::runtime_error("vision: bad shape in " + path);
+    hd_ = C_ / heads_;
+    if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+    has_cls_ = true;
+    neox_rope_ = false;
+    gelu_erf_mlp_ = true;
+    align_corners_ = false;
+
+    auto find = [&](const std::string& name) -> const VitTensor& {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("vision: missing tensor " + name + " in " + path);
+        return it->second;
+    };
+    auto get_f32 = [&](const std::string& name) -> std::vector<float> {
+        const VitTensor& vt = find(name);
+        std::vector<float> out((size_t) elements(vt.shape));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = weight_at(vt.data, vt.type, i);
+        return out;
+    };
+    auto s_norm = [&](const std::string& pfx) -> Norm {
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const std::vector<float> b = get_f32(pfx + ".bias");
+        if ((int64_t) w.size() != C_ || (int64_t) b.size() != C_)
+            throw std::runtime_error("vision: " + pfx + " norm size mismatch");
+        return {upload_f32(w.data(), (int64_t) w.size()), upload_f32(b.data(), (int64_t) b.size())};
+    };
+    auto s_lin = [&](const std::string& pfx, bool has_b) -> W {
+        const VitTensor& vt = find(pfx + ".weight");
+        if (vt.shape.size() != 2) throw std::runtime_error("vision: bad linear " + pfx);
+        const int64_t n = vt.shape[0], k = vt.shape[1];
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        std::vector<float> b;
+        if (has_b) {
+            b = get_f32(pfx + ".bias");
+            if ((int64_t) b.size() != n) throw std::runtime_error("vision: " + pfx + ".bias size mismatch");
+        }
+        return linear_from_f32(n, k, w.data(), has_b ? b.data() : nullptr);
+    };
+
+    // The patch embedding is HWC [C, patch, patch, 3]; transpose to CHW [C, 3, patch, patch] for layout()
+    const int64_t pk = 3 * patch_ * patch_;
+    const std::vector<float> pw_hwc = get_f32("model.visual.backbone.embeddings.patch_embedding.weight");
+    if ((int64_t) pw_hwc.size() != C_ * pk) throw std::runtime_error("vision: patch_embedding size mismatch");
+    std::vector<float> pw_chw((size_t) (C_ * pk));
+    for (int64_t oc = 0; oc < C_; ++oc)
+        for (int64_t ky = 0; ky < patch_; ++ky)
+            for (int64_t kx = 0; kx < patch_; ++kx)
+                for (int64_t c = 0; c < 3; ++c)
+                    pw_chw[(size_t) (oc * pk + (c * patch_ + ky) * patch_ + kx)] =
+                        pw_hwc[(size_t) (oc * pk + (ky * patch_ + kx) * 3 + c)];
+    if (pool_) {
+        patch16_ = linear_from_f32(C_, pk, pw_chw.data(), nullptr);
+    } else {
+        weight_bytes_ += (uint64_t) (C_ * pk) * 2;
+        if (!dry_) {
+            std::vector<uint16_t> h((size_t) (C_ * pk));
+            for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw_chw[i]);
+            uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
+            put(d, h.data(), h.size() * 2);
+            patch_w_ = d;
+        }
+    }
+    const std::vector<float> ce = get_f32("model.visual.backbone.embeddings.class_embedding");
+    const std::vector<float> cp = get_f32("model.visual.backbone.embeddings.cls_position_embedding");
+    if ((int64_t) ce.size() != C_ || (int64_t) cp.size() != C_)
+        throw std::runtime_error("vision: class_embedding / cls_position_embedding size mismatch");
+    cls_emb_.resize((size_t) C_);
+    for (int64_t i = 0; i < C_; ++i) cls_emb_[(size_t) i] = ce[(size_t) i] + cp[(size_t) i];
+    pos_ = get_f32("model.visual.backbone.embeddings.position_embedding");
+    if ((int64_t) pos_.size() < grid_ * grid_ * C_) throw std::runtime_error("vision: position_embedding short");
+    pre_ln_ = s_norm("model.visual.backbone.ln_pre");
+
+    for (int64_t i = 0; i < layers; ++i) {
+        const std::string p = "model.visual.backbone.layers." + std::to_string(i);
+        Layer l;
+        l.ln1 = s_norm(p + ".ln_1");
+        l.ln2 = s_norm(p + ".ln_2");
+        std::vector<float> qkvw((size_t) (3 * C_ * C_));
+        std::vector<float> qkvb((size_t) (3 * C_));
+        int64_t part = 0;
+        for (const char* proj : {".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj"}) {
+            const std::vector<float> w = get_f32(p + proj + ".weight");
+            const std::vector<float> b = get_f32(p + proj + ".bias");
+            if ((int64_t) w.size() != C_ * C_ || (int64_t) b.size() != C_)
+                throw std::runtime_error("vision: " + p + proj + " size mismatch");
+            std::memcpy(qkvw.data() + part * C_ * C_, w.data(), w.size() * 4);
+            std::memcpy(qkvb.data() + part * C_, b.data(), b.size() * 4);
+            ++part;
+        }
+        l.qkv = linear_from_f32(3 * C_, C_, qkvw.data(), qkvb.data());
+        l.o = s_lin(p + ".self_attn.out_proj", true);
+        l.up = s_lin(p + ".mlp.c_fc", true);
+        l.down = s_lin(p + ".mlp.c_proj", true);
+        const std::vector<float> g1 = get_f32(p + ".ls_1.gamma");
+        const std::vector<float> g2 = get_f32(p + ".ls_2.gamma");
+        if ((int64_t) g1.size() != C_ || (int64_t) g2.size() != C_)
+            throw std::runtime_error("vision: " + p + " LayerScale size mismatch");
+        l.ls1 = upload_f32(g1.data(), C_);
+        l.ls2 = upload_f32(g2.data(), C_);
+        layers_.push_back(l);
+    }
+    final_ = {Norm{}, s_lin("model.visual.proj_in", false), s_lin("model.visual.proj_out", false)};
+    if (final_.fc1.k != C_ * merge_ * merge_) throw std::runtime_error("vision: the merger's input size");
+    if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
+}
+
 // The file's shape and weights, each placed where the encoder runs (open: the GPU, open_cpu: the host, int8)
 bool Vision::read(const std::string& path, std::string& err) {
     if (is_strata_file(path)) return read_strata(path, err);
+    if (is_yskn_file(path)) return read_yskn(path, err);
     try {
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* pt = g_->get("clip.vision.projector_type");
