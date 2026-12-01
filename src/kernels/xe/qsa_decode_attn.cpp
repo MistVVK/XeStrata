@@ -327,4 +327,28 @@ void qsa_attn_partial_finalize(const float* o_a, const float* m_a, const float* 
     if (!stream) core::Runtime::get().wait(e, "qsa_attn_partial_finalize");
 }
 
+namespace qsa_xe {
+struct NvAttnProbe {};
+bool nv_mma_attn_ok(sycl::queue& q) {
+    static core::PerDevice<bool> cache;
+    return cache.get(q.get_device(), [&] {
+        if (strata::env_auto("NO_XMX") == 1) return false;
+        sycl::queue probe(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
+        auto* flag = sycl::malloc_device<int>(1, probe);
+        if (!flag) return false;
+        probe.single_task<NvAttnProbe>([=]() {
+#if STRATA_NV_MMA
+            *flag = 1;
+#else
+            *flag = 0;
+#endif
+        });
+        int host = 0;
+        probe.memcpy(&host, flag, sizeof(int)).wait_and_throw();
+        sycl::free(flag, probe);
+        return host == 1;
+    });
+}
+}  // namespace qsa_xe
+
 }  // namespace strata::kernels
