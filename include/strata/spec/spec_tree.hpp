@@ -9,7 +9,9 @@
 #pragma once
 
 #include "strata/kernels/window_limits.hpp"
+#include "strata/spec/traversal_verify.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +57,94 @@ struct SpecTree {
 
     /// Exact greedy walk over model argmax outputs `argmax_out[0..n_nodes-1]`.
     WalkResult walk_greedy(const int32_t* argmax_out, const std::vector<int32_t>& stop_tokens, int64_t limit) const;
+
+    /// Append up to `max_kids` sibling drafts sampled without replacement (Plackett-Luce / Gumbel-top-k)
+    /// from `dist` under `parent_idx`. Updates `dist` in place with draft order and actual `nkids`.
+    int add_sampled_siblings(int parent_idx, DraftDist& dist, uint64_t node_key, int max_kids, int max_nodes,
+                             int max_depth) {
+        if (parent_idx < 0 || parent_idx >= n_nodes || max_kids <= 0 || dist.status != 1 || dist.count <= 0) return 0;
+        const int cap = std::min(max_nodes, kMaxNodes);
+        if (depth[parent_idx] + 1 > max_depth || n_nodes >= cap) return 0;
+        const int want = std::min({max_kids, dist.count, cap - n_nodes});
+        if (want <= 0) return 0;
+        if (want >= 2) {
+            rrs_draw_siblings(&dist, node_key, want);
+        } else {
+            dist.nkids = 1;
+            dist.scheme = 0;
+        }
+        int added = 0;
+        for (int k = 0; k < want && n_nodes < cap; ++k) {
+            const int32_t tok = want >= 2 ? dist.ids[k] : dist.x;
+            const int before = n_nodes;
+            const int idx = add_node(parent_idx, tok);
+            if (idx < 0) break;
+            if (n_nodes > before) ++added;
+        }
+        dist.nkids = added;
+        return added;
+    }
+
+    /// Exact Traversal Verification (Weng et al., arXiv:2505.12398) walk over this tree under temperature sampling.
+    /// `node_states[v]` holds node v's draft distribution (status != 1 treated as leaf); `target_rows[v]` holds
+    /// node v's filtered target candidates (scaled by 1/temperature). When `out_tokens` is non-null, writes the
+    /// accepted path tokens and final residual/bonus token so `walk_greedy(out_tokens, ...)` matches the path.
+    WalkResult walk_traversal(const TargetRowView* target_rows, const DraftDist* node_states, int64_t vocab,
+                              uint64_t seed, uint64_t pos0, const std::vector<int32_t>& stop_tokens, int64_t limit,
+                              int32_t* out_tokens = nullptr, TravOpt opt = TravOpt{}) const {
+        WalkResult w;
+        if (n_nodes <= 0 || limit <= 0 || target_rows == nullptr || node_states == nullptr) return w;
+        struct TreeAdapter {
+            const SpecTree& tree;
+            const TargetRowView* rows;
+            const DraftDist* states;
+            int64_t v_size;
+
+            const DraftDist* state(int v) const {
+                if (v < 0 || v >= tree.n_nodes) return nullptr;
+                return states[v].status == 1 ? &states[v] : nullptr;
+            }
+            bool cand(int v, const int32_t** ids, const float** val, int64_t* n) const {
+                if (v < 0 || v >= tree.n_nodes || rows[v].ids == nullptr || rows[v].val == nullptr || rows[v].n <= 0)
+                    return false;
+                *ids = rows[v].ids;
+                *val = rows[v].val;
+                *n = rows[v].n;
+                return true;
+            }
+            int child(int v, int32_t tok) const {
+                for (int c = v + 1; c < tree.n_nodes; ++c) {
+                    if (tree.parent[c] == v && tree.token[c] == tok) return c;
+                }
+                return -1;
+            }
+            int64_t vocab() const { return v_size; }
+        };
+        TreeAdapter adapter{*this, target_rows, node_states, vocab};
+        TravOut res;
+        if (!trav_walk(adapter, 0, seed, pos0, &res, opt) || res.n < 1 || !res.has_y) return w;
+        auto is_stop = [&](int32_t t) {
+            return std::find(stop_tokens.begin(), stop_tokens.end(), t) != stop_tokens.end();
+        };
+        for (int i = 0; i < res.n; ++i) {
+            const int cur = res.node[i];
+            const int32_t pred = (i + 1 < res.n) ? token[res.node[i + 1]] : res.y;
+            w.accepted_rows[w.n_rows++] = cur;
+            w.emitted[w.n_emit++] = pred;
+            if (out_tokens != nullptr && cur >= 0 && cur < n_nodes) out_tokens[cur] = pred;
+            if (is_stop(pred) || (int64_t) w.n_emit >= limit) break;
+            if (i + 1 < res.n) {
+                const int nxt = res.node[i + 1];
+                if (nxt < trunk_len && !w.off_trunk) {
+                    ++w.trunk_matched;
+                } else {
+                    w.off_trunk = true;
+                    ++w.branch_bonus;
+                }
+            }
+        }
+        return w;
+    }
 };
 
 /// Adaptive multi-branch / multi-level tree builder (omega mode, XESTRATA_OMEGA=0/1/2/3/auto).

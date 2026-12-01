@@ -27,6 +27,8 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "strata/spec/traversal_verify.hpp"
 
 #include "strata/core/gpu.hpp"
 
@@ -159,6 +161,9 @@ public:
     /// window's commit (`tail`) and the window's pick at its last accepted row (`next`, the next window's row 0).
     void set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next);
     bool coupled() const { return coupled_active_; }
+    /// Top-K draft distributions from the last coupled draft round (populated under XESTRATA_DRAFT_VERIFY=traversal).
+    const strata::spec::DraftDist* draft_dists() const { return draft_dists_; }
+    int n_draft_dists() const { return n_draft_dists_; }
 
     // ---- --pipeline-windows 2 (upstream 8ba583fe): the chain as one asynchronous launch (the round and its steps back
     // to back, no host wait), its first `n_force` steps fed the given tokens instead of their own picks (teacher
@@ -220,6 +225,9 @@ private:
     int coupled_j_ = 0;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
+    strata::spec::DraftDeviceOut *h_cdist_ = nullptr, *m_cdist_ = nullptr;
+    strata::spec::DraftDist draft_dists_[strata::kernels::kVerifyNarrowT] = {};
+    int n_draft_dists_ = 0;
     void* cscratch_ = nullptr;
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;

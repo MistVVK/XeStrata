@@ -149,6 +149,7 @@ MtpDrafter::~MtpDrafter() {
     if (cscratch_) strata::gpu::free(cscratch_);
     if (h_cparams_) strata::gpu::free(h_cparams_);
     if (h_chist_) strata::gpu::free(h_chist_);
+    if (h_cdist_) strata::gpu::free(h_cdist_);
     if (ev_chain_) strata::gpu::event_destroy(ev_chain_);
     for (strata::gpu::Event* e : ev_step_) if (e) strata::gpu::event_destroy(e);
     if (ev_draft_) strata::gpu::event_destroy(ev_draft_);
@@ -189,6 +190,9 @@ void MtpDrafter::release_weights(bool keep_head) {
     drop(cscratch_);
     drop(h_cparams_);
     drop(h_chist_);
+    drop(h_cdist_);
+    m_cdist_ = nullptr;
+    n_draft_dists_ = 0;
     drop(h_force_);
     drop(arena_);
     drop(head_logits_);
@@ -585,12 +589,14 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     if (strata::gpu::alloc_device((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != true ||
         strata::gpu::alloc_device((void**) &cring_, ring) != true || strata::gpu::alloc_device(&cscratch_, scratch) != true ||
         !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
-        !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {
+        !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_) ||
+        !mapped((size_t) max_t_ * sizeof(strata::spec::DraftDeviceOut), (void**) &h_cdist_, (void**) &m_cdist_)) {
         err = "mtp: the coupled draft sampler's buffers do not fit";
         return false;
     }
     strata::gpu::memset(cring_, 0xff, ring);   // -1: no token
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
+    std::fill(h_cdist_, h_cdist_ + max_t_, strata::spec::DraftDeviceOut{});
     vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
     if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
         std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);
@@ -609,13 +615,15 @@ bool MtpDrafter::setup_coupled(std::string& err) {
         return false;
     }
     coupled_ok_ = true;
-    std::fprintf(stderr, "xestrata mtp: coupled draft sampling on (XESTRATA_SPEC_COUPLED): sampled requests draft with the "
-                         "target's chain and Philox draw over %lld tokens\n", (long long) nv);
+    std::fprintf(stderr, "xestrata mtp: coupled draft sampling on (XESTRATA_SPEC_COUPLED, verify=%s): sampled requests "
+                         "draft over %lld tokens\n",
+                 draft_verify_traversal_active() ? "traversal" : "token", (long long) nv);
     return true;
 }
 
 void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
     coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f;
+    n_draft_dists_ = 0;
     if (!coupled_active_) return;
     *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
@@ -1072,10 +1080,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
         }
         if (coupled_rec_) {
-            // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
+            // coupled draft sampling: the target's chain for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
+            const bool trav = draft_verify_traversal_active() && m_cdist_ != nullptr && coupled_j_ < max_t_;
             coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
-                                 cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
+                                 cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs,
+                                 trav ? (m_cdist_ + coupled_j_) : nullptr, trav);
             return true;
         }
         SamplerParams sp;
@@ -1512,6 +1522,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         err = std::string("mtp draft: ") + strata::gpu::last_error();
         return false;
     }
+    if (cp && h_cdist_ != nullptr && draft_verify_traversal_active()) {
+        n_draft_dists_ = std::min(n, strata::kernels::kVerifyNarrowT);
+        for (int j = 0; j < n_draft_dists_; ++j) strata::spec::draft_dist_from_device(h_cdist_[j], draft_dists_[j]);
+    } else {
+        n_draft_dists_ = 0;
+    }
     if (dev_chain && more) {
         ema_drafts_ = 0.75 * ema_drafts_ + 0.25 * (double) n;
         eager_depth_ = stopped_early ? std::max(1, n) : std::clamp((int) std::floor(ema_drafts_ + 0.25), 1, step_cap);
@@ -1741,6 +1757,12 @@ bool MtpDrafter::draft_chain_collect(int32_t* drafts, float* probs, int* n_draft
     for (int j = n; j < max_t_ - 1; ++j) {
         if (drafts != nullptr) drafts[j] = 0;
         if (probs != nullptr) probs[j] = 0.0f;
+    }
+    if (coupled_active_ && h_cdist_ != nullptr && draft_verify_traversal_active()) {
+        n_draft_dists_ = std::min(n, strata::kernels::kVerifyNarrowT);
+        for (int j = 0; j < n_draft_dists_; ++j) strata::spec::draft_dist_from_device(h_cdist_[j], draft_dists_[j]);
+    } else {
+        n_draft_dists_ = 0;
     }
     if (n_drafts != nullptr) *n_drafts = n;
     return true;

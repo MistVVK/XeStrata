@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/core/constraint_upload.hpp"
@@ -479,7 +480,7 @@ Verifier::~Verifier() {
     if (fetch_side_) strata::gpu::stream_destroy(fetch_side_);
     if (commit_done_) strata::gpu::event_destroy(commit_done_);
     if (arena_) strata::gpu::free(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_nf_, h_route_, h_rw_, h_rpl_ids_, h_rpl_w_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_cand_, h_nf_, h_route_, h_rw_, h_rpl_ids_, h_rpl_w_};
     for (void* h : hosts)
         if (h) strata::gpu::free(h);
 }
@@ -2443,17 +2444,30 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return next_->run(T, tokens, pos0, pool, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    bool used_traversal = false;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
                            sampling_.allowed != nullptr)) {
-        SamplerParams sp = sampling_;
-        sp.counter = (uint64_t) pos0;
-        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (!strata::gpu::stream_sync(cs_)) {   // m_out_ is the mapped h_out_: synced, it is readable
-            err = "verify: the head sampling failed";
-            return false;
+        if (sampled && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
+            if (!try_traversal_verify(T, tokens, pos0, out, err)) {
+                if (!err.empty()) return false;
+            } else {
+                used_traversal = true;
+            }
+        }
+        if (!used_traversal) {
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) pos0;
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            if (!strata::gpu::stream_sync(cs_)) {   // m_out_ is the mapped h_out_: synced, it is readable
+                err = "verify: the head sampling failed";
+                return false;
+            }
         }
     }
-    for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    draft_dists_n_ = 0;
+    if (!used_traversal) {
+        for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    }
     note_nonfinite(T, nullptr);
     if (static const bool dbg = strata::env_get("DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
         static bool reported = false;
@@ -2520,10 +2534,52 @@ bool Verifier::ensure_tree_bufs(std::string& err) {
     return true;
 }
 
+bool Verifier::ensure_cand_buf(std::string& err) {
+    if (h_cand_ != nullptr) return true;
+    const size_t bytes = (size_t) std::max(max_t_, (int) strata::kernels::kWindowMaxT) *
+                         sizeof(strata::kernels::SampleCandidates);
+    if (!mapped(bytes, (void**) &h_cand_, (void**) &m_cand_)) {
+        err = "verify: mapped candidate staging allocation failed";
+        return false;
+    }
+    return true;
+}
+
+bool Verifier::try_traversal_verify(int T, const int32_t* tokens, int64_t pos0, int32_t* out, std::string& err) {
+    using namespace strata::kernels;
+    if (tokens == nullptr || out == nullptr || T < 2 || draft_dists_n_ <= 0) return false;
+    int valid_nd = 0;
+    const int cap = std::min(T - 1, draft_dists_n_);
+    while (valid_nd < cap &&
+           strata::spec::draft_dist_binds(draft_dists_[valid_nd], sampling_.seed,
+                                          (uint64_t) (pos0 + valid_nd), tokens[valid_nd + 1], n_vocab_)) {
+        ++valid_nd;
+    }
+    if (valid_nd <= 0) return false;
+    if (!ensure_cand_buf(err)) return false;
+    SamplerParams sp = sampling_;
+    sp.counter = (uint64_t) pos0;
+    sample_candidates(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_cand_, nullptr, cs_);
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = "verify: traversal candidate extraction failed";
+        return false;
+    }
+    strata::spec::TargetRowView rows[strata::kernels::kWindowMaxT];
+    for (int t = 0; t < T; ++t) {
+        rows[t].ids = h_cand_[t].ids;
+        rows[t].val = h_cand_[t].val;
+        rows[t].n = h_cand_[t].count;
+    }
+    return strata::spec::trav_verify_chain(tokens, T, draft_dists_, valid_nd, rows, n_vocab_, sampling_.seed,
+                                           (uint64_t) pos0, out);
+}
+
 bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                         std::string& err) {
     using namespace strata::kernels;
-    if (!tree.has_branches() || !tree_verify_supported() || !sampling_.greedy || hist_d_ != nullptr ||
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool trav_tree = sampled && draft_dists_n_ >= tree.n_nodes && strata::core::draft_verify_traversal_active();
+    if (!tree.has_branches() || !tree_verify_supported() || (!sampling_.greedy && !trav_tree) || hist_d_ != nullptr ||
         sampling_.logit_bias != nullptr || sampling_.allowed != nullptr) {
         return run(tree.trunk_len, tree.token, pos0, pool, user, out, err);
     }
@@ -2594,7 +2650,27 @@ bool Verifier::run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMu
         err = std::string("verify: tree window sync: ") + strata::gpu::last_error();
         return false;
     }
-    for (int t = 0; t < M; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (trav_tree) {
+        if (!ensure_cand_buf(err)) return false;
+        SamplerParams sp = sampling_;
+        sp.counter = (uint64_t) pos0;
+        sample_candidates(head_logits_, M, (int) n_vocab_, nullptr, 0, sp, m_cand_, m_out_, cs_);
+        if (!strata::gpu::stream_sync(cs_)) {
+            err = "verify: tree traversal candidate extraction failed";
+            return false;
+        }
+        for (int t = 0; t < M; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        strata::spec::TargetRowView rows[strata::kernels::kWindowMaxT];
+        for (int t = 0; t < M; ++t) {
+            rows[t].ids = h_cand_[t].ids;
+            rows[t].val = h_cand_[t].val;
+            rows[t].n = h_cand_[t].count;
+        }
+        (void) tree.walk_traversal(rows, draft_dists_, n_vocab_, sampling_.seed, (uint64_t) pos0, {}, M, out);
+        draft_dists_n_ = 0;
+    } else {
+        for (int t = 0; t < M; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    }
     note_nonfinite(M, nullptr);
     ++windows;
     progress_at("decode");
@@ -3924,17 +4000,28 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    bool used_traversal = false;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr ||
                            sampling_.allowed != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
-        SamplerParams sp = sampling_;
-        sp.counter = (uint64_t) last_pos0_;
-        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
-        if (!strata::gpu::stream_sync(cs_)) {
-            err = "verify: the head sampling failed";
-            return false;
+        if (sampled && out != nullptr && T > 1 && draft_dists_n_ > 0 && strata::core::draft_verify_traversal_active()) {
+            if (!try_traversal_verify(T, last_tokens_, last_pos0_, out, err)) {
+                if (!err.empty()) return false;
+            } else {
+                used_traversal = true;
+            }
+        }
+        if (!used_traversal) {
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) last_pos0_;
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = "verify: the head sampling failed";
+                return false;
+            }
         }
     }
-    if (out != nullptr)
+    draft_dists_n_ = 0;
+    if (out != nullptr && !used_traversal)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);
     progress_beat();
@@ -4003,6 +4090,7 @@ bool InProcessStage::commit_slot_prefixes(const int* keep, std::string& err) {
 }
 bool InProcessStage::wait_commit(std::string& err) { return next_->wait_commit(err); }
 void InProcessStage::set_sampling(const strata::kernels::SamplerParams& sp) { next_->set_sampling(sp); }
+void InProcessStage::set_draft_dists(const strata::spec::DraftDist* dists, int n) { next_->set_draft_dists(dists, n); }
 void InProcessStage::set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) {
     next_->set_slot_sampling(slot, sp);
 }

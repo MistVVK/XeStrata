@@ -9,6 +9,8 @@
 // top_p cuts before min_p.  `Strata's src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
 #pragma once
 
+#include "strata/spec/traversal_verify.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +74,20 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 void sample_token_rows(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                        const SamplerParams* params, int* out, void* stream);
 
+// Compact per-row surviving candidate table (penalties -> logit_bias -> allowed -> top_k -> top_p -> min_p ->
+// 1/temperature) written by `sample_candidates` for Traversal Verification / RRS.
+struct SampleCandidates {
+    static constexpr int kMaxCand = 64;
+    int32_t count = 0;
+    int32_t ids[kMaxCand] = {};
+    float val[kMaxCand] = {};
+};
+
+// Extracts each row's filtered target candidates into device/mapped `out_cands[0..n_tokens)`.
+// When `out` is non-null, also writes each row's standard sampled token to `out[0..n_tokens)`.
+void sample_candidates(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                       const SamplerParams& p, SampleCandidates* out_cands, int* out, void* stream);
+
 // ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp, STRATA_SPEC_COUPLED=1).  Device pointers
 // throughout; every per-request / per-round value comes from device memory, so the calls can be captured.
 //
@@ -85,10 +101,12 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 // `*params`, the penalty window ring[cap + j - h, cap + j), Philox counter coupled_draft_counter(step_rec[0]).
 // `sub_to_id` / `id_to_sub` map the draft head's subset to token ids and back (null: the whole vocabulary,
 // `id_vocab` ids).  Writes the token id to *out_id, its probability under the final distribution to *out_prob, and
-// the id to ring[cap + j].
+// the id to ring[cap + j].  When `out_dist` is non-null and `traversal_draw` is true, samples from top-K (K <= 8)
+// Q using an independent SplitMix64 draft stream and writes the exact draft distribution into `*out_dist`.
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                          void* scratch, int32_t* out_id, float* out_prob, void* stream);
+                          void* scratch, int32_t* out_id, float* out_prob, void* stream,
+                          strata::spec::DraftDeviceOut* out_dist = nullptr, bool traversal_draw = false);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
