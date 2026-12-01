@@ -254,6 +254,30 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
 
 }  // namespace
 
+bool qsa_eager_enabled() {
+    static const bool eager = [] {
+        const char* v = strata::env_get("QSA_EAGER");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return eager;
+}
+
+void qsa_fill_exact_sel(const int32_t* steps, int64_t nq, int64_t cap, int32_t* ids, void* stream) {
+    if (nq <= 0) return;
+    if (cap <= 0 || !steps || !ids || nq > 65535)
+        throw core::DeviceError("qsa_fill_exact_sel: unsupported geometry or missing buffers");
+    auto& q = queue_for(stream);
+    const auto e = q.parallel_for(sycl::nd_range<1>((size_t) nq * TOPK_T, TOPK_T), [=](sycl::nd_item<1> it) {
+        const int64_t qi = int64_t(it.get_group(0));
+        const int32_t* st = steps + qi * kStepCount;
+        const int64_t n_kv = st[kStepNKv];
+        const int64_t lim = n_kv < cap ? n_kv : cap;
+        int32_t* out = ids + qi * cap;
+        for (int64_t j = int64_t(it.get_local_id(0)); j < lim; j += TOPK_T) out[j] = int32_t(j);
+    });
+    finish(stream, e, "qsa_fill_exact_sel");
+}
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;

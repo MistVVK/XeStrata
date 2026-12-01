@@ -25,6 +25,41 @@
 
 namespace strata::kernels {
 
+/// Exactness bound for QSA block top-k selection: `idx_top_k + idx_block - 1` (standard: 2048 + 4 - 1 = 2051).
+/// When every query row has `pos + 1 <= qsa_exact_bound(s)`, there are at most `idx_top_k / idx_block` complete
+/// blocks plus the incomplete tail, so both `qsa_block_topk` and `qsa_block_topk_with_current` select the identity
+/// `0 .. pos` independent of block scores.
+inline int64_t qsa_exact_bound(const QsaShapes& s) {
+    return s.idx_top_k + s.idx_block - 1;
+}
+
+/// Whether `XESTRATA_QSA_EAGER=1` disables the below-exactness-bound selection skip/share path (forcing full
+/// per-layer indexer query, block scoring, and top-k selection for bit-for-bit verification).
+bool qsa_eager_enabled();
+
+/// Whether a step whose furthest query has `max_n_kv = max(pos + 1)` lies entirely at or below `qsa_exact_bound(s)`
+/// and `XESTRATA_QSA_EAGER` is not set.
+inline bool qsa_below_exact_bound(int64_t max_n_kv, const QsaShapes& s) {
+    return max_n_kv > 0 && s.idx_top_k > 0 && s.idx_block > 0 &&
+           max_n_kv <= qsa_exact_bound(s) && !qsa_eager_enabled();
+}
+
+/// Array form of `qsa_below_exact_bound` for batch windows with independent per-row positions `pos[0..nq)`.
+inline bool qsa_rows_below_exact_bound(const int64_t* pos, int nq, const QsaShapes& s) {
+    if (nq <= 0 || pos == nullptr || s.idx_top_k <= 0 || s.idx_block <= 0 || qsa_eager_enabled()) return false;
+    const int64_t bound = qsa_exact_bound(s);
+    for (int i = 0; i < nq; ++i) {
+        if (pos[i] < 0 || pos[i] + 1 > bound) return false;
+    }
+    return true;
+}
+
+/// Fill `ids[qi, 0 .. min(n_kv, cap)) = 0, 1, ..., n_kv - 1` from device `steps` (`n_kv = steps[qi][kStepNKv]`).
+/// Bit-exact with `qsa_block_topk` and `qsa_block_topk_with_current` when every row satisfies
+/// `n_kv <= qsa_exact_bound(s)`, so a pass below the bound launches this once and shares `ids` across every QSA
+/// layer. Capturable in a command graph (reads `n_kv` from device `steps`).
+void qsa_fill_exact_sel(const int32_t* steps, int64_t nq, int64_t cap, int32_t* ids, void* stream);
+
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
