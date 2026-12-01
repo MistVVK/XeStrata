@@ -72,6 +72,63 @@ private:
     std::map<uint64_t, Cell> cells_;
     double second_margin_ = 0.99;   // the second arm's bar over the first (choose())
     int min_tokens_ = kMinTokens;   // a shorter request teaches nothing (observe())
+    Arm prior_ = First;             // startup exploration prior (First = MTP; Second = Copy+Hybrid)
+};
+
+/// Intra-request online adaptive DFlash2 <-> MTP switcher with exponential backoff re-probing (T1-7).
+///
+/// When both DFlash2 and MTP are loaded (`--draft auto` or `--draft dflash2 --draft-fallback mtp`), a single request
+/// can alternate between high-acceptance code spans (where DFlash2 accepts 4-6 tokens/step) and low-acceptance prose
+/// spans (e.g. CJK / multilingual text where DFlash2 drops below 2 tokens/step).  This lightweight state machine tracks
+/// DFlash2's accepted-token EMA, switches immediately to MTP when DFlash2 falls below `min_acc`, and re-probes DFlash2
+/// every `gap` MTP steps (fixed 8 steps on MoE models; exponential 8 -> 16 -> 32 backoff on dense models to bound
+/// 8-row verify cost on failing probes).  Verification stays exact against the target model, so emitted tokens never
+/// change.
+class IntraRequestHybridSwitch {
+public:
+    static constexpr int kBaseGap = 8;
+    static constexpr int kMaxGap = 32;
+    static constexpr double kDefaultMinAcc = 2.0;
+
+    struct Stats {
+        int64_t switches_to_mtp = 0;
+        int64_t switches_to_df2 = 0;
+        int64_t reprobes = 0;
+    };
+
+    /// Runtime switch: XESTRATA_INTRA_HYBRID=0 disables intra-request switching (default: on).
+    static bool enabled() noexcept;
+    /// Default EMA threshold: XESTRATA_INTRA_HYBRID_MIN_ACC (default: 2.0 accepted drafts/step).
+    static double default_min_acc() noexcept;
+
+    /// Initialize for a new request (`start_df2`: request-level prior, `is_moe`: true for MoE targets).
+    void reset(bool start_df2, bool is_moe, double min_acc = -1.0) noexcept;
+
+    /// Choose the drafter for the upcoming round (`true` = DFlash2, `false` = MTP).
+    bool pick_df2() noexcept;
+
+    /// Observe accepted drafts from a DFlash2 verify round (updates EMA, triggers fallback or re-probe verdict).
+    void observe_df2(int accepted) noexcept;
+
+    /// Observe an MTP verify round (advances re-probe countdown).
+    void observe_mtp() noexcept;
+
+    bool using_df2() const noexcept { return using_df2_; }
+    bool probing() const noexcept { return probing_; }
+    double ema() const noexcept { return dfl_ema_; }
+    int gap() const noexcept { return gap_; }
+    const Stats& stats() const noexcept { return stats_; }
+
+private:
+    bool is_moe_ = false;
+    bool using_df2_ = true;
+    bool probing_ = false;
+    double min_acc_ = kDefaultMinAcc;
+    double dfl_ema_ = 3.0;
+    int warmup_ = 2;
+    int gap_ = kBaseGap;
+    int mtp_steps_ = 0;
+    Stats stats_{};
 };
 
 }  // namespace strata::spec

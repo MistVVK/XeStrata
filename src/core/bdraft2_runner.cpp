@@ -20,9 +20,22 @@
 #include <stdexcept>
 #include <type_traits>
 
+namespace strata::kernels {
+void df2_select_path_cutoff(float min_p);
+}  // namespace strata::kernels
+
 namespace strata::core {
 namespace {
 constexpr int B = 8, H = 5120, FF = 17408, Q = 4096, KV = 1024, SLOTS = 2064, RANK = 256;
+
+float bdraft2_path_cutoff_env() {
+    const char* e = strata::env_get("DF2_PATH_MIN_P");
+    if (e == nullptr || e[0] == '\0') return 0.30f;   // T1-7: GPU cumulative path probability cutoff
+    char* end = nullptr;
+    const float v = std::strtof(e, &end);
+    if (end == e || *end != '\0' || v <= 0.0f) return 0.0f;
+    return std::min(v, 0.99f);
+}
 }  // namespace
 
 Bdraft2Runner::~Bdraft2Runner() { release(); }
@@ -250,6 +263,7 @@ bool Bdraft2Runner::load(const std::string& path, const std::string& head, Plain
             !gpu::copy_async(mask_embedding_, h_emb_, H * sizeof(float), stream_, "bdraft2 mask") ||
             !gpu::memset_async(tags_, 0xff, SLOTS * sizeof(int64_t), stream_) || !epoch(history_.epoch(), err) ||
             !gpu::stream_sync(stream_)) throw std::runtime_error("bdraft2: initial buffers");
+        strata::kernels::df2_select_path_cutoff(bdraft2_path_cutoff_env());
         return true;
     } catch (const std::exception& e) { err = e.what(); release(); return false; }
 }
@@ -375,6 +389,35 @@ bool Bdraft2Runner::context(const float* taps, int64_t rows, int64_t pos0, std::
                 }
                 free_tmp();
             }
+        }
+        // Fast graph-captured context-only path for 1..B rows (used when Copy D0 skips neural block drafting):
+        // reuses the captured context_graph_[ci] and pinned h_log_q_/h_log_scales_ with zero heap allocations.
+        if (rows >= 1 && rows <= B) {
+            const OnDevice on(device_);
+            if (!epoch(history_.epoch(), err)) return false;
+            const int count = (int) rows;
+            const int ci = count - 1;
+            ensure_context_graph(taps, count);
+            int32_t cpos[B];
+            for (int i = 0; i < count; ++i) cpos[i] = (int32_t) (pos0 + i);
+            if (!stage_positions(cpos, count, h_ctx_pos_, h_ctx_rope_, ctx_positions_, ctx_rope_, err)) return false;
+            if (context_graph_[ci] != nullptr) {
+                if (!gpu::graph_launch(context_graph_[ci], stream_))
+                    throw std::runtime_error("bdraft2: context graph launch");
+            } else {
+                weights_.context(taps, count, ctx_positions_, ctx_rope_, keys_, values_, SLOTS, tags_, epoch_,
+                                 context_, stream_);
+                ctx_warm_[ci] = true;
+                ctx_graph_taps_ = taps;
+            }
+            const size_t q_bytes = (size_t) count * H;
+            const size_t s_bytes = (size_t) count * (H / 512) * sizeof(float);
+            if (!gpu::copy_async(h_log_q_, context_.quantized, q_bytes, stream_, "bdraft2 log") ||
+                !gpu::copy_async(h_log_scales_, context_.scales, s_bytes, stream_, "bdraft2 log") ||
+                !gpu::stream_sync(stream_))
+                throw std::runtime_error("bdraft2: context sync");
+            history_.commit(pos0, count, h_log_q_, h_log_scales_);
+            return true;
         }
         for (int64_t r = 0; r < rows; r += B) {
             const int count = (int) std::min<int64_t>(B, rows - r);

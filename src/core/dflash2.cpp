@@ -24,8 +24,22 @@
 #include <cstring>
 #include <stdexcept>
 
+namespace strata::kernels {
+void df2_select_path_cutoff(float min_p);
+}  // namespace strata::kernels
+
 namespace strata::core {
 namespace {
+
+float df2_path_cutoff_env() {
+    const char* e = strata::env_get("DF2_PATH_MIN_P");
+    if (e == nullptr || e[0] == '\0') return 0.30f;   // T1-7: GPU cumulative path probability cutoff
+    char* end = nullptr;
+    errno = 0;
+    const float v = std::strtof(e, &end);
+    if (end == e || *end != '\0' || errno != 0 || v <= 0.0f) return 0.0f;
+    return std::min(v, 0.99f);
+}
 
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -313,6 +327,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     std::fprintf(stderr, "xestrata dflash2: %s pack, %d layers, taps", sel_q4_ ? "Q4_0 + Q4_0 selector" : "Q4_0/Q8_0", L_);
     for (int l : taps_) std::fprintf(stderr, " %d", l);
     std::fprintf(stderr, ", window %d\n", window_);
+    strata::kernels::df2_select_path_cutoff(df2_path_cutoff_env());
     loaded = alloc(err);
     return loaded;
 }

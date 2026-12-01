@@ -20,6 +20,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1520,19 +1521,38 @@ inline float cb_val(const uint16_t* cb, int64_t row, int v, int rank, bool q4) {
 }
 }  // namespace
 
+namespace {
+std::atomic<float> g_select_path_min_p{0.0f};
+}  // namespace
+
+void df2_select_path_cutoff(float min_p);
+void df2_select_path_cutoff(float min_p) {
+    if (!std::isfinite(min_p) || min_p <= 0.0f) {
+        g_select_path_min_p.store(0.0f, std::memory_order_relaxed);
+    } else {
+        g_select_path_min_p.store(std::min(min_p, 0.99f), std::memory_order_relaxed);
+    }
+}
+
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb,
                 int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream,
                 bool cb_q4) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
+    const float path_min_p = g_select_path_min_p.load(std::memory_order_relaxed);
     Q(stream).submit([&](sycl::handler& hd) {
-        sycl::local_accessor<float, 1> vp(256, hd), sc(kDf2TopK, hd);
-        sycl::local_accessor<int, 1> prev(1, hd);
+        sycl::local_accessor<float, 1> vp(256, hd), sc(kDf2TopK, hd), path_p(1, hd);
+        sycl::local_accessor<int, 1> prev(2, hd);   // prev[0] = token, prev[1] = active (1 = walk, 0 = pruned)
         hd.parallel_for(sycl::nd_range<1>(256, 256), [=](nd_item<1> it) DF2_SG32 {
             const sycl::sub_group sg = it.get_sub_group();
             const int tid = (int) it.get_local_id(0), w = tid >> 5, lane = tid & 31;
-            if (tid == 0) prev[0] = *anchor_tok;
+            if (tid == 0) {
+                prev[0] = *anchor_tok;
+                prev[1] = 1;
+                path_p[0] = 1.0f;
+            }
             sycl::group_barrier(it.get_group());
             for (int i = 0; i < rows; ++i) {
+                if (prev[1] == 0) break;
                 vp[tid] = cb_val(pred_cb, prev[0], tid, rank, cb_q4) * hp[(size_t) i * rank + tid];
                 sycl::group_barrier(it.get_group());
                 for (int j = w * 2; j < w * 2 + 2; ++j) {
@@ -1552,9 +1572,20 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
                         if (sc[j] > bv) { bv = sc[j]; bj = j; }
                     float z = 0.0f;
                     for (int j = 0; j < kDf2TopK; ++j) z += sycl::exp(sc[j] - bv);
-                    out_tok[i] = tok[i * kDf2TopK + bj];
-                    out_prob[i] = 1.0f / z;
-                    prev[0] = out_tok[i];
+                    const float p = 1.0f / z;
+                    const float next_path = path_p[0] * p;
+                    path_p[0] = next_path;
+                    if (path_min_p > 0.0f && i > 0 && next_path < path_min_p) {
+                        for (int k = i; k < rows; ++k) {
+                            out_tok[k] = -1;
+                            out_prob[k] = 0.0f;
+                        }
+                        prev[1] = 0;
+                    } else {
+                        out_tok[i] = tok[i * kDf2TopK + bj];
+                        out_prob[i] = p;
+                        prev[0] = out_tok[i];
+                    }
                 }
                 sycl::group_barrier(it.get_group());
             }
