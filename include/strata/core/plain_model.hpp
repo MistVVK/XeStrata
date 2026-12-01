@@ -913,6 +913,14 @@ private:
     /// experts no GPU holds, each stage's PCIe split, the report
     bool load_arch(std::string& err);
     bool load_qwen(std::string& err);
+    /// --moe-top-k / --moe-top-k-prefill / --moe-top-k-core against the model read: a value past its routed experts
+    /// refused, those it has no use for said once and dropped (a dense model's; the core one without a looped core)
+    bool moe_top_k_check(std::string& err);
+    /// The routed experts a token takes in the windows (decode, verify, the MTP layer's, and a prompt read through
+    /// them: the windows' buffers, graphs and expert pool are built for this one count) and in the prompt's chunks.
+    /// The buffers sized by the model's count hold either.
+    int64_t moe_k() const { return opt_.moe_top_k > 0 ? (int64_t) opt_.moe_top_k : spec_.n_expert_used; }
+    int64_t moe_kp() const { return opt_.moe_top_k_prefill > 0 ? (int64_t) opt_.moe_top_k_prefill : moe_k(); }
     void finish_experts();
     void pinned_split();
     /// One stage's part of a window: its blocks over the T rows (from `hand_in`, the previous stage's rows, after the
@@ -1397,7 +1405,7 @@ private:
     bool prompt_share_pending_ = false, prompt_share_arm_ = false;
     int64_t prompt_share_layer_ = 0, prompt_share_missed_ = 0;
     bool prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large_share, int64_t max_cpu, int32_t* routes,
-                       const std::function<void(int)>& mark, PromptRouted& st, std::string& err);
+                       const std::function<void(int)>& mark, PromptRouted& st, std::string& err, int k_override = 0);
     bool prompt_routed_tuned(int64_t ml, int64_t T, bool cpu_share, int32_t* routes,
                              const std::function<void(int)>& mark, PromptRouted& st, std::string& err);
     bool prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& experts, const std::vector<int32_t>& count,

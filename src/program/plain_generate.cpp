@@ -3277,6 +3277,12 @@ static void plain_usage(const std::string& arch) {
                  "  --cvec-mode add|project|block-project  h += s v (default), h -= s (h.v) v on the residual, or\n"
                  "                       b -= s (b.v) v on each block output (attn/GDN and FFN/MoE) before residual add\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project/block-project)\n"
+                 "  --moe-top-k K        routed experts a token takes in the windows (decode, verify, MTP; 0: the model's\n"
+                 "                       own, at most that; also XESTRATA_MOE_TOPK)\n"
+                 "  --moe-top-k-prefill K  in the prompt's chunks (default --moe-top-k's; a prompt read through the\n"
+                 "                       windows takes theirs; also XESTRATA_MOE_TOPK_PREFILL)\n"
+                 "  --moe-top-k-core K   a looped model's core layers in the prompt (default --moe-top-k-prefill's;\n"
+                 "                       also XESTRATA_MOE_TOPK_CORE)\n"
                  "  --kv-grow, --no-kv-grow  --serve, one GPU: the K/V takes VRAM only for the cells the requests reach,\n"
                  "                       the expert tier giving it up and taking it back (default: on where the GPU's\n"
                  "                       virtual memory pages are 2 MiB or more)\n"
@@ -3464,6 +3470,9 @@ int plain_main(int argc, char** argv) {
     shared.cvec_last = &cvecs.last;
     shared.cvec_mode = &cvecs.mode;
     shared.cvec_single = &cvecs.single;
+    shared.moe_top_k = &opt.moe_top_k;
+    shared.moe_top_k_prefill = &opt.moe_top_k_prefill;
+    shared.moe_top_k_core = &opt.moe_top_k_core;
     shared.prompt_cache = &cache.checkpoints;
     shared.suffix_draft = &opt.suffix_draft;
     shared.lookup_chain = &opt.lookup_chain;
@@ -3526,6 +3535,7 @@ int plain_main(int argc, char** argv) {
                               arch.c_str(), v);
         }
     }
+    if (!strata::program::moe_top_k_from_env(shared)) return 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {

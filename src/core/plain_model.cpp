@@ -1229,6 +1229,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
         if (!prepare_loop_adapter(err)) return false;
     }
+    if (!moe_top_k_check(err)) return false;
     if (spec_.arch == ModelArch::SenseNovaLoop) {
         if (opt_.cpu || opt_.encoder || opt_.stream_blocks || !tap_req_.empty() ||
             (opt_.gpu_layers >= 0 && opt_.gpu_layers < spec_.n_layer)) {
@@ -1367,6 +1368,33 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
 
 bool PlainModel::load_arch(std::string& err) {
     return (spec_.arch == ModelArch::Glm5Next || spec_.arch == ModelArch::GigaChat4) ? load_glm5(err) : load_qwen(err);
+}
+
+// The Usuzumi llama.cpp patch's three counts: K for the windows, Kp for the prompt's chunks (unset: K), Kc for a looped
+// core during the prompt (plain_loop.cpp's; none here).  Checked once, on the root (a later stage takes its options).
+bool PlainModel::moe_top_k_check(std::string& err) {
+    PlainOptions& o = opt_;
+    if (o.moe_top_k_core > 0) {
+        std::fprintf(stderr, "xestrata plain: --moe-top-k-core %d: this model has no looped core (ignored)\n",
+                     o.moe_top_k_core);
+        o.moe_top_k_core = 0;
+    }
+    if (o.moe_top_k <= 0 && o.moe_top_k_prefill <= 0) return true;
+    if (spec_.n_expert <= 0 || spec_.n_expert_used <= 0) {
+        std::fprintf(stderr, "xestrata plain: --moe-top-k: this model routes no experts (ignored)\n");
+        o.moe_top_k = o.moe_top_k_prefill = 0;
+        return true;
+    }
+    for (const auto& [name, v] : {std::pair<const char*, int>{"--moe-top-k", o.moe_top_k},
+                                  std::pair<const char*, int>{"--moe-top-k-prefill", o.moe_top_k_prefill}})
+        if (v > spec_.n_expert_used) {
+            err = std::string("plain model: ") + name + " " + std::to_string(v) + " is past the model's " +
+                  std::to_string(spec_.n_expert_used) + " routed experts a token";
+            return false;
+        }
+    std::fprintf(stderr, "xestrata plain: routed experts a token: %lld in the windows, %lld in the prompt's chunks (the "
+                         "model's %lld)\n", (long long) moe_k(), (long long) moe_kp(), (long long) spec_.n_expert_used);
+    return true;
 }
 
 // --kv not given: the FP16 cache unless it leaves blocks off the GPU (whose CPU forward costs far more than the
@@ -1813,7 +1841,7 @@ bool PlainModel::split_auto_role(std::string& err) {
     model.prompt_min = 0;
     model.cpu_bw = cpu_bw;
     model.rows = rows;
-    model.experts_per_row = (double) s.n_expert_used;
+    model.experts_per_row = (double) moe_k();
     model.dense_layer = (double) dense_all / (double) L;
     model.tail_keep = 1.0;   // the plain engine skips no route tail
     model.head_bytes = (double) head;
@@ -1864,7 +1892,7 @@ bool PlainModel::split_auto_role(std::string& err) {
         hi.cpu_bw = cpu_bw;
         hi.link_scale0 = link_scale[0];
         hi.rows = rows;
-        hi.experts_per_row = (double) s.n_expert_used;
+        hi.experts_per_row = (double) moe_k();
         hi.dense_layer = model.dense_layer;
         hi.tail_keep = model.tail_keep;
         hi.head_bytes = (double) head;
@@ -3581,7 +3609,7 @@ bool PlainModel::open_experts(std::string& err) {
     MoeWindowShape ws;
     ws.n_embd = s.n_embd;
     ws.n_expert = E;
-    ws.k = s.n_expert_used;
+    ws.k = moe_k();
     ws.max_t = opt_.max_t;
     MoeWindowTier tier;
     tier.cache_base = cache_.device_slot(0);
@@ -3593,7 +3621,7 @@ bool PlainModel::open_experts(std::string& err) {
     (void) vpr_.init(serve_, cache_.elastic(), "xestrata plain");
     // the windows with every routed expert in VRAM run without the host (resident_plan), as Qwen3.8-Flash-Next's:
     // the residency table on the device, and the ids the host counts after the window (res_count)
-    if (win_.device_plans() && MoeWindow::resident_graph_on() && (int64_t) opt_.max_t * s.n_expert_used <= 256) {
+    if (win_.device_plans() && MoeWindow::resident_graph_on() && (int64_t) opt_.max_t * moe_k() <= 256) {
         void* d = nullptr;
         if (strata::gpu::alloc_device(&d, res_.size() * 4) &&
             mapped((uint64_t) L * (uint64_t) opt_.max_t * (uint64_t) s.n_expert_used * 4, (void**) &h_rroute_,
@@ -5140,7 +5168,7 @@ bool PlainModel::cpu_load(std::string& err) {
         err = std::string("plain model: ") + e.what();
         return false;
     }
-    if (!read_model_spec(model_->meta(), spec_, err)) return false;
+    if (!read_model_spec(model_->meta(), spec_, err) || !moe_top_k_check(err)) return false;
     if (opt_.vision || opt_.encoder || opt_.batch_slots > 0 || !opt_.split_at.empty() || opt_.split_auto) {
         err = "plain model: --device cpu runs one conversation of text: no pictures, batches or layer split";
         return false;
@@ -5917,7 +5945,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             k::add_inplace(x_, mix_, (int64_t) T * N, cs);
         } else {
             k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
-            k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) s.n_expert_used, s.expert_weights_norm,
+            k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) moe_k(), s.expert_weights_norm,
                                    (float) s.expert_weights_scale, ids_, w_, cs);
             moe_ring(ml, T, ring, nullptr, cs);
             if (has_shared_) {
@@ -6418,7 +6446,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
 // (res_count); then the experts' input rows.  `rlog`: the router's logits, routed here (the softmax top k, with the
 // doorbell in the same launch where that takes the shape); null: ids_ / w_ routed already (GLM's sigmoid router).
 void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, strata::gpu::Stream cs) {
-    const int64_t E = spec_.n_expert, K = spec_.n_expert_used;
+    const int64_t E = spec_.n_expert, K = moe_k();
     const bool rnorm = softmax_router_norm();
     const float rscale = (float) spec_.routed_scaling_factor;
     ++ring;
@@ -7412,7 +7440,7 @@ bool PlainModel::capture_res(int T, bool mtp, strata::gpu::Graph*& exec, std::st
 // What the pool would have counted for the window that ran without it (pool_fn's counts, expert_pool_count)
 void PlainModel::res_count() {
     if (res_rings_.empty()) return;
-    const int64_t E = spec_.n_expert, K = spec_.n_expert_used;
+    const int64_t E = spec_.n_expert, K = moe_k();
     for (size_t r = 0; r < res_rings_.size(); ++r) {
         const int64_t layer = res_rings_[r];
         const int32_t* ids = h_rroute_ + r * (size_t) (opt_.max_t * K);
@@ -8059,7 +8087,7 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
     if (root_->frozen_) return true;   // the start's measurement (set_frozen)
     tokens_since_adapt_ += rows;
     if (disp_.usage.empty()) return true;
-    add_route_rows(disp_.usage, disp_.route_rec, trunk_layers_, spec_.n_expert, opt_.max_t, spec_.n_expert_used, rows);
+    add_route_rows(disp_.usage, disp_.route_rec, trunk_layers_, spec_.n_expert, opt_.max_t, moe_k(), rows);
     // --batch-groups: the routing is counted, and no round starts beside the other stages' windows (as
     // Qwen3.8-Flash-Next's pipelined groups); the tier moves again once the slots are back to the serial windows
     if (root_->piping_) return true;

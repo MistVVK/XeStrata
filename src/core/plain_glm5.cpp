@@ -919,7 +919,7 @@ void PlainModel::record_dsa(const GBlock& b, int T, strata::gpu::Stream cs, bool
 bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
                             strata::gpu::Stream cs, std::string& err) {
     const ModelSpec& s = spec_;
-    const int64_t N = s.n_embd, E = s.n_expert, K = s.n_expert_used;
+    const int64_t N = s.n_embd, E = s.n_expert, K = moe_k();
     k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
     const float scale = s.expert_weights_scale > 0 ? (float) s.expert_weights_scale : 1.0f;
     k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) K, s.expert_weights_norm, scale, ids_, w_, cs);

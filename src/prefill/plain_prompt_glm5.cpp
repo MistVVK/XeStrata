@@ -62,7 +62,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                                     std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in) {
     PromptBufs& P = pb_;
     const ModelSpec& s = spec_;
-    const int64_t N = s.n_embd, H = s.n_head, S = s.kda_head_dim, C = H * S, E = s.n_expert, K = s.n_expert_used;
+    const int64_t N = s.n_embd, H = s.n_head, S = s.kda_head_dim, C = H * S, E = s.n_expert, K = moe_kp();
     const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank;
     const int64_t QLR = s.q_lora_rank, KVR = s.kv_lora_rank, QK = s.key_length_mla, VD = s.value_length_mla;
     const int64_t QK_NOPE = QK - g_qk_rope_;
