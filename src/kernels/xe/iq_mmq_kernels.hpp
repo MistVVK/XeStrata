@@ -56,6 +56,9 @@ bool wmma_tall_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N
 bool fx_split();
 int64_t core_spread_target(const sycl::device& d, int is);
 bool want_small_wg(sycl::queue& q, int is, int n, int64_t w_rows, int64_t max_rows);
+bool s4_esimd_try(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
+                  int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
+                  int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, sycl::event& e);
 
 // iq_mmq_grouped's arguments
 struct Product {
@@ -111,6 +114,7 @@ using iq_mmq_xe::wmma_tall_first;
 using iq_mmq_xe::fx_split;
 using iq_mmq_xe::core_spread_target;
 using iq_mmq_xe::want_small_wg;
+using iq_mmq_xe::s4_esimd_try;
 
 namespace mx = sycl::ext::oneapi::experimental::matrix;
 namespace ix = sycl::ext::intel::experimental::matrix;
@@ -2075,7 +2079,13 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     // the sub-group form needs no K tail of its own (it walks the blocks of 32, not the steps), nor more local memory
     // than a few KiB
     // (EP declined on Intel's XMX above: none of its kernels built, the device image as it was)
-    if constexpr (!EP)
+    if constexpr (!EP) {
+    if constexpr (TY == 2) {
+        sycl::event ev;
+        if (s4_esimd_try(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids, dst,
+                         ld_dst, ev))
+            return ev;
+    }
     if (const int is = intel_shape_of(q); is != 0) {
         const auto wg = [&]() -> sycl::event {
             if (is == 1) {
@@ -2090,6 +2100,7 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
             STRATA_MMQ_ROWS_SG(2);
         };
         return intel_sub_group_first(q, TY, mean_rows, n, w_rows, w_cols, sg, wg) ? sg() : wg();
+    }
     }
 #undef STRATA_MMQ_ROWS_SG
 #undef STRATA_MMQ_LAUNCH_SG

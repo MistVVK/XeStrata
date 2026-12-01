@@ -26,6 +26,7 @@
 // (STRATA_IQ_MMQ_TYPES_<n>).  The state they share (the parts' buffer, the forms chosen for the GPU, Intel's XMX
 // shape) is this source's alone.
 #include "iq_mmq_kernels.hpp"
+#include "qsa_prompt_attn_esimd.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iq_mmq
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -362,6 +363,21 @@ bool want_small_wg(sycl::queue& q, int is, int n, int64_t w_rows, int64_t max_ro
     return wg_128 < 2 * cores && wg_64 >= 2 * cores;
 }
 
+// XESTRATA_IQ_MMQ_S4_ESIMD=1 opts in to the Xe2 native s4 ESIMD DPAS path for Q4_0 inside iq_mmq_grouped
+// (kept opt-in unless measured faster than iq_mmq's XMX path on real workloads; automatic iq_mmq fallback).
+bool s4_esimd_try(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
+                  int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
+                  int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, sycl::event& e) {
+    static const bool on = [] {
+        const char* v = strata::env_get("IQ_MMQ_S4_ESIMD");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!on) return false;
+    const auto* x8 = static_cast<const int8_t*>(xq);
+    const auto* xs = reinterpret_cast<const float*>(x8 + total_rows * w_cols);
+    return xe::iq_mmq_q4_0_esimd(q, static_cast<const uint8_t*>(w), wtab, woff, expert_bytes, w_rows, w_cols, n, x8,
+                                 xs, total_rows, bounds, max_rows, ids, dst, ld_dst, e);
+}
 
 }  // namespace strata::kernels::iq_mmq_xe
 

@@ -14,11 +14,32 @@ namespace strata::kernels::xe {
 /// Whether device `d`'s matrix engines take int8 8 x 16 x 32 tiles on 16 lanes (Xe2's DPAS), the ESIMD kernel's form.
 bool int8_dpas16(const sycl::device& d);
 
+/// Whether queue `q`'s device supports Xe2 ESIMD native s4 x s8 and s4 x u8 8 x 16 x 32 DPAS (checked once per device
+/// via capability query + 1-tile self-check; false on non-SPIR-V backends or under XESTRATA_NO_XMX=1).
+bool s4_dpas16(sycl::queue& q);
+
 /// flash_attn.cpp's selection form for INT8 K and V (12 query heads a KV head, 256 dims): q [n_q][n_kv * 12][256],
 /// ids [n_q][cap] with steps' widths, attn as q.  False, nothing launched, where the page size is not a power of
 /// two; `e` the last launch's event.
 bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* ids,
                        const int32_t* steps, int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
                        sycl::event& e);
+
+/// Clean-room Xe2 native s4 DPAS grouped GEMM on raw Q4_0 weights and q8_1 activations (iq_mmq_grouped's arguments).
+/// Returns false (nothing launched) when s4_dpas16(q) is false or shapes are unsupported, so iq_mmq falls back cleanly.
+bool iq_mmq_q4_0_esimd(sycl::queue& q, const uint8_t* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
+                       int64_t w_rows, int64_t w_cols, int n, const int8_t* x8, const float* xs, int64_t total_rows,
+                       const int32_t* bounds, int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst,
+                       sycl::event& e);
+
+/// Load-time repack of a Q4_0 matrix [N, K] (N % 16 == 0, K % 32 == 0) into contiguous Xe2 s4 VNNI 16x32 tiles
+/// (288 bytes per tile: 16 FP16 scales + 64 int32 VNNI words; exact same byte footprint as raw Q4_0).
+sycl::event repack_q4_0_s4_vnni(sycl::queue& q, const uint8_t* w_q4_0, uint8_t* w_vnni, int64_t N, int64_t K);
+
+/// Load-time-repacked s4 DPAS GEMM on FP32 activations with 2-byte-plane 16-bit quantization (x = 256*hi + lo,
+/// s8 hi + u8 lo; when two_plane=false uses 1-plane s8).  When named_barrier=true runs the producer/consumer
+/// named_barrier prototype for A/B benchmarking.  Returns false if s4_dpas16(q) is false.
+bool gemm_q4_0_s4_esimd(sycl::queue& q, const uint8_t* w_vnni, const float* x, float* y, int64_t M, int64_t N,
+                        int64_t K, bool two_plane, bool named_barrier, sycl::event& e);
 
 }  // namespace strata::kernels::xe
