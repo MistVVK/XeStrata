@@ -1498,6 +1498,21 @@
     "src/kernels/xe/native_mmvq.cpp:260"
    ]
   },
+  "MOE_TOPK": {
+   "reads": [
+    "include/strata/program/shared_options.hpp:214"
+   ]
+  },
+  "MOE_TOPK_CORE": {
+   "reads": [
+    "include/strata/program/shared_options.hpp:216"
+   ]
+  },
+  "MOE_TOPK_PREFILL": {
+   "reads": [
+    "include/strata/program/shared_options.hpp:215"
+   ]
+  },
   "MTP_BATCH": {
    "reads": [
     "src/prefill/prefill.cpp:2325"

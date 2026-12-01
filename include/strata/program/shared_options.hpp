@@ -202,17 +202,18 @@ inline bool parse_moe_top_k(const char* v, int& out) {
 /// set before the command line is parsed (it overrides them).  False (said on stderr) for a value it refuses.
 inline bool moe_top_k_from_env(const SharedOptionFields& f) {
     bool ok = true;
-    for (const auto& [name, field] : {std::pair<const char*, int*>{"MOE_TOPK", f.moe_top_k},
-                                      std::pair<const char*, int*>{"MOE_TOPK_PREFILL", f.moe_top_k_prefill},
-                                      std::pair<const char*, int*>{"MOE_TOPK_CORE", f.moe_top_k_core}}) {
-        const char* v = field != nullptr ? strata::env_get(name) : nullptr;
-        if (v == nullptr || *v == '\0') continue;
+    auto apply = [&](const char* name, const char* v, int* field) {
+        if (field == nullptr || v == nullptr || *v == '\0') return;
         if (!parse_moe_top_k(v, *field)) {
             std::fprintf(stderr, "%s: XESTRATA_%s takes a whole number of experts (0: the model's own), not \"%s\"\n",
                          f.who, name, v);
             ok = false;
         }
-    }
+    };
+    // Keep literal keys in strata::env_get(...) so tools/settings_register.py tracks each setting.
+    apply("MOE_TOPK", strata::env_get("MOE_TOPK"), f.moe_top_k);
+    apply("MOE_TOPK_PREFILL", strata::env_get("MOE_TOPK_PREFILL"), f.moe_top_k_prefill);
+    apply("MOE_TOPK_CORE", strata::env_get("MOE_TOPK_CORE"), f.moe_top_k_core);
     return ok;
 }
 
