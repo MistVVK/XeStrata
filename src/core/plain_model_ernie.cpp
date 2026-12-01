@@ -29,6 +29,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/xmx_gemm.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -1019,7 +1020,9 @@ StreamExpertReq PlainModel::ErnieState::build_expert_req(int64_t ml, int32_t e, 
 }
 
 void PlainModel::ErnieState::schedule_copyback(int64_t ml, int32_t old_e, const uint8_t* old_dev_ptr) {
-    if (old_e < 0 || !old_dev_ptr || dram_tier.n_slots <= 0 || !copyback_s) return;
+    // Only issue D2H copyback into page-locked DRAM: copying back to unpinned host memory stalls copy_s on
+    // driver staging transfers and hurts cold streaming throughput.
+    if (old_e < 0 || !old_dev_ptr || dram_tier.n_slots <= 0 || !dram_tier.pinned || !copyback_s) return;
     const int32_t old_key = static_cast<int32_t>(ml * d.experts + old_e);
     if (dram_tier.lookup_ptr(old_key) != nullptr) return;
     int32_t dslot = -1;
@@ -1141,26 +1144,35 @@ void PlainModel::ErnieState::start_schedulers() {
                     if (lookahead_stop.load(std::memory_order_acquire)) return;
                     if (!lookahead_mb.take(job)) continue;
                 }
+                // Adaptive hit-rate gate: avoid saturating NVMe demand bandwidth when next-layer residual routing
+                // predictions miss too often (e.g. cold 512-expert streaming), while periodically re-probing.
+                if (ssd_sched.pending_demand() > 0) continue;
+                const SsdSchedulerStats ss = ssd_sched.stats();
+                if (ss.prefetch_submitted >= 32 && ss.prefetch_promoted * 4 < ss.prefetch_submitted &&
+                    (job.gen & 63ull) != 0ull) {
+                    continue;
+                }
                 build_lookahead_residual_input(job.x_post_attn.data(),
                                                job.shared_out.empty() ? nullptr : job.shared_out.data(),
                                                x_pred.data(), d.hidden, 1.0f);
-                for (int ahead = 1; ahead <= 2; ++ahead) {
-                    const int64_t next_ml = job.ml + ahead;
-                    if (next_ml < 0 || next_ml >= n_moe) continue;
+                const int64_t next_ml = job.ml + 1;
+                if (next_ml >= 0 && next_ml < n_moe) {
                     const ErnieLayer& NL = layers[static_cast<size_t>(next_ml + 1)];
-                    if (NL.h_router_w.empty()) continue;
-                    const LookaheadPrediction pred =
-                        predict_router_topk_f32(next_ml, ahead, x_pred.data(), NL.h_router_w.data(),
-                                                NL.h_router_bias.empty() ? nullptr : NL.h_router_bias.data(),
-                                                d.hidden, d.experts, /*top_k=*/4, /*use_sigmoid=*/true);
-                    for (int64_t e : pred.experts) {
-                        if (e < 0 || e >= d.experts) continue;
-                        if (vram_tier.lookup(next_ml, e) >= 0) continue;
-                        const int32_t key = static_cast<int32_t>(next_ml * d.experts + e);
-                        if (dram_tier.lookup_ptr(key) != nullptr) continue;
-                        StreamExpertReq req = build_expert_req(next_ml, static_cast<int32_t>(e), job.gen, -1, nullptr);
-                        if (ssd_sched.enqueue_prefetch(req)) {
-                            stat_lookahead_enq.fetch_add(1, std::memory_order_relaxed);
+                    if (!NL.h_router_w.empty()) {
+                        const LookaheadPrediction pred =
+                            predict_router_topk_f32(next_ml, /*ahead=*/1, x_pred.data(), NL.h_router_w.data(),
+                                                    NL.h_router_bias.empty() ? nullptr : NL.h_router_bias.data(),
+                                                    d.hidden, d.experts, /*top_k=*/2, /*use_sigmoid=*/true);
+                        for (int64_t e : pred.experts) {
+                            if (e < 0 || e >= d.experts) continue;
+                            if (vram_tier.lookup(next_ml, e) >= 0) continue;
+                            const int32_t key = static_cast<int32_t>(next_ml * d.experts + e);
+                            if (dram_tier.lookup_ptr(key) != nullptr) continue;
+                            if (ssd_sched.pending_demand() > 0) break;
+                            StreamExpertReq req = build_expert_req(next_ml, static_cast<int32_t>(e), job.gen, -1, nullptr);
+                            if (ssd_sched.enqueue_prefetch(req)) {
+                                stat_lookahead_enq.fetch_add(1, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }
@@ -1331,6 +1343,42 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             L.tail_len = new_tail;
 
             const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+            const bool use_hca_gemm =
+                (Ta >= 16) && (kv_mode != ErnieKvMode::f32) && k::f16_matrix_engines();
+            auto run_hca_gemm = [&](const uint16_t* cr16, const uint8_t* cr8) {
+                const int64_t M = static_cast<int64_t>(Ta) * H;
+                const int64_t win_base = std::max<int64_t>(0, p0 + 1 - WINDOW);
+                const int64_t n_win = (p0 + Ta) - win_base;
+                const int64_t n_comp = (p0 + Ta) / RATIO;
+                const int64_t n_total = n_win + n_comp;
+                int64_t b_k = std::min<int64_t>(x_pack_elems / M, w_bf16_elems / (M + 2 * D));
+                b_k = std::max<int64_t>(32, b_k & ~31ll);
+                k::f32_to_f16_bulk(q, x_bf16, M * D, cs);
+                float* m_buf = tr_a;
+                float* l_buf = tr_a + M;
+                for (int64_t j0 = 0; j0 < n_total; j0 += b_k) {
+                    const int64_t nk = std::min<int64_t>(b_k, n_total - j0);
+                    const int64_t pad_nk = (nk + 31) & ~31ll;
+                    uint16_t* k_tile = w_bf16;
+                    uint16_t* v_t_tile = w_bf16 + pad_nk * D;
+                    uint16_t* p_tile = w_bf16 + 2 * pad_nk * D;
+                    if (cr8 != nullptr) {
+                        k::ernie5_5_hca_unpack_kv_tile_fp8(static_cast<const uint8_t*>(L.win_ring), cr8,
+                                                           static_cast<const uint8_t*>(L.comp), p0, win_base, n_win,
+                                                           j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
+                    } else {
+                        k::ernie5_5_hca_unpack_kv_tile_bf16(static_cast<const uint16_t*>(L.win_ring), cr16,
+                                                            static_cast<const uint16_t*>(L.comp), p0, win_base, n_win,
+                                                            j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
+                    }
+                    gemm.f16(x_bf16, k_tile, x_pack, M, pad_nk, D, pad_nk);
+                    k::ernie5_5_hca_tile_softmax(x_pack, L.sink, p0, win_base, n_win, j0, nk, pad_nk,
+                                                 static_cast<int>(H), WINDOW, RATIO, sc, Ta, j0 == 0, m_buf, l_buf, o,
+                                                 p_tile, cs);
+                    gemm.f16(p_tile, v_t_tile, o, M, D, pad_nk, D, /*half_sums=*/false, j0 > 0);
+                }
+                k::ernie5_5_hca_inv_scale_rows(o, l_buf, M, D, cs);
+            };
             if (kv_mode == ErnieKvMode::f32) {
                 k::ernie5_5_hca_attn_ring_f32(q, static_cast<const float*>(L.win_ring), chunk_crows,
                                               static_cast<const float*>(L.comp), L.sink, p0, Ta, static_cast<int>(H),
@@ -1339,16 +1387,24 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             } else if (kv_mode == ErnieKvMode::bf16) {
                 auto* cr16 = static_cast<uint16_t*>(chunk_crows_p);
                 k::ernie5_5_f32_to_bf16(chunk_crows, cr16, static_cast<int64_t>(Ta) * D, cs);
-                k::ernie5_5_hca_attn_ring_bf16(q, static_cast<const uint16_t*>(L.win_ring), cr16,
-                                               static_cast<const uint16_t*>(L.comp), L.sink, p0, Ta, static_cast<int>(H),
-                                               WINDOW, RATIO, sc, o, cs);
+                if (use_hca_gemm) {
+                    run_hca_gemm(cr16, nullptr);
+                } else {
+                    k::ernie5_5_hca_attn_ring_bf16(q, static_cast<const uint16_t*>(L.win_ring), cr16,
+                                                   static_cast<const uint16_t*>(L.comp), L.sink, p0, Ta,
+                                                   static_cast<int>(H), WINDOW, RATIO, sc, o, cs);
+                }
                 k::ernie5_5_hca_ring_update_bytes(cr16, L.win_ring, p0, Ta, WINDOW, static_cast<size_t>(D) * 2, cs);
             } else {
                 auto* cr8 = static_cast<uint8_t*>(chunk_crows_p);
                 k::ernie5_5_hca_quant_584(chunk_crows, cr8, Ta, cs);
-                k::ernie5_5_hca_attn_ring_fp8(q, static_cast<const uint8_t*>(L.win_ring), cr8,
-                                              static_cast<const uint8_t*>(L.comp), L.sink, p0, Ta, static_cast<int>(H),
-                                              WINDOW, RATIO, sc, o, cs);
+                if (use_hca_gemm) {
+                    run_hca_gemm(nullptr, cr8);
+                } else {
+                    k::ernie5_5_hca_attn_ring_fp8(q, static_cast<const uint8_t*>(L.win_ring), cr8,
+                                                  static_cast<const uint8_t*>(L.comp), L.sink, p0, Ta,
+                                                  static_cast<int>(H), WINDOW, RATIO, sc, o, cs);
+                }
                 k::ernie5_5_hca_ring_update_bytes(cr8, L.win_ring, p0, Ta, WINDOW, 584, cs);
             }
 
@@ -1802,13 +1858,9 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
                     }
                 }
 
-                // Check Tier 2 DramCache first (if a prefetch for `key` is already in-flight into DramCache,
-                // promote it to demand and wait briefly so we avoid duplicate NVMe I/O).
+                // Check Tier 2 DramCache first; if a prefetch for `key` is still unstarted in q_prefetch_,
+                // enqueue_demand() below promotes it cleanly onto a bound slot/buffer (avoiding unbound dst=null).
                 uint8_t* dp = dram_tier.lookup_ptr(key);
-                if (dp == nullptr && dram_tier.n_slots > 0 && ssd_sched.promote_to_demand(key)) {
-                    ssd_sched.wait_all_demand();
-                    dp = dram_tier.lookup_ptr(key);
-                }
                 if (dp != nullptr) {
                     sm.host_ptr = dp;
                     sm.in_dram = true;
@@ -3628,6 +3680,15 @@ bool PlainModel::load_ernie(std::string& err) {
         E.ring_stride = ((E.max_blob_bytes + align - 1) / align) * align;
 
         // Reusable GEMM / dequant / MMQ / native_expert_grouped scratch
+        // Scale attention micro-batch to 256 on GPUs with ample free VRAM (>6 GiB after weights+KV) so FP8 projection
+        // weight dequantization and batched MLA head GEMMs run at half the launch/bandwidth overhead.
+        {
+            size_t free_pre = 0, total_pre = 0;
+            gpu::mem_info(&free_pre, &total_pre);
+            if (E.max_t >= 256 && free_pre >= (6ull << 30)) {
+                E.attn_t = 256;
+            }
+        }
         const int64_t T = E.max_t;
         const int T_a = E.attn_t;
         const int T_i = E.idx_t;
@@ -3820,7 +3881,10 @@ bool PlainModel::load_ernie(std::string& err) {
             }
             E.vram_cache_bytes = actual_vram_bytes;
 
-            // Tier 2 DRAM cache (sector-aligned slots for Track H DirectFile + Copyback + Lookahead)
+            // Tier 2 DRAM cache (sector-aligned slots for Track H DirectFile + Copyback + Lookahead).
+            // When host RAM comfortably holds all experts (not just total - VRAM), cap at total_experts so every
+            // expert loaded once into pinned DRAM stays there without needing D2H copyback on VRAM eviction or
+            // re-reading from NVMe on subsequent prefill chunks.
             const int64_t rem_experts = std::max<int64_t>(0, E.total_experts - E.vram_tier.n_slots);
             uint64_t dram_budget = 0;
             detail::HostMemory hm{};
@@ -3836,13 +3900,20 @@ bool PlainModel::load_ernie(std::string& err) {
             } else if (have_hm && hm.available > headroom) {
                 dram_budget = hm.available - headroom;
             }
-            const int64_t want_dram = std::min<int64_t>(rem_experts, static_cast<int64_t>(dram_budget / E.ring_stride));
+            const int64_t budget_slots = static_cast<int64_t>(dram_budget / E.ring_stride);
+            const int64_t want_dram =
+                (budget_slots >= E.total_experts) ? E.total_experts : std::min<int64_t>(rem_experts, budget_slots);
             const uint64_t dram_bytes = static_cast<uint64_t>(want_dram) * E.ring_stride;
-            const uint64_t ssd_rem = static_cast<uint64_t>(std::max<int64_t>(0, rem_experts - want_dram)) * E.ring_stride;
+            const uint64_t ssd_rem =
+                static_cast<uint64_t>(std::max<int64_t>(0, E.total_experts - std::max(E.vram_tier.n_slots, want_dram))) *
+                E.ring_stride;
+            // When O_DIRECT shards bypass the OS page cache, remaining SSD-only experts do not compete with host
+            // page-locked DRAM for OS page-cache headroom.
+            const uint64_t in_place_bytes = E.direct_shards.any_direct() ? 0u : ssd_rem;
             std::string pin_why;
             bool do_pin = false;
             if (want_dram > 0 && have_hm) {
-                do_pin = detail::resident_pin_fits(dram_bytes, ssd_rem, headroom, hm.available, pin_why);
+                do_pin = detail::resident_pin_fits(dram_bytes, in_place_bytes, headroom, hm.available, pin_why);
                 if (const char* penv = strata::env_get("RESIDENT_PIN")) {
                     if (penv[0] == '1') do_pin = true;
                     else if (penv[0] == '0') do_pin = false;

@@ -273,4 +273,24 @@ void ernie5_5_idx_reduce_relu(const float* dots, const float* w, const float* k_
 /// Batched transpose for multi-head absorbed projections: [A, B, C] -> [B, A, C] in FP32.
 void ernie5_5_transpose_01(const float* src, float* dst, int64_t a, int64_t b, int64_t c, void* stream);
 
+/// Helpers for XMX/GEMM-accelerated chunk-batched HCA attention via shared prefill::Gemm::f16:
+/// - `ernie5_5_hca_unpack_kv_tile_{fp8,bf16}`: unpack logical KV rows `[j0, j0 + nk)` (window `[0, n_win)` +
+///   compressed `[n_win, ...)`) into FP16 `k_f16 [pad_nk, 512]` and transposed `v_t_f16 [512, pad_nk]` (zero-padded).
+/// - `ernie5_5_hca_tile_softmax`: apply causal window + compressed-block mask on `scores [M, pad_nk]`, update
+///   online softmax `(m_buf, l_buf)` (folding `sink[h]` on `first_tile`), rescale `o_acc [M, 512]` when needed,
+///   and emit unnormalized FP16 weights `p_f16 [M, pad_nk]` for `P * V` GEMM.
+/// - `ernie5_5_hca_inv_scale_rows`: divide each row `r` of `o [rows, dim]` by `l_buf[r]`.
+void ernie5_5_hca_unpack_kv_tile_fp8(const uint8_t* win_ring_584, const uint8_t* chunk_rows_584,
+                                     const uint8_t* comp_584, int64_t pos0, int64_t win_base, int64_t n_win,
+                                     int64_t j0, int64_t nk, int64_t pad_nk, int window, uint16_t* k_f16,
+                                     uint16_t* v_t_f16, void* stream);
+void ernie5_5_hca_unpack_kv_tile_bf16(const uint16_t* win_ring, const uint16_t* chunk_rows, const uint16_t* comp,
+                                      int64_t pos0, int64_t win_base, int64_t n_win, int64_t j0, int64_t nk,
+                                      int64_t pad_nk, int window, uint16_t* k_f16, uint16_t* v_t_f16, void* stream);
+void ernie5_5_hca_tile_softmax(const float* scores, const float* sink, int64_t pos0, int64_t win_base, int64_t n_win,
+                               int64_t j0, int64_t nk, int64_t pad_nk, int n_heads, int window, int ratio, float scale,
+                               int64_t n_tokens, bool first_tile, float* m_buf, float* l_buf, float* o_acc,
+                               uint16_t* p_f16, void* stream);
+void ernie5_5_hca_inv_scale_rows(float* o, const float* l_buf, int64_t rows, int64_t dim, void* stream);
+
 }  // namespace strata::kernels
