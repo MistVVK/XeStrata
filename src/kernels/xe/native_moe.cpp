@@ -52,11 +52,13 @@ inline float combine(Part part, const float* w, int k, const float* shared, cons
 // expert order), else token tk's k rows in turn
 sycl::event launch(sycl::queue& queue, const float* parts, const float* weights, const float* shared, float* output,
                    int64_t n_embd, int k, int n_tok, const float* shared_gate = nullptr,
-                   const int32_t* slot = nullptr) {
+                   const int32_t* slot = nullptr, bool add_out = false) {
     return for_rows_cols(queue, n_tok, n_embd, [=](int64_t tk, int64_t col) {
-        output[tk * n_embd + col] = combine([&](int e) {
+        const float val = combine([&](int e) {
             return parts[(slot ? int64_t(slot[tk * k + e]) : tk * k + e) * n_embd + col];
         }, weights + tk * k, k, shared ? shared + tk * n_embd + col : nullptr, shared_gate ? shared_gate + tk : nullptr);
+        const int64_t idx = tk * n_embd + col;
+        output[idx] = add_out ? (output[idx] + val) : val;
     });
 }
 sycl::queue& explicit_stream(void* stream) {
@@ -123,10 +125,10 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
 
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const float* shared_gate,
-                              const int32_t* slot) {
+                              const int32_t* slot, bool add_out) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || (shared_gate && !shared))
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    launch(explicit_stream(stream), parts, weights, shared, output, n_embd, int(k), n_tok, shared_gate, slot);
+    launch(explicit_stream(stream), parts, weights, shared, output, n_embd, int(k), n_tok, shared_gate, slot, add_out);
 }
 
 

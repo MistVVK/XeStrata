@@ -539,6 +539,79 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                                                                       : sample_launch<256, float>);
     // the sampled path split over the GPU; STRATA_OLD_SAMPLER=1: the one-group kernel (A/B and reference)
     static const bool old_sampler = strata::env_get("OLD_SAMPLER") != nullptr;
+    // Multi-block parallel greedy argmax when there are no penalties/biases/masks: saturates all compute units
+    // instead of scanning 100K+ vocab logits on a single work-group. Lowest index wins ties (matching argmax_step).
+    constexpr int kGreedyBlocks = 64;
+    constexpr int kGreedyWg = 256;
+    if (greedy && !old_sampler && n_vocab >= 4096 && history == nullptr && pp.logit_bias == nullptr &&
+        pp.allowed == nullptr) {
+        const size_t need = (size_t) n_tokens * kGreedyBlocks * (sizeof(float) + sizeof(int));
+        if (void* scratch = split_scratch(q, need)) {
+            auto* bv = static_cast<float*>(scratch);
+            auto* bi = reinterpret_cast<int*>(bv + (size_t) n_tokens * kGreedyBlocks);
+            q.submit([&](sycl::handler& h) {
+                constexpr int kNw = kGreedyWg / WARP;
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(kNw), h);
+                sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
+                h.parallel_for(
+                    sycl::nd_range<2>({(size_t) n_tokens, (size_t) kGreedyBlocks * kGreedyWg}, {1, kGreedyWg}),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                        const int t = (int) it.get_group(0);
+                        const int blk = (int) it.get_group(1);
+                        const int tid = (int) it.get_local_id(1);
+                        const int gid = blk * kGreedyWg + tid;
+                        const int stride = kGreedyBlocks * kGreedyWg;
+                        const float* row = logits + (size_t) t * (size_t) n_vocab;
+                        float best_v = -std::numeric_limits<float>::infinity();
+                        int best_i = n_vocab;
+                        for (int v = gid; v < n_vocab; v += stride) {
+                            const float s = row[v];
+                            if (s > best_v || (s == best_v && v < best_i)) { best_v = s; best_i = v; }
+                        }
+                        const sycl::sub_group sg = it.get_sub_group();
+                        argmax_step(sg, best_v, best_i);
+                        const int warp = tid >> 5, lane = tid & 31;
+                        if (lane == 0) { sv[warp] = best_v; si[warp] = best_i; }
+                        sycl::group_barrier(it.get_group());
+                        if (warp == 0) {
+                            float wv = lane < kNw ? sv[lane] : -std::numeric_limits<float>::infinity();
+                            int wi = lane < kNw ? si[lane] : n_vocab;
+                            argmax_step(sg, wv, wi);
+                            if (lane == 0) {
+                                bv[(size_t) t * kGreedyBlocks + (size_t) blk] = wv;
+                                bi[(size_t) t * kGreedyBlocks + (size_t) blk] = wi;
+                            }
+                        }
+                    });
+            });
+            const auto e = q.submit([&](sycl::handler& h) {
+                constexpr int kNw = kGreedyBlocks / WARP;
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(kNw), h);
+                sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
+                h.parallel_for(
+                    sycl::nd_range<2>({(size_t) n_tokens, kGreedyBlocks}, {1, kGreedyBlocks}),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                        const int t = (int) it.get_group(0);
+                        const int tid = (int) it.get_local_id(1);
+                        float wv = bv[(size_t) t * kGreedyBlocks + (size_t) tid];
+                        int wi = bi[(size_t) t * kGreedyBlocks + (size_t) tid];
+                        const sycl::sub_group sg = it.get_sub_group();
+                        argmax_step(sg, wv, wi);
+                        const int warp = tid >> 5, lane = tid & 31;
+                        if (lane == 0) { sv[warp] = wv; si[warp] = wi; }
+                        sycl::group_barrier(it.get_group());
+                        if (warp == 0) {
+                            float fv = lane < kNw ? sv[lane] : -std::numeric_limits<float>::infinity();
+                            int fi = lane < kNw ? si[lane] : n_vocab;
+                            argmax_step(sg, fv, fi);
+                            if (lane == 0) out[t] = fi < n_vocab ? fi : 0;
+                        }
+                    });
+            });
+            if (!stream) core::Runtime::get().wait(e, "sample_tokens");
+            return;
+        }
+    }
     int k = (pp.top_k > 0 && pp.top_k < KMAX) ? pp.top_k : KMAX;
     if (k > n_vocab) k = n_vocab;
     const int nb = (n_vocab + SPLIT_BL - 1) / SPLIT_BL;

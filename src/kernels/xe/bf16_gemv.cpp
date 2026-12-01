@@ -17,6 +17,7 @@
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -193,13 +194,206 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
+inline float bf16_vec8_fma(const sycl::uint4& wv, const sycl::float4& x0, const sycl::float4& x1, float acc) {
+    const uint32_t u0 = wv.x(), u1 = wv.y(), u2 = wv.z(), u3 = wv.w();
+    acc = sycl::fma(sycl::bit_cast<float>(u0 << 16), x0.x(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u0 & 0xffff0000u), x0.y(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 << 16), x0.z(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 & 0xffff0000u), x0.w(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u2 << 16), x1.x(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u2 & 0xffff0000u), x1.y(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u3 << 16), x1.z(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u3 & 0xffff0000u), x1.w(), acc);
+    return acc;
+}
+
+// Single-token vectorized sub-group BF16 GEMV: R output rows per 32-lane sub-group, 8 (R==1) or 4 sub-groups per
+// work-group, 128-bit weight loads (8 BF16s = uint4) and 128-bit FP32 activation loads (2 x float4), 2x K-unroll with
+// two independent accumulators per row, zero local memory and zero work-group barriers.
+template<int R>
+sycl::event launch_mmvf_t1_vec(sycl::queue& q, const float* x, const uint16_t* w, float* y, int n_in, int64_t n_out) {
+    constexpr int kSgPerWg = (R == 1) ? 8 : 4;
+    const int64_t n_sg = (n_out + R - 1) / R;
+    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
+    const size_t wg_threads = (size_t) kSgPerWg * (size_t) WARP;
+    const int64_t n_vec = n_in >> 3;
+    return q.parallel_for(
+        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t sg_id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
+            const int64_t row0 = sg_id * R;
+            if (row0 >= n_out) return;
+            const int lane = (int) sg.get_local_linear_id();
+            const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+            const sycl::uint4* wr[R];
+            for (int r = 0; r < R; ++r) {
+                const int64_t rr = row0 + r < n_out ? row0 + r : row0;
+                wr[r] = reinterpret_cast<const sycl::uint4*>(w + (size_t) rr * (size_t) n_in);
+            }
+            float acc0[R], acc1[R];
+            for (int r = 0; r < R; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+            int64_t v = lane;
+            for (; v + WARP < n_vec; v += (int64_t) WARP * 2) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                const sycl::float4 xb0 = xv[2 * (v + WARP)], xb1 = xv[2 * (v + WARP) + 1];
+                for (int r = 0; r < R; ++r) {
+                    const sycl::uint4 wa = wr[r][v];
+                    const sycl::uint4 wb = wr[r][v + WARP];
+                    acc0[r] = bf16_vec8_fma(wa, xa0, xa1, acc0[r]);
+                    acc1[r] = bf16_vec8_fma(wb, xb0, xb1, acc1[r]);
+                }
+            }
+            if (v < n_vec) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                for (int r = 0; r < R; ++r) acc0[r] = bf16_vec8_fma(wr[r][v], xa0, xa1, acc0[r]);
+            }
+            for (int r = 0; r < R; ++r) acc0[r] = warp_sum(sg, acc0[r] + acc1[r]);
+            if (lane == 0) {
+                for (int r = 0; r < R; ++r) {
+                    if (row0 + r < n_out) y[row0 + r] = acc0[r];
+                }
+            }
+        });
+}
+
+// Single-token fused 3-matrix BF16 GEMV sharing input x (e.g. Q, K, V): R output rows per sub-group, each sub-group
+// staying within one matrix so there is zero branch divergence inside the K loop.
+template<int R>
+sycl::event launch_mmvf_t1_triple(sycl::queue& q, const float* x,
+                                  const uint16_t* w0, float* y0, int64_t n_out0,
+                                  const uint16_t* w1, float* y1, int64_t n_out1,
+                                  const uint16_t* w2, float* y2, int64_t n_out2, int n_in) {
+    constexpr int kSgPerWg = (R == 1) ? 8 : 4;
+    const int64_t sg0 = (n_out0 + R - 1) / R;
+    const int64_t sg1 = (n_out1 + R - 1) / R;
+    const int64_t sg2 = (n_out2 + R - 1) / R;
+    const int64_t total_sg = sg0 + sg1 + sg2;
+    const size_t n_wg = (size_t) ((total_sg + kSgPerWg - 1) / kSgPerWg);
+    const size_t wg_threads = (size_t) kSgPerWg * (size_t) WARP;
+    const int64_t n_vec = n_in >> 3;
+    return q.parallel_for(
+        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t sg_id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
+            if (sg_id >= total_sg) return;
+            const uint16_t* wm;
+            float* ym;
+            int64_t n_out;
+            int64_t row0;
+            if (sg_id < sg0) {
+                wm = w0; ym = y0; n_out = n_out0; row0 = sg_id * R;
+            } else if (sg_id < sg0 + sg1) {
+                wm = w1; ym = y1; n_out = n_out1; row0 = (sg_id - sg0) * R;
+            } else {
+                wm = w2; ym = y2; n_out = n_out2; row0 = (sg_id - sg0 - sg1) * R;
+            }
+            const int lane = (int) sg.get_local_linear_id();
+            const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+            const sycl::uint4* wr[R];
+            for (int r = 0; r < R; ++r) {
+                const int64_t rr = row0 + r < n_out ? row0 + r : row0;
+                wr[r] = reinterpret_cast<const sycl::uint4*>(wm + (size_t) rr * (size_t) n_in);
+            }
+            float acc0[R], acc1[R];
+            for (int r = 0; r < R; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+            int64_t v = lane;
+            for (; v + WARP < n_vec; v += (int64_t) WARP * 2) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                const sycl::float4 xb0 = xv[2 * (v + WARP)], xb1 = xv[2 * (v + WARP) + 1];
+                for (int r = 0; r < R; ++r) {
+                    const sycl::uint4 wa = wr[r][v];
+                    const sycl::uint4 wb = wr[r][v + WARP];
+                    acc0[r] = bf16_vec8_fma(wa, xa0, xa1, acc0[r]);
+                    acc1[r] = bf16_vec8_fma(wb, xb0, xb1, acc1[r]);
+                }
+            }
+            if (v < n_vec) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                for (int r = 0; r < R; ++r) acc0[r] = bf16_vec8_fma(wr[r][v], xa0, xa1, acc0[r]);
+            }
+            for (int r = 0; r < R; ++r) acc0[r] = warp_sum(sg, acc0[r] + acc1[r]);
+            if (lane == 0) {
+                for (int r = 0; r < R; ++r) {
+                    if (row0 + r < n_out) ym[row0 + r] = acc0[r];
+                }
+            }
+        });
+}
+
+// Single-token fused gate + up + SwiGLU BF16 GEMV: R output pairs (2*R weight rows) per sub-group, sharing x once
+// and computing silu(gate) * up in registers.
+template<int R>
+sycl::event launch_mmvf_t1_swiglu(sycl::queue& q, const float* x, const uint16_t* w_gate, const uint16_t* w_up,
+                                  float* y, int n_in, int64_t n_out) {
+    constexpr int kSgPerWg = (R == 1) ? 8 : 4;
+    const int64_t n_sg = (n_out + R - 1) / R;
+    const size_t n_wg = (size_t) ((n_sg + kSgPerWg - 1) / kSgPerWg);
+    const size_t wg_threads = (size_t) kSgPerWg * (size_t) WARP;
+    const int64_t n_vec = n_in >> 3;
+    return q.parallel_for(
+        sycl::nd_range<1>(n_wg * wg_threads, wg_threads),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t sg_id = (int64_t) it.get_group(0) * kSgPerWg + (int64_t) sg.get_group_linear_id();
+            const int64_t row0 = sg_id * R;
+            if (row0 >= n_out) return;
+            const int lane = (int) sg.get_local_linear_id();
+            const auto* xv = reinterpret_cast<const sycl::float4*>(x);
+            const sycl::uint4* wg[R];
+            const sycl::uint4* wu[R];
+            for (int r = 0; r < R; ++r) {
+                const int64_t rr = row0 + r < n_out ? row0 + r : row0;
+                wg[r] = reinterpret_cast<const sycl::uint4*>(w_gate + (size_t) rr * (size_t) n_in);
+                wu[r] = reinterpret_cast<const sycl::uint4*>(w_up + (size_t) rr * (size_t) n_in);
+            }
+            float ag0[R], ag1[R], au0[R], au1[R];
+            for (int r = 0; r < R; ++r) { ag0[r] = ag1[r] = au0[r] = au1[r] = 0.0f; }
+            int64_t v = lane;
+            for (; v + WARP < n_vec; v += (int64_t) WARP * 2) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                const sycl::float4 xb0 = xv[2 * (v + WARP)], xb1 = xv[2 * (v + WARP) + 1];
+                for (int r = 0; r < R; ++r) {
+                    const sycl::uint4 ga = wg[r][v], gb = wg[r][v + WARP];
+                    const sycl::uint4 ua = wu[r][v], ub = wu[r][v + WARP];
+                    ag0[r] = bf16_vec8_fma(ga, xa0, xa1, ag0[r]);
+                    ag1[r] = bf16_vec8_fma(gb, xb0, xb1, ag1[r]);
+                    au0[r] = bf16_vec8_fma(ua, xa0, xa1, au0[r]);
+                    au1[r] = bf16_vec8_fma(ub, xb0, xb1, au1[r]);
+                }
+            }
+            if (v < n_vec) {
+                const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                for (int r = 0; r < R; ++r) {
+                    ag0[r] = bf16_vec8_fma(wg[r][v], xa0, xa1, ag0[r]);
+                    au0[r] = bf16_vec8_fma(wu[r][v], xa0, xa1, au0[r]);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                ag0[r] = warp_sum(sg, ag0[r] + ag1[r]);
+                au0[r] = warp_sum(sg, au0[r] + au1[r]);
+            }
+            if (lane == 0) {
+                for (int r = 0; r < R; ++r) {
+                    if (row0 + r < n_out) {
+                        const float g = ag0[r];
+                        y[row0 + r] = (g / (1.0f + sycl::exp(-g))) * au0[r];
+                    }
+                }
+            }
+        });
+}
+
 // Which of the two forms (a row a work-group, 4 rows a work-group: the same bits) is faster depends on the device, the
 // shape and the row count (the 4-rows form was faster on the RTX 4070 for 2-3 rows and much slower from 5, and slower
 // on the B70): bf16_gemv_fp32_mmvf_multi_tune times both and records the row counts that take the 4-rows form, per
-// device and shape.  STRATA_MMVF_ROWS=0|1 fixes the form.
+// device and shape, as well as the fastest T=1 form (0: multi-warp legacy, 1/2/3: vectorized 1/2/4 rows per
+// sub-group).  XESTRATA_MMVF_ROWS=0|1 fixes the multi-row form; XESTRATA_MMVF_T1=0|1|2|3 fixes the T=1 form.
 struct RowsTable {
     std::mutex mutex;
     std::map<std::pair<int64_t, int64_t>, uint32_t> rows_mask;   // (n_in, n_out) -> bit T: 4 rows a work-group
+    std::map<std::pair<int64_t, int64_t>, int> t1_form;          // (n_in, n_out) -> 0:wg, 1:vec1, 2:vec2, 3:vec4
 };
 RowsTable& rows_table(sycl::queue& q) {
     static core::PerDevice<std::shared_ptr<RowsTable>> tables;
@@ -212,6 +406,15 @@ int rows_forced() {
     }();
     return forced;
 }
+int t1_forced() {
+    static const int forced = [] {
+        const char* v = strata::env_get("MMVF_T1");
+        if (v == nullptr) return -1;
+        const long x = std::strtol(v, nullptr, 10);
+        return (x >= 0 && x <= 3) ? (int) x : -1;
+    }();
+    return forced;
+}
 bool rows_form(sycl::queue& q, int64_t n_in, int64_t n_out, int n_tok) {
     const int forced = rows_forced();
     if (forced >= 0) return forced == 1;
@@ -219,6 +422,19 @@ bool rows_form(sycl::queue& q, int64_t n_in, int64_t n_out, int n_tok) {
     std::lock_guard<std::mutex> lock(table.mutex);
     const auto it = table.rows_mask.find({n_in, n_out});
     return it != table.rows_mask.end() && ((it->second >> n_tok) & 1u) != 0;
+}
+int t1_form_of(sycl::queue& q, int64_t n_in, int64_t n_out) {
+    const int forced = t1_forced();
+    if (forced >= 0) return forced;
+    auto& table = rows_table(q);
+    std::lock_guard<std::mutex> lock(table.mutex);
+    const auto it = table.t1_form.find({n_in, n_out});
+    if (it != table.t1_form.end()) return it->second;
+    return n_out >= 256 ? 2 : 0;   // default untuned: 2 rows/sub-group for large outputs, legacy WG for tiny outputs
+}
+bool t1_vec_ok(const float* x, const uint16_t* w, int64_t n_in) {
+    return (n_in & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+           (reinterpret_cast<uintptr_t>(w) & 15u) == 0;
 }
 
 template<int NT, bool EXACT = false>
@@ -304,57 +520,110 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     return true;
 }
 
-void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream) {
+void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream,
+                                    const uint16_t* w_dev, int max_t) {
     if (n_in <= 0 || (n_in & 1) != 0 || n_out < 64 || n_in > std::numeric_limits<int>::max()) return;
+    const int mt = std::clamp(max_t, 1, 8);
     auto& q = queue_for(stream);
     auto& table = rows_table(q);
+    bool need_t1 = false;
+    bool need_multi = false;
     {
         std::lock_guard<std::mutex> lock(table.mutex);
-        if (table.rows_mask.count({n_in, n_out})) return;
+        need_t1 = (n_in & 7) == 0 && table.t1_form.count({n_in, n_out}) == 0;
+        need_multi = mt >= 2 && table.rows_mask.count({n_in, n_out}) == 0;
     }
-    float* x = sycl::malloc_device<float>((size_t) 8 * n_in, q);
-    uint16_t* w = sycl::malloc_device<uint16_t>((size_t) n_out * n_in, q);
-    float* y = sycl::malloc_device<float>((size_t) 8 * n_out, q);
+    if (!need_t1 && !need_multi) return;
+    const size_t x_rows = (size_t) (need_multi ? mt : 1);
+    float* x = sycl::malloc_device<float>(x_rows * (size_t) n_in, q);
+    uint16_t* w_own = w_dev == nullptr ? sycl::malloc_device<uint16_t>((size_t) n_out * (size_t) n_in, q) : nullptr;
+    const uint16_t* w = w_dev != nullptr ? w_dev : w_own;
+    float* y = sycl::malloc_device<float>(x_rows * (size_t) n_out, q);
     if (!x || !w || !y) {
-        sycl::free(x, q); sycl::free(w, q); sycl::free(y, q);
+        sycl::free(x, q); sycl::free(w_own, q); sycl::free(y, q);
         throw core::DeviceError("bf16_gemv_fp32_mmvf_multi_tune: device allocation failed");
     }
-    q.fill(x, 0.5f, (size_t) 8 * n_in);
-    q.fill(w, (uint16_t) 0x3c00, (size_t) n_out * n_in).wait();
-    // timed as the engine runs them: 32 launches of each form in a graph, the two graphs replayed in turns (the first
-    // round a warm-up), each form's fastest round kept
+    q.fill(x, 0.5f, x_rows * (size_t) n_in);
+    if (w_own != nullptr) q.fill(w_own, (uint16_t) 0x3c00, (size_t) n_out * (size_t) n_in);
+    q.wait();
     namespace sx = sycl::ext::oneapi::experimental;
-    uint32_t mask = 0;
-    for (int T = 2; T <= 8; ++T) {
+    const int64_t elems = n_in * n_out;
+    const int reps = elems >= (32ll << 20) ? 4 : elems >= (8ll << 20) ? 12 : 32;
+    const int rounds = elems >= (32ll << 20) ? 4 : 6;
+    if (need_t1 && t1_vec_ok(x, w, n_in)) {
+        auto run_t1 = [&](int form) {
+            switch (form) {
+                case 1: launch_mmvf_t1_vec<1>(q, x, w, y, (int) n_in, n_out); break;
+                case 2: launch_mmvf_t1_vec<2>(q, x, w, y, (int) n_in, n_out); break;
+                case 3: launch_mmvf_t1_vec<4>(q, x, w, y, (int) n_in, n_out); break;
+                default: dispatch_mmvf<1>(q, x, n_in, w, y, n_out, n_in, n_out, 1); break;
+            }
+        };
         std::vector<sx::command_graph<sx::graph_state::executable>> exec;
-        for (int rows = 0; rows < 2; ++rows) {
+        exec.reserve(4);
+        for (int form = 0; form < 4; ++form) {
             sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(), q.get_device());
             graph.begin_recording(q);
-            for (int i = 0; i < 32; ++i) multi_dispatch(q, x, n_in, w, y, n_out, n_in, n_out, T, rows == 1);
+            for (int i = 0; i < reps; ++i) run_t1(form);
             graph.end_recording(q);
             exec.push_back(graph.finalize());
         }
-        double t_min[2] = {};
-        for (int round = 0; round < 6; ++round)
-            for (int rows = 0; rows < 2; ++rows) {
+        double t_min[4] = {};
+        for (int round = 0; round < rounds; ++round) {
+            for (int form = 0; form < 4; ++form) {
                 const auto t0 = std::chrono::steady_clock::now();
-                q.ext_oneapi_graph(exec[rows]);
+                q.ext_oneapi_graph(exec[(size_t) form]);
                 q.wait();
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                if (round > 0 && (t_min[rows] == 0.0 || us < t_min[rows])) t_min[rows] = us;
+                if (round > 0 && (t_min[form] == 0.0 || us < t_min[form])) t_min[form] = us;
             }
-        if (t_min[1] < t_min[0]) mask |= 1u << T;
+        }
+        int best = 0;
+        for (int form = 1; form < 4; ++form)
+            if (t_min[form] > 0.0 && (t_min[best] <= 0.0 || t_min[form] < t_min[best])) best = form;
+        static const char* const kNames[4] = {"wg", "vec1", "vec2", "vec4"};
+        std::fprintf(stderr,
+                     "xestrata: the %lld x %lld BF16 GEMV (T=1) takes %s (wg %.1f / vec1 %.1f / vec2 %.1f / vec4 %.1f us)\n",
+                     (long long) n_in, (long long) n_out, kNames[best],
+                     t_min[0] / reps, t_min[1] / reps, t_min[2] / reps, t_min[3] / reps);
+        std::lock_guard<std::mutex> lock(table.mutex);
+        table.t1_form[{n_in, n_out}] = best;
     }
-    sycl::free(x, q); sycl::free(w, q); sycl::free(y, q);
-    if (mask != 0) {
-        std::string counts;
-        for (int T = 2; T <= 8; ++T)
-            if ((mask >> T) & 1u) counts += (counts.empty() ? "" : ",") + std::to_string(T);
-        std::fprintf(stderr, "xestrata: the %lld x %lld BF16 GEMV takes 4 rows a work-group for %s rows\n",
-                     (long long) n_in, (long long) n_out, counts.c_str());
+    if (need_multi) {
+        // timed as the engine runs them: launches of each form in a graph, the two graphs replayed in turns (the first
+        // round a warm-up), each form's fastest round kept
+        uint32_t mask = 0;
+        for (int T = 2; T <= mt; ++T) {
+            std::vector<sx::command_graph<sx::graph_state::executable>> exec;
+            for (int rows = 0; rows < 2; ++rows) {
+                sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(), q.get_device());
+                graph.begin_recording(q);
+                for (int i = 0; i < reps; ++i) multi_dispatch(q, x, n_in, w, y, n_out, n_in, n_out, T, rows == 1);
+                graph.end_recording(q);
+                exec.push_back(graph.finalize());
+            }
+            double t_min[2] = {};
+            for (int round = 0; round < rounds; ++round)
+                for (int rows = 0; rows < 2; ++rows) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    q.ext_oneapi_graph(exec[(size_t) rows]);
+                    q.wait();
+                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                    if (round > 0 && (t_min[rows] == 0.0 || us < t_min[rows])) t_min[rows] = us;
+                }
+            if (t_min[1] < t_min[0]) mask |= 1u << T;
+        }
+        if (mask != 0) {
+            std::string counts;
+            for (int T = 2; T <= mt; ++T)
+                if ((mask >> T) & 1u) counts += (counts.empty() ? "" : ",") + std::to_string(T);
+            std::fprintf(stderr, "xestrata: the %lld x %lld BF16 GEMV takes 4 rows a work-group for %s rows\n",
+                         (long long) n_in, (long long) n_out, counts.c_str());
+        }
+        std::lock_guard<std::mutex> lock(table.mutex);
+        table.rows_mask[{n_in, n_out}] = mask;
     }
-    std::lock_guard<std::mutex> lock(table.mutex);
-    table.rows_mask[{n_in, n_out}] = mask;
+    sycl::free(x, q); sycl::free(w_own, q); sycl::free(y, q);
 }
 
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
@@ -368,8 +637,51 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     auto& q = queue_for(stream);
-    dispatch_mmvf<1>(q, x, n_in, w, y, n_out, n_in, n_out, 1);
+    if (t1_vec_ok(x, w, n_in)) {
+        switch (t1_form_of(q, n_in, n_out)) {
+            case 1: launch_mmvf_t1_vec<1>(q, x, w, y, (int) n_in, n_out); break;
+            case 2: launch_mmvf_t1_vec<2>(q, x, w, y, (int) n_in, n_out); break;
+            case 3: launch_mmvf_t1_vec<4>(q, x, w, y, (int) n_in, n_out); break;
+            default: dispatch_mmvf<1>(q, x, n_in, w, y, n_out, n_in, n_out, 1); break;
+        }
+    } else {
+        dispatch_mmvf<1>(q, x, n_in, w, y, n_out, n_in, n_out, 1);
+    }
     if (!stream) core::Runtime::get().finish(q);
+}
+
+bool bf16_gemv_fp32_triple(const float* x, const uint16_t* w0, float* y0, int64_t n_out0,
+                           const uint16_t* w1, float* y1, int64_t n_out1,
+                           const uint16_t* w2, float* y2, int64_t n_out2, int64_t n_in, void* stream) {
+    if (n_in <= 0 || (n_in & 7) != 0 || n_in > std::numeric_limits<int>::max() ||
+        n_out0 <= 0 || n_out1 <= 0 || n_out2 <= 0 ||
+        x == nullptr || w0 == nullptr || y0 == nullptr || w1 == nullptr || y1 == nullptr ||
+        w2 == nullptr || y2 == nullptr ||
+        !t1_vec_ok(x, w0, n_in) || !t1_vec_ok(x, w1, n_in) || !t1_vec_ok(x, w2, n_in))
+        return false;
+    auto& q = queue_for(stream);
+    const int form = t1_form_of(q, n_in, n_out0);
+    if (form == 0) return false;
+    if (form == 1) launch_mmvf_t1_triple<1>(q, x, w0, y0, n_out0, w1, y1, n_out1, w2, y2, n_out2, (int) n_in);
+    else if (form == 3) launch_mmvf_t1_triple<4>(q, x, w0, y0, n_out0, w1, y1, n_out1, w2, y2, n_out2, (int) n_in);
+    else launch_mmvf_t1_triple<2>(q, x, w0, y0, n_out0, w1, y1, n_out1, w2, y2, n_out2, (int) n_in);
+    if (!stream) core::Runtime::get().finish(q);
+    return true;
+}
+
+bool bf16_gemv_fp32_swiglu(const float* x, const uint16_t* w_gate, const uint16_t* w_up, float* y,
+                           int64_t n_in, int64_t n_out, void* stream) {
+    if (n_in <= 0 || (n_in & 7) != 0 || n_in > std::numeric_limits<int>::max() || n_out <= 0 ||
+        x == nullptr || w_gate == nullptr || w_up == nullptr || y == nullptr ||
+        !t1_vec_ok(x, w_gate, n_in) || !t1_vec_ok(x, w_up, n_in))
+        return false;
+    auto& q = queue_for(stream);
+    const int form = t1_form_of(q, n_in, n_out);
+    if (form == 0) return false;
+    if (form == 1) launch_mmvf_t1_swiglu<1>(q, x, w_gate, w_up, y, (int) n_in, n_out);
+    else launch_mmvf_t1_swiglu<2>(q, x, w_gate, w_up, y, (int) n_in, n_out);
+    if (!stream) core::Runtime::get().finish(q);
+    return true;
 }
 
 void f32_gemv_fp32_mmvf(const float* x, const float* w, float* y, int64_t n_in, int64_t n_out, void* stream) {
@@ -459,6 +771,7 @@ void f32_gemm_rows(const float* x, int64_t ldx, const float* w, float* y, int64_
 
 void f32_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const float* w, float* y, int64_t ldy, int64_t n_in,
                               int64_t n_out, int n_tok, void* stream) {
+    if (n_tok == 1 && ldy >= n_out) { f32_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok > kVerifyNarrowT && n_tok <= kWindowMaxT) {   // a wide window: its first 8 rows and the rest
         f32_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, kVerifyNarrowT, stream);
         f32_gemv_fp32_mmvf_multi(x + kVerifyNarrowT * ldx, ldx, w, y + kVerifyNarrowT * ldy, ldy, n_in, n_out,

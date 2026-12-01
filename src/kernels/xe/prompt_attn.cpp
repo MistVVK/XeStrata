@@ -442,15 +442,18 @@ int time_pick(sycl::queue& queue, const QsaShapes& s, int fmt, int64_t cells, vo
             run(i, tp, dqp);
             queue.wait_and_throw();
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            probe[i] = sec * (i == 4 ? (double) nq / (double) dqp : (double) T / (double) tp);
+            probe[i] = sec * (i == 4 ? (double) T / (double) dqp : (double) T / (double) tp);
             if (fastest < 0 || probe[i] < probe[fastest]) fastest = i;
         }
-        for (int i = 0; i < 5; ++i)
-            if (probe[i] > kRunBudget && i != fastest) {
+        for (int i = 0; i < 5; ++i) {
+            const double ratio = (i == 4) ? 2.5 : 8.0;
+            if (i != fastest && probe[i] > 0.0 &&
+                (probe[i] > kRunBudget || (fastest >= 0 && probe[i] > ratio * probe[fastest] && probe[i] > 0.05))) {
                 left_out[i] = true;
                 std::fprintf(stderr, "xestrata: prompt attention %s not timed: a run over %lld queries would take "
                                      "about %.1f s here\n", kPickNames[forms[i]], (long long) T, probe[i]);
             }
+        }
         const auto measured = core::timed_choice({
             {[&] { return !left_out[0] && run(0, T, nq); }},
             {[&] { return !left_out[1] && run(1, T, nq); }},

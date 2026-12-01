@@ -4129,8 +4129,33 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 }
 
 namespace {
+inline float bf16_warp_sum(const sycl::sub_group& sg, float v) {
+    for (int o = 16; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    return v;
+}
+
+inline float bf16_vec8_fma(const sycl::uint4& wv, const sycl::float4& x0, const sycl::float4& x1, float acc) {
+    const uint32_t u0 = wv.x(), u1 = wv.y(), u2 = wv.z(), u3 = wv.w();
+    acc = sycl::fma(sycl::bit_cast<float>(u0 << 16), x0.x(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u0 & 0xffff0000u), x0.y(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 << 16), x0.z(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u1 & 0xffff0000u), x0.w(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u2 << 16), x1.x(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u2 & 0xffff0000u), x1.y(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u3 << 16), x1.z(), acc);
+    acc = sycl::fma(sycl::bit_cast<float>(u3 & 0xffff0000u), x1.w(), acc);
+    return acc;
+}
+
+inline float bf16_act(const NativeExpertLayout& L, float g, float u, float lim) {
+    if (!L.has_gate || L.act == kActRelu2) return relu2(u);
+    if (L.act == kActSitu) return situ(g, u, L.situ_beta, L.situ_linear_beta);
+    swiglu_clamp(g, u, lim);
+    return (g / (1.0f + sycl::exp(-g))) * u;
+}
+
 // sum_i w[i] * x[i] over a BF16 row of `len` values for `n` (<= kEntriesPass) FP32 rows xs[j]: the lanes over the row's
-// value pairs, then a sub-group sum
+// value pairs, then a sub-group sum (fallback when length or alignment does not take 128-bit vector loads).
 inline void bf16_dot_multi(const sycl::sub_group& sg, const uint32_t* w, const float* const* xs, int n, int64_t len,
                            int lane, float* s) {
     for (int j = 0; j < kEntriesPass; ++j) s[j] = 0.0f;
@@ -4152,12 +4177,162 @@ void native_expert_grouped_bf16(const NativeExpertLayout& L, const unsigned long
     if (L.gu_type != 30 || L.d_type != 30) throw core::DeviceError("native_expert_grouped_bf16: not a BF16 expert");
     auto& q = queue_for(stream);
     const float lim = expert_swiglu_limit();
+    const size_t cg = (size_t) (grid_groups <= 0 ? cap_groups : std::min(grid_groups, cap_groups));
+    const int64_t N = L.n_embd, FF = L.n_ff;
+    const bool vec_ok = (N & 7) == 0 && (FF & 7) == 0 && (L.up_off & 15) == 0 && (L.down_off & 15) == 0 &&
+                        (L.gu_row & 15) == 0 && (L.d_row & 15) == 0 &&
+                        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+                        (reinterpret_cast<uintptr_t>(scratch) & 15u) == 0;
+    if (vec_ok) {
+        // Fast vectorized fused path:
+        //  1) Fused gate + up + activation directly into h = scratch (eliminates gate/up scratch traffic and SwiGLU
+        //     launch); 1 row-pair (gate+up) per sub-group, 8 sub-groups/WG, 128-bit uint4/float4 loads, 2x K-unroll on
+        //     the e1 - e0 == 1 decode fast path for maximum occupancy and DRAM latency hiding.
+        //  2) Vectorized down projection from h -> out; 1 row per sub-group, 8 sub-groups/WG, 2x K-unroll.
+        float* h = static_cast<float*>(scratch);
+        constexpr int kSgs = 8;
+        const int64_t n_vec_in = N >> 3;
+        const int64_t n_vec_ff = FF >> 3;
+        const size_t gu_wg = (static_cast<size_t>(FF) + kSgs - 1) / kSgs;
+        q.parallel_for(
+            sycl::nd_range<2>({cg, gu_wg * kSgs * kWarp}, {1, (size_t) kSgs * kWarp}),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int64_t r = (int64_t) it.get_group(1) * kSgs + (int64_t) sg.get_group_linear_id();
+                if (r >= FF) return;
+                const int lane = (int) sg.get_local_linear_id();
+                const int ng = *n_groups;
+                for (int g = (int) it.get_group(0); g < ng; g += (int) it.get_group_range(0)) {
+                    const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+                    const auto* wu = reinterpret_cast<const sycl::uint4*>(base + L.up_off + (size_t) r * L.gu_row);
+                    const auto* wg = L.has_gate ? reinterpret_cast<const sycl::uint4*>(base + (size_t) r * L.gu_row) : wu;
+                    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                    if (e1 - e0 == 1) {
+                        const auto* xv = reinterpret_cast<const sycl::float4*>(x + (size_t) ent_tok[e0] * (size_t) N);
+                        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+                        int64_t v = lane;
+                        for (; v + kWarp < n_vec_in; v += static_cast<int64_t>(kWarp) * 2) {
+                            const sycl::uint4 ua = wu[v];
+                            const sycl::uint4 ub = wu[v + kWarp];
+                            const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                            const sycl::float4 xb0 = xv[2 * (v + kWarp)], xb1 = xv[2 * (v + kWarp) + 1];
+                            au0 = bf16_vec8_fma(ua, xa0, xa1, au0);
+                            au1 = bf16_vec8_fma(ub, xb0, xb1, au1);
+                            if (L.has_gate) {
+                                const sycl::uint4 ga = wg[v];
+                                const sycl::uint4 gb = wg[v + kWarp];
+                                ag0 = bf16_vec8_fma(ga, xa0, xa1, ag0);
+                                ag1 = bf16_vec8_fma(gb, xb0, xb1, ag1);
+                            }
+                        }
+                        if (v < n_vec_in) {
+                            const sycl::float4 xa0 = xv[2 * v], xa1 = xv[2 * v + 1];
+                            au0 = bf16_vec8_fma(wu[v], xa0, xa1, au0);
+                            if (L.has_gate) ag0 = bf16_vec8_fma(wg[v], xa0, xa1, ag0);
+                        }
+                        const float au = bf16_warp_sum(sg, au0 + au1);
+                        const float ag = L.has_gate ? bf16_warp_sum(sg, ag0 + ag1) : 0.0f;
+                        if (lane == 0) h[(size_t) e0 * (size_t) FF + (size_t) r] = bf16_act(L, ag, au, lim);
+                    } else {
+                        for (int e = e0; e < e1; e += kEntriesPass) {
+                            const int n = sycl::min(kEntriesPass, e1 - e);
+                            const sycl::float4* xvs[kEntriesPass];
+                            for (int j = 0; j < kEntriesPass; ++j)
+                                xvs[j] = reinterpret_cast<const sycl::float4*>(x + (size_t) ent_tok[j < n ? e + j : e] * (size_t) N);
+                            float ag[kEntriesPass], au[kEntriesPass];
+                            for (int j = 0; j < kEntriesPass; ++j) ag[j] = au[j] = 0.0f;
+                            for (int64_t v = lane; v < n_vec_in; v += kWarp) {
+                                const sycl::uint4 uv = wu[v];
+                                const sycl::uint4 gv = L.has_gate ? wg[v] : uv;
+                                for (int j = 0; j < kEntriesPass; ++j) {
+                                    if (j < n) {
+                                        const sycl::float4 x0 = xvs[j][2 * v];
+                                        const sycl::float4 x1 = xvs[j][2 * v + 1];
+                                        au[j] = bf16_vec8_fma(uv, x0, x1, au[j]);
+                                        if (L.has_gate) ag[j] = bf16_vec8_fma(gv, x0, x1, ag[j]);
+                                    }
+                                }
+                            }
+                            for (int j = 0; j < kEntriesPass; ++j) {
+                                if (j < n) {
+                                    au[j] = bf16_warp_sum(sg, au[j]);
+                                    if (L.has_gate) ag[j] = bf16_warp_sum(sg, ag[j]);
+                                }
+                            }
+                            if (lane == 0) {
+                                for (int j = 0; j < n; ++j)
+                                    h[(size_t) (e + j) * (size_t) FF + (size_t) r] = bf16_act(L, ag[j], au[j], lim);
+                            }
+                        }
+                    }
+                }
+            });
+        const size_t d_wg = (static_cast<size_t>(N) + kSgs - 1) / kSgs;
+        const sycl::event ev = q.parallel_for(
+            sycl::nd_range<2>({cg, d_wg * kSgs * kWarp}, {1, (size_t) kSgs * kWarp}),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int64_t r = (int64_t) it.get_group(1) * kSgs + (int64_t) sg.get_group_linear_id();
+                if (r >= N) return;
+                const int lane = (int) sg.get_local_linear_id();
+                const int ng = *n_groups;
+                for (int g = (int) it.get_group(0); g < ng; g += (int) it.get_group_range(0)) {
+                    const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off;
+                    const auto* wd = reinterpret_cast<const sycl::uint4*>(base + (size_t) r * L.d_row);
+                    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                    if (e1 - e0 == 1) {
+                        const auto* hv = reinterpret_cast<const sycl::float4*>(h + (size_t) e0 * (size_t) FF);
+                        float a0 = 0.0f, a1 = 0.0f;
+                        int64_t v = lane;
+                        for (; v + kWarp < n_vec_ff; v += static_cast<int64_t>(kWarp) * 2) {
+                            const sycl::uint4 wa = wd[v];
+                            const sycl::uint4 wb = wd[v + kWarp];
+                            const sycl::float4 ha0 = hv[2 * v], ha1 = hv[2 * v + 1];
+                            const sycl::float4 hb0 = hv[2 * (v + kWarp)], hb1 = hv[2 * (v + kWarp) + 1];
+                            a0 = bf16_vec8_fma(wa, ha0, ha1, a0);
+                            a1 = bf16_vec8_fma(wb, hb0, hb1, a1);
+                        }
+                        if (v < n_vec_ff) {
+                            const sycl::float4 ha0 = hv[2 * v], ha1 = hv[2 * v + 1];
+                            a0 = bf16_vec8_fma(wd[v], ha0, ha1, a0);
+                        }
+                        const float sum = bf16_warp_sum(sg, a0 + a1);
+                        if (lane == 0) out[(size_t) ent_dst[e0] * (size_t) N + (size_t) r] = sum;
+                    } else {
+                        for (int en = e0; en < e1; en += kEntriesPass) {
+                            const int n = sycl::min(kEntriesPass, e1 - en);
+                            const sycl::float4* hvs[kEntriesPass];
+                            for (int j = 0; j < kEntriesPass; ++j)
+                                hvs[j] = reinterpret_cast<const sycl::float4*>(h + (size_t) (j < n ? en + j : en) * (size_t) FF);
+                            float a[kEntriesPass];
+                            for (int j = 0; j < kEntriesPass; ++j) a[j] = 0.0f;
+                            for (int64_t v = lane; v < n_vec_ff; v += kWarp) {
+                                const sycl::uint4 dv = wd[v];
+                                for (int j = 0; j < kEntriesPass; ++j) {
+                                    if (j < n) {
+                                        const sycl::float4 h0 = hvs[j][2 * v];
+                                        const sycl::float4 h1 = hvs[j][2 * v + 1];
+                                        a[j] = bf16_vec8_fma(dv, h0, h1, a[j]);
+                                    }
+                                }
+                            }
+                            for (int j = 0; j < kEntriesPass; ++j)
+                                if (j < n) a[j] = bf16_warp_sum(sg, a[j]);
+                            if (lane == 0) {
+                                for (int j = 0; j < n; ++j)
+                                    out[(size_t) ent_dst[en + j] * (size_t) N + (size_t) r] = a[j];
+                            }
+                        }
+                    }
+                }
+            });
+        sync_if_needed(stream, ev, "native_expert_grouped_bf16");
+        return;
+    }
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
     float* up = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + fa);
     float* h = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + 2 * fa);
-    const size_t cg = (size_t) (grid_groups <= 0 ? cap_groups : std::min(grid_groups, cap_groups));
-    const int64_t N = L.n_embd, FF = L.n_ff;
     constexpr int kRows = 8;   // rows (sub-groups) a work-group
     // gate/up: row r of the gate, then of the up, against each entry's token row (up only when !L.has_gate)
     const int64_t total_gu = L.has_gate ? 2 * FF : FF;
