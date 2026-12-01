@@ -232,8 +232,8 @@ public:
             }
         }
         // Fallback: transient ring buffer for CPU pool / on-demand reads without duplicating 4.5 GiB in RAM.
+        // Allocated lazily on first blob() call so full-VRAM resident runs spend 0 bytes / 0 ms here.
         ring_slots_ = 32;
-        ring_buf_.resize((size_t) ring_slots_ * blob_bytes_);
         return true;
     }
 
@@ -249,6 +249,10 @@ public:
         const size_t idx = (size_t) (layer * n_expert_ + expert);
         reads_.fetch_add(1, std::memory_order_relaxed);
         if (arena_base_ != nullptr) return arena_base_ + idx * blob_bytes_;
+        {
+            std::lock_guard<std::mutex> lk(ring_mu_);
+            if (ring_buf_.empty()) ring_buf_.resize((size_t) ring_slots_ * blob_bytes_);
+        }
         const size_t slot = ring_next_.fetch_add(1, std::memory_order_relaxed) % (size_t) ring_slots_;
         uint8_t* dst = ring_buf_.data() + slot * blob_bytes_;
         const Ref& r = refs_[idx];
@@ -291,6 +295,7 @@ private:
     uint8_t* arena_base_ = nullptr;
     bool is_pinned_ = false;
     int64_t ring_slots_ = 0;
+    std::mutex ring_mu_;
     std::vector<uint8_t> ring_buf_;
     std::atomic<size_t> ring_next_{0};
     std::atomic<int64_t> reads_{0};
@@ -2145,22 +2150,29 @@ bool PlainModel::load_qwen(std::string& err) {
         if (big == nullptr) big = yskn_devs_.front().get();
         k::yskn_mma_tune(*big, yskn_scratch_, cs_);
     }
-    // the BF16 projections' two GEMV forms timed for each shape a window takes, before any graph is recorded; the
-    // head is left to the default form (its timing would allocate a second copy of it)
+    // the BF16 projections' GEMV forms timed in place (using already-uploaded weights, no duplicate allocation) for
+    // each shape a window takes, including lm_head, before any graph is recorded
     try {
         auto tune = [&](const Block& b) {
             for (const W* w : {&b.qkv, &b.z, &b.alpha, &b.beta, &b.ssm_in, &b.ssm_out, &b.q, &b.k, &b.v, &b.o,
                                &b.sh_gate, &b.sh_up, &b.sh_down})
-                if (w->type == kBF16) k::bf16_gemv_fp32_mmvf_multi_tune(w->n_in, w->n_out, cs_);
+                if (w->type == kBF16 && w->data != nullptr)
+                    k::bf16_gemv_fp32_mmvf_multi_tune(w->n_in, w->n_out, cs_,
+                                                      static_cast<const uint16_t*>(w->data), opt_.max_t);
         };
         for (int64_t l = lb_; l < le_; ++l) tune(blocks_[(size_t) l]);
+        if (head_.type == kBF16 && head_.data != nullptr)
+            k::bf16_gemv_fp32_mmvf_multi_tune(head_.n_in, head_.n_out, cs_,
+                                              static_cast<const uint16_t*>(head_.data), opt_.max_t);
         // the GDN recurrence's forms (Qwen3.8's verify-window kernel), one a window size
         if (!nemotron_ && std::any_of(blocks_.begin() + lb_, blocks_.begin() + le_, [](const Block& b) { return b.recurrent; }))
             k::gdn_step_tune((int) (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner), (int) s.ssm_n_group,
                              (int) s.ssm_dt_rank, cs_);
         if (has_mtp_) {
             tune(mtp_);
-            if (mtp_eh_.type == kBF16) k::bf16_gemv_fp32_mmvf_multi_tune(mtp_eh_.n_in, mtp_eh_.n_out, cs_);
+            if (mtp_eh_.type == kBF16 && mtp_eh_.data != nullptr)
+                k::bf16_gemv_fp32_mmvf_multi_tune(mtp_eh_.n_in, mtp_eh_.n_out, cs_,
+                                                  static_cast<const uint16_t*>(mtp_eh_.data), opt_.max_t);
         }
     } catch (const std::exception& e) {
         err = std::string("plain model: timing the BF16 products and the GDN recurrence: ") + e.what();
@@ -3315,8 +3327,18 @@ bool PlainModel::open_experts(std::string& err) {
             }
         }
         if (st_dir_ != nullptr) {
+            // If all experts fit in VRAM on a single non-elastic GPU, skip allocating and copying a multi-GiB pinned
+            // host arena: fill_tier copies straight from mapped safetensors via small per-thread pinned buffers.
+            bool want_st_ram = in_ram_;
+            if (want_st_ram && !opt_.vram_elastic && first() && last()) {
+                size_t fb = 0, tb = 0;
+                if (strata::gpu::mem_info(&fb, &tb)) {
+                    const uint64_t avail = counted_free(fb, fb, opt_.vram_free_mib);
+                    if (avail >= lay.total + (1536ull << 20)) want_st_ram = false;
+                }
+            }
             auto st_src = std::make_unique<SafeTensorsExpertSource>();
-            if (!st_src->open(*st_dir_, s, in_ram_, err)) return false;
+            if (!st_src->open(*st_dir_, s, want_st_ram, err)) return false;
             in_ram_ = !st_src->transient(0, 0);
             src_own_ = std::move(st_src);
         } else if (in_ram_) {
@@ -5884,9 +5906,11 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (s.physical_layer(visit) == s.mhc_start) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
         route(b.hc_attn_fn, b.hc_attn_bias);
     }
-    // the norm writes the q8_1 rows the projections read as well (not needed when every matrix is .yskn)
+    // the norm writes the q8_1 rows the projections read as well (not needed when every matrix is .yskn or BF16/F32)
     yskn_x_cur = nullptr;
-    if (yskn_) k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
+    const bool attn_no_q8 = yskn_ || (!b.recurrent && !nemotron_ && !sparse_qsa_ && b.qkv_all.data == nullptr &&
+                                      !q8_in(b.q) && !q8_in(b.k) && !q8_in(b.v));
+    if (attn_no_q8) k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
     else k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
     if (nemotron_) {
         if (b.kind == BlockKind::Mamba2) {
@@ -5932,7 +5956,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 }
             }
             if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
-            win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, nullptr, cs);
+            win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, nullptr, cs, res_rec_);
             steer_block_out(b, T, moe_out_, cs);
             k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
         }
@@ -6111,6 +6135,11 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(b.qkv_all, hn_, qfull_, T, false);
             kr = qfull_ + NH * HD;
             vc = kr + NKV * HD;
+        } else if (T == 1 && b.q.type == kBF16 && b.k.type == kBF16 && b.v.type == kBF16 &&
+                   b.q.hdmd_block == 0 && b.k.hdmd_block == 0 && b.v.hdmd_block == 0 &&
+                   k::bf16_gemv_fp32_triple(hn_, static_cast<const uint16_t*>(b.q.data), qfull_, b.q.n_out,
+                                            static_cast<const uint16_t*>(b.k.data), kraw_, b.k.n_out,
+                                            static_cast<const uint16_t*>(b.v.data), vcur_, b.v.n_out, b.q.n_in, cs)) {
         } else {
             proj(b.q, hn_, qfull_, T, false);
             proj(b.k, hn_, kraw_, T, false);
@@ -6256,6 +6285,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const int ffn_t = tail_cut ? 1 : T;
     float* const ffn_x = tail_cut ? x_ + (size_t) (T - 1) * N : x_;
     steer_block_out(b, ffn_t, mix_, cs);
+    bool ffn_add_pending = false;
     if (mhc) {
         k::glm5_hc_post(mix_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
         route(b.hc_ffn_fn, b.hc_ffn_bias);
@@ -6263,8 +6293,20 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::native_qsa_rms_norm_weighted(mix_, b.attn_post, hn_, (int) N, ffn_t, eps, cs);
         k::add_inplace(ffn_x, hn_, (int64_t) ffn_t * N, cs);
     } else {
-        k::add_inplace(ffn_x, mix_, (int64_t) ffn_t * N, cs);
+        ffn_add_pending = true;
     }
+
+    auto post_norm = [&](bool with_q8) {
+        if (ffn_add_pending) {
+            k::native_qsa_add_rms_norm_weighted(ffn_x, mix_, b.post_norm, hn_, (int) N, ffn_t, eps, cs,
+                                                with_q8 ? xq_ : nullptr);
+            ffn_add_pending = false;
+        } else if (with_q8) {
+            k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : ffn_x, b.post_norm, hn_, xq_, (int) N, ffn_t, eps, cs);
+        } else {
+            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+        }
+    };
 
     if (dense_ || b.dense_ffn) {   // qwen35's FFN or a leading dense block: the shared expert's products, from the norm's q8_1 rows where the weights take them
         const bool hdmd_ffn = b.sh_gate.hdmd_block > 0 && b.sh_gate.hdmd_block == b.sh_up.hdmd_block &&
@@ -6273,7 +6315,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         const bool q8 = q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down) && b.sh_gate.hdmd_block == 0 &&
                         b.sh_up.hdmd_block == 0 && b.sh_down.hdmd_block == 0;
         if (hdmd_ffn) {
-            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+            post_norm(false);
             k::hadamard_rows(hn_, hdmd_buf_, ffn_t, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
             k::quantize_q8_1(hdmd_buf_, xq_, (int) N, ffn_t, k::Q81Rule::Decode, cs);
             if (b.sh_gate.type != b.sh_up.type ||
@@ -6288,7 +6330,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
         } else if (!q8) {
             yskn_x_cur = nullptr;
-            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+            post_norm(false);
             const bool yskn_ffn = b.sh_gate.yk != nullptr && b.sh_up.yk != nullptr && b.sh_down.yk != nullptr && !lr &&
                                   (ffn_t <= k::kYsknMaxRows || (ffn_t <= k::kYsknMmaRows && k::yskn_mma_take(ffn_t, cs))) &&
                                   b.sh_up.yk->perm_out == nullptr && b.sh_down.yk->perm_in == nullptr &&
@@ -6334,15 +6376,21 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 }
                 k::yskn_finish(wd, sd.part, alpha_d, ffn_t, moe_out_, N, cs);
             } else {
-                proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);   // (each quantizes hn_ again: a file may mix the types)
-                proj(b.sh_up, hn_, sh_up_, ffn_t, true);
-                if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
-                k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+                if (ffn_t == 1 && !lr && b.sh_gate.type == kBF16 && b.sh_up.type == kBF16 &&
+                    b.sh_gate.hdmd_block == 0 && b.sh_up.hdmd_block == 0 &&
+                    k::bf16_gemv_fp32_swiglu(hn_, static_cast<const uint16_t*>(b.sh_gate.data),
+                                             static_cast<const uint16_t*>(b.sh_up.data), sh_gate_, N, FS, cs)) {
+                } else {
+                    proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);   // (each quantizes hn_ again: a file may mix the types)
+                    proj(b.sh_up, hn_, sh_up_, ffn_t, true);
+                    if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
+                    k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+                }
                 proj(b.sh_down, sh_gate_, moe_out_, ffn_t, true);
                 if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
             }
         } else {
-            k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : ffn_x, b.post_norm, hn_, xq_, (int) N, ffn_t, eps, cs);
+            post_norm(true);
             float* up = sh_up_;
             if (b.gu_all.data != nullptr && ffn_t == 1) {   // plamo3's fused gate and up: one product for one row
                 k::native_mmvq(b.gu_all.type, b.gu_all.data, xq_, sh_gate_, (int) N, (int) (2 * FS), ffn_t, cs);
@@ -6383,15 +6431,20 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
 
     // the MoE: route, publish, the shared expert while the host serves, then the experts and the combine
     const bool sh_q8 = has_shared_ && q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down);
-    if (sh_q8) k::native_qsa_rms_norm_weighted_q8_1(ffn_x, b.post_norm, hn_, xq_, (int) N, ffn_t, eps, cs);
-    else k::native_qsa_rms_norm_weighted(ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+    post_norm(sh_q8);
     k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, ffn_t, cs);
     moe_ring(ml, ffn_t, ring, rlog_, cs);
     const bool gated_sh = has_shared_ && s.shared_expert_gated;
     if (has_shared_ && !sh_q8) {   // in FP32 between the products
-        proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);
-        proj(b.sh_up, hn_, sh_up_, ffn_t, true);
-        k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+        if (ffn_t == 1 && b.sh_gate.type == kBF16 && b.sh_up.type == kBF16 &&
+            b.sh_gate.hdmd_block == 0 && b.sh_up.hdmd_block == 0 &&
+            k::bf16_gemv_fp32_swiglu(hn_, static_cast<const uint16_t*>(b.sh_gate.data),
+                                     static_cast<const uint16_t*>(b.sh_up.data), sh_gate_, N, FS, cs)) {
+        } else {
+            proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);
+            proj(b.sh_up, hn_, sh_up_, ffn_t, true);
+            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+        }
         proj(b.sh_down, sh_gate_, shared_, ffn_t, true);
         if (gated_sh) k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     } else if (has_shared_) {
@@ -6405,9 +6458,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (gated_sh) k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     }
     if (!moe_experts(ml, ffn_t, ring, segs, cs, err)) return false;
-    win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, gated_sh ? sh_g_ : nullptr, cs);
-    steer_block_out(b, ffn_t, moe_out_, cs);
-    k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
+    const bool fuse_add = res_rec_ && !k::cvec().covers_block_out(s.physical_layer(visit));
+    if (fuse_add) {
+        win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, ffn_x, gated_sh ? sh_g_ : nullptr, cs, true, true);
+    } else {
+        win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, gated_sh ? sh_g_ : nullptr, cs, res_rec_);
+        steer_block_out(b, ffn_t, moe_out_, cs);
+        k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
+    }
     steer(b, ffn_t, ffn_x, cs);
     if (!tail_cut) tap_block(b, T, cs);
     return true;
@@ -6425,12 +6483,13 @@ void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, 
     if (res_rec_) {
         if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale);
         win_.resident_plan(res_d_ + ml * E, 0, T, ids_, ring, cs);
-        k::copy_i32_from_mapped(m_rroute_ + (size_t) (ring - 1) * (size_t) (opt_.max_t * K), ids_, (int64_t) T * K, cs);
+        if (!tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty())
+            k::copy_i32_from_mapped(m_rroute_ + (size_t) (ring - 1) * (size_t) (opt_.max_t * K), ids_, (int64_t) T * K, cs);
     } else if (rlog == nullptr || !rnorm || rscale != 1.0f || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
         if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale);
         win_.doorbell(0, T, hn_, ids_, w_, cs);
     }
-    win_.expert_input(0, T, hn_, cs);
+    win_.expert_input(0, T, hn_, cs, false, true);
 }
 
 // The ring's experts into win_.parts() (a segmented window's graph ends first, where the host answers the ring)
@@ -6450,6 +6509,7 @@ bool PlainModel::moe_experts(int64_t ml, int T, uint32_t ring, std::vector<strat
         }
         MoeExpertsMode mode;
         mode.resident = res_rec_;
+        mode.direct_combine = res_rec_;
         return win_.experts(ml, ring, 0, 1, 0, T, cs, err, mode);
     }
     if (win_.segmented() && !res_rec_) {
@@ -6463,6 +6523,7 @@ bool PlainModel::moe_experts(int64_t ml, int T, uint32_t ring, std::vector<strat
     }
     MoeExpertsMode mode;
     mode.resident = res_rec_;
+    mode.direct_combine = res_rec_;
     return win_.experts(ml, ring, 0, 1, 0, T, cs, err, mode);
 }
 
@@ -7413,14 +7474,17 @@ bool PlainModel::capture_res(int T, bool mtp, strata::gpu::Graph*& exec, std::st
 void PlainModel::res_count() {
     if (res_rings_.empty()) return;
     const int64_t E = spec_.n_expert, K = spec_.n_expert_used;
+    const bool track = !tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty();
     for (size_t r = 0; r < res_rings_.size(); ++r) {
         const int64_t layer = res_rings_[r];
-        const int32_t* ids = h_rroute_ + r * (size_t) (opt_.max_t * K);
-        for (int64_t i = 0; i < (int64_t) res_t_ * K; ++i)
-            if (ids[i] >= 0 && ids[i] < E) heat_[(size_t) (layer * E + ids[i])] += 1.0;
-        dump_routes(layer, ids, res_t_, K);
-        disp_.layers = layer;
-        expert_pool_count(disp_, ids, res_t_, K);
+        if (track) {
+            const int32_t* ids = h_rroute_ + r * (size_t) (opt_.max_t * K);
+            for (int64_t i = 0; i < (int64_t) res_t_ * K; ++i)
+                if (ids[i] >= 0 && ids[i] < E) heat_[(size_t) (layer * E + ids[i])] += 1.0;
+            dump_routes(layer, ids, res_t_, K);
+            disp_.layers = layer;
+            expert_pool_count(disp_, ids, res_t_, K);
+        }
         disp_.cache_hits += (int64_t) res_t_ * K;   // every routed entry a VRAM hit, as the pool's plan counts them
     }
     res_rings_.clear();

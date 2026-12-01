@@ -69,6 +69,8 @@ struct MoeExpertsMode {
     /// The window's graph for every routed expert in VRAM: the plan `resident_plan` built in this graph, no PCIe share,
     /// the CPU's rows zeros.
     bool resident = false;
+    /// Caller will pass `resident = true` to `combine()`, which reads `hit_out()` directly so `parts()` need not be zeroed.
+    bool direct_combine = false;
     /// A ringing window where `resident_plan` ran too: a group it planned skips the host's plan and shares.
     bool device_plan = false;
     /// Only the CPU's rows cross PCIe (false: every row, as the old single-token path).
@@ -133,8 +135,10 @@ public:
     bool route_publish(int tb, int n, const float* logits, int32_t* ids, float* w, const float* x,
                        strata::gpu::Stream cs);
     /// The experts' input rows: the q8_1 image (a native layout; `q8_ready`: the caller wrote nat_xq() already), the
-    /// S2 kernels' q8_0 rows, the FP32 rows for BF16 experts.
-    void expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready = false);
+    /// S2 kernels' q8_0 rows, or the FP32 rows for BF16 experts (`direct_bf16`: `x` stays live until experts(), so no
+    /// copy into nat_xf_ is needed).
+    void expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready = false,
+                      bool direct_bf16 = false);
     /// doorbell and expert_input.
     void publish(int tb, int n, const float* x, const int32_t* ids, const float* w, strata::gpu::Stream cs);
     /// Token group `grp`'s plan for ring `ring` built on the device from `res_layer` (the MoE layer's slot or -1 per
@@ -148,8 +152,10 @@ public:
     void add_hits(int grp, int tb, int n, strata::gpu::Stream cs);
     /// out = the weighted sum of the n rows' experts (the VRAM hits added in the same launch where
     /// native_moe_fuse_hits), plus `shared` (scaled by the sigmoid of `shared_gate` where given), one launch.
+    /// `resident`: every route was computed on the device into hit_out(), so combine reads hit_out() directly.
+    /// `add_out`: when `resident` is true, accumulate into `out` (`out += sum`) instead of overwriting.
     void combine(int grp, int tb, int n, const float* w, const float* shared, float* out, const float* shared_gate,
-                 strata::gpu::Stream cs);
+                 strata::gpu::Stream cs, bool resident = false, bool add_out = false);
 
     /// Device (max_t * k, n_embd): the experts' outputs, row t * k + j for token t's j-th routed expert.
     float* parts(int tb = 0) const { return parts_ + (size_t) tb * (size_t) (sh_.k * sh_.n_embd); }
@@ -260,6 +266,7 @@ private:
     uint8_t* staging_ = nullptr;
     uint8_t* nat_xq_ = nullptr;
     float* nat_xf_ = nullptr;      ///< the tokens' FP32 rows, for BF16 experts (bf16_)
+    const float* bf16_x_direct_ = nullptr;   ///< caller-owned FP32 rows when direct_bf16=true at tb==0
     bool bf16_ = false;            ///< a MoE layer's experts are BF16 (native_expert_grouped_bf16)
     uint8_t* hit_xq_ = nullptr;
     float* hit_xs_ = nullptr;

@@ -937,7 +937,7 @@ bool PlainModel::record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, 
         gproj(b.ffn_down, g_ffg_, shared_, T, false, cs);
     }
     if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
-    win_.combine(0, 0, T, w_, shared_, moe_out_, nullptr, cs);
+    win_.combine(0, 0, T, w_, shared_, moe_out_, nullptr, cs, res_rec_);
     return true;
 }
 

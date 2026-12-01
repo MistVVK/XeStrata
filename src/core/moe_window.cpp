@@ -530,16 +530,25 @@ bool MoeWindow::route_publish(int tb, int n, const float* logits, int32_t* ids, 
                                            m_seq_, cs);
 }
 
-void MoeWindow::expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready) {
+void MoeWindow::expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready, bool direct_bf16) {
     using namespace strata::kernels;
     const int64_t N = sh_.n_embd;
+    if (bf16_) {
+        // BF16 experts read FP32 rows directly in native_expert_grouped_bf16; never quantize to Q8_1/Q8_0.
+        if (direct_bf16 && tb == 0) {
+            bf16_x_direct_ = x;
+            return;
+        }
+        bf16_x_direct_ = nullptr;
+        copy_from_mapped(nat_xf_ + (size_t) tb * N, x, (int64_t) n * N, cs);
+        return;
+    }
     if (cpu::expert_layout().native) {
         if (!q8_ready) quantize_q8_1(x, nat_xq(tb), N, n, Q81Rule::Canon, cs);
     } else {
         quantize_q8_0_scaled(x, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N,
                              cs);
     }
-    if (bf16_) copy_from_mapped(nat_xf_ + (size_t) tb * N, x, (int64_t) n * N, cs);   // the BF16 experts' FP32 rows
 }
 
 void MoeWindow::publish(int tb, int n, const float* x, const int32_t* ids, const float* w, strata::gpu::Stream cs) {
@@ -742,7 +751,8 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             L.situ_beta = f.situ_beta;
             L.situ_linear_beta = f.situ_linear_beta;
             if (f.gu_type == 30) {
-                native_expert_grouped_bf16(L, gp, gs, gn, p_dst, p_tok, cap, cap, nat_xf_ + (size_t) tb * N,
+                const float* xf = (tb == 0 && bf16_x_direct_ != nullptr) ? bf16_x_direct_ : (nat_xf_ + (size_t) tb * N);
+                native_expert_grouped_bf16(L, gp, gs, gn, p_dst, p_tok, cap, cap, xf,
                                            hit_scratch_, hit_out, cs, grid_groups);
                 return;
             }
@@ -883,8 +893,8 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
         }
         grouped(p_ptr, p_start, p_counts, cap);
         stamp(20);
-        if (mode.resident) {   // no PCIe share and no CPU share: the CPU's rows are zeros
-            copy_or_zero_from_mapped(parts, ymiss, (long long) n * K * N, skip, ring, cs);
+        if (mode.resident) {   // no PCIe share and no CPU share: the CPU's rows are zeros (skipped when combine reads hit_out directly)
+            if (!mode.direct_combine) copy_or_zero_from_mapped(parts, ymiss, (long long) n * K * N, skip, ring, cs);
             return true;
         }
         if (fb) {
@@ -924,9 +934,13 @@ void MoeWindow::add_hits(int grp, int tb, int n, strata::gpu::Stream cs) {
 }
 
 void MoeWindow::combine(int grp, int tb, int n, const float* w, const float* shared, float* out,
-                        const float* shared_gate, strata::gpu::Stream cs) {
+                        const float* shared_gate, strata::gpu::Stream cs, bool resident, bool add_out) {
     using namespace strata::kernels;
     const int64_t N = sh_.n_embd, K = sh_.k, capx = (int64_t) sh_.max_t * K;
+    if (resident && !latent_) {
+        native_moe_combine_multi(hit_out(tb), w, shared, out, N, K, n, cs, shared_gate, nullptr, add_out);
+        return;
+    }
     const int32_t* pl = plan_dev(grp);
     const int32_t* p_dst = pl + 4 + capx + 1;
     if (native_moe_fuse_hits()) {   // the hit rows added inside the combine (the same bits, a launch fewer)
