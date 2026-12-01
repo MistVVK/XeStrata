@@ -12388,6 +12388,8 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // head=N (Candidate 8): system prompt / tool definitions boundary length protected outside normal LRU slots
+            int64_t req_head = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -12423,6 +12425,20 @@ int main(int argc, char** argv) {
             std::string emb_path;
             {   // GENI takes the same keys (#75: image requests were always greedy); its embedding file path is
                 // the first token without an = (strata/program/gen_keys.hpp, the two engines' one reader)
+                if (endp != nullptr) {
+                    const char* q = endp;
+                    for (;;) {
+                        while (*q == ' ') ++q;
+                        const char* s = q;
+                        while (*q != '\0' && *q != ' ') ++q;
+                        if (q == s) break;
+                        const std::string tok(s, (size_t) (q - s));
+                        const size_t eq = tok.find('=');
+                        if (eq == std::string::npos) break;
+                        if (tok.compare(0, eq, "head") == 0)
+                            req_head = std::max<int64_t>(0, std::strtoll(tok.c_str() + eq + 1, nullptr, 10));
+                    }
+                }
                 strata::program::GenKeyFields kf;
                 kf.temperature = &req_temperature; kf.top_p = &req_top_p; kf.top_k = &req_top_k; kf.min_p = &req_min_p;
                 kf.seed = &req_seed;
@@ -12828,7 +12844,8 @@ int main(int argc, char** argv) {
             // and a batch slot that holds a longer start of this prompt win as before.)
             bool borrow = !multi_gpu && !incoming && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
-            if (!incoming && !borrow && parked.tokens > std::max(resume, slot_tokens)) {
+            if (!incoming && !borrow && parked.tokens > std::max(resume, slot_tokens) &&
+                parked.index != strata::core::ConversationCache::kHeadIndex) {
                 incoming.emplace(conversations.take(parked.index));
                 in_tokens = parked.tokens;
                 in_live = parked.live;
@@ -12994,6 +13011,15 @@ int main(int argc, char** argv) {
                     if ((int64_t) c.ids.size() <= parked.tokens && starts_with(c.ids, c.imgs)) checks.push_back(c);
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
+                if (parked.index == strata::core::ConversationCache::kHeadIndex &&
+                    (int64_t) donor->live.ids.size() == parked.tokens &&
+                    std::none_of(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
+                        return (int64_t) c.ids.size() == parked.tokens;
+                    })) {
+                    checks.push_back(donor->live);
+                    live = donor->live.ids;
+                    live_imgs = donor->live.imgs;
+                }
                 cvec_cached = donor->cvec;
                 resume = parked.tokens;
                 from_live = false;
@@ -13777,11 +13803,48 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
-            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0) {
-                cuts.push_back(pin_at);
-                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            int64_t head_at = -1;
+            const bool want_head = req_head > 0 && req_head < n - 1 && req_ckpt && conversations.enabled() && !multi_gpu &&
+                req_imgs.empty();
+            if (want_head) {
+                std::vector<int32_t> want_head_ids((size_t) req_head);
+                for (int64_t i = 0; i < req_head; ++i) want_head_ids[(size_t) i] = (int32_t) ids[(size_t) i];
+                const strata::core::SavedConversation* cur_head = conversations.head();
+                const bool have_head = cur_head != nullptr && cur_head->cvec == cvec_cached &&
+                    strata::core::conversation_covers(cur_head->live, want_head_ids, {});
+                if (!have_head && req_head >= read_from) head_at = req_head;
             }
+            auto save_head_at = [&](int64_t L) {
+                if (L <= 0 || L >= n - 1 || !conversations.enabled() || multi_gpu) return;
+                std::vector<int32_t> hids((size_t) L);
+                for (int64_t i = 0; i < L; ++i) hids[(size_t) i] = (int32_t) ids[(size_t) i];
+                const std::vector<ImgKey> himgs;
+                const std::vector<ConvCheckpoint> hchecks;
+                const strata::core::ConversationView hview{hids, himgs, hchecks, cvec_cached};
+                size_t hest = 0;
+                std::string herr;
+                if (!strata::core::conversation_snapshot_bytes(hview, ss, g, mtp.kv_state(), hest, herr)) return;
+                const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                const auto hmem = strata::core::sample_host_memory();
+                if (!strata::core::conversation_memory_admit(
+                        hmem ? std::optional<uint64_t>(hmem->available) : std::nullopt, hest, floor))
+                    return;
+                strata::core::SavedConversation himg;
+                if (!strata::core::conversation_snapshot_save(himg, hview, ss, g, mtp.kv_state(), herr)) return;
+                const size_t hbytes = himg.bytes();
+                const bool stored = conversations.put_head(std::move(himg), 0, disk.enabled() ? &evicted : nullptr);
+                save_evicted();
+                if (stored)
+                    std::fprintf(stderr, "xestrata serve: conversation cache: protected head %lld tokens (%zu MiB); "
+                                         "parked=%zu bytes=%zu\n",
+                                 (long long) L, hbytes >> 20, conversations.size(), conversations.bytes());
+            };
+            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            if (pin_at >= 0) cuts.push_back(pin_at);
+            if (head_at > read_from) cuts.push_back(head_at);
+            if (pin_at >= 0 || head_at > read_from)
+                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            if (head_at == read_from && head_at > 0) save_head_at(head_at);
             int64_t at = read_from;
             int64_t bat_tokens = 0;   // this request's batched parts, for sr_cost: their tokens and ms (lend, refill)
             double bat_ms = 0;
@@ -13844,6 +13907,7 @@ int main(int argc, char** argv) {
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "xestrata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                if (to == head_at && head_at > 0) save_head_at(head_at);
                 if (trace && to == message_at)
                     std::fprintf(stderr, "xestrata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));

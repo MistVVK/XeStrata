@@ -25,6 +25,59 @@ from serve import envvars
 # ------------------------------------------------------------------ #17: mid-prompt edit checkpoint reuse
 DEFAULT_CHECKPOINT_CAP = 32
 DEFAULT_RECENT_CONVS = 16
+DEFAULT_HEAD_PROTECT_MIN_TOKENS = 16
+
+
+def head_boundary_tokens(
+    ids: list[int],
+    messages: list[dict[str, Any]] | None,
+    tools: Any = None,
+    *,
+    turn_id: int = 248045,
+    min_tokens: int = DEFAULT_HEAD_PROTECT_MIN_TOKENS,
+    resolve_messages: Callable[[int], int] | None = None,
+) -> int:
+    """Return the system-prompt / tool-definitions head boundary length in `ids` for Candidate 8 (`head=N`).
+
+    Returns 0 when there is no leading system/developer message or tool schema, when no non-system turn follows
+    the head, or when the boundary falls outside `[min_tokens, len(ids) - 2]`.
+    """
+    if not ids or not messages or len(ids) < 2:
+        return 0
+    sys_count = 0
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") in ("system", "developer"):
+            sys_count += 1
+        else:
+            break
+    has_tools = bool(tools)
+    if sys_count == 0 and not has_tools:
+        return 0
+    if sys_count >= len(messages):
+        return 0
+    n = 0
+    if turn_id >= 0 and ids[0] == turn_id and sys_count <= 1:
+        for i in range(1, len(ids) - 1):
+            if ids[i] == turn_id:
+                n = i
+                break
+    elif resolve_messages is not None and sys_count > 0:
+        try:
+            n = int(resolve_messages(sys_count))
+        except Exception:
+            n = 0
+    elif turn_id >= 0 and ids[0] == turn_id and sys_count > 1:
+        seen = 0
+        for i in range(1, len(ids) - 1):
+            if ids[i] == turn_id:
+                seen += 1
+                if seen == sys_count:
+                    n = i
+                    break
+    floor = max(1, int(min_tokens))
+    if n < floor or n >= len(ids) - 1:
+        return 0
+    return n
 
 
 class CheckpointMatch(NamedTuple):

@@ -1978,6 +1978,10 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # Candidate 8: system prompt / tool definitions head boundary -> engine protects head KV outside LRU slots
+        hn = sampling.get("xestrata_head_tokens")
+        if isinstance(hn, int) and not isinstance(hn, bool) and hn > 0:
+            keys += f" head={hn}"
         # "strata_grammar" (Service.attach_grammar): the reply follows this grammar (src/core/grammar.cpp)
         grammar = sampling.get("strata_grammar")
         if isinstance(grammar, dict):
@@ -6877,6 +6881,7 @@ class Service:
             raise EngineClosing("the server is stopping; retry against another instance")
         self.embeddings.path = None
         self.embeddings.keys = None
+        self.embeddings.head_tokens = 0
         messages, ids, encoded_ids, encoded = self.prompt_ids(messages, tools, kwargs, force, cancel, req=req)
         images = encoded
         ctx = self.engine.max_context
@@ -6960,6 +6965,21 @@ class Service:
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
         if req is not None and not images and hasattr(self, "conv_checkpoints"):
             turn_id = getattr(self.engine, "TURN_ID", StrataEngine.TURN_ID)
+            if "xestrata_head_tokens" not in req and not self.inkling:
+                head_n = conversation_cache.head_boundary_tokens(
+                    ids,
+                    messages,
+                    tools,
+                    turn_id=turn_id,
+                    resolve_messages=(
+                        (lambda k: int(
+                            self.resolve_prefix({"messages": k}, messages, tools, kwargs, ids, False).get("tokens", 0)
+                        ))
+                        if hasattr(self, "resolve_prefix") else None
+                    ),
+                )
+                if head_n > 0:
+                    self.embeddings.head_tokens = head_n
             m = self.conv_checkpoints.best_mid_edit_checkpoint(ids, turn_id=turn_id)
             if m.mid_edit and "strata_prefix" not in req and not self.inkling:
                 # #17: record the deepest reusable checkpoint before a mid-prompt edit for engine prefix pinning
@@ -7305,8 +7325,11 @@ class Service:
         admission_rejected = False
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        head_tokens, self.embeddings.head_tokens = getattr(self.embeddings, "head_tokens", 0), 0
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+        if isinstance(head_tokens, int) and head_tokens > 0 and "xestrata_head_tokens" not in (sampling or {}):
+            sampling = {**(sampling or {}), "xestrata_head_tokens": head_tokens}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
