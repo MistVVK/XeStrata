@@ -7349,10 +7349,26 @@ int main(int argc, char** argv) {
 
     // ---- the graphs
     strata::core::SessionGraphs gr;
+    bool graph_fallback = false;
     if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
-        if (!strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages)) {
-            std::fprintf(stderr, "xestrata generate: session_capture: %s\n", err.c_str());
-            return 1;
+        bool cap_ok = false;
+        try {
+            cap_ok = strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages);
+        } catch (const std::exception& e) {
+            err = std::string("session_capture: ") + e.what();
+        }
+        if (!cap_ok) {
+            strata::core::session_graphs_free(gr);
+            if (o.gpu_stages) {
+                std::fprintf(stderr, "xestrata generate: session_capture: %s\n", err.c_str());
+                return 1;
+            }
+            graph_fallback = true;
+            std::fprintf(stderr,
+                         "xestrata generate: warning: command-graph capture failed (%s); freed partial graphs and "
+                         "switched to eager execution (--no-capture fallback)\n",
+                         err.c_str());
+            err.clear();
         }
     }
 
@@ -7690,9 +7706,33 @@ int main(int argc, char** argv) {
     if (o.graph_only) {
         strata::core::doorbell_reset(db);
         // one warm pass so the first launch does not pay for page mapping
-        if (!strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err)) {
-            std::fprintf(stderr, "xestrata generate: session_replay warm: %s\n", err.c_str());
-            return 1;
+        if (!graph_fallback) {
+            bool warm_ok = false;
+            try {
+                warm_ok = strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err);
+            } catch (const std::exception& e) {
+                err = std::string("session_replay: ") + e.what();
+            }
+            if (!warm_ok) {
+                if (!o.no_capture && gr.captured) {
+                    strata::core::session_graphs_free(gr);
+                    graph_fallback = true;
+                    std::fprintf(stderr,
+                                 "xestrata generate: warning: initial graph submission failed (%s); freed graphs and "
+                                 "switched to eager execution (--no-capture fallback)\n",
+                                 err.c_str());
+                    err.clear();
+                } else {
+                    std::fprintf(stderr, "xestrata generate: session_replay warm: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+        }
+        if (graph_fallback) {
+            if (!strata::core::session_token(wt, g, 0, 0, ss, d_parts, main_cs, o.sync_every_layer, err)) {
+                std::fprintf(stderr, "xestrata generate: eager warm: %s\n", err.c_str());
+                return 1;
+            }
         }
         if (!strata::gpu::device_sync()) {
             std::fprintf(stderr, "xestrata generate: session_replay warm faulted\n");
@@ -7701,7 +7741,12 @@ int main(int argc, char** argv) {
         const int reps = 20;
         const Clock::time_point t0 = Clock::now();
         for (int r = 0; r < reps; ++r) {
-            if (!strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err)) {
+            if (graph_fallback) {
+                if (!strata::core::session_token(wt, g, 0, 0, ss, d_parts, main_cs, o.sync_every_layer, err)) {
+                    std::fprintf(stderr, "xestrata generate: eager replay: %s\n", err.c_str());
+                    return 1;
+                }
+            } else if (!strata::core::session_replay(g, 0, 0, ss, gr, main_cs, err)) {
                 std::fprintf(stderr, "xestrata generate: session_replay: %s\n", err.c_str());
                 return 1;
             }
@@ -7711,8 +7756,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / (double) reps;
-        std::printf("pre graphs only   %8.2f ms per token over %lld layers  ->  %.2f tok/s of GPU work\n", ms,
-                    (long long) g.n_layers, ms > 0 ? 1000.0 / ms : 0.0);
+        std::printf("%s   %8.2f ms per token over %lld layers  ->  %.2f tok/s of GPU work\n",
+                    graph_fallback ? "eager layers only" : "pre graphs only", ms, (long long) g.n_layers,
+                    ms > 0 ? 1000.0 / ms : 0.0);
         std::printf("                  %8.3f ms per layer\n", ms / (double) g.n_layers);
         return 0;
     }
@@ -7733,9 +7779,33 @@ int main(int argc, char** argv) {
         double ms_layers = 0, ms_head = 0;
         for (int r = -1; r < reps; ++r) {          // r == -1 is the warm pass, not counted
             const Clock::time_point t0 = Clock::now();
-            if (!strata::core::session_replay_full(g, 0, 0, ss, gr, main_cs, err)) {
-                std::fprintf(stderr, "xestrata generate: session_replay_full: %s\n", err.c_str());
-                return 1;
+            if (!graph_fallback) {
+                bool rep_ok = false;
+                try {
+                    rep_ok = strata::core::session_replay_full(g, 0, 0, ss, gr, main_cs, err);
+                } catch (const std::exception& e) {
+                    err = std::string("session_replay_full: ") + e.what();
+                }
+                if (!rep_ok) {
+                    if (r < 0 && !o.no_capture && gr.captured) {
+                        strata::core::session_graphs_free(gr);
+                        graph_fallback = true;
+                        std::fprintf(stderr,
+                                     "xestrata generate: warning: initial graph submission failed (%s); freed graphs "
+                                     "and switched to eager execution (--no-capture fallback)\n",
+                                     err.c_str());
+                        err.clear();
+                    } else {
+                        std::fprintf(stderr, "xestrata generate: session_replay_full: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+            }
+            if (graph_fallback) {
+                if (!strata::core::session_token(wt, g, 0, 0, ss, d_parts, main_cs, o.sync_every_layer, err)) {
+                    std::fprintf(stderr, "xestrata generate: eager gpu-only-full: %s\n", err.c_str());
+                    return 1;
+                }
             }
             // The sync is INSIDE the interval on purpose: it is the wait for the GPU, so t1 - t0 is GPU time.
             if (!strata::gpu::stream_sync(main_cs)) {
@@ -8157,14 +8227,26 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
-    if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
+    if (!o.no_capture && !graph_fallback && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack) {
-        if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
-                                                 tgraph, err, thits.on() ? &thits : nullptr)) {
-            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-            return 1;
+        bool tg_ok = false;
+        try {
+            tg_ok = strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss,
+                                                        loop_scratch.parts_bytes, tgraph, err,
+                                                        thits.on() ? &thits : nullptr);
+        } catch (const std::exception& e) {
+            err = std::string("session_capture_token: ") + e.what();
         }
-        std::fprintf(stderr, "xestrata generate: token graph captured (48 layers, one launch per token)\n");
+        if (!tg_ok) {
+            strata::core::token_graph_free(tgraph);
+            std::fprintf(stderr,
+                         "xestrata generate: warning: token graph capture failed (%s); falling back to per-layer "
+                         "execution\n",
+                         err.c_str());
+            err.clear();
+        } else {
+            std::fprintf(stderr, "xestrata generate: token graph captured (48 layers, one launch per token)\n");
+        }
     }
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
@@ -16476,24 +16558,168 @@ int main(int argc, char** argv) {
         drive.d.experts = 0;
         drive.d.failed = false;
         err.clear();
+        auto run_eager_step = [&](int64_t step_pos) -> bool {
+            if (pool_fn == nullptr && hit_fn == nullptr && layer_stage == nullptr) {
+                return strata::core::session_token(wt, g, step_pos, /*pos_base=*/0, ss, d_parts, main_cs,
+                                                   o.sync_every_layer, err);
+            }
+            if (ss.db == nullptr) {
+                err = "eager session_loop: no doorbell";
+                return false;
+            }
+            const size_t pbytes = loop_scratch.parts_bytes;
+            std::memset(loop_scratch.y_miss, 0, pbytes);
+            if (!strata::gpu::copy_async(d_parts, loop_scratch.y_miss, pbytes, main_cs)) {
+                err = std::string("eager session_loop: zero parts: ") + strata::gpu::last_error();
+                return false;
+            }
+            strata::core::doorbell_reset(db);
+            if (layer_stage != nullptr) {
+                const size_t rn = (size_t) g.hc * (size_t) g.n_embd;
+                if (!strata::gpu::copy_async(layer_stage, ss.R, rn * sizeof(float), main_cs)) {
+                    err = std::string("eager session_loop: dump input residual: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
+            const uint64_t gdn_stride =
+                (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+            int64_t qsa_index = 0;
+            int64_t gdn_index = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const bool qsa = strata::core::is_qsa_layer(g, l);
+                if (!qsa) {
+                    ss.gdn.state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_stride;
+                    ss.gdn.conv_state = ss.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    ++gdn_index;
+                }
+                const strata::core::QsaState& qst = qsa ? ss.qsa_states[qsa_index] : ss.qsa_states[ss.qsa_primary()];
+                err.clear();
+                bool ok = false;
+                try {
+                    ok = strata::core::block_layer_pre(wt, g, l, step_pos, /*pos_base=*/0, ss.gdn, qst, ss.qsa_bufs,
+                                                       ss.moe, ss.k, ss.block, main_cs, err, ss.db,
+                                                       ss.ple.ready() ? &ss.ple : nullptr);
+                } catch (const std::exception& e) {
+                    err = e.what();
+                }
+                if (!ok) {
+                    err.insert(0, "eager session_loop: pre layer " + std::to_string(l) + ": ");
+                    return false;
+                }
+                if (!strata::gpu::stream_sync(main_cs)) {
+                    err = "eager session_loop: sync pre layer " + std::to_string(l) + ": " +
+                          strata::gpu::last_error();
+                    return false;
+                }
+                if (hit_fn != nullptr) hit_fn(pool_user, main_cs, strata::core::HitPhase::Launch, ss.db->h_ids, ss.k);
+                if (pool_fn != nullptr)
+                    pool_fn(pool_user, ss.db->h_x_f, ss.db->h_ids, ss.db->h_weights, g.n_embd, ss.k,
+                            loop_scratch.y_miss);
+                if (!strata::gpu::copy_async(d_parts, loop_scratch.y_miss, pbytes, main_cs)) {
+                    err = "eager session_loop: copy parts layer " + std::to_string(l) + ": " +
+                          strata::gpu::last_error();
+                    return false;
+                }
+                if (hit_fn != nullptr) hit_fn(pool_user, main_cs, strata::core::HitPhase::Combine, nullptr, 0);
+                ok = false;
+                try {
+                    ok = strata::core::block_layer_post(wt, g, l, ss.k, ss.moe, ss.block, d_parts, main_cs, err);
+                } catch (const std::exception& e) {
+                    err = e.what();
+                }
+                if (!ok) {
+                    err.insert(0, "eager session_loop: post layer " + std::to_string(l) + ": ");
+                    return false;
+                }
+                if (layer_stage != nullptr) {
+                    const size_t rn = (size_t) g.hc * (size_t) g.n_embd;
+                    if (!strata::gpu::copy_async(layer_stage + (size_t) (l + 1) * rn, ss.R, rn * sizeof(float),
+                                                 main_cs)) {
+                        err = "eager session_loop: dump layer " + std::to_string(l) + ": " +
+                              strata::gpu::last_error();
+                        return false;
+                    }
+                }
+                if (o.sync_every_layer && !strata::gpu::stream_sync(main_cs)) {
+                    err = "eager session_loop: sync post layer " + std::to_string(l) + ": " +
+                          strata::gpu::last_error();
+                    return false;
+                }
+                if (qsa) ++qsa_index;
+            }
+            if (!strata::gpu::stream_sync(main_cs)) {
+                err = std::string("eager session_loop: final sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            return true;
+        };
         if (o.no_capture) {
             if (!strata::core::session_token(wt, g, pos, /*pos_base=*/0, ss, d_parts, main_cs,
                                              o.sync_every_layer, err)) {
                 std::fprintf(stderr, "xestrata generate: session_token: %s\n", err.c_str());
                 return 1;
             }
+        } else if (graph_fallback) {
+            if (!run_eager_step(pos)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
         } else {
             strata::core::doorbell_reset(db);
+            bool step_done = false;
             if (tgraph.captured) {
-                if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
-                                                     loop_scratch.y_miss, main_cs, err)) {
+                bool tg_ok = false;
+                try {
+                    tg_ok = strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
+                                                            loop_scratch.y_miss, main_cs, err);
+                } catch (const std::exception& e) {
+                    err = std::string("session_run_token: launch: ") + e.what();
+                }
+                if (tg_ok) {
+                    step_done = true;
+                } else if (tgraph.calls == 1 && err.rfind("session_run_token: launch:", 0) == 0) {
+                    strata::core::token_graph_free(tgraph);
+                    std::fprintf(stderr,
+                                 "xestrata generate: warning: initial token graph submission failed (%s); freed "
+                                 "token graph and retrying without it\n",
+                                 err.c_str());
+                    err.clear();
+                    strata::core::doorbell_reset(db);
+                } else {
                     std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                     return 1;
                 }
-            } else if (!strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user, /*overlap=*/true, main_cs,
-                                        err, layer_stage, &loop_scratch)) {
-                std::fprintf(stderr, "xestrata generate: session_loop: %s\n", err.c_str());
-                return 1;
+            }
+            if (!step_done && gr.captured) {
+                bool lp_ok = false;
+                try {
+                    lp_ok = strata::core::session_loop(g, pos, /*pos_base=*/0, ss, gr, pool_fn, hit_fn, pool_user,
+                                                       /*overlap=*/true, main_cs, err, layer_stage, &loop_scratch);
+                } catch (const std::exception& e) {
+                    err = std::string("session_loop: launch pre[0]: ") + e.what();
+                }
+                if (lp_ok) {
+                    step_done = true;
+                } else if (gr.calls_total == 1 && err.rfind("session_loop: launch pre[0]:", 0) == 0) {
+                    strata::core::session_graphs_free(gr);
+                    graph_fallback = true;
+                    std::fprintf(stderr,
+                                 "xestrata generate: warning: initial graph submission failed (%s); freed graphs "
+                                 "and switched to eager execution (--no-capture fallback)\n",
+                                 err.c_str());
+                    err.clear();
+                } else {
+                    std::fprintf(stderr, "xestrata generate: session_loop: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+            if (!step_done) {
+                graph_fallback = true;
+                if (!run_eager_step(pos)) {
+                    std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                    return 1;
+                }
             }
         }
         if (final_r != nullptr) {
