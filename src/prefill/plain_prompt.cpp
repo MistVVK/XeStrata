@@ -43,6 +43,7 @@
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_tcq.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -1733,7 +1734,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         k::native_qsa_rms_norm_rope(P.kraw + rt * NKV * HD, (int) HD, mb.k_norm, P.kcur + rt * NKV * HD,
                                                     (int) (std::min(per, mT - rt) * NKV), (int) HD, (int) s.rope_dims,
                                                     eps, rope_of(mb), P.pos_k + rt * NKV, cs);
-                    if (opt_.kv_tcq != 0) {
+                    if (opt_.kv_i4r != 0) {
+                        k::fwht_i4r(P.kcur, mT * NKV, (int) HD, false, cs);
+                        k::fwht_i4r(P.vcur, mT * NKV, (int) HD, false, cs);
+                    } else if (opt_.kv_tcq != 0) {
                         k::fwht256_signed(P.kcur, mT * NKV, false, cs);
                         k::fwht256_signed(P.vcur, mT * NKV, false, cs);
                     } else if (opt_.kv_q4 == 1) {
@@ -1748,7 +1752,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     const int64_t mp0 = p0 + t0 + 1;
                     if (kv_streamed((size_t) mb.attn) && kv_stream_slots_ > 0 &&
                         (mp0 + mT - 1) / qs.page_size - mp0 / qs.page_size >= kv_stream_slots_) {
-                        const int fmt = opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                        const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                                      : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                       : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                         const int64_t b1 = (mp0 + mT + qs.page_size - 1) / qs.page_size;
                         const int64_t b0 = std::max<int64_t>(0, b1 - kv_stream_slots_);
@@ -1852,16 +1857,24 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         proj_hn(b.q, P.qcur);
                         proj_hn(b.k, P.kcur);
                         proj_hn(b.v, P.vcur);
+                        if (opt_.kv_i4r != 0) {
+                            k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
+                            k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
+                            k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
+                        }
                         const bool streamed = kv_streamed((size_t) a);
                         k::QsaAttnPools pools = kv_pools((size_t) a);
                         if (streamed) {
-                            const int fmt = opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                            const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                                          : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                           : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                             k::QsaAttnPools stage;
                             stage.k_pool = P.kv_stage.k_pool; stage.v_pool = P.kv_stage.v_pool;
                             stage.k_q = P.kv_stage.k_q; stage.v_q = P.kv_stage.v_q;
                             stage.k_scale = P.kv_stage.k_scale; stage.v_scale = P.kv_stage.v_scale;
                             stage.k_q4 = P.kv_stage.k_q4; stage.v_q4 = P.kv_stage.v_q4;
+                            stage.k_i4r = P.kv_stage.k_i4r; stage.v_i4r = P.kv_stage.v_i4r;
+                            stage.i4r_bits = P.kv_stage.i4r_bits;
                             stage.page_table = page_table_;
                             k::kv_stage_from_host(stage, kv_host_[(size_t) a], fmt,
                                                   (pa + qs.page_size - 1) / qs.page_size, qs, cs);
@@ -1896,6 +1909,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             k::qsa_dense_attn_batch(P.qcur + t * NH * HD, pools, P.steps + t * k::kStepCount, cap, qs,
                                                     attn_scratch_, P.attn + t * NH * HD, nq, cs, window_of(b));
                         }
+                        if (opt_.kv_i4r != 0) k::fwht_i4r(P.attn, T * NH, (int) HD, true, cs);
                         if (!dense(b.o, P.attn, NH * HD, P.mix, T)) {
                             f16(P.attn, T, NH * HD);
                             proj(b.o, P.mix, T, 0, dense_half_sums_);
@@ -2037,9 +2051,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     };
                     norm_rope(P.qfull, qw / NH, b.q_norm, P.qcur, NH, P.pos_q);
                     norm_rope(P.kraw, HD, b.k_norm, P.kcur, NKV, P.pos_k);
-                    // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5: all three with
-                    // the signs (kv_tcq.hpp); the output back below
-                    if (opt_.kv_tcq != 0) {
+                    // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5 or i4r/i6r: all three
+                    // with signs (kv_tcq.hpp, kv_i4r.hpp); the output back below
+                    if (opt_.kv_i4r != 0) {
+                        k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
+                        k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
+                        k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
+                    } else if (opt_.kv_tcq != 0) {
                         k::fwht256_signed(P.kcur, T * NKV, false, cs);
                         k::fwht256_signed(P.vcur, T * NKV, false, cs);
                         k::fwht256_signed(P.qcur, T * NH, false, cs);
@@ -2056,13 +2074,16 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         // --kv-resident: stage this layer's cells [0, pa) from the host copy into the staging pool
                         // (the identity layout), then the chunk's cells go to the host copy, the staging pool and the
                         // VRAM ring; the prompt attention reads the staging pool (Qwen3.8-Flash-Next's prompt path)
-                        const int fmt = opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                        const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                                      : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                       : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                         k::QsaAttnPools stage;
                         stage.k_pool = P.kv_stage.k_pool; stage.v_pool = P.kv_stage.v_pool;
                         stage.k_q = P.kv_stage.k_q; stage.v_q = P.kv_stage.v_q;
                         stage.k_scale = P.kv_stage.k_scale; stage.v_scale = P.kv_stage.v_scale;
                         stage.k_q4 = P.kv_stage.k_q4; stage.v_q4 = P.kv_stage.v_q4;
+                        stage.k_i4r = P.kv_stage.k_i4r; stage.v_i4r = P.kv_stage.v_i4r;
+                        stage.i4r_bits = P.kv_stage.i4r_bits;
                         stage.page_table = page_table_;   // the identity: the staging pool is a fully resident layout
                         k::kv_stage_from_host(stage, kv_host_[(size_t) a], fmt, (pa + qs.page_size - 1) / qs.page_size,
                                               qs, cs);
@@ -2176,7 +2197,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                     attn_scratch_, P.attn + t * NH * HD, nq, cs, window_of(b));
                         }
                     }
-                    if (opt_.kv_tcq != 0) k::fwht256_signed(P.attn, T * NH, true, cs);
+                    if (opt_.kv_i4r != 0) k::fwht_i4r(P.attn, T * NH, (int) HD, true, cs);
+                    else if (opt_.kv_tcq != 0) k::fwht256_signed(P.attn, T * NH, true, cs);
                     else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(P.attn, T * NH, cs);
                     const float* ao = P.attn;
                     if (has_gate_) {
@@ -2827,7 +2849,10 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                                             (int) (std::min(per, mT - rt) * NKV), (int) HD,
                                                             (int) s.rope_dims, eps, rope_of(mb), P.pos_k + rt * NKV,
                                                             cs);
-                            if (opt_.kv_tcq != 0) {
+                            if (opt_.kv_i4r != 0) {
+                                k::fwht_i4r(P.kcur, mT * NKV, (int) HD, false, cs);
+                                k::fwht_i4r(P.vcur, mT * NKV, (int) HD, false, cs);
+                            } else if (opt_.kv_tcq != 0) {
                                 k::fwht256_signed(P.kcur, mT * NKV, false, cs);
                                 k::fwht256_signed(P.vcur, mT * NKV, false, cs);
                             } else if (opt_.kv_q4 == 1) {
@@ -2840,7 +2865,8 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             const int64_t mp0 = p0 + r0 + 1;
                             if (kv_streamed((size_t) mb.attn) && kv_stream_slots_ > 0 &&
                                 (mp0 + mT - 1) / qs.page_size - mp0 / qs.page_size >= kv_stream_slots_) {
-                                const int fmt = opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                                const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                                              : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                               : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                                 const int64_t b1 = (mp0 + mT + qs.page_size - 1) / qs.page_size;
                                 const int64_t b0 = std::max<int64_t>(0, b1 - kv_stream_slots_);
@@ -2947,7 +2973,11 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         };
                         norm_rope(P.qfull, qw / NH, b.q_norm, P.qcur, NH, P.pos_q);
                         norm_rope(P.kraw, HD, b.k_norm, P.kcur, NKV, P.pos_k);
-                        if (opt_.kv_tcq != 0) {
+                        if (opt_.kv_i4r != 0) {
+                            k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
+                            k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
+                            k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
+                        } else if (opt_.kv_tcq != 0) {
                             k::fwht256_signed(P.kcur, T * NKV, false, cs);
                             k::fwht256_signed(P.vcur, T * NKV, false, cs);
                             k::fwht256_signed(P.qcur, T * NH, false, cs);
@@ -2961,13 +2991,16 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         const bool streamed = kv_streamed((size_t) a);
                         k::QsaAttnPools pools = kv_pools((size_t) a);
                         if (streamed) {
-                            const int fmt = opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                            const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                                          : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                           : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
                             k::QsaAttnPools stage;
                             stage.k_pool = P.kv_stage.k_pool; stage.v_pool = P.kv_stage.v_pool;
                             stage.k_q = P.kv_stage.k_q; stage.v_q = P.kv_stage.v_q;
                             stage.k_scale = P.kv_stage.k_scale; stage.v_scale = P.kv_stage.v_scale;
                             stage.k_q4 = P.kv_stage.k_q4; stage.v_q4 = P.kv_stage.v_q4;
+                            stage.k_i4r = P.kv_stage.k_i4r; stage.v_i4r = P.kv_stage.v_i4r;
+                            stage.i4r_bits = P.kv_stage.i4r_bits;
                             stage.page_table = page_table_;
                             k::kv_stage_from_host(stage, kv_host_[(size_t) a], fmt,
                                                   (pa + qs.page_size - 1) / qs.page_size, qs, cs);
@@ -3069,7 +3102,8 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                                         qs, attn_scratch_, P.attn + t * NH * HD, nq, cs, window_of(b));
                             }
                         }
-                        if (opt_.kv_tcq != 0) k::fwht256_signed(P.attn, T * NH, true, cs);
+                        if (opt_.kv_i4r != 0) k::fwht_i4r(P.attn, T * NH, (int) HD, true, cs);
+                        else if (opt_.kv_tcq != 0) k::fwht256_signed(P.attn, T * NH, true, cs);
                         else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(P.attn, T * NH, cs);
                         const float* ao = P.attn;
                         if (has_gate_) {

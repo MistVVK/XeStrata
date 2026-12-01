@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/twindex.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
 #include "strata/core/gpu.hpp"
@@ -52,26 +53,28 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     const auto s = strata::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
-        (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
+        (st.kv_i4r != 0 && (!strata::kernels::kv_i4r_hd_ok(g.head_dim) || !strata::kernels::kv_i4r_bits_ok(st.kv_i4r))) ||
+        (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && !st.kv_i4r && g.head_dim % 64)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
-    const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                              : (size_t) g.head_dim * (int8_keys ? 1 : 2);
+    const size_t per = st.kv_i4r != 0 ? (size_t) strata::kernels::kv_i4r_bytes_per_head((int) g.head_dim, st.kv_i4r)
+                     : st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                     : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
-    // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
-    const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
+    // (Q4_0 / i4r / i6r are always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
+    const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_i4r ? 16 : 0;
     l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
-                           int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
+                           int8_keys && !st.kv_q4 && !st.kv_i4r ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
         !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
@@ -91,6 +94,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
+    if (st.kv_i4r != 0)
+        return {host ? st.host.k_i4r : st.k_i4r, host ? st.host.v_i4r : st.v_i4r, nullptr, nullptr, st.idx_pooled};
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
                 nullptr, st.idx_pooled};
@@ -119,8 +124,10 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         }
     }
     if (st.kv_mode == 2 && (!st.page_table ||
-        (st.kv_q4 ? !st.k_q4 || !st.v_q4 : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
-                                                    : !st.k_pool || !st.v_pool))) {
+        (st.kv_i4r != 0 ? !st.k_i4r || !st.v_i4r
+         : st.kv_q4 ? !st.k_q4 || !st.v_q4
+         : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
+                      : !st.k_pool || !st.v_pool))) {
         error = "conversation snapshot: invalid draft ring";
         return false;
     }

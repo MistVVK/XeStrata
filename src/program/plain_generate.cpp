@@ -282,8 +282,9 @@ bool wants_wide_window(const strata::core::PlainOptions& opt, bool serve) {
 
 // The K/V cache's format, as --kv names it
 const char* kv_name(const strata::core::PlainOptions& o) {
-    return o.kv_tcq == 4 ? "tcq4" : o.kv_tcq == 5 ? "tcq5" : o.kv_q4 == 1 ? "q4_0" : o.kv_q4 == 2 ? "k8v4"
-                                                                         : o.kv_int8 ? "int8" : "fp16";
+    return o.kv_i4r == 4 ? "i4r" : o.kv_i4r == 6 ? "i6r"
+         : o.kv_tcq == 4 ? "tcq4" : o.kv_tcq == 5 ? "tcq5" : o.kv_q4 == 1 ? "q4_0" : o.kv_q4 == 2 ? "k8v4"
+         : o.kv_int8 ? "int8" : "fp16";
 }
 
 // The conversation cache (--conversation-cache-mib, sized from the free RAM by default as Qwen3.8-Flash-Next's, #3493):
@@ -1101,7 +1102,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         folder.id = "engine=" STRATA_VERSION "\n" + model_id + "\nmodel=" +
                     strata::core::conversation_file_identity(opt.gguf) + "\nkv_int8=" +
                     std::to_string((int) model.options().kv_int8) + " kv_q4=" + std::to_string(model.options().kv_q4) +
-                    " kv_tcq=" + std::to_string(model.options().kv_tcq) + " kv_ram=" +
+                    " kv_tcq=" + std::to_string(model.options().kv_tcq) +
+                    " kv_i4r=" + std::to_string(model.options().kv_i4r) + " kv_ram=" +
                     std::to_string((int) opt.kv_ram) + " kv_page=" + std::to_string((long long) model.attn_shapes().page_size) +
                     " cvec=" + std::to_string((unsigned long long) cvecs.digest) +
                     " split=";
@@ -3238,10 +3240,11 @@ static void plain_usage(const std::string& arch) {
                  "  --pcie-frac F        that share of the missed experts over PCIe, not the measured split (0 .. 1)\n"
                  "  --kv fp16|int8       the attention layers' K/V cache: FP16 (the default) or int8 codes with a scale\n"
                  "                       per 64 values (half the VRAM; the answers differ slightly; not GLM-5.3-Flash)\n"
-                 "  --kv q4_0|k8v4|tcq4|tcq5  heads of 256: K and V rotated, Q4_0 (144 B a head's row), INT8 K with\n"
-                 "                       Q4_0 V, or trellis-coded at 4 or 5 bits a value (132 or 164 B: less error\n"
-                 "                       than Q4_0's).  Not given: a dense model whose blocks the GPU would not hold\n"
-                 "                       with FP16 takes the first of int8, tcq5 and tcq4 with which it holds them\n"
+                 "  --kv q4_0|k8v4|tcq4|tcq5|i4r|i6r  rotated low-bit K/V: Q4_0 (144 B/head at 256), INT8 K + Q4_0 V,\n"
+                 "                       trellis-coded 4/5-bit (132/164 B at 256), or midrise 4/6-bit with signed\n"
+                 "                       Hadamard rotation and 16-candidate MSE clipping (132/196 B at 256, 68/100 B at\n"
+                 "                       128).  Not given: a dense model whose blocks the GPU would not hold with FP16\n"
+                 "                       takes the first of int8, tcq5 and tcq4 with which it holds them\n"
                  "  --prefill-cpu-share S  the CPU pool's share of the prompt's experts the VRAM tier misses (0-1;\n"
                  "                       auto = from the times measured at load, the default; 0: all on the GPU)\n"
                  "  --prompt-chunk N     the prompt's most tokens a chunk through the batched products (default:\n"
@@ -3755,17 +3758,19 @@ int plain_main(int argc, char** argv) {
             opt.kv_ram = v == "on";
             opt.kv_ram_explicit = true;
         }
-        else if (a == "--kv") {   // as Qwen3.8-Flash-Next's (q4 is q4_0); the rotated ones for heads of 256
+        else if (a == "--kv") {   // as Qwen3.8-Flash-Next's (q4 is q4_0); i4r/i6r for heads of 128 or 256
             std::string v = next("--kv");
             if (v == "q4") v = "q4_0";
-            if (v != "fp16" && v != "int8" && v != "q4_0" && v != "k8v4" && v != "tcq4" && v != "tcq5") {
-                std::fprintf(stderr, "xestrata (%s): --kv takes fp16, int8, q4_0, k8v4, tcq4 or tcq5, not \"%s\"\n",
+            if (v != "fp16" && v != "int8" && v != "q4_0" && v != "k8v4" && v != "tcq4" && v != "tcq5" &&
+                v != "i4r" && v != "i6r") {
+                std::fprintf(stderr, "xestrata (%s): --kv takes fp16, int8, q4_0, k8v4, tcq4, tcq5, i4r or i6r, not \"%s\"\n",
                              arch.c_str(), v.c_str());
                 return 2;
             }
             opt.kv_int8 = v == "int8";
             opt.kv_q4 = v == "q4_0" ? 1 : v == "k8v4" ? 2 : 0;
             opt.kv_tcq = v == "tcq4" ? 4 : v == "tcq5" ? 5 : 0;
+            opt.kv_i4r = v == "i4r" ? 4 : v == "i6r" ? 6 : 0;
             opt.kv_auto = false;
         }
         else if (a == "--spill-scan") spill_scan = true;
@@ -3903,11 +3908,12 @@ int plain_main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata (%s): --vision is off: the CPU's forward reads text only\n", arch.c_str());
             opt.vision = false;
         }
-        if (opt.kv_int8 || opt.kv_q4 != 0 || opt.kv_tcq != 0) {
+        if (opt.kv_int8 || opt.kv_q4 != 0 || opt.kv_tcq != 0 || opt.kv_i4r != 0) {
             std::fprintf(stderr, "xestrata (%s): --kv is FP32 on the CPU\n", arch.c_str());
             opt.kv_int8 = false;
             opt.kv_q4 = 0;
             opt.kv_tcq = 0;
+            opt.kv_i4r = 0;
         }
         opt.kv_auto = false;
         opt.kv_grow = 0;

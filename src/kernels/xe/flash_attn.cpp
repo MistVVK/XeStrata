@@ -128,7 +128,7 @@ struct Kernel {
         const int ps_ = (int) a.page_size;
         auto cell_row = [&](int64_t c) { return ((int64_t) p.page_table[c / ps_] * a.n_kv + g) * ps_ + c % ps_; };
         const int t = (int) it.get_local_linear_id(), nt = (int) it.get_local_range(1);
-        if constexpr (F == kFmtF16 || F == kFmtI8) {
+        if constexpr (F == kFmtF16 || F == kFmtI8 || F == kFmtI4r) {
             for (int i = t; i < CH * D / 8; i += nt) {   // 8 values a work-item
                 const int j = i / (D / 8), dd = (i - j * (D / 8)) * 8;
                 const int64_t c = c0 + j;
@@ -138,6 +138,9 @@ struct Kernel {
                     if constexpr (F == kFmtF16) {
                         kk = *reinterpret_cast<const h8*>(p.k_pool + row * D + dd);
                         vv = *reinterpret_cast<const h8*>(p.v_pool + row * D + dd);
+                    } else if constexpr (F == kFmtI4r) {
+                        kk = i4r_row8<D>(p.k_i4r, p.i4r_bits, row, dd);
+                        vv = i4r_row8<D>(p.v_i4r, p.i4r_bits, row, dd);
                     } else {
                         kk = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                         vv = i8_row8<D>(p.v_q, p.v_scale, row, dd);
@@ -460,6 +463,9 @@ struct WmmaKernel {
             } else if constexpr (F == kFmtI8) {
                 k8 = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                 v8 = i8_row8<D>(p.v_q, p.v_scale, row, dd);
+            } else if constexpr (F == kFmtI4r) {
+                k8 = i4r_row8<D>(p.k_i4r, p.i4r_bits, row, dd);
+                v8 = i4r_row8<D>(p.v_i4r, p.i4r_bits, row, dd);
             } else if constexpr (F == kFmtTcq) {
                 if (p.tc_ring != nullptr && c >= tcq::ring_coded(p.tc_ring, D, p.tc_ring_kv)) {
                     const int kr = tcq::ring_row(0, (int) (c % kTcqRing), (int) g, p.tc_ring_kv),
@@ -898,6 +904,7 @@ bool run_fmt(sycl::queue& q, const FlashAttnArgs& a, int nsg) {
     case kFmtI8: return run<P, D, kFmtI8>(q, a, nsg);
     case kFmtQ4: return run<P, D, kFmtQ4>(q, a, nsg);
     case kFmtK8V4: return run<P, D, kFmtK8V4>(q, a, nsg);
+    case kFmtI4r: return run<P, D, kFmtI4r>(q, a, nsg);
     default: return false;
     }
 }
@@ -977,6 +984,12 @@ bool run_wmma(sycl::queue& q, const FlashAttnArgs& a, int nw) {
         case kFmtTcq:
             if constexpr (B) {
                 launch_wmma<D, true, kFmtTcq>(q, a, nw);
+                return true;
+            }
+            return false;
+        case kFmtI4r:
+            if constexpr (B) {
+                launch_wmma<D, true, kFmtI4r>(q, a, nw);
                 return true;
             }
             return false;
@@ -1157,7 +1170,7 @@ struct DecodeSplitKernel {
                 *reinterpret_cast<h8*>(K + (size_t) j * KLD + dd) = kk;
                 *reinterpret_cast<h8*>(V + (size_t) j * KLD + dd) = vv;
             }
-        } else if constexpr (F == kFmtI8) {
+        } else if constexpr (F == kFmtI8 || F == kFmtI4r) {
             const QsaAttnPools& p = a.pools;
             for (int i = t; i < CH * D / 8; i += nt) {
                 const int j = i / (D / 8), dd = (i - j * (D / 8)) * 8;
@@ -1165,8 +1178,13 @@ struct DecodeSplitKernel {
                 h8 kk(0), vv(0);
                 if (c < end) {
                     const int64_t row = ((int64_t) p.page_table[c / ps_] * a.n_kv + g) * ps_ + c % ps_;
-                    kk = i8_row8<D>(p.k_q, p.k_scale, row, dd);
-                    vv = i8_row8<D>(p.v_q, p.v_scale, row, dd);
+                    if constexpr (F == kFmtI4r) {
+                        kk = i4r_row8<D>(p.k_i4r, p.i4r_bits, row, dd);
+                        vv = i4r_row8<D>(p.v_i4r, p.i4r_bits, row, dd);
+                    } else {
+                        kk = i8_row8<D>(p.k_q, p.k_scale, row, dd);
+                        vv = i8_row8<D>(p.v_q, p.v_scale, row, dd);
+                    }
                 }
                 *reinterpret_cast<h8*>(K + (size_t) j * KLD + dd) = kk;
                 *reinterpret_cast<h8*>(V + (size_t) j * KLD + dd) = vv;
@@ -1505,6 +1523,9 @@ struct DecodeSplitWmmaKernel {
             } else if constexpr (F == kFmtI8) {
                 k8 = i8_row8<D>(p.k_q, p.k_scale, row, dd);
                 v8 = i8_row8<D>(p.v_q, p.v_scale, row, dd);
+            } else if constexpr (F == kFmtI4r) {
+                k8 = i4r_row8<D>(p.k_i4r, p.i4r_bits, row, dd);
+                v8 = i4r_row8<D>(p.v_i4r, p.i4r_bits, row, dd);
             } else if constexpr (F == kFmtTcq) {
                 if (p.tc_ring != nullptr && c >= tcq::ring_coded(p.tc_ring, D, p.tc_ring_kv)) {
                     const int kr = tcq::ring_row(0, (int) (c % kTcqRing), (int) g, p.tc_ring_kv),
@@ -1861,6 +1882,7 @@ bool run_decode_split_fmt(sycl::queue& q, const FlashAttnArgs& a) {
     case kFmtK8V4:
         if constexpr (D == 256) return launch_decode_split<P, D, kFmtK8V4>(q, a);
         return false;
+    case kFmtI4r: return launch_decode_split<P, D, kFmtI4r>(q, a);
     default: return false;
     }
 }
@@ -1879,6 +1901,9 @@ bool run_decode_split_wmma_fmt(sycl::queue& q, const FlashAttnArgs& a) {
         return false;
     case kFmtTcq:
         if (a.out_f32) return launch_decode_split_wmma<D, kFmtTcq>(q, a);
+        return false;
+    case kFmtI4r:
+        if (a.out_f32) return launch_decode_split_wmma<D, kFmtI4r>(q, a);
         return false;
     default: return false;
     }
@@ -3850,7 +3875,7 @@ bool batch_xmx_single(const float* q, const QsaAttnPools& pools, const int32_t* 
     auto& queue = core::Runtime::get().stream(stream);
     if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps ||
-        !pools.page_table || pools.k_tc != nullptr)
+        !pools.page_table || pools.k_tc != nullptr || pools.k_i4r != nullptr)
         return false;
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
     const int64_t nkv = s.n_head_kv, ps = s.page_size;
@@ -3885,7 +3910,7 @@ bool batch_gqa(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     const int64_t groups = (n_q + QG - 1) / QG, ucap = QG * cap;
     const size_t need = (size_t) groups * (size_t) ucap * 5 + (size_t) groups * 4;
     if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps ||
-        !pools.page_table || !scratch || scratch_bytes < need || pools.k_tc != nullptr)
+        !pools.page_table || !scratch || scratch_bytes < need || pools.k_tc != nullptr || pools.k_i4r != nullptr)
         return false;
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
     const bool q4_on = prompt_attn_q4_on();
@@ -3941,7 +3966,8 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
     // caller keeps the FP32 kernel
     auto& queue = core::Runtime::get().stream(stream);
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+        pools.k_tc != nullptr || pools.k_i4r != nullptr)
         return false;
     const bool q4_on = prompt_attn_q4_on();
     if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) {

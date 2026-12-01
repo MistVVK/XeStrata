@@ -193,7 +193,8 @@ Form time_forms(void* stream, const QsaShapes& s, int64_t cells) {
 
 bool pools_ok(const QsaAttnPools& pools) {
     const int kv_mode = kv_mode_of(pools);
-    return kv_mode == 4 ? pools.v_tc != nullptr && (pools.tc_bits == 4 || pools.tc_bits == 5)
+    return kv_mode == 5 ? pools.v_i4r != nullptr && kv_i4r_bits_ok(pools.i4r_bits)
+         : kv_mode == 4 ? pools.v_tc != nullptr && (pools.tc_bits == 4 || pools.tc_bits == 5)
          : kv_mode == 3 ? pools.k_scale != nullptr
          : kv_mode == 2 ? pools.v_q4 != nullptr
          : kv_mode == 1 ? (pools.v_q && pools.k_scale && pools.v_scale) : (pools.k_pool && pools.v_pool);

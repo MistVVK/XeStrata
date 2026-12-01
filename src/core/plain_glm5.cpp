@@ -224,8 +224,8 @@ bool PlainModel::load_glm5(std::string& err) {
     g_mla_scale_ = gc4;
     mtp_dense_ = gc4;
     // MLA latent and indexer caches are FP16 only
-    if (opt_.kv_int8 || opt_.kv_q4 != 0 || opt_.kv_tcq != 0) {
-        err = "plain model: --kv int8, q4_0, k8v4, tcq4 and tcq5 are not available for " + s.arch_name + " yet";
+    if (opt_.kv_int8 || opt_.kv_q4 != 0 || opt_.kv_tcq != 0 || opt_.kv_i4r != 0) {
+        err = "plain model: --kv int8, q4_0, k8v4, tcq4, tcq5, i4r and i6r are not available for " + s.arch_name + " yet";
         return false;
     }
     const bool has_kda = s.kda_head_dim > 0;

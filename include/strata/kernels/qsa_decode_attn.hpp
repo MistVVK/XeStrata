@@ -37,6 +37,9 @@ struct QsaAttnPools {
     int tc_bits = 0;                    ///< 4 or 5 with k_tc
     const uint8_t* tc_ring = nullptr;   ///< deferred coding's INT8 ring (kv_tcq_ring_bytes), or null
     int tc_ring_kv = 0;                 ///< its KV heads (the ring's rows a plane: kTcqRing x this)
+    const uint8_t* k_i4r = nullptr;     ///< rotated midrise 4/6-bit rows (kv_i4r.hpp), head_dim * bits / 8 + 4 B
+    const uint8_t* v_i4r = nullptr;
+    int i4r_bits = 0;                   ///< 4 (i4r) or 6 (i6r) with k_i4r
     const int32_t* page_table = nullptr;
     /// KV streaming (the plain engine's dense attention, --kv-resident): the authoritative host copy and the number
     /// of trailing cells the VRAM ring holds. With host.present(), a dense query reads a cell below n_kv - resident

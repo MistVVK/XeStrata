@@ -71,6 +71,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_tcq.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -1195,10 +1196,21 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     }
     // .strata v1.1 container (Inkling-2-Mini), or a .yskn v2 Inkling-2-Mini text model: dispatch directly to load_loop
     // without opening as GGUF.
-    if (strata::artifact::is_strata_file(opt_.gguf) || strata::artifact::is_yskn_text_file(opt_.gguf))
+    if (strata::artifact::is_strata_file(opt_.gguf) || strata::artifact::is_yskn_text_file(opt_.gguf)) {
+        if (opt_.kv_i4r != 0) {
+            err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
+            return false;
+        }
         return load_loop(err);
+    }
     // Secondary ERNIE 5.5 safetensors directory (`ernie5_5_moe`): dispatch directly to load_ernie.
-    if (ernie5_5::is_ernie5_5_dir(opt_.gguf)) return load_ernie(err);
+    if (ernie5_5::is_ernie5_5_dir(opt_.gguf)) {
+        if (opt_.kv_i4r != 0) {
+            err = "plain model: --kv i4r/i6r is not supported for ERNIE 5.5 models";
+            return false;
+        }
+        return load_ernie(err);
+    }
     // Non-MLA DeepSeek-V2 safetensors directory (e.g. Unlimited-SVG): load config.json + SafeTensorsDir directly.
     if (is_deepseek_v2_safetensors_dir(opt_.gguf)) {
         try {
@@ -1231,10 +1243,20 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         }
         if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
         if (spec_.arch == ModelArch::Ernie55) {
+            if (opt_.kv_i4r != 0) {
+                err = "plain model: --kv i4r/i6r is not supported for ERNIE 5.5 models";
+                return false;
+            }
             model_.reset();
             return load_ernie(err);
         }
-        if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
+        if (spec_.arch == ModelArch::Inkling2Loop) {
+            if (opt_.kv_i4r != 0) {
+                err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
+                return false;
+            }
+            return load_loop(err);
+        }
         if (!prepare_loop_adapter(err)) return false;
     }
     if (!moe_top_k_check(err)) return false;
@@ -1426,7 +1448,7 @@ bool PlainModel::moe_top_k_check(std::string& err) {
 // explicit --kv is untouched.
 template <typename Fits, typename KvRow>
 void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
-    if (!(opt_.kv_auto && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8)) return;
+    if (!(opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8)) return;
     const int64_t f16 = fits(kv_row(false, 0, 0), nullptr);
     if (f16 >= nl) return;   // FP16 holds every block: keep it
     const ModelSpec& s = spec_;
@@ -1525,10 +1547,11 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     }
     const int64_t nkv = std::max<int64_t>(1, s.n_head_kv.empty() ? 1 : *std::max_element(s.n_head_kv.begin(), s.n_head_kv.end()));
     const int64_t chunk = std::max<int64_t>(opt_.prompt_chunk, opt_.max_t);
-    // a cell's K and V of one KV head in the --kv format (int8, q4: kv_q4 1 or 2, tcq: its bits)
-    const auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
+    // a cell's K and V of one KV head in the --kv format (int8, q4: kv_q4 1 or 2, tcq: its bits, i4r: its bits)
+    const auto kv_row = [&](bool i8, int q4, int tcq, int i4r = 0) -> uint64_t {
         const int hd = (int) s.key_length;
         const uint64_t i8_row = (uint64_t) hd + (uint64_t) hd / k::KV_Q8_GROUP * 2;
+        if (i4r != 0) return 2 * k::kv_i4r_bytes_per_head(hd, i4r);
         if (tcq != 0) return 2 * k::kv_tcq_bytes_per_head(hd, tcq);
         if (q4 == 1) return 2 * k::kv_q4_bytes_per_head(hd);
         if (q4 == 2) return i8_row + k::kv_q4_bytes_per_head(hd);
@@ -1603,14 +1626,14 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     };
     auto_kv_format(fits, kv_row, nl);
     uint64_t total = 0;
-    int64_t fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq), &total);
+    int64_t fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r), &total);
     // Tight VRAM profile (#18): omit optional built-in MTP head when keeping it would spill trunk blocks onto CPU.
     if (fit < nl && vp.omit_aux_head_on_spill && mtp && !ext_mtp) {
         const uint64_t saved_w = mtp_weights, saved_kv = mtp_kv_cells;
         mtp_weights = 0;
         mtp_kv_cells = 0;
         uint64_t total_no_mtp = 0;
-        const int64_t fit_no_mtp = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq), &total_no_mtp);
+        const int64_t fit_no_mtp = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r), &total_no_mtp);
         if (fit_no_mtp > fit) {
             const int64_t fit_before = fit;
             tight_omit_mtp_ = true;
@@ -1644,7 +1667,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
             std::fprintf(stderr, "xestrata plain: the K/V cache in %s for KV streaming\n", opt_.kv_int8 ? "int8" : "fp16");
         }
         total = 0;
-        fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq), &total);
+        fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r), &total);
         kv_stream_auto_ = true;
         if (first())
             std::fprintf(stderr, "xestrata plain: the resident K/V does not fit beside the weights: KV streaming "
@@ -2182,6 +2205,11 @@ bool PlainModel::load_qwen(std::string& err) {
               "are " + std::to_string((long long) s.key_length) + " wide";
         return false;
     }
+    if (opt_.kv_i4r != 0 && (!k::kv_i4r_hd_ok(s.key_length) || (s.key_length != 128 && s.key_length != 256))) {
+        err = "plain model: --kv i4r and i6r require power-of-two head_dim 128 or 256 (kv_i4r.hpp); this model's "
+              "are " + std::to_string((long long) s.key_length) + " wide";
+        return false;
+    }
     if (!tune_uploaded(err) || !yskn_scratch(err)) return false;
     if (yskn_ != nullptr && !yskn_devs_.empty()) {
         // the decode's matrix form: time its row boundary on the largest body matrix (once a GPU, before any graph)
@@ -2351,7 +2379,8 @@ bool PlainModel::load_qwen(std::string& err) {
                 const uint64_t hd = static_cast<uint64_t>(qs.head_dim);
                 const uint64_t i8_row = hd + hd / k::KV_Q8_GROUP * 2;
                 const uint64_t kv_row =
-                    opt_.kv_tcq != 0 ? 2 * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
+                    opt_.kv_i4r != 0 ? 2 * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+                    : opt_.kv_tcq != 0 ? 2 * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
                     : opt_.kv_q4 == 1 ? 2 * static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd))
                     : opt_.kv_q4 == 2 ? (i8_row + static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd)))
                     : opt_.kv_int8 ? 2 * i8_row : 4 * hd;
@@ -2590,8 +2619,8 @@ bool PlainModel::load_qwen(std::string& err) {
     // allocated before the experts' tier (open_experts takes what VRAM is left), so the
     // pick sizes the cache against the free VRAM less a reserve and the tier's estimate: the experts it would hold,
     // capped at half the free VRAM so a large expert set (read from RAM) does not push the cache below FP16.
-    if (!dense_ && root_ == this && !opt_.encoder && opt_.kv_auto && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 &&
-        !opt_.kv_int8) {
+    if (!dense_ && root_ == this && !opt_.encoder && opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 &&
+        opt_.kv_q4 == 0 && !opt_.kv_int8) {
         size_t f = 0, t = 0;
         std::vector<int64_t> moe_blocks;
         for (int64_t l = 0; l < s.n_layer; ++l)
@@ -2636,7 +2665,7 @@ bool PlainModel::load_qwen(std::string& err) {
     }
     // the decode attention's form for this GPU (an fp16 cache), timed before any graph is recorded and before the cache
     // takes its VRAM (an encoder does not decode)
-    if (!opt_.kv_int8 && opt_.kv_q4 == 0 && opt_.kv_tcq == 0 && !opt_.encoder) {
+    if (!opt_.kv_int8 && opt_.kv_q4 == 0 && opt_.kv_tcq == 0 && opt_.kv_i4r == 0 && !opt_.encoder) {
         try {
             k::qsa_dense_attn_tune(qs, opt_.max_cells, cs_);
         } catch (const std::exception& e) {
@@ -2647,7 +2676,7 @@ bool PlainModel::load_qwen(std::string& err) {
     // and the prompt attention's kernel (prompt_attn: the matrix engines', the FP16 one or the decode one), as long
     // as the VRAM is free; GLM-5.3-Flash's prompt takes its own (plain_prompt_glm5.cpp)
     if (opt_.prompt_chunk > 0 && !glm_)
-        k::prompt_attn_tune(qs, opt_.kv_tcq != 0 ? 4 : opt_.kv_q4 == 1 ? 2 : opt_.kv_q4 == 2 ? 3 : opt_.kv_int8 ? 1 : 0,
+        k::prompt_attn_tune(qs, opt_.kv_i4r != 0 ? 5 : opt_.kv_tcq != 0 ? 4 : opt_.kv_q4 == 1 ? 2 : opt_.kv_q4 == 2 ? 3 : opt_.kv_int8 ? 1 : 0,
                             opt_.max_cells, cs_, !timings_left_out(kv_stream_slots_ > 0));
     {
         const size_t cells = (size_t) (n_pages_ * qs.n_head_kv * qs.page_size);
@@ -2662,6 +2691,8 @@ bool PlainModel::load_qwen(std::string& err) {
         k_tc_.assign((size_t) n_attn, nullptr);
         v_tc_.assign((size_t) n_attn, nullptr);
         tc_ring_.assign((size_t) n_attn, nullptr);
+        k_i4r_.assign((size_t) n_attn, nullptr);
+        v_i4r_.assign((size_t) n_attn, nullptr);
         tcq_defer_ = strata::env_auto("KV_TCQ_DEFER") != 0;
         // --kv-grow: Qwen3.8-Flash-Next's rule for the default (the B70 reports 64 KiB pages, and that engine's cache
         // in 2 MiB segments ran its prompts 45% slower there; the RTX 4070 reports 2 MiB and was faster)
@@ -2689,7 +2720,8 @@ bool PlainModel::load_qwen(std::string& err) {
             const uint64_t cells = (uint64_t) std::max<int64_t>(want, 0) * (uint64_t) qs.n_head_kv;
             const uint64_t codes = cells * kv_head_dim, scales = cells * (kv_head_dim / k::KV_Q8_GROUP) * 2,
                            q4 = cells * (uint64_t) k::kv_q4_bytes_per_head((int) kv_head_dim);
-            return opt_.kv_tcq != 0 ? 2 * cells * k::kv_tcq_bytes_per_head((int) kv_head_dim, opt_.kv_tcq)
+            return opt_.kv_i4r != 0 ? 2 * cells * k::kv_i4r_bytes_per_head((int) kv_head_dim, opt_.kv_i4r)
+                   : opt_.kv_tcq != 0 ? 2 * cells * k::kv_tcq_bytes_per_head((int) kv_head_dim, opt_.kv_tcq)
                    : opt_.kv_q4 == 1 ? 2 * q4
                    : opt_.kv_q4 == 2 ? codes + scales + q4
                    : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
@@ -2723,7 +2755,8 @@ bool PlainModel::load_qwen(std::string& err) {
             // wrote itself: every layer shares the first's cells (Qwen3-VL-8B's 36 layers of 4096 cells: 16 MiB, not
             // 590)
             if (opt_.encoder && i > 0 &&
-                (k_pool_[0] != nullptr || k_q_[0] != nullptr || k_q4_[0] != nullptr || k_tc_[0] != nullptr)) {
+                (k_pool_[0] != nullptr || k_q_[0] != nullptr || k_q4_[0] != nullptr || k_tc_[0] != nullptr ||
+                 k_i4r_[0] != nullptr)) {
                 k_pool_[a] = k_pool_[0];
                 v_pool_[a] = v_pool_[0];
                 k_scale_[a] = k_scale_[0];
@@ -2735,6 +2768,8 @@ bool PlainModel::load_qwen(std::string& err) {
                 k_tc_[a] = k_tc_[0];
                 v_tc_[a] = v_tc_[0];
                 tc_ring_[a] = tc_ring_[0];
+                k_i4r_[a] = k_i4r_[0];
+                v_i4r_[a] = v_i4r_[0];
                 continue;
             }
             const size_t vram_cells = kv_streamed(a) ? (size_t) (kv_stream_slots_ * qs.n_head_kv * qs.page_size)
@@ -2751,6 +2786,8 @@ bool PlainModel::load_qwen(std::string& err) {
             k_tc_[a] = p.k_tc;
             v_tc_[a] = p.v_tc;
             tc_ring_[a] = p.tc_ring;
+            k_i4r_[a] = p.k_i4r;
+            v_i4r_[a] = p.v_i4r;
             if (ok && kv_streamed(a) && !alloc_kv_host(a, err)) return false;
             if (!ok) {
                 err = "plain model: no VRAM for the K/V cache (" + std::to_string(opt_.max_cells) + " cells)";
@@ -3145,7 +3182,11 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         const uint64_t pairs = (uint64_t) n_pages_ * NKV * (uint64_t) qs.page_size;
         const uint64_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
                        q4 = pairs * (uint64_t) k::kv_q4_bytes_per_head((int) HD);
-        if (opt_.kv_q4 == 1) { take(b.kv_stage.k_q4, q4); take(b.kv_stage.v_q4, q4); }
+        if (opt_.kv_i4r != 0) {
+            const uint64_t i4 = pairs * (uint64_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
+            take(b.kv_stage.k_i4r, i4); take(b.kv_stage.v_i4r, i4);
+            b.kv_stage.i4r_bits = opt_.kv_i4r;
+        } else if (opt_.kv_q4 == 1) { take(b.kv_stage.k_q4, q4); take(b.kv_stage.v_q4, q4); }
         else if (opt_.kv_q4 == 2) {
             take(b.kv_stage.k_q, codes); take(b.kv_stage.k_scale, scales); take(b.kv_stage.v_q4, q4);
         } else if (opt_.kv_int8) {
@@ -4407,10 +4448,10 @@ PlainModel::KvPtrs PlainModel::kv_ptrs(size_t a, int slot) const {
     if (slot >= 0) {
         const SlotSession& ss = bslots_[(size_t) slot];
         p = {ss.k_pool[a], ss.v_pool[a], ss.k_scale[a], ss.v_scale[a], ss.k_q[a], ss.v_q[a], ss.k_q4[a], ss.v_q4[a],
-             ss.k_tc[a], ss.v_tc[a], ss.tc_ring[a]};
+             ss.k_tc[a], ss.v_tc[a], ss.tc_ring[a], ss.k_i4r[a], ss.v_i4r[a]};
     } else {
         p = {k_pool_[a], v_pool_[a], k_scale_[a], v_scale_[a], k_q_[a], v_q_[a], k_q4_[a], v_q4_[a], k_tc_[a],
-             v_tc_[a], tc_ring_[a]};
+             v_tc_[a], tc_ring_[a], k_i4r_[a], v_i4r_[a]};
     }
     return p;
 }
@@ -4431,6 +4472,9 @@ k::QsaAttnPools PlainModel::kv_pools(size_t a, int slot) const {
     pools.tc_bits = opt_.kv_tcq;
     pools.tc_ring = p.tc_ring;
     pools.tc_ring_kv = (int) attn_shapes().n_head_kv;
+    pools.k_i4r = p.k_i4r;
+    pools.v_i4r = p.v_i4r;
+    pools.i4r_bits = opt_.kv_i4r;
     pools.page_table = table_of(a);   // the identity (a ring's for a sliding-window layer): a slot's pools have the
                                       // live session's shape
     if (slot < 0 && kv_streamed(a)) {   // the streamed layer: the host copy and the trailing cells the ring holds
@@ -4450,9 +4494,12 @@ std::vector<PlainModel::StatePart> PlainModel::kv_planes(size_t a, int slot, siz
     const size_t HD = (size_t) attn_shapes().head_dim;
     const size_t codes = cells * HD, scales = cells * (HD / k::KV_Q8_GROUP) * 2,
                  q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD),
-                 tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq);
+                 tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq),
+                 i4 = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
     std::vector<StatePart> v;
-    if (p.k_tc != nullptr) {
+    if (p.k_i4r != nullptr) {
+        v = {{p.k_i4r, i4}, {p.v_i4r, i4}};
+    } else if (p.k_tc != nullptr) {
         v = {{p.k_tc, tc}, {p.v_tc, tc}};
         if (p.tc_ring != nullptr)   // the whole ring and its coded bound, whatever the cells
             v.push_back({p.tc_ring, k::kv_tcq_ring_bytes((int) HD, (int) attn_shapes().n_head_kv)});
@@ -4468,9 +4515,11 @@ std::vector<PlainModel::StatePart> PlainModel::kv_host_planes(size_t a, size_t c
     const k::KvHostPools& h = kv_host_[a];
     const size_t HD = (size_t) attn_shapes().head_dim;
     const size_t codes = cells * HD, scales = cells * (HD / k::KV_Q8_GROUP) * 2,
-                 q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD);
+                 q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD),
+                 i4 = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
     std::vector<StatePart> v;
-    if (h.k_pool != nullptr) v = {{h.k_pool, codes * 2, 2}, {h.v_pool, codes * 2, 2}};
+    if (h.k_i4r != nullptr) v = {{h.k_i4r, i4}, {h.v_i4r, i4}};
+    else if (h.k_pool != nullptr) v = {{h.k_pool, codes * 2, 2}, {h.v_pool, codes * 2, 2}};
     else if (h.k_q4 != nullptr) v = {{h.k_q4, q4}, {h.v_q4, q4}};
     else if (h.v_q4 != nullptr) v = {{h.k_q, codes}, {h.k_scale, scales}, {h.v_q4, q4}};
     else if (h.k_q != nullptr) v = {{h.k_q, codes}, {h.v_q, codes}, {h.k_scale, scales}, {h.v_scale, scales}};
@@ -4483,7 +4532,8 @@ uint64_t PlainModel::kv_host_bytes() const {
     const uint64_t pairs = (uint64_t) n_pages_ * qs.n_head_kv * qs.page_size;   // one layer, the whole context
     const uint64_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
                    q4 = pairs * (uint64_t) k::kv_q4_bytes_per_head((int) HD);
-    const uint64_t per = opt_.kv_q4 == 1 ? 2 * q4
+    const uint64_t per = opt_.kv_i4r != 0 ? 2 * pairs * (uint64_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r)
+                       : opt_.kv_q4 == 1 ? 2 * q4
                        : opt_.kv_q4 == 2 ? codes + scales + q4
                        : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
     uint64_t layers = 0;   // the attention layers that would stream: non-recurrent, non-sliding-window, and the MTP's
@@ -4511,7 +4561,8 @@ bool PlainModel::kv_resident_fits_vram() const {
     const uint64_t cells = (uint64_t) opt_.max_cells * (uint64_t) qs.n_head_kv;
     const uint64_t codes = cells * (size_t) qs.head_dim, scales = cells * ((size_t) qs.head_dim / k::KV_Q8_GROUP) * 2,
                    q4 = cells * (uint64_t) k::kv_q4_bytes_per_head((int) qs.head_dim);
-    const uint64_t one = opt_.kv_q4 == 1 ? 2 * q4
+    const uint64_t one = opt_.kv_i4r != 0 ? 2 * cells * (uint64_t) k::kv_i4r_bytes_per_head((int) qs.head_dim, opt_.kv_i4r)
+                       : opt_.kv_q4 == 1 ? 2 * q4
                        : opt_.kv_q4 == 2 ? codes + scales + q4
                        : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
     uint64_t kv = 0;
@@ -4604,9 +4655,11 @@ bool PlainModel::alloc_kv_host(size_t a, std::string& err) {
     const size_t HD = (size_t) qs.head_dim;
     const size_t pairs = (size_t) (n_pages_ * qs.n_head_kv * qs.page_size);
     const size_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
-                 q4 = pairs * (size_t) k::kv_q4_bytes_per_head((int) HD);
+                 q4 = pairs * (size_t) k::kv_q4_bytes_per_head((int) HD),
+                 i4 = opt_.kv_i4r != 0 ? pairs * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
     // One pinned block a layer, the pools its slices (Qwen3.8-Flash-Next's layer.cpp, the same form).
-    const size_t bytes = (opt_.kv_q4 == 1 ? 2 * q4
+    const size_t bytes = (opt_.kv_i4r != 0 ? 2 * i4
+                        : opt_.kv_q4 == 1 ? 2 * q4
                         : opt_.kv_q4 == 2 ? codes + scales + q4
                         : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes) + size_t{4} * 256;
     void* hp = nullptr;
@@ -4621,7 +4674,8 @@ bool PlainModel::alloc_kv_host(size_t a, std::string& err) {
         used = (used + n * sizeof(std::remove_pointer_t<P>) + 15) & ~(uint64_t) 15;
     };
     k::KvHostPools h;
-    if (opt_.kv_q4 == 1) { take(h.k_q4, q4); take(h.v_q4, q4); }
+    if (opt_.kv_i4r != 0) { take(h.k_i4r, i4); take(h.v_i4r, i4); h.i4r_bits = opt_.kv_i4r; }
+    else if (opt_.kv_q4 == 1) { take(h.k_q4, q4); take(h.v_q4, q4); }
     else if (opt_.kv_q4 == 2) { take(h.k_q, codes); take(h.k_scale, scales / 2); take(h.v_q4, q4); }
     else if (opt_.kv_int8) { take(h.k_q, codes); take(h.v_q, codes); take(h.k_scale, scales / 2); take(h.v_scale, scales / 2); }
     else { take(h.k_pool, codes); take(h.v_pool, codes); }
@@ -4648,7 +4702,11 @@ bool PlainModel::alloc_kv(KvPtrs& p, size_t cells, bool vmm) {
         allocs_.push_back(q);
         return true;
     };
-    if (opt_.kv_tcq != 0) {
+    if (opt_.kv_i4r != 0) {
+        const size_t i4 = cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
+        take(p.k_i4r, i4);
+        take(p.v_i4r, i4);
+    } else if (opt_.kv_tcq != 0) {
         const size_t tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq);
         take(p.k_tc, tc);
         take(p.v_tc, tc);
@@ -4772,9 +4830,15 @@ void PlainModel::kv_append_cells(size_t a, int slot, const int32_t* steps, int n
         ap.k_pool = p.k_pool; ap.v_pool = p.v_pool;
         ap.k_q = p.k_q; ap.v_q = p.v_q; ap.k_scale = p.k_scale; ap.v_scale = p.v_scale;
         ap.k_q4 = p.k_q4; ap.v_q4 = p.v_q4;
+        ap.k_i4r = p.k_i4r; ap.v_i4r = p.v_i4r; ap.i4r_bits = opt_.kv_i4r;
         return ap;
     };
-    if (p.k_tc != nullptr) {   // trellis-coded (Y5): no host copy, the ring and the codebook on the device
+    if (p.k_i4r != nullptr) {   // rotated midrise 4/6-bit (kv_i4r.hpp)
+        k::KvAppend ap = base();
+        ap.k = kc; ap.v = vc;
+        ap.host = streamed ? &host : nullptr; ap.stage = stage;
+        k::kv_append_cells(ap, qs, cs);
+    } else if (p.k_tc != nullptr) {   // trellis-coded (Y5): no host copy, the ring and the codebook on the device
         k::KvAppend ka;
         ka.step = steps;
         ka.step_stride = k::kStepCount;
@@ -5671,7 +5735,8 @@ bool PlainModel::alloc_batch_slots(std::string& err) {
         ss.conv_snap.assign(snaps ? gdn_conv_.size() : 0, nullptr);
         for (auto* v : {&ss.k_pool, &ss.v_pool, &ss.k_scale, &ss.v_scale}) v->assign(k_pool_.size(), nullptr);
         for (auto* v : {&ss.k_q, &ss.v_q}) v->assign(k_pool_.size(), nullptr);
-        for (auto* v : {&ss.k_q4, &ss.v_q4, &ss.k_tc, &ss.v_tc, &ss.tc_ring}) v->assign(k_pool_.size(), nullptr);
+        for (auto* v : {&ss.k_q4, &ss.v_q4, &ss.k_tc, &ss.v_tc, &ss.tc_ring, &ss.k_i4r, &ss.v_i4r})
+            v->assign(k_pool_.size(), nullptr);
         bool ok = true;
         auto take = [&](auto*& p, size_t bytes) {
             if (!ok || !strata::gpu::alloc_device(&p, bytes) || !strata::gpu::memset(p, 0, bytes)) return ok = false;
@@ -5702,6 +5767,8 @@ bool PlainModel::alloc_batch_slots(std::string& err) {
             ss.k_tc[a] = p.k_tc;
             ss.v_tc[a] = p.v_tc;
             ss.tc_ring[a] = p.tc_ring;
+            ss.k_i4r[a] = p.k_i4r;
+            ss.v_i4r[a] = p.v_i4r;
         }
         if (!ok) break;   // what this slot took stays in allocs_ (freed with the model)
         bslots_.push_back(std::move(ss));
@@ -5791,7 +5858,8 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
             const k::QsaShapes qs = st->attn_shapes();
             const int64_t pages = (snap.tokens + qs.page_size - 1) / qs.page_size;
             const int64_t b0 = std::max<int64_t>(0, pages - st->kv_stream_slots_);
-            const int fmt = st->opt_.kv_q4 == 1 ? k::kKvQ4 : st->opt_.kv_q4 == 2 ? k::kKvHybrid
+            const int fmt = st->opt_.kv_i4r == 4 ? k::kKvI4r : st->opt_.kv_i4r == 6 ? k::kKvI6r
+                          : st->opt_.kv_q4 == 1 ? k::kKvQ4 : st->opt_.kv_q4 == 2 ? k::kKvHybrid
                           : st->opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
             for (size_t a = 0; a < st->k_pool_.size(); ++a)
                 if (st->kv_streamed(a))
@@ -6147,7 +6215,10 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                         (int) s.rope_dims, eps, rs, pos_k, cs);
         else
             k::native_rope_apply(kraw_, kcur_, (int) (T * NKV), (int) HD, (int) s.rope_dims, rs, pos_k, cs);
-        if (opt_.kv_tcq != 0) {
+        if (opt_.kv_i4r != 0) {
+            k::fwht_i4r(kcur_, (int64_t) T * NKV, (int) HD, false, cs);
+            k::fwht_i4r(vcur_, (int64_t) T * NKV, (int) HD, false, cs);
+        } else if (opt_.kv_tcq != 0) {
             k::fwht256_signed(kcur_, (int64_t) T * NKV, false, cs);
             k::fwht256_signed(vcur_, (int64_t) T * NKV, false, cs);
         } else if (opt_.kv_q4 == 1) {
@@ -6168,7 +6239,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         else
             k::native_rope_apply(qfull_, qcur_, (int) NH, (int) HD, (int) s.rope_dims, rs,
                                  pos_q + (size_t) t_last * NH, cs);
-        if (opt_.kv_tcq != 0) k::fwht256_signed(qcur_, NH, false, cs);
+        if (opt_.kv_i4r != 0) k::fwht_i4r(qcur_, NH, (int) HD, false, cs);
+        else if (opt_.kv_tcq != 0) k::fwht256_signed(qcur_, NH, false, cs);
         else if (opt_.kv_q4 == 1) k::fwht256_inplace_cuda(qcur_, NH, cs);
 
         const int32_t* step_last = step_ + (size_t) t_last * k::kStepCount;
@@ -6181,7 +6253,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_last, opt_.max_cells, qs, attn_scratch_, attn_, 1,
                                     cs, window_of(b));
         }
-        if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, NH, true, cs);
+        if (opt_.kv_i4r != 0) k::fwht_i4r(attn_, NH, (int) HD, true, cs);
+        else if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, NH, true, cs);
         else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(attn_, NH, cs);
         if (has_gate_) {
             k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) NH, (int) HD, cs);
@@ -6224,9 +6297,13 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                         (int) s.rope_dims, eps, rs, pos_k, cs);
         else
             k::native_rope_apply(kr, kcur_, (int) (T * NKV), (int) HD, (int) s.rope_dims, rs, pos_k, cs);
-        // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5: all three with the signs
-        // (kv_tcq.hpp); the output back below
-        if (opt_.kv_tcq != 0) {
+        // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5 or i4r/i6r: all three with signs
+        // (kv_tcq.hpp, kv_i4r.hpp); the output back below
+        if (opt_.kv_i4r != 0) {
+            k::fwht_i4r(kcur_, (int64_t) T * NKV, (int) HD, false, cs);
+            k::fwht_i4r(vc, (int64_t) T * NKV, (int) HD, false, cs);
+            k::fwht_i4r(qcur_, (int64_t) T * NH, (int) HD, false, cs);
+        } else if (opt_.kv_tcq != 0) {
             k::fwht256_signed(kcur_, (int64_t) T * NKV, false, cs);
             k::fwht256_signed(vc, (int64_t) T * NKV, false, cs);
             k::fwht256_signed(qcur_, (int64_t) T * NH, false, cs);
@@ -6372,7 +6449,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                         cs, window_of(b));
             }
         }
-        if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, (int64_t) T * NH, true, cs);
+        if (opt_.kv_i4r != 0) k::fwht_i4r(attn_, (int64_t) T * NH, (int) HD, true, cs);
+        else if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, (int64_t) T * NH, true, cs);
         else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         if (has_gate_) {
             k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
@@ -8794,10 +8872,12 @@ bool PlainModel::promote_kv_cell(size_t a, int64_t src_cell, int64_t dst_cell, s
     const size_t q8_b = (size_t) hd;
     const size_t sc_b = (size_t) (hd / k::KV_Q8_GROUP) * 2;
     const size_t q4_b = (size_t) k::kv_q4_bytes_per_head((int) hd);
+    const size_t i4_b = opt_.kv_i4r != 0 ? (size_t) k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r) : 0;
     return copy_plane(kp.k_pool, fp16_b) && copy_plane(kp.v_pool, fp16_b) &&
            copy_plane(kp.k_q, q8_b) && copy_plane(kp.v_q, q8_b) &&
            copy_plane(kp.k_scale, sc_b) && copy_plane(kp.v_scale, sc_b) &&
-           copy_plane(kp.k_q4, q4_b) && copy_plane(kp.v_q4, q4_b);
+           copy_plane(kp.k_q4, q4_b) && copy_plane(kp.v_q4, q4_b) &&
+           copy_plane(kp.k_i4r, i4_b) && copy_plane(kp.v_i4r, i4_b);
 }
 
 bool PlainModel::forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, int32_t* out, std::string& err) {
