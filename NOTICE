@@ -136,6 +136,14 @@ Every copyright holder whose work is in this repository, its license and where t
   a8_prologue.cuh and q35_kernels.cu. The block drafter weights and context update (include/strata/core/bdraft2.hpp,
   src/core/bdraft2.cpp) are written after YASAKANI's engine35.cpp. These files stay under Apache-2.0; as a whole
   they are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
+- Copyright (c) 2026 Deadcode and the radiance contributors
+  Apache-2.0 - the .rad v2 container reader (include/strata/artifact/rad_reader.hpp, src/artifact/rad_reader.cpp) and
+  the IQR-V4 computed-trellis, rotated-int8, vhead, and fused fwht128 activation-quantization shared kernels
+  (include/strata/kernels/iqr.hpp, src/kernels/xe/iqr_parts.hpp, src/kernels/xe/iqr.cpp, src/kernels/xe/iqr_mma.cpp,
+  src/kernels/cpu/iqr_cpu.cpp), written after radiance's abi/rad_*.h, core/format/radfile.{h,cpp},
+  libr4d/r4d_{iqr,iqr_dec,iqr_layout,gemm_iqr,logits_vocab,fwht,had_quant_act_i8}.*, and libref/ref_{quant,gemm}.cpp
+  (https://github.com/StillDeadcode/radiance); that code stays under Apache-2.0, the files as a whole are under the
+  LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after
