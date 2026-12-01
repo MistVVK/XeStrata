@@ -286,22 +286,22 @@ FALLBACK_FAMILIES = {
     "qwen38-yasakani": {
         "title": "Qwen3.8-27B YASAKANI",
         "about": "27B dense: YASAKANI's trellis-coded .yskn weights with DFlash 2 block drafting",
-        "tag": "qwen3.8-27b-yasakani-", "vision": False,
+        "tag": "qwen3.8-27b-yasakani-",
     },
     "qwen38-yasakani-qsa": {
         "title": "Qwen3.8-27B YASAKANI (QSA)",
         "about": "27B dense (.yskn) with external long-context QSA indexers and DFlash 2 drafting",
-        "tag": "qwen3.8-27b-yasakani-qsa-", "vision": False,
+        "tag": "qwen3.8-27b-yasakani-qsa-",
     },
     "qwen38-yasakani-loop": {
         "title": "Qwen3.8-27B YASAKANI (Looped)",
         "about": "27B dense (.yskn) with 2-pass Looped adapter and calibrated MTP drafting",
-        "tag": "qwen3.8-27b-yasakani-loop-", "vision": False,
+        "tag": "qwen3.8-27b-yasakani-loop-",
     },
     "qwen38-yasakani-loop-qsa": {
         "title": "Qwen3.8-27B YASAKANI (Looped + QSA)",
         "about": "27B dense (.yskn) with 2-pass Looped adapter, external QSA indexers and calibrated MTP",
-        "tag": "qwen3.8-27b-yasakani-loop-qsa-", "vision": False,
+        "tag": "qwen3.8-27b-yasakani-loop-qsa-",
     },
 }
 FALLBACK_CONTEXTS = [8192, 32768, 65536, 131072, 196608, 204800, 262144, 393216, 524288]

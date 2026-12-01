@@ -852,6 +852,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (image_pad < 0) image_pad = 200054;
         } else {
             image_pad = token_id(opt.gguf, "<|image_pad|>");
+            if (image_pad < 0 && arch == "qwen35") image_pad = 248056;
         }
     }
     // --prompt-cache: the live conversation's checkpoints, each a prefix of `live` (Checkpoint)

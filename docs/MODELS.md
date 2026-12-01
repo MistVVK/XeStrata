@@ -197,7 +197,7 @@ All can be chosen with `xestrata --setup`. Whether they read images is also list
 | Model | Parameters | RAM (about) | Good for |
 | --- | --- | ---: | --- |
 | **Qwen3.8-27B** | 27B (dense) | 8 GB (VRAM 16-32 GB) | a 27B dense model that reads images; QSA, Looped, and Looped + QSA share one base |
-| **Qwen3.8-27B (YASAKANI)** | 27B (dense) | 8 GB (VRAM 12-32 GB) | `.yskn` trellis quantization (`lightweight` 8.4 GB, `fastest` 10.3 GB, `quality` 12.4 GB, `max-quality` 15.7 GB); `Loop QSA` is #2 in first-install order |
+| **Qwen3.8-27B (YASAKANI)** | 27B (dense) | 8 GB (VRAM 12-32 GB) | reads images too; `.yskn` trellis quantization (`lightweight` 8.4 GB, `fastest` 10.3 GB, `quality` 12.4 GB, `max-quality` 15.7 GB); `Loop QSA` is #2 in first-install order |
 | **Ornith-1.5** | 35B (3B a token) | 21-80 GB | reads images too; a PC with less RAM |
 | **llm-jp-4.1** | 32B (3B a token) | 30-73 GB | a thinking model for Japanese and English |
 | **Qwen3.6-35B-A3B** | 35B (3B a token) | 31-46 GB | a thinking model that reads images; a PC with less RAM |
