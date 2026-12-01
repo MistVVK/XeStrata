@@ -57,6 +57,10 @@ enum class ModelKind {
 
 const char* model_kind_name(ModelKind kind) noexcept;
 
+/// The kind of the `.yskn` container at `path` (its prefix and header JSON), or ModelKind::Unknown when the file is
+/// not a container this reader takes.
+ModelKind probe_kind(const std::string& path) noexcept;
+
 /// Version 2 tensor storage encoding.
 enum class V2Encoding {
     Bf16,
@@ -447,5 +451,10 @@ using strata::yskn::model_kind_name;
 using strata::yskn::v2_encoding_name;
 using strata::yskn::v2_part_dtype_bytes;
 using strata::yskn::v2_part_dtype_name;
+
+/// Whether `path` is a `.yskn` v2 Inkling-2-Mini text model (by its structure, not its name).
+inline bool is_yskn_text_file(const std::string& path) noexcept {
+    return strata::yskn::probe_kind(path) == YsknModelKind::Inkling2Text;
+}
 
 }  // namespace strata::artifact

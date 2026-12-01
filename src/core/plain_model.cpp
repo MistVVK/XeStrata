@@ -1187,8 +1187,10 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             return false;
         }
     }
-    // .strata v1.1 container (Inkling-2-Mini): dispatch directly to load_loop without opening as GGUF.
-    if (strata::artifact::is_strata_file(opt_.gguf)) return load_loop(err);
+    // .strata v1.1 container (Inkling-2-Mini), or a .yskn v2 Inkling-2-Mini text model: dispatch directly to load_loop
+    // without opening as GGUF.
+    if (strata::artifact::is_strata_file(opt_.gguf) || strata::artifact::is_yskn_text_file(opt_.gguf))
+        return load_loop(err);
     // Secondary ERNIE 5.5 safetensors directory (`ernie5_5_moe`): dispatch directly to load_ernie.
     if (ernie5_5::is_ernie5_5_dir(opt_.gguf)) return load_ernie(err);
     // Non-MLA DeepSeek-V2 safetensors directory (e.g. Unlimited-SVG): load config.json + SafeTensorsDir directly.
@@ -8748,12 +8750,15 @@ bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::v
 bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
                                 int32_t* emitted, int& n_emit, std::string& err, bool ext_only) {
     n_emit = 0;
+    if (ernie_ || loop_) {
+        return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
+    }
     if (cur_ < 0) { err = "plain model: spec_step_wide before spec_start"; return false; }
     if (!next_.empty()) {
         const OnDevice on(tail().dev_);
         return tail().spec_step_wide(ext, n_ext, stop, limit, emitted, n_emit, err, ext_only);
     }
-    if (ernie_ || loop_ || n_ext <= window_drafts()) {
+    if (n_ext <= window_drafts()) {
         return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
     }
     const int sub_drafts = std::max(1, window_drafts());

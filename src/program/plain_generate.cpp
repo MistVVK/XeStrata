@@ -130,6 +130,7 @@ std::string architecture(const std::string& path) {
         if (man.arch.empty() || man.arch == "inkling2") return "inkling2_loop";
         return man.arch;
     }
+    if (strata::artifact::is_yskn_text_file(path)) return "inkling2_loop";   // a .yskn v2 Inkling-2-Mini text model
     const GgufModel m = GgufModel::open(path);
     const MetaValue* a = m.meta().get("general.architecture");
     if (a == nullptr || a->type != MetaType::STRING) return std::string();
@@ -144,7 +145,9 @@ bool is_ernie_arch(const std::string& arch) {
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
-    if (arch.empty() || is_ernie_arch(arch) || strata::artifact::is_strata_file(path)) return false;
+    if (arch.empty() || is_ernie_arch(arch) || strata::artifact::is_strata_file(path) ||
+        strata::artifact::is_yskn_text_file(path))
+        return false;
     try {
         const GgufModel m = GgufModel::open(path);
         const MetaValue* e = m.meta().get(arch + ".expert_count");
@@ -169,6 +172,26 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
         }
         return ids;
     }
+    if (strata::artifact::is_yskn_text_file(path)) {
+        // the config.json beside a .yskn model (the converter copies the model's), its eos_token_id: one id or a list
+        std::ifstream f(std::filesystem::path(path).parent_path() / "config.json", std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        try {
+            strata::artifact::manifest_detail::JsonParser p{text.data(), text.size(), 0};
+            const auto root = p.parse_val();
+            if (const auto* v = root.get("eos_token_id")) {
+                if (v->kind == strata::artifact::manifest_detail::JsonVal::Arr) {
+                    for (const auto& x : v->av) ids.push_back((int32_t) x.as_i64(-1));
+                } else {
+                    ids.push_back((int32_t) v->as_i64(-1));
+                }
+            }
+        } catch (const std::exception&) {
+            ids.clear();   // no config.json (or one the parser does not take): no stop ids to add
+        }
+        ids.erase(std::remove(ids.begin(), ids.end(), -1), ids.end());
+        return ids;
+    }
     try {
         const GgufModel m = GgufModel::open(path);
         for (const char* key :
@@ -186,7 +209,7 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
 
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
-    if (strata::artifact::is_strata_file(path)) return -1;
+    if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
     try {
         return (int32_t) GgufModel::open(path).meta().string_index("tokenizer.ggml.tokens", text);
     } catch (const std::exception&) {
@@ -1347,7 +1370,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 dr.loaded && dr.is_bdraft && dr.bdraft.head_auto());
         }
         std::vector<int32_t> prompt;
-        if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf)) {
+        if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf) &&
+            !strata::artifact::is_yskn_text_file(opt.gguf)) {
             try {
                 const strata::GgufFile vf(opt.gguf);
                 prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
@@ -3767,6 +3791,31 @@ int plain_main(int argc, char** argv) {
         return 2;
     }
     if (print_info || verify_hash) {
+        if (strata::artifact::is_yskn_text_file(gguf)) {
+            try {
+                const strata::artifact::YsknFile yf(gguf);
+                if (verify_hash) {
+                    std::string bad_t, bad_p;
+                    if (!yf.verify_all_crc32(&bad_t, &bad_p)) {
+                        std::fprintf(stderr, "xestrata (%s): CRC-32 mismatch in %s (%s)\n", arch.c_str(), bad_t.c_str(),
+                                     bad_p.c_str());
+                        return 1;
+                    }
+                    std::printf("OK %s: all part CRC-32 checksums verified\n", gguf.c_str());
+                }
+                if (print_info) {
+                    const auto& md = yf.v2_model();
+                    std::printf("format: yskn v%u\nscheme: %s\narch: %s\nlayers: %d\nd_model: %d\nexperts: %d (top-%d)\n",
+                                yf.version(), md.scheme_name.c_str(), arch.c_str(), md.text_config.num_hidden_layers,
+                                md.text_config.hidden_size, md.text_config.n_routed_experts,
+                                md.text_config.num_experts_per_tok);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), e.what());
+                return 1;
+            }
+            return 0;
+        }
         if (!strata::artifact::is_strata_file(gguf)) {
             std::fprintf(stderr, "xestrata (%s): %s is a GGUF file (arch=%s)\n", arch.c_str(), gguf.c_str(), arch.c_str());
             return 0;
@@ -3937,7 +3986,9 @@ int plain_main(int argc, char** argv) {
     // alone and stays so when the MTP wins.  auto without --serve: the MTP.
     PlainDrafters dr;
     {
-        const bool want = !is_ernie_arch(arch) && (opt.draft == "dflash2" || opt.draft == "auto") &&
+        const bool is_ink2_drafter =
+            !opt.draft_model.empty() && strata::yskn::probe_kind(opt.draft_model) == strata::yskn::ModelKind::Inkling2Drafter;
+        const bool want = !is_ernie_arch(arch) && !is_ink2_drafter && (opt.draft == "dflash2" || opt.draft == "auto") &&
                           !opt.draft_model.empty() && opt.split_at.empty() && !opt.split_auto &&
                           opt.batch_slots == 0 && !opt.cpu;
         if (opt.draft == "dflash2" && (!want || !serve)) {
