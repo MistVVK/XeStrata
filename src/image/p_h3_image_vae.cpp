@@ -10,8 +10,10 @@
 #include "strata/image/gpu_buf.hpp"
 #include "strata/image/moss_pipeline.hpp"
 #include "strata/image/qi_kernels.hpp"
+#include "strata/image/qi_sdpa_ex.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/qk_norm_rope.hpp"
 #include "strata/platform/env.hpp"
 
 #include <sycl/sycl.hpp>
@@ -21,6 +23,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::image {
@@ -175,29 +178,35 @@ void blend_chw(const std::vector<float>& a, int64_t C, int64_t ah, int64_t aw, c
 }
 
 // Reflect index helper matching PyTorch F.pad(..., mode="reflect") for 1-pixel borders.
-inline int64_t reflect_idx(int64_t p, int64_t n) {
+inline int32_t reflect_idx(int32_t p, int32_t n) {
     if (n <= 1) return 0;
     if (p < 0) return -p;
     if (p >= n) return 2 * n - 2 - p;
     return p;
 }
 
-// GroupNorm(32, eps=1e-6) + SiLU on HWC [H*W][C] FP32 -> [H*W][C] FP32.
-void group_norm_silu_hwc(const float* in, const float* w, const float* b, int64_t HW, int64_t C, float* out, void* s) {
+// GroupNorm(32, eps=1e-6) + SiLU on batched HWC [B][H*W][C] FP32 -> [B][H*W][C] FP16 directly (halves memory traffic
+// into the following 3x3 im2col and eliminates per-tap F32->F16 conversion).
+void group_norm_silu_hwc_f16_batched(const float* in, const float* w, const float* b, int64_t B, int64_t HW, int64_t C,
+                                     uint16_t* out16, void* s) {
     constexpr int64_t kGroups = 32;
     constexpr int64_t kWG = 256;
     const int64_t gch = C / kGroups;
     const int64_t gn = HW * gch;
     q_of(s).parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(kGroups * kWG)), sycl::range<1>(kWG)),
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(B * kGroups * kWG)), sycl::range<1>(kWG)),
         [=](sycl::nd_item<1> it) {
-            const int64_t g = static_cast<int64_t>(it.get_group_linear_id());
+            const int64_t gid = static_cast<int64_t>(it.get_group_linear_id());
+            const int64_t bi = gid / kGroups;
+            const int64_t g = gid - bi * kGroups;
             const int64_t lane = static_cast<int64_t>(it.get_local_linear_id());
             const int64_t c0 = g * gch;
+            const float* tin = in + bi * HW * C;
+            uint16_t* tout = out16 + bi * HW * C;
             float sum = 0.f, sq = 0.f;
             for (int64_t idx = lane; idx < gn; idx += kWG) {
                 const int64_t p = idx / gch, dc = idx - p * gch;
-                const float v = in[p * C + c0 + dc];
+                const float v = tin[p * C + c0 + dc];
                 sum += v;
                 sq += v * v;
             }
@@ -209,30 +218,78 @@ void group_norm_silu_hwc(const float* in, const float* w, const float* b, int64_
             for (int64_t idx = lane; idx < gn; idx += kWG) {
                 const int64_t p = idx / gch, dc = idx - p * gch;
                 const int64_t c = c0 + dc;
-                const float y = (in[p * C + c] - mean) * inv * w[c] + b[c];
-                out[p * C + c] = y / (1.f + sycl::exp(-y));
+                const float y = (tin[p * C + c] - mean) * inv * w[c] + b[c];
+                const float sv = y / (1.f + sycl::exp(-y));
+                tout[p * C + c] = dit_rows::f16_from_f32(sycl::clamp(sv, -65504.f, 65504.f));
             }
         });
 }
 
-// im2col for 3x3 conv on HWC [H, W, Cin] -> FP32 [H_out * W_out, 9 * Cin] with reflect padding.
-// pad_top/pad_left = 1 for stride 1 (symmetric 1,1,1,1); 0 for stride 2 (asymmetric 0,1,0,1).
-void im2col_3x3_hwc(const float* in, int64_t H, int64_t W, int64_t Cin, int64_t stride, int64_t pad_tl, float* out,
-                    void* s) {
-    const int64_t Ho = stride == 1 ? H : H / 2;
-    const int64_t Wo = stride == 1 ? W : W / 2;
-    const int64_t K = 9 * Cin;
-    const int64_t total = Ho * Wo * K;
-    q_of(s).parallel_for(sycl::range<1>(static_cast<size_t>(total)), [=](sycl::id<1> id) {
-        const int64_t i = static_cast<int64_t>(id[0]);
-        const int64_t k = i % K;
-        const int64_t pos = i / K;
-        const int64_t oy = pos / Wo, ox = pos - oy * Wo;
-        const int64_t tap = k / Cin, ci = k - tap * Cin;
-        const int64_t ky = tap / 3, kx = tap - ky * 3;
-        const int64_t iy = reflect_idx(oy * stride + ky - pad_tl, H);
-        const int64_t ix = reflect_idx(ox * stride + kx - pad_tl, W);
-        out[i] = in[(iy * W + ix) * Cin + ci];
+// 3x3 im2col from FP16 HWC [B, H, W, Cin] -> FP16 [B * Ho * Wo, 9 * Cin]: 3D grid avoids 64-bit integer divisions and
+// coalesces channel loads/stores across all 9 taps per thread.
+void im2col_3x3_f16_to_f16_batched(const uint16_t* in16, int64_t B, int64_t H, int64_t W, int64_t Cin, int64_t stride,
+                                   int64_t pad_tl, uint16_t* out16, void* s) {
+    const int32_t hi = static_cast<int32_t>(H), wi = static_cast<int32_t>(W);
+    const int32_t ho = stride == 1 ? hi : hi / 2;
+    const int32_t wo = stride == 1 ? wi : wi / 2;
+    const int32_t st = static_cast<int32_t>(stride), ptl = static_cast<int32_t>(pad_tl);
+    const int64_t hw_in = H * W;
+    const int64_t k9 = 9 * Cin;
+    q_of(s).parallel_for(
+        sycl::range<3>(static_cast<size_t>(B * ho), static_cast<size_t>(wo), static_cast<size_t>(Cin)),
+        [=](sycl::id<3> id) {
+            const int32_t boy = static_cast<int32_t>(id[0]);
+            const int32_t ox = static_cast<int32_t>(id[1]);
+            const int64_t ci = static_cast<int64_t>(id[2]);
+            const int32_t bi = boy / ho;
+            const int32_t oy = boy - bi * ho;
+            const uint16_t* tin = in16 + static_cast<int64_t>(bi) * hw_in * Cin + ci;
+            uint16_t* dst = out16 + (static_cast<int64_t>(boy) * wo + ox) * k9 + ci;
+            for (int32_t ky = 0; ky < 3; ++ky) {
+                const int32_t iy = reflect_idx(oy * st + ky - ptl, hi);
+                const uint16_t* row = tin + static_cast<int64_t>(iy) * wi * Cin;
+                for (int32_t kx = 0; kx < 3; ++kx) {
+                    const int32_t ix = reflect_idx(ox * st + kx - ptl, wi);
+                    dst[(ky * 3 + kx) * Cin] = row[static_cast<int64_t>(ix) * Cin];
+                }
+            }
+        });
+}
+
+// 3x3 im2col from FP32 HWC [B, H, W, Cin] -> FP16 [B * Ho * Wo, 9 * Cin] (for conv_in and downsamples).
+void im2col_3x3_f32_to_f16_batched(const float* in, int64_t B, int64_t H, int64_t W, int64_t Cin, int64_t stride,
+                                   int64_t pad_tl, uint16_t* out16, void* s) {
+    const int32_t hi = static_cast<int32_t>(H), wi = static_cast<int32_t>(W);
+    const int32_t ho = stride == 1 ? hi : hi / 2;
+    const int32_t wo = stride == 1 ? wi : wi / 2;
+    const int32_t st = static_cast<int32_t>(stride), ptl = static_cast<int32_t>(pad_tl);
+    const int64_t hw_in = H * W;
+    const int64_t k9 = 9 * Cin;
+    q_of(s).parallel_for(
+        sycl::range<3>(static_cast<size_t>(B * ho), static_cast<size_t>(wo), static_cast<size_t>(Cin)),
+        [=](sycl::id<3> id) {
+            const int32_t boy = static_cast<int32_t>(id[0]);
+            const int32_t ox = static_cast<int32_t>(id[1]);
+            const int64_t ci = static_cast<int64_t>(id[2]);
+            const int32_t bi = boy / ho;
+            const int32_t oy = boy - bi * ho;
+            const float* tin = in + static_cast<int64_t>(bi) * hw_in * Cin + ci;
+            uint16_t* dst = out16 + (static_cast<int64_t>(boy) * wo + ox) * k9 + ci;
+            for (int32_t ky = 0; ky < 3; ++ky) {
+                const int32_t iy = reflect_idx(oy * st + ky - ptl, hi);
+                const float* row = tin + static_cast<int64_t>(iy) * wi * Cin;
+                for (int32_t kx = 0; kx < 3; ++kx) {
+                    const int32_t ix = reflect_idx(ox * st + kx - ptl, wi);
+                    const float v = sycl::clamp(row[static_cast<int64_t>(ix) * Cin], -65504.f, 65504.f);
+                    dst[(ky * 3 + kx) * Cin] = dit_rows::f16_from_f32(v);
+                }
+            }
+        });
+}
+
+void f32_to_f16_clamped(const float* in, uint16_t* out16, int64_t n, void* s) {
+    q_of(s).parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
+        out16[id[0]] = dit_rows::f16_from_f32(sycl::clamp(in[id[0]], -65504.f, 65504.f));
     });
 }
 
@@ -240,31 +297,195 @@ void add_f32_inplace(float* a, const float* b, int64_t n, void* s) {
     q_of(s).parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) { a[id[0]] += b[id[0]]; });
 }
 
-// Direct F32 matmul for small/medium encoder convs (or GEMM via rows16 + gemm.f16):
-// Using dit_rows::rows16 + gemm.f16 + dit_rows::rows_back is fast on XMX/Tensor Cores and keeps FP32 dynamic range.
-void conv_gemm_f16(const float* col_f32, const uint16_t* w16, const float* bias, int64_t rows, int64_t Cout, int64_t K,
-                   float* out_f32, uint16_t* tmp16, float* tmp_rs, prefill::Gemm& gemm, void* s) {
-    dit_rows::rows16(dit_rows::Plain{col_f32, K}, rows, K, tmp16, tmp_rs, s);
-    gemm.f16(tmp16, w16, out_f32, rows, Cout, K, Cout);
-    dit_rows::rows_back(out_f32, tmp_rs, bias, rows, Cout, s);
+void conv_gemm_f16_direct(const uint16_t* in16, const uint16_t* w16, const float* bias, int64_t rows, int64_t Cout,
+                          int64_t K, float* out_f32, prefill::Gemm& gemm, void* s, bool half_sums = true) {
+    gemm.f16(in16, w16, out_f32, rows, Cout, K, Cout, half_sums);
+    if (bias != nullptr) qi_bias_add(out_f32, bias, rows, Cout, s);
 }
 
-// Extract kt=2 slice of [Cout][Cin][3][3][3] F32 conv weight -> [Cout][9 * Cin] FP16 (in (ky, kx, ci) order for HWC).
+// Extract kt=2 slice of [Cout][Cin][3][3][3] conv weight directly from raw safetensors bytes -> [Cout][9 * Cin] FP16.
 uint16_t* load_conv3d_kt2_f16(const ComfyQuantFile& f, const std::string& name, int64_t Cout, int64_t Cin,
                               std::vector<void*>& allocs, uint64_t& held, const char* what) {
-    std::vector<float> w5;
-    read_f32_vec(f, name, w5);
-    if (static_cast<int64_t>(w5.size()) != Cout * Cin * 27)
+    const SafeTensor* t = f.tensors().find(name);
+    if (t == nullptr) throw std::runtime_error("image engine (P-H3-Image VAE): missing tensor " + name);
+    if (t->elements() != Cout * Cin * 27)
         throw std::runtime_error("image engine (P-H3-Image VAE): unexpected 3D conv weight shape for " + name);
-    std::vector<float> w2(static_cast<size_t>(Cout * 9 * Cin));
-    for (int64_t co = 0; co < Cout; ++co) {
-        for (int64_t ci = 0; ci < Cin; ++ci) {
-            // [co][ci][kt=2][ky][kx] -> [co][(ky*3+kx)*Cin + ci]
-            const float* src = w5.data() + ((co * Cin + ci) * 3 + 2) * 9;
-            for (int64_t tap = 0; tap < 9; ++tap) w2[static_cast<size_t>((co * 9 + tap) * Cin + ci)] = src[tap];
+    const uint8_t* raw = nullptr;
+    uint64_t raw_bytes = 0;
+    std::string err;
+    if (!f.raw(name, raw, raw_bytes, err)) throw std::runtime_error(err);
+    const bool is_f32 = (t->dtype == "F32");
+    const bool is_bf16 = (t->dtype == "BF16");
+    const bool is_f16 = (t->dtype == "F16");
+    if (!is_f32 && !is_bf16 && !is_f16)
+        throw std::runtime_error("image engine (P-H3-Image VAE): unsupported dtype " + t->dtype + " for " + name);
+
+    std::vector<uint16_t> h(static_cast<size_t>(Cout * 9 * Cin));
+    const int nt = (Cout < 32) ? 1 : std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+    auto work = [&](int tid) {
+        const auto* rf = reinterpret_cast<const float*>(raw);
+        const auto* r16 = reinterpret_cast<const uint16_t*>(raw);
+        for (int64_t co = tid; co < Cout; co += nt) {
+            for (int64_t ci = 0; ci < Cin; ++ci) {
+                const int64_t src_off = ((co * Cin + ci) * 3 + 2) * 9;
+                if (is_f32) {
+                    const float* src = rf + src_off;
+                    for (int64_t tap = 0; tap < 9; ++tap)
+                        h[static_cast<size_t>((co * 9 + tap) * Cin + ci)] =
+                            kernels::f16_from_f32(std::clamp(src[tap], -65504.f, 65504.f));
+                } else if (is_bf16) {
+                    const uint16_t* src = r16 + src_off;
+                    for (int64_t tap = 0; tap < 9; ++tap)
+                        h[static_cast<size_t>((co * 9 + tap) * Cin + ci)] =
+                            kernels::f16_from_f32(std::clamp(kernels::f32_from_bf16(src[tap]), -65504.f, 65504.f));
+                } else {
+                    const uint16_t* src = r16 + src_off;
+                    for (int64_t tap = 0; tap < 9; ++tap) h[static_cast<size_t>((co * 9 + tap) * Cin + ci)] = src[tap];
+                }
+            }
         }
+    };
+    if (nt <= 1) {
+        work(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(static_cast<size_t>(nt - 1));
+        for (int ti = 1; ti < nt; ++ti) th.emplace_back(work, ti);
+        work(0);
+        for (std::thread& x : th) x.join();
     }
-    return up_f16_from_f32(w2, allocs, held, what);
+    uint16_t* d = alloc<uint16_t>(allocs, static_cast<int64_t>(h.size()), what);
+    const size_t bytes = h.size() * sizeof(uint16_t);
+    if (!gpu::copy(d, h.data(), bytes))
+        throw std::runtime_error(std::string(what) + ": upload failed: " + gpu::last_error());
+    held += bytes;
+    return d;
+}
+
+// Batched ViT decoder helpers (W8A8 Regular Hadamard 256 fused 1-pass input quantization + deferred DitOut readers).
+struct VaeRmsI8Reg {
+    static constexpr bool kRms = true, kKeep = false, kRegular = true;
+    const float* x;
+    const float* w;
+    int64_t C;
+    float eps;
+    float raw(int64_t t, int64_t c) const { return x[t * C + c]; }
+    template <int W> void raw_w(int64_t t, int64_t c, float* o) const {
+        const Packed<float, W> fv = *reinterpret_cast<const Packed<float, W>*>(x + t * C + c);
+        for (int p = 0; p < W; ++p) o[p] = fv.v[p];
+    }
+    void keep(int64_t, int64_t, float) const {}
+    float inv(float ss) const { return 1.f / sycl::sqrt(ss / static_cast<float>(C) + eps); }
+    float out(int64_t, int64_t c, float v, float iv) const { return v * iv * w[c]; }
+    template <int W> void out_w(int64_t, int64_t c, float* v, float iv) const {
+        const Packed<float, W> wv = *reinterpret_cast<const Packed<float, W>*>(w + c);
+        for (int p = 0; p < W; ++p) v[p] = v[p] * iv * wv.v[p];
+    }
+};
+
+struct VaeSwiGluI8Vec {
+    static constexpr bool kRms = false, kKeep = false, kRegular = true;
+    DitOut g;
+    int64_t F;
+    float raw(int64_t t, int64_t c) const { return kernels::rows16::swiglu(g.at(t, c), g.at(t, c + F)); }
+    template <int W> void raw_w(int64_t t, int64_t c, float* o) const {
+        float a[W], b[W];
+        g.at_w<W>(t, c, a);
+        g.at_w<W>(t, c + F, b);
+        for (int p = 0; p < W; ++p) o[p] = kernels::rows16::swiglu(a[p], b[p]);
+    }
+    void keep(int64_t, int64_t, float) const {}
+    float inv(float) const { return 1.f; }
+};
+
+struct VaePeriodicTables {
+    static constexpr bool on = true;
+    const float *cos, *sin;
+    int64_t period, half;
+    auto row(int64_t t) const {
+        const int64_t r = t % period;
+        const float *c0 = cos + r * half, *s0 = sin + r * half;
+        return [c0, s0](int64_t j, float& c, float& s) {
+            c = c0[j];
+            s = s0[j];
+        };
+    }
+};
+
+struct VaeQkvOutIn {
+    DitOut qkv;
+    int64_t inner, hd;
+    auto head(int which, int64_t t, int64_t h) const {
+        return qkv.row(t, static_cast<int64_t>(which) * inner + h * hd);
+    }
+};
+
+void ls_add_f32_out(float* x, const DitOut& y, const float* ls, int64_t M, int64_t C, void* s) {
+    if (M <= 0) return;
+    if (C % 4 == 0) {
+        const int64_t cw = C / 4;
+        q_of(s).parallel_for(sycl::range<1>(static_cast<size_t>(M * cw)), [=](sycl::id<1> id) {
+            const int64_t idx = static_cast<int64_t>(id[0]);
+            const int64_t t = idx / cw, c = (idx - t * cw) * 4;
+            float yv[4];
+            y.at_w<4>(t, c, yv);
+            auto* xp = reinterpret_cast<Packed<float, 4>*>(x + t * C + c);
+            Packed<float, 4> xv = *xp;
+            const Packed<float, 4> lv = *reinterpret_cast<const Packed<float, 4>*>(ls + c);
+            for (int p = 0; p < 4; ++p) xv.v[p] += lv.v[p] * yv[p];
+            *xp = xv;
+        });
+        return;
+    }
+    q_of(s).parallel_for(sycl::range<1>(static_cast<size_t>(M * C)), [=](sycl::id<1> id) {
+        const int64_t idx = static_cast<int64_t>(id[0]);
+        const int64_t t = idx / C, c = idx - t * C;
+        x[idx] += ls[c] * y.at(t, c);
+    });
+}
+
+void scatter_tile_embed(const float* emb, const float* bias, const float* reg_tok, int64_t B, int64_t N, int64_t n_reg,
+                        int64_t T_tile, int64_t C, float* x32, void* s) {
+    const int64_t total = B * T_tile * C;
+    q_of(s).parallel_for(sycl::range<1>(static_cast<size_t>(total)), [=](sycl::id<1> id) {
+        const int64_t idx = static_cast<int64_t>(id[0]);
+        const int64_t c = idx % C;
+        const int64_t row = idx / C;
+        const int64_t b = row / T_tile;
+        const int64_t lt = row - b * T_tile;
+        if (lt < N) x32[idx] = emb[(b * N + lt) * C + c] + bias[c];
+        else if (lt < N + n_reg) x32[idx] = reg_tok[(lt - N) * C + c];
+        else x32[idx] = 0.f;
+    });
+}
+
+void gather_layer_norm16(const float* x32, const float* w, const float* b, int64_t B, int64_t N, int64_t T_tile,
+                         int64_t C, float eps, uint16_t* out16, void* s) {
+    constexpr int64_t kWG = 256;
+    const int64_t rows = B * N;
+    q_of(s).parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows * kWG)), sycl::range<1>(kWG)),
+                         [=](sycl::nd_item<1> it) {
+                             const int64_t row = static_cast<int64_t>(it.get_group_linear_id());
+                             const int64_t lane = static_cast<int64_t>(it.get_local_linear_id());
+                             const int64_t bi = row / N, lt = row - bi * N;
+                             const float* xr = x32 + (bi * T_tile + lt) * C;
+                             float sum = 0.f, sq = 0.f;
+                             for (int64_t c = lane; c < C; c += kWG) {
+                                 const float v = xr[c];
+                                 sum += v;
+                                 sq += v * v;
+                             }
+                             sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+                             sq = sycl::reduce_over_group(it.get_group(), sq, sycl::plus<float>());
+                             const float mean = sum / static_cast<float>(C);
+                             const float var = sycl::fmax(0.f, sq / static_cast<float>(C) - mean * mean);
+                             const float inv = 1.f / sycl::sqrt(var + eps);
+                             uint16_t* dr = out16 + row * C;
+                             for (int64_t c = lane; c < C; c += kWG) {
+                                 const float y = (xr[c] - mean) * inv * w[c] + b[c];
+                                 dr[c] = dit_rows::f16_from_f32(sycl::clamp(y, -65504.f, 65504.f));
+                             }
+                         });
 }
 
 }  // namespace p_h3_image_vae_detail
@@ -328,7 +549,7 @@ void PH3ImageVae::drop_decoder() {
     dec_held_bytes_ = 0;
     dec_loaded_ = false;
     x_emb_w16_ = proj_out_w16_ = nullptr;
-    x_emb_b_ = reg_tok_ = norm_out_w_ = norm_out_b_ = proj_out_b_ = rope_cos_ = rope_sin_ = nullptr;
+    x_emb_b_ = reg_tok_ = norm_out_w_ = norm_out_b_ = proj_out_b_ = dec_ones_hd_ = rope_cos_ = rope_sin_ = nullptr;
     rope_th_ = rope_tw_ = 0;
 }
 
@@ -382,56 +603,196 @@ bool PH3ImageVae::load_decoder(std::string& err) {
         proj_out_w16_ = up_f16_from_f32(v, dec_allocs_, dec_held_bytes_, what);
         read_f32_vec(*file_, "decoder.proj_out.bias", v);
         proj_out_b_ = up_f32(v, dec_allocs_, dec_held_bytes_, what);
+        std::vector<float> ones_hd(static_cast<size_t>(kDecHeadDim), 1.f);
+        dec_ones_hd_ = up_f32(ones_hd, dec_allocs_, dec_held_bytes_, what);
 
-        // Helper to load one linear layer (with optional [H, 3, D] -> [3, H, D] row permutation for to_qkv).
-        auto load_lin = [&](const std::string& base, bool perm_qkv) -> ImageVitLinear {
-            ImageVitLinear lin{};
-            const std::string wname = base + ".weight";
-            std::vector<float> bias;
-            read_f32_vec(*file_, base + ".bias", bias);
-            auto perm_row = [](int64_t dst) -> int64_t {
-                // dst = (qkv * 32 + h) * 64 + d  <-  src = (h * 3 + qkv) * 64 + d
-                const int64_t d = dst % kDecHeadDim;
-                const int64_t qh = dst / kDecHeadDim;
-                const int64_t qkv = qh / kDecHeads;
-                const int64_t h = qh % kDecHeads;
-                return (h * 3 + qkv) * kDecHeadDim + d;
+        dec_blocks_.clear();
+        dec_blocks_.reserve(kDecLayers);
+        auto perm_qkv_row = [](int64_t dst) -> int64_t {
+            // dst = (qkv * 32 + h) * 64 + d  <-  src = (h * 3 + qkv) * 64 + d
+            const int64_t d = dst % kDecHeadDim;
+            const int64_t qh = dst / kDecHeadDim;
+            const int64_t qkv = qh / kDecHeads;
+            const int64_t h = qh % kDecHeads;
+            return (h * 3 + qkv) * kDecHeadDim + d;
+        };
+
+        if (use_w8_ && dec_is_int8_) {
+            // Fast pipelined W8A8 loader: pack all small F32 vectors (norms, layer-scales, biases, row_scales) into
+            // one contiguous upload and stream each block's 64 MiB int8 weights via double-buffered page-locked
+            // staging with multithreaded QKV row permutation overlapped with async H2D DMA.
+            struct LayerMats {
+                ComfyQuantMatrix qkv, o, fc1, fc2;
             };
-            if (perm_qkv) {
-                std::vector<float> pb(bias.size());
-                for (int64_t r = 0; r < static_cast<int64_t>(bias.size()); ++r)
-                    pb[static_cast<size_t>(r)] = bias[static_cast<size_t>(perm_row(r))];
-                bias = std::move(pb);
-            }
-            lin.bias = up_f32(bias, dec_allocs_, dec_held_bytes_, what);
+            std::vector<LayerMats> lmats(kDecLayers);
+            std::vector<float> small_f32;
+            small_f32.reserve(static_cast<size_t>(kDecLayers) * 70000u);
+            auto push_f32 = [&](const float* src, size_t n) -> size_t {
+                const size_t off = small_f32.size();
+                small_f32.insert(small_f32.end(), src, src + n);
+                return off;
+            };
+            auto push_vec = [&](const std::string& tname) -> size_t {
+                read_f32_vec(*file_, tname, v);
+                return push_f32(v.data(), v.size());
+            };
+            struct BlockOffs {
+                size_t n1, n2, ls1, ls2;
+                size_t qkv_b, qkv_s, o_b, o_s, fc1_b, fc1_s, fc2_b, fc2_s;
+            };
+            std::vector<BlockOffs> boffs(kDecLayers);
+            size_t max_blk_w8 = 0;
+            for (int i = 0; i < kDecLayers; ++i) {
+                const std::string p = "decoder.transformer_blocks." + std::to_string(i) + ".";
+                BlockOffs& bo = boffs[static_cast<size_t>(i)];
+                LayerMats& lm = lmats[static_cast<size_t>(i)];
+                bo.n1 = push_vec(p + "norm1.weight");
+                bo.n2 = push_vec(p + "norm2.weight");
+                bo.ls1 = push_vec(p + "scale1");
+                bo.ls2 = push_vec(p + "scale2");
 
-            if (file_->has_matrix_quant(wname)) {
-                ComfyQuantMatrix qm;
-                if (!file_->matrix(wname, qm, err)) throw std::runtime_error(err);
-                lin.out = qm.n;
-                lin.in = qm.k;
-                if (use_w8_) {
-                    int8_t* w8_d = alloc<int8_t>(dec_allocs_, qm.n * qm.k, what);
-                    float* sw_d = alloc<float>(dec_allocs_, qm.n, what);
-                    if (perm_qkv) {
-                        std::vector<int8_t> pw(static_cast<size_t>(qm.n * qm.k));
-                        std::vector<float> ps(static_cast<size_t>(qm.n));
-                        for (int64_t r = 0; r < qm.n; ++r) {
-                            const int64_t sr = perm_row(r);
-                            std::memcpy(pw.data() + r * qm.k, qm.weight + sr * qm.k, static_cast<size_t>(qm.k));
-                            ps[static_cast<size_t>(r)] = qm.row_scale[sr];
-                        }
-                        gpu::copy(w8_d, pw.data(), pw.size());
-                        gpu::copy(sw_d, ps.data(), ps.size() * sizeof(float));
-                    } else {
-                        gpu::copy(w8_d, qm.weight, static_cast<size_t>(qm.n * qm.k));
-                        gpu::copy(sw_d, qm.row_scale, static_cast<size_t>(qm.n) * sizeof(float));
+                auto inspect_q = [&](const std::string& base, bool perm, ComfyQuantMatrix& qm, size_t& b_off,
+                                     size_t& s_off) {
+                    read_f32_vec(*file_, base + ".bias", v);
+                    if (perm) {
+                        std::vector<float> pb(v.size());
+                        for (int64_t r = 0; r < static_cast<int64_t>(v.size()); ++r)
+                            pb[static_cast<size_t>(r)] = v[static_cast<size_t>(perm_qkv_row(r))];
+                        v = std::move(pb);
                     }
-                    dec_held_bytes_ += static_cast<uint64_t>(qm.n * qm.k) + static_cast<uint64_t>(qm.n) * 4u;
-                    lin.w8 = w8_d;
-                    lin.sw = sw_d;
-                } else {
-                    // Non-W8A8 fallback: dequantize + inverse regular256 on CPU -> FP16
+                    b_off = push_f32(v.data(), v.size());
+                    if (!file_->matrix(base + ".weight", qm, err)) throw std::runtime_error(err);
+                    if (perm) {
+                        std::vector<float> ps(static_cast<size_t>(qm.n));
+                        for (int64_t r = 0; r < qm.n; ++r) ps[static_cast<size_t>(r)] = qm.row_scale[perm_qkv_row(r)];
+                        s_off = push_f32(ps.data(), ps.size());
+                    } else {
+                        s_off = push_f32(qm.row_scale, static_cast<size_t>(qm.n));
+                    }
+                };
+                inspect_q(p + "attn.to_qkv", true, lm.qkv, bo.qkv_b, bo.qkv_s);
+                inspect_q(p + "attn.to_out", false, lm.o, bo.o_b, bo.o_s);
+                inspect_q(p + "ff.w1", false, lm.fc1, bo.fc1_b, bo.fc1_s);
+                inspect_q(p + "ff.w2", false, lm.fc2, bo.fc2_b, bo.fc2_s);
+                const size_t bw = static_cast<size_t>(lm.qkv.n * lm.qkv.k + lm.o.n * lm.o.k + lm.fc1.n * lm.fc1.k +
+                                                      lm.fc2.n * lm.fc2.k);
+                max_blk_w8 = std::max(max_blk_w8, bw);
+            }
+
+            float* small_d = up_f32(small_f32, dec_allocs_, dec_held_bytes_, what);
+
+            // Double-buffered page-locked host staging (2 x 64 MiB); gracefully falls back to single heap buffer.
+            int8_t* stage[2] = {nullptr, nullptr};
+            gpu::Event* ev[2] = {nullptr, nullptr};
+            bool stage_pinned = gpu::alloc_host(reinterpret_cast<void**>(&stage[0]), max_blk_w8) &&
+                                gpu::alloc_host(reinterpret_cast<void**>(&stage[1]), max_blk_w8) &&
+                                gpu::event_create(&ev[0]) && gpu::event_create(&ev[1]);
+            auto free_stage = [&] {
+                if (s_ != nullptr) gpu::stream_sync(s_);
+                for (int k = 0; k < 2; ++k) {
+                    if (ev[k] != nullptr) gpu::event_destroy(ev[k]);
+                    if (stage[k] != nullptr) gpu::free(stage[k]);
+                    ev[k] = nullptr;
+                    stage[k] = nullptr;
+                }
+            };
+            if (!stage_pinned) free_stage();
+            std::vector<int8_t> stage_heap;
+            if (!stage_pinned) stage_heap.resize(max_blk_w8);
+
+            const int nt = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+            bool ev_used[2] = {false, false};
+            try {
+                for (int i = 0; i < kDecLayers; ++i) {
+                    const LayerMats& lm = lmats[static_cast<size_t>(i)];
+                    const BlockOffs& bo = boffs[static_cast<size_t>(i)];
+                    const size_t n_qkv = static_cast<size_t>(lm.qkv.n * lm.qkv.k);
+                    const size_t n_o = static_cast<size_t>(lm.o.n * lm.o.k);
+                    const size_t n_fc1 = static_cast<size_t>(lm.fc1.n * lm.fc1.k);
+                    const size_t n_fc2 = static_cast<size_t>(lm.fc2.n * lm.fc2.k);
+                    const size_t blk_bytes = n_qkv + n_o + n_fc1 + n_fc2;
+                    int8_t* w8_d = alloc<int8_t>(dec_allocs_, static_cast<int64_t>(blk_bytes), what);
+                    dec_held_bytes_ += blk_bytes;
+
+                    const int slot = i & 1;
+                    if (stage_pinned && ev_used[slot]) gpu::event_sync(ev[slot]);
+                    int8_t* dst = stage_pinned ? stage[slot] : stage_heap.data();
+
+                    // Pack QKV (permuted), O, FC1, FC2 in parallel across CPU threads.
+                    auto pack = [&](int tid) {
+                        const int64_t qrows = lm.qkv.n, qk = lm.qkv.k;
+                        const int64_t r0 = (qrows * tid) / nt, r1 = (qrows * (tid + 1)) / nt;
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const int64_t sr = perm_qkv_row(r);
+                            std::memcpy(dst + static_cast<size_t>(r * qk), lm.qkv.weight + sr * qk,
+                                        static_cast<size_t>(qk));
+                        }
+                        auto copy_part = [&](int8_t* out_p, const int8_t* in_p, size_t len) {
+                            const size_t lo = (len * static_cast<size_t>(tid)) / static_cast<size_t>(nt);
+                            const size_t hi = (len * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nt);
+                            if (hi > lo) std::memcpy(out_p + lo, in_p + lo, hi - lo);
+                        };
+                        copy_part(dst + n_qkv, lm.o.weight, n_o);
+                        copy_part(dst + n_qkv + n_o, lm.fc1.weight, n_fc1);
+                        copy_part(dst + n_qkv + n_o + n_fc1, lm.fc2.weight, n_fc2);
+                    };
+                    if (nt <= 1) {
+                        pack(0);
+                    } else {
+                        std::vector<std::thread> th;
+                        th.reserve(static_cast<size_t>(nt - 1));
+                        for (int ti = 1; ti < nt; ++ti) th.emplace_back(pack, ti);
+                        pack(0);
+                        for (std::thread& x : th) x.join();
+                    }
+
+                    if (stage_pinned) {
+                        if (!gpu::copy_async(w8_d, dst, blk_bytes, s_, "VAE dec", i))
+                            throw std::runtime_error(std::string(what) + ": upload failed: " + gpu::last_error());
+                        gpu::event_record(ev[slot], s_);
+                        ev_used[slot] = true;
+                    } else {
+                        if (!gpu::copy(w8_d, dst, blk_bytes))
+                            throw std::runtime_error(std::string(what) + ": upload failed: " + gpu::last_error());
+                    }
+
+                    ImageVitBlock blk{};
+                    blk.norm1.w = small_d + bo.n1;
+                    blk.norm2.w = small_d + bo.n2;
+                    blk.ls1 = small_d + bo.ls1;
+                    blk.ls2 = small_d + bo.ls2;
+                    blk.qkv = {nullptr, w8_d, small_d + bo.qkv_s, small_d + bo.qkv_b, lm.qkv.k, lm.qkv.n};
+                    blk.o = {nullptr, w8_d + n_qkv, small_d + bo.o_s, small_d + bo.o_b, lm.o.k, lm.o.n};
+                    blk.fc1 = {nullptr, w8_d + n_qkv + n_o, small_d + bo.fc1_s, small_d + bo.fc1_b, lm.fc1.k, lm.fc1.n};
+                    blk.fc2 = {nullptr, w8_d + n_qkv + n_o + n_fc1, small_d + bo.fc2_s, small_d + bo.fc2_b, lm.fc2.k,
+                               lm.fc2.n};
+                    dec_blocks_.push_back(blk);
+                }
+                free_stage();
+            } catch (...) {
+                free_stage();
+                throw;
+            }
+        } else {
+            // Non-W8A8 or BF16 fallback loader
+            auto load_lin = [&](const std::string& base, bool perm_qkv) -> ImageVitLinear {
+                ImageVitLinear lin{};
+                const std::string wname = base + ".weight";
+                std::vector<float> bias;
+                read_f32_vec(*file_, base + ".bias", bias);
+                if (perm_qkv) {
+                    std::vector<float> pb(bias.size());
+                    for (int64_t r = 0; r < static_cast<int64_t>(bias.size()); ++r)
+                        pb[static_cast<size_t>(r)] = bias[static_cast<size_t>(perm_qkv_row(r))];
+                    bias = std::move(pb);
+                }
+                lin.bias = up_f32(bias, dec_allocs_, dec_held_bytes_, what);
+
+                if (file_->has_matrix_quant(wname)) {
+                    ComfyQuantMatrix qm;
+                    if (!file_->matrix(wname, qm, err)) throw std::runtime_error(err);
+                    lin.out = qm.n;
+                    lin.in = qm.k;
                     std::vector<float> wf(static_cast<size_t>(qm.n * qm.k));
                     file_->rows(qm, 0, 0, qm.n, wf.data());
                     if (qm.rotate == 256)
@@ -439,54 +800,51 @@ bool PH3ImageVae::load_decoder(std::string& err) {
                     if (perm_qkv) {
                         std::vector<float> pw(wf.size());
                         for (int64_t r = 0; r < qm.n; ++r) {
-                            const int64_t sr = perm_row(r);
+                            const int64_t sr = perm_qkv_row(r);
                             std::memcpy(pw.data() + r * qm.k, wf.data() + sr * qm.k,
                                         static_cast<size_t>(qm.k) * sizeof(float));
                         }
                         wf = std::move(pw);
                     }
                     lin.w16 = up_f16_from_f32(wf, dec_allocs_, dec_held_bytes_, what);
-                }
-            } else {
-                const SafeTensor* t = file_->tensors().find(wname);
-                if (t == nullptr || t->shape.size() != 2)
-                    throw std::runtime_error("image engine (P-H3-Image VAE): missing 2D weight " + wname);
-                lin.out = t->shape[0];
-                lin.in = t->shape[1];
-                std::vector<float> wf;
-                read_f32_vec(*file_, wname, wf);
-                if (perm_qkv) {
-                    std::vector<float> pw(wf.size());
-                    for (int64_t r = 0; r < lin.out; ++r) {
-                        const int64_t sr = perm_row(r);
-                        std::memcpy(pw.data() + r * lin.in, wf.data() + sr * lin.in,
-                                    static_cast<size_t>(lin.in) * sizeof(float));
+                } else {
+                    const SafeTensor* t = file_->tensors().find(wname);
+                    if (t == nullptr || t->shape.size() != 2)
+                        throw std::runtime_error("image engine (P-H3-Image VAE): missing 2D weight " + wname);
+                    lin.out = t->shape[0];
+                    lin.in = t->shape[1];
+                    std::vector<float> wf;
+                    read_f32_vec(*file_, wname, wf);
+                    if (perm_qkv) {
+                        std::vector<float> pw(wf.size());
+                        for (int64_t r = 0; r < lin.out; ++r) {
+                            const int64_t sr = perm_qkv_row(r);
+                            std::memcpy(pw.data() + r * lin.in, wf.data() + sr * lin.in,
+                                        static_cast<size_t>(lin.in) * sizeof(float));
+                        }
+                        wf = std::move(pw);
                     }
-                    wf = std::move(pw);
+                    lin.w16 = up_f16_from_f32(wf, dec_allocs_, dec_held_bytes_, what);
                 }
-                lin.w16 = up_f16_from_f32(wf, dec_allocs_, dec_held_bytes_, what);
+                return lin;
+            };
+            for (int i = 0; i < kDecLayers; ++i) {
+                const std::string p = "decoder.transformer_blocks." + std::to_string(i) + ".";
+                ImageVitBlock blk{};
+                read_f32_vec(*file_, p + "norm1.weight", v);
+                blk.norm1.w = up_f32(v, dec_allocs_, dec_held_bytes_, what);
+                read_f32_vec(*file_, p + "norm2.weight", v);
+                blk.norm2.w = up_f32(v, dec_allocs_, dec_held_bytes_, what);
+                read_f32_vec(*file_, p + "scale1", v);
+                blk.ls1 = up_f32(v, dec_allocs_, dec_held_bytes_, what);
+                read_f32_vec(*file_, p + "scale2", v);
+                blk.ls2 = up_f32(v, dec_allocs_, dec_held_bytes_, what);
+                blk.qkv = load_lin(p + "attn.to_qkv", /*perm_qkv=*/true);
+                blk.o = load_lin(p + "attn.to_out", /*perm_qkv=*/false);
+                blk.fc1 = load_lin(p + "ff.w1", /*perm_qkv=*/false);
+                blk.fc2 = load_lin(p + "ff.w2", /*perm_qkv=*/false);
+                dec_blocks_.push_back(blk);
             }
-            return lin;
-        };
-
-        dec_blocks_.clear();
-        dec_blocks_.reserve(kDecLayers);
-        for (int i = 0; i < kDecLayers; ++i) {
-            const std::string p = "decoder.transformer_blocks." + std::to_string(i) + ".";
-            ImageVitBlock blk{};
-            read_f32_vec(*file_, p + "norm1.weight", v);
-            blk.norm1.w = up_f32(v, dec_allocs_, dec_held_bytes_, what);
-            read_f32_vec(*file_, p + "norm2.weight", v);
-            blk.norm2.w = up_f32(v, dec_allocs_, dec_held_bytes_, what);
-            read_f32_vec(*file_, p + "scale1", v);
-            blk.ls1 = up_f32(v, dec_allocs_, dec_held_bytes_, what);
-            read_f32_vec(*file_, p + "scale2", v);
-            blk.ls2 = up_f32(v, dec_allocs_, dec_held_bytes_, what);
-            blk.qkv = load_lin(p + "attn.to_qkv", /*perm_qkv=*/true);
-            blk.o = load_lin(p + "attn.to_out", /*perm_qkv=*/false);
-            blk.fc1 = load_lin(p + "ff.w1", /*perm_qkv=*/false);
-            blk.fc2 = load_lin(p + "ff.w2", /*perm_qkv=*/false);
-            dec_blocks_.push_back(blk);
         }
         dec_loaded_ = true;
         return true;
@@ -617,6 +975,187 @@ void PH3ImageVae::decode_tile(const float* z_tile, int64_t th, int64_t tw, std::
     }
 }
 
+struct PH3ImageVae::DecBatchScratch {
+    std::vector<void*> allocs;
+    int64_t cap_B = 0;
+    int64_t cap_N = 0;
+    uint16_t* z16 = nullptr;       // [B * N, 24]
+    float* emb32 = nullptr;        // [B * N, 2048]
+    float* x32 = nullptr;          // [B * T_tile, 2048]
+    uint16_t* h16 = nullptr;       // [B * N, 2048]
+    float* out32 = nullptr;        // [B * N, 768]
+    uint16_t *q16 = nullptr, *k16 = nullptr, *v16 = nullptr, *att16 = nullptr;   // [B * T_tile, 2048]
+    float* y32 = nullptr;          // [B * T_tile, 2 * 8192]
+    int8_t* x8 = nullptr;          // [B * T_tile, 8192]
+    float* sx = nullptr;           // [2 * B * T_tile]
+
+    void release(void* s) {
+        if (!allocs.empty()) {
+            if (s != nullptr) gpu::stream_sync(s);
+            for (void* p : allocs) gpu::free(p);
+            allocs.clear();
+        }
+        cap_B = cap_N = 0;
+        z16 = h16 = q16 = k16 = v16 = att16 = nullptr;
+        emb32 = x32 = out32 = y32 = sx = nullptr;
+        x8 = nullptr;
+    }
+
+    void ensure(int64_t B, int64_t N, void* s) {
+        if (B <= cap_B && N <= cap_N && x32 != nullptr) return;
+        release(s);
+        const int64_t T_tile = N + kDecRegTokens + 1;
+        const int64_t M = B * T_tile;
+        const char* what = "image engine (P-H3-Image VAE batch)";
+        z16 = alloc<uint16_t>(allocs, B * N * kLatCh, what);
+        emb32 = alloc<float>(allocs, B * N * kDecDim, what);
+        x32 = alloc<float>(allocs, M * kDecDim, what);
+        h16 = alloc<uint16_t>(allocs, B * N * kDecDim, what);
+        out32 = alloc<float>(allocs, B * N * 768, what);
+        q16 = alloc<uint16_t>(allocs, M * kDecDim, what);
+        k16 = alloc<uint16_t>(allocs, M * kDecDim, what);
+        v16 = alloc<uint16_t>(allocs, M * kDecDim, what);
+        att16 = alloc<uint16_t>(allocs, M * kDecDim, what);
+        y32 = alloc<float>(allocs, M * 2 * kDecInter, what);
+        x8 = alloc<int8_t>(allocs, M * kDecInter, what);
+        sx = alloc<float>(allocs, 2 * M, what);
+        cap_B = B;
+        cap_N = N;
+    }
+};
+
+void PH3ImageVae::decode_tiles_batch(const std::vector<const float*>& z_tiles, int64_t th, int64_t tw,
+                                     DecBatchScratch& sc, std::vector<std::vector<float>>& rgb_outs) {
+    const int64_t B = static_cast<int64_t>(z_tiles.size());
+    if (B <= 0) return;
+    const int64_t N = th * tw;
+    const int64_t T_tile = N + kDecRegTokens + 1;
+    const int64_t M = B * T_tile;
+    const int64_t C = kDecDim;
+    const int64_t F = kDecInter;
+
+    // 1) Host post_quant_conv [24, 24] -> [B * N, 24] FP16
+    std::vector<uint16_t> z16_h(static_cast<size_t>(B * N * kLatCh));
+    for (int64_t b = 0; b < B; ++b) {
+        const float* zt = z_tiles[static_cast<size_t>(b)];
+        uint16_t* dst = z16_h.data() + static_cast<size_t>(b * N * kLatCh);
+        for (int64_t p = 0; p < N; ++p) {
+            for (int64_t co = 0; co < kLatCh; ++co) {
+                float acc = post_quant_b_[static_cast<size_t>(co)];
+                const float* wr = post_quant_w_.data() + static_cast<size_t>(co * kLatCh);
+                for (int64_t ci = 0; ci < kLatCh; ++ci) acc += zt[ci * N + p] * wr[ci];
+                dst[static_cast<size_t>(p * kLatCh + co)] = kernels::f16_from_f32(std::clamp(acc, -65504.f, 65504.f));
+            }
+        }
+    }
+
+    ensure_tile_rope(th, tw);
+    sc.ensure(B, N, s_);
+    gpu::copy(sc.z16, z16_h.data(), z16_h.size() * sizeof(uint16_t));
+
+    // 2) Batched x_embedder + scatter register/cls tokens
+    gemm_.f16(sc.z16, x_emb_w16_, sc.emb32, B * N, C, kLatCh, C);
+    scatter_tile_embed(sc.emb32, x_emb_b_, reg_tok_, B, N, kDecRegTokens, T_tile, C, sc.x32, s_);
+
+    // 3) 36 ViT blocks batched across B tiles (W8A8 fused i8_gemm_bf16 / deferred DitOut + batched qi_sdpa_ex)
+    int sx_slot = 0;
+    auto next_sx = [&]() -> float* {
+        sx_slot ^= 1;
+        return sc.sx + static_cast<int64_t>(sx_slot) * M;
+    };
+    auto run_w8_deferred = [&](const ImageVitLinear& l, const int8_t* x8_in, const float* sx_in, float* y_buf) -> DitOut {
+        DitOut out;
+        out.C = l.out;
+        if (prefill::Gemm::w8a8(x8_in, sx_in, l.w8, l.sw, l.bias, y_buf, M, l.out, l.in, l.out, /*bf16_out=*/true,
+                                s_)) {
+            out.bf = reinterpret_cast<const uint16_t*>(y_buf);
+        } else {
+            out.i = reinterpret_cast<const int32_t*>(y_buf);
+            out.sx = sx_in;
+            out.sw = l.sw;
+            out.b = l.bias;
+        }
+        return out;
+    };
+
+    for (const ImageVitBlock& blk : dec_blocks_) {
+        // Attention: RMSNorm + Regular256 -> QKV GEMM -> QK-norm + periodic RoPE -> batched SDPA -> O GEMM + LS1
+        float* sx1 = next_sx();
+        kernels::rows_i8_of(VaeRmsI8Reg{sc.x32, blk.norm1.w, C, 1e-5f}, M, C, sc.x8, sx1, s_);
+        const DitOut qkv_out = run_w8_deferred(blk.qkv, sc.x8, sx1, sc.y32);
+        {
+            kernels::qk::Shape sh{M, kDecHeads, kDecHeads, kDecHeadDim};
+            sh.wq = dec_ones_hd_;
+            sh.wk = dec_ones_hd_;
+            sh.neox = true;
+            sh.eps = 1e-5f;
+            sh.n_rot = kDecRopeDim;
+            const VaeQkvOutIn in{qkv_out, C, kDecHeadDim};
+            const VaePeriodicTables tab{rope_cos_, rope_sin_, T_tile, kDecHeadDim / 2};
+            const kernels::qk::Rows16 out{sc.q16, sc.k16, sc.v16, kDecHeads, kDecHeads, kDecHeadDim};
+            kernels::qk::qk_norm_rope(q_of(s_), sh, in, tab, out);
+        }
+        {
+            QiSdpa a{};
+            a.q = sc.q16;
+            a.k = sc.k16;
+            a.v = sc.v16;
+            a.out = sc.att16;
+            a.batch = B;
+            a.heads = kDecHeads;
+            a.lq = T_tile;
+            a.lk = T_tile;
+            a.hd = kDecHeadDim;
+            a.q_row = a.k_row = a.v_row = a.o_row = C;
+            a.q_batch = a.k_batch = a.v_batch = a.o_batch = T_tile * C;
+            a.scale = 1.0f / std::sqrt(static_cast<float>(kDecHeadDim));
+            qi_sdpa_ex(a, s_);
+        }
+        float* sx_o = next_sx();
+        kernels::rows_i8(sc.att16, false, M, C, sc.x8, sx_o, nullptr, s_, true);
+        const DitOut o_out = run_w8_deferred(blk.o, sc.x8, sx_o, sc.y32);
+        ls_add_f32_out(sc.x32, o_out, blk.ls1, M, C, s_);
+
+        // SwiGLU MLP: RMSNorm + Regular256 -> FC1 GEMM -> SwiGLU + Regular256 -> FC2 GEMM + LS2
+        float* sx_m1 = next_sx();
+        kernels::rows_i8_of(VaeRmsI8Reg{sc.x32, blk.norm2.w, C, 1e-5f}, M, C, sc.x8, sx_m1, s_);
+        const DitOut fc1_out = run_w8_deferred(blk.fc1, sc.x8, sx_m1, sc.y32);
+        float* sx_m2 = next_sx();
+        kernels::rows_i8_of(VaeSwiGluI8Vec{fc1_out, F}, M, F, sc.x8, sx_m2, s_);
+        const DitOut fc2_out = run_w8_deferred(blk.fc2, sc.x8, sx_m2, sc.y32);
+        ls_add_f32_out(sc.x32, fc2_out, blk.ls2, M, C, s_);
+    }
+
+    // 4) Gather first N tokens of each tile -> LayerNorm16 -> proj_out [768, 2048]
+    gather_layer_norm16(sc.x32, norm_out_w_, norm_out_b_, B, N, T_tile, C, 1e-5f, sc.h16, s_);
+    gemm_.f16(sc.h16, proj_out_w16_, sc.out32, B * N, 768, C, 768);
+    qi_bias_add(sc.out32, proj_out_b_, B * N, 768, s_);
+    gpu::stream_sync(s_);
+
+    std::vector<float> patches(static_cast<size_t>(B * N * 768));
+    gpu::copy(patches.data(), sc.out32, patches.size() * sizeof(float));
+
+    // 5) PixelShuffle unpatchify for all B tiles
+    const int64_t H = th * kVaeRatio, W = tw * kVaeRatio;
+    rgb_outs.resize(static_cast<size_t>(B));
+    for (int64_t b = 0; b < B; ++b) {
+        std::vector<float>& rgb = rgb_outs[static_cast<size_t>(b)];
+        rgb.resize(static_cast<size_t>(3 * H * W));
+        const float* bp = patches.data() + static_cast<size_t>(b * N * 768);
+        for (int64_t ih = 0; ih < th; ++ih) {
+            for (int64_t iw = 0; iw < tw; ++iw) {
+                const float* src = bp + static_cast<size_t>((ih * tw + iw) * 768);
+                for (int64_t c = 0; c < 3; ++c) {
+                    for (int64_t py = 0; py < 16; ++py) {
+                        float* dst = rgb.data() + (c * H + ih * 16 + py) * W + iw * 16;
+                        std::memcpy(dst, src + (c * 16 + py) * 16, 16u * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+}
+
 void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std::vector<uint8_t>& out_rgba,
                          bool tiled) {
     const int64_t H = lat_h * kVaeRatio, W = lat_w * kVaeRatio;
@@ -641,31 +1180,84 @@ void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std:
     } else {
         const TilePlan yp = split_tiles(H, kTileSize, kTileOverlapMin, kVaeRatio);
         const TilePlan xp = split_tiles(W, kTileSize, kTileOverlapMin, kVaeRatio);
+        const size_t ny = yp.idx.size(), nx = xp.idx.size();
+        const size_t n_tiles = ny * nx;
+        const int64_t zth = yp.len[0] / kVaeRatio;
+        const int64_t ztw = xp.len[0] / kVaeRatio;
+        bool uniform_tiles = use_w8_ && !dec_blocks_.empty() && dec_blocks_[0].qkv.is_w8();
+        for (size_t i = 0; uniform_tiles && i < ny; ++i)
+            if (yp.len[i] / kVaeRatio != zth) uniform_tiles = false;
+        for (size_t j = 0; uniform_tiles && j < nx; ++j)
+            if (xp.len[j] / kVaeRatio != ztw) uniform_tiles = false;
+
+        std::vector<std::vector<float>> decoded_tiles(n_tiles);
+        if (uniform_tiles) {
+            std::vector<std::vector<float>> z_tiles(n_tiles);
+            for (size_t i = 0; i < ny; ++i) {
+                const int64_t zy0 = yp.idx[i] / kVaeRatio;
+                for (size_t j = 0; j < nx; ++j) {
+                    const int64_t zx0 = xp.idx[j] / kVaeRatio;
+                    std::vector<float>& zt = z_tiles[i * nx + j];
+                    zt.resize(static_cast<size_t>(kLatCh * zth * ztw));
+                    for (int64_t c = 0; c < kLatCh; ++c)
+                        for (int64_t yy = 0; yy < zth; ++yy)
+                            std::memcpy(zt.data() + (c * zth + yy) * ztw,
+                                        z.data() + (c * lat_h + zy0 + yy) * lat_w + zx0,
+                                        static_cast<size_t>(ztw) * sizeof(float));
+                }
+            }
+            size_t free_b = 0, total_b = 0;
+            gpu::mem_info(&free_b, &total_b);
+            const size_t batch_cap = free_b >= (1500ull << 20) ? 16u : (free_b >= (600ull << 20) ? 4u : 1u);
+            DecBatchScratch sc;
+            try {
+                for (size_t off = 0; off < n_tiles; off += batch_cap) {
+                    const size_t cnt = std::min(batch_cap, n_tiles - off);
+                    std::vector<const float*> ptrs(cnt);
+                    for (size_t k = 0; k < cnt; ++k) ptrs[k] = z_tiles[off + k].data();
+                    std::vector<std::vector<float>> outs;
+                    decode_tiles_batch(ptrs, zth, ztw, sc, outs);
+                    for (size_t k = 0; k < cnt; ++k) decoded_tiles[off + k] = std::move(outs[k]);
+                }
+                sc.release(s_);
+            } catch (...) {
+                sc.release(s_);
+                throw;
+            }
+        } else {
+            for (size_t i = 0; i < ny; ++i) {
+                const int64_t zy0 = yp.idx[i] / kVaeRatio;
+                const int64_t th_i = yp.len[i] / kVaeRatio;
+                for (size_t j = 0; j < nx; ++j) {
+                    const int64_t zx0 = xp.idx[j] / kVaeRatio;
+                    const int64_t tw_j = xp.len[j] / kVaeRatio;
+                    std::vector<float> z_tile(static_cast<size_t>(kLatCh * th_i * tw_j));
+                    for (int64_t c = 0; c < kLatCh; ++c)
+                        for (int64_t yy = 0; yy < th_i; ++yy)
+                            std::memcpy(z_tile.data() + (c * th_i + yy) * tw_j,
+                                        z.data() + (c * lat_h + zy0 + yy) * lat_w + zx0,
+                                        static_cast<size_t>(tw_j) * sizeof(float));
+                    decode_tile(z_tile.data(), th_i, tw_j, decoded_tiles[i * nx + j]);
+                }
+            }
+        }
+
         std::vector<float> strip;
         int64_t strip_h = 0;
         int64_t out_y = 0;
-        for (size_t i = 0; i < yp.idx.size(); ++i) {
-            const int64_t zy0 = yp.idx[i] / kVaeRatio;
-            const int64_t zth = yp.len[i] / kVaeRatio;
-            const int64_t next_y_ov = (i + 1 < yp.idx.size()) ? yp.overlap[i] : 0;
+        for (size_t i = 0; i < ny; ++i) {
+            const int64_t zth_i = yp.len[i] / kVaeRatio;
+            const int64_t next_y_ov = (i + 1 < ny) ? yp.overlap[i] : 0;
             std::vector<float> new_strip;
             if (next_y_ov > 0) new_strip.assign(static_cast<size_t>(3 * next_y_ov * W), 0.f);
             std::vector<float> left_tail;
             int64_t left_w = 0;
             int64_t out_x = 0;
             int64_t tile_kept_h = 0;
-            for (size_t j = 0; j < xp.idx.size(); ++j) {
-                const int64_t zx0 = xp.idx[j] / kVaeRatio;
-                const int64_t ztw = xp.len[j] / kVaeRatio;
-                std::vector<float> z_tile(static_cast<size_t>(kLatCh * zth * ztw));
-                for (int64_t c = 0; c < kLatCh; ++c)
-                    for (int64_t yy = 0; yy < zth; ++yy)
-                        std::memcpy(z_tile.data() + (c * zth + yy) * ztw,
-                                    z.data() + (c * lat_h + zy0 + yy) * lat_w + zx0,
-                                    static_cast<size_t>(ztw) * sizeof(float));
-                std::vector<float> tile;
-                decode_tile(z_tile.data(), zth, ztw, tile);
-                int64_t th_px = zth * kVaeRatio, tw_px = ztw * kVaeRatio;
+            for (size_t j = 0; j < nx; ++j) {
+                const int64_t ztw_j = xp.len[j] / kVaeRatio;
+                std::vector<float> tile = std::move(decoded_tiles[i * nx + j]);
+                int64_t th_px = zth_i * kVaeRatio, tw_px = ztw_j * kVaeRatio;
 
                 if (i > 0) {
                     const int64_t y_ov = yp.overlap[i - 1];
@@ -684,7 +1276,7 @@ void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std:
                     blend_chw(left_tail, 3, th_px, left_w, tile, th_px, tw_px, xp.overlap[j - 1], false, blended);
                     tile = std::move(blended);
                 }
-                if (j + 1 < xp.idx.size()) {
+                if (j + 1 < nx) {
                     const int64_t x_ov = xp.overlap[j];
                     left_tail.resize(static_cast<size_t>(3 * th_px * x_ov));
                     left_w = x_ov;
@@ -726,17 +1318,31 @@ void PH3ImageVae::decode(const float* latent, int64_t lat_h, int64_t lat_w, std:
         }
     }
 
-    // Finalize ImageNet -> [0, 1] -> RGBA8
-    for (int64_t y = 0; y < H; ++y) {
-        for (int64_t x = 0; x < W; ++x) {
-            uint8_t* px = out_rgba.data() + (y * W + x) * 4;
-            for (int c = 0; c < 3; ++c) {
-                const float v = canvas[(c * H + y) * W + x] * kImageNetStd[c] + kImageNetMean[c];
-                const float cl = std::clamp(v, 0.f, 1.f);
-                px[c] = static_cast<uint8_t>(std::lround(cl * 255.f));
+    // Finalize ImageNet -> [0, 1] -> RGBA8 in parallel across rows
+    const int nt = (H < 64) ? 1 : std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+    auto conv_rows = [&](int tid) {
+        const int64_t y0 = (H * tid) / nt;
+        const int64_t y1 = (H * (tid + 1)) / nt;
+        for (int64_t y = y0; y < y1; ++y) {
+            for (int64_t x = 0; x < W; ++x) {
+                uint8_t* px = out_rgba.data() + (y * W + x) * 4;
+                for (int c = 0; c < 3; ++c) {
+                    const float v = canvas[(c * H + y) * W + x] * kImageNetStd[c] + kImageNetMean[c];
+                    const float cl = std::clamp(v, 0.f, 1.f);
+                    px[c] = static_cast<uint8_t>(std::lround(cl * 255.f));
+                }
+                px[3] = 255;
             }
-            px[3] = 255;
         }
+    };
+    if (nt <= 1) {
+        conv_rows(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(static_cast<size_t>(nt - 1));
+        for (int ti = 1; ti < nt; ++ti) th.emplace_back(conv_rows, ti);
+        conv_rows(0);
+        for (std::thread& x : th) x.join();
     }
 }
 
@@ -819,95 +1425,146 @@ bool PH3ImageVae::load_encoder(std::string& err) {
     }
 }
 
-void PH3ImageVae::encode_tile(const float* rgb_chw, int64_t H, int64_t W, std::vector<float>& moments_48) {
-    const int64_t HW0 = H * W;
-    std::vector<float> hwc_in(static_cast<size_t>(HW0 * 3));
-    for (int64_t p = 0; p < HW0; ++p) {
-        hwc_in[static_cast<size_t>(p * 3 + 0)] = rgb_chw[0 * HW0 + p];
-        hwc_in[static_cast<size_t>(p * 3 + 1)] = rgb_chw[1 * HW0 + p];
-        hwc_in[static_cast<size_t>(p * 3 + 2)] = rgb_chw[2 * HW0 + p];
+struct PH3ImageVae::EncScratch {
+    std::vector<void*> allocs;
+    int64_t cap_b = 0;
+    int64_t cap_hw0 = 0;
+    float* a = nullptr;
+    float* b = nullptr;
+    float* c = nullptr;
+    uint16_t* col16 = nullptr;
+
+    void release(void* s) {
+        if (!allocs.empty()) {
+            if (s != nullptr) gpu::stream_sync(s);
+            for (void* p : allocs) gpu::free(p);
+            allocs.clear();
+        }
+        cap_b = 0;
+        cap_hw0 = 0;
+        a = b = c = nullptr;
+        col16 = nullptr;
     }
 
-    std::vector<void*> tmp;
-    const char* what = "image engine (P-H3-Image VAE enc tile)";
-    auto cleanup = [&] {
-        if (!tmp.empty()) {
-            gpu::stream_sync(s_);
-            for (void* p : tmp) gpu::free(p);
-            tmp.clear();
+    static uint64_t bytes_for(int64_t B, int64_t HW0) {
+        const int64_t max_act = B * std::max<int64_t>(HW0 * 128, (HW0 / 4) * 256);
+        const int64_t max_col =
+            B * std::max<int64_t>({HW0 * 9 * 128, (HW0 / 4) * 9 * 256, (HW0 / 16) * 9 * 512,
+                                   (HW0 / 256) * 9 * 1024, std::max<int64_t>(HW0 * 128, (HW0 / 4) * 256)});
+        return static_cast<uint64_t>(max_act) * 12u + static_cast<uint64_t>(max_col) * 2u;
+    }
+
+    void ensure(int64_t B, int64_t HW0, void* s) {
+        if (B <= cap_b && HW0 <= cap_hw0 && a != nullptr) return;
+        release(s);
+        const char* what = "image engine (P-H3-Image VAE enc tile)";
+        const int64_t max_act = B * std::max<int64_t>(HW0 * 128, (HW0 / 4) * 256);
+        const int64_t max_col =
+            B * std::max<int64_t>({HW0 * 9 * 128, (HW0 / 4) * 9 * 256, (HW0 / 16) * 9 * 512,
+                                   (HW0 / 256) * 9 * 1024, std::max<int64_t>(HW0 * 128, (HW0 / 4) * 256)});
+        a = alloc<float>(allocs, max_act, what);
+        b = alloc<float>(allocs, max_act, what);
+        c = alloc<float>(allocs, max_act, what);
+        col16 = alloc<uint16_t>(allocs, max_col, what);
+        cap_b = B;
+        cap_hw0 = HW0;
+    }
+};
+
+void PH3ImageVae::encode_tile(const float* rgb_chw, int64_t H, int64_t W, EncScratch& sc,
+                              std::vector<float>& moments_48) {
+    std::vector<const float*> ptrs = {rgb_chw};
+    std::vector<std::vector<float>> outs;
+    encode_tiles_batch(ptrs, H, W, sc, outs);
+    moments_48 = std::move(outs[0]);
+}
+
+void PH3ImageVae::encode_tiles_batch(const std::vector<const float*>& rgb_tiles, int64_t H, int64_t W, EncScratch& sc,
+                                     std::vector<std::vector<float>>& moments_out) {
+    const int64_t B = static_cast<int64_t>(rgb_tiles.size());
+    if (B <= 0) return;
+    const int64_t HW0 = H * W;
+    std::vector<float> hwc_in(static_cast<size_t>(B * HW0 * 3));
+    for (int64_t bi = 0; bi < B; ++bi) {
+        const float* rgb_chw = rgb_tiles[static_cast<size_t>(bi)];
+        float* dst = hwc_in.data() + static_cast<size_t>(bi * HW0 * 3);
+        for (int64_t p = 0; p < HW0; ++p) {
+            dst[static_cast<size_t>(p * 3 + 0)] = rgb_chw[0 * HW0 + p];
+            dst[static_cast<size_t>(p * 3 + 1)] = rgb_chw[1 * HW0 + p];
+            dst[static_cast<size_t>(p * 3 + 2)] = rgb_chw[2 * HW0 + p];
         }
-    };
-    try {
-        // Max intermediate sizes across levels for tile H x W:
-        // Level 0: H*W * 128 (im2col: H*W * 1152); Level 1: (H/2*W/2) * 256 (im2col: * 2304)
-        const int64_t max_act = std::max<int64_t>(HW0 * 128, (HW0 / 4) * 256);
-        const int64_t max_col = std::max<int64_t>({HW0 * 9 * 128, (HW0 / 4) * 9 * 256, (HW0 / 16) * 9 * 512,
-                                                   (HW0 / 256) * 9 * 1024});
-        float* a = alloc<float>(tmp, max_act, what);
-        float* b = alloc<float>(tmp, max_act, what);
-        float* c = alloc<float>(tmp, max_act, what);
-        float* col = alloc<float>(tmp, max_col, what);
-        uint16_t* col16 = alloc<uint16_t>(tmp, max_col, what);
-        float* rs = alloc<float>(tmp, HW0, what);
+    }
 
-        // conv_in: 3 -> 128
-        gpu::copy(a, hwc_in.data(), hwc_in.size() * sizeof(float));
-        im2col_3x3_hwc(a, H, W, 3, 1, 1, col, s_);
-        conv_gemm_f16(col, reinterpret_cast<const uint16_t*>(conv_in_w_), conv_in_b_, HW0, 128, 27, b, col16, rs,
-                      gemm_, s_);
-        std::swap(a, b);   // a holds current feature map
+    sc.ensure(B, HW0, s_);
+    float* a = sc.a;
+    float* b = sc.b;
+    float* c = sc.c;
+    uint16_t* col16 = sc.col16;
 
-        int64_t h = H, w = W;
-        for (int lv = 0; lv < 6; ++lv) {
-            for (int bi = 0; bi < 2; ++bi) {
-                const EncBlock& blk = enc_blocks_[static_cast<size_t>(lv) * 2u + static_cast<size_t>(bi)];
-                const int64_t hw = h * w;
-                group_norm_silu_hwc(a, blk.n1w, blk.n1b, hw, blk.in_ch, b, s_);
-                im2col_3x3_hwc(b, h, w, blk.in_ch, 1, 1, col, s_);
-                conv_gemm_f16(col, reinterpret_cast<const uint16_t*>(blk.c1w), blk.c1b, hw, blk.out_ch, 9 * blk.in_ch,
-                              c, col16, rs, gemm_, s_);
-                group_norm_silu_hwc(c, blk.n2w, blk.n2b, hw, blk.out_ch, b, s_);
-                im2col_3x3_hwc(b, h, w, blk.out_ch, 1, 1, col, s_);
-                conv_gemm_f16(col, reinterpret_cast<const uint16_t*>(blk.c2w), blk.c2b, hw, blk.out_ch, 9 * blk.out_ch,
-                              c, col16, rs, gemm_, s_);
-                if (blk.in_ch != blk.out_ch) {
-                    conv_gemm_f16(a, reinterpret_cast<const uint16_t*>(blk.scw), blk.scb, hw, blk.out_ch, blk.in_ch, b,
-                                  col16, rs, gemm_, s_);
-                    add_f32_inplace(c, b, hw * blk.out_ch, s_);
-                } else {
-                    add_f32_inplace(c, a, hw * blk.out_ch, s_);
-                }
-                std::swap(a, c);
+    // conv_in: 3 -> 128
+    gpu::copy(a, hwc_in.data(), hwc_in.size() * sizeof(float));
+    im2col_3x3_f32_to_f16_batched(a, B, H, W, 3, 1, 1, col16, s_);
+    conv_gemm_f16_direct(col16, reinterpret_cast<const uint16_t*>(conv_in_w_), conv_in_b_, B * HW0, 128, 27, b, gemm_,
+                         s_, /*half_sums=*/true);
+    std::swap(a, b);   // a holds current feature map
+
+    int64_t h = H, w = W;
+    for (int lv = 0; lv < 6; ++lv) {
+        for (int bi = 0; bi < 2; ++bi) {
+            const EncBlock& blk = enc_blocks_[static_cast<size_t>(lv) * 2u + static_cast<size_t>(bi)];
+            const int64_t hw = h * w;
+            const int64_t bhw = B * hw;
+            auto* b16 = reinterpret_cast<uint16_t*>(b);
+            group_norm_silu_hwc_f16_batched(a, blk.n1w, blk.n1b, B, hw, blk.in_ch, b16, s_);
+            im2col_3x3_f16_to_f16_batched(b16, B, h, w, blk.in_ch, 1, 1, col16, s_);
+            conv_gemm_f16_direct(col16, reinterpret_cast<const uint16_t*>(blk.c1w), blk.c1b, bhw, blk.out_ch,
+                                 9 * blk.in_ch, c, gemm_, s_, /*half_sums=*/true);
+            group_norm_silu_hwc_f16_batched(c, blk.n2w, blk.n2b, B, hw, blk.out_ch, b16, s_);
+            im2col_3x3_f16_to_f16_batched(b16, B, h, w, blk.out_ch, 1, 1, col16, s_);
+            conv_gemm_f16_direct(col16, reinterpret_cast<const uint16_t*>(blk.c2w), blk.c2b, bhw, blk.out_ch,
+                                 9 * blk.out_ch, c, gemm_, s_, /*half_sums=*/true);
+            if (blk.in_ch != blk.out_ch) {
+                f32_to_f16_clamped(a, col16, bhw * blk.in_ch, s_);
+                conv_gemm_f16_direct(col16, reinterpret_cast<const uint16_t*>(blk.scw), blk.scb, bhw, blk.out_ch,
+                                     blk.in_ch, b, gemm_, s_, /*half_sums=*/true);
+                add_f32_inplace(c, b, bhw * blk.out_ch, s_);
+            } else {
+                add_f32_inplace(c, a, bhw * blk.out_ch, s_);
             }
-            if (lv < 4) {
-                const EncDown& d = enc_downs_[static_cast<size_t>(lv)];
-                im2col_3x3_hwc(a, h, w, d.ch, 2, 0, col, s_);
-                h /= 2;
-                w /= 2;
-                conv_gemm_f16(col, reinterpret_cast<const uint16_t*>(d.w), d.b, h * w, d.ch, 9 * d.ch, b, col16, rs,
-                              gemm_, s_);
-                std::swap(a, b);
-            }
+            std::swap(a, c);
         }
-        const int64_t hw = h * w;
-        group_norm_silu_hwc(a, enc_norm_out_w_, enc_norm_out_b_, hw, 1024, b, s_);
-        im2col_3x3_hwc(b, h, w, 1024, 1, 1, col, s_);
-        conv_gemm_f16(col, reinterpret_cast<const uint16_t*>(enc_conv_out_w_), enc_conv_out_b_, hw, 48,
-                      int64_t{9} * 1024, c, col16, rs, gemm_, s_);
-        conv_gemm_f16(c, reinterpret_cast<const uint16_t*>(quant_conv_w_), quant_conv_b_, hw, 48, 48, b, col16, rs,
-                      gemm_, s_);
-        gpu::stream_sync(s_);
+        if (lv < 4) {
+            const EncDown& d = enc_downs_[static_cast<size_t>(lv)];
+            im2col_3x3_f32_to_f16_batched(a, B, h, w, d.ch, 2, 0, col16, s_);
+            h /= 2;
+            w /= 2;
+            conv_gemm_f16_direct(col16, reinterpret_cast<const uint16_t*>(d.w), d.b, B * h * w, d.ch, 9 * d.ch, b,
+                                 gemm_, s_, /*half_sums=*/true);
+            std::swap(a, b);
+        }
+    }
+    const int64_t hw = h * w;
+    const int64_t bhw = B * hw;
+    auto* b16 = reinterpret_cast<uint16_t*>(b);
+    group_norm_silu_hwc_f16_batched(a, enc_norm_out_w_, enc_norm_out_b_, B, hw, 1024, b16, s_);
+    im2col_3x3_f16_to_f16_batched(b16, B, h, w, 1024, 1, 1, col16, s_);
+    conv_gemm_f16_direct(col16, reinterpret_cast<const uint16_t*>(enc_conv_out_w_), enc_conv_out_b_, bhw, 48,
+                         int64_t{9} * 1024, c, gemm_, s_, /*half_sums=*/true);
+    f32_to_f16_clamped(c, col16, bhw * 48, s_);
+    conv_gemm_f16_direct(col16, reinterpret_cast<const uint16_t*>(quant_conv_w_), quant_conv_b_, bhw, 48, 48, b, gemm_,
+                         s_, /*half_sums=*/false);
+    gpu::stream_sync(s_);
 
-        std::vector<float> hwc_out(static_cast<size_t>(hw * 48));
-        gpu::copy(hwc_out.data(), b, hwc_out.size() * sizeof(float));
-        cleanup();
+    std::vector<float> hwc_out(static_cast<size_t>(bhw * 48));
+    gpu::copy(hwc_out.data(), b, hwc_out.size() * sizeof(float));
 
-        moments_48.resize(static_cast<size_t>(48 * hw));
+    moments_out.resize(static_cast<size_t>(B));
+    for (int64_t bi = 0; bi < B; ++bi) {
+        std::vector<float>& m = moments_out[static_cast<size_t>(bi)];
+        m.resize(static_cast<size_t>(48 * hw));
+        const float* src = hwc_out.data() + static_cast<size_t>(bi * hw * 48);
         for (int64_t p = 0; p < hw; ++p)
-            for (int64_t ch = 0; ch < 48; ++ch) moments_48[static_cast<size_t>(ch * hw + p)] = hwc_out[static_cast<size_t>(p * 48 + ch)];
-    } catch (...) {
-        cleanup();
-        throw;
+            for (int64_t ch = 0; ch < 48; ++ch) m[static_cast<size_t>(ch * hw + p)] = src[static_cast<size_t>(p * 48 + ch)];
     }
 }
 
@@ -922,73 +1579,142 @@ void PH3ImageVae::encode(const uint8_t* rgba, int64_t width, int64_t height, std
     std::string err;
     if (!load_encoder(err)) throw std::runtime_error(err);
 
-    // RGBA8 -> ImageNet normalized CHW [3][H][W]
+    // RGBA8 -> ImageNet normalized CHW [3][H][W] in parallel across rows
     std::vector<float> rgb(static_cast<size_t>(3 * height * width));
-    for (int64_t y = 0; y < height; ++y) {
-        for (int64_t x = 0; x < width; ++x) {
-            const uint8_t* px = rgba + (y * width + x) * 4;
-            for (int c = 0; c < 3; ++c)
-                rgb[static_cast<size_t>((c * height + y) * width + x)] =
-                    (static_cast<float>(px[c]) / 255.f - kImageNetMean[c]) / kImageNetStd[c];
+    {
+        const int nt = (height < 64) ? 1 : std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+        auto conv_rows = [&](int tid) {
+            const int64_t y0 = (height * tid) / nt;
+            const int64_t y1 = (height * (tid + 1)) / nt;
+            for (int64_t y = y0; y < y1; ++y) {
+                for (int64_t x = 0; x < width; ++x) {
+                    const uint8_t* px = rgba + (y * width + x) * 4;
+                    for (int c = 0; c < 3; ++c)
+                        rgb[static_cast<size_t>((c * height + y) * width + x)] =
+                            (static_cast<float>(px[c]) / 255.f - kImageNetMean[c]) / kImageNetStd[c];
+                }
+            }
+        };
+        if (nt <= 1) {
+            conv_rows(0);
+        } else {
+            std::vector<std::thread> th;
+            th.reserve(static_cast<size_t>(nt - 1));
+            for (int ti = 1; ti < nt; ++ti) th.emplace_back(conv_rows, ti);
+            conv_rows(0);
+            for (std::thread& x : th) x.join();
         }
     }
 
     std::vector<float> moments(static_cast<size_t>(48 * lat_h * lat_w));
-    if (!tiled || (height <= kTileSize && width <= kTileSize)) {
-        encode_tile(rgb.data(), height, width, moments);
-    } else {
-        const TilePlan yp = split_tiles(height, kTileSize, kTileOverlapMin, kVaeRatio);
-        const TilePlan xp = split_tiles(width, kTileSize, kTileOverlapMin, kVaeRatio);
-        const size_t ny = yp.idx.size(), nx = xp.idx.size();
-        std::vector<std::vector<std::vector<float>>> rows(ny);
-        std::vector<std::vector<int64_t>> rh(ny), rw(ny);
-        for (size_t i = 0; i < ny; ++i) {
-            rows[i].resize(nx);
-            rh[i].resize(nx);
-            rw[i].resize(nx);
-            for (size_t j = 0; j < nx; ++j) {
-                const int64_t th = yp.len[i], tw = xp.len[j];
-                std::vector<float> patch(static_cast<size_t>(3 * th * tw));
-                for (int64_t c = 0; c < 3; ++c)
-                    for (int64_t yy = 0; yy < th; ++yy)
-                        std::memcpy(patch.data() + (c * th + yy) * tw,
-                                    rgb.data() + (c * height + yp.idx[i] + yy) * width + xp.idx[j],
-                                    static_cast<size_t>(tw) * sizeof(float));
-                encode_tile(patch.data(), th, tw, rows[i][j]);
-                rh[i][j] = th / kVaeRatio;
-                rw[i][j] = tw / kVaeRatio;
+    EncScratch sc;
+    try {
+        if (!tiled || (height <= kTileSize && width <= kTileSize)) {
+            encode_tile(rgb.data(), height, width, sc, moments);
+        } else {
+            const TilePlan yp = split_tiles(height, kTileSize, kTileOverlapMin, kVaeRatio);
+            const TilePlan xp = split_tiles(width, kTileSize, kTileOverlapMin, kVaeRatio);
+            const size_t ny = yp.idx.size(), nx = xp.idx.size();
+            const size_t n_tiles = ny * nx;
+            std::vector<std::vector<std::vector<float>>> rows(ny);
+            std::vector<std::vector<int64_t>> rh(ny), rw(ny);
+            for (size_t i = 0; i < ny; ++i) {
+                rows[i].resize(nx);
+                rh[i].resize(nx);
+                rw[i].resize(nx);
+            }
+            const int64_t th0 = yp.len[0], tw0 = xp.len[0];
+            bool uniform = true;
+            for (size_t i = 0; uniform && i < ny; ++i)
+                if (yp.len[i] != th0) uniform = false;
+            for (size_t j = 0; uniform && j < nx; ++j)
+                if (xp.len[j] != tw0) uniform = false;
+
+            if (uniform && n_tiles > 1) {
+                size_t free_b = 0, total_b = 0;
+                gpu::mem_info(&free_b, &total_b);
+                const uint64_t one_tile_bytes = EncScratch::bytes_for(1, th0 * tw0);
+                const uint64_t avail = free_b > (1024ull << 20) ? (free_b - (1024ull << 20)) / 2u : 0u;
+                size_t batch_cap = one_tile_bytes > 0 ? static_cast<size_t>(avail / one_tile_bytes) : 1u;
+                batch_cap = std::clamp<size_t>(batch_cap, 1u, std::min<size_t>(8u, n_tiles));
+
+                std::vector<std::vector<float>> patches(batch_cap);
+                for (size_t off = 0; off < n_tiles; off += batch_cap) {
+                    const size_t cnt = std::min(batch_cap, n_tiles - off);
+                    std::vector<const float*> ptrs(cnt);
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const size_t idx = off + k;
+                        const size_t ti = idx / nx, tj = idx % nx;
+                        std::vector<float>& patch = patches[k];
+                        patch.resize(static_cast<size_t>(3 * th0 * tw0));
+                        for (int64_t c = 0; c < 3; ++c)
+                            for (int64_t yy = 0; yy < th0; ++yy)
+                                std::memcpy(patch.data() + (c * th0 + yy) * tw0,
+                                            rgb.data() + (c * height + yp.idx[ti] + yy) * width + xp.idx[tj],
+                                            static_cast<size_t>(tw0) * sizeof(float));
+                        ptrs[k] = patch.data();
+                    }
+                    std::vector<std::vector<float>> outs;
+                    encode_tiles_batch(ptrs, th0, tw0, sc, outs);
+                    for (size_t k = 0; k < cnt; ++k) {
+                        const size_t idx = off + k;
+                        const size_t ti = idx / nx, tj = idx % nx;
+                        rows[ti][tj] = std::move(outs[k]);
+                        rh[ti][tj] = th0 / kVaeRatio;
+                        rw[ti][tj] = tw0 / kVaeRatio;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < ny; ++i) {
+                    for (size_t j = 0; j < nx; ++j) {
+                        const int64_t th = yp.len[i], tw = xp.len[j];
+                        std::vector<float> patch(static_cast<size_t>(3 * th * tw));
+                        for (int64_t c = 0; c < 3; ++c)
+                            for (int64_t yy = 0; yy < th; ++yy)
+                                std::memcpy(patch.data() + (c * th + yy) * tw,
+                                            rgb.data() + (c * height + yp.idx[i] + yy) * width + xp.idx[j],
+                                            static_cast<size_t>(tw) * sizeof(float));
+                        encode_tile(patch.data(), th, tw, sc, rows[i][j]);
+                        rh[i][j] = th / kVaeRatio;
+                        rw[i][j] = tw / kVaeRatio;
+                    }
+                }
+            }
+            // Blend tiles matching vae.py tiled_encode
+            int64_t out_y = 0;
+            for (size_t i = 0; i < ny; ++i) {
+                int64_t out_x = 0, row_h = 0;
+                for (size_t j = 0; j < nx; ++j) {
+                    std::vector<float> t = rows[i][j];
+                    int64_t th = rh[i][j], tw = rw[i][j];
+                    if (i > 0) {
+                        std::vector<float> bl;
+                        blend_chw(rows[i - 1][j], 48, rh[i - 1][j], rw[i - 1][j], t, th, tw,
+                                  yp.overlap[i - 1] / kVaeRatio, true, bl);
+                        t = std::move(bl);
+                    }
+                    if (j > 0) {
+                        std::vector<float> bl;
+                        blend_chw(rows[i][j - 1], 48, rh[i][j - 1], rw[i][j - 1], t, th, tw,
+                                  xp.overlap[j - 1] / kVaeRatio, false, bl);
+                        t = std::move(bl);
+                    }
+                    const int64_t kh = (i + 1 < ny) ? (th - yp.overlap[i] / kVaeRatio) : th;
+                    const int64_t kw = (j + 1 < nx) ? (tw - xp.overlap[j] / kVaeRatio) : tw;
+                    for (int64_t c = 0; c < 48; ++c)
+                        for (int64_t yy = 0; yy < kh; ++yy)
+                            std::memcpy(moments.data() + (c * lat_h + out_y + yy) * lat_w + out_x,
+                                        t.data() + (c * th + yy) * tw, static_cast<size_t>(kw) * sizeof(float));
+                    row_h = kh;
+                    out_x += kw;
+                }
+                out_y += row_h;
             }
         }
-        // Blend tiles matching vae.py tiled_encode
-        int64_t out_y = 0;
-        for (size_t i = 0; i < ny; ++i) {
-            int64_t out_x = 0, row_h = 0;
-            for (size_t j = 0; j < nx; ++j) {
-                std::vector<float> t = rows[i][j];
-                int64_t th = rh[i][j], tw = rw[i][j];
-                if (i > 0) {
-                    std::vector<float> bl;
-                    blend_chw(rows[i - 1][j], 48, rh[i - 1][j], rw[i - 1][j], t, th, tw, yp.overlap[i - 1] / kVaeRatio,
-                              true, bl);
-                    t = std::move(bl);
-                }
-                if (j > 0) {
-                    std::vector<float> bl;
-                    blend_chw(rows[i][j - 1], 48, rh[i][j - 1], rw[i][j - 1], t, th, tw, xp.overlap[j - 1] / kVaeRatio,
-                              false, bl);
-                    t = std::move(bl);
-                }
-                const int64_t kh = (i + 1 < ny) ? (th - yp.overlap[i] / kVaeRatio) : th;
-                const int64_t kw = (j + 1 < nx) ? (tw - xp.overlap[j] / kVaeRatio) : tw;
-                for (int64_t c = 0; c < 48; ++c)
-                    for (int64_t yy = 0; yy < kh; ++yy)
-                        std::memcpy(moments.data() + (c * lat_h + out_y + yy) * lat_w + out_x,
-                                    t.data() + (c * th + yy) * tw, static_cast<size_t>(kw) * sizeof(float));
-                row_h = kh;
-                out_x += kw;
-            }
-            out_y += row_h;
-        }
+        sc.release(s_);
+    } catch (...) {
+        sc.release(s_);
+        throw;
     }
 
     // Posterior sample (seed=42 matching ComfyUI H3ImageVAE IMAGE_ENCODE_SEED) and latent normalization

@@ -74,8 +74,12 @@ public:
     const std::vector<float>& latents_std() const { return latents_std_; }
 
 private:
+    struct DecBatchScratch;
+    struct EncScratch;
     bool load_decoder(std::string& err);
     void decode_tile(const float* z_tile, int64_t th, int64_t tw, std::vector<float>& rgb_out);
+    void decode_tiles_batch(const std::vector<const float*>& z_tiles, int64_t th, int64_t tw,
+                            DecBatchScratch& sc, std::vector<std::vector<float>>& rgb_outs);
     void ensure_tile_rope(int64_t th, int64_t tw);
 
     struct EncBlock {
@@ -89,7 +93,9 @@ private:
         float *w = nullptr, *b = nullptr;                                        // [ch][ch][3][3] stride 2
     };
     bool load_encoder(std::string& err);
-    void encode_tile(const float* rgb_chw, int64_t h, int64_t w, std::vector<float>& moments_48);
+    void encode_tile(const float* rgb_chw, int64_t h, int64_t w, EncScratch& sc, std::vector<float>& moments_48);
+    void encode_tiles_batch(const std::vector<const float*>& rgb_tiles, int64_t h, int64_t w, EncScratch& sc,
+                            std::vector<std::vector<float>>& moments_out);
 
     std::unique_ptr<ComfyQuantFile> file_;
     void* s_ = nullptr;
@@ -115,6 +121,7 @@ private:
     float *norm_out_w_ = nullptr, *norm_out_b_ = nullptr;  // [2048] F32
     uint16_t* proj_out_w16_ = nullptr;                     // [768, 2048] FP16
     float* proj_out_b_ = nullptr;                          // [768] F32
+    float* dec_ones_hd_ = nullptr;                         // [64] F32 ones for weightless QK RMSNorm
     float *rope_cos_ = nullptr, *rope_sin_ = nullptr;      // [T][32] F32
     int64_t rope_th_ = 0, rope_tw_ = 0;
 

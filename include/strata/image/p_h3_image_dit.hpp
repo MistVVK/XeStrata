@@ -122,7 +122,11 @@ private:
     struct Block {
         MatMeta qkv, out, fc1, fc2;
         uint64_t off_n1 = 0, off_n2 = 0, off_nq = 0, off_nk = 0;   // FP32 norms in block region
-        std::string adaln_w_name, adaln_b_name;                     // F32 [96768, 16] & [96768] kept on host
+        std::string adaln_w_name, adaln_b_name;                     // F32/BF16 [96768, 16] & [96768] kept on host
+        const uint8_t* adaln_w_raw = nullptr;
+        const uint8_t* adaln_b_raw = nullptr;
+        bool adaln_w_f32 = false;
+        bool adaln_b_f32 = false;
     };
 
     struct RefinerBlock {
@@ -142,8 +146,10 @@ private:
                               int64_t& video_row0, int64_t& audio_row0);
     void eval_adaln(const std::string& w_name, const std::string& b_name, const std::vector<float>& unique_t,
                     int64_t modalities, int64_t expand, std::vector<float>& out_host) const;
-    void run_mat(const MatMeta& m, const uint8_t* blk_dev, const uint16_t* x16, const float* rs, float* y, int64_t rows,
-                 bool same_input, bool unpack_w4);
+    void eval_adaln_all_blocks(const std::vector<float>& unique_t, float* out_all, int64_t layer_stride) const;
+    DitOut run_mat(const MatMeta& m, const uint8_t* blk_dev, const uint16_t* x16, const float* rs, float* y,
+                   int64_t rows, bool same_input, bool unpack_w4, bool defer = false, int8_t* w8_dst = nullptr,
+                   uint16_t* w16_dst = nullptr, const float* pre_sx = nullptr);
     void build_lora_targets();
     bool dora_norms(const DitLoraSlot& slot, const LoraEntry& e, std::vector<float>& out, std::string& err);
     void install_prepare();
@@ -196,8 +202,16 @@ private:
     int32_t* mod_idx_dev_ = nullptr;     // [T] I32
     float* mod_dev_ = nullptr;           // [6 * 6 * 5376] F32 (up to 2 timesteps * 3 modalities * 6 params)
     int8_t* w8_unpack_ = nullptr;        // [28672 * 5376] INT8 (154 MiB when w8_usable_ && has_w4a8_)
+    int8_t* w8_unpack_2_ = nullptr;      // [5376 * 14336] INT8 (77 MiB for FC2 so FC1 & FC2 unpack once/block)
     uint16_t* w16_unpack_ = nullptr;     // [28672 * 5376] FP16 (308 MiB when !w8_usable_ && (has_w4a8_ || has_int8_))
-    int8_t* x8_buf_ = nullptr;           // [kBand * 14336 + 2 * kBand * 4] for DitI8Input
+    uint16_t* w16_unpack_2_ = nullptr;   // [5376 * 14336] FP16 (154 MiB for FC2 when !w8_usable_)
+    int8_t* x8_buf_ = nullptr;           // [band * 14336 + 2 * band * 4] for DitI8Input
+    float* sx_wide_ = nullptr;           // [2 * (2 * band)] scales for wide fused QKV/O/MLP bands
+    float* mod_host_pinned_ = nullptr;   // page-locked host staging for 50 blocks' AdaLN tables
+    size_t mod_host_pinned_bytes_ = 0;
+    std::vector<float> mod_host_fallback_;
+    int64_t band_cap_ = kBand;           // active band rows (2560 when budget allows, else 1024)
+    bool act_has_h16_ = false;           // whether current activation buffers include h16_/rs_
 
     // Cached RoPE signature
     int64_t rope_T_ = 0, rope_L_ = 0, rope_H_ = 0, rope_W_ = 0;

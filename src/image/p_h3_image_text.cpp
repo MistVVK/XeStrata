@@ -16,16 +16,21 @@
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/image_attn.hpp"
 #include "strata/kernels/qk_norm_rope.hpp"
+#include "strata/kernels/rows_i8.hpp"
+#include "strata/platform/env.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -78,40 +83,22 @@ void rms_norm_f32(const float* x, const float* w, int64_t T, int64_t C, float ep
     });
 }
 
-// Quantize FP32 x [T][K] with Regular Hadamard 256 into INT8 q [T][K] and per-row scale sx [T]
+// Quantize FP32 x [T][K] with Regular Hadamard 256 into INT8 q [T][K] and per-row scale sx [T] via shared 1-pass kernel.
+struct F32ToI8Reg {
+    static constexpr bool kRms = false, kKeep = false, kRegular = true;
+    const float* x;
+    int64_t K;
+    float raw(int64_t t, int64_t c) const { return x[t * K + c]; }
+    template <int W> void raw_w(int64_t t, int64_t c, float* o) const {
+        const Packed<float, W> fv = *reinterpret_cast<const Packed<float, W>*>(x + t * K + c);
+        for (int p = 0; p < W; ++p) o[p] = fv.v[p];
+    }
+    void keep(int64_t, int64_t, float) const {}
+    float inv(float) const { return 1.f; }
+};
+
 void quant_regular256_i8(const float* x, int64_t T, int64_t K, int8_t* out8, float* sx, void* stream) {
-    sycl::queue& q = q_of(stream);
-    const int64_t groups = K / 256;
-    q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> smem(sycl::range<1>(256), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * 256, 256), [=](sycl::nd_item<1> it) {
-            const int64_t t = (int64_t) it.get_group(0);
-            const int lid = (int) it.get_local_id(0);
-            const float* xr = x + t * K;
-            float* buf = &smem[0];
-            float amax = 0.f;
-            for (int64_t g = 0; g < groups; ++g) {
-                buf[lid] = xr[g * 256 + lid];
-                sycl::group_barrier(it.get_group());
-                const float v = regular256(buf, lid, it.get_group());
-                amax = sycl::fmax(amax, sycl::fabs(v));
-                sycl::group_barrier(it.get_group());
-            }
-            amax = sycl::reduce_over_group(it.get_group(), amax, sycl::maximum<float>());
-            const float d = amax > 0.f ? amax / 127.f : 1.f;
-            const float inv = amax > 0.f ? 127.f / amax : 0.f;
-            if (lid == 0) sx[t] = d;
-            int8_t* qr = out8 + t * K;
-            for (int64_t g = 0; g < groups; ++g) {
-                buf[lid] = xr[g * 256 + lid];
-                sycl::group_barrier(it.get_group());
-                const float v = regular256(buf, lid, it.get_group());
-                const float sc = sycl::clamp(sycl::rint(v * inv), -127.f, 127.f);
-                qr[g * 256 + lid] = (int8_t) sc;
-                sycl::group_barrier(it.get_group());
-            }
-        });
-    });
+    kernels::rows_i8_of(F32ToI8Reg{x, K}, T, K, out8, sx, stream);
 }
 
 // Regular Hadamard 256 FP32 x [T][K] -> FP16 out16 [T][K] (for non-W8A8 fallback on rotated weights)
@@ -193,34 +180,61 @@ struct SepQkvIn {
     }
 };
 
-// FP32 GEMM Y[T][N] = X[T][K] @ W[N][K]^T * output_std[n] + output_mean[n], exact FP32 accumulation (for TextConnector)
+// Tiled FP32 GEMM Y[T][N] = X[T][K] @ W[N][K]^T * output_std[n] + output_mean[n], exact FP32 accumulation.
+// 64x64 output tile per 16x16 work-group (4x4 register block, BK=16, 8 KiB SLM) cuts W bandwidth 64x vs 1-row-per-SG.
 void connector_gemm_f32(const float* X, const float* W, const float* out_std, const float* out_mean, int64_t T,
                         int64_t N, int64_t K, float* Y, void* stream) {
     sycl::queue& q = q_of(stream);
-    // One sub-group of 32 computes one (t, n) dot product over K=12800; 8 outputs per work-group (256 threads).
-    constexpr int64_t kRowsPerWg = 8;
-    const int64_t total_out = T * N;
-    const int64_t nwg = (total_out + kRowsPerWg - 1) / kRowsPerWg;
+    constexpr int64_t kBM = 64, kBN = 64, kBK = 16;
+    const size_t gm = static_cast<size_t>((T + kBM - 1) / kBM) * 16u;
+    const size_t gn = static_cast<size_t>((N + kBN - 1) / kBN) * 16u;
     q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<1>((size_t) (nwg * 256), 256),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-                           const auto sg = it.get_sub_group();
-                           const int lane = (int) sg.get_local_linear_id();
-                           const int64_t job = (int64_t) it.get_group(0) * kRowsPerWg + (int64_t) sg.get_group_linear_id();
-                           if (job >= total_out) return;
-                           const int64_t t = job / N;
-                           const int64_t n = job % N;
-                           const float* xr = X + t * K;
-                           const float* wr = W + n * K;
-                           float acc = 0.f;
-                           for (int64_t k = lane; k < K; k += 32) acc += xr[k] * wr[k];
-                           const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                           if (lane == 0) Y[job] = sum * out_std[n] + out_mean[n];
+        sycl::local_accessor<float, 1> as(sycl::range<1>(kBM * kBK), h);
+        sycl::local_accessor<float, 1> bs(sycl::range<1>(kBN * kBK), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gm, gn), sycl::range<2>(16, 16)),
+                       [=](sycl::nd_item<2> it) {
+                           const int64_t lm = static_cast<int64_t>(it.get_local_id(0));
+                           const int64_t ln = static_cast<int64_t>(it.get_local_id(1));
+                           const int64_t tid = lm * 16 + ln;
+                           const int64_t bm = static_cast<int64_t>(it.get_group(0)) * kBM;
+                           const int64_t bn = static_cast<int64_t>(it.get_group(1)) * kBN;
+
+                           float acc[4][4] = {};
+                           for (int64_t k0 = 0; k0 < K; k0 += kBK) {
+                               // 256 threads load 64x16 = 1024 floats of X and W (4 floats/thread, coalesced along K).
+                               for (int i = 0; i < 4; ++i) {
+                                   const int64_t idx = tid + i * 256;
+                                   const int64_t r = idx / kBK;
+                                   const int64_t c = idx - r * kBK;
+                                   const int64_t gm_r = bm + r;
+                                   const int64_t gn_r = bn + r;
+                                   const int64_t gk = k0 + c;
+                                   as[idx] = (gm_r < T && gk < K) ? X[gm_r * K + gk] : 0.f;
+                                   bs[idx] = (gn_r < N && gk < K) ? W[gn_r * K + gk] : 0.f;
+                               }
+                               sycl::group_barrier(it.get_group());
+                               for (int kk = 0; kk < kBK; ++kk) {
+                                   float av[4], bv[4];
+                                   for (int i = 0; i < 4; ++i) av[i] = as[(lm * 4 + i) * kBK + kk];
+                                   for (int j = 0; j < 4; ++j) bv[j] = bs[(ln * 4 + j) * kBK + kk];
+                                   for (int i = 0; i < 4; ++i)
+                                       for (int j = 0; j < 4; ++j) acc[i][j] += av[i] * bv[j];
+                               }
+                               sycl::group_barrier(it.get_group());
+                           }
+                           for (int i = 0; i < 4; ++i) {
+                               const int64_t t = bm + lm * 4 + i;
+                               if (t >= T) continue;
+                               for (int j = 0; j < 4; ++j) {
+                                   const int64_t n = bn + ln * 4 + j;
+                                   if (n < N) Y[t * N + n] = acc[i][j] * out_std[n] + out_mean[n];
+                               }
+                           }
                        });
     });
 }
 
-// Helper to load a BF16 or F32 tensor to FP32 vector on host
+// Helper to load a BF16 or F32 tensor to FP32 vector on host (multithreaded for large BF16 tensors)
 bool read_tensor_f32(const ComfyQuantFile& f, const std::string& name, std::vector<float>& out, std::string& err) {
     const SafeTensor* t = f.tensors().find(name);
     if (t == nullptr) {
@@ -230,7 +244,27 @@ bool read_tensor_f32(const ComfyQuantFile& f, const std::string& name, std::vect
     const int64_t n = t->elements();
     out.resize((size_t) n);
     if (t->dtype == "F32") return f.f32(name, out.data());
-    if (t->dtype == "BF16") return f.bf16(name, out.data());
+    if (t->dtype == "BF16") {
+        if (n >= 262144) {
+            const uint8_t* raw = nullptr;
+            uint64_t bytes = 0;
+            if (!f.raw(name, raw, bytes, err)) return false;
+            const auto* src = reinterpret_cast<const uint16_t*>(raw);
+            const int nt = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+            auto conv = [&](int tid) {
+                const int64_t lo = (n * tid) / nt;
+                const int64_t hi = (n * (tid + 1)) / nt;
+                for (int64_t i = lo; i < hi; ++i) out[(size_t) i] = kernels::f32_from_bf16(src[i]);
+            };
+            std::vector<std::thread> th;
+            th.reserve(static_cast<size_t>(nt - 1));
+            for (int ti = 1; ti < nt; ++ti) th.emplace_back(conv, ti);
+            conv(0);
+            for (std::thread& x : th) x.join();
+            return true;
+        }
+        return f.bf16(name, out.data());
+    }
     err = "p-h3-image text encoder: unsupported dtype " + t->dtype + " for " + name;
     return false;
 }
@@ -242,37 +276,6 @@ float* upload_f32(const std::vector<float>& v, std::vector<void*>& allocs, void*
         throw std::runtime_error(std::string("p-h3-image text encoder: GPU alloc: ") + gpu::last_error());
     allocs.push_back(d);
     if (!gpu::copy(d, v.data(), v.size() * sizeof(float)))
-        throw std::runtime_error(std::string("p-h3-image text encoder: GPU copy: ") + gpu::last_error());
-    return d;
-}
-
-// Helper to load a BF16 matrix tensor to FP16 on device (for Vision encoder)
-uint16_t* upload_bf16_as_f16(const ComfyQuantFile& f, const std::string& name, std::vector<void*>& allocs,
-                             void* /*stream*/) {
-    const SafeTensor* t = f.tensors().find(name);
-    if (t == nullptr) throw std::runtime_error("p-h3-image text encoder: missing " + name);
-    const uint8_t* raw = nullptr;
-    uint64_t bytes = 0;
-    std::string err;
-    if (!f.raw(name, raw, bytes, err)) throw std::runtime_error(err);
-    const int64_t elems = t->elements();
-    std::vector<uint16_t> h16((size_t) elems);
-    if (t->dtype == "BF16") {
-        const auto* src = reinterpret_cast<const uint16_t*>(raw);
-        for (int64_t i = 0; i < elems; ++i) h16[(size_t) i] = kernels::f16_from_f32(kernels::f32_from_bf16(src[i]));
-    } else if (t->dtype == "F32") {
-        const auto* src = reinterpret_cast<const float*>(raw);
-        for (int64_t i = 0; i < elems; ++i) h16[(size_t) i] = kernels::f16_from_f32(src[i]);
-    } else if (t->dtype == "F16") {
-        std::memcpy(h16.data(), raw, (size_t) elems * 2);
-    } else {
-        throw std::runtime_error("p-h3-image text encoder: unsupported dtype " + t->dtype + " for " + name);
-    }
-    uint16_t* d = nullptr;
-    if (!gpu::alloc_device(&d, (size_t) elems * 2))
-        throw std::runtime_error(std::string("p-h3-image text encoder: GPU alloc: ") + gpu::last_error());
-    allocs.push_back(d);
-    if (!gpu::copy(d, h16.data(), (size_t) elems * 2))
         throw std::runtime_error(std::string("p-h3-image text encoder: GPU copy: ") + gpu::last_error());
     return d;
 }
@@ -433,53 +436,148 @@ bool PH3ImageTextEncoder::encode_vision_pics(const std::vector<QiRef>& refs, std
         allocs.push_back(d_patch_w);
         const float* d_patch_b = upload_f32(patch_b_f32, allocs, s_);
 
-        // Load 24 ViT blocks onto device
-        std::vector<ImageVitBlock> blocks(kVisLayers);
-        auto load_norm = [&](const std::string& pfx) -> ImageVitNorm {
-            std::vector<float> w, b;
-            if (!read_tensor_f32(*file_, pfx + ".weight", w, err) || !read_tensor_f32(*file_, pfx + ".bias", b, err))
-                throw std::runtime_error(err);
-            return {upload_f32(w, allocs, s_), upload_f32(b, allocs, s_)};
+        // Batch-load all 24 ViT blocks + 4 mergers into 2 contiguous device buffers (all F32 norms/biases in 1 upload,
+        // all F16 linear weights converted in parallel across tensors and uploaded in 1 copy) to avoid >200 sync copies.
+        std::vector<float> vis_f32;
+        vis_f32.reserve(600000);
+        auto push_f32 = [&](const std::string& tname) -> size_t {
+            std::vector<float> tmp;
+            if (!read_tensor_f32(*file_, tname, tmp, err)) throw std::runtime_error(err);
+            const size_t off = vis_f32.size();
+            vis_f32.insert(vis_f32.end(), tmp.begin(), tmp.end());
+            return off;
         };
-        auto load_lin = [&](const std::string& pfx, int64_t out_n, int64_t in_k) -> ImageVitLinear {
-            ImageVitLinear l;
-            l.in = in_k;
-            l.out = out_n;
-            l.w16 = upload_bf16_as_f16(*file_, pfx + ".weight", allocs, s_);
-            std::vector<float> b;
-            if (!read_tensor_f32(*file_, pfx + ".bias", b, err)) throw std::runtime_error(err);
-            l.bias = upload_f32(b, allocs, s_);
-            return l;
+        struct PendingW16 {
+            const uint8_t* raw = nullptr;
+            int64_t elems = 0;
+            int kind = 0;   // 0=BF16, 1=F32, 2=F16
+            size_t off = 0;
         };
+        std::vector<PendingW16> pend_w16;
+        size_t total_w16_elems = 0;
+        auto queue_w16 = [&](const std::string& tname) -> size_t {
+            const SafeTensor* t = file_->tensors().find(tname);
+            if (t == nullptr) throw std::runtime_error("p-h3-image text encoder: missing " + tname);
+            const uint8_t* raw = nullptr;
+            uint64_t bytes = 0;
+            if (!file_->raw(tname, raw, bytes, err)) throw std::runtime_error(err);
+            PendingW16 pw;
+            pw.raw = raw;
+            pw.elems = t->elements();
+            if (t->dtype == "BF16") pw.kind = 0;
+            else if (t->dtype == "F32") pw.kind = 1;
+            else if (t->dtype == "F16") pw.kind = 2;
+            else throw std::runtime_error("p-h3-image text encoder: unsupported dtype " + t->dtype + " for " + tname);
+            pw.off = total_w16_elems;
+            total_w16_elems += static_cast<size_t>(pw.elems);
+            pend_w16.push_back(pw);
+            return pw.off;
+        };
+
+        struct NormOff { size_t w, b; };
+        struct LinOff { int64_t in, out; size_t w16, b; };
+        struct BlkOff { NormOff n1, n2; LinOff qkv, o, fc1, fc2; };
+        struct MergerOff { NormOff norm; LinOff fc1, fc2; bool norm_merged = false; };
+
+        auto reg_norm = [&](const std::string& pfx) -> NormOff {
+            return {push_f32(pfx + ".weight"), push_f32(pfx + ".bias")};
+        };
+        auto reg_lin = [&](const std::string& pfx, int64_t out_n, int64_t in_k) -> LinOff {
+            return {in_k, out_n, queue_w16(pfx + ".weight"), push_f32(pfx + ".bias")};
+        };
+
+        std::vector<BlkOff> blk_offs(kVisLayers);
         for (int64_t i = 0; i < kVisLayers; ++i) {
             const std::string pfx = "model.visual.blocks." + std::to_string(i);
-            ImageVitBlock& b = blocks[(size_t) i];
-            b.norm1 = load_norm(pfx + ".norm1");
-            b.norm2 = load_norm(pfx + ".norm2");
-            b.qkv = load_lin(pfx + ".attn.qkv", 3 * kVisHidden, kVisHidden);
-            b.o = load_lin(pfx + ".attn.proj", kVisHidden, kVisHidden);
-            b.fc1 = load_lin(pfx + ".mlp.linear_fc1", kVisInter, kVisHidden);
-            b.fc2 = load_lin(pfx + ".mlp.linear_fc2", kVisHidden, kVisInter);
+            BlkOff& bo = blk_offs[(size_t) i];
+            bo.n1 = reg_norm(pfx + ".norm1");
+            bo.n2 = reg_norm(pfx + ".norm2");
+            bo.qkv = reg_lin(pfx + ".attn.qkv", 3 * kVisHidden, kVisHidden);
+            bo.o = reg_lin(pfx + ".attn.proj", kVisHidden, kVisHidden);
+            bo.fc1 = reg_lin(pfx + ".mlp.linear_fc1", kVisInter, kVisHidden);
+            bo.fc2 = reg_lin(pfx + ".mlp.linear_fc2", kVisHidden, kVisInter);
         }
+        auto reg_merger = [&](const std::string& pfx, bool norm_merged) -> MergerOff {
+            return {reg_norm(pfx + ".norm"), reg_lin(pfx + ".linear_fc1", 4096, 4096),
+                    reg_lin(pfx + ".linear_fc2", kHidden, 4096), norm_merged};
+        };
+        const MergerOff main_mo = reg_merger("model.visual.merger", false);
+        const MergerOff deep_mo[3] = {
+            reg_merger("model.visual.deepstack_merger_list.0", true),
+            reg_merger("model.visual.deepstack_merger_list.1", true),
+            reg_merger("model.visual.deepstack_merger_list.2", true),
+        };
 
+        // Convert all Vision linear weights in parallel into one uninitialized contiguous FP16 buffer and upload once.
+        auto all_w16 = std::make_unique_for_overwrite<uint16_t[]>(total_w16_elems);
+        {
+            const int nt = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+            auto conv_all = [&](int tid) {
+                for (size_t idx = static_cast<size_t>(tid); idx < pend_w16.size(); idx += static_cast<size_t>(nt)) {
+                    const PendingW16& pw = pend_w16[idx];
+                    uint16_t* dst = all_w16.get() + pw.off;
+                    if (pw.kind == 0) {
+                        const auto* src = reinterpret_cast<const uint16_t*>(pw.raw);
+                        for (int64_t j = 0; j < pw.elems; ++j)
+                            dst[j] = kernels::f16_from_f32(kernels::f32_from_bf16(src[j]));
+                    } else if (pw.kind == 1) {
+                        const auto* src = reinterpret_cast<const float*>(pw.raw);
+                        for (int64_t j = 0; j < pw.elems; ++j) dst[j] = kernels::f16_from_f32(src[j]);
+                    } else {
+                        std::memcpy(dst, pw.raw, static_cast<size_t>(pw.elems) * 2u);
+                    }
+                }
+            };
+            if (nt <= 1) {
+                conv_all(0);
+            } else {
+                std::vector<std::thread> th;
+                th.reserve(static_cast<size_t>(nt - 1));
+                for (int ti = 1; ti < nt; ++ti) th.emplace_back(conv_all, ti);
+                conv_all(0);
+                for (std::thread& x : th) x.join();
+            }
+        }
+        const float* d_vis_f32 = upload_f32(vis_f32, allocs, s_);
+        uint16_t* d_vis_w16 = nullptr;
+        if (!gpu::alloc_device(&d_vis_w16, total_w16_elems * 2u) ||
+            !gpu::copy(d_vis_w16, all_w16.get(), total_w16_elems * 2u))
+            throw std::runtime_error(std::string("p-h3-image vision: weights upload: ") + gpu::last_error());
+        allocs.push_back(d_vis_w16);
+
+        auto bind_norm = [&](const NormOff& o) -> ImageVitNorm { return {d_vis_f32 + o.w, d_vis_f32 + o.b}; };
+        auto bind_lin = [&](const LinOff& o) -> ImageVitLinear {
+            ImageVitLinear l;
+            l.w16 = d_vis_w16 + o.w16;
+            l.bias = d_vis_f32 + o.b;
+            l.in = o.in;
+            l.out = o.out;
+            return l;
+        };
+        std::vector<ImageVitBlock> blocks(kVisLayers);
+        for (int64_t i = 0; i < kVisLayers; ++i) {
+            const BlkOff& bo = blk_offs[(size_t) i];
+            ImageVitBlock& b = blocks[(size_t) i];
+            b.norm1 = bind_norm(bo.n1);
+            b.norm2 = bind_norm(bo.n2);
+            b.qkv = bind_lin(bo.qkv);
+            b.o = bind_lin(bo.o);
+            b.fc1 = bind_lin(bo.fc1);
+            b.fc2 = bind_lin(bo.fc2);
+        }
         struct Merger {
             ImageVitNorm norm;
             ImageVitLinear fc1, fc2;
             bool norm_merged = false;
         };
-        auto load_merger = [&](const std::string& pfx, bool norm_merged) -> Merger {
-            Merger m;
-            m.norm_merged = norm_merged;
-            m.norm = load_norm(pfx + ".norm");
-            m.fc1 = load_lin(pfx + ".linear_fc1", 4096, 4096);
-            m.fc2 = load_lin(pfx + ".linear_fc2", kHidden, 4096);
-            return m;
+        auto bind_merger = [&](const MergerOff& mo) -> Merger {
+            return {bind_norm(mo.norm), bind_lin(mo.fc1), bind_lin(mo.fc2), mo.norm_merged};
         };
-        const Merger main_merger = load_merger("model.visual.merger", false);
+        const Merger main_merger = bind_merger(main_mo);
         const Merger deep_mergers[3] = {
-            load_merger("model.visual.deepstack_merger_list.0", true),
-            load_merger("model.visual.deepstack_merger_list.1", true),
-            load_merger("model.visual.deepstack_merger_list.2", true),
+            bind_merger(deep_mo[0]),
+            bind_merger(deep_mo[1]),
+            bind_merger(deep_mo[2]),
         };
         constexpr int64_t kDeepLayers[3] = {5, 11, 17};
 
@@ -1034,15 +1132,31 @@ bool PH3ImageTextEncoder::run_connector(const std::vector<float> captured[5], in
         !read_tensor_f32(*file_, "text_connector.sink_embedding", sink, err))
         return false;
 
-    // Concatenate and standardize [T][12800] on host
+    // Concatenate and standardize [T][12800] on host in parallel
     std::vector<float> x_std((size_t) (T * kConnectorIn));
-    for (int64_t t = 0; t < T; ++t) {
-        float* dst = x_std.data() + t * kConnectorIn;
-        for (int s = 0; s < 5; ++s) {
-            const float* src = captured[s].data() + t * kHidden;
-            const int64_t off = (int64_t) s * kHidden;
-            for (int64_t c = 0; c < kHidden; ++c)
-                dst[off + c] = (src[c] - in_mean[(size_t) (off + c)]) / in_std[(size_t) (off + c)];
+    {
+        const int nt = (T < 64) ? 1 : std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
+        auto work = [&](int tid) {
+            const int64_t t0 = (T * tid) / nt;
+            const int64_t t1 = (T * (tid + 1)) / nt;
+            for (int64_t t = t0; t < t1; ++t) {
+                float* dst = x_std.data() + t * kConnectorIn;
+                for (int s = 0; s < 5; ++s) {
+                    const float* src = captured[s].data() + t * kHidden;
+                    const int64_t off = (int64_t) s * kHidden;
+                    for (int64_t c = 0; c < kHidden; ++c)
+                        dst[off + c] = (src[c] - in_mean[(size_t) (off + c)]) / in_std[(size_t) (off + c)];
+                }
+            }
+        };
+        if (nt <= 1) {
+            work(0);
+        } else {
+            std::vector<std::thread> th;
+            th.reserve(static_cast<size_t>(nt - 1));
+            for (int ti = 1; ti < nt; ++ti) th.emplace_back(work, ti);
+            work(0);
+            for (std::thread& x : th) x.join();
         }
     }
 
@@ -1088,11 +1202,19 @@ bool PH3ImageTextEncoder::encode(const std::vector<int32_t>& ids, const std::vec
         return false;
     }
 
+    const char* prof_env = strata::env_get("IMAGE_PROFILE");
+    const bool prof = prof_env != nullptr && prof_env[0] != '\0' && std::strcmp(prof_env, "0") != 0;
+    auto now_s = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+
     // Stage 2a: Vision encoder (edit only; frees all vision VRAM before LM)
     std::vector<VisionPic> pics;
+    const auto t_vis0 = std::chrono::steady_clock::now();
     if (!refs.empty()) {
         if (!encode_vision_pics(refs, pics, err)) return false;
     }
+    const double vis_s = refs.empty() ? 0.0 : now_s(t_vis0);
 
     // Expand <|image_pad|> placeholders in ids to each picture's merged token count
     std::vector<int32_t> expanded;
@@ -1135,10 +1257,17 @@ bool PH3ImageTextEncoder::encode(const std::vector<int32_t>& ids, const std::vec
 
     // Stage 2b: 36-layer LM (frees all LM VRAM before connector)
     std::vector<float> captured[5];
+    const auto t_lm0 = std::chrono::steady_clock::now();
     if (!run_lm(expanded, pics, pic_starts, captured, err)) return false;
+    const double lm_s = now_s(t_lm0);
 
     // Stage 2c: F32 TextConnector (frees all connector VRAM before returning)
+    const auto t_conn0 = std::chrono::steady_clock::now();
     if (!run_connector(captured, T, out.states, err)) return false;
+    const double conn_s = now_s(t_conn0);
+    if (prof)
+        std::fprintf(stderr, "[p-h3-image] text_sub: vision=%.3fs lm=%.3fs connector=%.3fs (T=%lld)\n", vis_s, lm_s,
+                     conn_s, (long long) T);
     out.rows = T;
     return true;
 }

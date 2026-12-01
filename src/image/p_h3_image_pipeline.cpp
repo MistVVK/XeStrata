@@ -310,9 +310,14 @@ std::vector<uint8_t> PH3ImagePipeline::generate(const QiRequest& r, QiTimes* tim
         cached_text_ = std::move(txt_out);
         log_vec_stats("text_states", cached_text_.states);
         cached_ref_latents_.clear();
+        const double text_only_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_text0).count();
+        if (profile_vram_enabled())
+            std::fprintf(stderr, "[p-h3-image] timing text_encode=%.3fs (rows=%lld refs=%zu)\n", text_only_s,
+                         (long long) cached_text_.rows, r.refs.size());
         log_stage_vram("stage2_after_text", held());
 
         if (!r.refs.empty()) {
+            const auto t_ref0 = std::chrono::steady_clock::now();
             if (stage) stage("refs");
             if (!ensure_vae(err)) throw std::runtime_error(err);
             cached_ref_latents_.reserve(r.refs.size());
@@ -328,6 +333,10 @@ std::vector<uint8_t> PH3ImagePipeline::generate(const QiRequest& r, QiTimes* tim
             // Drop Edit CNN encoder immediately before Stage 3!
             vae_->drop_encoder();
             if (s_ != nullptr) gpu::stream_sync(s_);
+            if (profile_vram_enabled()) {
+                const double ref_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ref0).count();
+                std::fprintf(stderr, "[p-h3-image] timing vae_encode_refs=%.3fs (n=%zu)\n", ref_s, r.refs.size());
+            }
             log_stage_vram("stage2_after_vae_enc_drop", held());
         }
 
