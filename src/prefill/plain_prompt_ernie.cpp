@@ -347,6 +347,8 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
     };
 
     const uint64_t gen = decode_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool dram_holds_all = (dram_tier.n_slots >= total_experts);
+    int64_t vram_free_rem = vram_tier.free_in_layer(ml);
     size_t next_miss = 0;
     std::array<PendingMiss, RING> inflight{};
     bool ring_copy_busy[RING] = {};
@@ -367,12 +369,9 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
             pm.e = e;
             pm.ring_i = rslot;
 
-            // Check Tier 2 DRAM cache first (promote if in-flight prefetch)
+            // Check Tier 2 DRAM cache first; any unstarted prefetch for `key` is promoted cleanly onto a bound
+            // destination by enqueue_demand() below (avoiding unbound promote_to_demand with dst=nullptr).
             const uint8_t* dptr = dram_tier.lookup_ptr(key);
-            if (!dptr && ssd_sched.promote_to_demand(key)) {
-                ssd_sched.wait_all_demand();
-                dptr = dram_tier.lookup_ptr(key);
-            }
             if (dptr) {
                 pm.is_dram = true;
                 pm.dram_ptr = dptr;
@@ -380,9 +379,13 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
                 ++stat_ram_reads;
                 ++stat_misses;
             } else {
-                // Cold NVMe read through Track H Step 2 TwoPriorityExpertScheduler -> DramCache or pinned h_ring
+                // Cold NVMe read through Track H Step 2 TwoPriorityExpertScheduler -> DramCache or pinned h_ring.
+                // When DRAM holds all experts, always populate DRAM once so future VRAM evictions need zero D2H
+                // copyback and zero SSD re-reads; otherwise skip duplicating experts filling empty VRAM slots.
                 uint8_t* read_dst = h_ring[rslot];
-                if (dram_tier.n_slots > 0 && !drop_os_cache) {
+                if (!dram_holds_all && vram_free_rem > 0) {
+                    --vram_free_rem;
+                } else if (dram_tier.n_slots > 0 && !drop_os_cache) {
                     int32_t ds = -1;
                     uint8_t* dp = dram_tier.reserve_slot(key, ml, /*allow_evict=*/true, /*for_prefetch=*/false, ds);
                     if (dp && ds >= 0) {
@@ -451,10 +454,11 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
                 vslot = cand;
                 ++stat_swaps;
                 if (evicted_e >= 0) {
-                    // Ensure compute stream has finished reading the evicted VRAM slot before copy_s overwrites it
+                    // Ensure compute stream has finished reading the evicted VRAM slot before copy_s overwrites it.
+                    // Skip D2H copyback during prefill: when DRAM holds all experts, every resident already has a
+                    // pinned DRAM copy; otherwise Order A evicts the coldest victims and D2H only stalls copy_s.
                     gpu::event_record(ev_prefill_evict, cs);
                     gpu::stream_wait_event(copy_s, ev_prefill_evict);
-                    schedule_copyback(ml, evicted_e, vram_tier.ptr(vslot));
                 }
             }
         }
@@ -483,8 +487,9 @@ void PlainModel::ErnieState::run_moe_prefill(int l, int T, ErnieStageProfile& sp
         }
         // Mark pinned staging slot busy so it is synced only when that ring slot wraps around (overlaps up to RING
         // H2D copies with compute instead of serializing every expert).
-        if (host_src == h_ring[pm.ring_i] || host_src == h_dram_stage[pm.ring_i])
+        if (host_src == h_ring[pm.ring_i] || host_src == h_dram_stage[pm.ring_i]) {
             ring_copy_busy[pm.ring_i] = true;
+        }
 
         enqueue_next_misses();
     }

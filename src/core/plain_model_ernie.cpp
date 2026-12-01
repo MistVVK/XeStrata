@@ -1020,7 +1020,9 @@ StreamExpertReq PlainModel::ErnieState::build_expert_req(int64_t ml, int32_t e, 
 }
 
 void PlainModel::ErnieState::schedule_copyback(int64_t ml, int32_t old_e, const uint8_t* old_dev_ptr) {
-    if (old_e < 0 || !old_dev_ptr || dram_tier.n_slots <= 0 || !copyback_s) return;
+    // Only issue D2H copyback into page-locked DRAM: copying back to unpinned host memory stalls copy_s on
+    // driver staging transfers and hurts cold streaming throughput.
+    if (old_e < 0 || !old_dev_ptr || dram_tier.n_slots <= 0 || !dram_tier.pinned || !copyback_s) return;
     const int32_t old_key = static_cast<int32_t>(ml * d.experts + old_e);
     if (dram_tier.lookup_ptr(old_key) != nullptr) return;
     int32_t dslot = -1;
@@ -1142,26 +1144,35 @@ void PlainModel::ErnieState::start_schedulers() {
                     if (lookahead_stop.load(std::memory_order_acquire)) return;
                     if (!lookahead_mb.take(job)) continue;
                 }
+                // Adaptive hit-rate gate: avoid saturating NVMe demand bandwidth when next-layer residual routing
+                // predictions miss too often (e.g. cold 512-expert streaming), while periodically re-probing.
+                if (ssd_sched.pending_demand() > 0) continue;
+                const SsdSchedulerStats ss = ssd_sched.stats();
+                if (ss.prefetch_submitted >= 32 && ss.prefetch_promoted * 4 < ss.prefetch_submitted &&
+                    (job.gen & 63ull) != 0ull) {
+                    continue;
+                }
                 build_lookahead_residual_input(job.x_post_attn.data(),
                                                job.shared_out.empty() ? nullptr : job.shared_out.data(),
                                                x_pred.data(), d.hidden, 1.0f);
-                for (int ahead = 1; ahead <= 2; ++ahead) {
-                    const int64_t next_ml = job.ml + ahead;
-                    if (next_ml < 0 || next_ml >= n_moe) continue;
+                const int64_t next_ml = job.ml + 1;
+                if (next_ml >= 0 && next_ml < n_moe) {
                     const ErnieLayer& NL = layers[static_cast<size_t>(next_ml + 1)];
-                    if (NL.h_router_w.empty()) continue;
-                    const LookaheadPrediction pred =
-                        predict_router_topk_f32(next_ml, ahead, x_pred.data(), NL.h_router_w.data(),
-                                                NL.h_router_bias.empty() ? nullptr : NL.h_router_bias.data(),
-                                                d.hidden, d.experts, /*top_k=*/4, /*use_sigmoid=*/true);
-                    for (int64_t e : pred.experts) {
-                        if (e < 0 || e >= d.experts) continue;
-                        if (vram_tier.lookup(next_ml, e) >= 0) continue;
-                        const int32_t key = static_cast<int32_t>(next_ml * d.experts + e);
-                        if (dram_tier.lookup_ptr(key) != nullptr) continue;
-                        StreamExpertReq req = build_expert_req(next_ml, static_cast<int32_t>(e), job.gen, -1, nullptr);
-                        if (ssd_sched.enqueue_prefetch(req)) {
-                            stat_lookahead_enq.fetch_add(1, std::memory_order_relaxed);
+                    if (!NL.h_router_w.empty()) {
+                        const LookaheadPrediction pred =
+                            predict_router_topk_f32(next_ml, /*ahead=*/1, x_pred.data(), NL.h_router_w.data(),
+                                                    NL.h_router_bias.empty() ? nullptr : NL.h_router_bias.data(),
+                                                    d.hidden, d.experts, /*top_k=*/2, /*use_sigmoid=*/true);
+                        for (int64_t e : pred.experts) {
+                            if (e < 0 || e >= d.experts) continue;
+                            if (vram_tier.lookup(next_ml, e) >= 0) continue;
+                            const int32_t key = static_cast<int32_t>(next_ml * d.experts + e);
+                            if (dram_tier.lookup_ptr(key) != nullptr) continue;
+                            if (ssd_sched.pending_demand() > 0) break;
+                            StreamExpertReq req = build_expert_req(next_ml, static_cast<int32_t>(e), job.gen, -1, nullptr);
+                            if (ssd_sched.enqueue_prefetch(req)) {
+                                stat_lookahead_enq.fetch_add(1, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }
@@ -1847,13 +1858,9 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
                     }
                 }
 
-                // Check Tier 2 DramCache first (if a prefetch for `key` is already in-flight into DramCache,
-                // promote it to demand and wait briefly so we avoid duplicate NVMe I/O).
+                // Check Tier 2 DramCache first; if a prefetch for `key` is still unstarted in q_prefetch_,
+                // enqueue_demand() below promotes it cleanly onto a bound slot/buffer (avoiding unbound dst=null).
                 uint8_t* dp = dram_tier.lookup_ptr(key);
-                if (dp == nullptr && dram_tier.n_slots > 0 && ssd_sched.promote_to_demand(key)) {
-                    ssd_sched.wait_all_demand();
-                    dp = dram_tier.lookup_ptr(key);
-                }
                 if (dp != nullptr) {
                     sm.host_ptr = dp;
                     sm.in_dram = true;
@@ -3874,7 +3881,10 @@ bool PlainModel::load_ernie(std::string& err) {
             }
             E.vram_cache_bytes = actual_vram_bytes;
 
-            // Tier 2 DRAM cache (sector-aligned slots for Track H DirectFile + Copyback + Lookahead)
+            // Tier 2 DRAM cache (sector-aligned slots for Track H DirectFile + Copyback + Lookahead).
+            // When host RAM comfortably holds all experts (not just total - VRAM), cap at total_experts so every
+            // expert loaded once into pinned DRAM stays there without needing D2H copyback on VRAM eviction or
+            // re-reading from NVMe on subsequent prefill chunks.
             const int64_t rem_experts = std::max<int64_t>(0, E.total_experts - E.vram_tier.n_slots);
             uint64_t dram_budget = 0;
             detail::HostMemory hm{};
@@ -3890,13 +3900,20 @@ bool PlainModel::load_ernie(std::string& err) {
             } else if (have_hm && hm.available > headroom) {
                 dram_budget = hm.available - headroom;
             }
-            const int64_t want_dram = std::min<int64_t>(rem_experts, static_cast<int64_t>(dram_budget / E.ring_stride));
+            const int64_t budget_slots = static_cast<int64_t>(dram_budget / E.ring_stride);
+            const int64_t want_dram =
+                (budget_slots >= E.total_experts) ? E.total_experts : std::min<int64_t>(rem_experts, budget_slots);
             const uint64_t dram_bytes = static_cast<uint64_t>(want_dram) * E.ring_stride;
-            const uint64_t ssd_rem = static_cast<uint64_t>(std::max<int64_t>(0, rem_experts - want_dram)) * E.ring_stride;
+            const uint64_t ssd_rem =
+                static_cast<uint64_t>(std::max<int64_t>(0, E.total_experts - std::max(E.vram_tier.n_slots, want_dram))) *
+                E.ring_stride;
+            // When O_DIRECT shards bypass the OS page cache, remaining SSD-only experts do not compete with host
+            // page-locked DRAM for OS page-cache headroom.
+            const uint64_t in_place_bytes = E.direct_shards.any_direct() ? 0u : ssd_rem;
             std::string pin_why;
             bool do_pin = false;
             if (want_dram > 0 && have_hm) {
-                do_pin = detail::resident_pin_fits(dram_bytes, ssd_rem, headroom, hm.available, pin_why);
+                do_pin = detail::resident_pin_fits(dram_bytes, in_place_bytes, headroom, hm.available, pin_why);
                 if (const char* penv = strata::env_get("RESIDENT_PIN")) {
                     if (penv[0] == '1') do_pin = true;
                     else if (penv[0] == '0') do_pin = false;
