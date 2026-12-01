@@ -134,6 +134,22 @@ public:
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, const More& more = {}, int* n_drafts = nullptr);
 
+    /// Device-side single-sync draft chain submission: catches up only the accepted rows [0..a] (keeping rejected KV
+    /// rows uncommitted with zero rollback cost), submits `n_drafts` chained steps back-to-back on `stream()` with
+    /// zero intermediate host syncs, and writes [tokens[a], draft_0, ..., draft_{n-1}] directly into
+    /// `verify_tokens_device()` on device. Wait on `chain_event()` from the verify stream to submit verify + draft
+    /// together with one sync per cycle, then call `draft_chain_collect()`.
+    bool draft_chain_submit(int T, const int32_t* tokens, int64_t p, int a, int n_drafts, std::string& err);
+    bool draft_chain_collect(int32_t* drafts, float* probs, int* n_drafts, std::string& err);
+    /// Device buffer [0..max_t_-1] populated on device by the draft chain: slot 0 = anchor token, slots 1..n = drafts.
+    const int32_t* verify_tokens_device() const { return verify_ids_dev_; }
+    /// Event recorded at the end of `draft_chain_submit()` / `chain_launch()` for cross-stream GPU-to-GPU ordering.
+    strata::gpu::Event* chain_event() const { return ev_chain_; }
+    /// Committed KV cell horizon (draft cells at >= this horizon are uncommitted and overwritten with zero rollback).
+    int64_t committed_kv_cells() const { return committed_kv_cells_; }
+    /// Whether the 2-stage exact sketch LM head is active on this drafter.
+    bool sketch_active() const { return sketch_ != nullptr; }
+
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
     /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
@@ -276,20 +292,28 @@ private:
     uint8_t* dhead_ = nullptr;   ///< subset_ or shortlist_ rows, ids and size, or null (the whole head)
     std::shared_ptr<DraftSubset> subset_;
     std::shared_ptr<DraftShortlist> shortlist_;
+    /// The 2-stage exact sketch draft head (DraftHeadSketch), preferred on large vocabularies when measured faster.
+    std::shared_ptr<DraftHeadSketch> sketch_;
     /// The draft head at 2 bits (DraftHeadInt2), where this device drafts faster with it; shared with --batch-mtp's
     /// drafters as the head itself is.
     std::shared_ptr<DraftHeadInt2> int2_;
     bool setup_shortlist();
-    void setup_int2();
+    bool setup_sketch(const uint8_t* host_rows);
+    void setup_int2(const uint8_t* host_rows = nullptr);
+    void setup_fast_head();
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
     std::string rt_dir_;
     std::string vocab_file_ = "draft_vocab.bin";
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
+    int64_t committed_kv_cells_ = 0;
+    int eager_depth_ = 2;       // adaptive device-side burst depth for draft()
+    double ema_drafts_ = 2.0;   // EMA of steps kept by `more`
     float* probs_ = nullptr;
     // device
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
+    int32_t* verify_ids_dev_ = nullptr;   ///< on-device verify pass token ID list [anchor, draft_0, ...]
     float *Rin_ = nullptr, *R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;
     float *mixed_ = nullptr, *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *bo_ = nullptr;
     float* xn_ = nullptr;
