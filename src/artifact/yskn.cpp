@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -595,6 +596,18 @@ const char* model_kind_name(ModelKind kind) noexcept {
         case ModelKind::V2Generic: return "v2_generic";
     }
     return "unknown";
+}
+
+ModelKind probe_kind(const std::string& path) noexcept {
+    try {
+        std::ifstream f(path, std::ios::binary);
+        char magic[4] = {};
+        if (!f.read(magic, 4) || std::memcmp(magic, "YSKN", 4) != 0) return ModelKind::Unknown;
+        f.close();
+        return Container(path).kind();
+    } catch (const std::exception&) {
+        return ModelKind::Unknown;
+    }
 }
 
 const char* v2_encoding_name(V2Encoding enc) noexcept {

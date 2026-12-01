@@ -5300,6 +5300,10 @@ class Service:
         # ("mtp_greedy": true)
         self.mtp_greedy = False
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends in it
+        self.reasoning_no_reopen = (                  # opt-in: ban single-token thinking opener after budget wrap-up
+            (envvars.get("REASONING_NO_REOPEN") or "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        self.reasoning_no_reopen_unsupported = False  # said once: this engine takes no logit_bias
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction rendered with its own tools
         self.codex_thread_titles = False              # #923 (opt-in): Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -7199,6 +7203,41 @@ class Service:
         short = getattr(parser, "wrap_up_short", None)
         return short if isinstance(short, str) and short else REASONING_CLOSE
 
+    def _thinking_opener_token(self, parser: Any, inkling: bool = False) -> int | None:
+        """Single-token thinking opener id for the active template, or None if none or multi-token."""
+        opener = getattr(parser, "think_open", None) or getattr(self.template, "think_open", None)
+        if not isinstance(opener, str) or not opener:
+            if inkling:
+                opener = inkling_dialect.CONTENT_THINK
+            elif getattr(self.template, "ernie5_5", False):
+                opener = "<ernie:think>"
+            elif getattr(self.template, "harmony", False):
+                return None
+            else:
+                opener = "<think>"
+        try:
+            tids = self.tok.encode(opener, parse_special=True)
+        except Exception:
+            return None
+        if not isinstance(tids, list) or len(tids) != 1 or not isinstance(tids[0], int):
+            return None
+        tid = tids[0]
+        tokens = getattr(self.tok, "tokens", None)
+        if tid < 0 or (tokens and tid >= len(tokens)):
+            return None
+        return tid
+
+    def _reasoning_no_reopen_id(self, parser: Any, inkling: bool = False) -> int | None:
+        """Token id to ban via per-request logit_bias after a thinking-budget wrap-up, or None."""
+        info = getattr(self.engine, "info", {}) or {}
+        if info.get("logit_bias") != 1:
+            if not self.reasoning_no_reopen_unsupported:
+                self.reasoning_no_reopen_unsupported = True
+                print("[xestrata] reasoning_no_reopen: not applied - this engine does not support logit_bias",
+                      flush=True)
+            return None
+        return self._thinking_opener_token(parser, inkling)
+
     def _loop_noted(self, act, written: int):
         """A loop the guard broke: a line in the server window, and the Monitor's count."""
         print(f"[xestrata] loop guard: {act.describe()}"
@@ -7439,6 +7478,7 @@ class Service:
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought, wraps, pass_n = ids, 0, 0, 0  # thought: reasoning tokens; wraps: wrap-ups
+                    reopen_ban_id: int | None = None               # reasoning_no_reopen: banned opener token after wrap
                     for ev in opening:
                         yield "event", ev
                     while True:
@@ -7473,6 +7513,10 @@ class Service:
                             sg.active = sg.active or parser.state not in ("reasoning", "rcall")
                             sg.restart = False
                             smp_call, n_call = sg.sampling(smp_call, n_call, raw_ids)
+                        if reopen_ban_id is not None:
+                            merged_bias = bias_api.normalize((smp_call or {}).get("logit_bias"))
+                            merged_bias[reopen_ban_id] = -100.0
+                            smp_call = {**(smp_call or {}), "logit_bias": merged_bias}
                         if ((pass_n or envvars.get("INKLING_PROMPT_CKPT") == "0") and self.inkling
                                 and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1"):
                             smp_call = {**(smp_call or {}), KEEP_CKPT_KEY: True}
@@ -7860,6 +7904,8 @@ class Service:
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
+                            if self.reasoning_no_reopen and reopen_ban_id is None:
+                                reopen_ban_id = self._reasoning_no_reopen_id(parser, inkling)
                             print(f"[xestrata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)"
                                      if opener else ""),
@@ -13991,6 +14037,10 @@ def _main() -> int:
                     help="write every chat request's prompt, tool rounds, answer and pictures, and the web page's "
                          "chats, to the state folder's debug-chat-log/ (also \"debug_chat_log\": true in the config "
                          "or the settings; off by default)")
+    ap.add_argument("--reasoning-no-reopen", action="store_true",
+                    help="after a thinking-budget wrap-up, ban the template's single-token thinking opener via "
+                         "logit_bias on later passes of that reply (also \"reasoning_no_reopen\": true in the config "
+                         "or XESTRATA_REASONING_NO_REOPEN=1; off by default)")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests, so other programs (games, other "
                          "model servers) can use the VRAM; the next request loads it again (also \"idle_unload_s\" "
@@ -14223,6 +14273,8 @@ def _main() -> int:
     svc.answer_room = cfg.get("answer_room") is not False
     svc.mtp_greedy = cfg.get("mtp_greedy") is True and "--mtp" in eargs   # opt-in, off by default
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    svc.reasoning_no_reopen = bool(svc.reasoning_no_reopen or a.reasoning_no_reopen
+                                   or cfg.get("reasoning_no_reopen") is True)
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         # the default image model ("images") and the others a request can name ("image_models")
         extra = cfg.get("image_models") or []

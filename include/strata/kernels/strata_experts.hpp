@@ -58,12 +58,15 @@ void strata_linear_sk_q8(int32_t fmt, const uint8_t* W, int N, int K, const Stra
                          void* stream);
 
 /// Decode linear projection (`M < 16` or fallback without matrix engines): supports Q8_ROW (DP4a), S2_K..S8_K,
-/// BF16, F32.  `N_total` is the full matrix row count for Q8_ROW's leading scale table (`<= 0` means `N`).
+/// BF16, F32, and dense SF4 / MX8.  `N_total` is the full matrix row count for Q8_ROW's leading scale table and the
+/// SF4 / MX8 scale tables after the codes (`<= 0` means `N`).  Dense SF4: a 16-byte header {amax, denominator, 0, 0},
+/// E2M1 nibbles [N_total][K/2], E4M3 scales [N_total][K/16]; dense MX8: E4M3 [N_total][K], UE8M0 [N_total][K/32]
+/// (K a multiple of 32); the products run in FP32 from the stored codes.
 void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int K, const float* X, float* Y, int M,
                           int8_t* xq_scratch, float* xsc_scratch, void* stream);
 
-/// Dequantize dense rows `[n0, n0 + nc)` of length `K` from Q8_ROW, S2_K..S8_K, or BF16 into FP16 `dst[nc][K]`
-/// for shared `prefill::Gemm::f16`.
+/// Dequantize dense rows `[n0, n0 + nc)` of length `K` from Q8_ROW, S2_K..S8_K, BF16, F32, SF4 or MX8 into FP16
+/// `dst[nc][K]` for shared `prefill::Gemm::f16`.
 void strata_dequant_dense_f16(int32_t fmt, const uint8_t* W, int n0, int nc, int K, int N_total, uint16_t* dst,
                               void* stream);
 
@@ -215,7 +218,8 @@ void strata_moe_situ_invsq_f16(StrataExpertDev ed, const float* y_gu, int n, int
 void strata_moe_scatter_w(const float* y_dn, const float* topk_w, const int32_t* pair_list, int off, int n, int hidden,
                           float* y_pairs, void* stream);
 
-/// Device embedding lookup for `.strata` trunk `embed.weight` (`BF16`, `Q8_ROW`, or `F32`) -> raw FP32 `[M][D]`.
+/// Device embedding lookup for `.strata` / `.yskn` trunk `embed.weight` (`BF16`, `Q8_ROW`, `MX8` or `F32`) -> raw
+/// FP32 `[M][D]`.
 void strata_embed_lookup(int32_t fmt, const uint8_t* W, int vocab_padded, int D, const int32_t* tok_ids, float* out,
                          int M, void* stream);
 

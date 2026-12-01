@@ -18,9 +18,11 @@ ARCH = "inkling2_loop"
 MAX_PARALLEL = 16
 # the engine's options (ink_main.cpp) with a value, and without
 TAKES_VALUE = (
-    "--native", "--max-context", "--slots", "--parallel", "--chunk", "--draft", "--draft-beam", "--vision",
-    "--vision-reader", "--vram-reserve-mib", "--vram-experts-gb", "--ram-experts-gb", "--threads",
-    "--tail-role-token", "--qsa-indexer", "--qsa", "--qsa-budget", "--qsa-local", "--qsa-sink", "--gpu",
+    "--native", "--max-context", "--slots", "--parallel", "--chunk", "--draft", "--draft-model", "--draft-beam",
+    "--spec", "--vision", "--vision-reader", "--vram-reserve-mib", "--vram-experts-gb", "--ram-experts-gb",
+    "--threads", "--tail-role-token", "--qsa-indexer", "--qsa", "--qsa-budget", "--qsa-local", "--qsa-sink", "--gpu",
+    "--moe-top-k", "--moe-top-k-prefill", "--moe-top-k-core", "--control-vector", "--control-vector-scaled",
+    "--cvec-mode", "--cvec-dir",
 )
 TAKES_FLAG = ("--stop-eos", "--draft-adapt")
 END_TEXTS = ("<|content_model_end_sampling|>", "<|endoftext|>")
@@ -72,6 +74,10 @@ def engine_args(cfg: dict, announce: bool = True) -> list[str]:
             if pw.isdigit() and int(pw) > 0 and "--threads" not in args:
                 args += ["--threads", pw]
             i += 2
+            continue
+        if a == "--control-vector-layer-range" and i + 2 < len(src):
+            args += [a, str(src[i + 1]), str(src[i + 2])]
+            i += 3
             continue
         if a in TAKES_VALUE and i + 1 < len(src):
             args += [a, str(src[i + 1])]

@@ -1061,10 +1061,10 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 }
 
 // ---------------------------------------------------------------- MoE
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int k) {
     if (T <= 0) return;
     // the decode's router, each row as one token there
-    strata::kernels::router_top10(logits, (int) T, (int) n_expert, 10, ids, weights, stream);
+    strata::kernels::router_top10(logits, (int) T, (int) n_expert, k, ids, weights, stream);
 }
 void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E, int32_t* bounds,
                      int32_t* rows, float* w, int32_t* cursor, void* stream, int32_t* slot) {
@@ -1148,9 +1148,9 @@ void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t 
     });
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream) {
+                 int64_t T, void* stream, int k) {
     if (T <= 0) return;
-    kernels::native_moe_combine_multi(Dm, w, shared, bo, N, 10, (int) T, stream, sg, slot);
+    kernels::native_moe_combine_multi(Dm, w, shared, bo, N, k, (int) T, stream, sg, slot);
 }
 void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream, int64_t width) {
     if (T <= 0) return;

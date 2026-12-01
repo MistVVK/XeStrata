@@ -63,8 +63,8 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                                void* stream, int64_t h_k = 16, int64_t h_v = 48);
 // ---- MoE
-/// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
+/// softmax over n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router).
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int k = 10);
 /// Device-side CSR dispatch lists for top-K routed MoE (`kernels::moe_route_lists`): groups `T * K` assignments into
 /// per-expert spans `[bounds[e], bounds[e + 1])` with token indices `rows`, optional weights `w`, and optional inverse
 /// map `slot`.
@@ -95,7 +95,7 @@ void gather_rows(const float* x, const int32_t* src, float* dst, int64_t n, int6
 void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream);
+                 int64_t T, void* stream, int k = 10);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
 /// Layer-major prefill: initialize the super-chunk's MoE output accumulator with the gated shared expert,

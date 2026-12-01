@@ -9,6 +9,7 @@
 #include "yskn_mma.hpp"
 
 #include "cuda_intrinsics.hpp"
+#include "hadamard_device.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
@@ -52,10 +53,11 @@ void check(const YsknDev& w, const char* what) {
 }
 
 // Orthonormal Sylvester 512-point FWHT over 64 work-items with strided-64 coalesced layout (element idx = lid + 64 * k):
-// stages 0..5 (d = 1..32) run via sub-group XOR shuffles while d < sg_size and bank-conflict-free SLM for cross-sg
-// stages; stages 6..8 run purely in registers.  Every global load/store across the 64 work-items is 100% contiguous
-// (coalesced 256B transactions) and the bit 0..8 butterfly order is bit-exact with the CPU reference.
-inline void fwht512_reg8(float (&r)[8], float* buf, int lid, const sycl::nd_item<1>& it) {
+// uses shared hadamard_lanes / hadamard_regs from hadamard_device.hpp for intra-sub-group and register stages and
+// bank-conflict-free SLM for the remaining 1 (SG32) or 2 (SG16) cross-sub-group stages.  Two 512-float slots ping-pong
+// across back-to-back calls (for SG16/SG32, each call's internal barrier drains the other slot, avoiding inter-WHT
+// barriers in fused SwiGLU kernels).  Bit-exact with the CPU reference and hadamard_sub_group_block.
+inline void fwht512_reg8(float (&r)[8], float* buf, int lid, int& ping, const sycl::nd_item<1>& it) {
     const auto sg = it.get_sub_group();
     const int sgs = (int) sg.get_local_linear_range();
     const auto grp = it.get_group();
@@ -66,8 +68,8 @@ inline void fwht512_reg8(float (&r)[8], float* buf, int lid, const sycl::nd_item
             r[k] = (lid & d) == 0 ? (r[k] + peer) : (peer - r[k]);
         }
     };
-    auto slm_stage = [&](int d, int ping) {
-        float* slot = buf + (size_t) ping * kGroup;
+    auto slm_stage = [&](int d, int slot_idx) {
+        float* slot = buf + (size_t) slot_idx * kGroup;
 #pragma unroll
         for (int k = 0; k < 8; ++k) slot[lid + 64 * k] = r[k];
         sycl::group_barrier(grp);
@@ -79,38 +81,172 @@ inline void fwht512_reg8(float (&r)[8], float* buf, int lid, const sycl::nd_item
         }
     };
     if (sgs == 32) {
-        shfl_stage(1);
-        shfl_stage(2);
-        shfl_stage(4);
-        shfl_stage(8);
-        shfl_stage(16);
-        slm_stage(32, 0);
+        xe::hadamard_lanes<32, 8>(sg, lid & 31, r);
+        slm_stage(32, ping);
+        ping ^= 1;
     } else if (sgs == 16) {
-        shfl_stage(1);
-        shfl_stage(2);
-        shfl_stage(4);
-        shfl_stage(8);
+        xe::hadamard_lanes<16, 8>(sg, lid & 15, r);
         slm_stage(16, 0);
         slm_stage(32, 1);
     } else {
-        int ping = 0;
+        int p = 0;
         for (int d = 1; d < 64; d <<= 1) {
             if (d < sgs) {
                 shfl_stage(d);
             } else {
-                slm_stage(d, ping);
-                ping ^= 1;
+                slm_stage(d, p);
+                p ^= 1;
             }
         }
     }
-    auto bf = [](float& a, float& b) {
-        const float x = a, y = b;
-        a = x + y;
-        b = x - y;
-    };
-    bf(r[0], r[1]); bf(r[2], r[3]); bf(r[4], r[5]); bf(r[6], r[7]);
-    bf(r[0], r[2]); bf(r[1], r[3]); bf(r[4], r[6]); bf(r[5], r[7]);
-    bf(r[0], r[4]); bf(r[1], r[5]); bf(r[2], r[6]); bf(r[3], r[7]);
+    xe::hadamard_regs<8>(r);
+}
+
+inline int64_t device_compute_units(const sycl::device& d) {
+    static core::PerDevice<int64_t> per_device;
+    return per_device.get(d, [&d] { return (int64_t) d.get_info<sycl::info::device::max_compute_units>(); });
+}
+
+// The 512-point rotation in three forms; a kernel's body is written once over `R`:
+// - Rot512Sg<SG>: one sub-group per block, element lane + SG * k in register k (hadamard_sub_group_block: 0 B local
+//   memory, 0 work-group barriers); a 64-work-item work-group takes 64 / SG blocks.  Always used when SG == 64 (NV == 8),
+//   and for single-array kernels once n_blocks saturates the device's compute units (>= 16 * max_compute_units; measured on
+//   Arc Pro B70 [256 CU] and RTX 4070 [46 CU]: below saturation 64 threads/block with NV == 8 cuts serial latency 1.4-3.3x,
+//   above saturation eliminating SLM + WG barriers speeds up yskn_act / yskn_rotate_out up to 1.25x on B70 and 1.09x on 4070).
+// - Rot512Wg32<MultiWht>: 64 work-items = 2 x SG32 (NV == 8), hadamard_lanes<32, 8> + one SLM barrier + hadamard_regs<8>,
+//   used for single-WHT kernels below SG saturation when SG32 is supported (2 KiB SLM) and for multi-WHT fused SwiGLU
+//   kernels on SG32-only devices (4 KiB ping-pong SLM, 0 inter-WHT barriers).
+// - Rot512Wg: 64 work-items at the device's natural sub-group width (NV == 8, 4 KiB ping-pong SLM, 0 inter-WHT barriers
+//   for SG16/SG32), used for multi-WHT fused SwiGLU kernels on devices with narrow SG16 (avoids SIMD32 GRF doubling) and
+//   as fallback for devices without SG32/SG64.
+// All three run stages d = 1, 2, ..., 256 in Sylvester order, so the rotated values are bit-exact with the CPU reference.
+template<int SG>
+struct Rot512Sg {
+    static constexpr int kNv = kGroup / SG, kStride = SG;
+    sycl::sub_group sg;
+    int lane;
+    void wht(float (&v)[kNv]) const { xe::hadamard_sub_group_block<kGroup, SG>(sg, lane, v); }
+    float max(float x) const { return sycl::reduce_over_group(sg, x, sycl::maximum<float>()); }
+    void reuse() const {}
+};
+
+template<bool MultiWht>
+struct Rot512Wg32 {
+    static constexpr int kNv = 8, kStride = 64;
+    sycl::nd_item<1> it;
+    sycl::sub_group sg;
+    float* buf;
+    int lane;
+    mutable int ping = 0;
+    void wht(float (&v)[kNv]) const {
+        xe::hadamard_lanes<32, kNv>(sg, lane & 31, v);
+        float* slot = buf + (MultiWht ? (size_t) ping * kGroup : (size_t) 0);
+#pragma unroll
+        for (int k = 0; k < kNv; ++k) slot[lane + kStride * k] = v[k];
+        sycl::group_barrier(it.get_group());
+        const int peer = lane ^ 32;
+        const bool hi = (lane & 32) != 0;
+#pragma unroll
+        for (int k = 0; k < kNv; ++k) {
+            const float p = slot[peer + kStride * k];
+            v[k] = hi ? (p - v[k]) : (v[k] + p);
+        }
+        xe::hadamard_regs<kNv>(v);
+        if constexpr (MultiWht) ping ^= 1;
+    }
+    float max(float x) const { return sycl::reduce_over_group(it.get_group(), x, sycl::maximum<float>()); }
+    void reuse() const {}   // MultiWht alternates two slots; each wht's barrier drains the previous slot
+};
+
+struct Rot512Wg {
+    static constexpr int kNv = 8, kStride = 64;
+    sycl::nd_item<1> it;
+    float* buf;
+    int lane;
+    mutable int ping = 0;
+    void wht(float (&v)[kNv]) const { fwht512_reg8(v, buf, lane, ping, it); }
+    float max(float x) const { return sycl::reduce_over_group(it.get_group(), x, sycl::maximum<float>()); }
+    void reuse() const {
+        if ((int) it.get_sub_group().get_local_linear_range() < 16) sycl::group_barrier(it.get_group());
+    }
+};
+
+// Named kernels rather than lambdas: the body of a width the device target does not compile is empty, and a
+// lambda's captures would then differ between host and device.
+template<int SG, class Body>
+struct Rot512SgKernel {
+    static constexpr int kWg = 64;
+    Body body;
+    int64_t n_blocks;
+
+    [[sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t blk = (int64_t) it.get_group(0) * (kWg / SG) + (int64_t) sg.get_group_linear_id();
+            if (blk < n_blocks) body(Rot512Sg<SG>{sg, (int) sg.get_local_linear_id()}, blk);   // uniform in sg
+        }
+    }
+};
+
+template<bool MultiWht, class Body>
+struct Rot512Wg32Kernel {
+    static constexpr int kWg = 64;
+    Body body;
+    sycl::local_accessor<float, 1> buf;
+
+    [[sycl::reqd_sub_group_size(xe::kHadamardReqSg<32>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<32>()) {
+            (void) it;
+        } else {
+            body(Rot512Wg32<MultiWht>{it, it.get_sub_group(), &buf[0], (int) it.get_local_id(0)},
+                 (int64_t) it.get_group(0));
+        }
+    }
+};
+
+template<int SG, class Body>
+sycl::event rot512_sg_launch(sycl::queue& q, int64_t n_blocks, const Body& body) {
+    using K = Rot512SgKernel<SG, Body>;
+    constexpr int64_t per_wg = K::kWg / SG;
+    const size_t groups = (size_t) ((n_blocks + per_wg - 1) / per_wg);
+    return q.parallel_for(sycl::nd_range<1>(groups * K::kWg, K::kWg), K{body, n_blocks});
+}
+
+template<bool MultiWht, class Body>
+sycl::event rot512_wg32_launch(sycl::queue& q, int64_t n_blocks, const Body& body) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) (MultiWht ? 2 : 1) * kGroup), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_blocks * 64, 64), Rot512Wg32Kernel<MultiWht, Body>{body, buf});
+    });
+}
+
+// body(R, blk) for each of n_blocks 512-element blocks.
+// MultiWht=true denotes fused multi-WHT kernels (yskn_finish_*_swiglu_act) holding >= 2 live blocks per work-item.
+template<bool MultiWht = false, class Body>
+sycl::event rot512_launch(sycl::queue& q, int64_t n_blocks, const Body& body) {
+    const auto d = q.get_device();
+    if (xe::has_sub_group(d, 64)) return rot512_sg_launch<64>(q, n_blocks, body);
+    if constexpr (!MultiWht) {
+        if (n_blocks >= 16 * device_compute_units(d)) {
+            const int sg = xe::hadamard_sub_group_width(d, kGroup);
+            if (sg == 16) return rot512_sg_launch<16>(q, n_blocks, body);
+            if (sg == 32) return rot512_sg_launch<32>(q, n_blocks, body);
+        }
+        if (xe::has_sub_group(d, 32)) return rot512_wg32_launch<false>(q, n_blocks, body);
+    } else if (xe::has_sub_group(d, 32) && !xe::has_sub_group(d, 16)) {
+        // On SG32-only devices (no narrow SG16 mode), static SG32 avoids dead SG16/generic branches and register spill.
+        return rot512_wg32_launch<true>(q, n_blocks, body);
+    }
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_blocks * 64, 64), [=](sycl::nd_item<1> it) {
+            body(Rot512Wg{it, &buf[0], (int) it.get_local_id(0)}, (int64_t) it.get_group(0));
+        });
+    });
 }
 
 using strata::kernels::trellis::state_half_uniform;
@@ -330,26 +466,24 @@ sycl::event rotate_out_launch(sycl::queue& q, const YsknDev& w, int T, float* y,
         });
     }
     const int nb = rows / kGroup;
-    return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * nb * 64, 64), [=](sycl::nd_item<1> it) {
-            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / nb, b = blk % nb;
-            const auto ctx = prep(t);
-            float r[8];
-            const int rbase = b * kGroup + lid;
+    return rot512_launch(q, (int64_t) T * nb, [=](const auto& R, int64_t blk) {
+        using Rot = std::decay_t<decltype(R)>;
+        const int t = (int) (blk / nb), b = (int) (blk % nb);
+        const auto ctx = prep(t);
+        float r[Rot::kNv];
+        const int rbase = b * kGroup + R.lane;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) r[k] = value(t, rbase + 64 * k, ctx);
-            fwht512_reg8(r, &buf[0], lid, it);
+        for (int k = 0; k < Rot::kNv; ++k) r[k] = value(t, rbase + Rot::kStride * k, ctx);
+        R.wht(r);
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int rr = rbase + 64 * k;
-                if (rr < used) {
-                    float& dst = y[(size_t) t * ldy + (perm ? perm[rr] : rr)];
-                    const float v = (r[k] * kInvSqrt512) * (float) so[rr];
-                    dst = add ? (dst + v) : v;
-                }
+        for (int k = 0; k < Rot::kNv; ++k) {
+            const int rr = rbase + Rot::kStride * k;
+            if (rr < used) {
+                float& dst = y[(size_t) t * ldy + (perm ? perm[rr] : rr)];
+                const float v = (r[k] * kInvSqrt512) * (float) so[rr];
+                dst = add ? (dst + v) : v;
             }
-        });
+        }
     });
 }
 
@@ -362,36 +496,33 @@ void yskn_act_impl(const YsknDev& w, const InT* x, int64_t ldx, int T, int8_t* x
     const int cols = w.cols, G = cols / kGroup;
     const int8_t* si = w.sign_in;
     const int32_t* perm = w.perm_in;
-    const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * G * 64, 64), [=](sycl::nd_item<1> it) {
-            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
-            const int cbase = g * kGroup + lid;
-            float r[8];
+    const auto e = rot512_launch(q, (int64_t) T * G, [=](const auto& R, int64_t blk) {
+        using Rot = std::decay_t<decltype(R)>;
+        const int t = (int) (blk / G), g = (int) (blk % G);
+        const int cbase = g * kGroup + R.lane;
+        float r[Rot::kNv];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int c = cbase + 64 * k;
-                const InT raw = x[(size_t) t * ldx + (perm ? perm[c] : c)];
-                const float v = std::is_same_v<InT, float> ? (float) raw : f32_from_f16((uint16_t) raw);
-                r[k] = v * (float) si[c];
-            }
-            fwht512_reg8(r, &buf[0], lid, it);
-            float lmax = 0.f;
+        for (int k = 0; k < Rot::kNv; ++k) {
+            const int c = cbase + Rot::kStride * k;
+            const InT raw = x[(size_t) t * ldx + (perm ? perm[c] : c)];
+            const float v = std::is_same_v<InT, float> ? (float) raw : f32_from_f16((uint16_t) raw);
+            r[k] = v * (float) si[c];
+        }
+        R.wht(r);
+        float lmax = 0.f;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                r[k] = f32_from_f16(f16_from_f32(r[k] * kInvSqrt512));
-                lmax = sycl::fmax(lmax, sycl::fabs(r[k]));
-            }
-            const float amax = sycl::reduce_over_group(it.get_group(), lmax, sycl::maximum<float>());
-            const float a = amax / 127.f;
-            if (lid == 0) alpha[t * G + g] = a;
-            int8_t* xq_dst = xq + (size_t) t * cols + (size_t) g * kGroup + lid;
+        for (int k = 0; k < Rot::kNv; ++k) {
+            r[k] = f32_from_f16(f16_from_f32(r[k] * kInvSqrt512));
+            lmax = sycl::fmax(lmax, sycl::fabs(r[k]));
+        }
+        const float a = R.max(lmax) / 127.f;
+        if (R.lane == 0) alpha[t * G + g] = a;
+        int8_t* xq_dst = xq + (size_t) t * cols + (size_t) g * kGroup + R.lane;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int qi = a > 0.f ? (int) sycl::rint(r[k] / a) : 0;
-                xq_dst[(size_t) k * 64] = (int8_t) sycl::clamp(qi, -127, 127);
-            }
-        });
+        for (int k = 0; k < Rot::kNv; ++k) {
+            const int qi = a > 0.f ? (int) sycl::rint(r[k] / a) : 0;
+            xq_dst[(size_t) k * Rot::kStride] = (int8_t) sycl::clamp(qi, -127, 127);
+        }
     });
     finish_launch(stream, e, what);
 }
@@ -470,64 +601,61 @@ void yskn_finish_gate_up_swiglu_act(const YsknDev& gate_w, const int64_t* part_g
     const int8_t* gate_so = gate_w.sign_out;
     const int8_t* up_so = up_w.sign_out;
     const int8_t* down_si = down_w.sign_in;
-    const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * G_d * 64, 64), [=](sycl::nd_item<1> it) {
+    const auto e = rot512_launch<true>(q, (int64_t) T * G_d, [=](const auto& R, int64_t blk) {
 #pragma clang fp contract(off)
-            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G_d, g = blk % G_d;
-            const int cbase = g * kGroup + lid;
-            float m_in = 0.f;
-            for (int gi = 0; gi < G_in; ++gi) m_in = sycl::fmax(m_in, alpha_in[t * G_in + gi]);
-            float gv[8], uv[8];
+        using Rot = std::decay_t<decltype(R)>;
+        constexpr int NV = Rot::kNv, S = Rot::kStride;
+        const int t = (int) (blk / G_d), g = (int) (blk % G_d);
+        const int cbase = g * kGroup + R.lane;
+        float m_in = 0.f;
+        for (int gi = 0; gi < G_in; ++gi) m_in = sycl::fmax(m_in, alpha_in[t * G_in + gi]);
+        float gv[NV], uv[NV];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int rr = cbase + 64 * k;
-                int64_t ag = 0, au = 0;
-                if (nw_g == 1) ag = part_gate[(size_t) t * rows + rr];
-                else
-                    for (int wk = 0; wk < nw_g; ++wk) ag += part_gate[((size_t) wk * T + t) * rows + rr];
-                if (nw_u == 1) au = part_up[(size_t) t * rows + rr];
-                else
-                    for (int wk = 0; wk < nw_u; ++wk) au += part_up[((size_t) wk * T + t) * rows + rr];
-                gv[k] = ys::finish(ag, m_in, gate_tau[rr]);
-                uv[k] = ys::finish(au, m_in, up_tau[rr]);
-            }
-            if (gate_so != nullptr) {
-                fwht512_reg8(gv, &buf[0], lid, it);
+        for (int k = 0; k < NV; ++k) {
+            const int rr = cbase + S * k;
+            int64_t ag = 0, au = 0;
+            if (nw_g == 1) ag = part_gate[(size_t) t * rows + rr];
+            else
+                for (int wk = 0; wk < nw_g; ++wk) ag += part_gate[((size_t) wk * T + t) * rows + rr];
+            if (nw_u == 1) au = part_up[(size_t) t * rows + rr];
+            else
+                for (int wk = 0; wk < nw_u; ++wk) au += part_up[((size_t) wk * T + t) * rows + rr];
+            gv[k] = ys::finish(ag, m_in, gate_tau[rr]);
+            uv[k] = ys::finish(au, m_in, up_tau[rr]);
+        }
+        if (gate_so != nullptr) {
+            R.wht(gv);
 #pragma unroll
-                for (int k = 0; k < 8; ++k) gv[k] = (gv[k] * kInvSqrt512) * (float) gate_so[cbase + 64 * k];
-                sycl::group_barrier(it.get_group());
-            }
-            if (up_so != nullptr) {
-                fwht512_reg8(uv, &buf[0], lid, it);
+            for (int k = 0; k < NV; ++k) gv[k] = (gv[k] * kInvSqrt512) * (float) gate_so[cbase + S * k];
+            R.reuse();
+        }
+        if (up_so != nullptr) {
+            R.wht(uv);
 #pragma unroll
-                for (int k = 0; k < 8; ++k) uv[k] = (uv[k] * kInvSqrt512) * (float) up_so[cbase + 64 * k];
-                sycl::group_barrier(it.get_group());
-            }
-            float r[8];
+            for (int k = 0; k < NV; ++k) uv[k] = (uv[k] * kInvSqrt512) * (float) up_so[cbase + S * k];
+            R.reuse();
+        }
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int c = cbase + 64 * k;
-                const float glu = gv[k] / (1.0f + sycl::exp(-gv[k])) * uv[k];
-                r[k] = glu * (float) down_si[c];
-            }
-            fwht512_reg8(r, &buf[0], lid, it);
-            float lmax = 0.f;
+        for (int k = 0; k < NV; ++k) {
+            const int c = cbase + S * k;
+            const float glu = gv[k] / (1.0f + sycl::exp(-gv[k])) * uv[k];
+            gv[k] = glu * (float) down_si[c];
+        }
+        R.wht(gv);
+        float lmax = 0.f;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                r[k] = f32_from_f16(f16_from_f32(r[k] * kInvSqrt512));
-                lmax = sycl::fmax(lmax, sycl::fabs(r[k]));
-            }
-            const float amax = sycl::reduce_over_group(it.get_group(), lmax, sycl::maximum<float>());
-            const float a = amax / 127.f;
-            if (lid == 0) alpha_down[t * G_d + g] = a;
-            int8_t* xq_dst = xq_down + (size_t) t * cols_d + (size_t) g * kGroup + lid;
+        for (int k = 0; k < NV; ++k) {
+            gv[k] = f32_from_f16(f16_from_f32(gv[k] * kInvSqrt512));
+            lmax = sycl::fmax(lmax, sycl::fabs(gv[k]));
+        }
+        const float a = R.max(lmax) / 127.f;
+        if (R.lane == 0) alpha_down[t * G_d + g] = a;
+        int8_t* xq_dst = xq_down + (size_t) t * cols_d + (size_t) g * kGroup + R.lane;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int qi = a > 0.f ? (int) sycl::rint(r[k] / a) : 0;
-                xq_dst[(size_t) k * 64] = (int8_t) sycl::clamp(qi, -127, 127);
-            }
-        });
+        for (int k = 0; k < NV; ++k) {
+            const int qi = a > 0.f ? (int) sycl::rint(gv[k] / a) : 0;
+            xq_dst[(size_t) k * S] = (int8_t) sycl::clamp(qi, -127, 127);
+        }
     });
     finish_launch(stream, e, "yskn_finish_gate_up_swiglu_act");
 }
@@ -546,53 +674,50 @@ void yskn_finish_swiglu_act(const YsknDev& up, const int64_t* part_up, const flo
     const float* up_tau = up.tau;
     const int8_t* up_so = up.sign_out;
     const int8_t* down_si = down.sign_in;
-    const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * G_d * 64, 64), [=](sycl::nd_item<1> it) {
+    const auto e = rot512_launch<true>(q, (int64_t) T * G_d, [=](const auto& R, int64_t blk) {
 #pragma clang fp contract(off)
-            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G_d, g = blk % G_d;
-            const int cbase = g * kGroup + lid;
-            float m_in = 0.f;
-            for (int gi = 0; gi < G_in; ++gi) m_in = sycl::fmax(m_in, alpha_in[t * G_in + gi]);
-            float u[8];
+        using Rot = std::decay_t<decltype(R)>;
+        constexpr int NV = Rot::kNv, S = Rot::kStride;
+        const int t = (int) (blk / G_d), g = (int) (blk % G_d);
+        const int cbase = g * kGroup + R.lane;
+        float m_in = 0.f;
+        for (int gi = 0; gi < G_in; ++gi) m_in = sycl::fmax(m_in, alpha_in[t * G_in + gi]);
+        float u[NV];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int rr = cbase + 64 * k;
-                int64_t acc = 0;
-                for (int wk = 0; wk < nw_up; ++wk) acc += part_up[((size_t) wk * T + t) * rows + rr];
-                u[k] = ys::finish(acc, m_in, up_tau[rr]);
-            }
-            if (up_so != nullptr) {
-                fwht512_reg8(u, &buf[0], lid, it);
+        for (int k = 0; k < NV; ++k) {
+            const int rr = cbase + S * k;
+            int64_t acc = 0;
+            for (int wk = 0; wk < nw_up; ++wk) acc += part_up[((size_t) wk * T + t) * rows + rr];
+            u[k] = ys::finish(acc, m_in, up_tau[rr]);
+        }
+        if (up_so != nullptr) {
+            R.wht(u);
 #pragma unroll
-                for (int k = 0; k < 8; ++k) u[k] = (u[k] * kInvSqrt512) * (float) up_so[cbase + 64 * k];
-                sycl::group_barrier(it.get_group());
-            }
-            float r[8];
+            for (int k = 0; k < NV; ++k) u[k] = (u[k] * kInvSqrt512) * (float) up_so[cbase + S * k];
+            R.reuse();
+        }
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int c = cbase + 64 * k;
-                const float gv = gate[(size_t) t * ld_gate + c];
-                const float glu = gv / (1.0f + sycl::exp(-gv)) * u[k];
-                r[k] = glu * (float) down_si[c];
-            }
-            fwht512_reg8(r, &buf[0], lid, it);
-            float lmax = 0.f;
+        for (int k = 0; k < NV; ++k) {
+            const int c = cbase + S * k;
+            const float gv = gate[(size_t) t * ld_gate + c];
+            const float glu = gv / (1.0f + sycl::exp(-gv)) * u[k];
+            u[k] = glu * (float) down_si[c];
+        }
+        R.wht(u);
+        float lmax = 0.f;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                r[k] = f32_from_f16(f16_from_f32(r[k] * kInvSqrt512));
-                lmax = sycl::fmax(lmax, sycl::fabs(r[k]));
-            }
-            const float amax = sycl::reduce_over_group(it.get_group(), lmax, sycl::maximum<float>());
-            const float a = amax / 127.f;
-            if (lid == 0) alpha_down[t * G_d + g] = a;
-            int8_t* xq_dst = xq_down + (size_t) t * cols_d + (size_t) g * kGroup + lid;
+        for (int k = 0; k < NV; ++k) {
+            u[k] = f32_from_f16(f16_from_f32(u[k] * kInvSqrt512));
+            lmax = sycl::fmax(lmax, sycl::fabs(u[k]));
+        }
+        const float a = R.max(lmax) / 127.f;
+        if (R.lane == 0) alpha_down[t * G_d + g] = a;
+        int8_t* xq_dst = xq_down + (size_t) t * cols_d + (size_t) g * kGroup + R.lane;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int qi = a > 0.f ? (int) sycl::rint(r[k] / a) : 0;
-                xq_dst[(size_t) k * 64] = (int8_t) sycl::clamp(qi, -127, 127);
-            }
-        });
+        for (int k = 0; k < NV; ++k) {
+            const int qi = a > 0.f ? (int) sycl::rint(u[k] / a) : 0;
+            xq_dst[(size_t) k * S] = (int8_t) sycl::clamp(qi, -127, 127);
+        }
     });
     finish_launch(stream, e, "yskn_finish_swiglu_act");
 }
@@ -834,24 +959,22 @@ void yskn_rotate_in_impl(const YsknDev& w, const InT* x, int64_t ldx, int col0, 
     const int G = col_count / kGroup;
     const int8_t* si = w.sign_in;
     const int32_t* perm = w.perm_in;
-    const auto e = q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> buf(sycl::range<1>((size_t) 2 * kGroup), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * G * 64, 64), [=](sycl::nd_item<1> it) {
-            const int lid = (int) it.get_local_id(0), blk = (int) it.get_group(0), t = blk / G, g = blk % G;
-            const int cbase = col0 + g * kGroup + lid;
-            float r[8];
+    const auto e = rot512_launch(q, (int64_t) T * G, [=](const auto& R, int64_t blk) {
+        using Rot = std::decay_t<decltype(R)>;
+        const int t = (int) (blk / G), g = (int) (blk % G);
+        const int cbase = col0 + g * kGroup + R.lane;
+        float r[Rot::kNv];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int c = cbase + 64 * k;
-                const InT raw = x[(size_t) t * ldx + (perm ? perm[c] : c)];
-                const float v = std::is_same_v<InT, float> ? (float) raw : f32_from_f16((uint16_t) raw);
-                r[k] = v * (float) si[c];
-            }
-            fwht512_reg8(r, &buf[0], lid, it);
-            uint16_t* dst = out + (size_t) t * col_count + (size_t) g * kGroup + lid;
+        for (int k = 0; k < Rot::kNv; ++k) {
+            const int c = cbase + Rot::kStride * k;
+            const InT raw = x[(size_t) t * ldx + (perm ? perm[c] : c)];
+            const float v = std::is_same_v<InT, float> ? (float) raw : f32_from_f16((uint16_t) raw);
+            r[k] = v * (float) si[c];
+        }
+        R.wht(r);
+        uint16_t* dst = out + (size_t) t * col_count + (size_t) g * kGroup + R.lane;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) dst[(size_t) k * 64] = f16_from_f32(r[k] * kInvSqrt512);
-        });
+        for (int k = 0; k < Rot::kNv; ++k) dst[(size_t) k * Rot::kStride] = f16_from_f32(r[k] * kInvSqrt512);
     });
     finish_launch(stream, e, what);
 }

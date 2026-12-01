@@ -10,6 +10,7 @@
 #include "strata/core/window_rows.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -117,6 +118,13 @@ struct SharedOptionFields {
     int* cvec_last = nullptr;
     int* cvec_mode = nullptr;
     int* cvec_single = nullptr;
+    /// --moe-top-k K / --moe-top-k-prefill K / --moe-top-k-core K: the routed experts a token takes in decode (and
+    /// the verify windows), in the prompt's windows, and in a looped model's core layers during the prompt; 0 keeps
+    /// the model's own count, an unset prefill value follows --moe-top-k and an unset core value the prefill one.
+    /// Defaults from XESTRATA_MOE_TOPK / _PREFILL / _CORE (moe_top_k_from_env); the engine checks K against its model.
+    int* moe_top_k = nullptr;
+    int* moe_top_k_prefill = nullptr;
+    int* moe_top_k_core = nullptr;
     int* prompt_cache = nullptr;         ///< max 0
     int* suffix_draft = nullptr;         ///< max 0
     int* lookup_chain = nullptr;
@@ -180,6 +188,34 @@ struct SharedOptionFields {
     int64_t* memory_limit_mib = nullptr;
     int64_t* ram_reserve_mib = nullptr;
 };
+
+/// A --moe-top-k value: a whole number of experts, 0 for the model's own count.
+inline bool parse_moe_top_k(const char* v, int& out) {
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 0 || n > 65536) return false;
+    out = (int) n;
+    return true;
+}
+
+/// XESTRATA_MOE_TOPK / XESTRATA_MOE_TOPK_PREFILL / XESTRATA_MOE_TOPK_CORE: the defaults of the --moe-top-k options,
+/// set before the command line is parsed (it overrides them).  False (said on stderr) for a value it refuses.
+inline bool moe_top_k_from_env(const SharedOptionFields& f) {
+    bool ok = true;
+    auto apply = [&](const char* name, const char* v, int* field) {
+        if (field == nullptr || v == nullptr || *v == '\0') return;
+        if (!parse_moe_top_k(v, *field)) {
+            std::fprintf(stderr, "%s: XESTRATA_%s takes a whole number of experts (0: the model's own), not \"%s\"\n",
+                         f.who, name, v);
+            ok = false;
+        }
+    };
+    // Keep literal keys in strata::env_get(...) so tools/settings_register.py tracks each setting.
+    apply("MOE_TOPK", strata::env_get("MOE_TOPK"), f.moe_top_k);
+    apply("MOE_TOPK_PREFILL", strata::env_get("MOE_TOPK_PREFILL"), f.moe_top_k_prefill);
+    apply("MOE_TOPK_CORE", strata::env_get("MOE_TOPK_CORE"), f.moe_top_k_core);
+    return ok;
+}
 
 /// 1: `a` was one of them (its value taken through `next(name)`), 0: it is not (or this engine does not take it),
 /// -1: a value it refuses (said on stderr; the engine stops with 2).
@@ -395,6 +431,18 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
             *f.cvec_single = (int) v;
         }
         else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return -1; }
+        return 1;
+    }
+    for (const auto& [name, field] : {std::pair<const char*, int*>{"--moe-top-k", f.moe_top_k},
+                                      std::pair<const char*, int*>{"--moe-top-k-prefill", f.moe_top_k_prefill},
+                                      std::pair<const char*, int*>{"--moe-top-k-core", f.moe_top_k_core}}) {
+        if (a != name || field == nullptr) continue;
+        const char* v = next(a.c_str());
+        if (!parse_moe_top_k(v, *field)) {
+            std::fprintf(stderr, "%s: %s takes a whole number of experts (0: the model's own), not \"%s\"\n", f.who,
+                         name, v);
+            return -1;
+        }
         return 1;
     }
     if (a == "--prompt-cache" && f.prompt_cache) { *f.prompt_cache = std::max(0, (int) std::strtol(next(a.c_str()), nullptr, 10)); return 1; }

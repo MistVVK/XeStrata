@@ -3424,6 +3424,10 @@ void init_ernie_helpers(PlainModel::ErnieState& E, const PlainOptions& opt, int6
 void PlainModel::ernie_free(ErnieState* e) { delete e; }
 
 bool PlainModel::load_ernie(std::string& err) {
+    if (opt_.moe_top_k > 0 || opt_.moe_top_k_prefill > 0 || opt_.moe_top_k_core > 0) {
+        std::fprintf(stderr, "xestrata plain: --moe-top-k: ERNIE 5.5's path routes the model's own count (ignored)\n");
+        opt_.moe_top_k = opt_.moe_top_k_prefill = opt_.moe_top_k_core = 0;
+    }
     try {
         ernie_.reset(new ErnieState());
         ErnieState& E = *ernie_;

@@ -306,7 +306,7 @@ bool PlainModel::prompt_return(std::string& err) {
 // B70 9.5 -> 13.5 tok/s with one round's (2026-10-20).
 bool PlainModel::prompt_settle(std::string& err) {
     if (disp_.usage.empty()) return true;
-    seed_usage(disp_.usage, prompt_routed_, spec_.n_expert_used, prompt_seen_, spec_.n_expert, 4 * (int64_t) opt_.adapt_every,
+    seed_usage(disp_.usage, prompt_routed_, moe_kp(), prompt_seen_, spec_.n_expert, 4 * (int64_t) opt_.adapt_every,
                opt_.adapt_decay);
     int64_t n_free = 0;
     for (const auto& f : free_) n_free += (int64_t) f.size();
@@ -789,14 +789,21 @@ bool tables_up(std::initializer_list<k::MappedCopy> cs, strata::gpu::Stream s) {
 }  // namespace
 
 bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large_share, int64_t max_cpu, int32_t* routes,
-                                const std::function<void(int)>& mark, PromptRouted& st, std::string& err) {
+                                const std::function<void(int)>& mark, PromptRouted& st, std::string& err,
+                                int k_override) {
     PromptBufs& P = pb_;
     const auto& lay = k::cpu::expert_layout();
-    const int64_t N = spec_.n_embd, E = spec_.n_expert, K = spec_.n_expert_used, FF = spec_.n_ff_exp;
+    const int64_t N = spec_.n_embd, E = spec_.n_expert, FF = spec_.n_ff_exp;
+    const int64_t K = k_override > 0 ? (int64_t) k_override : moe_kp();
+    if (K <= 0 || K > spec_.n_expert_used) {
+        err = "plain prompt: routed expert count " + std::to_string(K) + " exceeds model's " +
+              std::to_string(spec_.n_expert_used);
+        return false;
+    }
     strata::gpu::Stream cs = cs_;
     PromptGemm& pg = prompt_gemm();
     if (!pg.identity && P.identity != nullptr) {
-        prefill::mmq::iota(P.identity, std::max<int64_t>(P.T * K, P.T), cs);
+        prefill::mmq::iota(P.identity, std::max<int64_t>(P.T * spec_.n_expert_used, P.T), cs);
         pg.identity = true;
     }
     // the routed experts grouped by expert, on the host from this layer's ids (and the normed rows, for the
@@ -1433,7 +1440,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     PromptBufs& P = pb_;
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_, HV = s.ssm_dt_rank, HK = s.ssm_n_group;
-    const int64_t E = s.n_expert, K = s.n_expert_used;
+    const int64_t E = s.n_expert, K = moe_kp();
     const int64_t FS = dense_ ? s.n_ff : s.n_ff_shexp, qw = (has_gate_ ? 2 : 1) * NH * HD;
     const float eps = (float) s.rms_eps;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
@@ -2404,7 +2411,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     PromptBufs& P = pb_;
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_, HV = s.ssm_dt_rank, HK = s.ssm_n_group;
-    const int64_t E = s.n_expert, K = s.n_expert_used, FF = s.n_ff_exp;
+    const int64_t E = s.n_expert, K = moe_kp(), FF = s.n_ff_exp;
     const int64_t FS = s.n_ff_shexp, qw = (has_gate_ ? 2 : 1) * NH * HD;
     const float eps = (float) s.rms_eps;
     const int64_t T_sub = P.T;

@@ -618,6 +618,9 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< defaults: 1 .. the last layer (0 .. the last in block-project mode)
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default), 2 = block-project
     int cvec_single = -1;                  ///< --cvec-dir single:L (project / block-project): layer L's direction everywhere
+    int moe_top_k = 0;                     ///< --moe-top-k K (0: model's own)
+    int moe_top_k_prefill = 0;             ///< --moe-top-k-prefill K (0: follow moe_top_k)
+    int moe_top_k_core = 0;                ///< --moe-top-k-core K (ignored: no looped core)
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -792,6 +795,11 @@ void usage() {
                  "  --cvec-mode add|project|block-project  h += s v (default), h -= s (h.v) v on the residual stream,\n"
                  "                       or bo -= s (bo.v) v on each attention/FFN block output (v unit)\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project/block-project)\n"
+                 "  --moe-top-k K        routed experts a token takes in decode/verify/MTP (0: the model's own, at most\n"
+                 "                       that; also XESTRATA_MOE_TOPK)\n"
+                 "  --moe-top-k-prefill K  in prefill chunks (default --moe-top-k's; a prompt read through decode windows\n"
+                 "                       takes theirs; also XESTRATA_MOE_TOPK_PREFILL)\n"
+                 "  --moe-top-k-core K   a looped model's core layers in the prompt (ignored here; also XESTRATA_MOE_TOPK_CORE)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2935,6 +2943,9 @@ int main(int argc, char** argv) {
     shared.cvec_last = &o.cvec_last;
     shared.cvec_mode = &o.cvec_mode;
     shared.cvec_single = &o.cvec_single;
+    shared.moe_top_k = &o.moe_top_k;
+    shared.moe_top_k_prefill = &o.moe_top_k_prefill;
+    shared.moe_top_k_core = &o.moe_top_k_core;
     shared.prompt_cache = &o.prompt_cache;
     shared.suffix_draft = &o.suffix_draft;
     shared.lookup_chain = &o.lookup_chain;
@@ -2986,6 +2997,7 @@ int main(int argc, char** argv) {
     shared.session_min_free_mib = &o.session_min_free_mib;
     shared.memory_limit_mib = &o.memory_limit_mib;
     shared.ram_reserve_mib = &o.ram_reserve_mib;
+    if (!strata::program::moe_top_k_from_env(shared)) return 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -3938,6 +3950,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata generate: layer split auto: %s (sizes from the default geometry)\n", e.what());
             }
         }
+        if (o.moe_top_k > 0 && o.moe_top_k <= Ka) Ka = o.moe_top_k;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int ns = (int) split_devs.size() + 1;
         const int64_t L = ga.n_layers;
@@ -4776,6 +4789,27 @@ int main(int argc, char** argv) {
                          o.native_preset.c_str(), e.what());
             return 1;
         }
+    }
+    const int64_t K_model = K;
+    if (o.moe_top_k_core > 0) {
+        std::fprintf(stderr, "xestrata generate: --moe-top-k-core %d: this model has no looped core (ignored)\n",
+                     o.moe_top_k_core);
+        o.moe_top_k_core = 0;
+    }
+    for (const auto& [name, v] : {std::pair<const char*, int>{"--moe-top-k", o.moe_top_k},
+                                  std::pair<const char*, int>{"--moe-top-k-prefill", o.moe_top_k_prefill}}) {
+        if (v > K_model) {
+            std::fprintf(stderr, "xestrata generate: %s %d is past the model's %lld routed experts a token\n",
+                         name, v, (long long) K_model);
+            return 2;
+        }
+    }
+    K = o.moe_top_k > 0 ? (int64_t) o.moe_top_k : K_model;
+    const int64_t K_pre = o.moe_top_k_prefill > 0 ? (int64_t) o.moe_top_k_prefill : K;
+    strata::prefill::Prefill::set_moe_top_k(K_pre);
+    if (o.moe_top_k > 0 || o.moe_top_k_prefill > 0) {
+        std::fprintf(stderr, "xestrata generate: routed experts a token: %lld in decode/verify, %lld in prefill (the "
+                             "model's %lld)\n", (long long) K, (long long) K_pre, (long long) K_model);
     }
     // THE ROPE CONFIGURATION, before session_init builds the table and the graphs capture the kernels
     {
@@ -9926,7 +9960,8 @@ int main(int argc, char** argv) {
                                      "than it saves; XESTRATA_ROUTE_TAIL_SKIP=%d turns it on\n",
                              100.0 * (double) cached_experts / (double) host_res.size(),
                              strata::core::kAutoTailSkipRank);
-            if (tail_auto && !all_experts_resident && !nearly_all_cached && o.batch <= 0) {
+            if (tail_auto && !all_experts_resident && !nearly_all_cached && o.batch <= 0 &&
+                K > strata::core::kAutoTailSkipRank) {
                 strata::core::set_tail_skip_rank(strata::core::kAutoTailSkipRank);
                 strata::core::set_tail_skip_policy(strata::core::kAutoTailSkipPolicy);
             }
@@ -13667,7 +13702,7 @@ int main(int argc, char** argv) {
                                 return false;
                             });
                         const double experts = (double) g.n_expert *
-                            (1.0 - std::pow(1.0 - (double) K / (double) g.n_expert, (double) sp.chunk()));
+                            (1.0 - std::pow(1.0 - (double) K_pre / (double) g.n_expert, (double) sp.chunk()));
                         const double misses = std::max(0.0, (double) g.n_layers * experts - (double) xcache.slots());
                         const int64_t old_chunks = (b0 - a0 + sp.chunk() - 1) / sp.chunk();
                         const int64_t new_chunks = candidate > 0 ? (b0 - a0 + candidate - 1) / candidate : old_chunks;
@@ -16132,7 +16167,7 @@ int main(int argc, char** argv) {
                         strata::gpu::free(host);
                     }
                     const double experts = (double) g.n_expert *
-                        (1.0 - std::pow(1.0 - (double) K / (double) g.n_expert, (double) chunk));
+                        (1.0 - std::pow(1.0 - (double) K_pre / (double) g.n_expert, (double) chunk));
                     const double misses = std::max(0.0, (double) g.n_layers * experts - (double) xcache.slots());
                     const int64_t old_chunks = (n_prompt - 1 + chunk - 1) / chunk;
                     const int64_t new_chunks = (n_prompt - 1 + candidate - 1) / candidate;
