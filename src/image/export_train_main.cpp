@@ -23,6 +23,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/image/anima_trainer.hpp"
 #include "strata/image/moss_trainer.hpp"
+#include "strata/image/p_h3_image_trainer.hpp"
 #include "strata/image/train_control.hpp"
 #include "strata/image/train_loop.hpp"
 
@@ -49,9 +50,19 @@ using namespace strata::image;
 using Flags = std::map<std::string, std::string>;
 
 constexpr bool kMoss = std::string_view(STRATA_TRAIN_MODEL) == "moss-image";
+constexpr bool kPH3 = std::string_view(STRATA_TRAIN_MODEL) == "p-h3-image";
 
 void usage() {
-    if (kMoss)
+    if (kPH3)
+        std::fprintf(stderr, "usage: xestrata-image-p-h3-image-train train --dit FILE --data EXPORT --out PREFIX [--rank N] "
+                             "[--steps N] [--save-every N] [--lr F] [--seed N] [--caption-dropout F] "
+                             "[--train-blocks LIST] [--only-if-contains PARTS] [--ignore-if-contains PARTS] "
+                             "[--kind character|style|other] [--trigger PHRASE] [--vram-budget MIB] [--vram-control FILE] "
+                             "[--state FILE] [--resume FILE] [--base w4a8|int8|bf16] [--shift F] "
+                             "[--assistant-lora FILE] [--train-refiner 0|1]\n"
+                             "       xestrata-image-p-h3-image-train loss --dit FILE --data EXPORT --stem STEM [--sigma F] "
+                             "[--seed N] [--assistant-lora FILE]\n");
+    else if (kMoss)
         std::fprintf(stderr, "usage: xestrata-image-moss-train train --dit DIR --data EXPORT --out PREFIX [--rank N] "
                              "[--steps N] [--save-every N] [--lr F] [--seed N] [--caption-dropout F] "
                              "[--train-blocks LIST] [--only-if-contains PARTS] [--ignore-if-contains PARTS] "
@@ -130,9 +141,13 @@ int run(T& tr, const Flags& f, bool train, uint64_t seed, int64_t rank, const tr
     o.lr = std::stof(opt(f, "lr", "1e-4"));
     const std::string out = need(f, "out");
     const std::vector<std::string> stems = stems_of(data);
-    const double shift = std::stod(opt(f, "shift", "5"));
-    const train::Schedule sched = kMoss ? train::schedule_shift(shift) : train::schedule_linear();
-    if (kMoss)
+    const double shift = std::stod(opt(f, "shift", kPH3 ? "12" : "5"));
+    const train::Schedule sched = (kMoss || kPH3) ? train::schedule_shift(shift) : train::schedule_linear();
+    if (kPH3)
+        std::printf("p-h3-image lora: %zu samples, rank %lld, %lld steps, lr %g, shift %g, base %s, %s\n",
+                    stems.size(), (long long) rank, (long long) steps, (double) o.lr, shift,
+                    opt(f, "base", "w4a8").c_str(), targets.text().c_str());
+    else if (kMoss)
         std::printf("moss-image lora: %zu samples, rank %lld, %lld steps, lr %g, shift %g, base %s, %s\n",
                     stems.size(), (long long) rank, (long long) steps, (double) o.lr, shift,
                     opt(f, "base", "int8").c_str(), targets.text().c_str());
@@ -162,8 +177,9 @@ int run(T& tr, const Flags& f, bool train, uint64_t seed, int64_t rank, const tr
     co.path = opt(f, "vram-control", "");
     co.budget_mib = (uint64_t) std::stoll(opt(f, "vram-budget", "0"));
     co.state = opt(f, "state", out + ".state.bin");
-    co.initial = train::initial_vram(kMoss ? "moss-image" : "anima", kMoss ? opt(f, "base", "int8") : "bf16",
-                                                mf_train_max_tokens(data), rank);
+    co.initial = train::initial_vram(kPH3 ? "p-h3-image" : (kMoss ? "moss-image" : "anima"),
+                                     kPH3 ? opt(f, "base", "w4a8") : (kMoss ? opt(f, "base", "int8") : "bf16"),
+                                     mf_train_max_tokens(data), rank);
     train::Control ctl(tr.base(), co);
     ctl.load(opt(f, "resume", ""), load_loop);
     train::log_training_plan(tr.base(), o.lr);
@@ -192,7 +208,7 @@ int run(T& tr, const Flags& f, bool train, uint64_t seed, int64_t rank, const tr
         eps.resize(x0.size());
         for (float& v : eps) v = gauss(rng);
         const auto ts = std::chrono::steady_clock::now();
-        const float loss = tr.step(smp, x0, eps, sigma, kMoss ? 1.f : train::flow_weight(idx), true);
+        const float loss = tr.step(smp, x0, eps, sigma, (kMoss || kPH3) ? 1.f : train::flow_weight(idx), true);
         if (!std::isfinite(loss)) throw std::runtime_error("training: non-finite loss");
         const double norm = tr.adamw(o);
         loss_avg = step == 1 ? loss : 0.98 * loss_avg + 0.02 * loss;
@@ -207,7 +223,7 @@ int run(T& tr, const Flags& f, bool train, uint64_t seed, int64_t rank, const tr
             const std::string path = out + "_" + std::to_string(step) + ".safetensors";
             train::LoraMeta meta;
             meta.name = out.substr(out.find_last_of('/') + 1);
-            meta.base = kMoss ? "moss_image" : "anima";
+            meta.base = kPH3 ? "p_h3_image" : (kMoss ? "moss_image" : "anima");
             meta.lr = opt(f, "lr", "1e-4");
             meta.rank = rank;
             meta.alpha = (double) rank;
@@ -261,6 +277,13 @@ int main(int argc, char** argv) {
                                opt(f, "ignore-if-contains", ""), targets, err))
             throw std::invalid_argument(err);
         if (!tl::lora_kind_ok(opt(f, "kind", ""))) throw std::invalid_argument("--kind is character, style or other");
+        if (kPH3) {
+            PH3ImageTrainer tr;
+            const bool train_refiner = opt(f, "train-refiner", "0") != "0";
+            if (!tr.open(need(f, "dit"), rank, targets, seed, s, err, opt(f, "assistant-lora", ""), train_refiner))
+                throw std::runtime_error(err);
+            return run(tr, f, train, seed, rank, targets);
+        }
         if (kMoss) {
             const std::string base = opt(f, "base", "int8");
             if (base != "int8" && base != "bf16") throw std::invalid_argument("--base is int8 or bf16");
@@ -273,7 +296,7 @@ int main(int argc, char** argv) {
         if (!tr.open(need(f, "dit"), rank, seed, s, err, targets)) throw std::runtime_error(err);
         return run(tr, f, train, seed, rank, targets);
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "%s: %s\n", kMoss ? "moss-train" : "anima-train", e.what());
+        std::fprintf(stderr, "%s: %s\n", kPH3 ? "p-h3-image-train" : (kMoss ? "moss-train" : "anima-train"), e.what());
         return 1;
     }
 }

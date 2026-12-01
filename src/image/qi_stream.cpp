@@ -27,10 +27,11 @@ void check(bool ok, const char* what) {
 }
 
 // A layer's spans into its relay on several threads: one thread's pass from the page cache was the streamed layer's
-// longest part.  A quarter of the hardware threads, at most 8, and at least 16 MiB each.
-void copy_spans(uint8_t* dst, const std::vector<LayerStream::Span>& spans, uint64_t bytes) {
+// longest part.  A quarter of the hardware threads, at most `thread_cap`, and at least 16 MiB each.
+void copy_spans(uint8_t* dst, const std::vector<LayerStream::Span>& spans, uint64_t bytes, int thread_cap = 8) {
     static const int most = std::clamp((int) std::thread::hardware_concurrency() / 4, 1, 8);
-    const int n = (int) std::clamp<uint64_t>(bytes >> 24, 1, (uint64_t) most);
+    const int cap = std::clamp(thread_cap, 1, most);
+    const int n = (int) std::clamp<uint64_t>(bytes >> 24, 1, (uint64_t) cap);
     auto part = [&](uint64_t lo, uint64_t hi) {   // the bytes [lo, hi) of the spans laid end to end
         uint64_t at = 0;
         for (const LayerStream::Span& sp : spans) {
@@ -97,6 +98,9 @@ void LayerStream::reload() {
         if (l.d != nullptr) gpu::free(l.d);
         l.d = nullptr;
         l.loaded = false;
+        l.res_queued = false;
+        l.res_issued = false;
+        l.res_relay = 0;
     }
     for (Slot& s : slots_) {
         s.layer = -1;
@@ -167,6 +171,9 @@ void LayerStream::drop() {
         if (l.d != nullptr) gpu::free(l.d);
         l.d = nullptr;
         l.loaded = false;
+        l.res_queued = false;
+        l.res_issued = false;
+        l.res_relay = 0;
     }
     for (Slot& s : slots_) {
         if (s.d != nullptr) gpu::free(s.d);
@@ -214,6 +221,9 @@ void LayerStream::configure(uint64_t budget, gpu::Stream compute) {
         if (l.d != nullptr) gpu::free(l.d);
         l.d = nullptr;
         l.loaded = false;
+        l.res_queued = false;
+        l.res_issued = false;
+        l.res_relay = 0;
     }
     // the homes stay where the layers become resident: a budget that grows and shrinks between uses (an encoder beside
     // a DiT, all its layers resident for a prompt's plan and then streamed again) loads them from their homes, DMA
@@ -227,7 +237,7 @@ void LayerStream::configure(uint64_t budget, gpu::Stream compute) {
             if (s.ready != nullptr) gpu::event_destroy(s.ready);
             if (s.used != nullptr) gpu::event_destroy(s.used);
             s = Slot{};
-            if (k == 1 && relay_[k] != nullptr) { gpu::free(relay_[k]); relay_[k] = nullptr; }
+            if (k == 1 && R < 2 && relay_[k] != nullptr) { gpu::free(relay_[k]); relay_[k] = nullptr; }
         } else {
             if (s.d == nullptr) check(gpu::alloc_device(&s.d, max_bytes_), "a slot");
             if (s.ready == nullptr) check(gpu::event_create(&s.ready), "an event");
@@ -242,9 +252,17 @@ void LayerStream::configure(uint64_t budget, gpu::Stream compute) {
     slot_count_ = slots;
     next_slot_ = 0;
     in_use_ = -1;
-    for (int k = 0; k < (streaming ? slots : 1); ++k) {
-        if (relay_[k] == nullptr && (streaming || R > 0)) check(gpu::alloc_host(&relay_[k], max_bytes_), "the relay");
-        if (relay_free_[k] == nullptr) {
+    const int want_relays = streaming ? slots : (R >= 2 ? 2 : (R > 0 ? 1 : 0));
+    for (int k = 0; k < want_relays; ++k) {
+        if (relay_[k] == nullptr && (streaming || R > 0)) {
+            if (k == 1 && !streaming) {
+                // Second relay for resident double-buffering is best-effort when RAM is tight.
+                if (!gpu::alloc_host(&relay_[k], max_bytes_)) relay_[k] = nullptr;
+            } else {
+                check(gpu::alloc_host(&relay_[k], max_bytes_), "the relay");
+            }
+        }
+        if (relay_[k] != nullptr && relay_free_[k] == nullptr) {
             check(gpu::event_create(&relay_free_[k]), "an event");
             check(gpu::event_record(relay_free_[k], copy_), "an event");
         }
@@ -301,7 +319,8 @@ void LayerStream::choose_source(Slot& s) {
         check(gpu::event_record(relay_free_[0], copy_), "an event");
         // the file's pages when their copies run within a fifth of page-locked memory's: nothing held in RAM for a
         // little speed (the B70: 4.7 against 27; the RX 9060 XT: 25 against 26, before gpu::copies_read_mapped_files
-        // left HIP out)
+        // left HIP out; the RTX 4070: 6.2 against 6.4, and avoiding multi-GiB page-locked allocations keeps
+        // worker-driven DMA faster than home/relay)
         g_from_file = file <= 1.25 * locked ? 1 : 0;
         std::fprintf(stderr, "image engine (layers): a streamed layer's copy from the file's pages %.1f GB/s, from "
                              "page-locked memory %.1f GB/s: %s\n", (double) l.bytes / file / 1e9,
@@ -313,15 +332,17 @@ void LayerStream::choose_source(Slot& s) {
 
 void LayerStream::start_homes() {
     // the homes are taken on a thread of their own, the streamed layers in the order a pass takes them: page-locked
-    // memory comes slowly (the RX 9060 XT's host USM at 2.5 GB/s, the B70's at 16), and a pass uses the homes ready
-    // as it reaches them, the rest of its layers copied as before
+    // memory comes slowly (the RX 9060 XT's host USM at 2.5 GB/s, the B70's at 16), and when no prepare_ rewrite is
+    // needed each home is also populated here while the resident layers compute so streamed passes are pure DMA from
+    // step 0 onward.
     if (source_ == Source::relay || (source_ == Source::file && !prepare_)) return;
     homes_full_ = false;
     {
         std::lock_guard<std::mutex> g(mu_);
         homes_stop_ = false;
     }
-    homes_thread_ = std::thread([this, from = resident_] {
+    const bool prefill_spans = !prepare_;
+    homes_thread_ = std::thread([this, from = resident_, prefill_spans] {
         for (int i = from; i < (int) layers_.size(); ++i) {
             {
                 std::lock_guard<std::mutex> g(mu_);
@@ -330,8 +351,21 @@ void LayerStream::start_homes() {
             }
             uint8_t* p = take_home(layers_[(size_t) i].bytes);
             if (p == nullptr) return;
+            bool filled = false;
+            if (prefill_spans) {
+                bool stop = false;
+                {
+                    std::lock_guard<std::mutex> g(mu_);
+                    stop = homes_stop_;
+                }
+                if (!stop) {
+                    copy_spans(p, layers_[(size_t) i].spans, layers_[(size_t) i].bytes, 4);
+                    filled = true;
+                }
+            }
             std::lock_guard<std::mutex> g(mu_);
             layers_[(size_t) i].home = p;
+            if (filled) layers_[(size_t) i].homed = true;
         }
     });
 }
@@ -377,23 +411,26 @@ uint8_t* LayerStream::take_home(uint64_t bytes) {
     return p;
 }
 
+void LayerStream::alloc_resident(Layer& l) {
+    if (l.d != nullptr) return;
+    // Measure the device's allocation cost, not a maker-specific page size. Qwen-Image's blocks have the
+    // same shape; the free-memory difference includes the allocator's rounding. Every resident layer is
+    // measured and the smallest difference kept: another process's allocation inside the window only adds to
+    // the difference, so one contaminated measurement must not stand for every layer after it (the smallest
+    // of the layers' own is the allocator's cost; a window where memory came back reads 0).
+    size_t before = 0, after = 0, total = 0;
+    const bool measure = gpu::mem_info(&before, &total);
+    check(gpu::alloc_device(&l.d, l.bytes), "a layer");
+    if (measure && gpu::mem_info(&after, &total)) {
+        const uint64_t extra = before > after + l.bytes ? before - after - l.bytes : 0;
+        allocation_extra_ = allocation_measured_ ? std::min(allocation_extra_, extra) : extra;
+        allocation_measured_ = true;
+    }
+}
+
 void LayerStream::load_resident(int i) {
     Layer& l = layers_[(size_t) i];
-    if (l.d == nullptr) {
-        // Measure the device's allocation cost, not a maker-specific page size. Qwen-Image's blocks have the
-        // same shape; the free-memory difference includes the allocator's rounding. Every resident layer is
-        // measured and the smallest difference kept: another process's allocation inside the window only adds to
-        // the difference, so one contaminated measurement must not stand for every layer after it (the smallest
-        // of the layers' own is the allocator's cost; a window where memory came back reads 0).
-        size_t before = 0, after = 0, total = 0;
-        const bool measure = gpu::mem_info(&before, &total);
-        check(gpu::alloc_device(&l.d, l.bytes), "a layer");
-        if (measure && gpu::mem_info(&after, &total)) {
-            const uint64_t extra = before > after + l.bytes ? before - after - l.bytes : 0;
-            allocation_extra_ = allocation_measured_ ? std::min(allocation_extra_, extra) : extra;
-            allocation_measured_ = true;
-        }
-    }
+    alloc_resident(l);
     uint8_t* home;
     bool prepped;
     {
@@ -434,6 +471,67 @@ void LayerStream::load_resident(int i) {
     l.loaded = true;
 }
 
+void LayerStream::prefetch_resident(int i) {
+    if (i < 0 || i >= resident_ || relay_[1] == nullptr) return;
+    Layer& l = layers_[(size_t) i];
+    if (l.loaded) return;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (l.res_queued) return;
+    }
+    if (l.d == nullptr) {
+        // Best-effort allocation on caller thread so allocation_extra_ accounting stays race-free; on pressure
+        // fall back to synchronous load_resident when begin(i) arrives.
+        size_t before = 0, after = 0, total = 0;
+        const bool measure = gpu::mem_info(&before, &total);
+        if (!gpu::alloc_device(&l.d, l.bytes)) return;
+        if (measure && gpu::mem_info(&after, &total)) {
+            const uint64_t extra = before > after + l.bytes ? before - after - l.bytes : 0;
+            allocation_extra_ = allocation_measured_ ? std::min(allocation_extra_, extra) : extra;
+            allocation_measured_ = true;
+        }
+    }
+    std::lock_guard<std::mutex> g(mu_);
+    if (l.res_queued) return;
+    l.res_queued = true;
+    l.res_issued = false;
+    queue_.push_back({i, true});
+    cv_.notify_all();
+}
+
+void LayerStream::fill_resident(int i) {
+    Layer& l = layers_[(size_t) i];
+    const int rk = i & 1;
+    uint8_t* home;
+    bool prepped;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        home = l.home;
+        prepped = l.prepped || (l.homed && !prepare_);
+    }
+    if (home != nullptr && prepped) {
+        std::lock_guard<std::mutex> lk(relay_mu_[rk]);
+        check(gpu::copy_async(l.d, home, l.bytes, copy_, "resident", i), "a layer's copy");
+        check(gpu::event_record(relay_free_[rk], copy_), "an event");
+        return;
+    }
+    bool from_file = source_ == Source::file;
+    if (!from_file) {
+        std::lock_guard<std::mutex> g(g_from_file_mu);
+        from_file = g_from_file == 1;
+    }
+    std::lock_guard<std::mutex> lk(relay_mu_[rk]);
+    if (from_file) {
+        for (const Span& sp : l.spans)
+            check(gpu::copy_async(l.d + sp.offset, sp.host, sp.bytes, copy_, "resident", i), "a layer's copy");
+    } else {
+        gpu::event_sync(relay_free_[rk]);
+        copy_spans(relay_[rk], l.spans, l.bytes);
+        check(gpu::copy_async(l.d, relay_[rk], l.bytes, copy_, "resident", i), "a layer's copy");
+    }
+    check(gpu::event_record(relay_free_[rk], copy_), "an event");
+}
+
 int LayerStream::slot_of(int i) const {
     for (int k = 0; k < 2; ++k)
         if (slots_[k].layer == i) return k;
@@ -451,17 +549,18 @@ void LayerStream::request(int i) {
     s.layer = i;
     s.issued = false;
     s.prepared = false;
-    queue_.push_back(i);
+    queue_.push_back({i, false});
     cv_.notify_all();
 }
 
 void LayerStream::fill(Slot& s, int i) {
     Layer& l = layers_[(size_t) i];
     uint8_t* home;
-    bool prepped;
+    bool homed, prepped;
     {
         std::lock_guard<std::mutex> g(mu_);
         home = l.home;
+        homed = l.homed;
         prepped = l.prepped;
     }
     if (prepped) {   // the layer as prepare_ left it on its first pass: only the DMA, and no prepare_ again
@@ -479,8 +578,9 @@ void LayerStream::fill(Slot& s, int i) {
         return;
     }
     if (source_ == Source::home && !prepare_ && home != nullptr) {
-        if (!l.homed) {   // its first pass with a home: filled from the file's pages, then only the DMA
+        if (!homed) {   // its first pass with a home: filled from the file's pages, then only the DMA
             copy_spans(home, l.spans, l.bytes);
+            std::lock_guard<std::mutex> g(mu_);
             l.homed = true;
         }
         check(gpu::stream_wait_event(copy_, s.used), "a wait");
@@ -500,7 +600,7 @@ void LayerStream::fill(Slot& s, int i) {
 
 void LayerStream::worker() {
     for (;;) {
-        int i;
+        Job job;
         Slot* s = nullptr;
         {
             std::unique_lock<std::mutex> l(mu_);
@@ -509,21 +609,34 @@ void LayerStream::worker() {
             // (the prefetch the last begin() queued, not yet taken by this thread when the stop came, hung it: the
             // parallel CTest's moss_text_parity, 2026-11-24)
             if (stop_ && queue_.empty()) return;
-            i = queue_.front();
-            const int k = slot_of(i);
-            s = k >= 0 ? &slots_[k] : nullptr;
+            job = queue_.front();
+            if (!job.resident) {
+                const int k = slot_of(job.layer);
+                s = k >= 0 ? &slots_[k] : nullptr;
+            }
         }
         std::string failed;
-        if (s != nullptr) {
+        if (job.resident) {
             try {
-                fill(*s, i);
+                fill_resident(job.layer);
+            } catch (const std::exception& e) {
+                failed = e.what();
+            }
+        } else if (s != nullptr) {
+            try {
+                fill(*s, job.layer);
             } catch (const std::exception& e) {   // thrown on the caller's thread by begin()
                 failed = e.what();
             }
         }
         {
             std::lock_guard<std::mutex> l(mu_);
-            if (s != nullptr && s->layer == i) s->issued = true;
+            if (job.resident) {
+                layers_[(size_t) job.layer].res_relay = job.layer & 1;
+                layers_[(size_t) job.layer].res_issued = true;
+            } else if (s != nullptr && s->layer == job.layer) {
+                s->issued = true;
+            }
             if (!failed.empty()) error_ = failed;
             queue_.pop_front();
         }
@@ -539,15 +652,43 @@ const uint8_t* LayerStream::begin(int i) {
 }
 
 const uint8_t* LayerStream::begin(int i, int j) {
-    if (i < resident_) {
-        if (slot_count_ == 2 && j >= resident_ && j < (int) layers_.size()) request(j);   // a streamed one after a resident one
-        Layer& l = layers_[(size_t) i];
-        if (!l.loaded) load_resident(i);
-        return l.d;
-    }
     if (homes_pending_) {
         homes_pending_ = false;
         start_homes();
+    }
+    if (i < resident_) {
+        Layer& l = layers_[(size_t) i];
+        if (!l.loaded) {
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                queued = l.res_queued;
+            }
+            if (queued) {
+                int rk = 0;
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&] { return !error_.empty() || l.res_issued; });
+                    if (!error_.empty()) {
+                        const std::string e = error_;
+                        error_.clear();
+                        throw std::runtime_error(e);
+                    }
+                    rk = l.res_relay;
+                }
+                check(gpu::stream_wait_event(compute_, relay_free_[rk]), "a wait");
+                if (prepare_) prepare_(i, l.d);
+                l.loaded = true;
+            } else {
+                load_resident(i);
+            }
+        }
+        if (slot_count_ == 2 && j >= resident_ && j < (int) layers_.size()) {
+            request(j);   // a streamed one after a resident one
+        } else if (j >= 0 && j < resident_ && j != i && !layers_[(size_t) j].loaded) {
+            prefetch_resident(j);
+        }
+        return l.d;
     }
     request(i);
     int k = -1;

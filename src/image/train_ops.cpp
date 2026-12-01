@@ -6,6 +6,7 @@
 
 #include "strata/core/gpu.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/image/comfy_quant_kernels.hpp"
 #include "strata/image/qi_kernels.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -463,14 +464,20 @@ void w8_dequant_t(const int8_t* q, const float* s, int64_t N, int64_t K, uint16_
 void w8_product(const uint16_t* x16, int64_t T, const Product& P, float* y, int8_t* x8, float* sx, uint16_t* x16f,
                 uint16_t* w16f, prefill::Gemm& gemm, void* stream) {
     const int64_t N = P.N, K = P.K;
+    const int8_t* w8 = P.w8;
+    if (P.w4_codes != nullptr) {
+        if (P.w8_scratch == nullptr)
+            throw std::invalid_argument("image engine (training): w4a8 product requires w8_scratch");
+        comfy_w4a8_dequant_i8(P.w4_codes, P.w4_s_rel, P.w4_codebook, 0, N, N, K, P.w4_group, P.w8_scratch, stream);
+        w8 = P.w8_scratch;
+    }
     dit_rows::rows_i8(dit_rows::HalfI8<true>{x16, K}, T, K, x8, sx, stream);
     if (w8_int8(stream)) {
-        prefill::Gemm::w8a8(x8, sx, P.w8, P.sw, nullptr, y, T, N, K, N, false, stream);
+        prefill::Gemm::w8a8(x8, sx, w8, P.sw, nullptr, y, T, N, K, N, false, stream);
         kernels::i8_scale(y, T, N, N, sx, P.sw, nullptr, nullptr, stream);
         return;
     }
     // no int8 products: the same int8 values (the input's and the weight's, both in the rotated basis) as FP16
-    const int8_t* w8 = P.w8;
     const float* sw = P.sw;
     dit_rows::q_of(stream).parallel_for(sycl::range<1>((size_t) (T * K)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0];

@@ -6,6 +6,7 @@
 #include "strata/image/train_ops.hpp"
 
 #include "strata/core/gpu.hpp"
+#include "strata/image/comfy_quant_kernels.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <sycl/sycl.hpp>
@@ -259,19 +260,37 @@ void dora_composed_norms(const Adapter* ad, int64_t N, int64_t K, float* wat, fl
 
 void ad_product_fwd(const Adapter* ad, const uint16_t* x16, const float* rsx, float* y, const float* bias, int64_t R,
                     int64_t N, int64_t K, const AdKeep& keep, const AdScratch& sc, prefill::Gemm& gemm,
-                    void* stream) {
+                    void* stream, const FrozenLora* assist) {
     float* hf = sc.hf;
     uint16_t* h16 = keep.h16;
     float* hr = keep.hr;
     uint16_t* h16t = keep.h16t;
     float *delta = sc.y1, *delta2 = sc.y2, *fa = sc.fa, *fb = sc.fb;
     uint16_t* tmp16 = sc.tmp16;
+    auto add_assist = [&] {
+        if (assist == nullptr || assist->rank <= 0 || assist->scale == 0.f) return;
+        const int64_t rk = assist->rank;
+        const float sc_f = assist->scale;
+        gemm.f16(x16, assist->a, hf, R, rk, K);
+        dit_rows::rows16(dit_rows::Plain{hf, rk}, R, rk, tmp16, sc.rsT, stream);
+        float* ars = sc.rsT;
+        if (rsx != nullptr)
+            dit_rows::q_of(stream).parallel_for(sycl::range<1>((size_t) R),
+                                                [=](sycl::id<1> id) { ars[id[0]] *= rsx[id[0]]; });
+        gemm.f16(tmp16, assist->b, delta, R, N, rk);
+        dit_rows::q_of(stream).parallel_for(sycl::range<1>((size_t) (R * N)), [=](sycl::id<1> id) {
+            const int64_t i = static_cast<int64_t>(id[0]);
+            y[i] += sc_f * delta[i] * ars[i / N];
+        });
+    };
     if (ad == nullptr) {
         dit_rows::rows_back(y, rsx, bias, R, N, stream);
+        add_assist();
         return;
     }
     if (ad->method == AdapterMethod::lokr) {
         lokr_product_fwd(ad, x16, rsx, y, bias, R, N, delta, delta2, tmp16, gemm, stream);
+        add_assist();
         return;
     }
     gemm.f16(x16, ad->a, hf, R, ad->rank, K);
@@ -297,6 +316,7 @@ void ad_product_fwd(const Adapter* ad, const uint16_t* x16, const float* rsx, fl
         fb_use = fb;
     }
     ad_rows_back(y, rsx, bias, delta, hr, fa_use, fb_use, ad->scale, R, N, stream);
+    add_assist();
 }
 
 bool ad_needs_xt(const Product& P, const Adapter* ad, prefill::Gemm& gemm) {
@@ -348,8 +368,27 @@ void ad_product_bwd(const Product& P, const Adapter* ad, const uint16_t* x16, co
     tm.begin(stream);
     dit_rows::rows16(dit_rows::Grad{{dYa, N}}, R, N, t16, trs, stream);
     tm.mark("grad rows16", stream);
-    if (P.wt == nullptr && P.wr != nullptr) dgrad_rows(t16, trs, P.wr, R, N, K, dxv, sums, accumulate, gemm, stream);
-    else dgrad(t16, trs, P.wt, R, N, K, dxv, sums, accumulate, gemm, stream);
+    if (P.wt == nullptr && P.wr == nullptr && P.dgrad_buf != nullptr) {
+        const int8_t* w8 = P.w8;
+        if (P.w4_codes != nullptr) {
+            if (P.w8_scratch == nullptr)
+                throw std::invalid_argument("image engine (training): w4a8 backward requires w8_scratch");
+            comfy_w4a8_dequant_i8(P.w4_codes, P.w4_s_rel, P.w4_codebook, 0, N, N, K, P.w4_group, P.w8_scratch, stream);
+            w8 = P.w8_scratch;
+        }
+        if (gemm.f16_batch_ex_ok()) {
+            if (w8 != nullptr) w8_dequant_rows(w8, P.sw, N, K, P.dgrad_buf, stream);
+            dgrad_rows(t16, trs, w8 != nullptr ? P.dgrad_buf : P.w, R, N, K, dxv, sums, accumulate, gemm, stream);
+        } else {
+            if (w8 != nullptr) w8_dequant_t(w8, P.sw, N, K, P.dgrad_tmp, P.dgrad_buf, stream);
+            else transpose_f16(P.w, N, K, P.dgrad_buf, stream);
+            dgrad(t16, trs, P.dgrad_buf, R, N, K, dxv, sums, accumulate, gemm, stream);
+        }
+    } else if (P.wt == nullptr && P.wr != nullptr) {
+        dgrad_rows(t16, trs, P.wr, R, N, K, dxv, sums, accumulate, gemm, stream);
+    } else {
+        dgrad(t16, trs, P.wt, R, N, K, dxv, sums, accumulate, gemm, stream);
+    }
     tm.mark(tag[1] == '<' ? "base dgrad (N<K)" : tag[1] == '>' ? "base dgrad (N>K)" : "base dgrad (N=K)", stream);
     if (P.dw != nullptr) {
         uint32_t* gi = scale_word(0, stream);
@@ -375,6 +414,23 @@ void ad_product_bwd(const Product& P, const Adapter* ad, const uint16_t* x16, co
         lora_dx(lscratch, ad->a, R, ad->rank, K, dxv, stream);
         tm.mark("lora dX", stream);
         }
+    }
+    if (P.assist != nullptr && P.assist->rank > 0 && P.assist->scale != 0.f) {
+        const FrozenLora& fl = *P.assist;
+        const uint16_t* dy16 = t16;
+        const float* rsY = trs;
+        if (dYa != dYv) {
+            dit_rows::rows16(dit_rows::Grad{{dYv, N}}, R, N, ltmp16, lrsT, stream);
+            dy16 = ltmp16;
+            rsY = lrsT;
+        }
+        float* dh = lscratch;
+        if (fl.bt != nullptr) dgrad(dy16, rsY, fl.bt, R, N, fl.rank, dh, lscratch + R * fl.rank, false, gemm, stream);
+        else dgrad_rows(dy16, rsY, fl.b, R, N, fl.rank, dh, lscratch + R * fl.rank, false, gemm, stream);
+        const float sc_f = fl.scale;
+        dit_rows::q_of(stream).parallel_for(sycl::range<1>((size_t) (R * fl.rank)),
+                                            [=](sycl::id<1> id) { dh[id[0]] *= sc_f; });
+        lora_dx(dh, fl.a, R, fl.rank, K, dxv, stream);
     }
 }
 

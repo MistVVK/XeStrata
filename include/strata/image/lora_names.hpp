@@ -58,4 +58,11 @@ inline constexpr const char* kAnimaOutside[7] = {"x_embedder.proj.1", "t_embedde
                                                  "final_layer.linear", "final_layer.adaln_modulation.1",
                                                  "final_layer.adaln_modulation.2", "llm_adapter.out_proj"};
 
+// P-H3-Image: the block's four products (fused qkv_proj, out_proj, SwiGLU fc1 and fc2), the separated Q/K/V aliases a
+// diffusers file may carry, and the weights outside the blocks (token_refiner.blocks.{0..1} take the same four).
+inline constexpr const char* kPH3ImageBlock[4] = {"attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"};
+inline constexpr const char* kPH3ImageQkv[4] = {"attn.to_q", "attn.to_k", "attn.to_v", "attn.qkv_proj"};
+inline constexpr const char* kPH3ImageOutside[5] = {"video_patch_proj", "condition_proj", "final_layer.video_out",
+                                                    "audio_patch_proj", "final_layer.audio_out"};
+
 }  // namespace strata::image::lora

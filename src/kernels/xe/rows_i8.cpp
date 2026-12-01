@@ -19,9 +19,9 @@ using strata::kernels::f32_from_bf16;
 using f16_gpu::f16_from_f32;   // the GPU's conversions (f16_gpu.hpp), as the image engine's quantizer took them
 using f16_gpu::f32_from_f16;
 
-// rows_i8's values: V of row r from column k, FP16 or BF16
-struct I8From16 {
-    static constexpr bool kRms = false, kKeep = false;
+// rows_i8's values: V of row r from column k, FP16 or BF16 (Regular: regular Hadamard 256 instead of Sylvester's)
+template<bool Regular> struct I8From16 {
+    static constexpr bool kRms = false, kKeep = false, kRegular = Regular;
     const uint16_t* src;
     bool bf16;
     int64_t K;
@@ -109,8 +109,9 @@ template<int TYPE> struct I8FromBlocks {
 }  // namespace rows_i8_src
 
 void rows_i8(const uint16_t* src, bool bf16, int64_t rows, int64_t K, int8_t* q, float* s, const float* rs,
-             void* stream) {
-    rows_i8_of(rows_i8_src::I8From16{src, bf16, K, rs}, rows, K, q, s, stream);
+             void* stream, bool regular) {
+    if (regular) rows_i8_of(rows_i8_src::I8From16<true>{src, bf16, K, rs}, rows, K, q, s, stream);
+    else rows_i8_of(rows_i8_src::I8From16<false>{src, bf16, K, rs}, rows, K, q, s, stream);
 }
 
 bool rows_i8_blocks(int type, const void* blocks, int64_t rows, int64_t K, int8_t* q, float* s, void* stream) {
