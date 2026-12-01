@@ -246,23 +246,35 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split) {
     if (gr.captured) return true;
-    gr.execs = new strata::gpu::Graph*[(size_t) g.n_layers];
-    gr.posts = new strata::gpu::Graph*[(size_t) g.n_layers];
-    for (int64_t i = 0; i < g.n_layers; ++i) gr.posts[i] = nullptr;
+    const int64_t n_layers = g.n_layers;
+    if (n_layers <= 0) {
+        err = "session_capture: invalid layer count";
+        return false;
+    }
+    gr.execs = new strata::gpu::Graph*[(size_t) n_layers];
+    gr.posts = new strata::gpu::Graph*[(size_t) n_layers];
+    for (int64_t i = 0; i < n_layers; ++i) { gr.execs[i] = nullptr; gr.posts[i] = nullptr; }
     if (split) {
-        gr.preA = new strata::gpu::Graph*[(size_t) g.n_layers];
-        gr.preB = new strata::gpu::Graph*[(size_t) g.n_layers];
-        for (int64_t i = 0; i < g.n_layers; ++i) { gr.preA[i] = nullptr; gr.preB[i] = nullptr; }
+        gr.preA = new strata::gpu::Graph*[(size_t) n_layers];
+        gr.preB = new strata::gpu::Graph*[(size_t) n_layers];
+        for (int64_t i = 0; i < n_layers; ++i) { gr.preA[i] = nullptr; gr.preB[i] = nullptr; }
         for (int k = 0; k < 5; ++k) {
-            gr.preP[k] = new strata::gpu::Graph*[(size_t) g.n_layers];
-            for (int64_t i = 0; i < g.n_layers; ++i) gr.preP[k][i] = nullptr;
+            gr.preP[k] = new strata::gpu::Graph*[(size_t) n_layers];
+            for (int64_t i = 0; i < n_layers; ++i) gr.preP[k][i] = nullptr;
         }
     }
     gr.split_captured = split;
     gr.n = 0;
 
+    auto fail_cleanup = [&](int64_t up_to) -> bool {
+        if (up_to > gr.n) gr.n = up_to;
+        if (gr.n > n_layers) gr.n = n_layers;
+        session_graphs_free(gr);
+        return false;
+    };
+
     int64_t qsa_index = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    for (int64_t l = 0; l < n_layers; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_primary()];
@@ -275,21 +287,29 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                            int stage_prefix = 0) -> bool {
             strata::gpu::Stream cs = strata::gpu::stream_create();
             if (!cs) {
-                err = std::string("session_capture: stream create failed");
+                err = std::string("session_capture: stream create failed: ") + strata::gpu::last_error();
                 return false;
             }
             if (!strata::gpu::begin_capture(cs)) {
-                err = "session_capture: begin failed at layer " + std::to_string(l);
+                strata::gpu::stream_destroy(cs);
+                err = "session_capture: begin failed at layer " + std::to_string(l) + ": " +
+                      strata::gpu::last_error();
                 return false;
             }
             err.clear();
             // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
             // stages so the mixer and the FFN-front-plus-router can be timed separately.
-            const bool ok = post
-                                ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
-                                : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
-                                                  s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
-                                                  half, stage_prefix);
+            bool ok = false;
+            try {
+                ok = post
+                         ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
+                         : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
+                                           s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
+                                           half, stage_prefix);
+            } catch (const std::exception& e) {
+                ok = false;
+                err = e.what();
+            }
             if (!ok) {
                 strata::gpu::abandon_capture(cs);
                 strata::gpu::stream_destroy(cs);
@@ -306,16 +326,16 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             }
             return true;
         };
-        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
-        if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
+        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return fail_cleanup(l + 1);
+        if (!capture(/*post=*/true, &gr.posts[l], "post")) return fail_cleanup(l + 1);
         if (split) {
-            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return false;
-            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return false;
+            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return fail_cleanup(l + 1);
+            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return fail_cleanup(l + 1);
             // Prefixes 1..5, ALL through the new parameter - including the fifth, so that it and the fourth
             // differ only in the one stage between them and not in how many nodes their graphs carry.
             for (int k = 1; k <= 5; ++k)
                 if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
-                    return false;
+                    return fail_cleanup(l + 1);
         }
         ++gr.n;
         if (qsa) ++qsa_index;
@@ -536,7 +556,8 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 
 void session_graphs_free(SessionGraphs& gr) {
     if (gr.execs) {
-        for (int64_t i = 0; i < gr.n; ++i) strata::gpu::graph_destroy(gr.execs[i]);
+        for (int64_t i = 0; i < gr.n; ++i)
+            if (gr.execs[i] != nullptr) strata::gpu::graph_destroy(gr.execs[i]);
         delete[] gr.execs;
     }
     if (gr.posts) {
@@ -899,10 +920,13 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     strata::gpu::Stream cs = strata::gpu::stream_create();
-    if (!cs) { err = "session_capture_token: stream create failed"; return false; }
+    if (!cs) {
+        err = std::string("session_capture_token: stream create failed: ") + strata::gpu::last_error();
+        return false;
+    }
     if (!strata::gpu::begin_capture(cs)) {
         strata::gpu::stream_destroy(cs);
-        err = "session_capture_token: begin capture failed";
+        err = std::string("session_capture_token: begin capture failed: ") + strata::gpu::last_error();
         return false;
     }
     int64_t qsa_index = 0;
@@ -912,25 +936,31 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_primary()];
         err.clear();
-        ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
-                             s.ple.ready() ? &s.ple : nullptr);
-        if (!ok) { err.insert(0, "session_capture_token: pre layer " + std::to_string(l) + ": "); break; }
-        if (hits != nullptr) {
-            // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
-            strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
-                                            (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
-            strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
-            strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
-                                                    hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
-                                                    hits->x_scale);
+        try {
+            ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
+                                 s.ple.ready() ? &s.ple : nullptr);
+            if (!ok) { err.insert(0, "session_capture_token: pre layer " + std::to_string(l) + ": "); break; }
+            if (hits != nullptr) {
+                // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
+                strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
+                                                (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
+                strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
+                strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
+                                                        hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
+                                                        hits->x_scale);
+            }
+            strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
+            // A kernel keeps this copy on the compute queue, in the same graph as the surrounding work.
+            strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
+            if (hits != nullptr)
+                strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
+            ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
+            if (!ok) { err.insert(0, "session_capture_token: post layer " + std::to_string(l) + ": "); break; }
+        } catch (const std::exception& e) {
+            ok = false;
+            err = "session_capture_token: layer " + std::to_string(l) + ": " + e.what();
+            break;
         }
-        strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
-        // A kernel keeps this copy on the compute queue, in the same graph as the surrounding work.
-        strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
-        if (hits != nullptr)
-            strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
-        ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
-        if (!ok) { err.insert(0, "session_capture_token: post layer " + std::to_string(l) + ": "); break; }
         if (qsa) ++qsa_index;
     }
     if (!ok) {
