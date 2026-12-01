@@ -4837,10 +4837,32 @@ int main(int argc, char** argv) {
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
     if (!o.cvec_files.empty()) {
-        std::string ce;
-        if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
-            std::fprintf(stderr, "xestrata generate: control vector: %s\n", ce.c_str());
-            return 2;
+        std::vector<std::string> model_paths;
+        if (!o.native_preset.empty()) model_paths.push_back(o.native_preset);
+        if (!o.native_head_gguf.empty()) model_paths.push_back(o.native_head_gguf);
+        for (const std::string& p : o.native_dense_gguf) model_paths.push_back(p);
+        if (!o.pack.empty()) model_paths.push_back(o.pack);
+        const std::string gguf_path = !o.native_preset.empty()
+                                          ? o.native_preset
+                                          : (!o.native_head_gguf.empty()
+                                                 ? o.native_head_gguf
+                                                 : (!o.native_dense_gguf.empty() ? o.native_dense_gguf.front() : ""));
+        std::string skip_reason;
+        if (strata::core::should_skip_cvec_for_uncensored_model(model_paths, gguf_path, skip_reason)) {
+            std::fprintf(stderr,
+                         "xestrata generate: warning: skipping control vector(s) to prevent double application on "
+                         "already-uncensored weights (%s); cvec disabled (cvec=0). Set XESTRATA_CVEC_ALLOW_DOUBLE=1 to "
+                         "override\n",
+                         skip_reason.c_str());
+            o.cvec_files.clear();
+            cvec_summary = "0";
+            cvec_digest = 0;
+        } else {
+            std::string ce;
+            if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
+                std::fprintf(stderr, "xestrata generate: control vector: %s\n", ce.c_str());
+                return 2;
+            }
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
@@ -10722,6 +10744,8 @@ int main(int argc, char** argv) {
         strata::spec::DraftCosts dcosts;   // --draft-costs: `policy`'s table, opened at the first request after the start
         bool dc_tried = o.draft_costs.empty();
         strata::spec::DrafterPolicy drafter_policy;   // --draft auto: MTP or DFlash2 per request (kind x context depth)
+        strata::spec::DrafterPolicy copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
+        strata::spec::HybridDraftController hybrid_ctrl;
         strata::spec::DrafterPolicy gumbel_policy(1.01, 24);    // XESTRATA_SPEC_GUMBEL=auto: off (First) or on (Second)
         const double df2_conf = o.draft_conf > 0.0 ? o.draft_conf : df2_default_conf(xcache.slots());
         if (df2_loaded) df2.set_max_drafts(S - 1);
@@ -10834,6 +10858,8 @@ int main(int argc, char** argv) {
             policy_idle = strata::spec::DraftPolicy(S);
             policy_is_df2 = df2_loaded;
             drafter_policy = strata::spec::DrafterPolicy();
+            copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
+            hybrid_ctrl.reset_request();
             sfx.reset();
             std::fprintf(stderr, "xestrata serve: drafting: %s%s%s; VRAM free %lld MiB before the measurement, %lld with "
                                  "every drafter loaded, %lld now\n",
@@ -12597,8 +12623,8 @@ int main(int argc, char** argv) {
             dcosts.request_start();
             // --draft auto: this request's drafter (the draft= key, else --draft-rule, else the learned policy)
             const bool req_off = req_draft == "off" || drafting_off;   // no drafter (the suffix lookup may propose)
+            req_kind = strata::spec::DrafterPolicy::kind_of(ids.data(), n);
             if (df2_loaded) {
-                req_kind = strata::spec::DrafterPolicy::kind_of(ids.data(), n);
                 const std::string& d = !req_draft.empty() ? req_draft : o.draft_rule;
                 if (d == "mtp") req_df2 = false;
                 else if (d == "dflash2" || d == "df2" || d == "auto") req_df2 = true;
@@ -12607,6 +12633,16 @@ int main(int argc, char** argv) {
                 if (req_off) req_df2 = false;
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
             }
+            const bool req_copy_hybrid =
+                strata::spec::HybridDraftController::enabled() && o.suffix_draft > 0 && !probe_running &&
+                copy_hybrid_policy.choose(req_kind, n, true) == strata::spec::DrafterPolicy::Second;
+            hybrid_ctrl.reset_request();
+            const bool intra_hybrid_on =
+                strata::spec::IntraRequestHybridSwitch::enabled() && df2_loaded && use_mtp && mtp.loaded() &&
+                !req_off && !probe_running && (req_draft.empty() || req_draft == "auto") &&
+                (o.draft_rule.empty() || o.draft_rule == "auto" || o.draft_rule == "learn");
+            strata::spec::IntraRequestHybridSwitch intra_switch;
+            if (intra_hybrid_on) intra_switch.reset(req_df2, g.n_expert > 0);
             const int64_t df2_short0 = df2.rounds_short, df2_wide0 = df2.rounds_wide;
             const bool req_static = req_df2 && (probe_running && req_probe >= -1
                 ? probe_arms[(size_t) std::max(req_probe, 0)].static_table : static_selected);
@@ -12615,6 +12651,11 @@ int main(int argc, char** argv) {
             strata::spec::DrafterPolicy block_policy(1.01, 1);
             Clock::time_point df2_started;
             const bool req_mtp = use_mtp && mtp.loaded() && !req_df2 && !req_off;   // the MTP drafts this request
+            bool cur_df2 = req_df2;
+            bool cur_mtp = req_mtp;
+            bool next_skip_neural = false;
+            double last_neural_draft_ms = 0.0;
+            std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
             // the windows this request checks: the measurement's arm, else the window the measurement kept
             const int req_cap = req_spec_cap > 0 ? req_spec_cap : req_df2 ? 0 : spec_cap;
             const int S_r = req_cap > 0 ? std::min(S, req_cap) : S, S_mtp_r = std::min(S_mtp, S_r);
@@ -14845,8 +14886,10 @@ int main(int argc, char** argv) {
             policy.set_scale_all(req_minp_rule);
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 policy.set_context(p);         // STRATA_SPEC_COST: the round costs of this context length
+                const bool neural_ran_this_round = !next_skip_neural;
+                next_skip_neural = false;
                 bool static_window = false;
-                if (req_static && !first_window) {
+                if (req_static && cur_df2 && neural_ran_this_round && !first_window) {
                     const int32_t prev = consumed.empty() ? -1 : consumed.back();
                     const int count = static_drafter.propose(prev, x, std::min(S_r, df2_width) - 1, sbuf.data());
                     if (count > 0) {
@@ -14857,10 +14900,15 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                int T = (req_mtp || req_df2) ? S_mtp_r : 1;   // no drafter: one token a round unless a lookup fires
-                if (req_df2) T = strata::spec::df2_window(dprob.data(), std::min(S_r, df2_width), df2_conf);   // DFlash2's confidence cut
-                else if (req_mtp && !req_minp_rule) T = policy.mtp_window(dprob.data(), S_mtp_r);
-                else if (req_mtp && req_spec_min_p > 0.0) {
+                int T = (neural_ran_this_round && (cur_mtp || cur_df2)) ? S_mtp_r : 1;   // no drafter: one token a round unless a lookup fires
+                if (neural_ran_this_round && cur_df2) {
+                    const int df2_cap = std::min(S_r, df2_width);
+                    int valid_df2 = 0;
+                    while (valid_df2 < df2_cap - 1 && drafts[(size_t) valid_df2] >= 0) ++valid_df2;
+                    T = strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf);   // DFlash2's confidence cut + GPU path cutoff
+                } else if (neural_ran_this_round && cur_mtp && !req_minp_rule) {
+                    T = policy.mtp_window(dprob.data(), S_mtp_r);
+                } else if (neural_ran_this_round && cur_mtp && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp_r && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
@@ -14871,32 +14919,86 @@ int main(int argc, char** argv) {
                 int sfx_match = 0;
                 strata::spec::CopyEditDrafter::Proposal ce;
                 bool used_ce = false;
+                strata::spec::SuffixDrafter::CopyProposal copy_prop;
+                strata::spec::HybridDraftController::Decision hdec;
+                hdec.window_rows = T;
+                bool used_hybrid_copy = false;
                 if (copy_edit_on && !first_window) {
                     ce = copy_edit.propose(S - 1, strata::spec::kWideCopyMaxTokens - 1);
                 }
                 if (o.suffix_draft > 0 && !first_window) {
-                    const int k = sfx.propose(S - 1, sbuf.data());
-                    sfx_match = sfx.last_match();
-                    int cand_k = k;
-                    int cand_m = sfx_match;
-                    if (!ce.tokens.empty() && (ce.is_edit || ce.match_len > sfx_match || k == 0)) {
-                        cand_k = std::min((int) ce.tokens.size(), S - 1);
-                        std::copy_n(ce.tokens.begin(), cand_k, sbuf.begin());
-                        cand_m = ce.match_len;
-                        used_ce = true;
-                    }
-                    if (cand_k > 0 && (ce.is_edit || (!req_mtp && !req_df2) || sbuf[0] == drafts[0])) {
-                        if (ce.is_edit) {
-                            T = std::min(S, cand_k + 1);
+                    copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                    const int k = std::min(copy_prop.n, S - 1);
+                    for (int i = 0; i < k; ++i) sbuf[(size_t) i] = copy64_buf[(size_t) i];
+                    sfx_match = copy_prop.match_len;
+                    const bool ce_stronger =
+                        !ce.tokens.empty() && (ce.is_edit || ce.match_len > copy_prop.match_len);
+                    if (req_copy_hybrid && copy_prop.n > 0 && !ce_stronger) {
+                        strata::spec::HybridDraftController::Request hreq;
+                        hreq.neural_kind = cur_df2 ? strata::spec::DrafterKind::DFlash2
+                                         : cur_mtp ? strata::spec::DrafterKind::Mtp
+                                                   : strata::spec::DrafterKind::None;
+                        hreq.neural_t = T;
+                        hreq.neural_draft_ms = last_neural_draft_ms;
+                        hreq.copy_k = copy_prop.n;
+                        hreq.copy_match = copy_prop.match_len;
+                        hreq.copy_contiguous = copy_prop.contiguous;
+                        hreq.max_verify_rows = (int) std::min<int64_t>({
+                            (int64_t) strata::spec::SuffixDrafter::kMaxCopyRows,
+                            max_new - produced_n,
+                            o.max_context - p,
+                        });
+                        hreq.neural_already_ran = neural_ran_this_round && (cur_mtp || cur_df2);
+                        if (hreq.neural_already_ran && T > 1) {
+                            double en = 1.0, pc = 1.0;
+                            for (int i = 0; i < T - 1; ++i) {
+                                pc *= std::clamp((double) dprob[(size_t) i], 0.0, 1.0);
+                                en += pc;
+                            }
+                            hreq.neural_expected_toks = en;
+                        }
+                        hdec = hybrid_ctrl.decide(policy, hreq);
+                        // Require first-token agreement when a neural drafter already ran so plain copy never
+                        // overwrites an edit point predicted by MTP/DFlash2. When neural drafting was preempted
+                        // (`!neural_already_ran`), always commit the copy continuation instead of dropping to T=1.
+                        const bool agree_ok = !hreq.neural_already_ran || copy64_buf[0] == drafts[0];
+                        if ((hdec.use_copy && agree_ok) || !hreq.neural_already_ran) {
+                            const int copy_full = std::min(S, copy_prop.n + 1);
+                            T = std::min(S, std::max(hdec.window_rows, copy_full));
+                            hdec.use_copy = true;
                             from_sfx = true;
-                            sfx_match = cand_m;
+                            used_hybrid_copy = true;
+                            sfx_match = copy_prop.match_len;
                         } else {
-                            const strata::spec::DraftPolicy::Pick pk = policy.choose(T, cand_k, cand_m);
-                            if (pk.lookup) { T = pk.t; from_sfx = true; sfx_match = cand_m; }
+                            hdec.use_copy = false;
+                            hdec.skip_neural = false;
+                            hdec.window_rows = T;
+                        }
+                    }
+                    if (!used_hybrid_copy) {
+                        int cand_k = k;
+                        int cand_m = sfx_match;
+                        if (!ce.tokens.empty() && (ce.is_edit || ce.match_len > sfx_match || k == 0)) {
+                            cand_k = std::min((int) ce.tokens.size(), S - 1);
+                            std::copy_n(ce.tokens.begin(), cand_k, sbuf.begin());
+                            cand_m = ce.match_len;
+                            used_ce = true;
+                        }
+                        if (cand_k > 0 && (ce.is_edit || (!cur_mtp && !cur_df2) || !neural_ran_this_round ||
+                                           sbuf[0] == drafts[0])) {
+                            if (ce.is_edit) {
+                                T = std::min(S, cand_k + 1);
+                                from_sfx = true;
+                                sfx_match = cand_m;
+                            } else {
+                                const strata::spec::DraftPolicy::Pick pk = policy.choose(T, cand_k, cand_m);
+                                if (pk.lookup) { T = pk.t; from_sfx = true; sfx_match = cand_m; }
+                            }
                         }
                     }
                 } else if (copy_edit_on && !first_window && !ce.tokens.empty() &&
-                           (ce.is_edit || (!req_mtp && !req_df2) || ce.tokens[0] == drafts[0])) {
+                           (ce.is_edit || (!cur_mtp && !cur_df2) || !neural_ran_this_round ||
+                            ce.tokens[0] == drafts[0])) {
                     const int cand_k = std::min((int) ce.tokens.size(), S - 1);
                     std::copy_n(ce.tokens.begin(), cand_k, sbuf.begin());
                     used_ce = true;
@@ -15151,8 +15253,8 @@ int main(int argc, char** argv) {
                 script.commit(outv.data(), a + 1);
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
-                if (!from_sfx && !first_window) {
-                    if (!req_df2) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
+                if (!from_sfx && !first_window && neural_ran_this_round) {
+                    if (!cur_df2) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                 }
                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
@@ -15199,7 +15301,7 @@ int main(int argc, char** argv) {
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
-                if (req_block == 2 && req_df2 && !first_window && !static_window && !from_sfx && chain_n == 0 &&
+                if (req_block == 2 && cur_df2 && neural_ran_this_round && !first_window && !static_window && !from_sfx && chain_n == 0 &&
                     produced_n + a + 1 < max_new) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - df2_started).count();
                     block_policy.observe(0, 0, df2_width == strata::kernels::kWindowMaxT
@@ -15259,95 +15361,184 @@ int main(int argc, char** argv) {
                         wide_ctrl.note_non_copy();
                     }
                 }
-                // Wide Copy Pass (32/48/64 width): if this round fully accepted a copy/edit window and WideCopyController
-                // authorizes widening, verify the remaining burst tokens immediately in back-to-back sub-windows before
-                // running the drafter catch-up once at the end.
-                if (copy_edit_on && from_sfx && used_ce && !eos && !masked && !script.active() && !req_df2 &&
-                    !(df2_loaded && req_probe == -2) && req_logprobs < 0 && fol == nullptr && hist_n == 0 &&
-                    a == T - 1 && (int) ce.tokens.size() > a) {
-                    const int rem_room = (int) std::min<int64_t>(max_new - produced_n, o.max_context - (p + a + 1));
-                    const int wide_W = ce.is_edit
-                        ? wide_ctrl.choose_edit_width((int) ce.tokens.size() - a, std::max(0, ce.first_edit - a),
-                                                      copy_edit.edit_hit_rate(), copy_edit.edit_last_hit(), rem_room)
-                        : wide_ctrl.choose_copy_width((int) ce.tokens.size() - a, rem_room);
-                    if (wide_W > S && rem_room > 1 && outv[(size_t) a] == ce.tokens[(size_t) a]) {
-                        if (req_mtp && !mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err)) {
+                int hybrid_total_accepted = a;
+                int hybrid_total_rows = T;
+                // Wide Copy Pass (32/48/64 width): if this round fully accepted a copy/edit window and either
+                // HybridDraftController or WideCopyController authorizes widening, verify the remaining burst tokens
+                // immediately in back-to-back sub-windows before running the drafter catch-up once at the end.
+                const int32_t* wide_src = nullptr;
+                int wide_src_len = 0;
+                int wide_target_W = 0;
+                if (from_sfx && !eos && !masked && !script.active() && req_logprobs < 0 && fol == nullptr &&
+                    hist_n == 0 && a == T - 1) {
+                    const int rem_room = (int) std::min<int64_t>(max_new - produced_n,
+                                                                 o.max_context - strata::core::coupled_window_next_pos(p, a));
+                    if (used_hybrid_copy && wide_ctrl.active() && hdec.window_rows > S && copy_prop.n > a &&
+                        rem_room > 1 && outv[(size_t) a] == copy64_buf[(size_t) a]) {
+                        wide_src = copy64_buf.data();
+                        wide_src_len = copy_prop.n;
+                        wide_target_W = std::min(hdec.window_rows, a + rem_room + 1);
+                    } else if (copy_edit_on && used_ce && !cur_df2 && !(df2_loaded && req_probe == -2) &&
+                               (int) ce.tokens.size() > a) {
+                        const int wide_W = ce.is_edit
+                            ? wide_ctrl.choose_edit_width((int) ce.tokens.size() - a, std::max(0, ce.first_edit - a),
+                                                          copy_edit.edit_hit_rate(), copy_edit.edit_last_hit(), rem_room)
+                            : wide_ctrl.choose_copy_width((int) ce.tokens.size() - a, rem_room);
+                        if (wide_W > S && rem_room > 1 && outv[(size_t) a] == ce.tokens[(size_t) a]) {
+                            wide_src = ce.tokens.data();
+                            wide_src_len = (int) ce.tokens.size();
+                            wide_target_W = wide_W;
+                        }
+                    }
+                }
+                if (wide_src != nullptr && wide_target_W > S &&
+                    a + 1 < std::min(wide_src_len, a + wide_target_W - 1)) {
+                    if (use_mtp && mtp.loaded() && !mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (df2_loaded && (cur_df2 || req_probe == -2)) {
+                        if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                    }
+                    const auto wide_t0 = Clock::now();
+                    int32_t wx = outv[(size_t) a];
+                    int64_t wp = strata::core::coupled_window_next_pos(p, a);
+                    int woff = a + 1;
+                    int wlim = std::min(wide_src_len, a + wide_target_W - 1);
+                    int w_accepted = 0, w_drafted = 0;
+                    while (woff < wlim && !eos && produced_n < max_new && wp + 1 < o.max_context) {
+                        const int sub_take = (int) std::min<int64_t>({(int64_t) (wlim - woff), (int64_t) (S - 1),
+                                                                      max_new - produced_n - 1,
+                                                                      o.max_context - wp - 1});
+                        if (sub_take <= 0) break;
+                        const int sub_T = sub_take + 1;
+                        window[0] = wx;
+                        for (int j = 0; j < sub_take; ++j) window[(size_t) j + 1] = wide_src[(size_t) woff + (size_t) j];
+                        drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
+                        if (!ver.run(sub_T, window.data(), wp, win_pool_fn, win_pool_user, outv.data(), err) ||
+                            drive.d.failed) {
+                            std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                            return 1;
+                        }
+                        int sa = 0;
+                        while (sa < sub_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
+                        for (int j = 0; j < sa; ++j)
+                            if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end()) {
+                                sa = j; break;
+                            }
+                        if (!ver.commit(sa + 1, err)) {
                             std::printf("ERR %s\n", err.c_str());
                             return 1;
                         }
-                        const auto wide_t0 = Clock::now();
-                        int32_t wx = outv[(size_t) a];
-                        int64_t wp = p + a + 1;
-                        int woff = a + 1;
-                        int wlim = std::min((int) ce.tokens.size(), a + wide_W - 1);
-                        int w_accepted = 0, w_drafted = 0;
-                        while (woff < wlim && !eos && produced_n < max_new && wp + 1 < o.max_context) {
-                            const int sub_take = (int) std::min<int64_t>({(int64_t) (wlim - woff), (int64_t) (S - 1),
-                                                                          max_new - produced_n - 1,
-                                                                          o.max_context - wp - 1});
-                            if (sub_take <= 0) break;
-                            const int sub_T = sub_take + 1;
-                            window[0] = wx;
-                            for (int j = 0; j < sub_take; ++j) window[(size_t) j + 1] = ce.tokens[(size_t) woff + (size_t) j];
-                            drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
-                            if (!ver.run(sub_T, window.data(), wp, win_pool_fn, win_pool_user, outv.data(), err) ||
-                                drive.d.failed) {
-                                std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
-                                return 1;
-                            }
-                            int sa = 0;
-                            while (sa < sub_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
-                            for (int j = 0; j < sa; ++j)
-                                if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end()) {
-                                    sa = j; break;
-                                }
-                            if (!ver.commit(sa + 1, err)) {
-                                std::printf("ERR %s\n", err.c_str());
-                                return 1;
-                            }
-                            for (int j = 0; j <= sa; ++j) consumed.push_back(window[(size_t) j]);
-                            draft_offered += sub_take;
-                            draft_accepted += sa;
-                            w_drafted += sub_take;
-                            w_accepted += sa;
-                            for (int j = 0; j <= sa && produced_n < max_new && !eos; ++j) {
-                                std::printf("T %d\n", (int) outv[(size_t) j]);
-                                strata::core::progress_beat();
-                                ++produced_n;
-                                if (sfx_on) sfx.append(outv[(size_t) j]);
-                                copy_edit.append(outv[(size_t) j]);
-                                if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) j]);
-                                eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end();
-                            }
-                            wx = outv[(size_t) sa];
-                            wp += sa + 1;
-                            p = wp - (sa + 1);
-                            a = sa;
-                            T = sub_T;
-                            const bool bonus_ok = (sa == sub_take) && (woff + sub_take < wlim) &&
-                                                  (wx == ce.tokens[(size_t) woff + (size_t) sub_take]);
-                            woff += sub_take + 1;
-                            if (!bonus_ok) break;
-                            if (req_mtp && !eos && produced_n < max_new && woff < wlim && wp + 1 < o.max_context &&
-                                !mtp.prefill(ver.final_R_all(), outv.data(), sa + 1, p, err)) {
-                                std::printf("ERR %s\n", err.c_str());
-                                return 1;
-                            }
+                        for (int j = 0; j <= sa; ++j) consumed.push_back(window[(size_t) j]);
+                        draft_offered += sub_take;
+                        draft_accepted += sa;
+                        w_drafted += sub_take;
+                        w_accepted += sa;
+                        hybrid_total_accepted += sa + 1;
+                        hybrid_total_rows += sub_T;
+                        for (int j = 0; j <= sa && produced_n < max_new && !eos; ++j) {
+                            std::printf("T %d\n", (int) outv[(size_t) j]);
+                            strata::core::progress_beat();
+                            ++produced_n;
+                            if (sfx_on) sfx.append(outv[(size_t) j]);
+                            if (copy_edit_on) copy_edit.append(outv[(size_t) j]);
+                            if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) j]);
+                            eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end();
                         }
-                        if (w_drafted > 0) {
-                            wide_ctrl.observe(wide_W, w_accepted, w_drafted, ce.is_edit,
-                                              std::chrono::duration<double, std::milli>(Clock::now() - wide_t0).count());
+                        wx = outv[(size_t) sa];
+                        const int64_t next_wp = strata::core::coupled_window_next_pos(wp, sa);
+                        p = wp;
+                        wp = next_wp;
+                        a = sa;
+                        T = sub_T;
+                        const bool bonus_ok = (sa == sub_take) && (woff + sub_take < wlim) &&
+                                              (wx == wide_src[(size_t) woff + (size_t) sub_take]);
+                        woff += sub_take + 1;
+                        if (!bonus_ok) break;
+                        if (use_mtp && mtp.loaded() && !eos && produced_n < max_new && woff < wlim &&
+                            wp + 1 < o.max_context && !mtp.prefill(ver.final_R_all(), outv.data(), sa + 1, p, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        if (df2_loaded && (cur_df2 || req_probe == -2) && !eos && produced_n < max_new && woff < wlim &&
+                            wp + 1 < o.max_context) {
+                            if (df2.context_async(ver.tap_dev(), sa + 1, p, err)) df2.note_rows(window.data(), sa + 1, p);
                         }
                     }
+                    if (w_drafted > 0 && copy_edit_on && used_ce) {
+                        wide_ctrl.observe(wide_target_W, w_accepted, w_drafted, ce.is_edit,
+                                          std::chrono::duration<double, std::milli>(Clock::now() - wide_t0).count());
+                    }
+                }
+                if (sfx_on) sfx.note_accepted(from_sfx ? hybrid_total_accepted : 0);
+                if (intra_hybrid_on && !first_window && !from_sfx && neural_ran_this_round) {
+                    if (cur_df2) intra_switch.observe_df2(a);
+                    else if (cur_mtp) intra_switch.observe_mtp();
                 }
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                if (req_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
+                // Pre-draft Copy preemption check: when Copy (D0) has a confirmed continuation for the next round,
+                // skip the neural drafter forward pass (`skip_neural = true`) and only keep its KV state current.
+                bool skip_neural_next = false;
+                if (req_copy_hybrid && !eos && produced_n < max_new && !masked && !script.active() &&
+                    req_logprobs < 0 && fol == nullptr && hist_n == 0 && (cur_df2 || cur_mtp)) {
+                    const int64_t next_p = strata::core::coupled_window_next_pos(p, a);
+                    if (next_p + 1 < o.max_context) {
+                        const auto next_cp =
+                            sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                        if (next_cp.n >= S - 1 && next_cp.contiguous && next_cp.match_len >= 12) {
+                            strata::spec::HybridDraftController::Request nreq;
+                            nreq.neural_kind = cur_df2 ? strata::spec::DrafterKind::DFlash2 : strata::spec::DrafterKind::Mtp;
+                            nreq.neural_t = cur_df2 ? std::min(S_r, df2_width) : S_mtp_r;
+                            nreq.neural_draft_ms = last_neural_draft_ms;
+                            nreq.copy_k = next_cp.n;
+                            nreq.copy_match = next_cp.match_len;
+                            nreq.copy_contiguous = next_cp.contiguous;
+                            nreq.max_verify_rows = (int) std::min<int64_t>({
+                                (int64_t) strata::spec::SuffixDrafter::kMaxCopyRows,
+                                max_new - produced_n,
+                                o.max_context - next_p,
+                            });
+                            nreq.neural_already_ran = false;
+                            const auto ndec = hybrid_ctrl.decide(policy, nreq);
+                            if (ndec.use_copy && ndec.skip_neural) skip_neural_next = true;
+                        }
+                    }
+                }
+                // Intra-request DFlash2 <-> MTP online switching (T1-7)
+                if (intra_hybrid_on && !skip_neural_next && !eos && produced_n < max_new) {
+                    const bool want_df2 = intra_switch.pick_df2();
+                    if (want_df2 != cur_df2) {
+                        cur_df2 = want_df2;
+                        cur_mtp = !want_df2 && use_mtp && mtp.loaded() && !req_off;
+                        if (cur_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = cur_df2; }
+                    }
+                }
+                if (cur_mtp && !skip_neural_next && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0),
                                           outv[(size_t) a]);
                 bool drafted = eos || produced_n >= max_new;
-                if (!drafted && req_df2) {
+                bool mtp_chain_pending = false;
+                bool mtp_prefill_pending = false;
+                const Clock::time_point nd_t0 = Clock::now();
+                if (!drafted && skip_neural_next) {
+                    drafted = true;
+                    next_skip_neural = true;
+                    if (df2_loaded && (cur_df2 || req_probe == -2)) {
+                        if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                        else drafted = false;
+                    }
+                    if (drafted && use_mtp && mtp.loaded()) {
+                        drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
+                        mtp_prefill_pending = drafted;
+                    }
+                } else if (!drafted && cur_df2) {
+                    if (intra_hybrid_on && use_mtp && mtp.loaded()) {
+                        // Keep MTP KV synchronized asynchronously in parallel with DFlash2's block forward.
+                        mtp_prefill_pending = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
+                    }
                     const bool wide = S_r >= strata::kernels::kWindowMaxT &&
                         (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                     df2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
@@ -15363,19 +15554,38 @@ int main(int argc, char** argv) {
                     // the committed rows are the window's inputs: position p + i holds window[i] (outv[i] is the
                     // token of p + i + 1, the next row)
                     df2.note_rows(window.data(), a + 1, p);
-                } else if (!drafted && req_mtp) {
-                    drafted = mtp.draft(ran_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);
+                } else if (!drafted && cur_mtp) {
+                    const bool use_dev_chain = req_minp_rule && req_spec_min_p <= 0.0 && S_mtp_r >= 2 &&
+                                               !strata::core::MtpDrafter::top2_env();
+                    if (use_dev_chain) {
+                        drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp_r - 1, err);
+                        mtp_chain_pending = drafted;
+                    } else {
+                        drafted = mtp.draft(ran_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);
+                    }
                     // --draft auto: keep the idle DFlash2 ring current with this window's accepted rows (not in the
                     // start's measurement: its MTP arm is timed as the MTP alone runs)
-                    if (drafted && df2_loaded && !req_df2 && req_probe == -2) {
+                    if (drafted && df2_loaded && !cur_df2 && req_probe == -2) {
                         if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                     }
                 } else if (!drafted) {
                     drafted = true;
-                } else if (df2_loaded && (req_df2 || req_probe == -2)) {
+                } else if (df2_loaded && (cur_df2 || req_probe == -2)) {
                     // the request's last window (stop or length): no draft follows it, but its committed rows are
                     // the next turn's history - note them as plain's loop does, with their context for the log
                     if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                }
+                const Clock::time_point tj0 = Clock::now();
+                if (adapt_thr.joinable()) adapt_thr.join();
+                dt_join += std::chrono::duration<double, std::milli>(Clock::now() - tj0).count();
+                if (mtp_chain_pending) {
+                    drafted = mtp.draft_chain_collect(drafts.data(), dprob.data(), nullptr, err);
+                }
+                if (mtp_prefill_pending) {
+                    if (!mtp.idle(err)) drafted = false;
+                }
+                if (!skip_neural_next && (cur_df2 || cur_mtp) && !eos && produced_n < max_new) {
+                    last_neural_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - nd_t0).count();
                 }
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -15383,9 +15593,6 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += T;
                 }
-                const Clock::time_point tj0 = Clock::now();
-                if (adapt_thr.joinable()) adapt_thr.join();
-                dt_join += std::chrono::duration<double, std::milli>(Clock::now() - tj0).count();
                 if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -15394,16 +15601,23 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (timed_round && !eos && chain_n == 0)
-                    policy.observe(from_sfx, T, a, sfx_match,
-                                   std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
-                    policy.observe_chain(T_mtp, chain_n, a, cm,
-                                         std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                const double round_ms_now = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                if (timed_round && !eos && chain_n == 0) {
+                    if (req_copy_hybrid) {
+                        hdec.use_copy = from_sfx;
+                        hdec.window_rows = hybrid_total_rows;
+                        hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0,
+                                            round_ms_now, skip_neural_next ? 0.0 : last_neural_draft_ms);
+                    } else {
+                        policy.observe(from_sfx, T, a, sfx_match, round_ms_now);
+                    }
+                } else if (timed_round && !eos) {   // a chained window: its MTP part, its chain, its cost
+                    policy.observe_chain(T_mtp, chain_n, a, cm, round_ms_now);
+                }
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
-                p += a + 1;
+                p = strata::core::coupled_window_next_pos(p, a);
                 // --reply-checkpoint-every: a long reply's state now and then (here `consumed` is the session's), so
                 // that a request that leaves the reply near its end reads at most that many tokens again.  The server
                 // does after a thinking budget's wrap-up: the next pass and the next turn send the reply's text
@@ -15460,6 +15674,12 @@ int main(int argc, char** argv) {
             if (df2_loaded && req_kind != 0 && req_probe == -2)   // --draft auto learn: this request's measured decode speed
                 drafter_policy.observe(req_kind, n, req_df2 ? strata::spec::DrafterPolicy::Df2
                                                             : strata::spec::DrafterPolicy::Mtp, produced_n, decode_ms);
+            if (o.suffix_draft > 0 && strata::spec::HybridDraftController::enabled() && req_kind != 0 &&
+                req_probe == -2 && !req_off && decode_ms > 0.0)
+                copy_hybrid_policy.observe(req_kind, n,
+                                           req_copy_hybrid ? strata::spec::DrafterPolicy::Second
+                                                           : strata::spec::DrafterPolicy::First,
+                                           produced_n, decode_ms);
             if (const std::string m = dcosts.request_end(); !m.empty()) std::fprintf(stderr, "xestrata serve: %s\n", m.c_str());
             if (gumbel_auto && req_kind_g != 0 && decode_ms > 0.0)   // XESTRATA_SPEC_GUMBEL=auto learn: the same speed
                 gumbel_policy.observe(req_kind_g, n, req_gumbel ? strata::spec::DrafterPolicy::Second
@@ -16659,6 +16879,19 @@ int main(int argc, char** argv) {
             wide_calib.t_ms = {1.0, 1.85, 2.75, 3.65};
         }
         strata::spec::WideCopyController wide_ctrl(wide_calib, o.spec);
+        strata::spec::HybridDraftController hybrid_ctrl;
+        const bool copy_hybrid_on = strata::spec::HybridDraftController::enabled() && o.suffix_draft > 0 &&
+                                    o.spec_corrupt == 0 && follow.empty() && dump == nullptr && hashes == nullptr;
+        std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
+        bool next_skip_neural = false;
+        double last_neural_draft_ms = 0.0;
+        const bool intra_hybrid_on = strata::spec::IntraRequestHybridSwitch::enabled() && df2_loaded && use_mtp &&
+                                     mtp.loaded() && o.draft == "auto" && follow.empty() && dump == nullptr &&
+                                     hashes == nullptr && o.spec_corrupt == 0;
+        strata::spec::IntraRequestHybridSwitch intra_switch;
+        if (intra_hybrid_on) intra_switch.reset(use_df2, g.n_expert > 0);
+        bool cur_df2 = use_df2;
+        bool cur_mtp = use_mtp && !use_df2;
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
@@ -16736,7 +16969,9 @@ int main(int argc, char** argv) {
             const Clock::time_point t0 = Clock::now();
             strata::core::progress_at("spec loop: choosing the window", (int64_t) produced.size());
             policy.set_context(p);   // STRATA_SPEC_COST: the round costs of this context length
-            if (use_df2 && static_selected && !first_window) {
+            const bool neural_ran_this_round = !next_skip_neural;
+            next_skip_neural = false;
+            if (cur_df2 && static_selected && neural_ran_this_round && !first_window) {
                 const int32_t prev = produced.size() > 1 ? (int32_t) produced[produced.size() - 2]
                     : o.tokens.empty() ? -1 : (int32_t) o.tokens.back();
                 const int count = static_drafter.propose(prev, x, std::min(o.spec, df2_width) - 1, sbuf.data());
@@ -16747,31 +16982,82 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            int T = S_mtp;
-            if (use_df2) T = strata::spec::df2_window(dprob.data(), std::min(o.spec, df2_width), df2_conf);
-            else if (use_mtp && !minp_rule) T = policy.mtp_window(dprob.data(), S_mtp);
-            else if (use_mtp && o.spec_min_p > 0.0) {
+            int T = (neural_ran_this_round && (cur_mtp || cur_df2 || !oracle.empty())) ? S_mtp : 1;
+            if (neural_ran_this_round && cur_df2) {
+                const int df2_cap = std::min(o.spec, df2_width);
+                int valid_df2 = 0;
+                while (valid_df2 < df2_cap - 1 && drafts[(size_t) valid_df2] >= 0) ++valid_df2;
+                T = strata::spec::df2_window(dprob.data(), valid_df2 + 1, df2_conf);
+            } else if (neural_ran_this_round && cur_mtp && !minp_rule) {
+                T = policy.mtp_window(dprob.data(), S_mtp);
+            } else if (neural_ran_this_round && cur_mtp && o.spec_min_p > 0.0) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
             if (first_window) T = 1;
             bool from_sfx = false;
             bool used_ce = false;
+            bool used_hybrid_copy = false;
             int sfx_match = 0;
             strata::spec::CopyEditDrafter::Proposal ce;
+            strata::spec::SuffixDrafter::CopyProposal copy_prop;
+            strata::spec::HybridDraftController::Decision hdec;
+            hdec.window_rows = T;
             if (copy_edit_on && !first_window && o.spec_corrupt == 0 && follow.empty()) {
                 ce = copy_edit.propose(o.spec - 1, strata::spec::kWideCopyMaxTokens - 1);
             }
             if (o.suffix_draft > 0 && !first_window) {
-                const int k = sfx.propose(o.spec - 1, sbuf.data());
-                sfx_match = sfx.last_match();
-                if (k > 0 && ((!use_mtp && !use_df2) || sbuf[0] == drafts[0])) {
+                copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                const int k = std::min(copy_prop.n, o.spec - 1);
+                for (int i = 0; i < k; ++i) sbuf[(size_t) i] = copy64_buf[(size_t) i];
+                sfx_match = copy_prop.match_len;
+                const bool ce_stronger =
+                    !ce.tokens.empty() && (ce.is_edit || ce.match_len > copy_prop.match_len);
+                if (copy_hybrid_on && copy_prop.n > 0 && !ce_stronger) {
+                    strata::spec::HybridDraftController::Request hreq;
+                    hreq.neural_kind = cur_df2 ? strata::spec::DrafterKind::DFlash2
+                                     : cur_mtp ? strata::spec::DrafterKind::Mtp
+                                               : strata::spec::DrafterKind::None;
+                    hreq.neural_t = T;
+                    hreq.neural_draft_ms = last_neural_draft_ms;
+                    hreq.copy_k = copy_prop.n;
+                    hreq.copy_match = copy_prop.match_len;
+                    hreq.copy_contiguous = copy_prop.contiguous;
+                    hreq.max_verify_rows = (int) std::min<int64_t>({
+                        (int64_t) strata::spec::SuffixDrafter::kMaxCopyRows,
+                        max_new - (int64_t) produced.size(),
+                        o.max_context - p,
+                    });
+                    hreq.neural_already_ran = neural_ran_this_round && (cur_mtp || cur_df2);
+                    if (hreq.neural_already_ran && T > 1) {
+                        double en = 1.0, pc = 1.0;
+                        for (int i = 0; i < T - 1; ++i) {
+                            pc *= std::clamp((double) dprob[(size_t) i], 0.0, 1.0);
+                            en += pc;
+                        }
+                        hreq.neural_expected_toks = en;
+                    }
+                    hdec = hybrid_ctrl.decide(policy, hreq);
+                    const bool agree_ok = !hreq.neural_already_ran || copy64_buf[0] == drafts[0];
+                    if ((hdec.use_copy && agree_ok) || !hreq.neural_already_ran) {
+                        const int copy_full = std::min(o.spec, copy_prop.n + 1);
+                        T = std::min(o.spec, std::max(hdec.window_rows, copy_full));
+                        hdec.use_copy = true;
+                        from_sfx = true;
+                        used_hybrid_copy = true;
+                    } else {
+                        hdec.use_copy = false;
+                        hdec.skip_neural = false;
+                        hdec.window_rows = T;
+                    }
+                }
+                if (!used_hybrid_copy && k > 0 && ((!cur_mtp && !cur_df2) || !neural_ran_this_round || sbuf[0] == drafts[0])) {
                     const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
                 }
             }
             if (!from_sfx && copy_edit_on && !first_window && !ce.tokens.empty() &&
-                ((!use_mtp && !use_df2) || ce.tokens[0] == drafts[0])) {
+                ((!cur_mtp && !cur_df2) || !neural_ran_this_round || ce.tokens[0] == drafts[0])) {
                 const int k = std::min((int) ce.tokens.size(), o.spec - 1);
                 const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, ce.match_len);
                 if (pk.lookup) {
@@ -16948,7 +17234,7 @@ int main(int argc, char** argv) {
             } else {
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
             }
-            if (!from_sfx && !first_window && !use_df2) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
+            if (!from_sfx && !first_window && !cur_df2 && neural_ran_this_round) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -17006,86 +17292,119 @@ int main(int argc, char** argv) {
                     wide_ctrl.note_non_copy();
                 }
             }
-            if (copy_edit_on && from_sfx && used_ce && !eos && !use_df2 && dump == nullptr && follow.empty() &&
-                hashes == nullptr && o.spec_corrupt == 0 && a == T - 1 && (int) ce.tokens.size() > a) {
+            int hybrid_total_accepted = a;
+            int hybrid_total_rows = T;
+            const int32_t* wide_src = nullptr;
+            int wide_src_len = 0;
+            int wide_target_W = 0;
+            if (from_sfx && !eos && dump == nullptr && follow.empty() && hashes == nullptr && o.spec_corrupt == 0 &&
+                a == T - 1) {
                 const int rem_room = (int) std::min<int64_t>(max_new - (int64_t) produced.size(),
-                                                             o.max_context - (p + a + 1));
-                const int wide_W = ce.is_edit
-                    ? wide_ctrl.choose_edit_width((int) ce.tokens.size() - a, std::max(0, ce.first_edit - a),
-                                                  copy_edit.edit_hit_rate(), copy_edit.edit_last_hit(), rem_room)
-                    : wide_ctrl.choose_copy_width((int) ce.tokens.size() - a, rem_room);
-                if (wide_W > o.spec && rem_room > 1 && outv[(size_t) a] == ce.tokens[(size_t) a]) {
-                    if (use_mtp && !mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err)) {
+                                                             o.max_context - strata::core::coupled_window_next_pos(p, a));
+                if (used_hybrid_copy && wide_ctrl.active() && hdec.window_rows > o.spec && copy_prop.n > a &&
+                    rem_room > 1 && outv[(size_t) a] == copy64_buf[(size_t) a]) {
+                    wide_src = copy64_buf.data();
+                    wide_src_len = copy_prop.n;
+                    wide_target_W = std::min(hdec.window_rows, a + rem_room + 1);
+                } else if (copy_edit_on && used_ce && !cur_df2 && (int) ce.tokens.size() > a) {
+                    const int wide_W = ce.is_edit
+                        ? wide_ctrl.choose_edit_width((int) ce.tokens.size() - a, std::max(0, ce.first_edit - a),
+                                                      copy_edit.edit_hit_rate(), copy_edit.edit_last_hit(), rem_room)
+                        : wide_ctrl.choose_copy_width((int) ce.tokens.size() - a, rem_room);
+                    if (wide_W > o.spec && rem_room > 1 && outv[(size_t) a] == ce.tokens[(size_t) a]) {
+                        wide_src = ce.tokens.data();
+                        wide_src_len = (int) ce.tokens.size();
+                        wide_target_W = wide_W;
+                    }
+                }
+            }
+            if (wide_src != nullptr && wide_target_W > o.spec &&
+                a + 1 < std::min(wide_src_len, a + wide_target_W - 1)) {
+                if (use_mtp && mtp.loaded() && !mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err)) {
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                    return 1;
+                }
+                if (df2_loaded && cur_df2) {
+                    if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                }
+                const auto wide_t0 = Clock::now();
+                int32_t wx = outv[(size_t) a];
+                int64_t wp = strata::core::coupled_window_next_pos(p, a);
+                int woff = a + 1;
+                int wlim = std::min(wide_src_len, a + wide_target_W - 1);
+                int w_accepted = 0, w_drafted = 0;
+                while (woff < wlim && !eos && (int64_t) produced.size() < max_new && wp + 1 < o.max_context) {
+                    const int sub_take = (int) std::min<int64_t>({(int64_t) (wlim - woff), (int64_t) (o.spec - 1),
+                                                                  max_new - (int64_t) produced.size() - 1,
+                                                                  o.max_context - wp - 1});
+                    if (sub_take <= 0) break;
+                    const int sub_T = sub_take + 1;
+                    window[0] = wx;
+                    for (int j = 0; j < sub_take; ++j) window[(size_t) j + 1] = wide_src[(size_t) woff + (size_t) j];
+                    drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
+                    if (!ver.run(sub_T, window.data(), wp, &drive_pool_multi, &drive, outv.data(), err) ||
+                        drive.d.failed) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::fprintf(stderr, "xestrata generate: %s\n",
+                                     drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                        return 1;
+                    }
+                    int sa = 0;
+                    while (sa < sub_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
+                    for (int j = 0; j < sa; ++j)
+                        if (o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end()) {
+                            sa = j; break;
+                        }
+                    if (!ver.commit(sa + 1, err)) {
                         if (adapt_thr.joinable()) adapt_thr.join();
                         std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                         return 1;
                     }
-                    const auto wide_t0 = Clock::now();
-                    int32_t wx = outv[(size_t) a];
-                    int64_t wp = p + a + 1;
-                    int woff = a + 1;
-                    int wlim = std::min((int) ce.tokens.size(), a + wide_W - 1);
-                    int w_accepted = 0, w_drafted = 0;
-                    while (woff < wlim && !eos && (int64_t) produced.size() < max_new && wp + 1 < o.max_context) {
-                        const int sub_take = (int) std::min<int64_t>({(int64_t) (wlim - woff), (int64_t) (o.spec - 1),
-                                                                      max_new - (int64_t) produced.size() - 1,
-                                                                      o.max_context - wp - 1});
-                        if (sub_take <= 0) break;
-                        const int sub_T = sub_take + 1;
-                        window[0] = wx;
-                        for (int j = 0; j < sub_take; ++j) window[(size_t) j + 1] = ce.tokens[(size_t) woff + (size_t) j];
-                        drive.d.layers = 0; drive.d.experts = 0; drive.d.failed = false;
-                        if (!ver.run(sub_T, window.data(), wp, &drive_pool_multi, &drive, outv.data(), err) ||
-                            drive.d.failed) {
-                            if (adapt_thr.joinable()) adapt_thr.join();
-                            std::fprintf(stderr, "xestrata generate: %s\n",
-                                         drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
-                            return 1;
-                        }
-                        int sa = 0;
-                        while (sa < sub_take && window[(size_t) sa + 1] == outv[(size_t) sa]) ++sa;
-                        for (int j = 0; j < sa; ++j)
-                            if (o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end()) {
-                                sa = j; break;
-                            }
-                        if (!ver.commit(sa + 1, err)) {
-                            if (adapt_thr.joinable()) adapt_thr.join();
-                            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-                            return 1;
-                        }
-                        drafts_total += sub_take;
-                        drafts_ok += sa;
-                        w_drafted += sub_take;
-                        w_accepted += sa;
-                        for (int j = 0; j <= sa && (int64_t) produced.size() < max_new && !eos; ++j) {
-                            produced.push_back(outv[(size_t) j]);
-                            if (sfx_on) sfx.append(outv[(size_t) j]);
-                            copy_edit.append(outv[(size_t) j]);
-                            if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) j]);
-                            if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) j], 1);
-                            eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end();
-                        }
-                        wx = outv[(size_t) sa];
-                        wp += sa + 1;
-                        p = wp - (sa + 1);
-                        a = sa;
-                        T = sub_T;
-                        const bool bonus_ok = (sa == sub_take) && (woff + sub_take < wlim) &&
-                                              (wx == ce.tokens[(size_t) woff + (size_t) sub_take]);
-                        woff += sub_take + 1;
-                        if (!bonus_ok) break;
-                        if (use_mtp && !eos && (int64_t) produced.size() < max_new && woff < wlim &&
-                            wp + 1 < o.max_context && !mtp.prefill(ver.final_R_all(), outv.data(), sa + 1, p, err)) {
-                            if (adapt_thr.joinable()) adapt_thr.join();
-                            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-                            return 1;
-                        }
+                    drafts_total += sub_take;
+                    drafts_ok += sa;
+                    w_drafted += sub_take;
+                    w_accepted += sa;
+                    hybrid_total_accepted += sa + 1;
+                    hybrid_total_rows += sub_T;
+                    for (int j = 0; j <= sa && (int64_t) produced.size() < max_new && !eos; ++j) {
+                        produced.push_back(outv[(size_t) j]);
+                        if (sfx_on) sfx.append(outv[(size_t) j]);
+                        if (copy_edit_on) copy_edit.append(outv[(size_t) j]);
+                        if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) j]);
+                        if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) j], 1);
+                        eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) j]) != o.eos_ids.end();
                     }
-                    if (w_drafted > 0) {
-                        wide_ctrl.observe(wide_W, w_accepted, w_drafted, ce.is_edit,
-                                          std::chrono::duration<double, std::milli>(Clock::now() - wide_t0).count());
+                    wx = outv[(size_t) sa];
+                    const int64_t next_wp = strata::core::coupled_window_next_pos(wp, sa);
+                    p = wp;
+                    wp = next_wp;
+                    a = sa;
+                    T = sub_T;
+                    const bool bonus_ok = (sa == sub_take) && (woff + sub_take < wlim) &&
+                                          (wx == wide_src[(size_t) woff + (size_t) sub_take]);
+                    woff += sub_take + 1;
+                    if (!bonus_ok) break;
+                    if (use_mtp && mtp.loaded() && !eos && (int64_t) produced.size() < max_new && woff < wlim &&
+                        wp + 1 < o.max_context && !mtp.prefill(ver.final_R_all(), outv.data(), sa + 1, p, err)) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (df2_loaded && cur_df2 && !eos && (int64_t) produced.size() < max_new && woff < wlim &&
+                        wp + 1 < o.max_context) {
+                        if (df2.context_async(ver.tap_dev(), sa + 1, p, err)) df2.note_rows(window.data(), sa + 1, p);
                     }
                 }
+                if (w_drafted > 0 && copy_edit_on && used_ce) {
+                    wide_ctrl.observe(wide_target_W, w_accepted, w_drafted, ce.is_edit,
+                                      std::chrono::duration<double, std::milli>(Clock::now() - wide_t0).count());
+                }
+            }
+            if (sfx_on) sfx.note_accepted(from_sfx ? hybrid_total_accepted : 0);
+            if (intra_hybrid_on && !first_window && !from_sfx && neural_ran_this_round) {
+                if (cur_df2) intra_switch.observe_df2(a);
+                else if (cur_mtp) intra_switch.observe_mtp();
             }
             if (dump != nullptr && emitted > 0) {   // the rows of the emitted tokens; the rejected drafts' are not
                 window_logits.resize((size_t) emitted * (size_t) n_vocab);
@@ -17110,8 +17429,54 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
+            bool skip_neural_next = false;
+            if (copy_hybrid_on && (int64_t) produced.size() < max_new && (cur_df2 || cur_mtp)) {
+                const int64_t next_p = strata::core::coupled_window_next_pos(p, a);
+                if (next_p + 1 < o.max_context) {
+                    const auto next_cp = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                    if (next_cp.n >= o.spec - 1 && next_cp.contiguous && next_cp.match_len >= 12) {
+                        strata::spec::HybridDraftController::Request nreq;
+                        nreq.neural_kind = cur_df2 ? strata::spec::DrafterKind::DFlash2 : strata::spec::DrafterKind::Mtp;
+                        nreq.neural_t = cur_df2 ? std::min(o.spec, df2_width) : S_mtp;
+                        nreq.neural_draft_ms = last_neural_draft_ms;
+                        nreq.copy_k = next_cp.n;
+                        nreq.copy_match = next_cp.match_len;
+                        nreq.copy_contiguous = next_cp.contiguous;
+                        nreq.max_verify_rows = (int) std::min<int64_t>({
+                            (int64_t) strata::spec::SuffixDrafter::kMaxCopyRows,
+                            max_new - (int64_t) produced.size(),
+                            o.max_context - next_p,
+                        });
+                        nreq.neural_already_ran = false;
+                        const auto ndec = hybrid_ctrl.decide(policy, nreq);
+                        if (ndec.use_copy && ndec.skip_neural) skip_neural_next = true;
+                    }
+                }
+            }
+            if (intra_hybrid_on && !skip_neural_next && (int64_t) produced.size() < max_new) {
+                const bool want_df2 = intra_switch.pick_df2();
+                cur_df2 = want_df2;
+                cur_mtp = !want_df2 && use_mtp && mtp.loaded();
+            }
             bool drafted = (int64_t) produced.size() >= max_new;
-            if (!drafted && use_df2) {
+            bool mtp_chain_pending = false;
+            bool mtp_prefill_pending = false;
+            const Clock::time_point nd_t0 = Clock::now();
+            if (!drafted && skip_neural_next) {
+                drafted = true;
+                next_skip_neural = true;
+                if (df2_loaded && cur_df2) {
+                    if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                    else drafted = false;
+                }
+                if (drafted && use_mtp && mtp.loaded()) {
+                    drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
+                    mtp_prefill_pending = drafted;
+                }
+            } else if (!drafted && cur_df2) {
+                if (intra_hybrid_on && use_mtp && mtp.loaded()) {
+                    mtp_prefill_pending = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, /*sync=*/false);
+                }
                 df2_width = block_selected == 1 && o.spec >= strata::kernels::kWindowMaxT
                     ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
                 df2.set_block_rows(df2_width);
@@ -17123,27 +17488,56 @@ int main(int argc, char** argv) {
                     dprob[(size_t) i] = pp[i];
                 }
                 df2.note_rows(window.data(), a + 1, p);
-            } else if (!drafted && use_mtp) {
-                drafted = mtp.draft(ran_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);
+            } else if (!drafted && cur_mtp) {
+                const bool use_dev_chain = minp_rule && o.spec_min_p <= 0.0 && S_mtp >= 2 &&
+                                           !strata::core::MtpDrafter::top2_env();
+                if (use_dev_chain) {
+                    drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp - 1, err);
+                    mtp_chain_pending = drafted;
+                } else {
+                    drafted = mtp.draft(ran_tree ? (a + 1) : T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);
+                }
+                if (drafted && df2_loaded && intra_hybrid_on) {
+                    if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                }
             } else if (!drafted) {
                 drafted = true;   // no drafter: the next window is the anchor alone (a lookup may fill it)
             }
             if (adapt_thr.joinable()) adapt_thr.join();
+            if (mtp_chain_pending) {
+                drafted = mtp.draft_chain_collect(drafts.data(), dprob.data(), nullptr, err);
+            }
+            if (mtp_prefill_pending) {
+                if (!mtp.idle(err)) drafted = false;
+            }
+            if (!skip_neural_next && (cur_df2 || cur_mtp) && (int64_t) produced.size() < max_new) {
+                last_neural_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - nd_t0).count();
+            }
             if (!adapt_ok) return 1;
             if (!drafted) {
                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                 return 1;
             }
             x = outv[(size_t) a];
-            p += a + 1;
+            p = strata::core::coupled_window_next_pos(p, a);
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
             // A round that captured its window's graph is not the window's cost: on the RX 9060 XT (Gyro-M, 1K) the
             // first 3-token round priced T3 above T4, and the 5- and 6-token windows, scaled from it, were never tried
             // (upstream took them 12 times)
             const bool timed = timed_round && !ver.captured_last();
-            if (timed && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
-            else if (timed) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
+            if (timed && chain_n == 0) {
+                if (copy_hybrid_on) {
+                    hdec.use_copy = from_sfx;
+                    hdec.window_rows = hybrid_total_rows;
+                    hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0, round_ms,
+                                        skip_neural_next ? 0.0 : last_neural_draft_ms);
+                } else {
+                    policy.observe(from_sfx, T, a, sfx_match, round_ms);
+                }
+            } else if (timed) {
+                policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
+            }
             if (timed)   // the switch the windows choose (auto_pick.hpp)
                 strata::core::disjoint_adapt_window(round_ms, T, drive.d.remote_count > 0);
             if (rounds % 64 == 0)
