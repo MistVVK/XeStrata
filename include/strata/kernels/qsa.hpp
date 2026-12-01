@@ -288,7 +288,10 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
-    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
+    uint8_t* k_i4r = nullptr;     ///< i4r / i6r mode (kv_i4r.hpp): rotated midrise 4/6-bit codes + f16 scale
+    uint8_t* v_i4r = nullptr;
+    int i4r_bits = 0;             ///< 4 (i4r) or 6 (i6r) with k_i4r
+    bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_i4r != nullptr; }
 };
 
 /// The cell's position comes from `step`, so this is the form a graph may contain. With a host copy (KV streaming)

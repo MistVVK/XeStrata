@@ -45,6 +45,10 @@ void kv_append_cells(const KvAppend& a, const QsaShapes& s, void* stream) {
         kv_append_tcq(a, s, stream);
         return;
     }
+    if (a.k_i4r != nullptr) {
+        kv_append_i4r(a, s, stream);
+        return;
+    }
     const bool f16 = a.k_pool != nullptr, q4 = a.k_q4 != nullptr;
     if (!f16 && !q4 && a.k_q == nullptr) throw core::DeviceError("kv_append_cells: no pools");
     if (q4 && s.head_dim != 256)

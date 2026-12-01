@@ -11,6 +11,7 @@
 #include "amd_wmma.hpp"
 #include "attn_parts.hpp"
 #include "strata/core/per_device.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_tcq.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -46,8 +47,10 @@ using xe::attn::kFmtI8;
 using xe::attn::kFmtQ4;
 using xe::attn::kFmtK8V4;
 using xe::attn::kFmtTcq;
+using xe::attn::kFmtI4r;
 using xe::attn::kFmtNames;
 using xe::attn::h8;
+using xe::attn::i4r_row8;
 using xe::attn::i8_row8;
 using xe::attn::pool_format;
 using xe::attn::q4_row8;
@@ -245,7 +248,8 @@ void gather16(sycl::queue& queue, const QsaAttnPools& pools, int64_t page_size, 
     const uint16_t *kf = pools.k_pool, *vf = pools.v_pool, *ksc = pools.k_scale, *vsc = pools.v_scale;
     const int8_t *ki = pools.k_q, *vi = pools.v_q;
     const uint8_t *k4 = pools.k_q4, *v4 = pools.v_q4, *ktc = pools.k_tc, *vtc = pools.v_tc;
-    const int tc_bits = pools.tc_bits, tc_kv = pools.tc_ring_kv;
+    const uint8_t *ki4 = pools.k_i4r, *vi4 = pools.v_i4r;
+    const int tc_bits = pools.tc_bits, tc_kv = pools.tc_ring_kv, i4_bits = pools.i4r_bits;
     const uint8_t* ring = pools.tc_ring;
     const int32_t* tbl = pools.page_table;
     const int64_t PS = page_size, CK = KH * HD;
@@ -254,7 +258,10 @@ void gather16(sycl::queue& queue, const QsaAttnPools& pools, int64_t page_size, 
         const int dd = (int) (i - j * CK - g * HD);
         const int64_t row = ((int64_t) tbl[c / PS] * KH + g) * PS + c % PS;
         h8 kv, vv;
-        if (fmt == kFmtTcq && ring != nullptr && c >= tcq::ring_coded(ring, HD, tc_kv)) {   // not coded yet
+        if (fmt == kFmtI4r) {
+            kv = i4r_row8<HD>(ki4, i4_bits, row, dd);
+            vv = i4r_row8<HD>(vi4, i4_bits, row, dd);
+        } else if (fmt == kFmtTcq && ring != nullptr && c >= tcq::ring_coded(ring, HD, tc_kv)) {   // not coded yet
             const int kr = tcq::ring_row(0, (int) (c % kTcqRing), (int) g, tc_kv), vr = kr + kTcqRing * tc_kv;
             kv = i8_row8<HD>(tcq::ring_codes(ring, 0, HD), tcq::ring_scales(ring, 0, HD, tc_kv), kr, dd);
             vv = i8_row8<HD>(tcq::ring_codes(ring, 0, HD), tcq::ring_scales(ring, 0, HD, tc_kv), vr, dd);
@@ -382,6 +389,12 @@ int time_pick(sycl::queue& queue, const QsaShapes& s, int fmt, int64_t cells, vo
             pools.k_tc = static_cast<uint8_t*>(dev(tc));
             pools.v_tc = static_cast<uint8_t*>(dev(tc));
             pools.tc_bits = 5;
+        }
+        if (fmt == kFmtI4r) {   // zero rows (scale 0) at 6-bit width: exercises both low and high planes
+            const size_t i4 = (size_t) rows * (size_t) kv_i4r_bytes_per_head((int) hd, 6);
+            pools.k_i4r = static_cast<uint8_t*>(dev(i4));
+            pools.v_i4r = static_cast<uint8_t*>(dev(i4));
+            pools.i4r_bits = 6;
         }
         if (fmt == kFmtQ4) pools.k_q4 = static_cast<uint8_t*>(dev(q4));
         if (fmt == kFmtQ4 || fmt == kFmtK8V4) pools.v_q4 = static_cast<uint8_t*>(dev(q4));
@@ -517,7 +530,7 @@ int forced_pick() {
 
 void prompt_attn_tune(const QsaShapes& s, int fmt, int64_t max_cells, void* stream, bool timed) {
     if (s.n_head_kv <= 0 || s.n_head % s.n_head_kv != 0 || s.page_size <= 0 || max_cells <= 0 || fmt < kFmtF16 ||
-        fmt > kFmtTcq)
+        fmt > kFmtI4r)
         return;
     sycl::queue& queue = core::Runtime::get().stream(stream);
     picks_for(s, fmt).get(queue.get_device(), [&] {

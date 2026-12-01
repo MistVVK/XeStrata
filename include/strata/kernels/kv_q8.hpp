@@ -52,6 +52,9 @@ struct KvAppend {
     uint8_t* v_tc = nullptr;
     int tc_bits = 0;
     uint8_t* tc_ring = nullptr;   ///< deferred coding's ring (kv_tcq.hpp); null: each cell coded as it is written
+    uint8_t* k_i4r = nullptr;     ///< rotated midrise 4/6-bit K/V pools (kv_i4r.hpp)
+    uint8_t* v_i4r = nullptr;
+    int i4r_bits = 0;             ///< 4 (i4r) or 6 (i6r) with k_i4r
     const int32_t* page_table = nullptr;
     const KvHostPools* host = nullptr;
     const KvHostPools* stage = nullptr;
@@ -59,6 +62,8 @@ struct KvAppend {
 void kv_append_cells(const KvAppend& a, const QsaShapes& s, void* stream);
 /// kv_append_cells' trellis-coded pools (kv_tcq.cpp)
 void kv_append_tcq(const KvAppend& a, const QsaShapes& s, void* stream);
+/// kv_append_cells' rotated midrise 4/6-bit pools (kv_i4r.cpp)
+void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream);
 
 /// Bytes per cell (one token, one layer): K and V codes plus their scales.
 inline uint64_t kv_q8_bytes_per_cell(const QsaShapes& s) {

@@ -11,6 +11,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "kv_i4r_parts.hpp"
 #include "kv_tcq_parts.hpp"
 #include "nv_mma.hpp"
 #include "strata/core/per_device.hpp"
@@ -133,10 +134,11 @@ inline int head_of_lane(int lane) {
 
 // The host copy (KV streaming) as attention pools: the same fields, so the loads below read it with the one code
 // path. Its page table is unused (the host row is the identity layout, computed where the cell is mapped).
-inline QsaAttnPools host_pools(const KvHostPools& h) {
+inline QsaAttnPools host_pools(const KvHostPools& h, int i4r_bits = 0) {
     QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q;
     p.k_scale = h.k_scale; p.v_scale = h.v_scale; p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
+    p.k_i4r = h.k_i4r; p.v_i4r = h.v_i4r; p.i4r_bits = i4r_bits;
     return p;
 }
 
@@ -149,6 +151,9 @@ inline float load_v1(const QsaAttnPools& p, long long row, int d, const float* t
     } else if constexpr (KV_MODE == 1) {
         const float sc = h2f(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]);
         return (float) p.v_q[row * HD + d] * sc;
+    } else if constexpr (KV_MODE == 5) {   // rotated midrise 4/6-bit (kv_i4r.hpp); the caller rotates the output back
+        const int bits = p.i4r_bits;
+        return i4r::value(p.v_i4r + row * (long long) i4r::row_bytes(HD, bits), HD, bits, d);
     } else if constexpr (KV_MODE == 4) {   // trellis-coded, rotated (kv_tcq.hpp); the caller rotates the output back
         if (ring >= 0) {   // a cell not coded yet: the ring's INT8 (V's plane, ring + kTcqRing x the KV heads)
             const int8_t* c = tcq::ring_codes(p.tc_ring, ring, HD);
@@ -176,7 +181,10 @@ inline float load_v1(const QsaAttnPools& p, long long row, int d, const float* t
 template <int HD, int KV_MODE>
 inline void loadn(const QsaAttnPools& p, bool value, long long row, int d0, float* out, const float* tab, int ring) {
     constexpr int N = HD / WARP;
-    if constexpr (KV_MODE == 4) {
+    if constexpr (KV_MODE == 5) {
+        const int bits = p.i4r_bits;
+        i4r::values<N>((value ? p.v_i4r : p.k_i4r) + row * (long long) i4r::row_bytes(HD, bits), HD, bits, d0, out);
+    } else if constexpr (KV_MODE == 4) {
         if (ring >= 0) {   // a cell not coded yet: the ring's INT8 (K's plane)
             const int8_t* c = tcq::ring_codes(p.tc_ring, ring, HD) + d0;
             const float sc = h2f(tcq::ring_scales(p.tc_ring, ring, HD, p.tc_ring_kv)[d0 / 64]);
@@ -262,6 +270,104 @@ inline float dotn(const float* k, const float* q) {
 // ROWS: a batch window's rows, each with its own slot's pools.  A template argument, not a test of rows.n in the
 // kernel: the pools picked per work-item cost the B70 8 times the kernel's time (69 -> 532 us at 8192 cells) and the
 // RTX 4070 some, for every caller.
+// Compact per-mode projection of QsaAttnPools for kernel arguments so launch_chunk<ROWS=true> (kQsaRowsMax rows)
+// stays well under Intel IGC's 2048-byte kernel argument limit regardless of how many KV formats exist.
+struct CompactPools {
+    const void* k = nullptr;
+    const void* v = nullptr;
+    const uint16_t* k_scale = nullptr;
+    const uint16_t* v_scale = nullptr;
+    const int32_t* page_table = nullptr;
+    const void* hk = nullptr;
+    const void* hv = nullptr;
+    const uint16_t* hk_scale = nullptr;
+    const uint16_t* hv_scale = nullptr;
+    const uint8_t* tc_ring = nullptr;
+    const uint32_t* tree_mask = nullptr;
+    int32_t bits = 0;
+    int32_t tc_ring_kv = 0;
+    int32_t resident = 0;
+    int32_t tree_pos0 = 0;
+    uint32_t flags = 0;   // bit 0: sparse_host, bit 1: vram_only
+};
+
+struct CompactPoolsRows {
+    CompactPools p[kQsaRowsMax];
+};
+
+template <int KV_MODE>
+inline CompactPools pack_compact_pools(const QsaAttnPools& p) {
+    CompactPools c;
+    if constexpr (KV_MODE == 0) {
+        c.k = p.k_pool; c.v = p.v_pool;
+        c.hk = p.host.k_pool; c.hv = p.host.v_pool;
+    } else if constexpr (KV_MODE == 1) {
+        c.k = p.k_q; c.v = p.v_q; c.k_scale = p.k_scale; c.v_scale = p.v_scale;
+        c.hk = p.host.k_q; c.hv = p.host.v_q; c.hk_scale = p.host.k_scale; c.hv_scale = p.host.v_scale;
+    } else if constexpr (KV_MODE == 2) {
+        c.k = p.k_q4; c.v = p.v_q4;
+        c.hk = p.host.k_q4; c.hv = p.host.v_q4;
+    } else if constexpr (KV_MODE == 3) {
+        c.k = p.k_q; c.v = p.v_q4; c.k_scale = p.k_scale;
+        c.hk = p.host.k_q; c.hv = p.host.v_q4; c.hk_scale = p.host.k_scale;
+    } else if constexpr (KV_MODE == 4) {
+        c.k = p.k_tc; c.v = p.v_tc; c.tc_ring = p.tc_ring;
+        c.bits = p.tc_bits; c.tc_ring_kv = p.tc_ring_kv;
+    } else if constexpr (KV_MODE == 5) {
+        c.k = p.k_i4r; c.v = p.v_i4r; c.bits = p.i4r_bits;
+        c.hk = p.host.k_i4r; c.hv = p.host.v_i4r;
+    }
+    c.page_table = p.page_table;
+    c.tree_mask = p.tree_mask;
+    c.resident = p.resident;
+    c.tree_pos0 = p.tree_pos0;
+    c.flags = (p.sparse_host ? 1u : 0u) | (p.vram_only ? 2u : 0u);
+    return c;
+}
+
+template <int KV_MODE>
+inline QsaAttnPools unpack_compact_pools(const CompactPools& c) {
+    QsaAttnPools p;
+    if constexpr (KV_MODE == 0) {
+        p.k_pool = static_cast<const uint16_t*>(c.k); p.v_pool = static_cast<const uint16_t*>(c.v);
+        p.host.k_pool = const_cast<uint16_t*>(static_cast<const uint16_t*>(c.hk));
+        p.host.v_pool = const_cast<uint16_t*>(static_cast<const uint16_t*>(c.hv));
+    } else if constexpr (KV_MODE == 1) {
+        p.k_q = static_cast<const int8_t*>(c.k); p.v_q = static_cast<const int8_t*>(c.v);
+        p.k_scale = c.k_scale; p.v_scale = c.v_scale;
+        p.host.k_q = const_cast<int8_t*>(static_cast<const int8_t*>(c.hk));
+        p.host.v_q = const_cast<int8_t*>(static_cast<const int8_t*>(c.hv));
+        p.host.k_scale = const_cast<uint16_t*>(c.hk_scale);
+        p.host.v_scale = const_cast<uint16_t*>(c.hv_scale);
+    } else if constexpr (KV_MODE == 2) {
+        p.k_q4 = static_cast<const uint8_t*>(c.k); p.v_q4 = static_cast<const uint8_t*>(c.v);
+        p.host.k_q4 = const_cast<uint8_t*>(static_cast<const uint8_t*>(c.hk));
+        p.host.v_q4 = const_cast<uint8_t*>(static_cast<const uint8_t*>(c.hv));
+    } else if constexpr (KV_MODE == 3) {
+        p.k_q = static_cast<const int8_t*>(c.k); p.v_q4 = static_cast<const uint8_t*>(c.v);
+        p.k_scale = c.k_scale;
+        p.host.k_q = const_cast<int8_t*>(static_cast<const int8_t*>(c.hk));
+        p.host.v_q4 = const_cast<uint8_t*>(static_cast<const uint8_t*>(c.hv));
+        p.host.k_scale = const_cast<uint16_t*>(c.hk_scale);
+    } else if constexpr (KV_MODE == 4) {
+        p.k_tc = static_cast<const uint8_t*>(c.k); p.v_tc = static_cast<const uint8_t*>(c.v);
+        p.tc_ring = c.tc_ring; p.tc_bits = c.bits; p.tc_ring_kv = c.tc_ring_kv;
+    } else if constexpr (KV_MODE == 5) {
+        p.k_i4r = static_cast<const uint8_t*>(c.k); p.v_i4r = static_cast<const uint8_t*>(c.v);
+        p.i4r_bits = c.bits;
+        p.host.k_i4r = const_cast<uint8_t*>(static_cast<const uint8_t*>(c.hk));
+        p.host.v_i4r = const_cast<uint8_t*>(static_cast<const uint8_t*>(c.hv));
+        p.host.i4r_bits = c.bits;
+    }
+    p.page_table = c.page_table;
+    p.tree_mask = c.tree_mask;
+    p.resident = c.resident;
+    p.tree_pos0 = c.tree_pos0;
+    p.sparse_host = (c.flags & 1u) != 0u;
+    p.vram_only = (c.flags & 2u) != 0u;
+    return p;
+}
+
 template <int HD, int G, int KV_MODE, bool LOOP, int NC, bool PERCELL, bool ROWS>
 sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPools pools, const int32_t* ids_all,
                          const int32_t* step_all, int n_kv_heads, int page_size, float scale, float* part_acc_all,
@@ -276,6 +382,16 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
     constexpr int GP = (G + 3) / 4 * 4;   // a cell's weights padded to whole float4s
     // ids_all null: every cell, slot c of the chunk is cell c0 + c, and the count is the cache's (step[kStepNKv])
     const bool dense = ids_all == nullptr;
+    const auto c_arg = [&]() {
+        if constexpr (ROWS) {
+            CompactPoolsRows cr;
+            const int lim = rows.n < kQsaRowsMax ? rows.n : kQsaRowsMax;
+            for (int i = 0; i < lim; ++i) cr.p[i] = pack_compact_pools<KV_MODE>(rows.p[i]);
+            return cr;
+        } else {
+            return pack_compact_pools<KV_MODE>(pools);
+        }
+    }();
     return queue.submit([&](sycl::handler& hd) {
         sycl::local_accessor<float, 1> sq(sycl::range<1>(G * HD), hd);          // this KV head's query heads
         sycl::local_accessor<float, 1> stab(sycl::range<1>(KV_MODE == 4 ? 256 : 1), hd);   // the trellis codebook
@@ -296,11 +412,11 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
             const size_t z = it.get_group(0);
             // batched form: query z, with its own q row, selection, step and scratch; a batch window's row reads
             // its own slot's pools (ROWS)
-            const QsaAttnPools& p = [&]() -> const QsaAttnPools& {
-                if constexpr (ROWS) return rows.p[z];
-                else return pools;
+            const QsaAttnPools p = [&]() -> QsaAttnPools {
+                if constexpr (ROWS) return unpack_compact_pools<KV_MODE>(c_arg.p[z]);
+                else return unpack_compact_pools<KV_MODE>(c_arg);
             }();
-            const QsaAttnPools hp = host_pools(p.host);   // the host copy as pools (streamed dense attention)
+            const QsaAttnPools hp = host_pools(p.host, p.i4r_bits);   // the host copy as pools (streamed dense attention)
             const float* q = q_all + z * (size_t) (n_kv_heads * G) * HD;
             const int32_t* ids = dense ? nullptr : ids_all + z * (size_t) cap;
             const int32_t* step = step_all + z * kStepCount;
@@ -632,7 +748,7 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
             [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP)]] {
                 const auto grp = it.get_group();
                 const sycl::sub_group sg = it.get_sub_group();
-                const QsaAttnPools hp = host_pools(pools.host);
+                const QsaAttnPools hp = host_pools(pools.host, pools.i4r_bits);
                 float* sp_f = reinterpret_cast<float*>(&spt[0]);
                 float* salpha = reinterpret_cast<float*>(&salpha4[0]);
                 const size_t z0 = it.get_group(0) * (size_t) QB;
@@ -937,6 +1053,14 @@ inline sycl::vec<uint32_t, 4> load_kv8_h16(const QsaAttnPools& p, bool value, lo
             }
         }
         return out;
+    } else if constexpr (KV_MODE == 5) {
+        float vals[8];
+        const int bits = p.i4r_bits;
+        i4r::values<8>((value ? p.v_i4r : p.k_i4r) + row * (long long) i4r::row_bytes(HD, bits), HD, bits, d0, vals);
+        u32x4 out;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) out[k] = pack_h2_attn(vals[2 * k], vals[2 * k + 1]);
+        return out;
     } else {
         float vals[8];
         if (ring >= 0) {
@@ -1004,7 +1128,7 @@ struct ChunkMqNvKernel {
         constexpr int N_TILES = D_WARP / 8;
         const auto grp = it.get_group();
         const sycl::sub_group sg = it.get_sub_group();
-        const QsaAttnPools hp = host_pools(pools.host);
+        const QsaAttnPools hp = host_pools(pools.host, pools.i4r_bits);
         const size_t z0 = it.get_group(0) * (size_t) QB;
         const int q_here = (int) sycl::min((size_t) QB, n_q - z0);
         const int n_qh = q_here * G;
@@ -1875,6 +1999,7 @@ inline int slots_for(sycl::queue& q, int64_t cap, int nkv, size_t n_q) {
 }
 
 int kv_mode_of(const QsaAttnPools& pools) {
+    if (pools.k_i4r != nullptr) return 5;
     if (pools.k_tc != nullptr) return 4;
     return pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
 }
@@ -1885,7 +2010,8 @@ void launch_kv_form(int kv_mode, int nc, sycl::queue& queue, const float* q, con
                int n_slots, size_t n_q, int cap, long long stride, int window, int kv_div,
                int min_chunk, const QsaAttnPoolsRows& rows) {
     constexpr int N8 = PERCELL ? 2 : 8, N4 = PERCELL ? 2 : 4;   // the per-cell form has no cells-a-step forms
-    if (kv_mode == 4) launch_chunk<HD, G, 4, LOOP, 2, PERCELL, ROWS>(queue, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots, n_q, cap, stride, window, kv_div, min_chunk, rows);
+    if (kv_mode == 5) launch_chunk<HD, G, 5, LOOP, 2, PERCELL, ROWS>(queue, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots, n_q, cap, stride, window, kv_div, min_chunk, rows);
+    else if (kv_mode == 4) launch_chunk<HD, G, 4, LOOP, 2, PERCELL, ROWS>(queue, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots, n_q, cap, stride, window, kv_div, min_chunk, rows);
     else if (kv_mode == 3) launch_chunk<HD, G, 3, LOOP, 2, PERCELL, ROWS>(queue, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots, n_q, cap, stride, window, kv_div, min_chunk, rows);
     else if (kv_mode == 2) launch_chunk<HD, G, 2, LOOP, 2, PERCELL, ROWS>(queue, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots, n_q, cap, stride, window, kv_div, min_chunk, rows);
     else if (kv_mode == 1) launch_chunk<HD, G, 1, LOOP, 2, PERCELL, ROWS>(queue, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots, n_q, cap, stride, window, kv_div, min_chunk, rows);
@@ -2123,7 +2249,10 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
             float* part_l = part_m + (size_t) n_slots * s.n_head;
             const float scale = 1.0f / std::sqrt((float) HD);
             if (use_nv) {
-                if (kv_mode == 4)
+                if (kv_mode == 5)
+                    launch_chunk_mq_nv<HD, G, 5>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
+                                                 n_slots, n_q, stride);
+                else if (kv_mode == 4)
                     launch_chunk_mq_nv<HD, G, 4>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
                                                  n_slots, n_q, stride);
                 else if (kv_mode == 3)
@@ -2148,7 +2277,10 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
                                                      n_slots, n_q, stride);
                 }
             } else {
-                if (kv_mode == 4)
+                if (kv_mode == 5)
+                    launch_chunk_mq<HD, G, 5>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
+                                              n_q, stride);
+                else if (kv_mode == 4)
                     launch_chunk_mq<HD, G, 4>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
                                               n_q, stride);
                 else if (kv_mode == 3)
