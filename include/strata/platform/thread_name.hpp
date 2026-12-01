@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // strata/platform/thread_name.hpp - names the engine's long-lived threads, so that a person (or a script) can tell the
 // pool workers from the host thread and the helpers when looking at where they run: Linux `ps -L -o tid,psr,comm` and
 // /proc/<pid>/task/<tid>/comm, Windows GetThreadDescription (Process Explorer, WinDbg, the tools/ probes).
 // A name changes nothing the thread does.
 //
-// Linux and macOS: header-only.  Windows: the function is defined in src/kernels/cpu/pool.cpp, because that file already
-// includes <windows.h> and this header must not pull it into every file that includes aux_cpus.hpp (its macros, and
-// WIN32_LEAN_AND_MEAN, change what those files see).  The callers on Windows are the ones that link strata_kernels_cpu.
+// Linux and macOS: header-only.  Windows: the function is defined in src/platform/thread_name.cpp (strata_platform),
+// because this header must not pull <windows.h> into every file that includes aux_cpus.hpp (its macros, and
+// WIN32_LEAN_AND_MEAN, change what those files see).  Callers on Windows get it through strata_platform.
 #pragma once
 
 #if defined(__linux__) || defined(__APPLE__)
