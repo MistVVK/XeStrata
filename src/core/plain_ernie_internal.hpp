@@ -12,6 +12,7 @@
 #include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/core/graph.hpp"
 #include "strata/core/mapped_pages.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/plain_model.hpp"
@@ -31,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -546,7 +548,43 @@ struct PlainModel::ErnieState {
     int64_t stat_ram_reads = 0, stat_file_reads = 0;
     uint64_t stat_file_bytes = 0;
 
+    // Static T=1 decode graph cache + hardware-independent StepForm auto-selection (XESTRATA_PLAIN_EAGER=0/1)
+    struct DecodeGraphKey {
+        int64_t idx_cap = 0;
+        uint64_t zero_sync_mask = 0;
+        uint64_t cpu_overlap_mask = 0;
+        bool need_head = false;
+        bool record_taps = false;
+
+        bool operator==(const DecodeGraphKey& o) const noexcept {
+            return idx_cap == o.idx_cap && zero_sync_mask == o.zero_sync_mask &&
+                   cpu_overlap_mask == o.cpu_overlap_mask && need_head == o.need_head &&
+                   record_taps == o.record_taps;
+        }
+        bool operator<(const DecodeGraphKey& o) const noexcept {
+            if (idx_cap != o.idx_cap) return idx_cap < o.idx_cap;
+            if (zero_sync_mask != o.zero_sync_mask) return zero_sync_mask < o.zero_sync_mask;
+            if (cpu_overlap_mask != o.cpu_overlap_mask) return cpu_overlap_mask < o.cpu_overlap_mask;
+            if (need_head != o.need_head) return need_head < o.need_head;
+            return record_taps < o.record_taps;
+        }
+    };
+    struct DecodeGraphPlan {
+        bool warmed = false;
+        std::vector<int> dyn_layers;
+        std::vector<gpu::Graph*> main_segs;
+    };
+    StepForm step_form{"PLAIN_EAGER"};
+    std::map<DecodeGraphKey, DecodeGraphPlan> decode_graphs;
+    uint64_t cached_graph_epoch = 0;
+    bool has_timing_key = false;
+    DecodeGraphKey timing_key{};
+    int timing_trial = 0;
+    double timing_ms[2] = {};
+    bool graph_disabled_log = false;
+
     ~ErnieState();
+    void clear_decode_graphs();
 
     // Device/host allocation & transfer helpers
     template <class T> T* dev(size_t count, size_t* acct = nullptr) {
@@ -595,6 +633,17 @@ struct PlainModel::ErnieState {
 
     // Core forward (prefill T > 1 uses plain_prompt_ernie.cpp's MoeWavePlan + iq_mmq/Gemm; decode T == 1 uses fast path)
     void run_attention_and_hc(int l, int T, int64_t pos, int64_t win_c_first, ErnieStageProfile& sp);
+    void emit_attention_and_hc_t1_static(int l, int64_t idx_cap);
+    void emit_ffn_hc_pre_t1(int l);
+    void emit_hc_post_and_tap_t1(int l, bool record_taps);
+    void emit_l0_ffn_t1();
+    void emit_moe_shared_t1(int l);
+    void emit_moe_tail_t1(int l);
+    void emit_moe_zero_sync_t1(int l);
+    void emit_moe_dyn_pre_t1(int l, bool copy_lat_cpu);
+    void emit_head_t1();
+    void run_moe_decode_dynamic_body(int l, bool lat_cpu_queued, bool lat_cpu_ready_at_route, ErnieStageProfile& sp,
+                                     bool& decode_h_ring_busy, double* ssd_wait_ms_out = nullptr);
     void run_moe_decode(int l, ErnieStageProfile& sp, bool& decode_h_ring_busy);
     void run_moe_prefill(int l, int T, ErnieStageProfile& sp);
     void compute_expert_prefill_mxfp4(const uint8_t* blob, const int32_t* d_tok_idx, const float* d_w, int64_t m);
