@@ -41,6 +41,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "cuda_intrinsics.hpp"
+#include "device_caps.hpp"
 #include "native_mmvq_kernels.hpp"
 #include "iq_gemv.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_native_mmvq
@@ -49,6 +50,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
@@ -96,6 +98,9 @@ bool steps_rule(int blocks, int per_step) { return (blocks + per_step - 1) / per
 constexpr double kTuneUs = 3000.0;
 constexpr int kTuneRounds = 7;
 constexpr double kTuneMargin = 0.93;
+// Multi-row sub-group layouts (2..5 rows/SG) are bitwise identical to 1 row/SG, so a consistent 4% win in 6 of 7
+// rounds suffices without risking run-to-run text drift.
+constexpr double kTuneMultiMargin = 0.96;
 constexpr double kTuneFloorUs = 10.0;
 constexpr uint64_t kTuneSpanCaches = 4;
 constexpr uint64_t kTuneSpanMin = 256ull << 20;
@@ -112,8 +117,44 @@ core::PerDevice<char>& layouts_for(const LayoutKey& key) {
 
 const char* format_name(const std::type_index& t);
 
-// the faster layout of the shape on the queue's GPU (y is written; the caller's weights only where no span fits);
-// true: the sub-group's
+// Concurrent 32-lane sub-groups estimated purely from SYCL device capability reports:
+// - GPUs reporting 16-lane sub-groups report per-EU compute units (~8 hardware threads per CU).
+// - GPUs with 32-lane minimum sub-groups report SM/CU compute units (~max_work_group_size / 32 waves per CU).
+int64_t concurrent_sub_groups(const sycl::device& dev) {
+    const int64_t cu = std::max<int64_t>(1, (int64_t) dev.get_info<sycl::info::device::max_compute_units>());
+    if (xe::has_sub_group(dev, 16)) return cu * 8;
+    const int64_t max_wg = std::max<int64_t>(WARP, (int64_t) dev.get_info<sycl::info::device::max_work_group_size>());
+    return cu * std::max<int64_t>(1, max_wg / WARP);
+}
+
+// Up to two wave-occupancy multi-row candidates (rows per sub-group in 2..5) for medium-to-large output matrices
+// (T_hw < n_out <= 65536): the best wave-fill candidate maximizing sg / (ceil(sg / T_hw) * T_hw) while keeping at
+// least 50% wave occupancy, plus R = 2 when distinct.
+int wave_row_candidates(const sycl::device& dev, int n_out, int cands[2]) {
+    const int64_t t_hw = concurrent_sub_groups(dev);
+    if (n_out <= t_hw || n_out > 65536) return 0;
+    int best_r = 0;
+    double best_fill = -1.0;
+    int64_t best_rounds = std::numeric_limits<int64_t>::max();
+    for (int r = 2; r <= 5; ++r) {
+        const int64_t sgs = (n_out + r - 1) / r;
+        if (sgs * 2 < t_hw) continue;
+        const int64_t rounds = (sgs + t_hw - 1) / t_hw;
+        const double fill = (double) sgs / (double) (rounds * t_hw);
+        if (fill > best_fill + 1e-6 || (std::abs(fill - best_fill) <= 1e-6 && rounds < best_rounds)) {
+            best_fill = fill;
+            best_rounds = rounds;
+            best_r = r;
+        }
+    }
+    int n = 0;
+    if (best_r >= 2) cands[n++] = best_r;
+    if (best_r != 2 && (int64_t) ((n_out + 1) / 2) * 2 >= t_hw) cands[n++] = 2;
+    return n;
+}
+
+// the faster layout of the shape on the queue's GPU (y is written; the caller's weights only where no span fits):
+// 0 = work-group per row, 1 = 1 row per sub-group, 2..5 = R rows per sub-group (bitwise equal to 1).
 struct Regions {
     int n = 0;
     const void* const* ptrs = nullptr;
@@ -121,9 +162,9 @@ struct Regions {
 };
 
 template<typename F>
-bool time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+char time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                  const Regions& regions = {}) {
-    const bool rule = steps_rule(n_in / F::DIV, WARP / F::T);
+    const char rule = steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
     uint8_t* span = nullptr;
     try {
         // the span: as many places for the matrix as fit, each on a 256-byte boundary
@@ -161,12 +202,20 @@ bool time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float*
                 w32[i] = x ^ (x >> 15);
             }).wait_and_throw();
         }
+        int lay[4] = {0, 1, 0, 0};
+        int n_lay = 2;
+        int wave_cands[2] = {0, 0};
+        const int n_wave = wave_row_candidates(dev, n_out, wave_cands);
+        for (int i = 0; i < n_wave; ++i) lay[n_lay++] = wave_cands[i];
+        const int base_idx = rule != 0 ? 1 : 0;
+
         uint64_t next = 0;
         auto run = [&](int l) {
             const void* w = !at.empty()       ? (const void*) at[next++ % places]
                             : span != nullptr ? (const void*) (span + (next++ % places) * stride)
                                               : weights;
-            if (l == 1) launch_row<F, 1, 8>(q, w, x_q8_1, y, n_in, n_out);
+            if (l > 1) launch_row_multi<F, 1, 4>(q, w, x_q8_1, y, n_in, n_out, l);
+            else if (l == 1) launch_row<F, 1, 8>(q, w, x_q8_1, y, n_in, n_out);
             else launch_group<F, 1>(q, w, x_q8_1, y, n_in, n_out);
         };
         auto timed = [&](int l, int reps) {
@@ -175,31 +224,53 @@ bool time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float*
             q.wait_and_throw();
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
         };
-        run(0);
-        run(1);
+        for (int c = 0; c < n_lay; ++c) run(lay[c]);
         q.wait_and_throw();
-        const int reps = (int) std::clamp(kTuneUs / std::max(timed(rule ? 1 : 0, 4), 1.0), 4.0, 2000.0);
-        timed(0, reps);   // the GPU's clocks up before the rounds
-        double us[2] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
-        double ratio[kTuneRounds];   // the other layout's time over the rule's, a round
+        const int reps = (int) std::clamp(kTuneUs / std::max(timed(lay[base_idx], 4), 1.0), 4.0, 2000.0);
+        timed(lay[base_idx], reps);   // the GPU's clocks up before the rounds
+        double us[4] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+        double ratio[4][kTuneRounds];   // candidate c's time over the rule's, a round
         for (int round = 0; round < kTuneRounds; ++round) {
-            const double g = timed(0, reps), r = timed(1, reps);
-            us[0] = std::min(us[0], g);
-            us[1] = std::min(us[1], r);
-            ratio[round] = rule ? g / r : r / g;
+            double cur[4] = {};
+            for (int c = 0; c < n_lay; ++c) {
+                cur[c] = timed(lay[c], reps);
+                us[c] = std::min(us[c], cur[c]);
+            }
+            for (int c = 0; c < n_lay; ++c) ratio[c][round] = cur[c] / cur[base_idx];
         }
-        std::sort(ratio, ratio + kTuneRounds);
-        const double worse = ratio[kTuneRounds - 2];   // the other's second least favourable round
-        const bool row = us[rule ? 1 : 0] >= kTuneFloorUs && worse < kTuneMargin ? !rule : rule;
+        int best_idx = base_idx;
+        double best_score = 1.0;
+        if (us[base_idx] >= kTuneFloorUs) {
+            for (int c = 0; c < n_lay; ++c) {
+                if (c == base_idx) continue;
+                std::sort(ratio[c], ratio[c] + kTuneRounds);
+                const bool same_bits = lay[base_idx] >= 1 && lay[c] >= 1;
+                // Bitwise-equal multi-row candidates use the median of 7 rounds (immune to 2-round host jitter);
+                // group <-> row switches keep the strict 6-of-7 0.93 gate to prevent run-to-run FP order drift.
+                const double score = same_bits ? ratio[c][kTuneRounds / 2] : ratio[c][kTuneRounds - 2];
+                const double margin = same_bits ? kTuneMultiMargin : kTuneMargin;
+                if (score < margin && score < best_score && (!same_bits || us[c] < us[base_idx] * 0.97)) {
+                    best_score = score;
+                    best_idx = c;
+                }
+            }
+        }
+        const char chosen = (char) lay[best_idx];
         static const bool log_all = strata::env_get("MMVQ_TUNE_LOG") != nullptr;
-        if (row != rule || log_all)
-            std::fprintf(stderr, "xestrata: the decode products of %s %d -> %d on %s: %s a row (timed: %.1f us a "
-                                 "work-group, %.1f a sub-group; the other's rounds at %.3f of the rule's or less "
-                                 "but one)\n", format_name(std::type_index(typeid(F))), n_in, n_out,
-                         dev.get_info<sycl::info::device::name>().c_str(), row ? "a sub-group" : "a work-group",
-                         us[0], us[1], worse);
+        if (chosen != rule || log_all) {
+            std::string desc = chosen == 0 ? "a work-group a row"
+                               : chosen == 1 ? "a sub-group a row"
+                                             : (std::to_string((int) chosen) + " rows a sub-group");
+            std::fprintf(stderr, "xestrata: the decode products of %s %d -> %d on %s: %s (timed: %.1f us wg, %.1f us "
+                                 "1r/sg",
+                         format_name(std::type_index(typeid(F))), n_in, n_out,
+                         dev.get_info<sycl::info::device::name>().c_str(), desc.c_str(), us[0], us[1]);
+            for (int c = 2; c < n_lay; ++c) std::fprintf(stderr, ", %.1f us %dr/sg", us[c], lay[c]);
+            std::fprintf(stderr, "; ratio %.3f)\n", best_score);
+        }
         if (span != nullptr) sycl::free(span, q);
-        return row;
+        return chosen;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xestrata: timing the decode products of %s %d -> %d: %s\n",
                      format_name(std::type_index(typeid(F))), n_in, n_out, e.what());
@@ -216,25 +287,26 @@ bool env_off(const char* name) {
     return v != nullptr && std::strtol(v, nullptr, 10) == 0;
 }
 
-// the shape's layout on the queue's GPU (true: a sub-group a row), timed over the call's buffers the first time
+// the shape's layout on the queue's GPU (0: work-group, 1..5: rows per sub-group), timed over the call's buffers first
 template<typename F>
-bool row_layout(sycl::queue& q, void* stream, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
+int row_layout(sycl::queue& q, void* stream, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
     static const bool tune = !env_off("MMVQ_TUNE");
-    if (!tune) return steps_rule(n_in / F::DIV, WARP / F::T);
-    return layouts_for(LayoutKey{std::type_index(typeid(F)), n_in, n_out}).get(q.get_device(), [&]() -> char {
-        if (gpu::is_capturing(stream)) return steps_rule(n_in / F::DIV, WARP / F::T);
+    if (!tune) return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
+    return (int) layouts_for(LayoutKey{std::type_index(typeid(F)), n_in, n_out}).get(q.get_device(), [&]() -> char {
+        if (gpu::is_capturing(stream)) return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
         return time_layout<F>(q, weights, x_q8_1, y, n_in, n_out);
-    }) != 0;
+    });
 }
 
 template<typename F, int NCOLS>
-void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, bool row) {
+void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int layout) {
     if (NCOLS > 1 && !g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         launch_kernel<F, NCOLS, NW, 2>(q, weights, x_q8_1, y, n_in, n_out, (std::size_t(n_out) + 1) / 2);
         return;
     }
-    if (row) launch_row<F, NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out);
+    if (layout > 1) launch_row_multi<F, NCOLS, 4>(q, weights, x_q8_1, y, n_in, n_out, layout);
+    else if (layout == 1) launch_row<F, NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out);
     else launch_group<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
 }
 
@@ -270,18 +342,18 @@ void mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out
                     y + std::size_t(c0) * n_out, n_in, n_out, std::min(MAX_NCOLS, ncols - c0), stream);
         return;
     }
-    const bool row = row_layout<F>(q, stream, weights, x_q8_1, y, n_in, n_out);
+    const int layout = row_layout<F>(q, stream, weights, x_q8_1, y, n_in, n_out);
     switch (ncols) {
-        case 1: launch_n<F, 1>(q, weights, x_q8_1, y, n_in, n_out, row); break;
-        case 2: launch_n<F, 2>(q, weights, x_q8_1, y, n_in, n_out, row); break;
-        case 3: launch_n<F, 3>(q, weights, x_q8_1, y, n_in, n_out, row); break;
-        case 4: launch_n<F, 4>(q, weights, x_q8_1, y, n_in, n_out, row); break;
-        case 5: launch_n<F, 5>(q, weights, x_q8_1, y, n_in, n_out, row); break;
-        case 6: launch_n<F, 6>(q, weights, x_q8_1, y, n_in, n_out, row); break;
-        case 7: launch_n<F, 7>(q, weights, x_q8_1, y, n_in, n_out, row); break;
-        case 8: launch_n<F, 8>(q, weights, x_q8_1, y, n_in, n_out, row); break;
+        case 1: launch_n<F, 1>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
+        case 2: launch_n<F, 2>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
+        case 3: launch_n<F, 3>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
+        case 4: launch_n<F, 4>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
+        case 5: launch_n<F, 5>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
+        case 6: launch_n<F, 6>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
+        case 7: launch_n<F, 7>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
+        case 8: launch_n<F, 8>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
         default:   // 9..16: native_mmvq_wide.cpp
-            mmvq_xe::mmvq_wide(kWideFmt<F>, q, weights, x_q8_1, y, n_in, n_out, ncols, row, g_multi_exact);
+            mmvq_xe::mmvq_wide(kWideFmt<F>, q, weights, x_q8_1, y, n_in, n_out, ncols, layout >= 1, g_multi_exact);
             break;
     }
 }
@@ -300,18 +372,18 @@ void mmvq_tune(const void* weights, int n_in, int n_out, void* stream, const Reg
         if (x == nullptr || y == nullptr) {   // no VRAM for it: the rule, as in a capture
             if (x != nullptr) sycl::free(x, q);
             if (y != nullptr) sycl::free(y, q);
-            return steps_rule(n_in / F::DIV, WARP / F::T);
+            return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
         }
         q.memset(x, 0, native_q8_1_bytes(n_in, 1)).wait_and_throw();
-        const bool row = time_layout<F>(q, weights, x, y, n_in, n_out, regions);
+        const char lay = time_layout<F>(q, weights, x, y, n_in, n_out, regions);
         sycl::free(x, q);
         sycl::free(y, q);
-        return row;
+        return lay;
     });
 }
 
-// the pair in one launch where launch_n would take launch_row (a row of at most 10 steps; exact multi-column
-// layout); false, launching nothing, otherwise
+// the pair in one launch where launch_n would take launch_row (exact multi-column layout); false, launching nothing,
+// otherwise
 template<typename F>
 bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2, int n_in, int n_out, int ncols,
                void* stream) {
@@ -323,7 +395,8 @@ bool mmvq_pair(const void* w1, const void* w2, const void* x_q8_1, float* y1, fl
     validate_pointer(y1);
     validate_pointer(y2);
     auto& q = validate_stream(stream);
-    if ((ncols > 1 && !g_multi_exact) || !row_layout<F>(q, stream, w1, x_q8_1, y1, n_in, n_out)) return false;
+    const int lay = row_layout<F>(q, stream, w1, x_q8_1, y1, n_in, n_out);
+    if ((ncols > 1 && !g_multi_exact) || lay == 0) return false;
     switch (ncols) {
         case 1: launch_row<F, 1, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
         case 2: launch_row<F, 2, 8>(q, w1, x_q8_1, y1, n_in, n_out, w2, y2); break;
@@ -348,6 +421,38 @@ void iq_body(const void* weights, const void* x_q8_1, float* y, int n_in, int n_
     validate_pointer(y);
     validate_stream(stream);
     iq_gemv<TY>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+// Pre-capture wave-occupancy tuning for iq_gemv formats (timed once per (TY, n_in, n_out, device) inside iq_gemv).
+std::mutex iq_tuned_mu;
+std::map<std::tuple<int, int, int>, std::unique_ptr<core::PerDevice<char>>> iq_tuned;
+
+template<int TY>
+void iq_tune(const void* weights, int n_in, int n_out, void* stream) {
+    validate_shape(n_in, 1, TY == 3 || TY == 7 ? 32 : 256);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    auto& q = validate_stream(stream);
+    if (env_off("MMVQ_TUNE") || gpu::is_capturing(stream)) return;
+    core::PerDevice<char>* slot = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(iq_tuned_mu);
+        auto& p = iq_tuned[std::make_tuple(TY, n_in, n_out)];
+        if (!p) p = std::make_unique<core::PerDevice<char>>();
+        slot = p.get();
+    }
+    slot->get(q.get_device(), [&]() -> char {
+        void* x = sycl::malloc_device(native_q8_1_bytes(n_in, 1), q);
+        float* y = sycl::malloc_device<float>((size_t) n_out, q);
+        if (x != nullptr && y != nullptr) {
+            q.memset(x, 0, native_q8_1_bytes(n_in, 1)).wait_and_throw();
+            iq_gemv<TY>(weights, x, y, n_in, n_out, 1, stream);
+            q.wait_and_throw();
+        }
+        if (x != nullptr) sycl::free(x, q);
+        if (y != nullptr) sycl::free(y, q);
+        return 1;
+    });
 }
 
 const char* format_name(const std::type_index& t) {
@@ -613,7 +718,16 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
     case 23: mmvq_tune<IQ4XSTraits>(weights, n_in, n_out, stream, r); break;
     case 42: mmvq_tune<Q20Traits>(weights, n_in, n_out, stream, r); break;
     case 142: mmvq_tune<PQ20Traits>(weights, n_in, n_out, stream, r); break;
-    default: break;   // the i-quants', Q4_1's and Q5_1's bodies (iq_body): one layout
+    case 3: iq_tune<3>(weights, n_in, n_out, stream); break;
+    case 7: iq_tune<7>(weights, n_in, n_out, stream); break;
+    case 16: iq_tune<16>(weights, n_in, n_out, stream); break;
+    case 17: iq_tune<17>(weights, n_in, n_out, stream); break;
+    case 18: iq_tune<18>(weights, n_in, n_out, stream); break;
+    case 19: iq_tune<19>(weights, n_in, n_out, stream); break;
+    case 21: iq_tune<21>(weights, n_in, n_out, stream); break;
+    case 22: iq_tune<22>(weights, n_in, n_out, stream); break;
+    case 29: iq_tune<29>(weights, n_in, n_out, stream); break;
+    default: break;
     }
 }
 
