@@ -38,8 +38,13 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
 // parts[0] w[0], then each further expert's product, then the shared output.
 template <typename Part>
 inline float combine(Part part, const float* w, int k, const float* shared, const float* gate) {
-    float sum = part(0) * w[0];
-    for (int expert = 1; expert < k; ++expert) sum += part(expert) * w[expert];
+    // Guard w[e] == 0.0f so CED-deferred expert slots (id = -1, weight = 0) never load unwritten parts rows.
+    const float w0 = w[0];
+    float sum = w0 != 0.0f ? (part(0) * w0) : 0.0f;
+    for (int expert = 1; expert < k; ++expert) {
+        const float we = w[expert];
+        if (we != 0.0f) sum += part(expert) * we;
+    }
     if (shared) {
         float sv = *shared;
         if (gate) sv = sv * (1.0f / (1.0f + sycl::exp(-*gate)));   // sigmoid_scale_rows, rounded before the add

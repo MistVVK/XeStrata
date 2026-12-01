@@ -3307,6 +3307,14 @@ static void plain_usage(const std::string& arch) {
                  "                       windows takes theirs; also XESTRATA_MOE_TOPK_PREFILL)\n"
                  "  --moe-top-k-core K   a looped model's core layers in the prompt (default --moe-top-k-prefill's;\n"
                  "                       also XESTRATA_MOE_TOPK_CORE)\n"
+                 "  --moe-ced-theta T    CED-MoE prefix-relative threshold in [0, 0.99) for dynamic decode deferral\n"
+                 "                       (0: off; also XESTRATA_MOE_CED_THETA)\n"
+                 "  --moe-ced-native-k N  CED-MoE native top-N normalization count before non-renormalized truncation\n"
+                 "                       (0: off or model's own when --moe-ced-theta > 0; also XESTRATA_MOE_CED_NATIVE_K)\n"
+                 "  --llkv-path PATH     Coda-preserving 24/48L or 36/48L LLKV+QSA projector (`LLK1` binary; looped models;\n"
+                 "                       also XESTRATA_LLKV_PATH)\n"
+                 "  --llkv-min-tokens N  minimum intermediate prefill chunk tokens for LLKV (default 256, >= 64;\n"
+                 "                       also XESTRATA_LLKV_MIN_TOKENS)\n"
                  "  --kv-grow, --no-kv-grow  --serve, one GPU: the K/V takes VRAM only for the cells the requests reach,\n"
                  "                       the expert tier giving it up and taking it back (default: on where the GPU's\n"
                  "                       virtual memory pages are 2 MiB or more)\n"
@@ -3497,6 +3505,10 @@ int plain_main(int argc, char** argv) {
     shared.moe_top_k = &opt.moe_top_k;
     shared.moe_top_k_prefill = &opt.moe_top_k_prefill;
     shared.moe_top_k_core = &opt.moe_top_k_core;
+    shared.moe_ced_theta = &opt.moe_ced_theta;
+    shared.moe_ced_native_k = &opt.moe_ced_native_k;
+    shared.llkv_path = &opt.llkv_path;
+    shared.llkv_min_tokens = &opt.llkv_min_tokens;
     shared.prompt_cache = &cache.checkpoints;
     shared.suffix_draft = &opt.suffix_draft;
     shared.lookup_chain = &opt.lookup_chain;

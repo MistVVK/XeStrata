@@ -57,6 +57,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -322,6 +323,15 @@ struct PlainOptions {
     int moe_top_k = 0;
     int moe_top_k_prefill = 0;
     int moe_top_k_core = 0;
+    /// --moe-ced-theta / --moe-ced-native-k (shared_options.hpp): Multi-Gear Non-Renormalized CED-MoE
+    /// (arXiv:2611.34983).  native_k > 0 normalizes over top-native_k before truncating without renormalization;
+    /// theta in (0, 0.99) enables prefix-relative deferral on decode/verify steps.
+    float moe_ced_theta = 0.0f;
+    int moe_ced_native_k = 0;
+    /// --llkv-path / --llkv-min-tokens (shared_options.hpp): Coda-preserving 24/48L or 36/48L LLKV+QSA projector
+    /// (`LLK1` binary) for Inkling2Loop intermediate prefill chunks of at least llkv_min_tokens tokens.
+    std::string llkv_path;
+    int llkv_min_tokens = 256;
     /// Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it), loop pass count (0: auto,
     /// 3 when loop_ckpt is set else 1), and optional calibrated BF16 1-layer MTP safetensors (--mtp-safetensors)
     std::string loop_ckpt;
@@ -919,8 +929,24 @@ private:
     /// The routed experts a token takes in the windows (decode, verify, the MTP layer's, and a prompt read through
     /// them: the windows' buffers, graphs and expert pool are built for this one count) and in the prompt's chunks.
     /// The buffers sized by the model's count hold either.
-    int64_t moe_k() const { return opt_.moe_top_k > 0 ? (int64_t) opt_.moe_top_k : spec_.n_expert_used; }
-    int64_t moe_kp() const { return opt_.moe_top_k_prefill > 0 ? (int64_t) opt_.moe_top_k_prefill : moe_k(); }
+    int64_t moe_ced_native_k_eff() const {
+        if (opt_.moe_ced_native_k > 0) return (int64_t) opt_.moe_ced_native_k;
+        return opt_.moe_ced_theta > 0.0f ? spec_.n_expert_used : 0;
+    }
+    int64_t moe_k() const {
+        int64_t k = opt_.moe_top_k > 0 ? (int64_t) opt_.moe_top_k : spec_.n_expert_used;
+        if (opt_.moe_ced_theta > 0.0f && opt_.moe_ced_theta < 0.99f && k > 0) {
+            const int64_t k_sel = std::max(moe_ced_native_k_eff(), k);
+            const int64_t cap = std::clamp<int64_t>((int64_t) std::ceil(1.0 / (double) opt_.moe_ced_theta - 1e-9) - 1,
+                                                    1, std::max<int64_t>(1, k_sel));
+            k = std::min(k, cap);
+        }
+        return k;
+    }
+    int64_t moe_kp() const {
+        if (opt_.moe_top_k_prefill > 0) return (int64_t) opt_.moe_top_k_prefill;
+        return opt_.moe_top_k > 0 ? (int64_t) opt_.moe_top_k : spec_.n_expert_used;
+    }
     void finish_experts();
     void pinned_split();
     /// One stage's part of a window: its blocks over the T rows (from `hand_in`, the previous stage's rows, after the

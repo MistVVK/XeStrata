@@ -4564,7 +4564,8 @@ void strata_moe_down(const StrataExpertDev* ex_layer, const float* topk_w, const
         });
 }
 
-void strata_moe_reduce(const float* y_pairs, float* moe_out, int M, int hidden, int top_k, void* stream) {
+void strata_moe_reduce(const float* y_pairs, float* moe_out, int M, int hidden, int top_k, void* stream,
+                       const int32_t* topk_idx) {
     if (M <= 0 || hidden <= 0 || top_k <= 0) return;
     const size_t gx = (size_t) ((hidden + 255) / 256);
     Q(stream).parallel_for(sycl::nd_range<2>({(size_t) M, gx * 256u}, {1, 256u}), [=](sycl::nd_item<2> it) {
@@ -4572,7 +4573,11 @@ void strata_moe_reduce(const float* y_pairs, float* moe_out, int M, int hidden, 
         const int d = (int) it.get_group(1) * 256 + (int) it.get_local_id(1);
         if (d >= hidden) return;
         float s = 0.0f;
-        for (int k = 0; k < top_k; ++k) s += y_pairs[((size_t) m * (size_t) top_k + (size_t) k) * (size_t) hidden + (size_t) d];
+        const size_t pbase = (size_t) m * (size_t) top_k;
+        for (int k = 0; k < top_k; ++k) {
+            if (topk_idx != nullptr && topk_idx[pbase + (size_t) k] < 0) continue;
+            s += y_pairs[(pbase + (size_t) k) * (size_t) hidden + (size_t) d];
+        }
         moe_out[(size_t) m * (size_t) hidden + (size_t) d] = s;
     });
 }

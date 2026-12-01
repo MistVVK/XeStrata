@@ -1386,10 +1386,15 @@ bool PlainModel::moe_top_k_check(std::string& err) {
                      o.moe_top_k_core);
         o.moe_top_k_core = 0;
     }
-    if (o.moe_top_k <= 0 && o.moe_top_k_prefill <= 0) return true;
+    if (!o.llkv_path.empty()) {
+        std::fprintf(stderr, "xestrata plain: --llkv-path: this model has no looped core (ignored)\n");
+        o.llkv_path.clear();
+    }
+    if (o.moe_top_k <= 0 && o.moe_top_k_prefill <= 0 && o.moe_ced_native_k <= 0 && o.moe_ced_theta <= 0.0f) return true;
     if (spec_.n_expert <= 0 || spec_.n_expert_used <= 0) {
-        std::fprintf(stderr, "xestrata plain: --moe-top-k: this model routes no experts (ignored)\n");
-        o.moe_top_k = o.moe_top_k_prefill = 0;
+        std::fprintf(stderr, "xestrata plain: --moe-top-k/--moe-ced-*: this model routes no experts (ignored)\n");
+        o.moe_top_k = o.moe_top_k_prefill = o.moe_ced_native_k = 0;
+        o.moe_ced_theta = 0.0f;
         return true;
     }
     for (const auto& [name, v] : {std::pair<const char*, int>{"--moe-top-k", o.moe_top_k},
@@ -1399,8 +1404,15 @@ bool PlainModel::moe_top_k_check(std::string& err) {
                   std::to_string(spec_.n_expert_used) + " routed experts a token";
             return false;
         }
+    if (o.moe_ced_native_k > spec_.n_expert) {
+        err = "plain model: --moe-ced-native-k " + std::to_string(o.moe_ced_native_k) +
+              " exceeds expert count " + std::to_string(spec_.n_expert);
+        return false;
+    }
     std::fprintf(stderr, "xestrata plain: routed experts a token: %lld in the windows, %lld in the prompt's chunks (the "
-                         "model's %lld)\n", (long long) moe_k(), (long long) moe_kp(), (long long) spec_.n_expert_used);
+                         "model's %lld; CED native_k=%lld, theta=%.3f)\n",
+                 (long long) moe_k(), (long long) moe_kp(), (long long) spec_.n_expert_used,
+                 (long long) moe_ced_native_k_eff(), (double) o.moe_ced_theta);
     return true;
 }
 
@@ -5972,7 +5984,8 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         } else {
             k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
             k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) moe_k(), s.expert_weights_norm,
-                                   (float) s.expert_weights_scale, ids_, w_, cs);
+                                   (float) s.expert_weights_scale, ids_, w_, cs, (int) moe_ced_native_k_eff(),
+                                   opt_.moe_ced_theta);
             moe_ring(ml, T, ring, nullptr, cs);
             if (has_shared_) {
                 if (q8_in(b.sh_up) && q8_in(b.sh_down)) {
@@ -6509,14 +6522,17 @@ void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, 
     const int64_t E = spec_.n_expert, K = moe_k();
     const bool rnorm = softmax_router_norm();
     const float rscale = (float) spec_.routed_scaling_factor;
+    const int ced_nk = (int) moe_ced_native_k_eff();
+    const float ced_th = opt_.moe_ced_theta;
+    const bool ced_on = (ced_nk > (int) K) || (ced_th > 0.0f && ced_th < 0.99f);
     ++ring;
     if (res_rec_) {
-        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale);
+        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale, ced_nk, ced_th);
         win_.resident_plan(res_d_ + ml * E, 0, T, ids_, ring, cs);
         if (!tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty())
             k::copy_i32_from_mapped(m_rroute_ + (size_t) (ring - 1) * (size_t) (opt_.max_t * K), ids_, (int64_t) T * K, cs);
-    } else if (rlog == nullptr || !rnorm || rscale != 1.0f || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
-        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale);
+    } else if (rlog == nullptr || !rnorm || rscale != 1.0f || ced_on || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
+        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale, ced_nk, ced_th);
         win_.doorbell(0, T, hn_, ids_, w_, cs);
     }
     win_.expert_input(0, T, hn_, cs, false, true);

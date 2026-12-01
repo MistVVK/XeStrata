@@ -19,7 +19,9 @@ namespace strata::kernels {
 // `weights` is (n_tokens, k) f32, both device pointers.  k must be <= 32
 // and below n_expert, n_expert <= 1,024.
 // `norm`: renormalize top-k softmax weights to sum to 1 (default true); `scale`: multiply final weights by this.
+// Optional CED-MoE (`ced_native_k > k`, `ced_theta` in (0, 0.99)): normalize over top-`ced_native_k` without
+// renormalizing retained weights; defer suffix slots where prefix-relative score < `ced_theta` (id = -1, weight = 0).
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream, bool norm = true, float scale = 1.0f);
+                  void* stream, bool norm = true, float scale = 1.0f, int ced_native_k = 0, float ced_theta = 0.0f);
 
 }  // namespace strata::kernels

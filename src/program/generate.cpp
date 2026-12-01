@@ -621,6 +621,10 @@ struct Options {
     int moe_top_k = 0;                     ///< --moe-top-k K (0: model's own)
     int moe_top_k_prefill = 0;             ///< --moe-top-k-prefill K (0: follow moe_top_k)
     int moe_top_k_core = 0;                ///< --moe-top-k-core K (ignored: no looped core)
+    float moe_ced_theta = 0.0f;            ///< --moe-ced-theta T (CED-MoE deferral threshold)
+    int moe_ced_native_k = 0;              ///< --moe-ced-native-k N (CED-MoE native normalization top-N)
+    std::string llkv_path;                 ///< --llkv-path PATH (ignored: no looped core)
+    int llkv_min_tokens = 256;             ///< --llkv-min-tokens N (ignored: no looped core)
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -800,6 +804,10 @@ void usage() {
                  "  --moe-top-k-prefill K  in prefill chunks (default --moe-top-k's; a prompt read through decode windows\n"
                  "                       takes theirs; also XESTRATA_MOE_TOPK_PREFILL)\n"
                  "  --moe-top-k-core K   a looped model's core layers in the prompt (ignored here; also XESTRATA_MOE_TOPK_CORE)\n"
+                 "  --moe-ced-theta T    CED-MoE prefix-relative threshold in [0, 0.99) (also XESTRATA_MOE_CED_THETA)\n"
+                 "  --moe-ced-native-k N  CED-MoE native top-N normalization count (also XESTRATA_MOE_CED_NATIVE_K)\n"
+                 "  --llkv-path PATH     looped model LLKV+QSA projector (ignored here; also XESTRATA_LLKV_PATH)\n"
+                 "  --llkv-min-tokens N  minimum chunk tokens for LLKV (ignored here; also XESTRATA_LLKV_MIN_TOKENS)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2946,6 +2954,10 @@ int main(int argc, char** argv) {
     shared.moe_top_k = &o.moe_top_k;
     shared.moe_top_k_prefill = &o.moe_top_k_prefill;
     shared.moe_top_k_core = &o.moe_top_k_core;
+    shared.moe_ced_theta = &o.moe_ced_theta;
+    shared.moe_ced_native_k = &o.moe_ced_native_k;
+    shared.llkv_path = &o.llkv_path;
+    shared.llkv_min_tokens = &o.llkv_min_tokens;
     shared.prompt_cache = &o.prompt_cache;
     shared.suffix_draft = &o.suffix_draft;
     shared.lookup_chain = &o.lookup_chain;
@@ -4795,6 +4807,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: --moe-top-k-core %d: this model has no looped core (ignored)\n",
                      o.moe_top_k_core);
         o.moe_top_k_core = 0;
+    }
+    if (!o.llkv_path.empty()) {
+        std::fprintf(stderr, "xestrata generate: --llkv-path: this model has no looped core (ignored)\n");
+        o.llkv_path.clear();
+    }
+    if (o.moe_ced_theta > 0.0f || o.moe_ced_native_k > 0) {
+        std::fprintf(stderr, "xestrata generate: --moe-ced-* is handled by the plain MoE engine (ignored here)\n");
     }
     for (const auto& [name, v] : {std::pair<const char*, int>{"--moe-top-k", o.moe_top_k},
                                   std::pair<const char*, int>{"--moe-top-k-prefill", o.moe_top_k_prefill}}) {

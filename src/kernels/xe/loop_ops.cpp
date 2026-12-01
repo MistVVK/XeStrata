@@ -1158,7 +1158,7 @@ void sconv4_m1_res_or_block(const float* x_in, const float* static_w, float* his
 }
 
 void moe_reduce_sconv4_add_m1(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
-                              float* cur_buf, int D, int top_k, void* stream) {
+                              float* cur_buf, int D, int top_k, void* stream, const int32_t* topk_idx) {
     if (D <= 0 || top_k <= 0) return;
     constexpr int kWg = 256;
     constexpr float kScale = 0.4472135954999579f;
@@ -1169,7 +1169,10 @@ void moe_reduce_sconv4_add_m1(const float* y_pairs, const float* static_w, float
             const int d = (int) it.get_global_id(0);
             if (d >= D) return;
             float cur = 0.0f;
-            for (int k = 0; k < top_k; ++k) cur += y_pairs[(size_t) k * (size_t) D + (size_t) d];
+            for (int k = 0; k < top_k; ++k) {
+                if (topk_idx != nullptr && topk_idx[k] < 0) continue;
+                cur += y_pairs[(size_t) k * (size_t) D + (size_t) d];
+            }
             const int slot = slot_ids[0];
             float* h = hist_pool + (size_t) slot * 3u * (size_t) D;
             const float h0 = h[d], h1 = h[(size_t) D + d], h2 = h[2u * (size_t) D + d];
@@ -1399,7 +1402,7 @@ void sconv4_res_or_block_multi(const float* x_in, const float* static_w, float* 
 }
 
 void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
-                                 float* cur_buf, int M, int D, int top_k, void* stream) {
+                                 float* cur_buf, int M, int D, int top_k, void* stream, const int32_t* topk_idx) {
     if (M <= 0 || D <= 0 || top_k <= 0) return;
     constexpr int kWg = 256;
     constexpr float kScale = 0.4472135954999579f;
@@ -1417,7 +1420,10 @@ void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, fl
             for (int m = 0; m < M; ++m) {
                 float cur = 0.0f;
                 const size_t pbase = (size_t) m * (size_t) top_k;
-                for (int k = 0; k < top_k; ++k) cur += y_pairs[(pbase + (size_t) k) * (size_t) D + (size_t) d];
+                for (int k = 0; k < top_k; ++k) {
+                    if (topk_idx != nullptr && topk_idx[pbase + (size_t) k] < 0) continue;
+                    cur += y_pairs[(pbase + (size_t) k) * (size_t) D + (size_t) d];
+                }
                 const float acc = sycl::fma(h0, sw0, sycl::fma(h1, sw1, sycl::fma(h2, sw2, cur * sw3)));
                 const float y = (cur + acc) * kScale;
                 h0 = h1; h1 = h2; h2 = cur;
@@ -1720,10 +1726,12 @@ void logit_softcap(float* logits, int64_t total, float cap, void* stream) {
 }
 
 void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_t* topk_idx, float* topk_w, int M,
-                              int n_experts, int k_used, float route_scale, void* stream) {
+                              int n_experts, int k_used, float route_scale, void* stream, int ced_native_k,
+                              float ced_theta, uint32_t* ced_active_acc) {
     if (M <= 0) return;
-    if (n_experts <= 0 || n_experts > kMaxRouterExperts || k_used <= 0 || k_used > kMaxRouterTopK ||
-        k_used > n_experts)
+    const int k_sel = (ced_native_k > k_used) ? ced_native_k : k_used;
+    const bool ced_dyn = (ced_theta > 0.0f && ced_theta < 0.99f);
+    if (n_experts <= 0 || n_experts > kMaxRouterExperts || k_used <= 0 || k_sel > kMaxRouterTopK || k_sel > n_experts)
         throw core::DeviceError("router_sigmoid_bias_topk: unsupported n_experts or k_used");
     constexpr int kWg = 128;
     auto& q = queue_for(stream);
@@ -1743,10 +1751,10 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                                const float my_p = live ? (1.0f / (1.0f + sycl::exp(-row[tid]))) : 0.0f;
                                float my_s = live ? (r_bias != nullptr ? (my_p + r_bias[tid]) : my_p) : -1e30f;
 
-                               int32_t sel[kMaxRouterTopK];
-                               float pw[kMaxRouterTopK];
+                               int32_t sel[kMaxRouterTopK] = {};
+                               float pw[kMaxRouterTopK] = {};
                                float sum = 0.0f;
-                               for (int k = 0; k < k_used; ++k) {
+                               for (int k = 0; k < k_sel; ++k) {
                                    float bv = my_s;
                                    int32_t bi = tid;
                                    float bp = my_p;
@@ -1791,9 +1799,35 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                                }
                                if (tid == 0) {
                                    const float inv = route_scale / (sum + 1e-20f);
-                                   for (int k = 0; k < k_used; ++k) {
-                                       topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
-                                       topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                                   if (ced_dyn) {
+                                       float p_cum = 0.0f;
+                                       bool keep = true;
+                                       uint32_t n_kept = 0;
+                                       for (int k = 0; k < k_used; ++k) {
+                                           p_cum += pw[k];
+                                           const float s = pw[k] / (p_cum + 1e-9f);
+                                           if (k > 0 && s < ced_theta) keep = false;
+                                           topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = keep ? sel[k] : -1;
+                                           topk_w[(size_t) m * (size_t) k_used + (size_t) k] = keep ? (pw[k] * inv) : 0.0f;
+                                           if (keep) ++n_kept;
+                                       }
+                                       if (ced_active_acc != nullptr) {
+                                           sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                            sycl::memory_scope::device,
+                                                            sycl::access::address_space::global_space>(*ced_active_acc)
+                                               .fetch_add(n_kept);
+                                       }
+                                   } else {
+                                       for (int k = 0; k < k_used; ++k) {
+                                           topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
+                                           topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                                       }
+                                       if (ced_active_acc != nullptr) {
+                                           sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                            sycl::memory_scope::device,
+                                                            sycl::access::address_space::global_space>(*ced_active_acc)
+                                               .fetch_add((uint32_t) k_used);
+                                       }
                                    }
                                }
                            });
@@ -1815,10 +1849,10 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                            }
                            sycl::group_barrier(it.get_group());
                            if (tid == 0) {
-                               int32_t sel[kMaxRouterTopK];
-                               float pw[kMaxRouterTopK];
+                               int32_t sel[kMaxRouterTopK] = {};
+                               float pw[kMaxRouterTopK] = {};
                                float sum = 0.0f;
-                               for (int k = 0; k < k_used; ++k) {
+                               for (int k = 0; k < k_sel; ++k) {
                                    int bi = 0;
                                    float bs = sh_s[0];
                                    for (int e = 1; e < n_experts; ++e) {
@@ -1833,9 +1867,35 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                                    sh_s[bi] = -1e30f;
                                }
                                const float inv = route_scale / (sum + 1e-20f);
-                               for (int k = 0; k < k_used; ++k) {
-                                   topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
-                                   topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                               if (ced_dyn) {
+                                   float p_cum = 0.0f;
+                                   bool keep = true;
+                                   uint32_t n_kept = 0;
+                                   for (int k = 0; k < k_used; ++k) {
+                                       p_cum += pw[k];
+                                       const float s = pw[k] / (p_cum + 1e-9f);
+                                       if (k > 0 && s < ced_theta) keep = false;
+                                       topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = keep ? sel[k] : -1;
+                                       topk_w[(size_t) m * (size_t) k_used + (size_t) k] = keep ? (pw[k] * inv) : 0.0f;
+                                       if (keep) ++n_kept;
+                                   }
+                                   if (ced_active_acc != nullptr) {
+                                       sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                        sycl::memory_scope::device,
+                                                        sycl::access::address_space::global_space>(*ced_active_acc)
+                                           .fetch_add(n_kept);
+                                   }
+                               } else {
+                                   for (int k = 0; k < k_used; ++k) {
+                                       topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
+                                       topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                                   }
+                                   if (ced_active_acc != nullptr) {
+                                       sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                        sycl::memory_scope::device,
+                                                        sycl::access::address_space::global_space>(*ced_active_acc)
+                                           .fetch_add((uint32_t) k_used);
+                                   }
                                }
                            }
                        });
@@ -2100,6 +2160,133 @@ void loop_f16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream) {
         dst[idx[0]] = static_cast<float>(hs[idx[0]]);
     });
     finish(stream, ev, "loop_f16_to_f32");
+}
+
+void llkv_rms_norm_f16(const float* cur, uint16_t* out_f16, int M, int D, float eps, void* stream) {
+    if (M <= 0 || D <= 0) return;
+    if (!cur || !out_f16) throw core::DeviceError("llkv_rms_norm_f16: null pointer");
+    constexpr int kWg = 256;
+    auto* dst = reinterpret_cast<sycl::half*>(out_f16);
+    auto& q = queue_for(stream);
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(16, h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+                       [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0);
+                           const int tid = (int) it.get_local_id(0);
+                           const float* x = cur + (size_t) m * (size_t) D;
+                           sycl::half* y = dst + (size_t) m * (size_t) D;
+                           float ss = 0.0f;
+                           for (int d = tid; d < D; d += kWg) ss = sycl::fma(x[d], x[d], ss);
+                           const float tot = wg_sum16<kWg>(it, ss, sh);
+                           const float inv = sycl::rsqrt(tot / (float) D + eps);
+                           for (int d = tid; d < D; d += kWg) y[d] = (sycl::half) (x[d] * inv);
+                       });
+    });
+    finish(stream, ev, "llkv_rms_norm_f16");
+}
+
+void llkv_bias_silu_f16(const float* in, const float* bias, uint16_t* out_f16, int M, int H, void* stream) {
+    if (M <= 0 || H <= 0) return;
+    if (!in || !bias || !out_f16) throw core::DeviceError("llkv_bias_silu_f16: null pointer");
+    auto* dst = reinterpret_cast<sycl::half*>(out_f16);
+    auto& q = queue_for(stream);
+    const size_t total = (size_t) M * (size_t) H;
+    const auto ev = q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const float v = in[i] + bias[i % (size_t) H];
+        dst[i] = (sycl::half) (v / (1.0f + sycl::exp(-v)));
+    });
+    finish(stream, ev, "llkv_bias_silu_f16");
+}
+
+void llkv_residual_kv_clip_rms_store_f16(const uint16_t* src_k_cache, const uint16_t* src_v_cache, const float* dk,
+                                         const float* bk, const float* dv, const float* bv, uint16_t* dst_k_cache,
+                                         uint16_t* dst_v_cache, const int32_t* slot_ids, const int32_t* pos_buf, int M,
+                                         int n_head_kv, int head_dim, float qk_clip, float eps, int kv_stride,
+                                         void* stream) {
+    if (M <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
+    constexpr int kWg = 128;
+    const auto* skc = reinterpret_cast<const sycl::half*>(src_k_cache);
+    const auto* svc = reinterpret_cast<const sycl::half*>(src_v_cache);
+    auto* dkc = reinterpret_cast<sycl::half*>(dst_k_cache);
+    auto* dvc = reinterpret_cast<sycl::half*>(dst_v_cache);
+    auto& q = queue_for(stream);
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(8, h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) M, (size_t) n_head_kv * kWg), sycl::range<2>(1, kWg)),
+                       [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
+                           const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+                           const int slot = slot_ids[m], pos = pos_buf[m];
+                           const size_t in_base = ((size_t) m * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
+                           const size_t b_base = (size_t) kh * (size_t) head_dim;
+                           const size_t kv_base =
+                               (((size_t) slot * (size_t) kv_stride + (size_t) pos) * (size_t) n_head_kv +
+                                (size_t) kh) *
+                               (size_t) head_dim;
+
+                           float kss = 0.0f, vss = 0.0f;
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               const float khv = (float) skc[kv_base + d] + dk[in_base + d] + bk[b_base + d];
+                               const float vhv = (float) svc[kv_base + d] + dv[in_base + d] + bv[b_base + d];
+                               kss = sycl::fma(khv, khv, kss);
+                               vss = sycl::fma(vhv, vhv, vss);
+                           }
+                           const float ktot = wg_sum16<kWg>(it, kss, sh);
+                           const float vtot = wg_sum16<kWg>(it, vss, sh);
+                           const float kfac = sycl::fmin(1.0f, qk_clip / (sycl::sqrt(ktot) + 1e-6f));
+                           const float vfac = sycl::rsqrt(vtot / (float) head_dim + eps);
+                           for (int d = tid; d < head_dim; d += kWg) {
+                               const float khv = (float) skc[kv_base + d] + dk[in_base + d] + bk[b_base + d];
+                               const float vhv = (float) svc[kv_base + d] + dv[in_base + d] + bv[b_base + d];
+                               dkc[kv_base + d] = (sycl::half) (khv * kfac);
+                               dvc[kv_base + d] = (sycl::half) (vhv * vfac);
+                           }
+                       });
+    });
+    finish(stream, ev, "llkv_residual_kv_clip_rms_store_f16");
+}
+
+void llkv_copy_swa_kv_f16(const uint16_t* src_k, const uint16_t* src_v, uint16_t* dst_k, uint16_t* dst_v,
+                          const int32_t* slot_ids, const int32_t* pos_buf, int M, int kv_dim, int kv_stride,
+                          void* stream) {
+    if (M <= 0 || kv_dim <= 0 || kv_stride <= 0) return;
+    const bool pow2 = (kv_stride & (kv_stride - 1)) == 0;
+    const int ring_mask = kv_stride - 1;
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(sycl::range<2>((size_t) M, (size_t) kv_dim), [=](sycl::id<2> id) {
+        const int m = (int) id[0], c = (int) id[1];
+        const int slot = slot_ids[m], pos = pos_buf[m];
+        const int kpos = pow2 ? (pos & ring_mask) : (pos % kv_stride);
+        const size_t off = ((size_t) slot * (size_t) kv_stride + (size_t) kpos) * (size_t) kv_dim + (size_t) c;
+        dst_k[off] = src_k[off];
+        dst_v[off] = src_v[off];
+    });
+    finish(stream, ev, "llkv_copy_swa_kv_f16");
+}
+
+void llkv_pool4_f16(const uint16_t* h_p_f16, uint16_t* h_mean_f16, int n_blocks, int H, void* stream) {
+    if (n_blocks <= 0 || H <= 0) return;
+    const auto* src = reinterpret_cast<const sycl::half*>(h_p_f16);
+    auto* dst = reinterpret_cast<sycl::half*>(h_mean_f16);
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(sycl::range<2>((size_t) n_blocks, (size_t) H), [=](sycl::id<2> id) {
+        const size_t b = id[0], h = id[1];
+        const size_t r0 = (b * 4u) * (size_t) H + h;
+        const float sum = (float) src[r0] + (float) src[r0 + (size_t) H] + (float) src[r0 + 2u * (size_t) H] +
+                          (float) src[r0 + 3u * (size_t) H];
+        dst[b * (size_t) H + h] = (sycl::half) (sum * 0.25f);
+    });
+    finish(stream, ev, "llkv_pool4_f16");
+}
+
+void llkv_add_bias_inplace(float* y, const float* bias, int rows, int cols, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    auto& q = queue_for(stream);
+    const auto ev = q.parallel_for(sycl::range<2>((size_t) rows, (size_t) cols), [=](sycl::id<2> id) {
+        y[id[0] * (size_t) cols + id[1]] += bias[id[1]];
+    });
+    finish(stream, ev, "llkv_add_bias_inplace");
 }
 
 }  // namespace strata::kernels

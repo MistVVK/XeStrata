@@ -817,6 +817,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     std::vector<int32_t> count((size_t) E, 0);
     for (int64_t i = 0; i < T * K; ++i) {
         const int32_t e = P.h_ids[i];
+        if (e == -1) continue;   // CED-MoE deferred sentinel
         if (e < 0 || e >= E) { err = "plain prompt: a routed expert is out of range"; return false; }
         ++count[(size_t) e];
         heat_[(size_t) (ml * E + e)] += 1.0;
@@ -904,7 +905,12 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     {
         std::vector<int32_t> fill(start);
         for (int64_t i = 0; i < T * K; ++i) {
-            const int32_t e = P.h_ids[i], row = fill[(size_t) e]++;
+            const int32_t e = P.h_ids[i];
+            if (e == -1) {
+                P.h_slot[i] = 0;
+                continue;
+            }
+            const int32_t row = fill[(size_t) e]++;
             P.h_src[row] = (int32_t) (i / K);   // the token whose row it reads
             P.h_slot[i] = row;                  // where routing entry i finds its expert's output
             P.h_entry[row] = (int32_t) i;       // the int8 down product's: the row it writes
@@ -1900,7 +1906,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     } else {
                         k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
                         k::glm5_router_sigmoid(P.rlog, b.router_b, (int) T, (int) E, (int) K, s.expert_weights_norm,
-                                               (float) s.expert_weights_scale, P.ids, P.w, cs);
+                                               (float) s.expert_weights_scale, P.ids, P.w, cs,
+                                               (int) moe_ced_native_k_eff(), 0.0f);
                         if (has_shared_) proj_hn(b.sh_up, P.sh_up);
                         const int64_t ml = s.moe_index(l);
                         PromptRouted rst;
@@ -2282,7 +2289,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 k::native_qsa_rms_norm_weighted(P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
                 k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
                 k::router_top10(P.rlog, (int) T, (int) E, (int) K, P.ids, P.w, cs, softmax_router_norm(),
-                                (float) s.routed_scaling_factor);
+                                (float) s.routed_scaling_factor, (int) moe_ced_native_k_eff(), 0.0f);
                 f16(P.hn, T, N);
                 const bool gated_sh = has_shared_ && s.shared_expert_gated;
                 if (has_shared_) {
@@ -3105,7 +3112,8 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                     if (keep_hn16) kernels::f32_to_f16_bulk(P.hn, lm_hn16 + t0 * N, T * N, cs);
                     k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
                     k::router_top10(P.rlog, (int) T, (int) E, (int) K, lm_ids + t0 * K, lm_w + t0 * K, cs,
-                                    softmax_router_norm(), (float) s.routed_scaling_factor);
+                                    softmax_router_norm(), (float) s.routed_scaling_factor,
+                                    (int) moe_ced_native_k_eff(), 0.0f);
                     if (has_shared_) {
                         f16(P.hn, T, N);
                         proj_hn(b.sh_gate, P.sh_gate);

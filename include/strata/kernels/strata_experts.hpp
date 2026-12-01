@@ -195,7 +195,9 @@ void gguf_moe_down_f32(int32_t d_type, uint64_t down_off, uint64_t tail_off, con
                        int hidden, int inter, const float* h_act, float* exp_parts, bool single_tok, void* stream);
 
 /// Weighted-pair reduction across `top_k` routed experts: `moe_out[m][d] = sum_k y_pairs[(m * top_k + k) * hidden + d]`.
-void strata_moe_reduce(const float* y_pairs, float* moe_out, int M, int hidden, int top_k, void* stream);
+/// When `topk_idx != nullptr`, pairs with `topk_idx[m * top_k + k] < 0` (CED-deferred slots) are skipped.
+void strata_moe_reduce(const float* y_pairs, float* moe_out, int M, int hidden, int top_k, void* stream,
+                       const int32_t* topk_idx = nullptr);
 
 /// Single-expert FP16 dequantization of gate/up `[2 * inter, hidden]` and down `[hidden, inter]` for prefill
 /// `prefill::Gemm::f16`.
