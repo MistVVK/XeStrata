@@ -286,16 +286,31 @@ struct ErnieStageProfile {
     double idx_total_ms = 0.0;
     double idx_scan_ms = 0.0;
     double attn_ms = 0.0;
+    double hca_proj_ms = 0.0;
+    double hca_core_ms = 0.0;
+    double dsa_proj_ms = 0.0;
+    double dsa_core_ms = 0.0;
     double moe_ms = 0.0;
     double moe_io_ms = 0.0;
+    double moe_router_ms = 0.0;
+    double moe_shared_ms = 0.0;
+    double moe_hits_ms = 0.0;
+    double moe_miss_comp_ms = 0.0;
+    double moe_tail_ms = 0.0;
     double dense_ms = 0.0;
+    double dense_hc_ms = 0.0;
+    double dense_l0_ms = 0.0;
+    double dense_head_ms = 0.0;
     int64_t vram_hits = 0;
     int64_t dram_hits = 0;
     int64_t ssd_misses = 0;
+    int64_t zero_sync_experts = 0;
     int64_t cpu_experts = 0;
     int64_t helper_experts = 0;
     int64_t copybacks = 0;
     int64_t lookahead_hits = 0;
+    int64_t small_m_experts = 0;
+    int64_t large_m_experts = 0;
 };
 
 struct PlainModel::ErnieState {
@@ -309,8 +324,9 @@ struct PlainModel::ErnieState {
     static constexpr int IDX_SLICE = 16;
     static constexpr int GLU_MICRO = 512;
     static constexpr int EXP_MICRO = 1024;
-    static constexpr int RING = 10;
+    static constexpr int RING = 16;
     static constexpr int D_RING = 4;
+    static constexpr int D_RING_MAX = 16;
     static constexpr int GRP_STAGE_SLOTS = 64;
 
     /// Pinned host staging slot for async grouped-expert / MMQ metadata copies (avoids stack-lifetime DMA faults).
@@ -332,6 +348,7 @@ struct PlainModel::ErnieState {
     bool profile = false;
     bool use_mmq = false;
     bool use_cpu_pool = false;
+    bool kernels_read_host = false;
     double pcie_frac = -1.0;
     float eps = 1e-6f;
     float situ_beta = 4.0f;
@@ -401,13 +418,17 @@ struct PlainModel::ErnieState {
     uint8_t* h_ring[RING] = {};
     uint8_t* h_dram_stage_raw = nullptr;
     uint8_t* h_dram_stage[RING] = {};
-    uint8_t* d_ring[D_RING] = {};
+    uint8_t* d_ring[D_RING_MAX] = {};
+    int d_ring_n = D_RING;
     gpu::Event* ev_copy[RING] = {};
-    gpu::Event* ev_comp[D_RING] = {};
+    gpu::Event* ev_comp[D_RING_MAX] = {};
+    gpu::Event* ev_miss_copy[2] = {};
+    gpu::Event* ev_miss_comp[2] = {};
     gpu::Event* ev_copyback = nullptr;
     gpu::Event* ev_decode_miss = nullptr;
     gpu::Event* ev_prefill_evict = nullptr;
     gpu::Event* ev_route = nullptr;
+    gpu::Event* ev_lat_cpu = nullptr;
     gpu::Event* ev_la = nullptr;
     float* h_la_y = nullptr;
     float* h_la_shared = nullptr;
@@ -435,13 +456,34 @@ struct PlainModel::ErnieState {
     size_t d_mmq_xq_bytes = 0;
     void* d_mmq_hq = nullptr;
     size_t d_mmq_hq_bytes = 0;
+    int64_t mmq_hq_cap_rows = 0;
     int32_t* d_mmq_bounds = nullptr;
+    int32_t* d_mmq_bounds_all = nullptr;
+    int32_t* d_mmq_rbounds = nullptr;
     int32_t* d_mmq_iota = nullptr;
+    int32_t* d_mmq_r_ids = nullptr;
+    int32_t* d_entry = nullptr;
+    int32_t* d_tok_slot = nullptr;
+    const uint8_t** d_mmq_wtab = nullptr;
+    float* d_parts = nullptr;
+    int32_t* h_mmq_bounds = nullptr;
+    int32_t* h_mmq_rbounds = nullptr;
+    int32_t* h_mmq_r_ids = nullptr;
+    int32_t* h_entry = nullptr;
+    int32_t* h_tok_slot = nullptr;
+    const uint8_t** h_mmq_wtab = nullptr;
+    float* d_hc_parts = nullptr;
     unsigned long long* d_grp_ptr = nullptr;
     int32_t *d_grp_start = nullptr, *d_grp_dst = nullptr, *d_grp_tok = nullptr, *d_grp_cnt = nullptr;
+    int32_t *d_grp_start_t1 = nullptr, *d_grp_dst_t1 = nullptr, *d_grp_tok_t1 = nullptr, *d_grp_cnt_k = nullptr;
+    uint64_t* d_exp_ptrs = nullptr;
+    std::vector<uint64_t> h_exp_ptrs;
+    std::vector<int32_t> layer_gpu_readable;
+    std::vector<uint8_t> exp_ptr_dirty;
     float* d_grp_out = nullptr;
     float* h_lat_cpu = nullptr;
     float* h_cpu_out = nullptr;
+    float* h_cpu_accum_pin = nullptr;
 
     // Shared window & micro-batch scratch
     uint8_t* stage = nullptr;
@@ -487,6 +529,12 @@ struct PlainModel::ErnieState {
         std::vector<float> tail_score;
     };
     std::vector<HcaRollback> rollback_hca;
+    uint8_t* d_hca_rb_ring = nullptr;
+    int hca_rb_cap = 0;
+    int64_t hca_rb_pos0 = 0;
+    int hca_rb_T = 0;
+    bool hca_rb_crossed_ratio = false;
+    std::vector<int> hca_rb_tail_len;
 
     // Accounting & profiling
     size_t resident_bytes = 0, kv_bytes = 0, scratch_bytes = 0;
@@ -506,7 +554,7 @@ struct PlainModel::ErnieState {
         T* p = nullptr;
         if (!gpu::alloc_device(&p, bytes))
             throw std::runtime_error("no VRAM for " + std::to_string(bytes) + " bytes (" + gpu::last_error() + ")");
-        allocs.push_back(p);
+        allocs.push_back(static_cast<void*>(p));
         if (acct) *acct += bytes;
         return p;
     }
@@ -522,7 +570,7 @@ struct PlainModel::ErnieState {
         T* p = nullptr;
         if (!gpu::alloc_host(&p, std::max<size_t>(count * sizeof(T), 256)))
             throw std::runtime_error("no pinned memory for " + std::to_string(count * sizeof(T)) + " bytes");
-        allocs.push_back(p);
+        allocs.push_back(static_cast<void*>(p));
         return p;
     }
 
@@ -540,6 +588,8 @@ struct PlainModel::ErnieState {
     void schedule_copyback(int64_t ml, int32_t old_e, const uint8_t* old_dev_ptr);
     void start_schedulers();
     void stop_schedulers();
+    void refresh_layer_exp_ptrs(int64_t ml);
+    void flush_layer_exp_ptrs(int64_t ml);
     void queue_lookahead(int64_t ml, uint64_t gen, const float* x_post_attn_dev, const float* shared_out_dev);
     void flush_lookahead();
 
@@ -554,6 +604,8 @@ struct PlainModel::ErnieState {
                         float* out_logits, std::string& err);
     void save_hca_rollback();
     void restore_hca_rollback(int64_t pos);
+    void save_hca_rollback_fast(int64_t pos0, int T);
+    bool restore_hca_rollback_fast(int64_t pos0, int T, int accepted);
     void print_profile() const;
 };
 
