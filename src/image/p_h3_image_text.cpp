@@ -203,7 +203,7 @@ void connector_gemm_f32(const float* X, const float* W, const float* out_std, co
                            for (int64_t k0 = 0; k0 < K; k0 += kBK) {
                                // 256 threads load 64x16 = 1024 floats of X and W (4 floats/thread, coalesced along K).
                                for (int i = 0; i < 4; ++i) {
-                                   const int64_t idx = tid + i * 256;
+                                   const int64_t idx = tid + static_cast<int64_t>(i) * 256;
                                    const int64_t r = idx / kBK;
                                    const int64_t c = idx - r * kBK;
                                    const int64_t gm_r = bm + r;

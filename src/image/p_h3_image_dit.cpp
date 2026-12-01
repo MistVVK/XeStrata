@@ -1609,7 +1609,7 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
                 mod_host_pinned_ = nullptr;
                 mod_host_pinned_bytes_ = 0;
             }
-            const size_t cap_bytes = blocks_.size() * static_cast<size_t>(9 * 6 * kHidden) * sizeof(float);
+            const size_t cap_bytes = blocks_.size() * size_t{9} * size_t{6} * static_cast<size_t>(kHidden) * sizeof(float);
             const size_t want_bytes = std::max(total_mod_bytes, cap_bytes);
             if (gpu::alloc_host(reinterpret_cast<void**>(&mod_host_pinned_), want_bytes)) {
                 mod_host_pinned_bytes_ = want_bytes;
