@@ -14284,6 +14284,17 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                          "(0000:03:00.0,0000:09:00.0; also \"split_serve\" in the config: {\"prefill_gpu\": "
                          "\"0000:03:00.0\", \"decode_gpu\": \"0000:09:00.0\"}; \"auto\", the default, runs none "
                          "and the start log says when two cards could; docs/MULTIGPU.md)")
+    ap.add_argument("--diagnose", default=None, metavar="DIR",
+                    help="run the self-measurement diagnose suite against this server once ready, write "
+                         "DIR/diagnose.json and DIR/diagnose.md, and exit (also \"diagnose\" in the config)")
+    ap.add_argument("--diagnose-runs", type=int, default=3, metavar="N",
+                    help="measured runs per point in --diagnose mode after warmup (default: 3)")
+    ap.add_argument("--diagnose-baseline", default=None, metavar="FILE",
+                    help="earlier diagnose.json to compare workload fingerprint and exact token parity against")
+    ap.add_argument("--diagnose-concurrency", default="1,2,4,8", metavar="LIST",
+                    help="comma-separated concurrency sweep levels for --diagnose (default: 1,2,4,8)")
+    ap.add_argument("--diagnose-prefill", default="1k,4k,16k,64k", metavar="LIST",
+                    help="comma-separated prefill sweep token sizes for --diagnose (default: 1k,4k,16k,64k)")
     a = ap.parse_args()
     if a.engine == "strata":                            # the name upstream's scripts and older launchers pass
         a.engine = "xestrata"
@@ -14311,6 +14322,24 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     image_only = a.engine == "xestrata" and bool(
         cfg.get("image_only") or (cfg and cfg.get("exe") is None and cfg.get("images"))
     )
+    diagnose_dir = a.diagnose or (cfg.get("diagnose") if isinstance(cfg.get("diagnose"), str) else None)
+    diagnose_cfg = None
+    if diagnose_dir:
+        from serve import diagnose as diagnose_mod
+        if image_only:
+            ap.error("--diagnose requires an LLM engine (not image-only mode)")
+        if a.diagnose_runs < 1:
+            ap.error("--diagnose-runs must be at least 1")
+        if a.diagnose_baseline and not Path(a.diagnose_baseline).is_file():
+            ap.error(f"--diagnose-baseline file not found: {a.diagnose_baseline}")
+        try:
+            diagnose_cfg = diagnose_mod.DiagnoseConfig(
+                runs=a.diagnose_runs,
+                concurrency_levels=diagnose_mod.parse_int_list(a.diagnose_concurrency),
+                prefill_tokens=diagnose_mod.parse_token_list(a.diagnose_prefill),
+            )
+        except ValueError as e:
+            ap.error(f"--diagnose: {e}")
     plan = None
     if a.engine == "xestrata" and cfg and not image_only:
         plan = autotune.resolve(cfg, autotune.read(cfg))
@@ -14836,7 +14865,20 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     # an IPv6 address goes in brackets in a URL (upstream eba3106c0, #3212)
     here = ("[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "")
             else f"[{a.host}]" if ":" in a.host else a.host)
-    print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
+    bound_port = int(httpd.server_address[1])
+    if diagnose_dir and diagnose_cfg is not None:
+        from serve import diagnose as diagnose_mod
+        diag_key = key_list(svc.api_key)[0] if svc.api_key else ""
+        _report, rc = diagnose_mod.run_diagnose(
+            f"http://{here}:{bound_port}",
+            diagnose_dir,
+            config=diagnose_cfg,
+            api_key=diag_key,
+            model=svc.model,
+            baseline_path=a.diagnose_baseline,
+        )
+        return rc
+    print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
     print(f"       open http://{here}:{a.port}/ in a browser to chat; close this window to stop the model", flush=True)
