@@ -81,7 +81,7 @@ int main() {
     }
     // a width that is not a multiple of 128 (an odd number of blocks): no image, the legacy kernel answers
     {
-        const int n = 192, nblocks = 3;
+        const int n = 192;
         static c::ActQ a;
         std::vector<float> x((size_t) n);
         for (float& v : x) v = nd(rng);
