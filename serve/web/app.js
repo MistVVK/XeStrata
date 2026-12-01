@@ -156,6 +156,7 @@ async function loadHealth() {
       health = await (await fetch("health")).json();
       renderEmptyChat();
       paintCtxRing();                    // the model's context is known now
+      $("tab-btn-chat").hidden = !!(health.image_only || health.llm === false);
       $("tab-btn-images").hidden = !health.image_generation;
       $("img-note").hidden = !health.image_note;
       $("img-note").textContent = health.image_note || "";
@@ -168,6 +169,7 @@ async function loadHealth() {
       imgModels();
       thinkingButtons();
       if (["#images", "#tools"].includes(location.hash) && health.image_generation) showTab(location.hash.slice(1));
+      else if (health.image_only || health.llm === false) showTab(!$("tab-btn-images").hidden ? "images" : "tools");
       $("tab-btn-translate").hidden = !health.translation;
       if (location.hash === "#translate" && health.translation) showTab("translate");
       return;                            // the callers wait for the real health, e.g. to read kept replies
@@ -1028,15 +1030,15 @@ function facts(el, rows) {
   el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
     `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
 }
-// INFO cvec=project:4-44[:singleL] | add:A-B | 0
+// INFO cvec=block-project:0-47[:singleL] | project:A-B[:singleL] | add:A-B | 0
 function projectionText(c) {
   if (!c || c === "0" || c === 0) return null;
   const [mode, range, single] = String(c).split(":");
   const [a, b] = (range || "").split("-");
   const vars = {a, b, single: single ? tr("about.projSingle", " (layer {n}'s direction)", {n: single.replace("single", "")}) : ""};
-  return mode === "project"
-    ? tr("about.projProject", "Projection control vector on layers {a}–{b}{single}. Per chat in Sampling. Its package describes the vector as a refusal-direction projection; measure the speed yourself", vars)
-    : tr("about.projAdd", "Additive control vector on layers {a}–{b}{single}. Per chat in Sampling. Its package describes the vector as a refusal-direction projection; measure the speed yourself", vars);
+  return mode === "project" || mode === "block-project"
+    ? tr("about.projProject", "Refusal-removal projection control vector on layers {a}–{b}{single}. Toggle per chat in Settings.", vars)
+    : tr("about.projAdd", "Additive refusal-removal control vector on layers {a}–{b}{single}. Toggle per chat in Settings.", vars);
 }
 // the picture reader that serves: where it runs and how many tokens a picture becomes (an older server: on or off)
 function visionText(eng) {
@@ -1114,7 +1116,7 @@ function renderAbout(eng, hw, st, xeKernel) {
     ...gpuPlanRows(eng, hw, st),
     [tr("about.vision", "Reading images"), visionText(eng)],
     ...imageModelRows(eng.image_models),
-    [tr("about.projection", "Experimental speed projection"), projectionText(eng.cvec)],
+    [tr("about.projection", "Refusal removal"), projectionText(eng.cvec)],
     [tr("igc.label", "Intel compiler"), eng.igc_workaround && eng.igc_workaround !== "none" ? tr("igc.about", "IGC {version} has a bug (2.27 to 2.30 miscompile some reads for Xe2 and later GPUs); XeStrata works around it, the decode of short prompts up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}) : null],
     [tr("xekernel.label", "Linux kernel"), xeKernel ? tr("xekernel.about", "Linux {version} lacks the fix of the xe driver's CVE-2026-68264 (a GPU memory bind that is retried can crash the driver). Update the kernel; a container (Podman, incus) runs on the host's kernel.", {version: xeKernel}) : null],
     [tr("svm.label", "xe driver's SVM"), eng.svm_workaround && eng.svm_workaround !== "none" ? tr("svm.about", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeStrata works around nothing here; use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}) : null],
@@ -1156,7 +1158,9 @@ function textBlock(t) {
 }
 const TERM_ROLES = {model: () => tr("terms.roleModel", "Text model"), mmproj: () => tr("terms.roleMmproj", "Picture reader of the text model"),
   image: () => tr("terms.roleImage", "Image model"), tool: () => tr("terms.roleTool", "Image tool"), lora: () => tr("terms.roleLora", "LoRA"),
-  translation: () => tr("terms.roleTranslation", "Translation model"), speed_projection: () => tr("about.projection", "Experimental speed projection")};
+  translation: () => tr("terms.roleTranslation", "Translation model"),
+  refusal_removal: () => tr("about.projection", "Refusal removal"),
+  speed_projection: () => tr("about.projection", "Refusal removal")};
 let termsTimer = null;
 async function loadTerms() {
   let got;
@@ -2415,7 +2419,7 @@ async function generateReply(opts = {}) {
   if (settings.temperature > 0 && settings.min_p !== "" && settings.min_p != null) body.min_p = +settings.min_p;
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
-  if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
+  if (projectionLoaded()) body.refusal_removal = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
   if (settings.skills !== false && userSkillsOn()) body.xestrata_skills = true;   // the skills the user added (load_skill)
   if (health.translation) body.xestrata_translate = true;   // translations go to the translation model (its tool)
@@ -2564,7 +2568,7 @@ async function generateReply(opts = {}) {
     // a resumed answer was read in one go (resumeReplies): its speed is not known here
     const secs = opts.resume ? 0 : (performance.now() - firstAt - toolMs) / 1000;
     m.meta = tr("chat.tokens", "{n} tokens", {n: fmt(n)}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
+             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "refusal removal on")}` : ` · ${tr("chat.projectionOff", "refusal removal off")}`) : "");
   } else if (m.stopped) {
     m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
@@ -3137,7 +3141,7 @@ function sharedDefaults(s) {
   if (+s.temperature > 0 && s.min_p !== "" && s.min_p != null) d.min_p = +s.min_p;
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
-  if (projectionLoaded()) d.experimental_speed_projection = s.esp !== false;
+  if (projectionLoaded()) d.refusal_removal = s.esp !== false;
   if (s.script) d.script_guard = scriptGuard(s);      // only a choice of the user's, as the values above
   if (s.compress) d.context_compress = s.compress;
   return d;

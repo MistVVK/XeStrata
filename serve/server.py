@@ -480,6 +480,24 @@ class MockEngine:
             yield t
 
 
+class ImageOnlyEngine:
+    """Stub engine when XeStrata runs in image-generation-only mode (no LLM loaded)."""
+
+    max_context = 0
+
+    def __init__(self):
+        self.info: dict[str, Any] = {"max_context": 0, "image_only": True}
+
+    def alive(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        pass
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        raise RuntimeError("This XeStrata server is running in image-generation-only mode (no LLM loaded).")
+
+
 class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
 
@@ -2018,9 +2036,12 @@ class StrataEngine:
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
-        """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
-        started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
-        on = sampling.get("experimental_speed_projection")
+        """`cvec=0|1`: the refusal-removal control vector for this request, when the engine was started with one
+        (--control-vector-scaled; an engine without one ignores the key).  Absent = on.
+        Accepts `refusal_removal` and the legacy alias `experimental_speed_projection`."""
+        on = sampling.get("refusal_removal")
+        if not isinstance(on, bool):
+            on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _send(self, text: str):
@@ -5286,6 +5307,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.image_only = isinstance(engine, ImageOnlyEngine)
         self.vision_error: str | None = None           # why the configured encoder did not start (images off)
         self.text_only: str | None = None              # why this model reads no images by design (the CPU's forward)
         self.vision_fallback: str | None = None        # why a later encoder serves instead of the configured one
@@ -7977,7 +7999,8 @@ class Service:
                             # #471: < len(ids) when cancelled mid-read; a refused admission read nothing (b3c633868)
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)
                             self.history.append({
-                                "projection": (sampling or {}).get("experimental_speed_projection") is not False
+                                "projection": ((sampling or {}).get("refusal_removal") is not False
+                                               and (sampling or {}).get("experimental_speed_projection") is not False)
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
@@ -10034,6 +10057,7 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
+                                 "image_only": bool(svc.image_only), "llm": not bool(svc.image_only),
                                  "web_search": svc.search_backend is not None,
                                  "image_note": svc.images.note() if svc.images is not None else None,
                                  "image_defaults": svc.images.default.defaults() if svc.images is not None else None,
@@ -10737,6 +10761,11 @@ def make_handler(svc: Service):
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/messages/count_tokens"):
+                    if svc.image_only:
+                        msg = "This XeStrata server is running in image-generation-only mode (no LLM loaded)."
+                        self._json(503, responses_error_body(msg, "server_error") if path == "/v1/responses" else
+                                   {"error": {"message": msg, "type": "server_error", "code": "image_only_mode"}})
+                        return
                     # context compression (BETA) for clients that cannot add a body field; body wins
                     cc_header = self.headers.get("X-XeStrata-Context-Compress")
                     if cc_header and isinstance(req, dict) and req.get("context_compress") is None:
@@ -13357,7 +13386,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
 
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection", "script_guard", "context_compress")
+               "refusal_removal", "experimental_speed_projection", "script_guard", "context_compress")
 
 
 def script_guard_name(value) -> str:
@@ -13398,9 +13427,9 @@ def clean_shared_defaults(d) -> dict:
             if not sampling.number(value, whole=True, lo=0):
                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
             value = int(value)
-        elif key == "experimental_speed_projection":
+        elif key in ("refusal_removal", "experimental_speed_projection"):
             if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+                raise ValueError(f"{key}: true or false")
         elif key == "script_guard":
             value = script_guard.parse(value)
         elif key == "context_compress":
@@ -13546,11 +13575,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not sampling.number(value, whole=True, lo=0, lo_open=True):
                 raise SystemExit(f"[xestrata] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
-        elif key == "experimental_speed_projection":
+        elif key in ("refusal_removal", "experimental_speed_projection"):
             if not isinstance(value, bool):
-                raise SystemExit(f"[xestrata] config sampling.experimental_speed_projection={value!r}: expected true "
-                                 "or false (the default for requests that leave it out, when the engine has the "
-                                 "vector)")
+                raise SystemExit(f"[xestrata] config sampling.{key}={value!r}: expected true or false "
+                                 "(the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
         else:
             print(f"[xestrata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
@@ -14095,8 +14123,11 @@ def _main() -> int:
     # "conversation_cache_mib", "replicas", "split_serve" and "split_skip_if_fits" are "auto" unless the config says
     # otherwise.  The cards' VRAM, the RAM, their number and the model's size choose here, and the log says what each
     # choice is.  An explicit value in the config is the user's own and is left as it is.
+    image_only = a.engine == "xestrata" and bool(
+        cfg.get("image_only") or (cfg and cfg.get("exe") is None and cfg.get("images"))
+    )
     plan = None
-    if a.engine == "xestrata" and cfg:
+    if a.engine == "xestrata" and cfg and not image_only:
         plan = autotune.resolve(cfg, autotune.read(cfg))
         cfg = plan.cfg
         print("[xestrata] the machine's choices:", flush=True)
@@ -14117,16 +14148,26 @@ def _main() -> int:
     tpath = Path(a.tokenizer)
     has_vocab = (tpath / "vocab.json").exists()
     has_hf = (tpath / "tokenizer.json").exists()
-    if a.engine == "xestrata" and not (has_vocab or has_hf):
+    if a.engine == "xestrata" and not image_only and not (has_vocab or has_hf):
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if has_vocab:
-        import strata_tokenizer as ST
-        tok = ST.Tokenizer.from_dir(tpath)
-    elif has_hf:
-        import strata_tokenizer as ST
-        tok = ST.Tokenizer.from_hf(tpath / "tokenizer.json")
+    if not image_only:
+        if has_vocab:
+            import strata_tokenizer as ST
+            tok = ST.Tokenizer.from_dir(tpath)
+        elif has_hf:
+            import strata_tokenizer as ST
+            tok = ST.Tokenizer.from_hf(tpath / "tokenizer.json")
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
-    if a.engine == "xestrata":
+    engine: Any
+    if image_only:
+        if not cfg.get("images"):
+            ap.error('image-only config requires an "images" section')
+        effort_end = None
+        env = child_env(cfg)
+        engine, vision, sampling_defaults = ImageOnlyEngine(), None, {}
+        vision_error = vision_fallback = None
+        print("[xestrata] image-generation-only mode: skipping LLM load", flush=True)
+    elif a.engine == "xestrata":
         if not cfg:
             ap.error("--engine xestrata needs --config")
         vision = None
@@ -14245,7 +14286,9 @@ def _main() -> int:
     # the model's own chat template (exported with its tokenizer), else the original model's, which is under the Qwen
     # Community License and so in third_party/nonfree (XeStrata runs without that folder)
     template: Any
-    if ernie5_5_kind.is_ernie5_5(cfg):
+    if image_only:
+        template = None
+    elif ernie5_5_kind.is_ernie5_5(cfg):
         template = ernie5_5_kind.Ernie5_5Template()
     else:
         tpl = tpath / "chat_template.jinja"
@@ -14268,7 +14311,7 @@ def _main() -> int:
     if (tpath / "vocab.json").exists() or (tpath / "tokenizer.json").exists():
         svc.tokenizer_dir = str(tpath.resolve())
     svc.public_urls = True                             # #28: a request's image URL only from a public address
-    if a.engine == "xestrata":                          # the model card's sampling when nothing else is said
+    if a.engine == "xestrata" and not image_only:       # the model card's sampling when nothing else is said
         svc.model_arch = card_family(cfg)
     svc.answer_room = cfg.get("answer_room") is not False
     svc.mtp_greedy = cfg.get("mtp_greedy") is True and "--mtp" in eargs   # opt-in, off by default
@@ -14328,7 +14371,15 @@ def _main() -> int:
                     if k in ("exe", "path") and isinstance(v, str) and not os.path.isabs(v) else v)
                 for k, v in cfg["translate"].items()}
         try:
-            engine_exe = os.path.abspath(os.path.join(cfg.get("cwd") or ".", str(cfg.get("exe") or "")))
+            raw_exe = cfg.get("exe")
+            if raw_exe:
+                engine_exe = os.path.abspath(os.path.join(cfg.get("cwd") or ".", str(raw_exe)))
+            elif isinstance(cfg.get("images"), dict) and cfg["images"].get("exe"):
+                engine_exe = str(Path(cfg["images"]["exe"]).parent / (
+                    "xestrata-engine.exe" if os.name == "nt" else "xestrata-engine"
+                ))
+            else:
+                engine_exe = ""
             tenv, helper, said = translation_env(cfg, str(tcfg.get("gpu") or "auto"))
             if said:
                 print(f"[xestrata] {said}", flush=True)
