@@ -348,6 +348,7 @@ The reproducer and the checks are in the data folder's `records/igc-gep-check/`.
 - The engine's own timings: `XESTRATA_PREFILL_TIMING=1` for the prefill path.
   The decode's `verify window` line (the host's wait for the GPU, the CPU pool) is always printed.
 - `XESTRATA_VERIFY_NODES=1` prints how many kernels a decode window's graph holds.
+- `--spill-scan` (`--spill-budget N`, `XESTRATA_SPILL_SCAN=1`, `XESTRATA_SPILL_BUDGET=N`) queries real compiled kernel register spill bytes from the installed GPU driver across Intel (Level Zero), NVIDIA (CUDA) and AMD (HIP) in descending order (with no non-free SDK dependency in free builds). Use `--clear-hang` to clear saved GPU failsafe hang markers before opening the GPU.
 - Scratch probes that time single kernels with SYCL event profiling.
 - `XESTRATA_VERIFY_PROFILE=1` prints the stages of a decode window's layers (device clock ticks) on the `verify profile` line of `--stats`.
   Level Zero does not report the device clock aspect on the B70, but its compiler runs SPIR-V's OpReadClockKHR, so the engine builds the stamp kernel once at start and uses it where that works (NVIDIA: %globaltimer; AMD: no profile).

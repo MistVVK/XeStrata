@@ -348,6 +348,7 @@ Ubuntu 26.04・Debian・Arch は 2.28.4、Fedora 44 は 2.24.8 で、更新で 2
 - エンジン自身の時間の計測: prefill の経路は `XESTRATA_PREFILL_TIMING=1` で出ます。
   decode の `verify window` の行（ホストが GPU を待つ時間、CPU のプール）は、いつも出ます。
 - `XESTRATA_VERIFY_NODES=1` は、decode の窓のグラフに入るカーネルの数を出します。
+- `--spill-scan`（`--spill-budget N`、`XESTRATA_SPILL_SCAN=1` / `XESTRATA_SPILL_BUDGET=N`）は、Intel（Level Zero）・NVIDIA（CUDA）・AMD（HIP）の実行時ドライバーからコンパイル済みカーネルごとの実レジスタスピル量を検査して降順に出力します（free ビルドでも非自由 SDK 依存なし）。ハングマーカーを消して開くときは `--clear-hang` を使います。
 - SYCL のイベントのプロファイリングで単独のカーネルを測る使い捨てのプローブ。
 - `XESTRATA_VERIFY_PROFILE=1` は、decode の窓の層内の段ごとの時間（デバイスの時計の tick）を `--stats` の `verify profile` の行に出します。
   B70 は Level Zero がデバイスの時計の aspect を報告しませんが、SPIR-V の OpReadClockKHR はコンパイラが動かすので、エンジンは起動時にその stamp のカーネルを試しに組んで使います（NVIDIA は %globaltimer、AMD は出ません）。

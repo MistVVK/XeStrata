@@ -385,8 +385,8 @@ tools/package/build.sh fedora45 cuda13.5
   コンテナの中でビルドの道具とディストリビューションの ROCm を入れ、intel/llvm（`tools/intel_llvm_build.py`、HIP のターゲット付き、cuda の版では CUDA のターゲットも）、
   画像のエンコーダー（CPU）とエンジン（GPU の読み手も一緒）をビルドし、CPack でパッケージにします（`tools/package/container.sh`、`cmake/packaging.cmake`）。
   コンテナは終わると消えます。intel/llvm を毎回ビルドするので時間がかかります。
-  ビルドの間には、コンパイラのキャッシュ（ccache、`build/pkg-ccache/<distro>/`、上限は `XESTRATA_CCACHE_MAX`、既定 40G）を残し、
-  同じディストリビューションの 2 つ目からは intel/llvm とエンジンのほとんどをそこから取ります。
+  ビルドの間には、ホスト側の単一のコンパイラキャッシュ（`XESTRATA_PKG_CCACHE_DIR` に指定した共有 `ccache` ディレクトリをコンテナの `/ccache` へ直接マウント、上限は `XESTRATA_CCACHE_MAX`、既定 40G、`CCACHE_BASEDIR=/src`・`CCACHE_NOHASHDIR=1`）を使い回し、
+  Linux 本線・パッケージ・Windows クロスビルドのあいだでオブジェクトを共有します。
   `build/pkg-cache/<distro>/` には、apt と dnf が取ったパッケージと、できあがった intel/llvm も残します（版・パッチ・ベースのイメージ・CUDA と ROCm の版が同じ間だけ使います）。
   エンジンの装置コードのリンクの出力も `build/pkg-cache/<distro>/devlink/<variant>/` に残し、入力のオブジェクト・コマンド・toolchain（CUDA と ROCm の物を含む）が前と同じリンクはやり直しません（`cmake/StrataDeviceLinkCache.cmake`）。
   `XESTRATA_PKG_CLEAN=1` を付けると `build/pkg-cache/<distro>/` の物を使わず、ビルドの道具を取り直して intel/llvm も作り直します（リリースのビルドはこれです）。
@@ -435,7 +435,7 @@ tools/package/build.sh windows cuda12.4      # XeStrata-<版>-windows-x64.7z
 
 - すべて Linux の上で Windows 向けにクロスビルドします。intel/llvm（Linux 版の contrib と、Windows 版の SYCL のランタイム）、エンジン（contrib-llvm のモード、NVIDIA のコードは cuda12.4 の deb と同じ）、画像の読み手（`xestrata-vision.exe`）、.NET の入口（`dotnet-sdk-10.0`）、Python の embeddable 版と wheel を作り、`tools/package/windows_bundle.py` がフォルダーと 7z にします。
 - MSVC の CRT と Windows SDK は xwin で Microsoft から取り、ライセンスに同意します（自由ソフトウェアではなく、7z には入れません）。CUDA の Windows 版のヘッダーとインポートライブラリも 7z には入れません。
-- Ubuntu 26.04 のパッケージと同じ ccache（`build/pkg-ccache/ubuntu26.04/`）を使い、xwin と NuGet の取得物は `build/pkg-cache/windows/` に残します。
+- ホスト側の単一の ccache（`XESTRATA_PKG_CCACHE_DIR`、Ubuntu 26.04 パッケージや本線ビルドと共有）を使い、xwin と NuGet の取得物は `build/pkg-cache/windows/` に残します。
 - 7z の中の exe・DLL・Python のパッケージは、どれも `windows_bundle.py` の部品の一覧にあるものでなければならず、Visual C++ のランタイムや NVIDIA のライブラリが入っていると止まります。
   `THIRD-PARTY-NOTICES.md` に部品・版・ライセンス・入手元を書き、`licenses/` にライセンスの全文を置きます。
 - 出てくるものは `build/pkg/windows-cuda12.4/` の 7z と `BUILDINFO` です。
@@ -491,7 +491,7 @@ xe0.1.43.1-1 は `0.1.43.1-1`（rpm は Version が 0.1.43.1、Release が 1 に
 - 推奨と提案に入れたメーカーのものは、メーカーごとに `BUILD.json` の `runtime` にも記録します。setup は、使う GPU のメーカーのもので入っていないものを apt か dnf に尋ねて調べ、入れ方（要るならリポジトリの登録から）を表示します。GPU のランタイムがなければ止まり、oneMKL と cuBLAS がなければ表示だけして続けます。
   AMD の ROCm を AMD 自身のパッケージ（amdrocm、`/opt/rocm/core-<版>`）で入れているときは、エンジンのリンクするライブラリ（その実行物の NEEDED）と使う GPU のコードがその木に揃っていれば、ディストリビューションの ROCm は求めず、エンジンのライブラリの道をそちらに向けて起動します。
 - `third_party/nonfree/` は入れません。チャットテンプレートは、setup がモデルの pack に書いたものを使います。
-  実験的な速度向上用の射影のベクトルは、有効にしたときに setup が版のタグから GitHub でダウンロードします。
+  拒否の方向の除去ベクトル（`--refusal-removal`）や Twindex `.twx` ファイルはパッケージに同梱せず、setup が Hugging Face からリビジョン固定・SHA-256 検証付きでデータフォルダ（`models/cvec/`・`models/twindex/`）へ取得します。
 - Python はビルドのときにバイトコンパイルし、`xestrata` は `PYTHONDONTWRITEBYTECODE=1` で動かします。`/usr` に後から何も書かず、
   `/etc` にも何も置かないので、パッケージを消せば何も残りません。
 

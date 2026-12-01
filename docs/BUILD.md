@@ -387,8 +387,9 @@ tools/package/build.sh fedora45 cuda13.5
   with the HIP target, and the CUDA target for the cuda variants), the CPU image encoder and the engine (with the GPU picture reader), and CPack makes the packages
   (`tools/package/container.sh`, `cmake/packaging.cmake`).
   The container is removed at the end. intel/llvm is built every time, so a build takes a while.
-  Kept between builds: the compiler cache (ccache, `build/pkg-ccache/<distro>/`, at most `XESTRATA_CCACHE_MAX`, default 40G),
-  from which a second package of the same distribution takes most of intel/llvm's and the engine's objects.
+  Kept between builds: the single persistent host compiler cache (the host folder named in `XESTRATA_PKG_CCACHE_DIR`
+  mounted directly into `/ccache`, at most `XESTRATA_CCACHE_MAX`, default 40G, with `CCACHE_BASEDIR=/src` and
+  `CCACHE_NOHASHDIR=1`), shared across host, package and Windows cross builds.
   `build/pkg-cache/<distro>/` also keeps the packages apt and dnf fetched and the finished intel/llvm toolchains (used while the version, the patches, the base image and the CUDA and ROCm packages stay the same).
   The engine's device links' outputs are kept in `build/pkg-cache/<distro>/devlink/<variant>/` too, and a link whose objects, command and toolchain (CUDA's and ROCm's included) are the same as before is not run again (`cmake/StrataDeviceLinkCache.cmake`).
   `XESTRATA_PKG_CLEAN=1` leaves what `build/pkg-cache/<distro>/` keeps out: the build tools are fetched and intel/llvm is built again (a release's builds do this).
@@ -437,7 +438,7 @@ tools/package/build.sh windows cuda12.4      # XeStrata-<version>-windows-x64.7z
 
 - All of it is cross-built on Linux for Windows: intel/llvm (the Linux contrib toolchain and the SYCL runtime for Windows), the engine (the contrib-llvm mode, the NVIDIA code as the cuda12.4 deb's), the picture reader (`xestrata-vision.exe`), the .NET launchers (`dotnet-sdk-10.0`), and Python's embeddable distribution with the wheels; `tools/package/windows_bundle.py` makes the folder and the 7z.
 - The MSVC CRT and the Windows SDK come from Microsoft through xwin, its license accepted (they are not free software and do not go into the 7z). Neither do the Windows CUDA headers and import libraries.
-- It uses the Ubuntu 26.04 packages' ccache (`build/pkg-ccache/ubuntu26.04/`) and keeps xwin's and NuGet's downloads in `build/pkg-cache/windows/`.
+- It shares the same single host ccache (`XESTRATA_PKG_CCACHE_DIR`, shared with host and Linux package builds) and keeps xwin's and NuGet's downloads in `build/pkg-cache/windows/`.
 - Every exe, DLL and Python package in the 7z must be one of `windows_bundle.py`'s components; a Visual C++ runtime or an NVIDIA library in it stops the build.
   `THIRD-PARTY-NOTICES.md` names each component, its version, license and source, and `licenses/` holds the license texts.
 - What comes out: the 7z and `BUILDINFO` in `build/pkg/windows-cuda12.4/`.
@@ -504,7 +505,7 @@ xe0.1.43.1-1 is `0.1.43.1-1` (for rpm, Version 0.1.43.1 and Release 1).
 - The makers' packages the package recommends or suggests are recorded in `BUILD.json` too, by maker (`runtime`). setup asks apt or dnf which of those of the GPUs it uses are missing, and shows how to install them (adding a repository first where needed). Without the GPU's runtime it stops; without oneMKL or cuBLAS it only shows them and goes on.
   With AMD's own ROCm installed from AMD's packages (amdrocm, `/opt/rocm/core-<version>`), the tree holding the libraries the engine links (its executables' NEEDED) and the code of the GPUs in use, the distribution's ROCm is not asked for: the engine's library path is pointed at that tree.
 - `third_party/nonfree/` is not packaged: the chat template is the one setup writes into the model's pack.
-  The experimental speed projection's vector is downloaded by setup from the version's tag on GitHub when it is turned on.
+  Refusal-removal control vectors (`--refusal-removal`) and Twindex `.twx` files are not bundled in packages; setup fetches them from Hugging Face with pinned revisions and SHA-256 verification into the data folder (`models/cvec/`, `models/twindex/`).
 - The Python files are compiled when the package is built, and `xestrata` runs with `PYTHONDONTWRITEBYTECODE=1`: nothing is written
   under `/usr` later and nothing goes in `/etc`, so removing the packages leaves nothing behind.
 
