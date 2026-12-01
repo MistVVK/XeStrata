@@ -203,12 +203,14 @@ def text_model_rows(config_path: str | None, vision: bool) -> list[dict]:
     rows = [entry(repo, role, title=fam.get("title"), maker=fam.get("by"))
             for role, repo in s.family_repos(ch["family"], ch.get("model"))
             if role == "model" or vision]
-    if ch.get("esp") == "on" and s.ESP_VECTOR.is_file():   # the speed projection, Qwen3.8-Flash-Next's license
-        lic = s.ESP_VECTOR.parent / "LICENSE"
-        rows.append({"role": "speed_projection", "repo": None, "name": s.ESP_VECTOR.name,
-                     "license": "Qwen Community License 1.0 (third_party/nonfree/experimental-speed-projection)",
-                     "texts": [{"name": "LICENSE", "source": None, "url": None,
-                                "text": lic.read_text(encoding="utf-8", errors="replace")}] if lic.is_file() else []})
+    cvec_val = ch.get("refusal_removal")
+    if cvec_val and cvec_val != "off":
+        cvec_key = s.family_refusal_cvec_key(ch["family"])
+        if cvec_val == "on" and cvec_key and cvec_key in s.REFUSAL_CVECS:
+            spec = s.REFUSAL_CVECS[cvec_key]
+            rows.append(entry(spec["repo"], "refusal_removal", title=spec["file"]))
+        else:
+            rows.append(own_file("refusal_removal", Path(cvec_val).name))
     return rows
 
 
