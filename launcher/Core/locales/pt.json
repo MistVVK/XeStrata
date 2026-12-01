@@ -181,7 +181,7 @@
  "setup.image-tools.choice.all": "Tudo: também as versões que um pedido escolhe",
  "setup.image-tools.choice.no": "Não: cada um no primeiro uso",
  "setup.image-tools.choice.yes": "Sim: o que as ferramentas usam por padrão",
- "setup.image-tools.label": "Baixar agora os pesos das ferramentas de imagem (ampliar, corrigir partes, encontrar uma região, remover o fundo, controle); senão cada um no primeiro uso",
+ "setup.image-tools.label": "Baixar agora os pesos das ferramentas de imagem (ampliar, corrigir partes, encontrar uma região, remover o fundo, controle, vetorizar); senão cada um no primeiro uso",
  "setup.kv.choice.fp16": "16-bit: o dobro da memória de 8-bit",
  "setup.kv.choice.int8": "8-bit (recomendado)",
  "setup.kv.choice.k8v4": "Chaves de 8-bit e valores de 4-bit: cerca de três quartos da memória",

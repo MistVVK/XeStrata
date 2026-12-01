@@ -27,6 +27,8 @@ Recipes of several tools (the one tool for a request: image-tools' list):
 - A large final image with a part changed: upscale_image first, then edit_region on its result.
 - A cut-out on a wider or taller canvas: remove_background, then extend_image. On a drawn background (a beach):
   edit_image alone ("on a beach").
+- An SVG vector from a generated or cut-out image: generate_image (or remove_background), then vectorize_image on
+  its link.
 - A part from another picture, then more: image-tools' find_region and edit_image first, the rest on their result.
 - edit_region cannot take a control map: say so, rather than claiming a separate control changed its part.
 - Following things in a video: segment_video.

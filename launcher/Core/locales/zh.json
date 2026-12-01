@@ -181,7 +181,7 @@
  "setup.image-tools.choice.all": "全部：也包括请求可选的版本",
  "setup.image-tools.choice.no": "否：每个在首次使用时下载",
  "setup.image-tools.choice.yes": "是：工具默认使用的权重",
- "setup.image-tools.label": "现在下载图像工具的权重（放大、修复局部、查找区域、去除背景、控制）；否则在每个工具首次使用时下载",
+ "setup.image-tools.label": "现在下载图像工具的权重（放大、修复局部、查找区域、去除背景、控制、矢量化）；否则在每个工具首次使用时下载",
  "setup.kv.choice.fp16": "16 位：内存是 8 位的两倍",
  "setup.kv.choice.int8": "8 位（推荐）",
  "setup.kv.choice.k8v4": "8 位键和 4 位值：约四分之三的内存",

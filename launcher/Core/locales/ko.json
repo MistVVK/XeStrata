@@ -181,7 +181,7 @@
  "setup.image-tools.choice.all": "모두: 요청이 고르는 버전도",
  "setup.image-tools.choice.no": "아니요: 각각 처음 쓸 때",
  "setup.image-tools.choice.yes": "예: 도구가 기본으로 쓰는 것",
- "setup.image-tools.label": "이미지 도구의 가중치(확대, 부분 수정, 영역 찾기, 배경 제거, 컨트롤)를 지금 내려받기. 아니면 각 도구를 처음 쓸 때 받습니다",
+ "setup.image-tools.label": "이미지 도구의 가중치(확대, 부분 수정, 영역 찾기, 배경 제거, 컨트롤, 벡터화)를 지금 내려받기. 아니면 각 도구를 처음 쓸 때 받습니다",
  "setup.kv.choice.fp16": "16비트: 8비트의 2배 메모리",
  "setup.kv.choice.int8": "8비트(권장)",
  "setup.kv.choice.k8v4": "키 8비트, 값 4비트: 메모리 약 4분의 3",
