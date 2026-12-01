@@ -522,11 +522,17 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph; N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};   ///< the slots of the last batch window's rows
+    bool last_batch_below_bound_ = false;                 ///< whether the last batch window used the below-bound graph
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
         std::vector<int> k;
         k.reserve((size_t) S + 1);
         k.push_back(hbase);
         for (int t = 0; t < S; ++t) k.push_back(rows[t]);
+        return k;
+    }
+    static std::vector<int> exec_batch_key(const int* rows, int S, int hbase, bool below_bound) {
+        std::vector<int> k = batch_key(rows, S, hbase);
+        k.push_back(below_bound ? 1 : 0);
         return k;
     }
     int row_base_ = 0;                     ///< a batch window's first hand-off row (its slot group's base)
@@ -553,7 +559,7 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
-    bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_batch(const int* rows, int S, int hbase, bool below_bound, std::string& err);
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
     // dc_rows_ rows per layer instead of max_t_; the slots' accepted prefixes (mapped and device, 2 + max_t_ per slot)
@@ -569,10 +575,13 @@ private:
     bool res_graph_ = false;
     bool recording_res_ = false;
     bool use_tw_ = false;
+    bool qsa_below_bound_ = false;
     strata::gpu::Graph* exec_res_[strata::kernels::kWindowMaxT + 1] = {};
-    int8_t exec_tw_[strata::kernels::kWindowMaxT + 1] = {};
-    int8_t exec_res_tw_[strata::kernels::kWindowMaxT + 1] = {};
+    int8_t exec_tw_[strata::kernels::kWindowMaxT + 1] = {};       ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound
+    int8_t exec_res_tw_[strata::kernels::kWindowMaxT + 1] = {};   ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound
     bool all_resident() const;
+    bool stage_qsa_below_bound(int64_t max_n_kv, bool want_tw) const;
+    bool batch_qsa_below_bound(const int* rows, int S, const int64_t* pos) const;
     bool capture_res(int T, std::string& err);
     bool prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err);
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
