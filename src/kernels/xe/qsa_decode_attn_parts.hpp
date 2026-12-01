@@ -1377,11 +1377,13 @@ sycl::event launch_chunk_mq_nv(sycl::queue& queue, const float* q_all, const Qsa
     });
 }
 
-// Warp-per-16-query-rows double-buffered cp.async FlashDecoding kernel (sm_80+ MMA m16n8k16) for device-resident
-// FP16 (KV_MODE==0) and INT8 (KV_MODE==1) pools: each warp holds 16 query-heads x HD dims in registers and pipelines
-// K and V across two cp.async buffers (16-16.5 KiB SLM -> 2 WGs/SM on 48 KiB default SLM).  For INT8, all threads
-// cooperatively unpack each tile into an 8 KiB XOR-swizzled FP16 staging tile while the opposite K/V tile transfers
-// asynchronously, so both FP16 and INT8 share the exact same ldsm4 / ldsm4_trans MMA loops with zero register spills.
+// Warp-per-16-query-rows double-buffered cp.async FlashDecoding kernel (sm_80+ MMA m16n8k16) for FP16 (KV_MODE==0)
+// and INT8 (KV_MODE==1) pools, both device-resident (cp.async) and host-streamed (pools.host.present(): synchronous
+// 128-bit loads from host USM for cells below max_all - pools.resident, VRAM ring otherwise, keeping streamed outputs
+// bitwise identical to resident): each warp holds 16 query-heads x HD dims in registers and pipelines K and V across
+// two buffers (16-16.5 KiB SLM -> 2 WGs/SM on 48 KiB default SLM).  For INT8, all threads cooperatively unpack each
+// tile into an 8 KiB XOR-swizzled FP16 staging tile while the opposite K/V tile transfers asynchronously, so both FP16
+// and INT8 share the exact same ldsm4 / ldsm4_trans MMA loops with zero register spills.
 template <int HD, int G, int KV_MODE>
 struct ChunkMqNvFastKernel {
     static_assert((HD == 128 || HD == 256) && (KV_MODE == 0 || KV_MODE == 1), "HD in {128,256}, KV_MODE in {0,1}");
@@ -1455,10 +1457,13 @@ struct ChunkMqNvFastKernel {
         const int last_here = sycl::min(CHUNK, tail_cells);
         const int n_tiles = full_chunks * TILES_PER_CHUNK + (last_here > 0 ? (last_here + KT - 1) / KT : 0);
 
+        const bool has_host = pools.host.present();
+        const int host_lim = has_host ? (max_all - pools.resident) : 0;
+        const QsaAttnPools hp = host_pools(pools.host);
         const bool ps_pow2 = page_size > 0 && (page_size & (page_size - 1)) == 0;
         const int ps_shift = ps_pow2 ? sycl::ctz(page_size) : 0;
         const int ps_mask = page_size - 1;
-        const bool same_page = ps_pow2 && page_size >= KT;
+        const bool same_page = !has_host && ps_pow2 && page_size >= KT;
 
         uint8_t* s_kv_raw = s_kv.template get_multi_ptr<sycl::access::decorated::no>().get();
         sycl::half* s_h16_raw = s_h16.template get_multi_ptr<sycl::access::decorated::no>().get();
@@ -1479,6 +1484,20 @@ struct ChunkMqNvFastKernel {
             return pg >= 0 ? (pg * n_kv_heads + kvh) * page_size + off : -1LL;
         };
 
+        auto row_of_cell_host = [&](int cell, bool& is_h) -> long long {
+            is_h = false;
+            if (cell >= max_all) return -1LL;
+            const int pi = ps_pow2 ? (cell >> ps_shift) : (cell / page_size);
+            const int off = ps_pow2 ? (cell & ps_mask) : (cell - pi * page_size);
+            if (cell < host_lim) {
+                if (pools.vram_only) return -1LL;
+                is_h = true;
+                return ((long long) pi * n_kv_heads + kvh) * page_size + off;
+            }
+            const long long pg = (long long) pools.page_table[pi];
+            return pg >= 0 ? (pg * n_kv_heads + kvh) * page_size + off : -1LL;
+        };
+
         auto tile_row0_of = [&](int cell0) -> long long {
             if (!same_page || cell0 >= max_all) return -1LL;
             const long long pg = (long long) pools.page_table[cell0 >> ps_shift];
@@ -1487,47 +1506,95 @@ struct ChunkMqNvFastKernel {
 
         auto load_buf = [&](int ti, int is_v) {
             const int cell0 = cell0_of(ti);
-            const long long tile_row0 = tile_row0_of(cell0);
             if constexpr (KV_MODE == 0) {
                 constexpr int CHUNKS16 = HD / 8;   // 16-byte chunks per FP16 row (32 for HD=256, 16 for HD=128)
                 constexpr int TOTAL = KT * CHUNKS16;
                 auto* dst_base = reinterpret_cast<sycl::half*>(s_kv_raw + (size_t) is_v * BUF_BYTES);
-                const uint16_t* base = is_v ? pools.v_pool : pools.k_pool;
-                for (int idx = t; idx < TOTAL; idx += THREADS) {
-                    const int key = idx / CHUNKS16;
-                    const int c16 = idx - key * CHUNKS16;
-                    const long long rc = row_of_cell(cell0 + key, tile_row0);
-                    const bool ok = rc >= 0;
-                    const void* src = ok ? static_cast<const void*>(base + rc * HD + c16 * 8)
-                                         : static_cast<const void*>(base);
-                    const int swz = c16 ^ (key & 7);
-                    xe::nv::cp_async_cg(dst_base + (size_t) key * HD + (size_t) swz * 8, src, ok);
+                if (!has_host) {
+                    const long long tile_row0 = tile_row0_of(cell0);
+                    const uint16_t* base = is_v ? pools.v_pool : pools.k_pool;
+                    for (int idx = t; idx < TOTAL; idx += THREADS) {
+                        const int key = idx / CHUNKS16;
+                        const int c16 = idx - key * CHUNKS16;
+                        const long long rc = row_of_cell(cell0 + key, tile_row0);
+                        const bool ok = rc >= 0;
+                        const void* src = ok ? static_cast<const void*>(base + rc * HD + c16 * 8)
+                                             : static_cast<const void*>(base);
+                        const int swz = c16 ^ (key & 7);
+                        xe::nv::cp_async_cg(dst_base + (size_t) key * HD + (size_t) swz * 8, src, ok);
+                    }
+                } else {
+                    using u32x4 = sycl::vec<uint32_t, 4>;
+                    const uint16_t* d_base = is_v ? pools.v_pool : pools.k_pool;
+                    const uint16_t* h_base = is_v ? hp.v_pool : hp.k_pool;
+                    for (int idx = t; idx < TOTAL; idx += THREADS) {
+                        const int key = idx / CHUNKS16;
+                        const int c16 = idx - key * CHUNKS16;
+                        bool is_h = false;
+                        const long long rc = row_of_cell_host(cell0 + key, is_h);
+                        const u32x4 v4 =
+                            rc >= 0 ? *reinterpret_cast<const u32x4*>((is_h ? h_base : d_base) + rc * HD + c16 * 8)
+                                    : u32x4(0u);
+                        const int swz = c16 ^ (key & 7);
+                        *reinterpret_cast<u32x4*>(dst_base + (size_t) key * HD + (size_t) swz * 8) = v4;
+                    }
                 }
             } else {
                 constexpr int CHUNKS16 = HD / 16;   // 16-byte chunks per INT8 row (16 for HD=256, 8 for HD=128)
                 constexpr int TOTAL = KT * CHUNKS16;
                 constexpr int NGRP = HD / KV_Q8_GROUP;
                 auto* dst_base = reinterpret_cast<int8_t*>(s_kv_raw + (size_t) is_v * BUF_BYTES);
-                const int8_t* base = is_v ? pools.v_q : pools.k_q;
-                for (int idx = t; idx < TOTAL; idx += THREADS) {
-                    const int key = idx / CHUNKS16;
-                    const int c16 = idx - key * CHUNKS16;
-                    const long long rc = row_of_cell(cell0 + key, tile_row0);
-                    const bool ok = rc >= 0;
-                    const void* src = ok ? static_cast<const void*>(base + rc * HD + c16 * 16)
-                                         : static_cast<const void*>(base);
-                    xe::nv::cp_async_cg(dst_base + (size_t) key * HD + (size_t) c16 * 16, src, ok);
-                }
-                // Asynchronous cp.async.ca transfer of per-cell FP16 scales (8B for HD=256, 4B for HD=128) so scales
-                // overlap completely with Q@K^T / P@V instead of stalling on synchronous DRAM loads.
                 uint16_t* sc_base = s_sc_raw + (size_t) is_v * KT * NGRP;
-                const uint16_t* sc_src = is_v ? pools.v_scale : pools.k_scale;
-                if (t < KT) {
-                    const long long rc = row_of_cell(cell0 + t, tile_row0);
-                    const bool ok = rc >= 0;
-                    const void* src = ok ? static_cast<const void*>(sc_src + rc * NGRP)
-                                         : static_cast<const void*>(sc_src);
-                    cp_async_ca_attn<NGRP * 2>(sc_base + (size_t) t * NGRP, src, ok);
+                if (!has_host) {
+                    const long long tile_row0 = tile_row0_of(cell0);
+                    const int8_t* base = is_v ? pools.v_q : pools.k_q;
+                    for (int idx = t; idx < TOTAL; idx += THREADS) {
+                        const int key = idx / CHUNKS16;
+                        const int c16 = idx - key * CHUNKS16;
+                        const long long rc = row_of_cell(cell0 + key, tile_row0);
+                        const bool ok = rc >= 0;
+                        const void* src = ok ? static_cast<const void*>(base + rc * HD + c16 * 16)
+                                             : static_cast<const void*>(base);
+                        xe::nv::cp_async_cg(dst_base + (size_t) key * HD + (size_t) c16 * 16, src, ok);
+                    }
+                    // Asynchronous cp.async.ca transfer of per-cell FP16 scales (8B for HD=256, 4B for HD=128) so scales
+                    // overlap completely with Q@K^T / P@V instead of stalling on synchronous DRAM loads.
+                    const uint16_t* sc_src = is_v ? pools.v_scale : pools.k_scale;
+                    if (t < KT) {
+                        const long long rc = row_of_cell(cell0 + t, tile_row0);
+                        const bool ok = rc >= 0;
+                        const void* src = ok ? static_cast<const void*>(sc_src + rc * NGRP)
+                                             : static_cast<const void*>(sc_src);
+                        cp_async_ca_attn<NGRP * 2>(sc_base + (size_t) t * NGRP, src, ok);
+                    }
+                } else {
+                    using u32x4 = sycl::vec<uint32_t, 4>;
+                    const int8_t* d_base = is_v ? pools.v_q : pools.k_q;
+                    const int8_t* h_base = is_v ? hp.v_q : hp.k_q;
+                    for (int idx = t; idx < TOTAL; idx += THREADS) {
+                        const int key = idx / CHUNKS16;
+                        const int c16 = idx - key * CHUNKS16;
+                        bool is_h = false;
+                        const long long rc = row_of_cell_host(cell0 + key, is_h);
+                        const u32x4 v4 =
+                            rc >= 0 ? *reinterpret_cast<const u32x4*>((is_h ? h_base : d_base) + rc * HD + c16 * 16)
+                                    : u32x4(0u);
+                        *reinterpret_cast<u32x4*>(dst_base + (size_t) key * HD + (size_t) c16 * 16) = v4;
+                    }
+                    const uint16_t* d_sc = is_v ? pools.v_scale : pools.k_scale;
+                    const uint16_t* h_sc = is_v ? hp.v_scale : hp.k_scale;
+                    if (t < KT) {
+                        bool is_h = false;
+                        const long long rc = row_of_cell_host(cell0 + t, is_h);
+                        if (rc >= 0) {
+                            const uint16_t* src = (is_h ? h_sc : d_sc) + rc * NGRP;
+#pragma unroll
+                            for (int g = 0; g < NGRP; ++g) sc_base[(size_t) t * NGRP + (size_t) g] = src[g];
+                        } else {
+#pragma unroll
+                            for (int g = 0; g < NGRP; ++g) sc_base[(size_t) t * NGRP + (size_t) g] = 0u;
+                        }
+                    }
                 }
             }
         };
@@ -1535,7 +1602,7 @@ struct ChunkMqNvFastKernel {
         // Issue K[0] cp.async immediately so it overlaps with loading Q fragments into registers!
         if (n_tiles > 0) {
             load_buf(0, 0);
-            xe::nv::cp_async_commit();
+            if (!has_host) xe::nv::cp_async_commit();
         }
 
         // Load this warp's 16 query-heads x all HD dims into m16n8k16 A fragments once (64 regs for HD=256)
@@ -1607,14 +1674,22 @@ struct ChunkMqNvFastKernel {
         for (int ti = 0; ti < n_tiles; ++ti) {
             // Issue V[ti] -> buf 1 while waiting for K[ti] in buf 0
             load_buf(ti, 1);
-            xe::nv::cp_async_commit();
-            xe::nv::cp_async_wait<1>();
+            if (!has_host) {
+                xe::nv::cp_async_commit();
+                xe::nv::cp_async_wait<1>();
+            }
             sycl::group_barrier(grp);
 
             if constexpr (KV_MODE == 1) unpack_i8_to_h16(0);
 
             const int cell0 = cell0_of(ti);
             const bool tile_pg_ok = same_page && cell0 < max_all && pools.page_table[cell0 >> ps_shift] >= 0;
+            auto cell_ok = [&](int cell) -> bool {
+                if (cell >= max_all) return false;
+                if (has_host && cell < host_lim) return !pools.vram_only;
+                if (same_page) return tile_pg_ok;
+                return pools.page_table[ps_pow2 ? (cell >> ps_shift) : (cell / page_size)] >= 0;
+            };
             constexpr int NJ = KT / 8;
             float s[NJ][4];
 
@@ -1644,10 +1719,8 @@ struct ChunkMqNvFastKernel {
             for (int j = 0; j < NJ; ++j) {
                 const int k_even = cell0 + 8 * j + 2 * tig;
                 const int k_odd = k_even + 1;
-                const bool pg_e = same_page ? (tile_pg_ok && k_even < max_all)
-                                            : (k_even < max_all && pools.page_table[k_even / page_size] >= 0);
-                const bool pg_o = same_page ? (tile_pg_ok && k_odd < max_all)
-                                            : (k_odd < max_all && pools.page_table[k_odd / page_size] >= 0);
+                const bool pg_e = cell_ok(k_even);
+                const bool pg_o = cell_ok(k_odd);
                 s[j][0] = (pg_e && k_even < q_lim0) ? s[j][0] * scale_log2 : -FLT_MAX;
                 s[j][1] = (pg_o && k_odd < q_lim0) ? s[j][1] * scale_log2 : -FLT_MAX;
                 s[j][2] = (pg_e && k_even < q_lim1) ? s[j][2] * scale_log2 : -FLT_MAX;
@@ -1695,9 +1768,11 @@ struct ChunkMqNvFastKernel {
             sycl::group_barrier(grp);
             if (ti + 1 < n_tiles) {
                 load_buf(ti + 1, 0);
-                xe::nv::cp_async_commit();
-                xe::nv::cp_async_wait<1>();
-            } else {
+                if (!has_host) {
+                    xe::nv::cp_async_commit();
+                    xe::nv::cp_async_wait<1>();
+                }
+            } else if (!has_host) {
                 xe::nv::cp_async_wait<0>();
             }
             sycl::group_barrier(grp);
@@ -2112,7 +2187,7 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     if constexpr (kMqInst) {
         if (ids == nullptr && row_pools.n == 0 && pools.tree_mask == nullptr && n_q > 1 && split == 1 && window == 0) {
             const bool use_nv = qsa_xe::nv_mma_attn_ok(queue);
-            const bool use_nv_fast = use_nv && (kv_mode == 0 || kv_mode == 1) && !pools.host.present();
+            const bool use_nv_fast = use_nv && (kv_mode == 0 || kv_mode == 1);
             const int qb = use_nv_fast ? ((G <= 6) ? 8 : (G <= 12) ? 4 : 2)
                          : use_nv      ? ((G <= 8) ? 8 : (G <= 12) ? 4 : 2)
                                        : ((G <= 6) ? 8 : (G <= 8) ? 4 : 2);
@@ -2132,21 +2207,12 @@ void run_shape(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
                 else if (kv_mode == 2)
                     launch_chunk_mq_nv<HD, G, 2>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
                                                  n_slots, n_q, stride);
-                else if (kv_mode == 1) {
-                    if (!pools.host.present())
-                        launch_chunk_mq_nv_fast<HD, G, 1>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m,
-                                                          part_l, n_slots, n_q, stride);
-                    else
-                        launch_chunk_mq_nv<HD, G, 1>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                     n_slots, n_q, stride);
-                } else {
-                    if (!pools.host.present())
-                        launch_chunk_mq_nv_fast<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m,
-                                                          part_l, n_slots, n_q, stride);
-                    else
-                        launch_chunk_mq_nv<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
-                                                     n_slots, n_q, stride);
-                }
+                else if (kv_mode == 1)
+                    launch_chunk_mq_nv_fast<HD, G, 1>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
+                                                      n_slots, n_q, stride);
+                else
+                    launch_chunk_mq_nv_fast<HD, G, 0>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l,
+                                                      n_slots, n_q, stride);
             } else {
                 if (kv_mode == 4)
                     launch_chunk_mq<HD, G, 4>(queue, q, pools, steps, nkv, ps, scale, part_acc, part_m, part_l, n_slots,
