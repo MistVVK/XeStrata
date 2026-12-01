@@ -8209,10 +8209,12 @@ def minimum_setup_ram(family: str | None) -> float:
 def setup_ram_stop(family: str | None, ram: float, need: float) -> None:
     """Stop setup: this PC's RAM is short of the smallest Flash-Next size `family` offers (minimum_setup_ram)"""
     # every model keeps ALL its experts in RAM (23+ GB) unless the GPU holds enough of them for the low-RAM mode
-    hint = ("Sync-XS needs about 24 GiB of RAM; add memory or keep less reserved" if family == "sync" else
+    small = "a smaller model (such as Qwen3.8-27B YASAKANI, SenseNova-Loop-9B, Qwen3.5-2B/0.8B, or image-only)"
+    hint = (f"Sync-XS needs about 24 GiB of RAM; add memory, keep less reserved, or choose {small}"
+            if family == "sync" else
             "XeStrata keeps the model's experts in RAM (23-50 GB) and the GPU holds a copy of the "
-            "most-used ones: it needs 32 GB of RAM or more (48 GB for the full model), or a GPU with "
-            "the VRAM to hold most of them")
+            "most-used ones: it needs 32 GB of RAM or more (48 GB for the full model), a GPU with "
+            f"the VRAM to hold most of them, or {small}")
     fail(f"RAM: {ram:.0f} GB - the smallest model needs about {need} GB", hint)
 
 
@@ -12940,20 +12942,32 @@ def main() -> int:
         ok(f"RAM: {ram:.0f} GB")
     else:
         need = minimum_setup_ram(a.family)
-        low_ok = low_ram_fits("IQ1_M", ram, gpu_expert_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
-        if a.ram_reserve_gib and ram < need - 4 and not low_ok and ram_total >= need - 4:
+        image_only_req = bool(a.family and FAMILIES.get(a.family, {}).get("image_only"))
+        step1_room = room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]])
+        low_ok = (not image_only_req and low_ram_fits("IQ1_M", ram, gpu_expert_vram(gpu))
+                  and a.low_ram != "off")   # the smallest model, mapped
+        if not image_only_req and a.ram_reserve_gib and ram < need - 4 and not low_ok and ram_total >= need - 4:
             # the reserve leaves less than the smallest model runs in: it keeps that least, and less stays free
             ram = need - 4
             warn(f"--ram-reserve-gib {a.ram_reserve_gib:g} leaves less RAM than the smallest model runs in "
                  f"({need - 4:.0f} GB): XeStrata takes that much, and about {ram_total - ram:.0f} GB stay free")
             a.ram_reserve_gib = math.floor(ram_total - ram)
-        # a model of PLAIN_FAMILIES this PC runs needs none of that RAM: the one asked for, else one of FIRST_CHOICE
-        # (Qwen3.5-2B the last, its weights in VRAM); then the stop waits for a Flash-Next family chosen in step 2
-        plain_ok = any(runs_here(f, room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]]))
-                       for f in ([a.family] if a.family else [f for f, *_ in FIRST_CHOICE]) if f in PLAIN_FAMILIES)
-        if ram < need - 4 and not a.check and not low_ok and not plain_ok:
+        # a model of PLAIN_FAMILIES this PC runs needs none of that RAM: the one asked for, else any of PLAIN_FAMILIES
+        # (e.g. Qwen3.5-0.8B / 2B in VRAM); image-only bypasses the LLM RAM gate completely, and Flash-Next with >= 8 GB
+        # RAM waits for step 2's SSD-offload confirmation
+        plain_ok = (image_only_req
+                    or any(runs_here(f, step1_room)
+                           for f in ([a.family] if a.family else PLAIN_FAMILIES) if f in PLAIN_FAMILIES))
+        image_only_ok = (not a.family and not a.check and "image-only" in FAMILIES
+                         and runs_here("image-only", step1_room))
+        flash_next_ssd_ok = (ram >= 8 and bool(a.family) and not image_only_req
+                             and a.family not in PLAIN_FAMILIES and not FAMILIES.get(a.family, {}).get("edge0"))
+        if (not image_only_req and ram < need - 4 and not a.check and not low_ok
+                and not plain_ok and not image_only_ok and not flash_next_ssd_ok):
             setup_ram_stop(a.family, ram, need)
-        if a.ram_reserve_gib:
+        if image_only_req:
+            ok(f"RAM: {ram:.0f} GB")
+        elif a.ram_reserve_gib:
             ok(f"RAM: {ram_total:.0f} GB, {a.ram_reserve_gib:g} GiB of it kept free for other programs "
                f"(--ram-reserve-gib): XeStrata plans with {max(ram, 0.0):.0f} GB")
         elif ram >= need - 4:
@@ -13052,9 +13066,19 @@ def main() -> int:
     if fam.get("image_only"):
         ok(f"model: {fam['title']}")
         return setup_image_only(a, gpu, found, gpu_chosen, port, adopted)
-    if not on_cpu and family not in PLAIN_FAMILIES and not fam.get("edge0") \
+    if not on_cpu and family not in PLAIN_FAMILIES and not fam.get("edge0") and not fam.get("image_only") \
             and ram < minimum_setup_ram(family) - 4 and not low_ok:
-        setup_ram_stop(family, ram, minimum_setup_ram(family))     # step 1's stop, for the Flash-Next family chosen
+        need_fam = minimum_setup_ram(family)
+        if ram < 8:
+            setup_ram_stop(family, ram, need_fam)
+        warn(f"{fam['title']} needs about {need_fam} GB of RAM to keep its experts in memory; this PC has "
+             f"{ram:.0f} GB, so the experts that do not fit will be read from the SSD (--mmap-experts, much slower).")
+        if not (a.yes and bool(a.family or a.model)):
+            if ask("Continue with SSD offload (--mmap-experts, slow)?", ["y", "n"], "n", a.yes) != "y":
+                setup_ram_stop(family, ram, need_fam)
+        if a.low_ram in ("auto", "off"):
+            a.low_ram = "mmap"
+        ok("SSD offload (--mmap-experts) enabled for this low-RAM PC")
     ok(f"model: {fam['title']}")
     if (lic := family_license(family)):
         say(f"  Its license: {lic}")
