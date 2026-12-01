@@ -24,4 +24,16 @@ int yskn_mma_shape(sycl::queue& q);
 sycl::event yskn_mma_gemv(sycl::queue& q, const YsknDev& w, const int8_t* xq, const float* alpha, int T, int64_t* part,
                           int shape);
 
+/// Direct compressed .yskn INT8 tensor-core GEMM for medium prompt batches (16 < T <= 128, shape == 4): accumulates
+/// each 512-group's int32 m16n8k32 dots directly into FP32 (scaled by alpha and tau) with BM=64 tokens/WG.
+sycl::event yskn_nv_gemm_direct(sycl::queue& q, const YsknDev& w, const int8_t* xq, const float* alpha, int T,
+                                float* y, int64_t ldy, bool direct_out);
+
+/// Pre-decode compressed .yskn weights into m16n8k32-native INT8 tiles (`rows * cols` bytes) for large-T INT8 GEMM.
+sycl::event yskn_nv_dequant_i8(sycl::queue& q, const YsknDev& w, uint8_t* w8);
+
+/// High-throughput double-buffered cp.async INT8 tensor-core GEMM (BM=64, BN=128, BK=64) over pre-decoded `w8` tiles.
+sycl::event yskn_nv_i8_gemm(sycl::queue& q, const YsknDev& w, const uint8_t* w8, const int8_t* xq, const float* alpha,
+                            int T, float* y, int64_t ldy, bool direct_out);
+
 }  // namespace strata::kernels::xe

@@ -41,11 +41,22 @@ public:
         float* scales = nullptr;       ///< [8][hidden / 512]
         void* projection = nullptr;
     };
+    struct BatchContextWorkspace {
+        uint16_t *w16 = nullptr, *x16 = nullptr;   ///< [hidden][hidden], [rows][hidden]
+        float *fc = nullptr, *key = nullptr, *value = nullptr;   ///< [rows][hidden], [rows][kv], [rows][kv]
+        int8_t* quantized = nullptr;   ///< [rows][hidden]
+        float* scales = nullptr;       ///< [rows][hidden / 512]
+    };
     // Commit 1..8 rows of five concatenated target taps into each layer's ring. positions and rope are device arrays;
     // rope is [rows][2][64] from df2_rope_table_cpu. ring arrays are each [8][slots][128], and tag/epoch can be null.
     void context(const float* taps, int rows, const int32_t* positions, const float* rope, float* const* keys,
                  float* const* values, int slots, int64_t* tag, const int32_t* epoch, const ContextWorkspace& work,
                  void* stream) const;
+    // Batched prompt context commit for rows > 8 using FP16 matrix engines (xmx_gemm) over 5 tap strips of fc and
+    // shared rotated input across all layers' k/v, writing quantized/scales for the ring log.
+    void context_batch(const float* taps, int rows, const int32_t* positions, const float* rope, float* const* keys,
+                       float* const* values, int slots, int64_t* tag, const int32_t* epoch,
+                       const BatchContextWorkspace& work, void* stream) const;
     // Rebuild the ring from rows saved by the shared draft ring log. The inputs have the same device layout as
     // ContextWorkspace::quantized and scales; their bytes are exactly those used for the original update.
     void context_replay(const int8_t* quantized, const float* scales, int rows, const int32_t* positions,
