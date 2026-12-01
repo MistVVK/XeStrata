@@ -1229,11 +1229,133 @@ void strata_linear_q8row_prequant(const uint8_t* W, int N, int N_total, int K, c
     });
 }
 
+namespace {
+
+// The 16 codes of one 16-column sub-block of a dense SF4 / MX8 row, as FP32 (SF4: E2M1 nibbles, low nibble the even
+// column; MX8: E4M3 bytes), and the sub-block's scale: SF4's E4M3 per 16 columns, MX8's UE8M0 per 32.  The rows'
+// starts are 8-byte (SF4) / 16-byte (MX8) aligned because K is a multiple of 32 and the payloads 64-byte aligned.
+template <bool SF4>
+inline float fp4fp8_codes(const uint8_t* wr, const uint8_t* sr, int b, float (&w)[16]) {
+    if constexpr (SF4) {
+        const auto p = *reinterpret_cast<const sycl::vec<uint32_t, 2>*>(wr + (size_t) b * 8u);
+#pragma unroll
+        for (size_t j = 0; j < 8; ++j) {
+            const uint32_t byte = (p[(int) (j >> 2)] >> ((j & 3u) * 8u)) & 0xFFu;
+            w[2u * j] = e2m1_lut(byte & 15u);
+            w[2u * j + 1u] = e2m1_lut(byte >> 4);
+        }
+        return e4m3_to_f32(sr[b]);
+    } else {
+        const auto p = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr + (size_t) b * 16u);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) w[j] = e4m3_to_f32((p[j >> 2] >> ((j & 3) * 8)) & 0xFFu);
+        return ue8m0_to_f32(sr[b >> 1]);
+    }
+}
+
+// Row r's codes and scales of a dense SF4 matrix (a 16-byte header {amax, denominator, 0, 0}, then E2M1 [Nt][K/2],
+// then E4M3 [Nt][K/16]) or MX8 matrix (E4M3 [Nt][K], then UE8M0 [Nt][K/32]); `outer` SF4's amax / denominator.
+template <bool SF4>
+inline void fp4fp8_row(const uint8_t* W, int Nt, int K, int r, const uint8_t*& wr, const uint8_t*& sr, float& outer) {
+    if constexpr (SF4) {
+        const auto* hdr = reinterpret_cast<const float*>(W);
+        outer = hdr[0] / hdr[1];
+        wr = W + 16 + (size_t) r * (size_t) (K >> 1);
+        sr = W + 16 + (size_t) Nt * (size_t) (K >> 1) + (size_t) r * (size_t) (K >> 4);
+    } else {
+        outer = 1.0f;
+        wr = W + (size_t) r * (size_t) K;
+        sr = W + (size_t) Nt * (size_t) K + (size_t) r * (size_t) (K >> 5);
+    }
+}
+
+// Dense SF4 / MX8 rows against FP32 activations, exactly as the codes decode: a row a 16-lane group, each lane summing
+// code x activation over its 16-column sub-blocks in FP32 and multiplying by the sub-block's scale, SF4's per-tensor
+// amax / denominator last; up to 4 tokens a pass over the row.
+template <bool SF4>
+void launch_linear_fp4fp8(sycl::queue& q, const uint8_t* W, int N, int Nt, int K, const float* X, float* Y, int M) {
+    const int nb = K >> 4;
+    const size_t groups = (size_t) ((N + kRowsPerWg - 1) / kRowsPerWg);
+    q.parallel_for(sycl::nd_range<1>(groups * kWg, kWg), [=](sycl::nd_item<1> it) STRATA_EX_REQD_SG {
+        auto sg = it.get_sub_group();
+        const int lid = (int) it.get_local_id(0);
+        const int row_any = (int) it.get_group(0) * kRowsPerWg + (lid >> 4);
+        const int lane = lid & 15;
+        const bool live = row_any < N;
+        const int row = live ? row_any : N - 1;
+        const uint8_t *wr = nullptr, *sr = nullptr;
+        float outer = 1.0f;
+        fp4fp8_row<SF4>(W, Nt, K, row, wr, sr, outer);
+        for (int m0 = 0; m0 < M; m0 += 4) {
+            const int mm = sycl::min(4, M - m0);
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int b = lane; b < nb; b += kLane) {
+                float w[16];
+                const float sc = fp4fp8_codes<SF4>(wr, sr, b, w);
+                for (int i = 0; i < mm; ++i) {
+                    const auto* xp =
+                        reinterpret_cast<const sycl::vec<float, 4>*>(X + (size_t) (m0 + i) * (size_t) K + (size_t) b * 16u);
+                    float d = 0.0f;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const auto xv = xp[c];
+                        d = sycl::fma(w[4 * c + 0], xv[0], d);
+                        d = sycl::fma(w[4 * c + 1], xv[1], d);
+                        d = sycl::fma(w[4 * c + 2], xv[2], d);
+                        d = sycl::fma(w[4 * c + 3], xv[3], d);
+                    }
+                    acc[i] = sycl::fma(d, sc, acc[i]);
+                }
+            }
+            for (int i = 0; i < mm; ++i) {
+                const float v = lane16_sum(sg, acc[i]);
+                if (lane == 0 && live) Y[(size_t) (m0 + i) * (size_t) N + (size_t) row] = v * outer;
+            }
+        }
+    });
+}
+
+// Rows [n0, n0 + nc) of a dense SF4 / MX8 matrix as FP16 [nc][K], each value (code x scale) x SF4's outer factor in
+// FP32 before the one rounding to FP16.
+template <bool SF4>
+void launch_dequant_fp4fp8_f16(sycl::queue& q, const uint8_t* W, int n0, int nc, int Nt, int K, sycl::half* dst) {
+    const int nb = K >> 4;
+    const size_t gx = (size_t) ((nb + 255) / 256);
+    q.parallel_for(sycl::nd_range<2>({(size_t) nc, gx * 256u}, {1, 256u}), [=](sycl::nd_item<2> it) {
+        const int r = (int) it.get_group(0);
+        const int b = (int) it.get_group(1) * 256 + (int) it.get_local_id(1);
+        if (b >= nb) return;
+        const uint8_t *wr = nullptr, *sr = nullptr;
+        float outer = 1.0f;
+        fp4fp8_row<SF4>(W, Nt, K, n0 + r, wr, sr, outer);
+        float w[16];
+        const float sc = fp4fp8_codes<SF4>(wr, sr, b, w) * outer;
+        sycl::vec<sycl::half, 8> lo, hi;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            lo[j] = (sycl::half) (w[j] * sc);
+            hi[j] = (sycl::half) (w[8 + j] * sc);
+        }
+        auto* dp = reinterpret_cast<sycl::vec<sycl::half, 8>*>(dst + (size_t) r * (size_t) K + (size_t) b * 16u);
+        dp[0] = lo;
+        dp[1] = hi;
+    });
+}
+
+}  // namespace
+
 void strata_linear_decode(int32_t fmt, const uint8_t* W, int N, int N_total, int K, const float* X, float* Y, int M,
                           int8_t* xq_scratch, float* xsc_scratch, void* stream) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     sycl::queue& q = Q(stream);
     const size_t groups = (size_t) ((N + kRowsPerWg - 1) / kRowsPerWg);
+    if (fmt == kStrataFmtSf4 || fmt == kStrataFmtMx8) {
+        if ((K & 31) != 0) throw std::runtime_error("linear_decode: SF4/MX8 rows need K a multiple of 32");
+        const int Nt = N_total > 0 ? N_total : N;
+        if (fmt == kStrataFmtSf4) launch_linear_fp4fp8<true>(q, W, N, Nt, K, X, Y, M);
+        else launch_linear_fp4fp8<false>(q, W, N, Nt, K, X, Y, M);
+        return;
+    }
     if (fmt == kStrataFmtQ8Row) {
         strata_quantize_x_q8(X, M, K, xq_scratch, xsc_scratch, stream);
         strata_linear_q8row_prequant(W, N, N_total, K, xq_scratch, xsc_scratch, Y, M, stream);
@@ -1507,6 +1629,14 @@ void strata_dequant_dense_f16(int32_t fmt, const uint8_t* W, int n0, int nc, int
     auto* dst = reinterpret_cast<sycl::half*>(dst_u16);
     const size_t tot = (size_t) nc * (size_t) K;
     const size_t groups = (tot + 255u) / 256u;
+    if (fmt == kStrataFmtSf4 || fmt == kStrataFmtMx8) {
+        if ((K & 31) != 0 || (reinterpret_cast<uintptr_t>(dst) & 15u) != 0)
+            throw std::runtime_error("dequant_dense_f16: SF4/MX8 rows need K a multiple of 32 and an aligned output");
+        const int Nt = N_total > 0 ? N_total : (n0 + nc);
+        if (fmt == kStrataFmtSf4) launch_dequant_fp4fp8_f16<true>(q, W, n0, nc, Nt, K, dst);
+        else launch_dequant_fp4fp8_f16<false>(q, W, n0, nc, Nt, K, dst);
+        return;
+    }
     if (fmt == kStrataFmtBf16) {
         const auto* wb = reinterpret_cast<const uint16_t*>(W) + (size_t) n0 * (size_t) K;
         if ((K & 7) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
@@ -4777,6 +4907,11 @@ void strata_embed_lookup(int32_t fmt, const uint8_t* W, int vocab_padded, int D,
             const float sc = reinterpret_cast<const float*>(W)[id];
             const auto* q = reinterpret_cast<const int8_t*>(W + (size_t) vocab_padded * 4u) + (size_t) id * (size_t) D;
             for (int d = tid; d < D; d += 256) dst[d] = (float) q[d] * sc;
+        } else if (fmt == kStrataFmtMx8) {
+            // E4M3 [vocab_padded][D], then UE8M0 [vocab_padded][D / 32]
+            const uint8_t* wr = W + (size_t) id * (size_t) D;
+            const uint8_t* sr = W + (size_t) vocab_padded * (size_t) D + (size_t) id * (size_t) (D >> 5);
+            for (int d = tid; d < D; d += 256) dst[d] = e4m3_to_f32(wr[d]) * ue8m0_to_f32(sr[d >> 5]);
         } else {
             const auto* wf = reinterpret_cast<const float*>(W) + (size_t) id * (size_t) D;
             for (int d = tid; d < D; d += 256) dst[d] = wf[d];
