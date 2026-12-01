@@ -1158,7 +1158,7 @@ void sconv4_m1_res_or_block(const float* x_in, const float* static_w, float* his
 }
 
 void moe_reduce_sconv4_add_m1(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
-                              float* cur_buf, int D, int top_k, void* stream) {
+                              float* cur_buf, int D, int top_k, void* stream, const int32_t* topk_idx) {
     if (D <= 0 || top_k <= 0) return;
     constexpr int kWg = 256;
     constexpr float kScale = 0.4472135954999579f;
@@ -1169,7 +1169,10 @@ void moe_reduce_sconv4_add_m1(const float* y_pairs, const float* static_w, float
             const int d = (int) it.get_global_id(0);
             if (d >= D) return;
             float cur = 0.0f;
-            for (int k = 0; k < top_k; ++k) cur += y_pairs[(size_t) k * (size_t) D + (size_t) d];
+            for (int k = 0; k < top_k; ++k) {
+                if (topk_idx != nullptr && topk_idx[k] < 0) continue;
+                cur += y_pairs[(size_t) k * (size_t) D + (size_t) d];
+            }
             const int slot = slot_ids[0];
             float* h = hist_pool + (size_t) slot * 3u * (size_t) D;
             const float h0 = h[d], h1 = h[(size_t) D + d], h2 = h[2u * (size_t) D + d];
@@ -1399,7 +1402,7 @@ void sconv4_res_or_block_multi(const float* x_in, const float* static_w, float* 
 }
 
 void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
-                                 float* cur_buf, int M, int D, int top_k, void* stream) {
+                                 float* cur_buf, int M, int D, int top_k, void* stream, const int32_t* topk_idx) {
     if (M <= 0 || D <= 0 || top_k <= 0) return;
     constexpr int kWg = 256;
     constexpr float kScale = 0.4472135954999579f;
@@ -1417,7 +1420,10 @@ void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, fl
             for (int m = 0; m < M; ++m) {
                 float cur = 0.0f;
                 const size_t pbase = (size_t) m * (size_t) top_k;
-                for (int k = 0; k < top_k; ++k) cur += y_pairs[(pbase + (size_t) k) * (size_t) D + (size_t) d];
+                for (int k = 0; k < top_k; ++k) {
+                    if (topk_idx != nullptr && topk_idx[pbase + (size_t) k] < 0) continue;
+                    cur += y_pairs[(pbase + (size_t) k) * (size_t) D + (size_t) d];
+                }
                 const float acc = sycl::fma(h0, sw0, sycl::fma(h1, sw1, sycl::fma(h2, sw2, cur * sw3)));
                 const float y = (cur + acc) * kScale;
                 h0 = h1; h1 = h2; h2 = cur;
@@ -1720,10 +1726,12 @@ void logit_softcap(float* logits, int64_t total, float cap, void* stream) {
 }
 
 void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_t* topk_idx, float* topk_w, int M,
-                              int n_experts, int k_used, float route_scale, void* stream) {
+                              int n_experts, int k_used, float route_scale, void* stream, int ced_native_k,
+                              float ced_theta, uint32_t* ced_active_acc) {
     if (M <= 0) return;
-    if (n_experts <= 0 || n_experts > kMaxRouterExperts || k_used <= 0 || k_used > kMaxRouterTopK ||
-        k_used > n_experts)
+    const int k_sel = (ced_native_k > k_used) ? ced_native_k : k_used;
+    const bool ced_dyn = (ced_theta > 0.0f && ced_theta < 0.99f);
+    if (n_experts <= 0 || n_experts > kMaxRouterExperts || k_used <= 0 || k_sel > kMaxRouterTopK || k_sel > n_experts)
         throw core::DeviceError("router_sigmoid_bias_topk: unsupported n_experts or k_used");
     constexpr int kWg = 128;
     auto& q = queue_for(stream);
@@ -1743,10 +1751,10 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                                const float my_p = live ? (1.0f / (1.0f + sycl::exp(-row[tid]))) : 0.0f;
                                float my_s = live ? (r_bias != nullptr ? (my_p + r_bias[tid]) : my_p) : -1e30f;
 
-                               int32_t sel[kMaxRouterTopK];
-                               float pw[kMaxRouterTopK];
+                               int32_t sel[kMaxRouterTopK] = {};
+                               float pw[kMaxRouterTopK] = {};
                                float sum = 0.0f;
-                               for (int k = 0; k < k_used; ++k) {
+                               for (int k = 0; k < k_sel; ++k) {
                                    float bv = my_s;
                                    int32_t bi = tid;
                                    float bp = my_p;
@@ -1791,9 +1799,35 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                                }
                                if (tid == 0) {
                                    const float inv = route_scale / (sum + 1e-20f);
-                                   for (int k = 0; k < k_used; ++k) {
-                                       topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
-                                       topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                                   if (ced_dyn) {
+                                       float p_cum = 0.0f;
+                                       bool keep = true;
+                                       uint32_t n_kept = 0;
+                                       for (int k = 0; k < k_used; ++k) {
+                                           p_cum += pw[k];
+                                           const float s = pw[k] / (p_cum + 1e-9f);
+                                           if (k > 0 && s < ced_theta) keep = false;
+                                           topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = keep ? sel[k] : -1;
+                                           topk_w[(size_t) m * (size_t) k_used + (size_t) k] = keep ? (pw[k] * inv) : 0.0f;
+                                           if (keep) ++n_kept;
+                                       }
+                                       if (ced_active_acc != nullptr) {
+                                           sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                            sycl::memory_scope::device,
+                                                            sycl::access::address_space::global_space>(*ced_active_acc)
+                                               .fetch_add(n_kept);
+                                       }
+                                   } else {
+                                       for (int k = 0; k < k_used; ++k) {
+                                           topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
+                                           topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                                       }
+                                       if (ced_active_acc != nullptr) {
+                                           sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                            sycl::memory_scope::device,
+                                                            sycl::access::address_space::global_space>(*ced_active_acc)
+                                               .fetch_add((uint32_t) k_used);
+                                       }
                                    }
                                }
                            });
@@ -1815,10 +1849,10 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                            }
                            sycl::group_barrier(it.get_group());
                            if (tid == 0) {
-                               int32_t sel[kMaxRouterTopK];
-                               float pw[kMaxRouterTopK];
+                               int32_t sel[kMaxRouterTopK] = {};
+                               float pw[kMaxRouterTopK] = {};
                                float sum = 0.0f;
-                               for (int k = 0; k < k_used; ++k) {
+                               for (int k = 0; k < k_sel; ++k) {
                                    int bi = 0;
                                    float bs = sh_s[0];
                                    for (int e = 1; e < n_experts; ++e) {
@@ -1833,9 +1867,35 @@ void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_
                                    sh_s[bi] = -1e30f;
                                }
                                const float inv = route_scale / (sum + 1e-20f);
-                               for (int k = 0; k < k_used; ++k) {
-                                   topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
-                                   topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                               if (ced_dyn) {
+                                   float p_cum = 0.0f;
+                                   bool keep = true;
+                                   uint32_t n_kept = 0;
+                                   for (int k = 0; k < k_used; ++k) {
+                                       p_cum += pw[k];
+                                       const float s = pw[k] / (p_cum + 1e-9f);
+                                       if (k > 0 && s < ced_theta) keep = false;
+                                       topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = keep ? sel[k] : -1;
+                                       topk_w[(size_t) m * (size_t) k_used + (size_t) k] = keep ? (pw[k] * inv) : 0.0f;
+                                       if (keep) ++n_kept;
+                                   }
+                                   if (ced_active_acc != nullptr) {
+                                       sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                        sycl::memory_scope::device,
+                                                        sycl::access::address_space::global_space>(*ced_active_acc)
+                                           .fetch_add(n_kept);
+                                   }
+                               } else {
+                                   for (int k = 0; k < k_used; ++k) {
+                                       topk_idx[(size_t) m * (size_t) k_used + (size_t) k] = sel[k];
+                                       topk_w[(size_t) m * (size_t) k_used + (size_t) k] = pw[k] * inv;
+                                   }
+                                   if (ced_active_acc != nullptr) {
+                                       sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                        sycl::memory_scope::device,
+                                                        sycl::access::address_space::global_space>(*ced_active_acc)
+                                           .fetch_add((uint32_t) k_used);
+                                   }
                                }
                            }
                        });

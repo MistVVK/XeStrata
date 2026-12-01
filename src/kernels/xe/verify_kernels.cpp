@@ -972,16 +972,22 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             const auto grp = it.get_group();
             const int t = (int) it.get_local_id(0);
             bool bad = false;
+            bool active = false;
             if (t < n) {
                 const int32_t ex = ids[t];
                 s_ids[t] = ex;
-                const int32_t slot = ex >= 0 && ex < n_expert ? res[ex] : -1;
-                const unsigned long long maddr =
-                    slot < 0 && ex >= 0 && ex < n_expert && mir != nullptr ? mir[ex] : 0ull;
-                if (usage != nullptr && ex >= 0 && ex < n_expert)
-                    sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                                     sycl::access::address_space::global_space>(usage[ex]).fetch_add(1);
-                bad = ex < 0 || ex >= n_expert || (slot < 0 && maddr == 0ull);
+                if (ex == -1) {
+                    // CED-MoE deferred sentinel slot: skip cleanly (0 FLOPs, excluded from groups/entries).
+                } else {
+                    active = true;
+                    const int32_t slot = ex >= 0 && ex < n_expert ? res[ex] : -1;
+                    const unsigned long long maddr =
+                        slot < 0 && ex >= 0 && ex < n_expert && mir != nullptr ? mir[ex] : 0ull;
+                    if (usage != nullptr && ex >= 0 && ex < n_expert)
+                        sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                         sycl::access::address_space::global_space>(usage[ex]).fetch_add(1);
+                    bad = ex < 0 || ex >= n_expert || (slot < 0 && maddr == 0ull);
+                }
             }
             if (sycl::any_of_group(grp, bad)) {
                 if (t == 0) *skip = 0;
@@ -990,7 +996,7 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             // an entry's leader L (its expert's first index) and, for a leader, its entry count; then one scan of
             // (entries << 16 | 1) over the leaders numbers the groups and gives their starts (upstream fe4de5de)
             int L = t, cnt = 0, pos = 0;
-            if (t < n) {
+            if (active) {
                 for (int j = 0; j < t; ++j)
                     if (s_ids[j] == s_ids[t]) { L = j; break; }
                 for (int j = 0; j < n; ++j) {
@@ -999,7 +1005,7 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
                     if (j < t) ++pos;
                 }
             }
-            const int pack = L == t && t < n ? (cnt << 16) | 1 : 0;
+            const int pack = active && L == t ? (cnt << 16) | 1 : 0;
             const int excl = sycl::exclusive_scan_over_group(grp, pack, sycl::plus<int>());
             s_excl[t] = excl;
             const int total = sycl::reduce_over_group(grp, pack, sycl::plus<int>());
@@ -1011,7 +1017,7 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
             unsigned long long* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
             int32_t* start2 = pl + ptr_off + 4 * capx;
-            if (t < n) {
+            if (active) {
                 const int le = s_excl[L];
                 const int g = le & 0xffff, gstart = le >> 16;
                 dst[gstart + pos] = t;
@@ -1027,10 +1033,11 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             sycl::group_barrier(grp);
             if (t != 0) return;
             const int groups = total & 0xffff;
-            start[groups] = n;
-            start2[0] = n;
+            const int active_entries = total >> 16;
+            start[groups] = active_entries;
+            start2[0] = active_entries;
             counts[0] = groups;
-            counts[1] = n;
+            counts[1] = active_entries;
             counts[2] = 0;
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
             *skip = ring;

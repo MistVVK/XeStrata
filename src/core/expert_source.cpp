@@ -4286,9 +4286,9 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             d.failed = true; d.fail = "remote experts: routing width exceeds 32"; return;
         }
         for (int64_t i = 0; i < k; ++i)
-            kind[i] = use_hits && ids[i] >= 0 && ids[i] < d.n_expert && (graph_hits
+            kind[i] = ids[i] == -1 ? -2 : (use_hits && ids[i] >= 0 && ids[i] < d.n_expert && (graph_hits
                 ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0
-                : d.is_hit[(size_t) i] != 0) ? 0 : -1;
+                : d.is_hit[(size_t) i] != 0) ? 0 : -1);
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)
             if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error)) {
@@ -4298,6 +4298,11 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
     for (int64_t i = 0; i < k; ++i) {
         const int64_t e = ids[i];
+        if (e == -1) {   // CED-MoE deferred sentinel: 0 blob read, 0 CPU compute
+            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+            ++d.tail_skipped;
+            continue;
+        }
         if (e < 0 || e >= d.n_expert) {
             d.failed = true;
             d.fail = "a routed expert id is out of range";
@@ -4830,6 +4835,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return false;
         };
         for (int64_t i = 0; i < n; ++i) {
+            if (ids[i] == -1) {   // CED-MoE deferred sentinel: skip GPU/PCIe/CPU
+                first_of[i] = -1;
+                kind[i] = -2;
+                continue;
+            }
             first_of[i] = i;
             for (int64_t j = 0; j < i; ++j)
                 if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
@@ -5011,8 +5021,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
-            kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
-                       d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0 : -1;
+            kind[i] = e == -1 ? -2 : ((e >= 0 && e < d.n_expert && d.host_res != nullptr &&
+                       d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0 : -1);
         }
     }
     if (d.remote_count > 0) {
@@ -5098,17 +5108,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int64_t i = t * k + j;
             const int64_t e = ids[i];
             float* row = out + (size_t) i * W;
+            if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP or CED-MoE deferred sentinel (-1): contributes zero
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                ++d.tail_skipped;
+                continue;
+            }
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
                 d.fail = "a routed expert id is out of range";
                 d.fail_layer = d.layers;
                 d.fail_expert = e;
                 return;
-            }
-            if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
-                std::memset(row, 0, (size_t) H * sizeof(float));
-                ++d.tail_skipped;
-                continue;
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;

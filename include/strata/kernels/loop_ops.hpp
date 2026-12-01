@@ -38,8 +38,9 @@ void sconv4_m1_res_or_block(const float* x_in, const float* static_w, float* his
                             float* cur_buf, float* block_dst, int D, bool is_block_boundary, void* stream);
 
 /// Single-token fused MoE weighted-pair reduction + static ShortConv4 + residual add into `cur_buf`.
+/// When `topk_idx != nullptr`, pairs with `topk_idx[k] < 0` (CED-deferred slots) are skipped.
 void moe_reduce_sconv4_add_m1(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
-                              float* cur_buf, int D, int top_k, void* stream);
+                              float* cur_buf, int D, int top_k, void* stream, const int32_t* topk_idx = nullptr);
 
 /// B4a: RMS-normalize `cur_buf[M][D]` and `msg_buf[M][D]` independently and concatenate into `cat_out[M][2 * D]`.
 void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_out, int M, int D, float eps,
@@ -88,8 +89,13 @@ void logit_softcap(float* logits, int64_t total, float cap, void* stream);
 
 /// B14b: Sigmoid (+ optional `r_bias[n_experts]`) top-`k_used` router selection with `route_scale` normalization.
 /// `n_experts` in [1, 512], `k_used` in [1, 16].
+/// Optional CED-MoE (arXiv:2611.34983): when `ced_native_k > k_used`, normalize over top-`ced_native_k` without
+/// renormalizing retained weights; when `ced_theta` in `(0, 0.99)`, defer suffix slots where prefix-relative score
+/// `p_j / (cumsum(p)_j + 1e-9) < ced_theta` by emitting sentinel `id = -1`, `weight = 0.0f`.  When `ced_active_acc != nullptr`,
+/// atomically adds the number of retained (non-deferred) expert assignments to `*ced_active_acc`.
 void router_sigmoid_bias_topk(const float* r_logits, const float* r_bias, int32_t* topk_idx, float* topk_w, int M,
-                              int n_experts, int k_used, float route_scale, void* stream);
+                              int n_experts, int k_used, float route_scale, void* stream, int ced_native_k = 0,
+                              float ced_theta = 0.0f, uint32_t* ced_active_acc = nullptr);
 
 /// Looped Qwen3.8-27B PreFoldedWorkspaceEntry in FP32:
 ///   ns = rms_norm(s_prev, norm_s, eps_norm), na = rms_norm(anchor, norm_a, eps_norm)

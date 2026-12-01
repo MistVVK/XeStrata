@@ -223,10 +223,12 @@ void glm5_hc_mean(const float* x, float* y, int64_t n_embd, int64_t n_tokens, vo
 }
 
 void glm5_router_sigmoid(const float* logits, const float* bias, int n_tokens, int n_expert, int k, bool norm,
-                         float scale, int32_t* ids, float* weights, void* stream) {
+                         float scale, int32_t* ids, float* weights, void* stream, int ced_native_k, float ced_theta) {
     if (n_tokens <= 0) return;
-    if (n_expert <= 0 || k <= 0 || k > WARP || k > n_expert)
-        throw core::DeviceError("glm5_router_sigmoid: " + std::to_string(k) + " of " + std::to_string(n_expert) +
+    const int k_sel = (ced_native_k > k) ? ced_native_k : k;
+    const bool ced_dyn = (ced_theta > 0.0f && ced_theta < 0.99f);
+    if (n_expert <= 0 || k <= 0 || k_sel > WARP || k_sel > n_expert)
+        throw core::DeviceError("glm5_router_sigmoid: " + std::to_string(k_sel) + " of " + std::to_string(n_expert) +
                                 " experts (at most 32 picks)");
     const auto event = queue_for(stream).parallel_for(
         sycl::nd_range<1>((size_t) n_tokens * WARP, WARP), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
@@ -235,8 +237,8 @@ void glm5_router_sigmoid(const float* logits, const float* bias, int n_tokens, i
             const float* l = logits + (size_t) t * n_expert;
             // pass i: the best below pass i - 1's pick in the order (larger biased score, then lower index)
             float pv = INFINITY, mine = 0.0f;
-            int pi = -1;
-            for (int i = 0; i < k; ++i) {
+            int pi = -1, my_id = -1;
+            for (int i = 0; i < k_sel; ++i) {
                 float bv = -INFINITY;
                 int bi = n_expert;
                 for (int e = lane; e < n_expert; e += WARP) {
@@ -250,17 +252,30 @@ void glm5_router_sigmoid(const float* logits, const float* bias, int n_tokens, i
                 }
                 if (lane == i) {
                     mine = sigmoid(l[bi]);
-                    ids[(size_t) t * k + i] = bi;
+                    my_id = bi;
                 }
                 pv = bv;
                 pi = bi;
             }
             float div = 1.0f;
             if (norm) {
-                const float sum = sycl::reduce_over_group(sg, lane < k ? mine : 0.0f, sycl::plus<float>());
+                const float sum = sycl::reduce_over_group(sg, lane < k_sel ? mine : 0.0f, sycl::plus<float>());
                 div = sycl::fmax(sum, 6.103515625e-05f);   // 2**-14, as llama.cpp
             }
-            if (lane < k) weights[(size_t) t * k + lane] = mine / div * scale;
+            if (ced_dyn) {
+                const float p_cum = sycl::inclusive_scan_over_group(sg, lane < k_sel ? mine : 0.0f, sycl::plus<float>());
+                const float s_score = mine / (p_cum + 1e-9f);
+                const int fail = (lane > 0 && lane < k && s_score < ced_theta) ? 1 : 0;
+                const int cum_fail = sycl::inclusive_scan_over_group(sg, fail, sycl::plus<int>());
+                const bool keep = (cum_fail == 0);
+                if (lane < k) {
+                    ids[(size_t) t * k + lane] = keep ? my_id : -1;
+                    weights[(size_t) t * k + lane] = keep ? (mine / div * scale) : 0.0f;
+                }
+            } else if (lane < k) {
+                ids[(size_t) t * k + lane] = my_id;
+                weights[(size_t) t * k + lane] = mine / div * scale;
+            }
         });
     sync_if_needed(stream, event, "glm5_router_sigmoid");
 }
