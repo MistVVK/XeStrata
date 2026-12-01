@@ -1028,9 +1028,13 @@ private:
     bool sparse_qsa_ = false;
     bool qsa_runtime_on_ = true;
     bool qsa_bf16_table_ = false;
-    /// This window's rows all within the indexer's budget, where the selection is every cell: the QSA layers append
-    /// their indexer keys and attend densely, without the query, the scores and the top-k (stage_forward; sexec_)
+    /// Dense runtime override (!qsa_runtime_on_, e.g. --qsa off / multimodal dense policy): keep indexer keys current
+    /// and attend densely without the query, scores and top-k (stage_forward; sexec_)
     bool qsa_short_ = false;
+    /// Below the QSA exactness bound (pos + 1 <= qsa_exact_bound(qs), non-streamed, non-Twindex, !XESTRATA_QSA_EAGER):
+    /// fill qsa_ids_ once per window via qsa_fill_exact_sel, skip per-layer query/scores/top-k, and attend with the
+    /// exact same qsa_decode_attn_batch kernel.
+    bool qsa_below_bound_ = false;
     /// Active selection mode for the window being recorded/run when twindex_ is ready (Stage 3b guard).
     bool qsa_use_tw_ = false;
     std::vector<QsaWeights> qsa_weights_;
@@ -1848,6 +1852,13 @@ private:
     int32_t* kv_stream_table_ = nullptr;      ///< the ring table, block % kv_stream_slots_ (the streamed layers)
     std::vector<bool> attn_stream_;           ///< per attention block: streamed
     bool kv_streamed(size_t a) const { return kv_stream_slots_ > 0 && a < attn_stream_.size() && attn_stream_[a]; }
+    bool any_qsa_kv_streamed() const {
+        if (kv_stream_slots_ <= 0) return false;
+        for (size_t a = 0; a < qsa_weights_.size(); ++a) {
+            if (qsa_weights_[a].q.data != nullptr && kv_streamed(a)) return true;
+        }
+        return false;
+    }
     /// resolve --kv-resident (auto/off/N) to the resident cells a layer (0: off), before the K/V is sized; the root
     /// writes the resolved value into opt_.kv_resident so the layer split's stages inherit it
     bool resolve_kv_resident(std::string& err);
@@ -1878,7 +1889,7 @@ private:
     std::vector<std::vector<strata::gpu::Graph*>> ssegs_;        ///< per T: its segments
     std::vector<strata::gpu::Graph*> mexec_;                     ///< per T: the MTP layer
     std::vector<strata::gpu::Graph*> rexec_, mrexec_;            ///< per T: the two with every routed expert in VRAM
-    std::vector<int8_t> exec_tw_, rexec_tw_;                     ///< per T: captured QSA mode (-1 none, 0 native, 1 twindex)
+    std::vector<int8_t> exec_tw_, rexec_tw_, sexec_qsa_mode_;    ///< per T: captured QSA mode (-1 none, 0 native, 1 twindex, 2 below bound, 3 dense override)
     bool res_rec_ = false;                                       ///< recording rexec_ / mrexec_
     int32_t* res_d_ = nullptr;                                   ///< res_ on the device (null: no resident graphs)
     unsigned long long* mirror_table_d_ = nullptr;               ///< device mirror table for resident_plan_set_mirror

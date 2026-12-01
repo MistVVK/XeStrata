@@ -2916,6 +2916,7 @@ void PlainModel::init_exec_slots() {
     mrexec_.assign(n, nullptr);
     exec_tw_.assign(n, int8_t{-1});
     rexec_tw_.assign(n, int8_t{-1});
+    sexec_qsa_mode_.assign(n, int8_t{-1});
 }
 
 bool PlainModel::prompt_int8() const {
@@ -6221,7 +6222,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             kv_append_cells((size_t) a, rows ? row_slot_[(size_t) t] : -1, step_ + (size_t) t * k::kStepCount, 1,
                             kcur_ + (size_t) t * NKV * HD, vc + (size_t) t * NKV * HD, cs);
         if (sparse_qsa_ && qsa_short_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
-            // every cell selected (or dense runtime override): keep indexer keys current, attend densely
+            // dense runtime override (!qsa_runtime_on_): keep indexer keys current, attend densely
             const QsaWeights& w = qsa_weights_[(size_t) a];
             const auto& ib = qsa_index_[(size_t) a];
             proj(w.k, hn_, qsa_raw_, T, false);
@@ -6247,6 +6248,44 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T,
                                         cs, window_of(b));
             }
+        } else if (sparse_qsa_ && qsa_below_bound_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
+            // Below the QSA exactness bound (pos + 1 <= 2051): keep indexer keys current, reuse qsa_ids_ filled once
+            // at the start of record_window, skip per-layer query/scores/top-k, and attend with qsa_decode_attn_batch.
+            const QsaWeights& w = qsa_weights_[(size_t) a];
+            const auto& ib = qsa_index_[(size_t) a];
+            proj(w.k, hn_, qsa_raw_, T, false);
+            for (int t = 0; t < T; ++t) {
+                k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
+                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
+                                             qsa_bf16_table_);
+                if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
+                    !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
+                    err = "plain model: copying the QSA tail"; return false;
+                }
+            }
+            if (twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a])) {
+                const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0);
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &rp);
+            }
+            const bool prof = qsa_scan_prof_ && !qsa_short_;
+            auto prof_mark = [&](int slot) {
+                if (!prof) return;
+                if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_layer_ev_[(size_t) a][(size_t) slot], cs);
+                else k::gpu_stamp(qsa_prof_dev_, (int) (2 + (size_t) a * 4 + (size_t) slot), cs);
+            };
+            prof_mark(0);
+            prof_mark(1);
+            prof_mark(2);
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_sparse(qcur_, kv_pools((size_t) a), qsa_ids_, step_, h_step_, 2052, qs,
+                                             attn_scratch_, attn_, T, cs, err))
+                    return false;
+            } else {
+                k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_,
+                                         T, cs);
+            }
+            prof_mark(3);
         } else if (sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
             const QsaWeights& w = qsa_weights_[(size_t) a];
             const auto& ib = qsa_index_[(size_t) a];
@@ -6679,6 +6718,7 @@ void PlainModel::drop_window_graphs() {
         if (g) { strata::gpu::graph_destroy(g); g = nullptr; }
     std::fill(exec_tw_.begin(), exec_tw_.end(), int8_t{-1});
     std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
+    std::fill(sexec_qsa_mode_.begin(), sexec_qsa_mode_.end(), int8_t{-1});
 }
 
 uint64_t PlainModel::gdn_rec_bytes() const {
@@ -6960,6 +7000,7 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
         k::copy_from_mapped(x_, first() ? m_emb_ : m_in_, (int64_t) T * N, cs);
     }
     k::copy_i32_from_mapped(step_, m_step_, (int64_t) T * k::kStepCount, cs);
+    if (qsa_below_bound_ && qsa_ids_ != nullptr) k::qsa_fill_exact_sel(step_, T, 2052, qsa_ids_, cs);
     k::copy_i32_from_mapped(pos_, m_pos_, (int64_t) opt_.max_t * (NH + NKV), cs);
     uint32_t ring = 0;
     const int core_len = loop_ad_.active ? (loop_ad_.core_end - loop_ad_.core_start) : 0;
@@ -7284,8 +7325,9 @@ void PlainModel::setup_int2() {
 // The graph of a window of T rows, the trunk's or (`mtp`) the MTP layer's, recorded once.
 bool PlainModel::record(int T, bool mtp, std::string& err) {
     if (step_form_.form() == 1) return true;   // run by run_window each time
-    return capture(T, mtp, (mtp ? mexec_ : qsa_short_ ? sexec_ : exec_)[(size_t) T],
-                   (mtp ? msegs_ : qsa_short_ ? ssegs_ : segs_)[(size_t) T], err);
+    const bool use_short_slot = qsa_short_ || qsa_below_bound_;
+    return capture(T, mtp, (mtp ? mexec_ : use_short_slot ? sexec_ : exec_)[(size_t) T],
+                   (mtp ? msegs_ : use_short_slot ? ssegs_ : segs_)[(size_t) T], err);
 }
 
 bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::string& err) {
@@ -7335,6 +7377,7 @@ bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::st
         drop(rexec_, v);
         if (v < exec_tw_.size()) exec_tw_[v] = -1;
         if (v < rexec_tw_.size()) rexec_tw_[v] = -1;
+        if (v < sexec_qsa_mode_.size()) sexec_qsa_mode_[v] = -1;
     }
     evicted = true;
     return true;
@@ -7362,6 +7405,7 @@ void PlainModel::drop_all_window_graphs() {
     drop_vec(mrexec_);
     std::fill(exec_tw_.begin(), exec_tw_.end(), int8_t{-1});
     std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
+    std::fill(sexec_qsa_mode_.begin(), sexec_qsa_mode_.end(), int8_t{-1});
 }
 
 bool PlainModel::ensure_batch_scratch(int batch_t, std::string& err) {
@@ -7710,7 +7754,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
                                bool defer) {
     if (T < 1 || (size_t) T >= exec_.size() || (size_t) T >= segs_.size() || (size_t) T >= sexec_.size() ||
         (size_t) T >= ssegs_.size() || (size_t) T >= rexec_.size() || (size_t) T >= exec_tw_.size() ||
-        (size_t) T >= rexec_tw_.size()) {
+        (size_t) T >= rexec_tw_.size() || (size_t) T >= sexec_qsa_mode_.size()) {
         err = "plain model: window graph slots are not initialized for T=" + std::to_string(T);
         return false;
     }
@@ -7724,21 +7768,30 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     const bool timing = !kv_cpu_split && step_form_.form() == -1 && T == 1;
     const bool eager = kv_cpu_split || step_form_.form() == 1 || (timing && step_form_.straight());
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
-    // the last row within the budget (or runtime QSA disabled, e.g. multimodal dense policy): keep indexer keys current
-    // while attending densely (sexec_ / ssegs_)
-    const bool short_qsa = sparse_qsa_ && !res && (!qsa_runtime_on_ || pos + T <= attn_shapes().idx_top_k);
-    const bool has_tw = sparse_qsa_ && twindex_ && twindex_->ready();
-    const bool want_tw = !short_qsa && has_tw && twindex_->should_select(pos + T, T, attn_shapes().idx_top_k);
-    qsa_short_ = short_qsa;
+    const k::QsaShapes qs = attn_shapes();
+    // Runtime QSA disabled (!qsa_runtime_on_, e.g. multimodal dense policy): keep indexer keys current and attend
+    // densely. Below the exactness bound (pos + T <= 2051, non-streamed, non-Twindex, !XESTRATA_QSA_EAGER): fill
+    // qsa_ids_ once per window and reuse across every QSA layer with the exact same qsa_decode_attn_batch kernel.
+    const bool dense_override = sparse_qsa_ && !qsa_runtime_on_;
+    const bool has_tw = sparse_qsa_ && qsa_runtime_on_ && twindex_ && twindex_->ready();
+    const bool want_tw = has_tw && twindex_->should_select(pos + T, T, qs.idx_top_k);
+    const bool below_bound = sparse_qsa_ && qsa_runtime_on_ && !want_tw && !any_qsa_kv_streamed() &&
+                             k::qsa_below_exact_bound(pos + T, qs);
+    const bool use_short_slot = dense_override || below_bound;
+    const int8_t target =
+        dense_override ? int8_t{3} : (below_bound ? int8_t{2} : (want_tw ? int8_t{1} : int8_t{0}));
+    qsa_short_ = dense_override;
+    qsa_below_bound_ = below_bound;
     qsa_use_tw_ = want_tw;
-    if (!eager && !short_qsa && has_tw) {
-        const int8_t target = want_tw ? int8_t{1} : int8_t{0};
+    struct QsaReset {
+        bool &sh, &bb, &tw;
+        ~QsaReset() { sh = false; bb = false; tw = false; }
+    } qsa_reset{qsa_short_, qsa_below_bound_, qsa_use_tw_};
+    if (!eager && sparse_qsa_) {
         if (res) {
             if (rexec_[(size_t) T] != nullptr && rexec_tw_[(size_t) T] != target) {
                 if (!strata::gpu::stream_sync(cs_)) {
-                    qsa_short_ = false;
-                    qsa_use_tw_ = false;
-                    err = std::string("plain model: twindex switch sync: ") + strata::gpu::last_error();
+                    err = std::string("plain model: QSA mode switch sync: ") + strata::gpu::last_error();
                     return false;
                 }
                 strata::gpu::graph_destroy(rexec_[(size_t) T]);
@@ -7751,11 +7804,24 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
                                  T, (long long) pos, (long long) ((pos + T) / 4),
                                  (long long) twindex_->runtime_threshold(T));
             }
+        } else if (use_short_slot) {
+            if ((sexec_[(size_t) T] != nullptr || !ssegs_[(size_t) T].empty()) &&
+                sexec_qsa_mode_[(size_t) T] != target) {
+                if (!strata::gpu::stream_sync(cs_)) {
+                    err = std::string("plain model: QSA mode switch sync: ") + strata::gpu::last_error();
+                    return false;
+                }
+                if (sexec_[(size_t) T] != nullptr) {
+                    strata::gpu::graph_destroy(sexec_[(size_t) T]);
+                    sexec_[(size_t) T] = nullptr;
+                }
+                for (auto* g : ssegs_[(size_t) T]) strata::gpu::graph_destroy(g);
+                ssegs_[(size_t) T].clear();
+                sexec_qsa_mode_[(size_t) T] = -1;
+            }
         } else if ((exec_[(size_t) T] != nullptr || !segs_[(size_t) T].empty()) && exec_tw_[(size_t) T] != target) {
             if (!strata::gpu::stream_sync(cs_)) {
-                qsa_short_ = false;
-                qsa_use_tw_ = false;
-                err = std::string("plain model: twindex switch sync: ") + strata::gpu::last_error();
+                err = std::string("plain model: QSA mode switch sync: ") + strata::gpu::last_error();
                 return false;
             }
             if (exec_[(size_t) T] != nullptr) {
@@ -7773,14 +7839,13 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
                              (long long) twindex_->runtime_threshold(T));
         }
     }
-    auto& ex = qsa_short_ ? sexec_ : exec_;
-    auto& sg = qsa_short_ ? ssegs_ : segs_;
-    if (!err.empty() || (!eager && !res && !record(T, false, err))) {
-        qsa_short_ = false;
-        qsa_use_tw_ = false;
-        return false;
+    auto& ex = use_short_slot ? sexec_ : exec_;
+    auto& sg = use_short_slot ? ssegs_ : segs_;
+    if (!err.empty() || (!eager && !res && !record(T, false, err))) return false;
+    if (!eager && !res) {
+        if (use_short_slot) sexec_qsa_mode_[(size_t) T] = target;
+        else exec_tw_[(size_t) T] = target;
     }
-    if (!eager && !short_qsa && !res) exec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
     const auto t0 = std::chrono::steady_clock::now();
     bool ok = false;
     if (eager) {
@@ -7793,8 +7858,9 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     } else {
         ok = launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
     }
-    if (ok && !eager && !short_qsa && res) rexec_tw_[(size_t) T] = want_tw ? int8_t{1} : int8_t{0};
+    if (ok && !eager && res) rexec_tw_[(size_t) T] = target;
     qsa_short_ = false;   // (the batch windows and the MTP layer record the full form)
+    qsa_below_bound_ = false;
     qsa_use_tw_ = false;
     if (!ok) return false;
     if (T > 1 && !defer && gdn_rec_qkv_ != nullptr && !commit_gdn_stage(T, T, err)) return false;
@@ -7807,7 +7873,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     res_count();
     if (vpr_.active() && !vram_pressure_tick(false, err)) return false;
     const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (qsa_scan_prof_ && !short_qsa) {
+    if (qsa_scan_prof_ && !dense_override) {
         if (qsa_scan_prof_events_) {
             float wms = 0.0f;
             if (strata::gpu::event_elapsed_ms(&wms, qsa_prof_win_ev_[0], qsa_prof_win_ev_[1])) {
@@ -8682,12 +8748,28 @@ bool PlainModel::forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, 
     tree_cur_ = &tree;
     tree_pos0_ = (int32_t) pos0;
     const bool prev_res_rec = res_rec_;
+    const bool prev_short = qsa_short_;
+    const bool prev_below = qsa_below_bound_;
+    const bool prev_tw = qsa_use_tw_;
+    const bool dense_override = sparse_qsa_ && !qsa_runtime_on_;
+    const bool has_tw = sparse_qsa_ && qsa_runtime_on_ && twindex_ && twindex_->ready();
+    const bool want_tw = has_tw && twindex_->should_select(pos0 + M, M, qs.idx_top_k);
+    qsa_short_ = dense_override;
+    qsa_use_tw_ = want_tw;
+    qsa_below_bound_ = sparse_qsa_ && qsa_runtime_on_ && !want_tw && !any_qsa_kv_streamed() &&
+                       k::qsa_below_exact_bound(pos0 + M, qs);
     if (!dense_) res_rec_ = true;
     struct TreeGuard {
         PlainModel& m;
-        bool prev_res;
-        ~TreeGuard() { m.tree_cur_ = nullptr; m.res_rec_ = prev_res; }
-    } guard{*this, prev_res_rec};
+        bool prev_res, prev_short, prev_below, prev_tw;
+        ~TreeGuard() {
+            m.tree_cur_ = nullptr;
+            m.res_rec_ = prev_res;
+            m.qsa_short_ = prev_short;
+            m.qsa_below_bound_ = prev_below;
+            m.qsa_use_tw_ = prev_tw;
+        }
+    } guard{*this, prev_res_rec, prev_short, prev_below, prev_tw};
     if (!run_window(M, false, err)) return false;
     pick(logits_, M, pos0, m_out_, cs_);
     if (!strata::gpu::stream_sync(cs_)) {
