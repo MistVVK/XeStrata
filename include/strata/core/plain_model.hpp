@@ -69,6 +69,9 @@
 
 namespace strata {
 class GgufModel;
+namespace artifact {
+class SafeTensorsDir;
+}
 }
 namespace strata::yskn {
 class Container;
@@ -949,6 +952,7 @@ private:
     struct Block {
         BlockKind kind = BlockKind::Attention;
         bool recurrent = false;
+        bool dense_ffn = false;         ///< true for leading dense FFN blocks in an MoE model (n_dense_lead > 0)
         int64_t gdn = -1, attn = -1;    ///< index among the GDN / Mamba-2 / attention blocks
         const float *attn_norm = nullptr, *post_norm = nullptr;
         W qkv, z, alpha, beta, ssm_out;                       // GDN
@@ -1492,6 +1496,13 @@ private:
     PlainOptions opt_;
     ModelSpec spec_;
     std::unique_ptr<GgufModel> model_;
+    std::unique_ptr<strata::artifact::SafeTensorsDir> st_dir_;   ///< safetensors directory (DeepSeek-V2 non-MLA)
+    bool load_block_st(int64_t l, Block& b, std::string& err);
+    bool upload_st_bf16(const std::string& name, int64_t expect_out, int64_t expect_in, W& out, std::string& err);
+    bool upload_st_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err);
+    bool softmax_router_norm() const {
+        return spec_.arch == ModelArch::DeepseekV2 ? spec_.expert_weights_norm : true;
+    }
     // --device cpu: the forward, and the picks' constraints on the host (set_logit_bias, set_allowed, set_history)
     std::unique_ptr<PlainCpu> cpu_;
     /// --gpu-layers not given, a dense model on one GPU: the blocks its free VRAM holds after the head, their K/V and a

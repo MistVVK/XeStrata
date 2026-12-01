@@ -227,6 +227,7 @@
 #include "strata/image/qi_pipeline.hpp"
 #include "strata/image/sam3.hpp"
 #include "strata/image/sam3_video.hpp"
+#include "strata/image/unlimited_svg_pipeline.hpp"
 #include "strata/image/w8_choice.hpp"
 #include "strata/image/yolo_detect.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -1456,7 +1457,7 @@ int serve(si::ImagePipeline& p) {
         std::string op;
         ls >> op;
         try {
-            if (op == "IMG" || op == "UPSV" || op == "SEGV") in.stop() = false;
+            if (op == "IMG" || op == "UPSV" || op == "SEGV" || op == "VECTORIZE") in.stop() = false;
             if (op == "IMG" || op == "NEED" || op == "RATIO" || op == "UPS" || op == "UPSNEED" || op == "UPSV" ||
                 op == "UPSVNEED")
                 aux_yield(aux);
@@ -1921,11 +1922,85 @@ int serve(si::ImagePipeline& p) {
                 aux_done(p, m);
                 std::printf("MATTE matte_s=%.4f backbone_s=%.4f decoder_s=%.4f mask_s=%.4f refine_s=%.4f\n",
                             seconds_since(t0), t.backbone, t.decoder, t.mask, refine_s);
+            } else if (op == "VECTORIZE") {   // VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>]
+                std::string model_dir, pic, out_ids;
+                ls >> model_dir >> pic >> out_ids;
+                if (!ls)
+                    throw std::invalid_argument(
+                        "VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>]");
+                model_dir = decoded_path(model_dir);
+                pic = decoded_path(pic);
+                out_ids = decoded_path(out_ids);
+                si::UnlimitedSvgRequest req;
+                for (std::string w; ls >> w;) {
+                    if (w.rfind("TEMP:", 0) == 0) req.temperature = std::stof(w.substr(5));
+                    else if (w.rfind("TOP_P:", 0) == 0) req.top_p = std::stof(w.substr(6));
+                    else if (w.rfind("TOP_K:", 0) == 0) req.top_k = std::stoi(w.substr(6));
+                    else if (w.rfind("MAX_TOKENS:", 0) == 0) req.max_tokens = std::stoi(w.substr(11));
+                    else if (w.rfind("SEED:", 0) == 0) req.seed = std::stoull(w.substr(5));
+                    else throw std::invalid_argument("VECTORIZE: unknown option " + w);
+                }
+                const si::QiRef img = read_image(pic);
+                // Release all resident pipeline/auxiliary weights so Stage 1 & Stage 2 run with full GPU headroom,
+                // and leave 0 MiB held afterward (never cached in aux).
+                aux_yield(aux);
+                detectors.release(true);
+                ups.release(true);
+                control.release();
+                p.release(true);
+                req.budget_bytes = p.budget();
+                std::vector<int32_t> ids;
+                si::UnlimitedSvgTimes times{};
+                std::string verr;
+                bool stopped = false;
+                const auto stage_cb = [](const char* st) {
+                    std::printf("STAGE %s\n", st);
+                    std::fflush(stdout);
+                };
+                const auto step_cb = [&](int done, int total) -> bool {
+                    std::printf("STEP %d %d\n", done, total);
+                    std::fflush(stdout);
+                    return !in.stop().load();
+                };
+                if (!si::UnlimitedSvgPipeline::run(model_dir, img, req, ids, times, verr, stage_cb, step_cb,
+                                                   &in.stop(), &stopped)) {
+                    if (stopped) throw si::QiStopped();
+                    throw std::runtime_error(verr);
+                }
+                {
+                    std::ofstream out_f(out_ids, std::ios::binary | std::ios::trunc);
+                    if (!out_f) throw std::runtime_error("cannot write " + out_ids);
+                    for (size_t i = 0; i < ids.size(); ++i) out_f << (i ? "," : "") << ids[i];
+                    out_f << "\n";
+                    if (!out_f) throw std::runtime_error("short write " + out_ids);
+                }
+                std::printf("VECTORIZED tokens=%zu encode_s=%.4f load_s=%.4f prefill_s=%.4f decode_s=%.4f eos=%d\n",
+                            ids.size(), times.encode_s, times.load_s, times.prefill_s, times.decode_s,
+                            times.ended_with_eos ? 1 : 0);
             } else if (op == "AUXNEED") {   // AUXNEED <kind> <weights> <width> <height> [...]
                 std::string kind, weights;
+                ls >> kind >> weights;
+                if (!ls) throw std::invalid_argument("AUXNEED <sam3|sam3video|florence|birefnet|control|vectorize> <weights> ...");
+                if (kind == "vectorize") {
+                    int64_t a1 = 0, a2 = 0, a3 = 0;
+                    int max_tok = 30000;
+                    if (ls >> a1) {
+                        if (ls >> a2 >> a3) max_tok = static_cast<int>(a3);
+                        else max_tok = static_cast<int>(a1);
+                    }
+                    const si::UnlimitedSvgNeed vn = si::UnlimitedSvgPipeline::need_bytes(max_tok);
+                    size_t free = 0, total = 0;
+                    strata::gpu::mem_info(&free, &total);
+                    std::printf("NEED least_mib=%llu full_mib=%llu held_mib=%llu free_mib=%llu cap_mib=%llu host_mib=0\n",
+                                (unsigned long long) (vn.least >> 20), (unsigned long long) (vn.full >> 20),
+                                (unsigned long long) (p.held() >> 20), (unsigned long long) (free >> 20),
+                                (unsigned long long) (total >> 20));
+                    std::fflush(stdout);
+                    continue;
+                }
                 int64_t w = 0, h = 0;
-                ls >> kind >> weights >> w >> h;
-                if (!ls) throw std::invalid_argument("AUXNEED <sam3|sam3video|florence|birefnet|control> <weights> <width> <height> ...");
+                ls >> w >> h;
+                if (!ls) throw std::invalid_argument("AUXNEED <sam3|sam3video|florence|birefnet|control|vectorize> <weights> <width> <height> ...");
                 uint64_t need = 0, held = 0;
                 if (kind == "sam3") {
                     si::Sam3& m = aux.get<si::Sam3>(weights);
@@ -2080,7 +2155,7 @@ int serve(si::ImagePipeline& p) {
             }
             std::string m = e.what();
             const bool auxiliary = op == "MATTE" || op == "SEGMENT" || op == "SEGV" || op == "FLORENCE" ||
-                                   op == "CONTROL" || op == "DETECT" || op == "COLORMAP";
+                                   op == "CONTROL" || op == "DETECT" || op == "COLORMAP" || op == "VECTORIZE";
             const bool refused = m.find("alloc_device:") != std::string::npos && m.find("refused") != std::string::npos;
             // a video's upscale too: refused past its plan (another program took the VRAM meanwhile), it starts again
             // once with every weight let go, its file written anew
@@ -2227,6 +2302,42 @@ int main(int argc, char** argv) {
     } trials_done;
     try {
         if (argc >= 2 && std::string(argv[1]) == "--upscale") return upscale_main(argc, argv);
+        // --vectorize <model_dir> <picture> <out_ids> [--temp F] [--top-p F] [--top-k N] [--max-tokens N] [--seed S]
+        if (argc >= 5 && std::string(argv[1]) == "--vectorize") {
+            const std::string model_dir = argv[2];
+            const std::string pic = argv[3];
+            const std::string out_ids = argv[4];
+            si::UnlimitedSvgRequest req;
+            for (int i = 5; i < argc; ++i) {
+                const std::string a = argv[i];
+                auto val = [&]() -> std::string {
+                    if (i + 1 >= argc) throw std::invalid_argument(a + " needs a value");
+                    return argv[++i];
+                };
+                if (a == "--temp") req.temperature = std::stof(val());
+                else if (a == "--top-p") req.top_p = std::stof(val());
+                else if (a == "--top-k") req.top_k = std::stoi(val());
+                else if (a == "--max-tokens") req.max_tokens = std::stoi(val());
+                else if (a == "--seed") req.seed = std::stoull(val());
+                else if (a == "--budget-mib") req.budget_bytes = std::stoull(val()) << 20;
+                else throw std::invalid_argument("unknown --vectorize option: " + a);
+            }
+            const si::QiRef img = read_image(pic);
+            std::vector<int32_t> ids;
+            si::UnlimitedSvgTimes times{};
+            std::string verr;
+            if (!si::UnlimitedSvgPipeline::run(model_dir, img, req, ids, times, verr))
+                throw std::runtime_error(verr);
+            std::ofstream out_f(out_ids, std::ios::binary | std::ios::trunc);
+            if (!out_f) throw std::runtime_error("cannot write " + out_ids);
+            for (size_t i = 0; i < ids.size(); ++i) out_f << (i ? "," : "") << ids[i];
+            out_f << "\n";
+            if (!out_f) throw std::runtime_error("short write " + out_ids);
+            std::printf("VECTORIZED tokens=%zu encode_s=%.4f load_s=%.4f prefill_s=%.4f decode_s=%.4f eos=%d\n",
+                        ids.size(), times.encode_s, times.load_s, times.prefill_s, times.decode_s,
+                        times.ended_with_eos ? 1 : 0);
+            return 0;
+        }
         // --detect <weights> <picture> [<threshold> [<masks>]]: the detector alone, no image model (tools and checks)
         if (argc >= 4 && std::string(argv[1]) == "--detect") {
             Detectors d;

@@ -1477,5 +1477,19 @@
   },
   "monitor.updated": {
     "pending": "ライブ · {time} 更新"
-  }
+  },
+  "tool.vectorize": "벡터화 (SVG)",
+  "tool.aboutVectorize": "래스터 이미지를 편집 가능한 SVG 벡터로 변환합니다 (Unlimited-SVG). 투명 이미지는 흰색 배경에 합성됩니다.",
+  "tool.vecPreset": "프리셋",
+  "tool.vecExact": "정확 / 로고 및 도표 (0.0)",
+  "tool.vecBalanced": "균형 (0.2)",
+  "tool.vecPhoto": "사진 / 일러스트 (0.6)",
+  "tool.vecCustom": "사용자 지정",
+  "tool.vecTemp": "온도 (Temperature)",
+  "tool.vecMaxTokens": "최대 토큰 수",
+  "tool.vecCopySvg": "SVG 복사",
+  "tool.vecSource": "SVG 소스",
+  "info.vecPreset": "Unlimited-SVG 온도 프리셋: 로고·아이콘·도표는 0.0(결정적), 일반 그래픽은 0.2, 사진이나 복잡한 일러스트는 0.6을 사용합니다.",
+  "info.vecTemp": "샘플링 온도(0~1). 0은 결정적 greedy 디코딩이며, 사진과 복잡한 일러스트에는 0.5~0.8이 적합합니다.",
+  "info.vecMaxTokens": "생성할 최대 SVG 토큰 수(64~30000). 복잡한 일러스트는 30000을 유지하세요."
 }

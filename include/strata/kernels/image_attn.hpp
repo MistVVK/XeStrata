@@ -111,6 +111,9 @@ void qi_layer_norm_f32(const float* x, const float* w, const float* b, int64_t T
 /// y16 = GELU(x), the exact (erf) form, n elements.
 void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream);
 
+/// y16 = QuickGELU(x) = x * sigmoid(1.702 * x), n elements (CLIP-L ViT).
+void qi_quick_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream);
+
 /// qkv [T][3 * heads * hd] (biased) -> q16, k16, v16 [rows][heads][128]: each head's hd channels, the rest zero (the
 /// attention takes 128); q and k rotated in 2D (`neox`: channel j paired with j + hd / 2; else interleaved 2j, 2j + 1;
 /// the first hd / 4 pairs by yx[2t], the next by yx[2t + 1], each at theta^(-4j / hd)); q times q_scale.

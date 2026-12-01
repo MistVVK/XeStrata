@@ -1485,5 +1485,19 @@
   },
   "monitor.updated": {
     "pending": "ライブ · {time} 更新"
-  }
+  },
+  "tool.vectorize": "Vectoriser (SVG)",
+  "tool.aboutVectorize": "Convertit une image matricielle en vecteur SVG modifiable (Unlimited-SVG). Les images transparentes sont composées sur fond blanc.",
+  "tool.vecPreset": "Préréglage",
+  "tool.vecExact": "Exact / Logo et schéma (0.0)",
+  "tool.vecBalanced": "Équilibré (0.2)",
+  "tool.vecPhoto": "Photo / Illustration (0.6)",
+  "tool.vecCustom": "Personnalisé",
+  "tool.vecTemp": "Température",
+  "tool.vecMaxTokens": "Jetons max.",
+  "tool.vecCopySvg": "Copier le SVG",
+  "tool.vecSource": "Source SVG",
+  "info.vecPreset": "Préréglages rapides de température pour Unlimited-SVG : 0,0 (déterministe) pour les logos, icônes et schémas ; 0,2 pour les graphiques équilibrés ; 0,6 pour les photos et illustrations riches.",
+  "info.vecTemp": "Température d'échantillonnage (0 à 1). 0 correspond à un décodage déterministe ; 0,5 à 0,8 convient mieux aux photographies et illustrations complexes.",
+  "info.vecMaxTokens": "Nombre maximal de jetons SVG générés (64 à 30000). Conservez 30000 pour les illustrations détaillées."
 }

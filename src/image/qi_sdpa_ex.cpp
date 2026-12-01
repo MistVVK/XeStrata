@@ -60,8 +60,8 @@ void finish(void* stream, const sycl::event& e, const char* what) {
 // the keys query row i of batch b reads (key_len, causal) and the additive terms of key j
 struct Masks {
     const int32_t* key_len;
-    const float *bias, *mask;
-    int64_t lq, lk, mask_n, causal_off;
+    const float *bias, *mask, *rel_h, *rel_w;
+    int64_t heads, lq, lk, mask_n, causal_off, rel_h_dim, rel_w_dim;
     bool causal;
     int64_t keys(int64_t b, int64_t i) const {
         int64_t n = key_len != nullptr ? (int64_t) key_len[b] : lk;
@@ -72,6 +72,11 @@ struct Masks {
         float a = 0.f;
         if (bias != nullptr) a += bias[(h * lq + i) * lk + j];
         if (mask != nullptr) a += mask[((b % mask_n) * lq + i) * lk + j];
+        if (rel_h != nullptr && rel_w != nullptr) {
+            const int64_t bh = b * heads + h;
+            const int64_t kh = j / rel_w_dim, kw = j - kh * rel_w_dim;
+            a += rel_h[(bh * lq + i) * rel_h_dim + kh] + rel_w[(bh * lq + i) * rel_w_dim + kw];
+        }
         return a;
     }
 };
@@ -81,7 +86,8 @@ struct Masks {
 template <int HD> void rows_kernel(const QiSdpa& a, int64_t qb, void* stream, int64_t S = 1, float* part = nullptr) {
     constexpr int64_t KT = 32;
     const int64_t hd = a.hd, nb = (a.lq + qb - 1) / qb, heads = a.heads;
-    const Masks mk{a.key_len, a.bias, a.mask, a.lq, a.lk, std::max<int64_t>(a.mask_n, 1), a.causal_off, a.causal};
+    const Masks mk{a.key_len, a.bias, a.mask, a.rel_h, a.rel_w, a.heads, a.lq, a.lk,
+                   std::max<int64_t>(a.mask_n, 1), a.causal_off, a.rel_h_dim, a.rel_w_dim, a.causal};
     const uint16_t *Q = a.q, *K = a.k, *V = a.v;
     uint16_t* O = a.out;
     const int64_t qr = a.q_row, qbs = a.q_batch, kr = a.k_row, kbs = a.k_batch, vr = a.v_row, vbs = a.v_batch,
@@ -274,7 +280,7 @@ bool matrix_biased(const QiSdpa& a, void* stream) {
 namespace mx = sycl::ext::oneapi::experimental::matrix;
 namespace syclex = sycl::ext::oneapi::experimental;
 
-template<int P>
+template<int P, bool HasRel = false>
 struct FlashHd64Kernel {
     using Ops = typename kernels::xe::attn::Path<P>::Ops;
     static constexpr int D = 64;
@@ -451,6 +457,15 @@ struct FlashHd64Kernel {
                     const size_t soff = soff0 + (size_t) qm * SREG;
                     const size_t poff = poff0 + (size_t) qm * TM * PLD;
                     const size_t roff = roff0 + (size_t) qm * 2 * TM;
+                    const int64_t qrow = my0 + (int64_t) qm * TM + r;
+                    const float* rh_row = nullptr;
+                    const float* rw_row = nullptr;
+                    if constexpr (HasRel) {
+                        if (qrow < a.lq) {
+                            rh_row = a.rel_h + (bh * a.lq + qrow) * a.rel_h_dim;
+                            rw_row = a.rel_w + (bh * a.lq + qrow) * a.rel_w_dim;
+                        }
+                    }
                     float s[CW];
                     float mx_ = -INFINITY;
                     for (int i = 0; i < CW; i += 4) {
@@ -458,8 +473,16 @@ struct FlashHd64Kernel {
                             *reinterpret_cast<const sycl::vec<float, 4>*>(&st[soff + (size_t) r * SLD + c0 + i]);
                         for (int u = 0; u < 4; ++u) {
                             const int64_t key = j0 + c0 + i + u;
-                            s[i + u] = key < a.lk ? v[u] * a.scale : -INFINITY;
-                            mx_ = sycl::fmax(mx_, s[i + u]);
+                            float sc = key < a.lk ? v[u] * a.scale : -INFINITY;
+                            if constexpr (HasRel) {
+                                if (key < a.lk && rh_row != nullptr) {
+                                    const int64_t kh = key / a.rel_w_dim;
+                                    const int64_t kw = key - kh * a.rel_w_dim;
+                                    sc += rh_row[kh] + rw_row[kw];
+                                }
+                            }
+                            s[i + u] = sc;
+                            mx_ = sycl::fmax(mx_, sc);
                         }
                     }
                     for (int off = 1; off < L; off <<= 1) mx_ = sycl::fmax(mx_, sycl::permute_group_by_xor(sg, mx_, off));
@@ -569,6 +592,7 @@ struct FlashHd64Kernel {
     }
 };
 
+template<bool HasRel = false>
 struct FlashHd64WmmaKernel {
     static constexpr int D = 64, BK = 32;
     [[maybe_unused]] static constexpr int DT = D / 16, CT = BK / 16;
@@ -661,10 +685,27 @@ struct FlashHd64WmmaKernel {
             float alpha[8];
             for (int e = 0; e < 8; ++e) {
                 float mx_ = m[e];
+                const int64_t qrow = my0 + w::row_of(hi, e);
+                const float* rh_row = nullptr;
+                const float* rw_row = nullptr;
+                if constexpr (HasRel) {
+                    if (qrow < a.lq) {
+                        rh_row = a.rel_h + (bh * a.lq + qrow) * a.rel_h_dim;
+                        rw_row = a.rel_w + (bh * a.lq + qrow) * a.rel_w_dim;
+                    }
+                }
                 for (int ct = 0; ct < CT; ++ct) {
                     const int64_t c = c0 + (int64_t) (ct * 16) + lo;
-                    sc[ct][e] = c < a.lk ? sc[ct][e] * a.scale : NEG;
-                    mx_ = sycl::fmax(mx_, sc[ct][e]);
+                    float sv = c < a.lk ? sc[ct][e] * a.scale : NEG;
+                    if constexpr (HasRel) {
+                        if (c < a.lk && rh_row != nullptr) {
+                            const int64_t kh = c / a.rel_w_dim;
+                            const int64_t kw = c - kh * a.rel_w_dim;
+                            sv += rh_row[kh] + rw_row[kw];
+                        }
+                    }
+                    sc[ct][e] = sv;
+                    mx_ = sycl::fmax(mx_, sv);
                 }
                 for (int x = 1; x < 16; x <<= 1) mx_ = sycl::fmax(mx_, sycl::permute_group_by_xor(sg, mx_, x));
                 alpha[e] = m[e] == NEG ? 0.0f : sycl::exp(m[e] - mx_);
@@ -708,9 +749,9 @@ struct FlashHd64WmmaKernel {
     }
 };
 
-template<int P>
+template<int P, bool HasRel>
 bool run_hd64_jm(sycl::queue& q, const QiSdpa& a, void* stream) {
-    using K = FlashHd64Kernel<P>;
+    using K = FlashHd64Kernel<P, HasRel>;
     const sycl::device dev = q.get_device();
     const bool direct_kv = (a.k_row % 8 == 0) && (a.v_row % 8 == 0);
     const bool use_wg_kv = !direct_kv || (a.lk % K::CH != 0);
@@ -740,8 +781,9 @@ bool run_hd64_jm(sycl::queue& q, const QiSdpa& a, void* stream) {
     return true;
 }
 
+template<bool HasRel>
 bool run_hd64_wmma(sycl::queue& q, const QiSdpa& a, void* stream) {
-    using K = FlashHd64WmmaKernel;
+    using K = FlashHd64WmmaKernel<HasRel>;
     const sycl::device dev = q.get_device();
     const size_t local = dev.get_info<sycl::info::device::local_mem_size>();
     const size_t wg_max = dev.get_info<sycl::info::device::max_work_group_size>();
@@ -773,11 +815,12 @@ bool flash_hd64(const QiSdpa& a, void* stream) {
     const sycl::device dev = q.get_device();
     static core::PerDevice<int> paths;
     const int p = paths.get(dev, [&dev] { return kernels::xe::attn::path(dev); });
+    const bool has_rel = (a.rel_h != nullptr && a.rel_w != nullptr);
     switch (p) {
-        case 0: return run_hd64_jm<0>(q, a, stream);
-        case 1: return run_hd64_jm<1>(q, a, stream);
-        case 2: return run_hd64_jm<2>(q, a, stream);
-        case 3: return run_hd64_wmma(q, a, stream);
+        case 0: return has_rel ? run_hd64_jm<0, true>(q, a, stream) : run_hd64_jm<0, false>(q, a, stream);
+        case 1: return has_rel ? run_hd64_jm<1, true>(q, a, stream) : run_hd64_jm<1, false>(q, a, stream);
+        case 2: return has_rel ? run_hd64_jm<2, true>(q, a, stream) : run_hd64_jm<2, false>(q, a, stream);
+        case 3: return has_rel ? run_hd64_wmma<true>(q, a, stream) : run_hd64_wmma<false>(q, a, stream);
         default: return false;
     }
 }
@@ -830,7 +873,8 @@ template <int HD> void rows_split(const QiSdpa& a, int64_t qb, int64_t S, void* 
 // part p of each row's into part[(row * S + p) * (hd + 2)] as rows_kernel's
 void few_kernel(const QiSdpa& a, int64_t L, void* stream, int64_t S = 1, float* part = nullptr) {
     const int64_t hd = a.hd, heads = a.heads, lq = a.lq;
-    const Masks mk{a.key_len, a.bias, a.mask, a.lq, a.lk, std::max<int64_t>(a.mask_n, 1), a.causal_off, a.causal};
+    const Masks mk{a.key_len, a.bias, a.mask, a.rel_h, a.rel_w, a.heads, a.lq, a.lk,
+                   std::max<int64_t>(a.mask_n, 1), a.causal_off, a.rel_h_dim, a.rel_w_dim, a.causal};
     const uint16_t *Q = a.q, *K = a.k, *V = a.v;
     uint16_t* O = a.out;
     const int64_t qr = a.q_row, qbs = a.q_batch, kr = a.k_row, kbs = a.k_batch, vr = a.v_row, vbs = a.v_batch,
@@ -891,7 +935,8 @@ void few_kernel(const QiSdpa& a, int64_t L, void* stream, int64_t S = 1, float* 
 
 bool qi_sdpa_ex_library(const QiSdpa& a, void* stream) {
     const int64_t row = a.heads * a.hd;
-    if (a.key_len != nullptr || a.bias != nullptr || a.mask != nullptr) return false;
+    if (a.key_len != nullptr || a.bias != nullptr || a.mask != nullptr || a.rel_h != nullptr || a.rel_w != nullptr)
+        return false;
     // causal rows the libraries take: each row its own position among as many keys (a text tower's)
     if (a.causal && (a.causal_off != 0 || a.lq != a.lk || a.batch != 1 || !qi_sdpa_causal(stream))) return false;
     if (a.q_row != row || a.k_row != row || a.v_row != row || a.o_row != row) return false;
@@ -918,6 +963,10 @@ void qi_sdpa_ex_own(const QiSdpa& a, void* stream) {
     if (a.batch <= 0 || a.lq <= 0 || a.heads <= 0) return;
     if (a.hd <= 0 || a.hd > 128) throw std::invalid_argument("qi_sdpa_ex: head size " + std::to_string(a.hd));
     if (a.lk <= 0) throw std::invalid_argument("qi_sdpa_ex: no keys");
+    const bool has_rel = (a.rel_h != nullptr || a.rel_w != nullptr);
+    if (has_rel && (a.rel_h == nullptr || a.rel_w == nullptr || a.rel_h_dim <= 0 || a.rel_w_dim <= 0 ||
+                    a.rel_h_dim * a.rel_w_dim != a.lk))
+        throw std::invalid_argument("qi_sdpa_ex: decomposed rel_h/rel_w dimensions must satisfy rel_h_dim * rel_w_dim == lk");
     const sycl::device dev = queue_for(stream).get_device();
     const auto wg = (int64_t) dev.get_info<sycl::info::device::max_work_group_size>();
     const auto units = (int64_t) dev.get_info<sycl::info::device::max_compute_units>();
@@ -949,8 +998,8 @@ void qi_sdpa_ex_own(const QiSdpa& a, void* stream) {
     // qi_sdpa_ex's measuring against this own path.
     if (kernels::flash_attn_path(&dev) >= 0 && a.key_len == nullptr && !a.causal) {
         if (a.bias != nullptr || a.mask != nullptr) {
-            if (a.kv_div == 1 && matrix_biased(a, stream)) return;
-        } else if ((a.hd == 64 && flash_hd64(a, stream)) || (a.batch == 1 && flash_padded(a, stream))) {
+            if (!has_rel && a.kv_div == 1 && matrix_biased(a, stream)) return;
+        } else if ((a.hd == 64 && flash_hd64(a, stream)) || (!has_rel && a.batch == 1 && flash_padded(a, stream))) {
             return;
         }
     }
@@ -973,7 +1022,7 @@ void qi_sdpa_ex_own(const QiSdpa& a, void* stream) {
 
 void qi_sdpa_ex(const QiSdpa& a, void* stream) {
     if (a.batch <= 0 || a.lq <= 0 || a.heads <= 0) return;
-    if (a.hd <= 0 || a.hd > 128 || a.lk <= 0 || a.key_len || a.bias || a.mask ||
+    if (a.hd <= 0 || a.hd > 128 || a.lk <= 0 || a.key_len || a.bias || a.mask || a.rel_h || a.rel_w ||
         (a.lq > 4 && a.lq <= kFewRows)) {
         qi_sdpa_ex_own(a, stream);   // the few rows past a decoder step: the own kernel, no maker's plan (kFewRows)
         return;

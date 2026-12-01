@@ -1485,5 +1485,19 @@
   },
   "monitor.updated": {
     "pending": "ライブ · {time} 更新"
-  }
+  },
+  "tool.vectorize": "Vectorizar (SVG)",
+  "tool.aboutVectorize": "Convierte una imagen rasterizada en un vector SVG editable (Unlimited-SVG). Las imágenes transparentes se componen sobre fondo blanco.",
+  "tool.vecPreset": "Preajuste",
+  "tool.vecExact": "Exacto / Logo y diagrama (0.0)",
+  "tool.vecBalanced": "Equilibrado (0.2)",
+  "tool.vecPhoto": "Foto / Ilustración (0.6)",
+  "tool.vecCustom": "Personalizado",
+  "tool.vecTemp": "Temperatura",
+  "tool.vecMaxTokens": "Tokens máx.",
+  "tool.vecCopySvg": "Copiar SVG",
+  "tool.vecSource": "Código SVG",
+  "info.vecPreset": "Preajustes rápidos de temperatura para Unlimited-SVG: 0.0 (determinista) para logos, iconos y diagramas; 0.2 para gráficos equilibrados; 0.6 para fotos e ilustraciones detalladas.",
+  "info.vecTemp": "Temperatura de muestreo (0 a 1). 0 es decodificación determinista; de 0.5 a 0.8 funciona mejor para fotografías e ilustraciones complejas.",
+  "info.vecMaxTokens": "Número máximo de tokens SVG generados (64 a 30000). Mantenga 30000 para ilustraciones complejas."
 }

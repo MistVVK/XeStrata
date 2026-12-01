@@ -11000,12 +11000,13 @@ OPTIONS = [
                      ["same", "The text model's GPU"]],
             default="auto", gpu_choices="pci", when=["images"], cli={"metavar": "auto|same|PCI"}),
     _option("image-tools", "Download the image tools' weights now (upscale, fix parts, find a region, remove the "
-            "background, control); else each on its first use",
+            "background, control, vectorize); else each on its first use",
             "yes (default): download now the weights the editing tools take by default or fall back to: the "
             "upscale's (SeedVR2 for this GPU and RAM, RealESRGAN), the parts' fix detectors, the region finders "
             "(Florence-2, SAM 3 once its license is agreed to), the background's removers (BiRefNet general and "
             "lite) and the control's (every control image's networks, the image models' own control weights); all: "
-            "the versions a request chooses as well (SeedVR2 7B sharp, the other BiRefNets); no: the server "
+            "the versions a request chooses as well (SeedVR2 7B sharp, the other BiRefNets, Unlimited-SVG for "
+            "vectorize_image); no: the server "
             "downloads each the first time a tool needs it, and that tool waits for it; asked when not given, yes "
             "with --yes",
             place="images",

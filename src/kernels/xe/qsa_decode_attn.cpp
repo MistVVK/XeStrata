@@ -68,7 +68,7 @@ bool shape_ok(const QsaShapes& s) {
     if (s.n_head_kv <= 0 || s.n_head % s.n_head_kv) return false;
     const int64_t g = s.n_head / s.n_head_kv;
     return (s.head_dim == 256 && (g == 12 || g == 8 || g == 6 || g == 4)) ||
-           (s.head_dim == 128 && (g == 10 || g == 6 || g == 16 || g == 8));
+           (s.head_dim == 128 && (g == 10 || g == 6 || g == 16 || g == 8 || g == 1));
 }
 
 // `f` on the shape's (head_dim, query heads per KV head)
@@ -82,6 +82,7 @@ bool with_shape(const QsaShapes& s, auto&& f) {
     else if (g == 16) f.template operator()<128, 16>();
     else if (g == 8) f.template operator()<128, 8>();
     else if (g == 10) f.template operator()<128, 10>();
+    else if (g == 1) f.template operator()<128, 1>();
     else return false;
     return true;
 }

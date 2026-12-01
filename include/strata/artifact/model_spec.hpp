@@ -34,6 +34,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -42,7 +44,7 @@ namespace strata {
 
 enum class ModelArch {
     Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55,
-    NemotronH
+    NemotronH, DeepseekV2
 };
 
 /// Per-layer block role for single-mixer hybrid architectures (e.g. nemotron_h / nemotron_h_moe).
@@ -159,6 +161,8 @@ struct ModelSpec {
     ExpertGating gating = ExpertGating::None;
     bool expert_weights_norm = false;
     double expert_weights_scale = 0;
+    double routed_scaling_factor = 1.0;   ///< DeepSeek-V2 routed expert scaling factor
+    bool shared_expert_gated = true;      ///< true for Qwen3.5-MoE sigmoid-gated shared expert; false for DeepSeek-V2
     std::vector<double> swiglu_clamp_exp, swiglu_clamp_shexp;   ///< per layer, empty when not written
 
     // hyper-connections (qwen4exp's gated residual, GLM-5.3-Flash's mHC)
@@ -676,6 +680,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
         for (int64_t i = 0; i < s.n_layer; ++i) s.recurrent[(size_t) i] = s.n_head_kv[(size_t) i] == 0;
         break;
     case ModelArch::NemotronH:
+    case ModelArch::DeepseekV2:
     case ModelArch::Qwen3Moe:
     case ModelArch::Plamo3:
     case ModelArch::Qwen3:
@@ -915,6 +920,127 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
             return false;
         }
     }
+    return true;
+}
+
+/// Populates `ModelSpec` from a non-MLA DeepSeek-V2 Hugging Face `config.json` string (e.g. Unlimited-SVG).
+inline bool read_deepseek_v2_config_json(const std::string& cfg, ModelSpec& s, std::string& err) {
+    s = ModelSpec{};
+    s.arch = ModelArch::DeepseekV2;
+    s.arch_name = "deepseek_v2";
+    std::string lang_cfg;
+    const std::string& src =
+        core::ernie5_5::json_top_value(cfg, "language_config", lang_cfg) && !lang_cfg.empty() && lang_cfg[0] == '{'
+            ? lang_cfg
+            : cfg;
+    auto find_val = [&](const char* key, std::string& out) -> bool {
+        return core::ernie5_5::json_top_value(src, key, out) ||
+               (&src != &cfg && core::ernie5_5::json_top_value(cfg, key, out));
+    };
+    auto req_num = [&](const char* key, double& out) -> bool {
+        std::string v;
+        if (!find_val(key, v)) {
+            err = std::string("deepseek_v2 config.json: missing ") + key;
+            return false;
+        }
+        try {
+            out = std::stod(v);
+        } catch (...) {
+            err = std::string("deepseek_v2 config.json: invalid ") + key + "=" + v;
+            return false;
+        }
+        return true;
+    };
+    auto opt_num = [&](const char* key, double dflt) -> double {
+        std::string v;
+        if (!find_val(key, v)) return dflt;
+        try { return std::stod(v); } catch (...) { return dflt; }
+    };
+    auto opt_bool = [&](const char* key, bool dflt) -> bool {
+        std::string v;
+        if (!find_val(key, v)) return dflt;
+        if (v == "true") return true;
+        if (v == "false") return false;
+        return dflt;
+    };
+    if (opt_bool("use_mla", false)) {
+        err = "deepseek_v2 config.json: MLA DeepSeek-V2 safetensors is not supported by this path (expected use_mla=false)";
+        return false;
+    }
+    double n_layer = 0, hidden = 0, vocab = 0, heads = 0, kv_heads = 0, dff = 0, eff = 0, nexp = 0, kexp = 0;
+    if (!req_num("num_hidden_layers", n_layer) || !req_num("hidden_size", hidden) ||
+        !req_num("vocab_size", vocab) || !req_num("num_attention_heads", heads) ||
+        !req_num("intermediate_size", dff) || !req_num("moe_intermediate_size", eff) ||
+        !req_num("n_routed_experts", nexp) || !req_num("num_experts_per_tok", kexp))
+        return false;
+    kv_heads = opt_num("num_key_value_heads", heads);
+    const int64_t nl = static_cast<int64_t>(n_layer);
+    const int64_t nh = static_cast<int64_t>(heads);
+    const int64_t nkv = static_cast<int64_t>(kv_heads);
+    const int64_t hdim = nh > 0 ? static_cast<int64_t>(hidden) / nh : 0;
+    if (nl <= 0 || nh <= 0 || nkv <= 0 || hdim <= 0 || static_cast<int64_t>(hidden) != nh * hdim) {
+        err = "deepseek_v2 config.json: invalid layer/head dimensions";
+        return false;
+    }
+    s.n_layer = nl;
+    s.n_embd = static_cast<int64_t>(hidden);
+    s.vocab_padded = s.vocab_unpadded = static_cast<int64_t>(vocab);
+    s.context_length = static_cast<int64_t>(opt_num("max_position_embeddings", 32768.0));
+    s.rms_eps = opt_num("rms_norm_eps", 1e-6);
+    s.norm_eps = s.rms_eps;
+    s.n_head = nh;
+    s.n_head_kv.assign(static_cast<size_t>(nl), nkv);
+    s.key_length = hdim;
+    s.value_length = hdim;
+    s.rope_dims = hdim;
+    s.rope_base = opt_num("rope_theta", 10000.0);
+    s.recurrent.assign(static_cast<size_t>(nl), false);
+    s.swa.assign(static_cast<size_t>(nl), false);
+    s.n_dense_lead = static_cast<int64_t>(opt_num("first_k_dense_replace", 0.0));
+    s.n_ff = static_cast<int64_t>(dff);
+    s.n_expert = static_cast<int64_t>(nexp);
+    s.n_expert_used = static_cast<int64_t>(kexp);
+    s.n_ff_exp = static_cast<int64_t>(eff);
+    s.n_expert_shared = static_cast<int64_t>(opt_num("n_shared_experts", 0.0));
+    s.n_ff_shexp = s.n_expert_shared > 0 ? s.n_expert_shared * s.n_ff_exp : 0;
+    s.gating = ExpertGating::Softmax;
+    s.expert_weights_norm = opt_bool("norm_topk_prob", false);
+    s.routed_scaling_factor = opt_num("routed_scaling_factor", 1.0);
+    s.shared_expert_gated = false;
+    if (s.n_dense_lead < 0 || s.n_dense_lead >= s.n_layer || (s.n_dense_lead > 0 && s.n_ff <= 0) ||
+        s.n_expert <= 0 || s.n_expert_used <= 0 || s.n_expert_used > s.n_expert || s.n_ff_exp <= 0) {
+        err = "deepseek_v2 config.json: invalid dense/MoE dimensions";
+        return false;
+    }
+    return true;
+}
+
+/// True when `path` is a directory containing `config.json` for a non-MLA DeepSeek-V2 model
+/// (e.g. `UnlimitedSVGForCausalLM` or `DeepseekV2ForCausalLM` with `use_mla=false`) and at least one `.safetensors`.
+inline bool is_deepseek_v2_safetensors_dir(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(path, ec)) return false;
+    const fs::path cfg_path = fs::path(path) / "config.json";
+    if (!fs::is_regular_file(cfg_path, ec)) return false;
+    bool has_st = false;
+    for (const auto& e : fs::directory_iterator(path, ec)) {
+        if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") {
+            has_st = true;
+            break;
+        }
+    }
+    if (!has_st) return false;
+    std::ifstream f(cfg_path, std::ios::binary);
+    if (!f) return false;
+    const std::string cfg((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::string archs;
+    if (!core::ernie5_5::json_top_value(cfg, "architectures", archs)) return false;
+    if (archs.find("UnlimitedSVGForCausalLM") == std::string::npos &&
+        archs.find("DeepseekV2ForCausalLM") == std::string::npos)
+        return false;
+    std::string mla;
+    if (core::ernie5_5::json_top_value(cfg, "use_mla", mla) && mla == "true") return false;
     return true;
 }
 

@@ -259,7 +259,7 @@ AUX_FIELDS = ("name", "status", "bytes", "total", "license", "source", "error", 
 # a step's time against the image's pixels, above the largest size measured (estimate_s): the attention's share grows
 # with them (the B70, Qwen-Image Turbo: 6.5 times the time at 4 times the pixels, 1.35); taken higher, to err long
 SIZE_EXP = 1.5
-FILE_NAME = re.compile(r"^[0-9a-f]{32}\.(png|jpeg|webp|jxl)$")
+FILE_NAME = re.compile(r"^[0-9a-f]{32}\.(png|jpeg|webp|jxl|svg)$")
 # OpenAI's output_format, and JPEG XL beside them -> the file's MIME type (Pillow writes jpeg and webp, libjxl's cjxl
 # jxl; PNG is png_rgba's)
 FORMATS = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp", "jxl": "image/jxl"}
@@ -4025,12 +4025,13 @@ class ImageGen:
                 self._say(f"video job failed: {why}")
                 raise ImageJobFailed(why) from e
 
-    def aux_ask(self, line: str, want: str, timeout: float = 600) -> dict:
-        """One request of the image tools' auxiliary models (image_regions: SEGMENT, FLORENCE, POLYMASK, MATTE) -> its
+    def aux_ask(self, line: str, want: str, timeout: float = 600,
+                cancel: threading.Event | None = None, step=None) -> dict:
+        """One request of the image tools' auxiliary models (image_regions, image_vectorize) -> its
         answer's fields."""
         with self.lock:
             self._ready()
-            return self.engine.ask(line, want, timeout)
+            return self.engine.ask(line, want, timeout, cancel=cancel, step=step)
 
     def detect(self, weights: Path, picture: bytes, threshold: float = FIX_THRESHOLD,
                masks: bool = False) -> tuple[list[dict], float]:
@@ -4332,6 +4333,7 @@ class ImageGen:
                     "text": "Reading the prompt", "sampling": "Sampling", "decode": "Decoding the image (VAE)",
                     "upscale": "Upscaling", "upscale-video": "Upscaling a video",
                     "segment-video": "Finding objects in a video", "segment": "Finding the region",
+                    "vectorize": "Vectorizing (SVG)",
                     "matte": "Removing the background", "control": "Making the control image",
                     "detect": "Finding the parts", "load": "Loading the weights",
                     "gpu-turn": "Waiting for another server's image job on this GPU"}
@@ -4395,7 +4397,7 @@ class ImageGen:
         # starts its bar again.  A model's weights read first (load) leave the bar where it is
         part = j.get("part", 0.0)   # a run that tells its share: the upscalers, Florence-2, SAM 3
         within = {"waiting": 0.0, "size": 0.01, "refs": 0.02, "text": 0.05, "sampling": 0.1 + 0.8 * done / steps,
-                  "decode": 0.9, "upscale": part, "segment": part}.get(stage, 0.0)
+                  "decode": 0.9, "upscale": part, "segment": part, "vectorize": part}.get(stage, 0.0)
         pieces = j.get("pieces") or 0   # a tiled drawing's tiles, the parts' fix's parts: each a share of the image
         if pieces > 0:
             within = (max(0, j.get("piece", 1) - 1) + within) / pieces
@@ -4822,6 +4824,13 @@ TOOLS: list[dict[str, Any]] = [
          "image": IMAGE_ARG,
          "version": {"type": "string", "enum": ["general", "lite", "lite-2k", "portrait", "matting", "hr", "dynamic"]},
          "background_color": {"type": "string", "description": "e.g. #ffffff"}}}},
+    {"name": "vectorize_image",
+     "description": "Convert a raster image (logo, icon, diagram, illustration, photo) into an editable SVG vector.",
+     "parameters": {"type": "object", "properties": {
+         "image": IMAGE_ARG,
+         "temperature": {"type": "number",
+                         "description": "0 (default) for logos/diagrams; 0.5-0.8 for photos/illustrations"},
+         "max_tokens": {"type": "integer", "description": "maximum SVG tokens to generate (default 30000)"}}}},
     {"name": "train_lora",
      "description": "Open the LoRA training panel in the chat: the user puts the pictures in, picks the kind "
                     "(character, style, other), the name, the trigger word and the model, captions the pictures and "
@@ -4835,7 +4844,7 @@ TOOLS: list[dict[str, Any]] = [
 CORE_TOOLS = ("generate_image", "edit_image")
 # the tools that start from an image
 EDIT_TOOLS = ("edit_image", "extend_image", "upscale_image", "fix_image", "edit_region", "find_region",
-              "remove_background", "control")
+              "remove_background", "vectorize_image", "control")
 # the always-shown skill of the image tools (serve/skills/image-tools), and the catalog load_skill reads: what each
 # image model offered is made for (the tools' "model" choice)
 SKILL_ALWAYS = "image-tools"
@@ -5511,7 +5520,7 @@ class ImageTools:
         # the request's "text": every GPU job on the text model's GPU, lent to the images, one after another
         lane = LENT_LANE if self.gpu == "text" and can_lend(self.models or getattr(self.svc, "images", None)) \
             else "images"
-        if name in ("find_region", "remove_background"):
+        if name in ("find_region", "remove_background", "vectorize_image"):
             gens = self._gens()
             return lane, gens[0].model if gens else self.gen.model, False
         if args.get("layout") not in (None, "", {}):
@@ -5781,6 +5790,22 @@ class ImageTools:
                            " Boxes only, no mask: edit_region with the same words draws the part."))
                 if not got["instances"]:
                     text = f"no {region!r} found by {got['model']}: try other words."
+            elif name == "vectorize_image":
+                from serve import image_vectorize
+                temp = float(parse_number(args.get("temperature"), "temperature", 0.0, 2.0, 0.0))
+                max_tok = int(parse_number(args.get("max_tokens"), "max_tokens", image_vectorize.MIN_MAX_TOKENS,
+                                           image_vectorize.MAX_MAX_TOKENS, image_vectorize.DEFAULT_MAX_TOKENS,
+                                           whole=True))
+                got = image_vectorize.vectorize(self.svc, gen, picture, temperature=temp, max_tokens=max_tok,
+                                                cancel=cancel)
+                url = f"/v1/images/files/{gen.store(got['svg'].encode('utf-8'), 'svg')}"
+                text = (f"Vectorized the image to SVG (Unlimited-SVG, {got['tokens']} tokens, {got['seconds']:.1f} s) "
+                        f"and the user sees it: {url}.")
+                text += place_words(moved or got.get("gpu"))
+                urls = [url]
+                ok = True
+                return {"ok": ok, "text": text, "chars": len(text), "truncated": False,
+                        "ms": int((time.monotonic() - t0) * 1000), "server": None, "tool": name, "images": urls}
             else:
                 version = image_regions.birefnet_version(args.get("version"))
                 bg = image_regions.parse_color(args.get("background_color"))
@@ -5842,8 +5867,9 @@ class ImageTools:
         self.calls += merged or 1
         if name == "train_lora":
             return self._train_lora_tool(args, t0)
-        if name in ("find_region", "remove_background", "upscale_video", "segment_video"):
-            r = (self._aux_tool(name, args, t0, cancel, lend) if name in ("find_region", "remove_background") else
+        if name in ("find_region", "remove_background", "vectorize_image", "upscale_video", "segment_video"):
+            r = (self._aux_tool(name, args, t0, cancel, lend)
+                 if name in ("find_region", "remove_background", "vectorize_image") else
                  self._video_tool(args, t0) if name == "upscale_video" else self._segment_video_tool(args, t0))
             if r["ok"]:
                 self.done_calls[key] = (r.get("images") or ["done"])[0]

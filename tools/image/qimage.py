@@ -151,6 +151,7 @@ REVISIONS = {                                       # the `sha` of https://huggi
     "ZhengPeng7/BiRefNet_dynamic": "280306042f57b7a33854319da62fd86aaa89ec4c",                     # 2026-11-07
     "nvidia/Nemotron-Labs-Image-30B-A3B": "d7c2ba6a59a384080f0bdd5b1e846da03804cdd1",              # 2026-11-29
     "AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF": "f0d9baa3ead2fcafce876c4f0204fc005ccc4ee7",     # 2026-11-29
+    "baidu/Unlimited-SVG": "b75458ab68df9088cbb3ad64db7ea59ac6d062d6",                             # 2026-12-01
 }
 
 # The models' terms (setup.py's MODEL_TERMS has the text models'): for each repository above, the license's name as
@@ -590,6 +591,15 @@ TERMS: dict[str, dict] = {
              "45ce76fb12a837a7a83f7032e9bf99693696de160974687219188ed4fe0ffd6a"),
         ],
     },
+    "baidu/Unlimited-SVG": {
+        "license": "MIT License",
+        "card": "mit",
+        "texts": [
+            ("hf:baidu/Unlimited-SVG",
+             "b75458ab68df9088cbb3ad64db7ea59ac6d062d6", "LICENSE", 1060,
+             "574897fbc28338fab9e68c92e2ee17b5a011e0e7dca3dab94974a1db80863c56"),
+        ],
+    },
 }
 _DIT = "unsloth/Qwen-Image-2.1-Turbo-GGUF"
 _BASE = "unsloth/Qwen-Image-2.1-GGUF"
@@ -629,6 +639,7 @@ _MC = "Comfy-Org/MOSS-Image"                    # darask0's color and depth adap
 _M4 = "akhaliq/MOSS-Image-SFT-4-steps"           # MOSS-Image's Euler-native 4-step LoRA
 _NLI = "nvidia/Nemotron-Labs-Image-30B-A3B"      # Nemotron-Labs-Image-30B-A3B L24SQ tokenizer
 _NLI_G = "AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF"   # Nemotron-Labs-Image-30B-A3B GGUF quantizations
+_USVG = "baidu/Unlimited-SVG"                    # Unlimited-SVG raster-to-SVG vectorizer
 # name -> (repo, path in the repo, bytes, sha256): the Hub's LFS pointers at the pinned revisions
 FILES = {
     # the DiTs, "<dit>-<QUANTS>"
@@ -878,6 +889,15 @@ FILES = {
                                  "c1638cd3c766d283ed77e1cc0f73a5687edd4803800e7fc333eddde83732de44"),
     "nemotron-labs-image-vae": (_NLI, "Nemotron-Labs-Image-Tokenizer/model.safetensors", 2_569_713_904,
                                 "1d94c3f77f601d7b2c8ccffe87a8851234fb12dd6f25d2070ababfaabedbbb95"),
+    # Unlimited-SVG: raster-to-SVG model (BF16 safetensors + config + tokenizer + LICENSE)
+    "unlimited-svg": (_USVG, "model-00001-of-000001.safetensors", 6_672_547_088,
+                      "50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc"),
+    "unlimited-svg-config": (_USVG, "config.json", 2_898,
+                             "3e2add1fd92fdb163f02be3af1ae9b765f3e1bf3cd018ea0b6fbce9207ca3f7f"),
+    "unlimited-svg-tokenizer": (_USVG, "tokenizer.json", 10_350_376,
+                                "1c48b414abc79b697aeda45882188988393557ac349850e684fa1cd5c47304ad"),
+    "unlimited-svg-license": (_USVG, "LICENSE", 1_060,
+                              "574897fbc28338fab9e68c92e2ee17b5a011e0e7dca3dab94974a1db80863c56"),
 }
 # MOSS-Image's bf16 DiT shards, the only files whose blocks the engine quantizes to Q8_0 in RAM
 MOSS_DIT_SHARDS = tuple(k for k in FILES if k.startswith(("moss-sft-", "moss-base-")) and k[-1].isdigit())
@@ -1036,7 +1056,7 @@ LOCAL_NAMES = {"mf-trail-vae": "flux2-klein-vae.safetensors", "moss-vae": "moss-
                "anima-t5-tokenizer": "t5-tokenizer.json"}
 # the image tools the server offers for every model (serve/images.py TOOLS), for setup --describe
 IMAGE_TOOLS = ("generate_image", "edit_image", "extend_image", "upscale_image", "upscale_video", "segment_video",
-               "fix_image", "edit_region", "find_region", "control", "remove_background")
+               "fix_image", "edit_region", "find_region", "control", "remove_background", "vectorize_image")
 # The image tools' auxiliary weights (serve/image_aux.py): name -> the FILES entry downloaded, what it is converted
 # with ("yolo": tools/image/yolo_pt.py, "esrgan": tools/image/esrgan.py, each a PyTorch checkpoint to safetensors; None:
 # used as it is), the file the engine reads, and the license shown when it is downloaded.  They live in AUX_DIR beside
@@ -1068,6 +1088,7 @@ _DWPOSE_LICENSE = "Apache-2.0, DWPose (Zhendong Yang et al.), https://github.com
 _YOLOX_LICENSE = "Apache-2.0, Megvii's YOLOX, https://github.com/Megvii-BaseDetection/YOLOX"
 _MOSS_CONTROL_LICENSE = (f"Apache-2.0, darask0's MOSS-Image color and depth control adapter, repackaged by Comfy-Org, "
                          f"https://huggingface.co/{_MC}")
+_UNLIMITED_SVG_LICENSE = f"MIT, Baidu's Unlimited-SVG (https://huggingface.co/{_USVG})"
 AUX = {
     "yolo-face": {"file": "yolo-face", "convert": "yolo", "out": "face_yolov8m.safetensors", "license": _YOLO_LICENSE},
     "yolo-hand": {"file": "yolo-hand", "convert": "yolo", "out": "hand_yolov8s.safetensors", "license": _YOLO_LICENSE},
@@ -1124,6 +1145,15 @@ AUX = {
     # MOSS-Image's color and depth control (its LoRA and its widened input projection in one file)
     "moss-control": {"file": "moss-control", "convert": None, "out": "moss-color-depth-control.safetensors",
                      "license": _MOSS_CONTROL_LICENSE},
+    # Unlimited-SVG: raster-to-SVG vectorizer (single BF16 safetensors shard + config + tokenizer + LICENSE)
+    "unlimited-svg": {"file": "unlimited-svg", "convert": None,
+                      "out": "unlimited-svg/model-00001-of-000001.safetensors", "license": _UNLIMITED_SVG_LICENSE},
+    "unlimited-svg-config": {"file": "unlimited-svg-config", "convert": None,
+                             "out": "unlimited-svg/config.json", "license": _UNLIMITED_SVG_LICENSE},
+    "unlimited-svg-tokenizer": {"file": "unlimited-svg-tokenizer", "convert": None,
+                                "out": "unlimited-svg/tokenizer.json", "license": _UNLIMITED_SVG_LICENSE},
+    "unlimited-svg-license": {"file": "unlimited-svg-license", "convert": None,
+                              "out": "unlimited-svg/LICENSE", "license": _UNLIMITED_SVG_LICENSE},
 }
 # the control images (xestrata-image's CONTROL kinds) and the AUX weights each needs, in the order the engine's W:, W2:
 CNET_KINDS = {"canny": (), "gray": (), "scribble": (), "scribble_xdog": (), "scribble_hed": ("cnet-hed",),
@@ -1417,7 +1447,8 @@ def aux_note() -> str:
             f"V2 Small, {_DEPTH_LICENSE}; HED, {_HED_LICENSE}; line art, {_LINEART_LICENSE}; M-LSD, {_MLSD_LICENSE}; "
             f"DWPose, {_DWPOSE_LICENSE}, with YOLOX-L, {_YOLOX_LICENSE}; MOSS-Image's color and depth control, "
             f"{_MOSS_CONTROL_LICENSE}; thedeoxen's MOSS-Image control LoRAs, Apache-2.0 "
-            f"(https://huggingface.co/{moss_control_repo('canny')})")
+            f"(https://huggingface.co/{moss_control_repo('canny')}); vectorize_image's Unlimited-SVG, "
+            f"{_UNLIMITED_SVG_LICENSE}")
 
 
 def license_note(dit: str) -> str:

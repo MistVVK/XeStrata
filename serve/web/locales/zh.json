@@ -1247,5 +1247,19 @@
   "monitor.title": "API 监控",
   "monitor.truncated": "监控捕获已于 256K 字符处截断。API 响应未被截断。",
   "monitor.unload": "卸载文本模型",
-  "monitor.updated": "实时 · 更新于 {time}"
+  "monitor.updated": "实时 · 更新于 {time}",
+  "tool.vectorize": "矢量化 (SVG)",
+  "tool.aboutVectorize": "将位图转换为可编辑的 SVG 矢量图（Unlimited-SVG）。透明图像会自动合成到白色背景上。",
+  "tool.vecPreset": "预设",
+  "tool.vecExact": "精确 / 徽标与图表 (0.0)",
+  "tool.vecBalanced": "均衡 (0.2)",
+  "tool.vecPhoto": "照片 / 插画 (0.6)",
+  "tool.vecCustom": "自定义",
+  "tool.vecTemp": "温度 (Temperature)",
+  "tool.vecMaxTokens": "最大 Token 数",
+  "tool.vecCopySvg": "复制 SVG",
+  "tool.vecSource": "SVG 源码",
+  "info.vecPreset": "Unlimited-SVG 温度预设：徽标、图标与图表推荐 0.0（贪心解码）；一般图形推荐 0.2；照片与复杂插画推荐 0.6。",
+  "info.vecTemp": "采样温度（0 至 1）。0 为确定性贪心解码；0.5 至 0.8 更适合照片与复杂插画。",
+  "info.vecMaxTokens": "生成的最大 SVG Token 数（64 至 30000）。复杂插画请保持 30000。"
 }

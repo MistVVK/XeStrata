@@ -292,6 +292,12 @@ void ImageVitRunner::run_mlp(const ImageVitBlock& blk, float* x32, int64_t T) {
     if (cfg_.mlp == VitMlpKind::gelu_tanh) {
         run_linear(blk.fc1, a16_, mlp32_, T, F, /*add_bias=*/true);
         qi_gelu16(mlp32_, T * F, mlp16_, s_);
+    } else if (cfg_.mlp == VitMlpKind::gelu_exact) {
+        run_linear(blk.fc1, a16_, mlp32_, T, F, /*add_bias=*/true);
+        qi_gelu_erf16(mlp32_, T * F, mlp16_, s_);
+    } else if (cfg_.mlp == VitMlpKind::quick_gelu) {
+        run_linear(blk.fc1, a16_, mlp32_, T, F, /*add_bias=*/true);
+        qi_quick_gelu16(mlp32_, T * F, mlp16_, s_);
     } else if (cfg_.mlp_gate_up_fused) {
         run_linear(blk.fc1, a16_, mlp32_, T, 2 * F, /*add_bias=*/true);
         prefill::swiglu_pair(mlp32_, mlp32_ + F, mlp16_, T, s_, F, 2 * F);

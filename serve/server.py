@@ -104,6 +104,7 @@ from serve import images as images_api  # noqa: E402
 from serve import image_aux  # noqa: E402
 from serve import image_controls as controls_api  # noqa: E402
 from serve import image_regions as regions_api  # noqa: E402
+from serve import image_vectorize as vectorize_api  # noqa: E402
 from serve import videos as videos_api  # noqa: E402
 from serve import lora_train as lora_train_api  # noqa: E402
 from serve import loras as lora_api  # noqa: E402
@@ -10044,7 +10045,13 @@ def make_handler(svc: Service):
                     return
                 body = f.read_bytes()
                 self.send_response(200)
-                self.send_header("Content-Type", images_api.FORMATS[f.suffix[1:]])
+                ext = f.suffix[1:]
+                if ext == "svg":
+                    self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                    self.send_header("Content-Security-Policy", "sandbox")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                else:
+                    self.send_header("Content-Type", images_api.FORMATS[ext])
                 self.send_header("Cache-Control", "private, max-age=86400")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -10150,6 +10157,8 @@ def make_handler(svc: Service):
                          for name, (method, variant) in images_api.UPSCALE_MODELS.items()]
                 # the segmenters and BiRefNet: POST /v1/images/segmentations, /v1/images/remove-background
                 data += [{**m, **common, "status": {"value": "loaded"}} for m in regions_api.models()]
+                # Unlimited-SVG: POST /v1/images/vectorize
+                data += [{**m, **common, "status": {"value": "loaded"}} for m in vectorize_api.models()]
             if svc.translation is not None:              # the translation model: chat, completions, DeepL, Libre
                 tm = svc.translation.model
                 data.append({"id": tm.id, **common,
@@ -10568,6 +10577,9 @@ def make_handler(svc: Service):
                 if path in ("/v1/images/segmentations", "/v1/images/remove-background",
                             "/v2beta/stable-image/edit/remove-background"):   # forms or JSON (image_regions)
                     self._images_regions(path)
+                    return
+                if path == "/v1/images/vectorize":   # raster image to SVG (image_vectorize)
+                    self._images_vectorize()
                     return
                 if path == "/v1/images/controls":   # a control image alone, to look at before sending (image_controls)
                     self._images_controls()
@@ -11359,6 +11371,40 @@ def make_handler(svc: Service):
                     self.send_header("seed", "0")
                     self.end_headers()
                     self.wfile.write(data)
+            except (images_api.AuxPending, images_api.ImageJobFailed) as e:
+                self._aux_failed(e)
+
+        def _images_vectorize(self) -> None:
+            """POST /v1/images/vectorize (image_vectorize): raster image -> validated SVG document (JSON or raw SVG)."""
+            if not self._images_available():
+                return
+            fields, picture = self._one_image()
+            picture = Vision.normalize(picture)
+            gen = next((g for g in svc.images.gens.values() if g.engine.alive()), svc.images.default)
+            images_api.check_tool(gen.cfg, "vectorize_image")
+            req = vectorize_api.vectorize_request(fields)
+            gen, moved = images_api.place(svc, gen, images_api.gpu_field(fields))
+            svc.last_request_at = time.time()
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            addr = cast(Any, self.server.server_address)
+            host = self.headers.get("Host") or f"{addr[0]}:{addr[1]}"
+            scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "http"
+            try:
+                print(f"[xestrata] vectorize: temp={req['temperature']} max_tokens={req['max_tokens']}", flush=True)
+                res = with_gpu(vectorize_api.vectorize_response(svc, gen, req, picture, f"{scheme}://{host}", cancel),
+                               moved)
+                if req["response_format"] == "svg":
+                    body = res["svg"].encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                    self.send_header("Content-Security-Policy", "sandbox")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self._json(200, res)
             except (images_api.AuxPending, images_api.ImageJobFailed) as e:
                 self._aux_failed(e)
 

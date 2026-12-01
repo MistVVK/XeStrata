@@ -28,6 +28,13 @@ struct QiSdpa {
     const float* bias = nullptr;
     const float* mask = nullptr;
     int64_t mask_n = 1;
+    /// Optional decomposed 2D relative position bias (SAM ViT): added online to score[b, h, i, j] as
+    /// rel_h[(b * heads + h) * lq * rel_h_dim + i * rel_h_dim + (j / rel_w_dim)] +
+    /// rel_w[(b * heads + h) * lq * rel_w_dim + i * rel_w_dim + (j % rel_w_dim)], avoiding dense [lq, lk] bias
+    /// materialization.  Requires rel_h_dim * rel_w_dim == lk when non-null.
+    const float* rel_h = nullptr;
+    const float* rel_w = nullptr;
+    int64_t rel_h_dim = 0, rel_w_dim = 0;
 };
 
 /// Through qi_sdpa (a GPU maker's kernel) where its contract takes the shape (no mask or bias, rows laid out one

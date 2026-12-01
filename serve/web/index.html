@@ -394,7 +394,8 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
             <button type="button" class="st-btn st-btn--secondary" data-send-tool="upscale" data-i18n="tool.upscale">Upscale</button>
             <button type="button" class="st-btn st-btn--secondary" data-send-tool="fix" data-i18n="tool.fix">Fix parts</button>
             <button type="button" class="st-btn st-btn--secondary" data-send-tool="segment" data-i18n="tool.segment">Find parts</button>
-            <button type="button" class="st-btn st-btn--secondary" data-send-tool="rembg" data-i18n="tool.rembg">Remove background</button></span>
+            <button type="button" class="st-btn st-btn--secondary" data-send-tool="rembg" data-i18n="tool.rembg">Remove background</button>
+            <button type="button" class="st-btn st-btn--secondary" data-send-tool="vectorize" data-i18n="tool.vectorize">Vectorize (SVG)</button></span>
         </div>
         <details class="img-info" id="img-info-box" hidden open><summary data-i18n="img.info">Generation info</summary>
           <div class="img-info__text" id="img-info"></div></details>
@@ -426,6 +427,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
           <button type="button" role="radio" data-tool="fix" aria-checked="false" data-i18n="tool.fix">Fix parts</button>
           <button type="button" role="radio" data-tool="segment" aria-checked="false" data-i18n="tool.segment">Find parts</button>
           <button type="button" role="radio" data-tool="rembg" aria-checked="false" data-i18n="tool.rembg">Remove background</button>
+          <button type="button" role="radio" data-tool="vectorize" aria-checked="false" data-i18n="tool.vectorize">Vectorize (SVG)</button>
         </div>
         <span class="composer-hint" id="tool-about"></span>
         <label class="st-field" id="tool-file-f"><span data-i18n="tool.image">Image (or drop one here)</span>
@@ -476,7 +478,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
             <input class="img-sl__range" type="range" data-for="tool-fix-strength" tabindex="-1" aria-hidden="true"></label>
         </div>
         <!-- the model that draws (the upscale's redraw_model, the parts' fix's model) and its seed -->
-        <div class="tool-fields" data-tool="upscale fix">
+        <div class="tool-fields" data-tool="upscale fix vectorize">
           <label class="st-field" id="tool-model-f" hidden><span data-info="drawModel" data-i18n="tool.drawModel">Image model that draws</span>
             <select class="st-input" id="tool-model"></select></label>
           <label class="st-field" id="tool-seed-f"><span data-info="seed" data-i18n="img.seed">Seed</span>
@@ -524,6 +526,20 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
             <input class="st-input" id="tool-bg-blur" type="number" min="0" max="32" step="0.5" placeholder="0"></span>
             <input class="img-sl__range" type="range" data-for="tool-bg-blur" tabindex="-1" aria-hidden="true"></label>
         </div>
+        <!-- /v1/images/vectorize: Unlimited-SVG (temperature, max_tokens, seed) -->
+        <div class="tool-fields" data-tool="vectorize" hidden>
+          <label class="st-field"><span data-info="vecPreset" data-i18n="tool.vecPreset">Preset</span>
+            <select class="st-input" id="tool-vec-preset">
+              <option value="0" data-i18n="tool.vecExact">Exact / Logo &amp; Diagram (0.0)</option>
+              <option value="0.2" data-i18n="tool.vecBalanced">Balanced (0.2)</option>
+              <option value="0.6" data-i18n="tool.vecPhoto">Photo / Illustration (0.6)</option>
+              <option value="custom" data-i18n="tool.vecCustom">Custom</option></select></label>
+          <label class="st-field img-sl"><span class="img-sl__head"><span data-info="vecTemp" data-i18n="tool.vecTemp">Temperature</span>
+            <input class="st-input" id="tool-vec-temp" type="number" min="0" max="1" step="0.05" value="0"></span>
+            <input class="img-sl__range" type="range" data-for="tool-vec-temp" tabindex="-1" aria-hidden="true"></label>
+          <label class="st-field"><span data-info="vecMaxTokens" data-i18n="tool.vecMaxTokens">Max tokens</span>
+            <input class="st-input" id="tool-vec-max" type="number" min="64" max="30000" step="256" value="30000"></label>
+        </div>
         <!-- the picture's format and quality (the Images tab's choices): the tools that make a picture -->
         <div class="tool-fields" data-tool="upscale fix rembg">
           <label class="st-field"><span data-i18n="img.format">Format</span>
@@ -556,10 +572,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
             <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-edit"/></svg><span data-i18n="img.toRef">To img2img</span></button>
           <button type="button" class="st-btn st-btn--secondary" id="tool-to-mask" hidden title="The image to img2img with the parts found as its mask" data-i18n-title="tool.toMaskTitle">
             <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-edit"/></svg><span data-i18n="tool.toMask">Edit these parts</span></button>
+          <button type="button" class="st-btn st-btn--secondary" id="tool-copy-svg" hidden data-i18n="tool.vecCopySvg">Copy SVG</button>
           <button type="button" class="st-btn st-btn--icon" id="tool-copy" title="Copy the request (JSON)" aria-label="Copy the request (JSON)"
                   data-i18n-title="img.copyRequest" data-i18n-label="img.copyRequest">
             <svg class="st-icon"><use href="web/sprite.svg#i-copy"/></svg></button>
         </div>
+        <details class="img-info" id="tool-svg-box" hidden><summary data-i18n="tool.vecSource">SVG source</summary>
+          <pre class="img-info__text tool-svg-code" id="tool-svg-code"></pre></details>
         <details class="img-info" id="tool-info-box" hidden open><summary data-i18n="img.info">Generation info</summary>
           <div class="img-info__text" id="tool-info"></div></details>
         <span class="composer-hint" id="tool-hint"></span>

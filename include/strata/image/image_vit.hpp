@@ -19,7 +19,7 @@
 namespace strata::image {
 
 enum class VitNormKind : uint8_t { layer_norm, rms_norm };
-enum class VitMlpKind : uint8_t { gelu_tanh, swiglu };
+enum class VitMlpKind : uint8_t { gelu_tanh, gelu_exact, quick_gelu, swiglu };
 enum class VitRopeKind : uint8_t { none, neox, interleaved, split_2d_neox };
 
 /// Shape and arithmetic configuration for a ViT stack (purely capability/shape-driven).

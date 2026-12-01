@@ -416,7 +416,7 @@ def _contract(ctx: dict, base: str) -> str:
         + "; fetch it and send the bytes, or pass a link you already have as a URL. There is no general "
         "`POST /v1/images/files` upload (that POST answers 404): get a link from a `response_format=url` response of "
         "`/v1/images/edits`, `/v1/images/upscale`, `/v1/images/segmentations`, `/v1/images/remove-background`, "
-        "`/v1/images/controls` or `/v1/videos/files`.",
+        "`/v1/images/vectorize`, `/v1/images/controls` or `/v1/videos/files`.",
         "- Result links: a response's `url` is absolute; a chat tool's `/v1/images/files/...` is relative. Copy "
         "links exactly, never invent one. Only the newest files are kept, so an old link can 404. Masks and control "
         "maps are saved in the same place. `POST /v1/images/segmentations` returns a mask inline (`data[].mask`: "

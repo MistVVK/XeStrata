@@ -457,7 +457,7 @@ bool PlainModel::prompt_warm_products(std::string& err) {
                 unbind_block(l);
                 continue;
             }
-            const bool shared = has_shared_ || dense_;
+            const bool shared = has_shared_ || dense_ || b.dense_ffn;
             if (!(b.recurrent ? cold(b.qkv) || cold(b.z) || cold(b.alpha, 2 * HV) || cold(b.beta, 2 * HV) ||
                                     cold(b.ssm_out)
                               : cold(b.q) || cold(b.k) || cold(b.v) || cold(b.o)) &&
@@ -2009,10 +2009,17 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* out, int64_t heads,
                                          const int32_t* pos) {
                         const int64_t per = 65535 / heads;
-                        for (int64_t t0 = 0; t0 < T; t0 += per)
-                            k::native_qsa_rms_norm_rope(in + t0 * heads * in_row, (int) in_row, gamma, out + t0 * heads * HD,
-                                                        (int) (std::min(per, T - t0) * heads), (int) HD,
-                                                        (int) s.rope_dims, eps, rope_of(b), pos + t0 * heads, cs);
+                        for (int64_t t0 = 0; t0 < T; t0 += per) {
+                            const int n_rows = (int) (std::min(per, T - t0) * heads);
+                            if (gamma != nullptr) {
+                                k::native_qsa_rms_norm_rope(in + t0 * heads * in_row, (int) in_row, gamma,
+                                                            out + t0 * heads * HD, n_rows, (int) HD, (int) s.rope_dims,
+                                                            eps, rope_of(b), pos + t0 * heads, cs);
+                            } else {
+                                k::native_rope_apply(in + t0 * heads * in_row, out + t0 * heads * HD, n_rows, (int) HD,
+                                                     (int) s.rope_dims, rope_of(b), pos + t0 * heads, cs);
+                            }
+                        }
                     };
                     norm_rope(P.qfull, qw / NH, b.q_norm, P.qcur, NH, P.pos_q);
                     norm_rope(P.kraw, HD, b.k_norm, P.kcur, NKV, P.pos_k);
@@ -2190,7 +2197,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 }
                 mark(b.recurrent ? 0 : 4, t_mark);
 
-                if (dense_) {   // qwen35's FFN: gate and up from the normed rows, the SwiGLU, down; int8 where it can
+                if (dense_ || b.dense_ffn) {   // qwen35's FFN or a leading dense block: gate and up from the normed rows, the SwiGLU, down; int8 where it can
+                    const int64_t df = b.sh_gate.n_out;
                     k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
                     f16(P.hn, T, N);
                     if (blk_half) {   // gate, up, the SwiGLU and down's sums for the residual all in FP16
@@ -2199,10 +2207,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         prep_x16(b.sh_up, P.hn, T);
                         proj_h(b.sh_up, P.sh_up);
                         prefill::swiglu_pair_h(reinterpret_cast<const uint16_t*>(P.sh_gate),
-                                               reinterpret_cast<const uint16_t*>(P.sh_up), P.x16, T, cs, FS);
+                                               reinterpret_cast<const uint16_t*>(P.sh_up), P.x16, T, cs, df);
                         x16_rotated = false;
                         if (b.sh_down.hdmd_block > 0) {
-                            k::hadamard_rows_f16(P.x16, T, FS, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
+                            k::hadamard_rows_f16(P.x16, T, df, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
                             x16_rotated = true;
                         }
                         proj_h(b.sh_down, P.moe_out);
@@ -2216,31 +2224,31 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     }
                     proj_hn(b.sh_gate, P.sh_gate);
                     proj_hn(b.sh_up, P.sh_up);
-                    if (lr) add_lora(lr->mlp_up, P.hn, N, P.sh_up, FS, N, FS);
+                    if (lr) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
                     hook(ProductHook::kGate, b.sh_gate, P.x16, P.sh_gate);
                     hook(ProductHook::kUp, b.sh_up, P.x16, P.sh_up);
                     if (!hooked && T < dense_native_rows_ && dense_int8_ok(b.sh_down) &&
                         (b.sh_down.hdmd_block == 0 ||
-                         (P.gemm_elems > 0 && (size_t) T * (size_t) FS * 2 <= (size_t) P.gemm_elems))) {
+                         (P.gemm_elems > 0 && (size_t) T * (size_t) df * 2 <= (size_t) P.gemm_elems))) {
                         // the SwiGLU in FP32 rows for the int8 product: the chunk as one row (the kernel is
                         // element-wise, and takes at most 8 rows)
-                        k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (FS * T), 1, cs);
-                        dense(b.sh_down, P.sh_gate, FS, P.moe_out, T);
-                        if (lr) add_lora(lr->mlp_down, P.sh_gate, FS, P.moe_out, N, FS, N);
+                        k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (df * T), 1, cs);
+                        dense(b.sh_down, P.sh_gate, df, P.moe_out, T);
+                        if (lr) add_lora(lr->mlp_down, P.sh_gate, df, P.moe_out, N, df, N);
                     } else {   // into FP16 (x16 is free again) for Gemm::native
-                        prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
+                        prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, df);
                         if (lr && lr->mlp_down.a)
-                            k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (FS * T), 1, cs);
+                            k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (df * T), 1, cs);
                         x16_rotated = false;
                         yskn_in_x = nullptr;
                         if (b.sh_down.hdmd_block > 0) {
-                            k::hadamard_rows_f16(P.x16, T, FS, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
+                            k::hadamard_rows_f16(P.x16, T, df, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
                             x16_rotated = true;
                         }
                         // its sums in FP16 too where they were measured faster, as llama.cpp's cuBLAS products of FP16
                         // weights take every product's (its default precision): the SwiGLU's rows are in FP16 already
                         proj(b.sh_down, P.moe_out, T, 0, dense_half_sums_);
-                        if (lr && lr->mlp_down.a) add_lora(lr->mlp_down, P.sh_gate, FS, P.moe_out, N, FS, N);
+                        if (lr && lr->mlp_down.a) add_lora(lr->mlp_down, P.sh_gate, df, P.moe_out, N, df, N);
                         hook(ProductHook::kDown, b.sh_down, P.x16, P.moe_out);
                     }
                     steer_block_out(b, T, P.moe_out, cs);
@@ -2266,12 +2274,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 // the MoE
                 k::native_qsa_rms_norm_weighted(P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
                 k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
-                k::router_top10(P.rlog, (int) T, (int) E, (int) K, P.ids, P.w, cs);
+                k::router_top10(P.rlog, (int) T, (int) E, (int) K, P.ids, P.w, cs, softmax_router_norm(),
+                                (float) s.routed_scaling_factor);
                 f16(P.hn, T, N);
+                const bool gated_sh = has_shared_ && s.shared_expert_gated;
                 if (has_shared_) {
                     proj_hn(b.sh_gate, P.sh_gate);
                     proj_hn(b.sh_up, P.sh_up);
-                    k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
+                    if (gated_sh) k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
                 }
                 // the routed experts grouped by expert (prompt_routed), into parts in routing order
                 const int64_t ml = s.moe_index(l);
@@ -2288,7 +2298,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     proj(b.sh_down, P.shared, T);
                 }
                 k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K, (int) T,
-                                            cs, has_shared_ ? P.sh_g : nullptr);
+                                            cs, gated_sh ? P.sh_g : nullptr);
                 steer_block_out(b, T, P.moe_out, cs);
                 k::add_inplace(P.x, P.moe_out, T * N, cs);
                 steer(b, T, P.x, cs);
@@ -3087,7 +3097,8 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                     }
                     if (keep_hn16) kernels::f32_to_f16_bulk(P.hn, lm_hn16 + t0 * N, T * N, cs);
                     k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
-                    k::router_top10(P.rlog, (int) T, (int) E, (int) K, lm_ids + t0 * K, lm_w + t0 * K, cs);
+                    k::router_top10(P.rlog, (int) T, (int) E, (int) K, lm_ids + t0 * K, lm_w + t0 * K, cs,
+                                    softmax_router_norm(), (float) s.routed_scaling_factor);
                     if (has_shared_) {
                         f16(P.hn, T, N);
                         proj_hn(b.sh_gate, P.sh_gate);
