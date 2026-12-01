@@ -125,6 +125,17 @@ struct SharedOptionFields {
     int* moe_top_k = nullptr;
     int* moe_top_k_prefill = nullptr;
     int* moe_top_k_core = nullptr;
+    /// --moe-ced-theta T / --moe-ced-native-k N: Multi-Gear Non-Renormalized CED-MoE (arXiv:2611.34983).
+    /// Native top-N weights normalized over N experts and truncated without renormalization; T in (0, 0.99)
+    /// enables prefix-relative deferral (skipping deferred experts with 0 FLOPs / 0 PCIe / 0 CPU compute).
+    /// Defaults from XESTRATA_MOE_CED_THETA / XESTRATA_MOE_CED_NATIVE_K.
+    float* moe_ced_theta = nullptr;
+    int* moe_ced_native_k = nullptr;
+    /// --llkv-path PATH / --llkv-min-tokens N: Coda-preserving 24/48L or 36/48L LLKV+QSA projector (`LLK1` binary)
+    /// for looped models on intermediate prefill chunks of at least N tokens (default 256; final chunk and decode stay
+    /// exact 48L).  Defaults from XESTRATA_LLKV_PATH / XESTRATA_LLKV_MIN_TOKENS.
+    std::string* llkv_path = nullptr;
+    int* llkv_min_tokens = nullptr;
     int* prompt_cache = nullptr;         ///< max 0
     int* suffix_draft = nullptr;         ///< max 0
     int* lookup_chain = nullptr;
@@ -198,8 +209,26 @@ inline bool parse_moe_top_k(const char* v, int& out) {
     return true;
 }
 
-/// XESTRATA_MOE_TOPK / XESTRATA_MOE_TOPK_PREFILL / XESTRATA_MOE_TOPK_CORE: the defaults of the --moe-top-k options,
-/// set before the command line is parsed (it overrides them).  False (said on stderr) for a value it refuses.
+/// A --moe-ced-theta value: finite float in [0, 0.99), 0 disables dynamic CED deferral.
+inline bool parse_moe_ced_theta(const char* v, float& out) {
+    char* end = nullptr;
+    const double d = std::strtod(v, &end);
+    if (end == v || *end != '\0' || !std::isfinite(d) || d < 0.0 || d >= 0.99) return false;
+    out = (float) d;
+    return true;
+}
+
+/// A --llkv-min-tokens value: whole number >= 64.
+inline bool parse_llkv_min_tokens(const char* v, int& out) {
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 64 || n > INT32_MAX) return false;
+    out = (int) n;
+    return true;
+}
+
+/// XESTRATA_MOE_TOPK / _PREFILL / _CORE, XESTRATA_MOE_CED_THETA / _NATIVE_K, and XESTRATA_LLKV_PATH / _MIN_TOKENS:
+/// defaults set before the command line is parsed (CLI overrides them).  False (said on stderr) on an invalid value.
 inline bool moe_top_k_from_env(const SharedOptionFields& f) {
     bool ok = true;
     auto apply = [&](const char* name, const char* v, int* field) {
@@ -214,6 +243,30 @@ inline bool moe_top_k_from_env(const SharedOptionFields& f) {
     apply("MOE_TOPK", strata::env_get("MOE_TOPK"), f.moe_top_k);
     apply("MOE_TOPK_PREFILL", strata::env_get("MOE_TOPK_PREFILL"), f.moe_top_k_prefill);
     apply("MOE_TOPK_CORE", strata::env_get("MOE_TOPK_CORE"), f.moe_top_k_core);
+    apply("MOE_CED_NATIVE_K", strata::env_get("MOE_CED_NATIVE_K"), f.moe_ced_native_k);
+    if (f.moe_ced_theta != nullptr) {
+        if (const char* v = strata::env_get("MOE_CED_THETA"); v != nullptr && *v != '\0') {
+            if (!parse_moe_ced_theta(v, *f.moe_ced_theta)) {
+                std::fprintf(stderr, "%s: XESTRATA_MOE_CED_THETA takes a number in [0, 0.99), not \"%s\"\n",
+                             f.who, v);
+                ok = false;
+            }
+        }
+    }
+    if (f.llkv_path != nullptr) {
+        if (const char* v = strata::env_get("LLKV_PATH"); v != nullptr && *v != '\0') {
+            *f.llkv_path = v;
+        }
+    }
+    if (f.llkv_min_tokens != nullptr) {
+        if (const char* v = strata::env_get("LLKV_MIN_TOKENS"); v != nullptr && *v != '\0') {
+            if (!parse_llkv_min_tokens(v, *f.llkv_min_tokens)) {
+                std::fprintf(stderr, "%s: XESTRATA_LLKV_MIN_TOKENS takes an integer >= 64, not \"%s\"\n",
+                             f.who, v);
+                ok = false;
+            }
+        }
+    }
     return ok;
 }
 
@@ -435,12 +488,33 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     }
     for (const auto& [name, field] : {std::pair<const char*, int*>{"--moe-top-k", f.moe_top_k},
                                       std::pair<const char*, int*>{"--moe-top-k-prefill", f.moe_top_k_prefill},
-                                      std::pair<const char*, int*>{"--moe-top-k-core", f.moe_top_k_core}}) {
+                                      std::pair<const char*, int*>{"--moe-top-k-core", f.moe_top_k_core},
+                                      std::pair<const char*, int*>{"--moe-ced-native-k", f.moe_ced_native_k}}) {
         if (a != name || field == nullptr) continue;
         const char* v = next(a.c_str());
         if (!parse_moe_top_k(v, *field)) {
             std::fprintf(stderr, "%s: %s takes a whole number of experts (0: the model's own), not \"%s\"\n", f.who,
                          name, v);
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--moe-ced-theta" && f.moe_ced_theta != nullptr) {
+        const char* v = next(a.c_str());
+        if (!parse_moe_ced_theta(v, *f.moe_ced_theta)) {
+            std::fprintf(stderr, "%s: --moe-ced-theta takes a number in [0, 0.99), not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--llkv-path" && f.llkv_path != nullptr) {
+        *f.llkv_path = next(a.c_str());
+        return 1;
+    }
+    if (a == "--llkv-min-tokens" && f.llkv_min_tokens != nullptr) {
+        const char* v = next(a.c_str());
+        if (!parse_llkv_min_tokens(v, *f.llkv_min_tokens)) {
+            std::fprintf(stderr, "%s: --llkv-min-tokens takes an integer >= 64, not \"%s\"\n", f.who, v);
             return -1;
         }
         return 1;
