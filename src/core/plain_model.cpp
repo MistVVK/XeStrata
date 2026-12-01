@@ -544,8 +544,8 @@ bool PlainModel::open_yskn(std::string& err) {
               std::to_string(d.hidden) + ", " + std::to_string(d.layers) + " layers)";
         return false;
     }
-    if (opt_.cpu || opt_.encoder || opt_.vision) {
-        err = "plain model: a .yskn model runs on the GPU, as a chat model (no --device cpu, encoder or pictures)";
+    if (opt_.cpu || opt_.encoder) {
+        err = "plain model: a .yskn model runs on the GPU, as a chat model (no --device cpu or encoder)";
         return false;
     }
     std::fprintf(stderr, "xestrata plain: the matrices from %s (%zu coded)\n", path.c_str(), yskn_->tensors().size());
