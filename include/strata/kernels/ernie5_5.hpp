@@ -248,12 +248,19 @@ void ernie5_5_hca_compress_ring(const float* tail_kv, const float* tail_score, i
                                 float eps, int ratio, int64_t head_dim, float* comp_out, void* stream);
 
 /// Update circular HCA window ring [window, row_bytes] with the last min(n_tokens, window) rows of chunk starting at
-/// global position `pos0`.
+/// global position `pos0` (or device `d_pos[0]` for static-graph capture).
 void ernie5_5_hca_ring_update_bytes(const void* chunk_rows, void* win_ring, int64_t pos0, int64_t n_tokens, int window,
                                     size_t row_bytes, void* stream);
+void ernie5_5_hca_ring_update_bytes_pos(const void* chunk_rows, void* win_ring, const int32_t* d_pos, int64_t n_tokens,
+                                        int window, size_t row_bytes, void* stream);
+
+/// Single-token HCA tail store reading `slot = d_pos[0] % ratio`: copies `chunk_kv` [dim] and `chunk_score` [dim]
+/// into `tail_kv[slot * dim]` and `tail_score[slot * dim]` in one kernel (static-graph-safe).
+void ernie5_5_hca_tail_store_t1(const float* chunk_kv, const float* chunk_score, float* tail_kv, float* tail_score,
+                                const int32_t* d_pos, int ratio, int64_t dim, void* stream);
 
 /// HCA attention reading circular `win_ring` [window] for positions < pos0, `chunk_rows` [T] for >= pos0, and `comp`:
-/// F32, BF16, and 584-byte fp8_ds_mla forms.
+/// F32, BF16, and 584-byte fp8_ds_mla forms (plus device-pos overloads reading `pos0 = d_pos[0]` for static graphs).
 void ernie5_5_hca_attn_ring_f32(const float* q, const float* win_ring, const float* chunk_rows, const float* comp,
                                 const float* sink, int64_t pos0, int64_t n_tokens, int n_heads, int window, int ratio,
                                 float scale, float* out, void* stream);
@@ -263,12 +270,27 @@ void ernie5_5_hca_attn_ring_bf16(const float* q, const uint16_t* win_ring, const
 void ernie5_5_hca_attn_ring_fp8(const float* q, const uint8_t* win_ring_584, const uint8_t* chunk_rows_584,
                                 const uint8_t* comp_584, const float* sink, int64_t pos0, int64_t n_tokens, int n_heads,
                                 int window, int ratio, float scale, float* out, void* stream);
+void ernie5_5_hca_attn_ring_f32_pos(const float* q, const float* win_ring, const float* chunk_rows, const float* comp,
+                                    const float* sink, const int32_t* d_pos, int64_t n_tokens, int n_heads, int window,
+                                    int ratio, float scale, float* out, void* stream);
+void ernie5_5_hca_attn_ring_bf16_pos(const float* q, const uint16_t* win_ring, const uint16_t* chunk_rows,
+                                     const uint16_t* comp, const float* sink, const int32_t* d_pos, int64_t n_tokens,
+                                     int n_heads, int window, int ratio, float scale, float* out, void* stream);
+void ernie5_5_hca_attn_ring_fp8_pos(const float* q, const uint8_t* win_ring_584, const uint8_t* chunk_rows_584,
+                                    const uint8_t* comp_584, const float* sink, const int32_t* d_pos, int64_t n_tokens,
+                                    int n_heads, int window, int ratio, float scale, float* out, void* stream);
 
-/// Store DSA KV rows [n_tokens] at `pos0` into BF16 caches or 656-byte fp8_ds_mla cache (512 E4M3 + 4 F32 + 64 BF16).
+/// Store DSA KV rows [n_tokens] at `pos0` (or device `d_pos[0]`) into F32/BF16 caches or 656-byte fp8_ds_mla cache.
 void ernie5_5_dsa_kv_store_bf16(const float* latent, const float* k_pe, uint16_t* dst_latent, uint16_t* dst_kpe,
                                 int64_t pos0, int64_t n_tokens, void* stream);
 void ernie5_5_dsa_kv_store_fp8(const float* latent, const float* k_pe, uint8_t* dst_656, int64_t pos0, int64_t n_tokens,
                                void* stream);
+void ernie5_5_dsa_kv_store_f32_pos(const float* latent, const float* k_pe, float* dst_latent, float* dst_kpe,
+                                   const int32_t* d_pos, int64_t n_tokens, void* stream);
+void ernie5_5_dsa_kv_store_bf16_pos(const float* latent, const float* k_pe, uint16_t* dst_latent, uint16_t* dst_kpe,
+                                    const int32_t* d_pos, int64_t n_tokens, void* stream);
+void ernie5_5_dsa_kv_store_fp8_pos(const float* latent, const float* k_pe, uint8_t* dst_656, const int32_t* d_pos,
+                                   int64_t n_tokens, void* stream);
 
 /// Sparse MLA attention reading BF16 or 656-byte fp8_ds_mla caches.
 void ernie5_5_mla_attn_bf16(const float* q_lat, const float* q_pe, const uint16_t* latent, const uint16_t* k_pe,
@@ -282,7 +304,9 @@ void ernie5_5_mla_attn_fp8(const float* q_lat, const float* q_pe, const uint8_t*
 void ernie5_5_idx_keys_rows(const float* k_raw, const float* ln_w, const float* ln_b, float eps, const float* inv_freq,
                             int rope_dim, const int32_t* pos, int64_t n_tokens, float* keys_out, void* stream);
 
-/// Store indexer keys [n_tokens, 128] at `pos[t]` as BF16 or 132-byte FP8 (128 E4M3 + 4B F32 UE8M0 scale).
+/// Store indexer keys [n_tokens, 128] at `pos[t]` as F32, BF16, or 132-byte FP8 (128 E4M3 + 4B F32 UE8M0 scale).
+void ernie5_5_idx_keys_store_f32(const float* keys_f32, const int32_t* pos, int64_t n_tokens, float* dst_f32,
+                                 void* stream);
 void ernie5_5_idx_keys_store_bf16(const float* keys_f32, const int32_t* pos, int64_t n_tokens, uint16_t* dst_bf16,
                                   void* stream);
 void ernie5_5_idx_keys_store_fp8(const float* keys_f32, const int32_t* pos, int64_t n_tokens, uint8_t* dst_132,
