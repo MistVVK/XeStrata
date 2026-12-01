@@ -94,6 +94,24 @@ bool dense_int8_env() {   // STRATA_PLAIN_DENSE_MMQ=0: every dense product throu
     return on;
 }
 
+// 2-projection MoE (!spec.moe_has_gate, e.g. Nemotron-Labs-Image-30B-A3B with ff=1856, N=2688):
+// PlainModel::prompt_int8() stays gated on moe_has_gate, while prompt_carve still allocates xq/hq/identity/gu/hh/parts.
+// With iq_mmq N-tail support (w_rows % 64 == 0), these layers run directly on int8 tensor cores too.
+bool nogate_int8_ok(const ModelSpec& s, bool has_bufs) {
+    if (s.moe_has_gate || !has_bufs) return false;
+    const char* v = strata::env_get("PLAIN_MMQ");
+    if (v != nullptr && std::strtol(v, nullptr, 10) == 0) return false;
+    if (!prefill::mmq::chosen()) return false;
+    const int64_t N = s.n_embd, FF = s.n_ff_exp;
+    if (N % 64 != 0 || FF % 64 != 0) return false;
+    const auto& lay = k::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty()) return false;
+    for (const auto& f : lay.fmt)
+        if (f.has_gate || f.up_off != 0 || !k::iq_mmq_type_ok(f.gu_type) || !k::iq_mmq_type_ok(f.d_type))
+            return false;
+    return true;
+}
+
 enum class PlainLmMode { Off, Auto, Force };
 
 PlainLmMode plain_lm_mode() {
@@ -365,14 +383,15 @@ bool PlainModel::prompt_warm(std::string& err) {
     // form they never take (MOSS-Image, RX 9060 XT, 2026-11-12: the first request's text 5.37 -> 4.03 s)
     if (ok && opt_.prompt_chunk >= prefill::Gemm::kLlmW8a8Rows && yskn_ == nullptr) prefill::Gemm::llm_w8a8(cs_, dense_);
     if (ok && dense_) prompt_dense_calibrate();
-    if (ok && !dense_ && spec_.n_expert > 0 && prompt_int8()) {   // the experts' products' forms, timed for each type
+    if (ok && !dense_ && spec_.n_expert > 0 &&
+        (prompt_int8() || nogate_int8_ok(spec_, pb_.xq != nullptr && pb_.hq != nullptr && pb_.identity != nullptr))) {
         const int64_t N = spec_.n_embd, FF = spec_.n_ff_exp;
         for (const auto& f : k::cpu::expert_layout().fmt) {
             if (k::cpu::native_mixed_gu(f)) {
                 prefill::mmq::choose_forms(f.gu_type, FF, N, 16, cs_);
                 prefill::mmq::choose_forms(f.up_type, FF, N, 16, cs_);
             } else {
-                prefill::mmq::choose_forms(f.gu_type, 2 * FF, N, 16, cs_);
+                prefill::mmq::choose_forms(f.gu_type, f.has_gate ? 2 * FF : FF, N, 16, cs_);
             }
             prefill::mmq::choose_forms(f.d_type, N, FF, 16, cs_);
         }
@@ -506,7 +525,7 @@ void PlainModel::prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float
 
 bool PlainModel::dense_int8_ok(const W& w) const {
     return dense_int8_env() && prefill::mmq::chosen() && w.data != nullptr && prefill::mmq::supported(w.type) &&
-           w.n_out % 128 == 0 && w.n_in % 32 == 0;
+           w.n_out % 64 == 0 && w.n_in % 32 == 0;
 }
 
 bool PlainModel::prompt_dense_int8(const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy) {
@@ -811,7 +830,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     // SiTU activations have a wider dynamic range than SwiGLU; when FP16 matrix engines are present, run them
     // through dequant + FP16 GEMM (including tail-scaled NVFP4) instead of Q8_1 MMQ to preserve prefill accuracy.
     const bool situ_fp16 = (f.act == k::kActSitu && P.f16 && f.gu_type != 42 && f.d_type != 42);
-    const bool use_mmq = !situ_fp16 && P.int8 &&
+    const bool mmq_avail = P.int8 || nogate_int8_ok(spec_, P.xq != nullptr && P.hq != nullptr && P.identity != nullptr);
+    const bool use_mmq = !situ_fp16 && mmq_avail &&
                          (f.tail_off != 0 || !P.f16 || P.int8_below == INT64_MAX || missed > 0 ||
                           T * K < P.int8_below * std::max<int64_t>(routed, 1));
     if (routes != nullptr) std::copy(P.h_ids, P.h_ids + T * K, routes);
@@ -1010,10 +1030,11 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
             return false;
         }
+        const int64_t gu_rows = f.has_gate ? 2 * FF : FF;
         prefill::mmq::Product gu;
-        gu.type = f.gu_type; gu.w_rows = 2 * FF; gu.w_cols = N; gu.n = G; gu.xq = P.xq;
+        gu.type = f.gu_type; gu.w_rows = gu_rows; gu.w_cols = N; gu.n = G; gu.xq = P.xq;
         gu.bounds = P.bounds + g0; gu.ids = P.identity; gu.total_rows = T * K; gu.max_rows = mr; gu.rows = nr;
-        gu.dst = P.gu; gu.ld_dst = 2 * FF; gu.wtab = P.wtab + g0; gu.woff = 0;
+        gu.dst = P.gu; gu.ld_dst = gu_rows; gu.wtab = P.wtab + g0; gu.woff = 0;
         if (k::cpu::native_mixed_gu(f)) {   // the gate rows, then the up rows in their own type
             gu.w_rows = FF;
             pg.mmq.run(gu, cs);
@@ -1029,16 +1050,16 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         if (f.tail_off != 0) {
             pg.mmq.run(gu, cs);
             const prefill::mmq::TailAt ta = prefill::mmq::tails_of(dn, f.tail_off - f.down_off);
-            prefill::mmq::swiglu_tails(P.gu + (int64_t) r0 * 2 * FF, P.hh + (int64_t) r0 * FF, nr, FF, P.bounds + g0, G,
+            prefill::mmq::swiglu_tails(P.gu + (int64_t) r0 * gu_rows, P.hh + (int64_t) r0 * FF, nr, FF, P.bounds + g0, G,
                                        ta, cs, f.act, f.situ_beta, f.situ_linear_beta);
             prefill::mmq::quantize(P.hh + (int64_t) r0 * FF, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
             pg.mmq.run(dn, cs);
             prefill::mmq::scale_rows_tails(P.dm + (int64_t) r0 * N, N, N, nr, P.bounds + g0, G, ta, cs);
         } else {
-            if (k::cpu::native_mixed_gu(f) ||
+            if (!f.has_gate || k::cpu::native_mixed_gu(f) ||
                 !pg.mmq.run_swiglu(gu, P.hq, f.d_type, nr, r0, /*interleaved=*/false, cs, f.act)) {
                 pg.mmq.run(gu, cs);
-                prefill::mmq::swiglu(P.gu + (int64_t) r0 * 2 * FF, P.hh + (int64_t) r0 * FF, nr, FF,
+                prefill::mmq::swiglu(P.gu + (int64_t) r0 * gu_rows, P.hh + (int64_t) r0 * FF, nr, FF,
                                      /*interleaved=*/false, cs, false, f.act, f.situ_beta, f.situ_linear_beta);
                 prefill::mmq::quantize(P.hh + (int64_t) r0 * FF, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
             }
@@ -1474,7 +1495,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     // the routed experts in their quantized blocks (int8 products, iq_mmq: on the matrix engines, else by dp4a where the
     // FP16 products have none either) where every layer's types are theirs (prompt_int8, decided with the buffers) and
     // a chunk's layer has few enough rows an expert (prompt_routed), else dequantized to FP16
-    const bool use_mmq = P.int8;
+    const bool use_mmq = P.int8 || nogate_int8_ok(spec_, P.xq != nullptr && P.hq != nullptr && P.identity != nullptr);
     // the CPU's share of the missed experts needs the split's times (measured at load from pinned RAM, on the decode
     // window's kernels: the int8 and the FP16 path take them alike); STRATA_PLAIN_CPU_SHARE=0, or
     // --prefill-cpu-share 0 (STRATA_PREFILL_CPU_SHARE, as Qwen3.8-Flash-Next's): every expert on the GPU
@@ -1885,8 +1906,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         miss_n += rst.miss_n;
                         if (has_shared_) {
                             k::relu2_f32(P.sh_up, P.sh_up, T * FS, cs);
-                            f16(P.sh_up, T, FS);
-                            proj(b.sh_down, P.shared, T);
+                            if (!dense(b.sh_down, P.sh_up, FS, P.shared, T)) {
+                                f16(P.sh_up, T, FS);
+                                proj(b.sh_down, P.shared, T);
+                            }
                         }
                         k::native_moe_combine_multi(P.parts, P.w, has_shared_ ? P.shared : nullptr, P.moe_out, N, K,
                                                     (int) T, cs, nullptr);
