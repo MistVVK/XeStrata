@@ -548,6 +548,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/router.cpp src/kernels/xe/moe_route.cpp src/kernels/xe/bf16_gemv.cpp
                                     src/kernels/xe/quantize_act.cpp src/kernels/xe/qsa.cpp
                                     src/kernels/xe/kv_q8.cpp src/kernels/xe/kv_q4.cpp src/kernels/xe/kv_tcq.cpp
+                                    src/kernels/xe/kv_i4r.cpp
                                     src/kernels/xe/qsa_decode_attn.cpp src/kernels/xe/kv_stream.cpp
                                     src/kernels/xe/qsa_decode_attn_part1.cpp src/kernels/xe/qsa_decode_attn_part2.cpp
                                     src/kernels/xe/qsa_decode_attn_part3.cpp

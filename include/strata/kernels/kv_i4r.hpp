@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// include/strata/kernels/kv_i4r.hpp - rotated low-bit K/V cache (--kv i4r, i6r), after radiance's abi/rad_kv_i4r.h,
+// adapted to XeStrata's separate paged K and V pools.
+//
+// Each K or V head row (head_dim 64, 128 or 256) is rotated by the orthogonal signed Sylvester Hadamard matrix
+// R = H D / sqrt(HD), where D flips the sign of dimension i whenever bit i of kI4rSigns is set, and then quantized
+// with a midrise quantizer whose two's complement code c (-8..7 for i4r, -32..31 for i6r) stands for (c + 0.5) * scale.
+// The per-head f16 scale is chosen from 16 clipping candidates absmax * cand(bits, j) (j = 0..15) minimizing the head's
+// squared error in f32 with explicit FMAs.  Because R is orthogonal, attention rotates each query once (R q) and
+// un-rotates each output once (R^T o), needing no per-token inverse transform.
+//
+// Per-head row layout (4-byte aligned for every head_dim in {64, 128, 256}, separate K and V pools):
+//   [0, HD/2)                     low 4 bits of codes: element 2j in bits 0..3 of byte j, 2j+1 in bits 4..7
+//   [HD/2, 3*HD/4) (i6r only)     high 2 bits of codes, 1 dword per 16-element chunk: byte 4*(d>>4)+((d&7)>>1),
+//                                 bit shift 4*((d>>3)&1)+2*(d&1)
+//   [HD*bits/8, HD*bits/8 + 2)    f16 scale (uint16_t)
+//   [HD*bits/8 + 2, +4)           2-byte zero padding (maintains 4-byte row alignment)
+// Row bytes: HD * bits / 8 + 4 (132 B for i4r / 196 B for i6r at HD=256; 68 / 100 at HD=128; 36 / 52 at HD=64).
+#pragma once
+
+#include "strata/kernels/qsa.hpp"
+
+#include <cstdint>
+
+namespace strata::kernels {
+
+struct KvAppend;
+
+inline constexpr int kI4rMaxHeadDim = 256;
+inline constexpr int kI4rCands = 16;
+
+/// Fixed 256-bit sign mask D (splitmix64 from "I4RKV124", abi/rad_kv_i4r.h): bit i set flips element i.
+inline constexpr uint32_t kI4rSigns[8] = {
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+};
+
+/// Head widths supported by the i4r / i6r format: power of two in [64, 256].
+inline constexpr bool kv_i4r_hd_ok(int64_t head_dim) {
+    return head_dim == 64 || head_dim == 128 || head_dim == 256;
+}
+
+/// Code widths supported by the i4r / i6r format: 4 (i4r) or 6 (i6r).
+inline constexpr bool kv_i4r_bits_ok(int bits) { return bits == 4 || bits == 6; }
+
+/// Bytes per cell and KV head (one plane, K or V): packed codes + f16 scale + 2 B padding for 4-byte alignment.
+inline constexpr uint64_t kv_i4r_bytes_per_head(int head_dim, int bits) {
+    return (uint64_t) head_dim * (uint64_t) bits / 8 + 4;
+}
+
+/// Bytes per cell (one token, one layer): K and V of every KV head.
+inline uint64_t kv_i4r_bytes_per_cell(const QsaShapes& s, int bits) {
+    return (uint64_t) s.n_head_kv * kv_i4r_bytes_per_head((int) s.head_dim, bits) * 2;
+}
+
+/// Signed orthogonal Sylvester Hadamard transform of rows of `head_dim` floats (64, 128 or 256), in place:
+/// forward: y = H D x / sqrt(HD), inverse: x = D H y / sqrt(HD).
+void fwht_i4r(float* data, int64_t n_rows, int head_dim, bool inverse, void* stream);
+
+/// kv_append_cells' i4r / i6r backend (quantizes already-rotated K and V rows into VRAM, host and staging pools).
+void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream);
+
+/// Append one (already rotated) cell at step[kStepPos] into i4r / i6r pools (graph-capturable).
+void kv_append_i4r_step(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
+                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                        const KvHostPools* host = nullptr);
+
+/// Append n_steps (already rotated) cells in one launch (step + j * step_stride, kcur / vcur + j cells).
+void kv_append_i4r_steps(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
+                         int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
+                         void* stream, const KvHostPools* host = nullptr);
+
+/// Prompt path: append T consecutive (already rotated) cells from pos0, optionally mirroring into host and stage.
+void kv_append_i4r_prompt(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, int64_t pos0, int64_t T,
+                          const float* K, const float* V, const QsaShapes& s, void* stream,
+                          const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr);
+
+/// Gather step[kStepWidth] cells named by `ids` into FP16 scratch [id][kv_head][head_dim] (still rotated).
+void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
+                        const int32_t* ids, const int32_t* step, int64_t max_ids, const QsaShapes& s,
+                        uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
+
+}  // namespace strata::kernels
