@@ -521,7 +521,7 @@ if(STRATA_ENABLE_XE)
                                  src/core/hip_arena.cpp src/core/stream_memop.cpp src/core/batch_copy.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/split_predict.cpp src/core/split_role.cpp src/core/stdin_lines.cpp
-                                 src/core/watchdog.cpp src/core/vram_profile.cpp)
+                                 src/core/watchdog.cpp src/core/vram_profile.cpp src/core/kernel_spill.cpp)
   target_include_directories(strata_core PUBLIC include)
   target_link_libraries(strata_core PUBLIC strata_sycl strata_warnings strata_plan strata_platform)
   if(NOT WIN32)
