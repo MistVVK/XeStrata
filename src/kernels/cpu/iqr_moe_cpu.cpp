@@ -1,0 +1,692 @@
+// SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// src/kernels/cpu/iqr_moe_cpu.cpp - model-agnostic IQR MoE blob layout/repackers, scratch sizing, exact CPU reference
+// oracle (written after radiance's libref/ref_moe.cpp), and low-VRAM CPU expert offload routines.
+
+#include "strata/kernels/iqr_moe.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace strata::kernels::iqr {
+namespace {
+
+inline int scale_groups(int K, ActScaleMode mode) noexcept {
+    if (K <= 0) return 0;
+    if (mode == ActScaleMode::PerRow) return 1;
+    return K / (mode == ActScaleMode::Group256 ? 256 : kBlockK);
+}
+
+inline ActScaleMode act_scale_mode_for(const Form& f) noexcept {
+    if (f.scale == ScaleKind::U8Group256RowBf16) return ActScaleMode::Group256;
+    return ActScaleMode::Group128;
+}
+
+inline int8_t quant_i8_rne(float x) noexcept {
+    const float r = std::nearbyintf(x);
+    if (r >= 127.0f) return 127;
+    if (r <= -127.0f) return -127;
+    return static_cast<int8_t>(static_cast<int>(r));
+}
+
+/// Resolve expert `e` in `w` on host memory. Returns true if resident / fallback is available and fills `out`.
+bool resolve_expert_host(const MoeExpertWeights& w, int e, WeightDev& out) noexcept {
+    if (e < 0 || e >= w.n_expert) return false;
+    out = WeightDev{};
+    out.form = w.mat.form;
+    out.rows = w.mat.rows;
+    out.cols = w.mat.cols;
+
+    if (w.blob_base != nullptr) {
+        const uint8_t* blob = nullptr;
+        if (w.res_slot == nullptr) {
+            blob = w.blob_base + static_cast<size_t>(e) * w.blob_stride;
+        } else {
+            const int32_t sl = w.res_slot[e];
+            if (sl >= 0) {
+                const size_t off = w.slot_offsets != nullptr ? static_cast<size_t>(w.slot_offsets[sl])
+                                                             : static_cast<size_t>(sl) * w.blob_stride;
+                blob = w.blob_base + off;
+            } else if (w.fallback_blobs != nullptr && w.fallback_blobs[e] != 0u) {
+                blob = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w.fallback_blobs[e]));
+            } else {
+                return false;
+            }
+        }
+        out = weight_dev_from_blob(w.mat, blob + w.mat_off);
+        return out.codes != nullptr && out.scale != nullptr;
+    }
+
+    if (!w.codes_ptrs || !w.scale_ptrs) return false;
+    const uint64_t cp = w.codes_ptrs[e];
+    const uint64_t sp = w.scale_ptrs[e];
+    if (cp == 0u || sp == 0u) return false;
+    out.codes = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cp));
+    out.scale = reinterpret_cast<const void*>(static_cast<uintptr_t>(sp));
+    if (w.scale2_ptrs != nullptr && w.scale2_ptrs[e] != 0u) {
+        out.scale2 = reinterpret_cast<const void*>(static_cast<uintptr_t>(w.scale2_ptrs[e]));
+    }
+    if (w.aux_ptrs != nullptr && w.aux_ptrs[e] != 0u) {
+        if (w.mat.form.kind == Kind::Zero) {
+            out.zeros = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w.aux_ptrs[e]));
+        } else {
+            out.lut = reinterpret_cast<const int8_t*>(static_cast<uintptr_t>(w.aux_ptrs[e]));
+        }
+    }
+    return true;
+}
+
+inline bool expert_is_live_host(int e, int n_expert, const int32_t* res_slot, const uint64_t* fallback_blobs) noexcept {
+    if (e < 0 || e >= n_expert) return false;
+    if (res_slot == nullptr) return true;
+    if (res_slot[e] >= 0) return true;
+    return fallback_blobs != nullptr && fallback_blobs[e] != 0u;
+}
+
+template<bool BF16_OUT>
+void store_zero_row(void* y, int64_t ldy, int row, int N) noexcept {
+    const size_t off = static_cast<size_t>(row) * static_cast<size_t>(ldy);
+    if constexpr (BF16_OUT) {
+        std::memset(static_cast<uint16_t*>(y) + off, 0, static_cast<size_t>(N) * sizeof(uint16_t));
+    } else {
+        std::memset(static_cast<float*>(y) + off, 0, static_cast<size_t>(N) * sizeof(float));
+    }
+}
+
+template<bool BF16_OUT>
+void gemm_single_row(const WeightDev& wd, const int8_t* xq_row, const float* xs_row, void* y_row) {
+    if constexpr (BF16_OUT) {
+        cpu::gemm_bf16(wd, xq_row, xs_row, 1, static_cast<uint16_t*>(y_row), wd.rows);
+    } else {
+        cpu::gemm(wd, xq_row, xs_row, 1, static_cast<float*>(y_row), wd.rows, false);
+    }
+}
+
+template<bool BF16_OUT>
+void moe_gemm_direct_impl(const MoeExpertWeights& w, const int8_t* xq, const float* xs, const MoeDirectRoute& route,
+                          void* y, int64_t ldy) {
+    if (!route.expert_ids || !xq || !xs || !y || route.T <= 0 || route.top_k <= 0 || w.n_expert <= 0 ||
+        w.mat.rows <= 0 || w.mat.cols <= 0) {
+        return;
+    }
+    const int n_slots = route.T * route.top_k;
+    const int K = w.mat.cols;
+    const int ngrp = scale_groups(K, act_scale_mode_for(w.mat.form));
+    for (int s = 0; s < n_slots; ++s) {
+        const int e = route.expert_ids[s];
+        if (e < 0 || e >= w.n_expert) {
+            store_zero_row<BF16_OUT>(y, ldy, s, w.mat.rows);
+            continue;
+        }
+        WeightDev wd{};
+        if (!resolve_expert_host(w, e, wd)) {
+            if (route.zero_missing) store_zero_row<BF16_OUT>(y, ldy, s, w.mat.rows);
+            continue;
+        }
+        const int tok = route.a_sorted ? s : (s / route.top_k);
+        const int8_t* xr = xq + static_cast<size_t>(tok) * static_cast<size_t>(K);
+        const float* xsr = xs + static_cast<size_t>(tok) * static_cast<size_t>(ngrp);
+        if constexpr (BF16_OUT) {
+            gemm_single_row<true>(wd, xr, xsr, static_cast<uint16_t*>(y) + static_cast<size_t>(s) * static_cast<size_t>(ldy));
+        } else {
+            gemm_single_row<false>(wd, xr, xsr, static_cast<float*>(y) + static_cast<size_t>(s) * static_cast<size_t>(ldy));
+        }
+    }
+}
+
+template<bool BF16_OUT>
+void moe_gemm_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const float* xs, const MoeSortedRoute& route,
+                          void* y, int64_t ldy) {
+    if (!route.sorted_slots || !route.expert_off || !xq || !xs || !y || route.n_slots <= 0 || w.n_expert <= 0 ||
+        w.mat.rows <= 0 || w.mat.cols <= 0) {
+        return;
+    }
+    const int K = w.mat.cols;
+    const int ngrp = scale_groups(K, act_scale_mode_for(w.mat.form));
+    const int div = route.tok_div > 0 ? route.tok_div : std::max(1, route.top_k);
+
+    for (int e = 0; e < w.n_expert; ++e) {
+        const int rs = std::clamp(route.expert_off[e], 0, route.n_slots);
+        const int re = std::clamp(route.expert_off[e + 1], rs, route.n_slots);
+        if (rs >= re) continue;
+        WeightDev wd{};
+        if (!resolve_expert_host(w, e, wd)) {
+            if (route.zero_missing) {
+                for (int r = rs; r < re; ++r) store_zero_row<BF16_OUT>(y, ldy, r, w.mat.rows);
+            }
+            continue;
+        }
+        for (int r = rs; r < re; ++r) {
+            const int32_t sl = route.sorted_slots[r];
+            if (!route.a_sorted && sl < 0) {
+                store_zero_row<BF16_OUT>(y, ldy, r, w.mat.rows);
+                continue;
+            }
+            const int tok = route.a_sorted ? r : (sl / div);
+            const int8_t* xr = xq + static_cast<size_t>(tok) * static_cast<size_t>(K);
+            const float* xsr = xs + static_cast<size_t>(tok) * static_cast<size_t>(ngrp);
+            if constexpr (BF16_OUT) {
+                gemm_single_row<true>(wd, xr, xsr,
+                                      static_cast<uint16_t*>(y) + static_cast<size_t>(r) * static_cast<size_t>(ldy));
+            } else {
+                gemm_single_row<false>(wd, xr, xsr,
+                                       static_cast<float*>(y) + static_cast<size_t>(r) * static_cast<size_t>(ldy));
+            }
+        }
+    }
+    const int live = std::clamp(route.expert_off[w.n_expert], 0, route.n_slots);
+    for (int r = live; r < route.n_slots; ++r) store_zero_row<BF16_OUT>(y, ldy, r, w.mat.rows);
+}
+
+template<bool BF16_IN>
+void moe_gated_had_quant_impl(const void* gate_up, int64_t ld_gu, int n_rows, int inter, const MoeActParams& act,
+                              bool rotated, ActScaleMode scale_mode, int8_t* q, float* s, const int32_t* row_expert,
+                              int n_expert, const int32_t* res_slot, const uint64_t* fallback_blobs) {
+    if (!gate_up || !q || !s || n_rows <= 0 || inter <= 0 || (inter % kBlockK) != 0) return;
+    if (scale_mode == ActScaleMode::Group256 && (inter % 256) != 0) return;
+
+    const int ngrp = scale_groups(inter, scale_mode);
+    std::vector<float> tmp(static_cast<size_t>(inter));
+    for (int r = 0; r < n_rows; ++r) {
+        if (row_expert != nullptr && n_expert > 0) {
+            if (!expert_is_live_host(row_expert[r], n_expert, res_slot, fallback_blobs)) continue;
+        }
+        const size_t base = static_cast<size_t>(r) * static_cast<size_t>(ld_gu);
+        for (int i = 0; i < inter; ++i) {
+            float g = 0.0f;
+            float u = 0.0f;
+            if constexpr (BF16_IN) {
+                const auto* gp = static_cast<const uint16_t*>(gate_up) + base;
+                if (act.has_gate) {
+                    g = f32_from_bf16(gp[i]);
+                    u = f32_from_bf16(gp[inter + i]);
+                } else {
+                    u = f32_from_bf16(gp[i]);
+                }
+            } else {
+                const auto* gp = static_cast<const float*>(gate_up) + base;
+                if (act.has_gate) {
+                    g = gp[i];
+                    u = gp[inter + i];
+                } else {
+                    u = gp[i];
+                }
+            }
+            const float val = cpu::eval_moe_act(g, u, act);
+            if constexpr (BF16_IN) {
+                tmp[static_cast<size_t>(i)] = f32_from_bf16(bf16_from_f32(val));
+            } else {
+                tmp[static_cast<size_t>(i)] = val;
+            }
+        }
+        int8_t* qr = q + static_cast<size_t>(r) * static_cast<size_t>(inter);
+        float* sr = s + static_cast<size_t>(r) * static_cast<size_t>(ngrp);
+        if (scale_mode == ActScaleMode::PerRow) {
+            float amax = 0.0f;
+            for (int b = 0; b < inter; b += kBlockK) {
+                if (rotated) cpu::fwht128_inplace(tmp.data() + b);
+                for (int i = 0; i < kBlockK; ++i) {
+                    amax = std::max(amax, std::fabs(tmp[static_cast<size_t>(b) + static_cast<size_t>(i)]));
+                }
+            }
+            const float m = std::max(amax, 1e-8f);
+            const float inv = 127.0f / m;
+            sr[0] = rotated ? (m / (127.0f * std::sqrt(static_cast<float>(kBlockK)))) : (m / 127.0f);
+            for (int i = 0; i < inter; ++i) qr[i] = quant_i8_rne(tmp[static_cast<size_t>(i)] * inv);
+        } else {
+            const int grp = (scale_mode == ActScaleMode::Group256) ? 256 : kBlockK;
+            for (int g_idx = 0; g_idx < ngrp; ++g_idx) {
+                const int b0 = g_idx * grp;
+                if (rotated) {
+                    for (int b = b0; b < b0 + grp; b += kBlockK) cpu::fwht128_inplace(tmp.data() + b);
+                }
+                float amax = 0.0f;
+                for (int i = 0; i < grp; ++i) {
+                    amax = std::max(amax, std::fabs(tmp[static_cast<size_t>(b0) + static_cast<size_t>(i)]));
+                }
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                sr[g_idx] = sc;
+                for (int i = 0; i < grp; ++i) {
+                    qr[b0 + i] = quant_i8_rne(tmp[static_cast<size_t>(b0) + static_cast<size_t>(i)] * inv);
+                }
+            }
+        }
+    }
+}
+
+template<bool BF16_IO>
+void moe_combine_impl(const void* down_out, int64_t ld_down, const int32_t* expert_ids, const float* router_w, int T,
+                      int top_k, int hidden, void* out, int64_t ld_out, const int32_t* slot_map, const void* shared,
+                      const float* shared_gate, bool add_out, int n_expert, const int32_t* res_slot,
+                      const uint64_t* fallback_blobs) {
+    if (!down_out || !router_w || !out || T <= 0 || top_k <= 0 || hidden <= 0) return;
+    for (int t = 0; t < T; ++t) {
+        const float sh_scale = (shared != nullptr && shared_gate != nullptr)
+                                   ? (1.0f / (1.0f + std::exp(-shared_gate[t])))
+                                   : 1.0f;
+        for (int h = 0; h < hidden; ++h) {
+            float acc = 0.0f;
+            if (add_out) {
+                if constexpr (BF16_IO) {
+                    acc = f32_from_bf16(
+                        static_cast<const uint16_t*>(out)[static_cast<size_t>(t) * static_cast<size_t>(ld_out) +
+                                                          static_cast<size_t>(h)]);
+                } else {
+                    acc = static_cast<const float*>(out)[static_cast<size_t>(t) * static_cast<size_t>(ld_out) +
+                                                         static_cast<size_t>(h)];
+                }
+            }
+            for (int k = 0; k < top_k; ++k) {
+                const int s = t * top_k + k;
+                if (expert_ids != nullptr && n_expert > 0) {
+                    if (!expert_is_live_host(expert_ids[s], n_expert, res_slot, fallback_blobs)) continue;
+                }
+                const int row = slot_map != nullptr ? slot_map[s] : s;
+                if (row < 0) continue;
+                float dv = 0.0f;
+                if constexpr (BF16_IO) {
+                    dv = f32_from_bf16(
+                        static_cast<const uint16_t*>(down_out)[static_cast<size_t>(row) * static_cast<size_t>(ld_down) +
+                                                               static_cast<size_t>(h)]);
+                } else {
+                    dv = static_cast<const float*>(down_out)[static_cast<size_t>(row) * static_cast<size_t>(ld_down) +
+                                                             static_cast<size_t>(h)];
+                }
+                acc = std::fma(dv, router_w[s], acc);
+            }
+            if (shared != nullptr) {
+                float sv = 0.0f;
+                if constexpr (BF16_IO) {
+                    sv = f32_from_bf16(
+                        static_cast<const uint16_t*>(shared)[static_cast<size_t>(t) * static_cast<size_t>(hidden) +
+                                                             static_cast<size_t>(h)]);
+                } else {
+                    sv = static_cast<const float*>(shared)[static_cast<size_t>(t) * static_cast<size_t>(hidden) +
+                                                           static_cast<size_t>(h)];
+                }
+                acc = std::fma(sv, sh_scale, acc);
+            }
+            const size_t ooff = static_cast<size_t>(t) * static_cast<size_t>(ld_out) + static_cast<size_t>(h);
+            if constexpr (BF16_IO) {
+                static_cast<uint16_t*>(out)[ooff] = bf16_from_f32(acc);
+            } else {
+                static_cast<float*>(out)[ooff] = acc;
+            }
+        }
+    }
+}
+
+template<bool BF16_IO>
+void moe_ffn_from_i8_impl(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const int8_t* xq, const float* xs,
+                          const int32_t* expert_ids, const float* router_w, int T, int top_k, const MoeActParams& act,
+                          void* out, int64_t ld_out, const void* shared, const float* shared_gate, bool add_out) {
+    if (T <= 0 || top_k <= 0 || !xq || !xs || !expert_ids || !router_w || !out) return;
+    const int n_slots = T * top_k;
+    const int inter = dn.mat.cols;
+    const int hidden = dn.mat.rows;
+    const int gu_rows = gu.mat.rows;
+    const ActScaleMode dn_sm = act_scale_mode_for(dn.mat.form);
+    const int dn_ngrp = scale_groups(inter, dn_sm);
+
+    std::vector<int8_t> hq(static_cast<size_t>(n_slots) * static_cast<size_t>(inter), 0);
+    std::vector<float> hs(static_cast<size_t>(n_slots) * static_cast<size_t>(dn_ngrp), 1.0f);
+
+    MoeDirectRoute r_gu{};
+    r_gu.expert_ids = expert_ids;
+    r_gu.T = T;
+    r_gu.top_k = top_k;
+    r_gu.a_sorted = false;
+    r_gu.zero_missing = false;
+
+    MoeDirectRoute r_dn = r_gu;
+    r_dn.a_sorted = true;
+
+    if constexpr (BF16_IO) {
+        std::vector<uint16_t> gu_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(gu_rows), 0u);
+        std::vector<uint16_t> dn_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden), 0u);
+        moe_gemm_direct_impl<true>(gu, xq, xs, r_gu, gu_buf.data(), gu_rows);
+        moe_gated_had_quant_impl<true>(gu_buf.data(), gu_rows, n_slots, inter, act, dn.mat.form.rotated, dn_sm,
+                                       hq.data(), hs.data(), expert_ids, gu.n_expert, gu.res_slot, gu.fallback_blobs);
+        moe_gemm_direct_impl<true>(dn, hq.data(), hs.data(), r_dn, dn_buf.data(), hidden);
+        moe_combine_impl<true>(dn_buf.data(), hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, nullptr,
+                               shared, shared_gate, add_out, dn.n_expert, dn.res_slot, dn.fallback_blobs);
+    } else {
+        std::vector<float> gu_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(gu_rows), 0.0f);
+        std::vector<float> dn_buf(static_cast<size_t>(n_slots) * static_cast<size_t>(hidden), 0.0f);
+        moe_gemm_direct_impl<false>(gu, xq, xs, r_gu, gu_buf.data(), gu_rows);
+        moe_gated_had_quant_impl<false>(gu_buf.data(), gu_rows, n_slots, inter, act, dn.mat.form.rotated, dn_sm,
+                                        hq.data(), hs.data(), expert_ids, gu.n_expert, gu.res_slot, gu.fallback_blobs);
+        moe_gemm_direct_impl<false>(dn, hq.data(), hs.data(), r_dn, dn_buf.data(), hidden);
+        moe_combine_impl<false>(dn_buf.data(), hidden, expert_ids, router_w, T, top_k, hidden, out, ld_out, nullptr,
+                                shared, shared_gate, add_out, dn.n_expert, dn.res_slot, dn.fallback_blobs);
+    }
+}
+
+}  // namespace
+
+// ---- Layout, repack, and scratch sizing helpers ----
+
+ExpertMatLayout make_expert_mat_layout(const Form& form, int rows, int cols, bool has_col_factor) noexcept {
+    ExpertMatLayout l{};
+    l.form = form;
+    l.rows = rows;
+    l.cols = cols;
+    if (rows <= 0 || cols <= 0) return l;
+    l.codes_off = 0;
+    l.scale_off = repacked_codes_bytes(form, rows, cols);
+    l.scale2_off = l.scale_off + repacked_scale_bytes(form, rows, cols);
+    l.has_scale2 = (form.scale == ScaleKind::RowF32) ? has_col_factor : (repacked_scale2_bytes(form, rows, cols) > 0);
+    const size_t s2_bytes = l.has_scale2 ? repacked_scale2_bytes(form, rows, cols) : 0u;
+    l.aux_off = l.scale2_off + s2_bytes;
+    const size_t aux_bytes = repacked_aux_bytes(form, rows, cols);
+    l.has_aux = (aux_bytes > 0);
+    l.total_bytes = l.aux_off + aux_bytes;
+    return l;
+}
+
+ExpertBlobLayout make_expert_blob_layout(const Form& gu_form, const Form& dn_form, int hidden, int inter, bool has_gate,
+                                         bool gu_has_col_factor, bool dn_has_col_factor) noexcept {
+    ExpertBlobLayout b{};
+    b.hidden = hidden;
+    b.inter = inter;
+    b.has_gate = has_gate;
+    b.gu = make_expert_mat_layout(gu_form, has_gate ? 2 * inter : inter, hidden, gu_has_col_factor);
+    b.dn = make_expert_mat_layout(dn_form, hidden, inter, dn_has_col_factor);
+    b.gu_off = 0;
+    b.dn_off = b.gu.total_bytes;
+    b.total_bytes = b.dn_off + b.dn.total_bytes;
+    return b;
+}
+
+WeightDev weight_dev_from_blob(const ExpertMatLayout& layout, const uint8_t* mat_base) noexcept {
+    WeightDev w{};
+    w.form = layout.form;
+    w.rows = layout.rows;
+    w.cols = layout.cols;
+    if (!mat_base || layout.total_bytes == 0) return w;
+    w.codes = mat_base + layout.codes_off;
+    w.scale = mat_base + layout.scale_off;
+    if (layout.has_scale2) w.scale2 = mat_base + layout.scale2_off;
+    if (layout.has_aux) {
+        if (layout.form.kind == Kind::Zero) w.zeros = mat_base + layout.aux_off;
+        else w.lut = reinterpret_cast<const int8_t*>(mat_base + layout.aux_off);
+    }
+    return w;
+}
+
+bool repack_expert_mat(const ExpertMatLayout& layout, const CanonicalPlanes& src, uint8_t* dst_mat, size_t dst_bytes,
+                       std::string* err) {
+    if (!dst_mat || dst_bytes < layout.total_bytes || layout.total_bytes == 0) {
+        if (err) *err = "iqr_moe::repack_expert_mat: destination buffer too small";
+        return false;
+    }
+    const size_t c_bytes = repacked_codes_bytes(layout.form, layout.rows, layout.cols);
+    const size_t s_bytes = repacked_scale_bytes(layout.form, layout.rows, layout.cols);
+    const size_t s2_bytes = layout.has_scale2 ? repacked_scale2_bytes(layout.form, layout.rows, layout.cols) : 0u;
+    const size_t aux_bytes = layout.has_aux ? repacked_aux_bytes(layout.form, layout.rows, layout.cols) : 0u;
+    return repack_weight(layout.form, layout.rows, layout.cols, src, dst_mat + layout.codes_off, c_bytes,
+                         dst_mat + layout.scale_off, s_bytes,
+                         layout.has_scale2 ? (dst_mat + layout.scale2_off) : nullptr, s2_bytes,
+                         layout.has_aux ? (dst_mat + layout.aux_off) : nullptr, aux_bytes, err);
+}
+
+bool repack_expert_blob(const ExpertBlobLayout& layout, const CanonicalPlanes& gu_src, const CanonicalPlanes& dn_src,
+                        uint8_t* dst_blob, size_t dst_bytes, std::string* err) {
+    if (!dst_blob || dst_bytes < layout.total_bytes || layout.total_bytes == 0) {
+        if (err) *err = "iqr_moe::repack_expert_blob: destination buffer too small";
+        return false;
+    }
+    if (!repack_expert_mat(layout.gu, gu_src, dst_blob + layout.gu_off, layout.gu.total_bytes, err)) return false;
+    return repack_expert_mat(layout.dn, dn_src, dst_blob + layout.dn_off, layout.dn.total_bytes, err);
+}
+
+size_t moe_gemm_scratch_bytes(int n_slots, int n_expert) noexcept {
+    if (n_slots <= 0 || n_expert <= 0) return 0;
+    const size_t active = static_cast<size_t>(std::min(n_slots, n_expert));
+    const size_t cap_small = active + 4u;
+    const size_t cap_mma = active + static_cast<size_t>(n_slots / 32) + 4u;
+    // Header (counts[4], 16B) + small_map (16B/entry) + mma_map (16B/entry)
+    return align256(16u) + align256(cap_small * 16u) + align256(cap_mma * 16u);
+}
+
+size_t moe_ffn_scratch_bytes(int T, int top_k, int n_expert, int hidden, int inter, bool has_gate, bool bf16_io,
+                             ActScaleMode act_scale_mode) noexcept {
+    if (T <= 0 || top_k <= 0 || n_expert <= 0 || hidden <= 0 || inter <= 0) return 0;
+    const size_t n_slots = static_cast<size_t>(T) * static_cast<size_t>(top_k);
+    const size_t gu_rows = static_cast<size_t>(has_gate ? 2 * inter : inter);
+    const size_t elem_b = bf16_io ? sizeof(uint16_t) : sizeof(float);
+    const size_t x_ngrp = static_cast<size_t>(std::max(1, scale_groups(hidden, act_scale_mode)));
+    const size_t h_ngrp = static_cast<size_t>(std::max(1, scale_groups(inter, act_scale_mode)));
+
+    size_t total = 0;
+    total += align256(static_cast<size_t>(T) * static_cast<size_t>(hidden));             // x_q
+    total += align256(static_cast<size_t>(T) * x_ngrp * sizeof(float));                  // x_s
+    total += align256(n_slots * sizeof(int32_t));                                        // sorted_slots
+    total += align256(static_cast<size_t>(n_expert + 1) * sizeof(int32_t));              // expert_off
+    total += align256(static_cast<size_t>(n_expert) * sizeof(int32_t));                  // cursor
+    total += align256(n_slots * sizeof(int32_t));                                        // slot_map
+    total += align256(n_slots * sizeof(int32_t));                                        // row_expert
+    total += moe_gemm_scratch_bytes(static_cast<int>(n_slots), n_expert);                // run_map
+    total += align256(n_slots * gu_rows * elem_b);                                       // gu_out
+    total += align256(n_slots * static_cast<size_t>(inter));                             // h_q
+    total += align256(n_slots * h_ngrp * sizeof(float));                                 // h_s
+    total += align256(n_slots * static_cast<size_t>(hidden) * elem_b);                   // dn_out
+    return total;
+}
+
+namespace cpu {
+
+float eval_moe_act(float g, float u, const MoeActParams& act) noexcept {
+    switch (act.kind) {
+        case MoeActKind::SwiGLU: {
+            const float sig = 1.0f / (1.0f + std::exp(-g));
+            return (g * sig) * u;
+        }
+        case MoeActKind::SiTU: {
+            const float sig = 1.0f / (1.0f + std::exp(-g));
+            const float ga = act.beta * std::tanh(std::clamp(g / act.beta, -15.0f, 15.0f)) * sig;
+            const float ua = act.linear_beta * std::tanh(std::clamp(u / act.linear_beta, -15.0f, 15.0f));
+            return ga * ua;
+        }
+        case MoeActKind::ReLU2: {
+            if (!act.has_gate) {
+                const float v = u > 0.0f ? u : 0.0f;
+                return v * v;
+            }
+            const float v = g > 0.0f ? g : 0.0f;
+            return (v * v) * u;
+        }
+        case MoeActKind::SigmoidMul: {
+            const float sig = 1.0f / (1.0f + std::exp(-g));
+            return sig * u;
+        }
+    }
+    return 0.0f;
+}
+
+void moe_expert_gu_dn(const WeightDev& gu, const WeightDev& dn, const int8_t* xq, const float* xs, int n_rows,
+                      const MoeActParams& act, float* out, int64_t ld_out) {
+    if (n_rows <= 0 || !xq || !xs || !out) return;
+    const int inter = dn.cols;
+    const int gu_rows = gu.rows;
+    const ActScaleMode dn_sm = act_scale_mode_for(dn.form);
+    const int dn_ngrp = scale_groups(inter, dn_sm);
+
+    std::vector<float> gu_out(static_cast<size_t>(n_rows) * static_cast<size_t>(gu_rows));
+    std::vector<int8_t> hq(static_cast<size_t>(n_rows) * static_cast<size_t>(inter));
+    std::vector<float> hs(static_cast<size_t>(n_rows) * static_cast<size_t>(dn_ngrp));
+
+    cpu::gemm(gu, xq, xs, n_rows, gu_out.data(), gu_rows, false);
+    moe_gated_had_quant_i8(gu_out.data(), gu_rows, n_rows, inter, act, dn.form.rotated, dn_sm, hq.data(), hs.data());
+    cpu::gemm(dn, hq.data(), hs.data(), n_rows, out, ld_out, false);
+}
+
+void moe_expert_gu_dn_bf16(const WeightDev& gu, const WeightDev& dn, const int8_t* xq, const float* xs, int n_rows,
+                           const MoeActParams& act, uint16_t* out, int64_t ld_out) {
+    if (n_rows <= 0 || !xq || !xs || !out) return;
+    const int inter = dn.cols;
+    const int gu_rows = gu.rows;
+    const ActScaleMode dn_sm = act_scale_mode_for(dn.form);
+    const int dn_ngrp = scale_groups(inter, dn_sm);
+
+    std::vector<uint16_t> gu_out(static_cast<size_t>(n_rows) * static_cast<size_t>(gu_rows));
+    std::vector<int8_t> hq(static_cast<size_t>(n_rows) * static_cast<size_t>(inter));
+    std::vector<float> hs(static_cast<size_t>(n_rows) * static_cast<size_t>(dn_ngrp));
+
+    cpu::gemm_bf16(gu, xq, xs, n_rows, gu_out.data(), gu_rows);
+    moe_gated_had_quant_i8_bf16(gu_out.data(), gu_rows, n_rows, inter, act, dn.form.rotated, dn_sm, hq.data(), hs.data());
+    cpu::gemm_bf16(dn, hq.data(), hs.data(), n_rows, out, ld_out);
+}
+
+void moe_expert_gu_dn_canonical(const Form& gu_form, const CanonicalPlanes& gu_planes, const Form& dn_form,
+                                const CanonicalPlanes& dn_planes, int hidden, int inter, const int8_t* xq,
+                                const float* xs, int n_rows, const MoeActParams& act, float* out, int64_t ld_out) {
+    if (n_rows <= 0 || !xq || !xs || !out || hidden <= 0 || inter <= 0) return;
+    const int gu_rows = act.has_gate ? 2 * inter : inter;
+    const ActScaleMode dn_sm = act_scale_mode_for(dn_form);
+    const int dn_ngrp = scale_groups(inter, dn_sm);
+
+    std::vector<float> gu_out(static_cast<size_t>(n_rows) * static_cast<size_t>(gu_rows));
+    std::vector<int8_t> hq(static_cast<size_t>(n_rows) * static_cast<size_t>(inter));
+    std::vector<float> hs(static_cast<size_t>(n_rows) * static_cast<size_t>(dn_ngrp));
+
+    cpu::gemm_canonical(gu_form, gu_rows, hidden, gu_planes, xq, xs, n_rows, gu_out.data(), gu_rows);
+    moe_gated_had_quant_i8(gu_out.data(), gu_rows, n_rows, inter, act, dn_form.rotated, dn_sm, hq.data(), hs.data());
+    cpu::gemm_canonical(dn_form, hidden, inter, dn_planes, hq.data(), hs.data(), n_rows, out, ld_out);
+}
+
+void moe_gemm_direct(const MoeExpertWeights& w, const int8_t* xq, const float* xs, const MoeDirectRoute& route,
+                     float* y, int64_t ldy) {
+    moe_gemm_direct_impl<false>(w, xq, xs, route, y, ldy);
+}
+
+void moe_gemm_direct_bf16(const MoeExpertWeights& w, const int8_t* xq, const float* xs, const MoeDirectRoute& route,
+                          uint16_t* y, int64_t ldy) {
+    moe_gemm_direct_impl<true>(w, xq, xs, route, y, ldy);
+}
+
+void moe_gemm_sorted(const MoeExpertWeights& w, const int8_t* xq, const float* xs, const MoeSortedRoute& route,
+                     float* y, int64_t ldy) {
+    moe_gemm_sorted_impl<false>(w, xq, xs, route, y, ldy);
+}
+
+void moe_gemm_sorted_bf16(const MoeExpertWeights& w, const int8_t* xq, const float* xs, const MoeSortedRoute& route,
+                          uint16_t* y, int64_t ldy) {
+    moe_gemm_sorted_impl<true>(w, xq, xs, route, y, ldy);
+}
+
+void moe_gated_had_quant_i8(const float* gate_up, int64_t ld_gu, int n_rows, int inter, const MoeActParams& act,
+                            bool rotated, ActScaleMode scale_mode, int8_t* q, float* s, const int32_t* row_expert,
+                            int n_expert, const int32_t* res_slot, const uint64_t* fallback_blobs) {
+    moe_gated_had_quant_impl<false>(gate_up, ld_gu, n_rows, inter, act, rotated, scale_mode, q, s, row_expert, n_expert,
+                                    res_slot, fallback_blobs);
+}
+
+void moe_gated_had_quant_i8_bf16(const uint16_t* gate_up, int64_t ld_gu, int n_rows, int inter,
+                                 const MoeActParams& act, bool rotated, ActScaleMode scale_mode, int8_t* q, float* s,
+                                 const int32_t* row_expert, int n_expert, const int32_t* res_slot,
+                                 const uint64_t* fallback_blobs) {
+    moe_gated_had_quant_impl<true>(gate_up, ld_gu, n_rows, inter, act, rotated, scale_mode, q, s, row_expert, n_expert,
+                                   res_slot, fallback_blobs);
+}
+
+void moe_combine(const float* down_out, int64_t ld_down, const int32_t* expert_ids, const float* router_w, int T,
+                 int top_k, int hidden, float* out, int64_t ld_out, const int32_t* slot_map, const float* shared,
+                 const float* shared_gate, bool add_out, int n_expert, const int32_t* res_slot,
+                 const uint64_t* fallback_blobs) {
+    moe_combine_impl<false>(down_out, ld_down, expert_ids, router_w, T, top_k, hidden, out, ld_out, slot_map, shared,
+                            shared_gate, add_out, n_expert, res_slot, fallback_blobs);
+}
+
+void moe_combine_bf16(const uint16_t* down_out, int64_t ld_down, const int32_t* expert_ids, const float* router_w,
+                      int T, int top_k, int hidden, uint16_t* out, int64_t ld_out, const int32_t* slot_map,
+                      const uint16_t* shared, const float* shared_gate, bool add_out, int n_expert,
+                      const int32_t* res_slot, const uint64_t* fallback_blobs) {
+    moe_combine_impl<true>(down_out, ld_down, expert_ids, router_w, T, top_k, hidden, out, ld_out, slot_map, shared,
+                           shared_gate, add_out, n_expert, res_slot, fallback_blobs);
+}
+
+void moe_ffn_from_i8(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const int8_t* xq, const float* xs,
+                     const int32_t* expert_ids, const float* router_w, int T, int top_k, const MoeActParams& act,
+                     float* out, int64_t ld_out, const float* shared, const float* shared_gate, bool add_out) {
+    moe_ffn_from_i8_impl<false>(gu, dn, xq, xs, expert_ids, router_w, T, top_k, act, out, ld_out, shared, shared_gate,
+                                add_out);
+}
+
+void moe_ffn_from_i8_bf16(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const int8_t* xq, const float* xs,
+                          const int32_t* expert_ids, const float* router_w, int T, int top_k, const MoeActParams& act,
+                          uint16_t* out, int64_t ld_out, const uint16_t* shared, const float* shared_gate,
+                          bool add_out) {
+    moe_ffn_from_i8_impl<true>(gu, dn, xq, xs, expert_ids, router_w, T, top_k, act, out, ld_out, shared, shared_gate,
+                               add_out);
+}
+
+void moe_ffn(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const float* x, int64_t ldx,
+             const int32_t* expert_ids, const float* router_w, int T, int top_k, const MoeActParams& act, float* out,
+             int64_t ld_out, const float* shared, const float* shared_gate, bool add_out) {
+    if (T <= 0 || top_k <= 0 || !x || !expert_ids || !router_w || !out) return;
+    const int hidden = gu.mat.cols;
+    const ActScaleMode sm = act_scale_mode_for(gu.mat.form);
+    const int ngrp = scale_groups(hidden, sm);
+    std::vector<int8_t> xq(static_cast<size_t>(T) * static_cast<size_t>(hidden));
+    std::vector<float> xs(static_cast<size_t>(T) * static_cast<size_t>(ngrp));
+    if (gu.mat.form.rotated) {
+        cpu::had_quant_act_i8(x, ldx, T, hidden, xq.data(), xs.data(), sm);
+    } else {
+        const int grp = (sm == ActScaleMode::Group256) ? 256 : kBlockK;
+        for (int t = 0; t < T; ++t) {
+            const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
+            int8_t* qr = xq.data() + static_cast<size_t>(t) * static_cast<size_t>(hidden);
+            float* sr = xs.data() + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
+            for (int g = 0; g < ngrp; ++g) {
+                float amax = 0.0f;
+                for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(xr[g * grp + i]));
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                sr[g] = sc;
+                for (int i = 0; i < grp; ++i) qr[g * grp + i] = quant_i8_rne(xr[g * grp + i] * inv);
+            }
+        }
+    }
+    moe_ffn_from_i8(gu, dn, xq.data(), xs.data(), expert_ids, router_w, T, top_k, act, out, ld_out, shared, shared_gate,
+                    add_out);
+}
+
+void moe_ffn_bf16(const MoeExpertWeights& gu, const MoeExpertWeights& dn, const uint16_t* x, int64_t ldx,
+                  const int32_t* expert_ids, const float* router_w, int T, int top_k, const MoeActParams& act,
+                  uint16_t* out, int64_t ld_out, const uint16_t* shared, const float* shared_gate, bool add_out) {
+    if (T <= 0 || top_k <= 0 || !x || !expert_ids || !router_w || !out) return;
+    const int hidden = gu.mat.cols;
+    const ActScaleMode sm = act_scale_mode_for(gu.mat.form);
+    const int ngrp = scale_groups(hidden, sm);
+    std::vector<int8_t> xq(static_cast<size_t>(T) * static_cast<size_t>(hidden));
+    std::vector<float> xs(static_cast<size_t>(T) * static_cast<size_t>(ngrp));
+    if (gu.mat.form.rotated) {
+        cpu::had_quant_act_i8_bf16(x, ldx, T, hidden, xq.data(), xs.data(), sm);
+    } else {
+        const int grp = (sm == ActScaleMode::Group256) ? 256 : kBlockK;
+        for (int t = 0; t < T; ++t) {
+            const uint16_t* xr = x + static_cast<size_t>(t) * static_cast<size_t>(ldx);
+            int8_t* qr = xq.data() + static_cast<size_t>(t) * static_cast<size_t>(hidden);
+            float* sr = xs.data() + static_cast<size_t>(t) * static_cast<size_t>(ngrp);
+            for (int g = 0; g < ngrp; ++g) {
+                float amax = 0.0f;
+                for (int i = 0; i < grp; ++i) amax = std::max(amax, std::fabs(f32_from_bf16(xr[g * grp + i])));
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                sr[g] = sc;
+                for (int i = 0; i < grp; ++i) qr[g * grp + i] = quant_i8_rne(f32_from_bf16(xr[g * grp + i]) * inv);
+            }
+        }
+    }
+    moe_ffn_from_i8_bf16(gu, dn, xq.data(), xs.data(), expert_ids, router_w, T, top_k, act, out, ld_out, shared,
+                         shared_gate, add_out);
+}
+
+}  // namespace cpu
+
+}  // namespace strata::kernels::iqr
