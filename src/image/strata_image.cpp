@@ -1426,6 +1426,7 @@ int serve(si::ImagePipeline& p) {
     Upscalers ups;
     AuxNets aux;
     si::ControlPrep control;
+    si::UnlimitedSvgSession svg_session;
     {
         // the warm-up: a 256 x 256 image of one step from token ids the vocabulary has; where the GPU has no room
         // for it now (another program holds it), the first request builds the kernels instead.  A model whose
@@ -1461,7 +1462,10 @@ int serve(si::ImagePipeline& p) {
             if (op == "IMG" || op == "NEED" || op == "RATIO" || op == "UPS" || op == "UPSNEED" || op == "UPSV" ||
                 op == "UPSVNEED")
                 aux_yield(aux);
+            if (op != "VECTORIZE" && op != "AUXNEED" && op != "QUIT" && svg_session.is_open())
+                svg_session.release();
             if (op == "QUIT") {
+                svg_session.release();
                 break;
             } else if (op == "IMG") {
                 si::QiRequest r;
@@ -1922,27 +1926,29 @@ int serve(si::ImagePipeline& p) {
                 aux_done(p, m);
                 std::printf("MATTE matte_s=%.4f backbone_s=%.4f decoder_s=%.4f mask_s=%.4f refine_s=%.4f\n",
                             seconds_since(t0), t.backbone, t.decoder, t.mask, refine_s);
-            } else if (op == "VECTORIZE") {   // VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>]
+            } else if (op == "VECTORIZE") {   // VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>] [KEEP]
                 std::string model_dir, pic, out_ids;
                 ls >> model_dir >> pic >> out_ids;
                 if (!ls)
                     throw std::invalid_argument(
-                        "VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>]");
+                        "VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>] [KEEP]");
                 model_dir = decoded_path(model_dir);
                 pic = decoded_path(pic);
                 out_ids = decoded_path(out_ids);
                 si::UnlimitedSvgRequest req;
+                bool keep_resident = false;
                 for (std::string w; ls >> w;) {
                     if (w.rfind("TEMP:", 0) == 0) req.temperature = std::stof(w.substr(5));
                     else if (w.rfind("TOP_P:", 0) == 0) req.top_p = std::stof(w.substr(6));
                     else if (w.rfind("TOP_K:", 0) == 0) req.top_k = std::stoi(w.substr(6));
                     else if (w.rfind("MAX_TOKENS:", 0) == 0) req.max_tokens = std::stoi(w.substr(11));
                     else if (w.rfind("SEED:", 0) == 0) req.seed = std::stoull(w.substr(5));
+                    else if (w == "KEEP") keep_resident = true;
                     else throw std::invalid_argument("VECTORIZE: unknown option " + w);
                 }
                 const si::QiRef img = read_image(pic);
-                // Release all resident pipeline/auxiliary weights so Stage 1 & Stage 2 run with full GPU headroom,
-                // and leave 0 MiB held afterward (never cached in aux).
+                // Release all resident pipeline/auxiliary weights so Stage 1 & Stage 2 run with full GPU headroom.
+                // Default (without KEEP) leaves 0 MiB held afterward; KEEP reuses UnlimitedSvgSession until RELEASE.
                 aux_yield(aux);
                 detectors.release(true);
                 ups.release(true);
@@ -1962,10 +1968,22 @@ int serve(si::ImagePipeline& p) {
                     std::fflush(stdout);
                     return !in.stop().load();
                 };
-                if (!si::UnlimitedSvgPipeline::run(model_dir, img, req, ids, times, verr, stage_cb, step_cb,
-                                                   &in.stop(), &stopped)) {
-                    if (stopped) throw si::QiStopped();
-                    throw std::runtime_error(verr);
+                if (keep_resident) {
+                    double open_s = 0.0;
+                    if (!svg_session.open(model_dir, req.max_tokens, req.budget_bytes, open_s, verr))
+                        throw std::runtime_error(verr);
+                    if (!svg_session.run(img, req, ids, times, verr, stage_cb, step_cb, &in.stop(), &stopped)) {
+                        if (stopped) throw si::QiStopped();
+                        throw std::runtime_error(verr);
+                    }
+                    times.load_s += open_s;
+                } else {
+                    svg_session.release();
+                    if (!si::UnlimitedSvgPipeline::run(model_dir, img, req, ids, times, verr, stage_cb, step_cb,
+                                                       &in.stop(), &stopped)) {
+                        if (stopped) throw si::QiStopped();
+                        throw std::runtime_error(verr);
+                    }
                 }
                 {
                     std::ofstream out_f(out_ids, std::ios::binary | std::ios::trunc);
@@ -2139,6 +2157,7 @@ int serve(si::ImagePipeline& p) {
                 ups.release(what == "ALL");
                 aux.release(what == "ALL");
                 control.release();
+                svg_session.release();
                 std::printf("RELEASE ok\n");
             } else if (!op.empty()) {
                 throw std::invalid_argument("unknown request " + op);

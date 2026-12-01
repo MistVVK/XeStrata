@@ -14,8 +14,13 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace strata::core {
+class PlainModel;
+}  // namespace strata::core
 
 namespace strata::image {
 
@@ -68,6 +73,44 @@ public:
                     bool* cancelled = nullptr,
                     std::vector<float>* prefill_logits_out = nullptr,
                     std::vector<float>* vis_embeds_out = nullptr);
+};
+
+/// Optional resident session keeping Stage 1 DeepEncoder (~860 MiB) and Stage 2 PlainModel (~7.5 GiB) warm in VRAM
+/// across repeated requests when VRAM headroom permits. Call `release()` (or destroy) to return held VRAM to 0 MiB.
+class UnlimitedSvgSession {
+public:
+    UnlimitedSvgSession();
+    ~UnlimitedSvgSession();
+    UnlimitedSvgSession(const UnlimitedSvgSession&) = delete;
+    UnlimitedSvgSession& operator=(const UnlimitedSvgSession&) = delete;
+
+    /// Load Stage 1 (resident when VRAM headroom allows) and Stage 2 into VRAM for `model_dir`.
+    /// Records setup time in `load_s`. If already open for the same `model_dir` with sufficient context, reuses it.
+    bool open(const std::string& model_dir, int max_tokens, uint64_t budget_bytes, double& load_s, std::string& err);
+
+    /// Run Stage 1 + Stage 2 using the resident session. Stage 2 KV is reset before each request.
+    bool run(const QiRef& img_rgba, const UnlimitedSvgRequest& req, std::vector<int32_t>& out_token_ids,
+             UnlimitedSvgTimes& times, std::string& err,
+             const std::function<void(const char*)>& stage_cb = {},
+             const std::function<bool(int, int)>& step_cb = {},
+             const std::atomic<bool>* cancel_flag = nullptr,
+             bool* cancelled = nullptr,
+             std::vector<float>* prefill_logits_out = nullptr,
+             std::vector<float>* vis_embeds_out = nullptr);
+
+    /// Release all Stage 1 and Stage 2 GPU memory (returns held VRAM to 0 MiB).
+    void release();
+
+    bool is_open() const { return model_ != nullptr; }
+    bool encoder_resident() const { return encoder_ && encoder_->is_resident(); }
+    const std::string& model_dir() const { return model_dir_; }
+
+private:
+    std::string model_dir_;
+    int64_t max_cells_ = 0;
+    uint64_t budget_bytes_ = 0;
+    std::unique_ptr<UnlimitedSvgEncoder> encoder_;
+    std::unique_ptr<core::PlainModel> model_;
 };
 
 }  // namespace strata::image

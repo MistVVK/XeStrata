@@ -12,6 +12,7 @@
 #include "strata/image/pipeline.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ struct UnlimitedSvgEncoderStats {
     double sam_s = 0.0;
     double clip_s = 0.0;
     double proj_s = 0.0;
+    bool bulk_weights = false;   ///< true when bulk DMA or resident weights were used (false: sequential fallback)
 };
 
 class UnlimitedSvgEncoder {
@@ -34,8 +36,8 @@ public:
     static constexpr int64_t kVisTokens = 1057;   ///< 32 * (32 + 1) + 1
     static constexpr int64_t kEmbedDim = 1280;
 
-    UnlimitedSvgEncoder() = default;
-    ~UnlimitedSvgEncoder() = default;
+    UnlimitedSvgEncoder();
+    ~UnlimitedSvgEncoder();
     UnlimitedSvgEncoder(const UnlimitedSvgEncoder&) = delete;
     UnlimitedSvgEncoder& operator=(const UnlimitedSvgEncoder&) = delete;
 
@@ -43,16 +45,28 @@ public:
     /// Allocates no GPU memory.
     bool open(const std::string& model_dir, std::string& err);
 
+    /// Upload and convert all Stage 1 DeepEncoder weights (~860 MiB) into VRAM for low-latency repeated encodes.
+    /// Call `release_resident()` (or destroy the encoder) to free all resident GPU memory back to 0 MiB.
+    bool load_resident(std::string& err, void* stream = nullptr);
+
+    /// Release all resident Stage 1 GPU allocations.
+    void release_resident();
+
+    /// True if Stage 1 weights are currently resident in VRAM.
+    bool is_resident() const;
+
     /// Run Stage 1 DeepEncoder on `img_rgba` and write `[1057, 1280]` FP32 embeddings to `out_embeds`.
-    /// All GPU memory allocated during encoding is released before returning.
+    /// When not resident, all GPU memory allocated during encoding is released before returning.
+    /// When resident, all transient scratch is released while resident weights remain held until `release_resident()`.
     bool encode(const QiRef& img_rgba, std::vector<float>& out_embeds, double& encode_s, std::string& err,
-                void* stream = nullptr, UnlimitedSvgEncoderStats* stats = nullptr) const;
+                void* stream = nullptr, UnlimitedSvgEncoderStats* stats = nullptr, uint64_t budget_bytes = 0) const;
 
     /// Estimated peak GPU memory required by Stage 1 (SAM / CLIP sequential load + scratch).
     static uint64_t need_bytes();
 
 private:
-    std::string st_path_;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace strata::image
