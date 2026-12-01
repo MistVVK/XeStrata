@@ -1020,7 +1020,10 @@ struct Kernel {
             ta[rr] = m0 + rr < rows ? canon::fx_row_top(canon::fx_exp(xs[(row0 + m0 + rr) * kb]), t) : t;
         }
         if (tw == nullptr) return;
-        for (int nn = lid; nn < WN; nn += lanes) tw[nn] = fx_wtop(wx + (size_t) (n0 + nn) * row_bytes);
+        for (int nn = lid; nn < WN; nn += lanes) {
+            const int64_t wr = wrow(n0, nn);
+            tw[nn] = wr < n_out ? fx_wtop(wx + (size_t) wr * row_bytes) : (Top) canon::kFxNone;
+        }
     }
     // FX: an output's top (of its blocks' d) over the whole of K, its weights' row at wr
     Top fx_wtop(const uint8_t* wr) const {
@@ -1047,6 +1050,7 @@ struct Kernel {
         const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
         const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+        const bool ntail = n0 + WN > n_out;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const int lid = (int) it.get_local_id(0), n = lid % WN, rbase = lid / WN;
@@ -1075,7 +1079,7 @@ struct Kernel {
                 acc64[i] = 0;
             }
             fx_tops(lid, lanes, row0, rows, m0, n0, wx, ta, nullptr);
-            twn = fx_wtop(wx + (size_t) (n0 + n) * row_bytes);
+            if (!ntail || n0 + n < n_out) twn = fx_wtop(wx + (size_t) (n0 + n) * row_bytes);
         }
         const int64_t kb = K / 32;   // activation scales a row
         for (int64_t k0 = ks * kspan; k0 < sycl::min(K, (ks + 1) * kspan); k0 += KC) {
@@ -1096,8 +1100,11 @@ struct Kernel {
             }
             for (int v = lid; v < WN * NB; v += lanes) {
                 const int nn = v / NB, b = v % NB;
-                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                const int64_t wr = wrow(n0, nn);
+                const bool in_n = !ntail || wr < n_out;
+                const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                  ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                  : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                 u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<ptrdiff_t>(nn) * LDB + static_cast<ptrdiff_t>(b) * 32);
                 o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
                 o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
@@ -1152,7 +1159,7 @@ struct Kernel {
             const int64_t row = m0 + rr;
             float v = acc[i];
             if constexpr (FX) v = fx_out(acc64[i], ta[rr] + twn);
-            if (row < rows) emit(ks, row0, m0, rr, n0, n, v);
+            if (row < rows && (!ntail || n0 + n < n_out)) emit(ks, row0, m0, rr, n0, n, v);
         }
     }
 
@@ -1171,6 +1178,7 @@ struct Kernel {
         const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
         const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+        const bool ntail = n0 + WN > n_out;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const auto sg = it.get_sub_group();
@@ -1238,8 +1246,11 @@ struct Kernel {
                 // 8-lane 16-row tile 6-23% slower
                 constexpr bool by_block = IS == 1 && WN * NB >= 4 * lanes;
                 const int nn = by_block ? v / NB : v % WN, b = by_block ? v % NB : v / WN;
-                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                const int64_t wr = wrow(n0, nn);
+                const bool in_n = !ntail || wr < n_out;
+                const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                  ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                  : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                 for (int j = 0; j < 8; ++j) bw[(b * 8 + j) * WN + nn] = d.v[j];
                 wsl[(2 * b) * WN + nn] = d.s0;
                 wsl[(2 * b + 1) * WN + nn] = d.s1;
@@ -1298,7 +1309,8 @@ struct Kernel {
                 const int64_t row = m0 + rs + (int64_t) t * IM + i;
                 float v = acc[t][i];
                 if constexpr (FX) v = fx_out(acc64[t][i], ta[rs + t * IM + i] + tw[cs + lane]);
-                if (row < rows) emit(ks, row0, m0, rs + t * IM + i, n0, cs + lane, v);
+                if (row < rows && (!ntail || n0 + cs + lane < n_out))
+                    emit(ks, row0, m0, rs + t * IM + i, n0, cs + lane, v);
             }
 #else
         (void) it;
@@ -1322,8 +1334,14 @@ struct Kernel {
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const auto sg = it.get_sub_group();
         const int sgid = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-        const uint8_t* wx = dec_at<TY>(wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes,
-                                       wrow(n0, sgid * IN + lane), row_bytes);
+        const int col = sgid * IN + lane;
+        const int64_t wr = wrow(n0, col);
+        const bool n_live = wr < n_out;
+        if constexpr (!EP)
+            if (n0 + (int64_t) sgid * IN >= n_out) return;   // entire sub-group past n_out
+        const uint8_t* wx = n_live ? dec_at<TY>(wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes, wr,
+                                                row_bytes)
+                                   : nullptr;
         constexpr int NH = HALF ? 2 : 1;   // B tiles a block
         // the sub-group's local memory: its B tiles, then its rows' A tiles of the block (SG_LOCAL bytes)
         const auto mine = lm.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<int>(sgid * SG_LOCAL);
@@ -1354,9 +1372,11 @@ struct Kernel {
                     isum[t][i] = 0;
                     acc64[t][i] = 0;
                 }
-            for (int64_t b = 0; b < K / Dec<TY>::QK; ++b)
-                twl = sycl::max(twl, (Top) canon::fx_exp(Dec<TY>::block_d(wx, (int) b)));
-            twl = (Top) canon::fx_row_top(canon::fx_exp(Dec<TY>::block_d(wx, 0)), twl);
+            if (n_live) {
+                for (int64_t b = 0; b < K / Dec<TY>::QK; ++b)
+                    twl = sycl::max(twl, (Top) canon::fx_exp(Dec<TY>::block_d(wx, (int) b)));
+                twl = (Top) canon::fx_row_top(canon::fx_exp(Dec<TY>::block_d(wx, 0)), twl);
+            }
             for (int j = 0; j < XR; ++j) {
                 const int64_t rr = (int64_t) j * IN + lane;
                 ta_r[j] = (Top) canon::kFxNone;
@@ -1369,7 +1389,7 @@ struct Kernel {
         }
         const int64_t b0 = ks * kspan / 32, b1 = sycl::min(K, (ks + 1) * kspan) / 32;
         for (int64_t b = b0; b < b1; ++b) {
-            const Sub d = Dec<TY>::get(wx, (int) b, row_bytes);
+            const Sub d = n_live ? Dec<TY>::get(wx, (int) b, row_bytes) : Sub{{}, 0.0f, 0.0f, 0.0f};
             float xr[XR];
             [[maybe_unused]] float xu_r[XR];
             for (int j = 0; j < XR; ++j) {
@@ -1455,7 +1475,7 @@ struct Kernel {
                     const int rr = t * IM + i;
                     v = fx_out(acc64[t][i], sycl::select_from_group(sg, ta_r[rr / IN], rr % IN) + twl);
                 }
-                if (row < rows) emit(ks, row0, m0, t * IM + i, n0, sgid * IN + lane, v);
+                if (row < rows && n_live) emit(ks, row0, m0, t * IM + i, n0, col, v);
             }
 #else
         (void) it;
@@ -1501,6 +1521,7 @@ struct Kernel {
             const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
             const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+            const bool ntail = n0 + WN > n_out;
             const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
             if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
             const auto sg = it.get_sub_group();
@@ -1566,8 +1587,11 @@ struct Kernel {
                 }
                 for (int v = lid; v < WN * NB; v += lanes) {
                     const int nn = v / NB, b = v % NB;
-                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                    const int64_t wr = wrow(n0, nn);
+                    const bool in_n = !ntail || wr < n_out;
+                    const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                      ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                      : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<int>(nn * LDB + b * 32));
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
                     o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
@@ -1658,7 +1682,7 @@ struct Kernel {
                             const int q = lane + SG * k, rr = ms + i * TM + q / TN, nn = ns + j * TN + q % TN;
                             float v;
                             v = fx_out(acc64[i][j][k], ta[rr] + tw[nn]);
-                            if (m0 + rr < rows) emit(ks, row0, m0, rr, n0, nn, v);
+                            if (m0 + rr < rows && (!ntail || n0 + nn < n_out)) emit(ks, row0, m0, rr, n0, nn, v);
                         }
                 return;
             }
@@ -1671,7 +1695,9 @@ struct Kernel {
                     const int64_t rb = m0 + ms + (int64_t) i * TM;
                     for (int q = lane; q < TM * TN; q += SG) {
                         const int64_t row = rb + q / TN;
-                        if (row < rows) emit(ks, row0, m0, ms + i * TM + q / TN, n0, ns + j * TN + q % TN, stp[q]);
+                        const int cc = ns + j * TN + q % TN;
+                        if (row < rows && (!ntail || n0 + cc < n_out))
+                            emit(ks, row0, m0, ms + i * TM + q / TN, n0, cc, stp[q]);
                     }
                     sycl::group_barrier(sg);
                 }
@@ -1684,6 +1710,7 @@ struct Kernel {
             const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
             const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+            const bool ntail = n0 + WN > n_out;
             const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
             if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
             const auto sg = it.get_sub_group();
@@ -1741,8 +1768,11 @@ struct Kernel {
                 }
                 for (int v = lid; v < WN * NB; v += lanes) {
                     const int nn = v / NB, b = v % NB;
-                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                    const int64_t wr = wrow(n0, nn);
+                    const bool in_n = !ntail || wr < n_out;
+                    const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                      ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                      : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + nn * LDB + b * 32);
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
                     o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
@@ -1828,7 +1858,8 @@ struct Kernel {
                         float v = acc[i][j][el];
                         if constexpr (FX)
                             v = fx_out(acc64[i][j][el], ta[ms + i * TM + row_of(el)] + tw[ns + j * TN + lo]);
-                        if (row < rows) emit(ks, row0, m0, ms + i * TM + row_of(el), n0, ns + j * TN + lo, v);
+                        if (row < rows && (!ntail || n0 + ns + j * TN + lo < n_out))
+                            emit(ks, row0, m0, ms + i * TM + row_of(el), n0, ns + j * TN + lo, v);
                     }
                 }
 #endif
@@ -1862,7 +1893,7 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
                    int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, const float* xs_in = nullptr,
                    const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
     using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG, EP>;
-    const int64_t tiles_m = (max_rows + KT::WM - 1) / KT::WM, tiles_n = w_rows / KT::WN;
+    const int64_t tiles_m = (max_rows + KT::WM - 1) / KT::WM, tiles_n = (w_rows + KT::WN - 1) / KT::WN;
     const size_t row_bytes = dec_row_bytes<TY>(w_cols);
     const auto* x8 = static_cast<const int8_t*>(xq);
     const auto* xs = xs_in != nullptr ? xs_in : reinterpret_cast<const float*>(x8 + total_rows * w_cols);
