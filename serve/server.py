@@ -8725,6 +8725,338 @@ def batch_slots_on(engine) -> bool:
     return any(int(getattr(e, "batch", 0) or 0) for e in (getattr(engine, "engines", None) or [engine]))
 
 
+def parse_raw_lp_line(line: str) -> tuple[float, list[tuple[int, float]]] | None:
+    """Parse one engine `LP <lp> [id:lp ...]` line as raw full-vocabulary natural logprobs (no renormalisation)."""
+    fields = line.split()
+    if len(fields) < 2:
+        return None
+    try:
+        chosen_lp = float(fields[1])
+        alts = [(int(i), float(v)) for i, _, v in (x.partition(":") for x in fields[2:])]
+    except ValueError:
+        return None
+    if not math.isfinite(chosen_lp) or not all(math.isfinite(v) for _, v in alts):
+        return None
+    return chosen_lp, alts
+
+
+def parse_completion_logprobs(value, field: str) -> int | None:
+    """Parse `/v1/completions` `logprobs` or `prompt_logprobs`: None/False -> off, True -> 1, int 0..20 -> N."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return 1
+    if isinstance(value, int) and 0 <= value <= 20:
+        return value
+    raise ValueError(f"{field} must be a whole number from 0 to 20, true, false, or null")
+
+
+def _completion_token_text(tok, tid: int) -> str:
+    if hasattr(tok, "token_bytes"):
+        return tok.token_bytes(tid).decode("utf-8", "replace")
+    return tok.decode([tid])
+
+
+def completion_prompt_ids(tok, req: dict) -> tuple[list[int], str]:
+    """Decode `/v1/completions` `prompt` (string, single-element string list, or token-id list) -> (ids, text)."""
+    prompt = req.get("prompt")
+    if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], str):
+        prompt = prompt[0]
+    if isinstance(prompt, str):
+        if not prompt:
+            raise ValueError("prompt must not be empty")
+        parse_special = req.get("parse_special", True)
+        if not isinstance(parse_special, bool):
+            raise ValueError("parse_special must be true or false")
+        ids = tok.encode(prompt, parse_special=parse_special)
+        if not ids:
+            raise ValueError("prompt encoded to zero tokens")
+        return ids, prompt
+    if isinstance(prompt, list) and prompt and all(isinstance(x, int) and not isinstance(x, bool) for x in prompt):
+        n_vocab = len(getattr(tok, "tokens", ())) or None
+        for x in prompt:
+            if x < 0 or (n_vocab is not None and x >= n_vocab):
+                bound = f"0..{n_vocab - 1}" if n_vocab is not None else ">= 0"
+                raise ValueError(f"prompt token id {x} is outside the vocabulary ({bound})")
+        ids = [int(x) for x in prompt]
+        return ids, tok.decode(ids)
+    raise ValueError("prompt must be a non-empty string or list of token IDs")
+
+
+def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> dict:
+    """Handle `POST /v1/completions` for the text LLM: raw prompt scoring (`echo` / `prompt_logprobs`) and optional
+    generation (`max_tokens >= 0`), returning unnormalized full-vocabulary logprobs."""
+    if req.get("stream") is True:
+        raise ValueError("stream: streaming is not supported on POST /v1/completions")
+    n_choices = req.get("n")
+    if n_choices is not None and (isinstance(n_choices, bool) or n_choices != 1):
+        raise ValueError("n: only 1 is supported on POST /v1/completions")
+    raw_max = req.get("max_tokens", 16)
+    if (isinstance(raw_max, bool) or not isinstance(raw_max, (int, float))
+            or (isinstance(raw_max, float) and not raw_max.is_integer()) or int(raw_max) < 0):
+        raise ValueError("max_tokens must be a whole number of 0 or more")
+    max_tokens = int(raw_max)
+    echo_val = req.get("echo", False)
+    if not isinstance(echo_val, bool):
+        raise ValueError("echo must be true or false")
+    lp_k = parse_completion_logprobs(req.get("logprobs"), "logprobs")
+    plp_k = parse_completion_logprobs(req.get("prompt_logprobs"), "prompt_logprobs")
+    check_request_sampling(req)
+    stop_list = stop_strings(req)
+    n_vocab = len(getattr(svc.tok, "tokens", ())) or None
+    bias_api.normalize(req.get("logit_bias"), n_vocab)
+    prompt_ids, prompt_text = completion_prompt_ids(svc.tok, req)
+    raw_start = req.get("eval_start_pos", 1)
+    if isinstance(raw_start, bool) or not isinstance(raw_start, int) or not 1 <= raw_start <= len(prompt_ids):
+        raise ValueError(f"eval_start_pos must be a whole number from 1 to {len(prompt_ids)}")
+    eval_start = raw_start
+    if getattr(svc, "draining", False):
+        raise EngineClosing("the server is stopping; retry against another instance")
+    svc.load()
+    if lp_k is not None and batch_slots_on(svc.engine) and max_tokens > 1:
+        raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens <= 1; '
+                         'run the server without "--parallel" for longer replies')
+    bias_api.validate_request(req, svc.engine, n_vocab)
+    ctx = svc.engine.max_context or getattr(svc.engine, "known_ctx", 0) or 0
+    if ctx <= 0:
+        raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+    if len(prompt_ids) + max_tokens > ctx - CTX_SLACK:
+        raise ContextOverflow(
+            f"request exceeds the context window: prompt ({len(prompt_ids)} tokens) + max_tokens ({max_tokens}) "
+            f"exceeds the context ({ctx}); requests are never truncated",
+            prompt=len(prompt_ids), context=ctx, max_new=max_tokens)
+
+    want_prompt_lp = plp_k is not None or (echo_val and lp_k is not None)
+    prompt_k = max(k for k in (plp_k, lp_k if echo_val else None) if k is not None) if want_prompt_lp else 0
+
+    def _raw_step(prefix_ids: list[int], smp: dict) -> tuple[int, float, list[tuple[int, float]]]:
+        gen = svc.engine.generate(prefix_ids, 1, smp, cancel)
+        chosen: int | None = None
+        try:
+            for tid in gen:
+                if cancel.is_set():
+                    raise ClientGone()
+                if tid is None:
+                    continue
+                if chosen is None:
+                    chosen = int(tid)
+        finally:
+            close = getattr(gen, "close", None)
+            if callable(close):
+                close()
+        lp_buf = getattr(cancel, "_xestrata_lp_lines", None)
+        if not lp_buf:
+            raise ValueError("this engine did not return logprobs for POST /v1/completions")
+        t_id, lp_line = lp_buf.popleft()
+        parsed = parse_raw_lp_line(lp_line)
+        if parsed is None:
+            raise EngineNonFinite("non-finite logprobs returned by engine")
+        chosen_lp, alts = parsed
+        actual_t = int(t_id) if t_id is not None else chosen
+        if actual_t is None:
+            raise ValueError("the engine returned logprobs without a token ID")
+        return actual_t, chosen_lp, alts
+
+    def _score_pos(prefix_ids: list[int], target_id: int, k: int):
+        if k <= 1:
+            smp = {"temperature": 0.0, "logprobs": 1, "allowed_token_ids": [target_id], "strata_checkpoint": False}
+            top1_id, top1_lp, alts = _raw_step(prefix_ids, smp)
+            dist: dict[int, float] = {top1_id: top1_lp}
+            for aid, alp in alts:
+                dist[aid] = alp
+            if target_id not in dist:
+                raise ValueError(f"target token {target_id} missing from engine logprobs")
+            ordered = [(top1_id, top1_lp)]
+            ranks: dict[int, int | None] = {top1_id: 1}
+            if target_id != top1_id:
+                ranks[target_id] = None
+            return dist[target_id], ordered, dist, ranks
+        smp = {"temperature": 0.0, "logprobs": k, "strata_checkpoint": False}
+        top1_id, top1_lp, alts = _raw_step(prefix_ids, smp)
+        seen: dict[int, float] = {top1_id: top1_lp}
+        for aid, alp in alts:
+            if aid not in seen:
+                seen[aid] = alp
+        ordered = sorted(seen.items(), key=lambda x: (-x[1], 0 if x[0] == top1_id else 1))
+        dist = dict(ordered)
+        ranks = {tid: idx + 1 for idx, (tid, _) in enumerate(ordered)}
+        if target_id not in dist:
+            smp2 = {"temperature": 0.0, "logprobs": 1, "allowed_token_ids": [target_id], "strata_checkpoint": False}
+            t2, lp2, alts2 = _raw_step(prefix_ids, smp2)
+            d2 = {t2: lp2, **{aid: alp for aid, alp in alts2}}
+            if target_id not in d2:
+                raise ValueError(f"target token {target_id} missing from engine logprobs")
+            dist[target_id] = d2[target_id]
+            ranks[target_id] = None
+        return dist[target_id], ordered, dist, ranks
+
+    prompt_token_lps: list[float | None] = [None] * len(prompt_ids)
+    prompt_top_lps: list[dict[str, float] | None] = [None] * len(prompt_ids)
+    prompt_plp_out: list[dict[str, dict[str, Any]] | None] = [None] * len(prompt_ids)
+    gen_ids: list[int] = []
+    gen_lps: list[float] = []
+    gen_top_lps: list[dict[str, float]] = []
+    finish = "length"
+    gen_text = ""
+
+    gate = svc.key_limits
+    counted = False
+    try:
+        if gate is not None:
+            gate.acquire(getattr(cancel, "_xestrata_key", None), cancel=cancel,
+                         deadline=None if svc.queue_timeout_s is None else time.monotonic() + svc.queue_timeout_s)
+            counted = True
+        with svc._turn(cancel):
+            svc.ensure_loaded()
+            with svc.status_lock:
+                svc.status.update(busy=True, phase="scoring prompt" if want_prompt_lp else "reading the prompt",
+                                  prompt_tokens=len(prompt_ids), generated=0, started=time.time(),
+                                  first_token=None, tool=None, tail="", max_tokens=max_tokens)
+                svc.last_request_at = time.time()
+            try:
+                if want_prompt_lp:
+                    for pos in range(eval_start, len(prompt_ids)):
+                        if cancel.is_set():
+                            raise ClientGone()
+                        target_id = prompt_ids[pos]
+                        target_lp, ordered, dist, ranks = _score_pos(prompt_ids[:pos], target_id, prompt_k)
+                        prompt_token_lps[pos] = target_lp
+                        top_map: dict[str, float] = {}
+                        for tid, tlp in ordered[:max(1, prompt_k)]:
+                            top_map[_completion_token_text(svc.tok, tid)] = tlp
+                        prompt_top_lps[pos] = top_map
+                        plp_entry: dict[str, dict[str, Any]] = {}
+                        for tid, tlp in ordered:
+                            plp_entry[str(tid)] = {
+                                "logprob": tlp, "rank": ranks[tid],
+                                "decoded_token": _completion_token_text(svc.tok, tid),
+                            }
+                        if str(target_id) not in plp_entry:
+                            plp_entry[str(target_id)] = {
+                                "logprob": target_lp, "rank": ranks.get(target_id),
+                                "decoded_token": _completion_token_text(svc.tok, target_id),
+                            }
+                        prompt_plp_out[pos] = plp_entry
+                if max_tokens > 0:
+                    gen_smp: dict[str, Any] = {
+                        k: req[k] for k in (
+                            "temperature", "top_p", "top_k", "min_p", "seed",
+                            "repetition_penalty", "frequency_penalty", "presence_penalty",
+                            "penalty_last_n", "logit_bias",
+                        ) if k in req and req[k] is not None
+                    }
+                    gen_smp.setdefault("temperature", 0.0)
+                    gen_smp["strata_checkpoint"] = False
+                    if lp_k is not None:
+                        gen_smp["logprobs"] = lp_k
+                    gen = svc.engine.generate(prompt_ids, max_tokens, gen_smp, cancel)
+                    raw_gen: list[int] = []
+                    try:
+                        for tid in gen:
+                            if cancel.is_set():
+                                raise ClientGone()
+                            if tid is None:
+                                continue
+                            itid = int(tid)
+                            if itid in svc.stop_ids:
+                                finish = "stop"
+                                break
+                            raw_gen.append(itid)
+                            if stop_list:
+                                decoded = svc.tok.decode(raw_gen)
+                                if any(s in decoded for s in stop_list):
+                                    finish = "stop"
+                                    break
+                    finally:
+                        close = getattr(gen, "close", None)
+                        if callable(close):
+                            close()
+                    gen_ids = raw_gen
+                    gen_text = svc.tok.decode(gen_ids) if gen_ids else ""
+                    if stop_list and gen_text:
+                        hits = [gen_text.find(s) for s in stop_list if s and s in gen_text]
+                        if hits:
+                            gen_text = gen_text[:min(hits)]
+                            finish = "stop"
+                    if lp_k is not None and gen_ids:
+                        lp_buf = getattr(cancel, "_xestrata_lp_lines", None)
+                        raw_lps = list(lp_buf) if lp_buf else []
+                        for idx, gtid in enumerate(gen_ids):
+                            if idx < len(raw_lps):
+                                _, lp_line = raw_lps[idx]
+                                parsed = parse_raw_lp_line(lp_line)
+                                if parsed is None:
+                                    raise EngineNonFinite("non-finite logprobs returned by engine")
+                                glp, galts = parsed
+                                gen_lps.append(glp)
+                                gtop: dict[str, float] = {_completion_token_text(svc.tok, gtid): glp}
+                                for aid, alp in galts:
+                                    gtop.setdefault(_completion_token_text(svc.tok, aid), alp)
+                                gen_top_lps.append(gtop)
+            finally:
+                with svc.status_lock:
+                    svc.status.update(busy=False, phase="idle")
+                svc.last_request_at = time.time()
+    finally:
+        if counted and gate is not None:
+            gate.release(getattr(cancel, "_xestrata_key", None))
+
+    out_text = (prompt_text if echo_val else "") + gen_text
+    logprobs_obj: dict[str, Any] | None = None
+    if lp_k is not None or want_prompt_lp:
+        tokens_out: list[str] = []
+        token_ids_out: list[int] = []
+        token_lps_out: list[float | None] = []
+        top_lps_out: list[dict[str, float] | None] = []
+        offsets_out: list[int] = []
+        off = 0
+        if echo_val:
+            for pos, tid in enumerate(prompt_ids):
+                piece = _completion_token_text(svc.tok, tid)
+                tokens_out.append(piece)
+                token_ids_out.append(tid)
+                token_lps_out.append(prompt_token_lps[pos])
+                top_lps_out.append(prompt_top_lps[pos])
+                offsets_out.append(off)
+                off += len(piece)
+        for idx, tid in enumerate(gen_ids):
+            piece = _completion_token_text(svc.tok, tid)
+            tokens_out.append(piece)
+            token_ids_out.append(tid)
+            token_lps_out.append(gen_lps[idx] if idx < len(gen_lps) else None)
+            top_lps_out.append(gen_top_lps[idx] if idx < len(gen_top_lps) else None)
+            offsets_out.append(off)
+            off += len(piece)
+        logprobs_obj = {
+            "tokens": tokens_out,
+            "token_ids": token_ids_out,
+            "token_logprobs": token_lps_out,
+            "top_logprobs": top_lps_out,
+            "text_offset": offsets_out,
+        }
+    choice: dict[str, Any] = {
+        "index": 0,
+        "text": out_text,
+        "finish_reason": finish,
+        "logprobs": logprobs_obj,
+    }
+    if want_prompt_lp:
+        choice["prompt_logprobs"] = prompt_plp_out
+    return {
+        "id": "cmpl-" + uuid.uuid4().hex[:24],
+        "object": "text_completion",
+        "created": int(time.time()),
+        "model": svc.model_for(req),
+        "system_fingerprint": system_fingerprint(svc),
+        "choices": [choice],
+        "usage": {
+            "prompt_tokens": len(prompt_ids),
+            "completion_tokens": len(gen_ids),
+            "total_tokens": len(prompt_ids) + len(gen_ids),
+        },
+    }
+
+
 class LPLines(collections.deque):
     """One request's (token id, LP line) pairs, tagged with its cancel Event (StrataEngine.own_lp_lines)."""
 
@@ -10700,10 +11032,6 @@ def make_handler(svc: Service):
                         and translate_mod.model_for(req.get("model")) is svc.translation.model:
                     self._translate_openai(path, req)      # the translation model's
                     return
-                if path == "/v1/completions":              # (the text model takes its chat and Anthropic's messages)
-                    self._json(404, {"error": {"message": "POST /v1/completions is the translation model's: name it "
-                                                          "in \"model\"", "type": "invalid_request_error"}})
-                    return
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -10795,21 +11123,24 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/messages/count_tokens"):
+                if path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses",
+                            "/v1/messages/count_tokens"):
                     if svc.image_only:
                         msg = "This XeStrata server is running in image-generation-only mode (no LLM loaded)."
                         self._json(503, responses_error_body(msg, "server_error") if path == "/v1/responses" else
                                    {"error": {"message": msg, "type": "server_error", "code": "image_only_mode"}})
                         return
-                    # context compression (BETA) for clients that cannot add a body field; body wins
-                    cc_header = self.headers.get("X-XeStrata-Context-Compress")
-                    if cc_header and isinstance(req, dict) and req.get("context_compress") is None:
-                        req["context_compress"] = context_compress.parse(cc_header, "X-XeStrata-Context-Compress")
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                    # the script guard for a client that cannot add a field to the body; the body's own field wins
-                    sg_header = self.headers.get("X-XeStrata-Script-Guard")
-                    if sg_header and isinstance(req, dict) and req.get("script_guard") is None:
-                        req["script_guard"] = script_guard.parse(sg_header, "X-XeStrata-Script-Guard")
+                    if path != "/v1/completions":
+                        # context compression (BETA) for clients that cannot add a body field; body wins
+                        cc_header = self.headers.get("X-XeStrata-Context-Compress")
+                        if cc_header and isinstance(req, dict) and req.get("context_compress") is None:
+                            req["context_compress"] = context_compress.parse(cc_header, "X-XeStrata-Context-Compress")
+                if path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                    if path != "/v1/completions":
+                        # the script guard for a client that cannot add a field to the body; the body's own field wins
+                        sg_header = self.headers.get("X-XeStrata-Script-Guard")
+                        if sg_header and isinstance(req, dict) and req.get("script_guard") is None:
+                            req["script_guard"] = script_guard.parse(sg_header, "X-XeStrata-Script-Guard")
                     self.record = svc.begin_request(path, req)
                     self.debug = svc.debug_begin(path, req)
                 if path == "/v1/responses":
@@ -10825,6 +11156,8 @@ def make_handler(svc: Service):
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
                     self._openai(req)
+                elif path == "/v1/completions":
+                    self._openai_completions(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
@@ -10845,14 +11178,16 @@ def make_handler(svc: Service):
                 print(f"[xestrata] 400 invalid request: {e}", flush=True)
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
-                elif path == "/v1/chat/completions" and isinstance(e, ContextOverflow):
+                elif path in ("/v1/chat/completions", "/v1/completions") and isinstance(e, ContextOverflow):
                     # OpenAI's own overflow error: clients that go by the code, not the words, see it as one
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e),
-                                               "param": "messages", "code": "context_length_exceeded"}})
+                                               "param": "prompt" if path == "/v1/completions" else "messages",
+                                               "code": "context_length_exceeded"}})
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:                           # the control routes (/v1/load, /v1/vram, ...): 409
-                generation = path in ("/v1/chat/completions", "/v1/messages", "/v1/images/generations")
+                generation = path in ("/v1/chat/completions", "/v1/completions", "/v1/messages",
+                                      "/v1/images/generations")
                 self._json(529 if path == "/v1/messages" else 429 if generation else 409,
                            {"error": {"type": "rate_limit_exceeded" if generation else "model_busy",
                                       "code": "rate_limit_exceeded" if generation else "model_busy",
@@ -12204,6 +12539,19 @@ def make_handler(svc: Service):
                     one["arguments"] += fn.get("arguments") or ""
                 if choice.get("finish_reason"):
                     d["finish_reason"] = choice["finish_reason"]
+
+        def _openai_completions(self, req):
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            out = run_completion_request(svc, req, cancel)
+            if self.record is not None:
+                usage = out.get("usage") or {}
+                choice = (out.get("choices") or [{}])[0]
+                self._note(prompt_tokens=usage.get("prompt_tokens"),
+                           completion_tokens=usage.get("completion_tokens"),
+                           finish_reason=choice.get("finish_reason"),
+                           outcome="completed")
+            self._json(200, out)
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
