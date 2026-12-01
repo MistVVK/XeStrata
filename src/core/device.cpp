@@ -4,6 +4,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/watchdog.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU core_device
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/memory.hpp"
@@ -489,9 +490,157 @@ void report_host_at_fault() {
 
 [[noreturn]] void fatal(const char* message) {
     std::fprintf(stderr, "Xe runtime: %s; terminating without releasing in-flight allocations\n", message);
+    dump_launch_ring(stderr, 32);
     report_host_at_fault();
     std::fflush(stderr);
     std::_Exit(1);
+}
+
+bool is_device_lost_exception(const std::exception& e) {
+    if (const auto* se = dynamic_cast<const sycl::exception*>(&e)) {
+        if (sycl::detail::get_ur_error(*se) == UR_RESULT_ERROR_DEVICE_LOST) return true;
+    }
+    const char* w = e.what();
+    return w != nullptr && (std::strstr(w, "DEVICE_LOST") != nullptr || std::strstr(w, "device lost") != nullptr);
+}
+
+// Check the boot-scoped per-PCI GPU hang marker before opening queues on `d`.
+// - Different boot: automatically clears stale marker.
+// - Integrated GPU or Windows: refuses to auto-probe (avoiding desktop freeze chains); exits with kExitGpuFatal (4).
+// - Linux discrete GPU: runs an isolated 1 MiB fill + 4 KiB overwrite + D2H verify probe (10 s op timeout, 30 s
+//   overall watchdog). Clears the marker and continues on pass, or exits with kExitGpuFatal (4) on failure.
+void check_gpu_hang_marker_and_probe(const sycl::device& d, const std::string& pci) {
+    if (ignore_hang_marker_env()) return;
+    GpuHangMarker marker;
+    bool corrupt = false;
+    const bool found = read_hang_marker(pci, marker, &corrupt);
+    if (corrupt) {
+        std::fprintf(stderr, "xestrata gpu-failsafe: warning: unreadable hang marker %s; ignoring\n",
+                     hang_marker_path(pci).c_str());
+        return;
+    }
+    if (!found) return;
+
+    const std::string boot_now = current_boot_id();
+    if (!boot_ids_match(marker.boot, boot_now)) {
+        (void) clear_hang_marker(pci);
+        std::fprintf(stderr, "xestrata gpu-failsafe: cleared stale hang marker from earlier boot for GPU %s\n",
+                     pci.c_str());
+        return;
+    }
+
+    const bool is_igpu = integrated_gpu(d) || marker.integrated;
+#if defined(_WIN32)
+    constexpr bool kCanAutoProbe = false;
+    const char* why_no_probe = is_igpu ? "integrated GPU (shared system display)" : "Windows WDDM";
+#else
+    const bool kCanAutoProbe = !is_igpu;
+    const char* why_no_probe = "integrated GPU (shared system display)";
+#endif
+    if (!kCanAutoProbe) {
+        std::fprintf(stderr,
+                     "xestrata gpu-failsafe: GPU %s (%s) has an active hang marker from this boot "
+                     "(time=%s kind=%s kernel=%s layer=%d rows=%d); auto-probe disabled on %s to prevent "
+                     "system freeze. Reboot first, or pass --clear-hang / XESTRATA_IGNORE_HANG=1 to override.\n",
+                     pci.c_str(), marker.gpu.c_str(), marker.time_utc.c_str(), marker.kind.c_str(),
+                     marker.kernel.c_str(), marker.layer, marker.rows, why_no_probe);
+        std::fflush(stderr);
+        std::_Exit(kExitGpuFatal);
+    }
+
+    std::fprintf(stderr,
+                 "xestrata gpu-failsafe: GPU %s has a same-boot hang marker (time=%s kind=%s kernel=%s); "
+                 "running Linux discrete GPU Probe-and-Clear (1 MiB fill+verify, 10 s op / 30 s guard)...\n",
+                 pci.c_str(), marker.time_utc.c_str(), marker.kind.c_str(), marker.kernel.c_str());
+    std::fflush(stderr);
+
+    std::mutex guard_mu;
+    std::condition_variable guard_cv;
+    bool guard_done = false;
+    std::thread guard_thread([&guard_mu, &guard_cv, &guard_done, pci] {
+        std::unique_lock<std::mutex> lock(guard_mu);
+        if (!guard_cv.wait_for(lock, std::chrono::seconds(30), [&guard_done] { return guard_done; })) {
+            std::fprintf(stderr,
+                         "xestrata gpu-failsafe: GPU %s Probe-and-Clear timed out after 30 s (driver still wedged); "
+                         "reboot required (exit %d)\n",
+                         pci.c_str(), kExitGpuFatal);
+            std::fflush(stderr);
+            std::_Exit(kExitGpuFatal);
+        }
+    });
+
+    bool probe_ok = false;
+    std::string probe_err;
+    try {
+        constexpr size_t kProbeBytes = 1ull << 20;
+        constexpr size_t kProbeWords = kProbeBytes / sizeof(uint32_t);
+        constexpr size_t kPatchWords = 4096 / sizeof(uint32_t);
+        constexpr uint32_t kPatternA = 0xA5A55A5Au;
+        constexpr uint32_t kPatternB = 0x5A5AA5A5u;
+
+        sycl::context probe_ctx(d);
+        sycl::queue probe_q(probe_ctx, d, sycl::property::queue::in_order{});
+        auto* dev_buf = static_cast<uint32_t*>(sycl::malloc_device(kProbeBytes, d, probe_ctx));
+        if (dev_buf == nullptr) {
+            probe_err = "malloc_device(1 MiB) returned null";
+        } else {
+            probe_q.fill<uint32_t>(dev_buf, kPatternA, kProbeWords);
+            probe_q.fill<uint32_t>(dev_buf, kPatternB, kPatchWords);
+            std::vector<uint32_t> host_buf(kProbeWords, 0u);
+            sycl::event ev = probe_q.memcpy(host_buf.data(), dev_buf, kProbeBytes);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            bool completed = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (ev.get_info<sycl::info::event::command_execution_status>() ==
+                    sycl::info::event_command_status::complete) {
+                    completed = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (!completed) {
+                probe_err = "1 MiB fill+copy did not complete within 10 s";
+            } else {
+                ev.wait_and_throw();
+                size_t bad = 0;
+                for (size_t i = 0; i < kProbeWords; ++i) {
+                    const uint32_t want = i < kPatchWords ? kPatternB : kPatternA;
+                    if (host_buf[i] != want) {
+                        probe_err = "word mismatch at index " + std::to_string(i);
+                        ++bad;
+                        break;
+                    }
+                }
+                sycl::free(dev_buf, probe_ctx);
+                if (bad == 0) probe_ok = true;
+            }
+        }
+    } catch (const std::exception& e) {
+        probe_err = e.what();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(guard_mu);
+        guard_done = true;
+    }
+    guard_cv.notify_all();
+    guard_thread.join();
+
+    if (probe_ok) {
+        (void) clear_hang_marker(pci);
+        std::fprintf(stderr,
+                     "xestrata gpu-failsafe: GPU %s Probe-and-Clear PASSED; cleared hang marker and continuing\n",
+                     pci.c_str());
+        std::fflush(stderr);
+        return;
+    }
+
+    std::fprintf(stderr,
+                 "xestrata gpu-failsafe: GPU %s Probe-and-Clear FAILED (%s); keeping hang marker — "
+                 "reboot or pass --clear-hang (exit %d)\n",
+                 pci.c_str(), probe_err.empty() ? "unknown error" : probe_err.c_str(), kExitGpuFatal);
+    std::fflush(stderr);
+    std::_Exit(kExitGpuFatal);
 }
 
 // The xe driver resets a job after its job_timeout_ms (5 s here, at most 10 s), which completes the event with an
@@ -578,7 +727,11 @@ Runtime& Runtime::at(int ordinal) {
     auto& all = runtimes();
     if (all.size() < (size_t) count()) all.resize((size_t) count());
     auto& r = all[(size_t) ordinal];
-    if (!r) r.reset(new Runtime(ordinal, engine_devices()[(size_t) ordinal]));
+    if (!r) {
+        const sycl::device& dev = engine_devices()[(size_t) ordinal];
+        check_gpu_hang_marker_and_probe(dev, pci_of(dev));
+        r.reset(new Runtime(ordinal, dev));
+    }
     return *r;
 }
 
@@ -629,6 +782,7 @@ Runtime::Runtime(int ordinal, const sycl::device& device) : ordinal_(ordinal), p
     free_before_context_(measure_before_context(device_)), context_(device_),
     compute_(context_, device_, handler(), sycl::property::queue::in_order{}),
     transfer_(context_, device_, handler(), sycl::property::queue::in_order{}), watchdog_([this] { watch(); }) {
+    watchdog_register_device(ordinal_, device_.get_info<sycl::info::device::name>(), pci_, integrated_gpu(device_));
     uint64_t visible = 0, used = 0, vram = 0;
 #if !defined(_WIN32)
     if (visible_vram(pci_, visible, used) &&
@@ -851,7 +1005,10 @@ Runtime::~Runtime() {
     preload_stop_.store(true, std::memory_order_relaxed);
     if (preload_.joinable()) preload_.join();
     try { finish(); }
-    catch (const std::exception& e) { fatal(e.what()); }
+    catch (const std::exception& e) {
+        if (is_device_lost_exception(e)) gpu_fatal(kExitGpuFatal, "device_lost", e.what(), ordinal_);
+        fatal(e.what());
+    }
     {
         std::lock_guard<std::mutex> lock(watch_mutex_);
         stop_ = true;
@@ -861,6 +1018,8 @@ Runtime::~Runtime() {
 }
 
 Runtime::CopyWatch::CopyWatch(Runtime& runtime, const char* what, uint64_t bytes, int layer) : runtime_(runtime) {
+    record_gpu_launch(what, layer, static_cast<int32_t>(std::min<uint64_t>(bytes, static_cast<uint64_t>(INT32_MAX))),
+                      0, 0, 0, 0, 0, 0, runtime.ordinal());
     std::lock_guard<std::mutex> lock(runtime_.watch_mutex_);
     entry_ = &*runtime_.waiters_.insert(runtime_.waiters_.end(),
         Waiter{std::chrono::steady_clock::now(), what, bytes, {}, true, layer});
@@ -901,7 +1060,10 @@ void Runtime::watch() {
                 const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
                 std::fprintf(stderr, "Xe runtime: waiting for %s for %lld s (%zu waits in progress)\n", w.what,
                              (long long) seconds, waiters_.size());
-                fatal("GPU wait exceeded the hang limit (XESTRATA_GPU_WAIT_LIMIT_S)");
+                report_host_at_fault();
+                gpu_fatal(integrated_gpu(device_) ? kExitGpuFatal : kExitGpuRecoverable,
+                          "gpu_wait_timeout", "GPU wait exceeded the hang limit (XESTRATA_GPU_WAIT_LIMIT_S)",
+                          ordinal_, static_cast<int64_t>(seconds));
             }
         }
     }
@@ -1131,7 +1293,10 @@ void Runtime::free(void* pointer) noexcept {
     try {
         finish();
         sycl::free(pointer, context_);
-    } catch (const std::exception& e) { fatal(e.what()); }
+    } catch (const std::exception& e) {
+        if (is_device_lost_exception(e)) gpu_fatal(kExitGpuFatal, "device_lost", e.what(), ordinal_);
+        fatal(e.what());
+    }
 }
 
 namespace {
