@@ -294,16 +294,18 @@ struct FlashHd64Kernel {
     static constexpr int NT = D / TN;
     static constexpr int SLD = CH + 4, PLD = CH + 8, KLD = D + 8;
     static constexpr int SREG = TM * SLD;   // 68 >= 64, so TM x D fits whole in st with no extra SLM
-    static_assert(SG % TM == 0 && CW % 8 == 0 && SREG >= TM * D, "hd=64 tile geometry");
-    static constexpr size_t SG_BYTES =
-        (size_t) QM * SREG * 4 + (size_t) QM * TM * PLD * 2 + (size_t) QM * 2 * TM * 4;
-    static constexpr size_t WG_KV_BYTES = (size_t) 2 * CH * KLD * 2;
+    static_assert(SG % TM == 0 && CW % 8 == 0 && SREG >= TM * D && SREG * 4 >= TM * PLD * 2, "hd=64 tile geometry");
+    // P (FP16) aliases st (FP32) and V reuses the K local slab after Q @ K^T finishes, so nsg=8 fits in 48 KiB SLM.
+    static constexpr size_t SG_BYTES = (size_t) QM * SREG * 4 + (size_t) QM * 2 * TM * 4;
+    static constexpr size_t WG_KV_BYTES = (size_t) CH * KLD * 2;
+    // Path 2 (32-wide 16x16x16 joint_matrix without L1 block prefetch) has no global-memory block-load prefetch;
+    // staging K/V once per work-group into local memory cuts global traffic by nsg (8x) and enables ldmatrix loads.
+    static constexpr bool STAGE_KV = (P == 2);
 
     QiSdpa a;
     int64_t div;
     bool direct_kv;
     bool use_wg_kv;
-    sycl::local_accessor<sycl::half, 1> ps;
     sycl::local_accessor<float, 1> st;
     sycl::local_accessor<float, 1> rows;
     sycl::local_accessor<sycl::half, 1> kv;
@@ -319,7 +321,9 @@ struct FlashHd64Kernel {
         } else {
             using kernels::xe::attn::at;
             using kernels::xe::attn::h8;
-            constexpr float TAU = 8.0f;
+            constexpr float kLog2E = 1.4426950408889634f;
+            constexpr float TAU_L2 = 8.0f * kLog2E;
+            const float scale_l2 = a.scale * kLog2E;
             sycl::sub_group sg = it.get_sub_group();
             const int g = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
             const int nsg = (int) (it.get_local_range(1) / SG);
@@ -330,7 +334,6 @@ struct FlashHd64Kernel {
             if (!use_wg_kv && !active) return;
 
             const size_t soff0 = (size_t) g * QM * SREG;
-            const size_t poff0 = (size_t) g * QM * TM * PLD;
             const size_t roff0 = (size_t) g * QM * 2 * TM;
             typename Ops::A qa[QM][D / TK];
             if (active) {
@@ -372,51 +375,47 @@ struct FlashHd64Kernel {
             const int c0 = part * CW;
             const int wg_tid = (int) it.get_local_linear_id();
             const int wg_nt = (int) it.get_local_range(1);
-            sycl::half* K_slm = use_wg_kv ? at(kv, 0).get() : nullptr;
-            sycl::half* V_slm = use_wg_kv ? at(kv, (size_t) CH * KLD).get() : nullptr;
+            sycl::half* kv_slm = use_wg_kv ? at(kv, 0).get() : nullptr;
 
-            for (int64_t j0 = 0; j0 < a.lk; j0 += CH) {
-                const bool full_direct = direct_kv && (j0 + CH <= a.lk);
+            auto stage_kv_tile = [&](const uint16_t* base, int64_t batch_off, int64_t row_stride, int64_t j0) {
+                if (direct_kv) {
+                    for (int i = wg_tid; i < CH * (D / 8); i += wg_nt) {
+                        const int j = i / (D / 8), dd = (i - j * (D / 8)) * 8;
+                        const int64_t key = j0 + j;
+                        h8 val(0);
+                        if (key < a.lk)
+                            val = *reinterpret_cast<const h8*>(base + kb * batch_off + key * row_stride + hh * D + dd);
+                        *reinterpret_cast<h8*>(kv_slm + (size_t) j * KLD + dd) = val;
+                    }
+                } else {
+                    for (int i = wg_tid; i < CH * D; i += wg_nt) {
+                        const int j = i / D, dd = i - j * D;
+                        const int64_t key = j0 + j;
+                        kv_slm[(size_t) j * KLD + dd] =
+                            key < a.lk ? sycl::bit_cast<sycl::half>(base[kb * batch_off + key * row_stride + hh * D + dd])
+                                       : sycl::half(0.0f);
+                    }
+                }
+            };
+
+            auto run_chunk = [&](int64_t j0, int64_t j_next, bool use_rw_cache, int64_t kh_fixed,
+                                 const float (*rw_cache)[CW]) {
+                const bool full_direct = !STAGE_KV && direct_kv && (j0 + CH <= a.lk);
                 const uint16_t* kc0 = nullptr;
                 const uint16_t* vc0 = nullptr;
                 if (!full_direct) {
                     sycl::group_barrier(it.get_group());
-                    if (direct_kv) {
-                        for (int i = wg_tid; i < CH * (D / 8); i += wg_nt) {
-                            const int j = i / (D / 8), dd = (i - j * (D / 8)) * 8;
-                            const int64_t key = j0 + j;
-                            h8 kk(0), vv(0);
-                            if (key < a.lk) {
-                                kk = *reinterpret_cast<const h8*>(a.k + kb * a.k_batch + key * a.k_row + hh * D + dd);
-                                vv = *reinterpret_cast<const h8*>(a.v + kb * a.v_batch + key * a.v_row + hh * D + dd);
-                            }
-                            *reinterpret_cast<h8*>(K_slm + (size_t) j * KLD + dd) = kk;
-                            *reinterpret_cast<h8*>(V_slm + (size_t) j * KLD + dd) = vv;
-                        }
-                    } else {
-                        for (int i = wg_tid; i < CH * D; i += wg_nt) {
-                            const int j = i / D, dd = i - j * D;
-                            const int64_t key = j0 + j;
-                            K_slm[(size_t) j * KLD + dd] =
-                                key < a.lk ? sycl::bit_cast<sycl::half>(a.k[kb * a.k_batch + key * a.k_row + hh * D + dd])
-                                           : sycl::half(0.0f);
-                            V_slm[(size_t) j * KLD + dd] =
-                                key < a.lk ? sycl::bit_cast<sycl::half>(a.v[kb * a.v_batch + key * a.v_row + hh * D + dd])
-                                           : sycl::half(0.0f);
-                        }
-                    }
+                    stage_kv_tile(a.k, a.k_batch, a.k_row, j0);
                     sycl::group_barrier(it.get_group());
-                    if (!active) continue;
                 } else {
-                    if (!active) continue;
+                    if (!active) return;
                     kc0 = a.k + kb * a.k_batch + j0 * a.k_row + hh * D;
                     vc0 = a.v + kb * a.v_batch + j0 * a.v_row + hh * D;
                     if constexpr (P == 0) {
-                        const int64_t jn = j0 + CH;
-                        if (jn + CH <= a.lk) {
+                        if (j_next >= 0 && j_next + CH <= a.lk) {
                             constexpr int PR = 32, PC = 32, NB = (CH / PR) * (D / PC);
-                            const uint16_t* kn = a.k + kb * a.k_batch + jn * a.k_row + hh * D;
-                            const uint16_t* vn = a.v + kb * a.v_batch + jn * a.v_row + hh * D;
+                            const uint16_t* kn = a.k + kb * a.k_batch + j_next * a.k_row + hh * D;
+                            const uint16_t* vn = a.v + kb * a.v_batch + j_next * a.v_row + hh * D;
                             for (int bi = g; bi < 2 * NB; bi += nsg) {
                                 const uint16_t* base =
                                     (bi < NB ? kn : vn) +
@@ -431,31 +430,41 @@ struct FlashHd64Kernel {
                     }
                 }
 
+                if (active) {
 #pragma unroll
-                for (int nt = 0; nt < CH / TN; ++nt) {
-                    typename Ops::C c[QM];
+                    for (int nt = 0; nt < CH / TN; ++nt) {
+                        typename Ops::C c[QM];
 #pragma unroll
-                    for (int qm = 0; qm < QM; ++qm) Ops::zero(sg, c[qm]);
+                        for (int qm = 0; qm < QM; ++qm) Ops::zero(sg, c[qm]);
 #pragma unroll
-                    for (int kk = 0; kk < D / TK; ++kk) {
-                        typename Ops::Bc bm;
-                        if (full_direct)
-                            Ops::load(sg, bm, kc0 + (int64_t) nt * TN * a.k_row + (int64_t) kk * TK, (size_t) a.k_row);
-                        else
-                            Ops::load(sg, bm, at(kv, (size_t) nt * TN * KLD + (size_t) kk * TK), KLD);
+                        for (int kk = 0; kk < D / TK; ++kk) {
+                            typename Ops::Bc bm;
+                            if (full_direct)
+                                Ops::load(sg, bm, kc0 + (int64_t) nt * TN * a.k_row + (int64_t) kk * TK,
+                                          (size_t) a.k_row);
+                            else
+                                Ops::load(sg, bm, at(kv, (size_t) nt * TN * KLD + (size_t) kk * TK), KLD);
 #pragma unroll
-                        for (int qm = 0; qm < QM; ++qm) Ops::mad(sg, c[qm], qa[qm][kk], bm);
+                            for (int qm = 0; qm < QM; ++qm) Ops::mad(sg, c[qm], qa[qm][kk], bm);
+                        }
+#pragma unroll
+                        for (int qm = 0; qm < QM; ++qm)
+                            Ops::store(sg, c[qm], at(st, soff0 + (size_t) qm * SREG + (size_t) nt * TN), SLD);
                     }
-#pragma unroll
-                    for (int qm = 0; qm < QM; ++qm)
-                        Ops::store(sg, c[qm], at(st, soff0 + (size_t) qm * SREG + (size_t) nt * TN), SLD);
                 }
-                sycl::group_barrier(sg);
+
+                if (!full_direct) {
+                    sycl::group_barrier(it.get_group());
+                    stage_kv_tile(a.v, a.v_batch, a.v_row, j0);
+                    sycl::group_barrier(it.get_group());
+                    if (!active) return;
+                } else {
+                    sycl::group_barrier(sg);
+                }
 
 #pragma unroll
                 for (int qm = 0; qm < QM; ++qm) {
                     const size_t soff = soff0 + (size_t) qm * SREG;
-                    const size_t poff = poff0 + (size_t) qm * TM * PLD;
                     const size_t roff = roff0 + (size_t) qm * 2 * TM;
                     const int64_t qrow = my0 + (int64_t) qm * TM + r;
                     const float* rh_row = nullptr;
@@ -468,29 +477,101 @@ struct FlashHd64Kernel {
                     }
                     float s[CW];
                     float mx_ = -INFINITY;
-                    for (int i = 0; i < CW; i += 4) {
-                        const auto v =
-                            *reinterpret_cast<const sycl::vec<float, 4>*>(&st[soff + (size_t) r * SLD + c0 + i]);
-                        for (int u = 0; u < 4; ++u) {
-                            const int64_t key = j0 + c0 + i + u;
-                            float sc = key < a.lk ? v[u] * a.scale : -INFINITY;
-                            if constexpr (HasRel) {
-                                if (key < a.lk && rh_row != nullptr) {
-                                    const int64_t kh = key / a.rel_w_dim;
-                                    const int64_t kw = key - kh * a.rel_w_dim;
-                                    sc += rh_row[kh] + rw_row[kw];
+                    if constexpr (HasRel) {
+                        if (use_rw_cache && rh_row != nullptr) {
+                            const float rh_l2 = rh_row[kh_fixed] * kLog2E;
+                            for (int i = 0; i < CW; i += 4) {
+                                const auto v = *reinterpret_cast<const sycl::vec<float, 4>*>(
+                                    &st[soff + (size_t) r * SLD + c0 + i]);
+                                for (int u = 0; u < 4; ++u) {
+                                    const float sc = sycl::fma(v[u], scale_l2, rh_l2 + rw_cache[qm][i + u]);
+                                    s[i + u] = sc;
+                                    mx_ = sycl::fmax(mx_, sc);
                                 }
                             }
-                            s[i + u] = sc;
-                            mx_ = sycl::fmax(mx_, sc);
+                        } else {
+                            const int32_t rw_dim = static_cast<int32_t>(a.rel_w_dim);
+                            int32_t kh_cur = 0, kw_cur = 0;
+                            bool rel_fast = false;
+                            if (rh_row != nullptr && j0 + c0 < a.lk) {
+                                const int32_t k0_32 = static_cast<int32_t>(j0 + c0);
+                                kh_cur = k0_32 / rw_dim;
+                                kw_cur = k0_32 - kh_cur * rw_dim;
+                                rel_fast = (j0 + c0 + CW <= a.lk);
+                            }
+                            if (rel_fast && kw_cur + CW <= rw_dim) {
+                                const float rh_l2 = rh_row[kh_cur] * kLog2E;
+                                const bool rw_vec = (rw_dim % 4 == 0) && (kw_cur % 4 == 0);
+                                for (int i = 0; i < CW; i += 4) {
+                                    const auto v = *reinterpret_cast<const sycl::vec<float, 4>*>(
+                                        &st[soff + (size_t) r * SLD + c0 + i]);
+                                    if (rw_vec) {
+                                        const auto rwv =
+                                            *reinterpret_cast<const sycl::vec<float, 4>*>(rw_row + kw_cur + i);
+                                        for (int u = 0; u < 4; ++u) {
+                                            const float sc =
+                                                sycl::fma(v[u], scale_l2, sycl::fma(rwv[u], kLog2E, rh_l2));
+                                            s[i + u] = sc;
+                                            mx_ = sycl::fmax(mx_, sc);
+                                        }
+                                    } else {
+                                        for (int u = 0; u < 4; ++u) {
+                                            const float sc = sycl::fma(
+                                                v[u], scale_l2, sycl::fma(rw_row[kw_cur + i + u], kLog2E, rh_l2));
+                                            s[i + u] = sc;
+                                            mx_ = sycl::fmax(mx_, sc);
+                                        }
+                                    }
+                                }
+                            } else if (rel_fast) {
+                                for (int i = 0; i < CW; i += 4) {
+                                    const auto v = *reinterpret_cast<const sycl::vec<float, 4>*>(
+                                        &st[soff + (size_t) r * SLD + c0 + i]);
+                                    for (int u = 0; u < 4; ++u) {
+                                        const float sc = sycl::fma(
+                                            v[u], scale_l2, (rh_row[kh_cur] + rw_row[kw_cur]) * kLog2E);
+                                        s[i + u] = sc;
+                                        mx_ = sycl::fmax(mx_, sc);
+                                        if (++kw_cur == rw_dim) { kw_cur = 0; ++kh_cur; }
+                                    }
+                                }
+                            } else {
+                                for (int i = 0; i < CW; i += 4) {
+                                    const auto v = *reinterpret_cast<const sycl::vec<float, 4>*>(
+                                        &st[soff + (size_t) r * SLD + c0 + i]);
+                                    const int64_t key0 = j0 + c0 + i;
+                                    for (int u = 0; u < 4; ++u) {
+                                        const int64_t key = key0 + u;
+                                        float sc = key < a.lk ? v[u] * scale_l2 : -INFINITY;
+                                        if (key < a.lk && rh_row != nullptr) {
+                                            sc += (rh_row[kh_cur] + rw_row[kw_cur]) * kLog2E;
+                                            if (++kw_cur == rw_dim) { kw_cur = 0; ++kh_cur; }
+                                        }
+                                        s[i + u] = sc;
+                                        mx_ = sycl::fmax(mx_, sc);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < CW; i += 4) {
+                            const auto v =
+                                *reinterpret_cast<const sycl::vec<float, 4>*>(&st[soff + (size_t) r * SLD + c0 + i]);
+                            const int64_t key0 = j0 + c0 + i;
+                            for (int u = 0; u < 4; ++u) {
+                                const int64_t key = key0 + u;
+                                const float sc = key < a.lk ? v[u] * scale_l2 : -INFINITY;
+                                s[i + u] = sc;
+                                mx_ = sycl::fmax(mx_, sc);
+                            }
                         }
                     }
                     for (int off = 1; off < L; off <<= 1) mx_ = sycl::fmax(mx_, sycl::permute_group_by_xor(sg, mx_, off));
                     const float m_old = rows[roff + r];
-                    const bool move = mx_ > m_old + TAU || (m_old == -INFINITY && mx_ > -INFINITY);
+                    const bool move = mx_ > m_old + TAU_L2 || (m_old == -INFINITY && mx_ > -INFINITY);
                     const float m_new = move ? mx_ : m_old;
                     if (sycl::any_of_group(sg, move)) {
-                        const float corr = move && m_old > -INFINITY ? sycl::exp(m_old - m_new) : 1.0f;
+                        const float corr = move && m_old > -INFINITY ? sycl::exp2(m_old - m_new) : 1.0f;
                         sycl::group_barrier(sg);
                         if (part == 0) rows[roff + TM + r] *= corr;
                         float f[TM];
@@ -503,15 +584,17 @@ struct FlashHd64Kernel {
 #pragma unroll
                         for (int nt = 0; nt < NT; ++nt) Ops::load_acc(sg, o[qm][nt], at(st, soff + (size_t) nt * TN), D);
                     }
+                    sycl::group_barrier(sg);
+                    sycl::half* ps_buf = reinterpret_cast<sycl::half*>(at(st, soff).get());
                     float sum = 0.0f;
                     for (int i = 0; i < CW; i += 8) {
                         sycl::vec<sycl::half, 8> pv;
                         for (int u = 0; u < 8; ++u) {
-                            const float p = m_new == -INFINITY ? 0.0f : sycl::native::exp(s[i + u] - m_new);
+                            const float p = m_new == -INFINITY ? 0.0f : sycl::exp2(s[i + u] - m_new);
                             sum += p;
                             pv[u] = sycl::half(p);
                         }
-                        *reinterpret_cast<sycl::vec<sycl::half, 8>*>(&ps[poff + (size_t) r * PLD + c0 + i]) = pv;
+                        *reinterpret_cast<sycl::vec<sycl::half, 8>*>(ps_buf + (size_t) r * PLD + c0 + i) = pv;
                     }
                     for (int off = 1; off < L; off <<= 1) sum += sycl::permute_group_by_xor(sg, sum, off);
                     if (part == 0) {
@@ -521,13 +604,19 @@ struct FlashHd64Kernel {
                 }
                 sycl::group_barrier(sg);
 
-                if constexpr (P == 0 || P == 1) {
+                if constexpr (P == 0 || P == 1 || QM == 1) {
 #pragma unroll
                     for (int kc = 0; kc < CH / TK; ++kc) {
                         typename Ops::A pa[QM];
 #pragma unroll
-                        for (int qm = 0; qm < QM; ++qm)
-                            Ops::load(sg, pa[qm], at(ps, poff0 + (size_t) qm * TM * PLD + (size_t) kc * TK), PLD);
+                        for (int qm = 0; qm < QM; ++qm) {
+                            sycl::half* ps_buf =
+                                reinterpret_cast<sycl::half*>(at(st, soff0 + (size_t) qm * SREG).get());
+                            Ops::load(sg, pa[qm],
+                                      sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                               sycl::access::decorated::no>(ps_buf + (size_t) kc * TK),
+                                      PLD);
+                        }
 #pragma unroll
                         for (int nt = 0; nt < NT; ++nt) {
                             typename Ops::Br vm;
@@ -535,8 +624,7 @@ struct FlashHd64Kernel {
                                 Ops::load(sg, vm, vc0 + (int64_t) kc * TK * a.v_row + (int64_t) nt * TN,
                                           (size_t) a.v_row);
                             else
-                                Ops::load(sg, vm, at(kv, (size_t) CH * KLD + (size_t) kc * TK * KLD + (size_t) nt * TN),
-                                          KLD);
+                                Ops::load(sg, vm, at(kv, (size_t) kc * TK * KLD + (size_t) nt * TN), KLD);
 #pragma unroll
                             for (int qm = 0; qm < QM; ++qm) Ops::mad(sg, o[qm][nt], pa[qm], vm);
                         }
@@ -551,18 +639,62 @@ struct FlashHd64Kernel {
                                 Ops::load(sg, vm, vc0 + (int64_t) kc * TK * a.v_row + (int64_t) nt * TN,
                                           (size_t) a.v_row);
                             else
-                                Ops::load(sg, vm, at(kv, (size_t) CH * KLD + (size_t) kc * TK * KLD + (size_t) nt * TN),
-                                          KLD);
+                                Ops::load(sg, vm, at(kv, (size_t) kc * TK * KLD + (size_t) nt * TN), KLD);
 #pragma unroll
                             for (int qm = 0; qm < QM; ++qm) {
                                 typename Ops::A pa;
-                                Ops::load(sg, pa, at(ps, poff0 + (size_t) qm * TM * PLD + (size_t) kc * TK), PLD);
+                                sycl::half* ps_buf =
+                                    reinterpret_cast<sycl::half*>(at(st, soff0 + (size_t) qm * SREG).get());
+                                Ops::load(sg, pa,
+                                          sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                                   sycl::access::decorated::no>(
+                                              ps_buf + (size_t) kc * TK),
+                                          PLD);
                                 Ops::mad(sg, o[qm][nt], pa, vm);
                             }
                         }
                     }
                 }
                 sycl::group_barrier(sg);
+            };
+
+            // When rel_w_dim is a multiple of CH (e.g. 128 in SAM global attention), walk kw blocks in the outer loop
+            // and kh in the inner loop so each lane caches its CW rel_w entries once in registers for all kh rows.
+            const bool rel_tiled =
+                HasRel && a.rel_w_dim >= CH && (a.rel_w_dim % CH == 0) && (a.lk == a.rel_h_dim * a.rel_w_dim);
+            if constexpr (HasRel) {
+                if (rel_tiled) {
+                    const int64_t rw_dim = a.rel_w_dim;
+                    for (int64_t kw_blk = 0; kw_blk < rw_dim; kw_blk += CH) {
+                        float rw_cache[QM][CW];
+                        if (active) {
+#pragma unroll
+                            for (int qm = 0; qm < QM; ++qm) {
+                                const int64_t qrow = my0 + (int64_t) qm * TM + r;
+                                if (qrow < a.lq) {
+                                    const float* rw_row = a.rel_w + (bh * a.lq + qrow) * rw_dim + kw_blk + c0;
+                                    for (int i = 0; i < CW; i += 4) {
+                                        const auto rwv = *reinterpret_cast<const sycl::vec<float, 4>*>(rw_row + i);
+                                        for (int u = 0; u < 4; ++u) rw_cache[qm][i + u] = rwv[u] * kLog2E;
+                                    }
+                                } else {
+                                    for (int i = 0; i < CW; ++i) rw_cache[qm][i] = 0.0f;
+                                }
+                            }
+                        }
+                        for (int64_t kh = 0; kh < a.rel_h_dim; ++kh) {
+                            const int64_t j0 = kh * rw_dim + kw_blk;
+                            const int64_t j_next = (kh + 1 < a.rel_h_dim) ? ((kh + 1) * rw_dim + kw_blk) : -1;
+                            run_chunk(j0, j_next, true, kh, rw_cache);
+                        }
+                    }
+                } else {
+                    for (int64_t j0 = 0; j0 < a.lk; j0 += CH)
+                        run_chunk(j0, j0 + CH < a.lk ? j0 + CH : -1, false, 0, nullptr);
+                }
+            } else {
+                for (int64_t j0 = 0; j0 < a.lk; j0 += CH)
+                    run_chunk(j0, j0 + CH < a.lk ? j0 + CH : -1, false, 0, nullptr);
             }
 
             if (!active) return;
@@ -694,13 +826,15 @@ struct FlashHd64WmmaKernel {
                         rw_row = a.rel_w + (bh * a.lq + qrow) * a.rel_w_dim;
                     }
                 }
+                const int32_t rw_dim = static_cast<int32_t>(a.rel_w_dim);
                 for (int ct = 0; ct < CT; ++ct) {
                     const int64_t c = c0 + (int64_t) (ct * 16) + lo;
                     float sv = c < a.lk ? sc[ct][e] * a.scale : NEG;
                     if constexpr (HasRel) {
                         if (c < a.lk && rh_row != nullptr) {
-                            const int64_t kh = c / a.rel_w_dim;
-                            const int64_t kw = c - kh * a.rel_w_dim;
+                            const int32_t c32 = static_cast<int32_t>(c);
+                            const int32_t kh = c32 / rw_dim;
+                            const int32_t kw = c32 - kh * rw_dim;
                             sv += rh_row[kh] + rw_row[kw];
                         }
                     }
@@ -754,7 +888,7 @@ bool run_hd64_jm(sycl::queue& q, const QiSdpa& a, void* stream) {
     using K = FlashHd64Kernel<P, HasRel>;
     const sycl::device dev = q.get_device();
     const bool direct_kv = (a.k_row % 8 == 0) && (a.v_row % 8 == 0);
-    const bool use_wg_kv = !direct_kv || (a.lk % K::CH != 0);
+    const bool use_wg_kv = K::STAGE_KV || !direct_kv || (a.lk % K::CH != 0);
     const size_t wg_bytes = use_wg_kv ? K::WG_KV_BYTES : 0;
     const size_t local = dev.get_info<sycl::info::device::local_mem_size>();
     const size_t wg_max = dev.get_info<sycl::info::device::max_work_group_size>();
@@ -769,10 +903,9 @@ bool run_hd64_jm(sycl::queue& q, const QiSdpa& a, void* stream) {
             div,
             direct_kv,
             use_wg_kv,
-            sycl::local_accessor<sycl::half, 1>(sycl::range<1>((size_t) nsg * K::QM * K::TM * K::PLD), h),
             sycl::local_accessor<float, 1>(sycl::range<1>((size_t) nsg * K::QM * K::SREG), h),
             sycl::local_accessor<float, 1>(sycl::range<1>((size_t) nsg * K::QM * 2 * K::TM), h),
-            sycl::local_accessor<sycl::half, 1>(sycl::range<1>(use_wg_kv ? (size_t) 2 * K::CH * K::KLD : 1), h)};
+            sycl::local_accessor<sycl::half, 1>(sycl::range<1>(use_wg_kv ? (size_t) K::CH * K::KLD : 1), h)};
         h.parallel_for(sycl::nd_range<2>({(size_t) (a.batch * a.heads), groups * (size_t) nsg * K::SG},
                                          {1, (size_t) nsg * K::SG}),
                        k);
