@@ -148,10 +148,28 @@ void sconv4_res_or_block_multi(const float* x_in, const float* static_w, float* 
                                float* cur_buf, float* block_dst, int M, int D, bool is_block_boundary, void* stream);
 
 /// Fused single-slot multi-token MoE pair reduction + ShortConv4 + residual add into `cur_buf` (`M >= 2`).
+/// When `topk_idx != nullptr`, pairs with `topk_idx[m * top_k + k] < 0` (CED-deferred slots) are skipped.
 void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
-                                 float* cur_buf, int M, int D, int top_k, void* stream);
+                                 float* cur_buf, int M, int D, int top_k, void* stream,
+                                 const int32_t* topk_idx = nullptr);
 
 /// Elementwise FP16 -> FP32 conversion for `n` values (e.g. post-norm gated GDN output before out_proj LoRA).
 void loop_f16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
+
+/// LLKV (`LLK1`) helpers: unweighted RMSNorm -> FP16 [M, D]; bias + SiLU -> FP16 [M, H];
+/// fused residual K/V + bias + L2-clip(K) / RMSNorm(V) -> FP16 global KV cache; SWA KV slot copy;
+/// 4-token block mean pool in FP16; and in-place row bias add.
+void llkv_rms_norm_f16(const float* cur, uint16_t* out_f16, int M, int D, float eps, void* stream);
+void llkv_bias_silu_f16(const float* in, const float* bias, uint16_t* out_f16, int M, int H, void* stream);
+void llkv_residual_kv_clip_rms_store_f16(const uint16_t* src_k_cache, const uint16_t* src_v_cache, const float* dk,
+                                         const float* bk, const float* dv, const float* bv, uint16_t* dst_k_cache,
+                                         uint16_t* dst_v_cache, const int32_t* slot_ids, const int32_t* pos_buf, int M,
+                                         int n_head_kv, int head_dim, float qk_clip, float eps, int kv_stride,
+                                         void* stream);
+void llkv_copy_swa_kv_f16(const uint16_t* src_k, const uint16_t* src_v, uint16_t* dst_k, uint16_t* dst_v,
+                          const int32_t* slot_ids, const int32_t* pos_buf, int M, int kv_dim, int kv_stride,
+                          void* stream);
+void llkv_pool4_f16(const uint16_t* h_p_f16, uint16_t* h_mean_f16, int n_blocks, int H, void* stream);
+void llkv_add_bias_inplace(float* y, const float* bias, int rows, int cols, void* stream);
 
 }  // namespace strata::kernels
