@@ -364,4 +364,523 @@ void scatter_values(const float* vals, const int32_t* ids, int k, float* y, void
     done(stream, e, "scatter_values");
 }
 
+void sketch_input_norm(const float* x, float* norms, int n_in, void* stream) {
+    if (n_in <= 0 || norms == nullptr) return;
+    auto& qu = Q(stream);
+    const auto dev = qu.get_device();
+    const size_t limit = std::min(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                  dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+    int wg = 1;
+    while ((size_t) wg * 2 <= limit && wg < 256) wg *= 2;
+    const auto e = qu.parallel_for(sycl::nd_range<1>((size_t) wg, (size_t) wg), [=](sycl::nd_item<1> it) {
+        const int t = (int) it.get_local_id(0);
+        float acc = 0.0f;
+        for (int j = t; j < n_in; j += wg) {
+            const float v = x[j];
+            acc = sycl::fma(v, v, acc);
+        }
+        const float sum2 = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
+        if (t == 0) {
+            norms[0] = 0.0f;
+            norms[1] = sycl::sqrt(sycl::fmax(0.0f, sum2));
+        }
+    });
+    done(stream, e, "sketch_input_norm");
+}
+
+void sketch_gemv_i1(const uint16_t* codes, const uint16_t* scales_f16, const float* x, float* stratum_scores, int n_in,
+                    int64_t n_out, int64_t stride, void* stream) {
+    if (n_out <= 0 || stride <= 0) return;
+    if (n_in <= 0 || n_in % kSketchI1Group != 0)
+        throw std::invalid_argument("sketch_gemv_i1: n_in is not a multiple of 128");
+    // Full-dimension 1-bit sign+scale GEMV in stratum-major layout [64, stride]:
+    // Builds a 16-entry FP16 quartet LUT per 4 inputs in SLM, padded by +2 halves per 32-weight word (130 halves = 260B
+    // = 65 4-byte banks; gcd(65, 32) = 1 -> zero SLM/LDS bank conflicts across sub-group lanes on Intel Arc, NVIDIA,
+    // and AMD). Each sub-group streams coalesced uint32_t bit-words (8 tree-reduced LUT lookups per 32 weights).
+    auto& qu = Q(stream);
+    const auto dev = qu.get_device();
+    const size_t limit = std::min(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                  dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+    const size_t local = dev.get_info<sycl::info::device::local_mem_size>();
+    int wg = 1;
+    while ((size_t) wg * 2 <= limit && wg < 256) wg *= 2;
+    constexpr int kRows = 64;
+    constexpr int kWordLutStride = 130;     // 8 quartets * 16 halves + 2 half padding (65 4-byte banks)
+    const int n_words = n_in / 32;          // uint32_t bit-words per row (4 words per 128-element group)
+    const int n_q = n_in / 4;               // quartets per row
+    const int n_groups = n_in / kSketchI1Group;
+    const int64_t total_slots = (int64_t) kSketchStrata * stride;
+    const int64_t groups = (total_slots + kRows - 1) / kRows;
+    const auto* code32 = reinterpret_cast<const uint32_t*>(codes);
+    const auto* sc_h = reinterpret_cast<const sycl::half*>(scales_f16);
+    const size_t lut_elems = (size_t) n_words * kWordLutStride;
+    const size_t slm_bytes = lut_elems * sizeof(sycl::half) + (size_t) n_groups * sizeof(float);
+    const bool use_slm = slm_bytes <= local && wg >= 32;
+    sycl::event e;
+    if (use_slm) {
+        e = qu.submit([&](sycl::handler& h) {
+            sycl::local_accessor<sycl::half, 1> lut(lut_elems, h);
+            sycl::local_accessor<float, 1> gsum((size_t) n_groups, h);
+            h.parallel_for(sycl::nd_range<1>((size_t) groups * (size_t) wg, (size_t) wg), [=](sycl::nd_item<1> it) {
+                const int lid = (int) it.get_local_id(0);
+                const auto* x4 = reinterpret_cast<const sycl::float4*>(x);
+                for (int q = lid; q < n_q; q += wg) {
+                    const sycl::float4 xv = x4[q];
+                    const float x0 = xv.x(), x1 = xv.y(), x2 = xv.z(), x3 = xv.w();
+                    const float p01 = x0 + x1, m01 = x0 - x1;
+                    const float a = x3 - x2, b = x3 + x2;
+                    const float v0 = a - p01, v1 = a + m01, v2 = a - m01, v3 = a + p01;
+                    const float v4 = b - p01, v5 = b + m01, v6 = b - m01, v7 = b + p01;
+                    const int wd = q >> 3, qi = q & 7;
+                    const size_t qb = (size_t) wd * kWordLutStride + (size_t) qi * 16;
+                    lut[qb + 0] = (sycl::half) (-v7);
+                    lut[qb + 1] = (sycl::half) (-v6);
+                    lut[qb + 2] = (sycl::half) (-v5);
+                    lut[qb + 3] = (sycl::half) (-v4);
+                    lut[qb + 4] = (sycl::half) (-v3);
+                    lut[qb + 5] = (sycl::half) (-v2);
+                    lut[qb + 6] = (sycl::half) (-v1);
+                    lut[qb + 7] = (sycl::half) (-v0);
+                    lut[qb + 8] = (sycl::half) v0;
+                    lut[qb + 9] = (sycl::half) v1;
+                    lut[qb + 10] = (sycl::half) v2;
+                    lut[qb + 11] = (sycl::half) v3;
+                    lut[qb + 12] = (sycl::half) v4;
+                    lut[qb + 13] = (sycl::half) v5;
+                    lut[qb + 14] = (sycl::half) v6;
+                    lut[qb + 15] = (sycl::half) v7;
+                }
+                sycl::group_barrier(it.get_group());
+                for (int g = lid; g < n_groups; g += wg) {
+                    float gs = 0.0f;
+                    const int wd0 = g * 4;
+                    for (int w = 0; w < 4; ++w) {
+                        const size_t wb = (size_t) (wd0 + w) * kWordLutStride;
+                        for (int qi = 0; qi < 8; ++qi) gs += (float) lut[wb + (size_t) qi * 16 + 15];
+                    }
+                    gsum[g] = gs;
+                }
+                sycl::group_barrier(it.get_group());
+                const sycl::sub_group sg = it.get_sub_group();
+                const int lanes = (int) sg.get_local_range()[0], lane = (int) sg.get_local_id()[0];
+                const int n_sg = (int) sg.get_group_range()[0], sgi = (int) sg.get_group_id()[0];
+                const int64_t slot0 = (int64_t) it.get_group(0) * kRows;
+                for (int rr = sgi; rr < kRows; rr += n_sg) {
+                    const int64_t slot = slot0 + rr;
+                    if (slot >= total_slots) break;
+                    const int64_t p = slot / stride;
+                    const int64_t idx = slot - p * stride;
+                    if (idx * kSketchStrata + p >= n_out) {
+                        if (lane == 0) stratum_scores[slot] = -std::numeric_limits<float>::infinity();
+                        continue;
+                    }
+                    const uint32_t* row_c = code32 + (size_t) slot * (size_t) n_words;
+                    const sycl::half* row_s = sc_h + (size_t) slot * (size_t) (n_groups * 2);
+                    float acc = 0.0f;
+                    for (int wd = lane; wd < n_words; wd += lanes) {
+                        const uint32_t c = row_c[wd];
+                        const int g = wd >> 2;
+                        const sycl::half* md = row_s + (size_t) g * 2;
+                        const size_t wb = (size_t) wd * kWordLutStride;
+                        const float d0 = (float) lut[wb + 0 + (c & 15u)];
+                        const float d1 = (float) lut[wb + 16 + ((c >> 4) & 15u)];
+                        const float d2 = (float) lut[wb + 32 + ((c >> 8) & 15u)];
+                        const float d3 = (float) lut[wb + 48 + ((c >> 12) & 15u)];
+                        const float d4 = (float) lut[wb + 64 + ((c >> 16) & 15u)];
+                        const float d5 = (float) lut[wb + 80 + ((c >> 20) & 15u)];
+                        const float d6 = (float) lut[wb + 96 + ((c >> 24) & 15u)];
+                        const float d7 = (float) lut[wb + 112 + ((c >> 28) & 15u)];
+                        const float d = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+                        acc = sycl::fma((float) md[1], d, acc);
+                        if ((wd & 3) == 0) acc = sycl::fma((float) md[0], gsum[g], acc);
+                    }
+                    const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                    if (lane == 0)
+                        stratum_scores[slot] = sycl::isnan(total) ? -std::numeric_limits<float>::infinity() : total;
+                }
+            });
+        });
+    } else {
+        e = qu.parallel_for(sycl::range<1>((size_t) total_slots), [=](sycl::id<1> sid) {
+            const int64_t slot = (int64_t) sid[0];
+            const int64_t p = slot / stride;
+            const int64_t idx = slot - p * stride;
+            if (idx * kSketchStrata + p >= n_out) {
+                stratum_scores[slot] = -std::numeric_limits<float>::infinity();
+                return;
+            }
+            const uint32_t* row_c = code32 + (size_t) slot * (size_t) n_words;
+            const sycl::half* row_s = sc_h + (size_t) slot * (size_t) (n_groups * 2);
+            float acc = 0.0f;
+            for (int g = 0; g < n_groups; ++g) {
+                const float fm = (float) row_s[(size_t) g * 2 + 0];
+                const float fs = (float) row_s[(size_t) g * 2 + 1];
+                float dot = 0.0f, sum = 0.0f;
+                for (int w = 0; w < 4; ++w) {
+                    const uint32_t c = row_c[(size_t) g * 4 + (size_t) w];
+                    const float* xw = x + (size_t) (g * 4 + w) * 32;
+                    for (int b = 0; b < 32; ++b) {
+                        const float xv = xw[b];
+                        sum += xv;
+                        dot += ((c >> b) & 1u) != 0u ? xv : -xv;
+                    }
+                }
+                acc = sycl::fma(fs, dot, sycl::fma(fm, sum, acc));
+            }
+            stratum_scores[slot] = sycl::isnan(acc) ? -std::numeric_limits<float>::infinity() : acc;
+        });
+    }
+    done(stream, e, "sketch_gemv_i1");
+}
+
+void sketch_project(const float* basis, const float* x, float* q, float* norms, int rank, int n_in, void* stream) {
+    if (rank <= 0 || n_in <= 0) throw std::invalid_argument("sketch_project: invalid shape");
+    auto& qu = Q(stream);
+    const auto dev = qu.get_device();
+    const size_t limit = std::min(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                  dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+    int wg = 1;
+    while ((size_t) wg * 2 <= limit && wg < 256) wg *= 2;
+    const int n_groups = rank + (norms != nullptr ? 1 : 0);
+    sycl::event e = qu.parallel_for(sycl::nd_range<1>((size_t) n_groups * (size_t) wg, (size_t) wg),
+                                    [=](sycl::nd_item<1> it) {
+                                        const int g = (int) it.get_group(0);
+                                        const int t = (int) it.get_local_id(0);
+                                        float acc = 0.0f;
+                                        if (g < rank) {
+                                            const float* bk = basis + (size_t) g * (size_t) n_in;
+                                            for (int j = t; j < n_in; j += wg) acc = sycl::fma(bk[j], x[j], acc);
+                                            const float s = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
+                                            if (t == 0) q[g] = s;
+                                        } else {
+                                            for (int j = t; j < n_in; j += wg) {
+                                                const float v = x[j];
+                                                acc = sycl::fma(v, v, acc);
+                                            }
+                                            const float s = sycl::reduce_over_group(it.get_group(), acc, sycl::plus<float>());
+                                            if (t == 0) norms[1] = s;
+                                        }
+                                    });
+    if (norms != nullptr) {
+        const int nwg = std::min(wg, 64);
+        e = qu.parallel_for(sycl::nd_range<1>((size_t) nwg, (size_t) nwg), [=](sycl::nd_item<1> it) {
+            const int t = (int) it.get_local_id(0);
+            float q2 = 0.0f;
+            for (int k = t; k < rank; k += nwg) {
+                const float v = q[k];
+                q2 = sycl::fma(v, v, q2);
+            }
+            const float sum_q2 = sycl::reduce_over_group(it.get_group(), q2, sycl::plus<float>());
+            if (t == 0) {
+                const float x2 = norms[1];
+                norms[0] = sycl::sqrt(sycl::fmax(0.0f, sum_q2));
+                norms[1] = sycl::sqrt(sycl::fmax(0.0f, x2 - sum_q2));
+            }
+        });
+    }
+    done(stream, e, "sketch_project");
+}
+
+void sketch_gemv_i8(const int8_t* codes, const float* scales, const float* q, float* stratum_scores, int rank,
+                    int64_t n_out, int64_t stride, void* stream) {
+    if (n_out <= 0 || stride <= 0 || rank <= 0) return;
+    auto& qu = Q(stream);
+    const auto dev = qu.get_device();
+    const size_t limit = std::min(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                  dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+    const size_t local = dev.get_info<sycl::info::device::local_mem_size>();
+    int wg = 1;
+    while ((size_t) wg * 2 <= limit && wg < 256) wg *= 2;
+    constexpr int kRows = 32;
+    const int64_t total_slots = (int64_t) kSketchStrata * stride;
+    const int64_t groups = (total_slots + kRows - 1) / kRows;
+    const bool use_slm = (size_t) rank * sizeof(float) <= local && wg >= 32;
+    sycl::event e;
+    if (use_slm) {
+        e = qu.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> ql((size_t) rank, h);
+            h.parallel_for(sycl::nd_range<1>((size_t) groups * (size_t) wg, (size_t) wg), [=](sycl::nd_item<1> it) {
+                const int lid = (int) it.get_local_id(0);
+                for (int j = lid; j < rank; j += wg) ql[j] = q[j];
+                sycl::group_barrier(it.get_group());
+                const sycl::sub_group sg = it.get_sub_group();
+                const int lanes = (int) sg.get_local_range()[0], lane = (int) sg.get_local_id()[0];
+                const int n_sg = (int) sg.get_group_range()[0], sgi = (int) sg.get_group_id()[0];
+                const int64_t slot0 = (int64_t) it.get_group(0) * kRows;
+                const bool vec4 = (rank % 4) == 0 && lanes <= (rank / 4);
+                const bool vec2 = !vec4 && (rank % 2) == 0 && lanes <= (rank / 2);
+                const int rank4 = rank >> 2, rank2 = rank >> 1;
+                for (int rr = sgi; rr < kRows; rr += n_sg) {
+                    const int64_t slot = slot0 + rr;
+                    if (slot >= total_slots) break;
+                    const int64_t p = slot / stride;
+                    const int64_t idx = slot - p * stride;
+                    const int64_t orig_id = idx * kSketchStrata + p;
+                    if (orig_id >= n_out) {
+                        if (lane == 0) stratum_scores[slot] = -std::numeric_limits<float>::infinity();
+                        continue;
+                    }
+                    const int8_t* row = codes + (size_t) slot * (size_t) rank;
+                    float acc = 0.0f;
+                    if (vec4) {
+                        const auto* row4 = reinterpret_cast<const sycl::vec<int8_t, 4>*>(row);
+                        for (int j4 = lane; j4 < rank4; j4 += lanes) {
+                            const sycl::vec<int8_t, 4> av = row4[j4];
+                            const int j = j4 << 2;
+                            acc = sycl::fma((float) av[0], ql[j], acc);
+                            acc = sycl::fma((float) av[1], ql[j + 1], acc);
+                            acc = sycl::fma((float) av[2], ql[j + 2], acc);
+                            acc = sycl::fma((float) av[3], ql[j + 3], acc);
+                        }
+                    } else if (vec2) {
+                        const auto* row2 = reinterpret_cast<const sycl::vec<int8_t, 2>*>(row);
+                        for (int j2 = lane; j2 < rank2; j2 += lanes) {
+                            const sycl::vec<int8_t, 2> av = row2[j2];
+                            const int j = j2 << 1;
+                            acc = sycl::fma((float) av[0], ql[j], acc);
+                            acc = sycl::fma((float) av[1], ql[j + 1], acc);
+                        }
+                    } else {
+                        for (int j = lane; j < rank; j += lanes) acc = sycl::fma((float) row[j], ql[j], acc);
+                    }
+                    const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>()) * scales[slot];
+                    if (lane == 0) stratum_scores[slot] = sycl::isnan(total) ? -std::numeric_limits<float>::infinity() : total;
+                }
+            });
+        });
+    } else {
+        e = qu.parallel_for(sycl::range<1>((size_t) total_slots), [=](sycl::id<1> sid) {
+            const int64_t slot = (int64_t) sid[0];
+            const int64_t p = slot / stride;
+            const int64_t idx = slot - p * stride;
+            if (idx * kSketchStrata + p >= n_out) {
+                stratum_scores[slot] = -std::numeric_limits<float>::infinity();
+                return;
+            }
+            const int8_t* row = codes + (size_t) slot * (size_t) rank;
+            float acc = 0.0f;
+            for (int j = 0; j < rank; ++j) acc = sycl::fma((float) row[j], q[j], acc);
+            const float total = acc * scales[slot];
+            stratum_scores[slot] = sycl::isnan(total) ? -std::numeric_limits<float>::infinity() : total;
+        });
+    }
+    done(stream, e, "sketch_gemv_i8");
+}
+
+void sketch_stratified_topk(const float* stratum_scores, const uint16_t* res_norm_f16, const uint16_t* err_norm_f16,
+                            const float* norms, int64_t n_out, int64_t stride, int k_per_stratum, int32_t* out_ids,
+                            float* part_bounds, void* stream) {
+    if (k_per_stratum < 1 || k_per_stratum > kSketchPerStratumMax || n_out < 1 || stride < 1)
+        throw std::invalid_argument("sketch_stratified_topk: invalid shape");
+    auto& qu = Q(stream);
+    const auto dev = qu.get_device();
+    const size_t limit = std::min(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                  dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+    int wg = 1;
+    while ((size_t) wg * 2 <= limit && wg < kTopWG) wg *= 2;
+    const auto* res_h = reinterpret_cast<const sycl::half*>(res_norm_f16);
+    const auto* err_h = reinterpret_cast<const sycl::half*>(err_norm_f16);
+    sycl::event e;
+    if (wg == kTopWG && stride <= kTopChunk) {
+        // Fast register-resident path: 256 threads * 16 items = 4,096 slots/stratum (covers vocab up to 262,144).
+        e = qu.parallel_for(sycl::nd_range<1>((size_t) kSketchStrata * kTopWG, kTopWG), [=](sycl::nd_item<1> it) {
+            constexpr float kNone = -std::numeric_limits<float>::infinity();
+            const int64_t p = (int64_t) it.get_group(0);
+            const int t = (int) it.get_local_id(0);
+            const int64_t len_p = n_out > p ? ((n_out - 1 - p) / kSketchStrata + 1) : 0;
+            const int64_t base = p * stride;
+            float val[kTopPer];
+            int32_t idx[kTopPer];
+#pragma unroll
+            for (int i = 0; i < kTopPer; ++i) {
+                const int64_t at = (int64_t) i * kTopWG + t;
+                const bool ok = at < len_p;
+                val[i] = ok ? stratum_scores[base + at] : kNone;
+                idx[i] = ok ? (int32_t) at : -1;
+            }
+            const auto group = it.get_group();
+            for (int j = 0; j < k_per_stratum; ++j) {
+                float best = kNone;
+                int slot = -1;
+#pragma unroll
+                for (int i = 0; i < kTopPer; ++i) {
+                    if (idx[i] < 0) continue;
+                    if (slot < 0 || val[i] > best || (val[i] == best && idx[i] < idx[slot])) {
+                        best = val[i];
+                        slot = i;
+                    }
+                }
+                const float top = sycl::reduce_over_group(group, best, sycl::maximum<float>());
+                const int winner = sycl::reduce_over_group(group, (slot >= 0 && best == top) ? idx[slot] : INT32_MAX,
+                                                           sycl::minimum<int>());
+                if (slot >= 0 && idx[slot] == winner) {
+                    out_ids[p * k_per_stratum + j] = (int32_t) ((int64_t) winner * kSketchStrata + p);
+                    idx[slot] = -1;
+                } else if (winner == INT32_MAX && t == 0) {
+                    out_ids[p * k_per_stratum + j] = -1;
+                }
+            }
+            if (part_bounds != nullptr) {
+                if (res_h != nullptr && norms != nullptr) {
+                    const float qn = norms[0], xpn = norms[1];
+                    float u_local = kNone;
+#pragma unroll
+                    for (int i = 0; i < kTopPer; ++i) {
+                        if (idx[i] < 0) continue;
+                        const int64_t off = base + (int64_t) idx[i];
+                        const float e_term = err_h != nullptr ? ((float) err_h[off] * qn) : 0.0f;
+                        const float u = val[i] + e_term + (float) res_h[off] * xpn;
+                        u_local = sycl::fmax(u_local, u);
+                    }
+                    const float u_max = sycl::reduce_over_group(group, u_local, sycl::maximum<float>());
+                    if (t == 0)
+                        part_bounds[p] = u_max > -1e30f ? (u_max + sycl::fabs(u_max) * 1e-4f + 1e-4f) : kNone;
+                } else if (t == 0) {
+                    part_bounds[p] = std::numeric_limits<float>::infinity();
+                }
+            }
+        });
+    } else {
+        // Portable fallback for smaller work-groups or vocabularies exceeding 262,144 tokens.
+        e = qu.submit([&](sycl::handler& h) {
+            sycl::local_accessor<int32_t, 1> chosen((size_t) kSketchPerStratumMax, h);
+            h.parallel_for(sycl::nd_range<1>((size_t) kSketchStrata * (size_t) wg, (size_t) wg),
+                           [=](sycl::nd_item<1> it) {
+                               constexpr float kNone = -std::numeric_limits<float>::infinity();
+                               const int64_t p = (int64_t) it.get_group(0);
+                               const int t = (int) it.get_local_id(0);
+                               const int64_t len_p = n_out > p ? ((n_out - 1 - p) / kSketchStrata + 1) : 0;
+                               const int64_t base = p * stride;
+                               const auto group = it.get_group();
+                               for (int j = 0; j < k_per_stratum; ++j) {
+                                   float best = kNone;
+                                   int best_idx = INT32_MAX;
+                                   for (int64_t at = t; at < len_p; at += wg) {
+                                       bool skip = false;
+                                       for (int c = 0; c < j; ++c)
+                                           if (chosen[c] == (int32_t) at) { skip = true; break; }
+                                       if (skip) continue;
+                                       const float v = stratum_scores[base + at];
+                                       if (v > best || (v == best && (int) at < best_idx)) {
+                                           best = v;
+                                           best_idx = (int) at;
+                                       }
+                                   }
+                                   const float top = sycl::reduce_over_group(group, best, sycl::maximum<float>());
+                                   const int winner = sycl::reduce_over_group(
+                                       group, (best_idx != INT32_MAX && best == top) ? best_idx : INT32_MAX,
+                                       sycl::minimum<int>());
+                                   if (t == 0) {
+                                       chosen[j] = winner == INT32_MAX ? -1 : winner;
+                                       out_ids[p * k_per_stratum + j] =
+                                           winner == INT32_MAX ? -1 : (int32_t) ((int64_t) winner * kSketchStrata + p);
+                                   }
+                                   sycl::group_barrier(group);
+                               }
+                               if (part_bounds != nullptr) {
+                                   if (res_h != nullptr && norms != nullptr) {
+                                       const float qn = norms[0], xpn = norms[1];
+                                       float u_local = kNone;
+                                       for (int64_t at = t; at < len_p; at += wg) {
+                                           bool skip = false;
+                                           for (int c = 0; c < k_per_stratum; ++c)
+                                               if (chosen[c] == (int32_t) at) { skip = true; break; }
+                                           if (skip) continue;
+                                           const int64_t off = base + at;
+                                           const float e_term = err_h != nullptr ? ((float) err_h[off] * qn) : 0.0f;
+                                           const float u =
+                                               stratum_scores[off] + e_term + (float) res_h[off] * xpn;
+                                           u_local = sycl::fmax(u_local, u);
+                                       }
+                                       const float u_max = sycl::reduce_over_group(group, u_local, sycl::maximum<float>());
+                                       if (t == 0)
+                                           part_bounds[p] = u_max > -1e30f ? (u_max + sycl::fabs(u_max) * 1e-4f + 1e-4f) : kNone;
+                                   } else if (t == 0) {
+                                       part_bounds[p] = std::numeric_limits<float>::infinity();
+                                   }
+                               }
+                           });
+        });
+    }
+    done(stream, e, "sketch_stratified_topk");
+}
+
+void sketch_exact_argmax_prob(const float* cand_logits, const int32_t* cand_ids, const int32_t* vocab_map, int n_cand,
+                              const float* part_bounds, int n_strata, int32_t* out_id, float* out_prob,
+                              int32_t* out_certified, void* stream) {
+    if (n_cand <= 0) throw std::invalid_argument("sketch_exact_argmax_prob: empty candidates");
+    auto& qu = Q(stream);
+    const auto dev = qu.get_device();
+    const size_t limit = std::min(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                  dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+    int wg = 1;
+    while ((size_t) wg * 2 <= limit && wg < 256) wg *= 2;
+    const auto e = qu.parallel_for(sycl::nd_range<1>((size_t) wg, (size_t) wg), [=](sycl::nd_item<1> it) {
+        constexpr float kNone = -std::numeric_limits<float>::infinity();
+        const int t = (int) it.get_local_id(0);
+        const auto group = it.get_group();
+        float best = kNone;
+        int best_id = INT32_MAX;
+        for (int i = t; i < n_cand; i += wg) {
+            const int32_t cid = cand_ids[i];
+            if (cid < 0) continue;
+            const float v = cand_logits[i];
+            if (sycl::isnan(v)) continue;
+            if (v > best || (v == best && cid < best_id)) {
+                best = v;
+                best_id = cid;
+            }
+        }
+        const float global_max = sycl::reduce_over_group(group, best, sycl::maximum<float>());
+        const int win_id = sycl::reduce_over_group(
+            group, (best_id != INT32_MAX && best == global_max) ? best_id : INT32_MAX, sycl::minimum<int>());
+        float sum_e = 0.0f;
+        if (win_id != INT32_MAX) {
+            for (int i = t; i < n_cand; i += wg) {
+                const int32_t cid = cand_ids[i];
+                if (cid < 0) continue;
+                const float v = cand_logits[i];
+                if (!sycl::isnan(v)) sum_e += sycl::exp(v - global_max);
+            }
+        }
+        const float total_e = sycl::reduce_over_group(group, sum_e, sycl::plus<float>());
+        float max_bound = std::numeric_limits<float>::infinity();
+        if (part_bounds != nullptr && n_strata > 0) {
+            float lb = kNone;
+            for (int p = t; p < n_strata; p += wg) lb = sycl::fmax(lb, part_bounds[p]);
+            max_bound = sycl::reduce_over_group(group, lb, sycl::maximum<float>());
+        }
+        if (t == 0) {
+            if (out_id != nullptr)
+                *out_id = win_id == INT32_MAX ? 0 : (vocab_map != nullptr ? vocab_map[win_id] : win_id);
+            if (out_prob != nullptr) *out_prob = total_e > 0.0f ? (1.0f / total_e) : 0.0f;
+            if (out_certified != nullptr)
+                *out_certified = (win_id != INT32_MAX && global_max >= max_bound) ? 1 : 0;
+        }
+    });
+    done(stream, e, "sketch_exact_argmax_prob");
+}
+
+void sketch_scatter_stratum_scores(const float* stratum_scores, int64_t n_out, int64_t stride, float* out,
+                                   void* stream) {
+    if (n_out <= 0 || stride <= 0) return;
+    const auto e = Q(stream).parallel_for(sycl::range<1>((size_t) n_out), [=](sycl::id<1> sid) {
+        const int64_t orig_id = (int64_t) sid[0];
+        const int64_t p = orig_id & (kSketchStrata - 1);
+        const int64_t idx = orig_id / kSketchStrata;
+        out[orig_id] = stratum_scores[p * stride + idx];
+    });
+    done(stream, e, "sketch_scatter_stratum_scores");
+}
+
+void mtp_write_verify_anchor(const int32_t* tok_buf, const int32_t* row_dev, int32_t* verify_ids, void* stream) {
+    const auto e = Q(stream).single_task([=] { verify_ids[0] = tok_buf[*row_dev]; });
+    done(stream, e, "mtp_write_verify_anchor");
+}
+
+void mtp_write_verify_draft(const int32_t* tok_dev, int32_t* verify_ids, int slot, void* stream) {
+    const auto e = Q(stream).single_task([=] { verify_ids[slot] = *tok_dev; });
+    done(stream, e, "mtp_write_verify_draft");
+}
+
 }  // namespace strata::kernels
