@@ -293,8 +293,89 @@ bool Bdraft2Runner::begin_request(const int32_t* ids, int64_t n, int64_t resume,
 }
 
 bool Bdraft2Runner::context(const float* taps, int64_t rows, int64_t pos0, std::string& err) {
-    if (!loaded() || !taps || rows < 0 || pos0 < 0) { err = "bdraft2: invalid context"; return false; }
+    if (!loaded() || !taps || rows < 0 || pos0 < 0 || pos0 > std::numeric_limits<int32_t>::max() - rows) {
+        err = "bdraft2: invalid context"; return false;
+    }
+    if (rows == 0) return true;
     try {
+        // Batched prompt path (WS4): dequantize fc (in 5 tap strips) and each layer's k/v once per chunk and run
+        // through shared FP16 matrix engines (xmx_gemm) with a single stream_sync per chunk instead of 256 8-row syncs.
+        if (rows >= 32) {
+            const OnDevice on(device_);
+            size_t fb = 0, tb = 0;
+            const bool have_mem = gpu::mem_info(&fb, &tb);
+            const size_t w16_bytes = (size_t) H * (size_t) H * sizeof(uint16_t);
+            const size_t per_row_bytes = (size_t) H * sizeof(uint16_t) + (size_t) H * sizeof(float) +
+                                         (size_t) (2 * KV) * sizeof(float) + (size_t) H +
+                                         (size_t) (H / 512) * sizeof(float) + sizeof(int32_t) + 128 * sizeof(float);
+            int64_t chunk = 0;
+            for (int64_t cand : {std::min<int64_t>(rows, 2048), std::min<int64_t>(rows, 512),
+                                 std::min<int64_t>(rows, 128)}) {
+                const size_t need = w16_bytes + (size_t) cand * per_row_bytes;
+                if (!have_mem || fb >= need + (96ull << 20)) {
+                    chunk = cand;
+                    break;
+                }
+            }
+            if (chunk >= 32) {
+                if (!epoch(history_.epoch(), err)) return false;
+                std::vector<void*> tmp_dev;
+                auto free_tmp = [&] {
+                    for (void* p : tmp_dev) gpu::free(p);
+                    tmp_dev.clear();
+                };
+                auto alloc_tmp = [&](auto*& p, size_t n) -> bool {
+                    using T = std::remove_pointer_t<std::decay_t<decltype(p)>>;
+                    p = static_cast<T*>(gpu::alloc_device(n * sizeof(T)));
+                    if (!p) return false;
+                    tmp_dev.push_back(p);
+                    return true;
+                };
+                Bdraft2Weights::BatchContextWorkspace bw{};
+                int32_t* d_pos = nullptr;
+                float* d_rope = nullptr;
+                const bool ok_alloc =
+                    alloc_tmp(bw.w16, (size_t) H * H) && alloc_tmp(bw.x16, (size_t) chunk * H) &&
+                    alloc_tmp(bw.fc, (size_t) chunk * H) && alloc_tmp(bw.key, (size_t) chunk * KV) &&
+                    alloc_tmp(bw.value, (size_t) chunk * KV) && alloc_tmp(bw.quantized, (size_t) chunk * H) &&
+                    alloc_tmp(bw.scales, (size_t) chunk * (H / 512)) && alloc_tmp(d_pos, (size_t) chunk) &&
+                    alloc_tmp(d_rope, (size_t) chunk * 128);
+                if (ok_alloc) {
+                    try {
+                        std::vector<int32_t> h_pos((size_t) chunk);
+                        std::vector<float> h_rope((size_t) chunk * 128);
+                        std::vector<int8_t> h_q((size_t) chunk * H);
+                        std::vector<float> h_s((size_t) chunk * (H / 512));
+                        for (int64_t r = 0; r < rows; r += chunk) {
+                            const int count = (int) std::min<int64_t>(chunk, rows - r);
+                            for (int i = 0; i < count; ++i) h_pos[(size_t) i] = (int32_t) (pos0 + r + i);
+                            kernels::df2_rope_table_cpu(h_pos.data(), count, weights_.model().rope_theta, h_rope.data());
+                            if (!gpu::copy_async(d_pos, h_pos.data(), (size_t) count * sizeof(int32_t), stream_,
+                                                 "bdraft2 batch pos") ||
+                                !gpu::copy_async(d_rope, h_rope.data(), (size_t) count * 128 * sizeof(float), stream_,
+                                                 "bdraft2 batch rope"))
+                                throw std::runtime_error("bdraft2: batch context staging");
+                            weights_.context_batch(taps + (size_t) r * 5 * H, count, d_pos, d_rope, keys_, values_,
+                                                   SLOTS, tags_, epoch_, bw, stream_);
+                            if (!gpu::copy_async(h_q.data(), bw.quantized, (size_t) count * H, stream_,
+                                                 "bdraft2 batch log") ||
+                                !gpu::copy_async(h_s.data(), bw.scales, (size_t) count * (H / 512) * sizeof(float),
+                                                 stream_, "bdraft2 batch log") ||
+                                !gpu::stream_sync(stream_))
+                                throw std::runtime_error("bdraft2: batch context sync");
+                            history_.commit(pos0 + r, count, h_q.data(), h_s.data());
+                        }
+                        free_tmp();
+                        return true;
+                    } catch (...) {
+                        gpu::stream_sync(stream_);
+                        free_tmp();
+                        throw;
+                    }
+                }
+                free_tmp();
+            }
+        }
         for (int64_t r = 0; r < rows; r += B) {
             const int count = (int) std::min<int64_t>(B, rows - r);
             if (!commit_context(history_, taps + (size_t) r * 5 * H, count, pos0 + r, err)) return false;

@@ -834,8 +834,113 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     if (ctx_pending_ && !context_wait(err)) return false;
+    if (n <= 0) return true;
     const int tap_n = (int) taps_.size() * N_;
     const Clock::time_point t0 = Clock::now();
+    // Batched prompt context (WS4): process chunks of up to 256 rows with one H2D staging copy, batched quant/rms/kv
+    // ring kernels, and one stream_sync per chunk instead of synchronizing every 8 rows.
+    if (n > kRows) {
+        const int64_t chunk = std::min<int64_t>(n, 256);
+        const int kv_dim = NKV_ * HD_;
+        std::vector<void*> tmp_dev;
+        auto free_tmp = [&] {
+            for (void* p : tmp_dev) strata::gpu::free(p);
+            tmp_dev.clear();
+        };
+        auto alloc_tmp = [&](auto*& p, size_t cnt) -> bool {
+            using T = std::remove_pointer_t<std::decay_t<decltype(p)>>;
+            if (!strata::gpu::alloc_device(&p, cnt * sizeof(T))) return false;
+            tmp_dev.push_back(p);
+            return true;
+        };
+        uint8_t* d_xqc = nullptr;
+        float* d_xdc = nullptr;
+        float* d_fcy = nullptr;
+        float* d_kc = nullptr;
+        float* d_vc = nullptr;
+        int32_t* d_pos = nullptr;
+        float* d_rope = nullptr;
+        const bool ok_alloc =
+            alloc_tmp(d_xqc, (size_t) chunk * (size_t) tap_n) &&
+            alloc_tmp(d_xdc, (size_t) chunk * (size_t) (tap_n / 32)) &&
+            alloc_tmp(d_fcy, (size_t) chunk * (size_t) N_) &&
+            alloc_tmp(d_kc, (size_t) chunk * (size_t) kv_dim) &&
+            alloc_tmp(d_vc, (size_t) chunk * (size_t) kv_dim) &&
+            alloc_tmp(d_pos, (size_t) chunk) &&
+            alloc_tmp(d_rope, (size_t) chunk * 128);
+        if (ok_alloc) {
+            bool ok = true;
+            try {
+                using namespace strata::kernels;
+                h_meta_[18] = history_.epoch();
+                if (!strata::gpu::copy_async(d_meta_ + 18, h_meta_ + 18, sizeof(int32_t), cs_, "dflash2 epoch"))
+                    throw std::runtime_error("dflash2: batch epoch staging");
+                std::vector<int32_t> h_pos((size_t) chunk);
+                std::vector<float> h_rope((size_t) chunk * 128);
+                std::vector<int8_t> h_q(log_on_ ? (size_t) chunk * (size_t) N_ : 0);
+                std::vector<float> h_d(log_on_ ? (size_t) chunk * (size_t) (N_ / 32) : 0);
+                for (int64_t r0 = 0; r0 < n; r0 += chunk) {
+                    const int m = (int) std::min<int64_t>(chunk, n - r0);
+                    for (int i = 0; i < m; ++i) h_pos[(size_t) i] = (int32_t) (pos0 + r0 + i);
+                    df2_rope_table_cpu(h_pos.data(), m, theta_, h_rope.data());
+                    if (!strata::gpu::copy_async(d_pos, h_pos.data(), (size_t) m * sizeof(int32_t), cs_, "dflash2 bpos") ||
+                        !strata::gpu::copy_async(d_rope, h_rope.data(), (size_t) m * 128 * sizeof(float), cs_,
+                                                 "dflash2 brope"))
+                        throw std::runtime_error("dflash2: batch staging");
+                    df2_quant_rows(taps + (size_t) r0 * (size_t) tap_n, tap_n, m, d_xqc, d_xdc, cs_);
+                    for (int s = 0; s < m; s += kRows) {
+                        const int sm = std::min(kRows, m - s);
+                        if (!gemm({"fc.weight"}, {d_fcy + (size_t) s * (size_t) N_}, sm,
+                                  d_xqc + (size_t) s * (size_t) tap_n, d_xdc + (size_t) s * (size_t) (tap_n / 32), err)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                    df2_rms_quant(d_fcy, f32("hidden_norm.weight"), nullptr, m, N_, eps_, d_xqc, d_xdc, cs_);
+                    if (log_on_) {
+                        history_.mark_slots(pos0 + r0, m);
+                        if (!strata::gpu::copy_async(h_q.data(), d_xqc, (size_t) m * (size_t) N_, cs_,
+                                                     "dflash2 batch log") ||
+                            !strata::gpu::copy_async(h_d.data(), d_xdc, (size_t) m * (size_t) (N_ / 32) * sizeof(float),
+                                                     cs_, "dflash2 batch log"))
+                            throw std::runtime_error("dflash2: batch log copy");
+                    }
+                    for (int l = 0; l < L_; ++l) {
+                        const std::string p = "layers." + std::to_string(l) + ".";
+                        const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
+                        for (int s = 0; s < m; s += kRows) {
+                            const int sm = std::min(kRows, m - s);
+                            if (!gemm({kp.c_str(), vp.c_str()},
+                                      {d_kc + (size_t) s * (size_t) kv_dim, d_vc + (size_t) s * (size_t) kv_dim}, sm,
+                                      d_xqc + (size_t) s * (size_t) N_, d_xdc + (size_t) s * (size_t) (N_ / 32), err)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+                        df2_kv_ring(d_kc, d_vc, f32(p + "self_attn.k_norm.weight"), d_pos, d_rope, kring_[l], vring_[l],
+                                    kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+                    }
+                    if (!ok) break;
+                    if (!strata::gpu::stream_sync(cs_)) throw std::runtime_error("dflash2: batch context sync");
+                    if (log_on_) history_.store(pos0 + r0, m, h_q.data(), h_d.data());
+                }
+            } catch (const std::exception& e) {
+                strata::gpu::stream_sync(cs_);
+                err = e.what();
+                ok = false;
+            }
+            if (!ok) strata::gpu::stream_sync(cs_);
+            free_tmp();
+            if (!ok) return false;
+            have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
+            history_.mark_end(pos0 + n);
+            ms_ctx += ms_since(t0);
+            return true;
+        }
+        free_tmp();
+    }
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
         stage(m, pos0 + r0, pos0 + r0 + m, 0, false);
