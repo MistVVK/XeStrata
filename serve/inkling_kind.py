@@ -21,8 +21,8 @@ TAKES_VALUE = (
     "--native", "--max-context", "--slots", "--parallel", "--chunk", "--draft", "--draft-model", "--draft-beam",
     "--spec", "--vision", "--vision-reader", "--vram-reserve-mib", "--vram-experts-gb", "--ram-experts-gb",
     "--threads", "--tail-role-token", "--qsa-indexer", "--qsa", "--qsa-budget", "--qsa-local", "--qsa-sink", "--gpu",
-    "--moe-top-k", "--moe-top-k-prefill", "--moe-top-k-core", "--control-vector", "--control-vector-scaled",
-    "--cvec-mode", "--cvec-dir",
+    "--moe-top-k", "--moe-top-k-prefill", "--moe-top-k-core", "--moe-ced-theta", "--moe-ced-native-k", "--llkv-path",
+    "--control-vector", "--control-vector-scaled", "--cvec-mode", "--cvec-dir",
 )
 TAKES_FLAG = ("--stop-eos", "--draft-adapt")
 END_TEXTS = ("<|content_model_end_sampling|>", "<|endoftext|>")

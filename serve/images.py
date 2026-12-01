@@ -2723,10 +2723,10 @@ def _tokenizer_module():
 
 
 def load_tokenizer(path: str, family: str = "qwen-image"):
-    """The prompt's tokenizer (tools/strata_tokenizer.py): HunyuanImage 3.0's own `tokenizer.json` (a byte-level BPE,
-    from_hf) or Qwen3-VL's (Anima's Qwen3's), from the text encoder's GGUF."""
+    """The prompt's tokenizer (tools/strata_tokenizer.py): HunyuanImage 3.0's or P-H3-Image's `tokenizer.json`
+    (byte-level BPE, from_hf) or Qwen3-VL's (Anima's Qwen3's), from the text encoder's GGUF."""
     strata_tokenizer = _tokenizer_module()
-    if _pipeline(family) == "guided_token":
+    if _pipeline(family) in ("guided_token", "p_h3_image"):
         return strata_tokenizer.Tokenizer.from_hf(path)
     return strata_tokenizer.Tokenizer.from_gguf(path)
 
@@ -2734,10 +2734,13 @@ def load_tokenizer(path: str, family: str = "qwen-image"):
 def can_edit(cfg: dict) -> bool:
     """Whether the image model of the config section `cfg` edits (takes reference images): Qwen-Image-2.1's and
     Mage-Flow's with their vision encoder (and Mage-Flow's edit model), HunyuanImage 3.0's with its vision model's
-    file, MOSS-Image's with its edit adapter (edit_lora); MageTrail does not."""
-    if _pipeline(cfg.get("family")) == "latent_chat":
+    file, MOSS-Image's with its edit adapter (edit_lora), P-H3-Image natively; MageTrail and Nemotron do not."""
+    pipe = _pipeline(cfg.get("family"))
+    if pipe == "p_h3_image":
+        return True
+    if pipe == "latent_chat":
         return bool(cfg.get("edit_lora"))
-    return bool(cfg.get("vision")) and not (_pipeline(cfg.get("family")) == "flow" and not cfg.get("edit_model"))
+    return bool(cfg.get("vision")) and not (pipe == "flow" and not cfg.get("edit_model"))
 
 
 def moss_edit_adapter(cfg: dict) -> dict:
@@ -3494,12 +3497,17 @@ class ImageGen:
     def _file_keys(self) -> tuple[str, ...]:
         """The config keys that name this model's files: HunyuanImage 3.0's tokenizer and system prompt stand where the
         others' text encoder does."""
-        if _pipeline(self.family) == "guided_token":
+        pipe = _pipeline(self.family)
+        if pipe == "guided_token":
             return ("exe", "diffusion_model", "vae", "tokenizer", "system_prompt") + \
                 (("vision",) if self.cfg.get("vision") else ())
-        if _pipeline(self.family) == "autoregressive_vis":
+        if pipe == "autoregressive_vis":
             return ("exe", "diffusion_model", "vae")
-        if _pipeline(self.family) == "dual_tokenizer":   # its LLM adapter's queries come from the T5 tokenizer
+        if pipe == "p_h3_image":
+            return ("exe", "diffusion_model", "vae", "llm", "tokenizer") + \
+                (("upsampler",) if self.cfg.get("upsampler") else ()) + \
+                (("upsampler_vision",) if self.cfg.get("upsampler_vision") else ())
+        if pipe == "dual_tokenizer":   # its LLM adapter's queries come from the T5 tokenizer
             return ("exe", "diffusion_model", "vae", "llm", "t5_tokenizer")
         return ("exe", "diffusion_model", "vae", "llm") + (("vision",) if self.cfg.get("vision") else ())
 
@@ -3519,9 +3527,9 @@ class ImageGen:
             raise ImageJobFailed(error)
 
     def _tokenizer_path(self) -> str:
-        """HunyuanImage 3.0's tokenizer.json, Nemotron-Labs-Image's GGUF, or Qwen3-VL's text encoder GGUF."""
+        """HunyuanImage 3.0 / P-H3-Image tokenizer.json, Nemotron-Labs-Image GGUF, or Qwen3-VL text encoder GGUF."""
         pipe = _pipeline(self.family)
-        if pipe == "guided_token":
+        if pipe in ("guided_token", "p_h3_image"):
             return self.cfg["tokenizer"]
         if pipe == "autoregressive_vis":
             return self.cfg["diffusion_model"]

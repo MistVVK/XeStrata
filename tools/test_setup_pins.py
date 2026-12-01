@@ -60,6 +60,8 @@ class HuggingFacePins(unittest.TestCase):
                     with self.subTest(family=name, version=version):
                         self.assertRegex(setup.hf(m["repo"]), SHA)
                 continue
+            if fam.get("image_only"):   # image-only: no text model files downloaded
+                continue
             if fam.get("edge0"):   # Edge0: a pack a size, each from its own repository, pinned in HF_REVISIONS
                 for version, m in fam["models"].items():
                     with self.subTest(family=name, version=version):

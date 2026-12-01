@@ -151,6 +151,8 @@ REVISIONS = {                                       # the `sha` of https://huggi
     "ZhengPeng7/BiRefNet_dynamic": "280306042f57b7a33854319da62fd86aaa89ec4c",                     # 2026-11-07
     "nvidia/Nemotron-Labs-Image-30B-A3B": "d7c2ba6a59a384080f0bdd5b1e846da03804cdd1",              # 2026-11-29
     "AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF": "f0d9baa3ead2fcafce876c4f0204fc005ccc4ee7",     # 2026-11-29
+    "PrunaAI/P-Image-OSS-Comfy": "177745a635feb2f0adf3db3693297cb63fea3dda",                       # 2026-12-01
+    "PrunaAI/P-Image-OSS": "e6030847022639fea1ca0a52cf7f945ba5ae8d07",                             # 2026-12-01
     "baidu/Unlimited-SVG": "b75458ab68df9088cbb3ad64db7ea59ac6d062d6",                             # 2026-12-01
 }
 
@@ -591,6 +593,36 @@ TERMS: dict[str, dict] = {
              "45ce76fb12a837a7a83f7032e9bf99693696de160974687219188ed4fe0ffd6a"),
         ],
     },
+    "PrunaAI/P-Image-OSS-Comfy": {
+        "license": "Pruna AI Community License Agreement (Apache-2.0 for code/adapters)",
+        "card": "other",
+        "texts": [
+            ("hf:PrunaAI/P-Image-OSS-Comfy",
+             "177745a635feb2f0adf3db3693297cb63fea3dda", "LICENSE", 17604,
+             "59b99642b95ea21630e311198ddbfffbfe05aadba0c2f5d884cbdf4efcc90f44"),
+            ("hf:PrunaAI/P-Image-OSS-Comfy",
+             "177745a635feb2f0adf3db3693297cb63fea3dda", "LICENSE-APACHE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:PrunaAI/P-Image-OSS-Comfy",
+             "177745a635feb2f0adf3db3693297cb63fea3dda", "NOTICE", 783,
+             "801e04fa88ebb5ba39cf911a36381c2338d698a8cdfcede7294cbad29291c27a"),
+        ],
+    },
+    "PrunaAI/P-Image-OSS": {
+        "license": "Pruna AI Community License Agreement (Apache-2.0 for code/adapters)",
+        "card": "other",
+        "texts": [
+            ("hf:PrunaAI/P-Image-OSS-Comfy",
+             "177745a635feb2f0adf3db3693297cb63fea3dda", "LICENSE", 17604,
+             "59b99642b95ea21630e311198ddbfffbfe05aadba0c2f5d884cbdf4efcc90f44"),
+            ("hf:PrunaAI/P-Image-OSS-Comfy",
+             "177745a635feb2f0adf3db3693297cb63fea3dda", "LICENSE-APACHE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:PrunaAI/P-Image-OSS-Comfy",
+             "177745a635feb2f0adf3db3693297cb63fea3dda", "NOTICE", 783,
+             "801e04fa88ebb5ba39cf911a36381c2338d698a8cdfcede7294cbad29291c27a"),
+        ],
+    },
     "baidu/Unlimited-SVG": {
         "license": "MIT License",
         "card": "mit",
@@ -639,6 +671,8 @@ _MC = "Comfy-Org/MOSS-Image"                    # darask0's color and depth adap
 _M4 = "akhaliq/MOSS-Image-SFT-4-steps"           # MOSS-Image's Euler-native 4-step LoRA
 _NLI = "nvidia/Nemotron-Labs-Image-30B-A3B"      # Nemotron-Labs-Image-30B-A3B L24SQ tokenizer
 _NLI_G = "AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF"   # Nemotron-Labs-Image-30B-A3B GGUF quantizations
+_PH3 = "PrunaAI/P-Image-OSS-Comfy"               # P-H3-Image quantized DiT, VAE, text encoder, Mode C upsampler
+_PH3_O = "PrunaAI/P-Image-OSS"                   # P-H3-Image tokenizers
 _USVG = "baidu/Unlimited-SVG"                    # Unlimited-SVG raster-to-SVG vectorizer
 # name -> (repo, path in the repo, bytes, sha256): the Hub's LFS pointers at the pinned revisions
 FILES = {
@@ -889,6 +923,31 @@ FILES = {
                                  "c1638cd3c766d283ed77e1cc0f73a5687edd4803800e7fc333eddde83732de44"),
     "nemotron-labs-image-vae": (_NLI, "Nemotron-Labs-Image-Tokenizer/model.safetensors", 2_569_713_904,
                                 "1d94c3f77f601d7b2c8ccffe87a8851234fb12dd6f25d2070ababfaabedbbb95"),
+    # P-H3-Image (PrunaAI): DiT, VAE, text encoder, Mode C prompt upsampler + vision encoder, tokenizers
+    "p-h3-image-w4a8": (_PH3, "diffusion_models/p-image-oss_w4a8.safetensors", 13_362_068_864,
+                        "12ea30d6fde736dd69ef16658ce9438823a06e351ac3fa335cc4a3ce6bb17a43"),
+    "p-h3-image-int8": (_PH3, "diffusion_models/p-image-oss_int8_convrot.safetensors", 21_213_068_840,
+                        "b156fd4fe9d169e58cb2b07f9594ec740ff8f0e052d62b009e6dd034de5865e7"),
+    "p-h3-image-bf16": (_PH3, "diffusion_models/p-image-oss_bf16.safetensors", 40_468_411_160,
+                        "822f43d454a6139b16c976ad8854ece1914f38800f28fbd117759ca973739026"),
+    "p-h3-image-vae-int8": (_PH3, "vae/p-image-oss_vae_int8_convrot.safetensors", 3_146_996_440,
+                            "583e0d43354b6b833aa9a0815a5fac831b1ef6d0c19a7eaa0616980a3dab5ffe"),
+    "p-h3-image-vae-bf16": (_PH3, "vae/p-image-oss_vae_bf16.safetensors", 5_559_036_680,
+                            "a1f2a7a98d0f2d1e761656fc5701dd43d7cf46d1bbdaa5d866a3e961e97487d7"),
+    "p-h3-image-text-w4a8": (_PH3, "text_encoders/p-image-oss_text_encoder_w4a8.safetensors", 3_575_536_021,
+                             "d4ae62d48e1de846dd55fc975623434e9326df3449601c4e15bea8b3ccd67293"),
+    "p-h3-image-text-int8": (_PH3, "text_encoders/p-image-oss_text_encoder_int8_convrot.safetensors", 5_120_870_504,
+                             "fb42c9ff0597e61729475d0b48b69b591ffe06d0b442a79dde22b14fadbe1c0f"),
+    "p-h3-image-text-bf16": (_PH3, "text_encoders/p-image-oss_text_encoder_bf16.safetensors", 9_138_027_824,
+                             "ae0c83cb35207dcc0a81361768094a5d1e3f92d1a95b8ff75a0328dfefbbc3d8"),
+    "p-h3-image-upsampler": (_PH3, "text_encoders/p-image-oss_prompt_upsampler_w4a8.safetensors", 6_724_096_116,
+                             "74b206c0e3133aa0d1983fd8658c1526a53863cdcca5184538388e927f4e989b"),
+    "p-h3-image-upsampler-vision": ("unsloth/Qwen3.5-9B-GGUF", "mmproj-BF16.gguf", 921_705_024,
+                                    "853698ce7aa6c7ba732478bad280240969ddf7b0fcbf93900046f63903a83383"),
+    "p-h3-image-tokenizer": (_PH3_O, "tokenizer/tokenizer.json", 11_422_650,
+                             "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"),
+    "p-h3-image-upsampler-tokenizer": (_PH3_O, "prompt_upsampler_processor/tokenizer.json", 19_989_339,
+                                       "a5cd9732badce41de57e6efce8302930ded1c1188c5f81feb2bd6c24c4a1941f"),
     # Unlimited-SVG: raster-to-SVG model (BF16 safetensors + config + tokenizer + LICENSE)
     "unlimited-svg": (_USVG, "model-00001-of-000001.safetensors", 6_672_547_088,
                       "50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc"),
@@ -917,6 +976,7 @@ NEMOTRON_LABS_IMAGE_EXTRA_QUANTS = ("Q2_K", "Q3_K_S", "Q6_K", "BF16")
 NEMOTRON_LABS_IMAGE_DEFAULT_QUANT = "Q4_K_M"
 NEMOTRON_LABS_IMAGE_DIR = "nemotron-labs-image"
 NEMOTRON_LABS_IMAGE_TEMP = 0.9
+PH3_DIR = "p-h3-image"
 HUNYUANIMAGE3_GUIDANCE = 2.5                       # the distilled model's guidance token (its generation_config)
 HUNYUANIMAGE3_MAX_REFS = 3                         # its edits' reference images at most (serve/images.py)
 HUNYUANIMAGE3_VISION_GB = 0.9                      # what the engine reads of the vision shard (vision_model.*)
@@ -969,7 +1029,9 @@ IMAGE_MODELS = {"qwen-image-turbo": ("qwen-image-2.1-turbo", "turbo", "stock"),
                 "anima-turbo": ("anima-turbo", "anima-turbo", "anima-stock"),
                 "anima-2.9b": ("anima-2.9b", "anima-2.9b", "anima-stock"),
                 # Nemotron-Labs-Image-30B-A3B: autoregressive hybrid backbone, no separate text encoder
-                "nemotron-labs-image-30b": ("nemotron-labs-image-30b", "nemotron-labs-image", "")}
+                "nemotron-labs-image-30b": ("nemotron-labs-image-30b", "nemotron-labs-image", ""),
+                # P-H3-Image: 8-step DiT + bundled text encoder + Mode C Qwen3.5-9B prompt upsampler (default ON)
+                "p-h3-image": ("p-h3-image", "p-h3-image", "")}
 # Training uses the full-step model, not its distilled derivative.  The text encoder's variant is kept.
 TRAINING_BASE = {"qwen-image-turbo": "qwen-image-base", "qwen-image-turbo-uncensored": "qwen-image-base-uncensored",
                  "mage-flow-turbo": "mage-flow", "mage-flow-turbo-uncensored": "mage-flow-uncensored",
@@ -995,9 +1057,15 @@ IMAGE_FAMILIES = (
       ("anima-2.9b", "2.9B (preview)"))),
     ("HunyuanImage 3.0 (80B-A13B)", "PedroMarinhoDev quantization",
      (("hunyuan-image-3-distil", "Instruct-Distil"),)),
+    ("P-H3-Image", "PrunaAI quantization (Mode C upsampler on by default)",
+     (("p-h3-image", "P-H3-Image"),)),
+    ("Nemotron-Labs-Image (30B-A3B)", "AtomicChat GGUF (English only, non-commercial)",
+     (("nemotron-labs-image-30b", "30B-A3B"),)),
 )
 IMAGE_ORIGIN_KEYS = {"Unsloth GGUF": "unsloth", "Original files, quantized by XeStrata when read": "original",
-                     "PedroMarinhoDev quantization": "pedro"}
+                     "PedroMarinhoDev quantization": "pedro",
+                     "PrunaAI quantization (Mode C upsampler on by default)": "pruna",
+                     "AtomicChat GGUF (English only, non-commercial)": "atomicchat"}
 # what a front end (setup --describe, the Windows launcher) says of each choice without -uncensored
 ABOUT = {"qwen-image-turbo": "Everyday images and edits (recommended), 8 steps",
          "qwen-image-base": "Turbo's base model: the steps can be changed, about 5 times as long an image",
@@ -1018,7 +1086,9 @@ ABOUT = {"qwen-image-turbo": "Everyday images and edits (recommended), 8 steps",
          "anima-turbo": "Anima distilled for speed, 10 steps without guidance",
          "anima-2.9b": "Anima expanded to 40 blocks (2.9B, a preview), 30 steps with guidance",
          "nemotron-labs-image-30b": "NVIDIA's 30B-A3B autoregressive Mamba-2/MoE image model with L24SQ decoder; "
-                                    "English prompts only, text-to-image only (non-commercial research license)"}
+                                    "English prompts only, text-to-image only (non-commercial research license)",
+         "p-h3-image": "PrunaAI's 8-step image generation and editing model (up to 8 references, up to 2912x2912); "
+                       "Mode C prompt upsampler on by default"}
 # the DiT -> its name, its steps (Turbo's are its own 8 sigmas; the base model's, the default of its pipeline,
 # diffusers' QwenImage21Pipeline, sampled without guidance as Qwen meant it), its Hugging Face model
 DITS = {"turbo": ("Qwen-Image-2.1-Turbo", 8, "Qwen/Qwen-Image-2.1-Turbo"),
@@ -1043,7 +1113,8 @@ DITS = {"turbo": ("Qwen-Image-2.1-Turbo", 8, "Qwen/Qwen-Image-2.1-Turbo"),
         "anima-aesthetic": ("Anima-Aesthetic", 30, "circlestone-labs/Anima"),
         "anima-turbo": ("Anima-Turbo", 10, "circlestone-labs/Anima"),
         "anima-2.9b": ("Anima-2.9B", 30, "Gazingstars123/Anima-2.9B"),
-        "nemotron-labs-image": ("Nemotron-Labs-Image-30B-A3B", 64, _NLI)}
+        "nemotron-labs-image": ("Nemotron-Labs-Image-30B-A3B", 64, _NLI),
+        "p-h3-image": ("P-H3-Image", 8, _PH3)}
 MF_CFG = {"mf-turbo": 1.0, "mf-rl": 5.0, "mf-base": 5.0, "mf-trail": 5.0}   # Mage-Flow's guidance scale by DiT
 # each Mage-Flow DiT's edit model and its steps (its README: Edit-Turbo 4, Edit (RL) and Edit-Base 30)
 MF_EDIT = {"mf-turbo": ("mf-edit-turbo", 4), "mf-rl": ("mf-edit-rl", 30), "mf-base": ("mf-edit-base", 30)}
@@ -1053,7 +1124,9 @@ LOCAL_NAMES = {"mf-trail-vae": "flux2-klein-vae.safetensors", "moss-vae": "moss-
                "moss-mmproj": "Qwen3.5-9B-mmproj-F16.gguf",
                "moss-4-step-lora": "moss-image-akhaliq-4-step-lora.safetensors",
                "moss-control": "moss-control.safetensors",
-               "anima-t5-tokenizer": "t5-tokenizer.json"}
+               "anima-t5-tokenizer": "t5-tokenizer.json",
+               "p-h3-image-upsampler-tokenizer": "upsampler-tokenizer.json",
+               "p-h3-image-upsampler-vision": "Qwen3.5-9B-mmproj-BF16.gguf"}
 # the image tools the server offers for every model (serve/images.py TOOLS), for setup --describe
 IMAGE_TOOLS = ("generate_image", "edit_image", "extend_image", "upscale_image", "upscale_video", "segment_video",
                "fix_image", "edit_region", "find_region", "control", "remove_background", "vectorize_image")
@@ -1218,6 +1291,10 @@ def is_nemotron_labs_image(dit: str) -> bool:
     return dit.startswith("nemotron-labs-image")
 
 
+def is_p_h3_image(dit: str) -> bool:
+    return dit.startswith("p-h3-image")
+
+
 @dataclass(frozen=True)
 class DitQuantProfile:
     """Declarative quantization ladder and RAM-fit policy for a DiT family or entry.
@@ -1259,6 +1336,7 @@ DIT_QUANT_PROFILES: dict[str, DitQuantProfile] = {
         fit_quants=("w4a8", "int8"),
         default_quant="w4a8",
         extra_quants=("bf16",),
+        standalone_text=True,
         unknown_quant_lowest=True,
     ),
 }
@@ -1462,6 +1540,10 @@ def license_note(dit: str) -> str:
         return (f"{name} is under the NVIDIA License (non-commercial research and evaluation only; weights are not "
                 f"bundled): https://huggingface.co/{repo}/blob/{REVISIONS[repo]}/LICENSE - read LICENSE and NOTICE "
                 "(the full text: the web app's About > Model terms) before using it")
+    if is_p_h3_image(dit):
+        return (f"{name} is under the Pruna AI Community License Agreement: "
+                f"https://huggingface.co/{repo}/blob/{REVISIONS[repo]}/LICENSE - read LICENSE and NOTICE "
+                "(the full text: the web app's About > Model terms) before using it")
     if is_anima(dit):
         return (f"{name} is under the CircleStone Labs Non-Commercial License and NVIDIA's Open Model License (it is "
                 f"built on Cosmos-Predict2; not free software): https://huggingface.co/{repo} - read them (the full "
@@ -1501,6 +1583,11 @@ def file_names(quant: str, text_encoder: str = DEFAULT_TEXT_ENCODER, text_quant:
                 "hunyuanimage3-system-prompt", "hunyuanimage3-vision")
     if is_nemotron_labs_image(dit):
         return (f"nemotron-labs-image-{quant}", "nemotron-labs-image-vae")
+    if is_p_h3_image(dit):
+        vae_key = "p-h3-image-vae-bf16" if quant == "bf16" else "p-h3-image-vae-int8"
+        return (f"p-h3-image-{quant}", vae_key, f"p-h3-image-text-{quant}",
+                "p-h3-image-upsampler", "p-h3-image-upsampler-vision",
+                "p-h3-image-tokenizer", "p-h3-image-upsampler-tokenizer")
     if dit in MOSS_FEW_STEP:   # the shards, VAE, speed and edit adapters
         sh = moss_shards(dit)
         return (f"{sh}-1", f"{sh}-2", f"{sh}-3", f"{sh}-config", "moss-vae", "moss-4-step-lora", "moss-edit-lora",
@@ -1633,6 +1720,8 @@ def local_path(models_dir: Path, name: str) -> Path:
         folder = HUNYUANIMAGE3_DIR
     elif name.startswith("nemotron-labs-image-"):
         folder = NEMOTRON_LABS_IMAGE_DIR
+    elif name.startswith("p-h3-image-"):
+        folder = PH3_DIR
     elif name.startswith(("moss-sft-", "moss-base-")):   # a DiT's transformer folder, its own
         return Path(models_dir) / MOSS_DIR / name.split("-")[1] / Path(FILES[name][1]).name
     elif name.startswith(("moss-", "llm-moss-")):
@@ -1778,6 +1867,18 @@ def image_config(quant: str, exe: Path, models_dir: Path, *, model: str = DEFAUL
                 "temperature": NEMOTRON_LABS_IMAGE_TEMP, "transparency": False, "english_only": True,
                 "gpu_policy": policy, "uma": bool(uma), "ssd_offload": bool(ssd_offload)}
     loras = {"lora_dir": str(Path(models_dir) / "loras")}   # the folder the models that take adapters read
+    if is_p_h3_image(dit):
+        vae_key = "p-h3-image-vae-bf16" if quant == "bf16" else "p-h3-image-vae-int8"
+        return {"model_name": name, "family": "p-h3-image", "exe": str(exe), "quant": quant, **loras,
+                "diffusion_model": str(local_path(models_dir, f"p-h3-image-{quant}")),
+                "vae": str(local_path(models_dir, vae_key)),
+                "llm": str(local_path(models_dir, f"p-h3-image-text-{quant}")),
+                "tokenizer": str(local_path(models_dir, "p-h3-image-tokenizer")),
+                "upsampler": str(local_path(models_dir, "p-h3-image-upsampler")),
+                "upsampler_vision": str(local_path(models_dir, "p-h3-image-upsampler-vision")),
+                "upsampler_tokenizer": str(local_path(models_dir, "p-h3-image-upsampler-tokenizer")),
+                "steps": DITS[dit][1], "schedule": "p-h3-image", "max_refs": 8,
+                "transparency": False, "gpu_policy": policy, "uma": bool(uma), "ssd_offload": bool(ssd_offload)}
     if is_anima(dit):
         q8 = {"dit_q8": bool(dit_q8)} if dit_q8 is not None else {}
         start: dict = {"prompt_start": ""} if dit == "anima-aesthetic" else {}   # its training dropped the quality tags
