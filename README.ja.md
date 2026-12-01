@@ -367,12 +367,14 @@ GPL 第 7 条の追加の許可、取り込む変更の条件、報告の仕方�
 
 - **元のソフトウェア**: Niko1221 と Strata の貢献者による [Strata](https://github.com/Niko1221/Strata)。
 - **モデル**: Qwen チームの Qwen3.8-Flash-Next・Qwen3.8-27B と Qwen3.5 系、ISTA-DASLab、UkisAI、Unsloth、agentionai、
-  hiruhiru2005、SC117、yasakani-dev、Thinking Machines、shibadogcap、Edge0、Baidu（ERNIE-5.5・Unlimited-SVG）、
+  hiruhiru2005、SC117、yasakani-dev、Thinking Machines、shibadogcap（Usuzumi）、Edge0、Baidu（ERNIE-5.5・Unlimited-SVG）、
   SaluteDevices（GigaChat 4 37B-A4B）、Ornith AI、LLM-jp、SenseNova、Z.ai、Preferred Networks、
+  alesha-pro の Looped-Qwen3.8-Flash-Next、sliderforthewin の Looped-Qwen3.8-27B、higa2515・tamanekokoro の QSA indexer、
   Qwen・Microsoft・Tencent・OpenMOSS・CircleStone Labs・PrunaAI・NVIDIA ほかの画像のモデルの作者。
   個別の名前とライセンスは [モデルの一覧](docs/MODELS.ja.md) と
   [DETAILS のクレジット](docs/DETAILS.ja.md#クレジットとライセンス) にあります。
-- **部品**: llama.cpp / ggml、oneMath、intel/llvm、YASAKANI、Sync-Strata、vLLM-Omni など。
+- **部品**: llama.cpp / ggml、oneMath、intel/llvm、YASAKANI、Sync-Strata、Edge0、radiance、vllm-hf-int4-g16-xpu、
+  SageAttention、ai-toolkit、vLLM-Omni、jasontitus の loopedqwen（ループモデルの基盤アイデア）など。
   一覧は [third_party/main/README.md](third_party/main/README.md)、
   ライセンスと経緯は [NOTICE](NOTICE) と [DETAILS](docs/DETAILS.ja.md#クレジットとライセンス) にあります。
 - モデルのファイルには、それぞれのライセンスが適用されます。

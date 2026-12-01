@@ -2374,6 +2374,13 @@ Web の「情報」の「モデルの規約」のタブには、今動かして�
   ほかのモデルは、Thinking Machines の Inkling-2-Mini（[YASAKANI](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)・[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)・[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)・[公式 `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)）、shibadogcap の [Usuzumi-Inkling-2-Mini-A2.5B](https://huggingface.co/shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B)（Apache-2.0）、Edge0 の latent-MoE 版、Baidu の ERNIE-5.5（Maya-GGUF・IndrasMirror・公式 MXFP4）、SaluteDevices の [GigaChat 4 37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF)、Qwen の [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)（YASAKANI・Unsloth・ConceptCountry）、Ornith AI の [Ornith-1.5](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)（GSQ-RCO は pfeifferj の[再現](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF)、拒否を外した版は dealignai の [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)）、LLM-jp の [llm-jp-4.1](https://huggingface.co/llm-jp/llm-jp-4.1-32b-a3b-thinking-gguf)、Qwen の [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)（拒否を外した版は llmfan46 の重みを SC117 が量子化した [APEX の GGUF](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF)）と Z.ai の [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)（どちらも GGUF は Unsloth）、Qwen の [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF)・[Qwen3.5-2B](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF)・[Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF)（GGUF は Unsloth）と HauhauCS の [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive)。拒否除去 `cvec` と Twindex `.twx` の生成スクリプトは独立した 0BSD リポジトリ [MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools) にあり、生成物は Hugging Face から個別取得します。
   画像のモデルは、Qwen の Qwen-Image-2.1 と Qwen-Image-2.1-Turbo（GGUF は Unsloth）、Microsoft の Mage-Flow（Comfy-Org の safetensors）、RicemanT の MageTrail と Black Forest Labs の Flux2 VAE（FLUX.2-klein-4B のもの）、Tencent の HunyuanImage 3.0（量子化は PedroMarinhoDev の単一ファイル）、OpenMOSS の MOSS-Image と編集の LoRA（chinoll の Moss-Image-Edit、単一ファイルの形は PedroMarinhoDev）、PrunaAI の P-H3-Image、NVIDIA の [Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B)（GGUF は AtomicChat、非商用研究ライセンス）、Baidu の [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)（MIT、SVG ベクター化）、文の読み手の Qwen3-VL（Unsloth、AtomicChat、huihui-ai と noctrex の版）、部分を直す道具の検出器の Bingsu の adetailer（`face_yolov8m`・`hand_yolov8s`・`person_yolov8m-seg`、Ultralytics YOLOv8 で学習。公開元は Apache 2.0、Ultralytics は YOLO で学習したモデルを既定で AGPL-3.0 とする）、拡大の Xintao Wang・Liangbin Xie・Chao Dong・Ying Shan の RealESRGAN x4plus（BSD-3-Clause、公式のリリースと同じファイルを lllyasviel/Annotators から取る）と ByteDance Seed の SeedVR2 の 7B・7B sharp・3B と VAE（Apache-2.0、Comfy-Org の再配布）、構図の制御の alibaba-pai の Qwen-Image-2.1 Fun ControlNet Union（Qwen Research License）と darask0 の MOSS-Image の色と深度のアダプター（Comfy-Org の再配布）と akhaliq の 4 ステップ LoRA（Apache-2.0）、制御の図を作る Depth Anything V2 Small（Apache-2.0）・DWPose（Apache-2.0）・Megvii の YOLOX-L（Apache-2.0）・ControlNet 1.1 の HED（Apache-2.0）・Caroline Chan の線画（MIT）・NAVER の M-LSD（Apache-2.0）（[IMAGE](IMAGE.ja.md#ライセンス)）。
   重みにはそれぞれのライセンスが適用されます。
+- **ループモデルと外部サイドカー**: ループモデルの基盤アイデアは @jasontitus の
+  [loopedqwen](https://github.com/jasontitus/loopedqwen)（MIT）です。Looped-Qwen3.8-Flash-Next は alesha-pro の
+  [モデル](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)（MIT、
+  [実装](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp)）、Qwen3.8-27B のループアダプタと較正済み MTP は
+  sliderforthewin の [Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B)（Apache-2.0）です。
+  QSA indexer は Qwen3.8-27B が higa2515（Apache-2.0）、Inkling-2-Mini が tamanekokoro（MIT）によるものです。
+  Usuzumi-Inkling-2-Mini-A2.5B は shibadogcap（Apache-2.0）です。
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)**（MIT）: i-quant の形式、`src/kernels/xe/` に書き写した GPU の内積と展開、
   i-quant のエキスパートのためにリンクする CPU のバックエンド、
   道具が使う `gguf-py`。`third_party/main/ggml/LICENSE` を参照。
@@ -2382,7 +2389,32 @@ Web の「情報」の「モデルの規約」のタブには、今動かして�
 - **[intel/llvm](https://github.com/intel/llvm)** の DPC++（Apache-2.0 WITH LLVM-exception）: free と contrib-llvm のコンパイラと SYCL のランタイム。
   リポジトリには含めず、`tools/intel_llvm_build.py` がリリースを取ってきてビルドします。
   そのとき当てる XeStrata の修正は `third_party/main/intel-llvm/patches/` にあり、intel/llvm と同じライセンスです。`third_party/main/intel-llvm/LICENSE.TXT` を参照。
+- **[YASAKANI](https://github.com/yasakani-dev/yasakani)**（Apache-2.0、yasakani-dev）: サンプリングの Gumbel 形
+  （`src/kernels/xe/sampler.cpp`・`src/kernels/sampler_host.cpp`）、トレリス符号化 K/V キャッシュ（`--kv tcq4`・`tcq5`）、
+  エキスパートの積の固定小数点の和（`canon_math.hpp` の `fx_*`）、SHEAD 出力ヘッド、YD1S 静的ドラフト表、
+  `.yskn` コンテナの読み手と参照積・GPU 積、ブロックドラフタの重みと文脈更新（`bdraft2`）を YASAKANI のカーネルと形式に
+  ならって書きました。コードは Apache-2.0 のまま、ファイル全体は LGPL です（`NOTICE`）。
+- **[Sync-Strata](https://github.com/hiruhiru2005/sync-strata)**（MIT、hiruhiru2005）: bih3 トレリスと R1Q2 エキスパート
+  形式。このコードを含むファイルは全体として LGPL です（`NOTICE`）。
+- **[Edge0](https://github.com/Edge0-AI/Edge0)**（Apache-2.0）: latent MoE 対応（Edge0-145B・Edge0-120B、
+  Qwen3.8-Flash-Next の殻に latent 幅のエキスパート）。パックの読み手・latent カーネル・層パリティを Edge0 の Strata fork の
+  latent 追加にならって書きました。重みは Edge0 Community Model License 1.0 と Qwen Community License 1.0（非自由）で、
+  XeStrata は同梱せず setup が取得します（`NOTICE`）。
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)**（Apache-2.0、Deadcode and the radiance contributors）:
+  回転低ビット K/V キャッシュ（`--kv i4r`・`i6r`）、Traversal Verification / RRS（arXiv:2505.12398）の投機の共有基盤、
+  `.rad` v2 コンテナの読み手、IQR-V4 の計算トレリス・回転 int8・vhead・融合 fwht128 活性化量子化の共有カーネルと
+  グループ化 IQR MoE カーネル（CPU オフロード・参照を含む）を radiance にならって書きました。
+  自己計測・再現性検証の `diagnose`（`serve/diagnose.py`・`tools/diagnose.py`）の考え方にも倣っています。
+  コードは Apache-2.0 のまま、ファイル全体は LGPL です（`NOTICE`）。
+- **[vllm-hf-int4-g16-xpu](https://github.com/SergiioB/vllm-hf-int4-g16-xpu)**（Apache-2.0、SergiioB and contributors）:
+  SWAR による INT4→INT8 アンパック、2D ブロック I/O・L2 Swizzle・小 M の Split-K・128-GRF 0-spill の運用、
+  GPU 側バケッティングの MoE、縮小語彙の 4-bit ドラフトヘッド、Served vs Offline の PPL 一致検証
+  （`tools/served_ppl_check.py`）の考え方を取り込みました。
+- **SageAttention**（Apache-2.0）: int8 注意の確率を符号なしバイトで扱う形（`src/kernels/xe/flash_attn_i8.cpp`）を
+  [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen) の SageAttention カーネルにならって書きました（`NOTICE`）。
 - **画像のエンジンの部品**: 注意の計算に [oneDNN](https://github.com/uxlfoundation/oneDNN)（Apache-2.0、Intel の GPU）、[AOTriton](https://github.com/ROCm/aotriton)（MIT、AMD の GPU。中のカーネルは aiter（MIT）、FlyDSL（Apache-2.0）、Triton（MIT）の一部を含むことがあります）、[cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend)（Apache-2.0、一部 MIT、contrib-llvm の NVIDIA の GPU）、contrib-llvm の NVIDIA の GPU の int8 の積に [CUTLASS](https://github.com/NVIDIA/cutlass)（BSD-3-Clause）、AMD の GPU の int8 の積に [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen)（Apache-2.0）、参照画像の読み込みに [stb_image](https://github.com/nothings/stb)（MIT か Unlicense）。Windows では AOTriton に [XZ Utils](https://tukaani.org/xz/) の liblzma（0BSD）をリンクします。
+- **[ai-toolkit](https://github.com/ostris/ai-toolkit)**（MIT、Ostris, LLC）: LoRA トレーナのタイムステップ重み
+  （`src/image/flow_weighting.cpp` の "weighted" タイムステップの 1,000 個の重み）を ai-toolkit のまま使っています（`NOTICE`）。
 - **[quantscope](https://github.com/1872183316/quantscope)**（MIT か Apache-2.0）: `setup.py --inspect` が GGUF の中身を確かめるのに使います。
 - **[gguf-radar](https://github.com/Root0ne/gguf-radar)**（MIT）: `setup.py --inspect` と `--gguf` / `--gguf-dir` が GGUF の構造とチャットテンプレートを実行せずに検査するのに使います。
 - **[Project Maya](https://github.com/mw00/project-maya)**（MIT、Peasant Smith と Project Maya の貢献者）: server のループ対策（`serve/loop_guard.py`）を写しました。
