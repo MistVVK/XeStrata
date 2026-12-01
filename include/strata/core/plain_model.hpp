@@ -316,6 +316,12 @@ struct PlainOptions {
     int qsa_budget = 2048;
     int qsa_local = 256;
     int qsa_sink = 16;
+    /// --moe-top-k / --moe-top-k-prefill / --moe-top-k-core (shared_options.hpp): the routed experts a token takes in
+    /// decode and verify windows, in the prompt's windows, and in a looped model's core layers during the prompt.  0
+    /// keeps the model's own count (spec.n_expert_used); a set value is at most that count.
+    int moe_top_k = 0;
+    int moe_top_k_prefill = 0;
+    int moe_top_k_core = 0;
     /// Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it), loop pass count (0: auto,
     /// 3 when loop_ckpt is set else 1), and optional calibrated BF16 1-layer MTP safetensors (--mtp-safetensors)
     std::string loop_ckpt;
