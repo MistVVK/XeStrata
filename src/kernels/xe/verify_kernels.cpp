@@ -199,57 +199,76 @@ namespace {
 template <int MAX_T, bool EXACT, typename WT>
 sycl::event gdn_ab_launch(sycl::queue& q, const float* x, const WT* w_alpha, const WT* w_beta,
                           const float* dt, const float* ssm_a, float* gate, float* beta, int n, int h_v, int T_arg) {
-    const size_t groups = (size_t) ((2 * h_v + 7) / 8);
-    return q.parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        const int T = EXACT ? MAX_T : T_arg;
-        const sycl::sub_group sg = it.get_sub_group();
-        const int row = (int) it.get_group(0) * 8 + (int) sg.get_group_linear_id();
-        const int lane = (int) sg.get_local_linear_id();
-        if (row >= 2 * h_v) return;   // uniform over the sub-group
-        const bool is_beta = row >= h_v;
-        const int r = is_beta ? row - h_v : row;
-        const WT* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * n;
-        auto lo = [](uint32_t u) { return sycl::bit_cast<float>(u << 16); };
-        auto hi = [](uint32_t u) { return sycl::bit_cast<float>(u & 0xffff0000u); };
-        float acc[MAX_T];
-        #pragma unroll
-        for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
-        for (int j = lane; j < n / 8; j += 32) {
-            float w0, w1, w2, w3, w4, w5, w6, w7;
-            if constexpr (std::is_same_v<WT, float>) {   // F32 weights (widened as the plain engine loads them)
-                const float* wj = wr + (size_t) j * 8;
-                w0 = wj[0]; w1 = wj[1]; w2 = wj[2]; w3 = wj[3]; w4 = wj[4]; w5 = wj[5]; w6 = wj[6]; w7 = wj[7];
-            } else {
-                const uint32_t* wj = reinterpret_cast<const uint32_t*>(wr) + (size_t) j * 4;
-                const uint32_t u0 = wj[0], u1 = wj[1], u2 = wj[2], u3 = wj[3];
-                w0 = lo(u0); w1 = hi(u0); w2 = lo(u1); w3 = hi(u1);
-                w4 = lo(u2); w5 = hi(u2); w6 = lo(u3); w7 = hi(u3);
+    // 4 sub-groups (128 lanes) per output row across 2 * h_v work-groups (384 warps for h_v=48 -> 6.6 warps/SM on
+    // 58-SM GPUs) saturate DRAM bandwidth with 128-bit vector loads and deterministic 4-warp SLM reduction (bit-exact
+    // between F32 and BF16 weights).
+    constexpr int kWarps = 4;
+    constexpr int kThreads = kWarps * WARP;
+    const size_t groups = (size_t) h_v * 2;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(sycl::range<1>((size_t) kWarps * MAX_T), h);
+        h.parallel_for(sycl::nd_range<1>(groups * kThreads, kThreads), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const int T = EXACT ? MAX_T : T_arg;
+            const sycl::sub_group sg = it.get_sub_group();
+            const int row = (int) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const int wid = lid / WARP;
+            const int lane = (int) sg.get_local_linear_id();
+            const bool is_beta = row >= h_v;
+            const int r = is_beta ? row - h_v : row;
+            const WT* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * n;
+            auto lo = [](uint32_t u) { return sycl::bit_cast<float>(u << 16); };
+            auto hi = [](uint32_t u) { return sycl::bit_cast<float>(u & 0xffff0000u); };
+            float acc[MAX_T];
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+            for (int j = lid; j < n / 8; j += kThreads) {
+                float w0, w1, w2, w3, w4, w5, w6, w7;
+                if constexpr (std::is_same_v<WT, float>) {   // F32 weights (widened as the plain engine loads them)
+                    const auto* wp = reinterpret_cast<const sycl::float4*>(wr + (size_t) j * 8);
+                    const sycl::float4 a4 = wp[0], b4 = wp[1];
+                    w0 = a4.x(); w1 = a4.y(); w2 = a4.z(); w3 = a4.w();
+                    w4 = b4.x(); w5 = b4.y(); w6 = b4.z(); w7 = b4.w();
+                } else {
+                    const auto u = *reinterpret_cast<const sycl::uint4*>(reinterpret_cast<const uint32_t*>(wr) + (size_t) j * 4);
+                    w0 = lo(u.x()); w1 = hi(u.x()); w2 = lo(u.y()); w3 = hi(u.y());
+                    w4 = lo(u.z()); w5 = hi(u.z()); w6 = lo(u.w()); w7 = hi(u.w());
+                }
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT && t >= T) break;
+                    const auto* xp = reinterpret_cast<const sycl::float4*>(x + (size_t) t * n + (size_t) j * 8);
+                    const sycl::float4 xa0 = xp[0], xa1 = xp[1];
+                    float a = acc[t];
+                    a = sycl::fma(w0, xa0.x(), a); a = sycl::fma(w1, xa0.y(), a);
+                    a = sycl::fma(w2, xa0.z(), a); a = sycl::fma(w3, xa0.w(), a);
+                    a = sycl::fma(w4, xa1.x(), a); a = sycl::fma(w5, xa1.y(), a);
+                    a = sycl::fma(w6, xa1.z(), a); a = sycl::fma(w7, xa1.w(), a);
+                    acc[t] = a;
+                }
             }
-            #pragma unroll
+#pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
                 if (!EXACT && t >= T) break;
-                const float* xa = x + (size_t) t * n + (size_t) j * 8;
-                float a = acc[t];
-                a = sycl::fma(w0, xa[0], a); a = sycl::fma(w1, xa[1], a);
-                a = sycl::fma(w2, xa[2], a); a = sycl::fma(w3, xa[3], a);
-                a = sycl::fma(w4, xa[4], a); a = sycl::fma(w5, xa[5], a);
-                a = sycl::fma(w6, xa[6], a); a = sycl::fma(w7, xa[7], a);
-                acc[t] = a;
+                const float s = warp_sum(sg, acc[t]);
+                if (lane == 0) sh[(size_t) wid * MAX_T + t] = s;
             }
-        }
-        #pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (!EXACT && t >= T) break;
-            const float a = warp_sum(sg, acc[t]);
-            if (lane != 0) continue;
-            if (is_beta) {
-                beta[(size_t) t * h_v + r] = 1.0f / (1.0f + sycl::exp(-a));
-            } else {
-                const float v = a + dt[r];
-                const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
-                gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+            sycl::group_barrier(it.get_group());
+            if (lid == 0) {
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT && t >= T) break;
+                    const float a = (sh[t] + sh[MAX_T + t]) + (sh[2 * MAX_T + t] + sh[3 * MAX_T + t]);
+                    if (is_beta) {
+                        beta[(size_t) t * h_v + r] = 1.0f / (1.0f + sycl::exp(-a));
+                    } else {
+                        const float v = a + dt[r];
+                        const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
+                        gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+                    }
+                }
             }
-        }
+        });
     });
 }
 }  // namespace

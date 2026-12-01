@@ -385,19 +385,22 @@ struct GdnChunkScan {
     static constexpr int SP = TN + 8, KTP_T = REG_B ? CK : KTP, VP = REG_B ? CPW : (CPW + 4), OP = S + 4;
     static constexpr size_t RS = (size_t) HV * S;
     // local memory, halves: k and q [CK][KP], k^T hi and lo [S][KTP], T hi, T lo and P [CK][KTP_T] (the work-group's);
-    // then (when !REG_B) a sub-group's state hi and lo slices [TK][SP] and two FP16 tiles [CK][SP]
+    // then (when !REG_B) a sub-group's two FP16 tiles [CK][SP], aliased across step (a)'s state slices and steps
+    // (b)-(g)'s Y/D/fD tiles (non-overlapping lifetimes; cuts per-warp SLM in half so P=2 form 0 fits in 48 KiB)
     static constexpr size_t O_SK = 0, O_SQ = O_SK + (size_t) CK * KP, O_SKT = O_SQ + (size_t) CK * KP,
                             O_SKTL = O_SKT + (size_t) S * KTP, O_ST = O_SKTL + (size_t) S * KTP,
                             O_STL = O_ST + (size_t) CK * KTP_T, O_SP = O_STL + (size_t) CK * KTP_T,
                             H_WG = O_SP + (size_t) CK * KTP_T,
-                            H_SG = REG_B ? size_t{0} : (2 * (size_t) TK * SP + 2 * (size_t) CK * SP),
+                            H_SG = REG_B ? size_t{0} : (2 * (size_t) CK * SP),
                             H_ALL = H_WG + NW * H_SG;
-    // floats: v [CK][VP], e, f, beta [CK]; NORM: partial sum-of-squares [CK][NW] (REG_B) or outputs [CK][OP] (!REG_B)
-    static constexpr size_t O_SV = 0, O_SE = (size_t) CK * VP, O_SF = O_SE + CK, O_SB = O_SF + CK, O_SO = O_SB + CK,
+    // floats: v [CK][VP], e, f, beta [CK]; NORM: partial sum-of-squares [CK][NW] (REG_B), or (!REG_B) outputs [CK][OP]
+    // aliased onto O_SV (each sub-group reads its own columns of O_SV in step (b) and writes the same columns of O_SO
+    // in step (e), before the work-group barrier prior to the norm loop)
+    static constexpr size_t O_SV = 0, O_SE = (size_t) CK * VP, O_SF = O_SE + CK, O_SB = O_SF + CK, O_SO = O_SV,
                             O_SN = O_SB + CK,
-                            F_ALL = REG_B ? (O_SN + (NORM ? (size_t) CK * NW : 0))
-                                          : (O_SO + (NORM ? (size_t) CK * OP : 0));
+                            F_ALL = REG_B ? (O_SN + (NORM ? (size_t) CK * NW : 0)) : (O_SB + CK);
     static constexpr size_t BYTES = H_ALL * sizeof(half) + F_ALL * sizeof(float);
+    static_assert(!NORM || REG_B || VP == OP, "O_SO aliases O_SV with identical stride");
     // a work-item's share of a chunk's global reads: k and q (float4 each, k its lo too), v, T hi, T lo and P
     // (four halves each)
     static constexpr int K4 = CK * S / 4, V4 = CK * CPW / 4, TP4 = 3 * CK * CK / 4;
@@ -736,7 +739,7 @@ struct GdnChunkScan {
             Ops::zero(sg, sacc[j]);
             each(sg, sacc[j], [&](float& x, int i) { x = scol[(size_t) (j * TM + cr_of(i)) * RS + (size_t) cc_of(i)]; });
         }
-        const size_t o_sg = H_WG + (size_t) g * H_SG, o_y0 = o_sg + 2 * (size_t) TK * SP;
+        const size_t o_sg = H_WG + (size_t) g * H_SG, o_y0 = o_sg;
         const size_t o_y1 = o_y0 + (size_t) CK * SP;
         const float osc = sycl::rsqrt((float) S);
         Pre pre;
@@ -784,6 +787,7 @@ struct GdnChunkScan {
                         Ops::load(sg, a, at(lh, O_SQ + (size_t) (m * TM * KP + kk * TK)), KP);
                         Ops::mad(sg, qs[m], a, bhi);
                     }
+                    sycl::group_barrier(sg);   // o_s loads done before next kk slice or step (b)'s o_y0/o_y1 writes
                 }
                 // (b) Y = beta (V - e X) as an FP16 hi/lo pair (D feeds the state)
 #pragma unroll
@@ -968,9 +972,10 @@ uint16_t* probe(sycl::queue& q) {
 
 template<int HK, int HV, int P, bool REG_B>
 void fit_forms(sycl::queue& q, ChunkDev& r) {
-    if (!form_fits<HK, HV, P, 0, false, REG_B>(q)) return;
-    r.forms.push_back(0);
-    r.norm = form_fits<HK, HV, P, 0, true, REG_B>(q);
+    if (form_fits<HK, HV, P, 0, false, REG_B>(q)) {
+        r.forms.push_back(0);
+        r.norm = form_fits<HK, HV, P, 0, true, REG_B>(q);
+    }
     if (form_fits<HK, HV, P, 1, false, REG_B>(q)) r.forms.push_back(1);
     if (form_fits<HK, HV, P, 2, false, REG_B>(q)) r.forms.push_back(2);
 }
