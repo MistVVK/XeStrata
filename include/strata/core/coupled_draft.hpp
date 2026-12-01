@@ -76,6 +76,15 @@ STRATA_COUPLED_HD inline int64_t coupled_draft_cell(int64_t p, int a, int j) { r
 /// The Philox counter the verify window will draw for the row that checks the draft made at MTP cell `cell`.
 STRATA_COUPLED_HD inline uint64_t coupled_draft_counter(int64_t cell) { return (uint64_t) (cell + 1); }
 
+/// Next window's starting sequence position after a verify window (neural or wide 32-64 row Copy D0) at `p` accepts
+/// `accepted` drafts (commits `accepted + 1` tokens), preserving exact Philox counter alignment across hybrid rounds.
+STRATA_COUPLED_HD inline int64_t coupled_window_next_pos(int64_t p, int accepted) { return p + accepted + 1; }
+
+/// Philox counter for verify row `row` (0..63) of a window starting at `pos0`.
+STRATA_COUPLED_HD inline uint64_t coupled_window_counter(int64_t pos0, int row) {
+    return (uint64_t) (pos0 + (int64_t) row);
+}
+
 /// The penalty window the draft layer and the target use: min(penalty_last_n, cap), 0 when penalties are off.
 STRATA_COUPLED_HD inline int coupled_hist_len(int penalty_last_n, int cap) {
     return penalty_last_n <= 0 ? 0 : (penalty_last_n < cap ? penalty_last_n : cap);

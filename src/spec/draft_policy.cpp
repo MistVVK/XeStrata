@@ -355,6 +355,100 @@ double DraftPolicy::mtp_tokens(int t) const {
     return prior_tokens(t);
 }
 
+double DraftPolicy::expected_neural_tokens(int t) const {
+    return mtp_tokens(std::clamp(t, 1, kMaxT));
+}
+
+namespace {
+constexpr int kWideTierRows[DraftPolicy::kWideTiers] = {32, 48, 64};
+
+int wide_tier_of(int rows) {
+    if (rows <= 36) return 0;
+    if (rows <= 54) return 1;
+    return 2;
+}
+}  // namespace
+
+double DraftPolicy::wide_cost_ms(int rows) const {
+    rows = std::clamp(rows, 1, kCopyMaxRows);
+    if (rows <= kMaxT) return cost_ms(rows);
+    // Build monotone anchors starting at kMaxT plus any measured wide tiers (32, 48, 64).
+    int anchor_r[kWideTiers + 1] = {kMaxT};
+    double anchor_c[kWideTiers + 1] = {cost_ms(kMaxT)};
+    int na = 1;
+    for (int i = 0; i < kWideTiers; ++i) {
+        if (wide_n_[bk_][i] > 0.0 && wide_cost_[bk_][i] > 0.0) {
+            anchor_r[na] = kWideTierRows[i];
+            anchor_c[na] = std::max(anchor_c[na - 1], wide_cost_[bk_][i]);
+            ++na;
+        }
+    }
+    for (int i = 1; i < na; ++i) {
+        if (rows <= anchor_r[i]) {
+            const double frac = double(rows - anchor_r[i - 1]) / double(anchor_r[i] - anchor_r[i - 1]);
+            return anchor_c[i - 1] + frac * (anchor_c[i] - anchor_c[i - 1]);
+        }
+    }
+    // Extrapolate past the highest measured anchor using this device's measured marginal per-row verify cost.
+    const int ref_t = std::max(2, max_t_);
+    const double c1 = cost_ms(1);
+    const double cr = cost_ms(ref_t);
+    const double base_slope = cr > c1 ? (cr - c1) / double(ref_t - 1) : (c1 * 0.25);
+    const double wide_slope = na >= 2
+        ? std::max(0.01, (anchor_c[na - 1] - anchor_c[na - 2]) / double(anchor_r[na - 1] - anchor_r[na - 2]))
+        : std::max(0.01, base_slope * 0.75);
+    return anchor_c[na - 1] + wide_slope * double(rows - anchor_r[na - 1]);
+}
+
+double DraftPolicy::wide_lookup_rate(int match, bool contiguous) const {
+    const double base_q = match >= 48
+        ? (long_ok_ + kPriorN * 0.98) / (long_ok_ + long_bad_ + kPriorN)
+        : lookup_rate(match);
+    if (!contiguous) return std::clamp(base_q, 0.0, 0.995);
+    const double contig_q = (contig_ok_ + kPriorN * 0.96) / (contig_ok_ + contig_bad_ + kPriorN);
+    return std::clamp(0.65 * base_q + 0.35 * contig_q, 0.0, 0.995);
+}
+
+bool DraftPolicy::wide_needs_probe(int rows) const {
+    if (fixed_ || rows <= kMaxT) return false;
+    const int tier = wide_tier_of(std::clamp(rows, kMaxT + 1, kCopyMaxRows));
+    return wide_n_[bk_][tier] < kProbes;
+}
+
+void DraftPolicy::observe_wide(bool is_copy, int rows, int accepted, int match, double round_ms) {
+    rows = std::clamp(rows, 1, kCopyMaxRows);
+    if (rows <= kMaxT) {
+        observe(is_copy, rows, accepted, match, round_ms);
+    } else {
+        if (round_ms > 0.0 && !fixed_) {
+            const int tier = wide_tier_of(rows);
+            const double scaled = round_ms * (double) kWideTierRows[tier] / (double) rows;
+            const double alpha = wide_n_[bk_][tier] > 0.0 ? std::max(kCostAlpha, 1.0 / (wide_n_[bk_][tier] + 1.0)) : 1.0;
+            wide_cost_[bk_][tier] = wide_n_[bk_][tier] > 0.0
+                ? (1.0 - alpha) * wide_cost_[bk_][tier] + alpha * scaled
+                : scaled;
+            wide_n_[bk_][tier] += 1.0;
+        }
+        rounds_ += 1.0;
+        if (is_copy) {
+            const int b = bucket(match);
+            ok_[b] = kDecay * ok_[b] + accepted;
+            bad_[b] = kDecay * bad_[b] + (accepted < rows - 1 ? 1.0 : 0.0);
+        }
+    }
+    if (is_copy) {
+        const double cut = accepted < rows - 1 ? 1.0 : 0.0;
+        if (match >= 48) {
+            long_ok_ = kDecay * long_ok_ + accepted;
+            long_bad_ = kDecay * long_bad_ + cut;
+        }
+        if (match >= 6) {
+            contig_ok_ = kDecay * contig_ok_ + accepted;
+            contig_bad_ = kDecay * contig_bad_ + cut;
+        }
+    }
+}
+
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
@@ -794,6 +888,130 @@ std::string DraftCosts::request_end() {
     if (was_held && !p_->table_held()) out += std::string(out.empty() ? "" : "; ") + "draft costs: the table is used from the next request on";
     if (!saved) out += std::string(out.empty() ? "" : "; ") + "draft costs: " + path_ + " not written (" + why + ")";
     return out;
+}
+
+// ---------------------------------------------------------------------------------------------------- HybridDraftController
+
+HybridDraftController::HybridDraftController(double margin) : margin_(std::max(0.0, margin)) {}
+
+bool HybridDraftController::enabled() noexcept {
+    static const bool on = [] {
+        const char* v = strata::env_get("COPY_HYBRID");
+        return v == nullptr || v[0] == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
+void HybridDraftController::reset_request() noexcept {
+    copy_streak_ = 0;
+    miss_streak_ = 0;
+    cooldown_ = 0;
+    row_cap_ = DraftPolicy::kMaxT;
+}
+
+bool HybridDraftController::should_probe_copy(int copy_match, bool copy_contiguous) const noexcept {
+    if (copy_match <= 0) return false;
+    if (copy_contiguous || copy_match >= 8) return true;
+    return cooldown_ <= 0;
+}
+
+HybridDraftController::Decision HybridDraftController::decide(const DraftPolicy& policy, const Request& req) const {
+    Decision dec;
+    const int max_r = std::clamp(req.max_verify_rows, 1, DraftPolicy::kCopyMaxRows);
+    const int nt = std::clamp(req.neural_t, 1, std::min(max_r, DraftPolicy::kMaxT));
+    const double e_neural = req.neural_expected_toks > 0.0
+        ? req.neural_expected_toks
+        : (req.neural_kind == DrafterKind::None ? 1.0 : policy.expected_neural_tokens(nt));
+    const double draft_ms = (req.neural_already_ran || req.neural_kind == DrafterKind::None)
+        ? 0.0
+        : (req.neural_draft_ms > 0.0 ? req.neural_draft_ms : neural_draft_ema_ms_);
+    const double c_neural = std::max(1e-6, policy.cost_ms(nt) + draft_ms);
+    const double r_neural = e_neural / c_neural;
+
+    dec.use_copy = false;
+    dec.skip_neural = false;
+    dec.window_rows = nt;
+    dec.expected_tok_per_ms = r_neural;
+
+    if (!enabled() || req.copy_k <= 0 || max_r < 2 || !should_probe_copy(req.copy_match, req.copy_contiguous))
+        return dec;
+
+    // Escalation ladder: 16 rows on cold short matches, 32 after 1 confirmed streak or match >= 16, 64 on sustained
+    // streaks or strong matches (>= 24), preventing 64-row verify penalties on accidental free-generation collisions.
+    int streak_cap = row_cap_;
+    if (req.copy_match >= 24 && (req.copy_contiguous || copy_streak_ >= 1))
+        streak_cap = DraftPolicy::kCopyMaxRows;
+    else if (req.copy_match >= 16)
+        streak_cap = std::max(streak_cap, 32);
+    const int eff_max = std::min({max_r, streak_cap, req.copy_k + 1});
+    if (eff_max < 2) return dec;
+
+    const double q = policy.wide_lookup_rate(req.copy_match, req.copy_contiguous);
+    double e = 1.0, qi = 1.0, best_r = 0.0;
+    int best_t = 0;
+    for (int k = 1; k <= eff_max - 1; ++k) {
+        qi *= q;
+        e += qi;
+        const double r = e / std::max(1e-6, policy.wide_cost_ms(k + 1));
+        if (r > best_r) {
+            best_r = r;
+            best_t = k + 1;
+        }
+    }
+
+    const bool wins = best_t >= 2 && best_r > r_neural * (1.0 + margin_);
+    const bool probe_wide = !wins && eff_max > DraftPolicy::kMaxT && copy_streak_ >= 1 && q >= 0.90 &&
+                            policy.wide_needs_probe(eff_max);
+    if (!wins && !probe_wide) return dec;
+
+    dec.use_copy = true;
+    dec.window_rows = wins ? best_t : eff_max;
+    dec.expected_tok_per_ms = wins ? best_r : (e / std::max(1e-6, policy.wide_cost_ms(eff_max)));
+    dec.skip_neural = !req.neural_already_ran && req.neural_kind != DrafterKind::None &&
+                      (copy_streak_ >= 1 || req.copy_contiguous || req.copy_match >= 8 ||
+                       best_r > r_neural * (1.0 + 2.0 * margin_));
+    return dec;
+}
+
+void HybridDraftController::observe(DraftPolicy& policy, const Decision& dec, int accepted, int match, double round_ms,
+                                    double neural_draft_ms) {
+    if (neural_draft_ms > 0.0) {
+        const double alpha = neural_draft_n_ > 0 ? std::max(0.1, 1.0 / (double) (neural_draft_n_ + 1)) : 1.0;
+        neural_draft_ema_ms_ = neural_draft_n_ > 0
+            ? (1.0 - alpha) * neural_draft_ema_ms_ + alpha * neural_draft_ms
+            : neural_draft_ms;
+        ++neural_draft_n_;
+    }
+    policy.observe_wide(dec.use_copy, dec.window_rows, accepted, match, round_ms);
+    if (dec.use_copy) {
+        ++stats_.copy_rounds;
+        if (dec.window_rows > DraftPolicy::kMaxT) ++stats_.wide_copy_rounds;
+        if (dec.skip_neural) ++stats_.neural_skips;
+        stats_.copy_tokens_accepted += std::max(0, accepted);
+        const int drafted = std::max(1, dec.window_rows - 1);
+        if (accepted >= std::max(2, drafted / 2)) {
+            ++copy_streak_;
+            miss_streak_ = 0;
+            cooldown_ = 0;
+            row_cap_ = copy_streak_ >= 2 ? DraftPolicy::kCopyMaxRows : 32;
+        } else if (accepted <= 0) {
+            copy_streak_ = 0;
+            miss_streak_ = std::min(miss_streak_ + 1, 4);
+            cooldown_ = 1 << miss_streak_;  // exponential backoff: 2, 4, 8, 16 rounds
+            row_cap_ = DraftPolicy::kMaxT;
+        } else {
+            copy_streak_ = std::max(0, copy_streak_ - 1);
+            row_cap_ = std::max(DraftPolicy::kMaxT, row_cap_ / 2);
+        }
+    } else {
+        ++stats_.neural_rounds;
+        if (cooldown_ > 0) {
+            --cooldown_;
+            ++stats_.cooldown_skips;
+        }
+        copy_streak_ = 0;
+        row_cap_ = DraftPolicy::kMaxT;
+    }
 }
 
 }  // namespace strata::spec

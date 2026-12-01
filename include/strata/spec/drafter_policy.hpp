@@ -37,6 +37,10 @@ public:
     explicit DrafterPolicy(double second_margin, int min_tokens = kMinTokens)
         : second_margin_(second_margin), min_tokens_(min_tokens) {}
 
+    /// Request-level arbiter for Neural-only (`First`) vs Copy(D0)+Neural Hybrid (`Second`): requires `Second` to be
+    /// within 0.5% of `First` (ensuring <= 1% overhead on free generation while adopting Copy+Neural on edit workloads).
+    static DrafterPolicy make_copy_hybrid_policy();
+
     /// The request's kind: FNV-1a of its first prompt tokens (the system prompt decides the kind; the first token,
     /// a BOS, is skipped).  Upstream's bandit key.
     static uint64_t kind_of(const int64_t* ids, int64_t n);

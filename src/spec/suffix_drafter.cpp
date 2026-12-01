@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -30,6 +31,11 @@ void SuffixDrafter::reset() {
     hist_.clear();
     std::fill(table_.begin(), table_.end(), Slot{});
     last_match_ = 0;
+    last_contiguous_ = false;
+    last_source_pos_ = 0;
+    cursor_end_ = 0;
+    cursor_hist_cur_ = 0;
+    cursor_valid_ = false;
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
@@ -63,37 +69,92 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     }
 }
 
+void SuffixDrafter::note_accepted(int accepted) {
+    if (accepted <= 0) cursor_valid_ = false;
+}
+
 int SuffixDrafter::propose(int max_k, int32_t* out) {
     last_match_ = 0;
+    last_contiguous_ = false;
+    last_source_pos_ = 0;
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
-    const Slot* s = find_slot(key_at(cur), false);
-    if (s == nullptr) return 0;
     size_t best_end = 0;
     int best_len = 0;
-    for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];
-        if (p >= cur) continue;                             // the current suffix itself
-        int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+    bool from_cursor = false;
+
+    // Check sequential continuation from the previous copy cursor first: breaks ties in favor of sequential copy
+    // and survives trigram-slot eviction on common code/JSONL boilerplate while letting strictly longer matches win.
+    if (cursor_valid_ && cur > cursor_hist_cur_) {
+        const size_t delta = cur - cursor_hist_cur_;
+        const size_t cand = cursor_end_ + delta;
+        if (cand < cur && delta <= (size_t) kMaxCopyRows + 4) {
+            int len = 0;
+            while (len < max_match_ && len <= (int) cand && hist_[cand - (size_t) len] == hist_[cur - (size_t) len])
+                ++len;
+            if (len >= min_match_) {
+                best_len = len;
+                best_end = cand;
+                from_cursor = true;
+            }
+        }
     }
-    if (best_len < min_match_) return 0;
+
+    const Slot* s = find_slot(key_at(cur), false);
+    if (s != nullptr) {
+        for (int w = 0; w < s->n; ++w) {
+            const size_t p = s->pos[w];
+            if (p >= cur) continue;                         // the current suffix itself
+            int len = 0;
+            while (len < max_match_ && len <= (int) p && hist_[p - (size_t) len] == hist_[cur - (size_t) len]) ++len;
+            if (len > best_len) {
+                best_len = len;
+                best_end = p;
+                from_cursor = false;
+            }   // most recent first, so ties keep the cursor or newer occurrence
+        }
+    }
+    if (best_len < min_match_) {
+        cursor_valid_ = false;
+        return 0;
+    }
     last_match_ = best_len;
+    last_contiguous_ = from_cursor;
+    last_source_pos_ = best_end + 1;
+    cursor_end_ = best_end;
+    cursor_hist_cur_ = cur;
+    cursor_valid_ = true;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
     return k;
 }
 
+SuffixDrafter::CopyProposal SuffixDrafter::propose_copy(int max_k, int32_t* out) {
+    CopyProposal p;
+    if (max_k <= 0 || out == nullptr) return p;
+    p.n = propose(max_k, out);
+    p.match_len = last_match_;
+    p.source_pos = last_source_pos_;
+    p.contiguous = last_contiguous_;
+    return p;
+}
+
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
     if (n_extra <= 0) return propose(max_k, out);
     // the index holds the history's trigrams only: appended without indexing, the extra tokens just form the suffix
     const size_t n0 = hist_.size();
+    const size_t saved_end = cursor_end_;
+    const size_t saved_cur = cursor_hist_cur_;
+    const bool saved_valid = cursor_valid_;
+    cursor_valid_ = false;
     hist_.insert(hist_.end(), extra, extra + n_extra);
     const int k = propose(max_k, out);
     hist_.resize(n0);
+    cursor_end_ = saved_end;
+    cursor_hist_cur_ = saved_cur;
+    cursor_valid_ = saved_valid;
     return k;
 }
 

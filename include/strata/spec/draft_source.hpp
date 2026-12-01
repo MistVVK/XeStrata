@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
-// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/spec/draft_source.hpp - a source of draft tokens beside the MTP layer (--lookup-chain).
 //
 // A source proposes how the context continues; the verify window checks the proposal, so a source can only change
@@ -28,11 +29,16 @@ public:
     virtual void reset() {}
     /// Committed context, in order: the request's prompt, then every token the verify windows accept.
     virtual void append(const int32_t* tokens, size_t n) { (void) tokens; (void) n; }
-    /// Propose up to `max_k` tokens that follow the context. `tail` holds the context's last `n_tail` tokens (at most
-    /// 64); its last `n_pending` are drafts not yet verified (never passed to append()). Writes `out`, returns how
-    /// many (0 = nothing to propose) and sets `*match` to the number of trailing context tokens the proposal is based
-    /// on (its confidence: the engine requires --lookup-chain-min and prefers the longest).
+    /// Propose up to `max_k` tokens (up to 63 for 64-row copy passes) that follow the context. `tail` holds the
+    /// context's last `n_tail` tokens (at most 64); its last `n_pending` are drafts not yet verified (never passed to
+    /// append()). Writes `out`, returns how many (0 = nothing to propose) and sets `*match` to the number of trailing
+    /// context tokens the proposal is based on (its confidence: the engine requires --lookup-chain-min and prefers the
+    /// longest).
     virtual int propose(const int32_t* tail, int n_tail, int n_pending, int max_k, int32_t* out, int* match) = 0;
+    /// Whether the last proposal continued sequentially from the previous accepted copy cursor.
+    virtual bool last_contiguous() const { return false; }
+    /// Notify the source of accepted token count from the last proposal (0 resets copy cursor).
+    virtual void note_accepted(int accepted) { (void) accepted; }
 };
 
 /// The request's own text: the suffix drafter (prompt lookup) behind the DraftSource interface.
@@ -48,6 +54,8 @@ public:
         *match = k > 0 ? d_.last_match() : 0;
         return k;
     }
+    bool last_contiguous() const override { return d_.last_contiguous(); }
+    void note_accepted(int accepted) override { d_.note_accepted(accepted); }
 
 private:
     SuffixDrafter& d_;
