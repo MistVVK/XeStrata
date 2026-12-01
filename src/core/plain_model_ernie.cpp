@@ -771,14 +771,19 @@ PlainModel::ErnieState::~ErnieState() {
     for (int i = 0; i < GRP_STAGE_SLOTS; ++i)
         if (ev_grp_stage[i]) gpu::event_destroy(ev_grp_stage[i]);
     if (ev_la) gpu::event_destroy(ev_la);
+    if (ev_lat_cpu) gpu::event_destroy(ev_lat_cpu);
     if (ev_route) gpu::event_destroy(ev_route);
     if (ev_prefill_evict) gpu::event_destroy(ev_prefill_evict);
     if (ev_decode_miss) gpu::event_destroy(ev_decode_miss);
     if (ev_copyback) gpu::event_destroy(ev_copyback);
     for (int i = 0; i < RING; ++i)
         if (ev_copy[i]) gpu::event_destroy(ev_copy[i]);
-    for (int i = 0; i < D_RING; ++i)
+    for (int i = 0; i < D_RING_MAX; ++i)
         if (ev_comp[i]) gpu::event_destroy(ev_comp[i]);
+    for (int i = 0; i < 2; ++i) {
+        if (ev_miss_copy[i]) gpu::event_destroy(ev_miss_copy[i]);
+        if (ev_miss_comp[i]) gpu::event_destroy(ev_miss_comp[i]);
+    }
     for (void* p : allocs) gpu::free(p);
     if (copyback_s) gpu::stream_destroy(copyback_s);
     if (copy_s) gpu::stream_destroy(copy_s);
@@ -838,7 +843,8 @@ void PlainModel::ErnieState::mv(const ErnieLin& W, const float* X, int64_t ldx, 
     const int64_t K = W.n_in;
     const int64_t N = W.n_out;
     if (W.kind == ErnieLin::Kind::F32) {
-        if (T == 1 && ldx == K && ldy == N) k::f32_gemv_fp32_mmvf(X, W.f32, Y, K, N, cs);
+        if (T == 1 && ldx == K && ldy == N && (K % 16 == 0)) k::ernie5_5_f32_gemv_t1(X, W.f32, Y, N, K, cs);
+        else if (T == 1 && ldx == K && ldy == N) k::f32_gemv_fp32_mmvf(X, W.f32, Y, K, N, cs);
         else if (T <= 8) k::f32_gemv_fp32_mmvf_multi(X, ldx, W.f32, Y, ldy, K, N, static_cast<int>(T), cs);
         else k::f32_gemm_rows(X, ldx, W.f32, Y, ldy, K, N, T, cs);
         return;
@@ -1261,6 +1267,41 @@ void PlainModel::ErnieState::flush_lookahead() {
     lookahead_cv.notify_one();
 }
 
+void PlainModel::ErnieState::refresh_layer_exp_ptrs(int64_t ml) {
+    if (d_exp_ptrs == nullptr || ml < 0 || static_cast<size_t>(ml) >= layer_gpu_readable.size()) return;
+    const int64_t E = d.experts;
+    const bool allow_dram = kernels_read_host && dram_tier.pinned && dram_tier.n_slots >= total_experts;
+    int32_t readable = 0;
+    bool changed = false;
+    const size_t base = static_cast<size_t>(ml * E);
+    for (int64_t e = 0; e < E; ++e) {
+        const uint8_t* p = nullptr;
+        const int32_t vs = vram_tier.lookup(ml, e);
+        if (vs >= 0) {
+            p = vram_tier.ptr(vs);
+        } else if (allow_dram) {
+            p = dram_tier.lookup_ptr(static_cast<int32_t>(ml * E + e));
+        }
+        const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+        if (addr != 0u) ++readable;
+        if (h_exp_ptrs[base + static_cast<size_t>(e)] != addr) {
+            h_exp_ptrs[base + static_cast<size_t>(e)] = addr;
+            changed = true;
+        }
+    }
+    layer_gpu_readable[static_cast<size_t>(ml)] = readable;
+    if (changed) exp_ptr_dirty[static_cast<size_t>(ml)] = 1;
+}
+
+void PlainModel::ErnieState::flush_layer_exp_ptrs(int64_t ml) {
+    if (d_exp_ptrs == nullptr || ml < 0 || static_cast<size_t>(ml) >= exp_ptr_dirty.size()) return;
+    if (!exp_ptr_dirty[static_cast<size_t>(ml)]) return;
+    const int64_t E = d.experts;
+    const size_t base = static_cast<size_t>(ml * E);
+    upload(d_exp_ptrs + base, h_exp_ptrs.data() + base, static_cast<size_t>(E) * sizeof(uint64_t));
+    exp_ptr_dirty[static_cast<size_t>(ml)] = 0;
+}
+
 // ---- Attention + mHC (shared by decode and prefill) ----------------------------------------------------------
 
 void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int64_t win_c_first,
@@ -1270,15 +1311,22 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
     const bool dump = !dump_dir.empty();
     {
         const auto t0 = Clock::now();
-        if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[0], mixes, HC * N, MIX, cs);
-        else if (T <= 8) k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[0], mixes, MIX, HC * N, MIX, T, cs);
-        else k::f32_gemm_rows(hs, HC * N, L.hc_fn[0], mixes, MIX, HC * N, MIX, T, cs);
-        k::glm5_hc_pre(hs, mixes, L.hc_scale[0], L.hc_base[0], eps, eps, 20, y, post, comb, N, T, cs, HC, 1.0f,
-                       k::HcRms::eps_outside_sqrt);
-        rms(y, L.attn_norm, x, N, T);
+        if (T == 1 && (N % 128 == 0) && d_hc_parts != nullptr) {
+            k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[0], L.hc_scale[0], L.hc_base[0], L.attn_norm, eps, eps, 20,
+                                      d_hc_parts, y, x, post, comb, N, cs);
+        } else {
+            if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[0], mixes, HC * N, MIX, cs);
+            else if (T <= 8) k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[0], mixes, MIX, HC * N, MIX, T, cs);
+            else k::f32_gemm_rows(hs, HC * N, L.hc_fn[0], mixes, MIX, HC * N, MIX, T, cs);
+            k::glm5_hc_pre(hs, mixes, L.hc_scale[0], L.hc_base[0], eps, eps, 20, y, post, comb, N, T, cs, HC, 1.0f,
+                           k::HcRms::eps_outside_sqrt);
+            rms(y, L.attn_norm, x, N, T);
+        }
         if (profile) {
             sync_for_prof();
-            sp.dense_ms += ms_since(t0);
+            const double dt = ms_since(t0);
+            sp.dense_ms += dt;
+            sp.dense_hc_ms += dt;
         }
     }
 
@@ -1294,17 +1342,33 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             const auto ta0 = Clock::now();
             const int64_t H = d.heads;
             const int64_t D = d.head_dim;
-            mv(L.q_down, x_sub, N, qr, d.q_lora, Ta);
+            if (Ta == 1 && L.q_down.is_fp8() && L.kv.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+                k::ernie5_5_fp8_pair_gemv_t1(x_sub, L.q_down.fp8, L.q_down.scale, qr, d.q_lora, L.kv.fp8, L.kv.scale,
+                                             chunk_crows, D, N, cs);
+            } else {
+                mv(L.q_down, x_sub, N, qr, d.q_lora, Ta);
+                mv(L.kv, x_sub, N, chunk_crows, D, Ta);
+            }
             rms(qr, L.q_norm, qr, d.q_lora, Ta);
             mv(L.q_up, qr, d.q_lora, q, H * D, Ta);
             k::ernie5_5_rope(q, d_pos_sub, inv_hca, Ta, static_cast<int>(H), static_cast<int>(D), ROT,
                              k::Ernie5_5Rope::gptj_tail, false, ones, eps, cs);
-            mv(L.kv, x_sub, N, chunk_crows, D, Ta);
             rms(chunk_crows, L.kv_norm, chunk_crows, D, Ta);
-            mv(L.c_wkv, x_sub, N, chunk_ckv, D, Ta);
-            mv(L.c_wgate, x_sub, N, chunk_cscore, D, Ta);
+            if (Ta == 1 && L.c_wkv.kind == ErnieLin::Kind::Bf16 && L.c_wgate.kind == ErnieLin::Kind::Bf16 &&
+                (N % 8 == 0)) {
+                k::ernie5_5_bf16_pair_gemv_t1(x_sub, L.c_wkv.bf16, chunk_ckv, D, L.c_wgate.bf16, chunk_cscore, D, N,
+                                              cs);
+            } else {
+                mv(L.c_wkv, x_sub, N, chunk_ckv, D, Ta);
+                mv(L.c_wgate, x_sub, N, chunk_cscore, D, Ta);
+            }
             k::ernie5_5_rope(chunk_crows, d_pos_sub, inv_hca, Ta, 1, static_cast<int>(D), ROT,
                              k::Ernie5_5Rope::gptj_tail, false, nullptr, eps, cs);
+            if (profile) {
+                sync_for_prof();
+                sp.hca_proj_ms += ms_since(ta0);
+            }
+            const auto tc0 = Clock::now();
 
             // Ring compression into L.comp
             const int tail_len = L.tail_len;
@@ -1346,38 +1410,47 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             const bool use_hca_gemm =
                 (Ta >= 16) && (kv_mode != ErnieKvMode::f32) && k::f16_matrix_engines();
             auto run_hca_gemm = [&](const uint16_t* cr16, const uint8_t* cr8) {
-                const int64_t M = static_cast<int64_t>(Ta) * H;
-                const int64_t win_base = std::max<int64_t>(0, p0 + 1 - WINDOW);
-                const int64_t n_win = (p0 + Ta) - win_base;
-                const int64_t n_comp = (p0 + Ta) / RATIO;
-                const int64_t n_total = n_win + n_comp;
-                int64_t b_k = std::min<int64_t>(x_pack_elems / M, w_bf16_elems / (M + 2 * D));
-                b_k = std::max<int64_t>(32, b_k & ~31ll);
-                k::f32_to_f16_bulk(q, x_bf16, M * D, cs);
-                float* m_buf = tr_a;
-                float* l_buf = tr_a + M;
-                for (int64_t j0 = 0; j0 < n_total; j0 += b_k) {
-                    const int64_t nk = std::min<int64_t>(b_k, n_total - j0);
-                    const int64_t pad_nk = (nk + 31) & ~31ll;
-                    uint16_t* k_tile = w_bf16;
-                    uint16_t* v_t_tile = w_bf16 + pad_nk * D;
-                    uint16_t* p_tile = w_bf16 + 2 * pad_nk * D;
-                    if (cr8 != nullptr) {
-                        k::ernie5_5_hca_unpack_kv_tile_fp8(static_cast<const uint8_t*>(L.win_ring), cr8,
-                                                           static_cast<const uint8_t*>(L.comp), p0, win_base, n_win,
-                                                           j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
-                    } else {
-                        k::ernie5_5_hca_unpack_kv_tile_bf16(static_cast<const uint16_t*>(L.win_ring), cr16,
-                                                            static_cast<const uint16_t*>(L.comp), p0, win_base, n_win,
-                                                            j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
+                // Sub-slice Ta into <= 256-token strips so b_k = w_bf16 / (M + 2D) stays ~960 rows (single KV tile
+                // even at 32K context, avoiding multi-tile softmax rescaling) while keeping Ta = 512 for FP8 dequant.
+                const int hca_step = 256;
+                for (int s0 = 0; s0 < Ta; s0 += hca_step) {
+                    const int sb = std::min(hca_step, Ta - s0);
+                    const int64_t p_sub = p0 + s0;
+                    const int64_t M = static_cast<int64_t>(sb) * H;
+                    const int64_t win_base = std::max<int64_t>(0, p_sub + 1 - WINDOW);
+                    const int64_t n_win = (p_sub + sb) - win_base;
+                    const int64_t n_comp = (p_sub + sb) / RATIO;
+                    const int64_t n_total = n_win + n_comp;
+                    int64_t b_k = std::min<int64_t>(x_pack_elems / M, w_bf16_elems / (M + 2 * D));
+                    b_k = std::max<int64_t>(32, b_k & ~31ll);
+                    const float* q_sub = q + static_cast<int64_t>(s0) * H * D;
+                    float* o_sub = o + static_cast<int64_t>(s0) * H * D;
+                    k::f32_to_f16_bulk(q_sub, x_bf16, M * D, cs);
+                    float* m_buf = tr_a;
+                    float* l_buf = tr_a + M;
+                    for (int64_t j0 = 0; j0 < n_total; j0 += b_k) {
+                        const int64_t nk = std::min<int64_t>(b_k, n_total - j0);
+                        const int64_t pad_nk = (nk + 31) & ~31ll;
+                        uint16_t* k_tile = w_bf16;
+                        uint16_t* v_t_tile = w_bf16 + pad_nk * D;
+                        uint16_t* p_tile = w_bf16 + 2 * pad_nk * D;
+                        if (cr8 != nullptr) {
+                            k::ernie5_5_hca_unpack_kv_tile_fp8(static_cast<const uint8_t*>(L.win_ring), cr8,
+                                                               static_cast<const uint8_t*>(L.comp), p0, win_base, n_win,
+                                                               j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
+                        } else {
+                            k::ernie5_5_hca_unpack_kv_tile_bf16(static_cast<const uint16_t*>(L.win_ring), cr16,
+                                                                static_cast<const uint16_t*>(L.comp), p0, win_base,
+                                                                n_win, j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
+                        }
+                        gemm.f16(x_bf16, k_tile, x_pack, M, pad_nk, D, pad_nk);
+                        k::ernie5_5_hca_tile_softmax(x_pack, L.sink, p_sub, win_base, n_win, j0, nk, pad_nk,
+                                                     static_cast<int>(H), WINDOW, RATIO, sc, sb, j0 == 0, m_buf, l_buf,
+                                                     o_sub, p_tile, cs);
+                        gemm.f16(p_tile, v_t_tile, o_sub, M, D, pad_nk, D, /*half_sums=*/false, j0 > 0);
                     }
-                    gemm.f16(x_bf16, k_tile, x_pack, M, pad_nk, D, pad_nk);
-                    k::ernie5_5_hca_tile_softmax(x_pack, L.sink, p0, win_base, n_win, j0, nk, pad_nk,
-                                                 static_cast<int>(H), WINDOW, RATIO, sc, Ta, j0 == 0, m_buf, l_buf, o,
-                                                 p_tile, cs);
-                    gemm.f16(p_tile, v_t_tile, o, M, D, pad_nk, D, /*half_sums=*/false, j0 > 0);
+                    k::ernie5_5_hca_inv_scale_rows(o_sub, l_buf, M, D, cs);
                 }
-                k::ernie5_5_hca_inv_scale_rows(o, l_buf, M, D, cs);
             };
             if (kv_mode == ErnieKvMode::f32) {
                 k::ernie5_5_hca_attn_ring_f32(q, static_cast<const float*>(L.win_ring), chunk_crows,
@@ -1411,6 +1484,11 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             k::ernie5_5_vha(L.vha, o, o2, Ta, static_cast<int>(H), D, cs);
             k::ernie5_5_rope(o2, d_pos_sub, inv_hca, Ta, static_cast<int>(H), static_cast<int>(D), ROT,
                              k::Ernie5_5Rope::gptj_tail, true, nullptr, eps, cs);
+            if (profile) {
+                sync_for_prof();
+                sp.hca_core_ms += ms_since(tc0);
+            }
+            const auto tp2 = Clock::now();
             const int64_t G = d.o_groups;
             const int64_t OL = d.o_lora;
             const int64_t GW = H / G * D;
@@ -1420,11 +1498,16 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                 for (int64_t g = 0; g < G; ++g)
                     mv(L.wo_a.rows(g * OL, OL), o2 + g * GW, H * D, z + g * OL, G * OL, Ta);
             }
-            mv(L.gate, qr, d.q_lora, gt, G * OL, Ta);
-            k::ernie5_5_sigmoid_mul(z, gt, static_cast<int64_t>(Ta) * G * OL, cs);
+            if (Ta == 1 && L.gate.is_fp8() && !act_fp8 && (d.q_lora % 16 == 0)) {
+                k::ernie5_5_fp8_gemv_sigmoid_mul(qr, L.gate.fp8, L.gate.scale, z, G * OL, d.q_lora, cs);
+            } else {
+                mv(L.gate, qr, d.q_lora, gt, G * OL, Ta);
+                k::ernie5_5_sigmoid_mul(z, gt, static_cast<int64_t>(Ta) * G * OL, cs);
+            }
             mv(L.wo_b, z, G * OL, f_sub, N, Ta);
             if (profile) {
                 sync_for_prof();
+                sp.hca_proj_ms += ms_since(tp2);
                 sp.attn_ms += ms_since(ta0);
             }
         } else {
@@ -1438,23 +1521,36 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             const int64_t IH = d.idx_heads;
             const int64_t ID = d.idx_dim;
 
-            mv(L.q_a, x_sub, N, qr, d.mla_q_lora, Ta);
-            rms(qr, L.q_a_norm, qr, d.mla_q_lora, Ta);
-            mv(L.kv_a, x_sub, N, kvl, LR + R, Ta);
-            gpu::copy2d_async(dsa_lat, static_cast<size_t>(LR) * 4, kvl, static_cast<size_t>(LR + R) * 4,
-                              static_cast<size_t>(LR) * 4, static_cast<size_t>(Ta), cs);
-            gpu::copy2d_async(dsa_pe, static_cast<size_t>(R) * 4, kvl + LR, static_cast<size_t>(LR + R) * 4,
-                              static_cast<size_t>(R) * 4, static_cast<size_t>(Ta), cs);
-            rms(dsa_lat, L.kv_a_norm, dsa_lat, LR, Ta);
-            k::ernie5_5_rope(dsa_pe, d_pos_sub, inv_dsa, Ta, 1, static_cast<int>(R), static_cast<int>(R),
+            if (Ta == 1 && L.q_a.is_fp8() && L.kv_a.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+                k::ernie5_5_fp8_pair_gemv_t1(x_sub, L.q_a.fp8, L.q_a.scale, qr, d.mla_q_lora, L.kv_a.fp8, L.kv_a.scale,
+                                             kvl, LR + R, N, cs);
+                rms(qr, L.q_a_norm, qr, d.mla_q_lora, Ta);
+            } else {
+                mv(L.q_a, x_sub, N, qr, d.mla_q_lora, Ta);
+                rms(qr, L.q_a_norm, qr, d.mla_q_lora, Ta);
+                mv(L.kv_a, x_sub, N, kvl, LR + R, Ta);
+            }
+            float* dsa_lat_p = dsa_lat;
+            float* dsa_pe_p = dsa_pe;
+            if (Ta == 1) {
+                dsa_lat_p = kvl;
+                dsa_pe_p = kvl + LR;
+            } else {
+                gpu::copy2d_async(dsa_lat, static_cast<size_t>(LR) * 4, kvl, static_cast<size_t>(LR + R) * 4,
+                                  static_cast<size_t>(LR) * 4, static_cast<size_t>(Ta), cs);
+                gpu::copy2d_async(dsa_pe, static_cast<size_t>(R) * 4, kvl + LR, static_cast<size_t>(LR + R) * 4,
+                                  static_cast<size_t>(R) * 4, static_cast<size_t>(Ta), cs);
+            }
+            rms(dsa_lat_p, L.kv_a_norm, dsa_lat_p, LR, Ta);
+            k::ernie5_5_rope(dsa_pe_p, d_pos_sub, inv_dsa, Ta, 1, static_cast<int>(R), static_cast<int>(R),
                              k::Ernie5_5Rope::gptj_tail, false, nullptr, eps, cs);
             if (kv_mode == ErnieKvMode::f32) {
-                gpu::copy_async(L.latent_f32 + p0 * LR, dsa_lat, static_cast<size_t>(Ta * LR) * 4, cs);
-                gpu::copy_async(L.k_pe_f32 + p0 * R, dsa_pe, static_cast<size_t>(Ta * R) * 4, cs);
+                gpu::copy_async(L.latent_f32 + p0 * LR, dsa_lat_p, static_cast<size_t>(Ta * LR) * 4, cs);
+                gpu::copy_async(L.k_pe_f32 + p0 * R, dsa_pe_p, static_cast<size_t>(Ta * R) * 4, cs);
             } else if (kv_mode == ErnieKvMode::bf16) {
-                k::ernie5_5_dsa_kv_store_bf16(dsa_lat, dsa_pe, L.latent_bf16, L.k_pe_bf16, p0, Ta, cs);
+                k::ernie5_5_dsa_kv_store_bf16(dsa_lat_p, dsa_pe_p, L.latent_bf16, L.k_pe_bf16, p0, Ta, cs);
             } else {
-                k::ernie5_5_dsa_kv_store_fp8(dsa_lat, dsa_pe, L.kv_fp8, p0, Ta, cs);
+                k::ernie5_5_dsa_kv_store_fp8(dsa_lat_p, dsa_pe_p, L.kv_fp8, p0, Ta, cs);
             }
 
             mv(L.q_b, qr, d.mla_q_lora, q, H * QK, Ta);
@@ -1476,7 +1572,9 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             }
             if (profile) {
                 sync_for_prof();
-                sp.attn_ms += ms_since(ta0);
+                const double dt = ms_since(ta0);
+                sp.dsa_proj_ms += dt;
+                sp.attn_ms += dt;
             }
 
             // DSA exact indexer (XMX-accelerated via shared prefill::Gemm::bf16)
@@ -1591,6 +1689,11 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                 k::ernie5_5_mla_attn_fp8(qlat, qpe, L.kv_fp8, d_ids, TOPK + WINDOW, L.sink, static_cast<int>(H), mla_sc,
                                          Ta, o, cs);
             }
+            if (profile) {
+                sync_for_prof();
+                sp.dsa_core_ms += ms_since(ta1);
+            }
+            const auto ta2 = Clock::now();
             if (Ta <= 8) {
                 k::ernie5_5_bf16_batched_gemv(o, H * LR, LR, L.uv.bf16, o2, H * VD, VD, H, VD, LR, Ta, cs);
             } else {
@@ -1601,21 +1704,29 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                 k::ernie5_5_transpose_01(tr_b, o2, H, Ta, VD, cs);
             }
             k::ernie5_5_vha(L.vha, o2, o, Ta, static_cast<int>(H), VD, cs);
-            mv(L.gate, qr, d.mla_q_lora, gt, H * VD, Ta);
-            k::ernie5_5_sigmoid_mul(o, gt, static_cast<int64_t>(Ta) * H * VD, cs);
+            if (Ta == 1 && L.gate.is_fp8() && !act_fp8 && (d.mla_q_lora % 16 == 0)) {
+                k::ernie5_5_fp8_gemv_sigmoid_mul(qr, L.gate.fp8, L.gate.scale, o, H * VD, d.mla_q_lora, cs);
+            } else {
+                mv(L.gate, qr, d.mla_q_lora, gt, H * VD, Ta);
+                k::ernie5_5_sigmoid_mul(o, gt, static_cast<int64_t>(Ta) * H * VD, cs);
+            }
             mv(L.wo_b, o, H * VD, f_sub, N, Ta);
             if (profile) {
                 sync_for_prof();
+                sp.dsa_proj_ms += ms_since(ta2);
                 sp.attn_ms += ms_since(ta1);
             }
         }
     }
     {
         const auto th0 = Clock::now();
-        k::glm5_hc_post(f, hs, post, comb, hs, N, T, cs);
+        if (T == 1 && (N % 4 == 0)) k::ernie5_5_hc_post_t1(f, hs, post, comb, hs, N, cs);
+        else k::glm5_hc_post(f, hs, post, comb, hs, N, T, cs);
         if (profile) {
             sync_for_prof();
-            sp.dense_ms += ms_since(th0);
+            const double dt = ms_since(th0);
+            sp.dense_ms += dt;
+            sp.dense_hc_ms += dt;
         }
     }
 }
@@ -1633,27 +1744,90 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
     const uint64_t gen = decode_gen.load(std::memory_order_relaxed);
     const auto tm0 = Clock::now();
 
-    // Launch router FIRST so host route copy overlaps shared expert + fc1 on GPU!
+    const bool can_zero_copy_dram =
+        !L.experts_mxfp4 && kernels_read_host && dram_tier.pinned && dram_tier.n_slots >= total_experts &&
+        helpers.empty() && pcie_frac < 0.0 && vram_tier.free_in_layer(ml) == 0;
+    const bool can_cpu_overlap =
+        !L.experts_mxfp4 && use_cpu_pool && cpu_pool && dram_tier.n_slots > 0 && pcie_frac < 0.0 &&
+        ev_lat_cpu != nullptr && h_cpu_accum_pin != nullptr && vram_tier.free_in_layer(ml) == 0;
+    const bool zero_sync = can_zero_copy_dram && d_exp_ptrs != nullptr && dump_dir.empty() &&
+                           static_cast<size_t>(ml) < layer_gpu_readable.size() &&
+                           layer_gpu_readable[static_cast<size_t>(ml)] == E;
+
+    // Launch router FIRST so host route copy (when needed) overlaps fc1 + shared expert on GPU!
     mv(L.router, x, N, rlog, 2 * E, 1);
     k::ernie5_5_router(rlog, L.r_bias, L.r_scale, 1, static_cast<int>(E), static_cast<int>(K), d_rid, rw, cs);
-    if (!gpu::copy_async(h_route_id, d_rid, static_cast<size_t>(K) * 4, cs, "ernie5_5 rid") ||
-        !gpu::copy_async(h_route_w, rw, static_cast<size_t>(K) * 4, cs, "ernie5_5 rw") ||
-        !gpu::event_record(ev_route, cs))
-        throw std::runtime_error(std::string("ernie5_5 route copy: ") + gpu::last_error());
+    if (!zero_sync) {
+        if (!gpu::copy_async(h_route_id, d_rid, static_cast<size_t>(K) * 4, cs, "ernie5_5 rid") ||
+            !gpu::copy_async(h_route_w, rw, static_cast<size_t>(K) * 4, cs, "ernie5_5 rw") ||
+            !gpu::event_record(ev_route, cs))
+            throw std::runtime_error(std::string("ernie5_5 route copy: ") + gpu::last_error());
+    } else if (profile) {
+        sync_for_prof();
+        sp.moe_router_ms += ms_since(tm0);
+    }
 
-    // Shared expert + fc1 latent projection while router event finishes
-    mv(L.f_gate, x, N, gu, 2 * L.f_gate.n_out, 1);
-    mv(L.f_up, x, N, gu + L.f_gate.n_out, 2 * L.f_gate.n_out, 1);
-    k::ernie5_5_situ_glu(gu, act, L.f_gate.n_out, 1, situ_beta, situ_linear_beta, cs);
-    mv(L.f_down, act, L.f_gate.n_out, shared, N, 1);
+    // Run fc1 + Q8_1 (and async lat D2H for CPU ExpertPool overlap) BEFORE shared expert so h_lat_cpu lands in host
+    // RAM while the GPU executes shared expert + VRAM hits in parallel!
+    const auto tsh0 = Clock::now();
     mv(L.fc1, x, N, lat, LT, 1);
-
     const float* x_lat_in = lat;
+    bool lat_cpu_queued = false;
     if (L.experts_mxfp4 && act_fp8) {
         k::ernie5_5_fp8_act_quant_f32(lat, x_pack, 1, LT, cs);
         x_lat_in = x_pack;
     } else if (!L.experts_mxfp4) {
         k::quantize_q8_1(lat, d_q8_1, LT, 1, k::Q81Rule::Decode, cs);
+        if (!zero_sync && can_cpu_overlap) {
+            if (gpu::copy_async(h_lat_cpu, lat, static_cast<size_t>(LT) * 4, cs, "ernie5_5 lat cpu") &&
+                gpu::event_record(ev_lat_cpu, cs)) {
+                lat_cpu_queued = true;
+            }
+        }
+    }
+
+    if (L.f_gate.is_fp8() && L.f_up.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+        k::ernie5_5_fp8_situ_gemv(x, L.f_gate.fp8, L.f_gate.scale, L.f_up.fp8, L.f_up.scale, act, L.f_gate.n_out, N,
+                                  situ_beta, situ_linear_beta, cs);
+    } else {
+        mv(L.f_gate, x, N, gu, 2 * L.f_gate.n_out, 1);
+        mv(L.f_up, x, N, gu + L.f_gate.n_out, 2 * L.f_gate.n_out, 1);
+        k::ernie5_5_situ_glu(gu, act, L.f_gate.n_out, 1, situ_beta, situ_linear_beta, cs);
+    }
+    mv(L.f_down, act, L.f_gate.n_out, shared, N, 1);
+
+    if (zero_sync) {
+        if (profile) {
+            sync_for_prof();
+            sp.moe_shared_ms += ms_since(tsh0);
+        }
+        flush_layer_exp_ptrs(ml);
+        const auto thits0 = Clock::now();
+        k::ernie5_5_gather_exp_ptrs(d_rid, d_exp_ptrs + ml * E, d_grp_ptr, static_cast<int>(K), cs);
+        k::native_expert_grouped(L.dev_fmt, d_grp_ptr, d_grp_start_t1, d_grp_cnt_k, d_grp_dst_t1, d_grp_tok_t1,
+                                 static_cast<int>(K), static_cast<int>(K), d_q8_1, d_exp_scratch, d_grp_out, cs);
+        k::native_moe_combine(d_grp_out, rw, nullptr, r, LT, static_cast<int>(K), cs);
+        sp.zero_sync_experts += K;
+        sp.vram_hits += K;
+        stat_hits += K;
+        if (profile) {
+            sync_for_prof();
+            sp.moe_hits_ms += ms_since(thits0);
+        }
+        const auto ttail0 = Clock::now();
+        rms(r, L.latent_norm, r, LT, 1);
+        if (L.fc2.is_fp8() && !act_fp8 && (LT % 16 == 0)) {
+            k::ernie5_5_fp8_gemv(r, LT, L.fc2.fp8, L.fc2.scale, f, N, N, LT, 1, cs, false, shared);
+        } else {
+            mv(L.fc2, r, LT, f, N, 1);
+            k::add_inplace(f, shared, N, cs);
+        }
+        if (profile) {
+            sync_for_prof();
+            sp.moe_tail_ms += ms_since(ttail0);
+            sp.moe_ms += ms_since(tm0);
+        }
+        return;
     }
 
     // Queue async lookahead D2H right after shared expert on cs (no host sync here so router wait & VRAM hits start
@@ -1664,6 +1838,12 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
 
     if (!gpu::event_sync(ev_route))
         throw std::runtime_error(std::string("ernie5_5 route sync: ") + gpu::last_error());
+    if (profile) {
+        sp.moe_router_ms += ms_since(tm0);
+        const auto ts0 = Clock::now();
+        sync_for_prof();
+        sp.moe_shared_ms += ms_since(ts0);
+    }
 
     h_rid.resize(static_cast<size_t>(K));
     h_rw.resize(static_cast<size_t>(K));
@@ -1678,11 +1858,12 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         if (fidx < expert_freq.size()) expert_freq[fidx].fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Partition routed experts into: Tier-1 VRAM hits, Multi-GPU Helper hits, and Misses.
+    // Partition routed experts into: Tier-1 VRAM hits, Multi-GPU Helper hits, DRAM hits (CPU ExpertPool / zero-copy),
+    // and cold misses.
     uint64_t hit_ptrs[16] = {};
     float hit_w[16] = {};
     int32_t pinned_exps[16] = {};
-    int n_hits = 0, n_misses = 0;
+    int n_hits = 0, n_vram_hits = 0, n_misses = 0;
     int32_t miss_e[16] = {};
     float miss_w[16] = {};
     struct HelperPick {
@@ -1690,7 +1871,14 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         int32_t e = -1;
         float w = 0.0f;
     };
+    struct DramPick {
+        int32_t e = -1;
+        const uint8_t* ptr = nullptr;
+        float w = 0.0f;
+    };
     std::vector<HelperPick> helper_picks;
+    DramPick dram_picks[16] = {};
+    int n_dram_picks = 0;
 
     for (int j = 0; j < K; ++j) {
         const int32_t e = h_rid[static_cast<size_t>(j)];
@@ -1700,6 +1888,7 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
             hit_ptrs[n_hits] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vram_tier.ptr(vs)));
             hit_w[n_hits] = h_rw[static_cast<size_t>(j)];
             ++n_hits;
+            ++n_vram_hits;
             ++sp.vram_hits;
             ++stat_hits;
         } else {
@@ -1716,11 +1905,46 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
                 }
             }
             if (!on_helper) {
-                miss_e[n_misses] = e;
-                miss_w[n_misses] = h_rw[static_cast<size_t>(j)];
-                ++n_misses;
-                ++stat_misses;
+                uint8_t* dp = (can_zero_copy_dram || can_cpu_overlap)
+                                  ? dram_tier.lookup_ptr(static_cast<int32_t>(ml * E + e))
+                                  : nullptr;
+                if (dp != nullptr) {
+                    dram_picks[n_dram_picks++] = {e, dp, h_rw[static_cast<size_t>(j)]};
+                } else {
+                    miss_e[n_misses] = e;
+                    miss_w[n_misses] = h_rw[static_cast<size_t>(j)];
+                    ++n_misses;
+                    ++stat_misses;
+                }
             }
+        }
+    }
+
+    // Split DRAM hits between CPU ExpertPool (overlapped behind GPU shared + VRAM hits) and GPU zero-copy host USM.
+    // Only dispatch to CPU when DRAM won't evict (dram_tier.n_slots >= total_experts) or there are no SSD misses in
+    // this layer that could reserve/evict a DRAM slot concurrently.
+    const bool dram_ptr_safe = (dram_tier.n_slots >= total_experts) || (n_misses == 0);
+    const int cpu_cap = (can_cpu_overlap && lat_cpu_queued && dram_ptr_safe) ? (n_vram_hits > 0 ? 3 : 6) : 0;
+    DramPick cpu_dram[16] = {};
+    int n_cpu_dram = 0;
+    for (int di = 0; di < n_dram_picks; ++di) {
+        if (n_cpu_dram < cpu_cap) {
+            cpu_dram[n_cpu_dram++] = dram_picks[di];
+            ++sp.dram_hits;
+            ++stat_ram_reads;
+            ++stat_misses;
+        } else if (can_zero_copy_dram && dram_ptr_safe) {
+            hit_ptrs[n_hits] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dram_picks[di].ptr));
+            hit_w[n_hits] = dram_picks[di].w;
+            ++n_hits;
+            ++sp.dram_hits;
+            ++stat_ram_reads;
+            ++stat_misses;
+        } else {
+            miss_e[n_misses] = dram_picks[di].e;
+            miss_w[n_misses] = dram_picks[di].w;
+            ++n_misses;
+            ++stat_misses;
         }
     }
 
@@ -1730,23 +1954,16 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         GrpStageSlot& st = acquire_grp_stage(stage_slot);
         for (int i = 0; i < cnt; ++i) {
             st.ptrs[i] = static_cast<unsigned long long>(ptrs[i]);
-            st.starts[i] = i;
-            st.dsts[i] = i;
-            st.toks[i] = 0;
             st.ws[i] = ws[i];
         }
-        st.starts[cnt] = cnt;
         st.cnt = cnt;
         if (!gpu::copy_async(d_grp_ptr, st.ptrs, static_cast<size_t>(cnt) * sizeof(unsigned long long), cs) ||
-            !gpu::copy_async(d_grp_start, st.starts, static_cast<size_t>(cnt + 1) * sizeof(int32_t), cs) ||
-            !gpu::copy_async(d_grp_dst, st.dsts, static_cast<size_t>(cnt) * sizeof(int32_t), cs) ||
-            !gpu::copy_async(d_grp_tok, st.toks, static_cast<size_t>(cnt) * sizeof(int32_t), cs) ||
             !gpu::copy_async(d_grp_cnt, &st.cnt, sizeof(int32_t), cs) ||
             !gpu::copy_async(d_tok_w, st.ws, static_cast<size_t>(cnt) * sizeof(float), cs))
             throw std::runtime_error(std::string("ernie5_5 decode grp copy: ") + gpu::last_error());
         release_grp_stage(stage_slot);
-        k::native_expert_grouped(L.dev_fmt, d_grp_ptr, d_grp_start, d_grp_cnt, d_grp_dst, d_grp_tok, cnt, cnt, d_q8_1,
-                                 d_exp_scratch, d_grp_out, cs);
+        k::native_expert_grouped(L.dev_fmt, d_grp_ptr, d_grp_start_t1, d_grp_cnt, d_grp_dst_t1, d_grp_tok_t1, cnt, cnt,
+                                 d_q8_1, d_exp_scratch, d_grp_out, cs);
         if (!accum_r) {
             k::native_moe_combine(d_grp_out, d_tok_w, nullptr, r, LT, cnt, cs);
         } else {
@@ -1755,8 +1972,9 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         }
     };
 
-    // 1) Launch Tier-1 VRAM hits immediately on `cs`!
+    // 1) Launch Tier-1 VRAM hits (+ overflow zero-copy DRAM hits) immediately on `cs`!
     bool r_has_data = false;
+    const auto thits0 = Clock::now();
     if (n_hits > 0) {
         if (L.experts_mxfp4) {
             k::ernie5_5_mxfp4_moe_decode(x_lat_in, hit_ptrs, hit_w, n_hits, IF, LT, mx_cb, mx_sb, situ_beta,
@@ -1765,6 +1983,43 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
             run_gguf_gpu_batch(hit_ptrs, hit_w, n_hits, false);
         }
         r_has_data = true;
+    }
+
+    // 1b) Execute CPU-overlapped DRAM hits in parallel while the GPU runs shared expert + VRAM hits!
+    if (n_cpu_dram > 0) {
+        if (!gpu::event_sync(ev_lat_cpu))
+            throw std::runtime_error(std::string("ernie5_5 lat cpu sync: ") + gpu::last_error());
+        k::cpu::NativeAct nact{};
+        k::cpu::native_quant_act(L.cpu_fmt, h_lat_cpu, nact.bytes);
+        k::cpu::ExpertJobMulti jobs[16]{};
+        for (int ci = 0; ci < n_cpu_dram; ++ci) {
+            jobs[ci].blob = cpu_dram[ci].ptr;
+            jobs[ci].nt = 1;
+            jobs[ci].nact[0] = nact.bytes;
+            jobs[ci].out[0] = h_cpu_out + static_cast<size_t>(ci) * static_cast<size_t>(LT);
+        }
+        cpu_pool->run_split_multi_native(L.cpu_fmt, jobs, n_cpu_dram);
+        sp.cpu_experts += n_cpu_dram;
+        stat_offloaded += n_cpu_dram;
+        std::memset(h_cpu_accum_pin, 0, static_cast<size_t>(LT) * sizeof(float));
+        for (int ci = 0; ci < n_cpu_dram; ++ci) {
+            const float w = cpu_dram[ci].w;
+            const float* row = h_cpu_out + static_cast<size_t>(ci) * static_cast<size_t>(LT);
+            for (int64_t d_i = 0; d_i < LT; ++d_i) h_cpu_accum_pin[d_i] += w * row[d_i];
+        }
+        if (!r_has_data) {
+            if (!gpu::copy_async(r, h_cpu_accum_pin, static_cast<size_t>(LT) * 4, cs, "ernie5_5 cpu dram r"))
+                throw std::runtime_error(std::string("ernie5_5 cpu dram copy: ") + gpu::last_error());
+            r_has_data = true;
+        } else {
+            if (!gpu::copy_async(ys, h_cpu_accum_pin, static_cast<size_t>(LT) * 4, cs, "ernie5_5 cpu dram ys"))
+                throw std::runtime_error(std::string("ernie5_5 cpu dram copy: ") + gpu::last_error());
+            k::add_inplace(r, ys, LT, cs);
+        }
+    }
+    if (profile && (n_hits > 0 || n_cpu_dram > 0)) {
+        sync_for_prof();
+        sp.moe_hits_ms += ms_since(thits0);
     }
 
     // 2) Dispatch Multi-GPU helper experts (if any) on helper GPU streams while misses stage!
@@ -1980,6 +2235,7 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
                         sp.moe_io_ms += ms_since(tio0);
                         copy_synced = true;
                     }
+                    const auto tmc0 = Clock::now();
                     if (L.experts_mxfp4) {
                         k::ernie5_5_mxfp4_moe_decode(x_lat_in, b_ptrs, b_w, bn, IF, LT, mx_cb, mx_sb, situ_beta,
                                                      situ_linear_beta, h_moe_dec, r, r_has_data, cs, act_fp8);
@@ -1987,6 +2243,10 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
                         run_gguf_gpu_batch(b_ptrs, b_w, bn, r_has_data);
                     }
                     r_has_data = true;
+                    if (profile) {
+                        sync_for_prof();
+                        sp.moe_miss_comp_ms += ms_since(tmc0);
+                    }
                     if (temp_used > 0) {
                         if (!gpu::stream_sync(cs)) throw std::runtime_error("ernie5_5 ring sync");
                         copy_synced = true;
@@ -2028,15 +2288,23 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
 
     if (!r_has_data) gpu::memset_async(r, 0, static_cast<size_t>(LT) * 4, cs);
 
+    if (n_misses > 0) refresh_layer_exp_ptrs(ml);
+
     // Step 2: drop stale prefetches for layers <= ml on this decode generation, and flush queued lookahead for ml+1/2.
     ssd_sched.drop_stale(ml + 1, gen);
     if (la_pending) flush_lookahead();
 
+    const auto ttail0 = Clock::now();
     rms(r, L.latent_norm, r, LT, 1);
-    mv(L.fc2, r, LT, f, N, 1);
-    k::add_inplace(f, shared, N, cs);
+    if (L.fc2.is_fp8() && !act_fp8 && (LT % 16 == 0)) {
+        k::ernie5_5_fp8_gemv(r, LT, L.fc2.fp8, L.fc2.scale, f, N, N, LT, 1, cs, false, shared);
+    } else {
+        mv(L.fc2, r, LT, f, N, 1);
+        k::add_inplace(f, shared, N, cs);
+    }
     if (profile) {
         sync_for_prof();
+        sp.moe_tail_ms += ms_since(ttail0);
         sp.moe_ms += ms_since(tm0);
     }
 }
@@ -2078,6 +2346,82 @@ void PlainModel::ErnieState::restore_hca_rollback(int64_t pos) {
         }
     }
     cur_pos = pos;
+}
+
+void PlainModel::ErnieState::save_hca_rollback_fast(int64_t pos0, int T) {
+    // Fast GPU-side HCA ring backup for speculative verification (T <= 16): copies only the T ring rows that
+    // forward_window will overwrite (~9 KB/layer on GPU vs 31.7 MB host D2H).  Falls back to full rollback only
+    // on the ~1/8 windows where tail_len + T crosses the RATIO (128) compression boundary.
+    hca_rb_pos0 = pos0;
+    hca_rb_T = T;
+    hca_rb_crossed_ratio = false;
+    const size_t nl = layers.size();
+    hca_rb_tail_len.resize(nl, 0);
+    int n_hca = 0;
+    for (size_t l = 0; l < nl; ++l) {
+        if (layers[l].dsa) continue;
+        hca_rb_tail_len[l] = layers[l].tail_len;
+        if (layers[l].tail_len + T >= RATIO) hca_rb_crossed_ratio = true;
+        ++n_hca;
+    }
+    if (hca_rb_crossed_ratio || T > 16) {
+        save_hca_rollback();
+        return;
+    }
+    const size_t rb = hca_row_bytes();
+    if (T > hca_rb_cap && n_hca > 0) {
+        hca_rb_cap = std::max(T, 16);
+        d_hca_rb_ring = static_cast<uint8_t*>(
+            dev_bytes(static_cast<size_t>(n_hca) * static_cast<size_t>(hca_rb_cap) * rb, &scratch_bytes));
+    }
+    int hi = 0;
+    for (size_t l = 0; l < nl; ++l) {
+        const ErnieLayer& L = layers[l];
+        if (L.dsa) continue;
+        uint8_t* dst_base = d_hca_rb_ring + static_cast<size_t>(hi) * static_cast<size_t>(hca_rb_cap) * rb;
+        const uint8_t* ring = static_cast<const uint8_t*>(L.win_ring);
+        const int64_t r0 = pos0 % WINDOW;
+        const int64_t first_n = std::min<int64_t>(T, WINDOW - r0);
+        gpu::copy_async(dst_base, ring + static_cast<size_t>(r0) * rb, static_cast<size_t>(first_n) * rb, cs);
+        if (first_n < T) {
+            gpu::copy_async(dst_base + static_cast<size_t>(first_n) * rb, ring,
+                            static_cast<size_t>(T - first_n) * rb, cs);
+        }
+        ++hi;
+    }
+}
+
+bool PlainModel::ErnieState::restore_hca_rollback_fast(int64_t pos0, int T, int accepted) {
+    if (hca_rb_crossed_ratio || T > 16) {
+        restore_hca_rollback(pos0);
+        return false;   // caller must replay accepted + 1 tokens
+    }
+    // Positions [pos0, pos0 + accepted] already wrote exact KV/tail rows in win_ring and tail_kv/tail_score.
+    // Restore only the rejected suffix [pos0 + accepted + 1, pos0 + T) on GPU and rewind tail_len!
+    const int keep = accepted + 1;
+    const int rej = T - keep;
+    const size_t rb = hca_row_bytes();
+    int hi = 0;
+    for (size_t l = 0; l < layers.size(); ++l) {
+        ErnieLayer& L = layers[l];
+        if (L.dsa) continue;
+        if (rej > 0) {
+            const uint8_t* src_base =
+                d_hca_rb_ring + (static_cast<size_t>(hi) * static_cast<size_t>(hca_rb_cap) + static_cast<size_t>(keep)) * rb;
+            uint8_t* ring = static_cast<uint8_t*>(L.win_ring);
+            const int64_t r0 = (pos0 + keep) % WINDOW;
+            const int64_t first_n = std::min<int64_t>(rej, WINDOW - r0);
+            gpu::copy_async(ring + static_cast<size_t>(r0) * rb, src_base, static_cast<size_t>(first_n) * rb, cs);
+            if (first_n < rej) {
+                gpu::copy_async(ring, src_base + static_cast<size_t>(first_n) * rb,
+                                static_cast<size_t>(rej - first_n) * rb, cs);
+            }
+        }
+        L.tail_len = hca_rb_tail_len[l] + keep;
+        ++hi;
+    }
+    cur_pos = pos0 + keep;
+    return true;   // exact KV state restored in place, zero replay needed
 }
 
 bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_t pos, bool want_all_logits,
@@ -2133,31 +2477,46 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
             // FFN mHC read
             {
                 const auto t0 = Clock::now();
-                if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[1], mixes, HC * N, MIX, cs);
-                else if (T <= 8) k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
-                else k::f32_gemm_rows(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
-                k::glm5_hc_pre(hs, mixes, L.hc_scale[1], L.hc_base[1], eps, eps, 20, y, post, comb, N, T, cs, HC, 1.0f,
-                               k::HcRms::eps_outside_sqrt);
-                rms(y, L.ffn_norm, x, N, T);
+                if (T == 1 && (N % 128 == 0) && d_hc_parts != nullptr) {
+                    k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[1], L.hc_scale[1], L.hc_base[1], L.ffn_norm, eps, eps, 20,
+                                              d_hc_parts, y, x, post, comb, N, cs);
+                } else {
+                    if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[1], mixes, HC * N, MIX, cs);
+                    else if (T <= 8) k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
+                    else k::f32_gemm_rows(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
+                    k::glm5_hc_pre(hs, mixes, L.hc_scale[1], L.hc_base[1], eps, eps, 20, y, post, comb, N, T, cs, HC,
+                                   1.0f, k::HcRms::eps_outside_sqrt);
+                    rms(y, L.ffn_norm, x, N, T);
+                }
                 if (profile) {
                     sync_for_prof();
-                    sp.dense_ms += ms_since(t0);
+                    const double dt = ms_since(t0);
+                    sp.dense_ms += dt;
+                    sp.dense_hc_ms += dt;
                 }
             }
 
             if (l == 0) {
                 const auto td0 = Clock::now();
                 const int64_t W = L.f_gate.n_out;
-                for (int64_t t0 = 0; t0 < T; t0 += GLU_MICRO) {
-                    const int64_t nt = std::min<int64_t>(GLU_MICRO, T - t0);
-                    mv(L.f_gate, x + t0 * N, N, gu, 2 * W, nt);
-                    mv(L.f_up, x + t0 * N, N, gu + W, 2 * W, nt);
-                    k::ernie5_5_situ_glu(gu, act, W, nt, situ_beta, situ_linear_beta, cs);
-                    mv(L.f_down, act, W, f + t0 * N, N, nt);
+                if (T == 1 && L.f_gate.is_fp8() && L.f_up.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+                    k::ernie5_5_fp8_situ_gemv(x, L.f_gate.fp8, L.f_gate.scale, L.f_up.fp8, L.f_up.scale, act, W, N,
+                                              situ_beta, situ_linear_beta, cs);
+                    mv(L.f_down, act, W, f, N, 1);
+                } else {
+                    for (int64_t t0 = 0; t0 < T; t0 += GLU_MICRO) {
+                        const int64_t nt = std::min<int64_t>(GLU_MICRO, T - t0);
+                        mv(L.f_gate, x + t0 * N, N, gu, 2 * W, nt);
+                        mv(L.f_up, x + t0 * N, N, gu + W, 2 * W, nt);
+                        k::ernie5_5_situ_glu(gu, act, W, nt, situ_beta, situ_linear_beta, cs);
+                        mv(L.f_down, act, W, f + t0 * N, N, nt);
+                    }
                 }
                 if (profile) {
                     sync_for_prof();
-                    sp.dense_ms += ms_since(td0);
+                    const double dt = ms_since(td0);
+                    sp.dense_ms += dt;
+                    sp.dense_l0_ms += dt;
                 }
             } else {
                 if (T == 1) run_moe_decode(l, sp, decode_h_ring_busy);
@@ -2170,10 +2529,13 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
 
             {
                 const auto th1 = Clock::now();
-                k::glm5_hc_post(f, hs, post, comb, hs, N, T, cs);
+                if (T == 1 && (N % 4 == 0)) k::ernie5_5_hc_post_t1(f, hs, post, comb, hs, N, cs);
+                else k::glm5_hc_post(f, hs, post, comb, hs, N, T, cs);
                 if (profile) {
                     sync_for_prof();
-                    sp.dense_ms += ms_since(th1);
+                    const double dt = ms_since(th1);
+                    sp.dense_ms += dt;
+                    sp.dense_hc_ms += dt;
                 }
             }
             // Capture stream-averaged hidden state taps for DSpark drafter (target_layer_ids = [40, 41, 42])
@@ -2244,7 +2606,9 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
             }
             if (profile) {
                 sync_for_prof();
-                sp.dense_ms += ms_since(th2);
+                const double dt = ms_since(th2);
+                sp.dense_ms += dt;
+                sp.dense_head_ms += dt;
             }
         }
 
@@ -2277,13 +2641,20 @@ void PlainModel::ErnieState::print_profile() const {
                      "xestrata (ernie5.5) profile [%s]: %lld tok, %.1f ms (%.2f tok/s)\n"
                      "  stages_ms: idx_total=%.2f (f=%.4f, S_max=%.3f) idx_scan=%.2f (f_scan=%.4f, S_max_scan=%.3f) "
                      "attn=%.2f moe=%.2f (io=%.2f) dense=%.2f\n"
+                     "  detail_ms: attn[hca_proj=%.2f hca_core=%.2f dsa_proj=%.2f dsa_core=%.2f] "
+                     "moe[rtr=%.2f sh=%.2f hits=%.2f miss_c=%.2f tail=%.2f] "
+                     "dense[hc=%.2f l0=%.2f head=%.2f] m_split[<=8:%lld >8:%lld]\n"
                      "  experts: lookups=%lld VRAM=%lld (%.1f%%) DRAM=%lld (%.1f%%) SSD=%lld (%.1f%%) "
-                     "CPU=%lld helper=%lld\n",
+                     "zsync=%lld CPU=%lld helper=%lld\n",
                      name, static_cast<long long>(s.tokens), s.total_ms, tok_s, s.idx_total_ms, f_tot, smax_tot,
                      s.idx_scan_ms, f_scan, smax_scan, s.attn_ms, s.moe_ms, s.moe_io_ms, s.dense_ms,
+                     s.hca_proj_ms, s.hca_core_ms, s.dsa_proj_ms, s.dsa_core_ms, s.moe_router_ms, s.moe_shared_ms,
+                     s.moe_hits_ms, s.moe_miss_comp_ms, s.moe_tail_ms, s.dense_hc_ms, s.dense_l0_ms, s.dense_head_ms,
+                     static_cast<long long>(s.small_m_experts), static_cast<long long>(s.large_m_experts),
                      static_cast<long long>(look), static_cast<long long>(s.vram_hits), vh,
                      static_cast<long long>(s.dram_hits), dh, static_cast<long long>(s.ssd_misses), sm,
-                     static_cast<long long>(s.cpu_experts), static_cast<long long>(s.helper_experts));
+                     static_cast<long long>(s.zero_sync_experts), static_cast<long long>(s.cpu_experts),
+                     static_cast<long long>(s.helper_experts));
     };
     dump_stage("prefill", prof_prefill);
     dump_stage("decode", prof_decode);
@@ -3684,14 +4055,27 @@ bool PlainModel::load_ernie(std::string& err) {
         E.ring_stride = ((E.max_blob_bytes + align - 1) / align) * align;
 
         // Reusable GEMM / dequant / MMQ / native_expert_grouped scratch
-        // Scale attention micro-batch to 256 on GPUs with ample free VRAM (>6 GiB after weights+KV) so FP8 projection
-        // weight dequantization and batched MLA head GEMMs run at half the launch/bandwidth overhead.
+        // Scale prefill chunk, attention micro-batch, and ping-pong staging ring from reported free VRAM after
+        // resident weights and KV cache (100% hardware-independent: smaller GPUs stay compact automatically).
         {
             size_t free_pre = 0, total_pre = 0;
             gpu::mem_info(&free_pre, &total_pre);
-            if (E.max_t >= 256 && free_pre >= (6ull << 30)) {
-                E.attn_t = 256;
+            const int64_t req_chunk = opt_.prompt_chunk > 0 ? opt_.prompt_chunk : 2048;
+            if (free_pre >= (12ull << 30)) {
+                const int64_t want_t = std::min<int64_t>({E.max_cells, req_chunk, 2048});
+                if (want_t > E.max_t) E.max_t = static_cast<int>(want_t);
+                // Use attn_t = 512 to halve FP8 weight dequant passes during attention projections; run_hca_gemm
+                // sub-slices into 256-token strips internally so HCA KV tiles stay ~960 rows (1 tile at 32K).
+                if (E.max_t >= 512) E.attn_t = 512;
+                else if (E.max_t >= 256) E.attn_t = 256;
+                E.d_ring_n = ErnieState::D_RING_MAX;
+            } else if (free_pre >= (6ull << 30)) {
+                if (E.max_t >= 256) E.attn_t = 256;
+                E.d_ring_n = 8;
+            } else {
+                E.d_ring_n = ErnieState::D_RING;
             }
+            E.idx_t = std::min<int>(E.attn_t, ErnieState::IDX_SLICE);
         }
         const int64_t T = E.max_t;
         const int T_a = E.attn_t;
@@ -3706,6 +4090,7 @@ bool PlainModel::load_ernie(std::string& err) {
                               &E.scratch_bytes);
         E.tr_b = E.dev<float>(static_cast<size_t>(static_cast<int64_t>(T_a) * E.d.mla_heads * E.d.kv_lora),
                               &E.scratch_bytes);
+        E.d_hc_parts = E.dev<float>(size_t{32} * 32, &E.scratch_bytes);
 
         // Quantized linear + GGUF expert GPU/CPU scratch
         const int64_t max_q_in = std::max<int64_t>({N, E.d.dense_ffn, E.d.shared_ffn, E.d.mla_heads * E.d.v_head,
@@ -3719,23 +4104,91 @@ bool PlainModel::load_ernie(std::string& err) {
         E.d_grp_dst = E.dev<int32_t>(16, &E.scratch_bytes);
         E.d_grp_tok = E.dev<int32_t>(16, &E.scratch_bytes);
         E.d_grp_cnt = E.dev<int32_t>(1, &E.scratch_bytes);
+        {
+            int32_t st1[17], dt1[16], tt1[16];
+            for (int i = 0; i < 16; ++i) {
+                st1[i] = i;
+                dt1[i] = i;
+                tt1[i] = 0;
+            }
+            st1[16] = 16;
+            const int32_t cnt_k = 10;
+            E.d_grp_start_t1 = E.dev<int32_t>(17, &E.scratch_bytes);
+            E.d_grp_dst_t1 = E.dev<int32_t>(16, &E.scratch_bytes);
+            E.d_grp_tok_t1 = E.dev<int32_t>(16, &E.scratch_bytes);
+            E.d_grp_cnt_k = E.dev<int32_t>(1, &E.scratch_bytes);
+            E.upload(E.d_grp_start_t1, st1, sizeof st1);
+            E.upload(E.d_grp_dst_t1, dt1, sizeof dt1);
+            E.upload(E.d_grp_tok_t1, tt1, sizeof tt1);
+            E.upload(E.d_grp_cnt_k, &cnt_k, sizeof cnt_k);
+        }
+        if (n_moe > 0 && E.d.experts > 0) {
+            const size_t n_tot = static_cast<size_t>(n_moe * E.d.experts);
+            E.d_exp_ptrs = E.dev<uint64_t>(n_tot, &E.scratch_bytes);
+            E.h_exp_ptrs.assign(n_tot, 0u);
+            E.layer_gpu_readable.assign(static_cast<size_t>(n_moe), 0);
+            E.exp_ptr_dirty.assign(static_cast<size_t>(n_moe), 0);
+        }
         E.d_grp_out = E.dev<float>(static_cast<size_t>(16 * E.d.latent), &E.scratch_bytes);
         E.h_lat_cpu = E.host<float>(static_cast<size_t>(E.d.latent));
         E.h_cpu_out = E.host<float>(static_cast<size_t>(16 * E.d.latent));
+        E.h_cpu_accum_pin = E.host<float>(static_cast<size_t>(E.d.latent));
 
         // Shared MMQ prefill context (GGUF IQ routed experts)
+        const int64_t K = 10, P = T * K;
         const char* mmq_env = strata::env_get("PLAIN_MMQ");
         const bool mmq_off = (mmq_env != nullptr && mmq_env[0] == '0');
         E.use_mmq = (E.src_kind != ErnieSourceKind::SafetensorsMx) && prefill::mmq::chosen() && !mmq_off;
         if (E.use_mmq) {
-            const int64_t mmq_rows = ErnieState::EXP_MICRO;
-            E.d_mmq_xq_bytes = prefill::mmq::q8_bytes(mmq_rows, E.d.latent) * 2;
-            E.d_mmq_hq_bytes = prefill::mmq::q8_bytes(mmq_rows, E.d.expert_ffn) * 2;
+            bool any_dup_x = false, any_dup_h = false;
+            for (int64_t ml = 0; ml < n_moe; ++ml) {
+                const auto& df = E.layers[static_cast<size_t>(ml + 1)].dev_fmt;
+                const int ut = df.up_type >= 0 ? df.up_type : df.gu_type;
+                if (df.gu_type == 10 || ut == 10) any_dup_x = true;
+                if (df.d_type == 10) any_dup_h = true;
+            }
+            const int64_t xq_rows = std::max<int64_t>(P, ErnieState::EXP_MICRO);
+            E.mmq_hq_cap_rows = std::min<int64_t>(xq_rows, 4096);
+            E.d_mmq_xq_bytes = prefill::mmq::q8_bytes(xq_rows, E.d.latent) * (any_dup_x ? 2u : 1u);
+            E.d_mmq_hq_bytes = prefill::mmq::q8_bytes(E.mmq_hq_cap_rows, E.d.expert_ffn) * (any_dup_h ? 2u : 1u);
             E.d_mmq_xq = E.dev_bytes(E.d_mmq_xq_bytes, &E.scratch_bytes);
             E.d_mmq_hq = E.dev_bytes(E.d_mmq_hq_bytes, &E.scratch_bytes);
             E.d_mmq_bounds = E.dev<int32_t>(2, &E.scratch_bytes);
-            E.d_mmq_iota = E.dev<int32_t>(static_cast<size_t>(mmq_rows), &E.scratch_bytes);
-            prefill::mmq::iota(E.d_mmq_iota, mmq_rows, E.cs);
+            E.d_mmq_bounds_all = E.dev<int32_t>(static_cast<size_t>(E.d.experts + 2), &E.scratch_bytes);
+            E.d_mmq_rbounds = E.dev<int32_t>(static_cast<size_t>(2 * E.d.experts + 4), &E.scratch_bytes);
+            E.d_mmq_iota = E.dev<int32_t>(static_cast<size_t>(xq_rows), &E.scratch_bytes);
+            E.d_mmq_r_ids = E.dev<int32_t>(static_cast<size_t>(xq_rows), &E.scratch_bytes);
+            E.d_entry = E.dev<int32_t>(static_cast<size_t>(xq_rows), &E.scratch_bytes);
+            E.d_tok_slot = E.dev<int32_t>(static_cast<size_t>(xq_rows), &E.scratch_bytes);
+            E.d_mmq_wtab = E.dev<const uint8_t*>(static_cast<size_t>(E.d.experts), &E.scratch_bytes);
+            E.d_parts = E.dev<float>(static_cast<size_t>(P * E.d.latent), &E.scratch_bytes);
+            E.h_mmq_bounds = E.host<int32_t>(static_cast<size_t>(E.d.experts + 2));
+            E.h_mmq_rbounds = E.host<int32_t>(static_cast<size_t>(2 * E.d.experts + 4));
+            E.h_mmq_r_ids = E.host<int32_t>(static_cast<size_t>(xq_rows));
+            E.h_entry = E.host<int32_t>(static_cast<size_t>(xq_rows));
+            E.h_tok_slot = E.host<int32_t>(static_cast<size_t>(xq_rows));
+            E.h_mmq_wtab = E.host<const uint8_t*>(static_cast<size_t>(E.d.experts));
+            prefill::mmq::iota(E.d_mmq_iota, xq_rows, E.cs);
+            // Warm / choose optimal MMQ tile forms once per distinct expert quant type pair
+            std::unordered_set<int64_t> tuned_mmq;
+            for (int64_t ml = 0; ml < n_moe; ++ml) {
+                const auto& df = E.layers[static_cast<size_t>(ml + 1)].dev_fmt;
+                const int ut = df.up_type >= 0 ? df.up_type : df.gu_type;
+                if (!prefill::mmq::supported(df.gu_type) || !prefill::mmq::supported(ut) ||
+                    !prefill::mmq::supported(df.d_type))
+                    continue;
+                const int64_t sig = (static_cast<int64_t>(df.gu_type) << 32) |
+                                    (static_cast<int64_t>(ut) << 16) | static_cast<int64_t>(df.d_type);
+                if (tuned_mmq.insert(sig).second) {
+                    if (df.gu_type == ut) {
+                        prefill::mmq::choose_forms(df.gu_type, 2 * E.d.expert_ffn, E.d.latent, 16, E.cs);
+                    } else {
+                        prefill::mmq::choose_forms(df.gu_type, E.d.expert_ffn, E.d.latent, 16, E.cs);
+                        prefill::mmq::choose_forms(ut, E.d.expert_ffn, E.d.latent, 16, E.cs);
+                    }
+                    prefill::mmq::choose_forms(df.d_type, E.d.latent, E.d.expert_ffn, 16, E.cs);
+                }
+            }
         }
 
         // Staging rings (sector-aligned pinned host SSD ring + dedicated pinned DRAM staging ring + device ring)
@@ -3750,12 +4203,17 @@ bool PlainModel::load_ernie(std::string& err) {
             E.h_dram_stage[i] = h_dram_aligned + static_cast<size_t>(i) * E.ring_stride;
             if (!gpu::event_create(&E.ev_copy[i])) throw std::runtime_error("ernie5_5: event_create");
         }
-        for (int i = 0; i < ErnieState::D_RING; ++i) {
+        for (int i = 0; i < E.d_ring_n; ++i) {
             E.d_ring[i] = E.dev<uint8_t>(E.max_blob_bytes, &E.scratch_bytes);
             if (!gpu::event_create(&E.ev_comp[i])) throw std::runtime_error("ernie5_5: event_create");
         }
+        for (int i = 0; i < 2; ++i) {
+            if (!gpu::event_create(&E.ev_miss_copy[i]) || !gpu::event_create(&E.ev_miss_comp[i]))
+                throw std::runtime_error("ernie5_5: event_create");
+        }
         if (!gpu::event_create(&E.ev_decode_miss) || !gpu::event_create(&E.ev_prefill_evict) ||
-            !gpu::event_create(&E.ev_route) || !gpu::event_create(&E.ev_la) || !gpu::event_create(&E.ev_copyback))
+            !gpu::event_create(&E.ev_route) || !gpu::event_create(&E.ev_lat_cpu) || !gpu::event_create(&E.ev_la) ||
+            !gpu::event_create(&E.ev_copyback))
             throw std::runtime_error("ernie5_5: event_create");
         E.h_la_y = E.host<float>(static_cast<size_t>(N));
         E.h_la_shared = E.host<float>(static_cast<size_t>(N));
@@ -3768,7 +4226,7 @@ bool PlainModel::load_ernie(std::string& err) {
         }
 
         // Window & micro-batch scratch
-        const int64_t K = 10, P = T * K, W = std::max(E.d.dense_ffn, E.d.shared_ffn);
+        const int64_t W = std::max(E.d.dense_ffn, E.d.shared_ffn);
         E.h_emb = E.host<float>(static_cast<size_t>(T * N));
         E.h_small = E.host<int32_t>(static_cast<size_t>(T * (1 + k::kStepCount) + T / ErnieState::RATIO + 4));
         E.h_grp_tok = E.host<int32_t>(static_cast<size_t>(P));
@@ -3931,6 +4389,15 @@ bool PlainModel::load_ernie(std::string& err) {
                 if (do_pin) gpu::pin_reserve_release();
                 E.dram_cache_bytes = static_cast<size_t>(E.dram_tier.n_slots) * E.ring_stride;
             }
+            E.kernels_read_host = E.dram_tier.pinned && !E.dram_tier.raw_chunks.empty();
+            if (E.kernels_read_host) {
+                for (void* p : E.dram_tier.raw_chunks) {
+                    if (!gpu::kernels_read_host(p)) {
+                        E.kernels_read_host = false;
+                        break;
+                    }
+                }
+            }
 
             // CPU ExpertPool for GGUF IQ formats (zero-copy DRAM hits run on CPU in parallel with GPU!)
             if (E.src_kind != ErnieSourceKind::SafetensorsMx && k::cpu::native_experts_available() &&
@@ -4026,7 +4493,7 @@ bool PlainModel::ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit
     const int T = static_cast<int>(win.size());
     const int64_t pos0 = E.pending_pos;
 
-    if (T > 1) E.save_hca_rollback();
+    if (T > 1) E.save_hca_rollback_fast(pos0, T);
 
     std::vector<int32_t> picked(static_cast<size_t>(T), 0);
     std::vector<float> tmp_logits;
@@ -4065,9 +4532,10 @@ bool PlainModel::ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit
         E.spec_drafted += (T - 1);
         E.spec_accepted += accepted;
         if (accepted < T - 1) {
-            // Rewind HCA ring & replay only the committed accepted rows so KV state matches exact greedy/sampled prefix
-            E.restore_hca_rollback(pos0);
-            if (!E.forward_window(win.data(), accepted + 1, pos0, false, nullptr, nullptr, err)) return false;
+            // Fast GPU ring-slot restore (no replay unless the window crossed the RATIO=128 compression boundary).
+            if (!E.restore_hca_rollback_fast(pos0, T, accepted)) {
+                if (!E.forward_window(win.data(), accepted + 1, pos0, false, nullptr, nullptr, err)) return false;
+            }
         }
     }
 
@@ -4216,10 +4684,18 @@ int PlainModel::ernie_drafts() const {
 }
 
 int PlainModel::ernie_window_drafts() const {
-    // Streamed 512-expert MoE verification expands active experts across all T tokens; only advertise speculative
-    // verify windows when an actual ERNIE drafter is loaded, bounded by the decode verify window cap (opt_.max_t).
-    if (!ernie_ || !ernie_->drafter.loaded) return 0;
-    return std::max(0, std::min(ernie_->max_t, opt_.max_t) - 1);
+    if (!ernie_) return 0;
+    if (ernie_->drafter.loaded) return std::max(0, std::min(ernie_->max_t, opt_.max_t) - 1);
+    // VRAM-free N-gram speculation: default CopyEdit caused extra MoE VRAM evictions on streaming 512-expert tiers
+    // (-4.5% on prose), so keep default decode at 0 drafts and allow a tight cap (<= 4 drafts) only when the user
+    // explicitly opts into --ngram-chain and all routed experts fit in VRAM + host RAM (preventing SSD miss expansion).
+    if (opt_.ngram_chain <= 0) return 0;
+    const bool all_in_ram =
+        (ernie_->src_kind != ErnieSourceKind::SafetensorsMx) &&
+        (ernie_->dram_tier.n_slots >= ernie_->total_experts || ernie_->vram_tier.n_slots >= ernie_->total_experts);
+    if (!all_in_ram) return 0;
+    const int cap = std::min({ernie_->max_t, opt_.max_t, 5});   // at most 4 drafts (T <= 5)
+    return std::max(0, cap - 1);
 }
 
 const std::vector<int32_t>& PlainModel::ernie_pending_drafts() const { return ernie_->pending_drafts; }
