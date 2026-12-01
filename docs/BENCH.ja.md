@@ -115,3 +115,29 @@ A="..." B="..." PROFILE=... DATA=<data> IDS=<ids> python $S/ab_pair.py generate|
 リリースノートの速さの表は、版をまたいで比べられるように決まった方法で測ります（`.claude/skills/release/scripts/bench.sh`。IQ3_XXS の 1K〜262K の 6 段、交互に 2 回、`--spec-follow` なし）。
 上の 2 つとは別の実装で、追従の計測を変えてもこちらは変えません。
 その横に、追従の計測のスクリプトを絞って使った serve と通常使用の小さな表を付けます（serve は 32K を温度 0.7 で、通常使用は日本語のチャットとエージェント。各 2 回、1 枚あたり 40 分ほど）。
+
+## Served PPL の一致ゲート（tools/served_ppl_check.py）
+
+起動中の XeStrata サーバー（`POST /v1/completions`、`echo=true`・`prompt_logprobs`・`logprobs`）に対して任意のコーパスを送り、オフライン基準 JSON または別の基準サーバーとの **Served PPL 一致** とトークン単位の分布差を検証します。
+
+```sh
+# 1. 基準サーバーで Served PPL とトークン別 logprob のレシートを取得する
+python tools/served_ppl_check.py --base http://127.0.0.1:8095 \
+  --corpus wt2=corpus.txt --out ref_served_ppl.json
+
+# 2. 候補サーバーを基準 JSON と比較する（既定: 相対誤差 1.0% 以内、超過時は exit 1）
+python tools/served_ppl_check.py --base http://127.0.0.1:8096 \
+  --corpus wt2=corpus.txt --ref-json ref_served_ppl.json \
+  --tol-pct 1.0 --out check_served_ppl.json
+
+# 3. 2 台のサーバー（例: FP16 KV と i4r KV）を直接比較する
+python tools/served_ppl_check.py --base http://127.0.0.1:8096 \
+  --ref-base http://127.0.0.1:8095 --corpus data/quant_quality/v1/set.ids.json \
+  --max-prompt-tokens 128 --tol-pct 1.0 --out ab_served_ppl.json
+```
+
+- コーパス入力はプレーンテキスト（`.txt`）・JSONL（`.jsonl`）・JSON（`.json`、`tools/quant_quality.py` の `set.ids.json` を含む）・`--prompt` 引数に対応します。`DOMAIN=PATH` で複数ドメインを同時に評価できます。
+- 指示追従モデル向けに `--chat-template chatml|server|custom` でテキストをチャットテンプレートで包み、`--eval-start-pos` で評価開始位置を指定できます（未指定時はテンプレート接頭辞のトークン数を自動計測します）。
+- `--bos-mode ignore|require|forbid`（任意で `--bos-id` / `--bos-token`）で先頭 BOS の有無と二重 BOS を明示的に検査します。
+- 基準側にトークン別 logprob がある場合（過去のレシート JSON または `--ref-base`）、ドメイン別・全体それぞれの **mean KL（nats/token）**、KL p99、**top-1 一致率**、および **paired 32-token block-bootstrap 95% 信頼区間**（`--block-size`・`--bootstrap-iters`・`--bootstrap-seed`）を算出し、`--out` の JSON レシートへ保存します。
+- 相対 PPL 誤差が `--tol-pct`（既定 `1.0`%）を超えた場合、任意の `--max-kl` / `--min-top1-pct` に違反した場合、または BOS 検査・トークン整列に失敗した場合は終了コード 1 で失敗します（fail-closed）。認証が必要なサーバーには `--api-key` または `XESTRATA_API_KEY` を渡します。

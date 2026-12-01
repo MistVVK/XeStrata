@@ -115,3 +115,29 @@ A="..." B="..." PROFILE=... DATA=<data> IDS=<ids> python $S/ab_pair.py generate|
 The speed table of the release notes is measured by a fixed method so that releases compare (`.claude/skills/release/scripts/bench.sh`: IQ3_XXS at the six tiers from 1K to 262K, two rounds in turns, no `--spec-follow`).
 It is an implementation of its own: changes to the merges' measurements leave it as it is.
 Beside it go two smaller tables of serve and everyday use, by the merges' scripts cut down (serve at 32K and temperature 0.7, everyday use with the Japanese chat and the coding agent; two rounds each, about 40 minutes a GPU).
+
+## Served PPL parity gate (tools/served_ppl_check.py)
+
+Evaluates an arbitrary corpus against a running XeStrata server (`POST /v1/completions` with `echo=true`, `prompt_logprobs`, and `logprobs`) and verifies **Served PPL parity** and per-token distribution drift against an offline baseline JSON or a second reference server.
+
+```sh
+# 1. Capture served PPL and per-token logprobs from a reference server
+python tools/served_ppl_check.py --base http://127.0.0.1:8095 \
+  --corpus wt2=corpus.txt --out ref_served_ppl.json
+
+# 2. Check a candidate server against the reference JSON (default: <= 1.0% relative error, exit 1 on fail)
+python tools/served_ppl_check.py --base http://127.0.0.1:8096 \
+  --corpus wt2=corpus.txt --ref-json ref_served_ppl.json \
+  --tol-pct 1.0 --out check_served_ppl.json
+
+# 3. Compare two live servers directly (for example FP16 KV vs i4r KV)
+python tools/served_ppl_check.py --base http://127.0.0.1:8096 \
+  --ref-base http://127.0.0.1:8095 --corpus data/quant_quality/v1/set.ids.json \
+  --max-prompt-tokens 128 --tol-pct 1.0 --out ab_served_ppl.json
+```
+
+- Accepts plain text (`.txt`), JSONL (`.jsonl`), JSON (`.json`, including `tools/quant_quality.py`'s `set.ids.json`), and repeatable `--prompt` strings. Use `DOMAIN=PATH` to score multiple domains together.
+- For instruction-tuned models, `--chat-template chatml|server|custom` wraps text windows in a chat template and `--eval-start-pos` sets the first scored token index (when omitted, the template prefix token count is probed automatically).
+- `--bos-mode ignore|require|forbid` (with optional `--bos-id` / `--bos-token`) explicitly verifies leading BOS presence/absence and rejects duplicate BOS tokens.
+- When per-token reference logprobs are available (from a previous receipt JSON or `--ref-base`), the tool reports per-domain and overall **mean KL (nats/token)**, KL p99, **top-1 agreement**, and **paired 32-token block-bootstrap 95% confidence intervals** (`--block-size`, `--bootstrap-iters`, `--bootstrap-seed`) in both stdout and the `--out` JSON receipt.
+- Exits 1 (fail-closed) when relative PPL error exceeds `--tol-pct` (default `1.0`%), optional `--max-kl` / `--min-top1-pct` thresholds fail, or BOS / token-alignment checks fail. Pass `--api-key` or set `XESTRATA_API_KEY` when the server requires authentication.
