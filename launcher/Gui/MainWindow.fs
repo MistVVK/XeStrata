@@ -159,7 +159,19 @@ type MainWindow(setup: Setup.Access) as this =
         let details = Expander(Header = (tr "setup.details" "Details"), Content = log.Control, HorizontalAlignment = HorizontalAlignment.Stretch)
         let mutable run: Setup.IRun option = None
         let mutable failed = false
-        let cancel = button (tr "setup.cancel" "Cancel") (fun () -> run |> Option.iter (fun r -> r.Stop()))
+        let mutable stopped = false
+        let isUserStopped () =
+            stopped
+            || (match run with
+                | Some(:? Setup.Run as real) -> real.StoppedByUser
+                | _ -> false)
+        let stop () =
+            stopped <- true
+            run |> Option.iter (fun r -> r.Stop())
+        let cancel = button (tr "setup.cancel" "Cancel") ignore
+        cancel.Click.Add(fun _ ->
+            cancel.IsEnabled <- false
+            stop ())
         let mutable readySeen = false
         let line (s: string) =
             log.Add s
@@ -187,8 +199,9 @@ type MainWindow(setup: Setup.Access) as this =
                     warnings.Children.Add(coloured warnBrush ("⚠ " + s))
                     line ("[!] " + s)
                 | Fail(s, hint) ->
-                    failed <- true
-                    failure (tr "setup.stopped" "Setup stopped") (if String.IsNullOrEmpty hint then s else s + "\n\n" + hint) (fun () -> onDone 1)
+                    if not (isUserStopped ()) then
+                        failed <- true
+                        failure (tr "setup.stopped" "Setup stopped") (if String.IsNullOrEmpty hint then s else s + "\n\n" + hint) (fun () -> onDone 1)
                 | Progress(what, d, total) ->
                     if total > 0L then
                         bar.IsIndeterminate <- false
@@ -230,9 +243,10 @@ type MainWindow(setup: Setup.Access) as this =
         )
         // A child that ends with a code but no Fail message (a server that would not start, an uncaught exception)
         // must not disappear into the home page: show the code and let the person go back when they have read it.
+        // A deliberate Stop/Cancel from the user is not an error even if the child exits non-zero.
         let onExit code =
             ui (fun () ->
-                if not failed && code <> 0 then
+                if not failed && not (isUserStopped ()) && code <> 0 then
                     failed <- true
                     failure (tr "setup.stopped" "Setup stopped")
                         (trf "home.setupExited" "setup.py exited with {code}." [ "code", box code ])
@@ -241,7 +255,9 @@ type MainWindow(setup: Setup.Access) as this =
                     onDone code)
         let r = setup.Start script args onMessage onExit
         run <- Some r
-        r
+        { new Setup.IRun with
+            member _.Answer a = r.Answer a
+            member _.Stop() = stop () }
 
     let runPage = runScriptPage Places.setupPy
 
@@ -979,7 +995,9 @@ type MainWindow(setup: Setup.Access) as this =
                 running <- None
                 if attached.IsNone then home ())
         running <- Some r
-        stopButton.Click.Add(fun _ -> r.Stop())
+        stopButton.Click.Add(fun _ ->
+            stopButton.IsEnabled <- false
+            r.Stop())
 
     do
         let header =
