@@ -755,11 +755,21 @@ void ErnieDsparkDrafter::close() {
 
 // ---- PlainModel::ErnieState lifecycle & helpers --------------------------------------------------------------
 
+void PlainModel::ErnieState::clear_decode_graphs() {
+    for (auto& kv : decode_graphs) {
+        for (gpu::Graph* g : kv.second.main_segs) {
+            if (g != nullptr) gpu::graph_destroy(g);
+        }
+    }
+    decode_graphs.clear();
+}
+
 PlainModel::ErnieState::~ErnieState() {
     stop_schedulers();
     if (cs) gpu::stream_sync(cs);
     if (copy_s) gpu::stream_sync(copy_s);
     if (copyback_s) gpu::stream_sync(copyback_s);
+    clear_decode_graphs();
     drafter.close();
     for (auto& h : helpers)
         if (h) h->close();
@@ -1731,6 +1741,307 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
     }
 }
 
+// ---- Static T=1 Decode Graph Building Blocks (device-pos kernels, zero host-side pos/tail dependencies) ------
+
+void PlainModel::ErnieState::emit_attention_and_hc_t1_static(int l, int64_t idx_cap) {
+    ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t N = d.hidden;
+    if ((N % 128 == 0) && d_hc_parts != nullptr) {
+        k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[0], L.hc_scale[0], L.hc_base[0], L.attn_norm, eps, eps, 20, d_hc_parts,
+                                  y, x, post, comb, N, cs);
+    } else {
+        k::f32_gemv_fp32_mmvf(hs, L.hc_fn[0], mixes, HC * N, MIX, cs);
+        k::glm5_hc_pre(hs, mixes, L.hc_scale[0], L.hc_base[0], eps, eps, 20, y, post, comb, N, 1, cs, HC, 1.0f,
+                       k::HcRms::eps_outside_sqrt);
+        rms(y, L.attn_norm, x, N, 1);
+    }
+
+    if (!L.dsa) {
+        const int64_t H = d.heads;
+        const int64_t D = d.head_dim;
+        if (L.q_down.is_fp8() && L.kv.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+            k::ernie5_5_fp8_pair_gemv_t1(x, L.q_down.fp8, L.q_down.scale, qr, d.q_lora, L.kv.fp8, L.kv.scale,
+                                         chunk_crows, D, N, cs);
+        } else {
+            mv(L.q_down, x, N, qr, d.q_lora, 1);
+            mv(L.kv, x, N, chunk_crows, D, 1);
+        }
+        rms(qr, L.q_norm, qr, d.q_lora, 1);
+        mv(L.q_up, qr, d.q_lora, q, H * D, 1);
+        k::ernie5_5_rope(q, d_pos, inv_hca, 1, static_cast<int>(H), static_cast<int>(D), ROT,
+                         k::Ernie5_5Rope::gptj_tail, false, ones, eps, cs);
+        rms(chunk_crows, L.kv_norm, chunk_crows, D, 1);
+        if (L.c_wkv.kind == ErnieLin::Kind::Bf16 && L.c_wgate.kind == ErnieLin::Kind::Bf16 && (N % 8 == 0)) {
+            k::ernie5_5_bf16_pair_gemv_t1(x, L.c_wkv.bf16, chunk_ckv, D, L.c_wgate.bf16, chunk_cscore, D, N, cs);
+        } else {
+            mv(L.c_wkv, x, N, chunk_ckv, D, 1);
+            mv(L.c_wgate, x, N, chunk_cscore, D, 1);
+        }
+        k::ernie5_5_rope(chunk_crows, d_pos, inv_hca, 1, 1, static_cast<int>(D), ROT, k::Ernie5_5Rope::gptj_tail,
+                         false, nullptr, eps, cs);
+        // Static-graph tail append for non-compression steps ((pos + 1) % RATIO != 0).
+        k::ernie5_5_hca_tail_store_t1(chunk_ckv, chunk_cscore, L.tail_kv, L.tail_score, d_pos, RATIO, D, cs);
+
+        const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+        if (kv_mode == ErnieKvMode::f32) {
+            k::ernie5_5_hca_attn_ring_f32_pos(q, static_cast<const float*>(L.win_ring), chunk_crows,
+                                              static_cast<const float*>(L.comp), L.sink, d_pos, 1, static_cast<int>(H),
+                                              WINDOW, RATIO, sc, o, cs);
+            k::ernie5_5_hca_ring_update_bytes_pos(chunk_crows, L.win_ring, d_pos, 1, WINDOW, static_cast<size_t>(D) * 4,
+                                                  cs);
+        } else if (kv_mode == ErnieKvMode::bf16) {
+            auto* cr16 = static_cast<uint16_t*>(chunk_crows_p);
+            k::ernie5_5_f32_to_bf16(chunk_crows, cr16, D, cs);
+            k::ernie5_5_hca_attn_ring_bf16_pos(q, static_cast<const uint16_t*>(L.win_ring), cr16,
+                                               static_cast<const uint16_t*>(L.comp), L.sink, d_pos, 1,
+                                               static_cast<int>(H), WINDOW, RATIO, sc, o, cs);
+            k::ernie5_5_hca_ring_update_bytes_pos(cr16, L.win_ring, d_pos, 1, WINDOW, static_cast<size_t>(D) * 2, cs);
+        } else {
+            auto* cr8 = static_cast<uint8_t*>(chunk_crows_p);
+            k::ernie5_5_hca_quant_584(chunk_crows, cr8, 1, cs);
+            k::ernie5_5_hca_attn_ring_fp8_pos(q, static_cast<const uint8_t*>(L.win_ring), cr8,
+                                              static_cast<const uint8_t*>(L.comp), L.sink, d_pos, 1,
+                                              static_cast<int>(H), WINDOW, RATIO, sc, o, cs);
+            k::ernie5_5_hca_ring_update_bytes_pos(cr8, L.win_ring, d_pos, 1, WINDOW, 584, cs);
+        }
+
+        k::ernie5_5_vha(L.vha, o, o2, 1, static_cast<int>(H), D, cs);
+        k::ernie5_5_rope(o2, d_pos, inv_hca, 1, static_cast<int>(H), static_cast<int>(D), ROT,
+                         k::Ernie5_5Rope::gptj_tail, true, nullptr, eps, cs);
+        const int64_t G = d.o_groups;
+        const int64_t OL = d.o_lora;
+        const int64_t GW = H / G * D;
+        if (L.wo_a.is_fp8() && !act_fp8) {
+            k::ernie5_5_fp8_grouped_gemv(o2, H * D, GW, L.wo_a.fp8, L.wo_a.scale, z, G * OL, OL, G, OL, GW, 1, cs);
+        } else {
+            for (int64_t g = 0; g < G; ++g) mv(L.wo_a.rows(g * OL, OL), o2 + g * GW, H * D, z + g * OL, G * OL, 1);
+        }
+        if (L.gate.is_fp8() && !act_fp8 && (d.q_lora % 16 == 0)) {
+            k::ernie5_5_fp8_gemv_sigmoid_mul(qr, L.gate.fp8, L.gate.scale, z, G * OL, d.q_lora, cs);
+        } else {
+            mv(L.gate, qr, d.q_lora, gt, G * OL, 1);
+            k::ernie5_5_sigmoid_mul(z, gt, G * OL, cs);
+        }
+        mv(L.wo_b, z, G * OL, f, N, 1);
+    } else {
+        const int64_t H = d.mla_heads;
+        const int64_t QK = d.nope + d.rope;
+        const int64_t LR = d.kv_lora;
+        const int64_t R = d.rope;
+        const int64_t VD = d.v_head;
+        const int64_t IH = d.idx_heads;
+        const int64_t ID = d.idx_dim;
+
+        if (L.q_a.is_fp8() && L.kv_a.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+            k::ernie5_5_fp8_pair_gemv_t1(x, L.q_a.fp8, L.q_a.scale, qr, d.mla_q_lora, L.kv_a.fp8, L.kv_a.scale, kvl,
+                                         LR + R, N, cs);
+            rms(qr, L.q_a_norm, qr, d.mla_q_lora, 1);
+        } else {
+            mv(L.q_a, x, N, qr, d.mla_q_lora, 1);
+            rms(qr, L.q_a_norm, qr, d.mla_q_lora, 1);
+            mv(L.kv_a, x, N, kvl, LR + R, 1);
+        }
+        float* dsa_lat_p = kvl;
+        float* dsa_pe_p = kvl + LR;
+        rms(dsa_lat_p, L.kv_a_norm, dsa_lat_p, LR, 1);
+        k::ernie5_5_rope(dsa_pe_p, d_pos, inv_dsa, 1, 1, static_cast<int>(R), static_cast<int>(R),
+                         k::Ernie5_5Rope::gptj_tail, false, nullptr, eps, cs);
+        if (kv_mode == ErnieKvMode::f32) {
+            k::ernie5_5_dsa_kv_store_f32_pos(dsa_lat_p, dsa_pe_p, L.latent_f32, L.k_pe_f32, d_pos, 1, cs);
+        } else if (kv_mode == ErnieKvMode::bf16) {
+            k::ernie5_5_dsa_kv_store_bf16_pos(dsa_lat_p, dsa_pe_p, L.latent_bf16, L.k_pe_bf16, d_pos, 1, cs);
+        } else {
+            k::ernie5_5_dsa_kv_store_fp8_pos(dsa_lat_p, dsa_pe_p, L.kv_fp8, d_pos, 1, cs);
+        }
+
+        mv(L.q_b, qr, d.mla_q_lora, q, H * QK, 1);
+        k::ernie5_5_rope(q, d_pos, inv_dsa, 1, static_cast<int>(H), static_cast<int>(QK), ROT,
+                         k::Ernie5_5Rope::gptj_tail, false, nullptr, eps, cs);
+        gpu::copy2d_async(qpe, static_cast<size_t>(R) * 4, q + d.nope, static_cast<size_t>(QK) * 4,
+                          static_cast<size_t>(R) * 4, static_cast<size_t>(H), cs);
+        k::ernie5_5_bf16_batched_gemv(q, H * QK, QK, L.uk_t.bf16, qlat, H * LR, LR, H, LR, d.nope, 1, cs);
+
+        mv(L.idx_q, qr, d.mla_q_lora, iq, IH * ID, 1);
+        k::ernie5_5_rope(iq, d_pos, inv_dsa, 1, static_cast<int>(IH), static_cast<int>(ID), ROT,
+                         k::Ernie5_5Rope::neox_head, false, nullptr, eps, cs);
+        mv(L.idx_k, x, N, ik, ID, 1);
+        k::ernie5_5_idx_keys_rows(ik, L.idx_ln_w, L.idx_ln_b, eps, inv_dsa, ROT, d_pos, 1, ik_rot, cs);
+        mv(L.idx_w, x, N, iw, IH, 1);
+        const float idx_norm_sc = 1.0f / std::sqrt(static_cast<float>(ID * IH));
+
+        if (kv_mode == ErnieKvMode::fp8) {
+            k::hadamard_rows(iq, iq, IH, ID, static_cast<int>(ID), nullptr, cs);
+            k::hadamard_rows(ik_rot, ik_rot, 1, ID, static_cast<int>(ID), nullptr, cs);
+            k::ernie5_5_idx_keys_store_fp8(ik_rot, d_pos, 1, L.idx_keys_fp8, cs);
+            k::ernie5_5_idx_q_quant_fp8(iq, iw, static_cast<int>(IH), 1, idx_norm_sc, iq_fp8, iw_sc, cs);
+            k::ernie5_5_idx_scores_fp8(L.idx_keys_fp8, iq_fp8, iw_sc, static_cast<int>(IH), d_steps, 1, idx_cap, scores,
+                                       cs);
+        } else if (kv_mode == ErnieKvMode::bf16) {
+            k::ernie5_5_idx_keys_store_bf16(ik_rot, d_pos, 1, L.idx_keys_bf16, cs);
+            k::ernie5_5_f32_to_bf16(iq, iq_bf16, IH * ID, cs);
+            k::scale_inplace(iw, IH, idx_norm_sc, cs);
+            k::ernie5_5_idx_scores_bf16(L.idx_keys_bf16, iq_bf16, iw, static_cast<int>(IH), d_steps, 1, idx_cap, scores,
+                                        cs);
+        } else {
+            k::ernie5_5_idx_keys_store_f32(ik_rot, d_pos, 1, L.idx_keys_f32, cs);
+            k::scale_inplace(iw, IH, idx_norm_sc, cs);
+            k::glm5_idx_scores(L.idx_keys_f32, iq, iw, static_cast<int>(IH), d_steps, 1, idx_cap, scores, cs);
+        }
+        k::ernie5_5_topk(scores, d_steps, 1, idx_cap, TOPK, d_topk, cs);
+        k::ernie5_5_dsa_ids(d_topk, TOPK, d_pos, TOPK, WINDOW, 1, TOPK + WINDOW, d_ids, cs);
+
+        const float mla_sc = 1.0f / std::sqrt(static_cast<float>(QK));
+        if (kv_mode == ErnieKvMode::f32) {
+            k::ernie5_5_mla_attn(qlat, qpe, L.latent_f32, L.k_pe_f32, d_ids, TOPK + WINDOW, L.sink, static_cast<int>(H),
+                                 mla_sc, 1, o, cs);
+        } else if (kv_mode == ErnieKvMode::bf16) {
+            k::ernie5_5_mla_attn_bf16(qlat, qpe, L.latent_bf16, L.k_pe_bf16, d_ids, TOPK + WINDOW, L.sink,
+                                      static_cast<int>(H), mla_sc, 1, o, cs);
+        } else {
+            k::ernie5_5_mla_attn_fp8(qlat, qpe, L.kv_fp8, d_ids, TOPK + WINDOW, L.sink, static_cast<int>(H), mla_sc, 1,
+                                     o, cs);
+        }
+        k::ernie5_5_bf16_batched_gemv(o, H * LR, LR, L.uv.bf16, o2, H * VD, VD, H, VD, LR, 1, cs);
+        k::ernie5_5_vha(L.vha, o2, o, 1, static_cast<int>(H), VD, cs);
+        if (L.gate.is_fp8() && !act_fp8 && (d.mla_q_lora % 16 == 0)) {
+            k::ernie5_5_fp8_gemv_sigmoid_mul(qr, L.gate.fp8, L.gate.scale, o, H * VD, d.mla_q_lora, cs);
+        } else {
+            mv(L.gate, qr, d.mla_q_lora, gt, H * VD, 1);
+            k::ernie5_5_sigmoid_mul(o, gt, H * VD, cs);
+        }
+        mv(L.wo_b, o, H * VD, f, N, 1);
+    }
+
+    if ((N % 4 == 0)) k::ernie5_5_hc_post_t1(f, hs, post, comb, hs, N, cs);
+    else k::glm5_hc_post(f, hs, post, comb, hs, N, 1, cs);
+}
+
+void PlainModel::ErnieState::emit_ffn_hc_pre_t1(int l) {
+    ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t N = d.hidden;
+    if ((N % 128 == 0) && d_hc_parts != nullptr) {
+        k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[1], L.hc_scale[1], L.hc_base[1], L.ffn_norm, eps, eps, 20, d_hc_parts,
+                                  y, x, post, comb, N, cs);
+    } else {
+        k::f32_gemv_fp32_mmvf(hs, L.hc_fn[1], mixes, HC * N, MIX, cs);
+        k::glm5_hc_pre(hs, mixes, L.hc_scale[1], L.hc_base[1], eps, eps, 20, y, post, comb, N, 1, cs, HC, 1.0f,
+                       k::HcRms::eps_outside_sqrt);
+        rms(y, L.ffn_norm, x, N, 1);
+    }
+}
+
+void PlainModel::ErnieState::emit_hc_post_and_tap_t1(int l, bool record_taps) {
+    const int64_t N = d.hidden;
+    if ((N % 4 == 0)) k::ernie5_5_hc_post_t1(f, hs, post, comb, hs, N, cs);
+    else k::glm5_hc_post(f, hs, post, comb, hs, N, 1, cs);
+    if (record_taps && drafter.loaded && drafter.tap_buf) {
+        for (size_t ti = 0; ti < drafter.target_layer_ids.size(); ++ti) {
+            if (l + 1 == drafter.target_layer_ids[ti]) {
+                const int64_t n_taps = static_cast<int64_t>(drafter.target_layer_ids.size());
+                k::glm5_hc_mean(hs, y, N, 1, cs);
+                gpu::copy2d_async(drafter.tap_buf + static_cast<int64_t>(ti) * N, static_cast<size_t>(n_taps * N) * 4,
+                                  y, static_cast<size_t>(N) * 4, static_cast<size_t>(N) * 4, 1, cs);
+            }
+        }
+    }
+}
+
+void PlainModel::ErnieState::emit_l0_ffn_t1() {
+    ErnieLayer& L = layers[0];
+    const int64_t N = d.hidden;
+    const int64_t W = L.f_gate.n_out;
+    if (L.f_gate.is_fp8() && L.f_up.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+        k::ernie5_5_fp8_situ_gemv(x, L.f_gate.fp8, L.f_gate.scale, L.f_up.fp8, L.f_up.scale, act, W, N, situ_beta,
+                                  situ_linear_beta, cs);
+        mv(L.f_down, act, W, f, N, 1);
+    } else {
+        mv(L.f_gate, x, N, gu, 2 * W, 1);
+        mv(L.f_up, x, N, gu + W, 2 * W, 1);
+        k::ernie5_5_situ_glu(gu, act, W, 1, situ_beta, situ_linear_beta, cs);
+        mv(L.f_down, act, W, f, N, 1);
+    }
+}
+
+void PlainModel::ErnieState::emit_moe_shared_t1(int l) {
+    ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t N = d.hidden;
+    if (L.f_gate.is_fp8() && L.f_up.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+        k::ernie5_5_fp8_situ_gemv(x, L.f_gate.fp8, L.f_gate.scale, L.f_up.fp8, L.f_up.scale, act, L.f_gate.n_out, N,
+                                  situ_beta, situ_linear_beta, cs);
+    } else {
+        mv(L.f_gate, x, N, gu, 2 * L.f_gate.n_out, 1);
+        mv(L.f_up, x, N, gu + L.f_gate.n_out, 2 * L.f_gate.n_out, 1);
+        k::ernie5_5_situ_glu(gu, act, L.f_gate.n_out, 1, situ_beta, situ_linear_beta, cs);
+    }
+    mv(L.f_down, act, L.f_gate.n_out, shared, N, 1);
+}
+
+void PlainModel::ErnieState::emit_moe_tail_t1(int l) {
+    ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t N = d.hidden;
+    const int64_t LT = d.latent;
+    rms(r, L.latent_norm, r, LT, 1);
+    if (L.fc2.is_fp8() && !act_fp8 && (LT % 16 == 0)) {
+        k::ernie5_5_fp8_gemv(r, LT, L.fc2.fp8, L.fc2.scale, f, N, N, LT, 1, cs, false, shared);
+    } else {
+        mv(L.fc2, r, LT, f, N, 1);
+        k::add_inplace(f, shared, N, cs);
+    }
+}
+
+void PlainModel::ErnieState::emit_moe_zero_sync_t1(int l) {
+    ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t N = d.hidden;
+    const int64_t ml = l - 1;
+    const int64_t E = d.experts;
+    const int64_t LT = d.latent;
+    constexpr int K = 10;
+    mv(L.router, x, N, rlog, 2 * E, 1);
+    k::ernie5_5_router(rlog, L.r_bias, L.r_scale, 1, static_cast<int>(E), K, d_rid, rw, cs);
+    mv(L.fc1, x, N, lat, LT, 1);
+    k::quantize_q8_1(lat, d_q8_1, LT, 1, k::Q81Rule::Decode, cs);
+    emit_moe_shared_t1(l);
+    k::ernie5_5_gather_exp_ptrs(d_rid, d_exp_ptrs + ml * E, d_grp_ptr, K, cs);
+    k::native_expert_grouped(L.dev_fmt, d_grp_ptr, d_grp_start_t1, d_grp_cnt_k, d_grp_dst_t1, d_grp_tok_t1, K, K,
+                             d_q8_1, d_exp_scratch, d_grp_out, cs);
+    k::native_moe_combine(d_grp_out, rw, nullptr, r, LT, K, cs);
+    emit_moe_tail_t1(l);
+}
+
+void PlainModel::ErnieState::emit_moe_dyn_pre_t1(int l, bool copy_lat_cpu) {
+    ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t N = d.hidden;
+    const int64_t E = d.experts;
+    const int64_t LT = d.latent;
+    constexpr int K = 10;
+    // Emit fc1 + activation prep (and async lat D2H for CPU ExpertPool) before router D2H so a single event_record
+    // after this segment guarantees both h_route_{id,w} and h_lat_cpu have arrived while shared_expert overlaps on GPU.
+    mv(L.fc1, x, N, lat, LT, 1);
+    if (L.experts_mxfp4 && act_fp8) {
+        k::ernie5_5_fp8_act_quant_f32(lat, x_pack, 1, LT, cs);
+    } else if (!L.experts_mxfp4) {
+        k::quantize_q8_1(lat, d_q8_1, LT, 1, k::Q81Rule::Decode, cs);
+        if (copy_lat_cpu) {
+            if (!gpu::copy_async(h_lat_cpu, lat, static_cast<size_t>(LT) * 4, cs, "ernie5_5 lat cpu"))
+                throw std::runtime_error(std::string("ernie5_5 lat cpu copy: ") + gpu::last_error());
+        }
+    }
+    mv(L.router, x, N, rlog, 2 * E, 1);
+    k::ernie5_5_router(rlog, L.r_bias, L.r_scale, 1, static_cast<int>(E), K, d_rid, rw, cs);
+    if (!gpu::copy_async(h_route_id, d_rid, static_cast<size_t>(K) * 4, cs, "ernie5_5 rid") ||
+        !gpu::copy_async(h_route_w, rw, static_cast<size_t>(K) * 4, cs, "ernie5_5 rw"))
+        throw std::runtime_error(std::string("ernie5_5 route copy: ") + gpu::last_error());
+}
+
+void PlainModel::ErnieState::emit_head_t1() {
+    const int64_t N = d.hidden;
+    k::f32_gemv_fp32_mmvf(hs, head_fn, hmix, HC * N, HC, cs);
+    k::ernie5_5_hc_head(hs, hmix, head_scale, head_base, eps, eps, y, N, 1, cs);
+    rms(y, out_norm, x, N, 1);
+    mv(lm_head, x, N, logits, d.vocab, 1);
+    k::ernie5_5_multimax(logits, d.vocab, mm_ranges, mm_ts, cs);
+}
+
 // ---- Fast Decode MoE (Track H Steps 2, 3, 5 + Shared GGUF IQ / CPU ExpertPool / Multi-GPU Helper / MXFP4) ----
 
 void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& decode_h_ring_busy) {
@@ -1739,7 +2050,6 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
     const int64_t ml = l - 1;
     const int64_t E = d.experts;
     const int64_t LT = d.latent;
-    const int64_t IF = d.expert_ffn;
     const int64_t K = 10;
     const uint64_t gen = decode_gen.load(std::memory_order_relaxed);
     const auto tm0 = Clock::now();
@@ -1771,11 +2081,9 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
     // RAM while the GPU executes shared expert + VRAM hits in parallel!
     const auto tsh0 = Clock::now();
     mv(L.fc1, x, N, lat, LT, 1);
-    const float* x_lat_in = lat;
     bool lat_cpu_queued = false;
     if (L.experts_mxfp4 && act_fp8) {
         k::ernie5_5_fp8_act_quant_f32(lat, x_pack, 1, LT, cs);
-        x_lat_in = x_pack;
     } else if (!L.experts_mxfp4) {
         k::quantize_q8_1(lat, d_q8_1, LT, 1, k::Q81Rule::Decode, cs);
         if (!zero_sync && can_cpu_overlap) {
@@ -1786,15 +2094,7 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         }
     }
 
-    if (L.f_gate.is_fp8() && L.f_up.is_fp8() && !act_fp8 && (N % 16 == 0)) {
-        k::ernie5_5_fp8_situ_gemv(x, L.f_gate.fp8, L.f_gate.scale, L.f_up.fp8, L.f_up.scale, act, L.f_gate.n_out, N,
-                                  situ_beta, situ_linear_beta, cs);
-    } else {
-        mv(L.f_gate, x, N, gu, 2 * L.f_gate.n_out, 1);
-        mv(L.f_up, x, N, gu + L.f_gate.n_out, 2 * L.f_gate.n_out, 1);
-        k::ernie5_5_situ_glu(gu, act, L.f_gate.n_out, 1, situ_beta, situ_linear_beta, cs);
-    }
-    mv(L.f_down, act, L.f_gate.n_out, shared, N, 1);
+    emit_moe_shared_t1(l);
 
     if (zero_sync) {
         if (profile) {
@@ -1815,13 +2115,7 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
             sp.moe_hits_ms += ms_since(thits0);
         }
         const auto ttail0 = Clock::now();
-        rms(r, L.latent_norm, r, LT, 1);
-        if (L.fc2.is_fp8() && !act_fp8 && (LT % 16 == 0)) {
-            k::ernie5_5_fp8_gemv(r, LT, L.fc2.fp8, L.fc2.scale, f, N, N, LT, 1, cs, false, shared);
-        } else {
-            mv(L.fc2, r, LT, f, N, 1);
-            k::add_inplace(f, shared, N, cs);
-        }
+        emit_moe_tail_t1(l);
         if (profile) {
             sync_for_prof();
             sp.moe_tail_ms += ms_since(ttail0);
@@ -1844,6 +2138,35 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
         sync_for_prof();
         sp.moe_shared_ms += ms_since(ts0);
     }
+
+    run_moe_decode_dynamic_body(l, lat_cpu_queued, /*lat_cpu_ready_at_route=*/false, sp, decode_h_ring_busy, nullptr);
+
+    const auto ttail0 = Clock::now();
+    emit_moe_tail_t1(l);
+    if (profile) {
+        sync_for_prof();
+        sp.moe_tail_ms += ms_since(ttail0);
+        sp.moe_ms += ms_since(tm0);
+    }
+}
+
+void PlainModel::ErnieState::run_moe_decode_dynamic_body(int l, bool lat_cpu_queued, bool lat_cpu_ready_at_route,
+                                                         ErnieStageProfile& sp, bool& decode_h_ring_busy,
+                                                         double* ssd_wait_ms_out) {
+    ErnieLayer& L = layers[static_cast<size_t>(l)];
+    const int64_t ml = l - 1;
+    const int64_t E = d.experts;
+    const int64_t LT = d.latent;
+    const int64_t IF = d.expert_ffn;
+    const int64_t K = 10;
+    const uint64_t gen = decode_gen.load(std::memory_order_relaxed);
+    const float* x_lat_in = (L.experts_mxfp4 && act_fp8) ? x_pack : lat;
+    const bool can_zero_copy_dram =
+        !L.experts_mxfp4 && kernels_read_host && dram_tier.pinned && dram_tier.n_slots >= total_experts &&
+        helpers.empty() && pcie_frac < 0.0 && vram_tier.free_in_layer(ml) == 0;
+    const bool can_cpu_overlap =
+        !L.experts_mxfp4 && use_cpu_pool && cpu_pool && dram_tier.n_slots > 0 && pcie_frac < 0.0 &&
+        ev_lat_cpu != nullptr && h_cpu_accum_pin != nullptr && vram_tier.free_in_layer(ml) == 0;
 
     h_rid.resize(static_cast<size_t>(K));
     h_rw.resize(static_cast<size_t>(K));
@@ -1987,7 +2310,7 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
 
     // 1b) Execute CPU-overlapped DRAM hits in parallel while the GPU runs shared expert + VRAM hits!
     if (n_cpu_dram > 0) {
-        if (!gpu::event_sync(ev_lat_cpu))
+        if (!lat_cpu_ready_at_route && !gpu::event_sync(ev_lat_cpu))
             throw std::runtime_error(std::string("ernie5_5 lat cpu sync: ") + gpu::last_error());
         k::cpu::NativeAct nact{};
         k::cpu::native_quant_act(L.cpu_fmt, h_lat_cpu, nact.bytes);
@@ -2175,8 +2498,12 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
                     auto& sm = staged[static_cast<size_t>(chunk_cpu_idx[ci])];
                     if (sm.wait_sched) {
                         const SlotProjState* stp = ssd_sched.slot_state(sm.sched_slot);
-                        if (stp && !stp->wait_all())
-                            throw std::runtime_error("ernie5_5: SSD demand read failed for CPU expert");
+                        if (stp) {
+                            const auto tw0 = Clock::now();
+                            const bool ok = stp->wait_all();
+                            if (ssd_wait_ms_out) *ssd_wait_ms_out += ms_since(tw0);
+                            if (!ok) throw std::runtime_error("ernie5_5: SSD demand read failed for CPU expert");
+                        }
                     }
                     k::cpu::ExpertJobMulti j{};
                     j.blob = sm.host_ptr;
@@ -2210,8 +2537,12 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
                         if (sm.vram_slot < 0 && temp_used >= D_RING) break;
                         if (sm.wait_sched) {
                             const SlotProjState* stp = ssd_sched.slot_state(sm.sched_slot);
-                            if (stp && !stp->wait_all())
-                                throw std::runtime_error("ernie5_5: SSD demand read failed");
+                            if (stp) {
+                                const auto tw0 = Clock::now();
+                                const bool ok = stp->wait_all();
+                                if (ssd_wait_ms_out) *ssd_wait_ms_out += ms_since(tw0);
+                                if (!ok) throw std::runtime_error("ernie5_5: SSD demand read failed");
+                            }
                         }
                         const uint8_t* src_pin = sm.host_ptr;
                         if (sm.in_dram && !dram_tier.pinned) {
@@ -2293,20 +2624,6 @@ void PlainModel::ErnieState::run_moe_decode(int l, ErnieStageProfile& sp, bool& 
     // Step 2: drop stale prefetches for layers <= ml on this decode generation, and flush queued lookahead for ml+1/2.
     ssd_sched.drop_stale(ml + 1, gen);
     if (la_pending) flush_lookahead();
-
-    const auto ttail0 = Clock::now();
-    rms(r, L.latent_norm, r, LT, 1);
-    if (L.fc2.is_fp8() && !act_fp8 && (LT % 16 == 0)) {
-        k::ernie5_5_fp8_gemv(r, LT, L.fc2.fp8, L.fc2.scale, f, N, N, LT, 1, cs, false, shared);
-    } else {
-        mv(L.fc2, r, LT, f, N, 1);
-        k::add_inplace(f, shared, N, cs);
-    }
-    if (profile) {
-        sync_for_prof();
-        sp.moe_tail_ms += ms_since(ttail0);
-        sp.moe_ms += ms_since(tm0);
-    }
 }
 
 // ---- Forward Window (T = 1..max_t, supports prompt chunks, decode, and multi-token spec verify) --------------
@@ -2451,7 +2768,6 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
 
         embed_lookup(tokens, T, h_emb);
         gpu::copy_async(x, h_emb, static_cast<size_t>(T * N) * 4, cs, "ernie5_5 embed");
-        k::glm5_hc_init(x, hs, N, T, cs);
 
         int32_t* hp = h_small;
         int32_t* hs_in = hp + T;
@@ -2466,111 +2782,348 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
         gpu::copy_async(d_pos, hp, static_cast<size_t>(T) * 4, cs);
         gpu::copy_async(d_steps_in, hs_in, static_cast<size_t>(T * k::kStepCount) * 4, cs);
         if (win_c_blocks > 0) gpu::copy_async(d_bpos, hb, static_cast<size_t>(win_c_blocks) * 4, cs);
-        k::ernie5_5_idx_steps(d_steps_in, T, WINDOW, TOPK, d_steps, cs);
 
         const int nl = static_cast<int>(layers.size());
+        const int n_moe = std::max(0, nl - 1);
+        const bool need_head = (out_toks != nullptr || out_logits != nullptr || dump);
         bool decode_h_ring_busy = false;
-        for (int l = 0; l < nl; ++l) {
-            ErnieLayer& L = layers[static_cast<size_t>(l)];
-            run_attention_and_hc(l, T, pos, win_c_first, sp);
 
-            // FFN mHC read
-            {
-                const auto t0 = Clock::now();
-                if (T == 1 && (N % 128 == 0) && d_hc_parts != nullptr) {
-                    k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[1], L.hc_scale[1], L.hc_base[1], L.ffn_norm, eps, eps, 20,
-                                              d_hc_parts, y, x, post, comb, N, cs);
-                } else {
-                    if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[1], mixes, HC * N, MIX, cs);
-                    else if (T <= 8) k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
-                    else k::f32_gemm_rows(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
-                    k::glm5_hc_pre(hs, mixes, L.hc_scale[1], L.hc_base[1], eps, eps, 20, y, post, comb, N, T, cs, HC,
-                                   1.0f, k::HcRms::eps_outside_sqrt);
-                    rms(y, L.ffn_norm, x, N, T);
+        // Static T=1 decode graph path (99.2% of decode tokens: all non-RATIO-boundary steps, with hardware-independent
+        // StepForm auto-selection via XESTRATA_PLAIN_EAGER=0/1).
+        const int expected_tail = static_cast<int>(pos % RATIO);
+        bool hca_tail_ok = true;
+        if (T == 1 && pos > 0 && ((pos + 1) % RATIO) != 0 && !dump && !profile && n_moe <= 64) {
+            for (const auto& L : layers) {
+                if (!L.dsa && L.tail_len != expected_tail) {
+                    hca_tail_ok = false;
+                    break;
                 }
-                if (profile) {
-                    sync_for_prof();
-                    const double dt = ms_since(t0);
-                    sp.dense_ms += dt;
-                    sp.dense_hc_ms += dt;
+            }
+        } else {
+            hca_tail_ok = false;
+        }
+        const bool graph_eligible = hca_tail_ok;
+        bool ran_static_head = false;
+        bool timing_this = false;
+        bool did_graph_setup = false;
+        double step_ssd_wait_ms = 0.0;
+        const auto t_graph0 = Clock::now();
+
+        if (graph_eligible && step_form.form() != 1) {
+            if (cached_graph_epoch != graph_epoch()) {
+                clear_decode_graphs();
+                cached_graph_epoch = graph_epoch();
+            }
+
+            // Bucket DSA indexer score stride coarsely (4096, 16384, 65536, ... clamped to max_cells) so 1K/32K
+            // decode never triggers mid-generation graph recaptures while extra WGs early-return in 1 check.
+            const int64_t idx_need = std::max<int64_t>(1, pos + 1 - WINDOW);
+            int64_t idx_cap = 4096;
+            while (idx_cap < idx_need && idx_cap < max_cells) idx_cap <<= 2;
+            idx_cap = std::min<int64_t>(idx_cap, max_cells);
+
+            uint64_t zero_sync_mask = 0;
+            uint64_t cpu_overlap_mask = 0;
+            std::vector<int> dyn_layers;
+            dyn_layers.reserve(static_cast<size_t>(n_moe));
+            for (int l = 1; l < nl; ++l) {
+                const int64_t ml = l - 1;
+                const ErnieLayer& L = layers[static_cast<size_t>(l)];
+                const bool can_zero_copy_dram =
+                    !L.experts_mxfp4 && kernels_read_host && dram_tier.pinned && dram_tier.n_slots >= total_experts &&
+                    helpers.empty() && pcie_frac < 0.0 && vram_tier.free_in_layer(ml) == 0;
+                const bool can_cpu_overlap =
+                    !L.experts_mxfp4 && use_cpu_pool && cpu_pool && dram_tier.n_slots > 0 && pcie_frac < 0.0 &&
+                    ev_lat_cpu != nullptr && h_cpu_accum_pin != nullptr && vram_tier.free_in_layer(ml) == 0;
+                const bool zs = can_zero_copy_dram && d_exp_ptrs != nullptr &&
+                                static_cast<size_t>(ml) < layer_gpu_readable.size() &&
+                                layer_gpu_readable[static_cast<size_t>(ml)] == d.experts;
+                if (zs) {
+                    zero_sync_mask |= (uint64_t{1} << ml);
+                    flush_layer_exp_ptrs(ml);
+                } else {
+                    if (can_cpu_overlap) cpu_overlap_mask |= (uint64_t{1} << ml);
+                    dyn_layers.push_back(l);
                 }
             }
 
-            if (l == 0) {
-                const auto td0 = Clock::now();
-                const int64_t W = L.f_gate.n_out;
-                if (T == 1 && L.f_gate.is_fp8() && L.f_up.is_fp8() && !act_fp8 && (N % 16 == 0)) {
-                    k::ernie5_5_fp8_situ_gemv(x, L.f_gate.fp8, L.f_gate.scale, L.f_up.fp8, L.f_up.scale, act, W, N,
-                                              situ_beta, situ_linear_beta, cs);
-                    mv(L.f_down, act, W, f, N, 1);
-                } else {
-                    for (int64_t t0 = 0; t0 < T; t0 += GLU_MICRO) {
-                        const int64_t nt = std::min<int64_t>(GLU_MICRO, T - t0);
-                        mv(L.f_gate, x + t0 * N, N, gu, 2 * W, nt);
-                        mv(L.f_up, x + t0 * N, N, gu + W, 2 * W, nt);
-                        k::ernie5_5_situ_glu(gu, act, W, nt, situ_beta, situ_linear_beta, cs);
-                        mv(L.f_down, act, W, f + t0 * N, N, nt);
+            const DecodeGraphKey gkey{idx_cap, zero_sync_mask, cpu_overlap_mask, need_head,
+                                      drafter.loaded && drafter.tap_buf != nullptr};
+            timing_this = (step_form.form() == -1);
+            if (timing_this && (!has_timing_key || !(timing_key == gkey))) {
+                has_timing_key = true;
+                timing_key = gkey;
+                timing_trial = 0;
+                timing_ms[0] = 0.0;
+                timing_ms[1] = 0.0;
+            }
+            const bool want_graph = (!timing_this || (timing_trial & 1) != 0);
+
+            if (decode_graphs.size() >= 8 && decode_graphs.find(gkey) == decode_graphs.end()) clear_decode_graphs();
+            DecodeGraphPlan& plan = decode_graphs[gkey];
+
+            auto emit_main_seg = [&](size_t si) {
+                int l_begin = 1;
+                if (si == 0) {
+                    k::glm5_hc_init(x, hs, N, 1, cs);
+                    k::ernie5_5_idx_steps(d_steps_in, 1, WINDOW, TOPK, d_steps, cs);
+                    if (nl > 0) {
+                        emit_attention_and_hc_t1_static(0, gkey.idx_cap);
+                        emit_ffn_hc_pre_t1(0);
+                        emit_l0_ffn_t1();
+                        emit_hc_post_and_tap_t1(0, gkey.record_taps);
                     }
+                    l_begin = 1;
+                } else {
+                    const int prev_l = dyn_layers[si - 1];
+                    emit_moe_tail_t1(prev_l);
+                    emit_hc_post_and_tap_t1(prev_l, gkey.record_taps);
+                    l_begin = prev_l + 1;
                 }
-                if (profile) {
-                    sync_for_prof();
-                    const double dt = ms_since(td0);
-                    sp.dense_ms += dt;
-                    sp.dense_l0_ms += dt;
+                const int l_end = (si < dyn_layers.size()) ? dyn_layers[si] : nl;
+                for (int l = l_begin; l < l_end; ++l) {
+                    emit_attention_and_hc_t1_static(l, gkey.idx_cap);
+                    emit_ffn_hc_pre_t1(l);
+                    emit_moe_zero_sync_t1(l);
+                    emit_hc_post_and_tap_t1(l, gkey.record_taps);
+                }
+                if (si < dyn_layers.size()) {
+                    const int next_l = dyn_layers[si];
+                    const int64_t next_ml = next_l - 1;
+                    const bool copy_lat = ((gkey.cpu_overlap_mask >> next_ml) & uint64_t{1}) != 0;
+                    emit_attention_and_hc_t1_static(next_l, gkey.idx_cap);
+                    emit_ffn_hc_pre_t1(next_l);
+                    emit_moe_dyn_pre_t1(next_l, copy_lat);
+                } else if (gkey.need_head) {
+                    emit_head_t1();
+                }
+            };
+
+            auto run_boundary = [&](size_t bi) {
+                const int l = dyn_layers[bi];
+                const int64_t ml = l - 1;
+                const uint64_t gen = decode_gen.load(std::memory_order_relaxed);
+                if (!gpu::event_record(ev_route, cs))
+                    throw std::runtime_error(std::string("ernie5_5 route event: ") + gpu::last_error());
+                // Launch the 2-kernel shared expert directly so GPU runs it while host syncs ev_route (avoids 42
+                // tiny 2-node graph captures/launches whose per-launch overhead exceeds direct submission).
+                emit_moe_shared_t1(l);
+                if (lookahead_enabled && ml + 1 < static_cast<int64_t>(layers.size()) - 1) {
+                    queue_lookahead(ml, gen, y, shared);
+                }
+                if (!gpu::event_sync(ev_route))
+                    throw std::runtime_error(std::string("ernie5_5 route sync: ") + gpu::last_error());
+                const bool lat_cpu_queued = ((gkey.cpu_overlap_mask >> ml) & uint64_t{1}) != 0;
+                run_moe_decode_dynamic_body(l, lat_cpu_queued, /*lat_cpu_ready_at_route=*/true, sp, decode_h_ring_busy,
+                                            &step_ssd_wait_ms);
+            };
+
+            const size_t n_dyn_layers = dyn_layers.size();
+            const size_t n_main = n_dyn_layers + 1;
+            if (!want_graph || !plan.warmed) {
+                if (want_graph) did_graph_setup = true;
+                plan.warmed = true;
+                for (size_t si = 0; si < n_main; ++si) {
+                    emit_main_seg(si);
+                    if (si < n_dyn_layers) run_boundary(si);
+                }
+            } else if (!plan.main_segs.empty()) {
+                for (size_t si = 0; si < plan.main_segs.size(); ++si) {
+                    if (!gpu::graph_launch(plan.main_segs[si], cs))
+                        throw std::runtime_error(std::string("ernie5_5 graph launch: ") + gpu::last_error());
+                    if (si < plan.dyn_layers.size()) run_boundary(si);
                 }
             } else {
-                if (T == 1) run_moe_decode(l, sp, decode_h_ring_busy);
-                else run_moe_prefill(l, T, sp);
-                if (dump) {
-                    append_dump(dump_dir + "/route" + std::to_string(l) + ".i32", h_rid.data(), h_rid.size() * 4);
-                    append_dump(dump_dir + "/route" + std::to_string(l) + ".f32", h_rw.data(), h_rw.size() * 4);
+                did_graph_setup = true;
+                bool capturing_ok = true;
+                std::vector<gpu::Graph*> cap_main;
+                cap_main.reserve(n_main);
+                auto destroy_caps = [&]() {
+                    for (gpu::Graph* cg : cap_main)
+                        if (cg != nullptr) gpu::graph_destroy(cg);
+                    cap_main.clear();
+                };
+                auto capture_one = [&](const std::function<void()>& body, gpu::Graph*& out_g) -> bool {
+                    out_g = nullptr;
+                    (void) gpu::stream_sync(cs);
+                    if (!gpu::begin_capture(cs)) {
+                        if (!graph_disabled_log) {
+                            std::fprintf(stderr, "xestrata (ernie5.5): graph capture failed (%s); using direct submit\n",
+                                         gpu::last_error());
+                            graph_disabled_log = true;
+                        }
+                        return false;
+                    }
+                    try {
+                        body();
+                    } catch (const std::exception& ce) {
+                        gpu::abandon_capture(cs);
+                        if (!graph_disabled_log) {
+                            std::fprintf(stderr, "xestrata (ernie5.5): graph capture failed (%s); using direct submit\n",
+                                         ce.what());
+                            graph_disabled_log = true;
+                        }
+                        return false;
+                    }
+                    if (!gpu::end_capture(cs, &out_g) || out_g == nullptr) {
+                        if (!graph_disabled_log) {
+                            std::fprintf(stderr, "xestrata (ernie5.5): graph capture failed (%s); using direct submit\n",
+                                         gpu::last_error());
+                            graph_disabled_log = true;
+                        }
+                        return false;
+                    }
+                    return true;
+                };
+                try {
+                    for (size_t si = 0; si < n_main; ++si) {
+                        if (capturing_ok) {
+                            gpu::Graph* mg = nullptr;
+                            if (capture_one([&]() { emit_main_seg(si); }, mg)) {
+                                cap_main.push_back(mg);
+                                if (!gpu::graph_launch(mg, cs))
+                                    throw std::runtime_error(std::string("ernie5_5 graph launch: ") +
+                                                             gpu::last_error());
+                            } else {
+                                destroy_caps();
+                                capturing_ok = false;
+                                step_form.fix(1);
+                                emit_main_seg(si);
+                            }
+                        } else {
+                            emit_main_seg(si);
+                        }
+                        if (si < n_dyn_layers) run_boundary(si);
+                    }
+                } catch (...) {
+                    destroy_caps();
+                    throw;
+                }
+                if (capturing_ok) {
+                    plan.dyn_layers = std::move(dyn_layers);
+                    plan.main_segs = std::move(cap_main);
                 }
             }
 
-            {
-                const auto th1 = Clock::now();
-                if (T == 1 && (N % 4 == 0)) k::ernie5_5_hc_post_t1(f, hs, post, comb, hs, N, cs);
-                else k::glm5_hc_post(f, hs, post, comb, hs, N, T, cs);
-                if (profile) {
-                    sync_for_prof();
-                    const double dt = ms_since(th1);
-                    sp.dense_ms += dt;
-                    sp.dense_hc_ms += dt;
-                }
+            const int64_t n_zs = static_cast<int64_t>(n_moe) - static_cast<int64_t>(n_dyn_layers);
+            if (n_zs > 0) {
+                constexpr int64_t K = 10;
+                sp.zero_sync_experts += n_zs * K;
+                sp.vram_hits += n_zs * K;
+                stat_hits += n_zs * K;
             }
-            // Capture stream-averaged hidden state taps for DSpark drafter (target_layer_ids = [40, 41, 42])
-            if (drafter.loaded && drafter.tap_buf) {
-                for (size_t ti = 0; ti < drafter.target_layer_ids.size(); ++ti) {
-                    if (l + 1 == drafter.target_layer_ids[ti]) {
-                        const int64_t n_taps = static_cast<int64_t>(drafter.target_layer_ids.size());
-                        k::glm5_hc_mean(hs, y, N, T, cs);
-                        gpu::copy2d_async(drafter.tap_buf + static_cast<int64_t>(ti) * N,
-                                          static_cast<size_t>(n_taps * N) * 4, y, static_cast<size_t>(N) * 4,
-                                          static_cast<size_t>(N) * 4, static_cast<size_t>(T), cs);
+            for (auto& L : layers) {
+                if (!L.dsa) L.tail_len = expected_tail + 1;
+            }
+            if (gkey.record_taps) drafter.last_tap_row = 0;
+            ran_static_head = gkey.need_head;
+        } else {
+            k::glm5_hc_init(x, hs, N, T, cs);
+            k::ernie5_5_idx_steps(d_steps_in, T, WINDOW, TOPK, d_steps, cs);
+            for (int l = 0; l < nl; ++l) {
+                ErnieLayer& L = layers[static_cast<size_t>(l)];
+                run_attention_and_hc(l, T, pos, win_c_first, sp);
+
+                // FFN mHC read
+                {
+                    const auto t0 = Clock::now();
+                    if (T == 1 && (N % 128 == 0) && d_hc_parts != nullptr) {
+                        k::ernie5_5_hc_pre_rms_t1(hs, L.hc_fn[1], L.hc_scale[1], L.hc_base[1], L.ffn_norm, eps, eps, 20,
+                                                  d_hc_parts, y, x, post, comb, N, cs);
+                    } else {
+                        if (T == 1) k::f32_gemv_fp32_mmvf(hs, L.hc_fn[1], mixes, HC * N, MIX, cs);
+                        else if (T <= 8)
+                            k::f32_gemv_fp32_mmvf_multi(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
+                        else k::f32_gemm_rows(hs, HC * N, L.hc_fn[1], mixes, MIX, HC * N, MIX, T, cs);
+                        k::glm5_hc_pre(hs, mixes, L.hc_scale[1], L.hc_base[1], eps, eps, 20, y, post, comb, N, T, cs,
+                                       HC, 1.0f, k::HcRms::eps_outside_sqrt);
+                        rms(y, L.ffn_norm, x, N, T);
+                    }
+                    if (profile) {
+                        sync_for_prof();
+                        const double dt = ms_since(t0);
+                        sp.dense_ms += dt;
+                        sp.dense_hc_ms += dt;
                     }
                 }
-                drafter.last_tap_row = T - 1;
-            }
-            if (dump) {
-                std::vector<float> h_st(static_cast<size_t>(T) * HC * static_cast<size_t>(N));
-                download(h_st.data(), hs, h_st.size() * 4);
-                append_dump(dump_dir + "/l" + std::to_string(l) + ".f32", h_st.data(), h_st.size() * 4);
+
+                if (l == 0) {
+                    const auto td0 = Clock::now();
+                    const int64_t W = L.f_gate.n_out;
+                    if (T == 1 && L.f_gate.is_fp8() && L.f_up.is_fp8() && !act_fp8 && (N % 16 == 0)) {
+                        k::ernie5_5_fp8_situ_gemv(x, L.f_gate.fp8, L.f_gate.scale, L.f_up.fp8, L.f_up.scale, act, W, N,
+                                                  situ_beta, situ_linear_beta, cs);
+                        mv(L.f_down, act, W, f, N, 1);
+                    } else {
+                        for (int64_t t0 = 0; t0 < T; t0 += GLU_MICRO) {
+                            const int64_t nt = std::min<int64_t>(GLU_MICRO, T - t0);
+                            mv(L.f_gate, x + t0 * N, N, gu, 2 * W, nt);
+                            mv(L.f_up, x + t0 * N, N, gu + W, 2 * W, nt);
+                            k::ernie5_5_situ_glu(gu, act, W, nt, situ_beta, situ_linear_beta, cs);
+                            mv(L.f_down, act, W, f + t0 * N, N, nt);
+                        }
+                    }
+                    if (profile) {
+                        sync_for_prof();
+                        const double dt = ms_since(td0);
+                        sp.dense_ms += dt;
+                        sp.dense_l0_ms += dt;
+                    }
+                } else {
+                    if (T == 1) run_moe_decode(l, sp, decode_h_ring_busy);
+                    else run_moe_prefill(l, T, sp);
+                    if (dump) {
+                        append_dump(dump_dir + "/route" + std::to_string(l) + ".i32", h_rid.data(), h_rid.size() * 4);
+                        append_dump(dump_dir + "/route" + std::to_string(l) + ".f32", h_rw.data(), h_rw.size() * 4);
+                    }
+                }
+
+                {
+                    const auto th1 = Clock::now();
+                    if (T == 1 && (N % 4 == 0)) k::ernie5_5_hc_post_t1(f, hs, post, comb, hs, N, cs);
+                    else k::glm5_hc_post(f, hs, post, comb, hs, N, T, cs);
+                    if (profile) {
+                        sync_for_prof();
+                        const double dt = ms_since(th1);
+                        sp.dense_ms += dt;
+                        sp.dense_hc_ms += dt;
+                    }
+                }
+                // Capture stream-averaged hidden state taps for DSpark drafter (target_layer_ids = [40, 41, 42])
+                if (drafter.loaded && drafter.tap_buf) {
+                    for (size_t ti = 0; ti < drafter.target_layer_ids.size(); ++ti) {
+                        if (l + 1 == drafter.target_layer_ids[ti]) {
+                            const int64_t n_taps = static_cast<int64_t>(drafter.target_layer_ids.size());
+                            k::glm5_hc_mean(hs, y, N, T, cs);
+                            gpu::copy2d_async(drafter.tap_buf + static_cast<int64_t>(ti) * N,
+                                              static_cast<size_t>(n_taps * N) * 4, y, static_cast<size_t>(N) * 4,
+                                              static_cast<size_t>(N) * 4, static_cast<size_t>(T), cs);
+                        }
+                    }
+                    drafter.last_tap_row = T - 1;
+                }
+                if (dump) {
+                    std::vector<float> h_st(static_cast<size_t>(T) * HC * static_cast<size_t>(N));
+                    download(h_st.data(), hs, h_st.size() * 4);
+                    append_dump(dump_dir + "/l" + std::to_string(l) + ".f32", h_st.data(), h_st.size() * 4);
+                }
             }
         }
 
         // Output head (last row when !want_all_logits, else every row 0..T-1 for speculative verification)
-        const bool need_head = (out_toks != nullptr || out_logits != nullptr || dump);
         if (need_head) {
             const auto th2 = Clock::now();
             const int r_begin = want_all_logits ? 0 : (T - 1);
             const int r_end = T;
             for (int ri = r_begin; ri < r_end; ++ri) {
-                const float* row_hs = hs + static_cast<int64_t>(ri) * HC * N;
-                k::f32_gemv_fp32_mmvf(row_hs, head_fn, hmix, HC * N, HC, cs);
-                k::ernie5_5_hc_head(row_hs, hmix, head_scale, head_base, eps, eps, y, N, 1, cs);
-                rms(y, out_norm, x, N, 1);
-                mv(lm_head, x, N, logits, d.vocab, 1);
-                k::ernie5_5_multimax(logits, d.vocab, mm_ranges, mm_ts, cs);
+                if (!ran_static_head) {
+                    const float* row_hs = hs + static_cast<int64_t>(ri) * HC * N;
+                    k::f32_gemv_fp32_mmvf(row_hs, head_fn, hmix, HC * N, HC, cs);
+                    k::ernie5_5_hc_head(row_hs, hmix, head_scale, head_base, eps, eps, y, N, 1, cs);
+                    rms(y, out_norm, x, N, 1);
+                    mv(lm_head, x, N, logits, d.vocab, 1);
+                    k::ernie5_5_multimax(logits, d.vocab, mm_ranges, mm_ts, cs);
+                }
 
                 if (out_logits != nullptr) {
                     const size_t dst_off = want_all_logits ? static_cast<size_t>(ri) * static_cast<size_t>(d.vocab) : 0;
@@ -2615,6 +3168,17 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
         if (decode_h_ring_busy && !gpu::event_sync(ev_decode_miss))
             throw std::runtime_error("ernie5_5: decode miss sync");
         if (!gpu::stream_sync(cs)) throw std::runtime_error(std::string("ernie5_5 window: ") + gpu::last_error());
+        if (timing_this && step_form.form() == -1 && !did_graph_setup) {
+            const double step_gpu_ms = std::max(0.0, ms_since(t_graph0) - step_ssd_wait_ms);
+            if (timing_trial >= 2) timing_ms[(timing_trial & 1) == 0 ? 1 : 0] += step_gpu_ms;
+            if (++timing_trial == 10) {
+                const int chosen = timing_ms[1] < timing_ms[0] ? 1 : 0;
+                step_form.fix(chosen);
+                std::fprintf(stderr,
+                             "xestrata (ernie5.5): the decode step %s (timed: %.2f ms with a graph, %.2f ms without)\n",
+                             chosen == 1 ? "without a graph" : "with a graph", timing_ms[0] / 4.0, timing_ms[1] / 4.0);
+            }
+        }
         sp.tokens += T;
         sp.total_ms += ms_since(t_step0);
         cur_pos = pos + T;
