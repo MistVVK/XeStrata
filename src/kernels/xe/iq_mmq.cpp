@@ -322,6 +322,47 @@ bool fx_split() {
     return on;
 }
 
+// Compute-core count estimate derived solely from device capability queries (max_compute_units and the selected
+// matrix sub-group width, never GPU model or vendor strings).  Sub-group 16/8 devices report fine-grained execution
+// units (8/16 per core), whereas sub-group 32 devices report CUs/SMs directly.
+int64_t core_spread_target(const sycl::device& d, int is) {
+    static core::PerDevice<int64_t> per_device;
+    const int64_t cu = per_device.get(d, [&d] {
+        return std::max<int64_t>(1, (int64_t) d.get_info<sycl::info::device::max_compute_units>());
+    });
+    const int64_t div = is == 1 ? 8 : is == 2 ? 16 : 1;
+    return std::max<int64_t>(1, cu / div);
+}
+
+// XESTRATA_IQ_MMQ_SMALL_WG=0 disables small work-group core-spreading (WN=64, 4 sub-groups on SG16) for A/B testing;
+// =force also enables it on SG32 (NSGN=2 -> 2 waves/WG) for cross-architecture A/B probing.
+int small_wg_mode() {
+    static const int mode = [] {
+        const char* v = strata::env_get("IQ_MMQ_SMALL_WG");
+        if (v == nullptr) return 1;
+        if (v[0] == '0') return 0;
+        if (v[0] == 'f' || v[0] == '2') return 2;
+        return 1;
+    }();
+    return mode;
+}
+
+bool want_small_wg(sycl::queue& q, int is, int n, int64_t w_rows, int64_t max_rows) {
+    const int mode = small_wg_mode();
+    if (mode == 0 || max_rows > 16 || w_rows < 64) return false;
+    // Default (mode==1): enable only on matrix sub-group width <= 16 (is != 0, where NSGN=2 keeps >=4 sub-groups/WG;
+    // on SG32 WMMA, NSGN=2 drops to 2 waves/WG and regressed 15-30% on RX 9060 XT) and only where WN=64 places
+    // >= 2 WGs per core so Split-K combine overhead is eliminated without under-populating cores (B70 N=4096 o_proj
+    // M=8..16: Q4_0 90.6 -> 62.8 us [+44%], Q4_K 95.7 -> 80.5 us [+19%]; N=2048/2560 keep WN=128 + Split-K).
+    if (mode == 1 && is == 0) return false;
+    const int64_t cores = core_spread_target(q.get_device(), is);
+    const int64_t wg_128 = (int64_t) std::max(n, 1) * ((w_rows + 127) / 128);
+    const int64_t wg_64 = (int64_t) std::max(n, 1) * ((w_rows + 63) / 64);
+    if (mode == 2) return wg_128 < 2 * cores;
+    return wg_128 < 2 * cores && wg_64 >= 2 * cores;
+}
+
+
 }  // namespace strata::kernels::iq_mmq_xe
 
 namespace strata::kernels {
