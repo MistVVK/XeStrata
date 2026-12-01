@@ -3381,8 +3381,9 @@ def check_svm_kernel(makers: set) -> None:
     if kernel_check.xe_gpu() and svm_broken_kernel(rel):
         warn(f"Linux {rel} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM "
              "moves can oops the kernel or leak memory silently on xe GPUs. XeStrata works around nothing here; "
-             "use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with "
-             "the fix). A container (Podman, incus) runs on the host's kernel, so change the host's")
+             "switch to Ubuntu 26.04's HWE kernel (linux-hwe-7.3), use Fedora 44 or 45, or stay on a kernel "
+             "without the error (Ubuntu's 7.0.0-38 or earlier). A container (Podman, incus) runs on the host's "
+             "kernel, so change the host's")
 
 
 IOMMU_PT = {   # the kernel option iommu=pt, set the way each distribution's boot loader takes it

@@ -319,8 +319,9 @@ Run `xestrata --setup`: it says what is missing and the command that installs it
 
 **Ubuntu's kernel has the broken SVM change.**
 Ubuntu 26.04's 7.0.0 kernels from ABI 40 on, with the xe driver, break pages the GPU moves. When that applies,
-the start log and About show a notice. Use Fedora 44 or 45, or a kernel with the fix. A container runs on the
-host's kernel, so Podman is no escape.
+the start log and About show a notice. Switch to Ubuntu 26.04's HWE kernel (`linux-hwe-7.3`), use Fedora 44 or 45,
+or stay on a kernel without the error (7.0.0-38 or earlier). A container runs on the host's kernel, so Podman is no
+escape.
 
 **Setup says the driver or IGC is old; a VRAM allocation was refused.**
 Some versions of Intel's GPU driver and IGC refuse allocations or run slower. Update them the way setup shows

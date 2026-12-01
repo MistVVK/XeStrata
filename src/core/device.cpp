@@ -345,7 +345,7 @@ CompilerWorkaround intel_compiler_workaround() {
 // SVMFIX/evidence/fedora-kernels), so Fedora 44 and 45 (7.2.15 and 7.3.3/7.3.4 at 2026-11-19) do not carry the error;
 // whether Fedora's own patches add anything is not checked (unverified: its kernels track upstream stable, and the
 // one-sided backport is Ubuntu's own).  The engine works around nothing: it tells the user to leave the kernel
-// (Fedora 44 or 45, or 7.0.0-38 or earlier, or the build with the fix).  The notice's conditions, in one place as
+// (Ubuntu 26.04's HWE kernel linux-hwe-7.3, Fedora 44 or 45, or 7.0.0-38 or earlier).  The notice's conditions, in one place as
 // the IGC workaround's are: Linux, the kernel's release carries the error (svm_broken_kernel), and an xe GPU of
 // graphics IP 20 or later is present (the IGC workaround's xe2 query).
 std::string g_svm_workaround_release;   // set by engine_devices when the notice applies to a listed GPU
@@ -443,9 +443,9 @@ const std::vector<sycl::device>& engine_devices() {
             g_svm_workaround_release = svm;
             std::fprintf(stderr, "Xe runtime: the xe driver's SVM is broken on Linux %s (Ubuntu's 7.0.0 from ABI 40 on): "
                                  "a page the SVM moves can oops the kernel or leak memory silently on xe GPUs such as this one. "
-                                 "XeStrata works around nothing here; use Fedora 44 or 45, or a kernel without the error "
-                                 "(Ubuntu's 7.0.0-38 or earlier, or the build with the fix). A container (Podman, incus) runs on "
-                                 "the host's kernel, so it is no escape.\n", svm.c_str());
+                                 "XeStrata works around nothing here; switch to Ubuntu 26.04's HWE kernel (linux-hwe-7.3), use "
+                                 "Fedora 44 or 45, or stay on a kernel without the error (Ubuntu's 7.0.0-38 or earlier). "
+                                 "A container (Podman, incus) runs on the host's kernel, so it is no escape.\n", svm.c_str());
         }
         return found;
     }();
