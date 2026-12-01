@@ -559,6 +559,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/native_gdn.cpp src/kernels/xe/native_moe.cpp
                                     src/kernels/xe/fused_gdn.cpp src/kernels/xe/native_gdn_preprocess.cpp
                                     src/kernels/xe/yskn.cpp src/kernels/xe/yskn_mma.cpp
+                                    src/kernels/xe/iqr.cpp src/kernels/xe/iqr_mma.cpp
                                     src/kernels/xe/native_ple_postops.cpp src/kernels/xe/native_qsa.cpp
                                     src/kernels/xe/native_qsa_score.cpp src/kernels/xe/native_qsa_indexer.cpp
                                     src/kernels/xe/native_flash_attn.cpp src/kernels/xe/qsa_select.cpp
@@ -1994,7 +1995,7 @@ add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu
             src/kernels/cpu/cpu_ops.cpp src/kernels/cpu/vision_cpu.cpp src/kernels/cpu/vision_cpu_avx2.cpp
             src/kernels/cpu/vision_cpu_avx512.cpp src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp
             src/kernels/cpu/latent_rows.cpp src/quant/sk_codecs.cpp src/quant/sk_codecs_avx512.cpp
-            src/artifact/rad_reader.cpp)
+            src/artifact/rad_reader.cpp src/kernels/cpu/iqr_cpu.cpp)
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
