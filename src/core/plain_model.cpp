@@ -407,7 +407,9 @@ bool PlainModel::upload_yskn(const std::string& name, W& w, std::string& err) {
                     for (int64_t c = 0; c < dv; ++c)
                         perm[(size_t) (base + (i * vpk + j) * dv + c)] = (int32_t) (base + (j * nk + i) * dv + c);
         }
-        const std::vector<uint32_t> words = strata::yskn::device_order(*yskn_, *t);
+        std::vector<uint32_t> words = strata::yskn::device_order(*yskn_, *t);
+        d.lno_packed =
+            strata::kernels::yskn_pack_lno_if_preferred(words.data(), words.size(), d.rows, d.cols, d.bits, cs_);
         auto put = [&](const void* src, size_t bytes) -> void* {
             void* p = strata::gpu::alloc_device(bytes);
             if (p == nullptr) return nullptr;
@@ -5779,12 +5781,58 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         } else if (!q8) {
             yskn_x_cur = nullptr;
             k::native_qsa_rms_norm_weighted(mhc ? g_y_ : ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
-            proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);   // (each quantizes hn_ again: a file may mix the types)
-            proj(b.sh_up, hn_, sh_up_, ffn_t, true);
-            if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
-            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
-            proj(b.sh_down, sh_gate_, moe_out_, ffn_t, true);
-            if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
+            const bool yskn_ffn = b.sh_gate.yk != nullptr && b.sh_up.yk != nullptr && b.sh_down.yk != nullptr && !lr &&
+                                  (ffn_t <= k::kYsknMaxRows || (ffn_t <= k::kYsknMmaRows && k::yskn_mma_take(ffn_t, cs))) &&
+                                  b.sh_up.yk->perm_out == nullptr && b.sh_down.yk->perm_in == nullptr &&
+                                  b.sh_up.yk->rows == b.sh_up.yk->rows_used && b.sh_up.yk->rows == b.sh_down.yk->cols;
+            if (yskn_ffn) {
+                const k::YsknDev& wg = *b.sh_gate.yk;
+                const k::YsknDev& wu = *b.sh_up.yk;
+                const k::YsknDev& wd = *b.sh_down.yk;
+                const k::YsknScratch sg = k::yskn_scratch_parts(wg, yskn_scratch_);
+                k::yskn_act(wg, hn_, b.sh_gate.n_in, ffn_t, sg.xq, sg.alpha, cs);
+                // sh_up_ ([max_t, FS] FP32) is unused here and holds xq_down + alpha_down without aliasing yskn_scratch_
+                auto* tmp = reinterpret_cast<uint8_t*>(sh_up_);
+                const size_t xq_bytes = (((size_t) ffn_t * (size_t) wd.cols) + 255) / 256 * 256;
+                auto* xq_d = reinterpret_cast<int8_t*>(tmp);
+                auto* alpha_d = reinterpret_cast<float*>(tmp + xq_bytes);
+                const bool dual_fuse = wg.n_workers == 1 && wg.perm_out == nullptr && wg.rows == wg.rows_used &&
+                                       wg.rows == wd.cols && wu.sign_in == wg.sign_in && wu.perm_in == wg.perm_in &&
+                                       wu.cols == wg.cols;
+                if (dual_fuse) {
+                    // sh_gate_ is allocated as T * FS * 8 bytes (exact fit for nw=1 int64 part_gate)
+                    auto* part_g = reinterpret_cast<int64_t*>(sh_gate_);
+                    k::yskn_gemv_auto(wg, sg.xq, sg.alpha, ffn_t, part_g, cs);
+                    const k::YsknScratch su = k::yskn_scratch_parts(wu, yskn_scratch_);
+                    k::yskn_gemv_auto(wu, su.xq, su.alpha, ffn_t, su.part, cs);
+                    k::yskn_finish_gate_up_swiglu_act(wg, part_g, wu, su.part, su.alpha, wd, ffn_t, xq_d, alpha_d, cs);
+                } else {
+                    k::yskn_gemv_auto(wg, sg.xq, sg.alpha, ffn_t, sg.part, cs);
+                    k::yskn_finish(wg, sg.part, sg.alpha, ffn_t, sh_gate_, FS, cs);
+                    const k::YsknScratch su = k::yskn_scratch_parts(wu, yskn_scratch_);
+                    if (wu.sign_in != wg.sign_in || wu.perm_in != wg.perm_in || wu.cols != wg.cols)
+                        k::yskn_act(wu, hn_, b.sh_up.n_in, ffn_t, su.xq, su.alpha, cs);
+                    k::yskn_gemv_auto(wu, su.xq, su.alpha, ffn_t, su.part, cs);
+                    k::yskn_finish_swiglu_act(wu, su.part, su.alpha, sh_gate_, FS, wd, ffn_t, xq_d, alpha_d, cs);
+                }
+                const k::YsknScratch sd = k::yskn_scratch_parts(wd, yskn_scratch_);
+                k::yskn_gemv_auto(wd, xq_d, alpha_d, ffn_t, sd.part, cs);
+                const bool fused_add = !mhc && b.ffn_post == nullptr && !k::cvec().covers_block_out(s.physical_layer(visit));
+                if (fused_add) {
+                    k::yskn_finish(wd, sd.part, alpha_d, ffn_t, ffn_x, N, cs, true);
+                    steer(b, ffn_t, ffn_x, cs);
+                    if (!tail_cut) tap_block(b, T, cs);
+                    return true;
+                }
+                k::yskn_finish(wd, sd.part, alpha_d, ffn_t, moe_out_, N, cs);
+            } else {
+                proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);   // (each quantizes hn_ again: a file may mix the types)
+                proj(b.sh_up, hn_, sh_up_, ffn_t, true);
+                if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
+                k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+                proj(b.sh_down, sh_gate_, moe_out_, ffn_t, true);
+                if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
+            }
         } else {
             k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : ffn_x, b.post_norm, hn_, xq_, (int) N, ffn_t, eps, cs);
             float* up = sh_up_;

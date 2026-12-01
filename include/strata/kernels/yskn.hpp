@@ -49,7 +49,12 @@ struct YsknDev {
     int cols = 0;          ///< a multiple of 512
     int bits = 6;          ///< K: bits a step, in {4, 5, 6, 7, 8, 10} (2 to 5 bpw)
     int n_workers = 1;     ///< the work-items a row's columns are divided among (1 .. cols / 512)
+    bool lno_packed = false;  ///< words repacked tile16-contiguous for 16x8x32 warp-coalesced loads (same byte size)
 };
+
+/// Repack `device_order` words in place into tile16-contiguous lane order when the device's matrix capability prefers
+/// it (16x8x32 INT8 tensor cores, even K).  Returns true iff `words` was repacked (caller sets `YsknDev::lno_packed`).
+bool yskn_pack_lno_if_preferred(uint32_t* words, size_t n_words, int rows, int cols, int bits, void* stream);
 
 /// The int8 activations of T rows of x (row stride ldx, cols values read through perm_in): q [T][cols], alpha
 /// [T][cols / 512]
@@ -59,8 +64,21 @@ void yskn_act_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int T, int
 /// The DP4a form's int64 partial sums of T <= kYsknMaxRows rows: part [n_workers][T][rows]
 void yskn_gemv(const YsknDev& w, const int8_t* q, const float* alpha, int T, int64_t* part, void* stream);
 /// y [T] (row stride ldy, T <= kWindowMaxT) at the engine's rows: the partial sums added, times max alpha * 2^-24 and
-/// tau, the output rotation; the rows past rows_used are not written
-void yskn_finish(const YsknDev& w, const int64_t* part, const float* alpha, int T, float* y, int64_t ldy, void* stream);
+/// tau, the output rotation; the rows past rows_used are not written.  When `add` is true, adds into y in place.
+void yskn_finish(const YsknDev& w, const int64_t* part, const float* alpha, int T, float* y, int64_t ldy, void* stream,
+                 bool add = false);
+/// Fused FFN bridge for .yskn decode: finishes `up` from `part_up`, applies SwiGLU(gate, up), and rotates/quantizes
+/// into `xq_down` / `alpha_down` for `down` in one pass (requires up.perm_out == null, down.perm_in == null,
+/// up.rows == up.rows_used == down.cols; `xq_down` / `alpha_down` must not alias `part_up` / `alpha_in`).
+void yskn_finish_swiglu_act(const YsknDev& up, const int64_t* part_up, const float* alpha_in, const float* gate,
+                            int64_t ld_gate, const YsknDev& down, int T, int8_t* xq_down, float* alpha_down,
+                            void* stream);
+/// Dual-finish fused FFN bridge for .yskn decode: finishes both `gate` (`part_gate`) and `up` (`part_up`) directly in
+/// registers without materializing intermediate FP32 gate/up buffers, applies SwiGLU(gate, up), and rotates/quantizes
+/// into `xq_down` / `alpha_down` for `down` in one pass.
+void yskn_finish_gate_up_swiglu_act(const YsknDev& gate_w, const int64_t* part_gate, const YsknDev& up_w,
+                                    const int64_t* part_up, const float* alpha_in, const YsknDev& down_w, int T,
+                                    int8_t* xq_down, float* alpha_down, void* stream);
 /// The product of T rows: the activations, the multiply (the matrix form where yskn_mma_take says so, in launches of
 /// kYsknMmaRows; else DP4a in launches of kYsknMaxRows), the finish; the scratch: yskn_scratch_bytes(w, T)
 void yskn_proj(const YsknDev& w, const float* x, int64_t ldx, int T, float* y, int64_t ldy, void* scratch,
@@ -107,8 +125,13 @@ void yskn_gemv_auto(const YsknDev& w, const int8_t* q, const float* alpha, int T
 
 /// The matrix's FP16 rows [rows][cols] in the rotated basis (FP16 of lut16 times the row's scale)
 void yskn_dequant_f16(const YsknDev& w, uint16_t* out, void* stream);
+/// Column slice [col0, col0 + col_count) (multiples of 256) decoded into FP16 rows [rows][col_count]
+void yskn_dequant_f16_slice(const YsknDev& w, int col0, int col_count, uint16_t* out, void* stream);
 /// x16 [T] (row stride ldx, through perm_in) rotated into FP16 rows [T][cols]
 void yskn_rotate_in_f16(const YsknDev& w, const uint16_t* x16, int64_t ldx, int T, uint16_t* out, void* stream);
+/// FP32 slice x[t][col0..col0 + col_count) (multiples of 512, stride ldx) rotated into FP16 rows [T][col_count]
+void yskn_rotate_in_f32_to_f16(const YsknDev& w, const float* x, int64_t ldx, int col0, int col_count, int T,
+                               uint16_t* out, void* stream);
 /// The product's rows y_rot [T][rows] (FP32, in the rotated basis) rotated back into y [T] (row stride ldy) at the
 /// engine's rows
 void yskn_rotate_out(const YsknDev& w, const float* y_rot, int T, float* y, int64_t ldy, void* stream);
