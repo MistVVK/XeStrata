@@ -2499,6 +2499,13 @@ The web app's About > Model terms shows the full terms of the models it runs now
   The other models: Thinking Machines' Inkling-2-Mini ([YASAKANI](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality), [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF), [official `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)), shibadogcap's [Usuzumi-Inkling-2-Mini-A2.5B](https://huggingface.co/shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B) (Apache-2.0), Edge0's latent-MoE packs, Baidu's ERNIE-5.5 (Maya-GGUF, IndrasMirror, official MXFP4), SaluteDevices' [GigaChat 4 37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF), Qwen's [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (YASAKANI, Unsloth, ConceptCountry), [Ornith-1.5](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) by Ornith AI (the GSQ-RCO ones pfeifferj's [reproduction](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF), the version with its refusals removed dealignai's [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)), [llm-jp-4.1](https://huggingface.co/llm-jp/llm-jp-4.1-32b-a3b-thinking-gguf) by LLM-jp, [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) by Qwen (the version with its refusals removed llmfan46's, as SC117's [APEX GGUFs](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF)) and [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) by Z.ai (both GGUFs by Unsloth), [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), [Qwen3.5-2B](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) and [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) by Qwen (GGUFs by Unsloth) and [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive) by HauhauCS. The generator scripts for refusal-removal `cvec` and Twindex `.twx` artifacts live in the separate 0BSD repository [MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools), and the published artifacts are fetched individually from Hugging Face.
   The image models: Qwen's Qwen-Image-2.1 and Qwen-Image-2.1-Turbo (GGUFs by Unsloth), Microsoft's Mage-Flow (Comfy-Org's safetensors), RicemanT's MageTrail with Black Forest Labs' Flux2 VAE (FLUX.2-klein-4B's), Tencent's HunyuanImage 3.0 (quantized as single files by PedroMarinhoDev), OpenMOSS's MOSS-Image with its edit adapter (chinoll's Moss-Image-Edit, as a single file by PedroMarinhoDev), PrunaAI's P-H3-Image, NVIDIA's [Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B) (GGUFs by AtomicChat, non-commercial research license), Baidu's [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) (MIT, SVG vectorization), the text encoders, Qwen3-VL (Unsloth's, AtomicChat's, and huihui-ai's by noctrex), and the parts' fix's detectors, Bingsu's adetailer (`face_yolov8m`, `hand_yolov8s`, `person_yolov8m-seg`, trained with Ultralytics YOLOv8: Apache 2.0 by their publisher; Ultralytics holds models trained with YOLO to be under AGPL-3.0 by default), and the upscalers, Xintao Wang, Liangbin Xie, Chao Dong and Ying Shan's RealESRGAN x4plus (BSD-3-Clause; the official release's file, fetched from lllyasviel/Annotators) and ByteDance Seed's SeedVR2 7B, 7B sharp and 3B with its VAE (Apache-2.0; Comfy-Org's repackaging), the composition control's alibaba-pai Qwen-Image-2.1 Fun ControlNet Union (Qwen Research License) and darask0's MOSS-Image color and depth adapter (Comfy-Org's repackaging) and akhaliq's 4-step LoRA (Apache-2.0), and the networks that make the control maps, Depth Anything V2 Small (Apache-2.0), DWPose (Apache-2.0), Megvii's YOLOX-L (Apache-2.0), ControlNet 1.1's HED (Apache-2.0), Caroline Chan's line art (MIT) and NAVER's M-LSD (Apache-2.0) ([IMAGE](IMAGE.md#licenses)).
   Their licenses apply to the weights.
+- **Looped models and external sidecars**: the looped models' base idea is @jasontitus's
+  [loopedqwen](https://github.com/jasontitus/loopedqwen) (MIT). Looped-Qwen3.8-Flash-Next is alesha-pro's
+  [model](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (MIT,
+  [implementation](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp)); Qwen3.8-27B's looped adapter and
+  calibrated MTP are sliderforthewin's [Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B)
+  (Apache-2.0). The QSA indexers are higa2515's (Apache-2.0) for Qwen3.8-27B and tamanekokoro's (MIT) for Inkling-2-Mini.
+  Usuzumi-Inkling-2-Mini-A2.5B is shibadogcap's (Apache-2.0).
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** (MIT): the i-quant formats, the GPU dot products and dequantizers transcribed in `src/kernels/xe/`,
   the CPU backend linked for the i-quant experts,
   and `gguf-py` used by the tools. See `third_party/main/ggml/LICENSE`.
@@ -2507,7 +2514,35 @@ The web app's About > Model terms shows the full terms of the models it runs now
 - **[intel/llvm](https://github.com/intel/llvm)**'s DPC++ (Apache-2.0 WITH LLVM-exception): the free and contrib-llvm modes' compiler and SYCL runtime.
   It is not in the repository: `tools/intel_llvm_build.py` fetches the release and builds it,
   with XeStrata's fixes from `third_party/main/intel-llvm/patches/`, under intel/llvm's license. See `third_party/main/intel-llvm/LICENSE.TXT`.
+- **[YASAKANI](https://github.com/yasakani-dev/yasakani)** (Apache-2.0, yasakani-dev): the sampled pick's Gumbel form
+  (`src/kernels/xe/sampler.cpp`, `src/kernels/sampler_host.cpp`), the trellis-coded K/V cache (`--kv tcq4`, `tcq5`),
+  the fixed-point sums of the experts' products (`canon_math.hpp`'s `fx_*`), the SHEAD output head, the YD1S static
+  draft table, the `.yskn` container reader with its reference and GPU products, and the block drafter's weights and
+  context update (`bdraft2`), written after YASAKANI's kernels and formats. The code stays under Apache-2.0; the files
+  as a whole are under the LGPL (`NOTICE`).
+- **[Sync-Strata](https://github.com/hiruhiru2005/sync-strata)** (MIT, hiruhiru2005): the bih3 trellis and the R1Q2
+  expert format. The files that contain this code are under the LGPL as a whole (`NOTICE`).
+- **[Edge0](https://github.com/Edge0-AI/Edge0)** (Apache-2.0): the latent MoE support (Edge0-145B, Edge0-120B,
+  Qwen3.8-Flash-Next's shell with experts at a latent width). The pack readers, the latent kernels and the layer parity
+  are written after the latent additions of Edge0's Strata fork. The weights are under the Edge0 Community Model
+  License 1.0 and the Qwen Community License 1.0 (non-free); XeStrata does not bundle them, setup fetches them (`NOTICE`).
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)** (Apache-2.0, Deadcode and the radiance contributors):
+  the rotated low-bit K/V cache (`--kv i4r`, `i6r`), the shared speculative helpers of Traversal Verification / RRS
+  (arXiv:2505.12398), the `.rad` v2 container reader, the IQR-V4 computed-trellis, rotated-int8, vhead and fused fwht128
+  activation-quantization shared kernels, and the grouped IQR MoE kernels (with their CPU offload and reference),
+  written after radiance. The self-measurement and reproducibility suite `diagnose` (`serve/diagnose.py`,
+  `tools/diagnose.py`) follows its approach too. The code stays under Apache-2.0; the files as a whole are under the
+  LGPL (`NOTICE`).
+- **[vllm-hf-int4-g16-xpu](https://github.com/SergiioB/vllm-hf-int4-g16-xpu)** (Apache-2.0, SergiioB and contributors):
+  the SWAR INT4-to-INT8 unpack, the 2D block I/O, L2 swizzle, small-M Split-K and 128-GRF 0-spill operation, the
+  GPU-side bucketing MoE, the reduced-vocabulary 4-bit draft head, and the Served vs Offline PPL parity check
+  (`tools/served_ppl_check.py`) approach.
+- **SageAttention** (Apache-2.0): the int8 attention's probabilities as unsigned bytes
+  (`src/kernels/xe/flash_attn_i8.cpp`), written after [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen)'s
+  SageAttention kernels (`NOTICE`).
 - **The image engine's parts**: for the attention, [oneDNN](https://github.com/uxlfoundation/oneDNN) (Apache-2.0, Intel GPUs), [AOTriton](https://github.com/ROCm/aotriton) (MIT, AMD GPUs; its kernels can carry parts of aiter (MIT), FlyDSL (Apache-2.0) and Triton (MIT)) and [cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend) (Apache-2.0, parts MIT, NVIDIA GPUs in the contrib-llvm mode); for the int8 products on NVIDIA GPUs in the contrib-llvm mode, [CUTLASS](https://github.com/NVIDIA/cutlass) (BSD-3-Clause), on AMD GPUs [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen) (Apache-2.0); for reading reference images, [stb_image](https://github.com/nothings/stb) (MIT or the Unlicense). On Windows AOTriton links [XZ Utils](https://tukaani.org/xz/)' liblzma (0BSD).
+- **[ai-toolkit](https://github.com/ostris/ai-toolkit)** (MIT, Ostris, LLC): the LoRA trainer's timestep weights
+  (`src/image/flow_weighting.cpp`'s 1,000 "weighted" timesteps), used as ai-toolkit has them (`NOTICE`).
 - **[quantscope](https://github.com/1872183316/quantscope)** (MIT or Apache-2.0): what `setup.py --inspect` reads a GGUF's contents with.
 - **[gguf-radar](https://github.com/Root0ne/gguf-radar)** (MIT): what `setup.py --inspect` and `--gguf` / `--gguf-dir` check GGUF structure and chat templates with without running them.
 - **[Project Maya](https://github.com/mw00/project-maya)** (MIT, by Peasant Smith and the Project Maya contributors): the server's loop guard (`serve/loop_guard.py`) is transcribed from it.

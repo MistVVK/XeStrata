@@ -412,12 +412,14 @@ number, the licenses, the additional permission under GPL section 7, what goes i
 
 - **The original software:** [Strata](https://github.com/Niko1221/Strata), by Niko1221 and the Strata contributors.
 - **The models:** Qwen's Qwen3.8-Flash-Next, Qwen3.8-27B and Qwen3.5 families, ISTA-DASLab, UkisAI, Unsloth, agentionai,
-  hiruhiru2005, SC117, yasakani-dev, Thinking Machines, shibadogcap, Edge0, Baidu (ERNIE-5.5 and Unlimited-SVG),
-  SaluteDevices (GigaChat 4 37B-A4B), Ornith AI, LLM-jp, SenseNova, Z.ai, Preferred Networks and the authors of
-  Qwen-Image-2.1, Mage-Flow, HunyuanImage 3.0, MOSS-Image, Anima, P-H3-Image and Nemotron-Labs-Image-30B-A3B, among
-  others. The individual names and licenses are in
+  hiruhiru2005, SC117, yasakani-dev, Thinking Machines, shibadogcap (Usuzumi), Edge0, Baidu (ERNIE-5.5 and Unlimited-SVG),
+  SaluteDevices (GigaChat 4 37B-A4B), Ornith AI, LLM-jp, SenseNova, Z.ai, Preferred Networks,
+  alesha-pro's Looped-Qwen3.8-Flash-Next, sliderforthewin's Looped-Qwen3.8-27B, higa2515's and tamanekokoro's QSA indexers,
+  and the authors of Qwen-Image-2.1, Mage-Flow, HunyuanImage 3.0, MOSS-Image, Anima, P-H3-Image and
+  Nemotron-Labs-Image-30B-A3B, among others. The individual names and licenses are in
   [the models in full](docs/MODELS.md) and in [DETAILS's credits](docs/DETAILS.md#credits-and-licenses).
-- **Components:** llama.cpp / ggml, oneMath, intel/llvm, YASAKANI, Sync-Strata, vLLM-Omni and others. The list is in
+- **Components:** llama.cpp / ggml, oneMath, intel/llvm, YASAKANI, Sync-Strata, Edge0, radiance, vllm-hf-int4-g16-xpu,
+  SageAttention, ai-toolkit, vLLM-Omni, jasontitus's loopedqwen (the looped models' base idea) and others. The list is in
   [third_party/main/README.md](third_party/main/README.md), and the licenses and the history in [NOTICE](NOTICE)
   and [DETAILS](docs/DETAILS.md#credits-and-licenses).
 - Each model's own license applies to its files.
