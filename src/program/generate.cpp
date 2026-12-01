@@ -82,6 +82,7 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
@@ -674,6 +675,7 @@ void usage() {
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision (see Strata's bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
+                 "  --kv i4r|i6r         rotated midrise 4/6-bit K/V with 16-candidate MSE clipping (132/196 B/head)\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
@@ -3421,8 +3423,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "xestrata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "i4r" && o.kv != "i6r") {
+        std::fprintf(stderr, "xestrata generate: --kv must be fp16, int8, q4_0, k8v4, i4r or i6r\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
@@ -3433,6 +3435,7 @@ int main(int argc, char** argv) {
     const char* kv_rot = strata::env_get("KV_ROT");
     strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V (upstream 2aa8f72)
+    strata::core::qsa_set_kv_i4r(o.kv == "i4r" ? 4 : o.kv == "i6r" ? 6 : 0);
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "xestrata generate: --kv-resident must be >= 0\n");
         return 2;
@@ -3715,6 +3718,7 @@ int main(int argc, char** argv) {
                 strata::core::qsa_set_kv_int8(false);
                 strata::core::qsa_set_kv_q4(true);
                 strata::core::qsa_set_kv_hybrid(false);
+                strata::core::qsa_set_kv_i4r(0);
                 std::fprintf(stderr,
                              "xestrata generate: tight VRAM profile (%.1f GiB): selecting --kv q4_0 at --max-context "
                              "%lld to preserve expert cache headroom (--kv fp16 or XESTRATA_TIGHT_VRAM=0 overrides)\n",
@@ -15830,7 +15834,10 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_i4r != 0) {
+                        const int64_t i4b = (int64_t) strata::kernels::kv_i4r_bytes_per_head((int) qs.head_dim, st.kv_i4r);
+                        a = {{h ? st.host.k_i4r : st.k_i4r, i4b}, {h ? st.host.v_i4r : st.v_i4r, i4b}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {

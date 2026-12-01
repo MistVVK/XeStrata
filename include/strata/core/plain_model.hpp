@@ -106,6 +106,10 @@ struct PlainOptions {
     /// rotation (kv_tcq.hpp, the query rotated the same way and the output back): 132 and 164 B a head's row, against
     /// Q4_0's 144 and INT8's 264.  head_dim 256 only; not GLM-5.3-Flash's caches.
     int kv_tcq = 0;
+    /// --kv i4r / i6r (4, 6): K and V quantized with midrise 4- or 6-bit codes and 16-candidate MSE-optimal clipping
+    /// scale after the signed Sylvester Hadamard rotation R = H D / sqrt(HD) (kv_i4r.hpp): 132 / 196 B a head's row at
+    /// head_dim 256 (68 / 100 B at 128).  head_dim 128 or 256; not GLM-5.3-Flash's caches.
+    int kv_i4r = 0;
     /// --kv not given: a dense model whose blocks the GPU would not all hold with the FP16 cache takes the first of
     /// INT8, tcq5 and tcq4 with which it holds them (auto_gpu_layers), else tcq4
     bool kv_auto = true;
@@ -1183,6 +1187,7 @@ private:
         std::vector<int8_t*> k_q, v_q;
         std::vector<uint8_t*> k_q4, v_q4;
         std::vector<uint8_t*> k_tc, v_tc, tc_ring;
+        std::vector<uint8_t*> k_i4r, v_i4r;
     };
     std::vector<SlotSession> bslots_;
     bool bslot_snaps_ = false;   ///< the slots keep the states after their first row (--batch-mtp)
@@ -1669,6 +1674,7 @@ private:
         uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
         uint8_t *k_tc = nullptr, *v_tc = nullptr;
         uint8_t* tc_ring = nullptr;   ///< --kv tcq's INT8 ring of the cells not coded yet (deferred coding)
+        uint8_t *k_i4r = nullptr, *v_i4r = nullptr;
     };
     KvPtrs kv_ptrs(size_t a, int slot) const;
     /// The buffers of attention block a in session `slot` for `cells` (cell, KV head) pairs and their bytes, in one
@@ -1817,6 +1823,7 @@ private:
     std::vector<uint8_t*> k_q4_, v_q4_;           ///< ...kv_q4's Q4_0 blocks (K8V4's V)
     std::vector<uint8_t*> k_tc_, v_tc_;           ///< ...kv_tcq's trellis-coded rows
     std::vector<uint8_t*> tc_ring_;               ///< ...and their INT8 ring (kv_tcq.hpp), null when not deferred
+    std::vector<uint8_t*> k_i4r_, v_i4r_;         ///< ...kv_i4r's rotated midrise 4/6-bit rows
     /// --kv tcq: the cells kept as INT8 until their block of 16 is complete, then coded (kv_tcq.hpp); 0 with
     /// STRATA_KV_TCQ_DEFER=0 (each cell coded as it is written), for the comparison
     bool tcq_defer_ = true;
