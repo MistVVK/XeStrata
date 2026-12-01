@@ -20,6 +20,27 @@ void embed_norm_rows(const float* raw_emb, const float* norm_w, const uint8_t* i
 void attn_res_mix(const float* blocks_buf, const float* cur_buf, const float* queries, float* out_buf, int n_blocks,
                   int block_stride, int M, int D, int n_queries, float eps, void* stream);
 
+/// Fused single-query Attention-Residual mix + weighted RMSNorm (`norm_w[D]`, `eps`) -> `out_buf[M][D]`.
+void attn_res_mix_norm(const float* blocks_buf, const float* cur_buf, const float* query, const float* norm_w,
+                       float* out_buf, int n_blocks, int block_stride, int M, int D, float eps, void* stream);
+
+/// Single-token fused post-QKV pipeline: Q/R L2 clip + log-scale tau AND K/V ShortConv4 + K L2 clip + V RMSNorm +
+/// FP16 KV-cache store in one kernel launch (eliminates intermediate K/V global round-trips).
+void post_qkv_fused_m1(float* q_buf, const float* q_scale, float* r_buf, const float* r_scale, const float* k_raw,
+                       const float* v_raw, const float* static_w_k, const float* static_w_v, const float* dyn_taps_k,
+                       const float* dyn_taps_v, float* hist_k, float* hist_v, uint16_t* k_cache, uint16_t* v_cache,
+                       const int32_t* slot_ids, const int32_t* pos_buf, int n_head, int n_head_kv, int head_dim,
+                       int d_rel, float qk_clip, float rel_clip, int log_scale_floor, float log_scale_alpha, float eps,
+                       bool is_swa, int swa_win, int kv_stride, void* stream);
+
+/// Single-token fused static ShortConv4 + residual add or Attention-Residual block boundary save/reset.
+void sconv4_m1_res_or_block(const float* x_in, const float* static_w, float* hist_pool, const int32_t* slot_ids,
+                            float* cur_buf, float* block_dst, int D, bool is_block_boundary, void* stream);
+
+/// Single-token fused MoE weighted-pair reduction + static ShortConv4 + residual add into `cur_buf`.
+void moe_reduce_sconv4_add_m1(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
+                              float* cur_buf, int D, int top_k, void* stream);
+
 /// B4a: RMS-normalize `cur_buf[M][D]` and `msg_buf[M][D]` independently and concatenate into `cat_out[M][2 * D]`.
 void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_out, int M, int D, float eps,
                        void* stream);
@@ -38,7 +59,7 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
 void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn_taps, float* hist_pool,
                       const int32_t* active_slots, const int32_t* slot_tok_off, const int32_t* slot_tok_cnt,
                       const int32_t* slot_tok_idx, float* y_out, int n_active_slots, int C, int n_dyn_heads,
-                      int head_dim, void* stream, float* ring_out = nullptr, int ring_cap = 0);
+                      int head_dim, void* stream, float* ring_out = nullptr, int ring_cap = 0, int total_M = 0);
 
 /// B7a: Per-head Q (and optional R) scale, L2 clip (`qk_clip`, `rel_clip`), and non-SWA log-scale
 /// `tau = 1 + log_scale_alpha * log(max(1, (pos + 1) / log_scale_floor))`.
@@ -106,6 +127,23 @@ void loop_cd_hidden(float* m_prev, const float* m_ref, float omega, bool rms_mat
 /// Used when GDN alpha/beta have LoRA deltas added before the elementwise nonlinearities.
 void loop_gdn_ab_gates(const float* alpha_raw, const float* beta_raw, const float* dt, const float* ssm_a,
                        float* gate_out, float* beta_out, int M, int HV, void* stream);
+
+/// Fused single-slot multi-token (`M >= 2`) post-QKV kernel: Q/R L2 clip + log-scale tau and K/V ShortConv4 +
+/// K L2 clip + V RMSNorm + FP16 KV store in a single launch (zero intermediate K/V DRAM buffers).
+void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, const float* r_scale, const float* k_raw,
+                          const float* v_raw, const float* static_w_k, const float* static_w_v, const float* dyn_taps_k,
+                          const float* dyn_taps_v, float* hist_k, float* hist_v, uint16_t* k_cache, uint16_t* v_cache,
+                          const int32_t* slot_ids, const int32_t* pos_buf, int M, int n_head, int n_head_kv,
+                          int head_dim, int d_rel, float qk_clip, float rel_clip, int log_scale_floor,
+                          float log_scale_alpha, float eps, bool is_swa, int swa_win, int kv_stride, void* stream);
+
+/// Fused single-slot multi-token ShortConv4 + residual add or block boundary save (`M >= 2`).
+void sconv4_res_or_block_multi(const float* x_in, const float* static_w, float* hist_pool, const int32_t* slot_ids,
+                               float* cur_buf, float* block_dst, int M, int D, bool is_block_boundary, void* stream);
+
+/// Fused single-slot multi-token MoE pair reduction + ShortConv4 + residual add into `cur_buf` (`M >= 2`).
+void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, float* hist_pool, const int32_t* slot_ids,
+                                 float* cur_buf, int M, int D, int top_k, void* stream);
 
 /// Elementwise FP16 -> FP32 conversion for `n` values (e.g. post-norm gated GDN output before out_proj LoRA).
 void loop_f16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream);
