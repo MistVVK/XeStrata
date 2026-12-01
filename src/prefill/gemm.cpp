@@ -613,16 +613,15 @@ const char* Gemm::path() {
     text = own;
 #if STRATA_ONEMATH
     const sycl::device dev = core::Runtime::get().device();
+    const sycl::backend be = dev.get_backend();
+    const char* lib = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
+                      : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
+                                                             : "oneMKL";
     if (backend(dev).blas && strata::kernels::mma_products(XmxType::f16)) {
-        const char* lib = dev.get_backend() == sycl::backend::ext_oneapi_hip ? "rocBLAS" : "the library";
         text = own + " or oneMath (" + lib + ")" + or_dnn() + ", the faster a product's shape";
     } else if (!backend(dev).blas) {
         if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
     } else {
-        const sycl::backend be = dev.get_backend();
-        const char* lib = be == sycl::backend::ext_oneapi_hip ? "rocBLAS"
-                          : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
-                                                                 : "oneMKL";
         const std::string d = or_dnn();
         text = d.empty()
                    ? std::string("oneMath (") + lib + "), " + own + " for the rest"

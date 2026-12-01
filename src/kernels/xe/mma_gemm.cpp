@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -618,8 +619,10 @@ sycl::event run(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_
     if (bounds) return launch<S, E, false, true>(q, x, w, w_stride, Y, ldy, bounds, G, T, N, K, K);
     int64_t slices = 1;
     // a product's layout until it fails to launch (the large register file not built: the launch throws before anything
-    // is queued), then the groups' layout
-    static std::atomic<bool> dense = layout_fits<S, false>(q);
+    // is queued), then the groups' layout — tracked per device so mixed-GPU runs do not contaminate each other
+    static core::PerDevice<std::shared_ptr<std::atomic<bool>>> per_device;
+    std::atomic<bool>& dense =
+        *per_device.get(q.get_device(), [&q] { return std::make_shared<std::atomic<bool>>(layout_fits<S, false>(q)); });
     if (dense.load(std::memory_order_relaxed)) {
         try {
             return accumulate ? launch<S, E, true, false>(q, x, w, w_stride, Y, ldy, bounds, G, T, N, K, K)
