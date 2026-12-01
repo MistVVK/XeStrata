@@ -28,9 +28,7 @@
 #include <filesystem>
 #include <future>
 #include <map>
-#include <functional>
 #include <type_traits>
-#include <vector>
 #if defined(_WIN32)
 #define NOMINMAX
 #ifndef WIN32_LEAN_AND_MEAN
@@ -48,6 +46,7 @@
 #include <type_traits>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -55,6 +54,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::prefill {
 
@@ -73,12 +73,12 @@ void training_gemm(const char* kind, const char* path, int64_t t, int64_t n, int
                      (long long) t, (long long) n, (long long) k, (long long) batch, path);
 }
 
-#if STRATA_ONEMATH
 bool env_on(const char* name) {
     const char* v = strata::env_get(name);
     return v != nullptr && std::strtol(v, nullptr, 10) != 0;
 }
 
+#if STRATA_ONEMATH
 struct Trial {
     std::string why;   // empty when oneMath took the products
     bool bf16 = true;
@@ -206,15 +206,43 @@ bool blas(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, 
         return false;
     }
 }
-// The dense products XeStrata's own kernels can take in place of oneMath's library: X . W^T in FP16 and in BF16, and
-// X . W with W as it is (FP16; a training step's dgrad).
+#endif
+
+// The dense products XeStrata's own kernels can take in place of a library: X . W^T in FP16 and in BF16, and X . W
+// with W as it is (FP16; a training step's dgrad).
 enum class Own { f16 = 0, bf16 = 1, kn = 2 };
+// Whether oneMath's library takes products of kind `k` on `dev` (none in the free mode).
+bool lib_takes([[maybe_unused]] const sycl::device& dev, [[maybe_unused]] Own k) {
+#if STRATA_ONEMATH
+    const Backend b = backend(dev);
+    return b.blas && (k != Own::bf16 || b.bf16);
+#else
+    return false;
+#endif
+}
+
+// The dense products' three ways: XeStrata's own kernels (xmx_gemm, gemm_kn), oneMath's library, oneDNN's matmul
+// (kernels::onednn_dense / onednn_dense_ex, Intel GPUs in a build with oneDNN, both modes).
+enum class Pick { own, lib, dnn };
+// Whether oneDNN's matmul is a candidate on `stream`'s GPU (not with XESTRATA_NO_BLAS=1)
+bool dnn_candidate(void* stream) {
+    static const bool off = env_on("NO_BLAS");
+    return !off && strata::kernels::onednn_dense_ok(stream);
+}
+struct Choice {
+    Pick pick = Pick::own;
+    Pick without_dnn = Pick::own;   // what a queue recording a graph takes in its place (oneDNN's are not recorded)
+};
 
 // own_first's choices: by GPU, then by the product's kind, its rows' power-of-two class, N and K (in the process-local timed cache)
-core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, bool> g_own;
+core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, Choice> g_own;
+// batch_ex_pick's choices: by GPU, then by transpose bits, rows' class, N, K, batch and interleaved-stride flag
+core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t, int64_t, bool>, Pick> g_batch_ex;
+// last timed trial end (shared by own_first and batch_ex_pick to warm up idle GPU clocks)
+std::atomic<int64_t> g_last_trial_ns{0};
 
-// Whether a product of kind `k` and shape T x N x K on `stream`'s GPU takes XeStrata's own kernels (mma_gemm) before
-// oneMath's library: the faster of the two, `own` and `lib` (each runs the product itself, into its own output), timed
+// What takes a product of kind `k` and shape T x N x K on `stream`'s GPU: XeStrata's own kernels (mma_gemm) or
+// oneMath's library, the faster of the two, `own` and `lib` (each runs the product itself, into its own output), timed
 // the first time a product of that kind, N, K and rows' power-of-two class comes, and kept for the GPU (the own
 // kernels 5% faster or more; the RTX 4070 took them for its small-N products: 1016 x 512 x 2560 at 44.9 TFLOPS against
 // cuBLAS's 35.2, the large ones staying with cuBLAS at 55-63 against 47-51).  One shape for
@@ -224,6 +252,15 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, bool> g_o
 // accumulating product, whose output a trial would change; a queue recording a graph, which cannot wait) takes a
 // choice already made for the class and otherwise the library.  XESTRATA_BLAS=1 keeps the library; without one (the
 // trial failed, or XESTRATA_NO_BLAS=1) the products take the own kernels anyway.
+//
+// On an Intel GPU in a build with oneDNN, oneDNN's matmul (`dnn`, false where it does not take the shape) is timed in
+// the same trial at every row size: the free mode's one library for these products (none before it: its products took
+// the own kernels throughout), and beside oneMath's library both where the own kernels are timed (mma_gemm's GPUs:
+// three-way) and where they are not (Intel's XMX GPUs with oneMKL: two-way oneMKL vs oneDNN).  On ties (within 5%),
+// oneDNN is preferred over oneMath; oneMath wins when 5% faster or more, and the own kernels win when 5% faster or more
+// than the best library.  Before timing after an idle gap, the trial warms up the GPU clock so cold P-states do not
+// bias or jitter the measurement.  XESTRATA_BLAS=1 takes oneDNN's in the free mode and oneMath's where oneMath is
+// present; XESTRATA_NO_BLAS=1 takes neither library.
 //
 // The choice is made per start, and the library's speed moves between starts: on the RX 9060 XT the same BF16 product
 // (4096 x 320 x 10240) measured 13.1 to 25.5 TFLOPS through rocBLAS while XeStrata's kernels held at 16.8-21.3, and a
@@ -236,55 +273,151 @@ core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, bool> g_o
 // rows, a 32K prompt's first products spent 953 ms of the RX 9060 XT's prefill in the trials (each shape three times
 // each way, rocBLAS the faster every time): the GDN and QSA projections' whole gap to upstream's.
 constexpr int kRepClass = 12;   // 4096 rows
-bool own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure,
-               const std::function<void(int64_t)>& own, const std::function<void(int64_t)>& lib) {
+Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure,
+               const std::function<void(int64_t)>& own, const std::function<void(int64_t)>& lib,
+               const std::function<bool(int64_t)>& dnn) {
     static const bool library = env_on("BLAS");
     const XmxType t = k == Own::bf16 ? XmxType::bf16 : XmxType::f16;
-    if (library || !strata::kernels::mma_products(t, k == Own::kn)) return false;
     sycl::queue& q = core::Runtime::get().stream(stream);
     const sycl::device dev = q.get_device();
-    const Backend b = backend(dev);
-    if (!b.blas || (k == Own::bf16 && !b.bf16)) return true;
+    namespace sx = sycl::ext::oneapi::experimental;
+    const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
+    const bool lib_ok = lib_takes(dev, k), mma = strata::kernels::mma_products(t, k == Own::kn);
+    const bool own_ok = !lib_ok || mma;
+    if (lib_ok && library) return Pick::lib;
     int rows = 0;
     while (((int64_t) 1 << rows) < T) ++rows;
     rows = std::min(rows, kRepClass);
+    const bool dnn_ok = !recording && dnn_candidate(stream) && (!measure || dnn != nullptr);
+    if (library) return dnn_ok ? Pick::dnn : Pick::lib;
+    if (!own_ok && !dnn_ok) return Pick::lib;
+    if (!lib_ok && !dnn_ok) return Pick::own;
     const int64_t trial_rows = std::min<int64_t>(T, (int64_t) 1 << kRepClass);
     const auto key = std::make_tuple((int) k, rows, N, K);
-    if (const auto found = g_own.get(dev, key)) return *found;
-    namespace sx = sycl::ext::oneapi::experimental;
-    if (!measure || q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
-    // each once first (its kernels' build, the library's load), then the two in turn, the fastest of each kept: the
-    // mean of three runs, one after the other, moved a shape from run to run, and the image with it (the RTX 4070,
-    // Mage-Flow's 1024 x 384 x 384: the library 13.9 or 20.0 TFLOPS from start to start, 2026-11-11)
-    double own_s = 0, lib_s = 0;
+    if (const auto found = g_own.get(dev, key))
+        return found->pick == Pick::dnn && !dnn_ok ? found->without_dnn : found->pick;
+    if (!measure || recording) return lib_ok ? Pick::lib : Pick::own;
+    // each once first (its kernels' build, the library's load), then a short clock warm-up if the GPU has been idle,
+    // then the two (or three) in turn, the fastest of each kept: without the warm-up an idle GPU clocks up mid-trial
+    // (B70 4096 x 10240 x 2560 at 67 TFLOPS vs 156 steady-state; A380 small shapes oscillating between two P-states).
+    std::vector<core::TimedCandidate> runs;
+    int own_i = -1, lib_i = -1, dnn_i = -1;
+    if (own_ok) { own_i = (int) runs.size(); runs.push_back({[&] { own(trial_rows); return true; }}); }
+    if (lib_ok) { lib_i = (int) runs.size(); runs.push_back({[&] { lib(trial_rows); return true; }}); }
+    if (dnn_ok) { dnn_i = (int) runs.size(); runs.push_back({[&] { return dnn(trial_rows); }}); }
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t prev_ns = g_last_trial_ns.load(std::memory_order_relaxed);
+    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 50'000'000LL) ? 0.10 : 0.015;
+    double own_s = 0, lib_s = 0, dnn_s = 0;
     try {
-        const auto measured = core::timed_choice({{[&] { own(trial_rows); return true; }},
-                                                  {[&] { lib(trial_rows); return true; }}},
-                                                 [&] { q.wait_and_throw(); });
-        own_s = measured.seconds[0];
-        lib_s = measured.seconds[1];
+        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, 5, 1.05, warm_s);
+        if (own_i >= 0) own_s = measured.seconds[(size_t) own_i];
+        if (lib_i >= 0) lib_s = measured.seconds[(size_t) lib_i];
+        if (dnn_i >= 0) dnn_s = measured.seconds[(size_t) dnn_i];
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xestrata: measuring a dense product: %s\n", e.what());
-        own_s = lib_s = 0;
+        own_s = lib_s = dnn_s = 0;
     }
+    g_last_trial_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          std::memory_order_relaxed);
     // the own kernels only where they are 5% faster or more: a near tie stays with the library, so that the noise of a
-    // trial does not flip a shape from run to run (as the image engine's W8A8 and FP16 forms are chosen)
-    const auto [pick, first] = g_own.put_first(dev, key, own_s > 0 && lib_s > 0 && own_s * 1.05 < lib_s,
-                                              [&](const auto& shape) { return std::get<0>(shape) == (int) k; });
-    if (own_s > 0 && lib_s > 0 && (first || strata::env_get("TRACE") != nullptr)) {
+    // trial does not flip a shape from run to run (as the image engine's W8A8 and FP16 forms are chosen); between
+    // oneDNN and oneMath, oneDNN is preferred on ties and oneMath wins only when 5% faster or more
+    Choice c;
+    c.without_dnn = !lib_ok || (own_ok && own_s > 0 && lib_s > 0 && own_s * 1.05 < lib_s) ? Pick::own : Pick::lib;
+    if (dnn_s > 0) {
+        const bool lib_wins = lib_ok && lib_s > 0 && lib_s * 1.05 < dnn_s;
+        const Pick best_lib = lib_wins ? Pick::lib : Pick::dnn;
+        const double best_lib_s = lib_wins ? lib_s : dnn_s;
+        c.pick = own_ok && own_s > 0 && own_s * 1.05 < best_lib_s ? Pick::own : best_lib;
+    } else {
+        c.pick = c.without_dnn;
+    }
+    const auto [kept, first] =
+        g_own.put_first(dev, key, c, [&](const auto& shape) { return std::get<0>(shape) == (int) k; });
+    const bool traced = own_ok ? (own_s > 0 && (lib_s > 0 || dnn_s > 0)) : (lib_s > 0 && dnn_s > 0);
+    if (traced && (first || strata::env_get("TRACE") != nullptr)) {
         const sycl::backend be = dev.get_backend();
         const char* name = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
                            : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
                                                                   : "oneMKL";
         const double flop = 2.0 * (double) trial_rows * (double) N * (double) K;
         static const char* const kName[3] = {"FP16", "BF16", "FP16 (W as it is)"};
-        std::fprintf(stderr, "xestrata: dense %s products, measured a shape at a time (%lld x %lld x %lld: XeStrata's "
-                     "own kernels %.1f TFLOPS, %s %.1f)\n", kName[(int) k], (long long) trial_rows, (long long) N,
-                     (long long) K, flop / own_s / 1e12, name, flop / lib_s / 1e12);
+        static const char* const kPick[3] = {"XeStrata's own kernels", "oneMath", "oneDNN"};
+        char detail[128] = "";
+        int n = 0;
+        if (own_s > 0) n += std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                          "XeStrata's own kernels %.1f TFLOPS", flop / own_s / 1e12);
+        if (lib_s > 0) n += std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                          "%s%s %.1f%s", n ? ", " : "", name, flop / lib_s / 1e12, n ? "" : " TFLOPS");
+        if (dnn_s > 0) std::snprintf(detail + n, sizeof detail - (size_t) n,
+                                     "%soneDNN %.1f", n ? ", " : "", flop / dnn_s / 1e12);
+        std::fprintf(stderr, "xestrata: dense %s products, measured a shape at a time (%lld x %lld x %lld: %s: %s)\n",
+                     kName[(int) k], (long long) trial_rows, (long long) N, (long long) K, detail,
+                     kPick[(int) kept.pick]);
     }
-    return pick;
+    return kept.pick;
 }
 
+// Batched / transposed FP16 product choice (Gemm::f16_batch and f16_batch_ex): competes oneMath vs oneDNN on Intel GPUs
+// where both exist, preferring oneDNN on ties (within 5%) and oneMath when 5% faster or more.
+Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int64_t K, int64_t batch, bool interleaved,
+                   bool measure, const std::function<void()>& lib, const std::function<bool()>& dnn) {
+    static const bool library = env_on("BLAS");
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    const sycl::device dev = q.get_device();
+    namespace sx = sycl::ext::oneapi::experimental;
+    const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
+    const bool lib_ok = lib_takes(dev, Own::f16);
+    const bool dnn_ok = !recording && dnn_candidate(stream);
+    if (lib_ok && library) return Pick::lib;
+    if (library) return dnn_ok ? Pick::dnn : Pick::lib;
+    if (!dnn_ok) return Pick::lib;
+    if (!lib_ok) return Pick::dnn;
+    int rows = 0;
+    while (((int64_t) 1 << rows) < T) ++rows;
+    rows = std::min(rows, kRepClass);
+    const int kind_bits = ((int) x_t << 1) | (int) w_nk;
+    const auto key = std::make_tuple(kind_bits, rows, N, K, batch, interleaved);
+    if (const auto found = g_batch_ex.get(dev, key)) return *found;
+    if (!measure) return Pick::lib;
+    std::vector<core::TimedCandidate> runs;
+    runs.push_back({[&] { lib(); return true; }});
+    runs.push_back({[&] { return dnn(); }});
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t prev_ns = g_last_trial_ns.load(std::memory_order_relaxed);
+    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 50'000'000LL) ? 0.10 : 0.015;
+    double lib_s = 0, dnn_s = 0;
+    try {
+        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, 5, 1.05, warm_s);
+        lib_s = measured.seconds[0];
+        dnn_s = measured.seconds[1];
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: measuring a batched dense product: %s\n", e.what());
+        lib_s = dnn_s = 0;
+    }
+    g_last_trial_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          std::memory_order_relaxed);
+    const Pick pick = dnn_s > 0 && !(lib_s > 0 && lib_s * 1.05 < dnn_s) ? Pick::dnn : Pick::lib;
+    const auto [kept, first] =
+        g_batch_ex.put_first(dev, key, pick, [&](const auto& shape) { return std::get<0>(shape) == kind_bits; });
+    if (lib_s > 0 && dnn_s > 0 && (first || strata::env_get("TRACE") != nullptr)) {
+        const double flop = 2.0 * (double) batch * (double) T * (double) N * (double) K;
+        static const char* const kForm[4] = {"NN", "NT", "TN", "TT"};
+        std::fprintf(stderr,
+                     "xestrata: batched FP16 %s products (%lld x %lld x %lld x %lld%s: oneMKL %.1f TFLOPS, oneDNN %.1f: %s)\n",
+                     kForm[kind_bits], (long long) batch, (long long) T, (long long) N, (long long) K,
+                     interleaved ? " interleaved" : "", flop / lib_s / 1e12, flop / dnn_s / 1e12,
+                     kept == Pick::dnn ? "oneDNN" : "oneMath");
+    }
+    return kept;
+}
+
+#if STRATA_ONEMATH
 // STRATA_DENSE_F32=1 (opt-in, upstream 40ba0cf9): the FP16 products as FP32 ones on FP32 copies of both operands.
 // For FP16 operands with FP32 sums cuBLAS 12.4 has two Maxwell kernels on a Tesla P40 and picks the slow one for most
 // chunk sizes (qkv 10240 x 2560 at 7.6 TFLOPS up to T 7040, 4.3 from T 7041); its SGEMM runs at 8.4-9.8 from T 512,
@@ -475,19 +608,27 @@ const char* Gemm::path() {
     // the products oneMath does not (the experts' grouped ones), so that form is said beside oneMath
     static thread_local std::string text;
     const std::string own = std::string("XeStrata's own kernels (") + strata::kernels::gemm_path(XmxType::f16) + ")";
+    // oneDNN's said where own_first can take it (asked only there: the question makes its engine)
+    const auto or_dnn = [] { return dnn_candidate(nullptr) ? std::string(" or oneDNN") : std::string(); };
     text = own;
 #if STRATA_ONEMATH
     const sycl::device dev = core::Runtime::get().device();
+    const sycl::backend be = dev.get_backend();
+    const char* lib = be == sycl::backend::ext_oneapi_hip    ? "rocBLAS"
+                      : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
+                                                             : "oneMKL";
     if (backend(dev).blas && strata::kernels::mma_products(XmxType::f16)) {
-        const char* lib = dev.get_backend() == sycl::backend::ext_oneapi_hip ? "rocBLAS" : "the library";
-        text = own + " or oneMath (" + lib + "), the faster a product's shape";
-    } else if (backend(dev).blas) {
-        const sycl::backend be = dev.get_backend();
-        const char* lib = be == sycl::backend::ext_oneapi_hip ? "rocBLAS"
-                          : be == sycl::backend::ext_oneapi_cuda ? "cuBLAS"
-                                                                 : "oneMKL";
-        text = std::string("oneMath (") + lib + "), " + own + " for the rest";
+        text = own + " or oneMath (" + lib + ")" + or_dnn() + ", the faster a product's shape";
+    } else if (!backend(dev).blas) {
+        if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
+    } else {
+        const std::string d = or_dnn();
+        text = d.empty()
+                   ? std::string("oneMath (") + lib + "), " + own + " for the rest"
+                   : std::string("oneMath (") + lib + ")" + d + ", the faster a product's shape; " + own + " for the rest";
     }
+#else
+    if (const std::string d = or_dnn(); !d.empty()) text = own + d + ", the faster a product's shape";
 #endif
     return text.c_str();
 }
@@ -567,15 +708,27 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         training_gemm("bf16", "converted-f16", T, N, K);
         return;
     }
+    std::function<void(int64_t)> lib;
 #if STRATA_ONEMATH
-    const bool own = strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy) &&
-                     own_first(stream_, Own::bf16, T, N, K, !accumulate,
-                               [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, t, N, K, ldy, stream_); },
-                               [&](int64_t t) {
-                                   product<oneapi::math::bfloat16>(core::Runtime::get().stream(stream_), X, W, Y, t,
-                                                                   N, K, ldy, false);
-                               });
-    if (!own && blas<oneapi::math::bfloat16>(X, W, Y, T, N, K, ldy, accumulate, stream_)) {
+    lib = [&](int64_t t) {
+        product<oneapi::math::bfloat16>(core::Runtime::get().stream(stream_), X, W, Y, t, N, K, ldy, false);
+    };
+#endif
+    const Pick pick =
+        strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy)
+            ? own_first(stream_, Own::bf16, T, N, K, !accumulate,
+                        [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, t, N, K, ldy, stream_); },
+                        lib,
+                        [&](int64_t t) {
+                            return strata::kernels::onednn_dense(true, X, W, Y, t, N, K, ldy, false, stream_);
+                        })
+            : Pick::lib;
+    if (pick == Pick::dnn && strata::kernels::onednn_dense(true, X, W, Y, T, N, K, ldy, accumulate, stream_)) {
+        training_gemm("bf16", "oneDNN", T, N, K);
+        return;
+    }
+#if STRATA_ONEMATH
+    if (pick != Pick::own && blas<oneapi::math::bfloat16>(X, W, Y, T, N, K, ldy, accumulate, stream_)) {
         training_gemm("bf16", "oneMath", T, N, K);
         return;
     }
@@ -591,14 +744,25 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                bool half, bool accumulate) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    std::function<void(int64_t)> lib;
 #if STRATA_ONEMATH
-    const bool own = strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy) &&
-                     own_first(stream_, Own::f16, T, N, K, !accumulate,
-                               [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::f16, X, W, Y, t, N, K, ldy, stream_); },
-                               [&](int64_t t) {
-                                   product<sycl::half>(core::Runtime::get().stream(stream_), X, W, Y, t, N, K, ldy,
-                                                       false);
-                               });
+    lib = [&](int64_t t) { product<sycl::half>(core::Runtime::get().stream(stream_), X, W, Y, t, N, K, ldy, false); };
+#endif
+    const Pick pick =
+        strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy)
+            ? own_first(stream_, Own::f16, T, N, K, !accumulate,
+                        [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::f16, X, W, Y, t, N, K, ldy, stream_); },
+                        lib,
+                        [&](int64_t t) {
+                            return strata::kernels::onednn_dense(false, X, W, Y, t, N, K, ldy, false, stream_);
+                        })
+            : Pick::lib;
+    if (pick == Pick::dnn && strata::kernels::onednn_dense(false, X, W, Y, T, N, K, ldy, accumulate, stream_)) {
+        training_gemm("f16", "oneDNN", T, N, K);
+        return;
+    }
+#if STRATA_ONEMATH
+    const bool own = pick == Pick::own;
     // the FP32 copies and the half-sum path leave Y unread (or write it whole): an accumulating product keeps the
     // half GEMM's FP32 sums, as the engine's own kernels do
     if (!own && !accumulate && dense_f32(X, W, Y, T, N, K, ldy, stream_)) {
@@ -627,34 +791,17 @@ void Gemm::f16_batch(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, 
                      int64_t sx, int64_t sw, int64_t sy, int64_t ldy) {
     if (T <= 0 || N <= 0 || batch <= 0) return;
     if (ldy <= 0) ldy = N;
-#if STRATA_ONEMATH
-    sycl::queue& q = core::Runtime::get().stream(stream_);
-    // a choice own_first made for single products of this shape (none measured here: the batch's own form is a product
-    // each)
-    if (backend(q.get_device()).blas && !own_first(stream_, Own::f16, T, N, K, false, nullptr, nullptr)) {
-        try {
-            namespace om = oneapi::math;
-            om::blas::column_major::gemm_batch(q, om::transpose::trans, om::transpose::nontrans, N, T, K, 1.0f,
-                                               reinterpret_cast<const sycl::half*>(W), K, sw,
-                                               reinterpret_cast<const sycl::half*>(X), K, sx, 0.0f, Y, ldy, sy, batch);
-            training_gemm("f16-batch", "oneMath", T, N, K, batch);
-            return;
-        } catch (const oneapi::math::exception& e) {
-            platform::downgrade("gemm.onemath_batch", std::string("oneMath (a batch of FP16 products): ") + e.what() +
-                                                      "; one product each");
-        }
-    }
-#endif
+    if (f16_batch_ex(false, true, X, W, Y, T, N, K, batch, sx, sw, sy, K, K, ldy, 0.0f)) return;
     training_gemm("f16-batch", "per-product", T, N, K, batch);
     for (int64_t b = 0; b < batch; ++b) f16(X + b * sx, W + b * sw, Y + b * sy, T, N, K, ldy);
 }
 
 bool Gemm::f16_batch_ex_ok() const {
+    bool ok = dnn_candidate(stream_);
 #if STRATA_ONEMATH
-    return backend(core::Runtime::get().stream(stream_).get_device()).blas;
-#else
-    return false;
+    ok = ok || backend(core::Runtime::get().stream(stream_).get_device()).blas;
 #endif
+    return ok;
 }
 
 bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
@@ -663,26 +810,65 @@ bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* 
     if (T <= 0 || N <= 0 || batch <= 0) return true;
     const char* kind = x_t ? (w_nk ? "f16-batch-ex-tt" : "f16-batch-ex-tn")
                            : (w_nk ? "f16-batch-ex-nt" : "f16-batch-ex-nn");
+    // X [T][K] and W [K][N] as they are, one product (a training step's dgrad, dY . W): competes XeStrata's own
+    // kernels, oneMath and oneDNN (own_first)
+    if (!x_t && !w_nk && batch == 1 && beta == 0.0f && ldx == K) {
+        std::function<void(int64_t)> lib;
 #if STRATA_ONEMATH
-    // X [T][K] and W [K][N] as they are, one product (a training step's dgrad, dY . W): XeStrata's own kernels where
-    // they are the faster (own_first)
-    if (!x_t && !w_nk && batch == 1 && beta == 0.0f && ldx == K &&
-        own_first(stream_, Own::kn, T, N, K, true,
-                  [&](int64_t t) {
-                      if (!strata::kernels::gemm_kn(X, W, ldw, Y, t, N, K, ldy, stream_))
-                          throw std::runtime_error("gemm_kn does not take this shape");
-                  },
-                  [&](int64_t t) {
-                      namespace om = oneapi::math;
-                      om::blas::column_major::gemm(core::Runtime::get().stream(stream_), om::transpose::nontrans,
-                                                   om::transpose::nontrans, N, t, K, 1.0f,
-                                                   reinterpret_cast<const sycl::half*>(W), ldw,
-                                                   reinterpret_cast<const sycl::half*>(X), K, 0.0f, Y, ldy);
-                  }) &&
-        strata::kernels::gemm_kn(X, W, ldw, Y, T, N, K, ldy, stream_)) {
-        training_gemm(kind, "own", T, N, K, batch);
+        lib = [&](int64_t t) {
+            namespace om = oneapi::math;
+            om::blas::column_major::gemm(core::Runtime::get().stream(stream_), om::transpose::nontrans,
+                                         om::transpose::nontrans, N, t, K, 1.0f,
+                                         reinterpret_cast<const sycl::half*>(W), ldw,
+                                         reinterpret_cast<const sycl::half*>(X), K, 0.0f, Y, ldy);
+        };
+#endif
+        const Pick pick = own_first(
+            stream_, Own::kn, T, N, K, true,
+            [&](int64_t t) {
+                if (!strata::kernels::gemm_kn(X, W, ldw, Y, t, N, K, ldy, stream_))
+                    throw std::runtime_error("gemm_kn does not take this shape");
+            },
+            lib,
+            [&](int64_t t) {
+                return strata::kernels::onednn_dense_ex(false, false, false, X, W, Y, t, N, K, 1, 0, 0, 0, K, ldw, ldy,
+                                                        0.0f, stream_);
+            });
+        if (pick == Pick::own && strata::kernels::gemm_kn(X, W, ldw, Y, T, N, K, ldy, stream_)) {
+            training_gemm(kind, "own", T, N, K, batch);
+            return true;
+        }
+        if (pick == Pick::dnn &&
+            strata::kernels::onednn_dense_ex(false, false, false, X, W, Y, T, N, K, 1, 0, 0, 0, K, ldw, ldy, 0.0f,
+                                             stream_)) {
+            training_gemm(kind, "oneDNN", T, N, K, batch);
+            return true;
+        }
+    }
+    const bool interleaved = batch > 1 && (sx < ldx || sw < ldw);
+    std::function<void()> lib_fn;
+#if STRATA_ONEMATH
+    lib_fn = [&] {
+        namespace om = oneapi::math;
+        om::blas::column_major::gemm_batch(core::Runtime::get().stream(stream_),
+                                           w_nk ? om::transpose::trans : om::transpose::nontrans,
+                                           x_t ? om::transpose::trans : om::transpose::nontrans, N, T, K, 1.0f,
+                                           reinterpret_cast<const sycl::half*>(W), ldw, sw,
+                                           reinterpret_cast<const sycl::half*>(X), ldx, sx, beta, Y, ldy, sy, batch);
+    };
+#endif
+    const Pick bpick = batch_ex_pick(
+        stream_, x_t, w_nk, T, N, K, batch, interleaved, beta == 0.0f, lib_fn, [&] {
+            return strata::kernels::onednn_dense_ex(false, x_t, w_nk, X, W, Y, T, N, K, batch, sx, sw, sy, ldx, ldw,
+                                                    ldy, beta, stream_);
+        });
+    if (bpick == Pick::dnn &&
+        strata::kernels::onednn_dense_ex(false, x_t, w_nk, X, W, Y, T, N, K, batch, sx, sw, sy, ldx, ldw, ldy, beta,
+                                         stream_)) {
+        training_gemm(kind, "oneDNN", T, N, K, batch);
         return true;
     }
+#if STRATA_ONEMATH
     sycl::queue& q = core::Runtime::get().stream(stream_);
     if (backend(q.get_device()).blas) {
         try {
@@ -701,20 +887,6 @@ bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* 
             std::fprintf(stderr, "xestrata: oneMath (a batch of transposed FP16 products): %s\n", e.what());
         }
     }
-#else
-    (void) x_t;
-    (void) w_nk;
-    (void) X;
-    (void) W;
-    (void) Y;
-    (void) K;
-    (void) sx;
-    (void) sw;
-    (void) sy;
-    (void) ldx;
-    (void) ldw;
-    (void) ldy;
-    (void) beta;
 #endif
     training_gemm(kind, "caller-fallback", T, N, K, batch);
     return false;

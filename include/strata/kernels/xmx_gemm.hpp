@@ -23,9 +23,10 @@ bool f16_matrix_engines();
 /// products are faster through FP16 (prefill::Gemm::bf16).
 bool f16_only_matrix_engines();
 
-/// Whether xmx_gemm runs inputs of type `t` on the compute device's matrix engines through mma_gemm (the WMMA of RDNA3
-/// and RDNA4, NVIDIA's tensor cores), the kernels prefill::Gemm measures against the maker's library to pick the faster
-/// (`kn`: also gemm_kn, FP16 only).  False on Intel's GPUs (their XMX kernels) and without matrix engines.
+/// Whether xmx_gemm runs inputs of type `t` on the compute device's matrix engines through mma_gemm (Intel's 8 x 8 x 16
+/// XMX on Alchemist, NVIDIA's tensor cores, the WMMA of RDNA3 and RDNA4), the kernels prefill::Gemm measures against
+/// the library to pick the faster (`kn`: also gemm_kn, FP16 only).  False on GPUs that run xmx_gemm's own 8 x 16 x 16
+/// XMX kernels (unless XESTRATA_MMA=1) and without matrix engines.
 bool mma_products(XmxType t, bool kn = false);
 
 /// Y[T, N] (row stride ldy) = X[T, K] . W[K, N], W as it is (row stride ldw), FP16 in, FP32 out, on mma_gemm where
