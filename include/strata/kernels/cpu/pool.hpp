@@ -237,6 +237,7 @@ private:
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
     /// The host's waits, bounded by `kStall`.
+    uint32_t parked_count() const;
     void wait_parked(const char* what);
     void wait_done(int n);
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
@@ -274,7 +275,10 @@ private:
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
     alignas(64) std::atomic<uint32_t> done_{0};
-    alignas(64) std::atomic<uint32_t> parked_{0};
+    struct alignas(64) WorkerPark {
+        std::atomic<uint8_t> parked{0};
+    };
+    std::unique_ptr<WorkerPark[]> wparked_;       // per-worker cache-line-isolated park flag (zero RMW contention)
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
@@ -306,20 +310,22 @@ private:
     int mtasks_ = 1;        // equal row ranges the phase is cut into
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][FF > kNativeMaxFF ? FF : kNativeMaxFF];
-        ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+    };
+    struct SplitBufQ2 {
+        ActQ a2[MAXT];                                 // lazily allocated only for Q2_0 paths (~58 KiB/slot saved)
     };
     const NativeFmt* nfmt_ = nullptr;
     std::vector<SplitBufMulti> split_multi_;
+    std::vector<SplitBufQ2> split_multi_q2_;
     // XESTRATA_POOL_DEP (on unless "0"; upstream edef565b, 902ea232): a native layer call as ONE batch (mode 8) instead
     // of two phases with a barrier between them.  The batch's tasks are the experts' gate/up row ranges (expert-major),
-    // then the experts' down row ranges.  A down task waits only for its own expert's gate/up tasks (counted in
-    // gu_left), and the first thread that gets there quantizes that expert's intermediate (once: quant 0 -> 1 -> 2), so
-    // the threads that finish the gate/up rows early start on the experts that are ready instead of waiting for the
-    // slowest task of the phase, and the host does not quantize between the phases.  Every row is computed by the same
-    // kernel from the same bytes: the outputs are the two-phase batch's bits.  Every gate/up task has a lower index than
-    // every down task, a claim hands the indices out in order, and a gate/up task waits for nothing, so a waiting down
-    // task always waits for a task that is running: no deadlock.
+    // then the experts' down row ranges.  The last gate/up finisher for expert e (gu_left 1 -> 0 with acq_rel)
+    // quantizes that expert's intermediate while sb.ff is hot in L1/L2 and publishes quant = 2, so down tasks wait
+    // only on quant == 2 without CAS contention and start as soon as their expert is ready.  Every row is computed by
+    // the same kernel from the same bytes: the outputs are the two-phase batch's bits.  Every gate/up task has a lower
+    // index than every down task, a claim hands the indices out in order, and a gate/up task waits for nothing, so a
+    // waiting down task always waits for a task that is running: no deadlock.
     struct alignas(64) DepExpert {
         std::atomic<int32_t> gu_left{0};
         std::atomic<int32_t> quant{0};
