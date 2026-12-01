@@ -186,7 +186,11 @@ struct Kernel {
         const int nsg = (int) (it.get_local_range(1) / SG);
         const int64_t grp0 = (int64_t) it.get_group(0);   // in place: the query head; gathered: the KV head
         const int64_t G = a.n_head / a.n_kv;
-        const int64_t wg0 = row0 + (int64_t) it.get_group(1) * nsg * TM, my0 = wg0 + (int64_t) g * TM;
+        // LPT causal scheduling: launch longest tail query tiles first so short prefix tiles fill the final wave.
+        const int64_t tile_m = a.n_causal > 0
+                                   ? (int64_t) (it.get_group_range(1) - 1 - it.get_group(1))
+                                   : (int64_t) it.get_group(1);
+        const int64_t wg0 = row0 + tile_m * nsg * TM, my0 = wg0 + (int64_t) g * TM;
         const bool active = my0 < row_hi;
         if (!GATHER && !active) return;   // (gathered, the sub-group takes part in the work-group's copies)
         const int64_t kvh = GATHER ? grp0 : grp0 / G;
@@ -488,7 +492,10 @@ struct WmmaKernel {
         const int t = (int) it.get_local_id(1), nt = (int) it.get_local_range(1);
         const int wave = t / 32, lane = t % 32, lo = lane & 15, hi = lane >> 4, nw = nt / 32;
         const int64_t kvh = (int64_t) it.get_group(0), G = a.n_head / a.n_kv;
-        const int64_t wg0 = row0 + (int64_t) it.get_group(1) * nw * 16, my0 = wg0 + (int64_t) wave * 16;
+        const int64_t tile_m = a.n_causal > 0
+                                   ? (int64_t) (it.get_group_range(1) - 1 - it.get_group(1))
+                                   : (int64_t) it.get_group(1);
+        const int64_t wg0 = row0 + tile_m * nw * 16, my0 = wg0 + (int64_t) wave * 16;
         uint16_t* K = ks.get_multi_ptr<sycl::access::decorated::no>().get();
         uint16_t* Vt = vs.get_multi_ptr<sycl::access::decorated::no>().get();
         uint16_t* P = ps.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t) wave * 16 * PS;
@@ -619,7 +626,10 @@ struct WmmaKernel {
         const int t = (int) it.get_local_id(1), nt = NW * 32;
         const int wave = t / 32, lane = t % 32, lo = lane & 15, hi = lane >> 4, nw = NW;
         const int64_t kvh = (int64_t) it.get_group(0), G = a.n_head / a.n_kv;
-        const int64_t wg0 = row0 + (int64_t) it.get_group(1) * nw * 16, my0 = wg0 + (int64_t) wave * 16;
+        const int64_t tile_m = a.n_causal > 0
+                                   ? (int64_t) (it.get_group_range(1) - 1 - it.get_group(1))
+                                   : (int64_t) it.get_group(1);
+        const int64_t wg0 = row0 + tile_m * nw * 16, my0 = wg0 + (int64_t) wave * 16;
         uint16_t* K = ks.get_multi_ptr<sycl::access::decorated::no>().get();
         uint16_t* Vt = vs.get_multi_ptr<sycl::access::decorated::no>().get();
         uint16_t* P = ps.get_multi_ptr<sycl::access::decorated::no>().get() + (size_t) wave * 16 * PS;
@@ -1938,7 +1948,10 @@ struct FmaKernel {
         constexpr float NEG = -std::numeric_limits<float>::infinity();
         const int t = (int) it.get_local_id(1);
         const int64_t h = (int64_t) it.get_group(0);   // the KV head
-        const int64_t qbase = a.first + (int64_t) it.get_group(1) * BQ;
+        const int64_t tile_m = a.n_causal > 0
+                                   ? (int64_t) (it.get_group_range(1) - 1 - it.get_group(1))
+                                   : (int64_t) it.get_group(1);
+        const int64_t qbase = a.first + tile_m * BQ;
         const int d = t % HD, r0 = t / HD;
         float* Q = qs.get_multi_ptr<sycl::access::decorated::no>().get();
         float* S = sc.get_multi_ptr<sycl::access::decorated::no>().get();

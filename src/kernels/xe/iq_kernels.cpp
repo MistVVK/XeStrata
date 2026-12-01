@@ -43,6 +43,7 @@
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/nvfp4.hpp"
 #include "strata/kernels/swiglu_clamp.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/timed_choice.hpp"
@@ -68,12 +69,15 @@
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -1271,26 +1275,197 @@ sycl::event launch_mmvq_n(sycl::queue& q, const uint8_t* w, size_t row_bytes, co
     });
 }
 
+template<int TY, int NC>
+sycl::event launch_mmvq_n_multi(sycl::queue& q, const uint8_t* w, size_t row_bytes, const block_q8_1* x, float* y,
+                                int n_in, int n_out, int rows_per_sg) {
+    const int sg_total = (n_out + rows_per_sg - 1) / rows_per_sg;
+    const size_t groups = (size_t) ((sg_total + 3) / 4);
+    return q.parallel_for(sycl::nd_range<1>(groups * 4 * kWarp, (size_t) 4 * kWarp),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int row_base = ((int) it.get_group(0) * 4 + (int) sg.get_group_linear_id()) * rows_per_sg;
+        if (row_base >= n_out) return;
+        const int row_end = row_base + rows_per_sg < n_out ? row_base + rows_per_sg : n_out;
+        const int lane = (int) sg.get_local_linear_id();
+        const int nb = n_in / Fmt<TY>::qk;
+        for (int row = row_base; row < row_end; ++row) {
+            float s[NC];
+            row_dot_multi<TY, NC>(sg, w + (size_t) row * row_bytes, x, (size_t) (n_in / 32), nb, lane, s);
+            if (lane == 0)
+                for (int c = 0; c < NC; ++c) y[(size_t) c * n_out + row] = s[c];
+        }
+    });
+}
+
+// Wave-occupancy multi-row autotuning for iq_gemv: mirrors native_mmvq.cpp's out-of-cache interleaved timing.
+using IqGemvLayoutKey = std::tuple<int, int, int>;   // (TY, n_in, n_out)
+std::mutex iq_gemv_layouts_mu;
+std::map<IqGemvLayoutKey, std::unique_ptr<core::PerDevice<char>>> iq_gemv_layouts;
+
+core::PerDevice<char>& iq_gemv_layouts_for(const IqGemvLayoutKey& key) {
+    std::lock_guard<std::mutex> lock(iq_gemv_layouts_mu);
+    auto& p = iq_gemv_layouts[key];
+    if (!p) p = std::make_unique<core::PerDevice<char>>();
+    return *p;
+}
+
+int64_t iq_concurrent_sub_groups(const sycl::device& dev) {
+    const int64_t cu = std::max<int64_t>(1, (int64_t) dev.get_info<sycl::info::device::max_compute_units>());
+    if (xe::has_sub_group(dev, 16)) return cu * 8;
+    const int64_t max_wg = std::max<int64_t>(kWarp, (int64_t) dev.get_info<sycl::info::device::max_work_group_size>());
+    return cu * std::max<int64_t>(1, max_wg / kWarp);
+}
+
+int iq_wave_row_candidates(const sycl::device& dev, int n_out, int cands[2]) {
+    const int64_t t_hw = iq_concurrent_sub_groups(dev);
+    if (n_out <= t_hw || n_out > 65536) return 0;
+    int best_r = 0;
+    double best_fill = -1.0;
+    int64_t best_rounds = std::numeric_limits<int64_t>::max();
+    for (int r = 2; r <= 5; ++r) {
+        const int64_t sgs = (n_out + r - 1) / r;
+        if (sgs * 2 < t_hw) continue;
+        const int64_t rounds = (sgs + t_hw - 1) / t_hw;
+        const double fill = (double) sgs / (double) (rounds * t_hw);
+        if (fill > best_fill + 1e-6 || (std::abs(fill - best_fill) <= 1e-6 && rounds < best_rounds)) {
+            best_fill = fill;
+            best_rounds = rounds;
+            best_r = r;
+        }
+    }
+    int n = 0;
+    if (best_r >= 2) cands[n++] = best_r;
+    if (best_r != 2 && (int64_t) ((n_out + 1) / 2) * 2 >= t_hw) cands[n++] = 2;
+    return n;
+}
+
+template<int TY>
+int iq_gemv_rows_per_sg(sycl::queue& q, void* stream, const uint8_t* w, size_t row_bytes, const block_q8_1* x,
+                        float* y, int n_in, int n_out) {
+    static const bool tune = [] {
+        const char* v = strata::env_get("MMVQ_TUNE");
+        return !(v != nullptr && std::strtol(v, nullptr, 10) == 0);
+    }();
+    if (!tune) return 1;
+    const sycl::device dev = q.get_device();
+    int cands[2] = {0, 0};
+    const int nc = iq_wave_row_candidates(dev, n_out, cands);
+    if (nc == 0) return 1;
+    return (int) iq_gemv_layouts_for(IqGemvLayoutKey{TY, n_in, n_out}).get(dev, [&]() -> char {
+        if (gpu::is_capturing(stream)) return 1;
+        constexpr double kTuneUs = 3000.0;
+        constexpr int kTuneRounds = 7;
+        constexpr double kTuneMultiMargin = 0.96;
+        constexpr double kTuneFloorUs = 10.0;
+        constexpr uint64_t kTuneSpanCaches = 4;
+        constexpr uint64_t kTuneSpanMin = 256ull << 20;
+        uint8_t* span = nullptr;
+        try {
+            const uint64_t bytes = (uint64_t) n_out * (uint64_t) row_bytes;
+            const uint64_t stride = (bytes + 255) / 256 * 256;
+            uint64_t want = std::max<uint64_t>(kTuneSpanCaches * dev.get_info<sycl::info::device::global_mem_cache_size>(),
+                                               kTuneSpanMin);
+            want = std::min<uint64_t>(std::max(want, 2 * stride), dev.get_info<sycl::info::device::max_mem_alloc_size>());
+            uint64_t got = 0;
+            for (uint64_t ws = want; ws >= 2 * stride && span == nullptr; ws /= 2) {
+                span = sycl::malloc_device<uint8_t>(ws, q);
+                got = ws;
+            }
+            const uint64_t places = span != nullptr ? got / stride : 1;
+            if (span != nullptr) {
+                auto* w32 = reinterpret_cast<uint32_t*>(span);
+                q.parallel_for(sycl::range<1>((size_t) (places * stride / 4)), [=](sycl::id<1> i) {
+                    uint32_t v = (uint32_t) i[0] * 2654435761u;
+                    v ^= v >> 13;
+                    v *= 0x5bd1e995u;
+                    w32[i] = v ^ (v >> 15);
+                }).wait_and_throw();
+            }
+            int lay[3] = {1, cands[0], nc > 1 ? cands[1] : 0};
+            const int n_lay = 1 + nc;
+            uint64_t next = 0;
+            auto run = [&](int rps) {
+                const uint8_t* wp = span != nullptr ? (span + (next++ % places) * stride) : w;
+                if (rps > 1) launch_mmvq_n_multi<TY, 1>(q, wp, row_bytes, x, y, n_in, n_out, rps);
+                else launch_mmvq_n<TY, 1>(q, wp, row_bytes, x, y, n_in, n_out);
+            };
+            auto timed = [&](int rps, int reps) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < reps; ++i) run(rps);
+                q.wait_and_throw();
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+            };
+            for (int c = 0; c < n_lay; ++c) run(lay[c]);
+            q.wait_and_throw();
+            const int reps = (int) std::clamp(kTuneUs / std::max(timed(1, 4), 1.0), 4.0, 2000.0);
+            timed(1, reps);
+            double us[3] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::infinity()};
+            double ratio[3][kTuneRounds];
+            for (int round = 0; round < kTuneRounds; ++round) {
+                double cur[3] = {};
+                for (int c = 0; c < n_lay; ++c) {
+                    cur[c] = timed(lay[c], reps);
+                    us[c] = std::min(us[c], cur[c]);
+                }
+                for (int c = 0; c < n_lay; ++c) ratio[c][round] = cur[c] / cur[0];
+            }
+            int best_idx = 0;
+            double best_score = 1.0;
+            if (us[0] >= kTuneFloorUs) {
+                for (int c = 1; c < n_lay; ++c) {
+                    std::sort(ratio[c], ratio[c] + kTuneRounds);
+                    const double r = ratio[c][kTuneRounds / 2];   // median of 7 rounds (bitwise equal to 1r/sg)
+                    if (r < kTuneMultiMargin && r < best_score && us[c] < us[0] * 0.97) {
+                        best_score = r;
+                        best_idx = c;
+                    }
+                }
+            }
+            const char chosen = (char) lay[best_idx];
+            static const bool log_all = strata::env_get("MMVQ_TUNE_LOG") != nullptr;
+            if (chosen != 1 || log_all) {
+                std::fprintf(stderr, "xestrata: iq_gemv type %d %d -> %d on %s: %d rows/sg (timed: %.1f us 1r/sg",
+                             TY, n_in, n_out, dev.get_info<sycl::info::device::name>().c_str(), (int) chosen, us[0]);
+                for (int c = 1; c < n_lay; ++c) std::fprintf(stderr, ", %.1f us %dr/sg", us[c], lay[c]);
+                std::fprintf(stderr, "; ratio %.3f)\n", best_score);
+            }
+            if (span != nullptr) sycl::free(span, q);
+            return chosen;
+        } catch (const std::exception&) {
+            if (span != nullptr) {
+                q.wait();
+                sycl::free(span, q);
+            }
+            return 1;
+        }
+    });
+}
+
 // up to 8 columns in one pass, the count exact (upstream 2715a752: 3, 5, 6 and 7 took two or three passes); 8 at a
 // time past 8 (a wide window's 9..16 rows: 9..16-column instances here took 2 MiB of VRAM from every run's start)
 template<int TY>
 sycl::event launch_mmvq(sycl::queue& q, const uint8_t* w, size_t row_bytes, const block_q8_1* x, float* y, int n_in,
-                        int n_out, int ncols) {
+                        int n_out, int ncols, int rows_per_sg = 1) {
     sycl::event e;
     for (int c0 = 0; c0 < ncols;) {
         const int n = ncols - c0;
         const block_q8_1* xc = x + (size_t) c0 * (n_in / 32);
         float* yc = y + (size_t) c0 * n_out;
         const int take = n >= 8 ? 8 : n;
+        auto call = [&]<int NC>() {
+            return rows_per_sg > 1 ? launch_mmvq_n_multi<TY, NC>(q, w, row_bytes, xc, yc, n_in, n_out, rows_per_sg)
+                                   : launch_mmvq_n<TY, NC>(q, w, row_bytes, xc, yc, n_in, n_out);
+        };
         switch (take) {
-            case 8: e = launch_mmvq_n<TY, 8>(q, w, row_bytes, xc, yc, n_in, n_out); break;
-            case 7: e = launch_mmvq_n<TY, 7>(q, w, row_bytes, xc, yc, n_in, n_out); break;
-            case 6: e = launch_mmvq_n<TY, 6>(q, w, row_bytes, xc, yc, n_in, n_out); break;
-            case 5: e = launch_mmvq_n<TY, 5>(q, w, row_bytes, xc, yc, n_in, n_out); break;
-            case 4: e = launch_mmvq_n<TY, 4>(q, w, row_bytes, xc, yc, n_in, n_out); break;
-            case 3: e = launch_mmvq_n<TY, 3>(q, w, row_bytes, xc, yc, n_in, n_out); break;
-            case 2: e = launch_mmvq_n<TY, 2>(q, w, row_bytes, xc, yc, n_in, n_out); break;
-            default: e = launch_mmvq_n<TY, 1>(q, w, row_bytes, xc, yc, n_in, n_out);
+            case 8: e = call.template operator()<8>(); break;
+            case 7: e = call.template operator()<7>(); break;
+            case 6: e = call.template operator()<6>(); break;
+            case 5: e = call.template operator()<5>(); break;
+            case 4: e = call.template operator()<4>(); break;
+            case 3: e = call.template operator()<3>(); break;
+            case 2: e = call.template operator()<2>(); break;
+            default: e = call.template operator()<1>();
         }
         c0 += take;
     }
@@ -2567,9 +2742,100 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 }
 
 namespace {
-// APR (prism.hadamard): y = H_block (signs * x) per block of each row, a work-group a block.  Each butterfly is the
-// CPU's (hadamard.cpp: a + c, a - c in the same order, then the scale), so the rotated values are the same floats; a
-// work-group smaller than the block's pairs (the device's limit) takes several pairs a work-item.
+// APR (prism.hadamard): y = H_block (signs * x) per block of each row.  Each butterfly is the CPU's
+// (hadamard.cpp: a + c, a - c in the same order, then the scale), so the rotated values are the same floats.
+// Supported power-of-two blocks (16..1024) run register-resident in one sub-group (0 B local memory, 0 work-group
+// barriers); other sizes or devices fall back to the local-memory work-group kernel.
+template<typename T, int BLOCK, int SG>
+struct HadamardRowsSgKernel {
+    static constexpr int NV = (BLOCK >= SG) ? (BLOCK / SG) : 1;
+    static constexpr int BPS = (BLOCK < SG) ? (SG / BLOCK) : 1;   // blocks processed per sub-group
+    static constexpr int WG_ITEMS = 64;
+    static constexpr int SG_PER_WG = WG_ITEMS / SG;
+    static constexpr int WG_BLOCKS = SG_PER_WG * BPS;
+    static_assert(WG_ITEMS % SG == 0);
+    const T* x;
+    T* y;
+    const float* signs;
+    int64_t width;
+    int64_t nb;
+    int64_t total_blocks;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+            return;
+        } else {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t sg_blk0 =
+                ((int64_t) it.get_group(0) * SG_PER_WG + (int64_t) sg.get_group_linear_id()) * BPS;
+            if (sg_blk0 >= total_blocks) return;   // uniform across the sub-group
+            const int64_t blk = sg_blk0 + (BLOCK < SG ? lane / BLOCK : 0);
+            const bool valid = (BLOCK >= SG) ? true : (blk < total_blocks);
+            const int64_t row = valid ? (blk / nb) : 0;
+            const int64_t col0 = valid ? (blk % nb) * BLOCK : 0;
+            const int64_t base = row * width + col0;
+            const int lane_elem = (BLOCK < SG) ? (lane % BLOCK) : lane;
+            float v[NV];
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < NV; ++j) {
+                    const int idx = j * SG + lane_elem;
+                    float val = (float) x[base + idx];
+                    if (signs) val *= signs[col0 + idx];
+                    v[j] = val;
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < NV; ++j) v[j] = 0.0f;
+            }
+            xe::hadamard_sub_group_block<BLOCK, SG>(sg, lane, v);
+            if (valid) {
+#pragma unroll
+                for (int j = 0; j < NV; ++j) {
+                    const int idx = j * SG + lane_elem;
+                    y[base + idx] = (T) (v[j] * scale);
+                }
+            }
+        }
+    }
+};
+
+template<typename T, int BLOCK, int SG>
+sycl::event launch_hadamard_rows_sg(sycl::queue& q, const T* x, T* y, int64_t rows, int64_t width,
+                                    const float* signs) {
+    using K = HadamardRowsSgKernel<T, BLOCK, SG>;
+    const int64_t nb = width / BLOCK;
+    const int64_t total_blocks = rows * nb;
+    const size_t groups = (size_t) ((total_blocks + K::WG_BLOCKS - 1) / K::WG_BLOCKS);
+    const float scale = 1.0f / std::sqrt((float) BLOCK);
+    return q.parallel_for(sycl::nd_range<1>(groups * (size_t) K::WG_ITEMS, (size_t) K::WG_ITEMS),
+                          K{x, y, signs, width, nb, total_blocks, scale});
+}
+
+template<typename T, int SG>
+bool try_launch_hadamard_rows_sg(sycl::queue& q, const T* x, T* y, int64_t rows, int64_t width, int block,
+                                 const float* signs, sycl::event& ev) {
+    switch (block) {
+        case 16: ev = launch_hadamard_rows_sg<T, 16, SG>(q, x, y, rows, width, signs); return true;
+        case 32: ev = launch_hadamard_rows_sg<T, 32, SG>(q, x, y, rows, width, signs); return true;
+        case 64: ev = launch_hadamard_rows_sg<T, 64, SG>(q, x, y, rows, width, signs); return true;
+        case 128: ev = launch_hadamard_rows_sg<T, 128, SG>(q, x, y, rows, width, signs); return true;
+        case 256: ev = launch_hadamard_rows_sg<T, 256, SG>(q, x, y, rows, width, signs); return true;
+        case 512: ev = launch_hadamard_rows_sg<T, 512, SG>(q, x, y, rows, width, signs); return true;
+        case 1024:
+            if constexpr (SG >= 32) {
+                ev = launch_hadamard_rows_sg<T, 1024, SG>(q, x, y, rows, width, signs);
+                return true;
+            }
+            return false;
+        default: return false;
+    }
+}
+
 template<typename T>
 sycl::event launch_hadamard_rows(sycl::queue& q, const T* x, T* y, int64_t rows, int64_t width, int block,
                                  const float* signs, const char* what) {
@@ -2577,6 +2843,11 @@ sycl::event launch_hadamard_rows(sycl::queue& q, const T* x, T* y, int64_t rows,
         throw core::DeviceError(std::string(what) + ": Hadamard block " + std::to_string(block) +
                                 " is not a power of two dividing the row width " + std::to_string(width) +
                                 " (hadamard.txt's block and the expert widths disagree)");
+    const int sg = xe::hadamard_sub_group_width(q.get_device(), block);
+    sycl::event ev;
+    if (sg == 16 && try_launch_hadamard_rows_sg<T, 16>(q, x, y, rows, width, block, signs, ev)) return ev;
+    if (sg == 32 && try_launch_hadamard_rows_sg<T, 32>(q, x, y, rows, width, block, signs, ev)) return ev;
+    if (sg == 64 && try_launch_hadamard_rows_sg<T, 64>(q, x, y, rows, width, block, signs, ev)) return ev;
     const size_t max_wg = q.get_device().get_info<sycl::info::device::max_work_group_size>();
     const size_t wg = std::min<size_t>((size_t) block / 2, max_wg);
     const size_t nb = (size_t) (width / block);
@@ -3397,8 +3668,12 @@ void bih3_r1q2_prompt_mmq(const Bih3R1q2Layer& L, int n, const unsigned long lon
 
 template<int TY>
 void iq_gemv(const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    sync_if_needed(stream, launch_mmvq<TY>(queue_for(stream), (const uint8_t*) w, iq_row_bytes(TY, n_in),
-                                           (const block_q8_1*) x_q8_1, y, n_in, n_out, ncols), "iq_gemv");
+    sycl::queue& q = queue_for(stream);
+    const size_t rb = iq_row_bytes(TY, n_in);
+    const int rps = iq_gemv_rows_per_sg<TY>(q, stream, (const uint8_t*) w, rb, (const block_q8_1*) x_q8_1, y, n_in,
+                                            n_out);
+    sync_if_needed(stream, launch_mmvq<TY>(q, (const uint8_t*) w, rb, (const block_q8_1*) x_q8_1, y, n_in, n_out,
+                                           ncols, rps), "iq_gemv");
 }
 // the types native_mmvq hands here (native_mmvq.cpp's dispatch)
 template void iq_gemv<3>(const void*, const void*, float*, int, int, int, void*);
