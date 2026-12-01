@@ -70,6 +70,35 @@ inline void set_coupled_draft(bool on) {
     coupled_draft_state() = on;
 }
 
+/// Verification mode for coupled draft sampling (XESTRATA_DRAFT_VERIFY=traversal|token).
+/// Greedy decoding (temperature == 0) always uses bit-exact argmax / SpecTree::walk_greedy regardless of this setting.
+enum class DraftVerifyMode {
+    Token,       ///< row-wise coupled verification (shared Philox/Gumbel uniform + exact token equality)
+    Traversal,   ///< exact Traversal Verification (Weng et al., arXiv:2505.12398) + RRS with top-K draft Q
+};
+
+inline DraftVerifyMode& draft_verify_mode_state() {
+    static DraftVerifyMode mode = [] {
+        const char* e = strata::env_get("DRAFT_VERIFY");
+        if (e != nullptr && std::strcmp(e, "token") == 0) return DraftVerifyMode::Token;
+        return DraftVerifyMode::Traversal;
+    }();
+    return mode;
+}
+
+/// Active coupled-draft verification mode (XESTRATA_DRAFT_VERIFY=traversal|token; default traversal).
+inline DraftVerifyMode draft_verify_mode() {
+    return draft_verify_mode_state();
+}
+
+inline void set_draft_verify_mode(DraftVerifyMode mode) {
+    draft_verify_mode_state() = mode;
+}
+
+inline bool draft_verify_traversal_active() {
+    return draft_verify_mode() == DraftVerifyMode::Traversal;
+}
+
 /// The MTP cell of chain step j after a window at `p` with `a` drafts accepted (draft() runs step j there).
 STRATA_COUPLED_HD inline int64_t coupled_draft_cell(int64_t p, int a, int j) { return p + a + j; }
 
