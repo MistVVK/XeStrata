@@ -1126,6 +1126,8 @@ if(STRATA_ENABLE_XE)
                            src/image/hunyuanimage3_vision.cpp
                            src/image/nemotron_labs_image_decoder.cpp
                            src/image/nemotron_labs_image_pipeline.cpp
+                           src/image/unlimited_svg_encoder.cpp
+                           src/image/unlimited_svg_pipeline.cpp
                            src/image/qi_sdpa_ex.cpp src/image/aux_kernels.cpp src/image/image_depthwise.cpp
                            src/image/aux_attn.cpp src/image/aux_net.cpp
                            src/image/sam3.cpp src/image/sam3_track.cpp src/image/sam3_video.cpp
@@ -1531,6 +1533,8 @@ if(STRATA_ENABLE_XE)
   # qi_sdpa_ex's shapes against FP64
   add_executable(strata-image-aux-probe src/image/aux_probe.cpp)
   target_link_libraries(strata-image-aux-probe PRIVATE strata_image)
+  add_executable(strata-image-svg-probe src/image/unlimited_svg_probe.cpp)
+  target_link_libraries(strata-image-svg-probe PRIVATE strata_image)
   add_executable(strata-image-text-probe src/image/qi_text_probe.cpp)
   target_link_libraries(strata-image-text-probe PRIVATE strata_image)
   # img_start's shared parts: a picture as each model's encoder reads its planar floats, the seed's noise as its DiT's
