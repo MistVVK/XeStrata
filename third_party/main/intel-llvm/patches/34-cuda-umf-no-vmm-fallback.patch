@@ -1,0 +1,441 @@
+SPDX-FileCopyrightText: The LLVM project contributors
+SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+cuda-umf-no-vmm-fallback: avoid UMF VMM granularity failure on Windows TCC GPUs.
+
+During urPlatformGet(), the CUDA adapter creates UMF memory providers via
+umfCUDAMemoryProviderOps(). In UMF v1.2.0, cu_memory_provider_post_initialize()
+unconditionally queries cuMemGetAllocationGranularity() even though allocations
+use cuMemAlloc/cuMemHostAlloc/cuMemAllocManaged. When that VMM query is not
+supported (e.g. Tesla V100 in Windows TCC mode), UMF fails creation without
+setting the last-failed provider (collapsing the error to
+UR_RESULT_ERROR_UNKNOWN with no CUDA error logged) and double-frees the
+provider struct. Probe cuMemGetAllocationGranularity() first, log the native
+CUDA/UMF error, and fall back to a direct CUDA Driver API UMF provider when VMM
+granularity is unavailable or UMF's built-in CUDA provider fails to initialize.
+---
+diff --git a/unified-runtime/source/adapters/cuda/common.cpp b/unified-runtime/source/adapters/cuda/common.cpp
+index 759d2c4..f06425a 100644
+--- a/unified-runtime/source/adapters/cuda/common.cpp
++++ b/unified-runtime/source/adapters/cuda/common.cpp
+@@ -4,6 +4,7 @@
+ // Part of the LLVM Project, under the Apache License v2.0 with LLVM
+ // Exceptions. See https://llvm.org/LICENSE.txt for license information.
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++// Modified 2026 by MistVVK and the XeStrata contributors: CUDA UMF fallback.
+ //
+ //===----------------------------------------------------------------------===//
+ 
+@@ -15,6 +16,8 @@
+ #include <cuda.h>
+ #include <nvml.h>
+ 
++#include <cstdint>
++#include <new>
+ #include <sstream>
+ 
+ ur_result_t mapErrorUR(CUresult Result) {
+@@ -180,31 +183,383 @@ ur_result_t getProviderNativeError(const char *providerName, int32_t error) {
+   return UR_RESULT_ERROR_UNKNOWN;
+ }
+ 
++namespace {
++
++struct FallbackCudaParams {
++  CUcontext Context;
++  CUdevice Device;
++  umf_usm_memory_type_t Type;
++};
++
++struct FallbackCudaProvider {
++  CUcontext Context;
++  CUdevice Device;
++  umf_usm_memory_type_t Type;
++};
++
++constexpr size_t kFallbackMinPageSize = 4096;
++constexpr size_t kFallbackCacheLineSize = 128;
++
++thread_local CUresult FallbackLastCuError = CUDA_SUCCESS;
++
++umf_result_t cuToUmfFallback(CUresult Result) {
++  switch (Result) {
++  case CUDA_SUCCESS:
++    return UMF_RESULT_SUCCESS;
++  case CUDA_ERROR_OUT_OF_MEMORY:
++    return UMF_RESULT_ERROR_OUT_OF_HOST_MEMORY;
++  case CUDA_ERROR_INVALID_VALUE:
++  case CUDA_ERROR_INVALID_HANDLE:
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  case CUDA_ERROR_DEINITIALIZED:
++    return UMF_RESULT_ERROR_OUT_OF_RESOURCES;
++  default:
++    FallbackLastCuError = Result;
++    return UMF_RESULT_ERROR_MEMORY_PROVIDER_SPECIFIC;
++  }
++}
++
++umf_result_t fallbackSetContext(CUcontext Required, CUcontext *Restore) {
++  CUcontext Current = nullptr;
++  CUresult Res = cuCtxGetCurrent(&Current);
++  if (Res != CUDA_SUCCESS) {
++    return cuToUmfFallback(Res);
++  }
++  *Restore = Current;
++  if (Current != Required) {
++    Res = cuCtxSetCurrent(Required);
++    if (Res != CUDA_SUCCESS) {
++      return cuToUmfFallback(Res);
++    }
++  }
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackInitialize(const void *Params, void **Provider) {
++  if (Params == nullptr || Provider == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  const auto *P = static_cast<const FallbackCudaParams *>(Params);
++  if (P->Context == nullptr || P->Device < 0 ||
++      P->Type == UMF_MEMORY_TYPE_UNKNOWN || P->Type > UMF_MEMORY_TYPE_SHARED) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  auto *Obj =
++      new (std::nothrow) FallbackCudaProvider{P->Context, P->Device, P->Type};
++  if (Obj == nullptr) {
++    return UMF_RESULT_ERROR_OUT_OF_HOST_MEMORY;
++  }
++  *Provider = Obj;
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackFinalize(void *Provider) {
++  delete static_cast<FallbackCudaProvider *>(Provider);
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackFree(void *Provider, void *Ptr, size_t) {
++  if (Ptr == nullptr) {
++    return UMF_RESULT_SUCCESS;
++  }
++  auto *P = static_cast<FallbackCudaProvider *>(Provider);
++  CUcontext Restore = nullptr;
++  umf_result_t UmfRes = fallbackSetContext(P->Context, &Restore);
++  if (UmfRes != UMF_RESULT_SUCCESS) {
++    return UmfRes;
++  }
++  CUresult CuRes = P->Type == UMF_MEMORY_TYPE_HOST
++                       ? cuMemFreeHost(Ptr)
++                       : cuMemFree(reinterpret_cast<CUdeviceptr>(Ptr));
++  (void)fallbackSetContext(Restore, &Restore);
++  return cuToUmfFallback(CuRes);
++}
++
++umf_result_t fallbackAlloc(void *Provider, size_t Size, size_t Alignment,
++                           void **ResultPtr) {
++  if (ResultPtr == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  auto *P = static_cast<FallbackCudaProvider *>(Provider);
++  CUcontext Restore = nullptr;
++  umf_result_t UmfRes = fallbackSetContext(P->Context, &Restore);
++  if (UmfRes != UMF_RESULT_SUCCESS) {
++    return UmfRes;
++  }
++  CUresult CuRes = CUDA_SUCCESS;
++  switch (P->Type) {
++  case UMF_MEMORY_TYPE_HOST:
++    CuRes = cuMemHostAlloc(ResultPtr, Size, 0);
++    break;
++  case UMF_MEMORY_TYPE_DEVICE: {
++    CUdeviceptr DevPtr = 0;
++    CuRes = cuMemAlloc(&DevPtr, Size);
++    if (CuRes == CUDA_SUCCESS) {
++      *ResultPtr = reinterpret_cast<void *>(DevPtr);
++    }
++    break;
++  }
++  case UMF_MEMORY_TYPE_SHARED: {
++    CUdeviceptr DevPtr = 0;
++    CuRes = cuMemAllocManaged(&DevPtr, Size, CU_MEM_ATTACH_GLOBAL);
++    if (CuRes == CUDA_SUCCESS) {
++      *ResultPtr = reinterpret_cast<void *>(DevPtr);
++    }
++    break;
++  }
++  default:
++    (void)fallbackSetContext(Restore, &Restore);
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  (void)fallbackSetContext(Restore, &Restore);
++  UmfRes = cuToUmfFallback(CuRes);
++  if (UmfRes != UMF_RESULT_SUCCESS) {
++    return UmfRes;
++  }
++  if (Alignment > 0 &&
++      (reinterpret_cast<uintptr_t>(*ResultPtr) % Alignment) != 0) {
++    (void)fallbackFree(Provider, *ResultPtr, Size);
++    *ResultPtr = nullptr;
++    return UMF_RESULT_ERROR_INVALID_ALIGNMENT;
++  }
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackGetLastNativeError(void *, const char **ErrMsg,
++                                        int32_t *ErrCode) {
++  if (ErrMsg == nullptr || ErrCode == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  *ErrCode = static_cast<int32_t>(FallbackLastCuError);
++  const char *Msg = nullptr;
++  if (cuGetErrorString(FallbackLastCuError, &Msg) == CUDA_SUCCESS &&
++      Msg != nullptr) {
++    *ErrMsg = Msg;
++  } else {
++    *ErrMsg = "CUDA driver error";
++  }
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackGetMinPageSize(void *, const void *, size_t *PageSize) {
++  if (PageSize == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  *PageSize = kFallbackMinPageSize;
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackGetRecommendedPageSize(void *, size_t, size_t *PageSize) {
++  if (PageSize == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  *PageSize = kFallbackMinPageSize;
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackGetCacheLineSize(void *, size_t *Size) {
++  if (Size == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  *Size = kFallbackCacheLineSize;
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackGetName(void *, const char **Name) {
++  if (Name == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  *Name = "CUDA";
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackGetIpcHandleSize(void *, size_t *Size) {
++  if (Size == nullptr) {
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++  *Size = sizeof(CUipcMemHandle);
++  return UMF_RESULT_SUCCESS;
++}
++
++umf_result_t fallbackGetIpcHandle(void *, const void *Ptr, size_t,
++                                  void *ProviderIpcData) {
++  auto *Handle = static_cast<CUipcMemHandle *>(ProviderIpcData);
++  return cuToUmfFallback(
++      cuIpcGetMemHandle(Handle, reinterpret_cast<CUdeviceptr>(Ptr)));
++}
++
++umf_result_t fallbackPutIpcHandle(void *, void *) { return UMF_RESULT_SUCCESS; }
++
++umf_result_t fallbackOpenIpcHandle(void *Provider, void *ProviderIpcData,
++                                   void **Ptr) {
++  auto *P = static_cast<FallbackCudaProvider *>(Provider);
++  auto *Handle = static_cast<CUipcMemHandle *>(ProviderIpcData);
++  CUcontext Restore = nullptr;
++  umf_result_t UmfRes = fallbackSetContext(P->Context, &Restore);
++  if (UmfRes != UMF_RESULT_SUCCESS) {
++    return UmfRes;
++  }
++  CUdeviceptr DevPtr = 0;
++  CUresult CuRes =
++      cuIpcOpenMemHandle(&DevPtr, *Handle, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS);
++  if (CuRes == CUDA_SUCCESS) {
++    *Ptr = reinterpret_cast<void *>(DevPtr);
++  }
++  (void)fallbackSetContext(Restore, &Restore);
++  return cuToUmfFallback(CuRes);
++}
++
++umf_result_t fallbackCloseIpcHandle(void *, void *Ptr, size_t) {
++  return cuToUmfFallback(
++      cuIpcCloseMemHandle(reinterpret_cast<CUdeviceptr>(Ptr)));
++}
++
++umf_result_t fallbackGetAllocProp(void *Provider, const void *,
++                                  umf_memory_property_id_t PropId,
++                                  void *Value) {
++  auto *P = static_cast<FallbackCudaProvider *>(Provider);
++  switch (PropId) {
++  case UMF_MEMORY_PROPERTY_POINTER_TYPE:
++    *static_cast<umf_usm_memory_type_t *>(Value) = P->Type;
++    return UMF_RESULT_SUCCESS;
++  case UMF_MEMORY_PROPERTY_CONTEXT:
++    *static_cast<CUcontext *>(Value) = P->Context;
++    return UMF_RESULT_SUCCESS;
++  case UMF_MEMORY_PROPERTY_DEVICE:
++    *static_cast<CUdevice *>(Value) = P->Device;
++    return UMF_RESULT_SUCCESS;
++  default:
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++}
++
++umf_result_t fallbackGetAllocPropSize(void *, umf_memory_property_id_t PropId,
++                                      size_t *Size) {
++  switch (PropId) {
++  case UMF_MEMORY_PROPERTY_POINTER_TYPE:
++    *Size = sizeof(umf_usm_memory_type_t);
++    return UMF_RESULT_SUCCESS;
++  case UMF_MEMORY_PROPERTY_CONTEXT:
++    *Size = sizeof(CUcontext);
++    return UMF_RESULT_SUCCESS;
++  case UMF_MEMORY_PROPERTY_DEVICE:
++    *Size = sizeof(CUdevice);
++    return UMF_RESULT_SUCCESS;
++  default:
++    return UMF_RESULT_ERROR_INVALID_ARGUMENT;
++  }
++}
++
++const umf_memory_provider_ops_t *fallbackCudaProviderOps() {
++  static const umf_memory_provider_ops_t Ops = []() {
++    umf_memory_provider_ops_t Table = {};
++    Table.version = UMF_PROVIDER_OPS_VERSION_CURRENT;
++    Table.initialize = fallbackInitialize;
++    Table.finalize = fallbackFinalize;
++    Table.alloc = fallbackAlloc;
++    Table.free = fallbackFree;
++    Table.get_last_native_error = fallbackGetLastNativeError;
++    Table.get_recommended_page_size = fallbackGetRecommendedPageSize;
++    Table.get_min_page_size = fallbackGetMinPageSize;
++    Table.get_name = fallbackGetName;
++    Table.ext_get_ipc_handle_size = fallbackGetIpcHandleSize;
++    Table.ext_get_ipc_handle = fallbackGetIpcHandle;
++    Table.ext_put_ipc_handle = fallbackPutIpcHandle;
++    Table.ext_open_ipc_handle = fallbackOpenIpcHandle;
++    Table.ext_close_ipc_handle = fallbackCloseIpcHandle;
++    Table.ext_get_allocation_properties = fallbackGetAllocProp;
++    Table.ext_get_allocation_properties_size = fallbackGetAllocPropSize;
++    Table.get_cache_line_size = fallbackGetCacheLineSize;
++    return Table;
++  }();
++  return &Ops;
++}
++
++} // namespace
++
+ ur_result_t CreateProviderPool(int cuDevice, void *cuContext,
+                                umf_usm_memory_type_t type,
+                                umf_memory_provider_handle_t *provider,
+                                umf_memory_pool_handle_t *pool) {
+-  umf_cuda_memory_provider_params_handle_t CUMemoryProviderParams = nullptr;
+-  UMF_RETURN_UR_ERROR(
+-      umfCUDAMemoryProviderParamsCreate(&CUMemoryProviderParams));
+-  OnScopeExit Cleanup(
+-      [=]() { umfCUDAMemoryProviderParamsDestroy(CUMemoryProviderParams); });
+-
+-  // Setup memory provider parameters
+-  UMF_RETURN_UR_ERROR(
+-      umfCUDAMemoryProviderParamsSetContext(CUMemoryProviderParams, cuContext));
+-  UMF_RETURN_UR_ERROR(
+-      umfCUDAMemoryProviderParamsSetDevice(CUMemoryProviderParams, cuDevice));
+-  UMF_RETURN_UR_ERROR(
+-      umfCUDAMemoryProviderParamsSetMemoryType(CUMemoryProviderParams, type));
+-
+-  // Create memory provider
+-  UMF_RETURN_UR_ERROR(umfMemoryProviderCreate(
+-      umfCUDAMemoryProviderOps(), CUMemoryProviderParams, provider));
++  // UMF's CUDA provider queries cuMemGetAllocationGranularity during
++  // post-initialization even though allocations use cuMemAlloc/cuMemHostAlloc/
++  // cuMemAllocManaged. On Windows TCC setups where VMM granularity queries are
++  // unsupported, that fails (and UMF v1.2.0 fails without setting the last
++  // failed provider, collapsing the error to UR_RESULT_ERROR_UNKNOWN, while
++  // also double-freeing its provider struct). Probe granularity first and fall
++  // back to a direct CUDA driver UMF provider when VMM is unavailable.
++  size_t Granularity = 0;
++  CUmemAllocationProp AllocProps = {};
++  AllocProps.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++  AllocProps.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++  AllocProps.location.id = cuDevice;
++  const CUresult GranRes = cuMemGetAllocationGranularity(
++      &Granularity, &AllocProps, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
++
++  bool ProviderCreated = false;
++  if (GranRes == CUDA_SUCCESS && Granularity > 0) {
++    umf_cuda_memory_provider_params_handle_t CUMemoryProviderParams = nullptr;
++    umf_result_t UmfRes =
++        umfCUDAMemoryProviderParamsCreate(&CUMemoryProviderParams);
++    if (UmfRes == UMF_RESULT_SUCCESS) {
++      OnScopeExit Cleanup([=]() {
++        umfCUDAMemoryProviderParamsDestroy(CUMemoryProviderParams);
++      });
++      UmfRes = umfCUDAMemoryProviderParamsSetContext(CUMemoryProviderParams,
++                                                     cuContext);
++      if (UmfRes == UMF_RESULT_SUCCESS) {
++        UmfRes = umfCUDAMemoryProviderParamsSetDevice(CUMemoryProviderParams,
++                                                      cuDevice);
++      }
++      if (UmfRes == UMF_RESULT_SUCCESS) {
++        UmfRes = umfCUDAMemoryProviderParamsSetMemoryType(
++            CUMemoryProviderParams, type);
++      }
++      if (UmfRes == UMF_RESULT_SUCCESS) {
++        UmfRes = umfMemoryProviderCreate(umfCUDAMemoryProviderOps(),
++                                         CUMemoryProviderParams, provider);
++      }
++      if (UmfRes == UMF_RESULT_SUCCESS) {
++        ProviderCreated = true;
++      } else {
++        UR_LOG(WARN,
++               "UMF CUDA memory provider creation failed for device {} "
++               "(umf_result={}); falling back to direct CUDA driver provider",
++               cuDevice, static_cast<int>(UmfRes));
++      }
++    } else {
++      UR_LOG(WARN,
++             "UMF CUDA memory provider params creation failed for device {} "
++             "(umf_result={}); falling back to direct CUDA driver provider",
++             cuDevice, static_cast<int>(UmfRes));
++    }
++  } else {
++    const char *ErrName = nullptr;
++    const char *ErrStr = nullptr;
++    cuGetErrorName(GranRes, &ErrName);
++    cuGetErrorString(GranRes, &ErrStr);
++    UR_LOG(WARN,
++           "cuMemGetAllocationGranularity failed for device {} "
++           "(CUresult={} {} - {}); using direct CUDA driver UMF provider",
++           cuDevice, static_cast<int>(GranRes), ErrName ? ErrName : "unknown",
++           ErrStr ? ErrStr : "unknown");
++  }
++
++  if (!ProviderCreated) {
++    FallbackCudaParams Params{static_cast<CUcontext>(cuContext),
++                              static_cast<CUdevice>(cuDevice), type};
++    UMF_RETURN_UR_ERROR(
++        umfMemoryProviderCreate(fallbackCudaProviderOps(), &Params, provider));
++  }
+ 
+   // Create memory pool
+-  UMF_RETURN_UR_ERROR(
+-      umfPoolCreate(umfProxyPoolOps(), *provider, nullptr, 0, pool));
++  const umf_result_t PoolRes =
++      umfPoolCreate(umfProxyPoolOps(), *provider, nullptr, 0, pool);
++  if (PoolRes != UMF_RESULT_SUCCESS) {
++    umfMemoryProviderDestroy(*provider);
++    *provider = nullptr;
++    return umf::umf2urResult(PoolRes);
++  }
+ 
+   return UR_RESULT_SUCCESS;
+ }

@@ -138,12 +138,14 @@ bool visible_vram(const std::string& pci, uint64_t& total, uint64_t& used) {
 // No GPU on Level Zero, CUDA or HIP at all: the GPU's driver is missing, or the SYCL runtime did not load its adapter
 // for the backend.  A user who started the engine without the libraries setup gave it (the config's lib_dirs) read
 // only "no usable GPU" and looked for the fault in the card; say what the runtime lists and which libsycl it is.
-std::string no_gpu_listed() {
-    std::string seen;
-    for (const auto& p : sycl::platform::get_platforms())
-        seen += (seen.empty() ? "" : ", ") + p.get_info<sycl::info::platform::name>();
+std::string runtime_library_path() {
     std::string lib = "?";
-#ifndef _WIN32
+#if defined(_WIN32)
+    char buf[MAX_PATH] = {};
+    HMODULE mod = GetModuleHandleA("sycl9.dll");
+    if (mod == nullptr) mod = GetModuleHandleA("sycl8.dll");
+    if (mod != nullptr && GetModuleFileNameA(mod, buf, MAX_PATH) > 0) lib = buf;
+#else
     // the loaded object by its name: dladdr on one of its functions names the engine itself, which is not PIE (the
     // address is the engine's PLT entry)
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* out) {
@@ -152,10 +154,27 @@ std::string no_gpu_listed() {
         return 1;
     }, &lib);
 #endif
-    return "the SYCL runtime lists no GPU on Level Zero, CUDA or HIP (platforms: " + (seen.empty() ? "none" : seen) +
-           "; libsycl: " + lib + "): the GPU driver is missing, or the runtime did not load its adapter for the GPU. "
+    return lib;
+}
+
+std::string no_gpu_listed() {
+    std::string seen;
+    std::string enum_err;
+    try {
+        for (const auto& p : sycl::platform::get_platforms())
+            seen += (seen.empty() ? "" : ", ") + p.get_info<sycl::info::platform::name>();
+    } catch (const std::exception& e) {
+        enum_err = e.what();
+    }
+    const std::string lib = runtime_library_path();
+    std::string msg = "the SYCL runtime lists no GPU on Level Zero, CUDA or HIP (platforms: " +
+                      (seen.empty() ? "none" : seen) + "; libsycl: " + lib + ")";
+    if (!enum_err.empty()) msg += "; platform enumeration failed: " + enum_err;
+    msg += ": the GPU driver is missing, or the runtime did not load or initialize its adapter for the GPU. "
            "Started by hand, the engine needs the lib_dirs of its config in LD_LIBRARY_PATH (the server sets it); "
-           "SYCL_UR_TRACE=1 shows which adapters load";
+           "set SYCL_UR_TRACE=1 (and UR_LOG_CUDA=level:debug or ONEAPI_DEVICE_SELECTOR=<backend>:gpu) to see which "
+           "adapter failed";
+    return msg;
 }
 
 // The same device/OS limit used by gpu::mem_info, before the context holds any tracked allocations. A unified-memory
@@ -181,9 +200,17 @@ std::map<std::string, uint64_t> g_free_before_probe;
 // The GPUs the engine can drive, device 0 first: the GPU chosen below, then the others in the same order of
 // preference.  Read once.
 std::vector<sycl::device> find_devices() {
+    std::vector<sycl::device> gpu_devices;
+    try {
+        gpu_devices = sycl::device::get_devices(sycl::info::device_type::gpu);
+    } catch (const std::exception& e) {
+        throw DeviceError("GPU enumeration failed in the SYCL/UR runtime (libsycl: " + runtime_library_path() + "): " +
+                          e.what() + "; set SYCL_UR_TRACE=1 and UR_LOG_CUDA=level:debug (or isolate a backend with "
+                          "ONEAPI_DEVICE_SELECTOR=cuda:gpu / level_zero:gpu / hip:gpu) to diagnose the failing adapter");
+    }
     std::vector<sycl::device> candidates;
     std::string refused;
-    for (const auto& d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
+    for (const auto& d : gpu_devices) {
         if (!engine_backend(d)) continue;
         try {
             const std::string pci = pci_of(d);
