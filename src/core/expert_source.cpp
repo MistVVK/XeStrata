@@ -13,6 +13,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/core/device.hpp"
 #include "strata/core/hip_arena.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/memory.hpp"
@@ -1291,17 +1292,29 @@ bool FileExpertSource::pin_by_device(std::vector<uint64_t>& offsets, std::vector
         const OnDevice on(owners[k]);
         void* h = nullptr;
         void* d = nullptr;
-        const int hip_mode = hip_arena::active() ? hip_arena::choose((size_t) (at - start)) : hip_arena::kCoherent;
-        ok = hip_mode != hip_arena::kCoherent ? hip_arena::alloc(&h, (size_t) (at - start), hip_mode)
-                                              : strata::gpu::alloc_host(&h, (size_t) (at - start));
+        const uint64_t chunk_bytes = at - start;
+        const int hip_mode = hip_arena::active() ? hip_arena::choose((size_t) chunk_bytes) : hip_arena::kCoherent;
+        std::string guard_why;
+        ok = guarded_pin_alloc(
+            owners[k], chunk_bytes,
+            [&] {
+                return hip_mode != hip_arena::kCoherent ? hip_arena::alloc(&h, (size_t) chunk_bytes, hip_mode)
+                                                        : strata::gpu::alloc_host(&h, (size_t) chunk_bytes);
+            },
+            guard_why);
         if (h != nullptr) got.push_back({start, at, (uint8_t*) h, nullptr, owners[k]});
         ok = ok && strata::gpu::device_pointer(&d, h) && d != nullptr;
         if (ok) got.back().device = (const uint8_t*) d;
+        else if (!guard_why.empty()) note = guard_why;
     }
     if (!ok) {
         std::fprintf(stderr, "FileExpertSource: a part of the page-locked copy for GPU %d was refused (%s): one copy\n",
-                     got.empty() ? owners[0] : got.back().owner, strata::gpu::last_error());
-        for (const ComplementChunk& c : got) (void) strata::gpu::free(c.host);
+                     got.empty() ? owners[0] : got.back().owner,
+                     note.empty() ? strata::gpu::last_error() : note.c_str());
+        for (const ComplementChunk& c : got) {
+            (void) strata::gpu::free(c.host);
+            note_pin_released(c.end - c.start);
+        }
         return false;
     }
     chunks.swap(got);
@@ -1329,11 +1342,16 @@ void FileExpertSource::close() {
     stage_reg_.clear();
     inputs_.clear();
     if (!complement_chunks_.empty()) {
-        for (const ComplementChunk& c : complement_chunks_) (void) strata::gpu::free(c.host);
+        for (const ComplementChunk& c : complement_chunks_) {
+            (void) strata::gpu::free(c.host);
+            note_pin_released(c.end - c.start);
+        }
         complement_chunks_.clear();
     } else if (complement_arena_ != nullptr) {
-        if (complement_pinned_ && !complement_partial_) (void) strata::gpu::free(complement_arena_);
-        else {
+        if (complement_pinned_ && !complement_partial_) {
+            (void) strata::gpu::free(complement_arena_);
+            note_pin_released(complement_bytes_);
+        } else {
             if (complement_partial_) (void) strata::gpu::host_unregister(complement_arena_);
             if (complement_locked_ > 0)
                 strata::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
@@ -2994,6 +3012,22 @@ bool FileExpertSource::pin_complement(
         return false;
     }
 
+    // Integrated GPUs share physical DRAM with the host: creating a separate resident/pinned expert RAM tier beside
+    // GPU buffers double-counts the same physical pool and can hang the GPU.  Suppress automatically from hardware
+    // capability (`integrated_gpu`), never by vendor or product name.
+    bool is_igpu = false;
+    try {
+        is_igpu = device_info(current_device()).integrated;
+    } catch (const std::exception&) {
+        is_igpu = false;
+    }
+    if (is_igpu) {
+        std::fprintf(stderr, "FileExpertSource: integrated GPU detected (unified host memory); suppressing expert RAM "
+                             "tier to avoid double-counting physical DRAM with GPU buffers\n");
+        err = "expert RAM tier is disabled on integrated GPUs (unified host memory)";
+        return false;
+    }
+
     const auto& layout = strata::kernels::cpu::expert_layout();
     std::vector<uint64_t> blob_sizes((size_t) blobs_);
     for (int64_t l = 0; l < n_layers_; ++l)
@@ -3232,9 +3266,15 @@ bool FileExpertSource::pin_complement(
             if (locked > 0) strata::platform::unlock_resident((uint8_t*) arena + lock_off, locked);
             std::free(arena);
         } else if (!chunks.empty()) {
-            for (const ComplementChunk& c : chunks) (void) strata::gpu::free(c.host);
+            for (const ComplementChunk& c : chunks) {
+                (void) strata::gpu::free(c.host);
+                note_pin_released(c.end - c.start);
+            }
             chunks.clear();
-        } else (void) strata::gpu::free(arena);
+        } else {
+            (void) strata::gpu::free(arena);
+            note_pin_released(bytes);
+        }
         arena = nullptr;
     };
     if (bytes > 0) {
@@ -3250,10 +3290,16 @@ bool FileExpertSource::pin_complement(
             const int hip_mode = !by_device && hip_arena::active() ? hip_arena::choose((size_t) bytes)
                                                                    : hip_arena::kCoherent;
             int hip_taken = hip_arena::kCoherent;
+            std::string guard_why;
             const bool allocated =
-                !by_device && (hip_mode != hip_arena::kCoherent
-                                   ? hip_arena::alloc(&arena, (size_t) bytes, hip_mode, &hip_taken)
-                                   : strata::gpu::alloc_host(&arena, (size_t) bytes));
+                !by_device && guarded_pin_alloc(
+                                  current_device(), bytes,
+                                  [&] {
+                                      return hip_mode != hip_arena::kCoherent
+                                                 ? hip_arena::alloc(&arena, (size_t) bytes, hip_mode, &hip_taken)
+                                                 : strata::gpu::alloc_host(&arena, (size_t) bytes);
+                                  },
+                                  guard_why);
             if (by_device) {
                 pinned_ok = true;
             } else if (allocated == true) {
@@ -3269,6 +3315,7 @@ bool FileExpertSource::pin_complement(
                     note = std::string("no device alias (") + strata::gpu::last_error() + ")";
 
                     (void) strata::gpu::free(arena);
+                    note_pin_released(bytes);
                     arena = nullptr;
                 }
             } else {
@@ -3277,7 +3324,8 @@ bool FileExpertSource::pin_complement(
                 // blobs; the experts stay where the PCIe share reads them.  Only when the parts are refused too: try
                 // staged page-fault + binary-search prefix registration (PIN_BISECT) on ordinary memory so the hottest
                 // prefix stays pinned for fast DMA while the tail stays resident pageable.
-                note = std::string("page-locking refused (") + strata::gpu::last_error() + ")";
+                note = std::string("page-locking refused (") +
+                       (guard_why.empty() ? std::string(strata::gpu::last_error()) : guard_why) + ")";
                 arena = nullptr;
                 std::vector<std::pair<uint64_t, uint64_t>> blobs;   // (offset, bytes), in arena order
                 for (size_t i = 0; i < offsets.size(); ++i)
@@ -3300,13 +3348,20 @@ bool FileExpertSource::pin_complement(
                         ComplementChunk c{start, at, nullptr, nullptr};
                         void* h = nullptr;
                         void* d = nullptr;
-                        if (hip_mode != hip_arena::kCoherent) {
-                            int t = hip_arena::kCoherent;
-                            ok = hip_arena::alloc(&h, (size_t) (at - start), hip_mode, &t);
-                            if (ok && t != hip_arena::kCoherent) round_hip = t;
-                        } else {
-                            ok = strata::gpu::alloc_host(&h, (size_t) (at - start));
-                        }
+                        const uint64_t piece_b = at - start;
+                        std::string piece_why;
+                        ok = guarded_pin_alloc(
+                            current_device(), piece_b,
+                            [&] {
+                                if (hip_mode != hip_arena::kCoherent) {
+                                    int t = hip_arena::kCoherent;
+                                    const bool got_hip = hip_arena::alloc(&h, (size_t) piece_b, hip_mode, &t);
+                                    if (got_hip && t != hip_arena::kCoherent) round_hip = t;
+                                    return got_hip;
+                                }
+                                return strata::gpu::alloc_host(&h, (size_t) piece_b);
+                            },
+                            piece_why);
                         if (ok) c.host = (uint8_t*) h;
                         ok = ok && strata::gpu::device_pointer(&d, h) && d != nullptr;
                         if (h != nullptr) got.push_back(c);
@@ -3317,7 +3372,10 @@ bool FileExpertSource::pin_complement(
                         chunks.swap(got);
                         parts_hip_taken = round_hip;
                     } else {
-                        for (const ComplementChunk& c : got) (void) strata::gpu::free(c.host);
+                        for (const ComplementChunk& c : got) {
+                            (void) strata::gpu::free(c.host);
+                            note_pin_released(c.end - c.start);
+                        }
                     }
                 }
                 if (!chunks.empty()) {

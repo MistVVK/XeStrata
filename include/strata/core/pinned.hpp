@@ -30,13 +30,34 @@ namespace strata::core {
 /// made: its pieces are cut to the smallest largest allocation of these and the current device.
 void arena_copy_devices(const std::vector<int>& devices);
 
+/// Pure OS/GPU-independent non-local (WDDM shared) pinned-memory headroom calculation.
+/// Under Windows WDDM, shared pinned host memory in a multi-GPU split (`is_split && n_gpus > 1`) is charged against
+/// every GPU's non-local budget, so each GPU's effective ceiling is `budget / n_gpus`.
+/// `in_use`: OS-reported non-local usage; `known_mapped`: this process's known pinned/staging bytes.
+uint64_t nonlocal_pin_room(uint64_t budget, uint64_t in_use, uint64_t known_mapped,
+                           int n_gpus, bool is_split) noexcept;
+
+/// Whether an incremental pinned allocation of `piece_bytes` fits inside `top = budget / (is_split ? n_gpus : 1)`
+/// with reserve `min(4 GiB, top / 10)`.  Returns true when `budget == 0` (no non-local OS cap, e.g. Linux).
+bool nonlocal_may_take(uint64_t budget, uint64_t in_use, uint64_t known_mapped,
+                       uint64_t piece_bytes, int n_gpus, bool is_split) noexcept;
+
+/// Process-wide atomic non-local budget check + pinned allocation guard (serializes concurrent multi-GPU tier growth
+/// under a single mutex so N threads cannot simultaneously pass the budget check and overrun WDDM by N chunks).
+/// Re-reads the OS non-local budget on Windows, checks `nonlocal_may_take`, invokes `alloc_fn()`, and accounts for
+/// `piece_bytes` on success.  On failure, sets `why` and returns false.
+bool guarded_pin_alloc(int device, uint64_t piece_bytes, const std::function<bool()>& alloc_fn, std::string& why);
+
+/// Decrement process-wide tracked pinned bytes when an allocation guarded by `guarded_pin_alloc` is freed.
+void note_pin_released(uint64_t bytes) noexcept;
+
 /// The bytes this process may still page-lock for engine device `device` (-1: the current one), registered for its
 /// copies or host USM.
-/// Windows (WDDM) charges them to the GPU's shared (non-local) memory budget, about half the RAM, and past it refused
-/// the later device allocations (upstream #243: 28 GiB on a 63 GB PC; #36, a 40 GiB arena on 64 GB that failed with
-/// OUT_OF_RESOURCES at the first prompt, looks the same): that budget less its use less 4 GiB, or half the RAM less
-/// 8 GiB less what the arenas hold when DXGI does not say.  UINT64_MAX elsewhere (the RAM checks decide).  `why`
-/// names the source.
+/// Windows (WDDM) charges them to the GPU's shared (non-local) memory budget, about half the RAM (and `budget / N`
+/// across an N-GPU split), and past it refused the later device allocations (upstream #243: 28 GiB on a 63 GB PC;
+/// #36, a 40 GiB arena on 64 GB that failed with OUT_OF_RESOURCES at the first prompt, looks the same): computed via
+/// `nonlocal_pin_room`, or half the RAM through the same formula when DXGI does not say.  UINT64_MAX elsewhere (the
+/// RAM checks decide).  `why` names the source.
 uint64_t pin_room(int device, std::string& why);
 
 enum class PageBacking { LargePages, NormalPages };

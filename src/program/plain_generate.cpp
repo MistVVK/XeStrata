@@ -41,6 +41,7 @@
 #include "strata/core/plain_model.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/kernel_spill.hpp"
 #include "strata/core/control_vector.hpp"
 #include "strata/core/stdin_lines.hpp"
 #include "strata/spec/ngram_chain.hpp"
@@ -3017,6 +3018,10 @@ static void plain_usage(const std::string& arch) {
                  "  --spec-follow PATH   benchmarks: emit this continuation (token ids) instead of the picks and\n"
                  "                       accept the drafts that match it, so settings compare on the same text\n"
                  "  --serve              stay resident and take requests on stdin (server.py's protocol)\n"
+                 "  --spill-scan         inspect compiled GPU kernels through the installed driver and report register\n"
+                 "                       spill bytes in descending order (also XESTRATA_SPILL_SCAN=1)\n"
+                 "  --spill-budget N     fail --spill-scan if any kernel exceeds N spill bytes (also XESTRATA_SPILL_BUDGET)\n"
+                 "  --clear-hang         clear saved GPU hang marker file(s) before opening the GPU\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -3124,6 +3129,8 @@ int plain_main(int argc, char** argv) {
     sp.greedy = true;
     bool stop_eos = false, serve = false, device_given = false, max_t_given = false;
     bool print_info = false, verify_hash = false, selfcheck = false;
+    bool spill_scan = false, spill_all = false;
+    int64_t spill_budget = -1;
     std::vector<int32_t> eos;
     std::string dump_path, profile_save;
     std::vector<int32_t> follow;   // --spec-follow: the continuation emitted instead of the picks (benchmarks)
@@ -3310,6 +3317,7 @@ int plain_main(int argc, char** argv) {
             opt.expert_slots = want < 0 ? -1 : want;   // one meaning of --expert-cache in both engines
             continue;
         }
+        if (a == "--clear-hang") continue;   // already applied in main before opening GPUs
         if (a == "--native") (void) next("--native");
         else if (a == "--tokens") {
             if (!parse_ids(next("--tokens"), prompt)) { std::fprintf(stderr, "--tokens: a list of token ids\n"); return 2; }
@@ -3464,6 +3472,18 @@ int plain_main(int argc, char** argv) {
             opt.kv_tcq = v == "tcq4" ? 4 : v == "tcq5" ? 5 : 0;
             opt.kv_auto = false;
         }
+        else if (a == "--spill-scan") spill_scan = true;
+        else if (a == "--spill-all") spill_all = true;
+        else if (a == "--spill-budget") {
+            const char* v = next("--spill-budget");
+            char* end = nullptr;
+            const long long b = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || b < 0) {
+                std::fprintf(stderr, "xestrata (%s): --spill-budget requires a nonnegative byte count\n", arch.c_str());
+                return 2;
+            }
+            spill_budget = static_cast<int64_t>(b);
+        }
         else {
             switch (option_scope(a)) {
                 case OptionScope::qwen38_only:
@@ -3515,7 +3535,7 @@ int plain_main(int argc, char** argv) {
         }
         return 0;
     }
-    if (!serve && !selfcheck && (prompt.empty() || n_new < 1)) {
+    if (!serve && !selfcheck && !spill_scan && (prompt.empty() || n_new < 1)) {
         std::fprintf(stderr, "xestrata (%s): needs --tokens and --max-new >= 1\n", arch.c_str());
         return 2;
     }
@@ -3596,6 +3616,26 @@ int plain_main(int argc, char** argv) {
     }
     const Clock::time_point t0 = Clock::now();
     // the products' library loads beside the model (not on the CPU: no GPU is opened there)
+    if (!opt.cpu) {
+        (void) strata::core::Runtime::get();
+        strata::core::maybe_inject_gpu_fault_test(0);
+        if (spill_scan || strata::core::spill_scan_env_enabled() || strata::core::spill_warn_env_enabled()) {
+            const int64_t budget = spill_budget >= 0 ? spill_budget : strata::core::spill_budget_from_env();
+            if (spill_scan || strata::core::spill_scan_env_enabled()) {
+                const int rc = strata::core::run_spill_scan(0, budget, {}, spill_all);
+                if (spill_scan || rc != 0) return rc;
+            } else {
+                const auto summary = strata::core::scan_all_kernels_spill(0, budget);
+                for (const auto& e : summary.entries) {
+                    if (e.spill_bytes > 0)
+                        std::fprintf(stderr, "xestrata spill-warn: kernel=%s spill=%lld B priv=%lld B regs=%d\n",
+                                     e.name.c_str(), static_cast<long long>(e.spill_bytes),
+                                     static_cast<long long>(e.private_bytes), e.num_regs);
+                }
+                if (budget >= 0 && summary.over_budget > 0) return 1;
+            }
+        }
+    }
     if (opt.prompt_chunk > 0 && !opt.cpu) {
         strata::prefill::Gemm::prepare();
         // a dense model's W8A8 choice timed here, before the weights take the room (as generate.cpp's): the int8

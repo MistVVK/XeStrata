@@ -27,6 +27,7 @@
 #include "strata/core/control_vector.hpp"
 #include "strata/core/stdin_lines.hpp"
 #include "strata/core/watchdog.hpp"
+#include "strata/core/kernel_spill.hpp"
 #include "strata/core/context_fit.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/expert_cache.hpp"
@@ -383,6 +384,9 @@ struct Options {
     bool no_fast_attn = false;         ///< plan v0.3 P3 A/B: gather + one-block-per-head QSA attention
     bool no_publish_kernel = false;    ///< plan v0.3 P3 A/B: memcpy nodes for the doorbell and QSA step
     bool no_fused_gdn = false;         ///< plan v0.3 P3 A/B: llama.cpp-layout GDN step + separate out norm
+    bool spill_scan = false;           ///< --spill-scan: report runtime driver register spill bytes and exit
+    bool spill_all = false;            ///< --spill-all: include zero-spill kernels in --spill-scan output
+    int64_t spill_budget = -1;         ///< --spill-budget N: fail --spill-scan if any kernel exceeds N bytes
     /// Plan v0.3 P4: `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.  -1 (the default, unless
     /// --vram-reserve-mib says otherwise) takes the room the device reports (core::vram_room), never under the
@@ -814,6 +818,10 @@ void usage() {
                  "                       --native: the SSD under it), `HW key value` lines; nothing else runs\n"
                  "  --kernel-bench       MEASURE (setup's --bench): the prompt path's products on synthetic data of\n"
                  "                       --pack's shapes, `KB kernel path shape us` lines; nothing else runs\n"
+                 "  --spill-scan         inspect compiled GPU kernels through the installed driver and report register\n"
+                 "                       spill bytes in descending order (also XESTRATA_SPILL_SCAN=1)\n"
+                 "  --spill-budget N     fail --spill-scan if any kernel exceeds N spill bytes (also XESTRATA_SPILL_BUDGET)\n"
+                 "  --clear-hang         clear saved GPU hang marker file(s) before opening the GPU\n"
                  "  --spec-follow PATH   benchmarks: emit this continuation (token ids) instead of the argmax and\n"
                  "                       accept the drafts that match it, so speculation settings compare on the\n"
                  "                       same text (with --spec; not --serve)\n"
@@ -2657,11 +2665,16 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 // the server starts it again for the next request.
 [[noreturn]] void report_and_end() {
     std::string report = "an unknown exception";
+    bool device_lost = false;
     if (const std::exception_ptr ep = std::current_exception()) {
         try {
             std::rethrow_exception(ep);
         } catch (const std::exception& e) {
+            if (const auto* se = dynamic_cast<const sycl::exception*>(&e))
+                device_lost = sycl::detail::get_ur_error(*se) == UR_RESULT_ERROR_DEVICE_LOST;
             report = strata::gpu::failure_report(e);
+            if (report.find("DEVICE_LOST") != std::string::npos || report.find(": lost") != std::string::npos)
+                device_lost = true;
         } catch (...) {
             report = "an unknown exception";   // (not a std::exception: nothing more to say)
         }
@@ -2676,6 +2689,10 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     std::fflush(stdout);
     std::fflush(stderr);
     strata::core::release_gpu_waits(stderr);
+    if (device_lost)
+        strata::core::gpu_fatal(strata::core::kExitGpuFatal, "device_lost", report.c_str());
+    strata::core::dump_launch_ring(stderr, 32);
+    std::fflush(stderr);
     std::_Exit(3);
 }
 
@@ -2797,6 +2814,42 @@ int main(int argc, char** argv) {
 #endif
             break;
         }
+    {
+        bool clear_hang = false, has_model = false, has_other = false, want_spill = false, spill_all = false;
+        int64_t spill_budget = -1;
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--clear-hang") clear_hang = true;
+            else if (a == "--spill-scan") want_spill = true;
+            else if (a == "--spill-all") spill_all = true;
+            else if (a == "--spill-budget" && i + 1 < argc) {
+                char* end = nullptr;
+                const long long b = std::strtoll(argv[++i], &end, 10);
+                if (end == argv[i] || *end != '\0' || b < 0) {
+                    std::fprintf(stderr, "xestrata: --spill-budget requires a nonnegative byte count\n");
+                    return 2;
+                }
+                spill_budget = static_cast<int64_t>(b);
+            } else if (a == "--pack" || a == "--native") {
+                has_model = true;
+                if (i + 1 < argc) ++i;
+            } else if (a == "--gpu") {
+                if (i + 1 < argc) ++i;
+            } else {
+                has_other = true;
+            }
+        }
+        if (clear_hang) {
+            const int cleared = strata::core::clear_all_hang_markers();
+            std::fprintf(stderr, "xestrata gpu-failsafe: cleared %d GPU hang marker(s)\n", cleared);
+            if (!has_model && !has_other && !want_spill) return 0;
+        }
+        if (want_spill && !has_model) {
+            (void) strata::core::Runtime::get();
+            strata::core::maybe_inject_gpu_fault_test(0);
+            return strata::core::run_spill_scan(0, spill_budget, {}, spill_all);
+        }
+    }
     for (int i = 1; i < argc; ++i) {   // setup's --bench: the machine and the kernels alone, no model loaded
         const std::string a = argv[i];
         if (a != "--hw-bench" && a != "--kernel-bench") continue;
@@ -3075,6 +3128,19 @@ int main(int argc, char** argv) {
         else if (a == "--no-fast-attn") o.no_fast_attn = true;
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
+        else if (a == "--clear-hang") {}   // already applied before opening GPUs
+        else if (a == "--spill-scan") o.spill_scan = true;
+        else if (a == "--spill-all") o.spill_all = true;
+        else if (a == "--spill-budget") {
+            const char* v = next("--spill-budget");
+            char* end = nullptr;
+            const long long b = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || b < 0) {
+                std::fprintf(stderr, "xestrata generate: --spill-budget requires a nonnegative byte count\n");
+                return 2;
+            }
+            o.spill_budget = static_cast<int64_t>(b);
+        }
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -3642,6 +3708,24 @@ int main(int argc, char** argv) {
         }
     }
     strata::core::progress_at("starting: building the GPU kernels (on a thread beside the load)");
+    (void) strata::core::Runtime::get();
+    strata::core::maybe_inject_gpu_fault_test(0);
+    if (o.spill_scan || strata::core::spill_scan_env_enabled() || strata::core::spill_warn_env_enabled()) {
+        const int64_t budget = o.spill_budget >= 0 ? o.spill_budget : strata::core::spill_budget_from_env();
+        if (o.spill_scan || strata::core::spill_scan_env_enabled()) {
+            const int rc = strata::core::run_spill_scan(0, budget, {}, o.spill_all);
+            if (o.spill_scan || rc != 0) return rc;
+        } else {
+            const auto summary = strata::core::scan_all_kernels_spill(0, budget);
+            for (const auto& e : summary.entries) {
+                if (e.spill_bytes > 0)
+                    std::fprintf(stderr, "xestrata spill-warn: kernel=%s spill=%lld B priv=%lld B regs=%d\n",
+                                 e.name.c_str(), static_cast<long long>(e.spill_bytes),
+                                 static_cast<long long>(e.private_bytes), e.num_regs);
+            }
+            if (budget >= 0 && summary.over_budget > 0) return 1;
+        }
+    }
     strata::core::Runtime::get().preload_kernels();   // beside the model's loading
     // and on every other GPU of a layer split, with its matrix products' library (each GPU builds its own kernels)
     std::vector<int> preloaded;

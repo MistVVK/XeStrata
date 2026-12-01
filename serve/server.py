@@ -839,6 +839,13 @@ def engine_exit_words(rc: int | None) -> str:
     return f"exit code {rc}"
 
 
+# Engine GPU failsafe exit codes (include/strata/core/watchdog.hpp):
+#   3 = GPU hang / recoverable reset (Linux dGPU runs Probe-and-Clear on next start)
+#   4 = GPU device-lost / unrecoverable fault or integrated-GPU hang (automatic restart halted; reboot or --clear-hang)
+EXIT_GPU_RECOVERABLE = 3
+EXIT_GPU_FATAL = 4
+
+
 def engine_crashed(rc: int | None) -> bool:
     """True when the engine process was ended by the system (an illegal instruction, a bad memory access, the
     out-of-memory killer, a missing DLL ...) rather than leaving by itself: nothing a second try fixes."""
@@ -880,6 +887,12 @@ def start_exit_note(rc: int | None) -> str:
         elif isa:
             note += f"; the CPU reports AVX, AVX2, FMA and F16C ({isa}), so this is a bug in the engine"
         note += ".  Please report it with the CPU model (github.com/MistVVK/XeStrata/issues)."
+    if rc == EXIT_GPU_RECOVERABLE:
+        note += ("\n  GPU hang / recoverable reset (exit code 3): the engine wrote a per-PCI hang marker. On a Linux "
+                 "discrete GPU the next start probes and clears it automatically if the driver recovered.")
+    elif rc == EXIT_GPU_FATAL:
+        note += ("\n  Unrecoverable GPU fault / device-lost (exit code 4): automatic restarts are halted to prevent a "
+                 "system hang loop. Reboot (or pass --clear-hang after verifying the GPU is healthy).")
     return note
 
 
@@ -909,7 +922,7 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
     """True when the start that wrote the log from `offset` failed the transient way above: within 30 s, and its lines
     are only the launcher's own "engine started" line plus (optionally) a GPU runtime failure.  An exit with no line
     at all counts only when it was not the engine's own error exit (1: it said why on stdout)."""
-    if not log or elapsed_s > 30.0:
+    if not log or elapsed_s > 30.0 or rc in (EXIT_GPU_RECOVERABLE, EXIT_GPU_FATAL):
         return False
     try:
         with open(log, "rb") as f:
@@ -1575,6 +1588,13 @@ class StrataEngine:
                         "github.com/MistVVK/XeStrata/issues.")
         proc = self.proc                                 # None while a restart has not started the next one yet
         rc = proc.poll() if proc is not None else None
+        if rc == EXIT_GPU_FATAL:
+            return ("The engine stopped with an unrecoverable GPU fault / device-lost (exit code 4). Automatic "
+                    "restarts are halted to avoid hanging the system; reboot (or pass --clear-hang once the GPU is "
+                    "healthy) and check the engine log.")
+        if rc == EXIT_GPU_RECOVERABLE:
+            return ("The engine stopped after a GPU hang / recoverable reset (exit code 3). On a Linux discrete GPU "
+                    "the next start probes the GPU and clears the hang marker if it recovered; check the engine log.")
         if rc is not None and rc >= 0 and not engine_crashed(rc) and self.last_err:
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/MistVVK/XeStrata/issues with the log.")
@@ -1859,12 +1879,13 @@ class StrataEngine:
                     self.__init__(*self.spawn, **getattr(self, "spawn_kw", {}))   # type: ignore[misc]
                     break
                 except RuntimeError:
+                    rc = None
                     try:
                         if self.proc is not None:
-                            self.proc.wait(timeout=60)
+                            rc = self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
-                    if i == tries - 1:
+                    if i == tries - 1 or rc in (EXIT_GPU_RECOVERABLE, EXIT_GPU_FATAL):
                         raise
                     print(f"[xestrata] the engine did not start (try {i + 1} of {tries}); again in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
@@ -5920,6 +5941,14 @@ class Service:
             print("[xestrata] loading the model again (it was unloaded) ...", flush=True)
         else:
             code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+            if code == EXIT_GPU_FATAL:
+                why = self._engine_last_words()
+                print(f"[xestrata] the engine stopped with an unrecoverable GPU fault (exit code {code}); "
+                      f"halting automatic restarts until reboot or --clear-hang. Last log: {why or 'none'}",
+                      flush=True)
+                raise EngineDied("The engine stopped with an unrecoverable GPU fault / device-lost (exit code 4); "
+                                 "automatic restarts are halted to protect the system. Reboot (or run with "
+                                 "--clear-hang after verifying GPU health) before retrying.")
             self._note_crash_loop(code)
             print(f"[xestrata] the engine had stopped ({exit_text(code)}); starting it again "
                   "(a minute or two) ...", flush=True)
