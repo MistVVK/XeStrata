@@ -51,6 +51,13 @@ def parse_hip_map(map_in: Path) -> tuple[str, list[str]]:
         if in_extern_cpp:
             if "}" in s:
                 in_extern_cpp = False
+                continue
+            # Entries like `hipCreateSurfaceObject*;` inside extern "C++" also export the plain C symbol
+            # under the enclosing hip_X.Y version block.
+            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\*?\s*;", s)
+            if m:
+                symbols.add(m.group(1))
+                cleaned_lines.append(f"    {m.group(1)};")
             continue
         if s.startswith('extern "C++"'):
             if "}" not in s:
@@ -76,8 +83,8 @@ def parse_hip_map(map_in: Path) -> tuple[str, list[str]]:
             cleaned_lines.append(f"    {s}")
             continue
         if in_global:
-            # Keep plain C identifier symbols (skip wildcards/C++ patterns).
-            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*;", s)
+            # Keep plain C identifier symbols (and base names of `foo*;` wildcards).
+            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\*?\s*;", s)
             if m:
                 symbols.add(m.group(1))
                 cleaned_lines.append(f"    {m.group(1)};")

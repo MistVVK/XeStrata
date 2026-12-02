@@ -286,6 +286,7 @@ def intel_llvm_deb_files(ver: str, rev: str) -> tuple[dict[str, str], str]:
         "%:\n"
         "\tdh $@\n\n"
         "override_dh_auto_build:\n"
+        "\tunset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; \\\n"
         "\tROCM_ARGS=\"\"; \\\n"
         "\tif [ -d /usr/lib/xestrata-rocm7/include/hip ]; then \\\n"
         "\t  ROCM_ARGS=\"--rocm-dir /usr/lib/xestrata-rocm7 --rocm-lib-dir /usr/lib/xestrata-rocm7/lib\"; \\\n"
@@ -548,6 +549,7 @@ STAGE := $(CURDIR)/debian/xestrata-free
 
 override_dh_auto_build:
 \tset -e; \\
+\tunset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; \\
 \tDISTRO=ubuntu; \\
 \tif grep -q '^ID=debian' /etc/os-release 2>/dev/null; then DISTRO=debian; fi; \\
 \tjson_list() {{ printf '["%s"]' "$$(echo "$$1" | sed 's/, */", "/g')"; }}; \\
