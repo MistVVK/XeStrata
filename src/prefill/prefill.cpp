@@ -4584,11 +4584,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // E5: in-place ring-group MMQ streaming when !window_walk (large-T 32K prompts) - reads
                         // streamed expert blobs directly from m.stage_dev[sl] via m.tab_dev, eliminating the
                         // gather_native_group D2D copy and waiting once per group instead of once per expert.
-                        bool stream_ring_direct = expert_stream_overlap_enabled() && stream_all && use_mmq &&
-                                                  m.mring == nullptr && !window_walk && mmq_tab_on() &&
-                                                  m.tab_dev != nullptr && m.host_res && m.cache && !bih3_own &&
-                                                  nf == 0 && m.ring >= 4 * MMQ_GROUP &&
-                                                  (lay.fmt[(size_t) l].down_off % 16) == 0;
+                        // E5: direct ring-group walk disabled due to a ring-slot release race (release_srd_to advancing
+                        // consumed/used_of ahead of wait_issued on sparse expert skips, causing HIP GPU faults at 16K/32K
+                        // on RX 9060 XT). Safe E5 overlap (Stager::kRing=48, atomic wait/notify, async PLE pre-upload,
+                        // and combine_deferred fusion) remains active via group_gather.
+                        bool stream_ring_direct = false;
                         if (stream_ring_direct) {
                             for (int sl = 0; sl < m.ring; ++sl) {
                                 if (m.stage_dev[sl] == nullptr || ((uintptr_t) m.stage_dev[sl] % 16) != 0) {
