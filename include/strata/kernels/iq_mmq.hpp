@@ -130,6 +130,14 @@ sycl::event iq_mmq_f16_grouped(sycl::queue& q, int ggml_type, const void* w, siz
 /// milliseconds a class, once a GPU and shape.  Nothing where the GPU takes one form.
 void iq_mmq_choose_forms(sycl::queue& q, int ggml_type, int64_t w_rows, int64_t w_cols, int n = 16);
 
+/// Whether large-M MoE expert tile & compact run-map optimizations are enabled (default true;
+/// XESTRATA_MOE_LARGE_M=0 reverts to the legacy expert tile paths for Leave-One-Out A/B diagnosis).
+bool moe_large_m_enabled() noexcept;
+
+/// Reserve the per-queue compact tile-run map buffer for `iq_mmq_grouped` (`max_runs` entries) so zero-sync
+/// GPU-grouped launches (`max_rows == 0`) succeed without allocation failure mid-layer.
+bool iq_mmq_run_map_reserve(sycl::queue& q, int64_t max_runs);
+
 /// One expert's product of few rows (a dense model's short prompt) takes K in parts, a work-group each, the parts'
 /// sums added in order after: the same sums from start to start.  They go into a buffer the queue reserves beforehand
 /// (iq_mmq_split_reserve: `floats` at least, kept): a product it does not hold takes K whole.

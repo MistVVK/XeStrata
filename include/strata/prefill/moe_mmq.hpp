@@ -77,6 +77,8 @@ void choose_forms(int ggml_type, int64_t w_rows, int64_t w_cols, int n, void* st
 /// The parts' buffer the stream reserves for the one-expert products of few rows that take K in parts
 /// (kernels::iq_mmq_split_reserve), of up to `rows` rows and `n_out` outputs.
 bool split_reserve(int64_t rows, int64_t n_out, void* stream);
+/// Reserve the stream's compact GPU tile-run map buffer for zero-sync all-resident grouped launches.
+bool run_map_reserve(int64_t max_runs, void* stream);
 
 /// The launch context.  One per prompt path.
 class Context {
