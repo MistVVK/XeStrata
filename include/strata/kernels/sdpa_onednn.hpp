@@ -9,6 +9,9 @@
 
 namespace strata::kernels {
 
+/// Prompt dispatch avoids shape-specialized compilation on latency-sensitive chunks.
+bool onednn_sdpa_prompt_rows(int64_t rows);
+
 /// The attention of `rows` query rows over `keys` keys on the stream's GPU through oneDNN's fused SDPA: q16 and out16
 /// [rows][heads * hd], k16 and v16 [keys][kv_heads * hd], all FP16 (query head h reads KV head h / (heads /
 /// kv_heads)); scale 1 / sqrt(hd).  causal: row t sees the keys up to keys - rows + t (the rows the last of the keys'

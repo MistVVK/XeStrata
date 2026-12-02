@@ -26,6 +26,7 @@
 // (STRATA_IQ_MMQ_TYPES_<n>).  The state they share (the parts' buffer, the forms chosen for the GPU, Intel's XMX
 // shape) is this source's alone.
 #include "iq_mmq_kernels.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "qsa_prompt_attn_esimd.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iq_mmq
 #include "strata/kernels/device_arch_tag.hpp"
@@ -169,7 +170,7 @@ bool timed_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, in
     }
     const bool pick = a_s > 0 && b_s > 0 && a_s * 1.05 < b_s;
     std::lock_guard<std::mutex> lock(c.mu);
-    c.picks[key] = pick;
+    if (a_s > 0 && b_s > 0) c.picks[key] = pick;
     return pick;
 }
 constexpr int kF16TopClass = 10, kF16FirstClass = 9;
@@ -643,6 +644,26 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
         if (c.picks.count(std::make_tuple(intel ? t : t ^ kTallKey, rows_class(kTop, top), n == 1, w_rows, cols)) != 0)
             return;   // timed before
     }
+    const core::TuneCache cache(q);
+    const auto disk_key = core::tune_fields({t, w_rows, w_cols, n});
+    // Lower bits identify completed trials, upper bits their winning form.
+    constexpr int kClasses = 8, kBits = 3 * kClasses;
+    constexpr int64_t kMask = (1ll << kBits) - 1;
+    auto form_key = [&](int b) {
+        const int masks[] = {0, kTallKey, kEpF16Key};
+        return std::make_tuple(t ^ masks[b / kClasses], b % kClasses + 3, n == 1, w_rows, cols);
+    };
+    const int64_t allowed = intel ? 0x3f : 0xf0 | (0xf0 << kClasses) | (0xc0 << (2 * kClasses));
+    int64_t saved[1];
+    if (const auto value = cache.get("moe.mmq_form", disk_key);
+        value && core::parse_tune_fields(*value, saved) && saved[0] > 0 && (saved[0] >> (2 * kBits)) == 0 &&
+        ((saved[0] & kMask) & ~allowed) == 0 && ((saved[0] >> kBits) & ~(saved[0] & kMask)) == 0) {
+        SgChoice& c = sg_choice(q);
+        std::lock_guard<std::mutex> lock(c.mu);
+        for (int b = 0; b < kBits; ++b)
+            if (saved[0] & (1ll << b)) c.picks.try_emplace(form_key(b), (saved[0] & (1ll << (b + kBits))) != 0);
+        return;
+    }
     const size_t eb = (size_t) w_rows * iq_mmq_row_bytes(t, w_cols);
     // the products' buffers: n experts' weights (any bits are valid blocks; the values do not change the time), the
     // rows' int8 activations (zeros) and their outputs
@@ -651,6 +672,7 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
     auto* dst = sycl::malloc_device<float>((size_t) (R * w_rows), q);
     auto* bounds = sycl::malloc_device<int32_t>((size_t) n + 1, q);
     auto* ids = sycl::malloc_device<int32_t>((size_t) R, q);
+    bool measured = false;
     if (w != nullptr && xq != nullptr && dst != nullptr && bounds != nullptr && ids != nullptr) {
         t_choosing = true;
         try {
@@ -718,6 +740,7 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
                 if (hq != nullptr) sycl::free(hq, q);
             }
             q.wait_and_throw();
+            measured = true;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xestrata: timing the int8 expert products' forms: %s\n", e.what());
         }
@@ -727,6 +750,23 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
     }
     for (void* p : {(void*) w, (void*) xq, (void*) dst, (void*) bounds, (void*) ids})
         if (p != nullptr) sycl::free(p, q);
+    if (!measured) return;
+    int64_t bits = 0;
+    {
+        SgChoice& c = sg_choice(q);
+        std::lock_guard<std::mutex> lock(c.mu);
+        for (int b = 0; b < kBits; ++b) {
+            if ((allowed & (1ll << b)) == 0) continue;
+            if (const auto it = c.picks.find(form_key(b)); it != c.picks.end()) {
+                bits |= 1ll << b;
+                if (it->second) bits |= 1ll << (b + kBits);
+            }
+        }
+    }
+    if (bits != 0) {
+        cache.put("moe.mmq_form", disk_key, core::tune_fields({bits}));
+        cache.flush();
+    }
 }
 
 bool iq_mmq_split_reserve(sycl::queue& q, size_t floats) {

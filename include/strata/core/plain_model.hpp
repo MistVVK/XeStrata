@@ -66,6 +66,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace strata {
@@ -1441,6 +1442,12 @@ private:
     bool prompt_one(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
     bool prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
     bool prompt_warm_products(std::string& err);
+    using RadTuneShape = std::tuple<int64_t, int64_t, int64_t>;
+    static RadTuneShape rad_tune_shape(const W& w);
+    bool rad_f16_eligible(const W& w) const;
+    void prompt_rad_f16(const W& w, const uint16_t* x16, float* y, int64_t T, int64_t ldy = 0, bool add = false);
+    void prompt_rad_warm(const W& w, float* x, float* y, int64_t ldy);
+    std::map<RadTuneShape, int64_t> rad_f16_rows_;
     /// W's dense products can go in int8: the int8 products are this GPU's (prefill::mmq::chosen, not turned off by
     /// STRATA_PLAIN_DENSE_MMQ=0) and take W's type and shape.
     bool dense_int8_ok(const W& w) const;

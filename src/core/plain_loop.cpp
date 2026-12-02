@@ -63,6 +63,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -5932,7 +5933,43 @@ bool PlainModel::loop_set_slot_logit_bias(int slot, const std::vector<float>& bi
 
 void PlainModel::loop_set_sampler(const k::SamplerParams& sp) { loop_->sampler = sp; }
 
-bool PlainModel::loop_prompt_warm(std::string& /*err*/) { return true; }
+bool PlainModel::loop_prompt_warm(std::string& err) {
+    auto& L = *loop_;
+    if (!L.is_strata || L.slayers.empty() || opt_.prompt_chunk <= 0) return true;
+    // Only disposable projection scratch, not the recurrence, convolution histories or paged KV.
+    try {
+        auto& q = Runtime::get().stream(cs_);
+        const int cap = (int) std::min<int64_t>(L.max_batch, opt_.prompt_chunk);
+        for (const int rows : {std::min(cap, 32), std::min(cap, 256), cap}) {
+            q.memset(L.b_in3, 0, (size_t) rows * L.D * sizeof(float));
+            q.memset(L.b_cat, 0, (size_t) rows * L.D * 2 * sizeof(float));
+            q.memset(L.b_attn_out, 0, (size_t) rows * L.NH * L.HD * sizeof(float));
+            std::set<std::tuple<int, int64_t, int64_t>> seen;
+            auto warm = [&](const art::StrataTensorMeta* w, const float* x, float* y) {
+                if (!w || !w->dev_ptr || !seen.emplace(w->fmt, w->rows(), w->cols()).second) return;
+                loop_linear_strata(L, *w, x, y, rows, -1, cs_);
+            };
+            for (const auto& sl : L.slayers) {
+                warm(sl.wq, L.b_in3, L.b_q);
+                warm(sl.wk, L.b_in3, L.b_k_raw);
+                warm(sl.wv, L.b_in3, L.b_v_raw);
+                warm(sl.wr, L.b_in3, L.b_r);
+                warm(sl.wsink, L.b_in3, L.b_sinks);
+                warm(sl.wgate_attn, L.b_in3, L.b_gate_attn);
+                warm(sl.wk_dyn, L.b_in3, L.b_kd_taps);
+                warm(sl.wv_dyn, L.b_in3, L.b_vd_taps);
+                warm(sl.wo, L.b_attn_out, L.b_wo_raw);
+                warm(sl.wrouter, L.b_in3, L.b_r_logits);
+                for (const auto* ctrl : sl.ctrl_down) warm(ctrl, L.b_cat, L.b_ctrl_gate);
+            }
+        }
+        q.wait_and_throw();
+    } catch (const std::exception& e) {
+        err = std::string("plain loop: warming prompt products: ") + e.what();
+        return false;
+    }
+    return true;
+}
 
 int64_t PlainModel::loop_slots() const { return loop_->is_strata ? (int64_t) loop_->n_vram_experts : cache_.slots(); }
 int64_t PlainModel::loop_resident() const {

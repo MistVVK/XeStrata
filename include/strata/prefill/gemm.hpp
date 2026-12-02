@@ -98,13 +98,13 @@ public:
                      int64_t K, int64_t ldy = 0);
     /// Whether `stream`'s GPU takes native_half (oneMath's half GEMM).
     static bool half_ok(void* stream);
-    /// The products' warm-up, shared by the models: native() once a shape (type, N x K, ldy) a GPU in the process -
+    /// The products' warm-up: native() once per shape, row band and scratch cap on a GPU in the process -
     /// a library's first product of a shape loads its kernels for it (rocBLAS on the RX 9060 XT: 0.5 s for the
-    /// first product, 0.9 s more for the first of 32 rows) - on X's rows of zeros into a buffer the caller
+    /// first product, 0.9 s more for the first of 32 rows) - on zeroed X scratch into a buffer the caller
     /// overwrites.  A shape already warm on this Gemm's GPU is skipped: native_warm says whether it ran, native_cold
     /// whether it would.
-    bool native_cold(int ggml_type, int64_t N, int64_t K, int64_t ldy = 0) const;
-    bool native_warm(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
+    bool native_cold(int ggml_type, int64_t N, int64_t K, int64_t ldy, int64_t T) const;
+    bool native_warm(uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy = 0);
 
     /// Whether the LLMs' dense prompt products take the W8A8 form on this GPU: a dense model's choice timed once
@@ -141,6 +141,7 @@ public:
     void* stream() const { return stream_; }
 
 private:
+    int64_t tune_scratch_mib() const { return (scratch_elems_ * 2 + (1 << 20) - 1) >> 20; }
     template<class F> void with_f16(int ggml_type, const void* W_blocks, int64_t N, int64_t K, F prod);
     /// native_llm's W8A8 form: the weight's GGUF blocks to int8 rows and a scale a row (kernels::rows_i8_blocks
     /// where it takes their type, else dequant_f16 into the scratch and kernels::rows_i8), X's rows likewise, the

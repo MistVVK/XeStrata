@@ -27,6 +27,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "attn_parts.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -876,6 +877,17 @@ bool run_in_place(sycl::queue& q, const FlashAttnArgs& a, int nsg) {
     // A recording queue cannot be waited on. Defer the choice until a call outside a graph.
     namespace sx = sycl::ext::oneapi::experimental;
     if (q.ext_oneapi_get_state() == sx::queue_state::recording) return go(0);
+    const core::TuneCache cache(q);
+    // Keep the paged prompt's existing one-class policy. Dense samples are shape/length specific.
+    const auto key = core::tune_fields({D, a.n_head, a.n_kv, a.pools_format, a.n_causal != 0,
+                                       legacy ? 0 : a.row_end - a.first, legacy ? 0 : core::timed_key_class(a.keys),
+                                       a.out_f32, a.window != 0, a.lse != nullptr, P});
+    int64_t saved[1];
+    if (const auto value = cache.get("attn.flash", key);
+        value && core::parse_tune_fields(*value, saved) && saved[0] >= 0 && saved[0] <= 2 && go((int) saved[0])) {
+        chose.put(dev, shape, (int) saved[0]);
+        return true;
+    }
     const auto measured = core::timed_choice({{[&] { return go(0); }}, {[&] { return go(1); }},
                                               {[&] { return go(2); }}}, [&] { q.wait_and_throw(); }, legacy ? 1 : 5);
     int best = measured.pick;
@@ -887,6 +899,8 @@ bool run_in_place(sycl::queue& q, const FlashAttnArgs& a, int nsg) {
     }
     if (best < 0) return false;
     best = chose.put(dev, shape, best);
+    cache.put("attn.flash", key, core::tune_fields({best}));
+    cache.flush();
     return go(best);
 }
 
@@ -4118,6 +4132,16 @@ bool flash_attn_tuned(const FlashAttnArgs& a, void* stream) {
     int nsg = choices.get(dev, shape).value_or(0);
     namespace sx = sycl::ext::oneapi::experimental;
     if (nsg == 0 && core::timing_depth == 0 && q.ext_oneapi_get_state() != sx::queue_state::recording) {
+        const core::TuneCache cache(q);
+        const auto key = core::tune_fields({a.head_dim, a.n_head, a.n_kv, a.pools_format, a.n_causal != 0,
+                                           a.row_end - a.first, core::timed_key_class(a.keys), a.out_f32,
+                                           a.window != 0, most});
+        int64_t saved[1];
+        if (const auto v = cache.get("attn.flash_nsg", key); v && core::parse_tune_fields(*v, saved) &&
+            (saved[0] == most || saved[0] == most / 2 || (most >= 4 && saved[0] == most / 4))) {
+            nsg = choices.put(dev, shape, (int) saved[0]);
+            return flash_attn(a, stream, nsg);
+        }
         // Settle the whole / tiled / FMA choice first, so every subgroup candidate uses the same form.
         if (!flash_attn(a, stream, most)) return false;
         q.wait_and_throw();
@@ -4131,6 +4155,8 @@ bool flash_attn_tuned(const FlashAttnArgs& a, void* stream) {
         if (measured.pick < 0) return false;
         nsg = counts[(size_t) measured.pick];
         nsg = choices.put(dev, shape, nsg);
+        cache.put("attn.flash_nsg", key, core::tune_fields({nsg}));
+        cache.flush();
     }
     return flash_attn(a, stream, nsg);
 }
