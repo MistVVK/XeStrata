@@ -25,9 +25,12 @@ void moe_route_histogram(const int32_t* idx, int64_t n, int64_t E, int32_t* coun
 /// Output buffers (device pointers):
 ///   - `rows` (`T * K` int32, optional): token index `t = i / K` for each grouped slot.
 ///   - `w` (`T * K` float, optional): corresponding routing weight `wt[i]`.
-///   - `cursor` (`E` int32): device scratch buffer initialized from `offsets` and incremented atomically.
+///   - `cursor` (`E` int32): device scratch buffer, used where the ordered scatter does not fit (`E > 2048` or too
+///     little local memory): initialized from `offsets` and incremented atomically, the order within an expert lost.
 ///   - `slot` (`T * K` int32, optional): inverse map `slot[t * K + k] = grouped_pos` (`0` for `-1` sentinel).
 ///   - `entry` (`T * K` int32, optional): forward map `entry[grouped_pos] = t * K + k`.
+///
+/// Within an expert the entries keep their order `i = t * K + k` (as `moe_route_lists`).
 void moe_route_scatter_from_offsets(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E,
                                     const int32_t* offsets, int32_t* rows, float* w, int32_t* cursor, void* stream,
                                     int32_t* slot = nullptr, int32_t* entry = nullptr);
@@ -37,10 +40,11 @@ void moe_route_scatter_from_offsets(const int32_t* idx, const float* wt, int64_t
 /// Output buffers (device pointers):
 ///   - `bounds` (`E + 1` int32): CSR offsets, `bounds[0] == 0`, `bounds[E] == active_rows`; expert `e`'s rows lie in
 ///     `[bounds[e], bounds[e + 1])`.
-///   - `rows` (`T * K` int32, optional): token index `t = i / K` for each grouped slot (order within an expert follows
-///     device atomics, which does not change any token's independent expert product).
+///   - `rows` (`T * K` int32, optional): token index `t = i / K` for each grouped slot; within an expert the entries
+///     keep their order `i = t * K + k`, as the host grouping places them (deterministic).
 ///   - `w` (`T * K` float, optional): corresponding routing weight `wt[i]`.
-///   - `cursor` (`E` int32): device scratch buffer used for atomic scatter.
+///   - `cursor` (`E` int32): device scratch buffer for the atomic scatter, taken where the ordered one does not fit
+///     (`E > 2048` or too little local memory; the order within an expert is then the atomics').
 ///   - `slot` (`T * K` int32, optional): inverse map `slot[t * K + k] = grouped_pos`, so callers can map per-token
 ///     assignments directly to grouped expert slots (e.g. `moe_combine` / `quantize_scatter`).
 ///   - `entry` (`T * K` int32, optional): forward map `entry[grouped_pos] = t * K + k`.
