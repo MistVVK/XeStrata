@@ -2171,9 +2171,10 @@ constexpr int KR = HD + 8;
 
 using xe::attn::at;   // the attention kernels' shared parts (attn_parts.hpp)
 
-// how a pool holds K or V: FP16 values (scales 1), INT8 codes with an FP16 scale per 64 values, or Q4_0 blocks (codes
-// 0-15 minus 8, exact in FP16, with a signed FP16 scale per 32 values; kv_q4.hpp)
-enum KvFmt { kF16 = 0, kI8 = 1, kQ4 = 2 };
+// how a pool holds K or V: FP16 values (scales 1), INT8 codes with an FP16 scale per 64 values, Q4_0 blocks (codes
+// 0-15 minus 8, exact in FP16, with a signed FP16 scale per 32 values; kv_q4.hpp), or rotated midrise 4/6-bit
+// (kv_i4r.hpp: exact signed odd int8 codes 2c + 1 with row scale 0.5 * f16_scale)
+enum KvFmt { kF16 = 0, kI8 = 1, kQ4 = 2, kI4r = 3 };
 
 template<int KF, int VF, int CH, int GH = G, int QG = 1>   // K's and V's KvFmt; GH heads x QG queries <= RM
 struct PromptAttn {
@@ -2313,11 +2314,21 @@ struct PromptAttn {
                     // values at a time, was 10% slower here)
                     if constexpr (KF == kI8)
                         kx = reinterpret_cast<const sycl::vec<int8_t, 8>*>(p.k_q + off)->template convert<half>();
-                    else if constexpr (KF == kF16)
+                    else if constexpr (KF == kI4r) {
+                        uint32_t w0 = 0u, w1 = 0u;
+                        const uint8_t* kr = p.k_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits);
+                        i4r::unpack_s8_8<HD>(kr, p.i4r_bits, pc * 8, w0, w1);
+                        kx = sycl::vec<uint32_t, 2>(w0, w1).template as<sycl::vec<int8_t, 8>>().template convert<half>();
+                    } else if constexpr (KF == kF16)
                         kx = *reinterpret_cast<const sycl::vec<half, 8>*>(p.k_pool + off);
                     if constexpr (VF == kI8)
                         vx = reinterpret_cast<const sycl::vec<int8_t, 8>*>(p.v_q + off)->template convert<half>();
-                    else if constexpr (VF == kF16)
+                    else if constexpr (VF == kI4r) {
+                        uint32_t w0 = 0u, w1 = 0u;
+                        const uint8_t* vr = p.v_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits);
+                        i4r::unpack_s8_8<HD>(vr, p.i4r_bits, pc * 8, w0, w1);
+                        vx = sycl::vec<uint32_t, 2>(w0, w1).template as<sycl::vec<int8_t, 8>>().template convert<half>();
+                    } else if constexpr (VF == kF16)
                         vx = *reinterpret_cast<const sycl::vec<half, 8>*>(p.v_pool + off);
                 }
                 if constexpr (KF != kQ4)
@@ -2350,12 +2361,22 @@ struct PromptAttn {
                 const long long r = rows[c];
                 if (KF != kQ4 && gg < KG) {   // Q4_0's scales come with its blocks below
                     float a = 0.0f;
-                    if (r >= 0) a = KF == kI8 ? f32_from_f16(p.k_scale[r * (HD / KV_Q8_GROUP) + gg]) : 1.0f;
+                    if (r >= 0) {
+                        if constexpr (KF == kI8) a = f32_from_f16(p.k_scale[r * (HD / KV_Q8_GROUP) + gg]);
+                        else if constexpr (KF == kI4r)
+                            a = i4r::row_half_scale(p.k_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits), HD, p.i4r_bits);
+                        else a = 1.0f;
+                    }
                     ks[c][gg] = a;
                 }
                 if (VF != kQ4 && gg < VG) {
                     float b = 0.0f;
-                    if (r >= 0) b = VF == kI8 ? f32_from_f16(p.v_scale[r * (HD / KV_Q8_GROUP) + gg]) : 1.0f;
+                    if (r >= 0) {
+                        if constexpr (VF == kI8) b = f32_from_f16(p.v_scale[r * (HD / KV_Q8_GROUP) + gg]);
+                        else if constexpr (VF == kI4r)
+                            b = i4r::row_half_scale(p.v_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits), HD, p.i4r_bits);
+                        else b = 1.0f;
+                    }
                     vs[c][gg] = b;
                 }
             }
@@ -2692,11 +2713,21 @@ struct PromptAttnMma {
                         const int64_t off = r * HD + (int64_t) pc * 8;
                         if constexpr (KF == kI8)
                             kx = i8x8_to_h8(*reinterpret_cast<const u32x2*>(p.k_q + off));
-                        else if constexpr (KF == kF16)
+                        else if constexpr (KF == kI4r) {
+                            uint32_t w0 = 0u, w1 = 0u;
+                            i4r::unpack_s8_8<HD>(p.k_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits), p.i4r_bits,
+                                                 pc * 8, w0, w1);
+                            kx = i8x8_to_h8(u32x2{w0, w1});
+                        } else if constexpr (KF == kF16)
                             kx = *reinterpret_cast<const u32x4*>(p.k_pool + off);
                         if constexpr (VF == kI8)
                             vx = i8x8_to_h8(*reinterpret_cast<const u32x2*>(p.v_q + off));
-                        else if constexpr (VF == kF16)
+                        else if constexpr (VF == kI4r) {
+                            uint32_t w0 = 0u, w1 = 0u;
+                            i4r::unpack_s8_8<HD>(p.v_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits), p.i4r_bits,
+                                                 pc * 8, w0, w1);
+                            vx = i8x8_to_h8(u32x2{w0, w1});
+                        } else if constexpr (VF == kF16)
                             vx = *reinterpret_cast<const u32x4*>(p.v_pool + off);
                     }
                     if constexpr (KF != kQ4)
@@ -2723,13 +2754,19 @@ struct PromptAttnMma {
                 else for (int j = 0; j < QK4_0; ++j) vd[j] = half(0.0f);
                 vs[t] = a;
             }
-            if constexpr (KF == kI8 || VF == kI8)
+            if constexpr (KF == kI8 || VF == kI8 || KF == kI4r || VF == kI4r)
                 if (t < CH * NG) {
                     const int c = t / NG, gg = t % NG;
                     const long long r = rows[c];
                     const int64_t si = r * (HD / KV_Q8_GROUP) + gg;
                     if constexpr (KF == kI8) ks[t] = r >= 0 ? f32_from_f16(p.k_scale[si]) : 0.0f;
+                    else if constexpr (KF == kI4r)
+                        ks[t] = r >= 0 ? i4r::row_half_scale(p.k_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits), HD, p.i4r_bits)
+                                       : 0.0f;
                     if constexpr (VF == kI8) vs[t] = r >= 0 ? f32_from_f16(p.v_scale[si]) : 0.0f;
+                    else if constexpr (VF == kI4r)
+                        vs[t] = r >= 0 ? i4r::row_half_scale(p.v_i4r + r * (int64_t) i4r::row_bytes(HD, p.i4r_bits), HD, p.i4r_bits)
+                                       : 0.0f;
                 }
             sycl::group_barrier(grp);
 
@@ -2784,7 +2821,7 @@ struct PromptAttnMma {
                     const int c = sub * PER + j;
                     const auto pt = [&](int gg) { return part[((size_t) gg * R + r) * CH + c]; };
                     float sc;
-                    if constexpr (KF == kI8)
+                    if constexpr (KF == kI8 || KF == kI4r)
                         sc = ((pt(0) * ks[c * NG + 0] + pt(1) * ks[c * NG + 1]) + pt(2) * ks[c * NG + 2]) +
                              pt(3) * ks[c * NG + 3];
                     else
@@ -2923,6 +2960,7 @@ sycl::event launch_mma(sycl::queue& q, const float* qv, QsaAttnPools p, const in
 namespace pw {
 constexpr int SG = 32, NSG = NG, WG = NSG * SG, CH = 32, PR = CH + 1, VR = 72 / 4;   // VR: words a staged V row
 }
+template<int I4R_BITS = 0>
 struct PromptAttnWmma {
     const float* qv;
     QsaAttnPools p;
@@ -3010,21 +3048,44 @@ struct PromptAttnWmma {
         const auto fetch = [&](long long row, Reads& d) {
             d.row = row;
             const long long rv = row >= 0 ? row : 0;
-            const u32x4* src = reinterpret_cast<const u32x4*>(p.v_q + rv * HD + dim0);
-            for (int i = 0; i < 4; ++i) d.v[i] = src[i];
-            d.vsc = row >= 0 ? h2f(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]) : 0.0f;
-            for (int nt = 0; nt < 2; ++nt) {
-                const long long rr = sycl::select_from_group(sg, row, nt * 16 + col), rk = rr >= 0 ? rr : 0;
-                d.ksc[nt] = rr >= 0 ? h2f(p.k_scale[rk * (HD / KV_Q8_GROUP) + g]) : 0.0f;
-                for (int kk = 0; kk < 4; ++kk) {
-                    const int8_t* src = p.k_q + rk * HD + dim0 + kk * 16 + hf * KOFF;
-                    if constexpr (KN == 8) {
-                        const u32x2 w = *reinterpret_cast<const u32x2*>(src);
-                        d.kx[nt][kk][0] = w[0];
-                        d.kx[nt][kk][1] = w[1];
-                    } else {
-                        const u32x4 w = *reinterpret_cast<const u32x4*>(src);
-                        for (int i = 0; i < KN / 4; ++i) d.kx[nt][kk][i] = w[i];
+            if constexpr (I4R_BITS > 0) {
+                constexpr int RB = HD * I4R_BITS / 8 + 4;
+                const uint8_t* vptr = p.v_i4r + (size_t) rv * (size_t) RB;
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+                    i4r::unpack_s8_8<HD, I4R_BITS>(vptr, dim0 + i * 16, w0, w1);
+                    i4r::unpack_s8_8<HD, I4R_BITS>(vptr, dim0 + i * 16 + 8, w2, w3);
+                    d.v[i] = u32x4{w0, w1, w2, w3};
+                }
+                d.vsc = row >= 0 ? i4r::row_half_scale<HD, I4R_BITS>(vptr) : 0.0f;
+                for (int nt = 0; nt < 2; ++nt) {
+                    const long long rr = sycl::select_from_group(sg, row, nt * 16 + col), rk = rr >= 0 ? rr : 0;
+                    const uint8_t* kptr = p.k_i4r + (size_t) rk * (size_t) RB;
+                    d.ksc[nt] = rr >= 0 ? i4r::row_half_scale<HD, I4R_BITS>(kptr) : 0.0f;
+                    for (int kk = 0; kk < 4; ++kk) {
+                        const int dd = dim0 + kk * 16 + hf * KOFF;
+                        i4r::unpack_s8_8<HD, I4R_BITS>(kptr, dd, d.kx[nt][kk][0], d.kx[nt][kk][1]);
+                        if constexpr (KN == 16)
+                            i4r::unpack_s8_8<HD, I4R_BITS>(kptr, dd + 8, d.kx[nt][kk][2], d.kx[nt][kk][3]);
+                    }
+                }
+            } else {
+                const u32x4* src = reinterpret_cast<const u32x4*>(p.v_q + rv * HD + dim0);
+                for (int i = 0; i < 4; ++i) d.v[i] = src[i];
+                d.vsc = row >= 0 ? h2f(p.v_scale[rv * (HD / KV_Q8_GROUP) + g]) : 0.0f;
+                for (int nt = 0; nt < 2; ++nt) {
+                    const long long rr = sycl::select_from_group(sg, row, nt * 16 + col), rk = rr >= 0 ? rr : 0;
+                    d.ksc[nt] = rr >= 0 ? h2f(p.k_scale[rk * (HD / KV_Q8_GROUP) + g]) : 0.0f;
+                    for (int kk = 0; kk < 4; ++kk) {
+                        const int8_t* src = p.k_q + rk * HD + dim0 + kk * 16 + hf * KOFF;
+                        if constexpr (KN == 8) {
+                            const u32x2 w = *reinterpret_cast<const u32x2*>(src);
+                            d.kx[nt][kk][0] = w[0];
+                            d.kx[nt][kk][1] = w[1];
+                        } else {
+                            const u32x4 w = *reinterpret_cast<const u32x4*>(src);
+                            for (int i = 0; i < KN / 4; ++i) d.kx[nt][kk][i] = w[i];
+                        }
                     }
                 }
             }
@@ -3140,11 +3201,12 @@ constexpr size_t wmma_local_bytes() {
            (size_t) NG * pw::CH * pw::VR * 4;
 }
 
+template<int I4R_BITS = 0>
 sycl::event launch_wmma(sycl::queue& q, const float* qv, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
                         int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q) {
     const float scale_log2 = 1.4426950408889634f / std::sqrt((float) HD);
     return q.submit([&](sycl::handler& h) {
-        PromptAttnWmma k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
+        PromptAttnWmma<I4R_BITS> k{qv, p, ids, steps, cap, n_kv, page_size, scale_log2, attn,
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * G * pw::PR), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) G * pw::PR), h),
                          sycl::local_accessor<float, 1>(sycl::range<1>((size_t) NG * pw::CH), h),
@@ -3552,6 +3614,7 @@ struct Smem {
 }
 }  // namespace pv3
 
+template<int I4R_BITS = 0>
 struct PromptAttnPtx3 {
     [[maybe_unused]] static constexpr int CH = pv3::CH, THREADS = pm::WG;
     const float* q;
@@ -3644,23 +3707,44 @@ struct PromptAttnPtx3 {
         };
         // this warp's 64-dim slice of K (kv 0) or V (1) of the chunk whose rows the lanes hold, and its scales
         auto issue = [&](long long r, int kv) {
-            const int8_t* pool = kv == 0 ? p.k_q : p.v_q;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
-                const long long rr = sycl::select_from_group(sg, r, cell);
-                const bool ok = rr >= 0;
-                const size_t off = ok ? (size_t) rr * HD + (size_t) dim0 + (size_t) pc * 16 : 0;
-                pv2::cp_async_cg((int8_t*) &S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
+            if constexpr (I4R_BITS > 0) {
+                constexpr int RB = HD * I4R_BITS / 8 + 4;
+                const uint8_t* pool = kv == 0 ? p.k_i4r : p.v_i4r;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+                    const long long rr = sycl::select_from_group(sg, r, cell);
+                    u32x4 packed = {0, 0, 0, 0};
+                    if (rr >= 0) {
+                        const uint8_t* rp = pool + (size_t) rr * (size_t) RB;
+                        const int dd = dim0 + pc * 16;
+                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd, packed[0], packed[1]);
+                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd + 8, packed[2], packed[3]);
+                    }
+                    *reinterpret_cast<__attribute__((opencl_local)) u32x4*>(
+                        &S.kv[warp][kv][0][0] + swz(cell, pc * 16)) = packed;
+                }
+                S.sc[warp][kv][lane] = r >= 0 ? i4r::row_half_scale<HD, I4R_BITS>(pool + (size_t) r * (size_t) RB)
+                                              : 0.0f;
+            } else {
+                const int8_t* pool = kv == 0 ? p.k_q : p.v_q;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
+                    const long long rr = sycl::select_from_group(sg, r, cell);
+                    const bool ok = rr >= 0;
+                    const size_t off = ok ? (size_t) rr * HD + (size_t) dim0 + (size_t) pc * 16 : 0;
+                    pv2::cp_async_cg((int8_t*) &S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
+                }
+                const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
+                S.sc[warp][kv][lane] = r >= 0 ? f32_from_f16(sc[r * (HD / KV_Q8_GROUP) + warp]) : 0.0f;
             }
-            const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
-            S.sc[warp][kv][lane] = r >= 0 ? f32_from_f16(sc[r * (HD / KV_Q8_GROUP) + warp]) : 0.0f;
         };
         long long r_nxt = row_of(cell_of(lane));   // chunk 0
         issue(r_nxt, 0);
-        pv2::cp_async_commit();
+        if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
         issue(r_nxt, 1);
-        pv2::cp_async_commit();
+        if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
         r_nxt = row_of(cell_of(CH + lane));        // chunk 1
         int cell_nn = cell_of(2 * CH + lane);      // chunk 2
         sycl::group_barrier(grp);
@@ -3674,7 +3758,7 @@ struct PromptAttnPtx3 {
         for (int ci = 0; ci < n_chunks; ++ci) {
             const int c0 = ci * CH;
             const bool more = ci + 1 < n_chunks;
-            pv2::nv::cp_async_wait<1>();   // K(ci) is in (pending: V(ci))
+            if constexpr (I4R_BITS == 0) pv2::nv::cp_async_wait<1>();   // K(ci) is in (pending: V(ci))
             sycl::group_barrier(sg);
             // q.k over this warp's 64 dims: n-tile nt holds cells nt * 8 to nt * 8 + 7
             #pragma unroll
@@ -3700,7 +3784,7 @@ struct PromptAttnPtx3 {
             }
             sycl::group_barrier(sg);   // every lane has read K(ci) and its scales
             if (more) issue(r_nxt, 0);
-            pv2::cp_async_commit();
+            if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
             sycl::group_barrier(grp);
             // online softmax over the four groups' sum (fixed order): rows 0-11, 8 work-items a row (warp 3 idles)
             if (t < G * 8) {
@@ -3734,7 +3818,7 @@ struct PromptAttnPtx3 {
                 }
             }
             sycl::group_barrier(grp);
-            pv2::nv::cp_async_wait<1>();   // V(ci) is in (pending: K(ci + 1))
+            if constexpr (I4R_BITS == 0) pv2::nv::cp_async_wait<1>();   // V(ci) is in (pending: K(ci + 1))
             sycl::group_barrier(sg);
             // p.v over this warp's 64 dims: A = p * v_scale (rows gid and gid + 8, k the chunk's 32 cells) in three
             // parts scaled a row; B = V (k cells, n-tile j's column n dim n * 8 + j)
@@ -3786,7 +3870,7 @@ struct PromptAttnPtx3 {
                 }
                 sycl::group_barrier(sg);   // every lane has read V(ci) and its scales
                 if (more) issue(r_nxt, 1);
-                pv2::cp_async_commit();
+                if constexpr (I4R_BITS == 0) pv2::cp_async_commit();
                 const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -3875,12 +3959,16 @@ bool batch_xmx_single(const float* q, const QsaAttnPools& pools, const int32_t* 
     auto& queue = core::Runtime::get().stream(stream);
     if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps ||
-        !pools.page_table || pools.k_tc != nullptr || pools.k_i4r != nullptr)
+        !pools.page_table || pools.k_tc != nullptr)
         return false;
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
     const int64_t nkv = s.n_head_kv, ps = s.page_size;
     sycl::event e;
-    if (pools.k_q4 != nullptr) {
+    if (pools.k_i4r != nullptr) {
+        if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits) || slm < local_bytes<kI4r, kI4r, CHUNK, GH, 1>())
+            return false;
+        e = launch<kI4r, kI4r, CHUNK, GH, 1>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+    } else if (pools.k_q4 != nullptr) {
         if (!prompt_attn_q4_on() || !pools.v_q4 || slm < local_bytes<kQ4, kQ4, CHUNK, GH, 1>()) return false;
         e = launch<kQ4, kQ4, CHUNK, GH, 1>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
     } else if (pools.k_q != nullptr) {
@@ -3910,12 +3998,15 @@ bool batch_gqa(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     const int64_t groups = (n_q + QG - 1) / QG, ucap = QG * cap;
     const size_t need = (size_t) groups * (size_t) ucap * 5 + (size_t) groups * 4;
     if (s.head_dim != HD || s.n_head != (int64_t) GH * s.n_head_kv || cap <= 0 || !ids || !steps ||
-        !pools.page_table || !scratch || scratch_bytes < need || pools.k_tc != nullptr || pools.k_i4r != nullptr)
+        !pools.page_table || !scratch || scratch_bytes < need || pools.k_tc != nullptr)
         return false;
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
     const bool q4_on = prompt_attn_q4_on();
-    enum { kModeF16, kModeI8, kModeK8V4, kModeQ4 } mode;
-    if (pools.k_q4 != nullptr) {
+    enum { kModeF16, kModeI8, kModeK8V4, kModeQ4, kModeI4r } mode;
+    if (pools.k_i4r != nullptr) {
+        if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits)) return false;
+        mode = kModeI4r;
+    } else if (pools.k_q4 != nullptr) {
         if (!q4_on || !pools.v_q4) return false;
         mode = kModeQ4;
     } else if (pools.k_q != nullptr) {
@@ -3943,7 +4034,10 @@ bool batch_gqa(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     auto* umasks = reinterpret_cast<uint8_t*>(ucount + groups);
     union_lists<QG>(queue, ids, steps, cap, n_q, uids, umasks, ucount, ucap);
     sycl::event e;
-    if (mode == kModeQ4)
+    if (mode == kModeI4r)
+        e = launch_mma<kI4r, kI4r, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
+                                           umasks);
+    else if (mode == kModeQ4)
         e = launch_mma<kQ4, kQ4, GH, QG>(queue, q, pools, uids, ucount, ucap, s.n_head_kv, s.page_size, attn, n_q,
                                          umasks);
     else if (mode == kModeK8V4)
@@ -3967,11 +4061,11 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
     auto& queue = core::Runtime::get().stream(stream);
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
-        pools.k_tc != nullptr || pools.k_i4r != nullptr)
+        pools.k_tc != nullptr)
         return false;
     const bool q4_on = prompt_attn_q4_on();
     if (!has_form(queue.get_device(), MatrixForm::xmx_f16)) {
-        // the portable kernel: FP16, INT8, K8V4 and Q4_0 pools
+        // the portable kernel: FP16, INT8, K8V4, Q4_0 and i4r/i6r pools
         static core::PerDevice<bool> per_device;
         const bool mma = per_device.get(queue.get_device(), [&queue, slm] {
             return xe::mma_shape_is(queue, 16, 16, 16, 32) && slm >= mma_local_bytes();
@@ -3993,7 +4087,19 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
         }();
         const int64_t nkv = s.n_head_kv, ps = s.page_size;
         sycl::event e;
-        if (pools.k_q4 != nullptr) {
+        if (pools.k_i4r != nullptr) {
+            if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits)) return false;
+            if (ptx_on && imma_on && n_q >= MIN_Q_I8 && slm >= sizeof(pv3::Smem) && ptx_attn_built(queue))
+                e = pools.i4r_bits == 6
+                        ? launch_ptx<PromptAttnPtx3<6>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
+                        : launch_ptx<PromptAttnPtx3<4>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+            else if (wmma_on && n_q >= MIN_Q_I8 && has_form(queue.get_device(), MatrixForm::wmma) &&
+                     slm >= wmma_local_bytes())
+                e = pools.i4r_bits == 6 ? launch_wmma<6>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q)
+                                        : launch_wmma<4>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+            else
+                e = launch_mma<kI4r, kI4r>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+        } else if (pools.k_q4 != nullptr) {
             if (!q4_on || !pools.v_q4) return false;
             e = launch_mma<kQ4, kQ4>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
         } else if (pools.k_q != nullptr) {
@@ -4002,12 +4108,12 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
                 e = launch_mma<kI8, kQ4>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale && ptx_on && imma_on && n_q >= MIN_Q_I8 && slm >= sizeof(pv3::Smem) &&
                      ptx_attn_built(queue))
-                e = launch_ptx<PromptAttnPtx3, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+                e = launch_ptx<PromptAttnPtx3<0>, pv3::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale && ptx_on && slm >= sizeof(pv2::Smem) && ptx_attn_built(queue))
                 e = launch_ptx<PromptAttnPtx, pv2::Smem>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale && wmma_on && n_q >= MIN_Q_I8 && has_form(queue.get_device(), MatrixForm::wmma) &&
                      slm >= wmma_local_bytes())
-                e = launch_wmma(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+                e = launch_wmma<0>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else if (pools.v_q && pools.v_scale)
                 e = launch_mma<kI8, kI8>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
             else
@@ -4021,7 +4127,21 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
     }
     const int64_t nkv = s.n_head_kv, ps = s.page_size;
     sycl::event e;
-    if (pools.k_q4 != nullptr) {   // --kv q4_0
+    if (pools.k_i4r != nullptr) {
+        if (!pools.v_i4r || !kv_i4r_bits_ok(pools.i4r_bits)) return false;
+        static const bool esimd_on = [] {
+            const char* v = strata::env_get("PROMPT_ATTN_ESIMD");
+            return v == nullptr || v[0] != '0';
+        }();
+        static core::PerDevice<bool> dpas16;
+        const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
+        if (esimd_on && d16 && n_q >= MIN_Q_I8 && xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+            if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
+            return true;
+        }
+        if (slm < local_bytes<kI4r, kI4r, CHUNK>()) return false;
+        e = launch<kI4r, kI4r, CHUNK>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
+    } else if (pools.k_q4 != nullptr) {   // --kv q4_0
         if (!q4_on || !pools.v_q4 || slm < local_bytes<kQ4, kQ4, CHUNK>()) return false;
         e = launch<kQ4, kQ4, CHUNK>(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q);
     } else if (pools.k_q != nullptr) {
