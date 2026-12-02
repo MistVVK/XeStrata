@@ -14,6 +14,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/peer_link.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -1069,6 +1070,8 @@ struct Prefill::Impl {
     // LAYER SPLIT, same process only: allocated in this stage's context, the next stage reads them where they are
     int device = -1;
     float* hand[2] = {};
+    // XESTRATA_TP2_PEER: the two buffers pinned on the next stage's GPU too (hand[b] points into them)
+    strata::core::SharedPinned hand_shared[2];
     // STRATA_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
     strata::gpu::Event* hand_done[2] = {};
@@ -1328,6 +1331,8 @@ bool Prefill::set_helper(core::RemoteExperts* helper, int64_t max_rows, std::str
 
 Prefill::Prefill() : impl_(new Impl) {}
 
+int Prefill::device() const { return impl_ ? impl_->device : -1; }
+
 bool Prefill::set_tap_rows(int64_t cap_rows, std::string& err) {
     tap_cap_ = cap_rows;
     if (tap_local_.empty() || cap_rows == tap_alloc_) return true;
@@ -1383,7 +1388,7 @@ void Prefill::release() {
         if (impl_->lat_tbl_ev[b]) strata::gpu::event_destroy(impl_->lat_tbl_ev[b]);
         if (impl_->lat_ring_copied_[b]) strata::gpu::event_destroy(impl_->lat_ring_copied_[b]);
         if (impl_->lat_ring_free_[b]) strata::gpu::event_destroy(impl_->lat_ring_free_[b]);
-        if (impl_->hand[b]) strata::gpu::free(impl_->hand[b]);
+        if (impl_->hand[b] && impl_->hand[b] != impl_->hand_shared[b].data()) strata::gpu::free(impl_->hand[b]);
         if (impl_->hand_done[b]) strata::gpu::event_destroy(impl_->hand_done[b]);
         for (strata::gpu::Event* e : impl_->hand_ev[b])
             if (e) strata::gpu::event_destroy(e);
@@ -2137,11 +2142,25 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         tap_alloc_ = tap_cap_;
     }
-    for (int b = 0; next_ != nullptr && b < 2; ++b)
-        if (!m.hand[b] && !strata::gpu::alloc_host((void**) &m.hand[b], (size_t) chunk * D * 4)) {
+    // XESTRATA_TP2_PEER: pinned on the next stage's GPU as well, so its uploads are DMA too.  This stage's host USM
+    // is pageable memory to another backend's GPU (an RTX 4070 after a B70), copied through its driver's buffers
+    const int next_dev = next_ != nullptr && next_->local_next() != nullptr ? next_->local_next()->device() : -1;
+    for (int b = 0; next_ != nullptr && b < 2; ++b) {
+        if (m.hand[b]) continue;
+        if (strata::core::tp2_peer_on() && next_dev >= 0 && next_dev != m.device) {
+            std::string why;
+            if (m.hand_shared[b].alloc((size_t) chunk * D * 4, {m.device, next_dev}, why)) {
+                m.hand[b] = m.hand_shared[b].data();
+                continue;
+            }
+            std::fprintf(stderr, "xestrata prefill: the layer split's hand-off in this GPU's pinned memory: %s\n",
+                         why.c_str());
+        }
+        if (!strata::gpu::alloc_host((void**) &m.hand[b], (size_t) chunk * D * 4)) {
             err = "prefill: the layer split's hand-off buffers";
             return false;
         }
+    }
     if (next_ != nullptr && handoff_pipe_pieces() > 0 && m.hand_pieces == 0) {   // events only: no device memory
         bool ok = true;
         auto make = [](strata::gpu::Event*& e) { return e != nullptr || strata::gpu::event_create(&e); };
