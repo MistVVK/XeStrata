@@ -23,6 +23,18 @@ struct GdnChunkNorm {
     int64_t z_ld_elems = 0;   ///< 0: tightly packed value-head width
 };
 
+/// Whether the XMX / CUDA Tensor Core fast chunked GDN path is enabled (default true; disabled by
+/// XESTRATA_GDN_CHUNK_TC=0 or XESTRATA_PREFILL_FP32_REF=1 for A/B regression isolation).
+bool gdn_chunk_tc_enabled();
+
+/// Whether device `d` reports hardware capabilities for a fast chunked GDN path (RDNA WMMA, or when
+/// gdn_chunk_tc_enabled() is true, Intel XMX or NVIDIA sm_80+ Tensor Cores).
+bool gdn_chunk_fast_available(const sycl::device& d);
+
+/// Ensures the PrefillVramBudget (BudgetSlot::AuxGdnChunk) can hold at least one super-block chunk for (h_k, h_v, T).
+/// Returns false when VRAM is exhausted or graph capture forbids reallocation so the caller falls back safely.
+bool gdn_chunk_prepare(sycl::queue& q, int64_t h_k, int64_t h_v, int64_t T);
+
 /// The forms the scan takes on q's device for h_k key and h_v value heads: 0, 1, 2 for a work-group over all of a
 /// value head's 128 columns, half of them, a quarter.  Empty where it cannot run: no FP16 matrix engines it is written
 /// for (or XESTRATA_NO_XMX=1), too little local memory, kernels the device does not build, no room for its scratch;
