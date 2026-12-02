@@ -158,6 +158,11 @@ bool flash_attn_i8_prefixed(const uint16_t* q16, const uint16_t* k16, const uint
 /// pools; 8-row XMX devices stay on the decode kernel, which measured 1704.5 vs 1131.3 tok/s on B70 32K int8).  It
 /// needs `scratch_bytes` of `scratch` for the unions: 5 * 4 * cap bytes and 4 more a 4 queries.  The same cells and
 /// weights as the decode kernel, in another summation order.
+///
+/// 24 heads / 2 KV heads (Qwen3.8-Flash-Next's) on a GPU with int8 DPAS of 16 lanes (Xe2), i4r / i6r pools: with
+/// `scratch`, 4 neighbouring queries a work-group over the union of their selections, the K and V rows read and
+/// unpacked once for the four (prompt_attn_esimd_union; XESTRATA_QSA_UNION=0: each query on its own), as many groups
+/// a pass as the scratch holds (5 * 4 * cap + 4 bytes a group).
 bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                        const QsaShapes& s, float* attn, int64_t n_q, void* stream, void* scratch = nullptr,
                        size_t scratch_bytes = 0);

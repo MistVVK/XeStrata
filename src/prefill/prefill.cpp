@@ -1165,7 +1165,9 @@ bool staged_kv(const core::QsaState& st) {
 void qsa_attention(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                    const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& shapes,
                    float* scratch, float* out, int64_t n, int64_t batch, bool rotate, gpu::Stream stream) {
-    if (!strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream))
+    // the decode kernel's scratch serves the prompt kernel's union lists too (flash_attn_select)
+    const size_t scratch_bytes = (size_t) batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, shapes) * 4;
+    if (!strata::kernels::flash_attn_select(q, pools, ids, steps, cap, shapes, out, n, stream, scratch, scratch_bytes))
         for (int64_t t = 0; t < n; t += batch) {
             const int64_t nb = std::min(batch, n - t);
             strata::kernels::qsa_decode_attn_batch(q + t * ZV, pools, ids + t * cap,

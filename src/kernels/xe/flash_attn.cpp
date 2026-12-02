@@ -4104,8 +4104,37 @@ bool batch_gqa(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     return true;
 }
 
+// XESTRATA_QSA_UNION (auto: on; 0: off, each query on its own as before): i4r / i6r pools through the int8 DPAS kernel
+// over the union of 4 neighbouring queries' selections (prompt_attn_esimd_union), its lists in the caller's scratch,
+// as many groups a pass as it holds.  Without scratch, or where the kernel refuses the pools or the device, each query
+// on its own.
+bool esimd_union(sycl::queue& queue, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                 int64_t cap, int64_t nkv, int64_t ps, float* attn, int64_t n_q, void* scratch, size_t scratch_bytes,
+                 sycl::event& e) {
+    constexpr int T = xe::kUnionT;
+    static const bool on = strata::env_auto("QSA_UNION") != 0;
+    if (!on || scratch == nullptr || pools.k_i4r == nullptr) return false;
+    const int64_t ucap = T * cap;
+    const int64_t gmax = (int64_t) (scratch_bytes / ((size_t) ucap * 5 + 4));
+    if (gmax < 1 || queue.get_device().get_info<sycl::info::device::local_mem_size>() < xe::prompt_attn_esimd_union_slm())
+        return false;
+    for (int64_t q0 = 0; q0 < n_q; q0 += gmax * T) {
+        const int64_t nq = std::min(gmax * T, n_q - q0), groups = (nq + T - 1) / T;
+        auto* uids = static_cast<int32_t*>(scratch);
+        auto* ucount = uids + groups * ucap;
+        auto* umasks = reinterpret_cast<uint8_t*>(ucount + groups);
+        union_lists<T>(queue, ids + q0 * cap, steps + q0 * kStepCount, cap, nq, uids, umasks, ucount, ucap);
+        // refused only for the pools, the page size or the device, the same at every pass: the first, before any output
+        if (!xe::prompt_attn_esimd_union(queue, q + q0 * nkv * G * HD, pools, uids, umasks, ucount, ucap, nkv, ps,
+                                         attn + q0 * nkv * G * HD, nq, e))
+            return false;
+    }
+    return true;
+}
+
 bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
+                           void* scratch = nullptr, size_t scratch_bytes = 0) {
     if (n_q <= 0) return true;
     // the matrix engines and the work-group's local memory (26 KiB, 34 KiB with Q4_0 K and V); without them the
     // caller keeps the FP32 kernel
@@ -4186,7 +4215,9 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
         }();
         static core::PerDevice<bool> dpas16;
         const bool d16 = dpas16.get(queue.get_device(), [&queue] { return xe::int8_dpas16(queue.get_device()); });
-        if (esimd_on && d16 && n_q >= MIN_Q_I8 && xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e)) {
+        if (esimd_on && d16 && n_q >= MIN_Q_I8 &&
+            (esimd_union(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, scratch, scratch_bytes, e) ||
+             xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, nkv, ps, attn, n_q, e))) {
             if (!stream) core::Runtime::get().wait(e, "flash_attn_select");
             return true;
         }
@@ -4334,22 +4365,7 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
     if (s.n_head == 6 * s.n_head_kv)
         return sel::batch_xmx_single<6>(q, pools, ids, steps, cap, s, attn, n_q, stream) ||
                sel::batch_gqa<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
-    FlashAttnArgs a;
-    a.q32 = q;
-    a.q_ld = a.out_ld = s.n_head * s.head_dim;
-    a.pools = pools;
-    a.page_size = s.page_size;
-    a.n_head = s.n_head;
-    a.n_kv = s.n_head_kv;
-    a.head_dim = s.head_dim;
-    a.rows = a.row_end = n_q;
-    a.sel_ids = ids;
-    a.sel_steps = steps;
-    a.sel_cap = cap;
-    a.out = attn;
-    a.out_f32 = true;
-    a.scale = 1.0f / std::sqrt((float) s.head_dim);
-    return flash_attn(a, stream);
+    return sel::batch(q, pools, ids, steps, cap, s, attn, n_q, stream, scratch, scratch_bytes);
 }
 
 }  // namespace strata::kernels

@@ -654,7 +654,7 @@
   },
   "ESIMD_LV": {
    "reads": [
-    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:1698"
+    "src/kernels/xe/qsa_prompt_attn_esimd.cpp:1992"
    ]
   },
   "EVENT_MARK": {
@@ -2309,8 +2309,8 @@
   },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:4184",
-    "src/kernels/xe/flash_attn.cpp:4208"
+    "src/kernels/xe/flash_attn.cpp:4213",
+    "src/kernels/xe/flash_attn.cpp:4239"
    ]
   },
   "PROMPT_ATTN_FLASH": {
@@ -2320,7 +2320,7 @@
   },
   "PROMPT_ATTN_IMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:4131"
+    "src/kernels/xe/flash_attn.cpp:4160"
    ]
   },
   "PROMPT_ATTN_MMA": {
@@ -2337,7 +2337,7 @@
   },
   "PROMPT_ATTN_PTX": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:4126"
+    "src/kernels/xe/flash_attn.cpp:4155"
    ]
   },
   "PROMPT_ATTN_Q4": {
@@ -2347,12 +2347,12 @@
   },
   "PROMPT_ATTN_SELECT": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:4328"
+    "src/kernels/xe/flash_attn.cpp:4359"
    ]
   },
   "PROMPT_ATTN_WMMA": {
    "reads": [
-    "src/kernels/xe/flash_attn.cpp:4136"
+    "src/kernels/xe/flash_attn.cpp:4165"
    ]
   },
   "PROMPT_PROFILE": {
@@ -2436,6 +2436,11 @@
    "reads": [
     "src/kernels/xe/qsa_decode_attn.cpp:51",
     "src/kernels/xe/qsa_decode_attn_parts.hpp:2137"
+   ]
+  },
+  "QSA_UNION": {
+   "reads": [
+    "src/kernels/xe/flash_attn.cpp:4115"
    ]
   },
   "QUANT_GATHER": {

@@ -25,6 +25,18 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
                        const int32_t* steps, int64_t cap, int64_t n_kv, int64_t page_size, float* attn, int64_t n_q,
                        sycl::event& e);
 
+/// The queries a work-group of the union form (prompt_attn_esimd_union).
+constexpr int kUnionT = 4;
+
+/// The same for i4r / i6r pools over the union of kUnionT neighbouring queries' selections, a work-group a group:
+/// uids, umasks [group][ucap] and ucount [group] as flash_attn.cpp's union_lists writes them (cells ascending, bit j
+/// where query j of the group selected the cell).  False, nothing launched, for other pools, a page size that is not a
+/// power of two, or a device with less local memory than a work-group takes (prompt_attn_esimd_union_slm).
+bool prompt_attn_esimd_union(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* uids,
+                             const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
+                             int64_t page_size, float* attn, int64_t n_q, sycl::event& e);
+size_t prompt_attn_esimd_union_slm();
+
 /// Clean-room Xe2 native s4 DPAS grouped GEMM on raw Q4_0 weights and q8_1 activations (iq_mmq_grouped's arguments).
 /// Returns false (nothing launched) when s4_dpas16(q) is false or shapes are unsupported, so iq_mmq falls back cleanly.
 bool iq_mmq_q4_0_esimd(sycl::queue& q, const uint8_t* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,

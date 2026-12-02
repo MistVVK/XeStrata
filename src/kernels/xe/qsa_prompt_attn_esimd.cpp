@@ -121,6 +121,9 @@ struct Args {
     int nkv, cap, pshift, pmask;
     float scale_log2;
     int dbg;
+    const uint8_t* masks;   // the union kernel's (EsimdUnionAttn): ids, masks [group][cap] and ucnt [group]
+    const int32_t* ucnt;
+    int nq;
 };
 
 // Unpack 64 consecutive elements [d0, d0 + 64) (d0 = chunk4_start * 16) of an i4r/i6r row (HD=256) into signed odd
@@ -304,10 +307,42 @@ template <bool FAST, int QL>
     slm_block_store<float, 128>(s_dst, sacc);
 }
 
-// ---- P.V for one step of 32 cells: O += P' V (this thread's 64 dims); lsum += sum p
-template <bool FAST, int PL, int I4R_BITS = 0>
-[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_step(const Args& a, simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
-                                        uint32_t s_row0, const simd<float, 32>& vsf, const simd<int, 32>& rowsV, int t) {
+// V: 32 rows x thread t's 64 dims, four cells to a dword ([k4][64 dims]): pv_core's B operand
+template <bool FAST, int I4R_BITS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void v_tile(const Args& a, const simd<int, 32>& rowsV, int t, simd<int, 512>& vt) {
+#pragma unroll
+    for (int k4 = 0; k4 < 8; ++k4) {
+        simd<int, 64> w;
+        if constexpr (I4R_BITS > 0) {
+            constexpr int RB = HD * I4R_BITS / 8 + 4;
+            auto wb = w.template bit_cast_view<int8_t>();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t* rp = a.vi4 + (size_t) rowsV[4 * k4 + j] * (size_t) RB;
+                wb.template select<64, 4>(j) = unpack_i4r_64<I4R_BITS>(rp, 4 * t);
+            }
+        } else if constexpr (FAST) {
+            simd<uint8_t, 256> v2 = sycl::ext::intel::experimental::esimd::lsc_load_2d<uint8_t, 16, 4, 4, false, true>(
+                reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
+            w = v2.template bit_cast_view<int>();
+        } else {
+            auto wb = w.template bit_cast_view<uint8_t>();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const size_t r = (size_t) rowsV[4 * k4 + j];
+                wb.template select<64, 4>(j) =
+                    block_load<uint8_t, 64>(reinterpret_cast<const uint8_t*>(a.vq) + r * HD + (ptrdiff_t) t * 64);
+            }
+        }
+        vt.template select<64, 1>(64 * k4) = w;
+    }
+}
+
+// ---- P.V for one step of 32 cells: O += P' V (this thread's 64 dims); lsum += sum p.  fill_vt(vt) puts V's 32 rows x
+//      64 dims, four cells to a dword ([k4][64 dims]), after p is formed
+template <int PL, typename FillV>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_core(simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
+                                                         uint32_t s_row0, const simd<float, 32>& vsf, FillV&& fill_vt) {
     constexpr float COEF0P = PL == 2 ? 254.0f : 64516.0f;
     simd<int8_t, 256> ap[PL][2];   // [level][heads 0-7, 8-15]: 8 rows x 32 cells
     simd<float, 16> prow[32];
@@ -335,34 +370,8 @@ template <bool FAST, int PL, int I4R_BITS = 0>
             ap[l][1].template select<8, 32>(c) = pb[l].template select<8, 1>(8);
         }
     }
-    // V: 32 rows x this thread's 64 dims, four cells to a dword
-    simd<int, 512> vt;   // [k4][64 dims]
-#pragma unroll
-    for (int k4 = 0; k4 < 8; ++k4) {
-        simd<int, 64> w;
-        if constexpr (I4R_BITS > 0) {
-            constexpr int RB = HD * I4R_BITS / 8 + 4;
-            auto wb = w.template bit_cast_view<int8_t>();
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint8_t* rp = a.vi4 + (size_t) rowsV[4 * k4 + j] * (size_t) RB;
-                wb.template select<64, 4>(j) = unpack_i4r_64<I4R_BITS>(rp, 4 * t);
-            }
-        } else if constexpr (FAST) {
-            simd<uint8_t, 256> v2 = sycl::ext::intel::experimental::esimd::lsc_load_2d<uint8_t, 16, 4, 4, false, true>(
-                reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
-            w = v2.template bit_cast_view<int>();
-        } else {
-            auto wb = w.template bit_cast_view<uint8_t>();
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const size_t r = (size_t) rowsV[4 * k4 + j];
-                wb.template select<64, 4>(j) =
-                    block_load<uint8_t, 64>(reinterpret_cast<const uint8_t*>(a.vq) + r * HD + (ptrdiff_t) t * 64);
-            }
-        }
-        vt.template select<64, 1>(64 * k4) = w;
-    }
+    simd<int, 512> vt;
+    fill_vt(vt);
     simd<int, 64> aq[PL][2];
 #pragma unroll
     for (int l = 0; l < PL; ++l) {
@@ -392,6 +401,12 @@ template <bool FAST, int PL, int I4R_BITS = 0>
     }
 }
 
+template <bool FAST, int PL, int I4R_BITS = 0>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_step(const Args& a, simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
+                                        uint32_t s_row0, const simd<float, 32>& vsf, const simd<int, 32>& rowsV, int t) {
+    pv_core<PL>(O, lsum, m_new, s_row0, vsf, [&](simd<int, 512>& vt) { v_tile<FAST, I4R_BITS>(a, rowsV, t, vt); });
+}
+
 #else
 struct Args {
     const float* q;
@@ -408,6 +423,9 @@ struct Args {
     int nkv, cap, pshift, pmask;
     float scale_log2;
     int dbg;
+    const uint8_t* masks;   // the union kernel's (EsimdUnionAttn): ids, masks [group][cap] and ucnt [group]
+    const int32_t* ucnt;
+    int nq;
 };
 #endif
 
@@ -579,6 +597,282 @@ sycl::event launch(sycl::queue& q, const Args& a, int64_t n_q) {
     return q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) n_q, (size_t) a.nkv, (size_t) NTH), sycl::range<3>(1, 1, NTH)),
                        EsimdAttn<QL, PL, I4R_BITS>{a});
+    });
+}
+
+// ---- The union form, i4r / i6r pools: T neighbouring queries a work-group over the union of their selections
+//      (flash_attn.cpp's union_lists: the cells ascending in ids [group][cap], bit j of masks [group][cap] where query j
+//      of the group selected the cell, the count in ucnt [group]).  Neighbouring queries share most of their cells (the
+//      union of 4 held 1.9 selections' cells at a 32K prompt's end, Qwen3.8-Flash-Next), so the group's K and V rows
+//      are read and unpacked once for its T queries: NT = 4 T threads, thread (j, t) = (tid / 4, tid % 4).
+//  * A super-step takes SSU = 8 NT union cells.  Every thread unpacks one 8-cell K tile into local memory as the int8
+//    A operands of its eight 32-dim steps (the odd values 2c + 1), with each row's scale.
+//  * Q.K: thread (j, t) scores query j over T of those tiles with query j's B tiles, as EsimdAttn's qk_tile_i4r; a
+//    cell query j did not select scores -inf.
+//  * The K tiles' local memory then takes the V blocks: thread tid unpacks the 32 cells x 64 dims of step tid / 4 and
+//    dims tid % 4 in pv_core's B layout, with their scales; a cell past the union or on a page the KV streaming left
+//    out gets scale 0 and its scores -inf.  Thread (j, t) runs pv_core for query j and dims 64 t.
+//  * The running maximum starts at -1e30, not -inf: a query that selected none of a super-step's cells has a maximum
+//    of -inf there, and exp2(-inf - -inf) would be NaN in alpha and in p.  With a finite start every masked p is
+//    exp2(-inf) = 0 exactly and every alpha finite, so a cell another query selected adds 0 * (finite V) = 0.  The
+//    union holds only cells some query of the group selected, and the padding past it reads the union's first cell,
+//    so no byte outside the written cells is read.
+// INT8 pools stay on EsimdAttn: their rows need no unpacking, and the union's extra products (each query scores all of
+// the union's cells) made a 32K prompt's attention 2,786 ms against 1,829 (B70); i6r's went 5,409 -> 4,437, a 4K
+// prompt's 478 -> 311.
+#if STRATA_ESIMD_BODY
+template <int N>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int, N> union_rows(const int32_t* idsb, const int32_t* pt, int c_first, int n,
+                                                                     int kvh, int nkv, int pshift, int pmask, int fallback,
+                                                                     simd_mask<N>& ok) {
+    simd<uint32_t, N> lane(0, 1);
+    ok = (simd<int, N>(c_first) + simd<int, N>(lane)) < n;
+    simd<int, N> cell = gather<int, N>(idsb + c_first, lane * 4u, ok, simd<int, N>(0));
+    simd<int, N> page = gather<int, N>(pt, simd<uint32_t, N>(cell >> pshift) * 4u, ok, simd<int, N>(0));
+    ok = ok & (page >= 0);
+    simd<int, N> rows = ((page * nkv + kvh) << pshift) + (cell & pmask);
+    rows.merge(simd<int, N>(fallback), !ok);
+    return rows;
+}
+#endif
+
+template <int QL, int PL, int I4R_BITS, int T>
+struct EsimdUnionAttn {
+    static constexpr int NT = 4 * T, SSU = 8 * NT;
+    static constexpr uint32_t QJ = 8u * QL * 512u;                  // one query's B tiles
+    static constexpr uint32_t S_OFF = T * QJ;                       // scores: [query][SSU cells][16 heads] floats
+    static constexpr uint32_t KV_OFF = S_OFF + T * SSU * 64u;       // K tiles [tile][step][256 B], then V blocks
+    static constexpr uint32_t KS_OFF = KV_OFF + SSU * 256u;         // K scales [cell]
+    static constexpr uint32_t VS_OFF = KS_OFF + SSU * 4u;           // V scales [block][32 cells]
+    static constexpr uint32_t M_OFF = VS_OFF + SSU * 16u;           // masks [cell] (0 past the union)
+    static constexpr uint32_t SLM_BYTES = M_OFF + SSU * 4u;
+    static constexpr float COEF0Q = QL == 2 ? 254.0f : 64516.0f;
+    static constexpr float M_FLOOR = -1.0e30f;
+    Args a;
+
+    void operator()(sycl::nd_item<3> ndi) const SYCL_ESIMD_KERNEL {
+#if !STRATA_ESIMD_BODY
+        (void) ndi; (void) a;
+#else
+        slm_init<SLM_BYTES>();
+        const int gq = (int) ndi.get_group(0), kvh = (int) ndi.get_group(1), tid = (int) ndi.get_local_id(2);
+        const int j = tid >> 2, t = tid & 3;
+        const int n_head = a.nkv * G;
+        const int qi = gq * T + j;
+        const bool live = qi < a.nq;
+        const int U = a.ucnt[gq];
+        const int32_t* idsb = a.ids + (size_t) gq * a.cap;
+        const uint8_t* mb = a.masks + (size_t) gq * a.cap;
+        const uint32_t qj_off = (uint32_t) j * QJ, sj_off = S_OFF + (uint32_t) j * SSU * 64u;
+
+        // ---- Q of query j: per-head int8 levels, the B tiles of this thread's two K steps (2t, 2t + 1).  A group's
+        //      missing queries (past n_q) read the last one: their cells are all masked and their output not written
+        const simd<uint32_t, 16> lane16(0, 1);
+        simd<float, 16> sqv = 0.0f;
+        {
+            simd<int, 128> bq[QL][2];
+#pragma unroll
+            for (int l = 0; l < QL; ++l) { bq[l][0] = 0; bq[l][1] = 0; }
+            {
+                const float* qp = a.q + ((size_t) (live ? qi : a.nq - 1) * n_head + (size_t) kvh * G) * HD;
+#pragma unroll
+                for (int hh = 0; hh < G; ++hh) {
+                    const float* row = qp + (size_t) hh * HD;
+                    simd<float, 64> r0 = block_load<float, 64>(row), r1 = block_load<float, 64>(row + 64);
+                    simd<float, 64> r2 = block_load<float, 64>(row + 128), r3 = block_load<float, 64>(row + 192);
+                    simd<float, 64> mx = max(max(abs(r0), abs(r1)), max(abs(r2), abs(r3)));
+                    const float amax = hmax<float>(mx);
+                    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                    sqv.merge(simd<float, 16>(amax * (1.0f / 127.0f)), lane16 == (uint32_t) hh);
+                    simd<float, 64> mine = block_load<float, 64>(row + (ptrdiff_t) t * 64);
+                    simd<int8_t, 64> qb[QL];
+                    split_lv<64, QL>(mine * inv, qb);
+#pragma unroll
+                    for (int l = 0; l < QL; ++l) {
+                        simd<int, 16> qd = qb[l].template bit_cast_view<int>();
+                        bq[l][0].template select<8, 16>(hh) = qd.template select<8, 1>(0);
+                        bq[l][1].template select<8, 16>(hh) = qd.template select<8, 1>(8);
+                    }
+                }
+            }
+            const uint32_t s0 = qj_off + (uint32_t) (2 * t) * (uint32_t) QL * 512u;
+#pragma unroll
+            for (int l = 0; l < QL; ++l) {
+                slm_block_store<int, 128>(s0 + (uint32_t) l * 512u, bq[l][0]);
+                slm_block_store<int, 128>(s0 + (uint32_t) (QL + l) * 512u, bq[l][1]);
+            }
+        }
+        const simd<float, 16> cscale = sqv * (a.scale_log2 / COEF0Q);
+
+        int fallback = 0;   // the union's first cell: a written row that stands in for padding and left-out pages
+        if (U > 0) {
+            const int c = idsb[0];
+            const int page = a.pt[c >> a.pshift];
+            if (page >= 0) fallback = ((page * a.nkv + kvh) << a.pshift) + (c & a.pmask);
+        }
+
+        simd<float, 1024> O = 0.0f;
+        simd<float, 16> m = M_FLOOR, l = 0.0f;
+
+        for (int c0 = 0; c0 < U; c0 += SSU) {
+            // ---- stage K tile `tid` (cells c0 + 8 tid ...) and its cells' masks
+            {
+                const int cb = c0 + 8 * tid;
+                simd_mask<8> ok;
+                const simd<int, 8> r8 = union_rows<8>(idsb, a.pt, cb, U, kvh, a.nkv, a.pshift, a.pmask, fallback, ok);
+                simd<int, 8> mki = 0;
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj)
+                    if (ok[jj]) mki[jj] = mb[cb + jj];
+                slm_block_store<int, 8>(M_OFF + (uint32_t) (8 * tid) * 4u, mki);
+                constexpr int RB = HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
+                simd<int, 512> kall;
+                simd<float, 8> ksf;
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    const uint8_t* rp = a.ki4 + (size_t) r8[jj] * (size_t) RB;
+                    const uint16_t sb = *reinterpret_cast<const uint16_t*>(rp + SC_OFF);
+                    ksf[jj] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        simd<int8_t, 64> q64 = unpack_i4r_64<I4R_BITS>(rp, 4 * g);
+                        kall.template select<16, 1>(64 * jj + 16 * g) = q64.template bit_cast_view<int>();
+                    }
+                }
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    simd<int, 64> A;
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) A.template select<8, 1>(8 * jj) = kall.template select<8, 1>(64 * jj + 8 * s);
+                    slm_block_store<int, 64>(KV_OFF + (uint32_t) (tid * 8 + s) * 256u, A);
+                }
+                slm_block_store<float, 8>(KS_OFF + (uint32_t) tid * 32u, ksf);
+            }
+            barrier();
+            // ---- Q.K of query j over tiles t T .. t T + T - 1, two at a time (each B tile read once for both); the
+            //      row scale on the int32 sum of all 256 dims, as qk_tile_i4r
+#pragma unroll
+            for (int tp = 0; tp < T; tp += 2) {
+                const int tile0 = t * T + tp;
+                simd<int, 128> acc[2][QL];
+#pragma unroll
+                for (int u = 0; u < 2; ++u)
+#pragma unroll
+                    for (int lv = 0; lv < QL; ++lv) acc[u][lv] = 0;
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    simd<int, 64> A[2];
+#pragma unroll
+                    for (int u = 0; u < 2; ++u) A[u] = slm_block_load<int, 64>(KV_OFF + (uint32_t) ((tile0 + u) * 8 + s) * 256u);
+#pragma unroll
+                    for (int lv = 0; lv < QL; ++lv) {
+                        simd<int, 128> bq = slm_block_load<int, 128>(qj_off + (uint32_t) (s * QL + lv) * 512u);
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) acc[u][lv] = dpas8(acc[u][lv], bq, A[u]);
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    simd<float, 128> tf = 0.0f;
+#pragma unroll
+                    for (int lv = 0; lv < QL; ++lv) {
+                        simd<float, 128> fl = acc[u][lv];
+                        tf += fl * level_coef<QL>(lv);
+                    }
+                    const simd<float, 8> ksf = slm_block_load<float, 8>(KS_OFF + (uint32_t) (tile0 + u) * 32u);
+                    const simd<int, 8> mk = slm_block_load<int, 8>(M_OFF + (uint32_t) (8 * (tile0 + u)) * 4u);
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {
+                        simd<float, 16> row = tf.template select<16, 1>(16 * jj) * (cscale * ksf[jj]);
+                        // a mask of all 16 lanes: a scalar `if` around the store set only some lanes (B70, IGC 2.41)
+                        row.merge(simd<float, 16>(-INFINITY), simd<int, 16>((mk[jj] >> j) & 1) == 0);
+                        tf.template select<16, 1>(16 * jj) = row;
+                    }
+                    slm_block_store<float, 128>(sj_off + (uint32_t) (8 * (tile0 + u)) * 64u, tf);
+                }
+            }
+            barrier();
+            // ---- stage V block `tid` (step tid / 4, dims 64 (tid % 4)) over the K tiles; query j's maximum
+            {
+                const int st = tid >> 2, vq4 = tid & 3, cb = c0 + 32 * st;
+                simd_mask<32> ok;
+                const simd<int, 32> rowsV = union_rows<32>(idsb, a.pt, cb, U, kvh, a.nkv, a.pshift, a.pmask, fallback, ok);
+                constexpr uint32_t RB = (uint32_t) (HD * I4R_BITS / 8 + 4), SC_OFF = (uint32_t) (HD * I4R_BITS / 8);
+                simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * RB + SC_OFF;
+                simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vi4), vo);
+                simd<uint16_t, 32> v16 = (vd & 0xffffu);
+                simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
+                simd<float, 32> vf = simd<float, 32>(vh) * 0.5f;
+                vf.merge(simd<float, 32>(0.0f), !ok);
+                simd<int, 512> vt;
+                v_tile<false, I4R_BITS>(a, rowsV, vq4, vt);
+#pragma unroll
+                for (int k4 = 0; k4 < 8; ++k4)
+                    slm_block_store<int, 64>(KV_OFF + (uint32_t) (tid * 8 + k4) * 256u, vt.template select<64, 1>(64 * k4));
+                slm_block_store<float, 32>(VS_OFF + (uint32_t) tid * 128u, vf);
+            }
+            simd<float, 16> mx = -INFINITY;
+#pragma unroll 1
+            for (int b = 0; b < SSU / 8; ++b) {
+                simd<float, 128> blk = slm_block_load<float, 128>(sj_off + (uint32_t) b * 512u);
+#pragma unroll
+                for (int r = 0; r < 8; ++r) mx = max(mx, simd<float, 16>(blk.template select<16, 1>(16 * r)));
+            }
+            const simd<float, 16> m_new = max(m, mx);
+            const simd<float, 16> alpha = exp2(m - m_new);
+#pragma unroll
+            for (int hh = 0; hh < 16; ++hh) {
+                const float av = alpha[hh];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    auto tile = O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16);
+                    tile *= av;
+                }
+            }
+            l *= alpha;
+            barrier();
+            // ---- P.V of query j, dims 64 t
+            simd<float, 16> lsum = 0.0f;
+#pragma unroll 1
+            for (int st = 0; st < SSU / 32; ++st) {
+                const int vb = st * 4 + t;
+                const simd<float, 32> vf = slm_block_load<float, 32>(VS_OFF + (uint32_t) vb * 128u);
+                pv_core<PL>(O, lsum, m_new, sj_off + (uint32_t) (32 * st) * 64u, vf, [&](simd<int, 512>& vt) {
+#pragma unroll
+                    for (int k4 = 0; k4 < 8; ++k4)
+                        vt.template select<64, 1>(64 * k4) = slm_block_load<int, 64>(KV_OFF + (uint32_t) (vb * 8 + k4) * 256u);
+                });
+            }
+            l += lsum;
+            m = m_new;
+            barrier();
+        }
+        if (!live) return;
+        float* outp = a.attn + ((size_t) qi * n_head + (size_t) kvh * G) * HD + (ptrdiff_t) t * 64;
+#pragma unroll
+        for (int hh = 0; hh < G; ++hh) {
+            const float lv = l[hh];
+            const float il = lv > 0.0f ? 1.0f / lv : 0.0f;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                simd<float, 16> v = O.template select<16, 1>(((hh >> 3) * 4 + nt) * 128 + (hh & 7) * 16) * il;
+                block_store<float, 16>(outp + (size_t) hh * HD + (ptrdiff_t) nt * 16, v);
+            }
+        }
+#endif
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
+template <int QL, int PL, int I4R_BITS, int T>
+sycl::event launch_union(sycl::queue& q, const Args& a, int64_t groups) {
+    using K = EsimdUnionAttn<QL, PL, I4R_BITS, T>;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) groups, (size_t) a.nkv, (size_t) K::NT),
+                                         sycl::range<3>(1, 1, K::NT)),
+                       K{a});
     });
 }
 
@@ -1705,7 +1999,7 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
     while ((1 << sh) < page_size) ++sh;
     const Args a{qv, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale, pools.k_i4r, pools.v_i4r, pools.page_table,
                  ids, steps, attn, (int) n_kv, (int) cap, sh, (int) (page_size - 1),
-                 1.4426950408889634f / std::sqrt((float) HD), 0};
+                 1.4426950408889634f / std::sqrt((float) HD), 0, nullptr, nullptr, 0};
     auto go = [&](const Args& b, int64_t nb) {
         if (i4r_bits == 6)
             return lv == 2 ? launch<2, 2, 6>(q, b, nb) : lv == 32 ? launch<3, 2, 6>(q, b, nb)
@@ -1724,6 +2018,30 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
         b.steps = steps + q0 * kStepCount;
         b.attn = attn + q0 * n_kv * G * HD;
         e = go(b, nb);
+    }
+    return true;
+}
+
+size_t prompt_attn_esimd_union_slm() { return EsimdUnionAttn<3, 3, 6, kUnionT>::SLM_BYTES; }
+
+bool prompt_attn_esimd_union(sycl::queue& q, const float* qv, const QsaAttnPools& pools, const int32_t* uids,
+                             const uint8_t* umasks, const int32_t* ucount, int64_t ucap, int64_t n_kv,
+                             int64_t page_size, float* attn, int64_t n_q, sycl::event& e) {
+    constexpr int T = kUnionT;
+    if (n_q <= 0 || page_size <= 0 || (page_size & (page_size - 1)) != 0 || pools.k_i4r == nullptr ||
+        pools.v_i4r == nullptr || (pools.i4r_bits != 4 && pools.i4r_bits != 6) ||
+        q.get_device().get_info<sycl::info::device::local_mem_size>() < prompt_attn_esimd_union_slm())
+        return false;
+    int sh = 0;
+    while ((1 << sh) < page_size) ++sh;
+    const int64_t groups = (n_q + T - 1) / T;
+    for (int64_t g0 = 0; g0 < groups; g0 += 65535) {
+        const int64_t ng = groups - g0 < 65535 ? groups - g0 : 65535;
+        const Args a{qv + g0 * T * n_kv * G * HD, nullptr, nullptr, nullptr, nullptr, pools.k_i4r, pools.v_i4r,
+                     pools.page_table, uids + g0 * ucap, nullptr, attn + g0 * T * n_kv * G * HD, (int) n_kv, (int) ucap,
+                     sh, (int) (page_size - 1), 1.4426950408889634f / std::sqrt((float) HD), 0, umasks + g0 * ucap,
+                     ucount + g0, (int) (n_q - g0 * T)};
+        e = pools.i4r_bits == 6 ? launch_union<3, 3, 6, T>(q, a, ng) : launch_union<3, 3, 4, T>(q, a, ng);
     }
     return true;
 }
