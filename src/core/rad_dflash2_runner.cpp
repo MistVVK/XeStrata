@@ -87,6 +87,12 @@ bool parse_int_list(const char* s, std::vector<int>& out) {
 }
 
 bool read_rad_draft_taps(const strata::rad::RadReader& r, std::vector<int>& out, std::string& err) {
+    // The runner gathers physical layer taps, which do not identify a visit of a looped backbone.
+    const std::string_view mt = r.get_s("model_type", "");
+    if (std::string_view(r.arch_id()) == "inkling2" || mt == "inkling2_loop" || mt == "inkling2_loop_text") {
+        err = "rad dflash2: embedded drafting is not supported for the loop backbone";
+        return false;
+    }
     const char* s = r.get_s("draft.dflash_config.target_layer_ids");
     if (!parse_int_list(s, out)) {
         err = "rad dflash2: missing or invalid draft.dflash_config.target_layer_ids";

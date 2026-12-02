@@ -722,6 +722,14 @@ bool read_rad_model_spec(const strata::rad::RadReader& rd, ModelSpec& s, bool& z
     const char* mt = rd.get_s("text_config.model_type", rd.get_s("model_type", ""));
     const std::string mtype = mt != nullptr ? std::string(mt) : std::string();
 
+    // Inkling-2-Mini's looped MoE (.rad arch "inkling2"): the whole shape, loop core and expert tiers are read by
+    // plain_loop.cpp's rad_loop_spec / load_loop, not the dense path.  Recognise it here so load() dispatches there.
+    if (arch_id == "inkling2" || mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
+        s.arch = ModelArch::Inkling2Loop;
+        s.arch_name = "inkling2_loop";
+        return true;
+    }
+
     int64_t n_exp = 0;
     rad_meta_i64(rd, {"n_expert", "text_config.num_experts", "num_experts"}, n_exp);
     if (n_exp > 0) {
@@ -1791,6 +1799,14 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
             strata::platform::drop_file_cache(opt_.gguf);
         if (!open_rad(err)) return false;
+        // A looped MoE .rad (Inkling-2-Mini) runs through the loop engine, as the GGUF / .yskn / .strata ones do.
+        if (spec_.arch == ModelArch::Inkling2Loop) {
+            if (opt_.kv_i4r != 0) {
+                err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
+                return false;
+            }
+            return load_loop(err);
+        }
         if (!prepare_loop_adapter(err)) return false;
     } else if (is_deepseek_v2_safetensors_dir(opt_.gguf)) {
         try {

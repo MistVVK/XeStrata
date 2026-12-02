@@ -102,9 +102,9 @@ More detail on each version is in [DETAILS](DETAILS.md#which-model).
 ## Inkling-2-Mini
 
 A 1.8B-active language model from Thinking Machines, with 128 experts, a 3-pass loop and hybrid attention.
-It supports **`[Vision]`** (via YASAKANI `.yskn` v2's vision tower or `mmproj`).
+It supports **`[Vision]`** (via the embedded IQR-V4 `.rad` vision tower, the YASAKANI `.yskn` v2 vision tower, or `mmproj`).
 
-Four base distributions are supported. All four enable **QSA**, **Twindex `.twx`**
+Five base distributions are supported. All five enable **QSA**, **Twindex `.twx`**
 ([MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)) and refusal-direction
 removal ([MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal)) by
 default (the old SC117 `.strata` and `FIT-GGUF` families are retired and redirected via compatibility aliases to base +
@@ -112,6 +112,7 @@ refusal-removal `cvec`):
 
 | Source | Format / Sizes | Notes |
 | --- | --- | --- |
+| **[IQR-V4](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4)** | `.rad` v2 (14.43 GiB) | Tokenizer, chat template and vision tower in one file. Experts use VRAM first and spill to RAM. Decode does not use the embedded DFlash 2 drafter. |
 | **[YASAKANI](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)** | `.yskn` v2 | Trellis quantization + Vision + `mtp_d4` drafting + QSA |
 | **[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)** | GGUF (`UD-Q4_K_XL`, etc.) | Supports `dspark` drafting + `mmproj` vision |
 | **[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)** | GSQ-RCO GGUF | Supports `dspark` drafting + `mmproj` vision |
