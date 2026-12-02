@@ -21,6 +21,8 @@
 #include "strata/kernels/matrix_report.hpp"
 #include "device_target.hpp"
 #include "strata/core/per_device.hpp"
+#include "strata/core/runtime.hpp"
+#include "strata/core/vram_budget.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_mma_gemm
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/kernels/rows_cols.hpp"
@@ -79,7 +81,7 @@ constexpr Shape kShapes[] = {
     {8, 8, 16, 8, {4, 8, 4, 4, true}, {2, 8, 2, 2, false}, true, "joint_matrix 8x8x16/8"},
     {16, 16, 16, 32, {2, 2, 2, 2, false}, {2, 2, 2, 2, false}, false, "joint_matrix 16x16x16/32"},
     {16, 16, 16, 32, {2, 4, 4, 2, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"},
-    {16, 16, 16, 32, {2, 4, 2, 2, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"}};
+    {16, 16, 16, 32, {2, 4, 4, 2, false}, {2, 2, 2, 2, false}, false, "WMMA 16x16x16/32"}};
 constexpr int KC = 32;            // K a step (64 was no faster on the A380)
 
 // NVIDIA's shape from sm_80 on: the tiles read from local memory with ldmatrix and multiplied with mma.sync
@@ -175,6 +177,10 @@ template<int S, typename E, bool ACC, bool GROUPED, bool BKN = false>
 struct Kernel {
     static constexpr int TM = kShapes[S].m, TN = kShapes[S].n, TK = kShapes[S].k, SG = kShapes[S].sg;
     static constexpr bool PACKED = kShapes[S].packed;
+    static constexpr bool IS_AMD = (S == 3 || S == 4);
+    // RDNA3/4 non-BKN uses KC_K = 64 (128 B/row = 1 full cache line) with single-buffered XOR-swizzled LDS + register
+    // prefetch (32 KiB/WG -> 2 WGs/WGP on 64 KiB LDS, eliminating 64 B half-line waste on power-of-two K strides).
+    static constexpr int KC_K = (IS_AMD && !BKN) ? 64 : KC;
     // A and B in local memory a fragment after another (Intel's shapes), stored 16 and 4 bytes at a time in a product's
     // layout (in the groups' layout the 2-byte stores were faster on the A380: 6.8 ms against 7.1)
     static constexpr bool FR = PACKED && TK == 16, WIDE = FR && !GROUPED;
@@ -182,12 +188,17 @@ struct Kernel {
     static constexpr int NSGM = L.wgm, NSGN = L.wgn, NSG = NSGM * NSGN;
     static constexpr int SGM = L.sgm, SGN = L.sgn;   // tiles a sub-group
     static constexpr int WM = NSGM * SGM * TM, WN = NSGN * SGN * TN;
-    static constexpr int LDA = PACKED ? KC : KC + PAD, LDB = PACKED ? KC : KC + PAD;   // A's and B's row strides
+    // AMD WMMA uses XOR-swizzled LDS (zero padding, zero bank conflicts); NVIDIA PTX keeps KC + PAD.
+    static constexpr int LDA = (PACKED || IS_AMD) ? KC_K : KC_K + PAD;
+    static constexpr int LDB = (PACKED || IS_AMD) ? KC_K : KC_K + PAD;
     static constexpr int LDBN = WN + PAD;                          // BKN: B's row stride, [k][n]
-    static constexpr int ASZ = WM * LDA, BSZ = (BKN && KC * LDBN > WN * LDB) ? KC * LDBN : WN * LDB;
-    // NVIDIA's shape reads ahead into registers (PREFETCH below) and needs one buffer of each; Intel's packed shapes two
-    static constexpr int NBUF = PACKED ? 2 : 1;
-    static constexpr size_t LOCAL = (NBUF * ASZ + NBUF * BSZ) * sizeof(uint16_t) + (size_t) NSG * TM * TN * sizeof(float);
+    static constexpr int ASZ = WM * LDA, BSZ = (BKN && KC_K * LDBN > WN * LDB) ? KC_K * LDBN : WN * LDB;
+    // Double-buffered LDS for Intel packed shapes and AMD BKN (KC_K=32); AMD non-BKN (KC_K=64, 32 KiB single buffer)
+    // and NVIDIA PTX use register prefetch into va/vb to preserve 2 WGs/WGP (and SM) occupancy.
+    static constexpr int NBUF = (PACKED || (IS_AMD && BKN)) ? 2 : 1;
+    // AMD WMMA stores accumulators straight to global Y and never uses the cs staging buffer (saving 8 KiB LDS/WG).
+    static constexpr size_t CS_ELEMS = IS_AMD ? 1 : (size_t) NSG * TM * TN;
+    static constexpr size_t LOCAL = (NBUF * ASZ + NBUF * BSZ) * sizeof(uint16_t) + CS_ELEMS * sizeof(float);
     const E* X;
     const E* W;
     int64_t w_stride;
@@ -196,10 +207,11 @@ struct Kernel {
     const int32_t* bounds;
     int64_t T, N, K, tiles_m, tiles_n;
     int64_t kslice;   // a product's K split: the values of K one slice takes (K: none), slice s writing Y + s * T * ldy
-    sycl::local_accessor<E, 1> as;       // two buffers of the step's rows of X: WM x KC
-    sycl::local_accessor<E, 1> bs;       // two buffers of the step's rows of W, as B: WN x KC
-    sycl::local_accessor<float, 1> cs;   // a TM x TN tile of Y a sub-group, on its way out
+    sycl::local_accessor<E, 1> as;       // double/single buffer of X: WM x LDA
+    sycl::local_accessor<E, 1> bs;       // double/single buffer of W: WN x LDB (or KC x LDBN)
+    sycl::local_accessor<float, 1> cs;   // a TM x TN tile of Y a sub-group, on its way out (1 elem when unused)
     int64_t ldw = 0;                     // BKN: W's row stride
+    int64_t gm_strip = 1;                // 2D L2/MALL strip height in M-tiles (0/1: M-first)
 
     // NVIDIA's shape (B column-major): the next step's rows are read into registers before this step's products and
     // stored to local memory after them.  stage() stores what it has just read, so each step waited on its loads
@@ -207,32 +219,33 @@ struct Kernel {
     // stage(): on the A380 the registers spilled (see the file's note).
     static constexpr bool PREFETCH = !PACKED;
     static constexpr bool PTX = STRATA_MMA_PTX && !PACKED && TM == 16 && TN == 16 && TK == 16;
-    static constexpr int LANES = NSG * SG, NVA = (WM * (KC / VEC) + LANES - 1) / LANES,
-                         NVB = (WN * (KC / VEC) + LANES - 1) / LANES;
+    static constexpr int LANES = NSG * SG, NVA = (WM * (KC_K / VEC) + LANES - 1) / LANES,
+                         NVB = (WN * (KC_K / VEC) + LANES - 1) / LANES;
     using V8 = sycl::vec<uint16_t, VEC>;
     template<int R, int NV>
-    static void fetch(const E* A, int64_t row0, int64_t n, int64_t K, int64_t k0, int lid, V8 (&v)[NV]) {
+    static void fetch(const E* A, int64_t row0, int64_t n, int64_t K, int64_t k0, int64_t ke, int lid, V8 (&v)[NV]) {
 #pragma unroll
         for (int i = 0; i < NV; ++i) {
-            const int q = lid + i * LANES, r = q / (KC / VEC), c = q % (KC / VEC) * VEC;
+            const int q = lid + i * LANES, r = q / (KC_K / VEC), c = q % (KC_K / VEC) * VEC;
             const int64_t row = row0 + r;
-            v[i] = q < R * (KC / VEC) && row < n ? *reinterpret_cast<const V8*>(A + row * K + k0 + c) : V8(0);
+            const bool k_ok = (KC_K == KC) || (k0 + c < ke);
+            v[i] = q < R * (KC_K / VEC) && row < n && k_ok ? *reinterpret_cast<const V8*>(A + row * K + k0 + c) : V8(0);
         }
     }
     void fetch_kn(const E* w, int64_t col0, int64_t n, int64_t k0, int lid, V8 (&v)[NVB]) const {
 #pragma unroll
         for (int i = 0; i < NVB; ++i) {
             const int q = lid + i * LANES, r = q / (WN / VEC), c = q % (WN / VEC) * VEC;
-            v[i] = q < KC * (WN / VEC) && col0 + c < n ? *reinterpret_cast<const V8*>(w + (k0 + r) * ldw + col0 + c)
-                                                      : V8(0);
+            v[i] = q < KC_K * (WN / VEC) && col0 + c < n ? *reinterpret_cast<const V8*>(w + (k0 + r) * ldw + col0 + c)
+                                                         : V8(0);
         }
     }
-    static void put_kn(const sycl::local_accessor<E, 1>& dst, int lid, const V8 (&v)[NVB]) {
-        const auto base = dst.template get_multi_ptr<sycl::access::decorated::no>();
+    static void put_kn(const sycl::local_accessor<E, 1>& dst, int off, int lid, const V8 (&v)[NVB]) {
+        const auto base = dst.template get_multi_ptr<sycl::access::decorated::no>() + off;
 #pragma unroll
         for (int i = 0; i < NVB; ++i) {
             const int q = lid + i * LANES, r = q / (WN / VEC), c = q % (WN / VEC) * VEC;
-            if (q < KC * (WN / VEC)) *local_as<V8>(base + r * LDBN + c) = v[i];
+            if (q < KC_K * (WN / VEC)) *local_as<V8>(base + r * LDBN + c) = v[i];
         }
     }
     template<int R, int LD, int NV>
@@ -240,8 +253,32 @@ struct Kernel {
         const auto base = dst.template get_multi_ptr<sycl::access::decorated::no>() + off;
 #pragma unroll
         for (int i = 0; i < NV; ++i) {
-            const int q = lid + i * LANES, r = q / (KC / VEC), c = q % (KC / VEC) * VEC;
-            if (q < R * (KC / VEC)) *local_as<V8>(base + r * LD + c) = v[i];
+            const int q = lid + i * LANES, r = q / (KC_K / VEC), c = q % (KC_K / VEC) * VEC;
+            if (q < R * (KC_K / VEC)) *local_as<V8>(base + r * LD + c) = v[i];
+        }
+    }
+    template<int R, int NV>
+    static void put_swiz(const sycl::local_accessor<E, 1>& dst, int off, int lid, const V8 (&v)[NV]) {
+        const auto base = dst.template get_multi_ptr<sycl::access::decorated::no>() + off;
+#pragma unroll
+        for (int i = 0; i < NV; ++i) {
+            const int q = lid + i * LANES, r = q / (KC_K / VEC), chunk = q % (KC_K / VEC);
+            if (q < R * (KC_K / VEC)) {
+                const int sc = (KC_K == 32) ? (chunk ^ ((r >> 1) & 3)) : (chunk ^ (r & 7));
+                *local_as<V8>(base + r * KC_K + sc * VEC) = v[i];
+            }
+        }
+    }
+    void tile_coords(int64_t r, int64_t& wm0, int64_t& wn0) const {
+        if (gm_strip > 1 && gm_strip < tiles_m) {
+            const int64_t strip = r / (gm_strip * tiles_n);
+            const int64_t rem = r % (gm_strip * tiles_n);
+            const int64_t gm = sycl::min<int64_t>(gm_strip, tiles_m - strip * gm_strip);
+            wm0 = (strip * gm_strip + rem % gm) * WM;
+            wn0 = (rem / gm) * WN;
+        } else {
+            wm0 = (r % tiles_m) * WM;
+            wn0 = (r / tiles_m) * WN;
         }
     }
 
@@ -252,10 +289,11 @@ struct Kernel {
             (void) it;
         } else if constexpr (STRATA_AMD_WMMA) {
 #if STRATA_AMD_WMMA
-            // RDNA3 and RDNA4: the same steps as below, the tiles through the WMMA instructions (amd_wmma.hpp), the
-            // accumulators straight to Y (a lane's elements are column lane % 16 of 8 rows)
+            // RDNA3 and RDNA4: double-buffered XOR-swizzled LDS (1 barrier per K step, overlapping global fetches
+            // for k0 + KC with WMMA compute on buf), accumulators straight to Y.
             const int64_t g = (int64_t) it.get_group(0), ex = g / (tiles_m * tiles_n), r = g % (tiles_m * tiles_n);
-            const int64_t wm0 = r % tiles_m * WM, wn0 = r / tiles_m * WN;
+            int64_t wm0 = 0, wn0 = 0;
+            tile_coords(r, wm0, wn0);
             const int64_t row0 = bounds ? bounds[ex] : 0, rows = bounds ? bounds[ex + 1] - row0 : T;
             if (wm0 >= rows) return;
             const int64_t kb = bounds ? 0 : ex * kslice, ke = bounds ? K : sycl::min(K, kb + kslice);
@@ -269,52 +307,81 @@ struct Kernel {
             const auto ap = as.template get_multi_ptr<sycl::access::decorated::no>();
             const auto bp = bs.template get_multi_ptr<sycl::access::decorated::no>();
             wmma::C c[SGM][SGN];
+#pragma unroll
             for (int i = 0; i < SGM; ++i)
+#pragma unroll
                 for (int j = 0; j < SGN; ++j) wmma::fill(sg, c[i][j], 0.0f);
-            stage<E, WM, LDA, false>(x, wm0, rows, K, kb, as, 0, lid, NSG * SG);
             V8 va[NVA], vb[NVB];
-            if constexpr (BKN) {
-                fetch_kn(w, wn0, N, kb, lid, vb);
-                put_kn(bs, lid, vb);
-            } else {
-                stage<E, WN, LDB, false>(w, wn0, N, K, kb, bs, 0, lid, NSG * SG);
-            }
+            const int64_t klen = ke - kb;
+            const int64_t ksteps = (klen + KC_K - 1) / KC_K;
+            // Stagger starting K step by 0..7 * KC_K across adjacent workgroups when aligned so power-of-two K strides
+            // (e.g. K=4096, 12288) spread across L2/memory channels while staying inside a 1 KiB L2 sharing window.
+            const int64_t koff = (!BKN && ksteps >= 16 && (klen % KC_K) == 0) ? (r & 7) : 0;
+            auto step_k = [&](int64_t s) -> int64_t {
+                int64_t idx = s + koff;
+                if (idx >= ksteps) idx -= ksteps;
+                return kb + idx * KC_K;
+            };
+            const int64_t k_init = step_k(0);
+            fetch<WM, NVA>(x, wm0, rows, K, k_init, ke, lid, va);
+            if constexpr (BKN) fetch_kn(w, wn0, N, k_init, lid, vb);
+            else fetch<WN, NVB>(w, wn0, N, K, k_init, ke, lid, vb);
+            put_swiz<WM, NVA>(as, 0, lid, va);
+            if constexpr (BKN) put_kn(bs, 0, lid, vb);
+            else put_swiz<WN, NVB>(bs, 0, lid, vb);
             sycl::group_barrier(it.get_group());
-            for (int64_t k0 = kb; k0 < ke; k0 += KC) {
-                const bool more = k0 + KC < ke;
+            int buf = 0;
+            for (int64_t step = 0; step < ksteps; ++step) {
+                const bool more = step + 1 < ksteps;
                 if (more) {
-                    fetch<WM, NVA>(x, wm0, rows, K, k0 + KC, lid, va);
-                    if constexpr (BKN) fetch_kn(w, wn0, N, k0 + KC, lid, vb);
-                    else fetch<WN, NVB>(w, wn0, N, K, k0 + KC, lid, vb);
+                    const int64_t kn = step_k(step + 1);
+                    fetch<WM, NVA>(x, wm0, rows, K, kn, ke, lid, va);
+                    if constexpr (BKN) fetch_kn(w, wn0, N, kn, lid, vb);
+                    else fetch<WN, NVB>(w, wn0, N, K, kn, ke, lid, vb);
                 }
-                for (int kk = 0; kk < KC; kk += TK) {
+                const auto apb = ap + buf * ASZ;
+                const auto bpb = bp + buf * BSZ;
+#pragma unroll
+                for (int kk = 0; kk < KC_K; kk += TK) {
                     wmma::A<E> a[SGM];
-                    for (int i = 0; i < SGM; ++i) wmma::load(sg, a[i], ap + (ms + i * TM) * LDA + kk, LDA);
+#pragma unroll
+                    for (int i = 0; i < SGM; ++i) wmma::load_swiz<E, KC_K>(sg, a[i], apb, ms + i * TM, kk);
                     if constexpr (BKN) {
                         wmma::Br<E> b[SGN];
-                        for (int j = 0; j < SGN; ++j) wmma::load(sg, b[j], bp + kk * LDBN + ns + j * TN, LDBN);
+#pragma unroll
+                        for (int j = 0; j < SGN; ++j) wmma::load(sg, b[j], bpb + kk * LDBN + ns + j * TN, LDBN);
+#pragma unroll
                         for (int i = 0; i < SGM; ++i)
+#pragma unroll
                             for (int j = 0; j < SGN; ++j) wmma::mad(sg, c[i][j], a[i], b[j], c[i][j]);
                     } else {
                         wmma::Bc<E> b[SGN];
-                        for (int j = 0; j < SGN; ++j) wmma::load(sg, b[j], bp + (ns + j * TN) * LDB + kk, LDB);
+#pragma unroll
+                        for (int j = 0; j < SGN; ++j) wmma::load_swiz<E, KC_K>(sg, b[j], bpb, ns + j * TN, kk);
+#pragma unroll
                         for (int i = 0; i < SGM; ++i)
+#pragma unroll
                             for (int j = 0; j < SGN; ++j) wmma::mad(sg, c[i][j], a[i], b[j], c[i][j]);
                     }
                 }
                 if (more) {
+                    if constexpr (NBUF == 1) sycl::group_barrier(it.get_group());
+                    const int nb = (NBUF == 2) ? (buf ^ 1) : 0;
+                    put_swiz<WM, NVA>(as, nb * ASZ, lid, va);
+                    if constexpr (BKN) put_kn(bs, nb * BSZ, lid, vb);
+                    else put_swiz<WN, NVB>(bs, nb * BSZ, lid, vb);
                     sycl::group_barrier(it.get_group());
-                    put<WM, LDA, NVA>(as, 0, lid, va);
-                    if constexpr (BKN) put_kn(bs, lid, vb);
-                    else put<WN, LDB, NVB>(bs, 0, lid, vb);
+                    buf = nb;
                 }
-                sycl::group_barrier(it.get_group());
             }
             const int lo = lane & 15, hi = lane >> 4;
+#pragma unroll
             for (int i = 0; i < SGM; ++i)
+#pragma unroll
                 for (int j = 0; j < SGN; ++j) {
                     const int64_t n = wn0 + ns + (int64_t) j * TN + lo;
                     if (n >= N) continue;
+#pragma unroll
                     for (int e = 0; e < 8; ++e) {
                         const int64_t row = wm0 + ms + (int64_t) i * TM + wmma::row_of(hi, e);
                         if (row >= rows) continue;
@@ -325,9 +392,8 @@ struct Kernel {
 #endif
         } else {
             const int64_t g = (int64_t) it.get_group(0), ex = g / (tiles_m * tiles_n), r = g % (tiles_m * tiles_n);
-            // M first: the work-groups that read a tile of W run side by side and find it in L2 (N first, a 52 MB W
-            // was read from memory once a tile of 64 rows: RTX 4070, 512 x 10240 x 2560, 1735 -> 1015 us)
-            const int64_t wm0 = r % tiles_m * WM, wn0 = r / tiles_m * WN;
+            int64_t wm0 = 0, wn0 = 0;
+            tile_coords(r, wm0, wn0);
             const int64_t row0 = bounds ? bounds[ex] : 0, rows = bounds ? bounds[ex + 1] - row0 : T;
             if (wm0 >= rows) return;   // the whole work-group: this group of rows is shorter than the launch
             // without bounds, ex is the slice of K (run: a product split along K)
@@ -355,8 +421,8 @@ struct Kernel {
                 const bool more = k0 + KC < ke;
                 if constexpr (PREFETCH) {
                     if (more) {
-                        fetch<WM, NVA>(x, wm0, rows, K, k0 + KC, lid, va);
-                        fetch<WN, NVB>(w, wn0, N, K, k0 + KC, lid, vb);
+                        fetch<WM, NVA>(x, wm0, rows, K, k0 + KC, ke, lid, va);
+                        fetch<WN, NVB>(w, wn0, N, K, k0 + KC, ke, lid, vb);
                     }
                 } else if (more) {
                     const int nb = buf ^ 1;
@@ -472,17 +538,26 @@ struct Kernel {
     }
 };
 
+// Target ~512 rows of X per L2/last-level-cache strip when both M and N span multiple tiles, keeping X resident
+// across N sweeps at large K (e.g. K=12288..17408) while sharing each W tile across `gm` concurrent workgroups.
+int64_t strip_height(int64_t tiles_m, int64_t tiles_n, int wm, bool grouped) {
+    if (grouped || tiles_n < 4 || tiles_m <= 1) return 1;
+    const int64_t want = wm >= 128 ? 4 : 8;
+    return std::min(want, tiles_m);
+}
+
 template<int S, typename E, bool ACC, bool GROUPED>
 sycl::event launch(sycl::queue& q, const E* X, const E* W, int64_t w_stride, float* Y, int64_t ldy,
                    const int32_t* bounds, int G, int64_t T, int64_t N, int64_t K, int64_t kslice) {
     using KT = Kernel<S, E, ACC, GROUPED>;
     const int64_t tiles_m = (T + KT::WM - 1) / KT::WM, tiles_n = (N + KT::WN - 1) / KT::WN;
+    const int64_t gm = strip_height(tiles_m, tiles_n, KT::WM, GROUPED);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<E, 1> as(sycl::range<1>(KT::NBUF * KT::ASZ), h), bs(sycl::range<1>(KT::NBUF * KT::BSZ), h);
-        sycl::local_accessor<float, 1> cs(sycl::range<1>(KT::NSG * KT::TM * KT::TN), h);
+        sycl::local_accessor<float, 1> cs(sycl::range<1>(KT::CS_ELEMS), h);
         const size_t wg = (size_t) KT::NSG * KT::SG;
         h.parallel_for(sycl::nd_range<1>((size_t) (G * tiles_m * tiles_n) * wg, wg),
-                       KT{X, W, w_stride, Y, ldy, bounds, T, N, K, tiles_m, tiles_n, kslice, as, bs, cs});
+                       KT{X, W, w_stride, Y, ldy, bounds, T, N, K, tiles_m, tiles_n, kslice, as, bs, cs, 0, gm});
     });
 }
 
@@ -561,54 +636,44 @@ bool groups_layout_fits(int s, const sycl::queue& q) {
     return layout_fits<4, true>(q);
 }
 
-// A product's slices along K: when its tiles fill less than twice the device's compute units (its report) and it has
-// the rows of a prompt, so many slices that they do, each at least 4 steps of K.  The slices' sums go to a scratch
-// buffer and one kernel adds them in slice order: the result has other last bits than one slice's, the same on every
-// run.  RTX 4070: 512 x 320 x 10240 (BF16, the hyper-connection read: 40 tiles) 305 -> 159 us (four times the compute
-// units: no faster).  Not in a decode window's few rows (a captured graph would keep the scratch buffer's address).
-int64_t k_slices(const sycl::queue& q, int64_t T, int64_t tiles, int64_t K) {
+// Split-K slice count for short-to-medium prompts (T <= 256) with large K (C11 / W0-3 contract):
+// fills underutilized compute units and smooths tail-wave quantization from device reports only.
+int64_t k_slices(const sycl::queue& q, int64_t T, int64_t tiles, int64_t K, int nsg) {
+    if (T <= 0 || T > 256 || K < 1024) return 1;
+    if (no_xmx() && !mma_forced()) return 1;
     const int64_t cu = (int64_t) q.get_device().get_info<sycl::info::device::max_compute_units>();
-    if (T < 64 || tiles >= 2 * cu) return 1;
-    return std::max<int64_t>(1, std::min((2 * cu + tiles - 1) / tiles, K / ((int64_t) 4 * KC)));
+    if (cu < 16) return 1;
+    const int64_t wave_wgs = cu * (nsg <= 4 ? 4 : 2);
+    const int64_t target_wgs = wave_wgs * (T <= 128 && K >= 2048 ? 4 : 2);
+    if (tiles >= target_wgs) return 1;
+    const int64_t by_cu = (target_wgs + tiles - 1) / tiles;
+    const int64_t by_k = K / 512;
+    const int64_t max_ns = T <= 32 ? 16 : 8;
+    return std::clamp<int64_t>(std::min(by_cu, by_k), 1, max_ns);
 }
 
-// one buffer for each GPU, on its device
-float* k_scratch(sycl::queue& q, size_t floats) {
-    struct Scratch {
-        float* buf = nullptr;
-        size_t cap = 0;
-    };
-    static std::mutex mu;
-    static std::unordered_map<sycl::device, Scratch> per_device;
-    std::lock_guard<std::mutex> lock(mu);
-    Scratch& s = per_device[q.get_device()];
-    if (floats > s.cap) {
-        q.wait();   // the products queued before may still read the old one
-        if (s.buf != nullptr) sycl::free(s.buf, q);
-        s.buf = sycl::malloc_device<float>(floats, q);
-        s.cap = s.buf != nullptr ? floats : 0;
-    }
-    return s.buf;
-}
-
-template<int S, typename E, bool GROUPED>
+template<int S, typename E, bool ACC, bool GROUPED>
 sycl::event launch_split(sycl::queue& q, const E* x, const E* w, float* Y, int64_t ldy, int64_t T, int64_t N,
                          int64_t K, int64_t* slices) {
-    using KT = Kernel<S, E, false, GROUPED>;
+    using KT = Kernel<S, E, ACC, GROUPED>;
     const int64_t tiles = ((T + KT::WM - 1) / KT::WM) * ((N + KT::WN - 1) / KT::WN);
-    int64_t ns = k_slices(q, T, tiles, K);
-    const int64_t kslice = (K / ns + KC - 1) / KC * KC;
+    int64_t ns = k_slices(q, T, tiles, K, KT::NSG);
+    if (ns <= 1) {
+        *slices = 1;
+        return launch<S, E, ACC, GROUPED>(q, x, w, 0, Y, ldy, nullptr, 1, T, N, K, K);
+    }
+    const SplitKGrant grant = acquire_split_k(q, ns, T, N);
+    ns = grant.slices;
+    if (grant.ptr == nullptr || ns <= 1) {
+        *slices = 1;
+        return launch<S, E, ACC, GROUPED>(q, x, w, 0, Y, ldy, nullptr, 1, T, N, K, K);
+    }
+    const int64_t kslice = (K / ns + KT::KC_K - 1) / KT::KC_K * KT::KC_K;
     ns = (K + kslice - 1) / kslice;
     *slices = ns;
-    if (ns <= 1) return launch<S, E, false, GROUPED>(q, x, w, 0, Y, ldy, nullptr, 1, T, N, K, K);
-    float* part = k_scratch(q, (size_t) (ns * T * N));
-    if (part == nullptr) { *slices = 1; return launch<S, E, false, GROUPED>(q, x, w, 0, Y, ldy, nullptr, 1, T, N, K, K); }
-    launch<S, E, false, GROUPED>(q, x, w, 0, part, N, nullptr, (int) ns, T, N, K, kslice);
-    return for_rows_cols(q, T, N, [=](int64_t t, int64_t n) {
-        float v = part[t * N + n];
-        for (int64_t k = 1; k < ns; ++k) v += part[(k * T + t) * N + n];
-        Y[t * ldy + n] = v;
-    });
+    if (ns <= 1) return launch<S, E, ACC, GROUPED>(q, x, w, 0, Y, ldy, nullptr, 1, T, N, K, K);
+    launch<S, E, false, GROUPED>(q, x, w, 0, grant.ptr, N, nullptr, (int) ns, T, N, K, kslice);
+    return reduce_split_k(q, grant.ptr, Y, ns, T, N, ldy, ACC);
 }
 
 template<int S, typename E>
@@ -623,18 +688,19 @@ sycl::event run(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_
     static core::PerDevice<std::shared_ptr<std::atomic<bool>>> per_device;
     std::atomic<bool>& dense =
         *per_device.get(q.get_device(), [&q] { return std::make_shared<std::atomic<bool>>(layout_fits<S, false>(q)); });
-    if (dense.load(std::memory_order_relaxed)) {
+    const bool small_m = Kernel<S, E, false, false>::IS_AMD && T <= Kernel<S, E, false, true>::WM;
+    if (!small_m && dense.load(std::memory_order_relaxed)) {
         try {
-            return accumulate ? launch<S, E, true, false>(q, x, w, w_stride, Y, ldy, bounds, G, T, N, K, K)
-                              : launch_split<S, E, false>(q, x, w, Y, ldy, T, N, K, &slices);
+            return accumulate ? launch_split<S, E, true, false>(q, x, w, Y, ldy, T, N, K, &slices)
+                              : launch_split<S, E, false, false>(q, x, w, Y, ldy, T, N, K, &slices);
         } catch (const sycl::exception& e) {
             if (dense.exchange(false))
                 std::fprintf(stderr, "xestrata: mma_gemm's layout for a product did not launch (%s): its products take "
                              "the experts' layout\n", e.what());
         }
     }
-    return accumulate ? launch<S, E, true, true>(q, x, w, w_stride, Y, ldy, bounds, G, T, N, K, K)
-                      : launch_split<S, E, true>(q, x, w, Y, ldy, T, N, K, &slices);
+    return accumulate ? launch_split<S, E, true, true>(q, x, w, Y, ldy, T, N, K, &slices)
+                      : launch_split<S, E, false, true>(q, x, w, Y, ldy, T, N, K, &slices);
 }
 
 template<typename E>
@@ -745,17 +811,54 @@ sycl::event launch_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, int6
     const auto* x = reinterpret_cast<const sycl::half*>(X);
     const auto* w = reinterpret_cast<const sycl::half*>(W);
     const int64_t tiles_m = (T + KT::WM - 1) / KT::WM, tiles_n = (N + KT::WN - 1) / KT::WN;
+    const int64_t gm = strip_height(tiles_m, tiles_n, KT::WM, false);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::half, 1> as(sycl::range<1>(KT::NBUF * KT::ASZ), h),
             bs(sycl::range<1>(KT::NBUF * KT::BSZ), h);
-        sycl::local_accessor<float, 1> cs(sycl::range<1>(KT::NSG * KT::TM * KT::TN), h);
+        sycl::local_accessor<float, 1> cs(sycl::range<1>(KT::CS_ELEMS), h);
         const size_t wg = (size_t) KT::NSG * KT::SG;
         h.parallel_for(sycl::nd_range<1>((size_t) (tiles_m * tiles_n) * wg, wg),
-                       KT{x, w, 0, Y, ldy, nullptr, T, N, K, tiles_m, tiles_n, K, as, bs, cs, ldw});
+                       KT{x, w, 0, Y, ldy, nullptr, T, N, K, tiles_m, tiles_n, K, as, bs, cs, ldw, gm});
     });
 }
 }  // namespace
 
+SplitKGrant acquire_split_k(sycl::queue& q, int64_t want_slices, int64_t T, int64_t N) {
+    if (want_slices <= 1 || T <= 0 || T > 256 || N <= 0) return {};
+    if (no_xmx() && !mma_forced()) return {};
+    if (q.get_device().get_info<sycl::info::device::max_compute_units>() < 16) return {};
+    const uint64_t slice_bytes = static_cast<uint64_t>(T) * static_cast<uint64_t>(N) * sizeof(float);
+    const uint64_t min_bytes = 2 * slice_bytes;
+    const uint64_t want_bytes = static_cast<uint64_t>(want_slices) * slice_bytes;
+    const int ordinal = core::Runtime::of_queue(q).ordinal();
+    const core::BudgetGrant grant = core::PrefillVramBudget::for_device(ordinal).acquire(
+        core::BudgetSlot::SplitKWorkspace, want_bytes, min_bytes, 256, &q);
+    if (!grant.ok() || grant.bytes < min_bytes) return {};
+    const int64_t ns = std::min<int64_t>(want_slices, static_cast<int64_t>(grant.bytes / slice_bytes));
+    if (ns < 2) return {};
+    return {static_cast<float*>(grant.ptr), ns};
+}
+
+sycl::event reduce_split_k(sycl::queue& q, const float* part, float* Y, int64_t ns, int64_t T, int64_t N, int64_t ldy,
+                           bool accumulate) {
+    if (N % 4 == 0 && ldy % 4 == 0 && (reinterpret_cast<uintptr_t>(part) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(Y) & 15) == 0) {
+        const int64_t n4 = N / 4, ldy4 = ldy / 4;
+        const auto* p4 = reinterpret_cast<const sycl::float4*>(part);
+        auto* y4 = reinterpret_cast<sycl::float4*>(Y);
+        return for_rows_cols(q, T, n4, [=](int64_t t, int64_t c4) {
+            sycl::float4 v = p4[t * n4 + c4];
+            for (int64_t s = 1; s < ns; ++s) v += p4[(s * T + t) * n4 + c4];
+            if (accumulate) y4[t * ldy4 + c4] += v;
+            else y4[t * ldy4 + c4] = v;
+        });
+    }
+    return for_rows_cols(q, T, N, [=](int64_t t, int64_t n) {
+        float v = part[t * N + n];
+        for (int64_t s = 1; s < ns; ++s) v += part[(s * T + t) * N + n];
+        Y[t * ldy + n] = accumulate ? Y[t * ldy + n] + v : v;
+    });
+}
 
 sycl::event mma_gemm_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                         int64_t N, int64_t K, int64_t ldy) {

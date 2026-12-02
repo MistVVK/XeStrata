@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__) && (defined(__GFX11__) || defined(__GFX12__))
@@ -76,14 +77,44 @@ template<typename E, typename T> inline auto bits(T x) {
     return sycl::bit_cast<U>(x);
 }
 
-// m[i][k] at p + i * ld + k (A, row-major); B column-major is the same with its columns as the rows
+// m[i][k] at p + i * ld + k (A, row-major); B column-major is the same with its columns as the rows.
+// On GFX12 (KN=8, 16 B) and GFX11 (KN=16, 32 B), memcpy lowers directly to 128-bit ds_load_b128 instructions.
 template<typename E, typename F, typename P>
 inline void load_rows(sycl::sub_group sg, F& f, P p, size_t ld) {
     const auto* s = raw(p) + (size_t) lane16(sg) * ld + (size_t) (half_of(sg) * KOFF);
-    for (int e = 0; e < KN; ++e) f.v[e] = bits<E>(s[e]);
+    std::memcpy(&f.v, s, sizeof(f.v));
 }
 template<typename E, typename P> inline void load(sycl::sub_group sg, A<E>& f, P p, size_t ld) { load_rows<E>(sg, f, p, ld); }
 template<typename E, typename P> inline void load(sycl::sub_group sg, Bc<E>& f, P p, size_t ld) { load_rows<E>(sg, f, p, ld); }
+
+// Bank-conflict-free XOR-swizzled LDS load (no row padding):
+// - KC == 32 (4 x 16B chunks per row): chunk c stored at c ^ ((row >> 1) & 3) -> all 8 bank groups distinct per 8 lanes.
+// - KC == 64 (8 x 16B chunks per row): chunk c stored at c ^ (row & 7) -> all 8 bank groups distinct per 8 lanes.
+template<int KC>
+inline int swiz_chunk(int row, int chunk) {
+    static_assert(KC == 32 || KC == 64, "swiz_chunk supports KC=32 or KC=64");
+    if constexpr (KC == 32) return chunk ^ ((row >> 1) & 3);
+    else return chunk ^ (row & 7);
+}
+template<typename E, int KC, typename F, typename P>
+inline void load_swiz(sycl::sub_group sg, F& f, P base, int row0, int kk) {
+    const int row = row0 + lane16(sg);
+    const auto* rptr = raw(base) + (size_t) row * KC;
+#if defined(__GFX12__)
+    const int c = (kk >> 3) + half_of(sg);
+    std::memcpy(&f.v, rptr + (size_t) swiz_chunk<KC>(row, c) * 8, 16);
+#else
+    using Half8 = std::conditional_t<std::is_same_v<E, sycl::half>, _Float16, short> __attribute__((ext_vector_type(8)));
+    Half8 lo, hi;
+    const int c0 = kk >> 3;
+    std::memcpy(&lo, rptr + (size_t) swiz_chunk<KC>(row, c0) * 8, 16);
+    std::memcpy(&hi, rptr + (size_t) swiz_chunk<KC>(row, c0 + 1) * 8, 16);
+    for (int e = 0; e < 8; ++e) {
+        f.v[e] = lo[e];
+        f.v[e + 8] = hi[e];
+    }
+#endif
+}
 // B row-major: m[k][n] at p + k * ld + n
 template<typename E, typename P>
 inline void load(sycl::sub_group sg, Br<E>& f, P p, size_t ld) {
