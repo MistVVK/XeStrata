@@ -793,6 +793,7 @@ struct Prefill::Impl {
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
     float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    bool xn16_disjoint = false;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     uint16_t *xn16_lo = nullptr, *lo16_lo = nullptr, *mixed_bf_lo = nullptr;   // bf16x2(): the BF16 GEMMs' low parts
@@ -1704,15 +1705,24 @@ bool bih3_prompt_f16(int64_t rows, int64_t experts) {
 }
 size_t bih3_meta_ints(size_t T, int64_t k, int64_t n_expert) { return (size_t) (6 * n_expert + 2) + T * (size_t) k; }
 
-uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
+// Keep the MoE tables and combine inputs at the front. The later temporaries (shared gate/up, quantization,
+// latent products) are dead before the fused combine writes the next half's HC rows.
+Alloc moe_front_layout(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * kModelK, ok); a.take<int32_t>(T * kModelK, ok); a.take<int32_t>(T * kModelK, ok);
     a.take<int32_t>(T * kModelK, ok);
     const size_t GR = mp.any && !mp.fallback ? (size_t) mmq_group_rows_cap(T) : T * kModelK;   // as carve()
     a.take<float>(GR * 1280, ok);
-    a.take<float>(T * kModelK * N, ok); a.take<float>(T * 640, ok);
-    a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    a.take<float>(T * kModelK * N, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    return a;
+}
+uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
+    const MmqPlan& mp = mmq_plan();
+    const size_t GR = mp.any && !mp.fallback ? (size_t) mmq_group_rows_cap(T) : T * kModelK;
+    Alloc a = moe_front_layout(T, n_expert);
+    bool ok = true;
+    a.take<float>(T * 640, ok); a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok);
     Alloc q8 = a;
     if (mp.fallback) {
         if (!xs_in_dm()) a.take<uint16_t>(T * kModelK * N, ok);
@@ -1741,12 +1751,37 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
 // keeps one place of the larger: their sum still kept an RTX 4070 from its 8192-token chunk on UD-Q4_K_XL (1,251 slots
 // lent where its 85% limit is 1,231).  The small chunks' MMQ ring is not here: the copy stream fills it.
 // The hyper-connection block's rows, carve's order (in the region with hc_in_region, else beside it).
-uint64_t hc_set_bytes(size_t T) {
+uint64_t hc_set_bytes(size_t T, bool include_xn16 = true) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<uint16_t>(T * D, ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok); a.take<float>(T * D, ok);
+    if (include_xn16) a.take<uint16_t>(T * D, ok);
+    a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok); a.take<float>(T * D, ok);
     if (bf16x2_hc()) { a.take<uint16_t>(T * D, ok); a.take<uint16_t>(T * LR, ok); }
     return a.used;
 }
+bool split_hc_rows() {
+    return hc_in_region() && expert_stream_overlap_enabled() && hc_prefill_fuse_enabled() &&
+           !prefill_fp32_ref_enabled() && !bf16x2_hc();
+}
+uint64_t xn16_region_offset(size_t T, int64_t n_expert) {
+    return std::max(hc_set_bytes(T, false), moe_front_layout(T, n_expert).used);
+}
+uint64_t scratch_region_bytes(size_t T, const core::ModelGeometry& g, int64_t cap, int64_t max_blocks,
+                              int64_t sel_batch, int64_t attn_batch, const strata::kernels::QsaShapes& s) {
+    uint64_t hc = 0;
+    if (split_hc_rows()) {
+        Alloc tail;
+        tail.count_only = true;
+        tail.used = xn16_region_offset(T, g.n_expert);
+        bool ok = true;
+        tail.take<uint16_t>(T * D, ok);
+        hc = tail.used;
+    } else if (hc_in_region()) {
+        hc = hc_set_bytes(T);
+    }
+    return std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, sel_batch, attn_batch, s),
+                     moe_set_bytes(T, g.n_expert), hc});
+}
+
 uint64_t expert_group_bytes(size_t T) {
     const MmqPlan& mp = mmq_plan();
     Alloc dq, q8;
@@ -2332,8 +2367,11 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (strata::kernels::flash_loop::adapter().loaded()) {
         m.R_anchor = o.take<float>(T * D, ok); m.R_mprev = o.take<float>(T * D, ok); m.R_m0 = o.take<float>(T * D, ok);
     }
+    m.xn16_disjoint = false;
+    const bool split_xn16 = split_hc_rows();
     auto take_hc = [&](Alloc& h) {
-        m.xn16 = h.take<uint16_t>(T * D, ok); m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
+        if (!split_xn16) m.xn16 = h.take<uint16_t>(T * D, ok);
+        m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
         m.gated = h.take<float>(T * D, ok);
         if (bf16x2_hc()) { m.xn16_lo = h.take<uint16_t>(T * D, ok); m.lo16_lo = h.take<uint16_t>(T * LR, ok); }
     };
@@ -2353,9 +2391,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert),
-                                          hc_in_region() ? hc_set_bytes(T) : (uint64_t) 0});
+        const uint64_t region = scratch_region_bytes(T, g, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s);
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         // no region: the sub-allocators below would each allocate their share (hundreds of MiB) on a card that has
         // just shown it has no room (upstream 2a9a67c17).  The caller reports the failure.
@@ -2366,6 +2402,10 @@ bool Prefill::carve(size_t T, void* alloc) {
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
             take_hc(h);
+            if (split_xn16) {
+                h.used = xn16_region_offset(T, g.n_expert);
+                m.xn16 = h.take<uint16_t>(T * D, ok);
+            }
         }
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
@@ -2410,8 +2450,13 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         m.GU = c.take<float>(GR * 1280, ok);
         m.Dm = c.take<float>(T * kModelK * N, ok);
-        m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+        // Check actual address ranges, independently of the sizing pass: [base, base + c.used) contains
+        // logits, w, ids, slot_dev, src_dev, GU, Dm, shared and sg, including alignment padding.
+        const auto x = reinterpret_cast<uintptr_t>(m.xn16), front = reinterpret_cast<uintptr_t>(base);
+        m.xn16_disjoint = ok && m.xn16 && base &&
+                          (x < front ? front - x >= T * D * sizeof(*m.xn16) : x - front >= c.used);
+        m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
         // the experts' rows: FP16 (Xs, Hh) or int8 (Xq, H, Hq), at the same place (see moe_set_bytes)
         Alloc q8 = c;
         // the upper half of Dm's T*kModelK rows of N floats holds the T*kModelK rows of N halves
@@ -2745,9 +2790,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_dim = g.idx_key_dim;
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert), hc_in_region() ? hc_set_bytes(T) : (uint64_t) 0}),
-                    ok);
+    o.take<uint8_t>((size_t) scratch_region_bytes(T, g, cap, max_blocks, 256, 32, s), ok);
     if (const uint64_t group_bytes = expert_group_bytes(T)) o.take<uint8_t>((size_t) group_bytes, ok);
     o.take<int32_t>((size_t) g.n_expert + 1, ok);
     if (mmq_plan().any) {
@@ -5355,10 +5398,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t nl_e = next_exists_e ? loop_plan[sidx + 1].layer : LE;
                         const bool loop_mat_e = loop_on && stp.materialize_after;
                         const bool steered_e = strata::kernels::cvec().covers(l);
-                        // Do not fuse moe_combine with gr_write_norm_rs_inj when hc_in_region() aliases m.xn16 onto the
-                        // MoE scratch region (m.w, m.slot_dev, m.Dm, m.shared, m.sg): concurrent work-groups would
-                        // overwrite m.slot_dev/m.Dm with m.xn16 while other work-groups are still reading them.
-                        if (expert_stream_overlap_enabled() && hc_fuse && !hc_in_region() && !dbg_nan_env && !steered_e &&
+                        if (expert_stream_overlap_enabled() && hc_fuse && m.xn16_disjoint && !dbg_nan_env && !steered_e &&
                             !loop_mat_e && !strata::kernels::cvec().covers_block_out(l) && next_exists_e &&
                             !(nl_e == 1 && ple_on) && K >= 1 && K <= 15) {
                             combine_deferred = true;
