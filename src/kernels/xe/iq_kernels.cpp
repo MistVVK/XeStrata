@@ -115,11 +115,53 @@ inline float low_half(const ggml_half2& ds) { return (float) ds[0]; }
 // of the decoders' integer instructions on Xe); here the negated bytes are taken out twice from the plain dot instead,
 // with the mask spread from the four sign bits by one multiply (sign_mask).  Exact integers, so the same sum (grid bytes are below
 // 128).
-// The grid bytes (1-62 in every i-quant grid) negated where m is 0xFF, then one dp4a: (g ^ 0xFF) + 1 is -g in that
-// byte, and with g never 0 the + 1 cannot carry into the next byte.  The same integer as CUDA's
-// dp4a(g, u) - 2 * dp4a(g, u & m), in one dp4a instead of two (the Xe decode is integer-issue bound).
-inline int dot_masked(int g, int u, uint32_t m, int acc) {
-    return dp4a((int) (((uint32_t) g ^ m) + (m & 0x01010101u)), u, acc);
+// The grid bytes (1-62 in every i-quant grid) negated where m is 0xFF: (g ^ 0xFF) + 1 is -g in that byte, and with g
+// never 0 the + 1 cannot carry into the next byte.  Pre-applying the sign mask during weight load halves the live
+// register state (SignedGrid / SignedGrid2) and removes per-entry sign work from the inner activation loop.
+inline int signed_bytes(int g, uint32_t m) {
+    return (int) (((uint32_t) g ^ m) + (m & 0x01010101u));
+}
+
+// 4-element SWAR unpack for NVFP4 E2M1 codes (kvalues_fp4 = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}): avoids 8x
+// emulated byte_perm (~240 ops) on targets without a hardware byte-permute instruction, while CUDA/HIP keep prmt.
+[[maybe_unused]] inline uint32_t nvfp4_swar4(uint32_t nib4) {
+    const uint32_t x = nib4 & 0x07070707u;
+    const uint32_t b2 = (x >> 2) & 0x01010101u;
+    const uint32_t b1 = (x >> 1) & 0x01010101u;
+    const uint32_t b0 = x & 0x01010101u;
+    const uint32_t b21 = b2 & b1;
+    const uint32_t mag = x + (b2 & b0) + ((b21 + (b21 & b0)) << 1);
+    const uint32_t neg = (nib4 >> 3) & (b2 | b1 | b0);
+    return (mag ^ (neg * 0xFFu)) + neg;
+}
+[[maybe_unused]] inline Int2 nvfp4_unpack(int q4) {
+#if defined(__NVPTX__) || defined(__AMDGCN__)
+    return get_int_from_table_16(q4, kvalues_fp4);
+#else
+    const uint32_t u = (uint32_t) q4;
+    return {(int) nvfp4_swar4(u), (int) nvfp4_swar4(u >> 4)};
+#endif
+}
+[[maybe_unused]] inline Int2 iq4nl_unpack(int q4) {
+#if defined(__NVPTX__) || defined(__AMDGCN__)
+    return get_int_from_table_16(q4, kvalues_iq4nl);
+#else
+    const uint32_t u = (uint32_t) q4;
+    const uint32_t lo = (uint32_t) (uint8_t) kvalues_iq4nl[u & 0xFu] |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 8) & 0xFu] << 8) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 16) & 0xFu] << 16) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 24) & 0xFu] << 24);
+    const uint32_t hi = (uint32_t) (uint8_t) kvalues_iq4nl[(u >> 4) & 0xFu] |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 12) & 0xFu] << 8) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 20) & 0xFu] << 16) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 28) & 0xFu] << 24);
+    return {(int) lo, (int) hi};
+#endif
+}
+// Scatter 4 high bits (b4 & 0xF) to bit 4 of each byte (0x10101010) using only full-rate shifts/masks (zero 32-bit mul).
+[[maybe_unused]] inline uint32_t q5_hi_bits(uint32_t b4) {
+    const uint32_t t = (b4 & 0x3u) | ((b4 & 0xCu) << 14);
+    return ((t & 0x00010001u) << 4) | ((t & 0x00020002u) << 11);
 }
 
 template<int TY> struct Split;
@@ -165,10 +207,10 @@ template<> struct Split<42> {   // Q2_0
 };
 
 // IQ2_XXS, IQ3_XXS, IQ3_S: eight signed grid words, one 32-value sub-block
-struct SignedGrid { int g[8]; uint32_t m[8]; int ls; float d; };
+struct SignedGrid { int v[8]; int ls; float d; };
 inline int signed_sum(const SignedGrid& r, const block_q8_1* q8) {
     int sumi = 0;
-    for (int j = 0; j < 8; ++j) sumi = dot_masked(r.g[j], get_int_b4(q8->qs, j), r.m[j], sumi);
+    for (int j = 0; j < 8; ++j) sumi = dp4a(r.v[j], get_int_b4(q8->qs, j), sumi);
     return sumi;
 }
 
@@ -184,8 +226,8 @@ template<> struct Split<16> {   // IQ2_XXS
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const Int2 grid_pos = grid_pair(grid, byte_of(q2, k0 / 2));
             const uint32_t s8 = ksigns_byte((uint8_t) (aux32 >> (7 * k0 / 2)));
-            r.g[k0] = grid_pos.x; r.m[k0] = sign_mask(s8);
-            r.g[k0 + 1] = grid_pos.y; r.m[k0 + 1] = sign_mask(s8 >> 4);
+            r.v[k0] = signed_bytes(grid_pos.x, sign_mask(s8));
+            r.v[k0 + 1] = signed_bytes(grid_pos.y, sign_mask(s8 >> 4));
         }
         r.ls = (int) (aux32 >> 27 | 1);
         r.d = (float) bq2->d;
@@ -222,8 +264,8 @@ template<> struct Split<18> {   // IQ3_XXS
         W r{};
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t s8 = ksigns_byte((uint8_t) (aux32 >> (7 * l0 / 2)));
-            r.g[l0] = (int) grid[byte_of(packed[l0 / 4], (l0 + 0) % 4)]; r.m[l0] = sign_mask(s8);
-            r.g[l0 + 1] = (int) grid[byte_of(packed[l0 / 4], (l0 + 1) % 4)]; r.m[l0 + 1] = sign_mask(s8 >> 4);
+            r.v[l0] = signed_bytes((int) grid[byte_of(packed[l0 / 4], (l0 + 0) % 4)], sign_mask(s8));
+            r.v[l0 + 1] = signed_bytes((int) grid[byte_of(packed[l0 / 4], (l0 + 1) % 4)], sign_mask(s8 >> 4));
         }
         r.ls = (int) (aux32 >> 28);
         r.d = (float) bq3->d;
@@ -262,10 +304,10 @@ template<> struct Split<21> {   // IQ3_S
         W r{};
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t s8 = byte_of(signs_packed, l0 / 2);
-            r.g[l0] = (int) grid[byte_of(packed[l0 / 4], (l0 + 0) % 4) | ((qh << (8 - l0)) & 0x100)];
-            r.g[l0 + 1] = (int) grid[byte_of(packed[l0 / 4], (l0 + 1) % 4) | ((qh << (7 - l0)) & 0x100)];
-            r.m[l0] = sign_mask(s8);
-            r.m[l0 + 1] = sign_mask(s8 >> 4);
+            const int g0 = (int) grid[byte_of(packed[l0 / 4], (l0 + 0) % 4) | ((qh << (8 - l0)) & 0x100)];
+            const int g1 = (int) grid[byte_of(packed[l0 / 4], (l0 + 1) % 4) | ((qh << (7 - l0)) & 0x100)];
+            r.v[l0] = signed_bytes(g0, sign_mask(s8));
+            r.v[l0 + 1] = signed_bytes(g1, sign_mask(s8 >> 4));
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
         r.d = (float) bq3->d;
@@ -293,12 +335,12 @@ template<> struct Split<21> {   // IQ3_S
 };
 
 // IQ2_XS and IQ2_S: two half sums, each with its 4-bit scale
-struct SignedGrid2 { int g[8]; uint32_t m[8]; int ls0, ls1; float d; };
+struct SignedGrid2 { int v[8]; int ls0, ls1; float d; };
 inline void parts_ls2(const SignedGrid2& r, const block_q8_1* bq8_1, int iqs, float& c, int& s) {
     const block_q8_1* q8 = &bq8_1[iqs / 2];
     int sumi0 = 0, sumi1 = 0;
-    for (int j = 0; j < 4; ++j) sumi0 = dot_masked(r.g[j], get_int_b4(q8->qs, j), r.m[j], sumi0);
-    for (int j = 4; j < 8; ++j) sumi1 = dot_masked(r.g[j], get_int_b4(q8->qs, j), r.m[j], sumi1);
+    for (int j = 0; j < 4; ++j) sumi0 = dp4a(r.v[j], get_int_b4(q8->qs, j), sumi0);
+    for (int j = 4; j < 8; ++j) sumi1 = dp4a(r.v[j], get_int_b4(q8->qs, j), sumi1);
     s = sumi0 * (2 * r.ls0 + 1) + sumi1 * (2 * r.ls1 + 1);   // d (0.5 + ls) / 4 a value: (2 ls + 1) / 8
     c = r.d * low_half(q8->ds) * 0.125f;
 }
@@ -316,8 +358,8 @@ template<> struct Split<17> {   // IQ2_XS
             const uint16_t q2 = half_of(packed[l0 / 4], (l0 / 2) % 2);
             const Int2 grid_pos = grid_pair(iq2xs_grid, q2 & 0x1FF);
             const uint32_t s8 = ksigns_byte((uint8_t) (q2 >> 9));
-            r.g[l0] = grid_pos.x; r.m[l0] = sign_mask(s8);
-            r.g[l0 + 1] = grid_pos.y; r.m[l0 + 1] = sign_mask(s8 >> 4);
+            r.v[l0] = signed_bytes(grid_pos.x, sign_mask(s8));
+            r.v[l0 + 1] = signed_bytes(grid_pos.y, sign_mask(s8 >> 4));
         }
         r.d = (float) bq2->d;
         return r;
@@ -353,8 +395,8 @@ template<> struct Split<22> {   // IQ2_S
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const Int2 grid_pos = grid_pair(grid, byte_of(qs, l0 / 2) | ((qh << (8 - l0)) & 0x300));
             const uint32_t s8 = byte_of(signs_packed, l0 / 2);
-            r.g[l0] = grid_pos.x; r.m[l0] = sign_mask(s8);
-            r.g[l0 + 1] = grid_pos.y; r.m[l0 + 1] = sign_mask(s8 >> 4);
+            r.v[l0] = signed_bytes(grid_pos.x, sign_mask(s8));
+            r.v[l0 + 1] = signed_bytes(grid_pos.y, sign_mask(s8 >> 4));
         }
         r.d = (float) bq2->d;
         return r;
@@ -445,7 +487,7 @@ template<> struct Split<20> {   // IQ4_NL
     static W load(const void* vbq, int kbx, int iqs) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
         W r{};
-        for (int l = 0; l < 2; ++l) r.v[l] = get_int_from_table_16(get_int_b2(bq4->qs, iqs + l), kvalues_iq4nl);
+        for (int l = 0; l < 2; ++l) r.v[l] = iq4nl_unpack(get_int_b2(bq4->qs, iqs + l));
         r.d = (float) bq4->d;
         return r;
     }
@@ -484,7 +526,7 @@ template<> struct Split<23> {   // IQ4_XS
     static W load(const void* vbq, int kbx, int iqs) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r{};
-        for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
+        for (int j = 0; j < 4; ++j) r.v[j] = iq4nl_unpack(get_int_b4(bq4->qs, iqs + j));
         r.ls = (((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4)) - 32;
         r.d = (float) bq4->d;
         return r;
@@ -568,20 +610,12 @@ inline float vec_dot_q5_0_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx
     const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
     int sumi = 0, sumu = 0;
     for (int i = 0; i < VDR_Q5_0; ++i) {
-        const int vl = get_int_b2(bq5_0->qs, iqs + i);
-        const int vh = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
+        const uint32_t vl = (uint32_t) get_int_b2(bq5_0->qs, iqs + i);
+        const uint32_t vh = (uint32_t) get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
         const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
-        int vi0 = (vl >> 0) & 0x0F0F0F0F;
-        vi0 |= (vh << 4) & 0x00000010;
-        vi0 |= (vh << 11) & 0x00001000;
-        vi0 |= (vh << 18) & 0x00100000;
-        vi0 |= (vh << 25) & 0x10000000;
+        const int vi0 = (int) ((vl & 0x0F0F0F0Fu) | q5_hi_bits(vh));
         sumi = dp4a(vi0, u0, sumi);
-        int vi1 = (vl >> 4) & 0x0F0F0F0F;
-        vi1 |= (vh >> 12) & 0x00000010;
-        vi1 |= (vh >> 5) & 0x00001000;
-        vi1 |= (vh << 2) & 0x00100000;
-        vi1 |= (vh << 9) & 0x10000000;
+        const int vi1 = (int) (((vl >> 4) & 0x0F0F0F0Fu) | q5_hi_bits(vh >> 16));
         sumi = dp4a(vi1, u1, sumi);
         sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
     }
@@ -594,8 +628,8 @@ inline float vec_dot_q5_0_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx
 // signed int (upstream 44b0ed4a: the sm_60 build optimised it into a wrong value).
 constexpr int VDR_Q4_0 = 2, VDR_Q4_1 = 2;
 inline int q4_0_centred(int v) {
-    const uint32_t b = (uint32_t) v ^ 0x08080808u;    // per byte: 0..15 -> (q - 8) as a 4-bit two's complement value
-    return (int) (b | ((b & 0x08080808u) * 0x1Eu));   // sign-extend each nibble into its byte (0x08 * 0x1E = 0xF0)
+    // 4-element SWAR centering: nibble n in [0..15] -> (n + 0x78) ^ 0x80 == int8(n - 8), carry-free (max 0x87).
+    return (int) (((uint32_t) v + 0x78787878u) ^ 0x80808080u);
 }
 inline float vec_dot_q4_0_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs) {
     const block_q4_0* bq4 = (const block_q4_0*) vbq + kbx;
@@ -627,28 +661,8 @@ inline float vec_dot_q4_1_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx
 // into the per-byte value, the q8_1 block's ds.low for the scales (Q6_K has no learned min); its split is below
 constexpr int VDR_Q6_K = 1;
 // Q3_K experts (Ornith-1.5's GSQ-RCO files, GLM-5.3-Flash's): llama.cpp's vecdotq.cuh vec_dot_q3_K_q8_1 with its
-// _impl_mmvq, VDR 1 - QI 16 calls a block, each one 32-bit word of the quants against four q8_1 blocks (Q2_K's: below)
+// _impl_mmvq, VDR 1 - QI 16 calls a block, each one 32-bit word of the quants against four q8_1 blocks (Split<11> below)
 constexpr int VDR_Q3_K = 1;
-inline float vec_dot_q3_K_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs) {
-    const block_q3_K* bq3_K = (const block_q3_K*) vbq + kbx;
-    const int bq8_offset = QR3_K * (iqs / (QI3_K / 2));
-    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1 / 2);
-    const int vl = get_int_b2(bq3_K->qs, iqs);
-    const int vh = ~get_int_b2(bq3_K->hmask, iqs % (QI3_K / 2)) >> bq8_offset;   // a 0 bit subtracts 4
-    float sumf = 0.0f;
-    for (int i = 0; i < QR3_K; ++i) {
-        const block_q8_1* b8 = bq8_1 + bq8_offset + i;
-        const int isc = scale_offset + 2 * i;
-        const int sc_low = (bq3_K->scales[isc % 8] >> (4 * (isc / 8))) & 0xF;
-        const int sc_high = ((bq3_K->scales[8 + isc % 4] >> (2 * (isc / 4))) & 3) << 4;
-        const int sc = (sc_low | sc_high) - 32;
-        const int vil = (vl >> (2 * i)) & 0x03030303;
-        const int vih = ((vh >> i) << 2) & 0x04040404;
-        const int vi = xe::vsubss4(vil, vih);
-        sumf += low_half(b8->ds) * (float) (dp4a(vi, get_int_b4(b8->qs, iqs % QI8_1), 0) * sc);
-    }
-    return (float) bq3_K->d * sumf;
-}
 
 template<float (*DOT)(const void*, const block_q8_1*, int, int)>
 struct WholeDot {
@@ -727,20 +741,10 @@ template<> struct Split<7> {   // Q5_1
         const block_q5_1* b = (const block_q5_1*) vbq + kbx;
         W r{};
         for (int i = 0; i < VDR_Q5_1; ++i) {
-            const int vl = get_int_b4(b->qs, iqs + i);
-            const int vh = get_int_b4(b->qh, 0) >> (4 * (iqs + i));
-            int vi0 = (vl >> 0) & 0x0F0F0F0F;
-            vi0 |= (vh << 4) & 0x00000010;
-            vi0 |= (vh << 11) & 0x00001000;
-            vi0 |= (vh << 18) & 0x00100000;
-            vi0 |= (vh << 25) & 0x10000000;
-            int vi1 = (vl >> 4) & 0x0F0F0F0F;
-            vi1 |= (vh >> 12) & 0x00000010;
-            vi1 |= (vh >> 5) & 0x00001000;
-            vi1 |= (vh << 2) & 0x00100000;
-            vi1 |= (vh << 9) & 0x10000000;
-            r.vi0[i] = vi0;
-            r.vi1[i] = vi1;
+            const uint32_t vl = (uint32_t) get_int_b4(b->qs, iqs + i);
+            const uint32_t vh = (uint32_t) get_int_b4(b->qh, 0) >> (4 * (iqs + i));
+            r.vi0[i] = (int) ((vl & 0x0F0F0F0Fu) | q5_hi_bits(vh));
+            r.vi1[i] = (int) (((vl >> 4) & 0x0F0F0F0Fu) | q5_hi_bits(vh >> 16));
         }
         r.d = (float) b->dm[0];
         r.m = (float) b->dm[1];
@@ -795,9 +799,9 @@ template<> struct Split<14> {   // Q6_K: the whole dot's chain, the weight words
         for (int i = 0; i < QR6_K; ++i) {
             const block_q8_1* b8 = bq8_1 + r.bq8_offset + (ptrdiff_t) 2 * i;
             const int sc = r.sc[i];  // NOLINT(bugprone-signed-char-misuse): Q6_K scales are signed
-            const int vil = (r.vl >> (4 * i)) & 0x0F0F0F0F;
-            const int vih = ((r.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = xe::vsubss4(vil | vih, 0x20202020);   // (vil | vih) - 32
+            const uint32_t vil = ((uint32_t) r.vl >> (4 * i)) & 0x0F0F0F0Fu;
+            const uint32_t vih = (((uint32_t) r.vh >> (4 * i)) << 4) & 0x30303030u;
+            const int vi = (int) (((vil | vih) + 0x60606060u) ^ 0x80808080u);   // 4-element SWAR: (vil | vih) - 32
             sumf += low_half(b8->ds) * (float) (dp4a(vi, get_int_b4(b8->qs, iqs % QI8_1), 0) * sc);
         }
         return r.d * sumf;
@@ -837,7 +841,36 @@ template<> struct Split<10> {
         return r.d * sumf_d - r.dmin * sumf_m;
     }
 };
-template<> struct Split<11> : WholeDot<vec_dot_q3_K_q8_1> {};   // Q3_K
+template<> struct Split<11> {   // Q3_K: weight words and 6-bit scales decoded once across entries, SWAR -4 unpack
+    struct W { uint32_t vl, vh; int8_t sc[QR3_K]; float d; int bq8_offset; };
+    static W load(const void* vbq, int kbx, int iqs) {
+        const block_q3_K* bq3_K = (const block_q3_K*) vbq + kbx;
+        W r{};
+        r.bq8_offset = QR3_K * (iqs / (QI3_K / 2));
+        const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1 / 2);
+        r.vl = (uint32_t) get_int_b2(bq3_K->qs, iqs);
+        r.vh = (uint32_t) (~get_int_b2(bq3_K->hmask, iqs % (QI3_K / 2))) >> r.bq8_offset;   // a 1 bit subtracts 4
+        for (int i = 0; i < QR3_K; ++i) {
+            const int isc = scale_offset + 2 * i;
+            const int sc_low = (bq3_K->scales[isc % 8] >> (4 * (isc / 8))) & 0xF;
+            const int sc_high = ((bq3_K->scales[8 + isc % 4] >> (2 * (isc / 4))) & 3) << 4;
+            r.sc[i] = (int8_t) ((sc_low | sc_high) - 32);
+        }
+        r.d = (float) bq3_K->d;
+        return r;
+    }
+    static float apply(const W& r, const block_q8_1* bq8_1, int iqs) {
+        float sumf = 0.0f;
+        for (int i = 0; i < QR3_K; ++i) {
+            const block_q8_1* b8 = bq8_1 + r.bq8_offset + i;
+            const int sc = r.sc[i];  // NOLINT(bugprone-signed-char-misuse): Q3_K scales are signed
+            const uint32_t vil = (r.vl >> (2 * i)) & 0x03030303u;
+            const uint32_t vi = vil | (((r.vh >> i) & 0x01010101u) * 0xFCu);   // carry-free SWAR: vil - (bit ? 4 : 0)
+            sumf += low_half(b8->ds) * (float) (dp4a((int) vi, get_int_b4(b8->qs, iqs % QI8_1), 0) * sc);
+        }
+        return r.d * sumf;
+    }
+};
 // NVFP4 (Edge0's latent experts; nvfp4.hpp): a call is 32 values, two 16-value sub-blocks of one scale each, against
 // one q8_1 block (iqs 0 or 4: the block's first or second half; `bq8_1` the block's first q8_1 block).  A sub-block's
 // ints iqs0 and iqs0 + 1 hold its values 0-3 | 8-11 and 4-7 | 12-15 (low | high nibbles), which meet the q8_1
@@ -850,8 +883,8 @@ template<> struct Split<40> {
         W r{};
         for (int i = 0; i < 2; ++i) {
             const int iqs0 = iqs + 2 * i;
-            r.v0[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_fp4);
-            r.v1[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs0 + 1), kvalues_fp4);
+            r.v0[i] = nvfp4_unpack(get_int_b4(bq4->qs, iqs0));
+            r.v1[i] = nvfp4_unpack(get_int_b4(bq4->qs, iqs0 + 1));
             r.sc[i] = nvfp4::ue4m3_half(bq4->d[iqs0 >> 1]);
         }
         return r;
@@ -940,13 +973,14 @@ template<int TY> struct SplitTq {
         const auto* b = (const typename TqInfo<TY>::block_t*) vbq + kbx;
         W r{};
         if constexpr (TqInfo<TY>::NS == 64) {   // lane l = steps 8l .. 8l + 7, int i = steps 8l + 2i, 8l + 2i + 1
-            uint32_t s[8];
-            tq_states4<TY>(b->qs, 2 * iqs, s);
-            tq_states4<TY>(b->qs, 2 * iqs + 4, s + 4);
-            for (int i = 0, j = 0; i < 4; ++i, j += 2) {
-                const uint32_t x0 = (s[j] & TQ_STATE_MASK) * 0x9e3779b1u;
-                const uint32_t x1 = (s[j + 1] & TQ_STATE_MASK) * 0x9e3779b1u;
-                r.q[i] = (int) ((uint32_t) tq_lut_i8[x0 >> 21] | ((uint32_t) tq_lut_i8[x1 >> 21] << 16));
+            for (int half = 0; half < 2; ++half) {
+                uint32_t s[4];
+                tq_states4<TY>(b->qs, 2 * iqs + 4 * half, s);
+                for (int i = 0; i < 2; ++i) {
+                    const uint32_t x0 = (s[static_cast<size_t>(i) * 2] & TQ_STATE_MASK) * 0x9e3779b1u;
+                    const uint32_t x1 = (s[static_cast<size_t>(i) * 2 + 1] & TQ_STATE_MASK) * 0x9e3779b1u;
+                    r.q[2 * half + i] = (int) ((uint32_t) tq_lut_i8[x0 >> 21] | ((uint32_t) tq_lut_i8[x1 >> 21] << 16));
+                }
             }
         } else {
             uint32_t s[4];
@@ -1052,8 +1086,27 @@ template<class S> constexpr int group_of() {
 // lane whose row is out of range (nb 0) adds nothing; a call with a scale of its own (kGroup 1) is its lane's own
 // fma, in the plain loop, which was 2.5% faster on an RTX 4070 (the Q2_0 down rows).  Two trips a round of exchanges
 // (half the exchanges) were 5-13% slower on the B70 and the RTX 4070.
-template<int TY, int LPR, int NE, class G>
-inline void seg_dot_canon(const sycl::sub_group& sg, const uint8_t* row, const block_q8_1* const (&x)[NE], int n,
+// Compact activation row accessors: keeps one 64-bit base pointer (and 32-bit row indices when scattered, or none when
+// contiguous) instead of NE 64-bit pointers across SIMD32 lanes, preventing 128-GRF register spills on Xe2.
+template<int NE>
+struct IndexedAct {
+    const block_q8_1* base;
+    int row[NE];
+    int xb;
+    inline const block_q8_1* at(int e) const {
+        return base + (size_t) ((uint32_t) row[e] * (uint32_t) xb);
+    }
+};
+struct ContigAct {
+    const block_q8_1* base;
+    int xb;
+    inline const block_q8_1* at(int e) const {
+        return base + (size_t) ((uint32_t) e * (uint32_t) xb);
+    }
+};
+
+template<int TY, int LPR, int NE, class Act, class G>
+inline void seg_dot_canon(const sycl::sub_group& sg, const uint8_t* row, const Act& x, int n,
                           int nb, int nb_all, int seg_lane, float (&out)[NE], const G* grid) {
     STRATA_CANON_NO_CONTRACT
     using F = Fmt<TY>;
@@ -1076,7 +1129,7 @@ inline void seg_dot_canon(const sycl::sub_group& sg, const uint8_t* row, const b
                 if (e < n) {
                     float c;
                     int t;
-                    F::S::parts(wd, x[e] + xo, iqs, c, t);
+                    F::S::parts(wd, x.at(e) + xo, iqs, c, t);
                     s[e] = canon::fma(c, (float) t, s[e]);
                 }
         }
@@ -1095,7 +1148,7 @@ inline void seg_dot_canon(const sycl::sub_group& sg, const uint8_t* row, const b
             if (e < n) {   // n is the whole sub-group's: the butterflies stay uniform
                 float c = 0.0f;
                 int t = 0;
-                if (on) F::S::parts(wd, x[e] + xo, iqs, c, t);
+                if (on) F::S::parts(wd, x.at(e) + xo, iqs, c, t);
                 for (int o = KG / 2; o > 0; o >>= 1) t += sycl::permute_group_by_xor(sg, t, o);
                 if (on) s[e] = canon::fma(c, (float) t, s[e]);
             }
@@ -1113,6 +1166,9 @@ inline void seg_dot_canon(const sycl::sub_group& sg, const uint8_t* row, const b
 // by the segment's lanes, plus each activation's (the scale of each 256, in its first q8_1 block).
 template<class S, class = void> struct HasFx : std::false_type {};
 template<class S> struct HasFx<S, std::void_t<decltype(S::kFxLog2)>> : std::true_type {};
+template<int TY, bool S256> constexpr bool has_fx_mode() {
+    return HasFx<typename Fmt<TY>::S>::value && (S256 || group_of<typename Fmt<TY>::S>() == 1);
+}
 
 // The row's weights' part of its top, canon_math.hpp's fx_row_top, read whole: every block's d by the segment's lanes
 // (the rare row with a d past its first block's span, fx_first_top's redo)
@@ -1146,14 +1202,14 @@ inline int fx_act_top(const sycl::sub_group& sg, const block_q8_1* x, int nb_all
 // The activation's part where no scale is past its first block's span (fx_first_top's, for the activation)
 inline int fx_act_first_top(const block_q8_1* x) { return canon::fx_exp(low_half(x[0].ds)) + canon::kFxRowSpan; }
 
-template<int TY, int LPR, int NE, class G, bool S256>
-inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, const block_q8_1* const (&x)[NE], int n,
+template<int TY, int LPR, int NE, class Act, class G, bool S256>
+inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, const Act& x, int n,
                              int nb, int nb_all, int seg_lane, float (&out)[NE], const G* grid) {
     using F = Fmt<TY>;
     constexpr int KG = F::S::kGroup;
     static_assert(LPR % KG == 0 && (KG & (KG - 1)) == 0, "a group's calls on neighbouring lanes of one segment");
     int ta[NE];
-    for (int e = 0; e < NE; ++e) ta[e] = e < n ? fx_act_first_top(x[e]) : canon::kFxNone;
+    for (int e = 0; e < NE; ++e) ta[e] = e < n ? fx_act_first_top(x.at(e)) : canon::kFxNone;
     int top[NE];
     int64_t s[NE];
     // the sums at the weights' top topw and the activations' ta; `over`: a block's d or scale past them (the first
@@ -1178,11 +1234,12 @@ inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, cons
             const size_t xo = xo32;
             for (int e = 0; e < NE; ++e)
                 if (e < n) {   // n is the whole sub-group's: the butterflies stay uniform
+                    const block_q8_1* xe = x.at(e) + xo;
                     float c = 0.0f;
                     int t = 0;
-                    if (on) F::S::parts(wd, x[e] + xo, iqs, c, t);
+                    if (on) F::S::parts(wd, xe, iqs, c, t);
                     for (int o = KG / 2; o > 0; o >>= 1) t += sycl::permute_group_by_xor(sg, t, o);
-                    const canon::FxPart ap = canon::fx_part(F::S::act_d(x[e] + xo, iqs));
+                    const canon::FxPart ap = canon::fx_part(F::S::act_d(xe, iqs));
                     over = over || (on && ap.e > ta[e]);
                     if (on) s[e] += (int64_t) canon::fx_scale(ap, wp, top[e]) * t;
                 }
@@ -1192,7 +1249,7 @@ inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, cons
     sums(fx_first_top<TY>(row, nb), over);
     if (sycl::any_of_group(sg, over)) {   // the whole sub-group again, each row at its whole tops
         for (int e = 0; e < NE; ++e)
-            if (e < n) ta[e] = fx_act_top<TY, LPR, S256>(sg, x[e], nb_all, seg_lane);
+            if (e < n) ta[e] = fx_act_top<TY, LPR, S256>(sg, x.at(e), nb_all, seg_lane);
         bool again = false;
         sums(fx_row_top<TY, LPR>(sg, row, nb, seg_lane), again);
     }
@@ -1204,18 +1261,17 @@ inline void seg_dot_canon_fx(const sycl::sub_group& sg, const uint8_t* row, cons
 
 // S256: the activation's scale is one for each 256 values (the gate/up rows' x, quantize_q8_1 (Canon)); a down row's h
 // has one for each 32, where a format's calls of a block (kGroup > 1) do not share it: the plain loop
-// fx: the fixed-point sums (exact.hpp) for a format that has them, the same on every lane of the launch
-template<int TY, int LPR, int NE, class G = void, bool S256 = true>
-inline void seg_dot_multi(const sycl::sub_group& sg, const uint8_t* row, const block_q8_1* const (&x)[NE], int n,
-                          int nb, int nb_all, int seg_lane, float (&out)[NE], bool fx, const G* grid = nullptr) {
+// FX: compile-time fixed-point mode (exact.hpp), split from the default kernel so the default 128-GRF decode kernels
+// do not reserve int64 fixed-point state or double-pass loops.
+template<int TY, int LPR, int NE, bool FX, class Act, class G = void, bool S256 = true>
+inline void seg_dot_multi(const sycl::sub_group& sg, const uint8_t* row, const Act& x, int n,
+                          int nb, int nb_all, int seg_lane, float (&out)[NE], const G* grid = nullptr) {
     using F = Fmt<TY>;
-    if constexpr (HasFx<typename F::S>::value && (S256 || group_of<typename F::S>() == 1))
-        if (fx) {
-            seg_dot_canon_fx<TY, LPR, NE, G, S256>(sg, row, x, n, nb, nb_all, seg_lane, out, grid);
-            return;
-        }
-    if constexpr (HasParts<typename F::S>::value && (S256 || group_of<typename F::S>() == 1)) {
-        seg_dot_canon<TY, LPR, NE, G>(sg, row, x, n, nb, nb_all, seg_lane, out, grid);
+    if constexpr (FX && has_fx_mode<TY, S256>()) {
+        seg_dot_canon_fx<TY, LPR, NE, Act, G, S256>(sg, row, x, n, nb, nb_all, seg_lane, out, grid);
+        return;
+    } else if constexpr (HasParts<typename F::S>::value && (S256 || group_of<typename F::S>() == 1)) {
+        seg_dot_canon<TY, LPR, NE, Act, G>(sg, row, x, n, nb, nb_all, seg_lane, out, grid);
         return;
     } else {
     (void) nb_all;
@@ -1228,8 +1284,14 @@ inline void seg_dot_multi(const sycl::sub_group& sg, const uint8_t* row, const b
             else return F::S::load(block_at<F>(row, kbx), 0, iqs, grid);
         }();
         const size_t xo = (size_t) ((uint32_t) kbx * (uint32_t) (F::qk / 32));  // NOLINT(bugprone-misplaced-widening-cast): a 32-bit product on purpose, kbx < nb
-        for (int e = 0; e < NE; ++e)
-            if (e < n) s[e] += F::S::apply(wd, x[e] + xo, iqs);
+        if constexpr (TY == 11 && NE > 4) {
+#pragma clang loop unroll(disable)
+            for (int e = 0; e < NE; ++e)
+                if (e < n) s[e] += F::S::apply(wd, x.at(e) + xo, iqs);
+        } else {
+            for (int e = 0; e < NE; ++e)
+                if (e < n) s[e] += F::S::apply(wd, x.at(e) + xo, iqs);
+        }
     }
     for (int e = 0; e < NE; ++e) {
         for (int o = LPR / 2; o > 0; o >>= 1) s[e] += sycl::permute_group_by_xor(sg, s[e], o);
@@ -1490,11 +1552,10 @@ constexpr int kEntriesPass = 4;
 // with no early return, so the segment shuffles see the whole sub-group.
 // `part`: -1 the gate and up rows, 0 the gate rows only, 1 the up rows only (a layer whose gate and up differ in type
 // takes one launch a type)
-template<int TG, int LPR, int NE = kEntriesPass>
-sycl::event launch_native_gu(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
-                             const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
-                             const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part = -1) {
-    const bool fx = exact_sums();   // the fixed-point sums (exact.hpp), the launch's lanes alike
+template<int TG, int LPR, int NE, bool FX>
+sycl::event launch_native_gu_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                                  const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part) {
     constexpr int RPW = kWarp / LPR;
     const int row_lo = part == 1 ? (int) L.n_ff : 0, row_hi = part == 0 ? (int) L.n_ff : (int) (2 * L.n_ff);
     const size_t xgroups = (size_t) ((row_hi - row_lo + (int64_t) GU_ROWS * RPW - 1) / ((int64_t) GU_ROWS * RPW));
@@ -1516,10 +1577,10 @@ sycl::event launch_native_gu(sycl::queue& q, size_t cap_groups, const unsigned l
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
             for (int e = e0; e < e1; e += NE) {   // the row's blocks decoded once for NE entries
                 const int n = sycl::min(NE, e1 - e);
-                const block_q8_1* xs[NE];
-                for (int j = 0; j < NE; ++j) xs[j] = xq + (size_t) ent_tok[j < n ? e + j : e] * xb;
+                IndexedAct<NE> xs{xq, {}, xb};
+                for (int j = 0; j < NE; ++j) xs.row[j] = ent_tok[j < n ? e + j : e];
                 float s[NE];
-                seg_dot_multi<TG, LPR, NE>(sg, wr, xs, n, nb, (int) (L.n_embd / Fmt<TG>::qk), seg_lane, s, fx);
+                seg_dot_multi<TG, LPR, NE, FX>(sg, wr, xs, n, nb, (int) (L.n_embd / Fmt<TG>::qk), seg_lane, s);
                 if (valid && seg_lane == 0) {
                     const float ts = nvfp4::tail_scale(blob, L.tail_off, is_up ? 1 : 0);   // NVFP4's s_gate / s_up
                     for (int j = 0; j < n; ++j)
@@ -1528,6 +1589,17 @@ sycl::event launch_native_gu(sycl::queue& q, size_t cap_groups, const unsigned l
             }
         }
     });
+}
+template<int TG, int LPR, int NE = kEntriesPass>
+sycl::event launch_native_gu(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                             const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                             const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part = -1) {
+    if constexpr (has_fx_mode<TG, true>())
+        if (exact_sums())
+            return launch_native_gu_impl<TG, LPR, NE, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L,
+                                                            gate, up, part);
+    return launch_native_gu_impl<TG, LPR, NE, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate,
+                                                     up, part);
 }
 
 // The latent A's gate/up LPR / entries-a-pass, chosen per device by timing at the window's init (the current
@@ -1594,11 +1666,10 @@ void launch_gu_rows(sycl::queue& q, int ty, size_t cg, const unsigned long long*
     }
 #undef EDGE_GU_TYPE
 }
-template<int TD, int LPR>
-sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
-                               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
-                               const block_q8_1* hq, NativeExpertLayout L, float* out) {
-    const bool fx = exact_sums();   // the fixed-point sums (exact.hpp), the launch's lanes alike
+template<int TD, int LPR, bool FX>
+sycl::event launch_native_down_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                    const block_q8_1* hq, NativeExpertLayout L, float* out) {
     constexpr int RPW = kWarp / LPR;
     const size_t xgroups = (size_t) ((L.n_embd + (int64_t) 8 * RPW - 1) / ((int64_t) 8 * RPW));
     return q.parallel_for(sycl::nd_range<2>({cap_groups, xgroups * 8 * kWarp}, {1, (size_t) 8 * kWarp}),
@@ -1616,11 +1687,10 @@ sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
             for (int e = e0; e < e1; e += kEntriesPass) {
                 const int n = sycl::min(kEntriesPass, e1 - e);
-                const block_q8_1* xs[kEntriesPass];
-                for (int j = 0; j < kEntriesPass; ++j) xs[j] = hq + (size_t) (j < n ? e + j : e) * hb;
+                const ContigAct xs{hq + (size_t) e * hb, hb};
                 float s[kEntriesPass];
-                seg_dot_multi<TD, LPR, kEntriesPass, void, false>(sg, wr, xs, n, nb, (int) (L.n_ff / Fmt<TD>::qk),
-                                                                  seg_lane, s, fx);
+                seg_dot_multi<TD, LPR, kEntriesPass, FX, ContigAct, void, false>(
+                    sg, wr, xs, n, nb, (int) (L.n_ff / Fmt<TD>::qk), seg_lane, s);
                 if (valid && seg_lane == 0) {
                     const float ts = nvfp4::tail_scale(blob, L.tail_off, 2);   // NVFP4's s_down
                     for (int j = 0; j < n; ++j)
@@ -1629,6 +1699,16 @@ sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned
             }
         }
     });
+}
+template<int TD, int LPR>
+sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                               const block_q8_1* hq, NativeExpertLayout L, float* out) {
+    if constexpr (has_fx_mode<TD, false>())
+        if (exact_sums())
+            return launch_native_down_impl<TD, LPR, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
+                                                          out);
+    return launch_native_down_impl<TD, LPR, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 
 // ---------------------------------------------------------------- the Volta experts (upstream f6330507)
@@ -1641,11 +1721,10 @@ sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned
 // its CUDA default's 32 lanes a row), so the output is bitwise the default kernels'.
 constexpr int kM8Rows = 64;   // weight rows a work-group
 
-template<int TG, int LPR>
-sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
-                                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
-                                   const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
-    const bool fx = exact_sums();   // the fixed-point sums (exact.hpp), the launch's lanes alike
+template<int TG, int LPR, bool FX>
+sycl::event launch_native_gu_fused_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                                        const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                                        const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
     using GT = typename GridOf<TG>::T;
     constexpr int NG = GridOf<TG>::N, RPW = kWarp / LPR, WG = GU_ROWS * kWarp;
     static_assert(kM8Rows % (GU_ROWS * RPW) == 0, "whole passes");
@@ -1674,6 +1753,7 @@ sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsi
             const int nb = (int) (L.n_embd / Fmt<TG>::qk), hb = (int) (L.n_ff / 32);
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
             const int r0 = (int) it.get_group(1) * 32;
+            const ContigAct xs{sxb, xb};
             for (int c0 = e0; c0 < e1; c0 += kEntriesPass) {
                 const int cn = sycl::min(kEntriesPass, e1 - c0);
                 sycl::group_barrier(it.get_group());
@@ -1682,15 +1762,13 @@ sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsi
                     for (int i = tid; i < xb * 9; i += WG) sx[j * xb * 9 + i] = src[i];
                 }
                 sycl::group_barrier(it.get_group());
-                const block_q8_1* xs[kEntriesPass];
-                for (int j = 0; j < kEntriesPass; ++j) xs[j] = sxb + (size_t) (j < cn ? j : 0) * xb;
                 for (int p = 0; p < kM8Rows / (GU_ROWS * RPW); ++p) {
                     const int i = (p * GU_ROWS + warp) * RPW + lane / LPR;   // gate row r0 + i, or up row r0 + i - 32
                     const uint8_t* wr = blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
                     float s[kEntriesPass];
                     if constexpr (NG > 0)
-                        seg_dot_multi<TG, LPR, kEntriesPass>(sg, wr, xs, cn, nb, nb, seg_lane, s, fx, grid);
-                    else seg_dot_multi<TG, LPR, kEntriesPass>(sg, wr, xs, cn, nb, nb, seg_lane, s, fx);
+                        seg_dot_multi<TG, LPR, kEntriesPass, FX>(sg, wr, xs, cn, nb, nb, seg_lane, s, grid);
+                    else seg_dot_multi<TG, LPR, kEntriesPass, FX>(sg, wr, xs, cn, nb, nb, seg_lane, s);
                     if (seg_lane == 0) {
                         const float ts = nvfp4::tail_scale(blob, L.tail_off, i < 32 ? 0 : 1);   // NVFP4's s_gate / s_up
                         for (int j = 0; j < cn; ++j) res[j * kM8Rows + i] = L.tail_off ? s[j] * ts : s[j];
@@ -1715,16 +1793,25 @@ sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsi
         });
     });
 }
+template<int TG, int LPR>
+sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                                   const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
+    if constexpr (has_fx_mode<TG, true>())
+        if (exact_sums())
+            return launch_native_gu_fused_impl<TG, LPR, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq,
+                                                              L, hq);
+    return launch_native_gu_fused_impl<TG, LPR, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq);
+}
 
 // WS (STRATA_DOWN_WS, upstream 6a6d58ad0: down_ws_on): the work-group's kM8Rows weight rows are first copied into
 // local memory, 16 bytes a load where the rows' start allows, and the row dots read that copy.  The copy keeps the
 // rows' start address modulo 16, so every load inside a row sees the alignment it has in device memory, and the sums
 // are the same code on the same bytes: the output is bitwise the kernel's without WS.
-template<int TD, int LPR, bool WS = false>
-sycl::event launch_native_down_lds(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
-                                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
-                                   const block_q8_1* hq, NativeExpertLayout L, float* out) {
-    const bool fx = exact_sums();   // the fixed-point sums (exact.hpp), the launch's lanes alike
+template<int TD, int LPR, bool WS, bool FX>
+sycl::event launch_native_down_lds_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                                        const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                        const block_q8_1* hq, NativeExpertLayout L, float* out) {
     constexpr int RPW = kWarp / LPR, WG = 8 * kWarp;
     static_assert(kM8Rows % (8 * RPW) == 0, "whole passes");
     const int hb = (int) (L.n_ff / 32);
@@ -1758,14 +1845,13 @@ sycl::event launch_native_down_lds(sycl::queue& q, size_t cap_groups, const unsi
                 }
                 lw = lb + off;   // made visible by the barrier before the entries' activations are read
             }
+            const ContigAct xs{shb, hb};
             for (int c0 = e0; c0 < e1; c0 += kEntriesPass) {
                 const int cn = sycl::min(kEntriesPass, e1 - c0);
                 sycl::group_barrier(it.get_group());
                 const int* src = (const int*) (hq + (size_t) c0 * hb);   // a group's entries are contiguous
                 for (int i = tid; i < cn * hb * 9; i += WG) sh[i] = src[i];
                 sycl::group_barrier(it.get_group());
-                const block_q8_1* xs[kEntriesPass];
-                for (int j = 0; j < kEntriesPass; ++j) xs[j] = shb + (size_t) (j < cn ? j : 0) * hb;
                 for (int p = 0; p < kM8Rows / (8 * RPW); ++p) {
                     const int r0 = (int) it.get_group(1) * kM8Rows + (p * 8 + warp) * RPW;
                     if (r0 >= L.n_embd) break;                                       // the whole sub-group
@@ -1775,8 +1861,8 @@ sycl::event launch_native_down_lds(sycl::queue& q, size_t cap_groups, const unsi
                     float s[kEntriesPass];
                     const uint8_t* wr = WS ? lw + (size_t) (valid ? r - rb : 0) * L.d_row
                                            : blob + L.down_off + (size_t) (valid ? r : 0) * L.d_row;
-                    seg_dot_multi<TD, LPR, kEntriesPass, void, false>(sg, wr, xs, cn, nb, (int) (L.n_ff / Fmt<TD>::qk),
-                                                                      seg_lane, s, fx);
+                    seg_dot_multi<TD, LPR, kEntriesPass, FX, ContigAct, void, false>(
+                        sg, wr, xs, cn, nb, (int) (L.n_ff / Fmt<TD>::qk), seg_lane, s);
                     if (valid && seg_lane == 0) {
                         const float ts = nvfp4::tail_scale(blob, L.tail_off, 2);   // NVFP4's s_down
                         for (int j = 0; j < cn; ++j)
@@ -1786,6 +1872,17 @@ sycl::event launch_native_down_lds(sycl::queue& q, size_t cap_groups, const unsi
             }
         });
     });
+}
+template<int TD, int LPR, bool WS = false>
+sycl::event launch_native_down_lds(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
+                                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                   const block_q8_1* hq, NativeExpertLayout L, float* out) {
+    if constexpr (has_fx_mode<TD, false>())
+        if (exact_sums())
+            return launch_native_down_lds_impl<TD, LPR, WS, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst,
+                                                                  hq, L, out);
+    return launch_native_down_lds_impl<TD, LPR, WS, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
+                                                           out);
 }
 
 // Mode 8 on the queue's device: the default, where its local memory fits (the callers check it; the same bits as the
@@ -3241,18 +3338,90 @@ inline void bih3_direct_row(const sycl::sub_group& sg, const Bih3R1q2Layer& L, c
         const int b = sb / 4, q = sb % 4;
         const uint8_t* code = codes + (size_t) b * 4 * (size_t) k;
         const float scale = half_at(cols + (size_t) b * 2) * L.p2[matrix][(qs[b / 4] >> (2 * (b % 4))) & 3];
-        xe::Bih3Planes planes[8];
-        xe::bih3_block_planes(code, k, q, planes);
-        for (int e = 0; e < NE; ++e)
-            if (e < n) {
-                const block_q8_1& xq = x[(size_t) ((uint32_t) rows_of[e] * (uint32_t) xb + (uint32_t) sb)];
-                int dot = 0;
-                for (int j = 0; j < 8; ++j) {
-                    const int act = get_int_b4(xq.qs, j);
-                    for (int p = 0; p < 3; ++p) dot = dp4a((int) planes[j].v[p], act, dot);
+        if constexpr (NE > 4) {
+            // Keep NE=8 prompt passes from unrolling 8x8 dot products into private memory on 128-GRF SIMD32.
+            int dot[NE];
+            for (int e = 0; e < NE; ++e) dot[e] = 0;
+            const auto* words = reinterpret_cast<const uint32_t*>(code);
+            int off = (24 - 8 * q) * k, w = off >> 5;
+            uint32_t cur = k == 8 ? 0u : words[w];
+            uint32_t nxt = k == 8 ? 0u : words[w + 1 == k ? 0 : w + 1];
+#pragma clang loop unroll(disable)
+            for (int m = 0; m < 8; ++m) {
+                xe::Bih3Planes pl;
+                int j;
+                if (k == 8) {
+                    j = m;
+                    pl = xe::bih3_planes(code, k, q * 8 + j);
+                } else {
+                    if ((off >> 5) != w) {
+                        ++w;
+                        cur = nxt;
+                        nxt = words[w + 1 == k ? 0 : w + 1];
+                    }
+                    pl = xe::bih3_state_planes(xe::bih3_funnel(cur, nxt, off & 31));
+                    j = 7 - m;
+                    off += k;
                 }
-                s[e] = sycl::fma((float) (dot * 64), scale * low_half(xq.ds), s[e]);
+#pragma clang loop unroll(disable)
+                for (int e = 0; e < n; ++e) {
+                    const block_q8_1& xq = x[(size_t) ((uint32_t) rows_of[e] * (uint32_t) xb + (uint32_t) sb)];
+                    const int act = get_int_b4(xq.qs, j);
+                    dot[e] = dp4a((int) pl.v[0], act, dot[e]);
+                    dot[e] = dp4a((int) pl.v[1], act, dot[e]);
+                    dot[e] = dp4a((int) pl.v[2], act, dot[e]);
+                }
             }
+            for (int e = 0; e < NE; ++e)
+                if (e < n) {
+                    const block_q8_1& xq = x[(size_t) ((uint32_t) rows_of[e] * (uint32_t) xb + (uint32_t) sb)];
+                    s[e] = sycl::fma((float) (dot[e] * 64), scale * low_half(xq.ds), s[e]);
+                }
+        } else {
+            // Stream one 4-value Bih3Planes (3 dwords) at a time across the NE entries instead of materializing planes[8]
+            // (24 dwords = 48 GRFs in SIMD32, which spilled 2432 B + 4864-5120 B private memory on Xe2).
+            int dot[NE];
+            for (int e = 0; e < NE; ++e) dot[e] = 0;
+            if (k == 8) {
+                for (int j = 0; j < 8; ++j) {
+                    const auto pl = xe::bih3_planes(code, k, q * 8 + j);
+                    for (int e = 0; e < NE; ++e)
+                        if (e < n) {
+                            const block_q8_1& xq = x[(size_t) ((uint32_t) rows_of[e] * (uint32_t) xb + (uint32_t) sb)];
+                            const int act = get_int_b4(xq.qs, j);
+                            dot[e] = dp4a((int) pl.v[0], act, dot[e]);
+                            dot[e] = dp4a((int) pl.v[1], act, dot[e]);
+                            dot[e] = dp4a((int) pl.v[2], act, dot[e]);
+                        }
+                }
+            } else {
+                const auto* words = reinterpret_cast<const uint32_t*>(code);
+                int off = (24 - 8 * q) * k, w = off >> 5;
+                uint32_t cur = words[w], nxt = words[w + 1 == k ? 0 : w + 1];
+                for (int m = 0; m < 8; ++m, off += k) {
+                    if ((off >> 5) != w) {
+                        ++w;
+                        cur = nxt;
+                        nxt = words[w + 1 == k ? 0 : w + 1];
+                    }
+                    const auto pl = xe::bih3_state_planes(xe::bih3_funnel(cur, nxt, off & 31));
+                    const int j = 7 - m;
+                    for (int e = 0; e < NE; ++e)
+                        if (e < n) {
+                            const block_q8_1& xq = x[(size_t) ((uint32_t) rows_of[e] * (uint32_t) xb + (uint32_t) sb)];
+                            const int act = get_int_b4(xq.qs, j);
+                            dot[e] = dp4a((int) pl.v[0], act, dot[e]);
+                            dot[e] = dp4a((int) pl.v[1], act, dot[e]);
+                            dot[e] = dp4a((int) pl.v[2], act, dot[e]);
+                        }
+                }
+            }
+            for (int e = 0; e < NE; ++e)
+                if (e < n) {
+                    const block_q8_1& xq = x[(size_t) ((uint32_t) rows_of[e] * (uint32_t) xb + (uint32_t) sb)];
+                    s[e] = sycl::fma((float) (dot[e] * 64), scale * low_half(xq.ds), s[e]);
+                }
+        }
     }
     const float base = valid ? half_at(bases + (size_t) row * 2) * (1.f / 8192.f) : 0.f;
     for (int e = 0; e < NE; ++e) {
