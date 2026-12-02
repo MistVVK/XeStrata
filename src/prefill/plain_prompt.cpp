@@ -1487,6 +1487,22 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             f16(primal, rows, w.n_in);
         }
     };
+    const bool gdn_tc = !fp32_ref && k::has_form(k::MatrixForm::f16_grouped);
+    auto project_ab = [&](const W& alpha, const W& beta, int64_t rows) {
+        if (!gdn_tc || rows < 16 || alpha.type != 0 || beta.type != 0 || alpha.hdmd_block || beta.hdmd_block ||
+            alpha.n_in != N || beta.n_in != N || alpha.n_out != HV || beta.n_out != HV ||
+            P.gemm_elems < 2 * HV * N || !P.gemm_scratch ||
+            !k::xmx_gemm_ok(P.x16, P.gemm_scratch, P.ab, 2 * HV, N, 2 * HV)) return false;
+        const ActView hn{P.hn, rows, N, N, ActDtype::FP32};
+        x16 = {P.x16, rows, N, N, ActDtype::FP16};
+        x16.saturated = true;
+        yskn_in_x = nullptr;
+        const ActView w16{P.gemm_scratch, 2 * HV, N, N, ActDtype::FP16};
+        prefill::gdn_pack_ab(hn, static_cast<const float*>(alpha.data), static_cast<const float*>(beta.data), x16,
+                             w16, cs);
+        gm.f16(x16.as_f16(), w16.as_f16(), P.ab, rows, 2 * HV, N, 2 * HV, /*half=*/false);
+        return true;
+    };
     // a dense product from float rows x (ldx a row) in int8 below dense_native_rows_ rows where the weight is the int8
     // products'; false: the caller takes Gemm::native from the FP16 copy
     const bool dense_on = dense_int8_env() && prefill::mmq::chosen();   // as for the experts: PlainModel::prompt_int8
@@ -2006,13 +2022,19 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (stage != 0) stage_ms[0] += std::chrono::duration<double, std::milli>(t_mark - t0).count();
                     };
                     part(0);   // the norm and its FP16 copy
+                    const bool gdn_fast = !fp32_ref && !hooked && lr == nullptr;
+                    const bool bundled = gdn_fast && b.qkv_all.iq != nullptr;
+                    const int64_t qkv_ld_elems = bundled ? gdn_c + s.ssm_d_inner : gdn_c;
+                    const int64_t z_ld_elems = bundled ? qkv_ld_elems : s.ssm_d_inner;
+                    float* conv_in = bundled ? P.sh_gate : P.qkv;
+                    const float* z_in = bundled ? P.sh_gate + gdn_c : P.z;
                     if (b.qkv_all.iq != nullptr) {
                         if (iqr_attn_f16) {
                             proj_iqr_f16(b.qkv_all, x16, P.sh_gate, gdn_c + s.ssm_d_inner);
                         } else {
                             k::iqr::gemm(*b.qkv_all.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, gdn_c + s.ssm_d_inner, cs);
                         }
-                        k::rad_ops::split_rows_f32(P.sh_gate, P.qkv, P.z, (int) T, gdn_c, s.ssm_d_inner, cs);
+                        if (!bundled) k::rad_ops::split_rows_f32(P.sh_gate, P.qkv, P.z, (int) T, gdn_c, s.ssm_d_inner, cs);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
                     } else if (iqr_attn_f16) {
                         proj_iqr_f16(b.qkv, x16, P.qkv);
@@ -2027,7 +2049,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     hook(ProductHook::kZ, b.z, P.x16, P.z);
                     part(5);
                     if (iqr_attn_f16 && b.alpha.type != 0) f16(P.hn, T, N);
-                    if (b.beta_alpha_all.data != nullptr && b.alpha.data == b.beta_alpha_all.data && !hooked) {
+                    if (gdn_fast && project_ab(b.alpha, b.beta, T)) {
+                        // Both FP16 products accumulated to a shared FP32 output by one GEMM.
+                    } else if (b.beta_alpha_all.data != nullptr && b.alpha.data == b.beta_alpha_all.data && !hooked) {
                         if (b.beta_alpha_all.type == 0)
                             k::f32_gemm_rows(P.hn, N, static_cast<const float*>(b.beta_alpha_all.data), P.ab, 2 * HV,
                                              b.beta_alpha_all.n_in, b.beta_alpha_all.n_out, T, cs);
@@ -2052,11 +2076,18 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         add_lora(lr->gdn_b, P.hn, N, P.ab + HV, 2 * HV, N, HV);
                     }
                     part(6);
-                    prefill::gdn_gates(P.ab, b.dt, b.a, P.gate, P.beta, T, cs, HK, HV);
-                    prefill::gdn_conv(gdn_conv_[(size_t) b.gdn], P.qkv, b.conv, P.h, T, eps, cs, HK, HV);
+                    float* history = gdn_conv_[(size_t) b.gdn];
+                    if (gdn_fast) {
+                        const ActView qkv{conv_in, T, gdn_c, qkv_ld_elems, ActDtype::FP32};
+                        const ActView ab{P.ab, T, 2 * HV, 2 * HV, ActDtype::FP32};
+                        prefill::gdn_prepare(history, qkv, b.conv, P.h, ab, b.dt, b.a, P.gate, P.beta, eps, cs, HK, HV);
+                    } else {
+                        prefill::gdn_gates(P.ab, b.dt, b.a, P.gate, P.beta, T, cs, HK, HV);
+                        prefill::gdn_conv(history, P.qkv, b.conv, P.h, T, eps, cs, HK, HV);
+                    }
                     part(7);
-                    prefill::gdn_recurrence(gdn_state_[(size_t) b.gdn], P.h, P.gate, P.beta, P.z, b.ssm_norm, eps, P.y,
-                                            P.y16, T, cs, HK, HV, /*silu=*/true);
+                    prefill::gdn_recurrence(gdn_state_[(size_t) b.gdn], P.h, P.gate, P.beta, z_in, b.ssm_norm, eps, P.y,
+                                            P.y16, T, cs, HK, HV, /*silu=*/true, z_ld_elems);
                     part(8);
                     // (y16, the normed and gated output, exists only in FP16: no float rows to round to int8; normed,
                     // its sums in FP16 as proj_hn's)
@@ -2883,6 +2914,22 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
             f16(primal, rows, w.n_in);
         }
     };
+    const bool gdn_tc = !fp32_ref && k::has_form(k::MatrixForm::f16_grouped);
+    auto project_ab = [&](const W& alpha, const W& beta, int64_t rows) {
+        if (!gdn_tc || rows < 16 || alpha.type != 0 || beta.type != 0 || alpha.hdmd_block || beta.hdmd_block ||
+            alpha.n_in != N || beta.n_in != N || alpha.n_out != HV || beta.n_out != HV ||
+            P.gemm_elems < 2 * HV * N || !P.gemm_scratch ||
+            !k::xmx_gemm_ok(P.x16, P.gemm_scratch, P.ab, 2 * HV, N, 2 * HV)) return false;
+        const ActView hn{P.hn, rows, N, N, ActDtype::FP32};
+        x16 = {P.x16, rows, N, N, ActDtype::FP16};
+        x16.saturated = true;
+        yskn_in_x = nullptr;
+        const ActView w16{P.gemm_scratch, 2 * HV, N, N, ActDtype::FP16};
+        prefill::gdn_pack_ab(hn, static_cast<const float*>(alpha.data), static_cast<const float*>(beta.data), x16,
+                             w16, cs);
+        gm.f16(x16.as_f16(), w16.as_f16(), P.ab, rows, 2 * HV, N, 2 * HV, /*half=*/false);
+        return true;
+    };
     auto dense = [&](const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy = 0) {
         return T < dense_native_rows_ && prompt_dense_int8(w, x, ldx, y, T, ldy);
     };
@@ -3098,17 +3145,27 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                     if (b.recurrent) {
                         proj_hn(b.qkv, P.qkv);
                         proj_hn(b.z, P.z);
-                        for (const auto& [w, y] : {std::pair<const W*, float*>{&b.alpha, P.ab}, {&b.beta, P.ab + HV}}) {
-                            if (w->type == 0)
-                                k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w->data), y, 2 * HV, w->n_in,
-                                                 w->n_out, T, cs);
-                            else {
-                                prep_x16(*w, P.hn, T);
-                                proj(*w, y, T, 2 * HV);
+                        if (!project_ab(b.alpha, b.beta, T)) {
+                            for (const auto& [w, y] : {std::pair<const W*, float*>{&b.alpha, P.ab}, {&b.beta, P.ab + HV}}) {
+                                if (w->type == 0)
+                                    k::f32_gemm_rows(P.hn, N, static_cast<const float*>(w->data), y, 2 * HV, w->n_in,
+                                                     w->n_out, T, cs);
+                                else {
+                                    prep_x16(*w, P.hn, T);
+                                    proj(*w, y, T, 2 * HV);
+                                }
                             }
                         }
-                        prefill::gdn_gates(P.ab, b.dt, b.a, P.gate, P.beta, T, cs, HK, HV);
-                        prefill::gdn_conv(gdn_conv_[(size_t) b.gdn], P.qkv, b.conv, P.h, T, eps, cs, HK, HV);
+                        float* history = gdn_conv_[(size_t) b.gdn];
+                        if (!fp32_ref) {
+                            const int64_t gdn_c = 2 * HK * s.ssm_d_state + s.ssm_d_inner;
+                            const ActView qkv{P.qkv, T, gdn_c, gdn_c, ActDtype::FP32};
+                            const ActView ab{P.ab, T, 2 * HV, 2 * HV, ActDtype::FP32};
+                            prefill::gdn_prepare(history, qkv, b.conv, P.h, ab, b.dt, b.a, P.gate, P.beta, eps, cs, HK, HV);
+                        } else {
+                            prefill::gdn_gates(P.ab, b.dt, b.a, P.gate, P.beta, T, cs, HK, HV);
+                            prefill::gdn_conv(history, P.qkv, b.conv, P.h, T, eps, cs, HK, HV);
+                        }
                         prefill::gdn_recurrence(gdn_state_[(size_t) b.gdn], P.h, P.gate, P.beta, P.z, b.ssm_norm, eps,
                                                 P.y, P.y16, T, cs, HK, HV, /*silu=*/true);
                         const uint16_t* ssm_in = P.y16;

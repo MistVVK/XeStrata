@@ -20,6 +20,7 @@ struct GdnChunkNorm {
     float eps;
     bool silu;
     uint16_t* y16;
+    int64_t z_ld_elems = 0;   ///< 0: tightly packed value-head width
 };
 
 /// The forms the scan takes on q's device for h_k key and h_v value heads: 0, 1, 2 for a work-group over all of a

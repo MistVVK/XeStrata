@@ -419,6 +419,7 @@ struct GdnChunkScan {
     float* y;
     uint16_t* y16;
     const float* z;
+    int64_t z_ld_elems;
     const float* gamma;
     float eps;
     bool silu;
@@ -619,7 +620,7 @@ struct GdnChunkScan {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int t = 8 * hi + e;
-                    zv[e] = t < n ? z[(size_t) (tb + t) * RS + (size_t) vh * S + (size_t) col] : 0.0f;
+                    zv[e] = t < n ? z[(size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) col] : 0.0f;
                 }
             }
             // (a) X = K S0 and Q S0, the state as FP16 hi/lo B tiles
@@ -890,7 +891,7 @@ struct GdnChunkScan {
 #pragma unroll
                     for (int k = 0; k < S / SG; ++k) {
                         const int col = lane + k * SG;
-                        const float zv = z[row + (size_t) col];
+                        const float zv = z[(size_t) (tb + t) * z_ld_elems + (size_t) vh * S + col];
                         const float zg = silu ? zv * sigm(zv) : sigm(zv);
                         y16[row + (size_t) col] = kernels::f16_gpu::f16_from_f32(o[k] * rs * gamma[col] * zg);
                     }
@@ -1055,6 +1056,7 @@ void launch_scan(sycl::queue& q, const ChunkDev& dv, float* state, const float* 
     q.submit([&](sycl::handler& hd) {
         hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
                         K{state, h, dv.tp, dv.sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
+                          NORM && nm->z_ld_elems > 0 ? nm->z_ld_elems : 128ll * HV,
                           NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, grouped, dv.coord, t0, nch, T,
                           sycl::local_accessor<half, 1>(sycl::range<1>(K::H_ALL), hd),
                           sycl::local_accessor<float, 1>(sycl::range<1>(K::F_ALL), hd)});
