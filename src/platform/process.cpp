@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <pthread.h>
@@ -202,6 +203,31 @@ namespace {
 
 std::string why(const char* what) { return std::string(what) + ": " + std::strerror(errno); }
 
+// Apply closefrom after stdio has been installed, in the child rather than in the GPU-owning parent.
+int close_extra_fds(posix_spawn_file_actions_t& actions) {
+#if defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 34)
+    return posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+#endif
+#endif
+    // Older Linux libcs have no closefrom spawn action. Do not close the directory FD in the child:
+    // it is closed here before spawning. Descriptors opened concurrently must be created CLOEXEC.
+    DIR* dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr) return errno;
+    int rc = 0;
+    while (rc == 0) {
+        errno = 0;
+        const dirent* entry = ::readdir(dir);
+        if (entry == nullptr) { rc = errno; break; }
+        char* end = nullptr;
+        const long fd = std::strtol(entry->d_name, &end, 10);
+        if (*end == '\0' && fd >= 3 && fd != ::dirfd(dir))
+            rc = posix_spawn_file_actions_addclose(&actions, (int) fd);
+    }
+    ::closedir(dir);
+    return rc;
+}
+
 // a write to a pipe whose reader has gone is EPIPE here, not a signal that ends the engine
 void ignore_sigpipe() {
     static std::once_flag once;
@@ -238,19 +264,33 @@ Process::Process(const std::vector<std::string>& argv, bool in, bool out) : impl
         close_all();
         throw std::runtime_error(e);
     }
+    // A closed standard FD can be handed out by pipe2; keep all sources clear of the dup2 destinations.
+    for (int* fd : {&pin[0], &pin[1], &pout[0], &pout[1], &perr[0], &perr[1]}) {
+        if (*fd < 0 || *fd >= 3) continue;
+        const int moved = ::fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+        if (moved < 0) {
+            const std::string e = why("fcntl(F_DUPFD_CLOEXEC)");
+            close_all();
+            throw std::runtime_error(e);
+        }
+        ::close(*fd);
+        *fd = moved;
+    }
     posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    if (in) posix_spawn_file_actions_adddup2(&fa, pin[0], 0);
-    else posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
-    if (out) posix_spawn_file_actions_adddup2(&fa, pout[1], 1);
-    else posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_adddup2(&fa, perr[1], 2);
+    int rc = posix_spawn_file_actions_init(&fa);
+    const bool actions_ready = rc == 0;
+    if (rc == 0) rc = in ? posix_spawn_file_actions_adddup2(&fa, pin[0], 0)
+                         : posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    if (rc == 0) rc = out ? posix_spawn_file_actions_adddup2(&fa, pout[1], 1)
+                          : posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    if (rc == 0) rc = posix_spawn_file_actions_adddup2(&fa, perr[1], 2);
+    if (rc == 0) rc = close_extra_fds(fa);
     std::vector<char*> args;
     args.reserve(argv.size() + 1);
     for (const std::string& a : argv) args.push_back(const_cast<char*>(a.c_str()));
     args.push_back(nullptr);
     posix_spawnattr_t attr;
-    int rc = posix_spawnattr_init(&attr);
+    if (rc == 0) rc = posix_spawnattr_init(&attr);
     if (rc == 0) {
         sigset_t mask;
         rc = pthread_sigmask(SIG_SETMASK, nullptr, &mask);
@@ -263,7 +303,7 @@ Process::Process(const std::vector<std::string>& argv, bool in, bool out) : impl
         if (rc == 0) rc = posix_spawnp(&m.pid, args[0], &fa, &attr, args.data(), environ);
         posix_spawnattr_destroy(&attr);
     }
-    posix_spawn_file_actions_destroy(&fa);
+    if (actions_ready) posix_spawn_file_actions_destroy(&fa);
     for (int* fd : {&pin[0], &pout[1], &perr[1]})
         if (*fd >= 0) ::close(*fd), *fd = -1;
     if (rc != 0) {

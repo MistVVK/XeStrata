@@ -3759,7 +3759,7 @@ class Vision:
             # errors="replace": a byte that is not UTF-8 must not end the reader either (upstream b3c633868)
             self.proc = popen("the image encoder", args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                              bufsize=1, env=env, cwd=self.dir)
+                              bufsize=1, env=env, cwd=self.dir, close_fds=True)
         except OSError as e:
             # the reason later pictures get too (they got "the picture reader is not running"): a reader that is not
             # there (a config written for another install, a package that lost it) with its path and the cure
