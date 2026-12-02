@@ -12,8 +12,11 @@
 //   zero padding) into VRAM, host copy and staging pools with zero SLM and zero work-group barriers.
 // - kv_gather_i4r_step: dequantizes selected cells into FP16 scratch for the fallback qsa_attend_step path.
 #include "strata/kernels/kv_i4r.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/mrope.hpp"
+#include "strata/kernels/qk_norm_rope.hpp"
 #include "hadamard_device.hpp"
 #include "kv_i4r_parts.hpp"
 #include "strata/core/runtime.hpp"
@@ -132,8 +135,10 @@ sycl::event dispatch_fwht(sycl::queue& q, float* data, int64_t n_rows, bool inve
 // ---- Midrise quantization with 16-candidate clipping MSE optimal scale search
 
 template<int HD, int BITS>
-sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int page_size, int planes,
-                          int64_t cur_stride, const KvHostPools& host, const KvHostPools& stage) {
+inline void quantize_store_i4r_row(const sycl::sub_group& sg, int lane, const float (&y)[HD / WARP],
+                                   long long page, long long row, long long row_id, bool is_v,
+                                   uint8_t* k_i4r, uint8_t* v_i4r, const KvHostPools& host,
+                                   const KvHostPools& stage) {
     static_assert(HD == 64 || HD == 128 || HD == 256);
     static_assert(BITS == 4 || BITS == 6);
     constexpr int VPL = HD / WARP;                 // 2, 4 or 8 contiguous elements per lane
@@ -142,6 +147,100 @@ sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int p
     constexpr int CMIN = -(1 << (BITS - 1));
     constexpr int CMAX = (1 << (BITS - 1)) - 1;
     constexpr float SMAX = BITS == 6 ? 2048.0f : 8192.0f;
+
+    float am = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) am = sycl::fmax(am, sycl::fabs(y[k]));
+    for (int m = 1; m < WARP; m <<= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, (size_t) m));
+
+    uint16_t best = 0;
+    float berr = 0.0f;
+    for (int cj = 0; cj < kI4rCands; ++cj) {
+        const float s0 = sycl::fmin(am * i4r::cand(BITS, cj), SMAX);
+        const uint16_t sh = f16_gpu::f16_from_f32(s0);
+        const float s = f16_gpu::f32_from_f16(sh);
+        const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+        float e = 0.0f;
+#pragma unroll
+        for (int k = 0; k < VPL; ++k) {
+            const float x = y[k];
+            float d = -x;
+            if (s > 0.0f) {
+                float cf = sycl::floor(x * inv);
+                cf = sycl::fmin(sycl::fmax(cf, (float) CMIN), (float) CMAX);
+                d = sycl::fma(cf + 0.5f, s, -x);
+            }
+            e = sycl::fma(d, d, e);
+        }
+        for (int m = 1; m < WARP; m <<= 1) e += sycl::permute_group_by_xor(sg, e, (size_t) m);
+        if (cj == 0 || e < berr) {
+            berr = e;
+            best = sh;
+        }
+    }
+
+    const float s = f16_gpu::f32_from_f16(best);
+    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+    int code[VPL];
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) {
+        if (s > 0.0f) {
+            float cf = sycl::floor(y[k] * inv);
+            cf = sycl::fmin(sycl::fmax(cf, (float) CMIN), (float) CMAX);
+            code[k] = (int) cf;
+        } else {
+            code[k] = 0;
+        }
+    }
+
+    // Pack low 4-bit nibbles (VPL / 2 bytes per lane: 4 B at HD=256, 2 B at HD=128, 1 B at HD=64).
+    uint32_t lo_pack = 0u;
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) lo_pack |= ((uint32_t) code[k] & 15u) << (4 * k);
+
+    // Pack high 2-bit pairs (i6r only): 16 elements per aligned dword across L_PER_CHUNK lanes.
+    uint32_t hi_word = 0u;
+    if constexpr (BITS == 6) {
+#pragma unroll
+        for (int k = 0; k < VPL; ++k) {
+            const int d = lane * VPL + k;
+            const uint32_t u = ((uint32_t) code[k] >> 4) & 3u;
+            const int byte_in_dw = (d & 7) >> 1;
+            const int bit_in_byte = 4 * ((d >> 3) & 1) + 2 * (d & 1);
+            hi_word |= u << (byte_in_dw * 8 + bit_in_byte);
+        }
+#pragma unroll
+        for (int o = 1; o < L_PER_CHUNK; o <<= 1)
+            hi_word |= sycl::permute_group_by_xor(sg, hi_word, (size_t) o);
+    }
+
+    const auto store_row = [&](uint8_t* pool, long long dst_row) {
+        uint8_t* dst = pool + dst_row * (long long) ROW_BYTES;
+        if constexpr (VPL == 8) {
+            reinterpret_cast<uint32_t*>(dst)[lane] = lo_pack;
+        } else if constexpr (VPL == 4) {
+            reinterpret_cast<uint16_t*>(dst)[lane] = (uint16_t) lo_pack;
+        } else {
+            dst[lane] = (uint8_t) lo_pack;
+        }
+        if constexpr (BITS == 6) {
+            if ((lane & (L_PER_CHUNK - 1)) == 0)
+                reinterpret_cast<uint32_t*>(dst + HD / 2)[lane / L_PER_CHUNK] = hi_word;
+        }
+        if (lane == 0) *reinterpret_cast<uint32_t*>(dst + HD * BITS / 8) = (uint32_t) best;
+    };
+
+    if (page >= 0 && (is_v ? v_i4r : k_i4r) != nullptr) store_row(is_v ? v_i4r : k_i4r, row);
+    if (host.k_i4r != nullptr) store_row(is_v ? host.v_i4r : host.k_i4r, row_id);
+    if (stage.k_i4r != nullptr) store_row(is_v ? stage.v_i4r : stage.k_i4r, row_id);
+}
+
+template<int HD, int BITS>
+sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int page_size, int planes,
+                          int64_t cur_stride, const KvHostPools& host, const KvHostPools& stage) {
+    static_assert(HD == 64 || HD == 128 || HD == 256);
+    static_assert(BITS == 4 || BITS == 6);
+    constexpr int VPL = HD / WARP;
     constexpr int rows_per_group = 4;
     const int64_t total_rows = p.n_tok * (int64_t) planes * (int64_t) kv_heads;
     const size_t groups = (size_t) ((total_rows + rows_per_group - 1) / rows_per_group);
@@ -164,95 +263,160 @@ sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int p
 
             const float* src = (is_v ? p.v : p.k) + j * cur_stride + (int64_t) h * HD + (int64_t) lane * VPL;
             float y[VPL];
-            float am = 0.0f;
 #pragma unroll
-            for (int k = 0; k < VPL; ++k) {
-                y[k] = src[k];
-                am = sycl::fmax(am, sycl::fabs(y[k]));
-            }
-            for (int m = 1; m < WARP; m <<= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, (size_t) m));
-
-            uint16_t best = 0;
-            float berr = 0.0f;
-            for (int cj = 0; cj < kI4rCands; ++cj) {
-                const float s0 = sycl::fmin(am * i4r::cand(BITS, cj), SMAX);
-                const uint16_t sh = f16_gpu::f16_from_f32(s0);
-                const float s = f16_gpu::f32_from_f16(sh);
-                const float inv = s > 0.0f ? 1.0f / s : 0.0f;
-                float e = 0.0f;
-#pragma unroll
-                for (int k = 0; k < VPL; ++k) {
-                    const float x = y[k];
-                    float d = -x;
-                    if (s > 0.0f) {
-                        float cf = sycl::floor(x * inv);
-                        cf = sycl::fmin(sycl::fmax(cf, (float) CMIN), (float) CMAX);
-                        d = sycl::fma(cf + 0.5f, s, -x);
-                    }
-                    e = sycl::fma(d, d, e);
-                }
-                for (int m = 1; m < WARP; m <<= 1) e += sycl::permute_group_by_xor(sg, e, (size_t) m);
-                if (cj == 0 || e < berr) {
-                    berr = e;
-                    best = sh;
-                }
-            }
-
-            const float s = f16_gpu::f32_from_f16(best);
-            const float inv = s > 0.0f ? 1.0f / s : 0.0f;
-            int code[VPL];
-#pragma unroll
-            for (int k = 0; k < VPL; ++k) {
-                if (s > 0.0f) {
-                    float cf = sycl::floor(y[k] * inv);
-                    cf = sycl::fmin(sycl::fmax(cf, (float) CMIN), (float) CMAX);
-                    code[k] = (int) cf;
-                } else {
-                    code[k] = 0;
-                }
-            }
-
-            // Pack low 4-bit nibbles (VPL / 2 bytes per lane: 4 B at HD=256, 2 B at HD=128, 1 B at HD=64).
-            uint32_t lo_pack = 0u;
-#pragma unroll
-            for (int k = 0; k < VPL; ++k) lo_pack |= ((uint32_t) code[k] & 15u) << (4 * k);
-
-            // Pack high 2-bit pairs (i6r only): 16 elements per aligned dword across L_PER_CHUNK lanes.
-            uint32_t hi_word = 0u;
-            if constexpr (BITS == 6) {
-#pragma unroll
-                for (int k = 0; k < VPL; ++k) {
-                    const int d = lane * VPL + k;
-                    const uint32_t u = ((uint32_t) code[k] >> 4) & 3u;
-                    const int byte_in_dw = (d & 7) >> 1;
-                    const int bit_in_byte = 4 * ((d >> 3) & 1) + 2 * (d & 1);
-                    hi_word |= u << (byte_in_dw * 8 + bit_in_byte);
-                }
-#pragma unroll
-                for (int o = 1; o < L_PER_CHUNK; o <<= 1)
-                    hi_word |= sycl::permute_group_by_xor(sg, hi_word, (size_t) o);
-            }
-
-            const auto store_row = [&](uint8_t* pool, long long dst_row) {
-                uint8_t* dst = pool + dst_row * (long long) ROW_BYTES;
-                if constexpr (VPL == 8) {
-                    reinterpret_cast<uint32_t*>(dst)[lane] = lo_pack;
-                } else if constexpr (VPL == 4) {
-                    reinterpret_cast<uint16_t*>(dst)[lane] = (uint16_t) lo_pack;
-                } else {
-                    dst[lane] = (uint8_t) lo_pack;
-                }
-                if constexpr (BITS == 6) {
-                    if ((lane & (L_PER_CHUNK - 1)) == 0)
-                        reinterpret_cast<uint32_t*>(dst + HD / 2)[lane / L_PER_CHUNK] = hi_word;
-                }
-                if (lane == 0) *reinterpret_cast<uint32_t*>(dst + HD * BITS / 8) = (uint32_t) best;
-            };
-
-            if (page >= 0) store_row(is_v ? p.v_i4r : p.k_i4r, row);
-            if (host.k_i4r != nullptr) store_row(is_v ? host.v_i4r : host.k_i4r, row_id);
-            if (stage.k_i4r != nullptr) store_row(is_v ? stage.v_i4r : stage.k_i4r, row_id);
+            for (int k = 0; k < VPL; ++k) y[k] = src[k];
+            quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, p.k_i4r, p.v_i4r, host, stage);
         });
+}
+
+inline float load_act_f32(const void* base, int64_t idx, uint8_t dt) {
+    if (dt == 2) return f16_gpu::f32_from_f16(static_cast<const uint16_t*>(base)[idx]);
+    if (dt == 3) return f32_from_bf16(static_cast<const uint16_t*>(base)[idx]);
+    return static_cast<const float*>(base)[idx];
+}
+
+inline void store_act_f32(void* base, int64_t idx, float v, uint8_t dt) {
+    if (dt == 2) {
+        const float sat = sycl::isnan(v) ? v : sycl::fmin(sycl::fmax(v, -65504.0f), 65504.0f);
+        static_cast<uint16_t*>(base)[idx] = f16_gpu::f16_from_f32(sat);
+    } else if (dt == 3) {
+        static_cast<uint16_t*>(base)[idx] = bf16_from_f32(v);
+    } else {
+        static_cast<float*>(base)[idx] = v;
+    }
+}
+
+template<int HD, int BITS, int N_ROT>
+sycl::event launch_fused_qk_kv(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int n_head, int kv_heads, int page_size,
+                               const KvHostPools& host, const KvHostPools& stage, MRope mtab, RopeTab tab,
+                               float theta_scale, bool scaled, RopeKernelArgs ka) {
+    static_assert(HD == 64 || HD == 128 || HD == 256);
+    static_assert(BITS == 4 || BITS == 6);
+    static_assert(N_ROT == 0 || N_ROT == 64 || N_ROT == HD);
+    constexpr int VPL = HD / WARP;
+    constexpr int rows_per_group = 4;
+    const float norm = 1.0f / std::sqrt((float) HD);
+    const int64_t q_rows = a.q_in != nullptr ? a.n_tok * (int64_t) n_head : 0;
+    const int64_t kv_rows = a.n_tok * (int64_t) kv_heads;
+    const int64_t total_rows = q_rows + 2 * kv_rows;
+    const int64_t q_stride = a.q_in_head_stride > 0 ? a.q_in_head_stride : (int64_t) HD;
+    const size_t groups = (size_t) ((total_rows + rows_per_group - 1) / rows_per_group);
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * rows_per_group * WARP, (size_t) rows_per_group * WARP),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t r = (int64_t) it.get_group(0) * rows_per_group + (int64_t) sg.get_group_linear_id();
+            if (r >= total_rows) return;   // uniform across the row's sub-group
+            const int lane = (int) sg.get_local_linear_id();
+            const bool is_q = r < q_rows;
+            const bool is_v = !is_q && (r >= q_rows + kv_rows);
+            int64_t j = 0;
+            int h = 0;
+            const void* src_base = nullptr;
+            int64_t src_row_off = 0;
+            uint8_t in_dt = a.kv_in_dtype;
+            const float* gamma = nullptr;
+            if (is_q) {
+                j = r / n_head;
+                h = (int) (r - j * n_head);
+                src_base = a.q_in;
+                src_row_off = r * q_stride;
+                in_dt = a.q_in_dtype;
+                gamma = a.q_norm;
+            } else if (!is_v) {
+                const int64_t kr = r - q_rows;
+                j = kr / kv_heads;
+                h = (int) (kr - j * kv_heads);
+                src_base = a.k_in;
+                src_row_off = kr * HD;
+                gamma = a.k_norm;
+            } else {
+                const int64_t vr = r - q_rows - kv_rows;
+                j = vr / kv_heads;
+                h = (int) (vr - j * kv_heads);
+                src_base = a.v_in;
+                src_row_off = vr * HD;
+            }
+
+            // 1. Load and immediately promote to FP32 (W0-2 contract: no intermediate narrowing).
+            float y[VPL];
+#pragma unroll
+            for (int k = 0; k < VPL; ++k) y[k] = load_act_f32(src_base, src_row_off + (int64_t) lane * VPL + k, in_dt);
+
+            const long long pos = a.step ? (long long) a.step[j * a.step_stride + kStepPos]
+                                         : (long long) (a.pos0 + j);
+
+            // 2. Head RMSNorm (FP32) + NeoX RoPE (FP32) for Q and K.
+            if (!is_v) {
+                if (gamma != nullptr) {
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < VPL; ++k) ss = sycl::fma(y[k], y[k], ss);
+                    for (int m = 1; m < WARP; m <<= 1) ss += sycl::permute_group_by_xor(sg, ss, (size_t) m);
+                    const float inv_rms = sycl::rsqrt(ss / (float) HD + a.eps);
+#pragma unroll
+                    for (int k = 0; k < VPL; ++k) y[k] = y[k] * inv_rms * gamma[lane * VPL + k];
+                }
+                if constexpr (N_ROT > 0) {
+                    const int pt = (int) pos;
+                    auto rot = [=](int p, float& c, float& s) {
+                        const int mp = mrope_pos(mtab, pt, p);
+                        if (!rope_tab_cs(tab, mp, p, c, s))
+                            rope_cos_sin((float) mp * sycl::pow(theta_scale, (float) p), scaled, ka, p, c, s);
+                    };
+                    qk::rope_sub_group_neox<HD, VPL, N_ROT / 2>(sg, lane, y, rot);
+                }
+            }
+
+            // 3. Signed Sylvester FWHT in FP32 registers (bit-exact canonical order len = 1..HD/2).
+#pragma unroll
+            for (int k = 0; k < VPL; ++k) {
+                const int d = lane * VPL + k;
+                if (i4r::flip(d)) y[k] = -y[k];
+            }
+            xe::hadamard_regs<VPL>(y);
+            xe::hadamard_lanes<WARP, VPL>(sg, lane, y);
+#pragma unroll
+            for (int k = 0; k < VPL; ++k) y[k] *= norm;
+
+            // 4. Q: final store once (with optional narrowing); K/V: 16-candidate MSE quantize + store.
+            if (is_q) {
+                const int64_t dst_off = r * HD + (int64_t) lane * VPL;
+#pragma unroll
+                for (int k = 0; k < VPL; ++k) store_act_f32(a.q_out, dst_off + k, y[k], a.q_out_dtype);
+            } else {
+                const long long page = (long long) a.page_table[pos / page_size];
+                const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+                const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+                quantize_store_i4r_row<HD, BITS>(sg, lane, y, page, row, row_id, is_v, a.k_i4r, a.v_i4r, host, stage);
+            }
+        });
+}
+
+template<int HD, int BITS>
+sycl::event dispatch_fused_rot(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int n_head, int kv_heads, int page_size,
+                               const KvHostPools& host, const KvHostPools& stage) {
+    const int n_rot = a.n_rot;
+    const MRope mtab = n_rot > 0 ? mrope_for(n_rot) : MRope{};
+    const RopeTab tab = n_rot == 64 ? rope_table_for(a.rope) : RopeTab{};
+    const float theta_scale = n_rot > 0 ? std::pow((float) a.rope.freq_base, -2.0f / (float) n_rot) : 1.0f;
+    const bool scaled = n_rot > 0 && a.rope.type != RopeScalingType::None;
+    const RopeKernelArgs ka = n_rot > 0 ? a.rope.kernel_args(n_rot) : RopeKernelArgs{};
+    if (n_rot == 0)
+        return launch_fused_qk_kv<HD, BITS, 0>(q, a, n_head, kv_heads, page_size, host, stage, mtab, tab, theta_scale,
+                                               scaled, ka);
+    if (n_rot == 64)
+        return launch_fused_qk_kv<HD, BITS, 64>(q, a, n_head, kv_heads, page_size, host, stage, mtab, tab, theta_scale,
+                                                scaled, ka);
+    return launch_fused_qk_kv<HD, BITS, HD>(q, a, n_head, kv_heads, page_size, host, stage, mtab, tab, theta_scale,
+                                            scaled, ka);
+}
+
+template<int HD>
+sycl::event dispatch_fused(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int n_head, int kv_heads, int page_size,
+                           const KvHostPools& host, const KvHostPools& stage) {
+    if (a.i4r_bits == 6) return dispatch_fused_rot<HD, 6>(q, a, n_head, kv_heads, page_size, host, stage);
+    return dispatch_fused_rot<HD, 4>(q, a, n_head, kv_heads, page_size, host, stage);
 }
 
 template<int HD>
@@ -371,6 +535,34 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
         v_scratch[i] = f16_gpu::f16_from_f32(vv);
     });
     finish(stream, e, "kv_gather_i4r_step");
+}
+
+void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, void* stream) {
+    if (a.n_tok < 1) return;
+    if (!kv_i4r_hd_ok(s.head_dim) || s.n_head_kv <= 0 || s.page_size <= 0)
+        throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: head_dim must be 64, 128 or 256 with positive n_head_kv and page_size");
+    if (!kv_i4r_bits_ok(a.i4r_bits))
+        throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: i4r_bits must be 4 (i4r) or 6 (i6r)");
+    if (a.n_rot != 0 && a.n_rot != 64 && a.n_rot != (int) s.head_dim)
+        throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: n_rot must be 0, 64 or head_dim");
+    const KvHostPools host = a.host ? *a.host : KvHostPools{};
+    const KvHostPools stage = a.stage ? *a.stage : KvHostPools{};
+    const bool has_dst = (a.k_i4r != nullptr && a.v_i4r != nullptr) ||
+                         (host.k_i4r != nullptr && host.v_i4r != nullptr) ||
+                         (stage.k_i4r != nullptr && stage.v_i4r != nullptr);
+    if (a.k_in == nullptr || a.v_in == nullptr || !has_dst || a.page_table == nullptr ||
+        (a.q_in != nullptr && (a.q_out == nullptr || s.n_head <= 0)))
+        throw core::DeviceError("qk_norm_rope_fwht_kv_i4r: missing required buffers");
+    const int n_head = (int) s.n_head;
+    const int kv_heads = (int) s.n_head_kv;
+    const int head_dim = (int) s.head_dim;
+    const int page_size = (int) s.page_size;
+    sycl::queue& q = queue_for(stream);
+    sycl::event e;
+    if (head_dim == 256) e = dispatch_fused<256>(q, a, n_head, kv_heads, page_size, host, stage);
+    else if (head_dim == 128) e = dispatch_fused<128>(q, a, n_head, kv_heads, page_size, host, stage);
+    else e = dispatch_fused<64>(q, a, n_head, kv_heads, page_size, host, stage);
+    finish(stream, e, "qk_norm_rope_fwht_kv_i4r");
 }
 
 }  // namespace strata::kernels

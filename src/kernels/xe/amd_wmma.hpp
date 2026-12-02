@@ -153,6 +153,14 @@ inline iv8 mad_s8(const s8f& a, const s8f& b, const iv8& c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
 #endif
 }
+/// A . B + c, A signed int8, B unsigned uint8 (0..255)
+inline iv8 mad_s8u8(const s8f& a, const s8f& b, const iv8& c) {
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, false, b, c, false);
+#else
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, false, b, c, false);
+#endif
+}
 
 // row-major: the accumulator's element (i, j) to p + i * ld + j
 template<typename P>

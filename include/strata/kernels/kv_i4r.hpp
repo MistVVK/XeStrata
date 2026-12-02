@@ -21,6 +21,7 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 
 #include <cstdint>
 
@@ -81,5 +82,37 @@ void kv_append_i4r_prompt(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_
 void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
                         const int32_t* ids, const int32_t* step, int64_t max_ids, const QsaShapes& s,
                         uint16_t* k_scratch, uint16_t* v_scratch, void* stream);
+
+/// Single-pass fused Q/K RMSNorm + NeoX RoPE + signed Sylvester FWHT + i4r/i6r KV quantization store (F3, W0-2).
+/// Promotes Q/K/V inputs to FP32 immediately on load and executes RMSNorm, RoPE, FWHT, and 16-candidate MSE KV
+/// quantization in FP32 registers without intermediate narrowing; only `q_out` converts on final store if narrow.
+struct QkNormRopeFwhtKvI4r {
+    const void* q_in = nullptr;         // [n_tok, n_head, q_in_head_stride]; nullptr skips Q (e.g. KVA state-only)
+    const void* k_in = nullptr;         // [n_tok, n_head_kv, head_dim]
+    const void* v_in = nullptr;         // [n_tok, n_head_kv, head_dim]
+    void*       q_out = nullptr;        // [n_tok, n_head, head_dim]
+    int64_t     q_in_head_stride = 0;   // elements per Q head in q_in (head_dim, or 2 * head_dim for gated Q)
+    uint8_t     q_in_dtype = 1;         // prefill::ActDtype (1=FP32, 2=FP16, 3=BF16)
+    uint8_t     kv_in_dtype = 1;        // prefill::ActDtype (1=FP32, 2=FP16, 3=BF16)
+    uint8_t     q_out_dtype = 1;        // prefill::ActDtype (1=FP32, 2=FP16, 3=BF16)
+    const float* q_norm = nullptr;      // [head_dim] (nullptr: no Q RMSNorm)
+    const float* k_norm = nullptr;      // [head_dim] (nullptr: no K RMSNorm)
+    float       eps = 1e-6f;
+    int         n_rot = 0;              // 0: no RoPE; else 64 or head_dim
+    RopeScaling rope{};
+    const int32_t* step = nullptr;      // optional [n_tok, step_stride] (kStepPos); if nullptr uses pos0 + j
+    int         step_stride = 0;
+    int64_t     pos0 = 0;
+    int64_t     n_tok = 0;
+    uint8_t*    k_i4r = nullptr;
+    uint8_t*    v_i4r = nullptr;
+    int         i4r_bits = 6;           // 4 (i4r) or 6 (i6r)
+    const int32_t* page_table = nullptr;
+    const KvHostPools* host = nullptr;
+    const KvHostPools* stage = nullptr;
+};
+
+/// Run fused Q/K RMSNorm + RoPE + signed FWHT + i4r/i6r KV store in one GPU kernel launch.
+void qk_norm_rope_fwht_kv_i4r(const QkNormRopeFwhtKvI4r& a, const QsaShapes& s, void* stream);
 
 }  // namespace strata::kernels

@@ -112,6 +112,8 @@ struct Args {
     const uint16_t* ks;
     const int8_t* vq;
     const uint16_t* vs;
+    const uint8_t* ki4;
+    const uint8_t* vi4;
     const int32_t* pt;
     const int32_t* ids;
     const int32_t* steps;
@@ -120,6 +122,105 @@ struct Args {
     float scale_log2;
     int dbg;
 };
+
+// Unpack 64 consecutive elements [d0, d0 + 64) (d0 = chunk4_start * 16) of an i4r/i6r row (HD=256) into signed odd
+// int8 codes q = 2 * c + 1 (exact in [-15..15] / [-63..63]; pair with row scale 0.5 * f16_scale).
+template <int BITS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int8_t, 64> unpack_i4r_64(const uint8_t* rp, int chunk4_start) {
+    static_assert(BITS == 4 || BITS == 6);
+    const int d0 = chunk4_start * 16;
+    simd<uint8_t, 32> lb = block_load<uint8_t, 32>(rp + d0 / 2);
+    if constexpr (BITS == 4) {
+        simd<int16_t, 32> u0 = simd<int16_t, 32>(lb & (uint8_t) 15u);
+        simd<int16_t, 32> u1 = simd<int16_t, 32>(lb >> (uint8_t) 4u);
+        simd<int8_t, 64> out;
+        out.template select<32, 2>(0) = simd<int8_t, 32>((u0 ^ (int16_t) 8) * (int16_t) 2 - (int16_t) 15);
+        out.template select<32, 2>(1) = simd<int8_t, 32>((u1 ^ (int16_t) 8) * (int16_t) 2 - (int16_t) 15);
+        return out;
+    } else {
+        simd<uint8_t, 16> hb = block_load<uint8_t, 16>(rp + 128 + d0 / 4);
+        simd<uint8_t, 16> lb_lo, lb_hi;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            lb_lo.template select<4, 1>(4 * c) = lb.template select<4, 1>(8 * c);
+            lb_hi.template select<4, 1>(4 * c) = lb.template select<4, 1>(8 * c + 4);
+        }
+        simd<int16_t, 16> u0e = simd<int16_t, 16>((lb_lo & (uint8_t) 15u) | ((hb & (uint8_t) 3u) << (uint8_t) 4u));
+        simd<int16_t, 16> u0o = simd<int16_t, 16>((lb_lo >> (uint8_t) 4u) | (((hb >> (uint8_t) 2u) & (uint8_t) 3u) << (uint8_t) 4u));
+        simd<int16_t, 16> u1e = simd<int16_t, 16>((lb_hi & (uint8_t) 15u) | (((hb >> (uint8_t) 4u) & (uint8_t) 3u) << (uint8_t) 4u));
+        simd<int16_t, 16> u1o = simd<int16_t, 16>((lb_hi >> (uint8_t) 4u) | (((hb >> (uint8_t) 6u) & (uint8_t) 3u) << (uint8_t) 4u));
+        simd<int8_t, 16> q0e = simd<int8_t, 16>((u0e ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
+        simd<int8_t, 16> q0o = simd<int8_t, 16>((u0o ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
+        simd<int8_t, 16> q1e = simd<int8_t, 16>((u1e ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
+        simd<int8_t, 16> q1o = simd<int8_t, 16>((u1o ^ (int16_t) 32) * (int16_t) 2 - (int16_t) 63);
+        simd<int8_t, 64> out;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            out.template select<4, 2>(16 * c + 0) = q0e.template select<4, 1>(4 * c);
+            out.template select<4, 2>(16 * c + 1) = q0o.template select<4, 1>(4 * c);
+            out.template select<4, 2>(16 * c + 8) = q1e.template select<4, 1>(4 * c);
+            out.template select<4, 2>(16 * c + 9) = q1o.template select<4, 1>(4 * c);
+        }
+        return out;
+    }
+}
+
+// Q.K for one tile of 8 cells from i4r/i6r pools: single row scale across all 256 dims lets all 8 K steps accumulate
+// in int32 DPAS before a single float conversion and scale multiply per cell row.
+template <int I4R_BITS, int QL>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void qk_tile_i4r(const Args& a, const simd<int, 8>& rows, int pos0, int n,
+                                                             const simd<float, 16>& cscale, uint32_t s_dst) {
+    constexpr int RB = HD * I4R_BITS / 8 + 4;
+    constexpr int SC_OFF = HD * I4R_BITS / 8;
+    simd<int, 512> kall;
+    float ksf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t* rp = a.ki4 + (size_t) rows[j] * (size_t) RB;
+        const uint16_t sb = *reinterpret_cast<const uint16_t*>(rp + SC_OFF);
+        ksf[j] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            simd<int8_t, 64> q64 = unpack_i4r_64<I4R_BITS>(rp, 4 * g);
+            kall.template select<16, 1>(64 * j + 16 * g) = q64.template bit_cast_view<int>();
+        }
+    }
+    simd<int, 128> acc[QL];
+#pragma unroll
+    for (int l = 0; l < QL; ++l) acc[l] = 0;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        simd<int, 64> A;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) A.template select<8, 1>(8 * j) = kall.template select<8, 1>(64 * j + 8 * s);
+#pragma unroll
+        for (int l = 0; l < QL; ++l) {
+            simd<int, 128> bq = slm_block_load<int, 128>(QT_OFF + (uint32_t) (s * QL + l) * 512u);
+            acc[l] = dpas8(acc[l], bq, A);
+        }
+    }
+    simd<float, 128> tf;
+    if constexpr (QL == 2) {
+        simd<int, 128> ti = acc[0] * 254 + acc[1];
+        tf = ti;
+    } else {
+        tf = 0.0f;
+#pragma unroll
+        for (int l = 0; l < QL; ++l) {
+            simd<float, 128> fl = acc[l];
+            tf += fl * level_coef<QL>(l);
+        }
+    }
+    simd<float, 128> sacc;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        simd<float, 16> row = tf.template select<16, 1>(16 * j) * (cscale * ksf[j]);
+        const float madd = (pos0 + j >= n) ? -INFINITY : 0.0f;
+        row += madd;
+        sacc.template select<16, 1>(16 * j) = row;
+    }
+    slm_block_store<float, 128>(s_dst, sacc);
+}
 
 // ---- Q.K for one tile of 8 cells: S[cell][head] -> local memory (rows = cells, lanes = heads)
 //      FAST: the 8 cells are two runs of four consecutive pool rows (the indexer selects blocks of four cells): 2D block loads
@@ -204,7 +305,7 @@ template <bool FAST, int QL>
 }
 
 // ---- P.V for one step of 32 cells: O += P' V (this thread's 64 dims); lsum += sum p
-template <bool FAST, int PL>
+template <bool FAST, int PL, int I4R_BITS = 0>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_step(const Args& a, simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
                                         uint32_t s_row0, const simd<float, 32>& vsf, const simd<int, 32>& rowsV, int t) {
     constexpr float COEF0P = PL == 2 ? 254.0f : 64516.0f;
@@ -239,7 +340,15 @@ template <bool FAST, int PL>
 #pragma unroll
     for (int k4 = 0; k4 < 8; ++k4) {
         simd<int, 64> w;
-        if constexpr (FAST) {
+        if constexpr (I4R_BITS > 0) {
+            constexpr int RB = HD * I4R_BITS / 8 + 4;
+            auto wb = w.template bit_cast_view<int8_t>();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t* rp = a.vi4 + (size_t) rowsV[4 * k4 + j] * (size_t) RB;
+                wb.template select<64, 4>(j) = unpack_i4r_64<I4R_BITS>(rp, 4 * t);
+            }
+        } else if constexpr (FAST) {
             simd<uint8_t, 256> v2 = sycl::ext::intel::experimental::esimd::lsc_load_2d<uint8_t, 16, 4, 4, false, true>(
                 reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
             w = v2.template bit_cast_view<int>();
@@ -290,6 +399,8 @@ struct Args {
     const uint16_t* ks;
     const int8_t* vq;
     const uint16_t* vs;
+    const uint8_t* ki4;
+    const uint8_t* vi4;
     const int32_t* pt;
     const int32_t* ids;
     const int32_t* steps;
@@ -301,7 +412,7 @@ struct Args {
 #endif
 
 // the kernel: a work-group of NTH threads a (query, KV head), in the large register file
-template <int QL, int PL>
+template <int QL, int PL, int I4R_BITS = 0>
 struct EsimdAttn {
     static constexpr uint32_t S_OFF = 8u * QL * 512u;   // the scores of one super-step: [128 cells][16 heads] floats
     static constexpr uint32_t SLM_BYTES = S_OFF + 8192u;
@@ -374,11 +485,15 @@ struct EsimdAttn {
 #pragma unroll
             for (int tl = 0; tl < 4; ++tl) {
                 simd<int, 8> r8 = rowsK.template select<8, 1>(8 * tl);
-                const bool fast = !(a.dbg & 16) && contig4(rowsK, 8 * tl) && contig4(rowsK, 8 * tl + 4);
                 const uint32_t dst = S_OFF + (uint32_t) (32 * t + 8 * tl) * 64u;
                 if (a.dbg & 2) continue;
-                if (fast) qk_tile<true, QL>(a, r8, c0 + 32 * t + 8 * tl, n, cscale, dst);
-                else qk_tile<false, QL>(a, r8, c0 + 32 * t + 8 * tl, n, cscale, dst);
+                if constexpr (I4R_BITS > 0) {
+                    qk_tile_i4r<I4R_BITS, QL>(a, r8, c0 + 32 * t + 8 * tl, n, cscale, dst);
+                } else {
+                    const bool fast = !(a.dbg & 16) && contig4(rowsK, 8 * tl) && contig4(rowsK, 8 * tl + 4);
+                    if (fast) qk_tile<true, QL>(a, r8, c0 + 32 * t + 8 * tl, n, cscale, dst);
+                    else qk_tile<false, QL>(a, r8, c0 + 32 * t + 8 * tl, n, cscale, dst);
+                }
             }
             barrier();
             // ---- softmax over the 128 cells
@@ -407,20 +522,35 @@ struct EsimdAttn {
                 // V rows of the step's 32 cells, and their scales for this thread's group
                 const simd<int, 32> rowsV = cell_rows(idsb + c0 + (ptrdiff_t) st * 32, a.pt, c0 + 32 * st, n, kvh, a.nkv,
                                                       a.pshift, a.pmask, fallback);
-                simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * 8u + (uint32_t) ((t >> 1) * 4);
-                simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vs), vo);
-                simd<uint32_t, 32> shv = (uint32_t) ((t & 1) * 16);
-                simd<uint16_t, 32> v16 = ((vd >> shv) & 0xffffu);
-                simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
-                simd<float, 32> vf = vh;
+                simd<float, 32> vf;
+                if constexpr (I4R_BITS > 0) {
+                    constexpr uint32_t RB = (uint32_t) (HD * I4R_BITS / 8 + 4);
+                    constexpr uint32_t SC_OFF = (uint32_t) (HD * I4R_BITS / 8);
+                    simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * RB + SC_OFF;
+                    simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vi4), vo);
+                    simd<uint16_t, 32> v16 = (vd & 0xffffu);
+                    simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
+                    vf = simd<float, 32>(vh) * 0.5f;
+                } else {
+                    simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * 8u + (uint32_t) ((t >> 1) * 4);
+                    simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vs), vo);
+                    simd<uint32_t, 32> shv = (uint32_t) ((t & 1) * 16);
+                    simd<uint16_t, 32> v16 = ((vd >> shv) & 0xffffu);
+                    simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
+                    vf = vh;
+                }
                 simd<uint32_t, 32> lane(0, 1);
                 simd_mask<32> ok = (simd<int, 32>(c0 + 32 * st) + simd<int, 32>(lane)) < n;
                 vf.merge(simd<float, 32>(0.0f), !ok);
-                bool fastv = !(a.dbg & 16);
+                if constexpr (I4R_BITS > 0) {
+                    pv_step<false, PL, I4R_BITS>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                } else {
+                    bool fastv = !(a.dbg & 16);
 #pragma unroll
-                for (int g4 = 0; g4 < 8; ++g4) fastv = fastv && contig4(rowsV, 4 * g4);
-                if (fastv) pv_step<true, PL>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
-                else pv_step<false, PL>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                    for (int g4 = 0; g4 < 8; ++g4) fastv = fastv && contig4(rowsV, 4 * g4);
+                    if (fastv) pv_step<true, PL, 0>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                    else pv_step<false, PL, 0>(a, O, lsum, m_new, S_OFF + (uint32_t) (32 * st) * 64u, vf, rowsV, t);
+                }
             }
             l += lsum;
             m = m_new;
@@ -444,11 +574,11 @@ struct EsimdAttn {
     }
 };
 
-template <int QL, int PL>
+template <int QL, int PL, int I4R_BITS = 0>
 sycl::event launch(sycl::queue& q, const Args& a, int64_t n_q) {
     return q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>((size_t) n_q, (size_t) a.nkv, (size_t) NTH), sycl::range<3>(1, 1, NTH)),
-                       EsimdAttn<QL, PL>{a});
+                       EsimdAttn<QL, PL, I4R_BITS>{a});
     });
 }
 
@@ -1569,10 +1699,23 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
         return v ? (int) std::strtol(v, nullptr, 10) : 3;
     }();
     if (n_q <= 0 || page_size <= 0 || (page_size & (page_size - 1)) != 0) return false;
+    const int i4r_bits = pools.k_i4r != nullptr ? pools.i4r_bits : 0;
+    if (i4r_bits != 0 && (pools.v_i4r == nullptr || (i4r_bits != 4 && i4r_bits != 6))) return false;
     int sh = 0;
     while ((1 << sh) < page_size) ++sh;
-    const Args a{qv, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale, pools.page_table, ids, steps, attn,
-                 (int) n_kv, (int) cap, sh, (int) (page_size - 1), 1.4426950408889634f / std::sqrt((float) HD), 0};
+    const Args a{qv, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale, pools.k_i4r, pools.v_i4r, pools.page_table,
+                 ids, steps, attn, (int) n_kv, (int) cap, sh, (int) (page_size - 1),
+                 1.4426950408889634f / std::sqrt((float) HD), 0};
+    auto go = [&](const Args& b, int64_t nb) {
+        if (i4r_bits == 6)
+            return lv == 2 ? launch<2, 2, 6>(q, b, nb) : lv == 32 ? launch<3, 2, 6>(q, b, nb)
+                 : lv == 23 ? launch<2, 3, 6>(q, b, nb) : launch<3, 3, 6>(q, b, nb);
+        if (i4r_bits == 4)
+            return lv == 2 ? launch<2, 2, 4>(q, b, nb) : lv == 32 ? launch<3, 2, 4>(q, b, nb)
+                 : lv == 23 ? launch<2, 3, 4>(q, b, nb) : launch<3, 3, 4>(q, b, nb);
+        return lv == 2 ? launch<2, 2, 0>(q, b, nb) : lv == 32 ? launch<3, 2, 0>(q, b, nb)
+             : lv == 23 ? launch<2, 3, 0>(q, b, nb) : launch<3, 3, 0>(q, b, nb);
+    };
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
         Args b = a;
@@ -1580,8 +1723,7 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
         b.ids = ids + q0 * cap;
         b.steps = steps + q0 * kStepCount;
         b.attn = attn + q0 * n_kv * G * HD;
-        e = lv == 2 ? launch<2, 2>(q, b, nb) : lv == 32 ? launch<3, 2>(q, b, nb) : lv == 23 ? launch<2, 3>(q, b, nb)
-                                                                                         : launch<3, 3>(q, b, nb);
+        e = go(b, nb);
     }
     return true;
 }

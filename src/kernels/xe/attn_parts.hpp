@@ -202,15 +202,25 @@ inline h8 tcq_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
     return r;
 }
 
-// 8 values of a rotated midrise 4/6-bit pool row (kv_i4r.hpp) from element dd on, as FP16 bits
+// 8 values of a rotated midrise 4/6-bit pool row (kv_i4r.hpp) from element dd on, as FP16 bits:
+// unpacks exact signed odd int8 codes q = 2c + 1, converts directly to FP16 without FP32 round-trip, and scales by
+// 0.5 * f16_scale (q * 0.5 = c + 0.5 is exact in FP16, avoiding subnormal underflow on tiny scales).
 template<int HD>
 inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
-    float v[8];
-    i4r::values<8>(pool + row * (int64_t) i4r::row_bytes(HD, bits), HD, bits, dd, v);
-    h8 r;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) r[e] = sycl::bit_cast<uint16_t>(sycl::half(v[e]));
-    return r;
+    const uint8_t* r = pool + row * (int64_t) i4r::row_bytes(HD, bits);
+    const sycl::half sc = sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t*>(r + HD * bits / 8));
+    uint32_t w0 = 0u, w1 = 0u;
+    i4r::unpack_s8_8<HD>(r, bits, dd, w0, w1);
+#if STRATA_DEVICE_NOT_INTEL
+    const u32x4 w = i8x8_to_h8(u32x2{w0, w1});
+    const sycl::vec<sycl::half, 8> c =
+        sycl::bit_cast<sycl::vec<sycl::half, 8>>(sycl::vec<uint32_t, 4>(w[0], w[1], w[2], w[3]));
+#else
+    const sycl::vec<uint32_t, 2> packed(w0, w1);
+    const sycl::vec<sycl::half, 8> c = packed.template as<sycl::vec<int8_t, 8>>().template convert<sycl::half>();
+#endif
+    const sycl::vec<sycl::half, 8> v = (c * sycl::vec<sycl::half, 8>(sycl::half(0.5f))) * sycl::vec<sycl::half, 8>(sc);
+    return v.template as<h8>();
 }
 
 // ... a whole block of 32 of a Q4_0 row into dst (4 x 8 values): one scale and 16 bytes read for 32 values

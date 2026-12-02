@@ -15,8 +15,8 @@
 
 namespace strata::kernels::i4r {
 
-/// True when bit `d` of kI4rSigns is set (sign flip in D).
-inline bool flip(int d) { return ((kI4rSigns[d >> 5] >> (d & 31)) & 1u) != 0u; }
+/// True when bit `d` of kI4rSigns is set (sign flip in D; masks word index to [0..7] for HD <= 256).
+inline bool flip(int d) { return ((kI4rSigns[(d >> 5) & 7] >> (d & 31)) & 1u) != 0u; }
 
 /// Row stride in bytes for one plane (K or V) of one head: HD * bits / 8 + 4 (always 4-byte aligned).
 inline int row_bytes(int head_dim, int bits) { return head_dim * bits / 8 + 4; }
@@ -40,6 +40,67 @@ inline int hi_shift(int d) { return 4 * ((d >> 3) & 1) + 2 * (d & 1); }
 /// Row f16 scale as f32.
 inline float row_scale(const uint8_t* r, int head_dim, int bits) {
     return f16_gpu::f32_from_f16(*reinterpret_cast<const uint16_t*>(r + head_dim * bits / 8));
+}
+
+/// Row f16 scale as raw uint16_t bits.
+inline uint16_t row_scale_bits(const uint8_t* r, int head_dim, int bits) {
+    return *reinterpret_cast<const uint16_t*>(r + head_dim * bits / 8);
+}
+
+/// Pack 4 consecutive i4r/i6r codes into 4 signed int8 bytes representing exact (2*c + 1):
+/// value = (2*c + 1) * (0.5 * scale), with |2*c + 1| <= 63 (exact in int8_t and FP16, zero quantization loss).
+/// `lw16`: 16-bit low nibbles for 4 elements; `hw16`: aligned 16-bit high-2-bit slice (bits 0..3 for e0..e1, 8..11 for e2..e3).
+template<int BITS>
+inline uint32_t unpack_s8_4_raw(uint32_t lw16, uint32_t hw16 = 0u) {
+    static_assert(BITS == 4 || BITS == 6);
+    const uint32_t b_lo = (lw16 & 0x000Fu) | ((lw16 & 0x00F0u) << 4) | ((lw16 & 0x0F00u) << 8) |
+                          ((lw16 & 0xF000u) << 12);
+    if constexpr (BITS == 4) {
+        const uint32_t mag = ((b_lo & 0x07070707u) << 1) | 0x01010101u;
+        const uint32_t sgn = (b_lo & 0x08080808u) * 0x1Eu;   // 0x08 -> 0xF0 per byte, zero cross-byte carry
+        return mag | sgn;
+    } else {
+        const uint32_t u4 = b_lo | ((hw16 & 0x0003u) << 4) | ((hw16 & 0x000Cu) << 10) | ((hw16 & 0x0300u) << 12) |
+                            ((hw16 & 0x0C00u) << 18);
+        const uint32_t mag = ((u4 & 0x1F1F1F1Fu) << 1) | 0x01010101u;
+        const uint32_t sgn = (u4 & 0x20202020u) * 0x06u;     // 0x20 -> 0xC0 per byte, zero cross-byte carry
+        return mag | sgn;
+    }
+}
+
+/// Unpack 8 consecutive elements [dd, dd + 8) (dd a multiple of 8) of row `r` into two uint32_t words of 4 signed int8
+/// values each, encoding exact (2*c + 1) so that value = int8 * (0.5 * row_scale).
+template<int HD, int BITS>
+inline void unpack_s8_8(const uint8_t* r, int dd, uint32_t& w0, uint32_t& w1) {
+    static_assert(BITS == 4 || BITS == 6);
+    const uint32_t lw = *reinterpret_cast<const uint32_t*>(r + (dd >> 1));
+    if constexpr (BITS == 4) {
+        w0 = unpack_s8_4_raw<4>(lw & 0xFFFFu);
+        w1 = unpack_s8_4_raw<4>(lw >> 16);
+    } else {
+        uint32_t hw = *reinterpret_cast<const uint32_t*>(r + HD / 2 + (int64_t) 4 * (dd >> 4));
+        if ((dd & 8) != 0) hw >>= 4;
+        w0 = unpack_s8_4_raw<6>(lw & 0xFFFFu, hw & 0xFFFFu);
+        w1 = unpack_s8_4_raw<6>(lw >> 16, hw >> 16);
+    }
+}
+
+/// Runtime-bits overload for unpack_s8_8.
+template<int HD>
+inline void unpack_s8_8(const uint8_t* r, int bits, int dd, uint32_t& w0, uint32_t& w1) {
+    if (bits == 6) unpack_s8_8<HD, 6>(r, dd, w0, w1);
+    else unpack_s8_8<HD, 4>(r, dd, w0, w1);
+}
+
+/// Half of row f16 scale as f32: exact companion scale for signed odd int8 codes q = 2 * c + 1.
+template<int HD, int BITS>
+inline float row_half_scale(const uint8_t* r) {
+    static_assert(BITS == 4 || BITS == 6);
+    return 0.5f * f16_gpu::f32_from_f16(*reinterpret_cast<const uint16_t*>(r + HD * BITS / 8));
+}
+
+inline float row_half_scale(const uint8_t* r, int head_dim, int bits) {
+    return 0.5f * row_scale(r, head_dim, bits);
 }
 
 /// Decode one element `d` of an i4r / i6r row `r` in the rotated basis: (c + 0.5) * scale.

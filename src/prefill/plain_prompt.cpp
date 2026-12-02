@@ -26,6 +26,7 @@
 #include "strata/core/timed_choice.hpp"
 #include "strata/core/tune_cache.hpp"
 #include "strata/core/twindex_capture.hpp"
+#include "strata/prefill/act_contract.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -2164,13 +2165,15 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         proj_hn(b.q, P.qcur);
                         proj_hn(b.k, P.kcur);
                         proj_hn(b.v, P.vcur);
-                        if (opt_.kv_i4r != 0) {
+                        const bool streamed = kv_streamed((size_t) a);
+                        k::QsaAttnPools pools = kv_pools((size_t) a);
+                        const bool fused_i4r = opt_.kv_i4r != 0 && k::kv_i4r_hd_ok(HD) &&
+                                               !strata::prefill::prefill_fp32_ref_enabled();
+                        if (!fused_i4r && opt_.kv_i4r != 0) {
                             k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
                             k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
                             k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
                         }
-                        const bool streamed = kv_streamed((size_t) a);
-                        k::QsaAttnPools pools = kv_pools((size_t) a);
                         if (streamed) {
                             const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
                                           : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
@@ -2188,8 +2191,21 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             const bool host_by_dma =
                                 opt_.kv_tcq == 0 &&
                                 strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true, P.kv_stage.present());
-                            kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
-                                            host_by_dma);
+                            if (fused_i4r) {
+                                const KvPtrs kp = kv_ptrs((size_t) a, -1);
+                                k::QkNormRopeFwhtKvI4r f3;
+                                f3.q_in = P.qcur; f3.k_in = P.kcur; f3.v_in = P.vcur; f3.q_out = P.qcur;
+                                f3.q_in_head_stride = HD; f3.n_rot = 0;
+                                f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
+                                f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                                f3.page_table = table_of((size_t) a);
+                                f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
+                                f3.stage = &P.kv_stage;
+                                k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
+                            } else {
+                                kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
+                                                host_by_dma);
+                            }
                             if (host_by_dma)
                                 k::kv_unstage_to_host(stage, kv_host_[(size_t) a], fmt, pa / qs.page_size,
                                                       (pa + T + qs.page_size - 1) / qs.page_size, qs, cs);
@@ -2201,6 +2217,15 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                    kv_stream_slots_, qs, cs);
                             }
                             pools = stage;
+                        } else if (fused_i4r) {
+                            const KvPtrs kp = kv_ptrs((size_t) a, -1);
+                            k::QkNormRopeFwhtKvI4r f3;
+                            f3.q_in = P.qcur; f3.k_in = P.kcur; f3.v_in = P.vcur; f3.q_out = P.qcur;
+                            f3.q_in_head_stride = HD; f3.n_rot = 0;
+                            f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
+                            f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                            f3.page_table = table_of((size_t) a);
+                            k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                         } else {
                             kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs);
                         }
@@ -2423,43 +2448,49 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     hook(ProductHook::kQ, b.q, P.x16, P.qfull);
                     hook(ProductHook::kK, b.k, P.x16, P.kraw);
                     hook(ProductHook::kV, b.v, P.x16, P.vcur);
-                    // the norm and RoPE take at most 65535 rows a launch: the chunk's heads in token slices
-                    auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* out, int64_t heads,
-                                         const int32_t* pos) {
-                        const int64_t per = 65535 / heads;
-                        for (int64_t t0 = 0; t0 < T; t0 += per) {
-                            const int n_rows = (int) (std::min(per, T - t0) * heads);
-                            if (gamma != nullptr) {
-                                k::native_qsa_rms_norm_rope(in + t0 * heads * in_row, (int) in_row, gamma,
-                                                            out + t0 * heads * HD, n_rows, (int) HD, (int) s.rope_dims,
-                                                            eps, rope_of(b), pos + t0 * heads, cs);
-                            } else {
-                                k::native_rope_apply(in + t0 * heads * in_row, out + t0 * heads * HD, n_rows, (int) HD,
-                                                     (int) s.rope_dims, rope_of(b), pos + t0 * heads, cs);
-                            }
-                        }
-                    };
-                    norm_rope(P.qfull, qw / NH, b.q_norm, P.qcur, NH, P.pos_q);
-                    norm_rope(P.kraw, HD, b.k_norm, P.kcur, NKV, P.pos_k);
-                    // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5 or i4r/i6r: all three
-                    // with signs (kv_tcq.hpp, kv_i4r.hpp); the output back below
-                    if (opt_.kv_i4r != 0) {
-                        k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
-                        k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
-                        k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
-                    } else if (opt_.kv_tcq != 0) {
-                        k::fwht256_signed(P.kcur, T * NKV, false, cs);
-                        k::fwht256_signed(P.vcur, T * NKV, false, cs);
-                        k::fwht256_signed(P.qcur, T * NH, false, cs);
-                    } else if (opt_.kv_q4 == 1) {
-                        k::fwht256_inplace_cuda(P.kcur, T * NKV, cs);
-                        k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
-                        k::fwht256_inplace_cuda(P.qcur, T * NH, cs);
-                    } else if (opt_.kv_q4 == 2) {
-                        k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
-                    }
                     const bool streamed = kv_streamed((size_t) a);
                     k::QsaAttnPools pools = kv_pools((size_t) a);
+                    const bool fused_i4r = opt_.kv_i4r != 0 && k::kv_i4r_hd_ok(HD) &&
+                                           (s.rope_dims == 0 || s.rope_dims == 64 || s.rope_dims == HD) &&
+                                           !strata::prefill::prefill_fp32_ref_enabled();
+                    if (!fused_i4r) {
+                        // the norm and RoPE take at most 65535 rows a launch: the chunk's heads in token slices
+                        auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* out,
+                                             int64_t heads, const int32_t* pos) {
+                            const int64_t per = 65535 / heads;
+                            for (int64_t t0 = 0; t0 < T; t0 += per) {
+                                const int n_rows = (int) (std::min(per, T - t0) * heads);
+                                if (gamma != nullptr) {
+                                    k::native_qsa_rms_norm_rope(in + t0 * heads * in_row, (int) in_row, gamma,
+                                                                out + t0 * heads * HD, n_rows, (int) HD,
+                                                                (int) s.rope_dims, eps, rope_of(b), pos + t0 * heads,
+                                                                cs);
+                                } else {
+                                    k::native_rope_apply(in + t0 * heads * in_row, out + t0 * heads * HD, n_rows,
+                                                         (int) HD, (int) s.rope_dims, rope_of(b), pos + t0 * heads, cs);
+                                }
+                            }
+                        };
+                        norm_rope(P.qfull, qw / NH, b.q_norm, P.qcur, NH, P.pos_q);
+                        norm_rope(P.kraw, HD, b.k_norm, P.kcur, NKV, P.pos_k);
+                        // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5 or i4r/i6r: all
+                        // three with signs (kv_tcq.hpp, kv_i4r.hpp); the output back below
+                        if (opt_.kv_i4r != 0) {
+                            k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
+                            k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
+                            k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
+                        } else if (opt_.kv_tcq != 0) {
+                            k::fwht256_signed(P.kcur, T * NKV, false, cs);
+                            k::fwht256_signed(P.vcur, T * NKV, false, cs);
+                            k::fwht256_signed(P.qcur, T * NH, false, cs);
+                        } else if (opt_.kv_q4 == 1) {
+                            k::fwht256_inplace_cuda(P.kcur, T * NKV, cs);
+                            k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
+                            k::fwht256_inplace_cuda(P.qcur, T * NH, cs);
+                        } else if (opt_.kv_q4 == 2) {
+                            k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
+                        }
+                    }
                     if (streamed) {
                         // --kv-resident: stage this layer's cells [0, pa) from the host copy into the staging pool
                         // (the identity layout), then the chunk's cells go to the host copy, the staging pool and the
@@ -2481,7 +2512,23 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         // kernel's stores over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                         const bool host_by_dma = opt_.kv_tcq == 0 &&
                                                  strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true, P.kv_stage.present());
-                        kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage, host_by_dma);
+                        if (fused_i4r) {
+                            const KvPtrs kp = kv_ptrs((size_t) a, -1);
+                            k::QkNormRopeFwhtKvI4r f3;
+                            f3.q_in = P.qfull; f3.k_in = P.kraw; f3.v_in = P.vcur; f3.q_out = P.qcur;
+                            f3.q_in_head_stride = qw / NH;
+                            f3.q_norm = b.q_norm; f3.k_norm = b.k_norm; f3.eps = eps;
+                            f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
+                            f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
+                            f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                            f3.page_table = table_of((size_t) a);
+                            f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
+                            f3.stage = &P.kv_stage;
+                            k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
+                        } else {
+                            kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
+                                            host_by_dma);
+                        }
                         if (host_by_dma)
                             k::kv_unstage_to_host(stage, kv_host_[(size_t) a], fmt, pa / qs.page_size,
                                                   (pa + T + qs.page_size - 1) / qs.page_size, qs, cs);
@@ -2495,6 +2542,17 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                kv_stream_slots_, qs, cs);
                         }
                         pools = stage;
+                    } else if (fused_i4r) {
+                        const KvPtrs kp = kv_ptrs((size_t) a, -1);
+                        k::QkNormRopeFwhtKvI4r f3;
+                        f3.q_in = P.qfull; f3.k_in = P.kraw; f3.v_in = P.vcur; f3.q_out = P.qcur;
+                        f3.q_in_head_stride = qw / NH;
+                        f3.q_norm = b.q_norm; f3.k_norm = b.k_norm; f3.eps = eps;
+                        f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
+                        f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
+                        f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                        f3.page_table = table_of((size_t) a);
+                        k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                     } else {
                         kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs);
                     }
@@ -3567,34 +3625,40 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         proj_hn(b.q, P.qfull);
                         proj_hn(b.k, P.kraw);
                         proj_hn(b.v, P.vcur);
-                        auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* dst,
-                                             int64_t heads, const int32_t* pos_d) {
-                            const int64_t per = 65535 / heads;
-                            for (int64_t rt = 0; rt < T; rt += per)
-                                k::native_qsa_rms_norm_rope(in + rt * heads * in_row, (int) in_row, gamma,
-                                                            dst + rt * heads * HD,
-                                                            (int) (std::min(per, T - rt) * heads), (int) HD,
-                                                            (int) s.rope_dims, eps, rope_of(b), pos_d + rt * heads, cs);
-                        };
-                        norm_rope(P.qfull, qw / NH, b.q_norm, P.qcur, NH, P.pos_q);
-                        norm_rope(P.kraw, HD, b.k_norm, P.kcur, NKV, P.pos_k);
-                        if (opt_.kv_i4r != 0) {
-                            k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
-                            k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
-                            k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
-                        } else if (opt_.kv_tcq != 0) {
-                            k::fwht256_signed(P.kcur, T * NKV, false, cs);
-                            k::fwht256_signed(P.vcur, T * NKV, false, cs);
-                            k::fwht256_signed(P.qcur, T * NH, false, cs);
-                        } else if (opt_.kv_q4 == 1) {
-                            k::fwht256_inplace_cuda(P.kcur, T * NKV, cs);
-                            k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
-                            k::fwht256_inplace_cuda(P.qcur, T * NH, cs);
-                        } else if (opt_.kv_q4 == 2) {
-                            k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
-                        }
                         const bool streamed = kv_streamed((size_t) a);
                         k::QsaAttnPools pools = kv_pools((size_t) a);
+                        const bool fused_i4r = opt_.kv_i4r != 0 && k::kv_i4r_hd_ok(HD) &&
+                                               (s.rope_dims == 0 || s.rope_dims == 64 || s.rope_dims == HD) &&
+                                               !strata::prefill::prefill_fp32_ref_enabled();
+                        if (!fused_i4r) {
+                            auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* dst,
+                                                 int64_t heads, const int32_t* pos_d) {
+                                const int64_t per = 65535 / heads;
+                                for (int64_t rt = 0; rt < T; rt += per)
+                                    k::native_qsa_rms_norm_rope(in + rt * heads * in_row, (int) in_row, gamma,
+                                                                dst + rt * heads * HD,
+                                                                (int) (std::min(per, T - rt) * heads), (int) HD,
+                                                                (int) s.rope_dims, eps, rope_of(b),
+                                                                pos_d + rt * heads, cs);
+                            };
+                            norm_rope(P.qfull, qw / NH, b.q_norm, P.qcur, NH, P.pos_q);
+                            norm_rope(P.kraw, HD, b.k_norm, P.kcur, NKV, P.pos_k);
+                            if (opt_.kv_i4r != 0) {
+                                k::fwht_i4r(P.kcur, T * NKV, (int) HD, false, cs);
+                                k::fwht_i4r(P.vcur, T * NKV, (int) HD, false, cs);
+                                k::fwht_i4r(P.qcur, T * NH, (int) HD, false, cs);
+                            } else if (opt_.kv_tcq != 0) {
+                                k::fwht256_signed(P.kcur, T * NKV, false, cs);
+                                k::fwht256_signed(P.vcur, T * NKV, false, cs);
+                                k::fwht256_signed(P.qcur, T * NH, false, cs);
+                            } else if (opt_.kv_q4 == 1) {
+                                k::fwht256_inplace_cuda(P.kcur, T * NKV, cs);
+                                k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
+                                k::fwht256_inplace_cuda(P.qcur, T * NH, cs);
+                            } else if (opt_.kv_q4 == 2) {
+                                k::fwht256_inplace_cuda(P.vcur, T * NKV, cs);
+                            }
+                        }
                         if (streamed) {
                             const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
                                           : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
@@ -3612,8 +3676,23 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             const bool host_by_dma = opt_.kv_tcq == 0 &&
                                                      strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true,
                                                                                    P.kv_stage.present());
-                            kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
-                                            host_by_dma);
+                            if (fused_i4r) {
+                                const KvPtrs kp = kv_ptrs((size_t) a, -1);
+                                k::QkNormRopeFwhtKvI4r f3;
+                                f3.q_in = P.qfull; f3.k_in = P.kraw; f3.v_in = P.vcur; f3.q_out = P.qcur;
+                                f3.q_in_head_stride = qw / NH;
+                                f3.q_norm = b.q_norm; f3.k_norm = b.k_norm; f3.eps = eps;
+                                f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
+                                f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
+                                f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                                f3.page_table = table_of((size_t) a);
+                                f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
+                                f3.stage = &P.kv_stage;
+                                k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
+                            } else {
+                                kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
+                                                host_by_dma);
+                            }
                             if (host_by_dma)
                                 k::kv_unstage_to_host(stage, kv_host_[(size_t) a], fmt, pa / qs.page_size,
                                                       (pa + T + qs.page_size - 1) / qs.page_size, qs, cs);
@@ -3625,6 +3704,17 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                                    kv_stream_slots_, qs, cs);
                             }
                             pools = stage;
+                        } else if (fused_i4r) {
+                            const KvPtrs kp = kv_ptrs((size_t) a, -1);
+                            k::QkNormRopeFwhtKvI4r f3;
+                            f3.q_in = P.qfull; f3.k_in = P.kraw; f3.v_in = P.vcur; f3.q_out = P.qcur;
+                            f3.q_in_head_stride = qw / NH;
+                            f3.q_norm = b.q_norm; f3.k_norm = b.k_norm; f3.eps = eps;
+                            f3.n_rot = (int) s.rope_dims; f3.rope = rope_of(b);
+                            f3.step = P.steps; f3.step_stride = k::kStepCount; f3.n_tok = T;
+                            f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
+                            f3.page_table = table_of((size_t) a);
+                            k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                         } else {
                             kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs);
                         }
