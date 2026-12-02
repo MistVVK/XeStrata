@@ -6311,7 +6311,7 @@ void PlainModel::log_state_hash(int64_t tokens) {
         }
         for (const auto& ib : st->qsa_index_) {
             if (!ib.tail) continue;
-            if (!hash(ib.tail, 3 * 128 * sizeof(float), false, index) ||
+            if (!hash(ib.tail, size_t{3} * 128 * sizeof(float), false, index) ||
                 !hash(ib.dead, 128 * sizeof(float), false, index) ||
                 !hash(ib.pooled, (size_t) (tokens / 4 + 1) * 128 * sizeof(float), false, index) ||
                 !hash(ib.block_pos, sizeof(int32_t), false, index)) return;

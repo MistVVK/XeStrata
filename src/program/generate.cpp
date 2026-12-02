@@ -10944,11 +10944,15 @@ int main(int argc, char** argv) {
             };
             std::string key;
             if (strata::spec::wide_calib_enabled() && strata::env_auto("TUNE_CACHE") != 0) {
-                strata::core::SessionFileIdentity identity;
-                std::string fp_err;
-                if (session_identity(identity, fp_err, {}))
-                    key = strata::core::wide_probe_key(identity.model, S, o.kv + ',' + std::to_string(identity.config),
-                                                       strata::kernels::cvec_enabled() ? cvec_digest : 0);
+                try {
+                    strata::core::SessionFileIdentity identity;
+                    std::string fp_err;
+                    if (session_identity(identity, fp_err, {}))
+                        key = strata::core::wide_probe_key(identity.model, S, o.kv + ',' + std::to_string(identity.config),
+                                                           strata::kernels::cvec_enabled() ? cvec_digest : 0);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "xestrata serve: wide-copy cache unavailable: %s\n", e.what());
+                }
             }
             auto& queue = strata::core::Runtime::get().stream(main_cs);
             if (!strata::core::load_wide_probe(queue, key, S, wide_calib)) {
