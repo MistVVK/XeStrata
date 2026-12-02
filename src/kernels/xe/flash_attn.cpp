@@ -22,6 +22,7 @@
 // chunk's K and V into its local memory as FP16 from the pools' cells (any page size, INT8 or Q4_0 codes decoded on
 // the way), every sub-group reading them there.
 #include "strata/kernels/flash_attn.hpp"
+#include "strata/prefill/act_contract.hpp"
 
 #include "strata/core/graph.hpp"
 #include "strata/core/per_device.hpp"
@@ -38,6 +39,7 @@
 #include "amd_wmma.hpp"
 #include "qsa_prompt_attn_esimd.hpp"
 #include "nv_mma.hpp"
+#include "flash_attn_i4r.hpp"
 #include "device_target.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_flash_attn
 #include "strata/kernels/device_arch_tag.hpp"
@@ -999,8 +1001,28 @@ bool run_wmma(sycl::queue& q, const FlashAttnArgs& a, int nw) {
     return a.out_f32 ? go(std::true_type{}) : go(std::false_type{});
 }
 
+// Whether this device's compile carries NVIDIA sm_80+ PTX matrix instructions: asked of the device once.
+bool nv_ptx_mma_built(sycl::queue& queue) {
+    static core::PerDevice<bool> per_device;
+    return per_device.get(queue.get_device(), [&queue] {
+        int* flag = sycl::malloc_device<int>(1, queue);
+        if (flag == nullptr) return false;
+        int got = 0;
+        try {
+            queue.single_task([=] { *flag = STRATA_NV_MMA; });
+            queue.memcpy(&got, flag, sizeof(int)).wait();
+        } catch (const sycl::exception&) { got = 0; }
+        sycl::free(flag, queue);
+        return got == 1;
+    });
+}
+
 template<int D>
 bool run_path(sycl::queue& q, const FlashAttnArgs& a, int nsg, int p) {
+    if (a.pools_format == kFmtI4r && !prefill::prefill_fp32_ref_enabled()) {
+        const bool ptx_ok = p == 2 && nv_ptx_mma_built(q);
+        if (xe::i4r_attn::run<D>(q, a, p, ptx_ok)) return true;
+    }
     switch (p) {
     case 0: return run_fmt<0, D>(q, a, nsg);
     case 1: return run_fmt<1, D>(q, a, nsg);
@@ -1944,7 +1966,7 @@ int decode_shared_kv_mode() {
 // rows t / HD, + NT / HD, ... in registers.  FP16 K and V only, dense or in pages of any size.
 constexpr int FMA_NT = 256;   // work-items a work-group
 
-template<int HD, int G, int BQ, int BK, bool F32>
+template<int HD, int G, int BQ, int BK, bool F32, bool I4R = false>
 struct FmaKernel {
     static constexpr int NT = FMA_NT, R = BQ * G, RS = NT / HD, OPT = R / RS, QS = HD + 4, KS = HD + 4;
     static constexpr int SG = NT / BK, SR = (R + SG - 1) / SG;   // the scores: row groups, rows a work-item
@@ -2006,12 +2028,19 @@ struct FmaKernel {
                 const int64_t c = c0 + jj;
                 h8 kv(0), vv(0);
                 if (c < keys) {
-                    const int64_t row = a.page_table == nullptr
-                                            ? c * a.kv_ld + h * HD
-                                            : (((int64_t) a.page_table[c / a.page_size] * a.n_kv + h) * a.page_size +
-                                               c % a.page_size) * HD;
-                    kv = *reinterpret_cast<const h8*>(a.k + row + dd);
-                    vv = *reinterpret_cast<const h8*>(a.v + row + dd);
+                    if constexpr (I4R) {
+                        const int64_t row = ((int64_t) a.pools.page_table[c / a.page_size] * a.n_kv + h) * a.page_size +
+                                            c % a.page_size;
+                        kv = i4r_row8<HD>(a.pools.k_i4r, a.pools.i4r_bits, row, dd);
+                        vv = i4r_row8<HD>(a.pools.v_i4r, a.pools.i4r_bits, row, dd);
+                    } else {
+                        const int64_t row = a.page_table == nullptr
+                                                ? c * a.kv_ld + h * HD
+                                                : (((int64_t) a.page_table[c / a.page_size] * a.n_kv + h) * a.page_size +
+                                                   c % a.page_size) * HD;
+                        kv = *reinterpret_cast<const h8*>(a.k + row + dd);
+                        vv = *reinterpret_cast<const h8*>(a.v + row + dd);
+                    }
                 }
                 *reinterpret_cast<h4*>(K + (ptrdiff_t) jj * KS + dd) = kv.template swizzle<0, 1, 2, 3>();
                 *reinterpret_cast<h4*>(K + (ptrdiff_t) jj * KS + dd + 4) = kv.template swizzle<4, 5, 6, 7>();
@@ -2077,9 +2106,9 @@ struct FmaKernel {
     }
 };
 
-template<int HD, int G, int BQ, int BK, bool F32>
+template<int HD, int G, int BQ, int BK, bool F32, bool I4R = false>
 void launch_fma(sycl::queue& q, const FlashAttnArgs& a) {
-    using K = FmaKernel<HD, G, BQ, BK, F32>;
+    using K = FmaKernel<HD, G, BQ, BK, F32, I4R>;
     const size_t blocks = (size_t) ((a.row_end - a.first + BQ - 1) / BQ);
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> qs(sycl::range<1>((size_t) K::R * K::QS), h), sc(sycl::range<1>((size_t) K::R * BK), h),
@@ -2093,29 +2122,29 @@ void launch_fma(sycl::queue& q, const FlashAttnArgs& a) {
 // the shapes the FMA form is built for: heads of 128 with 1, 2, 4, 6, 8, 10 or 16 query heads a KV head (6 and 16:
 // PLaMo 3 Translate's 2B and 0.8B), of 256 with 1, 2, 4, 6, 8 or 12 (BQ x G rows of 16 to 40 a work-group: within the
 // 48 KiB of local memory every GPU gives)
-template<bool F32>
+template<bool F32, bool I4R = false>
 bool run_fma_t(sycl::queue& q, const FlashAttnArgs& a) {
     const int64_t G = a.n_head / a.n_kv;
     if (a.head_dim == 128) {
         switch (G) {
-        case 1: launch_fma<128, 1, 16, 32, F32>(q, a); return true;
-        case 2: launch_fma<128, 2, 8, 32, F32>(q, a); return true;
-        case 4: launch_fma<128, 4, 4, 32, F32>(q, a); return true;
-        case 6: launch_fma<128, 6, 4, 32, F32>(q, a); return true;
-        case 8: launch_fma<128, 8, 2, 32, F32>(q, a); return true;
-        case 10: launch_fma<128, 10, 4, 32, F32>(q, a); return true;
-        case 16: launch_fma<128, 16, 2, 32, F32>(q, a); return true;
+        case 1: launch_fma<128, 1, 16, 32, F32, I4R>(q, a); return true;
+        case 2: launch_fma<128, 2, 8, 32, F32, I4R>(q, a); return true;
+        case 4: launch_fma<128, 4, 4, 32, F32, I4R>(q, a); return true;
+        case 6: launch_fma<128, 6, 4, 32, F32, I4R>(q, a); return true;
+        case 8: launch_fma<128, 8, 2, 32, F32, I4R>(q, a); return true;
+        case 10: launch_fma<128, 10, 4, 32, F32, I4R>(q, a); return true;
+        case 16: launch_fma<128, 16, 2, 32, F32, I4R>(q, a); return true;
         default: return false;
         }
     }
     if (a.head_dim == 256) {
         switch (G) {
-        case 1: launch_fma<256, 1, 16, 16, F32>(q, a); return true;
-        case 2: launch_fma<256, 2, 8, 16, F32>(q, a); return true;
-        case 4: launch_fma<256, 4, 4, 16, F32>(q, a); return true;
-        case 6: launch_fma<256, 6, 4, 16, F32>(q, a); return true;
-        case 8: launch_fma<256, 8, 2, 16, F32>(q, a); return true;
-        case 12: launch_fma<256, 12, 2, 16, F32>(q, a); return true;
+        case 1: launch_fma<256, 1, 16, 16, F32, I4R>(q, a); return true;
+        case 2: launch_fma<256, 2, 8, 16, F32, I4R>(q, a); return true;
+        case 4: launch_fma<256, 4, 4, 16, F32, I4R>(q, a); return true;
+        case 6: launch_fma<256, 6, 4, 16, F32, I4R>(q, a); return true;
+        case 8: launch_fma<256, 8, 2, 16, F32, I4R>(q, a); return true;
+        case 12: launch_fma<256, 12, 2, 16, F32, I4R>(q, a); return true;
         default: return false;
         }
     }
@@ -2123,8 +2152,15 @@ bool run_fma_t(sycl::queue& q, const FlashAttnArgs& a) {
 }
 
 bool run_fma(sycl::queue& q, const FlashAttnArgs& a) {
-    if (a.pools_format >= 0 || a.sel_ids != nullptr || (a.q == nullptr && a.q32 == nullptr)) return false;
-    return a.out_f32 ? run_fma_t<true>(q, a) : run_fma_t<false>(q, a);
+    if (a.sel_ids != nullptr || (a.q == nullptr && a.q32 == nullptr)) return false;
+    if (a.pools_format == kFmtI4r) {
+        if (!a.pools.page_table || !a.pools.k_i4r || !a.pools.v_i4r || !kv_i4r_bits_ok(a.pools.i4r_bits) ||
+            a.page_size <= 0)
+            return false;
+        return a.out_f32 ? run_fma_t<true, true>(q, a) : run_fma_t<false, true>(q, a);
+    }
+    if (a.pools_format >= 0) return false;
+    return a.out_f32 ? run_fma_t<true, false>(q, a) : run_fma_t<false, false>(q, a);
 }
 
 // ---- the selection form (Qwen3.8-Flash-Next's QSA: a query reads the cells it selected, FlashAttnArgs::sel_ids),
