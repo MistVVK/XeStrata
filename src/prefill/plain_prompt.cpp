@@ -42,6 +42,7 @@
 #include "strata/kernels/iqr.hpp"
 #include "strata/kernels/rad_ops.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/moe_route.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -1029,23 +1030,117 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         prefill::mmq::iota(P.identity, std::max<int64_t>(P.T * spec_.n_expert_used, P.T), cs);
         pg.identity = true;
     }
-    // the routed experts grouped by expert, on the host from this layer's ids (and the normed rows, for the
-    // CPU's share)
-    if (mapped_tables()) k::copy_i32_from_mapped(P.h_ids, P.ids, T * K, cs);   // a kernel writes them into the pinned buffer
-    if ((cpu_share && !strata::gpu::copy_async(P.h_hn, P.hn, (size_t) (T * N) * 4, cs)) ||
-        (!mapped_tables() && !strata::gpu::copy_async(P.h_ids, P.ids, (size_t) (T * K) * 4, cs)) || !strata::gpu::stream_sync(cs)) {
-        err = std::string("plain prompt: the routes: ") + strata::gpu::last_error();
-        return false;
+    const auto& f = lay.fmt[(size_t) ml];
+    const bool situ_fp16 = (f.act == k::kActSitu && P.f16 && f.gu_type != 42 && f.d_type != 42);
+    const bool mmq_avail = P.int8 || nogate_int8_ok(spec_, P.xq != nullptr && P.hq != nullptr && P.identity != nullptr);
+    const bool gpu_group = k::moe_route_gpu_enabled();
+    bool layer_all_res = !res_.empty() && (size_t) ((ml + 1) * E) <= res_.size();
+    if (layer_all_res && !tier_whole_) {
+        for (int64_t e = 0; e < E; ++e) {
+            if (res_[(size_t) (ml * E + e)] < 0) {
+                layer_all_res = false;
+                break;
+            }
+        }
     }
+    // E1 Fast Path 1: All experts of this layer are VRAM-resident and routed through MMQ -> pure GPU grouping
+    // (SLM histogram + parallel prefix sum + scatter) + compact GPU tile-run map with ZERO host sync / D2H / H2D.
+    // XESTRATA_GPU_ROUTER_GROUP=0 bypasses this and restores legacy host grouping.
+    const bool all_res_mmq =
+        gpu_group && layer_all_res && routes == nullptr && route_dump_ == nullptr && !opt_.vram_elastic &&
+        moe_ced_native_k_eff() == 0 && !situ_fp16 && mmq_avail &&
+        (f.tail_off != 0 || !P.f16 || P.int8_below == INT64_MAX ||
+         T * K < P.int8_below * std::min<int64_t>(E, std::max<int64_t>(T * K, 1)));
+    if (all_res_mmq && pg.ensure_grp_bufs(E) && pg.ensure_res_wtab(res_, cache_, n_moe_, E, cs) &&
+        prefill::mmq::run_map_reserve(std::min<int64_t>(T * K, E) + (T * K) / 16 + 1, cs)) {
+        const int64_t nr = T * K;
+        k::moe_route_lists(P.ids, nullptr, T, K, E, P.bounds, P.src, nullptr, pg.grp_cur_d, cs, P.slot, P.entry);
+        const int up_type = k::cpu::native_mixed_gu(f) ? f.up_type : f.gu_type;
+        const bool up_xq2 = k::iq_mmq_type_dup(up_type) != k::iq_mmq_type_dup(f.gu_type);
+        prefill::mmq::quantize_scatter(P.hn, P.slot, P.src, P.xq, f.gu_type, N, N, T, (int) K, cs);
+        if (up_xq2) prefill::mmq::quantize_scatter(P.hn, P.slot, P.src, P.xq2, up_type, N, N, T, (int) K, cs);
+        mark(1);
+        const int64_t gu_rows = f.has_gate ? 2 * FF : FF;
+        const uint8_t* const* layer_wtab = pg.res_wtab_d + ml * E;
+        prefill::mmq::Product gu;
+        gu.type = f.gu_type; gu.w_rows = gu_rows; gu.w_cols = N; gu.n = (int) E; gu.xq = P.xq;
+        gu.bounds = P.bounds; gu.ids = P.identity; gu.total_rows = nr; gu.max_rows = 0; gu.rows = nr;
+        gu.dst = P.gu; gu.ld_dst = gu_rows; gu.wtab = layer_wtab; gu.woff = 0;
+        if (k::cpu::native_mixed_gu(f)) {
+            gu.w_rows = FF;
+            pg.mmq.run(gu, cs);
+            gu.type = up_type; gu.xq = up_xq2 ? P.xq2 : P.xq; gu.dst = P.gu + FF; gu.woff = f.up_off;
+        }
+        prefill::mmq::Product dn;
+        dn.type = f.d_type; dn.w_rows = N; dn.w_cols = FF; dn.n = (int) E; dn.xq = P.hq;
+        dn.bounds = P.bounds; dn.ids = f.tail_off != 0 ? P.identity : P.entry;
+        dn.total_rows = nr; dn.max_rows = 0; dn.rows = nr;
+        dn.dst = f.tail_off != 0 ? P.dm : P.parts;
+        dn.ld_dst = N; dn.wtab = layer_wtab; dn.woff = f.down_off;
+        if (f.tail_off != 0) {
+            pg.mmq.run(gu, cs);
+            const prefill::mmq::TailAt ta = prefill::mmq::tails_of(dn, f.tail_off - f.down_off);
+            prefill::mmq::swiglu_tails(P.gu, P.hh, nr, FF, P.bounds, (int) E, ta, cs, f.act, f.situ_beta,
+                                       f.situ_linear_beta);
+            prefill::mmq::quantize(P.hh, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
+            pg.mmq.run(dn, cs);
+            prefill::mmq::scale_rows_tails(P.dm, N, N, nr, P.bounds, (int) E, ta, cs);
+        } else {
+            if (!f.has_gate || k::cpu::native_mixed_gu(f) ||
+                !pg.mmq.run_swiglu(gu, P.hq, f.d_type, nr, 0, /*interleaved=*/false, cs, f.act)) {
+                pg.mmq.run(gu, cs);
+                prefill::mmq::swiglu(P.gu, P.hh, nr, FF, /*interleaved=*/false, cs, false, f.act, f.situ_beta,
+                                     f.situ_linear_beta);
+                prefill::mmq::quantize(P.hh, nullptr, P.hq, f.d_type, FF, FF, nr, cs);
+            }
+            pg.mmq.run(dn, cs);
+        }
+        mark(2);
+        if (f.tail_off != 0)
+            k::gather_rows(reinterpret_cast<const uint8_t*>(P.dm), N * 4, P.slot, nr,
+                           reinterpret_cast<uint8_t*>(P.parts), cs);
+        return true;
+    }
+
+    // E1 Fast Path 2 (mixed resident/offloaded or FP16): histogram on GPU (D2H only E+1 ints instead of T*K) and
+    // scatter on GPU (H2D only E offsets instead of 2*T*K maps).
+    const bool use_gpu_hist = gpu_group && routes == nullptr && route_dump_ == nullptr && pg.ensure_grp_bufs(E);
     std::vector<int32_t> count((size_t) E, 0);
-    for (int64_t i = 0; i < T * K; ++i) {
-        const int32_t e = P.h_ids[i];
-        if (e == -1) continue;   // CED-MoE deferred sentinel
-        if (e < 0 || e >= E) { err = "plain prompt: a routed expert is out of range"; return false; }
-        ++count[(size_t) e];
-        heat_[(size_t) (ml * E + e)] += 1.0;
+    if (use_gpu_hist) {
+        k::moe_route_histogram(P.ids, T * K, E, pg.grp_cnt_d, cs, /*allow_neg1=*/true);
+        if ((cpu_share && !layer_all_res && !strata::gpu::copy_async(P.h_hn, P.hn, (size_t) (T * N) * 4, cs)) ||
+            !strata::gpu::copy_async(pg.grp_cnt_h, pg.grp_cnt_d, (size_t) (E + 1) * 4, cs) ||
+            !strata::gpu::stream_sync(cs)) {
+            err = std::string("plain prompt: the routes: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (pg.grp_cnt_h[E] != 0) {
+            err = "plain prompt: a routed expert is out of range";
+            return false;
+        }
+        for (int64_t e = 0; e < E; ++e) {
+            const int32_t c = pg.grp_cnt_h[e];
+            count[(size_t) e] = c;
+            if (c > 0) heat_[(size_t) (ml * E + e)] += (double) c;
+        }
+    } else {
+        // Legacy host grouping path (also used when routes/route_dump_ is requested or XESTRATA_GPU_ROUTER_GROUP=0).
+        if (mapped_tables()) k::copy_i32_from_mapped(P.h_ids, P.ids, T * K, cs);
+        if ((cpu_share && !strata::gpu::copy_async(P.h_hn, P.hn, (size_t) (T * N) * 4, cs)) ||
+            (!mapped_tables() && !strata::gpu::copy_async(P.h_ids, P.ids, (size_t) (T * K) * 4, cs)) ||
+            !strata::gpu::stream_sync(cs)) {
+            err = std::string("plain prompt: the routes: ") + strata::gpu::last_error();
+            return false;
+        }
+        for (int64_t i = 0; i < T * K; ++i) {
+            const int32_t e = P.h_ids[i];
+            if (e == -1) continue;   // CED-MoE deferred sentinel
+            if (e < 0 || e >= E) { err = "plain prompt: a routed expert is out of range"; return false; }
+            ++count[(size_t) e];
+            heat_[(size_t) (ml * E + e)] += 1.0;
+        }
+        dump_routes(ml, P.h_ids, T, K);
     }
-    dump_routes(ml, P.h_ids, T, K);
     // the int8 products while the experts this layer routes to average fewer rows than this GPU measured them faster
     // at (int8_below, prefill::mmq::int8_rows_below: Qwen3.8-Flash-Next's rule), else the FP16 path - where every one
     // of them is in VRAM: the FP16 path copies a missed expert on the compute queue before its dequantization, where
@@ -1057,11 +1152,6 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         routed += count[(size_t) e] > 0;
         missed += count[(size_t) e] > 0 && res_[(size_t) (ml * E + e)] < 0;
     }
-    const auto& f = lay.fmt[(size_t) ml];
-    // SiTU activations have a wider dynamic range than SwiGLU; when FP16 matrix engines are present, run them
-    // through dequant + FP16 GEMM (including tail-scaled NVFP4) instead of Q8_1 MMQ to preserve prefill accuracy.
-    const bool situ_fp16 = (f.act == k::kActSitu && P.f16 && f.gu_type != 42 && f.d_type != 42);
-    const bool mmq_avail = P.int8 || nogate_int8_ok(spec_, P.xq != nullptr && P.hq != nullptr && P.identity != nullptr);
     const bool use_mmq = !situ_fp16 && mmq_avail &&
                          (f.tail_off != 0 || !P.f16 || P.int8_below == INT64_MAX || missed > 0 ||
                           T * K < P.int8_below * std::max<int64_t>(routed, 1));
@@ -1125,7 +1215,30 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 }
         for (int32_t e : experts) gpu_rows += count[(size_t) e];
     }
-    {
+    // the group bounds: the routed rows of the experts in `experts` order, absolute
+    int64_t nb = 0;
+    for (int32_t e : experts) P.h_bounds[nb++] = start[(size_t) e];
+    P.h_bounds[nb] = (int32_t) gpu_rows;
+    if (use_gpu_hist) {
+        std::copy(start.begin(), start.end(), pg.grp_off_h);
+        if (!tables_up({{pg.grp_off_d, pg.grp_off_h, E}, {P.bounds, P.h_bounds, nb + 1}}, cs)) {
+            err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
+            return false;
+        }
+        k::moe_route_scatter_from_offsets(P.ids, nullptr, T, K, E, pg.grp_off_d, P.src, nullptr, pg.grp_cur_d, cs,
+                                          P.slot, P.entry);
+        if (!cpu_experts.empty()) {
+            int64_t cpu_rows_n = 0;
+            for (int32_t e : cpu_experts) cpu_rows_n += count[(size_t) e];
+            if (cpu_rows_n > 0 &&
+                (!strata::gpu::copy_async(P.h_src + gpu_rows, P.src + gpu_rows, (size_t) cpu_rows_n * 4, cs) ||
+                 !strata::gpu::copy_async(P.h_entry + gpu_rows, P.entry + gpu_rows, (size_t) cpu_rows_n * 4, cs) ||
+                 !strata::gpu::stream_sync(cs))) {
+                err = std::string("plain prompt: the CPU groups: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+    } else {
         std::vector<int32_t> fill(start);
         for (int64_t i = 0; i < T * K; ++i) {
             const int32_t e = P.h_ids[i];
@@ -1138,24 +1251,25 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             P.h_slot[i] = row;                  // where routing entry i finds its expert's output
             P.h_entry[row] = (int32_t) i;       // the int8 down product's: the row it writes
         }
-    }
-    // the group bounds: the routed rows of the experts in `experts` order, absolute
-    int64_t nb = 0;
-    for (int32_t e : experts) P.h_bounds[nb++] = start[(size_t) e];
-    P.h_bounds[nb] = (int32_t) gpu_rows;
-    const bool use_slot = !use_mmq || f.tail_off != 0;
-    if (!tables_up({{P.src, P.h_src, T * K}, {use_slot ? P.slot : P.entry, use_slot ? P.h_slot : P.h_entry, T * K},
-                    {P.bounds, P.h_bounds, nb + 1}}, cs)) {
-        err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
-        return false;
+        const bool use_slot = !use_mmq || f.tail_off != 0;
+        if (!tables_up({{P.src, P.h_src, T * K}, {use_slot ? P.slot : P.entry, use_slot ? P.h_slot : P.h_entry, T * K},
+                        {P.bounds, P.h_bounds, nb + 1}}, cs)) {
+            err = std::string("plain prompt: the groups: ") + strata::gpu::last_error();
+            return false;
+        }
     }
     // a layer whose gate and up differ in type: up's rows too, into xq2 where the two repeat the
     // blocks differently (Q2_K against another type)
     const int up_type = k::cpu::native_mixed_gu(f) ? f.up_type : f.gu_type;
     const bool up_xq2 = k::iq_mmq_type_dup(up_type) != k::iq_mmq_type_dup(f.gu_type);
     if (use_mmq) {
-        prefill::mmq::quantize(P.hn, P.src, P.xq, f.gu_type, N, N, T * K, cs);
-        if (up_xq2) prefill::mmq::quantize(P.hn, P.src, P.xq2, up_type, N, N, T * K, cs);
+        if (use_gpu_hist && moe_ced_native_k_eff() == 0) {
+            prefill::mmq::quantize_scatter(P.hn, P.slot, P.src, P.xq, f.gu_type, N, N, T, (int) K, cs);
+            if (up_xq2) prefill::mmq::quantize_scatter(P.hn, P.slot, P.src, P.xq2, up_type, N, N, T, (int) K, cs);
+        } else {
+            prefill::mmq::quantize(P.hn, P.src, P.xq, f.gu_type, N, N, T * K, cs);
+            if (up_xq2) prefill::mmq::quantize(P.hn, P.src, P.xq2, up_type, N, N, T * K, cs);
+        }
     } else {
         prefill::gather_rows16(P.x16, P.src, P.xs16, T * K, N, cs);
     }
