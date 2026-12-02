@@ -376,7 +376,7 @@ struct Gdn {
         }
     };
 
-    static void gates(Gates g, int64_t T, void* stream) {
+    static void gates(const Gates& g, int64_t T, void* stream) {
         auto ev = Q(stream).parallel_for(sycl::range<1>((size_t) (T * HV)), [=](sycl::id<1> id) {
             g.write((int64_t) id[0]);
         });
