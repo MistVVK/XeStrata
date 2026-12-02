@@ -698,7 +698,7 @@
   },
   "EXPERT_TINYLFU": {
    "reads": [
-    "src/core/expert_cache.cpp:244"
+    "src/core/expert_cache.cpp:245"
    ]
   },
   "EXP_MODE": {
@@ -1433,7 +1433,7 @@
   },
   "LEND_PROMPT_REFILL": {
    "reads": [
-    "src/core/expert_cache.cpp:289"
+    "src/core/expert_cache.cpp:290"
    ]
   },
   "LFUSE_GATE": {

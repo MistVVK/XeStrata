@@ -84,8 +84,8 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
                           const std::vector<double>* heat = nullptr);
 
 bool profile_cov_quota_enabled();
-/// Interleave the layer rankings so every feasible prefix brings layers toward the same cumulative coverage.
-void equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
+/// Interleave layers with routing measurements toward equal cumulative coverage. False leaves the profile intact.
+bool equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
                                const std::vector<uint32_t>& frequency);
 
 /// Decayed TinyLFU for an adaptive L1. Routing updates the sketch on hits and misses, and touches only hits.

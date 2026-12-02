@@ -6315,7 +6315,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     std::vector<std::pair<int32_t, int32_t>> profile_all;   // a layer split: the whole ranking
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
-    if (!o.expert_cache_per_layer)
+    const bool quota_applied = !o.expert_cache_per_layer &&
         strata::core::equalize_profile_coverage(profile, g.n_layers, g.n_expert, profile_frequency);
     // ---- layer split across GPUs: "auto" places the split points by a cost model of one decode window, measured on
     // the 5080 + 3090 rig (bench/results/2026-09-29-layer-split):
@@ -6970,7 +6970,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "                 compulsory-miss (fills with whatever the run routes first).\n");
         } else {
             std::fprintf(stderr, "                 PROFILE, %s initial fill.\n",
-                         strata::core::profile_cov_quota_enabled() ? "coverage-equalized" : "ranked by routing frequency");
+                         quota_applied ? "coverage-equalized" : "ranked by routing frequency");
         }
     }
     // ---- R4.2e: fill the tier from the profile.  This is the only place the plan is applied, and it runs
