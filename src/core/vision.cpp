@@ -602,7 +602,7 @@ void Vision::build_inkling_vit(const std::unordered_map<std::string, VitTensor>&
     if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
 }
 
-// Reads the embedded Qwen3-VL / Qwen3.5 ViT weights (`v.*`) and `vision_config.*` metadata from a .rad v2 container.
+// Reads the embedded ViT weights (`v.*`) and `vision_config.*` metadata from a .rad v2 container.
 bool Vision::read_rad(const std::string& path, std::string& err) {
     try {
         rad::RadReader r;
@@ -610,6 +610,106 @@ bool Vision::read_rad(const std::string& path, std::string& err) {
         if (r.find("v.patch.weight") == nullptr) {
             err = "vision: " + path + " has no embedded vision tower (v.patch.weight)";
             return false;
+        }
+        // Inkling-2-Mini's CLIP-style tower (class token, LayerScale, fused qkv, proj_in/proj_out): place its v.*
+        // tensors under the model.visual.* names build_inkling_vit reads, splitting the fused qkv into q/k/v.
+        if (r.find("v.cls.weight") != nullptr) {
+            int64_t layers = inkling_defaults();
+            auto gi = [&](const char* k, int64_t def) -> int64_t {
+                int64_t v = 0;
+                return (r.get_i(k, v) && v > 0) ? v : def;
+            };
+            C_ = gi("vision_config.hidden_size", C_);
+            heads_ = gi("vision_config.num_attention_heads", heads_);
+            patch_ = gi("vision_config.native_patch_size", patch_);
+            merge_ = gi("vision_config.adapter_merge_size", merge_);
+            grid_ = gi("vision_config.posemb_grid_size", grid_);
+            out_dim_ = gi("vision_config.text_hidden_size", out_dim_);
+            layers = gi("vision_config.num_hidden_layers", layers);
+            ffn_ = C_ * gi("vision_config.mlp_ratio", 4);
+            double eps_d = eps_;
+            if (r.get_f("vision_config.layer_norm_eps", eps_d) && eps_d > 0.0) eps_ = (float) eps_d;
+            if (C_ % heads_ != 0 || C_ / heads_ % 4 != 0 || C_ / heads_ > 128)
+                throw std::runtime_error("vision: unsupported .rad attention shape");
+            const int64_t hd = C_ / heads_;
+            std::unordered_map<std::string, VitTensor> view;
+            std::vector<std::vector<uint8_t>> keep;   // Q/K rows reordered for the shared encoder
+            auto codes = [&](const std::string& name, int& type, std::vector<int64_t>& shape) -> const void* {
+                const auto* e = r.find(name);
+                if (e == nullptr) throw std::runtime_error("vision: missing .rad tensor " + name);
+                const rad::RadEncPlane* ep = nullptr;
+                const rad::RadFilePlane* plane = nullptr;
+                const uint8_t* p = r.find_plane(*e, "codes", &plane, &ep);
+                if (p == nullptr || ep == nullptr) throw std::runtime_error("vision: no codes for " + name);
+                if (ep->dtype == rad::kRadBf16) type = kTypeBF16;
+                else if (ep->dtype == rad::kRadF32) type = kTypeF32;
+                else throw std::runtime_error("vision: unsupported .rad vision dtype for " + name);
+                shape.assign(e->shape, e->shape + e->rank);
+                if (elements(shape) > plane->bytes / type_bytes(type))
+                    throw std::runtime_error("vision: truncated .rad tensor " + name);
+                return p;
+            };
+            auto add = [&](const std::string& vis, const std::string& rad_name) {
+                VitTensor vt;
+                vt.data = codes(rad_name, vt.type, vt.shape);
+                view[vis] = std::move(vt);
+            };
+            auto split_qkv = [&](const std::string& name, const std::string& pfx, bool weight) {
+                int type = 0;
+                std::vector<int64_t> shape;
+                const uint8_t* data = static_cast<const uint8_t*>(codes(name, type, shape));
+                const std::vector<int64_t> expected = weight ? std::vector<int64_t>{3 * C_, C_}
+                                                               : std::vector<int64_t>{3 * C_};
+                if (shape != expected) throw std::runtime_error("vision: bad fused QKV shape for " + name);
+                const size_t row_bytes = (size_t) (weight ? C_ : 1) * type_bytes(type);
+                const size_t part_bytes = (size_t) C_ * row_bytes;
+                const char* pn[3] = {"q_proj", "k_proj", "v_proj"};
+                for (int j = 0; j < 3; ++j) {
+                    const uint8_t* part = data + (size_t) j * part_bytes;
+                    if (j < 2) {
+                        // .rad folds split-half RoPE into Q/K. Restore adjacent pairs for build_inkling_vit.
+                        auto& buf = keep.emplace_back(part_bytes);
+                        for (int64_t row = 0; row < C_; ++row) {
+                            const int64_t lane = row % hd;
+                            const int64_t src = row - lane + lane / 2 + (lane % 2) * (hd / 2);
+                            std::memcpy(buf.data() + (size_t) row * row_bytes, part + (size_t) src * row_bytes,
+                                        row_bytes);
+                        }
+                        part = buf.data();
+                    }
+                    view[pfx + pn[j] + (weight ? ".weight" : ".bias")] =
+                        {type, weight ? std::vector<int64_t>{C_, C_} : std::vector<int64_t>{C_}, part};
+                }
+            };
+            const std::string eb = "model.visual.backbone.embeddings.";
+            add(eb + "patch_embedding.weight", "v.patch.weight");
+            add(eb + "class_embedding", "v.cls.weight");
+            add(eb + "cls_position_embedding", "v.cls_pos.weight");
+            add(eb + "position_embedding", "v.pos.weight");
+            add("model.visual.backbone.ln_pre.weight", "v.ln_pre.weight");
+            add("model.visual.backbone.ln_pre.bias", "v.ln_pre.bias");
+            for (int64_t i = 0; i < layers; ++i) {
+                const std::string vp = "v.blk." + std::to_string(i) + ".";
+                const std::string lp = "model.visual.backbone.layers." + std::to_string(i);
+                add(lp + ".ln_1.weight", vp + "ln_1.weight");
+                add(lp + ".ln_1.bias", vp + "ln_1.bias");
+                add(lp + ".ln_2.weight", vp + "ln_2.weight");
+                add(lp + ".ln_2.bias", vp + "ln_2.bias");
+                split_qkv(vp + "qkv.weight", lp + ".self_attn.", true);
+                split_qkv(vp + "qkv.bias", lp + ".self_attn.", false);
+                add(lp + ".self_attn.out_proj.weight", vp + "out_proj.weight");
+                add(lp + ".self_attn.out_proj.bias", vp + "out_proj.bias");
+                add(lp + ".mlp.c_fc.weight", vp + "c_fc.weight");
+                add(lp + ".mlp.c_fc.bias", vp + "c_fc.bias");
+                add(lp + ".mlp.c_proj.weight", vp + "c_proj.weight");
+                add(lp + ".mlp.c_proj.bias", vp + "c_proj.bias");
+                add(lp + ".ls_1.gamma", vp + "ls_1.gamma");
+                add(lp + ".ls_2.gamma", vp + "ls_2.gamma");
+            }
+            add("model.visual.proj_in.weight", "v.proj_in.weight");
+            add("model.visual.proj_out.weight", "v.proj_out.weight");
+            build_inkling_vit(view, layers, path);
+            return true;
         }
         has_cls_ = false;
         neox_rope_ = true;
