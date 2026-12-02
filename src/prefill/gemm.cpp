@@ -283,7 +283,7 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     namespace sx = sycl::ext::oneapi::experimental;
     const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
     const bool lib_ok = lib_takes(dev, k), mma = strata::kernels::mma_products(t, k == Own::kn);
-    const bool own_ok = !lib_ok || mma;
+    const bool own_ok = !lib_ok || mma || (k != Own::kn && T <= 256 && strata::kernels::xmx_available(t));
     if (lib_ok && library) return Pick::lib;
     int rows = 0;
     while (((int64_t) 1 << rows) < T) ++rows;

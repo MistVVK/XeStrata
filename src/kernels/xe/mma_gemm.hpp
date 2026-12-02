@@ -55,4 +55,17 @@ sycl::event mma_gemm_kn(sycl::queue& q, const uint16_t* X, const uint16_t* W, in
 sycl::event mma_gemm_grouped(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
                              const int32_t* bounds, int G, int64_t max_rows, int64_t N, int64_t K);
 
+/// Shared W0-3 Split-K workspace acquisition (BudgetSlot::SplitKWorkspace) for mma_gemm and xmx_gemm.
+/// Returns `{nullptr, 1}` when T > 256, matrix engines are off (XESTRATA_NO_XMX=1), max_compute_units < 16,
+/// or the budget cannot grant at least 2 slices; shrinks `slices` to fit the granted budget otherwise.
+struct SplitKGrant {
+    float* ptr = nullptr;
+    int64_t slices = 1;
+};
+SplitKGrant acquire_split_k(sycl::queue& q, int64_t want_slices, int64_t T, int64_t N);
+
+/// Vectorized Split-K slice reduction: sums `ns` partial [T, N] slices into Y[T, ldy] (adding into Y when `accumulate`).
+sycl::event reduce_split_k(sycl::queue& q, const float* part, float* Y, int64_t ns, int64_t T, int64_t N, int64_t ldy,
+                           bool accumulate = false);
+
 }  // namespace strata::kernels::xe
