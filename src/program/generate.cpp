@@ -9660,7 +9660,7 @@ int main(int argc, char** argv) {
             // a batch slot's image carries no retained K/V (that describes the main session's conversation), and the
             // main session's stays retained for its own park
             const int64_t retained_n = src.main ? conversations.retained_tokens() : 0;
-            auto reuse = src.main ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
+            auto reuse = src.main ? conversations.take_reuse_for(src.ids, src.imgs)   // never another conversation's K/V
                                   : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
                 std::fprintf(stderr, "xestrata serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
@@ -13084,7 +13084,9 @@ int main(int argc, char** argv) {
             // the next turn of the live conversation itself: it resumes at that conversation's last checkpoint, past
             // which the session holds only the last reply as the client no longer sends it (its thinking dropped from
             // the history) or a reply it asks again
-            const bool next_turn = !from_live && resume > 0 && resume == newest_ckpt;
+            const bool orphaned_image = strata::core::orphan_image_splice_enabled() && !live_imgs.empty() &&
+                                        live_imgs.back().start >= resume;
+            const bool next_turn = !from_live && !orphaned_image && resume > 0 && resume == newest_ckpt;
             // --batch: an idle slot that holds the start of this prompt (the conversation it served last) is a source
             // too - its session is copied back below, so only the new part is read (#465)
             int slot_source = -1;
@@ -13216,7 +13218,7 @@ int main(int argc, char** argv) {
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             if (incoming || borrow) slot_source = -1;
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
+            if (!orphaned_image && req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
                 resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
@@ -13251,7 +13253,10 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (blocked) {
+                const auto* donor = conversations.find(parked.serial);
+                const bool orphaned_donor = strata::core::orphan_image_splice_enabled() && donor != nullptr &&
+                                            !donor->live.imgs.empty() && donor->live.imgs.back().start >= parked.tokens;
+                if (blocked && !orphaned_donor) {
                     // the outgoing conversation fits only in the donor's room: it keeps its place, the donor is
                     // taken whole as before (it was validated above)
                     std::fprintf(stderr, "xestrata serve: conversation cache: no room beside the parked conversation "
@@ -13402,7 +13407,7 @@ int main(int argc, char** argv) {
                 from_live = in_live;
                 // (a layer split captures in full: its K/V is copied from several devices)
                 if (strata::env_get("SNAPSHOT_FULL_CAPTURE") == nullptr && conv_stages.empty())
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), live);
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), live, live_imgs);
                 incoming.reset();   // the running state and checkpoint copies are not needed any more
                 std::fprintf(stderr, "xestrata serve: conversation cache: restored %lld tokens (%s, from %s) in %.1f ms; "
                                      "parked=%zu bytes=%zu\n",

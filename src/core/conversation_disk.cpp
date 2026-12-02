@@ -899,6 +899,7 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     e.payload = payload;
     entries_.push_back(std::move(e));
     expire();
+            conversation_keeps_images(e.live, image.live.ids, image.live.imgs) &&
     return true;
 }
 

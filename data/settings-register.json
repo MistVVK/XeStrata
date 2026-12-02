@@ -27,7 +27,7 @@
   },
   "ALLOWED_HOSTS": {
    "reads": [
-    "serve/server.py:15036"
+    "serve/server.py:15139"
    ]
   },
   "ALLOW_UNPINNED": {
@@ -38,8 +38,8 @@
   },
   "API_KEY": {
    "reads": [
-    "serve/server.py:14596",
-    "serve/server.py:15004",
+    "serve/server.py:14693",
+    "serve/server.py:15107",
     "setup.py:10522",
     "tools/diagnose.py:170",
     "tools/served_ppl_check.py:67"
@@ -83,9 +83,9 @@
   "ASYNC_CKPT": {
    "reads": [
     "src/core/conversation_state.cpp:250",
-    "src/core/plain_model.cpp:6959",
+    "src/core/plain_model.cpp:6961",
     "src/core/state_freeze.cpp:231",
-    "src/program/generate.cpp:9807"
+    "src/program/generate.cpp:9811"
    ]
   },
   "ATTN_BWD_FORM": {
@@ -127,7 +127,7 @@
   "AUX_CPUS": {
    "reads": [
     "src/program/generate.cpp:6257",
-    "src/program/plain_generate.cpp:4183"
+    "src/program/plain_generate.cpp:4272"
    ]
   },
   "AUX_IO_SMT": {
@@ -137,7 +137,7 @@
   },
   "AUX_STAGER": {
    "reads": [
-    "src/prefill/prefill.cpp:517"
+    "src/prefill/prefill.cpp:521"
    ]
   },
   "BATCH_ATTN_ROWS": {
@@ -158,15 +158,15 @@
   },
   "BATCH_MTP": {
    "reads": [
-    "serve/server.py:4803",
+    "serve/server.py:4880",
     "src/program/generate.cpp:5599",
-    "src/program/plain_generate.cpp:3605"
+    "src/program/plain_generate.cpp:3694"
    ]
   },
   "BATCH_MTP_SERIAL": {
    "reads": [
     "src/program/generate.cpp:5585",
-    "src/program/plain_generate.cpp:971"
+    "src/program/plain_generate.cpp:975"
    ]
   },
   "BATCH_TRACE": {
@@ -177,7 +177,7 @@
   "BDRAFT_SHEAD": {
    "reads": [
     "src/core/bdraft2_runner.cpp:147",
-    "src/program/plain_generate.cpp:4246"
+    "src/program/plain_generate.cpp:4335"
    ]
   },
   "BF16_GEMM_BLOCK": {
@@ -202,12 +202,12 @@
   },
   "BIH3_F16_ROWS": {
    "reads": [
-    "src/prefill/prefill.cpp:1696"
+    "src/prefill/prefill.cpp:1772"
    ]
   },
   "BIH3_PROMPT_F16": {
    "reads": [
-    "src/prefill/prefill.cpp:1691"
+    "src/prefill/prefill.cpp:1767"
    ]
   },
   "BLAS": {
@@ -229,7 +229,7 @@
   },
   "BLOCKING_CONSOLE": {
    "reads": [
-    "serve/server.py:14521"
+    "serve/server.py:14618"
    ]
   },
   "CACHE_DIR": {
@@ -240,7 +240,7 @@
   },
   "CACHE_MESSAGE_BOUNDARY": {
    "reads": [
-    "src/program/generate.cpp:14121"
+    "src/program/generate.cpp:14177"
    ]
   },
   "CANON": {
@@ -259,7 +259,7 @@
    "reads": [
     "src/core/conversation_state.cpp:249",
     "src/program/generate.cpp:3890",
-    "src/program/generate.cpp:9807"
+    "src/program/generate.cpp:9811"
    ]
   },
   "CKPT_GATHER": {
@@ -270,13 +270,13 @@
   },
   "CKPT_REREAD": {
    "reads": [
-    "src/program/generate.cpp:13457",
-    "src/program/generate.cpp:13534"
+    "src/program/generate.cpp:13512",
+    "src/program/generate.cpp:13589"
    ]
   },
   "CKPT_STAGE": {
    "reads": [
-    "src/program/generate.cpp:9808"
+    "src/program/generate.cpp:9812"
    ]
   },
   "CKPT_VRAM_SLOTS": {
@@ -377,7 +377,7 @@
   },
   "CVEC_FUSE": {
    "reads": [
-    "src/prefill/prefill.cpp:5385"
+    "src/prefill/prefill.cpp:5565"
    ]
   },
   "DBG_GDN": {
@@ -389,22 +389,22 @@
   "DBG_NAN": {
    "reads": [
     "src/core/verify.cpp:2597",
-    "src/prefill/prefill.cpp:4011",
-    "src/prefill/prefill.cpp:5328",
-    "src/prefill/prefill.cpp:5341",
-    "src/prefill/prefill.cpp:5561"
+    "src/prefill/prefill.cpp:4145",
+    "src/prefill/prefill.cpp:5508",
+    "src/prefill/prefill.cpp:5521",
+    "src/prefill/prefill.cpp:5746"
    ]
   },
   "DEBUG": {
    "reads": [
     "serve/mcp.py:161",
-    "serve/server.py:8102",
-    "serve/server.py:8283"
+    "serve/server.py:8199",
+    "serve/server.py:8380"
    ]
   },
   "DECODE_TIMING": {
    "reads": [
-    "src/program/generate.cpp:14386"
+    "src/program/generate.cpp:14442"
    ]
   },
   "DEC_BATCH": {
@@ -441,8 +441,8 @@
   },
   "DF2_BLOCK_LOG": {
    "reads": [
-    "src/program/generate.cpp:15882",
-    "src/program/plain_generate.cpp:3288"
+    "src/program/generate.cpp:15938",
+    "src/program/plain_generate.cpp:3376"
    ]
   },
   "DF2_GEMM_PAIR16": {
@@ -529,7 +529,7 @@
   },
   "DRAFT_COSTS_DIR": {
    "reads": [
-    "serve/server.py:4855"
+    "serve/server.py:4932"
    ]
   },
   "DRAFT_INT2": {
@@ -537,7 +537,7 @@
     "src/core/draft_head.cpp:249",
     "src/core/mtp.cpp:509",
     "src/core/mtp.cpp:737",
-    "src/core/plain_model.cpp:8715"
+    "src/core/plain_model.cpp:8772"
    ]
   },
   "DRAFT_INT2_K": {
@@ -577,7 +577,7 @@
   },
   "DRAFT_TIMING": {
    "reads": [
-    "src/prefill/prefill.cpp:2639"
+    "src/prefill/prefill.cpp:2774"
    ]
   },
   "DRAFT_VERIFY": {
@@ -592,14 +592,14 @@
   },
   "DUMP_FIRST_LOGITS": {
    "reads": [
-    "src/program/generate.cpp:15422"
+    "src/program/generate.cpp:15478"
    ]
   },
   "DYNAMIC_CHUNK": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:1971",
-    "src/prefill/prefill.cpp:2989",
-    "src/prefill/prefill.cpp:93"
+    "src/prefill/plain_prompt.cpp:2009",
+    "src/prefill/prefill.cpp:3122",
+    "src/prefill/prefill.cpp:94"
    ]
   },
   "DYNAMIC_MMVQ_SCRATCH": {
@@ -629,7 +629,7 @@
   },
   "EMB_REUSE_ACCOUNT": {
    "reads": [
-    "src/prefill/prefill.cpp:145"
+    "src/prefill/prefill.cpp:149"
    ]
   },
   "ENGINE_NICE": {
@@ -644,7 +644,7 @@
   },
   "ERNIE_PROFILE": {
    "reads": [
-    "src/core/plain_model_ernie.cpp:4511"
+    "src/core/plain_model_ernie.cpp:4513"
    ]
   },
   "ERNIE_SSD_READERS": {
@@ -693,7 +693,7 @@
     "src/kernels/xe/native_moe.cpp:61",
     "src/prefill/kernels.cpp:1524",
     "src/prefill/kernels.cpp:1545",
-    "src/prefill/prefill.cpp:167"
+    "src/prefill/prefill.cpp:171"
    ]
   },
   "EXP_MODE": {
@@ -744,12 +744,12 @@
   },
   "FOLLOW": {
    "reads": [
-    "src/program/generate.cpp:14332"
+    "src/program/generate.cpp:14388"
    ]
   },
   "FOLLOW_LOGPOS": {
    "reads": [
-    "src/program/generate.cpp:14353"
+    "src/program/generate.cpp:14409"
    ]
   },
   "FORCE_AVX2": {
@@ -776,7 +776,7 @@
   },
   "FUSE_HITS": {
    "reads": [
-    "src/kernels/xe/native_moe.cpp:144"
+    "src/kernels/xe/native_moe.cpp:145"
    ]
   },
   "GDN_CHUNKED": {
@@ -786,7 +786,7 @@
   },
   "GDN_CHUNK_TC": {
    "reads": [
-    "src/prefill/gdn_chunk.cpp:2272"
+    "src/prefill/gdn_chunk.cpp:1782"
    ]
   },
   "GDN_COMMIT_SPLIT": {
@@ -838,13 +838,13 @@
     "serve/images.py:2973",
     "serve/images.py:6661",
     "serve/lora_train.py:400",
-    "serve/server.py:14757",
-    "serve/server.py:14937",
-    "serve/server.py:14942",
-    "serve/server.py:14945",
-    "serve/server.py:15137",
-    "serve/server.py:4353",
-    "serve/server.py:5068",
+    "serve/server.py:14854",
+    "serve/server.py:15040",
+    "serve/server.py:15045",
+    "serve/server.py:15048",
+    "serve/server.py:15240",
+    "serve/server.py:4430",
+    "serve/server.py:5145",
     "src/core/device.cpp:230",
     "src/core/device.cpp:242",
     "src/program/plain_generate.cpp:274"
@@ -852,7 +852,7 @@
   },
   "GPU_ROUTER_GROUP": {
    "reads": [
-    "src/kernels/xe/moe_route.cpp:110"
+    "src/kernels/xe/moe_route.cpp:252"
    ]
   },
   "GPU_WAIT_LIMIT_S": {
@@ -862,7 +862,7 @@
   },
   "GRAMMAR": {
    "reads": [
-    "serve/server.py:5653"
+    "serve/server.py:5730"
    ]
   },
   "GROUPED_BENCH": {
@@ -887,12 +887,12 @@
   },
   "HANDOFF_PIPE": {
    "reads": [
-    "src/prefill/prefill.cpp:756"
+    "src/prefill/prefill.cpp:761"
    ]
   },
   "HANDOFF_PIPE_WORKER": {
    "reads": [
-    "src/prefill/prefill.cpp:768"
+    "src/prefill/prefill.cpp:773"
    ]
   },
   "HC_HOST": {
@@ -902,7 +902,7 @@
   },
   "HC_PREFILL_FUSE": {
    "reads": [
-    "src/prefill/prefill.cpp:163"
+    "src/prefill/prefill.cpp:167"
    ]
   },
   "HC_Q8": {
@@ -944,7 +944,7 @@
   },
   "HTTP_BACKLOG": {
    "reads": [
-    "serve/server.py:13353"
+    "serve/server.py:13450"
    ]
   },
   "HUNYUANIMAGE3_HOST_ENDS": {
@@ -974,7 +974,7 @@
   },
   "IDX_FP16_CHECK": {
    "reads": [
-    "src/prefill/prefill.cpp:3885"
+    "src/prefill/prefill.cpp:4019"
    ]
   },
   "IGNORE_HANG": {
@@ -1005,12 +1005,12 @@
   },
   "IMAGE_URL_PRIVATE": {
    "reads": [
-    "serve/server.py:3393"
+    "serve/server.py:3418"
    ]
   },
   "INKLING_BUDGET_CAP": {
    "reads": [
-    "serve/server.py:5494"
+    "serve/server.py:5571"
    ]
   },
   "INKLING_EFFORT": {
@@ -1036,17 +1036,17 @@
   },
   "INKLING_PROMPT_CKPT": {
    "reads": [
-    "serve/server.py:7590"
+    "serve/server.py:7687"
    ]
   },
   "INKLING_SHARED_PREFIX": {
    "reads": [
-    "serve/server.py:7046"
+    "serve/server.py:7139"
    ]
   },
   "INKLING_THINKING_BUDGET": {
    "reads": [
-    "serve/server.py:5489"
+    "serve/server.py:5566"
    ]
   },
   "INTRA_HYBRID": {
@@ -1239,7 +1239,7 @@
   },
   "KVA_GDN_NORM": {
    "reads": [
-    "src/prefill/prefill.cpp:3636"
+    "src/prefill/prefill.cpp:3770"
    ]
   },
   "KVA_MODE": {
@@ -1315,7 +1315,7 @@
   },
   "KV_RESIDENT": {
    "reads": [
-    "src/program/plain_generate.cpp:3761"
+    "src/program/plain_generate.cpp:3850"
    ]
   },
   "KV_RING_OFF": {
@@ -1325,10 +1325,10 @@
   },
   "KV_ROT": {
    "reads": [
-    "src/program/generate.cpp:16471",
+    "src/program/generate.cpp:16528",
     "src/program/generate.cpp:3468",
-    "src/program/generate.cpp:9509",
-    "src/program/generate.cpp:9614"
+    "src/program/generate.cpp:9511",
+    "src/program/generate.cpp:9616"
    ]
   },
   "KV_SPLIT_THREADS": {
@@ -1338,7 +1338,7 @@
   },
   "KV_STAGE_OWN": {
    "reads": [
-    "src/prefill/prefill.cpp:1121"
+    "src/prefill/prefill.cpp:1129"
    ]
   },
   "KV_TCQ_DEFER": {
@@ -1360,7 +1360,7 @@
   "LATENT_A": {
    "reads": [
     "src/core/moe_window.cpp:176",
-    "src/prefill/prefill.cpp:2298",
+    "src/prefill/prefill.cpp:2422",
     "src/program/generate.cpp:2453"
    ]
   },
@@ -1392,7 +1392,7 @@
   },
   "LATENT_FUSED": {
    "reads": [
-    "src/prefill/prefill.cpp:1570"
+    "src/prefill/prefill.cpp:1646"
    ]
   },
   "LATENT_STREAM": {
@@ -1415,10 +1415,10 @@
   },
   "LAYER_SPLIT": {
    "reads": [
-    "serve/server.py:14787",
-    "serve/server.py:4704",
-    "serve/server.py:5014",
-    "serve/server.py:5140"
+    "serve/server.py:14884",
+    "serve/server.py:4781",
+    "serve/server.py:5091",
+    "serve/server.py:5217"
    ]
   },
   "LAZY_PRESTAGE_MAX_ROWS": {
@@ -1455,23 +1455,24 @@
    "reads": [
     "src/prefill/gemm.cpp:1125",
     "src/prefill/gemm.cpp:1246",
-    "src/prefill/gemm.cpp:1380"
+    "src/prefill/gemm.cpp:1380",
+    "src/prefill/gemm.cpp:1410"
    ]
   },
   "LM_PREFETCH": {
    "reads": [
-    "src/prefill/prefill.cpp:6189"
+    "src/prefill/prefill.cpp:6376"
    ]
   },
   "LOGPOS": {
    "reads": [
-    "src/program/generate.cpp:13709",
-    "src/program/generate.cpp:13741"
+    "src/program/generate.cpp:13764",
+    "src/program/generate.cpp:13796"
    ]
   },
   "LOGPOS_EXTRA": {
    "reads": [
-    "src/program/generate.cpp:13745"
+    "src/program/generate.cpp:13800"
    ]
   },
   "LOGPOS_TOPK": {
@@ -1492,13 +1493,13 @@
   },
   "LOOKUP_CHAIN_FIXED": {
    "reads": [
-    "src/program/generate.cpp:14370",
-    "src/program/generate.cpp:17465"
+    "src/program/generate.cpp:14426",
+    "src/program/generate.cpp:17525"
    ]
   },
   "LOOP_GUARD": {
    "reads": [
-    "serve/server.py:13989"
+    "serve/server.py:14086"
    ]
   },
   "LOOP_GUARD_THINK_PENALTIES": {
@@ -1528,13 +1529,13 @@
   },
   "MAX_BODY_MIB": {
    "reads": [
-    "serve/server.py:9860"
+    "serve/server.py:9957"
    ]
   },
   "MEMORY_LIMIT_MIB": {
    "reads": [
     "src/program/generate.cpp:3220",
-    "src/program/plain_generate.cpp:4190"
+    "src/program/plain_generate.cpp:4279"
    ]
   },
   "MEM_CREDIT_INACTIVE": {
@@ -1545,7 +1546,7 @@
   },
   "MID_EDIT_PIN": {
    "reads": [
-    "serve/server.py:7091"
+    "serve/server.py:7184"
    ]
   },
   "MIRROR_MIB": {
@@ -1561,23 +1562,23 @@
   },
   "MMQ_GROUP_CAP": {
    "reads": [
-    "src/prefill/prefill.cpp:1469",
-    "src/prefill/prefill.cpp:2393"
+    "src/prefill/prefill.cpp:1545",
+    "src/prefill/prefill.cpp:2522"
    ]
   },
   "MMQ_GROUP_SORT": {
    "reads": [
-    "src/prefill/prefill.cpp:4282"
+    "src/prefill/prefill.cpp:4416"
    ]
   },
   "MMQ_GROUP_SORT_MIXED": {
    "reads": [
-    "src/prefill/prefill.cpp:1504"
+    "src/prefill/prefill.cpp:1580"
    ]
   },
   "MMQ_TAB": {
    "reads": [
-    "src/prefill/prefill.cpp:1530"
+    "src/prefill/prefill.cpp:1606"
    ]
   },
   "MMVF_ROWS": {
@@ -1639,12 +1640,12 @@
   },
   "MTP_BATCH": {
    "reads": [
-    "src/prefill/prefill.cpp:2568"
+    "src/prefill/prefill.cpp:2703"
    ]
   },
   "MTP_BATCH_RING": {
    "reads": [
-    "src/prefill/prefill.cpp:2576"
+    "src/prefill/prefill.cpp:2711"
    ]
   },
   "MTP_CATCHUP_ALL": {
@@ -1669,7 +1670,7 @@
   },
   "MTP_KV_CATCHUP": {
    "reads": [
-    "src/core/plain_model.cpp:8596"
+    "src/core/plain_model.cpp:8653"
    ]
   },
   "MTP_PREFILL_SYNC": {
@@ -1863,6 +1864,14 @@
     "src/core/verify.cpp:332"
    ]
   },
+  "ORPHAN_IMG_SPLICE": {
+   "reads": [
+    "include/strata/core/conversation_cache.hpp:48",
+    "serve/server.py:14891",
+    "serve/server.py:3578",
+    "serve/server.py:7074"
+   ]
+  },
   "OTHER_PREFILL_OPT": {
    "reads": [
     "src/prefill/other_prefill.hpp:17"
@@ -1929,19 +1938,19 @@
   },
   "PENALTY_PROMPT": {
    "reads": [
-    "src/program/generate.cpp:14100",
-    "src/program/plain_generate.cpp:1946"
+    "src/program/generate.cpp:14156",
+    "src/program/plain_generate.cpp:1998"
    ]
   },
   "PF_ALLOC_TRACE": {
    "reads": [
-    "src/prefill/prefill.cpp:368"
+    "src/prefill/prefill.cpp:372"
    ]
   },
   "PF_DQ_FUSED": {
    "reads": [
-    "src/prefill/prefill.cpp:5022",
-    "src/prefill/prefill.cpp:6444"
+    "src/prefill/prefill.cpp:5218",
+    "src/prefill/prefill.cpp:6631"
    ]
   },
   "PIN_BISECT": {
@@ -1971,34 +1980,34 @@
   },
   "PIPELINE_DEBUG": {
    "reads": [
-    "src/core/plain_model.cpp:10627",
+    "src/core/plain_model.cpp:10684",
     "src/program/generate.cpp:221"
    ]
   },
   "PIPELINE_LAZY_CHAIN": {
    "reads": [
-    "src/program/generate.cpp:13564"
+    "src/program/generate.cpp:13619"
    ]
   },
   "PIPELINE_LOOKUP_RUN": {
    "reads": [
-    "src/program/generate.cpp:13571"
+    "src/program/generate.cpp:13626"
    ]
   },
   "PIPELINE_THETA": {
    "reads": [
-    "src/core/plain_model.cpp:10628"
+    "src/core/plain_model.cpp:10685"
    ]
   },
   "PIPE_ADAPT_EVERY": {
    "reads": [
-    "src/program/generate.cpp:11875",
+    "src/program/generate.cpp:11882",
     "src/program/generate.cpp:8522"
    ]
   },
   "PLAIN_CPU_SHARE": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:1895",
+    "src/prefill/plain_prompt.cpp:1931",
     "src/prefill/plain_prompt_glm5.cpp:171"
    ]
   },
@@ -2009,27 +2018,27 @@
   },
   "PLAIN_DENSE_MMQ": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:103",
+    "src/prefill/plain_prompt.cpp:104",
     "src/prefill/plain_prompt_glm5.cpp:95"
    ]
   },
   "PLAIN_MAPPED_TABLES": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:1002"
+    "src/prefill/plain_prompt.cpp:1003"
    ]
   },
   "PLAIN_MMQ": {
    "reads": [
     "src/core/plain_model.cpp:3770",
     "src/core/plain_model.cpp:3787",
-    "src/core/plain_model_ernie.cpp:4774",
-    "src/prefill/plain_prompt.cpp:114"
+    "src/core/plain_model_ernie.cpp:4776",
+    "src/prefill/plain_prompt.cpp:115"
    ]
   },
   "PLAIN_PROMPT_ATTN": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:1902",
-    "src/prefill/plain_prompt.cpp:3686"
+    "src/prefill/plain_prompt.cpp:1938",
+    "src/prefill/plain_prompt.cpp:3726"
    ]
   },
   "PLAIN_RING": {
@@ -2050,18 +2059,18 @@
   "PLE_BATCH": {
    "reads": [
     "src/core/verify.cpp:992",
-    "src/prefill/prefill.cpp:3055",
-    "src/prefill/prefill.cpp:6134"
+    "src/prefill/prefill.cpp:3188",
+    "src/prefill/prefill.cpp:6321"
    ]
   },
   "PLE_COMPACT": {
    "reads": [
-    "src/prefill/prefill.cpp:2190"
+    "src/prefill/prefill.cpp:2314"
    ]
   },
   "PLE_COPY_STREAM": {
    "reads": [
-    "src/prefill/prefill.cpp:2191"
+    "src/prefill/prefill.cpp:2315"
    ]
   },
   "PLE_GGUF": {
@@ -2077,7 +2086,7 @@
   "POOL_CORES": {
    "reads": [
     "src/program/generate.cpp:3656",
-    "src/program/plain_generate.cpp:4173"
+    "src/program/plain_generate.cpp:4262"
    ]
   },
   "POOL_DEP": {
@@ -2127,12 +2136,12 @@
   },
   "PREFILL_BF16X2": {
    "reads": [
-    "src/prefill/prefill.cpp:336"
+    "src/prefill/prefill.cpp:340"
    ]
   },
   "PREFILL_CPU_SHARE": {
    "reads": [
-    "src/prefill/prefill.cpp:274",
+    "src/prefill/prefill.cpp:278",
     "src/program/generate.cpp:2601",
     "src/program/generate.cpp:2648"
    ]
@@ -2159,19 +2168,19 @@
   },
   "PREFILL_DUMP_R": {
    "reads": [
-    "src/prefill/prefill.cpp:5508",
-    "src/prefill/prefill.cpp:6689"
+    "src/prefill/prefill.cpp:5693",
+    "src/prefill/prefill.cpp:6876"
    ]
   },
   "PREFILL_DUMP_R_ALL": {
    "reads": [
-    "src/prefill/prefill.cpp:5521",
-    "src/prefill/prefill.cpp:5815"
+    "src/prefill/prefill.cpp:5706",
+    "src/prefill/prefill.cpp:6002"
    ]
   },
   "PREFILL_EQUAL": {
    "reads": [
-    "src/prefill/prefill.cpp:254"
+    "src/prefill/prefill.cpp:258"
    ]
   },
   "PREFILL_FP32_REF": {
@@ -2181,19 +2190,19 @@
   },
   "PREFILL_FUSED": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:1194",
-    "src/prefill/prefill.cpp:4252"
+    "src/prefill/plain_prompt.cpp:1195",
+    "src/prefill/prefill.cpp:4386"
    ]
   },
   "PREFILL_GROUP_GATHER": {
    "reads": [
-    "src/prefill/prefill.cpp:1523",
-    "src/prefill/prefill.cpp:4853"
+    "src/prefill/prefill.cpp:1599",
+    "src/prefill/prefill.cpp:5016"
    ]
   },
   "PREFILL_HC_IN_REGION": {
    "reads": [
-    "src/prefill/prefill.cpp:357"
+    "src/prefill/prefill.cpp:361"
    ]
   },
   "PREFILL_HELPER_ROWS": {
@@ -2209,13 +2218,13 @@
   },
   "PREFILL_ISSUER": {
    "reads": [
-    "src/prefill/prefill.cpp:3370"
+    "src/prefill/prefill.cpp:3507"
    ]
   },
   "PREFILL_LAYER_MAJOR": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:131",
-    "src/prefill/prefill.cpp:5692"
+    "src/prefill/plain_prompt.cpp:132",
+    "src/prefill/prefill.cpp:5879"
    ]
   },
   "PREFILL_LEND_PCT": {
@@ -2225,41 +2234,41 @@
   },
   "PREFILL_LM_EVEN": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:167",
-    "src/prefill/prefill.cpp:5701"
+    "src/prefill/plain_prompt.cpp:168",
+    "src/prefill/prefill.cpp:5888"
    ]
   },
   "PREFILL_LM_MARGIN_MIB": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:159",
-    "src/prefill/prefill.cpp:5722"
+    "src/prefill/plain_prompt.cpp:160",
+    "src/prefill/prefill.cpp:5909"
    ]
   },
   "PREFILL_LM_R": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:150",
-    "src/prefill/prefill.cpp:5713"
+    "src/prefill/plain_prompt.cpp:151",
+    "src/prefill/prefill.cpp:5900"
    ]
   },
   "PREFILL_LM_TOKENS": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:142",
-    "src/prefill/prefill.cpp:5706"
+    "src/prefill/plain_prompt.cpp:143",
+    "src/prefill/prefill.cpp:5893"
    ]
   },
   "PREFILL_MMQ": {
    "reads": [
-    "src/prefill/prefill.cpp:1545"
+    "src/prefill/prefill.cpp:1621"
    ]
   },
   "PREFILL_RING": {
    "reads": [
-    "src/prefill/prefill.cpp:310"
+    "src/prefill/prefill.cpp:314"
    ]
   },
   "PREFILL_RING_DEPTH": {
    "reads": [
-    "src/prefill/prefill.cpp:306"
+    "src/prefill/prefill.cpp:310"
    ]
   },
   "PREFILL_STAGED_3K": {
@@ -2269,23 +2278,23 @@
   },
   "PREFILL_STREAM_WINDOW": {
    "reads": [
-    "src/prefill/prefill.cpp:1522"
+    "src/prefill/prefill.cpp:1598"
    ]
   },
   "PREFILL_TIMING": {
    "reads": [
-    "src/prefill/prefill.cpp:2816",
-    "src/prefill/prefill.cpp:2821"
+    "src/prefill/prefill.cpp:2949",
+    "src/prefill/prefill.cpp:2954"
    ]
   },
   "PREFILL_WARM": {
    "reads": [
-    "src/prefill/prefill.cpp:2169"
+    "src/prefill/prefill.cpp:2293"
    ]
   },
   "PREFILL_XS_IN_DM": {
    "reads": [
-    "src/prefill/prefill.cpp:358"
+    "src/prefill/prefill.cpp:362"
    ]
   },
   "PREFIX_CACHE_BUFFERED": {
@@ -2358,11 +2367,11 @@
   "PROMPT_PROFILE": {
    "reads": [
     "src/core/plain_loop.cpp:4475",
-    "src/core/plain_model_ernie.cpp:4512",
-    "src/prefill/plain_prompt.cpp:1767",
-    "src/prefill/plain_prompt.cpp:1914",
+    "src/core/plain_model_ernie.cpp:4514",
+    "src/prefill/plain_prompt.cpp:1803",
+    "src/prefill/plain_prompt.cpp:1950",
     "src/prefill/plain_prompt_glm5.cpp:177",
-    "src/program/plain_generate.cpp:4789"
+    "src/program/plain_generate.cpp:4879"
    ]
   },
   "Q2_BITPLANE": {
@@ -2382,13 +2391,13 @@
   },
   "QSA_DUMP": {
    "reads": [
-    "src/prefill/prefill.cpp:3931"
+    "src/prefill/prefill.cpp:4065"
    ]
   },
   "QSA_DUMP_LAST": {
    "reads": [
-    "src/prefill/prefill.cpp:3932",
-    "src/prefill/prefill.cpp:3933"
+    "src/prefill/prefill.cpp:4066",
+    "src/prefill/prefill.cpp:4067"
    ]
   },
   "QSA_EAGER": {
@@ -2403,7 +2412,7 @@
   },
   "QSA_MODE": {
    "reads": [
-    "src/core/plain_model.cpp:11205",
+    "src/core/plain_model.cpp:11262",
     "src/core/plain_model.cpp:2346"
    ]
   },
@@ -2445,13 +2454,13 @@
   },
   "RAD_F16_MIN_T": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:421"
+    "src/prefill/plain_prompt.cpp:422"
    ]
   },
   "RAM_ADAPT": {
    "reads": [
-    "src/core/plain_model.cpp:9817",
-    "src/program/generate.cpp:15288"
+    "src/core/plain_model.cpp:9874",
+    "src/program/generate.cpp:15344"
    ]
   },
   "RAM_ADAPT2": {
@@ -2502,12 +2511,12 @@
   },
   "REASONING_LOOP_RECOVERY": {
    "reads": [
-    "serve/server.py:15127"
+    "serve/server.py:15230"
    ]
   },
   "REASONING_NO_REOPEN": {
    "reads": [
-    "serve/server.py:5374"
+    "serve/server.py:5451"
    ]
   },
   "RELPOS_FLASH": {
@@ -2532,7 +2541,7 @@
   },
   "REPLICA_START": {
    "reads": [
-    "serve/server.py:14081"
+    "serve/server.py:14178"
    ]
   },
   "REQUEST_LINES": {
@@ -2543,7 +2552,7 @@
   "RESIDENT_PIN": {
    "reads": [
     "src/core/plain_model.cpp:5219",
-    "src/core/plain_model_ernie.cpp:5014",
+    "src/core/plain_model_ernie.cpp:5016",
     "src/image/qi_stream.cpp:388",
     "src/program/generate.cpp:8669"
    ]
@@ -2631,18 +2640,18 @@
   },
   "SEL_OVERLAP": {
    "reads": [
-    "src/prefill/prefill.cpp:3863"
+    "src/prefill/prefill.cpp:3997"
    ]
   },
   "SENSENOVA_QSA_DENSE": {
    "reads": [
-    "src/core/plain_model.cpp:11216",
+    "src/core/plain_model.cpp:11273",
     "src/core/plain_model.cpp:2350"
    ]
   },
   "SERVE_STOP_BOUND": {
    "reads": [
-    "src/program/generate.cpp:14364"
+    "src/program/generate.cpp:14420"
    ]
   },
   "SESSION_BUFFERED": {
@@ -2674,7 +2683,7 @@
   },
   "SLOT0_PREFIX": {
    "reads": [
-    "serve/server.py:2952"
+    "serve/server.py:2961"
    ]
   },
   "SM70_TABLE": {
@@ -2684,12 +2693,12 @@
   },
   "SNAPSHOT_FULL_CAPTURE": {
    "reads": [
-    "src/program/generate.cpp:13404"
+    "src/program/generate.cpp:13458"
    ]
   },
   "SNAPSHOT_VERIFY": {
    "reads": [
-    "src/program/generate.cpp:13383"
+    "src/program/generate.cpp:13436"
    ]
   },
   "SOURCE": {
@@ -2711,7 +2720,7 @@
   },
   "SPEC_DEPTH": {
    "reads": [
-    "src/program/generate.cpp:16222"
+    "src/program/generate.cpp:16279"
    ]
   },
   "SPEC_FIXED": {
@@ -2731,7 +2740,7 @@
   },
   "SPEC_WATCH": {
    "reads": [
-    "src/program/generate.cpp:17315"
+    "src/program/generate.cpp:17375"
    ]
   },
   "SPILL_BUDGET": {
@@ -2811,7 +2820,7 @@
   },
   "SPLIT_MTP_BATCH": {
    "reads": [
-    "src/program/generate.cpp:9952"
+    "src/program/generate.cpp:9957"
    ]
   },
   "SPLIT_NEAR_TIE_PCT": {
@@ -2844,7 +2853,7 @@
   },
   "SPLIT_TIMING": {
    "reads": [
-    "src/program/generate.cpp:16195"
+    "src/program/generate.cpp:16252"
    ]
   },
   "SSD_KEEPALIVE": {
@@ -2859,23 +2868,23 @@
   },
   "STAGER_RING": {
    "reads": [
-    "src/prefill/prefill.cpp:2166",
-    "src/prefill/prefill.cpp:478"
+    "src/prefill/prefill.cpp:2290",
+    "src/prefill/prefill.cpp:482"
    ]
   },
   "STAGER_SLEEP": {
    "reads": [
-    "src/prefill/prefill.cpp:444"
+    "src/prefill/prefill.cpp:448"
    ]
   },
   "STAGER_SSD": {
    "reads": [
-    "src/prefill/prefill.cpp:2156"
+    "src/prefill/prefill.cpp:2280"
    ]
   },
   "STAGER_THREADS": {
    "reads": [
-    "src/prefill/prefill.cpp:2142"
+    "src/prefill/prefill.cpp:2266"
    ]
   },
   "STALL_STACKS": {
@@ -2906,19 +2915,19 @@
   },
   "STATE_HASH": {
    "reads": [
-    "src/program/generate.cpp:15950",
-    "src/program/plain_generate.cpp:2711"
+    "src/program/generate.cpp:16006",
+    "src/program/plain_generate.cpp:2790"
    ]
   },
   "STATE_HASH_GDN": {
    "reads": [
-    "src/prefill/prefill.cpp:5650",
-    "src/program/generate.cpp:15981"
+    "src/prefill/prefill.cpp:5837",
+    "src/program/generate.cpp:16037"
    ]
   },
   "STOP_ON_STDIN_EOF": {
    "reads": [
-    "serve/server.py:14439"
+    "serve/server.py:14536"
    ]
   },
   "STREAM_EXPERTS": {
@@ -2939,7 +2948,7 @@
   },
   "TAIL_SKIP_MAX_CACHED": {
    "reads": [
-    "src/program/generate.cpp:10127"
+    "src/program/generate.cpp:10132"
    ]
   },
   "TEST_CACHE_FAIL": {
@@ -2951,7 +2960,7 @@
   },
   "TEST_PAGEABLE": {
    "reads": [
-    "src/prefill/prefill.cpp:149"
+    "src/prefill/prefill.cpp:153"
    ]
   },
   "TG_FLUSH_US": {
@@ -2991,14 +3000,14 @@
     "src/core/device.cpp:1026",
     "src/prefill/gemm.cpp:390",
     "src/prefill/gemm.cpp:466",
-    "src/prefill/prefill.cpp:3091",
-    "src/program/generate.cpp:10763",
+    "src/prefill/prefill.cpp:3225",
+    "src/program/generate.cpp:10768",
     "src/program/generate.cpp:1546"
    ]
   },
   "TRACE_ADAPT": {
    "reads": [
-    "src/program/generate.cpp:17104"
+    "src/program/generate.cpp:17164"
    ]
   },
   "TRAIN_CONTROL_MS": {
@@ -3041,9 +3050,9 @@
   },
   "TUNE_CACHE": {
    "reads": [
-    "src/core/plain_model.cpp:10593",
+    "src/core/plain_model.cpp:10650",
     "src/core/tune_cache.cpp:476",
-    "src/program/generate.cpp:10945"
+    "src/program/generate.cpp:10950"
    ]
   },
   "TUNE_CACHE_CLEAR": {
@@ -3124,7 +3133,7 @@
   },
   "UNDECLARED_TOOL_CALLS": {
    "reads": [
-    "serve/server.py:14395"
+    "serve/server.py:14492"
    ]
   },
   "USAGE_SEED": {
@@ -3177,12 +3186,13 @@
   },
   "VISION_CPU_I8": {
    "reads": [
+    "serve/server.py:3594",
     "src/core/vision.cpp:337"
    ]
   },
   "VRAM_LIMIT_MIB": {
    "reads": [
-    "serve/server.py:4363",
+    "serve/server.py:4440",
     "src/core/device.cpp:1337"
    ]
   },
@@ -3225,7 +3235,7 @@
   "WIDE_WINDOW": {
    "reads": [
     "include/strata/core/window_rows.hpp:26",
-    "serve/server.py:4778"
+    "serve/server.py:4855"
    ]
   },
   "WINDOW_REDO": {

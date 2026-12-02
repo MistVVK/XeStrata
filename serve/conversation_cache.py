@@ -379,7 +379,7 @@ class SlotLease:
     slot belonging to its replacement.
     """
 
-    def __init__(self, engine: Any, slot: int, born: int, cache_key: str | None = None):
+    def __init__(self, engine: Any, slot: int, born: int, cache_key: str | tuple | None = None):
         self.engine = engine
         self.slot = slot
         self.born = born
