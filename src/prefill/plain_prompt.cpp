@@ -71,6 +71,7 @@
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/env.hpp"
 #include "plain_prompt.hpp"
+#include "other_prefill.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2165,9 +2166,24 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 if (nemotron_) {
                     if (b.kind == BlockKind::Mamba2) {
                         proj_hn(b.ssm_in, P.m2_proj);
-                        k::mamba2_step(mamba2_params(), P.m2_proj, b.conv, b.conv_bias, b.dt, b.a, b.ssm_d, b.ssm_norm,
+                        const auto mp = mamba2_params();
+                        k::Mamba2Prefill m2_opts;
+                        m2_opts.profile = profile;
+                        // The input projection is complete before this scratch is reused, and Gram GEMM never
+                        // dequantizes into it. An insufficient strip leaves the original FP32 scan in place.
+                        if (T >= k::kMamba2MinGramRows && T <= k::kMamba2ScanThreshold && P.m2_ssd &&
+                            gm.scratch_elems() >= 2 * k::kMamba2GramRows * mp.d_state &&
+                            prefill::other_prefill_matrix(cs)) {
+                            m2_opts.pack = gm.scratch();
+                            m2_opts.context = &gm;
+                            m2_opts.gram = [](void* ctx, const uint16_t* c, const uint16_t* b, float* cb,
+                                              int64_t rows, int64_t state, int64_t ld) {
+                                static_cast<prefill::Gemm*>(ctx)->f16_llm(c, b, cb, rows, rows, state, false, ld);
+                            };
+                        }
+                        k::mamba2_step(mp, P.m2_proj, b.conv, b.conv_bias, b.dt, b.a, b.ssm_d, b.ssm_norm,
                                        gdn_conv_[(size_t) b.gdn], gdn_state_[(size_t) b.gdn], P.h, P.y, P.m2_ssd, P.y,
-                                       P.y16, T, cs);
+                                       P.y16, T, cs, &m2_opts);
                         if (!dense(b.ssm_out, P.y, s.ssm_d_inner, P.mix, T))
                             gm.native(P.y16, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in,
                                       0, eff_half_sums);

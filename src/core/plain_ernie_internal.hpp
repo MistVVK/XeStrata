@@ -285,6 +285,7 @@ struct ErnieDsparkDrafter {
 struct ErnieStageProfile {
     int64_t tokens = 0;
     double total_ms = 0.0;
+    double embed_ms = 0.0, steps_ms = 0.0;
     double idx_total_ms = 0.0;
     double idx_scan_ms = 0.0;
     double attn_ms = 0.0;
@@ -393,6 +394,7 @@ struct PlainModel::ErnieState {
     ErnieVramTier vram_tier;
     ErnieDramCache dram_tier;
     std::unique_ptr<kernels::cpu::ExpertPool> cpu_pool;
+    std::unique_ptr<kernels::cpu::ExpertPool> embed_pool;
     std::vector<std::unique_ptr<ErnieHelperGpu>> helpers;
     TwoPriorityExpertScheduler ssd_sched;
     VramCopybackQueue copyback_q;
@@ -445,9 +447,8 @@ struct PlainModel::ErnieState {
     int grp_stage_cursor = 0;
 
     // Reusable GEMM / MMQ / native_mmvq / native_expert_grouped scratch
-    int64_t w_bf16_elems = 0, x_bf16_elems = 0, x_pack_elems = 0;
-    uint16_t* w_bf16 = nullptr;
-    uint16_t* x_bf16 = nullptr;
+    int64_t w16_elems = 0, x16_elems = 0, x_pack_elems = 0;
+    prefill::ActSlot w16, x16;
     float* x_pack = nullptr;
     float *tr_a = nullptr, *tr_b = nullptr;
     void* d_q8_1 = nullptr;

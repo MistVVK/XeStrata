@@ -442,13 +442,16 @@ void ernie5_5_idx_keys(const float* k_raw, const float* ln_w, const float* ln_b,
     sync_if_needed(stream, event, "ernie5_5_idx_keys");
 }
 
-void ernie5_5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int window, int top_k, int32_t* steps_out,
-                        void* stream) {
+static void ernie_make_steps(const int32_t* steps_in, int64_t pos0, int64_t n_tokens, int window, int top_k,
+                             int ratio, int32_t* steps_out, int32_t* pos, int32_t* block_pos, void* stream) {
     if (n_tokens <= 0) return;
     if (window < 0 || top_k <= 0) throw core::DeviceError("ernie5_5_idx_steps: window and top_k");
     const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n_tokens), [=](sycl::id<1> id) {
         const int64_t t = (int64_t) id[0];
-        const int32_t p = steps_in[t * kStepCount + kStepPos];
+        const int32_t p = steps_in ? steps_in[t * kStepCount + kStepPos] : static_cast<int32_t>(pos0 + t);
+        if (pos) pos[t] = p;
+        if (block_pos && t < (pos0 % ratio + n_tokens) / ratio)
+            block_pos[t] = static_cast<int32_t>((pos0 / ratio + t) * ratio);
         const int32_t n = p >= 0 ? sycl::max(p + 1 - window, 0) : 0;
         int32_t* o = steps_out + t * kStepCount;
         o[kStepPos] = p;
@@ -457,6 +460,16 @@ void ernie5_5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int window, i
         o[kStepWidth] = n < top_k ? n : top_k;
     });
     sync_if_needed(stream, event, "ernie5_5_idx_steps");
+}
+
+void ernie5_5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int window, int top_k, int32_t* steps_out,
+                        void* stream) {
+    ernie_make_steps(steps_in, 0, n_tokens, window, top_k, 1, steps_out, nullptr, nullptr, stream);
+}
+
+void ernie5_5_prompt_steps(int64_t pos0, int64_t rows, int window, int top_k, int ratio, int32_t* steps,
+                            int32_t* pos, int32_t* block_pos, void* stream) {
+    ernie_make_steps(nullptr, pos0, rows, window, top_k, ratio, steps, pos, block_pos, stream);
 }
 
 void ernie5_5_dsa_ids(const int32_t* topk, int64_t topk_stride, const int32_t* pos, int top_k, int window,

@@ -9,6 +9,8 @@
 #define STRATA_DEVICE_ARCH_TAG_TU xe_mamba2
 #include "strata/kernels/device_arch_tag.hpp"
 
+#include <chrono>
+#include <cstdio>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -33,7 +35,7 @@ size_t mamba2_ssd_scratch_bytes(const Mamba2Params& p) noexcept {
 void mamba2_step(const Mamba2Params& p, const float* proj, const float* conv_w, const float* conv_bias,
                  const float* dt_bias, const float* ssm_a, const float* ssm_d, const float* ssm_norm,
                  float* conv_state, float* ssm_state, float* xbc_buf, float* y_ssm_buf, float* ssd_scratch,
-                 float* y_out, uint16_t* y16_out, int64_t T, void* stream) {
+                 float* y_out, uint16_t* y16_out, int64_t T, void* stream, const Mamba2Prefill* options) {
     if (T <= 0) return;
     if (p.d_inner <= 0 || p.n_heads <= 0 || p.head_dim <= 0 || p.d_inner != p.n_heads * p.head_dim ||
         p.d_state <= 0 || p.d_state % 32 != 0 || p.d_state > 256 || p.n_groups <= 0 ||
@@ -41,15 +43,34 @@ void mamba2_step(const Mamba2Params& p, const float* proj, const float* conv_w, 
         throw core::DeviceError("mamba2_step: unsupported Mamba-2 geometry");
     }
     auto& q = queue_for(stream);
-    prefill::mamba2::launch_conv_silu(q, p, proj, conv_w, conv_bias, conv_state, xbc_buf, T);
-    if (T <= prefill::mamba2::kScanThreshold || ssd_scratch == nullptr) {
-        prefill::mamba2::launch_scan_seq(q, p, proj, xbc_buf, dt_bias, ssm_a, ssm_d, ssm_state, y_ssm_buf, T);
-    } else {
-        prefill::mamba2::launch_scan_ssd(q, p, proj, xbc_buf, dt_bias, ssm_a, ssm_d, ssm_state, y_ssm_buf,
-                                         ssd_scratch, T);
-    }
+    const bool profile = options && options->profile;
+    using Clock = std::chrono::steady_clock;
+    auto start = profile ? Clock::now() : Clock::time_point{};
+    auto mark = [&](const sycl::event& e) {
+        if (!profile) return 0.0;
+        core::Runtime::get().wait(e, "mamba2_step profile");
+        const auto now = Clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - start).count();
+        start = now;
+        return ms;
+    };
+    const auto conv = prefill::mamba2::launch_conv_silu(q, p, proj, conv_w, conv_bias, conv_state, xbc_buf, T);
+    const double conv_ms = mark(conv);
+    const Mamba2Prefill* matrix = options && options->gram && options->pack && T >= kMamba2MinGramRows &&
+                                 T <= kMamba2ScanThreshold && ssd_scratch ? options : nullptr;
+    const bool sequential = ssd_scratch == nullptr || (T <= kMamba2ScanThreshold && !matrix);
+    const auto scan = sequential
+        ? prefill::mamba2::launch_scan_seq(q, p, proj, xbc_buf, dt_bias, ssm_a, ssm_d, ssm_state, y_ssm_buf, T)
+        : prefill::mamba2::launch_scan_ssd(q, p, proj, xbc_buf, dt_bias, ssm_a, ssm_d, ssm_state, y_ssm_buf,
+                                           ssd_scratch, T, matrix);
+    const double scan_ms = mark(scan);
     const sycl::event e = prefill::mamba2::launch_gated_group_rmsnorm(q, p, proj, y_ssm_buf, ssm_norm, y_out, y16_out, T);
-    if (!stream) core::Runtime::get().wait(e, "mamba2_step");
+    const double norm_ms = mark(e);
+    if (profile)
+        std::fprintf(stderr, "xestrata plain: Mamba-2 prefill of %lld tokens: conv %.2f ms, scan (%s) %.2f ms, "
+                             "gated norm %.2f ms\n", static_cast<long long>(T),
+                     conv_ms, sequential ? "FP32 sequential" : matrix ? "matrix SSD" : "FP32 SSD", scan_ms, norm_ms);
+    if (!stream && !profile) core::Runtime::get().wait(e, "mamba2_step");
 }
 
 void relu2_f32(const float* in, float* out, int64_t n, void* stream) {

@@ -32,6 +32,7 @@
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/env.hpp"
 #include "plain_prompt.hpp"
+#include "other_prefill.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -73,12 +74,21 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     const int kpool = s.idx_kpool > 0 ? (int) s.idx_kpool : 1;
     const int topk = s.idx_top_k > 0 ? (int) s.idx_top_k : (int) opt_.max_cells;
     const k::QsaShapes qs = attn_shapes();   // the step records' positions (glm5_idx_steps reads kStepPos only)
+    const bool opt = prefill::other_prefill_opt();
+    const bool fp32_ref = prefill::prefill_fp32_ref_enabled();
+    prefill::log_prefill_fp32_ref_once();
     k::QsaShapes sel;
     sel.idx_block = kpool;
     sel.idx_top_k = topk;
     strata::gpu::Stream cs = cs_;
     PromptGemm& pg = prompt_gemm();
     prefill::Gemm& gm = pg.gemm;
+    const bool matrix = prefill::other_prefill_matrix(cs);
+    // Same maximum input width as the GLM layout in prompt_carve.
+    const int64_t x16_elems = P.T * std::max<int64_t>({N, s.ssm_d_inner, HC * N, H * VD, s.n_ff,
+                                                      s.n_ff_shexp, C, QLR, KVR, s.n_ff_exp,
+                                                      has_mtp_ ? 2 * N : int64_t{0}});
+    const prefill::ActSlot x_slot{P.x16, static_cast<uint64_t>(x16_elems) * 2};
     // x [T][n_in] (ldx a row) through the weight into y [T][n_out] (ldy a row): F32/BF16 directly, int8 where the
     // weight's type and shape are the int8 products', else from an FP16 copy of x (contiguous rows)
     static const bool dense_env = [] {   // STRATA_PLAIN_DENSE_MMQ=0: every dense product from FP16
@@ -88,13 +98,15 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     const bool dense_on = dense_env && prefill::mmq::chosen();
     auto prod = [&](int type, const void* w, int64_t n_in, int64_t n_out, const float* x, int64_t ldx, float* y,
                     int64_t T, int64_t ldy) {
-        if (type == kF32) {
-            k::f32_gemm_rows(x, ldx, static_cast<const float*>(w), y, ldy, n_in, n_out, T, cs);
+        if (type == kF32 || fp32_ref) {
+            prefill::other_project_f32(type, w, x, ldx, y, ldy, T, n_out, n_in,
+                                        reinterpret_cast<float*>(gm.scratch()), gm.scratch_elems() / 2, cs);
             return;
         }
         if (type == kBF16 && ldx == n_in) {
-            prefill::to_bf16(x, P.x16, T * n_in, cs);
-            gm.bf16(P.x16, static_cast<const uint16_t*>(w), y, T, n_out, n_in, ldy);
+            const auto x_bf16 = x_slot.bind(prefill::ActDtype::BF16, T, n_in);
+            prefill::to_bf16(x, x_bf16.as_bf16(), T * n_in, cs);
+            gm.bf16(x_bf16.as_bf16(), static_cast<const uint16_t*>(w), y, T, n_out, n_in, ldy);
             return;
         }
         if (dense_on && prefill::mmq::supported(type) && n_out % 128 == 0 && n_in % 32 == 0) {
@@ -107,8 +119,14 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             return;
         }
         if (ldx != n_in) throw std::runtime_error("plain prompt (MLA/DSA): an FP16 product of strided rows");
-        kernels::f32_to_f16_bulk(x, P.x16, T * n_in, cs);
-        gm.native(P.x16, type, w, y, T, n_out, n_in, ldy);
+        const auto x_f16 = x_slot.bind(prefill::ActDtype::FP16, T, n_in);
+        kernels::f32_to_f16_bulk(x, x_f16.as_f16(), T * n_in, cs);
+        const prefill::ActSlot tail{x_f16.as_f16() + T * n_in, x_slot.cap_bytes - x_f16.used_bytes()};
+        if (matrix && ldy == n_out && prefill::other_project_16(gm, x_f16, type, w, tail, y, n_out)) return;
+        if (matrix && type == 1)
+            gm.f16_llm(x_f16.as_f16(), static_cast<const uint16_t*>(w), y, T, n_out, n_in, false, ldy);
+        else
+            gm.native(x_f16.as_f16(), type, w, y, T, n_out, n_in, ldy);
     };
     auto dense = [&](const W& w, const float* x, float* y, int64_t T, int64_t ldy = 0) {
         prod(w.type, w.data, w.n_in, w.n_out, x, w.n_in, y, T, ldy > 0 ? ldy : w.n_out);
@@ -159,7 +177,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     static const bool profile = strata::env_get("PROMPT_PROFILE") != nullptr;
     // 0 KDA (its parts 5 projections, 6 convolutions and gates, 7 recurrence, 8 output), 1 DSA projections (its parts
     // 12 indexer scores, 13 top-k, 14 MLA attention), 2 grouping, 3 experts, 4 shared expert / mHC / dense FFN
-    double stage_ms[15] = {};   // 9 the chunk's staging, 10 the head, 11 what is left at the end
+    double stage_ms[17] = {};   // 9 the chunk's staging, 10 the head, 11 what is left at the end
     auto t_mark = std::chrono::steady_clock::now();
     auto mark = [&](int stage) {
         if (!profile) return;
@@ -168,6 +186,37 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         const auto now = std::chrono::steady_clock::now();
         stage_ms[stage] += std::chrono::duration<double, std::milli>(now - t_mark).count();
         t_mark = now;
+    };
+    auto stage_inputs = [&](const int32_t* ids, int64_t rows, int64_t p0, int64_t available, bool mtp,
+                            float* hand) {
+        if (first() || mtp) {
+            if (opt) {
+                if (!prompt_embed(ids, rows, p0, P, err, available, mtp)) return false;
+            } else {
+                if (!mtp || mtp_emb_ == nullptr) embed_ahead(ids, available);
+                for (int64_t i = 0; i < rows; ++i) {
+                    if (!embed(ids[std::min(i, available - 1)], p0 + i, P.emb + i * N, mtp)) {
+                        err = "plain prompt: embedding decode failed";
+                        return false;
+                    }
+                }
+                if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (rows * N) * sizeof(float), cs)) {
+                    err = std::string("plain prompt: embedding upload: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
+            mark(mtp ? 16 : 15);
+        } else if (!strata::gpu::copy_async(HC > 1 ? P.g_hs : P.x, hand, (size_t) (rows * hand_w_) * 4, cs)) {
+            err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (opt) {
+            k::glm5_prompt_steps(P.g_steps, P.dense_bounds, p0, rows, kpool, topk, cs);
+        } else {
+            k::qsa_prompt_steps(P.steps, nullptr, nullptr, P.dense_bounds, p0, rows, qs, cs);
+            k::glm5_idx_steps(P.steps, rows, kpool, topk, P.g_steps, cs);
+        }
+        return true;
     };
     PromptRouted rst;
     if (!pg.identity) {
@@ -183,15 +232,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
-            // The streams from the embeddings, or as the stage before left them.
-            if (first()) {
-                if (!prompt_embed(tokens + c0, T, p0, P, err)) return false;
-            } else if (!strata::gpu::copy_async(HC > 1 ? P.g_hs : P.x, hand, (size_t) (T * hand_w_) * 4, cs)) {
-                err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
-                return false;
-            }
-            k::qsa_prompt_steps(P.steps, nullptr, nullptr, P.dense_bounds, p0, T, qs, cs);
-            k::glm5_idx_steps(P.steps, T, kpool, topk, P.g_steps, cs);
+            if (!stage_inputs(tokens + c0, T, p0, T, false, hand)) return false;
             if (first() && HC > 1) k::glm5_hc_init(P.x, P.g_hs, N, T, cs);
             mark(9);
             // pre-block read: mHC 4-stream mix or single-stream GatedNorm / RMSNorm into hn
@@ -259,7 +300,8 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     prefill::gdn_recurrence(gdn_state_[(size_t) b.idx], P.h, P.gate, P.beta, P.z, b.o_norm, eps, P.y,
                                             P.y16, T, cs, HK, HV, /*silu=*/false);
                     mark(7);
-                    gm.native(P.y16, b.o.type, b.o.data, P.mix, T, b.o.n_out, b.o.n_in, 0, dense_half_sums_);
+                    if (fp32_ref) dense(b.o, P.y, P.mix, T);
+                    else gm.native(P.y16, b.o.type, b.o.data, P.mix, T, b.o.n_out, b.o.n_in, 0, dense_half_sums_);
                     mark(8);
                 } else {
                     const int64_t d = b.idx;
@@ -322,18 +364,16 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     // each head's q through its wk_b into the latent, the attention, each head's wv_b: batch across
                     // heads via dequant_f16 + Gemm::f16_batch when oneMath supports strided-batched FP16 products,
                     // cutting 32..64 tiny launches per tensor down to 1..2.
-                    const int64_t x16_elems = P.T * std::max<int64_t>({N, s.ssm_d_inner, HC * N, H * VD, s.n_ff,
-                                                                       s.n_ff_shexp, C, QLR, KVR,
-                                                                       has_mtp_ ? 2 * N : int64_t{0}});
                     auto head_proj = [&](const W& w, int64_t n_in, int64_t n_out, const float* src, float* dst) {
-                        const bool batchable = w.type != kF32 && w.type != kBF16 && gm.f16_batch_ex_ok();
+                        const bool batchable = !fp32_ref && w.type != kF32 && w.type != kBF16 && gm.f16_batch_ex_ok();
                         const int64_t hb_w = gm.scratch_elems() / (n_out * n_in);
                         const int64_t hb_x = x16_elems / (T * n_in);
                         const int64_t hb = batchable ? std::min({H, hb_w, hb_x}) : int64_t{0};
                         if (hb >= 2) {
                             for (int64_t h0 = 0; h0 < H; h0 += hb) {
                                 const int64_t nh = std::min(hb, H - h0);
-                                kernels::f32_to_f16_bulk(src + h0 * T * n_in, P.x16, nh * T * n_in, cs);
+                                const auto batch = x_slot.bind(prefill::ActDtype::FP16, nh * T, n_in);
+                                kernels::f32_to_f16_bulk(src + h0 * T * n_in, batch.as_f16(), nh * T * n_in, cs);
                                 const uint16_t* wf = nullptr;
                                 if (w.type == 1) {
                                     wf = static_cast<const uint16_t*>(w.data) + h0 * n_out * n_in;
@@ -341,7 +381,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                                     kernels::dequant_f16(w.type, w.data, h0 * n_out, nh * n_out, n_in, gm.scratch(), cs);
                                     wf = gm.scratch();
                                 }
-                                gm.f16_batch(P.x16, wf, dst + h0 * T * n_out, T, n_out, n_in, nh, T * n_in,
+                                gm.f16_batch(batch.as_f16(), wf, dst + h0 * T * n_out, T, n_out, n_in, nh, T * n_in,
                                              n_out * n_in, T * n_out, n_out);
                             }
                             return;
@@ -396,7 +436,10 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     const float scale = s.expert_weights_scale > 0 ? (float) s.expert_weights_scale : 1.0f;
                     k::glm5_router_sigmoid(P.rlog, b.router_b, (int) T, (int) E, (int) K, s.expert_weights_norm, scale,
                                            P.ids, P.w, cs);
-                    if (P.f16) kernels::f32_to_f16_bulk(P.hn, P.x16, T * N, cs);   // the FP16 path's routed rows
+                    if (P.f16) {
+                        const auto routed = x_slot.bind(prefill::ActDtype::FP16, T, N);
+                        kernels::f32_to_f16_bulk(P.hn, routed.as_f16(), T * N, cs);
+                    }
                     const int64_t ml = s.moe_index(l);
                     if (!prompt_routed_tuned(ml, T, cpu_share, routes.empty() ? nullptr : routes.data() + ml * P.T * K,
                                        [&](int stage) { mark(stage == 1 ? 2 : 3); }, rst, err))
@@ -458,9 +501,8 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                 }
                 const int64_t ci = std::min(c0 + t0 + 1, n - 1);
                 const int64_t pi = p0 + t0 + 1;
-                if (!prompt_embed(tokens + ci, mT, pi, P, err, std::min(mT, n - ci), /*mtp=*/true)) return false;
-                k::qsa_prompt_steps(P.steps, nullptr, nullptr, P.dense_bounds, pi, mT, qs, cs);
-                k::glm5_idx_steps(P.steps, mT, kpool, topk, P.g_steps, cs);
+                mark(10);
+                if (!stage_inputs(tokens + ci, mT, pi, std::min(mT, n - ci), true, nullptr)) return false;
                 gnorm_p(mtp_enorm_g_, mtp_enorm_, P.x, P.hn, N, 0, mT, gscale, false);
                 k::concat_rows(P.g_qbT, P.hn, P.mix, N, mT, cs);
                 dense(mtp_eh_, P.g_qbT, P.x, mT);
@@ -513,12 +555,12 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         std::fprintf(stderr, "xestrata plain: MLA/DSA prompt of %lld tokens: recurrent %.1f ms (projections %.1f, "
                              "convolutions and gates %.1f, recurrence %.1f, output %.1f), DSA %.1f (proj %.1f, "
                              "scores %.1f, topk %.1f, attn %.1f), grouping %.1f, experts %.1f, shared and dense FFN "
-                             "%.1f, staging %.1f, head %.1f, the rest %.1f; experts not in VRAM %lld, on the CPU %lld "
-                             "(%lld rows)\n",
+                             "%.1f, staging %.1f, head %.1f, the rest %.1f, embed %.1f, MTP embed %.1f; "
+                             "experts not in VRAM %lld, on the CPU %lld (%lld rows)\n",
                      (long long) n, stage_ms[5] + stage_ms[6] + stage_ms[7] + stage_ms[8], stage_ms[5], stage_ms[6],
                      stage_ms[7], stage_ms[8], stage_ms[1] + stage_ms[12] + stage_ms[13] + stage_ms[14], stage_ms[1],
                      stage_ms[12], stage_ms[13], stage_ms[14], stage_ms[2], stage_ms[3], stage_ms[4], stage_ms[9],
-                     stage_ms[10], stage_ms[11], (long long) rst.miss_n, (long long) rst.cpu_n,
+                     stage_ms[10], stage_ms[11], stage_ms[15], stage_ms[16], (long long) rst.miss_n, (long long) rst.cpu_n,
                      (long long) rst.cpu_rows);
     mtp_h_set_ = has_mtp_ && pos + n < opt_.max_cells;   // the trunk's last row is in mtp_h_ for spec_start
     if (!last()) return true;

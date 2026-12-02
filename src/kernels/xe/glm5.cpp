@@ -446,20 +446,34 @@ void glm5_kda_scan(float* state, const float* q, const float* k, const float* v,
     sync_if_needed(stream, event, "glm5_kda_scan");
 }
 
-void glm5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int kpool, int top_k, int32_t* steps_out, void* stream) {
+static void glm5_make_steps(const int32_t* steps_in, int64_t pos0, int64_t n_tokens, int kpool, int top_k,
+                             int32_t* steps_out, int32_t* bounds, void* stream) {
     if (n_tokens <= 0) return;
     if (kpool < 1 || top_k <= 0) throw core::DeviceError("glm5_idx_steps: kpool >= 1 and a positive top_k");
     const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n_tokens), [=](sycl::id<1> id) {
         const int64_t t = (int64_t) id[0];
-        const int32_t pos = steps_in[t * kStepCount + kStepPos];
+        const int32_t pos = steps_in ? steps_in[t * kStepCount + kStepPos] : static_cast<int32_t>(pos0 + t);
         const int32_t nb = pos >= 0 ? (pos + 1) / kpool : 0;
         int32_t* o = steps_out + t * kStepCount;
         o[kStepPos] = pos;
         o[kStepNBid] = nb;
         o[kStepNKv] = nb * kpool;
         o[kStepWidth] = nb * kpool < top_k ? nb * kpool : top_k;
+        if (bounds && t == 0) {
+            bounds[0] = 0;
+            bounds[1] = static_cast<int32_t>(n_tokens);
+        }
     });
     sync_if_needed(stream, event, "glm5_idx_steps");
+}
+
+void glm5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int kpool, int top_k, int32_t* steps_out, void* stream) {
+    glm5_make_steps(steps_in, 0, n_tokens, kpool, top_k, steps_out, nullptr, stream);
+}
+
+void glm5_prompt_steps(int32_t* steps, int32_t* bounds, int64_t pos0, int64_t rows, int kpool, int top_k,
+                        void* stream) {
+    glm5_make_steps(nullptr, pos0, rows, kpool, top_k, steps, bounds, stream);
 }
 
 void glm5_idx_append(const float* k_raw, const float* g_raw, const float* ln_w, const float* ln_b, float ln_eps,

@@ -12,6 +12,9 @@
 //     Step 4 MoeWavePlan Order A (in src/prefill/plain_prompt_ernie.cpp)
 //     Step 5 VramCopybackQueue (full-duplex D2H on VRAM eviction) + IdlePreloader
 #include "plain_ernie_internal.hpp"
+#include "../prefill/other_prefill.hpp"
+#include "strata/core/vram_budget.hpp"
+#include "strata/platform/memory.hpp"
 
 #include "strata/core/device.hpp"
 #include "strata/core/expert_source.hpp"
@@ -859,6 +862,13 @@ void PlainModel::ErnieState::mv(const ErnieLin& W, const float* X, int64_t ldx, 
         else k::f32_gemm_rows(X, ldx, W.f32, Y, ldy, K, N, T, cs);
         return;
     }
+    const bool fp32_ref = T > 1 && prefill::prefill_fp32_ref_enabled();
+    if (fp32_ref && !W.is_fp8()) {
+        prefill::other_project_f32(W.kind == ErnieLin::Kind::Quant ? W.ggml_type : kBF16,
+                                    W.kind == ErnieLin::Kind::Quant ? W.quant : W.bf16, X, ldx, Y, ldy, T, N, K,
+                                    reinterpret_cast<float*>(w16.base), w16_elems / 2, cs);
+        return;
+    }
     if (W.kind == ErnieLin::Kind::Quant) {
         if (T <= 8) {
             const float* xin = X;
@@ -881,8 +891,8 @@ void PlainModel::ErnieState::mv(const ErnieLin& W, const float* X, int64_t ldx, 
             }
             return;
         }
-        const int64_t t_step = std::max<int64_t>(1, std::min<int64_t>(T, std::min(x_bf16_elems, x_pack_elems) / K));
-        const int64_t tile_n = std::max<int64_t>(1, w_bf16_elems / K);
+        const int64_t t_step = std::max<int64_t>(1, std::min<int64_t>(T, std::min(x16_elems, x_pack_elems) / K));
+        const int64_t tile_n = std::max<int64_t>(1, w16_elems / K);
         for (int64_t t0 = 0; t0 < T; t0 += t_step) {
             const int64_t nt = std::min(t_step, T - t0);
             const float* xs_src = X + t0 * ldx;
@@ -891,18 +901,32 @@ void PlainModel::ErnieState::mv(const ErnieLin& W, const float* X, int64_t ldx, 
                                   static_cast<size_t>(K) * 4, static_cast<size_t>(nt), cs);
                 xs_src = x_pack;
             }
-            k::f32_to_f16_bulk(xs_src, x_bf16, nt * K, cs);
+            const auto x_f16 = x16.bind(prefill::ActDtype::FP16, nt, K);
+            k::f32_to_f16_bulk(xs_src, x_f16.as_f16(), nt * K, cs);
             float* y_dst = Y + t0 * ldy;
+            if (prefill::other_prefill_matrix(cs)) {
+                const prefill::ActSlot tail{x_f16.as_f16() + nt * K, x16.cap_bytes - x_f16.used_bytes()};
+                if (ldy == N && prefill::other_project_16(gemm, x_f16, W.ggml_type, W.quant, tail, y_dst, N)) continue;
+                gemm.native_llm(x_f16.as_f16(), W.ggml_type, W.quant, y_dst, nt, N, K, false, ldy);
+                continue;
+            }
             for (int64_t n0 = 0; n0 < N; n0 += tile_n) {
                 const int64_t tn = std::min(tile_n, N - n0);
-                k::dequant_f16(W.ggml_type, W.quant, n0, tn, K, w_bf16, cs);
-                gemm.f16(x_bf16, w_bf16, y_dst + n0, nt, tn, K, ldy);
+                const auto w_f16 = w16.bind(prefill::ActDtype::FP16, tn, K);
+                k::dequant_f16(W.ggml_type, W.quant, n0, tn, K, w_f16.as_f16(), cs);
+                gemm.f16(x_f16.as_f16(), w_f16.as_f16(), y_dst + n0, nt, tn, K, ldy);
             }
         }
         return;
     }
 
     // BF16 or native FP8 E4M3 (+ 128x128 scales)
+    if (fp32_ref) {
+        for (int64_t i = 0; i < T; i += 8)
+            k::ernie5_5_fp8_gemv(X + i * ldx, ldx, W.fp8, W.scale, Y + i * ldy, ldy, N, K,
+                                  std::min<int64_t>(8, T - i), cs);
+        return;
+    }
     const bool qa = act_fp8 && W.is_fp8() && (K % 128 == 0);
     if (T <= 8) {
         const float* xin = X;
@@ -922,7 +946,7 @@ void PlainModel::ErnieState::mv(const ErnieLin& W, const float* X, int64_t ldx, 
         else k::bf16_gemv_fp32_mmvf_multi(xin, ldx_in, W.bf16, Y, ldy, K, N, static_cast<int>(T), cs);
         return;
     }
-    const int64_t t_step = std::max<int64_t>(1, std::min<int64_t>(T, std::min(x_bf16_elems, x_pack_elems) / K));
+    const int64_t t_step = std::max<int64_t>(1, std::min<int64_t>(T, std::min(x16_elems, x_pack_elems) / K));
     for (int64_t t0 = 0; t0 < T; t0 += t_step) {
         const int64_t nt = std::min(t_step, T - t0);
         const float* xs_src = X + t0 * ldx;
@@ -931,18 +955,20 @@ void PlainModel::ErnieState::mv(const ErnieLin& W, const float* X, int64_t ldx, 
                               static_cast<size_t>(K) * 4, static_cast<size_t>(nt), cs);
             xs_src = x_pack;
         }
-        if (qa) k::ernie5_5_fp8_act_quant_bf16(xs_src, x_bf16, nt, K, cs);
-        else k::ernie5_5_f32_to_bf16(xs_src, x_bf16, nt * K, cs);
+        const auto x_bf16 = x16.bind(prefill::ActDtype::BF16, nt, K);
+        if (qa) k::ernie5_5_fp8_act_quant_bf16(xs_src, x_bf16.as_bf16(), nt, K, cs);
+        else k::ernie5_5_f32_to_bf16(xs_src, x_bf16.as_bf16(), nt * K, cs);
         float* y_dst = Y + t0 * ldy;
         if (!W.is_fp8()) {
-            gemm.bf16(x_bf16, W.bf16, y_dst, nt, N, K, ldy);
+            gemm.bf16(x_bf16.as_bf16(), W.bf16, y_dst, nt, N, K, ldy);
         } else {
-            int64_t tile_n = (w_bf16_elems / K) & ~127ll;
-            if (tile_n < 128) tile_n = std::max<int64_t>(1, w_bf16_elems / K);
+            int64_t tile_n = (w16_elems / K) & ~127ll;
+            if (tile_n < 128) tile_n = std::max<int64_t>(1, w16_elems / K);
             for (int64_t n0 = 0; n0 < N; n0 += tile_n) {
                 const int64_t tn = std::min(tile_n, N - n0);
-                k::ernie5_5_fp8_dequant_bf16(W.fp8, W.scale, w_bf16, n0, tn, K, W.s_cols, cs);
-                gemm.bf16(x_bf16, w_bf16, y_dst + n0, nt, tn, K, ldy);
+                const auto w_bf16 = w16.bind(prefill::ActDtype::BF16, tn, K);
+                k::ernie5_5_fp8_dequant_bf16(W.fp8, W.scale, w_bf16.as_bf16(), n0, tn, K, W.s_cols, cs);
+                gemm.bf16(x_bf16.as_bf16(), w_bf16.as_bf16(), y_dst + n0, nt, tn, K, ldy);
             }
         }
     }
@@ -955,10 +981,17 @@ void PlainModel::ErnieState::sync_for_prof() {
 
 void PlainModel::ErnieState::embed_lookup(const int32_t* tokens, int T, float* dst_host) const {
     const int64_t N = d.hidden;
+    auto* pool = cpu_pool ? cpu_pool.get() : embed_pool.get();
+    const bool parallel = prefill::other_prefill_opt() && pool && T >= 32;
     for (int t = 0; t < T; ++t) {
         const int32_t id = tokens[t];
         if (id < 0 || id >= d.vocab)
             throw std::runtime_error("ernie5_5: token id " + std::to_string(id) + " out of range");
+        if (parallel) platform::advise_willneed(embed_host + static_cast<size_t>(id) * embed_row_bytes, embed_row_bytes);
+    }
+    std::atomic<bool> ok{true};
+    auto fill = [&](int t) {
+        const int32_t id = tokens[t];
         const uint8_t* row = embed_host + static_cast<size_t>(id) * embed_row_bytes;
         float* out = dst_host + static_cast<size_t>(t) * static_cast<size_t>(N);
         if (embed_type == kBF16) {
@@ -968,9 +1001,13 @@ void PlainModel::ErnieState::embed_lookup(const int32_t* tokens, int T, float* d
             std::memcpy(out, row, static_cast<size_t>(N) * 4);
         } else {
             if (!k::cpu::native_row_to_float(embed_type, row, out, N))
-                throw std::runtime_error("ernie5_5: unsupported embedding type " + std::to_string(embed_type));
+                ok.store(false, std::memory_order_relaxed);
         }
-    }
+    };
+    if (parallel) pool->run_items(T, 16, 32, fill);
+    else for (int t = 0; t < T; ++t) fill(t);
+    if (!ok.load(std::memory_order_relaxed))
+        throw std::runtime_error("ernie5_5: unsupported embedding type " + std::to_string(embed_type));
 }
 
 // ---- Track H Steps 1, 2, 3, 5: DirectFile + TwoPriorityExpertScheduler + RouterLookaheadV2 + Copyback + Idle ---
@@ -1420,7 +1457,7 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
             const bool use_hca_gemm =
                 (Ta >= 16) && (kv_mode != ErnieKvMode::f32) && k::f16_matrix_engines();
             auto run_hca_gemm = [&](const uint16_t* cr16, const uint8_t* cr8) {
-                // Sub-slice Ta into <= 256-token strips so b_k = w_bf16 / (M + 2D) stays ~960 rows (single KV tile
+                // Sub-slice Ta into <= 256-token strips so b_k = w16_elems / (M + 2D) stays ~960 rows (single KV tile
                 // even at 32K context, avoiding multi-tile softmax rescaling) while keeping Ta = 512 for FP8 dequant.
                 const int hca_step = 256;
                 for (int s0 = 0; s0 < Ta; s0 += hca_step) {
@@ -1431,19 +1468,21 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                     const int64_t n_win = (p_sub + sb) - win_base;
                     const int64_t n_comp = (p_sub + sb) / RATIO;
                     const int64_t n_total = n_win + n_comp;
-                    int64_t b_k = std::min<int64_t>(x_pack_elems / M, w_bf16_elems / (M + 2 * D));
+                    int64_t b_k = std::min<int64_t>(x_pack_elems / M, w16_elems / (M + 2 * D));
                     b_k = std::max<int64_t>(32, b_k & ~31ll);
                     const float* q_sub = q + static_cast<int64_t>(s0) * H * D;
                     float* o_sub = o + static_cast<int64_t>(s0) * H * D;
-                    k::f32_to_f16_bulk(q_sub, x_bf16, M * D, cs);
+                    const auto q_f16 = x16.bind(prefill::ActDtype::FP16, M, D);
+                    k::f32_to_f16_bulk(q_sub, q_f16.as_f16(), M * D, cs);
                     float* m_buf = tr_a;
                     float* l_buf = tr_a + M;
                     for (int64_t j0 = 0; j0 < n_total; j0 += b_k) {
                         const int64_t nk = std::min<int64_t>(b_k, n_total - j0);
                         const int64_t pad_nk = (nk + 31) & ~31ll;
-                        uint16_t* k_tile = w_bf16;
-                        uint16_t* v_t_tile = w_bf16 + pad_nk * D;
-                        uint16_t* p_tile = w_bf16 + 2 * pad_nk * D;
+                        const auto tile = w16.bind(prefill::ActDtype::FP16, pad_nk, 2 * D + M);
+                        uint16_t* k_tile = tile.as_f16();
+                        uint16_t* v_t_tile = k_tile + pad_nk * D;
+                        uint16_t* p_tile = k_tile + 2 * pad_nk * D;
                         if (cr8 != nullptr) {
                             k::ernie5_5_hca_unpack_kv_tile_fp8(static_cast<const uint8_t*>(L.win_ring), cr8,
                                                                static_cast<const uint8_t*>(L.comp), p0, win_base, n_win,
@@ -1453,7 +1492,7 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                                                                 static_cast<const uint16_t*>(L.comp), p0, win_base,
                                                                 n_win, j0, nk, pad_nk, WINDOW, k_tile, v_t_tile, cs);
                         }
-                        gemm.f16(x_bf16, k_tile, x_pack, M, pad_nk, D, pad_nk);
+                        gemm.f16(q_f16.as_f16(), k_tile, x_pack, M, pad_nk, D, pad_nk);
                         k::ernie5_5_hca_tile_softmax(x_pack, L.sink, p_sub, win_base, n_win, j0, nk, pad_nk,
                                                      static_cast<int>(H), WINDOW, RATIO, sc, sb, j0 == 0, m_buf, l_buf,
                                                      o_sub, p_tile, cs);
@@ -1574,9 +1613,10 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                 gpu::copy2d_async(x_pack, static_cast<size_t>(d.nope) * 4, q, static_cast<size_t>(QK) * 4,
                                   static_cast<size_t>(d.nope) * 4, static_cast<size_t>(Ta * H), cs);
                 k::ernie5_5_transpose_01(x_pack, tr_a, Ta, H, d.nope, cs);
-                k::ernie5_5_f32_to_bf16(tr_a, x_bf16, static_cast<int64_t>(Ta) * H * d.nope, cs);
+                const auto x_bf16 = x16.bind(prefill::ActDtype::BF16, Ta * H, d.nope);
+                k::ernie5_5_f32_to_bf16(tr_a, x_bf16.as_bf16(), Ta * H * d.nope, cs);
                 for (int64_t h = 0; h < H; ++h)
-                    gemm.bf16(x_bf16 + h * Ta * d.nope, L.uk_t.bf16 + h * LR * d.nope, tr_b + h * Ta * LR, Ta, LR,
+                    gemm.bf16(x_bf16.as_bf16() + h * Ta * d.nope, L.uk_t.bf16 + h * LR * d.nope, tr_b + h * Ta * LR, Ta, LR,
                               d.nope, LR);
                 k::ernie5_5_transpose_01(tr_b, qlat, H, Ta, LR, cs);
             }
@@ -1633,14 +1673,15 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                         const uint16_t* q_b = nullptr;
                         const float* w_use = nullptr;
                         if (kv_mode == ErnieKvMode::fp8) {
-                            k::ernie5_5_e4m3_to_bf16(iq_fp8 + static_cast<int64_t>(s0) * IH * ID, x_bf16, q_rows * ID, cs);
-                            q_b = x_bf16;
+                            auto* q_tmp = x16.bind(prefill::ActDtype::BF16, q_rows, ID).as_bf16();
+                            k::ernie5_5_e4m3_to_bf16(iq_fp8 + static_cast<int64_t>(s0) * IH * ID, q_tmp, q_rows * ID, cs);
+                            q_b = q_tmp;
                             w_use = iw_sc + static_cast<int64_t>(s0) * IH;
                         } else {
                             q_b = iq_bf16 + static_cast<int64_t>(s0) * IH * ID;
                             w_use = iw + static_cast<int64_t>(s0) * IH;
                         }
-                        int64_t k_blk = std::min<int64_t>(x_pack_elems / q_rows, w_bf16_elems / ID);
+                        int64_t k_blk = std::min<int64_t>(x_pack_elems / q_rows, w16_elems / ID);
                         if (kv_mode == ErnieKvMode::fp8) {
                             k_blk = std::min<int64_t>(k_blk, static_cast<int64_t>(attn_t) * d.mla_heads * d.kv_lora);
                         }
@@ -1650,8 +1691,9 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                             const uint16_t* k_b = nullptr;
                             const float* k_sc = nullptr;
                             if (kv_mode == ErnieKvMode::fp8) {
-                                k::ernie5_5_idx_keys_dequant_fp8(L.idx_keys_fp8, k0, nk, w_bf16, tr_a, cs);
-                                k_b = w_bf16;
+                                const auto w_bf16 = w16.bind(prefill::ActDtype::BF16, nk, ID);
+                                k::ernie5_5_idx_keys_dequant_fp8(L.idx_keys_fp8, k0, nk, w_bf16.as_bf16(), tr_a, cs);
+                                k_b = w_bf16.as_bf16();
                                 k_sc = tr_a;
                             } else {
                                 k_b = L.idx_keys_bf16 + k0 * ID;
@@ -1708,9 +1750,10 @@ void PlainModel::ErnieState::run_attention_and_hc(int l, int T, int64_t pos, int
                 k::ernie5_5_bf16_batched_gemv(o, H * LR, LR, L.uv.bf16, o2, H * VD, VD, H, VD, LR, Ta, cs);
             } else {
                 k::ernie5_5_transpose_01(o, tr_a, Ta, H, LR, cs);
-                k::ernie5_5_f32_to_bf16(tr_a, x_bf16, static_cast<int64_t>(Ta) * H * LR, cs);
+                const auto x_bf16 = x16.bind(prefill::ActDtype::BF16, Ta * H, LR);
+                k::ernie5_5_f32_to_bf16(tr_a, x_bf16.as_bf16(), Ta * H * LR, cs);
                 for (int64_t h = 0; h < H; ++h)
-                    gemm.bf16(x_bf16 + h * Ta * LR, L.uv.bf16 + h * VD * LR, tr_b + h * Ta * VD, Ta, VD, LR, VD);
+                    gemm.bf16(x_bf16.as_bf16() + h * Ta * LR, L.uv.bf16 + h * VD * LR, tr_b + h * Ta * VD, Ta, VD, LR, VD);
                 k::ernie5_5_transpose_01(tr_b, o2, H, Ta, VD, cs);
             }
             k::ernie5_5_vha(L.vha, o2, o, Ta, static_cast<int>(H), VD, cs);
@@ -2767,21 +2810,31 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
         }
 
         embed_lookup(tokens, T, h_emb);
-        gpu::copy_async(x, h_emb, static_cast<size_t>(T * N) * 4, cs, "ernie5_5 embed");
-
-        int32_t* hp = h_small;
-        int32_t* hs_in = hp + T;
-        int32_t* hb = hs_in + static_cast<int64_t>(T) * k::kStepCount;
-        for (int t = 0; t < T; ++t) {
-            hp[t] = static_cast<int32_t>(pos + t);
-            hs_in[t * k::kStepCount + k::kStepPos] = hp[t];
-        }
+        if (!gpu::copy_async(x, h_emb, static_cast<size_t>(T * N) * 4, cs, "ernie5_5 embed"))
+            throw std::runtime_error(std::string("ernie5_5 embed: ") + gpu::last_error());
+        sync_for_prof();
+        if (profile) sp.embed_ms += ms_since(t_step0);
+        const auto t_steps = profile ? Clock::now() : Clock::time_point{};
         const int64_t win_c_first = pos / RATIO;
         const int64_t win_c_blocks = (pos % RATIO + T) / RATIO;
-        for (int64_t b = 0; b < win_c_blocks; ++b) hb[b] = static_cast<int32_t>((win_c_first + b) * RATIO);
-        gpu::copy_async(d_pos, hp, static_cast<size_t>(T) * 4, cs);
-        gpu::copy_async(d_steps_in, hs_in, static_cast<size_t>(T * k::kStepCount) * 4, cs);
-        if (win_c_blocks > 0) gpu::copy_async(d_bpos, hb, static_cast<size_t>(win_c_blocks) * 4, cs);
+        const bool device_steps = !is_decode && prefill::other_prefill_opt();
+        if (device_steps) {
+            k::ernie5_5_prompt_steps(pos, T, WINDOW, TOPK, RATIO, d_steps, d_pos, d_bpos, cs);
+        } else {
+            int32_t* hp = h_small;
+            int32_t* hs_in = hp + T;
+            int32_t* hb = hs_in + static_cast<int64_t>(T) * k::kStepCount;
+            for (int t = 0; t < T; ++t) {
+                hp[t] = static_cast<int32_t>(pos + t);
+                hs_in[t * k::kStepCount + k::kStepPos] = hp[t];
+            }
+            for (int64_t b = 0; b < win_c_blocks; ++b) hb[b] = static_cast<int32_t>((win_c_first + b) * RATIO);
+            gpu::copy_async(d_pos, hp, static_cast<size_t>(T) * 4, cs);
+            gpu::copy_async(d_steps_in, hs_in, static_cast<size_t>(T * k::kStepCount) * 4, cs);
+            if (win_c_blocks > 0) gpu::copy_async(d_bpos, hb, static_cast<size_t>(win_c_blocks) * 4, cs);
+        }
+        sync_for_prof();
+        if (profile) sp.steps_ms += ms_since(t_steps);
 
         const int nl = static_cast<int>(layers.size());
         const int n_moe = std::max(0, nl - 1);
@@ -3021,7 +3074,7 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
             ran_static_head = gkey.need_head;
         } else {
             k::glm5_hc_init(x, hs, N, T, cs);
-            k::ernie5_5_idx_steps(d_steps_in, T, WINDOW, TOPK, d_steps, cs);
+            if (!device_steps) k::ernie5_5_idx_steps(d_steps_in, T, WINDOW, TOPK, d_steps, cs);
             for (int l = 0; l < nl; ++l) {
                 ErnieLayer& L = layers[static_cast<size_t>(l)];
                 run_attention_and_hc(l, T, pos, win_c_first, sp);
@@ -3206,14 +3259,14 @@ void PlainModel::ErnieState::print_profile() const {
         std::fprintf(stderr,
                      "xestrata (ernie5.5) profile [%s]: %lld tok, %.1f ms (%.2f tok/s)\n"
                      "  stages_ms: idx_total=%.2f (f=%.4f, S_max=%.3f) idx_scan=%.2f (f_scan=%.4f, S_max_scan=%.3f) "
-                     "attn=%.2f moe=%.2f (io=%.2f) dense=%.2f\n"
+                     "attn=%.2f moe=%.2f (io=%.2f) dense=%.2f embed=%.2f steps=%.2f\n"
                      "  detail_ms: attn[hca_proj=%.2f hca_core=%.2f dsa_proj=%.2f dsa_core=%.2f] "
                      "moe[rtr=%.2f sh=%.2f hits=%.2f miss_c=%.2f tail=%.2f] "
                      "dense[hc=%.2f l0=%.2f head=%.2f] m_split[<=8:%lld >8:%lld]\n"
                      "  experts: lookups=%lld VRAM=%lld (%.1f%%) DRAM=%lld (%.1f%%) SSD=%lld (%.1f%%) "
                      "zsync=%lld CPU=%lld helper=%lld\n",
                      name, static_cast<long long>(s.tokens), s.total_ms, tok_s, s.idx_total_ms, f_tot, smax_tot,
-                     s.idx_scan_ms, f_scan, smax_scan, s.attn_ms, s.moe_ms, s.moe_io_ms, s.dense_ms,
+                     s.idx_scan_ms, f_scan, smax_scan, s.attn_ms, s.moe_ms, s.moe_io_ms, s.dense_ms, s.embed_ms, s.steps_ms,
                      s.hca_proj_ms, s.hca_core_ms, s.dsa_proj_ms, s.dsa_core_ms, s.moe_router_ms, s.moe_shared_ms,
                      s.moe_hits_ms, s.moe_miss_comp_ms, s.moe_tail_ms, s.dense_hc_ms, s.dense_l0_ms, s.dense_head_ms,
                      static_cast<long long>(s.small_m_experts), static_cast<long long>(s.large_m_experts),
@@ -4455,7 +4508,8 @@ bool PlainModel::load_ernie(std::string& err) {
         E.fp8_quant = opt_.ernie_fp8_quant;
         E.act_fp8 = opt_.ernie_act_fp8;
         E.drop_os_cache = (opt_.ernie_expert_ram_mib == 0);
-        E.profile = opt_.ernie_profile || flag_on(strata::env_get("ERNIE_PROFILE"), false);
+        E.profile = opt_.ernie_profile || flag_on(strata::env_get("ERNIE_PROFILE"), false) ||
+                    strata::env_auto("PROMPT_PROFILE") == 1;
         E.pcie_frac = opt_.pcie_frac;
 
         if (opt_.ernie_kv_format == "f32") E.kv_mode = ErnieKvMode::f32;
@@ -4646,11 +4700,26 @@ bool PlainModel::load_ernie(std::string& err) {
         const int64_t T = E.max_t;
         const int T_a = E.attn_t;
         const int T_i = E.idx_t;
-        E.w_bf16_elems = 16ll << 20;
-        E.x_bf16_elems = 16ll << 20;
+        E.w16_elems = 16ll << 20;
+        E.x16_elems = 16ll << 20;
         E.x_pack_elems = std::max<int64_t>(8ll << 20, static_cast<int64_t>(T_a) * E.d.heads * E.d.head_dim);
-        E.w_bf16 = E.dev<uint16_t>(static_cast<size_t>(E.w_bf16_elems), &E.scratch_bytes);
-        E.x_bf16 = E.dev<uint16_t>(static_cast<size_t>(E.x_bf16_elems), &E.scratch_bytes);
+        if (prefill::other_prefill_matrix(E.cs)) {
+            // Keep enough space for the fixed three expert matrices and minimum HCA tile, even if the
+            // budget asks for a smaller strip. The same arena backs shared Gemm, not a second allocation.
+            const int64_t required = std::max({3 * E.d.latent * E.d.expert_ffn,
+                                              32 * (std::min<int64_t>(T_a, 256) * E.d.heads + 2 * E.d.head_dim),
+                                              128 * std::max({N, E.d.dense_ffn, E.d.shared_ffn, E.d.latent,
+                                                              E.d.mla_heads * E.d.v_head})});
+            const auto planned = PrefillVramBudget::for_stream(E.cs).plan_gemm_scratch_bytes(E.w16_elems * 2,
+                                                                                          required * 2);
+            if (planned > 0) E.w16_elems = std::min(E.w16_elems, std::max(required, static_cast<int64_t>(planned / 2)));
+        }
+        E.w16 = {E.dev<uint16_t>(static_cast<size_t>(E.w16_elems), &E.scratch_bytes),
+                 static_cast<uint64_t>(E.w16_elems) * 2};
+        E.x16 = {E.dev<uint16_t>(static_cast<size_t>(E.x16_elems), &E.scratch_bytes),
+                 static_cast<uint64_t>(E.x16_elems) * 2};
+        if (prefill::other_prefill_matrix(E.cs))
+            E.gemm.init_external(E.cs, E.w16.bind(prefill::ActDtype::FP16, 1, E.w16_elems).as_f16(), E.w16_elems);
         E.x_pack = E.dev<float>(static_cast<size_t>(E.x_pack_elems), &E.scratch_bytes);
         E.tr_a = E.dev<float>(static_cast<size_t>(static_cast<int64_t>(T_a) * E.d.mla_heads * E.d.kv_lora),
                               &E.scratch_bytes);
@@ -4979,6 +5048,10 @@ bool PlainModel::load_ernie(std::string& err) {
             // Start Track H 5-step scheduler threads (Steps 1, 2, 3, 5)
             E.start_schedulers();
         }
+
+        if (!E.cpu_pool && E.max_t >= 32 && prefill::other_prefill_opt())
+            E.embed_pool = std::make_unique<k::cpu::ExpertPool>(opt_.pool_workers, false, true, 0,
+                                                                opt_.pool_tasks, /*generic=*/true);
 
         // Mirror top-level PlainModel fields so plain_generate.cpp / plain_serve.cpp see exact model metadata
         n_vocab_ = E.d.vocab;

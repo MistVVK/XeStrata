@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// src/prefill/mamba2_chunk.hpp - SYCL implementation of Mamba-2 (causal conv1d + SiLU, T<=256 head-parallel FP32
-// sequential scan, T>256 chunk-128 SSD path, and norm_before_gate=false SiLU(z)-gated grouped RMSNorm).
+// src/prefill/mamba2_chunk.hpp - SYCL implementation of Mamba-2 (causal conv1d + SiLU, FP32 sequential scan,
+// chunk-128 SSD with optional matrix Gram products, and norm_before_gate=false SiLU(z)-gated grouped RMSNorm).
 #pragma once
 
 #include "strata/kernels/mamba2.hpp"
+#include "strata/kernels/f16_gpu.hpp"
 #include "strata/core/runtime.hpp"
 
 #include <sycl/sycl.hpp>
@@ -15,8 +16,7 @@
 namespace strata::prefill::mamba2 {
 
 inline constexpr int kWarp = 32;
-inline constexpr int kSsdChunk = 128;
-inline constexpr int kScanThreshold = 256;
+inline constexpr int kSsdChunk = kernels::kMamba2GramRows;
 
 inline size_t ssd_scratch_bytes(const kernels::Mamba2Params& p) noexcept {
     const size_t cb = (size_t) p.n_groups * (size_t) kSsdChunk * (size_t) kSsdChunk;
@@ -129,7 +129,8 @@ inline sycl::event launch_scan_seq(sycl::queue& q, const kernels::Mamba2Params& 
 
 inline sycl::event launch_scan_ssd(sycl::queue& q, const kernels::Mamba2Params& p, const float* proj,
                                    const float* xbc, const float* dt_bias, const float* ssm_a, const float* ssm_d,
-                                   float* ssm_state, float* y_ssm, float* ssd_scratch, int64_t T) {
+                                   float* ssm_state, float* y_ssm, float* ssd_scratch, int64_t T,
+                                   const kernels::Mamba2Prefill* matrix = nullptr) {
     const int64_t d_inner = p.d_inner;
     const int64_t H = p.n_heads;
     const int64_t P = p.head_dim;
@@ -164,27 +165,49 @@ inline sycl::event launch_scan_ssd(sycl::queue& q, const kernels::Mamba2Params& 
         });
 
         // 2. Group-shared lower-triangular Gram matrix CB[g, i, j] = dot(C[t0+i, g], B[t0+j, g]), 0 <= j <= i < len.
-        constexpr int kCbSgs = 8;
-        const int64_t total_pairs = G * len * len;
-        const size_t cb_wg = (size_t) ((total_pairs + kCbSgs - 1) / kCbSgs);
-        q.parallel_for(sycl::nd_range<1>(cb_wg * kCbSgs * kWarp, (size_t) kCbSgs * kWarp),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
-            const sycl::sub_group sg = it.get_sub_group();
-            const int64_t idx = (int64_t) it.get_group(0) * kCbSgs + (int64_t) sg.get_group_linear_id();
-            if (idx >= total_pairs) return;
-            const int64_t g = idx / (len * len);
-            const int64_t rem = idx % (len * len);
-            const int64_t i = rem / len;
-            const int64_t j = rem % len;
-            if (j > i) return;
-            const int lane = (int) sg.get_local_linear_id();
-            const float* Ci = xbc + (t0 + i) * c_conv + d_inner + G * S + g * S;
-            const float* Bj = xbc + (t0 + j) * c_conv + d_inner + g * S;
-            float acc = 0.0f;
-            for (int64_t s = lane; s < S; s += kWarp) acc += Ci[s] * Bj[s];
-            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-            if (lane == 0) cb[(g * kSsdChunk + i) * kSsdChunk + j] = sum;
-        });
+        if (matrix && len >= kernels::kMamba2MinGramRows) {
+            // Only the stateless C B^T term uses FP16 operands. The dots, inter-chunk terms and state stay FP32.
+            // The final strip may be ragged; pad only this product, not the recurrence or state update.
+            const int64_t rows = (len + 31) & ~int64_t{31};
+            uint16_t* c = matrix->pack;
+            auto* b = c + kSsdChunk * S;
+            for (int64_t g = 0; g < G; ++g) {
+                q.parallel_for(sycl::range<1>((size_t) (rows * S)), [=](sycl::id<1> id) {
+                    const int64_t i = (int64_t) id[0];
+                    if (i >= len * S) {
+                        b[i] = c[i] = 0;
+                        return;
+                    }
+                    const float* bj = xbc + (t0 + i / S) * c_conv + d_inner + g * S;
+                    b[i] = kernels::f16_gpu::hf_sat(bj[i % S]);
+                    c[i] = kernels::f16_gpu::hf_sat(bj[G * S + i % S]);
+                });
+                matrix->gram(matrix->context, matrix->pack, matrix->pack + kSsdChunk * S,
+                             cb + g * kSsdChunk * kSsdChunk, rows, S, kSsdChunk);
+            }
+        } else {
+            constexpr int kCbSgs = 8;
+            const int64_t total_pairs = G * len * len;
+            const size_t cb_wg = (size_t) ((total_pairs + kCbSgs - 1) / kCbSgs);
+            q.parallel_for(sycl::nd_range<1>(cb_wg * kCbSgs * kWarp, (size_t) kCbSgs * kWarp),
+                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int64_t idx = (int64_t) it.get_group(0) * kCbSgs + (int64_t) sg.get_group_linear_id();
+                if (idx >= total_pairs) return;
+                const int64_t g = idx / (len * len);
+                const int64_t rem = idx % (len * len);
+                const int64_t i = rem / len;
+                const int64_t j = rem % len;
+                if (j > i) return;
+                const int lane = (int) sg.get_local_linear_id();
+                const float* Ci = xbc + (t0 + i) * c_conv + d_inner + G * S + g * S;
+                const float* Bj = xbc + (t0 + j) * c_conv + d_inner + g * S;
+                float acc = 0.0f;
+                for (int64_t s = lane; s < S; s += kWarp) acc += Ci[s] * Bj[s];
+                const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (lane == 0) cb[(g * kSsdChunk + i) * kSsdChunk + j] = sum;
+            });
+        }
 
         // 3. Intra-chunk + inter-chunk outputs and chunk-end state update for every (h, p).
         constexpr int kSgsPerWg = 8;

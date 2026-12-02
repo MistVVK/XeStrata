@@ -28,18 +28,30 @@ struct Mamba2Params {
     int64_t ssm_state_floats() const { return n_heads * head_dim * d_state; }
 };
 
-/// Scratch bytes needed by mamba2_step's chunk-128 SSD path (T > 256).
+/// Scratch bytes needed by mamba2_step's chunk-128 SSD path.
 size_t mamba2_ssd_scratch_bytes(const Mamba2Params& p) noexcept;
+
+// Optional prefill-only matrix dispatch. GEMM belongs to the shared prefill library, not to the kernel library.
+struct Mamba2Prefill {
+    uint16_t* pack = nullptr;
+    void* context = nullptr;
+    void (*gram)(void*, const uint16_t*, const uint16_t*, float*, int64_t, int64_t, int64_t) = nullptr;
+    bool profile = false;
+};
+inline constexpr int64_t kMamba2GramRows = 128;
+inline constexpr int64_t kMamba2ScanThreshold = 256;
+inline constexpr int64_t kMamba2MinGramRows = 64;
 
 /// Runs T tokens of one Mamba-2 block (causal conv1d + SiLU, FP32 SSM scan, SiLU(z)-gated grouped RMSNorm).
 /// `ssm_a` is already `-exp(A_log)` (as stored in GGUF); do not negate or exponentiate again.
 /// `xbc_buf` holds [T, conv_channels()] floats; `y_ssm_buf` holds [T, d_inner] floats (may alias `y_out`).
-/// `ssd_scratch` must be at least mamba2_ssd_scratch_bytes(p) bytes when T > 256 (may be nullptr when T <= 256).
+/// `ssd_scratch`, when non-null, holds mamba2_ssd_scratch_bytes(p) bytes; otherwise use the FP32 sequential scan.
+/// `prefill->pack`, when used, holds 2 * kMamba2GramRows * p.d_state FP16 elements on the same stream.
 /// `y16_out` is optional: when non-null, writes FP16 copies of the normalized output in the same pass.
 void mamba2_step(const Mamba2Params& p, const float* proj, const float* conv_w, const float* conv_bias,
                  const float* dt_bias, const float* ssm_a, const float* ssm_d, const float* ssm_norm,
                  float* conv_state, float* ssm_state, float* xbc_buf, float* y_ssm_buf, float* ssd_scratch,
-                 float* y_out, uint16_t* y16_out, int64_t T, void* stream);
+                 float* y_out, uint16_t* y16_out, int64_t T, void* stream, const Mamba2Prefill* prefill = nullptr);
 
 /// Elementwise ReLU^2: out[i] = max(in[i], 0)^2 for n floats (in and out may alias).
 void relu2_f32(const float* in, float* out, int64_t n, void* stream);

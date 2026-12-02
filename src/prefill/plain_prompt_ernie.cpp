@@ -8,6 +8,7 @@
 //     and FP16 dequant + prefill::Gemm::f16 fallback.
 //   - Secondary MXFP4 safetensors experts: direct MXFP4 GEMV (m <= 8) and BF16 dequant + prefill::Gemm::bf16.
 #include "../core/plain_ernie_internal.hpp"
+#include "other_prefill.hpp"
 
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -73,22 +74,25 @@ void PlainModel::ErnieState::compute_expert_prefill_mxfp4(const uint8_t* blob, c
         k::ernie5_5_moe_scatter_add(ys, d_tok_idx, d_w, m, LT, r, cs);
         return;
     }
-    uint16_t* w1_b = w_bf16;
-    uint16_t* w3_b = w_bf16 + IF * LT;
-    uint16_t* w2_b = w_bf16 + 2 * IF * LT;
+    auto* weights = w16.bind(prefill::ActDtype::BF16, 3 * IF, LT).as_bf16();
+    uint16_t* w1_b = weights;
+    uint16_t* w3_b = weights + IF * LT;
+    uint16_t* w2_b = weights + 2 * IF * LT;
     k::ernie5_5_mxfp4_bf16(w1_c, w1_s, IF, LT, w1_b, cs);
     k::ernie5_5_mxfp4_bf16(w3_c, w3_s, IF, LT, w3_b, cs);
     k::ernie5_5_mxfp4_bf16(w2_c, w2_s, LT, IF, w2_b, cs);
     for (int64_t r0 = 0; r0 < m; r0 += EXP_MICRO) {
         const int64_t rm = std::min<int64_t>(EXP_MICRO, m - r0);
         k::ernie5_5_gather_rows(lat, d_tok_idx + r0, rm, LT, xs, cs);
-        if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(xs, x_bf16, rm, LT, cs);
-        else k::ernie5_5_f32_to_bf16(xs, x_bf16, rm * LT, cs);
-        gemm.bf16(x_bf16, w1_b, gus, rm, 2 * IF, LT, 2 * IF);
+        const auto x_bf16 = x16.bind(prefill::ActDtype::BF16, rm, LT);
+        if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(xs, x_bf16.as_bf16(), rm, LT, cs);
+        else k::ernie5_5_f32_to_bf16(xs, x_bf16.as_bf16(), rm * LT, cs);
+        gemm.bf16(x_bf16.as_bf16(), w1_b, gus, rm, 2 * IF, LT, 2 * IF);
         k::ernie5_5_situ_glu(gus, as, IF, rm, situ_beta, situ_linear_beta, cs);
-        if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(as, x_bf16, rm, IF, cs);
-        else k::ernie5_5_f32_to_bf16(as, x_bf16, rm * IF, cs);
-        gemm.bf16(x_bf16, w2_b, ys, rm, LT, IF, LT);
+        const auto a_bf16 = x16.bind(prefill::ActDtype::BF16, rm, IF);
+        if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(as, a_bf16.as_bf16(), rm, IF, cs);
+        else k::ernie5_5_f32_to_bf16(as, a_bf16.as_bf16(), rm * IF, cs);
+        gemm.bf16(a_bf16.as_bf16(), w2_b, ys, rm, LT, IF, LT);
         k::ernie5_5_moe_scatter_add(ys, d_tok_idx + r0, d_w + r0, rm, LT, r, cs);
     }
 }
@@ -212,21 +216,29 @@ void PlainModel::ErnieState::compute_expert_prefill_gguf(const ErnieLayer& L, co
     }
 
     // Fallback FP16 dequant + shared prefill::Gemm::f16 + SiTU
-    uint16_t* w1_f16 = w_bf16;
-    uint16_t* w3_f16 = w_bf16 + IF * LT;
-    uint16_t* w2_f16 = w_bf16 + 2 * IF * LT;
+    auto* weights = w16.bind(prefill::ActDtype::FP16, 3 * IF, LT).as_f16();
+    uint16_t* w1_f16 = weights;
+    uint16_t* w3_f16 = weights + IF * LT;
+    uint16_t* w2_f16 = weights + 2 * IF * LT;
     dequant_matrix_to_f16(gu_type, blob, IF, LT, w1_f16, cs);
     dequant_matrix_to_f16(up_type, blob + L.cpu_fmt.up_off, IF, LT, w3_f16, cs);
     dequant_matrix_to_f16(d_type, blob + L.cpu_fmt.down_off, LT, IF, w2_f16, cs);
+    const bool matrix = prefill::other_prefill_matrix(cs);
+    const auto project = [&](const prefill::ActView& in, const uint16_t* w, float* y, int64_t n, int64_t ld) {
+        if (matrix) gemm.f16_llm(in.as_f16(), w, y, in.rows, n, in.cols, false, ld);
+        else gemm.f16(in.as_f16(), w, y, in.rows, n, in.cols, ld);
+    };
     for (int64_t r0 = 0; r0 < m; r0 += EXP_MICRO) {
         const int64_t rm = std::min<int64_t>(EXP_MICRO, m - r0);
         k::ernie5_5_gather_rows(lat, d_tok_idx + r0, rm, LT, xs, cs);
-        k::f32_to_f16_bulk(xs, x_bf16, rm * LT, cs);
-        gemm.f16(x_bf16, w1_f16, gus, rm, IF, LT, 2 * IF);
-        gemm.f16(x_bf16, w3_f16, gus + IF, rm, IF, LT, 2 * IF);
+        const auto x_f16 = x16.bind(prefill::ActDtype::FP16, rm, LT);
+        k::f32_to_f16_bulk(xs, x_f16.as_f16(), rm * LT, cs);
+        project(x_f16, w1_f16, gus, IF, 2 * IF);
+        project(x_f16, w3_f16, gus + IF, IF, 2 * IF);
         k::ernie5_5_situ_glu(gus, as, IF, rm, situ_beta, situ_linear_beta, cs);
-        k::f32_to_f16_bulk(as, x_bf16, rm * IF, cs);
-        gemm.f16(x_bf16, w2_f16, ys, rm, LT, IF, LT);
+        const auto a_f16 = x16.bind(prefill::ActDtype::FP16, rm, IF);
+        k::f32_to_f16_bulk(as, a_f16.as_f16(), rm * IF, cs);
+        project(a_f16, w2_f16, ys, LT, LT);
         k::ernie5_5_moe_scatter_add(ys, d_tok_idx + r0, d_w + r0, rm, LT, r, cs);
     }
 }
@@ -922,10 +934,29 @@ bool PlainModel::ernie_prompt(const int32_t* tokens, int64_t n, int64_t pos, int
 }
 
 bool PlainModel::ernie_prompt_warm(std::string& err) {
-    (void) err;
-    if (!ernie_) return true;
-    // prefill::Gemm was already prepared & settled at load_ernie(); nothing extra needed.
-    return true;
+    if (!ernie_ || !prefill::other_prefill_matrix(ernie_->cs)) return true;
+    ErnieState& e = *ernie_;
+    try {
+        // Use a real resident projection and the normal GEMM tuner. Its shape/bucket and workspace keys
+        // persist the measured selection; a fresh process still submits the product to load its kernels.
+        for (const auto& layer : e.layers) {
+            for (const auto* w : {&layer.f_gate, &layer.q_down, &layer.q_a}) {
+                if (!w->is_quant() || w->n_in <= 0 || w->n_out <= 0) continue;
+                const int64_t rows = std::min({static_cast<int64_t>(e.attn_t), e.x16_elems / w->n_in,
+                                               e.x_pack_elems / w->n_out});
+                if (rows <= 8) continue;
+                const auto x = e.x16.bind(prefill::ActDtype::FP16, rows, w->n_in);
+                if (e.gemm.native_warm(x.as_f16(), w->ggml_type, w->quant, e.x_pack, rows, w->n_out, w->n_in,
+                                       w->n_out) && !gpu::stream_sync(e.cs))
+                    throw std::runtime_error(gpu::last_error());
+                return true;
+            }
+        }
+        return true;
+    } catch (const std::exception& ex) {
+        err = std::string("ernie5_5: prefill warm-up: ") + ex.what();
+        return false;
+    }
 }
 
 }  // namespace strata::core
