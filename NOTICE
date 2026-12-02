@@ -140,21 +140,32 @@ Every copyright holder whose work is in this repository, its license and where t
   Apache-2.0 - the rotated low-bit K/V cache (--kv i4r, i6r: include/strata/kernels/kv_i4r.hpp,
   src/kernels/xe/kv_i4r_parts.hpp, src/kernels/xe/kv_i4r.cpp), the Traversal Verification / RRS speculative helpers
   (include/strata/spec/traversal_verify.hpp), the .rad v2 container reader (include/strata/artifact/rad_reader.hpp,
-  src/artifact/rad_reader.cpp), and the IQR-V4 computed-trellis, rotated-int8, vhead, and fused fwht128
+  src/artifact/rad_reader.cpp), the IQR-V4 computed-trellis, rotated-int8, vhead, and fused fwht128
   activation-quantization shared kernels (include/strata/kernels/iqr.hpp, src/kernels/xe/iqr_parts.hpp,
-  src/kernels/xe/iqr.cpp, src/kernels/xe/iqr_mma.cpp, src/kernels/cpu/iqr_cpu.cpp), and the grouped IQR MoE kernels
+  src/kernels/xe/iqr.cpp, src/kernels/xe/iqr_mma.cpp, src/kernels/cpu/iqr_cpu.cpp), the grouped IQR MoE kernels
   and CPU offload/reference (include/strata/kernels/iqr_moe.hpp, src/kernels/xe/iqr_moe.cpp,
-  src/kernels/cpu/iqr_moe_cpu.cpp), written after radiance's
+  src/kernels/cpu/iqr_moe_cpu.cpp), and the .rad FP16 prefill / embedded DFlash2 helpers
+  (include/strata/kernels/rad_ops.hpp, src/kernels/xe/rad_ops.cpp, include/strata/core/rad_dflash2_runner.hpp,
+  src/core/rad_dflash2_runner.cpp), written after radiance's
   abi/rad_*.h, core/format/radfile.{h,cpp}, libr4d/r4d_{iqr,iqr_dec,iqr_layout,gemm_iqr,moe_iqr,logits_vocab,fwht,had_quant_act_i8}.*,
   and libref/ref_{quant,gemm,moe}.cpp (https://codeberg.org/StillDeadcode/radiance); that code stays under Apache-2.0,
   the files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
 - Copyright (c) 2026 SergiioB and the vllm-hf-int4-g16-xpu contributors
-  Apache-2.0 - design techniques adapted in XeStrata's SYCL/ESIMD quantized matrix and decode kernels
+  Apache-2.0 - design techniques adapted in XeStrata's SYCL/ESIMD quantized matrix, decode, and draft-head kernels
   (src/kernels/xe/iq_mmq.cpp, src/kernels/xe/iq_mmq_kernels.hpp, src/kernels/xe/qsa_prompt_attn_esimd.cpp,
-  src/kernels/xe/iq_kernels.cpp): branchless 32-bit SWAR 4-element low-bit-to-int8 unpacking, tall-M streaming-A with
-  L2 PANEL_N work-group swizzling and PF=2 prefetch, predicated-guard deadlock-free small-M SLM Split-K (128-GRF), and
-  128-GRF decode spill elimination, written after https://github.com/SergiioB/vllm-hf-int4-g16-xpu
-  (hf_int4_g16_xpu/native/hf_int4_kernels.cl, docs/TECHNICAL-REPORT.md) - LICENSES/Apache-2.0.txt.
+  src/kernels/xe/iq_kernels.cpp, src/core/draft_head.cpp, src/kernels/xe/draft_head.cpp,
+  src/kernels/xe/iqr_mma.cpp, src/kernels/xe/iqr_moe.cpp): branchless 32-bit SWAR 4-element low-bit-to-int8 unpacking,
+  tall-M streaming-A with L2 PANEL_N work-group swizzling and PF=2 prefetch, predicated-guard deadlock-free small-M
+  SLM Split-K (128-GRF), 128-GRF decode spill elimination, Had128NoPerm/Had64 + INT4-G16 draft LM head quantization,
+  direct global-A small-M XMX tiling, and adaptive grouped MoE row-tiling, written after
+  https://github.com/SergiioB/vllm-hf-int4-g16-xpu (hf_int4_g16_xpu/native/hf_int4_kernels.cl,
+  docs/TECHNICAL-REPORT.md) - LICENSES/Apache-2.0.txt.
+- Copyright (c) 2026 alesha-pro; Copyright (c) 2026 Jason Titus (@jasontitus/loopedqwen)
+  MIT - Looped-Qwen3.8-Flash-Next recurrent core adapter loading and per-pass LoRA/gate/state hooks
+  (include/strata/kernels/flash_loop_adapter.hpp, src/kernels/xe/flash_loop_adapter.cpp), written after
+  https://github.com/alesha-pro/Strata (branch feat/looped-qwen4exp) and
+  https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next; that code stays under MIT, the files as a whole are
+  under the LGPL (LGPL-3.0-or-later AND MIT) - LICENSES/MIT.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after

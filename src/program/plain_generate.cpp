@@ -798,7 +798,7 @@ struct PlainDrafters {
             else
                 strata::kernels::native_mmvq(h.type, h.rows, xq, y, (int) h.n_in, (int) h.n_rows, n, st);
         };
-        if (!df2.bind_host(embed, head, h.n_rows, h.vocab_dev, err)) {
+        if (!df2.bind_host(embed, head, h.n_rows, h.vocab_dev, err, h.rows, h.type)) {
             df2.release();
             return false;
         }
@@ -3777,7 +3777,7 @@ int plain_main(int argc, char** argv) {
         else if (a == "--qsa-budget") opt.qsa_budget = std::max(1, (int) std::strtol(next("--qsa-budget"), nullptr, 10));
         else if (a == "--qsa-local") opt.qsa_local = std::max(0, (int) std::strtol(next("--qsa-local"), nullptr, 10));
         else if (a == "--qsa-sink") opt.qsa_sink = std::max(0, (int) std::strtol(next("--qsa-sink"), nullptr, 10));
-        else if (a == "--loop-ckpt") opt.loop_ckpt = next("--loop-ckpt");
+        else if (a == "--loop-ckpt" || a == "--loop-adapter") opt.loop_ckpt = next(a.c_str());
         else if (a == "--loop-passes") opt.loop_passes = std::max(1, (int) std::strtol(next("--loop-passes"), nullptr, 10));
         else if (a == "--mtp-safetensors") opt.mtp_safetensors = next("--mtp-safetensors");
         else if (a == "--draft-beam") (void) next("--draft-beam");
