@@ -351,7 +351,7 @@ struct IqrDequantI8ToF16Kernel {
         const int8_t b3 = static_cast<int8_t>((packed >> 24) & 0xFFu);
         auto narrow = [&](int8_t code) {
             const float v = static_cast<float>(code) * sc;
-            return rotation_scale == 1.0f ? f16_gpu::hf_sat(v) : static_cast<sycl::half>(v);
+            return rotation_scale == 1.0f ? sycl::bit_cast<sycl::half>(f16_gpu::hf_sat(v)) : static_cast<sycl::half>(v);
         };
         const sycl::half4 h4{narrow(b0), narrow(b1), narrow(b2), narrow(b3)};
         *reinterpret_cast<sycl::half4*>(out + idx * 4u) = h4;
