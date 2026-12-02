@@ -18,6 +18,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/rows_cols.hpp"
 #include "strata/platform/env.hpp"
@@ -234,10 +235,10 @@ struct Choice {
     Pick without_dnn = Pick::own;   // what a queue recording a graph takes in its place (oneDNN's are not recorded)
 };
 
-// own_first's choices: by GPU, then by the product's kind, its rows' power-of-two class, N and K (in the process-local timed cache)
-core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t>, Choice> g_own;
-// batch_ex_pick's choices: by GPU, then by transpose bits, rows' class, N, K, batch and interleaved-stride flag
-core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t, int64_t, bool>, Pick> g_batch_ex;
+// own_first's choices: by GPU, then by kind, row band, N, K and scratch cap
+core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t, int64_t>, Choice> g_own;
+// batch_ex_pick's choices: by GPU, then by transpose bits, rows' class, N, K, batch interleaved-stride flag, and scratch cap
+core::TimedCache<sycl::device, std::tuple<int, int, int64_t, int64_t, int64_t, bool, int64_t>, Pick> g_batch_ex;
 // last timed trial end (shared by own_first and batch_ex_pick to warm up idle GPU clocks)
 std::atomic<int64_t> g_last_trial_ns{0};
 
@@ -272,8 +273,12 @@ std::atomic<int64_t> g_last_trial_ns{0};
 // measured on the first kRepRows rows of X and Y (the full product follows and writes them again).  Measured on all its
 // rows, a 32K prompt's first products spent 953 ms of the RX 9060 XT's prefill in the trials (each shape three times
 // each way, rocBLAS the faster every time): the GDN and QSA projections' whole gap to upstream's.
-constexpr int kRepClass = 12;   // 4096 rows
-Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measure,
+// Decode, short prefill, and large chunk occupy different kernels. Adjacent powers of two in a band share a trial.
+int64_t rows_bucket(int64_t rows) {
+    return rows <= 16 ? 16 : rows <= 256 ? 256 : rows <= 1024 ? 1024 : 4096;
+}
+constexpr int64_t kRepRows = 4096;
+Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, int64_t scratch_mib, bool measure,
                const std::function<void(int64_t)>& own, const std::function<void(int64_t)>& lib,
                const std::function<bool(int64_t)>& dnn) {
     static const bool library = env_on("BLAS");
@@ -285,18 +290,30 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     const bool lib_ok = lib_takes(dev, k), mma = strata::kernels::mma_products(t, k == Own::kn);
     const bool own_ok = !lib_ok || mma;
     if (lib_ok && library) return Pick::lib;
-    int rows = 0;
-    while (((int64_t) 1 << rows) < T) ++rows;
-    rows = std::min(rows, kRepClass);
+    const int64_t rows = rows_bucket(T);
     const bool dnn_ok = !recording && dnn_candidate(stream) && (!measure || dnn != nullptr);
     if (library) return dnn_ok ? Pick::dnn : Pick::lib;
     if (!own_ok && !dnn_ok) return Pick::lib;
     if (!lib_ok && !dnn_ok) return Pick::own;
-    const int64_t trial_rows = std::min<int64_t>(T, (int64_t) 1 << kRepClass);
-    const auto key = std::make_tuple((int) k, rows, N, K);
-    if (const auto found = g_own.get(dev, key))
-        return found->pick == Pick::dnn && !dnn_ok ? found->without_dnn : found->pick;
-    if (!measure || recording) return lib_ok ? Pick::lib : Pick::own;
+    const int64_t trial_rows = std::min(T, kRepRows);
+    const auto key = std::make_tuple((int) k, rows, N, K, scratch_mib);
+    auto available = [&](Choice c) {
+        const Pick best = c.pick == Pick::dnn && !dnn_ok ? c.without_dnn : c.pick;
+        if (best == Pick::lib && !lib_ok) return Pick::own;
+        if (best == Pick::own && !own_ok) return Pick::lib;
+        return best;
+    };
+    if (const auto found = g_own.get(dev, key)) return available(*found);
+    if (!measure || recording || core::timing_depth != 0) return lib_ok ? Pick::lib : Pick::own;
+    const core::TuneCache cache(q, scratch_mib);
+    const auto disk_key = core::tune_fields({(int) k, rows, N, K});
+    int64_t saved[2];
+    if (const auto value = cache.get("gemm.own", disk_key);
+        value && core::parse_tune_fields(*value, saved) && saved[0] >= 0 && saved[0] <= (int) Pick::dnn &&
+        saved[1] >= 0 && saved[1] <= (int) Pick::lib) {
+        const Choice c{(Pick) saved[0], (Pick) saved[1]};
+        return available(g_own.put(dev, key, c));
+    }
     // each once first (its kernels' build, the library's load), then a short clock warm-up if the GPU has been idle,
     // then the two (or three) in turn, the fastest of each kept: without the warm-up an idle GPU clocks up mid-trial
     // (B70 4096 x 10240 x 2560 at 67 TFLOPS vs 156 steady-state; A380 small shapes oscillating between two P-states).
@@ -335,8 +352,15 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
     } else {
         c.pick = c.without_dnn;
     }
+    // A failed candidate (including a transient allocation failure) must not become a permanent negative result.
+    if ((own_ok && own_s <= 0) || (lib_ok && lib_s <= 0)) return available(c);
     const auto [kept, first] =
         g_own.put_first(dev, key, c, [&](const auto& shape) { return std::get<0>(shape) == (int) k; });
+    if (!dnn_ok || dnn_s > 0) {
+        const core::TuneCache settled(q, scratch_mib);
+        settled.put("gemm.own", disk_key, core::tune_fields({(int) kept.pick, (int) kept.without_dnn}));
+        settled.flush();
+    }
     const bool traced = own_ok ? (own_s > 0 && (lib_s > 0 || dnn_s > 0)) : (lib_s > 0 && dnn_s > 0);
     if (traced && (first || strata::env_get("TRACE") != nullptr)) {
         const sycl::backend be = dev.get_backend();
@@ -364,7 +388,7 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, bool measur
 // Batched / transposed FP16 product choice (Gemm::f16_batch and f16_batch_ex): competes oneMath vs oneDNN on Intel GPUs
 // where both exist, preferring oneDNN on ties (within 5%) and oneMath when 5% faster or more.
 Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int64_t K, int64_t batch, bool interleaved,
-                   bool measure, const std::function<void()>& lib, const std::function<bool()>& dnn) {
+                   int64_t scratch_mib, bool measure, const std::function<void()>& lib, const std::function<bool()>& dnn) {
     static const bool library = env_on("BLAS");
     sycl::queue& q = core::Runtime::get().stream(stream);
     const sycl::device dev = q.get_device();
@@ -376,13 +400,17 @@ Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int6
     if (library) return dnn_ok ? Pick::dnn : Pick::lib;
     if (!dnn_ok) return Pick::lib;
     if (!lib_ok) return Pick::dnn;
-    int rows = 0;
-    while (((int64_t) 1 << rows) < T) ++rows;
-    rows = std::min(rows, kRepClass);
+    const int64_t rows = rows_bucket(T);
     const int kind_bits = ((int) x_t << 1) | (int) w_nk;
-    const auto key = std::make_tuple(kind_bits, rows, N, K, batch, interleaved);
+    const auto key = std::make_tuple(kind_bits, rows, N, K, batch, interleaved, scratch_mib);
     if (const auto found = g_batch_ex.get(dev, key)) return *found;
-    if (!measure) return Pick::lib;
+    if (!measure || core::timing_depth != 0) return Pick::lib;
+    const core::TuneCache cache(q, scratch_mib);
+    const auto disk_key = core::tune_fields({x_t, w_nk, rows, N, K, batch, interleaved});
+    int64_t saved[1];
+    if (const auto value = cache.get("gemm.batch_ex", disk_key);
+        value && core::parse_tune_fields(*value, saved) && (saved[0] == (int) Pick::lib || saved[0] == (int) Pick::dnn))
+        return g_batch_ex.put(dev, key, (Pick) saved[0]);
     std::vector<core::TimedCandidate> runs;
     runs.push_back({[&] { lib(); return true; }});
     runs.push_back({[&] { return dnn(); }});
@@ -403,9 +431,14 @@ Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int6
                               std::chrono::steady_clock::now().time_since_epoch()).count(),
                           std::memory_order_relaxed);
     const Pick pick = dnn_s > 0 && !(lib_s > 0 && lib_s * 1.05 < dnn_s) ? Pick::dnn : Pick::lib;
+    if (lib_s <= 0) return pick;
+    if (dnn_s <= 0) return g_batch_ex.put(dev, key, pick);
     const auto [kept, first] =
         g_batch_ex.put_first(dev, key, pick, [&](const auto& shape) { return std::get<0>(shape) == kind_bits; });
-    if (lib_s > 0 && dnn_s > 0 && (first || strata::env_get("TRACE") != nullptr)) {
+    const core::TuneCache settled(q, scratch_mib);
+    settled.put("gemm.batch_ex", disk_key, core::tune_fields({(int) kept}));
+    settled.flush();
+    if (first || strata::env_get("TRACE") != nullptr) {
         const double flop = 2.0 * (double) batch * (double) T * (double) N * (double) K;
         static const char* const kForm[4] = {"NN", "NT", "TN", "TT"};
         std::fprintf(stderr,
@@ -716,7 +749,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
     const Pick pick =
         strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy)
-            ? own_first(stream_, Own::bf16, T, N, K, !accumulate,
+            ? own_first(stream_, Own::bf16, T, N, K, tune_scratch_mib(), !accumulate,
                         [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, t, N, K, ldy, stream_); },
                         lib,
                         [&](int64_t t) {
@@ -750,7 +783,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
     const Pick pick =
         strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy)
-            ? own_first(stream_, Own::f16, T, N, K, !accumulate,
+            ? own_first(stream_, Own::f16, T, N, K, tune_scratch_mib(), !accumulate,
                         [&](int64_t t) { strata::kernels::xmx_gemm(XmxType::f16, X, W, Y, t, N, K, ldy, stream_); },
                         lib,
                         [&](int64_t t) {
@@ -824,7 +857,7 @@ bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* 
         };
 #endif
         const Pick pick = own_first(
-            stream_, Own::kn, T, N, K, true,
+            stream_, Own::kn, T, N, K, tune_scratch_mib(), true,
             [&](int64_t t) {
                 if (!strata::kernels::gemm_kn(X, W, ldw, Y, t, N, K, ldy, stream_))
                     throw std::runtime_error("gemm_kn does not take this shape");
@@ -858,7 +891,7 @@ bool Gemm::f16_batch_ex(bool x_t, bool w_nk, const uint16_t* X, const uint16_t* 
     };
 #endif
     const Pick bpick = batch_ex_pick(
-        stream_, x_t, w_nk, T, N, K, batch, interleaved, beta == 0.0f, lib_fn, [&] {
+        stream_, x_t, w_nk, T, N, K, batch, interleaved, tune_scratch_mib(), beta == 0.0f, lib_fn, [&] {
             return strata::kernels::onednn_dense_ex(false, x_t, w_nk, X, W, Y, T, N, K, batch, sx, sw, sy, ldx, ldw,
                                                     ldy, beta, stream_);
         });
@@ -1089,6 +1122,16 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
     namespace sx = sycl::ext::oneapi::experimental;
     if (core::timing_depth > 0 || q.ext_oneapi_get_state() == sx::queue_state::recording) return false;
     constexpr int64_t T = 4096;
+    (void) lib_takes(q.get_device(), Own::f16);   // settle the library the reference path will use
+    constexpr int64_t scratch_mib = ((10240ll * 2560 * 2) + (1 << 20) - 1) >> 20;
+    const core::TuneCache cache(q, scratch_mib);
+    int64_t saved[2];
+    if (const auto value = cache.get("gemm.llm_w8a8", "dense");
+        value && core::parse_tune_fields(*value, saved) && (saved[0] == 0 || saved[0] == 1) &&
+        ((saved[0] == 0 && saved[1] == 0) || saved[1] == 1024 || saved[1] == 2048 || saved[1] == T)) {
+        kept.of = (int) saved[0];
+        return kept.of == 1;
+    }
     struct Shape { int type; int64_t N, K; size_t blk; };   // blk: a block's bytes (256 values, Q8_0's 32)
     const Shape shapes[] = {{23, 10240, 2560, 136}, {14, 2560, 6144, 210}, {8, 8192, 2048, 272}};
     std::vector<void*> held;
@@ -1100,7 +1143,8 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
         return p;
     };
     double nat = -1, w8 = -1;
-    int64_t timed_rows = T;
+    int64_t timed_rows = 0;
+    bool persist = false;
     try {
         auto* x16 = static_cast<uint16_t*>(get((size_t) (T * 6144) * 2));
         auto* y = static_cast<float*>(get((size_t) (T * 10240) * 4));
@@ -1149,6 +1193,7 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
                                  "%.0f ms here (%.1f ms at %lld)\n", (long long) kMinRows,
                          1e3 * probe * (double) kMinRows / (double) kProbe, 1e3 * probe, (long long) kProbe);
             kept.of = 0;
+            persist = true;   // the probe established that even the smallest full trial is too slow
         } else {
             const auto measured = core::timed_choice(
                 {{[&] { return pass(rows, false); }}, {[&] { return pass(rows, true); }}},
@@ -1157,6 +1202,7 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
             w8 = measured.seconds[1];
             timed_rows = rows;
             kept.of = measured.pick == 1 ? 1 : 0;
+            persist = nat > 0 && w8 > 0;
         }
     } catch (const std::exception& e) {
         // native: the form the products took before (a GPU whose memory the timing's buffers do not fit)
@@ -1165,6 +1211,11 @@ bool Gemm::llm_w8a8(void* stream, bool dense) {
     }
     strata::gpu::stream_sync(stream);
     for (void* p : held) strata::gpu::free(p);
+    if (persist) {
+        const core::TuneCache settled(q, scratch_mib);
+        settled.put("gemm.llm_w8a8", "dense", core::tune_fields({kept.of, timed_rows}));
+        settled.flush();
+    }
     std::fprintf(stderr, "xestrata: the LLMs' dense prompt products through %s (three shapes at %lld rows: native "
                          "%.2f ms, W8A8 %.2f)\n", kept.of == 1 ? "W8A8" : "native", (long long) timed_rows,
                  nat > 0 ? 1e3 * nat : -1.0, w8 > 0 ? 1e3 * w8 : -1.0);
@@ -1222,7 +1273,7 @@ namespace {
 // the shapes warm on each GPU in the process (Gemm::native_warm)
 struct WarmShapes {
     std::mutex mu;
-    std::set<std::tuple<int, int64_t, int64_t, int64_t>> of;
+    std::set<std::tuple<int, int64_t, int64_t, int64_t, int64_t, int64_t>> of;
 };
 WarmShapes& warm_shapes(void* stream) {
     static core::PerDevice<std::shared_ptr<WarmShapes>> per_device;
@@ -1231,22 +1282,33 @@ WarmShapes& warm_shapes(void* stream) {
 }
 }  // namespace
 
-bool Gemm::native_cold(int ggml_type, int64_t N, int64_t K, int64_t ldy) const {
+bool Gemm::native_cold(int ggml_type, int64_t N, int64_t K, int64_t ldy, int64_t T) const {
     WarmShapes& w = warm_shapes(stream_);
     std::lock_guard<std::mutex> lock(w.mu);
-    return ggml_type != 0 && w.of.count({ggml_type, N, K, ldy}) == 0;
+    if (ggml_type <= 0) return false;
+    for (const int64_t t : {std::min<int64_t>(T, 16), std::min<int64_t>(T, 128), std::min<int64_t>(T, 512), T})
+        if (!w.of.contains({ggml_type, N, K, ldy, rows_bucket(t), tune_scratch_mib()})) return true;
+    return false;
 }
 
-bool Gemm::native_warm(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
+bool Gemm::native_warm(uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
                        int64_t K, int64_t ldy) {
-    if (W_blocks == nullptr || ggml_type == 0) return false;
-    {
+    if (W_blocks == nullptr || ggml_type <= 0) return false;
+    bool warmed = false;
+    for (const int64_t t : {std::min<int64_t>(T, 16), std::min<int64_t>(T, 128), std::min<int64_t>(T, 512), T}) {
         WarmShapes& w = warm_shapes(stream_);
+        const auto key = std::make_tuple(ggml_type, N, K, ldy, rows_bucket(t), tune_scratch_mib());
+        {
+            std::lock_guard<std::mutex> lock(w.mu);
+            if (w.of.contains(key)) continue;
+        }
+        core::Runtime::get().stream(stream_).memset(X, 0, (size_t) (t * K) * 2);
+        native(X, ggml_type, W_blocks, Y, t, N, K, ldy);
         std::lock_guard<std::mutex> lock(w.mu);
-        if (!w.of.insert({ggml_type, N, K, ldy}).second) return false;
+        w.of.insert(key);
+        warmed = true;
     }
-    native(X, ggml_type, W_blocks, Y, T, N, K, ldy);
-    return true;
+    return warmed;
 }
 
 // W's FP16 rows for prod(w16, r0, n) (rows r0 .. r0 + n - 1 of W): as they are for F16 rows, else dequantized into the
