@@ -521,6 +521,7 @@ if(STRATA_ENABLE_XE)
   endif()
 
   add_library(strata_core STATIC src/core/device.cpp src/core/pinned.cpp src/core/gpu.cpp src/core/graph.cpp
+                                 src/core/prefix_cache.cpp
                                  src/core/hip_arena.cpp src/core/stream_memop.cpp src/core/batch_copy.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/split_predict.cpp src/core/split_role.cpp src/core/stdin_lines.cpp
@@ -585,7 +586,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/flash_attn_i8.cpp
                                     src/kernels/xe/i8_gemm.cpp src/kernels/xe/rows_i8.cpp
                                     src/kernels/xe/sdpa_aotriton.cpp
-                                    src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
+                                    src/core/tune_cache.cpp src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
                                     src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp src/kernels/xe/shead.cpp
@@ -710,7 +711,6 @@ if(STRATA_ENABLE_XE)
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
                                    src/core/gguf_expert_source.cpp src/core/elastic_kv_ssd.cpp
                                    src/core/kv_split_decode.cpp src/core/conversation_arena.cpp
-                                   src/core/prefix_cache.cpp
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp src/core/native_head.cpp
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
@@ -1543,6 +1543,21 @@ if(STRATA_ENABLE_XE)
                      "kernel (STRATA_CUDNN_ROOT gives cuDNN's folder)")
     endif()
   endif()
+  if(STRATA_LICENSE STREQUAL "free")
+    set(_strata_tune_build free)
+  else()
+    set(_strata_tune_build contrib-llvm)
+  endif()
+  set(_strata_tune_cuda 0)
+  if(_strata_cuda_archs)
+    set(_strata_tune_cuda 1)
+  endif()
+  set_property(SOURCE src/core/tune_cache.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               STRATA_TUNE_BUILD_MODE="${_strata_tune_build}" STRATA_TUNE_ONEMATH=$<BOOL:$<TARGET_EXISTS:onemath>>
+               STRATA_TUNE_ONEDNN=$<BOOL:${STRATA_ONEDNN}> STRATA_TUNE_CUDNN=$<BOOL:${_strata_cudnn_frontend}>
+               STRATA_TUNE_AOTRITON=$<BOOL:$<TARGET_EXISTS:strata_sdpa_aotriton>>
+               STRATA_TUNE_CUDA=${_strata_tune_cuda})
+  target_link_libraries(strata_kernels PRIVATE ${CMAKE_DL_LIBS})
   # stb_image (third_party/main/stb, MIT or the Unlicense) for an edit's reference image: its implementation in
   # qi_image_io.cpp alone, its own warnings not the build's
   target_include_directories(strata_image SYSTEM PRIVATE third_party/main/stb)
