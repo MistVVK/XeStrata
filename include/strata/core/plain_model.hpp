@@ -38,6 +38,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/core/state_freeze.hpp"
 #include "strata/core/graph.hpp"
 #include "strata/core/kv_split_decode.hpp"
 #include "strata/core/moe_window.hpp"
@@ -420,7 +421,14 @@ public:
         /// each part's element size where it is floating point (2 or 4), for --conversation-save-compress; 0: codes
         std::vector<uint8_t> typesize;
         size_t bytes() const;
+        bool usable() const;
+        bool visit_host_parts(const std::function<bool(const std::vector<std::vector<uint8_t>>&,
+                                                       const std::vector<uint8_t>&)>& visit, std::string& err) const;
+        std::vector<AsyncSnapshotHandle> frozen;   // one handle per GPU stage, retaining the legacy part order
     };
+    bool freeze_state(int64_t tokens, bool recurrent_only, Snapshot& snap, std::string& err, int slot = -1);
+    void cancel_frozen_states();
+    bool barrier_before_kv_mutate(std::string& err);
     bool save_state(int64_t tokens, Snapshot& snap, std::string& err);
     bool restore_state(const Snapshot& snap, std::string& err);
     /// The recurrent layers' part of it alone (plain_serve's mid-prompt checkpoints): every stage's recurrent states and
@@ -468,6 +476,7 @@ public:
                    const strata::kernels::SamplerParams* sp, int T, int32_t* drafts, std::string& err);
     /// The bytes save_state would take for `tokens` tokens
     size_t state_bytes(int64_t tokens) const;
+    void log_state_hash(int64_t tokens);
 
     /// Tokens [0, T) at positions pos .. pos + T - 1 (T <= max_t): out[t] is the greedy token after token t, and with
     /// `logits` the T rows of n_vocab logits.  Positions must follow the previous window's.
@@ -708,7 +717,7 @@ public:
     bool spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
                         int32_t* emitted, int& n_emit, std::string& err, bool ext_only = false);
     /// Startup GPU bitwise width-invariance and latency auto-calibration (no GPU/model name branching).
-    strata::spec::WideCalibResult calibrate_wide_copy(std::string& err);
+    strata::spec::WideCalibResult calibrate_wide_copy(std::string& err, uint64_t cvec_digest = 0);
     /// --window-hashes: this window's fingerprint line (strata/spec/window_hash.hpp), from the last stage's final
     /// normed rows.  Opens the file on the first call; a no-op when --window-hashes was not given.
     bool write_window_hash(int64_t index, int64_t pos, int T, const int32_t* argmax, std::string& err);
@@ -1717,7 +1726,16 @@ private:
     std::FILE* hash_file_ = nullptr;              ///< --window-hashes' file, opened on the first window, or null
     /// `n` tokens' `k` routed experts of MoE layer `layer` into --dump-routing's file
     void dump_routes(int64_t layer, const int32_t* ids, int64_t n, int64_t k);
-    struct StatePart { void* dev; size_t bytes; int typesize = 0; };   ///< typesize: as Snapshot's
+    struct StatePart {
+        void* dev;
+        size_t bytes;
+        int typesize = 0;   ///< typesize: as Snapshot's
+        size_t stable_prefix = 0;
+        bool host = false;
+    };
+    std::unique_ptr<StateFreezePool> freeze_pool_;
+    uint64_t kv_gen_ = 1;
+    bool advance_kv_generation(std::string& err);
     /// The device buffers a snapshot of `tokens` tokens copies (state_bytes, save_state, restore_state)
     /// `slot`: batch slot slot's copy (-1: the live session)
     std::vector<StatePart> state_parts(int64_t tokens, bool recurrent_only = false, int slot = -1) const;

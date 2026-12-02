@@ -54,6 +54,8 @@
 #include "strata/core/pinned.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/conversation_file.hpp"
+#include "strata/core/wide_probe_cache.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -401,6 +403,21 @@ uint64_t file_size_or_zero(const std::string& path) {
 
 }  // namespace
 
+void StepForm::init_probe(void* stream, const char* engine, bool dense, int64_t layers, int64_t width, int64_t kv_format) {
+    if (probe_initialized_ || form_ != -1) return;
+    probe_initialized_ = true;
+    auto& queue = Runtime::get().stream(stream);
+    const std::string key = std::string(engine) + ',' + tune_fields({dense, layers, width, kv_format});
+    const TuneCache cache(queue);
+    int64_t val[1]{};
+    if (const auto found = cache.get("probe.step_form", key);
+        found && parse_tune_fields(*found, val) && (val[0] == 0 || val[0] == 1)) form_ = (int) val[0];
+    store_probe_ = [cache, key](int form) {
+        cache.put("probe.step_form", key, std::to_string(form));
+        cache.flush();
+    };
+}
+
 PlainModel::PlainModel() = default;
 
 PlainModel::~PlainModel() {
@@ -411,6 +428,7 @@ PlainModel::~PlainModel() {
     }
     next_.clear();   // the later stages read the root's experts and pool
     const OnDevice on(dev_);
+    freeze_pool_.reset();   // before the copy sources or the compute stream leave
     if (complement_ != nullptr && root_ == this) complement_->set_foresight_swap(nullptr);
     disp_.fs = nullptr;
     fs_swap_.reset();
@@ -5431,6 +5449,7 @@ bool PlainModel::kv_grow_to(int64_t cells, std::string& err) {
         need += (uint64_t) std::max<int64_t>(0, hi - kv_vmm_[i]->mapped_count()) * G;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    if (freeze_pool_) freeze_pool_->release_idle_vram();
     const int64_t slots0 = cache_.slots();
     if (cache_.segmented()) {   // the tier gives up its last segments for them, beside its usual reserve
         const int64_t reserve = opt_.reserve_mib >= 0 ? opt_.reserve_mib
@@ -5452,6 +5471,7 @@ bool PlainModel::kv_trim(int64_t cells, int64_t hold, std::string& err) {
     if (kv_cells_ < 0) return true;
     const int64_t target = kv_elastic_target(std::max<int64_t>(cells, hold), kKvGrowStep);
     if (kv_cells_ < target + 2 * kKvGrowStep) return true;
+    if (!advance_kv_generation(err)) return false;
     if (!settle_swaps(true, err)) return false;
     if (!strata::gpu::device_sync()) { err = std::string("plain model: ") + strata::gpu::last_error(); return false; }
     const k::QsaShapes qs = attn_shapes();
@@ -6325,10 +6345,20 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens, bool 
         }
         if (recurrent_only) continue;
         if (slot < 0 && kv_streamed(a)) {   // the authoritative host copy (the identity layout), not the VRAM ring
-            for (const StatePart& p : kv_host_planes(a, cells)) parts.push_back(p);
+            for (StatePart p : kv_host_planes(a, cells)) {
+                p.host = true;
+                parts.push_back(p);
+            }
             continue;
         }
-        for (const StatePart& p : kv_planes(a, slot, cells)) parts.push_back(p);
+        const KvPtrs kv = kv_ptrs(a, slot);
+        const size_t complete = (size_t) std::min(pages, tokens / qs.page_size);
+        for (StatePart p : kv_planes(a, slot, cells)) {
+            // A draft can revisit the MTP layer's prior cell. Its KV, and TCQ's side ring, are not append-only.
+            if (slot < 0 && pages > 0 && p.dev != kv.tc_ring && !(has_mtp_ && (size_t) mtp_.attn == a))
+                p.stable_prefix = p.bytes / (size_t) pages * complete;
+            parts.push_back(p);
+        }
     }
     return parts;
 }
@@ -6336,7 +6366,23 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens, bool 
 size_t PlainModel::Snapshot::bytes() const {
     size_t n = 0;
     for (const auto& p : parts) n += p.size();
+    for (const auto& f : frozen) n += f.total_bytes();
     return n;
+}
+
+bool PlainModel::Snapshot::usable() const {
+    return std::all_of(frozen.begin(), frozen.end(), [](const auto& f) {
+        return f.state() == FreezeState::FrozenInVram || f.state() == FreezeState::ReadyHost;
+    });
+}
+
+bool PlainModel::Snapshot::visit_host_parts(
+    const std::function<bool(const std::vector<std::vector<uint8_t>>&, const std::vector<uint8_t>&)>& visit,
+    std::string& err) const {
+    if (frozen.empty()) return visit(parts, typesize);
+    for (const auto& f : frozen)
+        if (!f.wait_host_ready(err) || !visit(f.host_parts(), f.typesizes())) return false;
+    return true;
 }
 
 size_t PlainModel::state_bytes(int64_t tokens) const {
@@ -6348,6 +6394,59 @@ size_t PlainModel::state_bytes(int64_t tokens) const {
     for (const auto& st : next_) n += st->state_bytes(tokens);
     if (cpu_tail_ != nullptr) n += cpu_tail_->state_bytes(tokens, true);
     return n;
+}
+
+void PlainModel::log_state_hash(int64_t tokens) {
+    if (ernie_ || loop_ || glm_ || cpu_ || cpu_tail_ || nemotron_ || tokens <= 0) return;
+    uint64_t gdn = 14695981039346656037ull, kv = gdn, index = gdn;
+    std::vector<uint8_t> buf(64 << 10);
+    const auto hash = [&](const void* ptr, size_t bytes, bool host, uint64_t& h) {
+        const auto* src = static_cast<const uint8_t*>(ptr);
+        for (size_t off = 0; off < bytes;) {
+            const size_t len = std::min(buf.size(), bytes - off);
+            if (!host && !strata::gpu::copy(buf.data(), src + off, len)) return false;
+            const uint8_t* p = host ? src + off : buf.data();
+            for (size_t i = 0; i < len; ++i) h = (h ^ p[i]) * 1099511628211ull;
+            off += len;
+        }
+        return true;
+    };
+    for (const PlainModel* st : chain()) {
+        const OnDevice on(st->dev_);
+        if (!strata::gpu::stream_sync(st->cs_)) return;
+        for (size_t g = 0; g < st->gdn_state_.size(); ++g) {
+            if (!st->gdn_state_[g]) continue;
+            if (!hash(st->gdn_state_[g], st->state_bytes_, false, gdn) ||
+                !hash(st->gdn_conv_[g], st->conv_bytes_, false, gdn)) return;
+        }
+        for (const auto& ib : st->qsa_index_) {
+            if (!ib.tail) continue;
+            if (!hash(ib.tail, size_t{3} * 128 * sizeof(float), false, index) ||
+                !hash(ib.dead, 128 * sizeof(float), false, index) ||
+                !hash(ib.pooled, (size_t) (tokens / 4 + 1) * 128 * sizeof(float), false, index) ||
+                !hash(ib.block_pos, sizeof(int32_t), false, index)) return;
+        }
+        const auto qs = st->attn_shapes();
+        const size_t ps = (size_t) qs.page_size, heads = (size_t) qs.n_head_kv;
+        if (ps == 0 || heads == 0 || st->ring_pages_ != 0) return;
+        const size_t complete = (size_t) tokens / ps, tail = (size_t) tokens % ps;
+        const size_t pages = complete + (tail != 0), cells = pages * ps * heads;
+        for (size_t a = 0; a < st->k_pool_.size(); ++a) {
+            const bool host = st->kv_streamed(a);
+            const auto planes = host ? st->kv_host_planes(a, cells) : st->kv_planes(a, -1, cells);
+            for (const auto& p : planes) {
+                if (!p.dev || p.dev == st->kv_ptrs(a, -1).tc_ring) continue;
+                const size_t step = p.bytes / cells;
+                if (!hash(p.dev, complete * ps * heads * step, host, kv)) return;
+                for (size_t head = 0; tail != 0 && head < heads; ++head) {
+                    const size_t off = (complete * heads + head) * ps * step;
+                    if (!hash(static_cast<const uint8_t*>(p.dev) + off, tail * step, host, kv)) return;
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "STATE_HASH L=%lld gdn=%016llx kv=%016llx pooled=%016llx\n", (long long) tokens,
+                 (unsigned long long) gdn, (unsigned long long) kv, (unsigned long long) index);
 }
 
 // --device cpu: the CPU's parts, every one FP32
@@ -6455,6 +6554,7 @@ bool PlainModel::copy_session(int from, int to, int64_t tokens, bool recurrent_o
     if (from < -1 || to < -1 || from >= n || to >= n || from == to) { err = "plain model: no such batch slot"; return false; }
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
+        if (to < 0 && !st->advance_kv_generation(err)) return false;
         if (!st->settle_swaps(true, err)) return false;
         const std::vector<StatePart> src = st->state_parts(tokens, recurrent_only, from);
         const std::vector<StatePart> dst = st->state_parts(tokens, recurrent_only, to);
@@ -6557,6 +6657,7 @@ bool PlainModel::save_parts(int64_t tokens, bool recurrent_only, Snapshot& snap,
     snap.tokens = tokens;
     snap.parts.clear();
     snap.typesize.clear();
+    snap.frozen.clear();
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
         if (!st->settle_swaps(true, err)) return false;
@@ -6581,40 +6682,127 @@ bool PlainModel::save_parts(int64_t tokens, bool recurrent_only, Snapshot& snap,
     return true;
 }
 
-bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::string& err) {
-    size_t i = 0, n = 0;
-    for (PlainModel* st : chain()) n += st->state_parts(snap.tokens, recurrent_only).size();
-    if (cpu_tail_ != nullptr) {   // the CPU's blocks' parts after the GPUs'
-        if (n > snap.parts.size()) { err = "plain model: a state of another model"; return false; }
-        const std::vector<std::vector<uint8_t>> rest(snap.parts.begin() + (std::ptrdiff_t) n, snap.parts.end());
-        if (!cpu_tail_->restore(rest, !recurrent_only, err)) return false;
-    } else if (n != snap.parts.size()) {
-        err = "plain model: a state of another model";
-        return false;
+bool PlainModel::freeze_state(int64_t tokens, bool recurrent_only, Snapshot& snap, std::string& err, int slot) {
+    const bool legacy_off = strata::env_auto(recurrent_only ? "CKPT_ASYNC" : "PARK_ASYNC") == 0;
+    if (ernie_ || loop_ || nemotron_ || cpu_ || cpu_tail_ || legacy_off || strata::env_auto("ASYNC_CKPT") == 0) {
+        if (slot >= 0) return save_slot(slot, tokens, snap, err);
+        return recurrent_only ? save_recurrent(tokens, snap, err) : save_state(tokens, snap, err);
     }
-    for (PlainModel* st : chain())
-        for (const StatePart& p : st->state_parts(snap.tokens, recurrent_only))
-            if (p.bytes != snap.parts[i++].size()) { err = "plain model: a state of another shape"; return false; }
-    // the state's cells are mapped before they are written: a saved or parked conversation may be longer than this
-    // request's prompt (the grow before the request only saw the prompt), and --kv-grow's trim may have given the
-    // cells past it back to the tier.  A recurrent-only restore copies no attention cells (the rings are whole)
-    if (!recurrent_only)
-        for (PlainModel* st : chain())
-            if (!st->kv_grow_to(snap.tokens, err)) return false;
-    i = 0;
+    if (slot >= batch_slot_count()) { err = "plain model: no such batch slot"; return false; }
+    snap = Snapshot{};
+    snap.tokens = tokens;
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
         if (!st->settle_swaps(true, err)) return false;
-        if (!strata::gpu::stream_sync(st->cs_)) {
-            err = std::string("plain model: ") + strata::gpu::last_error();
+        const auto parts = st->state_parts(tokens, recurrent_only, slot);
+        const size_t n_gdn = slot < 0 && st->gdn_slab_ ? 2 * (size_t) st->n_gdn_local_ : 0;
+        const size_t slab_bytes = (size_t) st->n_gdn_local_ * (size_t) st->gdn_slab_stride_ * sizeof(float);
+        std::vector<StateSpan> spans;
+        spans.reserve(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i) {
+            const StatePart& p = parts[i];
+            spans.push_back({p.dev, p.bytes, (uint8_t) p.typesize, true, p.host, p.stable_prefix,
+                             i < n_gdn ? st->gdn_slab_ : nullptr, i < n_gdn ? slab_bytes : 0});
+        }
+        // A streamed layer's authoritative host pages can have been written by the compute stream.
+        if (std::any_of(parts.begin(), parts.end(), [](const auto& p) { return p.host; }) &&
+            !strata::gpu::stream_sync(st->cs_)) { err = strata::gpu::last_error(); return false; }
+        if (!st->freeze_pool_) st->freeze_pool_ = std::make_unique<StateFreezePool>(st->dev_);
+        auto h = st->freeze_pool_->freeze_async(tokens, spans, st->cs_, st->kv_gen_, err);
+        if (h.state() == FreezeState::Failed) {
+            if (err.empty()) h.wait_host_ready(err);
             return false;
         }
-        for (const StatePart& p : st->state_parts(snap.tokens, recurrent_only)) {
-            if (p.bytes > 0 && !strata::gpu::copy(p.dev, snap.parts[i].data(), p.bytes)) {
-                err = std::string("plain model: restoring the state: ") + strata::gpu::last_error();
-                return false;
+        snap.frozen.push_back(std::move(h));
+    }
+    return true;
+}
+
+bool PlainModel::advance_kv_generation(std::string& err) {
+    if (freeze_pool_ && !freeze_pool_->barrier_before_kv_mutate(kv_gen_, err)) {
+        std::fprintf(stderr, "xestrata: checkpoint copy failed before a KV change: %s\n", err.c_str());
+        // A failed snapshot is disposable. Only failure to drain the GPU makes the session unusable.
+        if (!strata::gpu::device_sync()) { err = strata::gpu::last_error(); return false; }
+        err.clear();
+    }
+    ++kv_gen_;
+    return true;
+}
+
+bool PlainModel::barrier_before_kv_mutate(std::string& err) {
+    for (PlainModel* st : chain()) {
+        const OnDevice on(st->dev_);
+        if (!st->advance_kv_generation(err)) return false;
+    }
+    return true;
+}
+
+void PlainModel::cancel_frozen_states() {
+    for (PlainModel* st : chain()) if (st->freeze_pool_) st->freeze_pool_->cancel_and_join_all();
+}
+
+bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::string& err) {
+    const auto stages = chain();
+    if (!snap.usable() || (!snap.frozen.empty() && stages.size() != snap.frozen.size())) {
+        err = "plain model: snapshot is unavailable";
+        return false;
+    }
+    // A recurrent-only restore can rewind the append cursor. Later writes would then overwrite the saved KV prefix.
+    if (!barrier_before_kv_mutate(err)) return false;
+    size_t i = 0, n = 0;
+    if (snap.frozen.empty()) {
+        for (PlainModel* st : stages) n += st->state_parts(snap.tokens, recurrent_only).size();
+        if (cpu_tail_ != nullptr) {
+            if (n > snap.parts.size()) { err = "plain model: a state of another model"; return false; }
+            const std::vector<std::vector<uint8_t>> rest(snap.parts.begin() + (std::ptrdiff_t) n, snap.parts.end());
+            if (!cpu_tail_->restore(rest, !recurrent_only, err)) return false;
+        } else if (n != snap.parts.size()) {
+            err = "plain model: a state of another model";
+            return false;
+        }
+        for (PlainModel* st : stages)
+            for (const StatePart& p : st->state_parts(snap.tokens, recurrent_only))
+                if (p.bytes != snap.parts[i++].size()) { err = "plain model: a state of another shape"; return false; }
+    }
+    // The saved conversation may require pages the current request's KV grow has not seen.
+    if (!recurrent_only)
+        for (PlainModel* st : stages) {
+            const OnDevice on(st->dev_);
+            if (!st->kv_grow_to(snap.tokens, err)) return false;
+        }
+    i = 0;
+    for (size_t stage = 0; stage < stages.size(); ++stage) {
+        PlainModel* st = stages[stage];
+        const OnDevice on(st->dev_);
+        if (!st->settle_swaps(true, err)) return false;
+        const auto parts = st->state_parts(snap.tokens, recurrent_only);
+        const std::vector<std::vector<uint8_t>>* host = &snap.parts;
+        bool restored = false;
+        if (!snap.frozen.empty()) {
+            const auto& h = snap.frozen[stage];
+            std::vector<void*> dst;
+            dst.reserve(parts.size());
+            for (const auto& p : parts) dst.push_back(p.dev);
+            err.clear();
+            restored = h.try_restore_from_vram(dst, st->cs_, err);
+            if (!restored) {
+                if (!err.empty() || !h.wait_host_ready(err)) return false;
+                host = &h.host_parts();
+                i = 0;
+                if (parts.size() != host->size()) { err = "plain model: a state of another model"; return false; }
+                for (size_t j = 0; j < parts.size(); ++j)
+                    if (parts[j].bytes != (*host)[j].size()) { err = "plain model: a state of another shape"; return false; }
             }
-            ++i;
+        }
+        if (!restored) {
+            if (!strata::gpu::stream_sync(st->cs_)) { err = strata::gpu::last_error(); return false; }
+            for (const StatePart& p : parts) {
+                const auto& data = (*host)[i++];
+                if (p.bytes > 0 && !strata::gpu::copy(p.dev, data.data(), p.bytes)) {
+                    err = std::string("plain model: restoring the state: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
         }
         st->cur_ = -1;
         st->drafts_.clear();
@@ -6651,6 +6839,7 @@ bool PlainModel::reset(std::string& err) {
         const OnDevice on(st->dev_);
         if (!st->reset(err)) return false;
     }
+    if (!advance_kv_generation(err)) return false;
     if (glm_) return reset_glm5(err);
     if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
         err = std::string("plain model: ") + strata::gpu::last_error();
@@ -8427,6 +8616,7 @@ bool PlainModel::vram_pressure_tick(bool at_start, std::string& err) {
                                      : static_cast<int64_t>(core::vram_room(total_b_, 1, kTierRoomLeast) >> 20);
     std::string answer;
     if (act == VramPressureMonitor::Action::Shrink) {
+        if (freeze_pool_) freeze_pool_->release_idle_vram();
         const int64_t target_free = static_cast<int64_t>(fb >> 20) + vpr_.step_mib();
         if (!vram(std::max(base_reserve, target_free), answer, err)) return false;
         vpr_.note_shrink();
@@ -8746,8 +8936,11 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     const double pool0 = disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run;
     // while the form is timed, the one-row windows take the two in turns (the same tokens either way)
     const bool kv_cpu_split = kv_split_active(pos, T);
+    const int kv_format = opt_.kv_int8 | (opt_.kv_q4 << 1) | (opt_.kv_tcq << 3) | (opt_.kv_i4r << 6);
+    if (T == 1 && !kv_cpu_split)
+        step_form_.init_probe(cs_, "plain", dense_, le_ - lb_, spec_.n_embd, kv_format);
     const bool timing = !kv_cpu_split && step_form_.form() == -1 && T == 1;
-    const bool eager = kv_cpu_split || step_form_.form() == 1 || (timing && step_form_.straight());
+    bool eager = kv_cpu_split || step_form_.form() == 1 || (timing && step_form_.straight());
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
     const k::QsaShapes qs = attn_shapes();
     // Runtime QSA disabled (!qsa_runtime_on_, e.g. multimodal dense policy): keep indexer keys current and attend
@@ -8822,7 +9015,14 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     }
     auto& ex = use_short_slot ? sexec_ : exec_;
     auto& sg = use_short_slot ? ssegs_ : segs_;
-    if (!err.empty() || (!eager && !res && !record(T, false, err))) return false;
+    if (!err.empty()) return false;
+    if (!eager && !res && !record(T, false, err)) {
+        if (!dense_ || !strata::gpu::device_sync()) return false;
+        std::fprintf(stderr, "xestrata plain: decode graph recording failed (%s); using direct submission\n", err.c_str());
+        step_form_.select(1);
+        eager = true;
+        err.clear();
+    }
     if (!eager && !res) {
         if (use_short_slot) sexec_qsa_mode_[(size_t) T] = target;
         else exec_tw_[(size_t) T] = target;
@@ -10044,7 +10244,7 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
     return true;
 }
 
-strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err) {
+strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err, uint64_t cvec_digest) {
     if (ernie_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
         return {};
     }
@@ -10052,7 +10252,25 @@ strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err) 
         return forward(toks, n, pos0, out, nullptr, e, false);
     };
     auto do_reset = [&](std::string& e) -> bool { return reset(e); };
-    return strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err);
+    std::string key;
+    if (next_.empty() && !cpu_tail_ && strata::spec::wide_calib_enabled() && strata::env_auto("TUNE_CACHE") != 0) {
+        std::vector<SessionModelFile> files;
+        for (auto& path : strata::gguf_split_paths(opt_.gguf)) files.push_back({"weights", std::move(path)});
+        uint64_t fp = 0;
+        std::string fp_err;
+        if (session_model_fingerprint(files, fp, fp_err)) {
+            const std::string kv = tune_fields({opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r,
+                                                attn_shapes().page_size, opt_.kv_ram});
+            key = wide_probe_key(fp, opt_.max_t, kv, strata::kernels::cvec_enabled() ? cvec_digest : 0);
+        }
+    }
+    const OnDevice on(dev_);
+    auto& queue = Runtime::get().stream(cs_);
+    strata::spec::WideCalibResult result;
+    if (load_wide_probe(queue, key, opt_.max_t, result)) return result;
+    result = strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err);
+    if (err.empty()) save_wide_probe(queue, key, result);
+    return result;
 }
 
 bool PlainModel::pipelined_spec() const {

@@ -723,6 +723,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/rad_dflash2_runner.cpp
                                    src/core/conversation_snapshot.cpp
                                    src/core/conversation_state.cpp
+                                   src/core/state_freeze.cpp
                                    src/core/twindex.cpp
                                    src/core/twindex_capture.cpp
                                    src/core/draft_ring_log.cpp

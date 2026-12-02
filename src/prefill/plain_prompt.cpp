@@ -14,6 +14,7 @@
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/probe_cache.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/plain_cpu.hpp"
 #include "strata/core/expert_tier.hpp"
@@ -710,11 +711,25 @@ void PlainModel::prompt_dense_calibrate() {
         std::map<std::tuple<int, int64_t, int64_t, int64_t>, Chosen> of;
     };
     static PerDevice<std::shared_ptr<Chosens>> chosen_of;
-    Chosens& chosen = *chosen_of.get(Runtime::get().stream(cs_).get_device(), [] { return std::make_shared<Chosens>(); });
+    auto& queue = Runtime::get().stream(cs_);
+    Chosens& chosen = *chosen_of.get(queue.get_device(), [] { return std::make_shared<Chosens>(); });
+    auto load = [&](const std::string& key, int64_t& rows, int multiple) {
+        int64_t values[2]{};
+        if (!probe_load(queue, "probe.dense_calib", key, values) ||
+            (values[1] != 0 && values[1] != 1) || values[0] < 0 ||
+            (values[0] != INT64_MAX && values[0] % multiple != 0)) return false;
+        rows = values[0];
+        dense_half_sums_ = values[1] != 0;
+        return true;
+    };
+    auto store = [&](const std::string& key, int64_t rows) {
+        probe_save(queue, "probe.dense_calib", key, tune_fields({rows, dense_half_sums_}));
+    };
     if (w.yk != nullptr) {
         const k::YsknDev& d = *w.yk;
         const int64_t lo = 16, hi = std::min(P.T, yskn_prompt_rows_), mid = std::min<int64_t>(hi, 64);
         const auto ykey = std::make_tuple(-2 - d.bits, w.n_in, w.n_out, hi);
+        const auto ydisk = tune_fields({-2 - d.bits, w.n_in, w.n_out, hi});
         {
             std::lock_guard<std::mutex> lock(chosen.mu);
             if (const auto it = chosen.of.find(ykey); it != chosen.of.end()) {
@@ -722,6 +737,11 @@ void PlainModel::prompt_dense_calibrate() {
                 dense_half_sums_ = it->second.half;
                 return;
             }
+        }
+        if (load(ydisk, yskn_dequant_rows_, 16)) {
+            std::lock_guard<std::mutex> lock(chosen.mu);
+            chosen.of[ykey] = {yskn_dequant_rows_, dense_half_sums_};
+            return;
         }
         prefill::Gemm& gm = prompt_gemm().gemm;
         using Clock = std::chrono::steady_clock;
@@ -784,6 +804,7 @@ void PlainModel::prompt_dense_calibrate() {
                          1e3 * d_lo, 1e3 * c_lo, (long long) lo, 1e3 * d_hi, (long long) hi);
             std::lock_guard<std::mutex> lock(chosen.mu);
             chosen.of[ykey] = {yskn_dequant_rows_, dense_half_sums_};
+            store(ydisk, yskn_dequant_rows_);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xestrata plain: timing the .yskn prompt products: %s (default kept)\n", e.what());
             yskn_dequant_rows_ = 64;
@@ -802,6 +823,12 @@ void PlainModel::prompt_dense_calibrate() {
             dense_half_sums_ = it->second.half;
             return;
         }
+    }
+    const auto disk = tune_fields({(int) w.type, w.n_in, w.n_out, P.T});
+    if (load(disk, dense_native_rows_, 64)) {
+        std::lock_guard<std::mutex> lock(chosen.mu);
+        chosen.of[key] = {dense_native_rows_, dense_half_sums_};
+        return;
     }
     prefill::Gemm& gm = prompt_gemm().gemm;
     PromptGemm& pg = prompt_gemm();
@@ -874,6 +901,7 @@ void PlainModel::prompt_dense_calibrate() {
                      1e3 * q[0], (long long) lo, 1e3 * n[1], 1e3 * q[1], (long long) hi);
         std::lock_guard<std::mutex> lock(chosen.mu);
         chosen.of[key] = {dense_native_rows_, dense_half_sums_};
+        store(disk, dense_native_rows_);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xestrata plain: timing the dense products: %s (int8 kept)\n", e.what());
         dense_native_rows_ = INT64_MAX;

@@ -144,6 +144,8 @@ public:
     /// -1 while timed, 0 with a graph, 1 straight
     int form() const { return form_; }
     void fix(int form) { form_ = form; }
+    void init_probe(void* stream, const char* engine, bool dense, int64_t layers, int64_t width, int64_t kv_format);
+    void select(int form);   // a measured decision, or a graph that failed to record
     /// Whether this step goes straight (while timed, in turns).
     bool straight() const { return form_ == 1 || (form_ == -1 && (trial_ & 1) == 0); }
     /// After a step taken while timed, its milliseconds; the tenth counted picks the form and says so (`who`, `what`).
@@ -165,6 +167,8 @@ public:
 
 private:
     int form_ = -1;
+    std::function<void(int)> store_probe_;
+    bool probe_initialized_ = false;
     int trial_ = 0;
     double ms_[2] = {};                    ///< the timed steps' milliseconds, with a graph and straight
     bool setup_ = false;                   ///< the last run() set a key up

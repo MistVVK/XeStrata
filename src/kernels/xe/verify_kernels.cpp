@@ -13,6 +13,7 @@
 #include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/probe_cache.hpp"
 #include "device_caps.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/core/per_device.hpp"
@@ -652,8 +653,9 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
 // gdn_step_tune times them once per window size on the device; until then the one-group form runs.
 enum GdnForm : int8_t { kGdnPlain = 0, kGdnSplit = 1, kGdnPrefetch = 2, kGdnForms = 3 };
 struct GdnChoice { std::array<int8_t, kVerifyMaxT + 1> form{}; };
-core::PerDevice<GdnChoice>& gdn_choices() {
-    static core::PerDevice<GdnChoice> choices;
+using GdnShape = std::tuple<int, int, int>;
+core::TimedCache<sycl::device, GdnShape, GdnChoice>& gdn_choices() {
+    static core::TimedCache<sycl::device, GdnShape, GdnChoice> choices;
     return choices;
 }
 int gdn_forced() {   // STRATA_GDN_STEP=0|1|2: one form always (one group a head, split, prefetch)
@@ -699,11 +701,16 @@ sycl::event gdn_step_form(int form, sycl::queue& q, float* state, const float* h
 void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
     if (C <= 0 || h_k <= 0 || h_v <= 0 || h_v % h_k) fail("gdn_step_tune: invalid arguments");
     auto& q = Q(stream);
-    gdn_choices().get(q.get_device(), [&] {
+    const GdnShape shape{C, h_k, h_v};
+    if (gdn_forced() >= 0 || gdn_choices().get(q.get_device(), shape)) return;
+    const auto choice = [&] {
         GdnChoice c;
-        const int forced = gdn_forced();
-        if (forced >= 0) {
-            c.form.fill((int8_t) forced);
+        const auto key = core::tune_fields({C, h_k, h_v, kVerifyNarrowT});
+        std::array<int64_t, kVerifyNarrowT> persisted{};
+        if (core::probe_load(q, "probe.gdn_step", key, persisted) &&
+            std::all_of(persisted.begin(), persisted.end(), [](auto f) { return f >= 0 && f < kGdnForms; })) {
+            for (int t = 1; t <= kVerifyMaxT; ++t)
+                c.form[t] = (int8_t) persisted[(size_t) (std::min(t, kVerifyNarrowT) - 1)];
             return c;
         }
         // scratch inputs of the model's shape; small values keep the recurrence finite
@@ -748,12 +755,19 @@ void gdn_step_tune(int C, int h_k, int h_v, void* stream) {
         // a wider window takes the eighth's form (untimed: the wide windows are a run's choice, the timing is not
         // worth its start-up time to every run)
         for (int T = kVerifyNarrowT + 1; T <= kVerifyMaxT; ++T) c.form[T] = c.form[kVerifyNarrowT];
+        std::string value;
+        for (int t = 1; t <= kVerifyNarrowT; ++t) {
+            if (t > 1) value += ',';
+            value += (char) ('0' + c.form[t]);
+        }
+        core::probe_save(q, "probe.gdn_step", key, value);
         char forms[kVerifyNarrowT + 1] = {};
         for (int T = 1; T <= kVerifyNarrowT; ++T) forms[T - 1] = (char) ('0' + c.form[T]);
         std::fprintf(stderr, "xestrata: GDN step forms for windows of 1..%d tokens: %s (0 one group a head, 1 split, "
                      "2 prefetch)\n", kVerifyNarrowT, forms);
         return c;
-    });
+    }();
+    gdn_choices().put(q.get_device(), shape, choice);
 }
 
 namespace {
@@ -797,7 +811,8 @@ void gdn_step_norm_multi(float* state, const float* hbuf, int C, const float* ga
         fail("gdn_step_norm_multi: invalid arguments");   // the kernels read snaps->p[t] for t < snaps->n
     auto& q = Q(stream);
     const int forced = gdn_forced();
-    const int form = forced >= 0 ? forced : gdn_choices().get(q.get_device(), [] { return GdnChoice{}; }).form[n_tok];
+    const auto picked = forced < 0 ? gdn_choices().get(q.get_device(), GdnShape{C, h_k, h_v}) : std::nullopt;
+    const int form = forced >= 0 ? forced : picked ? picked->form[n_tok] : kGdnPlain;
     if (y_q8_1 != nullptr && (S * h_v) % 32 != 0) fail("gdn_step_norm_multi: q8_1 blocks need 32 | value_dim");
     if (n_keep != nullptr && t_out_begin >= n_tok) n_keep = gdn_dbg_keep(q, n_keep, n_tok);
     static const bool commit_state = [] {   // STRATA_GDN_COMMIT_SPLIT=0: the commit runs the window's form

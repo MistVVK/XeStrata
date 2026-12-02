@@ -2803,6 +2803,8 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
             hca_tail_ok = false;
         }
         const bool graph_eligible = hca_tail_ok;
+        if (is_decode && graph_eligible)
+            step_form.init_probe(cs, "ernie", false, (int64_t) layers.size(), N, (int64_t) kv_mode);
         bool ran_static_head = false;
         bool timing_this = false;
         bool did_graph_setup = false;
@@ -2987,7 +2989,7 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
                             } else {
                                 destroy_caps();
                                 capturing_ok = false;
-                                step_form.fix(1);
+                                step_form.select(1);
                                 emit_main_seg(si);
                             }
                         } else {
@@ -3173,7 +3175,7 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
             if (timing_trial >= 2) timing_ms[(timing_trial & 1) == 0 ? 1 : 0] += step_gpu_ms;
             if (++timing_trial == 10) {
                 const int chosen = timing_ms[1] < timing_ms[0] ? 1 : 0;
-                step_form.fix(chosen);
+                step_form.select(chosen);
                 std::fprintf(stderr,
                              "xestrata (ernie5.5): the decode step %s (timed: %.2f ms with a graph, %.2f ms without)\n",
                              chosen == 1 ? "without a graph" : "with a graph", timing_ms[0] / 4.0, timing_ms[1] / 4.0);

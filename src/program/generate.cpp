@@ -49,6 +49,7 @@
 #include "strata/core/vram_profile.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/wide_probe_cache.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/grammar.hpp"
 #include "strata/core/script_guard.hpp"
@@ -1686,9 +1687,10 @@ bool checkpoint_save(ConvCheckpoint& c, const strata::core::SessionState& ss, co
 }
 
 /// Puts a checkpoint's running state back; the positional cells below it are the caller's to guarantee.
-bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
+bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss, const strata::core::ModelGeometry& g,
+                        strata::gpu::Stream stream = nullptr) {
     std::string error;
-    if (strata::core::conversation_checkpoint_restore(c, ss, g, error)) return true;
+    if (strata::core::conversation_checkpoint_restore(c, ss, g, error, stream)) return true;
     std::fprintf(stderr, "xestrata serve: checkpoint restore: %s\n", error.c_str());
     return false;
 }
@@ -5150,22 +5152,6 @@ int main(int argc, char** argv) {
     if (!strata::gpu::stream_sync(main_cs)) {
         std::fprintf(stderr, "xestrata generate: zeroing the session state failed\n");
         return 1;
-    }
-    // --serve: the checkpoint at a chat's turn boundary, which the next request of the chat resumes from, goes into
-    // this pinned buffer as one batch of copies, and into its RAM vectors after the reply: the copies one by one into
-    // pageable memory (~118 MB of running state) took 48-58 ms of every follow-up's wait on the RTX 4070's PCIe 4.0 x4.
-    // Pinned host memory, not VRAM: 118 MB of the expert cache is 68 of the RTX 4070's 3,419 slots, which costs its
-    // decode more.  STRATA_CKPT_STAGE=0: the copies to RAM as before.
-    void* ckpt_staging = nullptr;
-    strata::gpu::Stream ckpt_stream = nullptr;
-    if (o.serve && o.prompt_cache > 0 && split_devs.empty()) {
-        const char* v = strata::env_get("CKPT_STAGE");
-        const size_t bytes = strata::core::conversation_checkpoint_staged_bytes(ss, g);
-        if ((v == nullptr || std::strtol(v, nullptr, 10) != 0) && bytes > 0) {
-            ckpt_stream = strata::gpu::stream_create();
-            if (ckpt_stream == nullptr || !strata::gpu::alloc_host(&ckpt_staging, bytes))
-                ckpt_staging = nullptr;   // the copies to RAM as without it
-        }
     }
     if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
         std::fprintf(stderr, "xestrata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
@@ -9815,6 +9801,37 @@ int main(int argc, char** argv) {
         // mid-read reports as read, instead of the whole prompt
         int64_t pp_reached = 0;
         Clock::time_point pp_t0 = Clock::now();
+        std::map<int, std::unique_ptr<strata::core::StateFreezePool>> checkpoint_pools;
+        auto running_pool = [&]() -> strata::core::StateFreezePool* {
+            if (strata::env_auto("ASYNC_CKPT") == 0 || strata::env_auto("CKPT_ASYNC") == 0 ||
+                strata::env_auto("CKPT_STAGE") == 0) return nullptr;
+            const int dev = strata::core::current_device();
+            auto& pool = checkpoint_pools[dev];
+            if (!pool) pool = std::make_unique<strata::core::StateFreezePool>(dev);
+            return pool.get();
+        };
+        auto save_running = [&](ConvCheckpoint& c, const strata::core::SessionState& session,
+                                strata::gpu::Stream stream) {
+            // Verifier, drafter and prefill do not share a compute queue. This establishes the cut before the pool
+            // records its event, which then orders just the freeze and the copy stream.
+            if (!strata::gpu::device_sync()) return false;
+            auto* pool = running_pool();
+            if (pool == nullptr) return checkpoint_save(c, session, g);
+            std::string e;
+            if (strata::core::conversation_checkpoint_freeze(c, session, g, *pool, stream, e)) {
+                // The next read may be submitted on a verifier's stream, not this stream. Wait for the D2D only.
+                if (strata::gpu::stream_sync(stream)) return true;
+                c.frozen.discard();
+                e = strata::gpu::last_error();
+            }
+            std::fprintf(stderr, "xestrata serve: checkpoint freeze: %s\n", e.c_str());
+            return false;
+        };
+        auto cancel_checkpoints = [&]() {
+            for (auto& item : checkpoint_pools) item.second->cancel_and_join_all();
+            strata::core::conversation_checkpoint_join();
+            strata::core::conversation_park_join();
+        };
         // #879: this request met a window whose head logits were not all finite (nonfinite_hit): it ends with
         // DONE ... nonfinite, emitting none of that window's tokens
         bool nf_hit = false;
@@ -9827,6 +9844,7 @@ int main(int argc, char** argv) {
             std::fflush(stderr);
             nf_hit = true;
             nan_flush = true;
+            cancel_checkpoints();
             if (std::strcmp(what, "prompt") == 0) nf_prompt_windows = true;
             return true;
         };
@@ -9844,10 +9862,6 @@ int main(int argc, char** argv) {
         std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
         // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
-        // A staged checkpoint (see ckpt_staging): its tokens, and whether it is the tail kind; -1 when none is staged.
-        ConvCheckpoint ckpt_staged;
-        int64_t ckpt_staged_len = -1;
-        bool ckpt_staged_tail = false;
         // `c` into the checkpoints: the tail kind replaces the previous one, and the least recently used leaves past
         // --prompt-cache
         auto keep_checkpoint = [&](ConvCheckpoint&& c, int64_t L, bool as_tail) {
@@ -9895,8 +9909,7 @@ int main(int argc, char** argv) {
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
         };
-        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false,
-                                 bool stage = false) -> bool {
+        auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             if (o.prompt_cache <= 0 || L < 1) return true;
             for (ConvCheckpoint& c : checks)
                 if ((int64_t) c.ids.size() == L) {
@@ -9916,40 +9929,18 @@ int main(int argc, char** argv) {
                 c.dead = std::move((*parts)[0].dead);
                 c.block_pos = std::move((*parts)[0].block_pos);
                 for (size_t i = 1; i < parts->size(); ++i) c.stage_parts.push_back(std::move((*parts)[i]));
-            } else if (stage && ckpt_staging != nullptr && stages.empty() && ckpt_staged_len < 0) {
-                std::string e;
-                if (!strata::gpu::device_sync() || !strata::core::conversation_checkpoint_stage(ckpt_staging, ckpt_stream, ss, g,
-                                                                                             (size_t) L, e, &c.dev_tag)) {
-                    std::fprintf(stderr, "xestrata serve: checkpoint stage: %s\n", e.c_str());
-                    return false;
-                }
-                ckpt_staged = std::move(c);
-                ckpt_staged_len = L;
-                ckpt_staged_tail = as_tail;
-                return true;
             } else {
-                if (!strata::gpu::device_sync() || !checkpoint_save(c, ss, g)) return false;
+                if (!save_running(c, ss, main_cs)) return false;
                 for (auto& st : stages) {   // a layer split's later stages: their sessions' part
                     const strata::core::OnDevice on(st->dev);
                     ConvCheckpoint part;
                     part.ids = c.ids;
-                    if (!strata::gpu::device_sync() || !checkpoint_save(part, st->ss, g)) return false;
+                    if (!save_running(part, st->ss, st->stream)) return false;
                     c.stage_parts.push_back(std::move(part));
                 }
             }
             keep_checkpoint(std::move(c), L, as_tail);
             return true;
-        };
-        // the staged checkpoint into RAM and the checkpoints (after the reply that it did not delay)
-        auto finish_staged = [&]() -> bool {
-            if (ckpt_staged_len < 0) return true;
-            std::string e;
-            const bool ok = strata::core::conversation_checkpoint_unstage(ckpt_staged, ckpt_staging, ss, g, e);
-            if (ok) keep_checkpoint(std::move(ckpt_staged), ckpt_staged_len, ckpt_staged_tail);
-            else std::fprintf(stderr, "xestrata serve: checkpoint unstage: %s\n", e.c_str());
-            ckpt_staged = ConvCheckpoint{};
-            ckpt_staged_len = -1;
-            return ok;
         };
         // STRATA_SPLIT_MTP_BATCH (on by default here, opt-in upstream a22a0e8c; 0 turns it off, draft_kv_plan.hpp): a
         // layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv) runs there, on the prompt path that
@@ -10951,7 +10942,23 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
-            wide_calib = strata::spec::calibrate_wide_copy(S, o.max_context, (int32_t) n_vocab, run_chunk, do_reset, wc_err);
+            std::string key;
+            if (strata::spec::wide_calib_enabled() && strata::env_auto("TUNE_CACHE") != 0) {
+                try {
+                    strata::core::SessionFileIdentity identity;
+                    std::string fp_err;
+                    if (session_identity(identity, fp_err, {}))
+                        key = strata::core::wide_probe_key(identity.model, S, o.kv + ',' + std::to_string(identity.config),
+                                                           strata::kernels::cvec_enabled() ? cvec_digest : 0);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "xestrata serve: wide-copy cache unavailable: %s\n", e.what());
+                }
+            }
+            auto& queue = strata::core::Runtime::get().stream(main_cs);
+            if (!strata::core::load_wide_probe(queue, key, S, wide_calib)) {
+                wide_calib = strata::spec::calibrate_wide_copy(S, o.max_context, (int32_t) n_vocab, run_chunk, do_reset, wc_err);
+                if (wc_err.empty()) strata::core::save_wide_probe(queue, key, wide_calib);
+            }
             if (!wc_err.empty())
                 std::fprintf(stderr, "xestrata serve: wide-copy calibration skipped: %s\n", wc_err.c_str());
         }
@@ -11708,6 +11715,7 @@ int main(int argc, char** argv) {
                     sl.checks.clear();
                     bgram[(size_t) b].stop();
                     nan_flush = true;
+                    cancel_checkpoints();
                     continue;
                 }
                 strata::core::Grammar& gr = bgram[(size_t) b];
@@ -12014,6 +12022,7 @@ int main(int argc, char** argv) {
                     sl.draft_ready = false;
                     sl.checks.clear();
                     nan_flush = true;
+                    cancel_checkpoints();
                 }
             for (int i = 0; i < nb; ++i) {
                 const Blk& blk = blks[i];
@@ -12661,6 +12670,7 @@ int main(int argc, char** argv) {
                     cvec_cached = image.cvec;
                     live_ok = true;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones and idle slots go
+                        cancel_checkpoints();
                         nan_flush = false;
                         const size_t n_parked = conversations.clear();
                         for (BSlot& sl : bs)
@@ -13000,6 +13010,13 @@ int main(int argc, char** argv) {
             cur = ids;
             const Clock::time_point r0 = Clock::now();
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
+            auto unusable_checkpoint = [](const auto& self, const ConvCheckpoint& c) -> bool {
+                if (c.frozen && (c.frozen.state() == strata::core::FreezeState::Failed ||
+                                 c.frozen.state() == strata::core::FreezeState::Discarded)) return true;
+                for (const auto& part : c.stage_parts) if (self(self, part)) return true;
+                return false;
+            };
+            std::erase_if(checks, [&](const auto& c) { return unusable_checkpoint(unusable_checkpoint, c); });
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
             auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) -> bool {
@@ -13030,6 +13047,7 @@ int main(int argc, char** argv) {
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
+                cancel_checkpoints();
                 nan_flush = false;
                 if (nf_prompt_windows) {
                     nf_prompt_windows = false;
@@ -13056,10 +13074,6 @@ int main(int argc, char** argv) {
                                      "not kept after their reply); reading this prompt from token 0\n", n_checks,
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
-            }
-            if (!finish_staged()) {   // (after every reply already; here for a request that ended another way)
-                std::printf("ERR saving a conversation checkpoint failed\n");
-                return 1;
             }
             {   // upstream #2065: the free VRAM now, for the stall report (the verify windows' captures and the batch
                 // layouts eat into what the start reported)
@@ -13459,7 +13473,7 @@ int main(int argc, char** argv) {
                 auto restore_stages = [&](const ConvCheckpoint& cp) {   // a layer split's later stages, each on its card
                     for (size_t i = 0; i < stages.size(); ++i) {
                         const strata::core::OnDevice on(stages[i]->dev);
-                        if (!checkpoint_restore(cp.stage_parts[i], stages[i]->ss, g)) return false;
+                        if (!checkpoint_restore(cp.stage_parts[i], stages[i]->ss, g, stages[i]->stream)) return false;
                     }
                     return true;
                 };
@@ -13479,10 +13493,22 @@ int main(int argc, char** argv) {
                     reread_to = resume;
                     std::fprintf(stderr, "xestrata serve: XESTRATA_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
-                } else if (c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
+                } else if (c == nullptr || !checkpoint_restore(*c, ss, g, main_cs) || c->stage_parts.size() != stages.size() ||
                            !restore_stages(*c)) {
-                    std::printf("ERR restoring a conversation checkpoint failed\n");
-                    return 1;
+                    if (!strata::gpu::device_sync()) {
+                        std::printf("ERR restoring a conversation checkpoint failed\n");
+                        return 1;
+                    }
+                    std::fprintf(stderr, "xestrata serve: checkpoint unavailable; reading the prompt from token 0\n");
+                    strata::core::session_zero(ss, g, nullptr, main_cs);
+                    if (!strata::gpu::stream_sync(main_cs)) return 1;
+                    for (auto& st : stages) {
+                        const strata::core::OnDevice on(st->dev);
+                        strata::core::session_zero(st->ss, g, nullptr, st->stream);
+                        if (!strata::gpu::stream_sync(st->stream)) return 1;
+                    }
+                    resume = 0;
+                    checks.clear();
                 }
             }
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
@@ -14172,7 +14198,8 @@ int main(int argc, char** argv) {
                         hmem ? std::optional<uint64_t>(hmem->available) : std::nullopt, hest, floor))
                     return;
                 strata::core::SavedConversation himg;
-                if (!strata::core::conversation_snapshot_save(himg, hview, ss, g, mtp.kv_state(), herr)) return;
+                if (!strata::core::conversation_snapshot_save(himg, hview, ss, g, mtp.kv_state(), herr,
+                                                            {}, nullptr, nullptr, running_pool(), main_cs)) return;
                 const size_t hbytes = himg.bytes();
                 const bool stored = conversations.put_head(std::move(himg), 0, disk.enabled() ? &evicted : nullptr);
                 save_evicted();
@@ -14235,11 +14262,9 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                // the turn boundary's checkpoint (the next request of the chat resumes there) is only staged now and
-                // goes to RAM after the reply (finish_staged)
+                // Freeze precisely at the cut; the checkpoint is available for a later request without delaying DONE.
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at,
-                                   to == turn_at && to != root_at && to != message_at && to != pin_at)) {   // the tail kind leaves first
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {
                     if (!strata::gpu::device_sync()) {   // upstream f62589fdb: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed\n");
                         return 1;
@@ -15853,13 +15878,13 @@ int main(int argc, char** argv) {
                     ConvCheckpoint c;
                     c.ids = consumed;
                     c.imgs = imgs_below(req_imgs, reply_ck);
-                    bool saved = strata::gpu::device_sync() && checkpoint_save(c, ss, g);
+                    bool saved = save_running(c, ss, main_cs);
                     for (auto& st : stages) {   // a layer split's later stages: their sessions' part (checkpoint_at's)
                         if (!saved) break;
                         const strata::core::OnDevice on(st->dev);
                         ConvCheckpoint part;
                         part.ids = c.ids;
-                        saved = strata::gpu::device_sync() && checkpoint_save(part, st->ss, g);
+                        saved = save_running(part, st->ss, st->stream);
                         c.stage_parts.push_back(std::move(part));
                     }
                     if (saved) {
@@ -16063,10 +16088,6 @@ int main(int argc, char** argv) {
                                          (double) (src.file_read_bytes() - file_bytes0) / 1e6, read_n, req_offload,
                                          chain_txt});
             std::fflush(stdout);
-            if (!finish_staged()) {
-                std::printf("ERR saving a conversation checkpoint failed\n");
-                return 1;
-            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
