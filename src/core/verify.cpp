@@ -782,8 +782,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = std::string("verify: ") + e.what();
         return false;
     }
-    // Keep the replay path on tight VRAM. Pipelined callers do not request these snapshots.
-    if (gdn_snap_requested_ && ss.gdn_alloc > 0 && max_t_ > 1 &&
+    // On the B70 full-state snapshots slowed verify: a full write per row and a state copy on commit. Keep batched replay.
+    const char* snap = strata::env_get("MTP_GDN_SNAP");
+    if (gdn_snap_requested_ && snap != nullptr && std::strcmp(snap, "1") == 0 && ss.gdn_alloc > 0 && max_t_ > 1 &&
         !strata::kernels::flash_loop::adapter().loaded() && strata::env_get("DBG_GDN") == nullptr) {
         gdn_snap_rows_ = std::min(max_t_, strata::kernels::kVerifyNarrowT);
         const size_t row = (size_t) ss.gdn_alloc * sizeof(float) *

@@ -147,8 +147,8 @@
   },
   "BATCH_ATTN_ROWS": {
    "reads": [
-    "src/core/verify.cpp:1480",
-    "src/core/verify.cpp:3000"
+    "src/core/verify.cpp:1481",
+    "src/core/verify.cpp:3001"
    ]
   },
   "BATCH_DECODE_SHARE": {
@@ -307,12 +307,12 @@
   },
   "COMMIT_BATCH": {
    "reads": [
-    "src/core/verify.cpp:2348"
+    "src/core/verify.cpp:2349"
    ]
   },
   "COMMIT_SYNC": {
    "reads": [
-    "src/core/verify.cpp:3893"
+    "src/core/verify.cpp:3894"
    ]
   },
   "CONTEXT_COMPRESS": {
@@ -392,14 +392,14 @@
   },
   "DBG_GDN": {
    "reads": [
-    "src/core/verify.cpp:787",
+    "src/core/verify.cpp:788",
     "src/kernels/xe/verify_kernels.cpp:782",
     "src/kernels/xe/verify_kernels.cpp:852"
    ]
   },
   "DBG_NAN": {
    "reads": [
-    "src/core/verify.cpp:2628",
+    "src/core/verify.cpp:2629",
     "src/prefill/prefill.cpp:4160",
     "src/prefill/prefill.cpp:5529",
     "src/prefill/prefill.cpp:5542",
@@ -421,7 +421,7 @@
   "DEC_BATCH": {
    "reads": [
     "src/core/expert_source.cpp:5045",
-    "src/core/verify.cpp:908",
+    "src/core/verify.cpp:909",
     "src/kernels/xe/shared_expert.cpp:115"
    ]
   },
@@ -504,17 +504,17 @@
   },
   "DF_BRANCH": {
    "reads": [
-    "src/core/verify.cpp:816"
+    "src/core/verify.cpp:817"
    ]
   },
   "DF_PLE": {
    "reads": [
-    "src/core/verify.cpp:1036"
+    "src/core/verify.cpp:1037"
    ]
   },
   "DF_QB_Q4": {
    "reads": [
-    "src/core/verify.cpp:1284"
+    "src/core/verify.cpp:1285"
    ]
   },
   "DIRECT_L1_EXPERT_GEMM": {
@@ -724,7 +724,7 @@
   },
   "FETCH_BRANCH": {
    "reads": [
-    "src/core/verify.cpp:834"
+    "src/core/verify.cpp:835"
    ]
   },
   "FETCH_GROUPS": {
@@ -782,7 +782,7 @@
   },
   "FORCE_FAULT": {
    "reads": [
-    "src/core/verify.cpp:3834"
+    "src/core/verify.cpp:3835"
    ]
   },
   "FREE_MISSES": {
@@ -1459,7 +1459,7 @@
   },
   "LFUSE_GATE": {
    "reads": [
-    "src/core/verify.cpp:1613"
+    "src/core/verify.cpp:1614"
    ]
   },
   "LFUSE_PAIR": {
@@ -1508,7 +1508,7 @@
   },
   "LOGPOS_TOPK": {
    "reads": [
-    "src/core/verify.cpp:3853"
+    "src/core/verify.cpp:3854"
    ]
   },
   "LOOKAHEAD": {
@@ -1699,6 +1699,11 @@
     "src/core/mtp.cpp:484"
    ]
   },
+  "MTP_GDN_SNAP": {
+   "reads": [
+    "src/core/verify.cpp:786"
+   ]
+  },
   "MTP_KV_CATCHUP": {
    "reads": [
     "src/core/plain_model.cpp:8663"
@@ -1751,12 +1756,12 @@
   },
   "NAN_GUARD": {
    "reads": [
-    "src/core/verify.cpp:3759"
+    "src/core/verify.cpp:3760"
    ]
   },
   "NAN_INJECT": {
    "reads": [
-    "src/core/verify.cpp:3770"
+    "src/core/verify.cpp:3771"
    ]
   },
   "NEMOTRON_DUMP_GEN": {
@@ -2094,7 +2099,7 @@
   },
   "PLE_BATCH": {
    "reads": [
-    "src/core/verify.cpp:1009",
+    "src/core/verify.cpp:1010",
     "src/prefill/prefill.cpp:3203",
     "src/prefill/prefill.cpp:6342"
    ]
@@ -2422,7 +2427,7 @@
   },
   "QFUSE": {
    "reads": [
-    "src/core/verify.cpp:1192"
+    "src/core/verify.cpp:1193"
    ]
   },
   "QSA_896_FIXTURES": {
@@ -2469,7 +2474,7 @@
   },
   "QSA_ROWS": {
    "reads": [
-    "src/core/verify.cpp:1535"
+    "src/core/verify.cpp:1536"
    ]
   },
   "QSA_SCAN_PROFILE": {
@@ -3207,12 +3212,12 @@
    "reads": [
     "src/core/expert_source.cpp:5049",
     "src/core/expert_source.cpp:6723",
-    "src/core/verify.cpp:856"
+    "src/core/verify.cpp:857"
    ]
   },
   "VERIFY_NODES": {
    "reads": [
-    "src/core/verify.cpp:2163"
+    "src/core/verify.cpp:2164"
    ]
   },
   "VERIFY_PROFILE": {
@@ -3222,7 +3227,7 @@
   },
   "VERIFY_QDEDUP": {
    "reads": [
-    "src/core/verify.cpp:1711",
+    "src/core/verify.cpp:1712",
     "src/kernels/xe/shared_expert.cpp:103"
    ]
   },
