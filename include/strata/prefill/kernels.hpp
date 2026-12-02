@@ -126,6 +126,12 @@ void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t 
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, int k = 10);
+/// E5 epilogue fusion: fuses moe_combine directly into gr_write + next-half gr_norm_rs + next-half hc_inject in one
+/// pass per token, keeping bo in registers without writing/re-reading T x N FP32 bo to global memory.
+void moe_combine_gr_write_norm_rs_inj(const float* Dm, const int32_t* slot, const float* w, const float* shared,
+                                      const float* sg, int k, float* R, const float* inj_prev, int64_t inj_ld,
+                                      const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs_out,
+                                      uint16_t* xn16, float* inj_next, int64_t T, void* stream);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
 /// Layer-major prefill: initialize the super-chunk's MoE output accumulator with the gated shared expert,

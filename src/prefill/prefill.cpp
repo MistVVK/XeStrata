@@ -122,10 +122,24 @@ int ple_compact_pick = -1;       // -1: not decided, 0/1: off/on
 int ple_copy_stream_pick = -1;
 inline bool ple_compact_on() { return ple_compact_pick == 1; }
 inline bool ple_copy_stream_on() { return ple_compact_pick == 1 && ple_copy_stream_pick == 1; }
-// E4 diagnostic bypass toggle (default ON; =0 falls back to baseline for Leave-One-Out A/B).
+// E4 / E5 diagnostic bypass toggles (default ON; =0 falls back to baseline for Leave-One-Out A/B).
 inline bool hc_prefill_fuse_enabled() noexcept {
     static const bool on = strata::env_auto("HC_PREFILL_FUSE") != 0;
     return on;
+}
+inline bool expert_stream_overlap_enabled() noexcept {
+    static const bool on = strata::env_auto("EXPERT_STREAM_OVERLAP") != 0;
+    return on;
+}
+// E5 / W0-3: separate copy stream is disabled on UMA (shared DRAM) and Level Zero v1 (event wait hang).
+inline bool ple_async_copy_safe(int dev) {
+    const sycl::device& d = core::Runtime::at(dev).device();
+    if (core::integrated_gpu(d)) return false;
+    if (d.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        const char* v2 = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+        if (v2 != nullptr && std::strcmp(v2, "0") == 0) return false;
+    }
+    return true;
 }
 // A host table the GPU reads or writes every layer (the routing ids, the row maps, the group bounds): USM host
 // memory that a kernel reads and writes in place (to_device / from_device: copy_i32_from_mapped), so these small copies
@@ -425,7 +439,15 @@ struct Stager {
     int device = 0;
 
     bool init(size_t blob_bytes, int nthreads) {
-        if (const char* v = strata::env_get("STAGER_RING")) kRing = (int) std::clamp<long>(std::strtol(v, nullptr, 10), 2, 256);
+        const char* ring_env = strata::env_get("STAGER_RING");
+        const bool adaptive_deep = (ring_env == nullptr && expert_stream_overlap_enabled() && !force_pageable());
+        if (ring_env != nullptr) {
+            kRing = (int) std::clamp<long>(std::strtol(ring_env, nullptr, 10), 2, 256);
+        } else if (adaptive_deep) {
+            // E5: deeper host pinned staging ring ahead of DMA (up to 48 slots, capped cleanly at >=16 pinned slots
+            // if pinned RAM runs short so we never spill into slow pageable bounce buffers).
+            kRing = 48;
+        }
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
@@ -433,6 +455,14 @@ struct Stager {
         for (int i = 0; i < kRing; ++i) {
             pinned[i] = (char) (!force_pageable() && strata::gpu::alloc_host((void**) &buf[i], blob_bytes));
             if (!pinned[i]) {
+                if (adaptive_deep && i >= 16) {
+                    kRing = i;
+                    buf.resize((size_t) kRing);
+                    pinned.resize((size_t) kRing);
+                    dma_done.resize((size_t) kRing);
+                    pageable.resize((size_t) kRing);
+                    break;
+                }
                 pageable[(size_t) i].resize(blob_bytes);
                 buf[i] = pageable[(size_t) i].data();
             }
@@ -491,7 +521,12 @@ struct Stager {
                 // layer-major prefetch reads experts the routing may skip) can be passed while its thread still writes
                 // the buffer this job is about to fill (upstream fca1936c2)
                 if (j >= kRing)
-                    while (!ready[(size_t) (j - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
+                    while (!ready[(size_t) (j - kRing)].load(std::memory_order_acquire)) {
+                        if (stager_sleep() && expert_stream_overlap_enabled())
+                            ready[(size_t) (j - kRing)].wait(0, std::memory_order_acquire);
+                        else
+                            std::this_thread::yield();
+                    }
                 // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                 // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                 // was a ring entry the routing skipped (an event never recorded returns at once)
@@ -505,6 +540,7 @@ struct Stager {
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
+                if (expert_stream_overlap_enabled()) ready[(size_t) j].notify_all();
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
         }
@@ -551,7 +587,12 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        while (!ready[(size_t) j].load(std::memory_order_acquire)) {
+            if (stager_sleep() && expert_stream_overlap_enabled())
+                ready[(size_t) j].wait(0, std::memory_order_acquire);
+            else
+                std::this_thread::yield();
+        }
         return buf[j % kRing];   // a failed copy_blob leaves `failed` set: the chunk ends in an error
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
@@ -863,6 +904,7 @@ struct Prefill::Impl {
     uint8_t* ple_raw_dev = nullptr;          // their device copy (the chunk's 16 rows a token)
     strata::gpu::Stream ple_copy = nullptr;  // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     strata::gpu::Event* ple_raw_free = nullptr;   // cs has dequantized ple_raw_dev: the next upload may overwrite it
+    strata::gpu::Event* ple_emb_free = nullptr;   // E5: cs finished layer-1 PLE reads from ple_emb
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
@@ -1223,6 +1265,7 @@ void Prefill::release() {
     if (impl_->ple_raw_dev) strata::gpu::free(impl_->ple_raw_dev);
     if (impl_->ple_copy) strata::gpu::stream_destroy(impl_->ple_copy);
     if (impl_->ple_raw_free) strata::gpu::event_destroy(impl_->ple_raw_free);
+    if (impl_->ple_emb_free) strata::gpu::event_destroy(impl_->ple_emb_free);
     if (impl_->copy) strata::gpu::stream_destroy(impl_->copy);
     if (impl_->cs) {
         core::PrefillVramBudget::for_stream(impl_->cs).release(core::BudgetSlot::GemmScratch, impl_->cs);
@@ -2022,12 +2065,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         !strata::gpu::alloc_device((void**) &m.ple_raw_dev,
                                    T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES))
         m.ple_raw_dev = nullptr;
-    // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
-    // waits on their slots' release, so a wait on it could idle the compute stream for longer than the copy itself
-    if (ple_copy_stream_on() && m.ple_raw_dev != nullptr) {
+    // STRATA_PLE_COPY_STREAM / E5: dedicated upload stream for PLE rows (both compact raw and host-dequantized FP32
+    // when expert_stream_overlap_enabled() and safe on this device, overlapping chunk c0>0 uploads with layer 0).
+    const bool want_ple_copy = (ple_copy_stream_on() && m.ple_raw_dev != nullptr) ||
+                               (expert_stream_overlap_enabled() && ss.ple.table != nullptr && ss.ple.table->is_open() &&
+                                ple_async_copy_safe(m.device));
+    if (want_ple_copy) {
         if (!m.ple_copy) m.ple_copy = strata::gpu::stream_create_copy();
-        if (m.ple_copy == nullptr || (!m.ple_raw_free && !strata::gpu::event_create(&m.ple_raw_free))) {
-            // an optional optimization: the raw rows go up on the compute stream as with STRATA_PLE_COMPACT alone
+        if (m.ple_copy == nullptr || (!m.ple_raw_free && !strata::gpu::event_create(&m.ple_raw_free)) ||
+            (!m.ple_emb_free && !strata::gpu::event_create(&m.ple_emb_free))) {
+            // an optional optimization: the PLE rows go up on the compute stream
             if (m.ple_copy) { strata::gpu::stream_destroy(m.ple_copy); m.ple_copy = nullptr; }
             std::fprintf(stderr, "prefill: XESTRATA_PLE_COPY_STREAM=1: the upload stream could not be created, the PLE "
                                  "rows go up on the compute stream\n");
@@ -2840,6 +2887,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         ~PleDrain() { if (s) strata::gpu::stream_sync(s); }
     } ple_drain{m.ple_copy};
     int hand_buf = 0;
+    bool ple_emb_live = false;   // E5: previous chunk recorded ple_emb_free after layer-1 PLE
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
     double host_route_ms = 0, host_fold_ms = 0, host_group_ms = 0;   // ...at each MoE layer: the routing's sync, the
                                                                      // timer's own folding, the grouping
@@ -3009,34 +3057,74 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return ple_gather(c0, b, ple_next_err);
             });
         bool ple_pending = ple_on;
-        // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
-        auto ple_land = [&]() -> bool {
-            if (!ple_pending) return true;
-            ple_pending = false;
-            const auto tp = Clock::now();
+        bool ple_pre_uploaded = false;
+        // E5: for c0 > 0, the host PLE gather ran during the previous chunk's 47 layers and is already ready; launch
+        // its H2D copy on m.ple_copy immediately so the 84-168 MB upload overlaps with layer 0 instead of stalling at
+        // layer 1.
+        if (ple_on && expert_stream_overlap_enabled() && m.ple_copy != nullptr && m.ple_emb_free != nullptr &&
+            c0 > 0 && m.ple_pageable[ple_buf].empty() &&
+            ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
             if (m.ple_compact[ple_buf]) {
-                // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant
-                // has read the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the
-                // dequant.  ple_copied still marks the buffer's upload done for the host-side reuse guard below.
-                const strata::gpu::Stream up = m.ple_copy != nullptr ? m.ple_copy : m.cs;
-                if (up != m.cs) strata::gpu::stream_wait_event(up, m.ple_raw_free);
+                if (m.ple_raw_free) strata::gpu::stream_wait_event(m.ple_copy, m.ple_raw_free);
                 strata::gpu::copy_async(m.ple_raw_dev, m.ple_emb_host[ple_buf],
-                                        (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES, up);
-                strata::gpu::event_record(m.ple_copied[ple_buf], up);
-                if (up != m.cs) strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
-                strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
-                if (up != m.cs) strata::gpu::event_record(m.ple_raw_free, m.cs);
+                                        (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES,
+                                        m.ple_copy);
             } else {
-                strata::gpu::copy_async(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.cs);
-                strata::gpu::event_record(m.ple_copied[ple_buf], m.cs);
+                if (ple_emb_live) strata::gpu::stream_wait_event(m.ple_copy, m.ple_emb_free);
+                strata::gpu::copy_async(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, m.ple_copy);
             }
-            // the pageable fallback (no pinned RAM): waited for, as a pageable source can be read out of order
-            // (upstream #1996)
-            if (!m.ple_pageable[ple_buf].empty()) strata::gpu::stream_sync(m.cs);
+            strata::gpu::event_record(m.ple_copied[ple_buf], m.ple_copy);
+            ple_pre_uploaded = true;
+        }
+        // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
+        auto ple_land = [&]() -> bool {
+            if (!ple_pending) return true;
+            ple_pending = false;
+            const auto tp = Clock::now();
+            if (!ple_pre_uploaded) {
+                if (!ple_next.get()) {
+                    err = ple_next_err;
+                    return false;
+                }
+                if (m.ple_compact[ple_buf]) {
+                    // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant
+                    // has read the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at
+                    // the dequant.  ple_copied still marks the buffer's upload done for the host-side reuse guard below.
+                    const strata::gpu::Stream up = m.ple_copy != nullptr ? m.ple_copy : m.cs;
+                    if (up != m.cs) strata::gpu::stream_wait_event(up, m.ple_raw_free);
+                    strata::gpu::copy_async(m.ple_raw_dev, m.ple_emb_host[ple_buf],
+                                            (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES,
+                                            up);
+                    strata::gpu::event_record(m.ple_copied[ple_buf], up);
+                    if (up != m.cs) strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
+                    strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb,
+                                                       m.cs);
+                    if (up != m.cs) strata::gpu::event_record(m.ple_raw_free, m.cs);
+                } else {
+                    const strata::gpu::Stream up =
+                        (expert_stream_overlap_enabled() && m.ple_copy != nullptr && m.ple_pageable[ple_buf].empty())
+                            ? m.ple_copy
+                            : m.cs;
+                    if (up != m.cs && ple_emb_live) strata::gpu::stream_wait_event(up, m.ple_emb_free);
+                    strata::gpu::copy_async(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, up);
+                    strata::gpu::event_record(m.ple_copied[ple_buf], up);
+                    if (up != m.cs) strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
+                }
+                // the pageable fallback (no pinned RAM): waited for, as a pageable source can be read out of order
+                // (upstream #1996)
+                if (!m.ple_pageable[ple_buf].empty()) strata::gpu::stream_sync(m.cs);
+            } else {
+                strata::gpu::stream_wait_event(m.cs, m.ple_copied[ple_buf]);
+                if (m.ple_compact[ple_buf]) {
+                    strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb,
+                                                       m.cs);
+                    if (m.ple_raw_free) strata::gpu::event_record(m.ple_raw_free, m.cs);
+                }
+            }
             if (c0 + step < n) {
                 strata::gpu::event_sync(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
                 ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + step, b = ple_buf ^ 1] {
@@ -3145,17 +3233,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::thread issuer;
         struct IssuerJoin {
             std::atomic<bool>* stop;
+            std::atomic<size_t>* consumed;
             std::thread* t;
-            ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
-        } issuer_join{&a_stop, &issuer};
+            ~IssuerJoin() {
+                if (t->joinable()) {
+                    stop->store(true, std::memory_order_release);
+                    consumed->store(SIZE_MAX / 2, std::memory_order_release);
+                    consumed->notify_all();
+                    t->join();
+                }
+            }
+        } issuer_join{&a_stop, &a_consumed, &issuer};
         const bool threaded_issue = stream_all && issuer_on;
         if (threaded_issue) {
             issuer = std::thread([&] {
                 const core::OnDevice od(m.device);
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
-                    while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
+                    for (;;) {
                         if (a_stop.load(std::memory_order_acquire)) return;
-                        std::this_thread::yield();
+                        const size_t c = a_consumed.load(std::memory_order_acquire);
+                        if (idx < c + (size_t) m.ring) break;
+                        if (expert_stream_overlap_enabled()) a_consumed.wait(c, std::memory_order_acquire);
+                        else std::this_thread::yield();
                     }
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
@@ -3175,6 +3274,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     iss_ms += ms_since(th);
                     ++iss_streamed;
                     a_issued.store(idx + 1, std::memory_order_release);
+                    if (expert_stream_overlap_enabled()) a_issued.notify_all();
                 }
             });
         } else if (stream_all) {
@@ -3183,11 +3283,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
-            while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            for (;;) {
+                const size_t cur = a_issued.load(std::memory_order_acquire);
+                if (cur > k) break;
+                if (expert_stream_overlap_enabled()) a_issued.wait(cur, std::memory_order_acquire);
+                else std::this_thread::yield();
+            }
         };
         auto give_back = [&](size_t upto) {
-            if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
-            else issue_until(upto + (size_t) m.ring);
+            if (threaded_issue) {
+                a_consumed.store(upto, std::memory_order_release);
+                if (expert_stream_overlap_enabled()) a_consumed.notify_all();
+            } else {
+                issue_until(upto + (size_t) m.ring);
+            }
         };
         host_setup_ms += ms_since(tsetup);
         const bool hc_fuse = hc_prefill_fuse_enabled() && !prefill_fp32_ref_enabled() && !bf16x2_hc();
@@ -3248,6 +3357,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                 }
                 stats_.ms_ple += ms_since(tp);
+                if (m.ple_emb_free != nullptr) {
+                    strata::gpu::event_record(m.ple_emb_free, m.cs);
+                    ple_emb_live = true;
+                }
             } else if (l == 1 && ple_on) {
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
@@ -3262,6 +3375,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
                 }
                 stats_.ms_ple += ms_since(tp);
+                if (m.ple_emb_free != nullptr) {
+                    strata::gpu::event_record(m.ple_emb_free, m.cs);
+                    ple_emb_live = true;
+                }
             }
             // STRATA_KVA: the capture and the oracle hook the residual ENTERING the layer - the vector a projector
             // has to produce for it.  A capture run is an ordinary full read; the oracle replaces the input.
@@ -3285,6 +3402,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 inj_ready = false;
             }
             for (int half = 0; half < 2; ++half) {
+                bool combine_deferred = false;
                 if (kva_moe_only && half == 1) {
                     // KVA moe-skip: the attention half wrote its output into R (its write normed R with this layer's
                     // FFN weights, which nothing reads now); this layer's MoE half has no consumer left
@@ -4219,6 +4337,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const size_t mmq_db = mmq_dmat + (nv_tail ? strata::kernels::nvfp4::kTailBytes : 0);
                         host_group_ms += ms_since(t_group);
                         pt.mark(kPfGather, cs);
+                        // E5: in-place ring-group MMQ streaming when !window_walk (large-T 32K prompts) - reads
+                        // streamed expert blobs directly from m.stage_dev[sl] via m.tab_dev, eliminating the
+                        // gather_native_group D2D copy and waiting once per group instead of once per expert.
+                        bool stream_ring_direct = expert_stream_overlap_enabled() && stream_all && use_mmq &&
+                                                  m.mring == nullptr && !window_walk && mmq_tab_on() &&
+                                                  m.tab_dev != nullptr && m.host_res && m.cache && !bih3_own &&
+                                                  nf == 0 && m.ring >= 4 * MMQ_GROUP &&
+                                                  (lay.fmt[(size_t) l].down_off % 16) == 0;
+                        if (stream_ring_direct) {
+                            for (int sl = 0; sl < m.ring; ++sl) {
+                                if (m.stage_dev[sl] == nullptr || ((uintptr_t) m.stage_dev[sl] % 16) != 0) {
+                                    stream_ring_direct = false;
+                                    break;
+                                }
+                            }
+                        }
+                        std::vector<int64_t> direct_k;
+                        if (stream_ring_direct) {
+                            direct_k.assign(order.size(), -1);
+                            size_t kk = seq_start[sidx];
+                            const size_t kend_s = seq_start[sidx + 1];
+                            for (size_t j = 0; j < order.size(); ++j) {
+                                const int32_t e = order[j];
+                                if (m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                                while (kk < kend_s && seq[kk].e < e) ++kk;
+                                if (kk < kend_s && seq[kk].e == e) {
+                                    direct_k[j] = (int64_t) kk++;
+                                } else {
+                                    stream_ring_direct = false;
+                                    break;
+                                }
+                            }
+                        }
                         if (bih3_own) {
                             const float* x = m.mixed;
                             if (had_gu) {
@@ -4243,13 +4394,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.grp_start.clear();
                             m.grp_of.assign(n, 0);
                             m.grp_pos.assign(n, 0);
+                            int64_t grp_k_first = -1;
+                            const int64_t max_k_span = std::max<int64_t>(1, (int64_t) m.ring / 2);
                             for (size_t j = 0, rows = 0; j < n; ++j) {
                                 const int64_t c = m.cnt[(size_t) order[j]];
+                                const bool span_cut = stream_ring_direct && direct_k[j] >= 0 && grp_k_first >= 0 &&
+                                                      (direct_k[j] - grp_k_first + 1) > max_k_span;
                                 if (m.grp_start.empty() || j - (size_t) m.grp_start.back() >= (size_t) MMQ_GROUP ||
-                                    (int64_t) rows + c > cap || (window_walk && grp_cut[j])) {
+                                    (int64_t) rows + c > cap || (window_walk && grp_cut[j]) || span_cut) {
                                     m.grp_start.push_back((int32_t) j);
                                     rows = 0;
+                                    grp_k_first = -1;
                                 }
+                                if (stream_ring_direct && direct_k[j] >= 0 && grp_k_first < 0)
+                                    grp_k_first = direct_k[j];
                                 m.grp_of[j] = (int32_t) (m.grp_start.size() - 1);
                                 m.grp_pos[j] = (int32_t) (j - (size_t) m.grp_start.back());
                                 rows += (size_t) c;
@@ -4386,6 +4544,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (gu == nullptr && window_walk &&
                                     win_landed[((size_t) stream_k[j] - seq_start[sidx]) / win_entries])
                                     gu = m.stage_dev[(size_t) stream_k[j] % (size_t) m.ring];
+                                else if (gu == nullptr && stream_ring_direct && direct_k[j] >= 0)
+                                    gu = m.stage_dev[(size_t) direct_k[j] % (size_t) m.ring];
                                 direct[j] = (char) (gu != nullptr && ((uintptr_t) gu | f.down_off) % 16 == 0);
                                 if (direct[j]) {
                                     dn = gu + f.down_off;
@@ -4452,7 +4612,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const char* v = strata::env_get("PREFILL_GROUP_GATHER");
                             return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                         }();
-                        const bool group_gather = group_env && stream_all && use_mmq && !mmq_direct;
+                        const bool group_gather = group_env && stream_all && use_mmq && !mmq_direct && !stream_ring_direct;
+                        int64_t srd_last_k = -1;
+                        size_t srd_k_begin = seq_start[sidx];
                         mmq::GatherGroup gg;
                         bool ring_in_place = false;   // a landed window's (stream_window_on): its slots are the walk's
                         int gg_slots[MMQ_GROUP];
@@ -4548,6 +4710,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::gpu::stream_wait_event(m.cs, m.copied[grp_last_copy]);
                                     grp_last_copy = -1;
                                 }
+                                if (stream_ring_direct && srd_last_k >= 0) {
+                                    pt.mark(kPfWaitCopy, cs);
+                                    wait_issued((size_t) srd_last_k);
+                                    strata::gpu::stream_wait_event(m.cs, m.copied[(size_t) srd_last_k % (size_t) m.ring]);
+                                }
                                 pt.mark(kPfGemmGU, cs);
                                 const uint8_t* ring0 = mmq_direct ? slot_ptr((int) (j0 % MMQ_RING)) : nullptr;
                                 mmq::Product gu;
@@ -4579,6 +4746,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 grp_rows_last = nr;
                                 m.mmq_ctx->run(dn, m.cs);
                                 if (nv_tail) mmq::scale_rows_tails(dn.dst, ew, ew, nr, dn.bounds, ngx, tails, m.cs);
+                                if (stream_ring_direct && srd_last_k >= 0) {
+                                    const int rel = (int) ((size_t) srd_last_k % (size_t) m.ring);
+                                    strata::gpu::event_record(m.used[rel], m.cs);
+                                    for (size_t kk = srd_k_begin; kk <= (size_t) srd_last_k; ++kk)
+                                        m.used_of[kk % (size_t) m.ring] = rel;
+                                    srd_k_begin = (size_t) srd_last_k + 1;
+                                    consumed = srd_k_begin;
+                                    give_back(consumed);
+                                    srd_last_k = -1;
+                                }
                                 if (mmq_direct) {
                                     const int par = (int) (g % 2);
                                     strata::gpu::event_record(m.mgrp_used[par], m.cs);
@@ -4714,6 +4891,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 consumed = w1;
                                 give_back(consumed);
                             }
+                        } else if (stream_ring_direct) {
+                            // E5: in-place ring-group walk — weights stay in m.stage_dev[sl] until the group's down
+                            // projection completes, avoiding gather_native_group D2D copies and per-expert CPU stalls.
+                            const size_t kend = seq_start[sidx + 1];
+                            auto release_srd_to = [&](size_t kstop) {
+                                if (srd_k_begin < kstop) {
+                                    const int rel = (int) ((kstop - 1) % (size_t) m.ring);
+                                    strata::gpu::event_record(m.used[rel], m.cs);
+                                    for (size_t kk = srd_k_begin; kk < kstop; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
+                                    srd_k_begin = kstop;
+                                    consumed = srd_k_begin;
+                                    give_back(consumed);
+                                }
+                            };
+                            for (size_t j = 0; j < order.size(); ++j) {
+                                const int64_t dk = direct_k[j];
+                                if (dk >= 0) {
+                                    if (srd_last_k < 0) release_srd_to((size_t) dk);
+                                    srd_last_k = dk;
+                                    const int sl = (int) ((size_t) dk % (size_t) m.ring);
+                                    if (!compute(j, m.stage_dev[sl], -1)) return false;
+                                } else {
+                                    ++stats_.experts_resident;
+                                    if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + order[j]]), -1))
+                                        return false;
+                                }
+                            }
+                            release_srd_to(kend);
                         } else {
                             // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
                             // pick only gives its slot back
@@ -4879,7 +5084,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.pend_wall_n = n_stream;
                         }
                         if (m.latent_ && !latent_mmq_u(l, T, K, m, err)) return false;   // yl -> Dm at U's rows
-                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K);
+                        static const bool dbg_nan_env = strata::env_get("DBG_NAN") != nullptr;
+                        const bool next_exists_e = (sidx + 1 < loop_plan.size());
+                        const int64_t nl_e = next_exists_e ? loop_plan[sidx + 1].layer : LE;
+                        const bool loop_mat_e = loop_on && stp.materialize_after;
+                        const bool steered_e = strata::kernels::cvec().covers(l);
+                        if (expert_stream_overlap_enabled() && hc_fuse && !dbg_nan_env && !steered_e && !loop_mat_e &&
+                            !strata::kernels::cvec().covers_block_out(l) && next_exists_e && !(nl_e == 1 && ple_on) &&
+                            K >= 1 && K <= 15) {
+                            combine_deferred = true;
+                        } else {
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K);
+                        }
                         // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                         if (static const bool dbg = strata::env_get("DBG_NAN") != nullptr; dbg) {
                             strata::gpu::stream_sync(m.cs);
@@ -4935,12 +5151,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     wnn = need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
                     if (!wnn) return false;
                 }
-                if (wnn && steered) {
+                if (combine_deferred && wnn && !steered) {
+                    const core::LayerView vn(*m.wt, nl);
+                    const core::WeightRef* win = vn.get("hc_attn_inject.weight");
+                    const bool win_ok =
+                        (win != nullptr && win->kind == core::WeightKind::Bf16InF32 && win->data != nullptr);
+                    moe_combine_gr_write_norm_rs_inj(m.Dm, m.slot_dev, m.w, m.shared, m.sg, (int) K, m.R, m.inj, HC,
+                                                     (const float*) wnn->data,
+                                                     win_ok ? (const uint16_t*) win->data : nullptr, EPS, m.xn, m.xn16,
+                                                     win_ok ? m.inj : nullptr, T, m.cs);
+                    normed = true;
+                    inj_ready = win_ok;
+                } else if (wnn && steered) {
+                    if (combine_deferred) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K);
                     gr_write_cvec_norm_rs(m.R, m.bo, m.inj, HC, l, (const float*) wnn->data, EPS, m.xn, m.xn16, T, m.cs,
                                           m.xn16_lo);
                     normed = true;
                     inj_ready = false;
                 } else if (wnn) {
+                    if (combine_deferred) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K);
                     if (hc_fuse) {
                         const core::LayerView vn(*m.wt, nl);
                         const core::WeightRef* win = vn.get(half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight");
@@ -4958,6 +5187,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         inj_ready = false;
                     }
                 } else {
+                    if (combine_deferred) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K);
                     gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
                     if (steered)   // --control-vector-scaled
                         strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
