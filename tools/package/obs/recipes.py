@@ -17,9 +17,9 @@ HOMEPAGE = "https://github.com/MistVVK/XeStrata"
 # Each entry: (obs_repo_name, [(path_project, path_repo), ...])
 OBS_REPOS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Debian_13", (("Debian:13", "update"),)),
-    ("xUbuntu_24.04", (("Ubuntu:24.04", "universe-update"), ("Ubuntu:24.04", "update"))),
-    ("xUbuntu_26.04", (("Ubuntu:26.04", "universe-update"), ("Ubuntu:26.04", "update"))),
-    ("xUbuntu_26.10", (("Ubuntu:26.10", "universe-update"), ("Ubuntu:26.10", "update"))),
+    ("xUbuntu_24.04", (("Ubuntu:24.04", "update"), ("Ubuntu:24.04", "universe-update"))),
+    ("xUbuntu_26.04", (("Ubuntu:26.04", "update"), ("Ubuntu:26.04", "universe-update"))),
+    ("xUbuntu_26.10", (("Ubuntu:26.10", "update"), ("Ubuntu:26.10", "universe-update"))),
     ("Fedora_44", (("Fedora:44", "update"),)),
     ("Fedora_45", (("Fedora:45", "update"),)),
     ("openSUSE_Leap_16.1", (("openSUSE:Leap:16.1", "standard"), ("science:GPU:ROCm", "16.1"))),
