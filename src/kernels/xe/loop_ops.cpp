@@ -12,6 +12,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -706,19 +707,23 @@ void loop_ctrl_cat_rms(const float* cur_buf, const float* msg_buf, float* cat_ou
 
 namespace {
 
-void rms_norm_inplace_vec4(sycl::queue& q, float* buf, const float* norm_w, int M, int D, float eps) {
+template<size_t Count>
+void rms_norm_inplace_vec4(sycl::queue& q, std::array<LoopCtrlApply, Count> ctrl, int M, int D, float eps) {
     constexpr int kWg = 256;
-    const bool vec4 = (D & 3) == 0 && ((reinterpret_cast<uintptr_t>(buf) | reinterpret_cast<uintptr_t>(norm_w)) & 15u) == 0;
+    bool vec4 = (D & 3) == 0;
+    for (const auto& c : ctrl)
+        vec4 = vec4 && ((reinterpret_cast<uintptr_t>(c.out) | reinterpret_cast<uintptr_t>(c.norm)) & 15u) == 0;
     if (vec4) {
         const int D4 = D >> 2;
-        auto* b4 = reinterpret_cast<sycl::vec<float, 4>*>(buf);
-        const auto* nw4 = reinterpret_cast<const sycl::vec<float, 4>*>(norm_w);
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sh(16, h);
-            h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+            h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * Count * kWg), sycl::range<1>(kWg)),
                            [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
-                               const int m = (int) it.get_group(0), tid = (int) it.get_local_id(0);
-                               auto* p = b4 + (size_t) m * (size_t) D4;
+                               const int row = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+                               const int m = Count == 1 ? row : row % M;
+                               const auto& c = ctrl[Count == 1 ? 0 : row / M];
+                               auto* p = reinterpret_cast<sycl::vec<float, 4>*>(c.out) + (size_t) m * (size_t) D4;
+                               const auto* nw4 = reinterpret_cast<const sycl::vec<float, 4>*>(c.norm);
                                float ss = 0.0f;
                                for (int d = tid; d < D4; d += kWg) {
                                    const auto v = p[d];
@@ -737,14 +742,16 @@ void rms_norm_inplace_vec4(sycl::queue& q, float* buf, const float* norm_w, int 
     }
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
-        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * kWg), sycl::range<1>(kWg)),
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * Count * kWg), sycl::range<1>(kWg)),
                        [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
-                           const int m = (int) it.get_group(0), tid = (int) it.get_local_id(0);
-                           float* p = buf + (size_t) m * (size_t) D;
+                           const int row = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+                           const int m = Count == 1 ? row : row % M;
+                           const auto& c = ctrl[Count == 1 ? 0 : row / M];
+                           float* p = c.out + (size_t) m * (size_t) D;
                            float ss = 0.0f;
                            for (int d = tid; d < D; d += kWg) ss = sycl::fma(p[d], p[d], ss);
                            const float inv = sycl::rsqrt(wg_sum16<kWg>(it, ss, sh) / (float) D + eps);
-                           for (int d = tid; d < D; d += kWg) p[d] = p[d] * inv * norm_w[d];
+                           for (int d = tid; d < D; d += kWg) p[d] = p[d] * inv * c.norm[d];
                        });
     });
 }
@@ -876,26 +883,28 @@ sycl::event launch_loop_ctrl_apply(sycl::queue& q, const float* cur_buf, const f
     });
 }
 
-sycl::event launch_loop_ctrl_apply_tiled(sycl::queue& q, const float* cur_buf, const float* msg_buf,
-                                         const float* gate_buf, const float* w_gain, const float* w_forget,
-                                         float* out_buf, int M, int D, int rank) {
+template<size_t Count>
+sycl::event launch_loop_ctrl_apply_tiled(sycl::queue& q, std::array<LoopCtrlApply, Count> ctrl,
+                                         int M, int D, int rank) {
     constexpr int kTm = 32;
     constexpr int kTd = 32;
     constexpr int kTr = 32;
     constexpr int kStr = kTr + 1;
     const int r4 = rank >> 2;
-    const auto* g4 = reinterpret_cast<const sycl::vec<float, 4>*>(gate_buf);
-    const auto* wg4 = reinterpret_cast<const sycl::vec<float, 4>*>(w_gain);
-    const auto* wf4 = reinterpret_cast<const sycl::vec<float, 4>*>(w_forget);
     const size_t gm = (size_t) ((M + kTm - 1) / kTm);
     const size_t gd = (size_t) ((D + kTd - 1) / kTd);
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sg_s((size_t) kTm * kStr, h);
         sycl::local_accessor<float, 1> swg((size_t) kTd * kStr, h);
         sycl::local_accessor<float, 1> swf((size_t) kTd * kStr, h);
-        h.parallel_for(sycl::nd_range<2>({gm, gd * 256u}, {1, 256u}),
+        h.parallel_for(sycl::nd_range<2>({gm * Count, gd * 256u}, {1, 256u}),
                        [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
-                           const int m0 = (int) it.get_group(0) * kTm;
+                           const size_t group_m = it.get_group(0);
+                           const int m0 = (int) (Count == 1 ? group_m : group_m % gm) * kTm;
+                           const auto& c = ctrl[Count == 1 ? 0 : group_m / gm];
+                           const auto* g4 = reinterpret_cast<const sycl::vec<float, 4>*>(c.gate);
+                           const auto* wg4 = reinterpret_cast<const sycl::vec<float, 4>*>(c.gain);
+                           const auto* wf4 = reinterpret_cast<const sycl::vec<float, 4>*>(c.forget);
                            const int d0 = (int) it.get_group(1) * kTd;
                            const int lid = (int) it.get_local_id(1);
                            const int lr = lid >> 3;
@@ -942,8 +951,8 @@ sycl::event launch_loop_ctrl_apply_tiled(sycl::queue& q, const float* cur_buf, c
                            auto write_elem = [&](int mi, int dj, float gv, float fv) {
                                if (mi < M && dj < D) {
                                    const size_t off = (size_t) mi * (size_t) D + (size_t) dj;
-                                   out_buf[off] = (1.0f - sycl::tanh(sycl::clamp(fv, -15.0f, 15.0f))) * cur_buf[off] +
-                                                  sycl::tanh(sycl::clamp(gv, -15.0f, 15.0f)) * msg_buf[off];
+                                   c.out[off] = (1.0f - sycl::tanh(sycl::clamp(fv, -15.0f, 15.0f))) * c.cur[off] +
+                                                  sycl::tanh(sycl::clamp(gv, -15.0f, 15.0f)) * c.msg[off];
                                }
                            };
                            write_elem(m0 + ty * 2 + 0, d0 + tx * 2 + 0, g00, f00);
@@ -965,10 +974,11 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
     auto& q = queue_for(stream);
     const bool vec4 = (rank & 3) == 0 && (reinterpret_cast<uintptr_t>(w_gain) & 15u) == 0 &&
                       (reinterpret_cast<uintptr_t>(w_forget) & 15u) == 0;
+    const std::array<LoopCtrlApply, 1> ctrl{{{cur_buf, msg_buf, gate_buf, w_gain, w_forget, norm_w, out_buf}}};
     if (vec4 && M >= 16 && D >= 64 && (reinterpret_cast<uintptr_t>(gate_buf) & 15u) == 0) {
-        const auto ev = launch_loop_ctrl_apply_tiled(q, cur_buf, msg_buf, gate_buf, w_gain, w_forget, out_buf, M, D, rank);
+        const auto ev = launch_loop_ctrl_apply_tiled(q, ctrl, M, D, rank);
         if (do_norm) {
-            rms_norm_inplace_vec4(q, out_buf, norm_w, M, D, eps);
+            rms_norm_inplace_vec4(q, ctrl, M, D, eps);
             if (!stream) core::Runtime::get().finish(q);
         } else {
             finish(stream, ev, "loop_ctrl_apply_norm");
@@ -978,7 +988,7 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
     if (vec4 && D >= 64) {
         const auto ev = launch_loop_ctrl_apply_coalesced(q, cur_buf, msg_buf, gate_buf, w_gain, w_forget, out_buf, M, D, rank);
         if (do_norm) {
-            rms_norm_inplace_vec4(q, out_buf, norm_w, M, D, eps);
+            rms_norm_inplace_vec4(q, ctrl, M, D, eps);
             if (!stream) core::Runtime::get().finish(q);
         } else {
             finish(stream, ev, "loop_ctrl_apply_norm");
@@ -989,6 +999,20 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
         ? launch_loop_ctrl_apply<true>(q, cur_buf, msg_buf, gate_buf, w_gain, w_forget, norm_w, out_buf, M, D, rank, eps, do_norm)
         : launch_loop_ctrl_apply<false>(q, cur_buf, msg_buf, gate_buf, w_gain, w_forget, norm_w, out_buf, M, D, rank, eps, do_norm);
     finish(stream, ev, "loop_ctrl_apply_norm");
+}
+
+bool loop_ctrl_apply_norm3(const LoopCtrlApply (&ctrl)[3], int M, int D, int rank, float eps, void* stream) {
+    if (M < 16 || D < 64 || rank <= 0 || rank > kMaxCtrlRank || (rank & 3) != 0) return false;
+    for (const auto& c : ctrl) {
+        if ((reinterpret_cast<uintptr_t>(c.gain) | reinterpret_cast<uintptr_t>(c.forget) |
+             reinterpret_cast<uintptr_t>(c.gate)) & 15u) return false;
+    }
+    auto& q = queue_for(stream);
+    const std::array<LoopCtrlApply, 3> batch{ctrl[0], ctrl[1], ctrl[2]};
+    launch_loop_ctrl_apply_tiled(q, batch, M, D, rank);
+    rms_norm_inplace_vec4(q, batch, M, D, eps);
+    if (!stream) core::Runtime::get().finish(q);
+    return true;
 }
 
 void post_qkv_fused_m1(float* q_buf, const float* q_scale, float* r_buf, const float* r_scale, const float* k_raw,
@@ -1192,7 +1216,8 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                           const float* dyn_taps_v, float* hist_k, float* hist_v, uint16_t* k_cache, uint16_t* v_cache,
                           const int32_t* slot_ids, const int32_t* pos_buf, int M, int n_head, int n_head_kv,
                           int head_dim, int d_rel, float qk_clip, float rel_clip, int log_scale_floor,
-                          float log_scale_alpha, float eps, bool is_swa, int swa_win, int kv_stride, void* stream) {
+                          float log_scale_alpha, float eps, bool is_swa, int swa_win, int kv_stride, void* stream,
+                          bool tile_kv) {
     if (M <= 0 || n_head <= 0 || n_head_kv <= 0 || head_dim <= 0) return;
     constexpr int kWg = 128;
     const bool use_tau = !is_swa && log_scale_floor > 0 && log_scale_alpha != 0.0f;
@@ -1207,12 +1232,14 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
     const int ring_mask = ring - 1;
     const int kv_dim = n_head_kv * head_dim;
     const int n_q_grps = M * n_head;
+    const int tile_rows = tile_kv ? 8 : M;
+    const int kv_groups = ((M + tile_rows - 1) / tile_rows) * n_head_kv;
     auto* kc = reinterpret_cast<sycl::half*>(k_cache);
     auto* vc = reinterpret_cast<sycl::half*>(v_cache);
     auto& q = queue_for(stream);
     const auto ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(16, h);
-        h.parallel_for(sycl::nd_range<1>((size_t) (n_q_grps + n_head_kv) * kWg, kWg),
+        h.parallel_for(sycl::nd_range<1>((size_t) (n_q_grps + kv_groups) * kWg, kWg),
                        [=](sycl::nd_item<1> it) LOOP_OPS_REQD_SG {
                            const int grp_id = (int) it.get_group(0);
                            const int tid = (int) it.get_local_id(0);
@@ -1265,8 +1292,12 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                                }
                                return;
                            }
-                           // KV head: stream all M tokens keeping ShortConv4 history in registers (head_dim <= 256).
-                           const int kh = grp_id - n_q_grps;
+                           // Each tile reads the same pre-chunk histories and immutable raw rows. Only the
+                           // second launch commits history, after every tile has consumed it.
+                           const int kg = grp_id - n_q_grps;
+                           const int kh = kg % n_head_kv;
+                           const int m0 = (kg / n_head_kv) * tile_rows;
+                           const int m_end = sycl::min(M, m0 + tile_rows);
                            const int slot = slot_ids[0];
                            float* hk = hist_k + (size_t) slot * 3u * (size_t) kv_dim;
                            float* hv = hist_v + (size_t) slot * 3u * (size_t) kv_dim;
@@ -1275,14 +1306,19 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                            const int c1 = kh * head_dim + kWg + tid;
                            const bool has0 = tid < head_dim;
                            const bool has1 = (kWg + tid) < head_dim;
-                           float kh0_0 = has0 ? hk[c0] : 0.0f, kh1_0 = has0 ? hk[(size_t) kv_dim + c0] : 0.0f,
-                                 kh2_0 = has0 ? hk[2u * (size_t) kv_dim + c0] : 0.0f;
-                           float vh0_0 = has0 ? hv[c0] : 0.0f, vh1_0 = has0 ? hv[(size_t) kv_dim + c0] : 0.0f,
-                                 vh2_0 = has0 ? hv[2u * (size_t) kv_dim + c0] : 0.0f;
-                           float kh0_1 = has1 ? hk[c1] : 0.0f, kh1_1 = has1 ? hk[(size_t) kv_dim + c1] : 0.0f,
-                                 kh2_1 = has1 ? hk[2u * (size_t) kv_dim + c1] : 0.0f;
-                           float vh0_1 = has1 ? hv[c1] : 0.0f, vh1_1 = has1 ? hv[(size_t) kv_dim + c1] : 0.0f,
-                                 vh2_1 = has1 ? hv[2u * (size_t) kv_dim + c1] : 0.0f;
+                           auto prior = [&](const float* raw, const float* hist, int k, int c, bool valid) {
+                               if (!valid) return 0.0f;
+                               const int m = m0 + k - 3;
+                               return m < 0 ? hist[(size_t) k * kv_dim + c] : raw[(size_t) m * kv_dim + c];
+                           };
+                           float kh0_0 = prior(k_raw, hk, 0, c0, has0), kh1_0 = prior(k_raw, hk, 1, c0, has0),
+                                 kh2_0 = prior(k_raw, hk, 2, c0, has0);
+                           float vh0_0 = prior(v_raw, hv, 0, c0, has0), vh1_0 = prior(v_raw, hv, 1, c0, has0),
+                                 vh2_0 = prior(v_raw, hv, 2, c0, has0);
+                           float kh0_1 = prior(k_raw, hk, 0, c1, has1), kh1_1 = prior(k_raw, hk, 1, c1, has1),
+                                 kh2_1 = prior(k_raw, hk, 2, c1, has1);
+                           float vh0_1 = prior(v_raw, hv, 0, c1, has1), vh1_1 = prior(v_raw, hv, 1, c1, has1),
+                                 vh2_1 = prior(v_raw, hv, 2, c1, has1);
                            const float* swk0 = has0 ? (static_w_k + (size_t) c0 * 4u) : static_w_k;
                            const float* swv0 = has0 ? (static_w_v + (size_t) c0 * 4u) : static_w_v;
                            const float* swk1 = has1 ? (static_w_k + (size_t) c1 * 4u) : static_w_k;
@@ -1292,7 +1328,7 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                            const float wk1_0 = swk1[0], wk1_1 = swk1[1], wk1_2 = swk1[2], wk1_3 = swk1[3];
                            const float wv1_0 = swv1[0], wv1_1 = swv1[1], wv1_2 = swv1[2], wv1_3 = swv1[3];
 
-                           for (int m = 0; m < M; ++m) {
+                           for (int m = m0; m < m_end; ++m) {
                                const int pos = pos_buf[m];
                                const int kpos = is_swa ? (pow2 ? (pos & ring_mask) : (pos % ring)) : pos;
                                const float* dtk = has_dyn ? (dyn_taps_k + ((size_t) m * (size_t) n_head_kv + (size_t) kh) * 4u) : nullptr;
@@ -1333,7 +1369,7 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                                }
                                kss = lane16_sum(sg, kss);
                                vss = lane16_sum(sg, vss);
-                               if (m > 0) sycl::group_barrier(it.get_group());
+                               if (m > m0) sycl::group_barrier(it.get_group());
                                if (l == 0) { sh[w] = kss; sh[8 + w] = vss; }
                                sycl::group_barrier(it.get_group());
                                const float ktot = lane16_sum(sg, l < 8 ? sh[l] : 0.0f);
@@ -1352,17 +1388,27 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                                    vc[dst_base + (size_t) (kWg + tid)] = (sycl::half) (vy1 * vfac);
                                }
                            }
-                           if (has0) {
+                           if (!tile_kv && has0) {
                                hk[c0] = kh0_0; hk[(size_t) kv_dim + c0] = kh1_0; hk[2u * (size_t) kv_dim + c0] = kh2_0;
                                hv[c0] = vh0_0; hv[(size_t) kv_dim + c0] = vh1_0; hv[2u * (size_t) kv_dim + c0] = vh2_0;
                            }
-                           if (has1) {
+                           if (!tile_kv && has1) {
                                hk[c1] = kh0_1; hk[(size_t) kv_dim + c1] = kh1_1; hk[2u * (size_t) kv_dim + c1] = kh2_1;
                                hv[c1] = vh0_1; hv[(size_t) kv_dim + c1] = vh1_1; hv[2u * (size_t) kv_dim + c1] = vh2_1;
                            }
                        });
     });
-    finish(stream, ev, "post_qkv_fused_multi");
+    if (tile_kv) {
+        const auto history = q.parallel_for(sycl::range<1>((size_t) 3 * kv_dim), [=](sycl::id<1> i) {
+            const size_t row = (size_t) slot_ids[0] * 3 * kv_dim + i[0];
+            const size_t src = (size_t) (M - 3) * kv_dim + i[0];
+            hist_k[row] = k_raw[src];
+            hist_v[row] = v_raw[src];
+        });
+        finish(stream, history, "post_qkv_fused_multi history");
+    } else {
+        finish(stream, ev, "post_qkv_fused_multi");
+    }
 }
 
 void sconv4_res_or_block_multi(const float* x_in, const float* static_w, float* hist_pool, const int32_t* slot_ids,
@@ -1439,7 +1485,8 @@ void moe_reduce_sconv4_add_multi(const float* y_pairs, const float* static_w, fl
 void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn_taps, float* hist_pool,
                       const int32_t* active_slots, const int32_t* slot_tok_off, const int32_t* slot_tok_cnt,
                       const int32_t* slot_tok_idx, float* y_out, int n_active_slots, int C, int n_dyn_heads,
-                      int head_dim, void* stream, float* ring_out, int ring_cap, int total_M) {
+                      int head_dim, void* stream, float* ring_out, int ring_cap, int total_M,
+                      ShortConvResidual residual) {
     if (n_active_slots <= 0 || C <= 0) return;
     const bool has_dyn = dyn_taps != nullptr && n_dyn_heads > 0 && head_dim > 0;
     const float scale = has_dyn ? (1.0f / 3.0f) : 0.4472135954999579f;
@@ -1447,6 +1494,16 @@ void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn
     constexpr int kWg = 256;
     const size_t c_blocks = (size_t) ((C + kWg - 1) / kWg);
     auto& q = queue_for(stream);
+    auto store = [=](size_t i, float y) {
+        if (residual.block) {
+            residual.block[i] = residual.cur[i];
+            residual.cur[i] = y;
+        } else if (residual.cur) {
+            residual.cur[i] += y;
+        } else {
+            y_out[i] = y;
+        }
+    };
     // 2D-parallel fast path for single-slot prefill batches (no recurrence across tokens in a 4-tap causal conv).
     if (n_active_slots == 1 && total_M >= 32 && !save_ring && x_in != y_out) {
         constexpr int kTokPerThr = 4;
@@ -1480,7 +1537,7 @@ void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn
                         const float* dt = dyn_taps + ((size_t) m * (size_t) n_dyn_heads + (size_t) hd_idx) * 4u;
                         acc = sycl::fma(cur, dt[0], sycl::fma(h2, dt[1], sycl::fma(h1, dt[2], sycl::fma(h0, dt[3], acc))));
                     }
-                    y_out[(size_t) m * (size_t) C + (size_t) c] = (cur + acc) * scale;
+                    store((size_t) m * (size_t) C + (size_t) c, (cur + acc) * scale);
                     h0 = h1;
                     h1 = h2;
                     h2 = cur;
@@ -1535,7 +1592,7 @@ void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn
                     const float* dt = dyn_taps + ((size_t) m * (size_t) n_dyn_heads + (size_t) hd_idx) * 4;
                     acc = sycl::fma(cur, dt[0], sycl::fma(h2, dt[1], sycl::fma(h1, dt[2], sycl::fma(h0, dt[3], acc))));
                 }
-                y_out[(size_t) m * (size_t) C + c] = (cur + acc) * scale;
+                store((size_t) m * (size_t) C + c, (cur + acc) * scale);
                 h0 = h1;
                 h1 = h2;
                 h2 = cur;

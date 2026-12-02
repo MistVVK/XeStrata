@@ -89,6 +89,12 @@ bool qsa_rows_pays(int n_rows, int64_t blocks, const QsaShapes& s, void* stream)
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
+/// Prefill scorer and exact weighted selection for one contiguous batch of rows. `active_blocks` is the
+/// largest n_bid + 1. The diagnostic bypass uses the same scorer and top-k dispatch as before.
+void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                        int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
+                        float* scores, int32_t* ids, void* stream);
+
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream);

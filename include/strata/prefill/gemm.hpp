@@ -17,6 +17,7 @@
 #include <string>
 
 namespace strata::gpu { struct Event; }
+namespace strata::kernels::iqr { struct WeightDev; }
 
 namespace strata::prefill {
 
@@ -102,6 +103,10 @@ public:
     /// the floor of the same binary's runs).  A DiT's products never come here: they take f16 / bf16 / w8a8 directly.
     void native_llm(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
                     int64_t K, bool dense, int64_t ldy = 0, bool half_sums = false);
+    /// Large, unrotated SignedI8 product using the existing FP16 weight strip and FP32 accumulation.
+    /// Returns false without writing Y when the device, form or scratch cannot take it.
+    bool iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, ActView y, ActView x16);
+
     /// W0-2 typed 16-bit dense prompt product (C2/C3/C4): tries W8A8 BF16 (`i8_gemm_bf16`), then FP8 BF16, then FP16
     /// (`native_half` when `allow_half`). Returns the actual written ActDtype (`BF16` or `FP16`), or `ActDtype::None`
     /// if nothing was written (caller runs FP32 `native_llm`). Always returns `ActDtype::None` under FP32_REF=1.

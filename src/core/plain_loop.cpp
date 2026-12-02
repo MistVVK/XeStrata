@@ -1507,8 +1507,21 @@ void loop_run_llkv(PlainModel::LoopState& L, const ModelSpec& spec, const int32_
 }
 
 // Defined below; load_loop's warm-up calls them.
+// A cache scoped to one projection group. The backing slot is overwritten on the next distinct input;
+// it must never be reused across a writer to the source (even if the address is the same).
+struct LoopIqrInput {
+    const float* source = nullptr;
+    int cols = 0;
+};
+
+bool loop_linear_gemm_enabled() {
+    static const bool on = strata::env_auto("LOOP_LINEAR_GEMM") != 0;
+    return on && !prefill::prefill_fp32_ref_enabled();
+}
+
 void loop_linear_strata(PlainModel::LoopState& L, const art::StrataTensorMeta& ti, const float* X, float* Y, int M,
-                        int N_override, strata::gpu::Stream cs, bool q8_ready = false, bool x16_ready = false);
+                        int N_override, strata::gpu::Stream cs, bool q8_ready = false, bool x16_ready = false,
+                        LoopIqrInput* prepared = nullptr);
 void loop_run_moe_rad(PlainModel::LoopState& L, int ip, int M, int k_used, k::cpu::ExpertPool* pool,
                       strata::gpu::Stream cs, double* cpu_ms_acc = nullptr);
 
@@ -3795,19 +3808,26 @@ bool is_sk_fmt(int32_t fmt) noexcept {
 }
 
 void loop_linear_strata(PlainModel::LoopState& L, const art::StrataTensorMeta& ti, const float* X, float* Y, int M,
-                        int N_override, strata::gpu::Stream cs, bool q8_ready, bool x16_ready) {
+                        int N_override, strata::gpu::Stream cs, bool q8_ready, bool x16_ready, LoopIqrInput* prepared) {
     const int N = N_override > 0 ? N_override : (int) ti.rows();
     const int N_tot = (int) ti.rows();
     const int K = (int) ti.cols();
-    // A .rad IQR matrix: dev_ptr is the WeightDev descriptor.  An unrotated int8 head runs logits_i8 (its own input
-    // quantization); a rotated matrix quantizes the input to fwht128 int8 and runs the shared iqr::gemm.
+    // A .rad IQR matrix: dev_ptr is the WeightDev descriptor. An unrotated int8 head uses FP32 dot products
+    // or shared Gemm; a rotated matrix uses fwht128 int8 inputs and the shared iqr::gemm.
     if (ti.fmt == kRadFmtIqr) {
         const auto* w = reinterpret_cast<const iqr::WeightDev*>(ti.dev_ptr);
         if (w->form.kind == iqr::Kind::SignedI8 && !w->form.rotated) {
+            if (loop_linear_gemm_enabled() && M >= 32 && N == w->rows &&
+                L.gemm.iqr_signed_i8(*w, {const_cast<float*>(X), M, K, K, prefill::ActDtype::FP32},
+                                     {Y, M, N, N, prefill::ActDtype::FP32},
+                                     {L.x16_dev, M, K, K, prefill::ActDtype::FP16})) return;
             iqr::logits_i8(*w, X, K, M, Y, N, cs);
             return;
         }
-        iqr::had_quant_act_i8(X, K, M, K, L.rad_lin_xq, L.rad_lin_xs, iqr::ActScaleMode::Group128, cs);
+        if (!prepared || prepared->source != X || prepared->cols != K || !loop_linear_gemm_enabled()) {
+            iqr::had_quant_act_i8(X, K, M, K, L.rad_lin_xq, L.rad_lin_xs, iqr::ActScaleMode::Group128, cs);
+            if (prepared) *prepared = {X, K};
+        }
         iqr::gemm(*w, L.rad_lin_xq, L.rad_lin_xs, M, Y, N, cs);
         return;
     }
@@ -4808,6 +4828,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     //   3*v + 3 (C)   : MLP sconv + residual add
     //   3*n_visits + 1: final output attn_res + final norm + optional DSpark last tap copy
     const int last_stage = 3 * L.n_visits + 1;
+    static const bool loop_ops_on = strata::env_auto("LOOP_OPS_FUSE") != 0;
+    // Short/decode dispatch stays as before except when explicitly asking for the unfused FP32 reference.
+    const bool ops_ref = prefill::prefill_fp32_ref_enabled();
+    const bool fuse_ops = loop_ops_on && !ops_ref && is_prefill && M >= 32;
     auto emit_stage = [&](int stage) {
         if (stage == 0) {
             if (L.is_rad) {
@@ -4892,24 +4916,36 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             }
 
             if (has_msgs) {
+                // WO and MoE outputs are dead until the next stages. Use them for gate rows rather than
+                // allocating a second controller arena (the concatenated input slot is still reused).
+                const bool batch = fuse_ops && L.gate_rank <= D && D >= 64;
+                float* const gates[3] = {L.b_ctrl_gate, batch ? L.b_wo : L.b_ctrl_gate,
+                                        batch ? L.b_moe_out : L.b_ctrl_gate};
+                k::LoopCtrlApply ctrl[3]{};
+                auto apply = [&](const k::LoopCtrlApply& c) {
+                    k::loop_ctrl_apply_norm(c.cur, c.msg, c.gate, c.gain, c.forget, c.norm, c.out,
+                                            M, D, L.gate_rank, L.eps, true, cs);
+                };
                 for (int j = 0; j < 3; ++j) {
                     float* inp = L.b_in3 + (size_t) j * (size_t) M_stride;
                     const float* mp = L.b_msgs + (size_t) j * (size_t) M_stride;
                     k::loop_ctrl_cat_rms(inp, mp, L.b_cat, M, D, L.eps, cs);
                     if (L.is_strata) {
                         const auto& sl = L.slayers[(size_t) ip];
-                        loop_linear_strata(L, *sl.ctrl_down[j], L.b_cat, L.b_ctrl_gate, M, -1, cs);
+                        loop_linear_strata(L, *sl.ctrl_down[j], L.b_cat, gates[j], M, -1, cs);
                         const float* nw = is_swa ? sl.attn_norm : (j == 0 ? sl.q_norm : j == 1 ? sl.k_norm : sl.v_norm);
-                        k::loop_ctrl_apply_norm(inp, mp, L.b_ctrl_gate, sl.ctrl_gain[j], sl.ctrl_forget[j], nw, inp, M, D,
-                                                L.gate_rank, L.eps, true, cs);
+                        ctrl[j] = {inp, mp, gates[j], sl.ctrl_gain[j], sl.ctrl_forget[j], nw, inp};
                     } else {
                         const auto& gl = L.glayers[(size_t) ip];
                         loop_linear_gguf(L, gl.ctrl_down[j].data, gl.ctrl_down[j].type, gl.ctrl_down[j].n_in,
-                                         gl.ctrl_down[j].n_out, L.b_cat, L.b_ctrl_gate, M, -1, cs);
+                                         gl.ctrl_down[j].n_out, L.b_cat, gates[j], M, -1, cs);
                         const float* nw = is_swa ? gl.attn_norm : (j == 0 ? gl.q_norm : j == 1 ? gl.k_norm : gl.v_norm);
-                        k::loop_ctrl_apply_norm(inp, mp, L.b_ctrl_gate, gl.ctrl_gain[j], gl.ctrl_forget[j], nw, inp, M, D,
-                                                L.gate_rank, L.eps, true, cs);
+                        ctrl[j] = {inp, mp, gates[j], gl.ctrl_gain[j], gl.ctrl_forget[j], nw, inp};
                     }
+                    if (!batch) apply(ctrl[j]);
+                }
+                if (batch && !k::loop_ctrl_apply_norm3(ctrl, M, D, L.gate_rank, L.eps, cs)) {
+                    for (const auto& c : ctrl) apply(c);
                 }
             } else if (is_swa && !fused_swa_res_norm) {
                 const float* nw = L.is_strata ? L.slayers[(size_t) ip].attn_norm : L.glayers[(size_t) ip].attn_norm;
@@ -4935,25 +4971,32 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
             if (L.is_strata) {
                 const auto& sl = L.slayers[(size_t) ip];
-                const bool x16_on = (M >= 32 && k::f16_matrix_engines());
-                const bool q_is_x16 = x16_on;
-                if (q_is_x16) k::f32_to_f16_bulk(in_q, L.x16_dev, (int64_t) M * D, cs);
+                const bool q_is_x16 = M >= 32 && k::f16_matrix_engines();
+                const bool linear_opt = L.is_rad && loop_linear_gemm_enabled();
+                LoopIqrInput iqr_input;
+                auto* prepared = linear_opt ? &iqr_input : nullptr;
+                // SignedI8 via Gemm also uses x16_dev. Do not keep a preconverted row live across it.
+                const bool share_x16 = q_is_x16 && !linear_opt;
+                if (share_x16) k::f32_to_f16_bulk(in_q, L.x16_dev, (int64_t) M * D, cs);
                 const bool decode_q8 = (M < 32 || !k::f16_matrix_engines());
                 const bool q_is_q8 = decode_q8 && sl.wq->fmt == k::kStrataFmtQ8Row;
                 if (q_is_q8) k::strata_quantize_x_q8(in_q, M, D, L.xq_s8_dev, L.xsc_dev, cs);
-                loop_linear_strata(L, *sl.wq, in_q, L.b_q, M, -1, cs, q_is_q8, q_is_x16);
-                loop_linear_strata(L, *sl.wr, in_q, L.b_r, M, -1, cs, q_is_q8 && sl.wr->fmt == k::kStrataFmtQ8Row, q_is_x16);
+                loop_linear_strata(L, *sl.wq, in_q, L.b_q, M, -1, cs, q_is_q8, share_x16, prepared);
+                loop_linear_strata(L, *sl.wr, in_q, L.b_r, M, -1, cs,
+                                   q_is_q8 && sl.wr->fmt == k::kStrataFmtQ8Row, share_x16, prepared);
                 loop_linear_strata(L, *sl.wgate_attn, in_q, L.b_gate_attn, M, -1, cs,
-                                   q_is_q8 && sl.wgate_attn->fmt == k::kStrataFmtQ8Row, q_is_x16);
+                                   q_is_q8 && sl.wgate_attn->fmt == k::kStrataFmtQ8Row, share_x16, prepared);
                 loop_linear_strata(L, *sl.wsink, in_q, L.b_sinks, M, -1, cs,
-                                   q_is_q8 && sl.wsink->fmt == k::kStrataFmtQ8Row, q_is_x16);
+                                   q_is_q8 && sl.wsink->fmt == k::kStrataFmtQ8Row, share_x16, prepared);
                 loop_linear_strata(L, *sl.wk, in_k, L.b_k_raw, M, -1, cs,
-                                   shared_qkv && q_is_q8 && sl.wk->fmt == k::kStrataFmtQ8Row, shared_qkv && q_is_x16);
+                                   shared_qkv && q_is_q8 && sl.wk->fmt == k::kStrataFmtQ8Row, shared_qkv && share_x16, prepared);
+                if (!is_swa && linear_opt)
+                    loop_linear_strata(L, *sl.wk_dyn, in_k, L.b_kd_taps, M, -1, cs, false, false, prepared);
                 loop_linear_strata(L, *sl.wv, in_v, L.b_v_raw, M, -1, cs,
-                                   shared_qkv && q_is_q8 && sl.wv->fmt == k::kStrataFmtQ8Row, shared_qkv && q_is_x16);
+                                   shared_qkv && q_is_q8 && sl.wv->fmt == k::kStrataFmtQ8Row, shared_qkv && share_x16, prepared);
                 if (!is_swa) {
-                    loop_linear_strata(L, *sl.wk_dyn, in_k, L.b_kd_taps, M, -1, cs);
-                    loop_linear_strata(L, *sl.wv_dyn, in_v, L.b_vd_taps, M, -1, cs);
+                    if (!linear_opt) loop_linear_strata(L, *sl.wk_dyn, in_k, L.b_kd_taps, M, -1, cs);
+                    loop_linear_strata(L, *sl.wv_dyn, in_v, L.b_vd_taps, M, -1, cs, false, false, prepared);
                 }
             } else {
                 const auto& gl = L.glayers[(size_t) ip];
@@ -4991,7 +5034,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             const float* qcs = L.is_strata ? L.strata_q_clip[(size_t) ip] : L.glayers[(size_t) ip].q_clip_scale;
             const float* rcs = L.is_strata ? L.strata_r_clip[(size_t) ip] : L.glayers[(size_t) ip].r_clip_scale;
             const bool use_elastic_v = elastic_step && !is_swa && L.elastic_kv && L.elastic_kv->is_global_visit(visit);
-            if (M == 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
+            if (!ops_ref && M == 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
                 k::post_qkv_fused_m1(L.b_q, qcs, L.b_r, rcs, L.b_k_raw, L.b_v_raw, sc_layer + L.sconv_k_off,
                                      sc_layer + L.sconv_v_off, is_swa ? nullptr : L.b_kd_taps,
                                      is_swa ? nullptr : L.b_vd_taps, L.sc_hist_k[(size_t) visit],
@@ -5000,7 +5043,8 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                      (float) spec.relative_clip, (int) spec.log_scale_floor,
                                      (float) spec.log_scale_alpha, L.eps, is_swa, L.swa_win,
                                      L.visit_kv_stride[(size_t) visit], cs);
-            } else if (M > 1 && M < 32 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
+            } else if (!ops_ref && M > 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256 &&
+                       (M < 32 || (fuse_ops && (!is_swa || M <= L.visit_kv_stride[(size_t) visit])))) {
                 k::post_qkv_fused_multi(L.b_q, qcs, L.b_r, rcs, L.b_k_raw, L.b_v_raw, sc_layer + L.sconv_k_off,
                                         sc_layer + L.sconv_v_off, is_swa ? nullptr : L.b_kd_taps,
                                         is_swa ? nullptr : L.b_vd_taps, L.sc_hist_k[(size_t) visit],
@@ -5008,7 +5052,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                         d_slot_ids, d_pos, M, L.NH, L.NKV, L.HD, L.d_rel, (float) spec.qk_clip,
                                         (float) spec.relative_clip, (int) spec.log_scale_floor,
                                         (float) spec.log_scale_alpha, L.eps, is_swa, L.swa_win,
-                                        L.visit_kv_stride[(size_t) visit], cs);
+                                        L.visit_kv_stride[(size_t) visit], cs, /*tile_kv=*/M >= 32);
             } else {
                 k::shortconv4_multi(L.b_k_raw, sc_layer + L.sconv_k_off, is_swa ? nullptr : L.b_kd_taps,
                                     L.sc_hist_k[(size_t) visit], d_active_slots, d_slot_tok_off, d_slot_tok_cnt,
@@ -5072,16 +5116,23 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             // own taps and so does not commute with it.  Its output keeps the fused paths below; a vector switched off
             // for the request leaves b_wo_raw untouched.
             if (k::cvec().covers_block_out(ip)) k::cvec_apply_block_out(L.b_wo_raw, ip, M, D, cs);
-            if (M == 1 && n_active_slots == 1 && !save_ring) {
+            if (!ops_ref && M == 1 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_m1_res_or_block(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                           d_slot_ids, L.b_cur,
                                           L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride, D,
                                           (ip % L.block_size == 0), cs);
-            } else if (M > 1 && M < 32 && n_active_slots == 1 && !save_ring) {
+            } else if (!ops_ref && M > 1 && M < 32 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_res_or_block_multi(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                              d_slot_ids, L.b_cur,
                                              L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride, M, D,
                                              (ip % L.block_size == 0), cs);
+            } else if (fuse_ops) {
+                float* block_dst = ip % L.block_size == 0
+                                       ? L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride : nullptr;
+                k::shortconv4_multi(L.b_wo_raw, sc_layer + L.sconv_attn_off, nullptr, L.sc_hist_attn[(size_t) visit],
+                                    d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, nullptr,
+                                    n_active_slots, D, 0, 0, cs, save_ring ? L.sc_ring_attn[(size_t) visit] : nullptr,
+                                    L.ring_cap, M, {L.b_cur, block_dst});
             } else {
                 k::shortconv4_multi(L.b_wo_raw, sc_layer + L.sconv_attn_off, nullptr, L.sc_hist_attn[(size_t) visit],
                                     d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, L.b_wo,
@@ -5125,7 +5176,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             const float ced_th = (!is_prefill && L.ced_theta > 0.0f) ? L.ced_theta : 0.0f;
             uint32_t* ced_acc =
                 (!is_prefill && (L.ced_theta > 0.0f || L.ced_native_k > 0)) ? L.d_ced_active_dec : nullptr;
-            const bool fused_moe_post = L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 &&
+            const bool fused_moe_post = !ops_ref && L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 &&
                                         !save_ring && !visit_moe_host(ip) && !k::cvec().covers(ip);
             if (L.is_strata) {
                 const auto& sl = L.slayers[(size_t) ip];
@@ -5150,7 +5201,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
         // part == 2: post-MoE ShortConv + residual add (block-project leaves the experts' output as it is: see part 1)
         const int k_used = k_for_layer(ip);
-        if (L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
+        if (!ops_ref && L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
             !k::cvec().covers(ip)) {
             const int32_t* ced_idx = (!is_prefill && L.ced_theta > 0.0f) ? L.b_topk_idx : nullptr;
             if (M == 1) {
@@ -5163,10 +5214,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             return;
         }
         k::shortconv4_multi(L.b_moe_raw, sc_layer + L.sconv_mlp_off, nullptr, L.sc_hist_mlp[(size_t) visit],
-                            d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, L.b_moe_out,
+                            d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, fuse_ops ? nullptr : L.b_moe_out,
                             n_active_slots, D, 0, 0, cs, save_ring ? L.sc_ring_mlp[(size_t) visit] : nullptr,
-                            save_ring ? L.ring_cap : 0, M);
-        k::add_inplace(L.b_cur, L.b_moe_out, M_stride, cs);
+                            save_ring ? L.ring_cap : 0, M, {fuse_ops ? L.b_cur : nullptr, nullptr});
+        if (!fuse_ops) k::add_inplace(L.b_cur, L.b_moe_out, M_stride, cs);
         if (k::cvec().covers(ip)) k::cvec_apply(L.b_cur, ip, M, D, nullptr, 0, nullptr, 0, false, cs);
     };
 
@@ -5965,13 +6016,24 @@ bool PlainModel::loop_prompt_warm(std::string& err) {
     try {
         auto& q = Runtime::get().stream(cs_);
         const int cap = (int) std::min<int64_t>(L.max_batch, opt_.prompt_chunk);
-        for (const int rows : {std::min(cap, 32), std::min(cap, 256), cap}) {
+        // Run the real dispatch so FP16 products use Gemm's in-process choices and Wave 1 tune_cache keys.
+        // A cache hit restores the choice, not the device code/library residency; still submit the product.
+        std::set<int> bands{std::min(cap, 32), std::min(cap, 256), cap};
+        if (L.is_rad && loop_linear_gemm_enabled()) {
+            bands.insert(std::min(cap, 16));
+            bands.insert(std::min(cap, 1024));
+        }
+        for (const int rows : bands) {
             q.memset(L.b_in3, 0, (size_t) rows * L.D * sizeof(float));
             q.memset(L.b_cat, 0, (size_t) rows * L.D * 2 * sizeof(float));
             q.memset(L.b_attn_out, 0, (size_t) rows * L.NH * L.HD * sizeof(float));
-            std::set<std::tuple<int, int64_t, int64_t>> seen;
+            std::set<std::tuple<int, int64_t, int64_t, int, int, int, bool>> seen;
             auto warm = [&](const art::StrataTensorMeta* w, const float* x, float* y) {
-                if (!w || !w->dev_ptr || !seen.emplace(w->fmt, w->rows(), w->cols()).second) return;
+                if (!w || !w->dev_ptr) return;
+                const auto* iw = w->fmt == kRadFmtIqr ? reinterpret_cast<const iqr::WeightDev*>(w->dev_ptr) : nullptr;
+                if (!seen.emplace(w->fmt, w->rows(), w->cols(), iw ? (int) iw->form.kind : 0,
+                                  iw ? (int) iw->form.scale : 0, iw ? iw->form.bits : 0,
+                                  iw && iw->form.rotated).second) return;
                 loop_linear_strata(L, *w, x, y, rows, -1, cs_);
             };
             for (const auto& sl : L.slayers) {

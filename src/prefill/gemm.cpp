@@ -12,6 +12,8 @@
 #include "strata/kernels/fp8_gemm.hpp"
 #include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/rows_i8.hpp"
+#include "strata/kernels/rows16.hpp"
+#include "strata/kernels/rad_ops.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
@@ -753,6 +755,32 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
     else
         strata::kernels::gemm_rows(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+}
+
+bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, ActView y, ActView x16) {
+    namespace k = strata::kernels;
+    using k::iqr::ScaleKind;
+    if (prefill_fp32_ref_enabled() || x.rows < 32 || w.form.kind != k::iqr::Kind::SignedI8 || w.form.rotated ||
+        (w.form.scale != ScaleKind::Bf16Group128 && w.form.scale != ScaleKind::U8Group256RowBf16) ||
+        x.cols <= 0 || y.cols <= 0 || x.cols != w.cols || y.cols != w.rows || y.rows != x.rows || x16.rows != x.rows || x16.cols != x.cols ||
+        x.ld_elems != x.cols || x16.ld_elems != x.cols || !x.valid() || !y.valid() || !x16.valid() ||
+        !scratch_ || scratch_elems_ / x.cols < 16 || !k::f16_matrix_engines()) return false;
+    x.require_rot(RotState::None);
+    x16.require_rot(RotState::None);
+    auto* out = y.as_f32();
+    auto* in = x16.as_f16();
+    const int64_t fit = scratch_elems_ / x.cols;
+    const int64_t tile = fit >= y.cols ? y.cols : (fit & ~15LL);
+    if (!k::xmx_gemm_ok(in, scratch_, out, tile, x.cols, y.ld_elems) || y.cols % 16 != 0) return false;
+    const float* src = x.as_f32();
+    auto& q = core::Runtime::get().stream(stream_);
+    k::rows16::saturated(q, x.rows * x.cols, in, [=](int64_t i) { return src[i]; });
+    for (int64_t n0 = 0; n0 < y.cols; n0 += tile) {
+        const int64_t nc = std::min(tile, y.cols - n0);
+        k::rad_ops::iqr_dequant_f16(w, n0, nc, scratch_, stream_, /*unrotated=*/true);
+        f16(in, scratch_, out + n0, x.rows, nc, x.cols, y.ld_elems);
+    }
+    return true;
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
