@@ -78,6 +78,9 @@ void ernie5_5_idx_keys(const float* k_raw, const float* ln_w, const float* ln_b,
 /// steps_in, steps_out [T][kStepCount] (qsa.hpp; only kStepPos read).
 void ernie5_5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int window, int top_k, int32_t* steps_out,
                         void* stream);
+/// Contiguous prefill positions, indexer records, and completed compressor-block positions in one submission.
+void ernie5_5_prompt_steps(int64_t pos0, int64_t rows, int window, int top_k, int ratio, int32_t* steps,
+                            int32_t* pos, int32_t* block_pos, void* stream);
 
 /// The cells each token's sparse MLA reads (vLLM-ERNIE's merge_swa_topk): row t = the first n = min(max(p + 1 -
 /// window, 0), top_k) of its indexer picks `topk` [T][topk_stride], then the window's cells p + 1 - w .. p

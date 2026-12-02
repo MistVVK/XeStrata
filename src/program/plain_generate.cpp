@@ -4786,7 +4786,7 @@ int plain_main(int argc, char** argv) {
                      (long long) model.pl_gate().held(), model.pl_gate().threshold(false));
     if (const std::string qp = model.qsa_scan_profile_report(); !qp.empty())
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), qp.c_str());
-    if (model.is_ernie() && opt.ernie_profile) model.ernie_print_profile();
+    if (model.is_ernie() && (opt.ernie_profile || strata::env_auto("PROMPT_PROFILE") == 1)) model.ernie_print_profile();
     return 0;
 }
 
