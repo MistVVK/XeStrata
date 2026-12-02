@@ -23,9 +23,6 @@ from pathlib import Path
 STUB_HIP_ARCHS = (
     "gfx1030;gfx1031;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201"
 )
-# Pinned aotriton 0.15b commit/tree SHAs matching CMakeLists.txt (signed into the kernel images).
-AOTRITON_CI_SHA1 = "ebcd732348ed216d98e71a18c0ae341c7742a935"
-AOTRITON_GIT_TREESHA1 = "162eacc0555cea7afd748764d51d474b84797f61"
 
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -33,54 +30,19 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
-def build_aotriton(
-    aot_src_tar: Path,
-    images_tars: list[Path],
-    work: Path,
-    rocm_prefix: Path | None,
-    jobs: int,
-) -> Path:
-    """Build libaotriton_v2.so from source in NOIMAGE mode and unpack MIT GPU kernel images."""
-    src_parent = work / "aotriton-src"
-    build_dir = work / "aotriton-build"
-    install_dir = work / "aotriton"
-    if not (install_dir / "lib" / "libaotriton_v2.so").exists():
-        shutil.rmtree(src_parent, ignore_errors=True)
-        src_parent.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(aot_src_tar) as tf:
-            tf.extractall(src_parent)
-        src_dir = next(p for p in src_parent.iterdir() if p.is_dir())
-        env = dict(
-            os.environ,
-            AOTRITON_CI_SUPPLIED_SHA1=AOTRITON_CI_SHA1,
-            AOTRITON_GIT_TREESHA1=AOTRITON_GIT_TREESHA1,
-        )
-        cfg = [
-            "cmake", "-G", "Ninja", "-S", str(src_dir), "-B", str(build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-            f"-DCMAKE_INSTALL_PREFIX={install_dir}",
-            "-DCMAKE_INSTALL_LIBDIR=lib",
-            "-DAOTRITON_NOIMAGE_MODE=ON",
-            "-DAOTRITON_NO_PYTHON=ON",
-        ]
-        if rocm_prefix is not None:
-            cfg.append(f"-DCMAKE_PREFIX_PATH={rocm_prefix}")
-        elif Path("/opt/rocm/lib/cmake").is_dir():
-            cfg.append("-DCMAKE_PREFIX_PATH=/opt/rocm")
-        run(cfg, env=env)
-        run(["cmake", "--build", str(build_dir), "-j", str(jobs)], env=env)
-        run(["cmake", "--install", str(build_dir)], env=env)
-    # Unpack kernel image tarballs (each contains aotriton/lib/aotriton.images/...)
-    img_root = work / "aotriton-images-unpack"
-    img_root.mkdir(parents=True, exist_ok=True)
-    for tar_path in images_tars:
+def unpack_aotriton(aot_shared_tar: Path, images_tars: list[Path], work: Path) -> Path:
+    """Unpack AOTriton's MIT manylinux_2_28 ROCm 7 shared runtime (matching CMakeLists.txt on Linux)
+    and its MIT GPU kernel images into work/aotriton."""
+    unpack_root = work / "aotriton-unpack"
+    shutil.rmtree(unpack_root, ignore_errors=True)
+    unpack_root.mkdir(parents=True, exist_ok=True)
+    for tar_path in [aot_shared_tar, *images_tars]:
         with tarfile.open(tar_path) as tf:
-            tf.extractall(img_root)
-    unpacked_images = img_root / "aotriton" / "lib" / "aotriton.images"
-    if unpacked_images.is_dir():
-        dest_images = install_dir / "lib" / "aotriton.images"
-        shutil.copytree(unpacked_images, dest_images, dirs_exist_ok=True)
-    return install_dir
+            tf.extractall(unpack_root)
+    aot_dir = unpack_root / "aotriton"
+    if not (aot_dir / "lib" / "libaotriton_v2.so").exists():
+        raise SystemExit(f"build_free: missing libaotriton_v2.so after unpacking {aot_shared_tar}")
+    return aot_dir
 
 
 def collect_rocm_licenses(distro: str, rocm_prefix: Path | None, dest: Path) -> None:
@@ -153,10 +115,10 @@ def main() -> None:
         shutil.move(str(unpacked), str(llama_dir))
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # Build aotriton NOIMAGE from source + unpack GPU kernel images
-    aot_tar = next(p for p in sorted(deps.glob("aotriton-*.tar.*")) if "-images-" not in p.name)
+    # Unpack AOTriton MIT runtime + MIT GPU kernel images
+    aot_shared_tar = next(deps.glob("aotriton-*-shared.tar.gz"))
     img_tars = sorted(deps.glob("aotriton-*-images-amd-*.tar.gz"))
-    aot_root = build_aotriton(aot_tar, img_tars, build, a.rocm_prefix, a.jobs)
+    aot_root = unpack_aotriton(aot_shared_tar, img_tars, build)
 
     # Locate pinned source archives in --deps
     def find_dep(glob_pat: str) -> Path:

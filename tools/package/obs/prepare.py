@@ -222,14 +222,9 @@ def parse_cmake_pins(cmake_text: str) -> dict[str, object]:
         "comfy-kitchen": grab_url_hash("_strata_kitchen_url"),
     }
 
-    aot_src_m = re.search(
-        r"ExternalProject_Add\(strata_aotriton_win\s+URL\s+(\S+)\s+URL_HASH\s+SHA256=([0-9a-f]{64})",
-        cmake_text,
-        re.S,
-    )
-    if not aot_src_m:
-        raise SystemExit("prepare: could not parse aotriton source URL/SHA256 from CMakeLists.txt")
     aot_base = grab(r"set\(_strata_aot_base\s+(\S+)\)", "_strata_aot_base")
+    aot_rocm72 = grab(r"set\(_strata_aot_rocm7\.2\s+([0-9a-f]{64})\)", "_strata_aot_rocm7.2")
+    aot_shared = (f"{aot_base}-manylinux_2_28_x86_64-rocm7.2-shared.tar.gz", aot_rocm72)
     aot_images: dict[str, tuple[str, str]] = {}
     for fam in ("gfx110x", "gfx115x", "gfx120x"):
         h = grab(rf"set\(_strata_aot_{fam}\s+([0-9a-f]{{64}})\)", f"_strata_aot_{fam}")
@@ -239,7 +234,7 @@ def parse_cmake_pins(cmake_text: str) -> dict[str, object]:
         "upstream": pkg_upstream,
         "rev": rev,
         "deps": deps,
-        "aot_src": (aot_src_m.group(1), aot_src_m.group(2)),
+        "aot_shared": aot_shared,
         "aot_images": aot_images,
     }
 
@@ -468,8 +463,8 @@ def prepare_free(
 
     deps_map = pins["deps"]
     assert isinstance(deps_map, dict)
-    aot_src = pins["aot_src"]
-    assert isinstance(aot_src, tuple)
+    aot_shared = pins["aot_shared"]
+    assert isinstance(aot_shared, tuple)
     aot_images = pins["aot_images"]
     assert isinstance(aot_images, dict)
 
@@ -485,9 +480,9 @@ def prepare_free(
             fname = f"{name}-{Path(url).name}"
             p = download(url, cache / "free-deps" / fname, expected_sha256=sha)
             shutil.copy2(p, droot / fname)
-        aot_src_name = f"aotriton-{Path(aot_src[0]).name}"
-        p = download(aot_src[0], cache / "free-deps" / aot_src_name, expected_sha256=aot_src[1])
-        shutil.copy2(p, droot / aot_src_name)
+        aot_shared_name = Path(aot_shared[0]).name
+        p = download(aot_shared[0], cache / "free-deps" / aot_shared_name, expected_sha256=aot_shared[1])
+        shutil.copy2(p, droot / aot_shared_name)
         for _fam, (url, sha) in sorted(aot_images.items()):
             fname = Path(url).name
             p = download(url, cache / "free-deps" / fname, expected_sha256=sha)
