@@ -244,6 +244,14 @@ const void* MtpDrafter::q8(const char* name) const {
     return nullptr;
 }
 
+bool mtp_kv_snap_enabled() {
+    static const bool on = [] {
+        const char* v = strata::env_get("MTP_KV_SNAP");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
     device_ = current_device();   // with a layer split, the last stage's GPU (OnDevice)
@@ -1098,7 +1106,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             const bool trav = draft_verify_traversal_active() && m_cdist_ != nullptr && coupled_j_ < max_t_;
             coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                  cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs,
-                                 trav ? (m_cdist_ + coupled_j_) : nullptr, trav);
+                                 trav ? (m_cdist_ + coupled_j_) : nullptr, trav, mtp_kv_snap_enabled());
             return true;
         }
         SamplerParams sp;

@@ -29,6 +29,7 @@
 #include "strata/core/mapped_pages.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/mtp.hpp"
 #include "strata/core/vram_budget.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/constraint_upload.hpp"
@@ -9948,6 +9949,7 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
         if (strata::spec::draft_dist_sample_chain(mapped_ids, h_cand_[0].val, cnt, n_vocab_, sampler_.seed, base_pos,
                                                   verify_pos, round, &dist, &prob)) {
             *draft = dist.x;
+            if (mtp_kv_snap_enabled()) prob = (float) *std::max_element(dist.q, dist.q + dist.count);
         } else {
             dist.status = -1;
             *draft = cnt > 0 && mapped_ids[0] >= 0 ? mapped_ids[0] : 0;
@@ -10128,6 +10130,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
             }
         }
     }
+    if (mtp_kv_snap_enabled() && !ext_only) nd = strata::spec::verify_stop_cutoff(win, nd + 1, stop) - 1;
     const int T = nd + 1;
     if (window_masks_ && !window_masks_(win, T, err)) return false;
     const bool sampled = !sampler_.greedy && sampler_.temperature > 0.0f;

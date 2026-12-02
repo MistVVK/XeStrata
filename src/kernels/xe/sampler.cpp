@@ -209,7 +209,7 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
                           const sycl::sub_group& sg, int tid, float* probability = nullptr,
                           const int32_t* sub_to_id = nullptr, SampleCandidates* out_cands = nullptr,
                           bool need_pick = true, spec::DraftDeviceOut* out_dist = nullptr, bool traversal_draw = false,
-                          int draft_j = 0) {
+                          int draft_j = 0, bool gate_qmax = false) {
     const float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
     int n_keep = k;
     float mx = sel_logit[0];
@@ -339,7 +339,14 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
                 out_dist->q_bits[i] = 0;
             }
         }
-        if (probability != nullptr) *probability = (float) q[sel];
+        if (probability != nullptr) {
+            D confidence = q[sel];
+            if (gate_qmax) {
+                confidence = 0;
+                for (int i = 0; i < cnt; ++i) confidence = sycl::fmax(confidence, q[i]);
+            }
+            *probability = (float) confidence;
+        }
         return q_sub[sel];
     }
     // a Gumbel pick draws over the top kGumbelK of the survivors only (the list is descending, so its first entries
@@ -378,7 +385,7 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
             if ((D) u < cum) { pick = sel_ids[i]; selected = i; break; }
         }
     }
-    if (probability) *probability = (float) (sycl::exp((D) scaled(selected) - (D) smx) / sum);
+    if (probability) *probability = (float) ((gate_qmax ? (D) 1 : sycl::exp((D) scaled(selected) - (D) smx)) / sum);
     return pick;
 }
 
@@ -562,7 +569,7 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
                          const int32_t* step_rec = nullptr, const int32_t* sub_to_id = nullptr,
                          int32_t* ring_out = nullptr, float* probability = nullptr,
                          SampleCandidates* out_cands = nullptr, spec::DraftDeviceOut* out_dist = nullptr,
-                         bool traversal_draw = false, int draft_j = 0) {
+                         bool traversal_draw = false, int draft_j = 0, bool gate_qmax = false) {
     const int m = nb * k;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> cv(sycl::range<1>((size_t) m), h);
@@ -602,7 +609,7 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
             float prob = 0;
             const bool need_pick = out != nullptr || ring_out != nullptr || probability != nullptr;
             const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], keep, chain, t, sg, tid, &prob, sub_to_id,
-                                               out_cands, need_pick, out_dist, traversal_draw, draft_j);
+                                               out_cands, need_pick, out_dist, traversal_draw, draft_j, gate_qmax);
             if (tid == 0) {
                 const int id = sub_to_id ? sub_to_id[pick] : pick;
                 if (out != nullptr) out[t] = id;
@@ -858,7 +865,7 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream,
-                          spec::DraftDeviceOut* out_dist, bool traversal_draw) {
+                          spec::DraftDeviceOut* out_dist, bool traversal_draw, bool gate_qmax) {
     auto& q = core::Runtime::get().stream(stream);
     const int nb = (nv + SPLIT_BL - 1) / SPLIT_BL;
     const int k = sycl::min(nv, KMAX);
@@ -883,7 +890,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, k, nb, lv, li);
     const auto launch = xe::has_fp64(q) ? split_stage2<double> : split_stage2<float>;
     launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob,
-           nullptr, out_dist, traversal_draw, j);
+           nullptr, out_dist, traversal_draw, j, gate_qmax);
 }
 
 }  // namespace strata::kernels

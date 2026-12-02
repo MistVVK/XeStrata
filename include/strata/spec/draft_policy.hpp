@@ -30,12 +30,22 @@
 
 #include "strata/kernels/window_limits.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <string>
 
 namespace strata::spec {
+
+// Keep the stop proposal in the acceptance test; rows after it cannot be used. Dropping the proposal itself
+// would condition the distribution that is verified on which token was drawn.
+template <typename StopIds>
+int verify_stop_cutoff(const int32_t* tokens, int rows, const StopIds& stop) {
+    for (int i = 1; i + 1 < rows; ++i)
+        if (std::find(stop.begin(), stop.end(), tokens[i]) != stop.end()) return i + 1;
+    return rows;
+}
 
 /// The real rounds of one window size collected for the table: n rounds, their sum in ms (each clamped to [kCalibLo,
 /// kCalibHi] x the reference cost) and the rounds themselves (up to kVals); the size's price is their median (a cold

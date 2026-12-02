@@ -188,6 +188,7 @@ public:
     /// Whether the last run() captured its window's graph: that round's time is mostly the capture's, not the window's
     bool captured_last() const { return captured_last_; }
     size_t captured_graph_bytes() const { return graph_bytes_max_; }
+    void enable_gdn_snapshots() { gdn_snap_requested_ = true; }
     size_t device_arena_bytes() const { return arena_bytes_; }
     /// Whether a window of T tokens can run without running the card out of memory: its graph is captured already,
     /// or the VRAM free leaves room to capture it (half as much again as the most a capture has taken, and 64 MiB)
@@ -608,7 +609,8 @@ private:
     StageLink* next_ = nullptr;          ///< set_next: the next stage, through this link only
     InProcessStage local_next_;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    bool capture_commit(std::string& err);
+    bool capture_commit(std::string& err, bool use_snap = false);
+    bool gdn_snap_window(int t) const { return gdn_snap_ != nullptr && t > 1 && t <= gdn_snap_rows_; }
     bool record_window(int T, strata::gpu::Stream cs, std::string& err);
     KvSplitDecode kv_split_;
     PoolMultiFn eager_pool_ = nullptr;
@@ -708,6 +710,10 @@ private:
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
+    float* gdn_snap_ = nullptr;   // [verify row][stage GDN state, including conv history]
+    strata::gpu::Graph* commit_snap_exec_ = nullptr;
+    int gdn_snap_rows_ = 0;
+    bool gdn_snap_requested_ = false, last_gdn_snap_ = false;
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;

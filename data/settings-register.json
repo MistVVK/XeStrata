@@ -1672,6 +1672,11 @@
     "src/core/plain_model.cpp:8596"
    ]
   },
+  "MTP_KV_SNAP": {
+   "reads": [
+    "src/core/mtp.cpp:249"
+   ]
+  },
   "MTP_PREFILL_SYNC": {
    "reads": [
     "src/core/mtp.cpp:1273"

@@ -103,10 +103,11 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 // `id_vocab` ids).  Writes the token id to *out_id, its probability under the final distribution to *out_prob, and
 // the id to ring[cap + j].  When `out_dist` is non-null and `traversal_draw` is true, samples from top-K (K <= 8)
 // Q using an independent SplitMix64 draft stream and writes the exact draft distribution into `*out_dist`.
+// With `gate_qmax`, *out_prob is the distribution's mode probability, independent of the sampled id.
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream,
-                          strata::spec::DraftDeviceOut* out_dist = nullptr, bool traversal_draw = false);
+                          strata::spec::DraftDeviceOut* out_dist = nullptr, bool traversal_draw = false, bool gate_qmax = false);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
