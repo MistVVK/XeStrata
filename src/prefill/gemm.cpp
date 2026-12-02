@@ -316,7 +316,7 @@ Pick own_first(void* stream, Own k, int64_t T, int64_t N, int64_t K, int64_t scr
     const bool own_ok = !lib_ok || mma || (k != Own::kn && T <= 256 && strata::kernels::xmx_available(t));
     if (lib_ok && library) return Pick::lib;
     const int64_t rows = rows_bucket(T);
-    const bool dnn_ok = !recording && dnn_candidate(stream) && (!measure || dnn != nullptr);
+    const bool dnn_ok = !recording && !core::no_onednn_scope() && dnn_candidate(stream) && (!measure || dnn != nullptr);
     if (library) return dnn_ok ? Pick::dnn : Pick::lib;
     if (!own_ok && !dnn_ok) return Pick::lib;
     if (!lib_ok && !dnn_ok) return Pick::own;
@@ -420,7 +420,7 @@ Pick batch_ex_pick(void* stream, bool x_t, bool w_nk, int64_t T, int64_t N, int6
     namespace sx = sycl::ext::oneapi::experimental;
     const bool recording = q.ext_oneapi_get_state() == sx::queue_state::recording;
     const bool lib_ok = lib_takes(dev, Own::f16);
-    const bool dnn_ok = !recording && dnn_candidate(stream);
+    const bool dnn_ok = !recording && !core::no_onednn_scope() && dnn_candidate(stream);
     if (lib_ok && library) return Pick::lib;
     if (library) return dnn_ok ? Pick::dnn : Pick::lib;
     if (!dnn_ok) return Pick::lib;
@@ -646,7 +646,10 @@ const char* Gemm::path() {
 }
 
 Gemm::~Gemm() {
-    if (!external_ && scratch_) strata::gpu::free(scratch_);
+    if (!external_ && scratch_) {
+        core::graph_epoch_bump();
+        strata::gpu::free(scratch_);
+    }
     if (tc_w_) {
         core::graph_epoch_bump();
         strata::gpu::free(tc_w_);
@@ -665,6 +668,7 @@ void Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems)
 }
 
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems) {
+    if (scratch_ != nullptr && (scratch_ != scratch || scratch_elems_ != scratch_elems)) core::graph_epoch_bump();
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
 }
@@ -698,6 +702,7 @@ bool Gemm::bf16_through_f16(const uint16_t* X, const uint16_t* W, float* Y, int6
     const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
     const auto grow = [this](uint16_t*& p, int64_t& have, int64_t want) {
         if (have >= want) return true;
+        if (stream_ != nullptr && strata::gpu::is_capturing(stream_)) return false;
         if (p) {
             strata::gpu::stream_sync(stream_);   // the products queued on the old buffer
             core::graph_epoch_bump();

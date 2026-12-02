@@ -2067,6 +2067,15 @@ private:
     bool tight_omit_mtp_ = false;
     bool ensure_batch_scratch(int batch_t, std::string& err);
     void drop_all_window_graphs();
+    void drop_short_prefill_graphs();
+    void loop_drop_short_prefill_graphs();
+    bool ensure_short_prefill_meta(std::string& err);
+    uint64_t short_prefill_buf_fingerprint() const noexcept;
+    ShortPrefillGraphCache short_prefill_graphs_;
+    ShortPrefillMeta* d_short_meta_ = nullptr;
+    ShortPrefillMeta* h_short_meta_ = nullptr;
+    uint64_t kv_layout_epoch_ = 0;
+    uint64_t page_table_epoch_ = 0;
 };
 
 }  // namespace strata::core

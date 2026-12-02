@@ -863,6 +863,11 @@ struct PlainModel::LoopState {
     };
     std::map<GraphKey, GraphPlan> graphs;
     uint64_t cached_graph_epoch = 0;
+    ShortPrefillGraphCache short_prefill_graphs;
+    ShortPrefillMeta* d_short_meta = nullptr;
+    ShortPrefillMeta* h_short_meta = nullptr;
+    uint64_t kv_layout_epoch = 0;
+    strata::gpu::Stream last_cs = nullptr;
     bool has_timing_key = false;
     GraphKey timing_key{};
     int timing_trial = 0;               // 0..9: 2 warmup + 4 straight (even) + 4 graph (odd), matching StepForm
@@ -906,6 +911,11 @@ struct PlainModel::LoopState {
                          llkv.mode, (long long) llkv.chunks_applied, (long long) llkv.tokens_applied);
         }
         clear_graphs();
+        short_prefill_graphs.clear(last_cs);
+        strata::gpu::free(d_short_meta);
+        d_short_meta = nullptr;
+        strata::gpu::free(h_short_meta);
+        h_short_meta = nullptr;
         qsa.twindex.reset();
         elastic_kv.reset();
         dspark.release();
@@ -4398,6 +4408,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                              std::string& err, int dspark_prompt_end = -1, bool dspark_is_last = false,
                              bool is_prefill = false) {
     if (M <= 0 || M > L.max_batch) { err = "plain loop: batch size out of range"; return false; }
+    L.last_cs = cs;
     const int D = L.D, kv_dim = L.NKV * L.HD;
     const int block_stride = L.max_batch * D;
     const int M_stride = M * D;
@@ -4439,25 +4450,98 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     if (L.elastic_kv && L.elastic_kv->enabled()) {
         bool grew_t1 = false;
         if (!L.elastic_kv->ensure_cap(p_max + 1, cs, grew_t1, err)) return false;
-        if (grew_t1) L.clear_graphs();
+        if (grew_t1) {
+            ++L.kv_layout_epoch;
+            L.clear_graphs();
+            L.short_prefill_graphs.clear(cs);
+        }
         elastic_step = L.elastic_kv->needs_eager_for_pos(p_max);
     }
 
+    // Stage vision rows first so short-prefill graph eligibility knows whether any image embeddings are present.
+    std::memset(L.h_is_img, 0, (size_t) M);
+    bool any_img = false;
+    if (emb_rows != nullptr) {
+        for (int m = 0; m < M; ++m) {
+            const int64_t p = positions[m];
+            if (p >= 0 && (size_t) p < emb_rows->size() && (*emb_rows)[(size_t) p] != nullptr) {
+                L.h_is_img[m] = 1;
+                any_img = true;
+                std::memcpy(L.h_emb_stage + (size_t) m * (size_t) D, (*emb_rows)[(size_t) p], (size_t) D * 4);
+            }
+        }
+    }
+
+    static const bool sp_profile = strata::env_get("PROMPT_PROFILE") != nullptr;
+    const int32_t sp_bucket = is_prefill ? core::short_prefill_bucket(M) : 0;
+    const bool strata_gpu_tiled = L.is_strata && L.s_xq_g64 != nullptr && L.s_hq_g64 != nullptr &&
+                                  L.s_moe_tile_exp != nullptr && (L.D & 255) == 0 && (L.FF & 63) == 0;
+    auto sp_moe_host_for = [&](int m_cand) -> bool {
+        if (L.is_rad) return L.n_host_experts > 0;
+        if (L.is_strata) {
+            if (L.n_host_experts > 0) return true;
+            if (!strata_gpu_tiled && m_cand >= 32 && k::f16_matrix_engines()) return true;
+            if (m_cand >= 32 && !L.s_sf4_tc_ready && k::f16_matrix_engines()) {
+                for (int ip = 0; ip < L.n_phys; ++ip) {
+                    if (!L.layer_all_sf4_mx8.empty() && L.layer_all_sf4_mx8[(size_t) ip] != 0) return true;
+                }
+            }
+            return false;
+        }
+        return true;   // GGUF resident-only path requires M < 16; buckets >= 16 need host MoE
+    };
+    const bool rec_ds = record_dspark && L.dspark.loaded();
+    bool sp_eligible = is_prefill && sp_bucket > 0 && sp_bucket <= L.max_batch && n_active_slots == 1 && !any_img &&
+                       !elastic_step && !L.qsa.loaded && !rec_ds && !sp_profile && !sp_moe_host_for(sp_bucket);
+    if (sp_eligible) {
+        L.short_prefill_graphs.init_probe(cs, "loop", false, L.n_visits, L.D, 0);
+        if (!L.short_prefill_graphs.enabled(cs)) sp_eligible = false;
+    }
+    if (sp_eligible) {
+        if (L.d_short_meta == nullptr && !strata::gpu::alloc_device(&L.d_short_meta, sizeof(ShortPrefillMeta))) {
+            err = std::string("plain loop: short-prefill device meta: ") + strata::gpu::last_error();
+            return false;
+        }
+        if (L.h_short_meta == nullptr && !strata::gpu::alloc_host(&L.h_short_meta, sizeof(ShortPrefillMeta))) {
+            err = std::string("plain loop: short-prefill host meta: ") + strata::gpu::last_error();
+            return false;
+        }
+        *L.h_short_meta = ShortPrefillMeta{M, positions[0], positions[0] + M, M - 1, {}};
+        if (!strata::gpu::copy_async(L.d_short_meta, L.h_short_meta, sizeof(ShortPrefillMeta), cs)) {
+            err = std::string("plain loop: short-prefill meta upload: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+
     // Pack all 7 per-step metadata arrays into one pinned host buffer -> one H2D copy.
+    // When short-prefill graph capture is eligible, lay out arrays at fixed bucket_T offsets with pad rows
+    // [M, bucket_T) carrying pos = -1 (skips KV writes and attention) and slot_tok_cnt[0] = M (guards ShortConv).
     int32_t* hm = L.h_meta;
     int32_t* dm = L.b_meta;
+    const int M_meta = sp_eligible ? (int) sp_bucket : M;
     const size_t off_tok = 0;
-    const size_t off_slot = off_tok + (size_t) M;
-    const size_t off_pos = off_slot + (size_t) M;
-    const size_t off_as = off_pos + (size_t) M;
+    const size_t off_slot = off_tok + (size_t) M_meta;
+    const size_t off_pos = off_slot + (size_t) M_meta;
+    const size_t off_as = off_pos + (size_t) M_meta;
     const size_t off_soff = off_as + (size_t) n_active_slots;
     const size_t off_scnt = off_soff + (size_t) n_active_slots;
     const size_t off_sidx = off_scnt + (size_t) n_active_slots;
-    const size_t meta_total = off_sidx + (size_t) M;
+    const size_t meta_total = off_sidx + (size_t) M_meta;
     std::memcpy(hm + off_tok, tok_ids, (size_t) M * 4);
     std::memcpy(hm + off_slot, slot_ids, (size_t) M * 4);
     std::memcpy(hm + off_pos, positions, (size_t) M * 4);
-    if (M == 1) {
+    if (sp_eligible) {
+        const int32_t active_sl = slot_ids[0];
+        for (int m = M; m < M_meta; ++m) {
+            hm[off_tok + (size_t) m] = 0;
+            hm[off_slot + (size_t) m] = active_sl;
+            hm[off_pos + (size_t) m] = -1;
+        }
+        hm[off_as] = active_sl;
+        hm[off_soff] = 0;
+        hm[off_scnt] = M;
+        for (int m = 0; m < M_meta; ++m) hm[off_sidx + (size_t) m] = m;
+    } else if (M == 1) {
         hm[off_as] = single_as;
         hm[off_soff] = single_off;
         hm[off_scnt] = single_cnt;
@@ -4477,19 +4561,6 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     const int32_t* d_slot_tok_cnt = dm + off_scnt;
     const int32_t* d_slot_tok_idx = dm + off_sidx;
 
-    // Stage vision rows and host-side GGUF embeddings before the device graph.
-    std::memset(L.h_is_img, 0, (size_t) M);
-    bool any_img = false;
-    if (emb_rows != nullptr) {
-        for (int m = 0; m < M; ++m) {
-            const int64_t p = positions[m];
-            if (p >= 0 && (size_t) p < emb_rows->size() && (*emb_rows)[(size_t) p] != nullptr) {
-                L.h_is_img[m] = 1;
-                any_img = true;
-                std::memcpy(L.h_emb_stage + (size_t) m * (size_t) D, (*emb_rows)[(size_t) p], (size_t) D * 4);
-            }
-        }
-    }
     if (L.is_strata) {
         if (any_img) {
             strata::gpu::copy_async(L.b_is_img, L.h_is_img, (size_t) M, cs);
@@ -4503,7 +4574,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 return false;
             }
         }
-        strata::gpu::copy_async(L.b_raw_emb, L.h_emb_stage, (size_t) M_stride * 4, cs);
+        if (M_meta > M) {
+            std::memset(L.h_emb_stage + (size_t) M * (size_t) D, 0, (size_t) (M_meta - M) * (size_t) D * 4);
+        }
+        strata::gpu::copy_async(L.b_raw_emb, L.h_emb_stage, (size_t) M_meta * (size_t) D * 4, cs);
         if (any_img) strata::gpu::copy_async(L.b_is_img, L.h_is_img, (size_t) M, cs);
         if (L.d_res_table != nullptr && L.res_shadow != res_table) {
             if (!strata::gpu::copy(L.d_res_table, res_table.data(), res_table.size() * 4)) {
@@ -4526,8 +4600,6 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     const bool gguf_res_ok = !L.is_strata && L.all_gguf_resident && M < 16 &&
                              (int64_t) M * (int64_t) max_k_step <=
                                  std::min<int64_t>(L.res_plan_capx, L.gguf_dec_max_entries);
-    const bool strata_gpu_tiled = L.is_strata && L.s_xq_g64 != nullptr && L.s_hq_g64 != nullptr &&
-                                  L.s_moe_tile_exp != nullptr && (L.D & 255) == 0 && (L.FF & 63) == 0;
     const bool strata_use_gemm = L.is_strata && !L.is_rad && !strata_gpu_tiled && (M >= 32 && k::f16_matrix_engines());
     auto visit_moe_host = [&](int ip) noexcept -> bool {
         // .rad runs the grouped IQR FFN on the device at every batch size; only a layer with host experts needs the
@@ -4553,7 +4625,6 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             }
         }
     }
-    const bool rec_ds = record_dspark && L.dspark.loaded();
     const bool qsa_sparse = L.qsa.loaded && L.qsa.any_sparse;
     double cpu_ms_acc = 0.0;
 
@@ -4831,8 +4902,9 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     static const bool loop_ops_on = strata::env_auto("LOOP_OPS_FUSE") != 0;
     // Short/decode dispatch stays as before except when explicitly asking for the unfused FP32 reference.
     const bool ops_ref = prefill::prefill_fp32_ref_enabled();
-    const bool fuse_ops = loop_ops_on && !ops_ref && is_prefill && M >= 32;
-    auto emit_stage = [&](int stage) {
+    auto emit_stage_ex = [&](int stage, int M, bool sp_pad) {
+        const int M_stride = M * D;
+        const bool fuse_ops = loop_ops_on && !ops_ref && !sp_pad && is_prefill && M >= 32;
         if (stage == 0) {
             if (L.is_rad) {
                 iqr::embed_lookup(L.rad_embed, d_tok_ids, M, L.b_raw_emb, D, cs);
@@ -5034,7 +5106,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             const float* qcs = L.is_strata ? L.strata_q_clip[(size_t) ip] : L.glayers[(size_t) ip].q_clip_scale;
             const float* rcs = L.is_strata ? L.strata_r_clip[(size_t) ip] : L.glayers[(size_t) ip].r_clip_scale;
             const bool use_elastic_v = elastic_step && !is_swa && L.elastic_kv && L.elastic_kv->is_global_visit(visit);
-            if (!ops_ref && M == 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
+            if (!ops_ref && !sp_pad && M == 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
                 k::post_qkv_fused_m1(L.b_q, qcs, L.b_r, rcs, L.b_k_raw, L.b_v_raw, sc_layer + L.sconv_k_off,
                                      sc_layer + L.sconv_v_off, is_swa ? nullptr : L.b_kd_taps,
                                      is_swa ? nullptr : L.b_vd_taps, L.sc_hist_k[(size_t) visit],
@@ -5043,7 +5115,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                      (float) spec.relative_clip, (int) spec.log_scale_floor,
                                      (float) spec.log_scale_alpha, L.eps, is_swa, L.swa_win,
                                      L.visit_kv_stride[(size_t) visit], cs);
-            } else if (!ops_ref && M > 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256 &&
+            } else if (!ops_ref && !sp_pad && M > 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256 &&
                        (M < 32 || (fuse_ops && (!is_swa || M <= L.visit_kv_stride[(size_t) visit])))) {
                 k::post_qkv_fused_multi(L.b_q, qcs, L.b_r, rcs, L.b_k_raw, L.b_v_raw, sc_layer + L.sconv_k_off,
                                         sc_layer + L.sconv_v_off, is_swa ? nullptr : L.b_kd_taps,
@@ -5116,12 +5188,12 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             // own taps and so does not commute with it.  Its output keeps the fused paths below; a vector switched off
             // for the request leaves b_wo_raw untouched.
             if (k::cvec().covers_block_out(ip)) k::cvec_apply_block_out(L.b_wo_raw, ip, M, D, cs);
-            if (!ops_ref && M == 1 && n_active_slots == 1 && !save_ring) {
+            if (!ops_ref && !sp_pad && M == 1 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_m1_res_or_block(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                           d_slot_ids, L.b_cur,
                                           L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride, D,
                                           (ip % L.block_size == 0), cs);
-            } else if (!ops_ref && M > 1 && M < 32 && n_active_slots == 1 && !save_ring) {
+            } else if (!ops_ref && !sp_pad && M > 1 && M < 32 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_res_or_block_multi(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                              d_slot_ids, L.b_cur,
                                              L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride, M, D,
@@ -5176,8 +5248,9 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             const float ced_th = (!is_prefill && L.ced_theta > 0.0f) ? L.ced_theta : 0.0f;
             uint32_t* ced_acc =
                 (!is_prefill && (L.ced_theta > 0.0f || L.ced_native_k > 0)) ? L.d_ced_active_dec : nullptr;
-            const bool fused_moe_post = !ops_ref && L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 &&
-                                        !save_ring && !visit_moe_host(ip) && !k::cvec().covers(ip);
+            const bool fused_moe_post = !ops_ref && !sp_pad && L.is_strata && !L.is_rad && M >= 1 && M < 32 &&
+                                        n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
+                                        !k::cvec().covers(ip);
             if (L.is_strata) {
                 const auto& sl = L.slayers[(size_t) ip];
                 loop_linear_strata(L, *sl.wrouter, L.b_mlp_in, L.b_r_logits, M, -1, cs);
@@ -5201,8 +5274,8 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
         // part == 2: post-MoE ShortConv + residual add (block-project leaves the experts' output as it is: see part 1)
         const int k_used = k_for_layer(ip);
-        if (!ops_ref && L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
-            !k::cvec().covers(ip)) {
+        if (!ops_ref && !sp_pad && L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring &&
+            !visit_moe_host(ip) && !k::cvec().covers(ip)) {
             const int32_t* ced_idx = (!is_prefill && L.ced_theta > 0.0f) ? L.b_topk_idx : nullptr;
             if (M == 1) {
                 k::moe_reduce_sconv4_add_m1(L.s_moe_yp, sc_layer + L.sconv_mlp_off, L.sc_hist_mlp[(size_t) visit],
@@ -5221,9 +5294,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         if (k::cvec().covers(ip)) k::cvec_apply(L.b_cur, ip, M, D, nullptr, 0, nullptr, 0, false, cs);
     };
 
-    auto emit_range = [&](int first_st, int last_st) {
-        for (int st = first_st; st <= last_st; ++st) emit_stage(st);
+    auto emit_range_ex = [&](int first_st, int last_st, int m_cur, bool sp_pad) {
+        for (int st = first_st; st <= last_st; ++st) emit_stage_ex(st, m_cur, sp_pad);
     };
+    auto emit_range = [&](int first_st, int last_st) { emit_range_ex(first_st, last_st, M, false); };
 
     const bool use_llkv = L.llkv.loaded && is_prefill && logits_mode == 0 && n_active_slots == 1 &&
                           !elastic_step && !rec_ds && M >= L.llkv.min_tokens &&
@@ -5294,8 +5368,11 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         L.ced_dec_token_visits += (int64_t) M * (int64_t) L.n_visits;
     }
 
-    // Hardware-independent static graph capture/replay with StepForm auto-selection (XESTRATA_PLAIN_EAGER=0/1).
-    const bool graph_eligible = (M < 16 && !any_img && !elastic_step && !use_llkv);
+    // Short-prefill SYCL/HIP/CUDA Graph capture/replay (W0-4 §2.3, B5):
+    // Buckets {16, 32, 64, 128} with pad rows guarded by d_slot_tok_cnt[0]=M and d_pos[M..B)=-1.
+    // Step 7 (Unembed + softcap + sample) stays outside the graph.
+    const bool use_sp_graph = sp_eligible && !use_llkv && boundaries.empty();
+    const bool graph_eligible = (!is_prefill && M < 16 && !any_img && !elastic_step && !use_llkv);
     if (L.cached_graph_epoch != graph_epoch()) {
         L.clear_graphs();
         L.cached_graph_epoch = graph_epoch();
@@ -5321,7 +5398,124 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
     bool did_graph_setup = false;
     const auto t_step0 = Clock::now();
-    if (graph_eligible && step_form.form() != 1) {
+    if (use_sp_graph) {
+        ShortPrefillGraphKey sp_key;
+        sp_key.bucket_T = sp_bucket;
+        sp_key.exact_T = 0;
+        if (positions[0] == 0) sp_key.resume_class = 0;
+        else if (positions[0] + M <= 4096) sp_key.resume_class = 1;
+        else sp_key.resume_class = 2;
+        uint8_t sp_flags = 0;
+        if (k::cvec().loaded() && k::cvec_enabled()) sp_flags |= ShortPrefillGraphKey::kFlagCvecOn;
+        if (positions[0] + M > L.swa_win) sp_flags |= ShortPrefillGraphKey::kFlagSwaActive;
+        if (L.is_rad) sp_flags |= ShortPrefillGraphKey::kFlagRadF16Path;
+        if (save_ring) sp_flags |= ShortPrefillGraphKey::kFlagLowp16Path;
+        sp_key.flags = sp_flags;
+
+        uint64_t fp = fnv1a64_init();
+        fp = fnv1a64_mix(fp, static_cast<uint64_t>(L.max_batch));
+        fp = fnv1a64_ptr(fp, L.b_meta);
+        fp = fnv1a64_ptr(fp, L.d_short_meta);
+        fp = fnv1a64_ptr(fp, L.b_raw_emb);
+        fp = fnv1a64_ptr(fp, L.b_cur);
+        fp = fnv1a64_ptr(fp, L.b_blocks);
+        fp = fnv1a64_ptr(fp, L.b_h_norm);
+        fp = fnv1a64_ptr(fp, L.b_in3);
+        fp = fnv1a64_ptr(fp, L.b_q);
+        fp = fnv1a64_ptr(fp, L.b_k);
+        fp = fnv1a64_ptr(fp, L.b_v);
+        fp = fnv1a64_ptr(fp, L.b_mlp_in);
+        fp = fnv1a64_ptr(fp, L.b_moe_raw);
+        fp = fnv1a64_ptr(fp, L.x16_dev);
+        if (!L.kv_k.empty()) fp = fnv1a64_ptr(fp, L.kv_k[0]);
+        if (!L.kv_v.empty()) fp = fnv1a64_ptr(fp, L.kv_v[0]);
+        if (!L.sc_hist_k.empty()) fp = fnv1a64_ptr(fp, L.sc_hist_k[0]);
+        if (!L.sc_hist_v.empty()) fp = fnv1a64_ptr(fp, L.sc_hist_v[0]);
+        if (!L.sc_hist_attn.empty()) fp = fnv1a64_ptr(fp, L.sc_hist_attn[0]);
+        if (!L.sc_hist_mlp.empty()) fp = fnv1a64_ptr(fp, L.sc_hist_mlp[0]);
+        if (!L.visit_kv_stride.empty()) fp = fnv1a64_mix(fp, static_cast<uint64_t>(L.visit_kv_stride[0]));
+        sp_key.buf_fingerprint = fp;
+
+        const int active_slot = slot_ids[0];
+        const size_t kv_hist_floats = 3u * (size_t) kv_dim;
+        const size_t d_hist_floats = 3u * (size_t) D;
+        const size_t per_visit_floats = 2u * kv_hist_floats + 2u * d_hist_floats;
+        std::vector<float> sc_bak;
+        ShortPrefillGraphCache::VerifyHooks vhooks;
+        vhooks.save_state = [&](std::string& verr) -> bool {
+            if (!strata::gpu::stream_sync(cs)) {
+                verr = std::string("plain loop: verify sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            sc_bak.resize((size_t) L.n_visits * per_visit_floats);
+            for (int v = 0; v < L.n_visits; ++v) {
+                float* dst = sc_bak.data() + (size_t) v * per_visit_floats;
+                const size_t kv_off = (size_t) active_slot * kv_hist_floats;
+                const size_t d_off = (size_t) active_slot * d_hist_floats;
+                if (!strata::gpu::copy(dst, L.sc_hist_k[(size_t) v] + kv_off, kv_hist_floats * sizeof(float)) ||
+                    !strata::gpu::copy(dst + kv_hist_floats, L.sc_hist_v[(size_t) v] + kv_off,
+                                       kv_hist_floats * sizeof(float)) ||
+                    !strata::gpu::copy(dst + 2u * kv_hist_floats, L.sc_hist_attn[(size_t) v] + d_off,
+                                       d_hist_floats * sizeof(float)) ||
+                    !strata::gpu::copy(dst + 2u * kv_hist_floats + d_hist_floats, L.sc_hist_mlp[(size_t) v] + d_off,
+                                       d_hist_floats * sizeof(float))) {
+                    verr = std::string("plain loop: verify save sconv: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
+            return true;
+        };
+        vhooks.restore_state = [&](std::string& verr) -> bool {
+            if (!strata::gpu::stream_sync(cs)) {
+                verr = std::string("plain loop: verify restore sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (!sc_bak.empty()) {
+                for (int v = 0; v < L.n_visits; ++v) {
+                    const float* src = sc_bak.data() + (size_t) v * per_visit_floats;
+                    const size_t kv_off = (size_t) active_slot * kv_hist_floats;
+                    const size_t d_off = (size_t) active_slot * d_hist_floats;
+                    if (!strata::gpu::copy(L.sc_hist_k[(size_t) v] + kv_off, src, kv_hist_floats * sizeof(float)) ||
+                        !strata::gpu::copy(L.sc_hist_v[(size_t) v] + kv_off, src + kv_hist_floats,
+                                           kv_hist_floats * sizeof(float)) ||
+                        !strata::gpu::copy(L.sc_hist_attn[(size_t) v] + d_off, src + 2u * kv_hist_floats,
+                                           d_hist_floats * sizeof(float)) ||
+                        !strata::gpu::copy(L.sc_hist_mlp[(size_t) v] + d_off, src + 2u * kv_hist_floats + d_hist_floats,
+                                           d_hist_floats * sizeof(float))) {
+                        verr = std::string("plain loop: verify restore sconv: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                }
+            }
+            (void) strata::gpu::memset_async(L.b_h_norm, 0, (size_t) sp_bucket * (size_t) D * sizeof(float), cs);
+            (void) strata::gpu::memset_async(L.b_cur, 0, (size_t) sp_bucket * (size_t) D * sizeof(float), cs);
+            return strata::gpu::stream_sync(cs);
+        };
+        vhooks.read_output = [&](std::vector<float>& dst, std::string& verr) -> bool {
+            if (!strata::gpu::stream_sync(cs)) {
+                verr = std::string("plain loop: verify output sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            dst.resize((size_t) M * (size_t) D);
+            if (!strata::gpu::copy(dst.data(), L.b_h_norm, dst.size() * sizeof(float))) {
+                verr = std::string("plain loop: verify read output: ") + strata::gpu::last_error();
+                return false;
+            }
+            return true;
+        };
+        if (!L.short_prefill_graphs.run_monolithic(
+                sp_key, cs, L.kv_layout_epoch, 0,
+                [&](bool fg, std::string&) -> bool {
+                    emit_range_ex(0, last_stage, fg ? (int) sp_bucket : M, fg);
+                    return true;
+                },
+                vhooks, "xestrata (inkling2_loop)", err))
+            return false;
+        if (graph_moe_pairs > 0) {
+            if (L.is_strata) L.strata_hits += graph_moe_pairs;
+            else L.gguf_hits += graph_moe_pairs;
+        }
+    } else if (graph_eligible && step_form.form() != 1) {
         if (L.graphs.size() >= 16 && L.graphs.find(gkey) == L.graphs.end()) L.clear_graphs();
         auto& plan = L.graphs[gkey];
         if (!want_graph || !plan.warmed) {
@@ -5507,6 +5701,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         }
     }
     return true;
+}
+
+void PlainModel::loop_drop_short_prefill_graphs() {
+    if (loop_ != nullptr) loop_->short_prefill_graphs.clear(cs_);
 }
 
 bool PlainModel::loop_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits,

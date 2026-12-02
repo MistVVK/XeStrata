@@ -1692,6 +1692,7 @@ void kv_clip_rms_store_f16(const float* k_in, const float* v_in, uint16_t* k_cac
                        [=](sycl::nd_item<2> it) LOOP_OPS_REQD_SG {
                            const int m = (int) it.get_group(0), kh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
                            const int slot = slot_ids[m], pos = pos_buf[m];
+                           if (slot < 0 || pos < 0) return;   // uniform across WG: never write KV for pad rows
                            const int kpos = is_swa ? (pow2 ? (pos & ring_mask) : (pos % ring)) : pos;
                            const size_t in_base = ((size_t) m * (size_t) n_head_kv + (size_t) kh) * (size_t) head_dim;
                            const size_t dst_base =
