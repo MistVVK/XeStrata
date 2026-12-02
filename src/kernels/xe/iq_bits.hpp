@@ -58,7 +58,15 @@ inline Int2 grid_pair(const uint64_t* grid, int index) {
     return {(int) (uint32_t) g, (int) (uint32_t) (g >> 32)};
 }
 // four sign bits as a 0xFF byte mask each
-inline uint32_t sign_mask(uint32_t nib) { return (((nib & 0xF) * 0x00204081u) & 0x01010101u) * 0xFFu; }
+inline constexpr uint32_t sign_mask(uint32_t nib) { return (((nib & 0xF) * 0x00204081u) & 0x01010101u) * 0xFFu; }
+
+// Each nibble of an IQ2_S sign byte addresses the same table.
+inline constexpr uint32_t iq2s_sign_masks[16] = {
+    sign_mask(0), sign_mask(1), sign_mask(2), sign_mask(3),
+    sign_mask(4), sign_mask(5), sign_mask(6), sign_mask(7),
+    sign_mask(8), sign_mask(9), sign_mask(10), sign_mask(11),
+    sign_mask(12), sign_mask(13), sign_mask(14), sign_mask(15),
+};
 
 // Q2_0's four 2-bit codes of a byte (the lowest first) as four signed bytes code - 1: the bytes CUDA's __byte_perm
 // table 0x020100FF gives.  The codes are spread to the low bits of the four bytes with two shift-and-mask steps, and

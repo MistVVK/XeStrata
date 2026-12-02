@@ -54,6 +54,7 @@ public:
     /// Acquires (or reuses/resizes) a device buffer for `slot` within [min_bytes, want_bytes], strictly respecting
     /// max_alloc_eff, per-slot tier caps, and pool_bytes. Allocates via gpu::alloc_device.
     /// Synchronizes `stream` (or device) and calls core::graph_epoch_bump() before freeing/replacing an existing buffer.
+    /// KvStageDoubleBuf is exclusive until release; its caller must drain both queues before releasing.
     /// During graph capture, never reallocates (returns existing buffer if >= min_bytes, else {nullptr, 0}).
     BudgetGrant acquire(BudgetSlot slot, uint64_t want_bytes, uint64_t min_bytes,
                         uint64_t align_bytes = 256, void* stream = nullptr);
@@ -64,7 +65,7 @@ public:
     /// Releases a slot's allocation (if owned) or external reservation. Synchronizes + bumps graph_epoch when freeing.
     void release(BudgetSlot slot, void* stream = nullptr);
 
-    /// Reclaims optional owned slots in ascending priority order (Aux* -> KvStageDoubleBuf -> SplitKWorkspace ->
+    /// Reclaims idle optional owned slots in ascending priority order (Aux* -> SplitKWorkspace ->
     /// CublasLtWorkspace -> GemmScratch) until at least `need_bytes` are freed (or none remain).
     uint64_t reclaim_optional(uint64_t need_bytes, void* stream = nullptr);
 

@@ -384,7 +384,10 @@ template<> struct Split<17> {   // IQ2_XS
 template<> struct Split<22> {   // IQ2_S
     using W = SignedGrid2;
     static W load(const void* vbq, int kbx, int iqs) { return load(vbq, kbx, iqs, iq2s_grid); }
-    static W load(const void* vbq, int kbx, int iqs, const uint64_t* grid) {
+    static W load(const void* vbq, int kbx, int iqs, const uint32_t* masks) {
+        return load(vbq, kbx, iqs, iq2s_grid, masks);
+    }
+    static W load(const void* vbq, int kbx, int iqs, const uint64_t* grid, const uint32_t* masks = nullptr) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
         const uint32_t qs = (uint32_t) get_int_b2(bq2->qs, iqs / 2);
         const int qh = bq2->qh[iqs / 2];
@@ -395,8 +398,8 @@ template<> struct Split<22> {   // IQ2_S
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const Int2 grid_pos = grid_pair(grid, byte_of(qs, l0 / 2) | ((qh << (8 - l0)) & 0x300));
             const uint32_t s8 = byte_of(signs_packed, l0 / 2);
-            r.v[l0] = signed_bytes(grid_pos.x, sign_mask(s8));
-            r.v[l0 + 1] = signed_bytes(grid_pos.y, sign_mask(s8 >> 4));
+            r.v[l0] = signed_bytes(grid_pos.x, masks ? masks[s8 & 15] : sign_mask(s8));
+            r.v[l0 + 1] = signed_bytes(grid_pos.y, masks ? masks[s8 >> 4] : sign_mask(s8 >> 4));
         }
         r.d = (float) bq2->d;
         return r;
@@ -1721,12 +1724,13 @@ sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned
 // its CUDA default's 32 lanes a row), so the output is bitwise the default kernels'.
 constexpr int kM8Rows = 64;   // weight rows a work-group
 
-template<int TG, int LPR, bool FX>
+template<int TG, int LPR, bool FX, bool COMPACT = false>
 sycl::event launch_native_gu_fused_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
                                         const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
-    using GT = typename GridOf<TG>::T;
-    constexpr int NG = GridOf<TG>::N, RPW = kWarp / LPR, WG = GU_ROWS * kWarp;
+    static_assert(!COMPACT || TG == 22);
+    using GT = std::conditional_t<COMPACT, uint32_t, typename GridOf<TG>::T>;
+    constexpr int NG = COMPACT ? 16 : GridOf<TG>::N, RPW = kWarp / LPR, WG = GU_ROWS * kWarp;
     static_assert(kM8Rows % (GU_ROWS * RPW) == 0, "whole passes");
     const int xb = (int) (L.n_embd / 32);
     const float lim = expert_swiglu_limit();
@@ -1744,7 +1748,9 @@ sycl::event launch_native_gu_fused_impl(sycl::queue& q, size_t cap_groups, const
             const int seg_lane = lane % LPR;
             [[maybe_unused]] const GT* grid = nullptr;   // IQ4_XS: none
             if constexpr (NG > 0) {
-                const GT* src = GridOf<TG>::src();
+                const GT* src;
+                if constexpr (COMPACT) src = iq2s_sign_masks;  // leave the 8 KiB codebook in device cache
+                else src = GridOf<TG>::src();
                 for (int i = tid; i < NG; i += WG) sgrid[i] = src[i];
                 grid = sgrid.template get_multi_ptr<sycl::access::decorated::no>().get();
             }
@@ -1797,6 +1803,19 @@ template<int TG, int LPR>
 sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
                                    const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
+    if constexpr (TG == 22) {
+        static const bool on = strata::env_auto("IQ2S_SLM_OPT") != 0;
+        const auto local_bytes = q.get_device().get_info<sycl::info::device::local_mem_size>();
+        const size_t needed = 16 * sizeof(uint32_t) + kEntriesPass * (kM8Rows * sizeof(float) +
+                              (size_t) (L.n_embd / 32) * sizeof(block_q8_1));
+        if (on && local_bytes >= needed) {
+            if (exact_sums())
+                return launch_native_gu_fused_impl<22, LPR, true, true>(q, cap_groups, grp_ptr, grp_start, n_groups,
+                                                                      ent_tok, xq, L, hq);
+            return launch_native_gu_fused_impl<22, LPR, false, true>(q, cap_groups, grp_ptr, grp_start, n_groups,
+                                                                   ent_tok, xq, L, hq);
+        }
+    }
     if constexpr (has_fx_mode<TG, true>())
         if (exact_sums())
             return launch_native_gu_fused_impl<TG, LPR, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq,

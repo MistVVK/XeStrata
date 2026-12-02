@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace strata::core {
 
@@ -183,6 +185,17 @@ BudgetGrant PrefillVramBudget::acquire(BudgetSlot slot, uint64_t want_bytes, uin
     std::lock_guard<std::mutex> lock(mu_);
     SlotState& st = slots_[idx];
 
+    // F4 owns its plane exclusively until both queues drain and the caller releases the slot.
+    const bool kv = slot == BudgetSlot::KvStageDoubleBuf;
+    if (kv && (st.bytes != 0 || (stream && gpu::is_capturing(stream)))) return {};
+    if (kv) {
+        const auto& dev = Runtime::at(ordinal_).device();
+        if (integrated_gpu(dev)) return {};
+        const char* v2 = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+        if (dev.get_backend() == sycl::backend::ext_oneapi_level_zero && v2 && std::strcmp(v2, "0") == 0)
+            return {};
+    }
+
     // Fast path: existing owned allocation already covers the request.
     if (st.owned && st.ptr != nullptr && st.bytes >= want) {
         return {st.ptr, st.bytes};
@@ -212,7 +225,8 @@ BudgetGrant PrefillVramBudget::acquire(BudgetSlot slot, uint64_t want_bytes, uin
         pool_rem = std::min(pool_rem, cfg_rem);
     }
 
-    const uint64_t cap = slot_cap_locked(slot, pool_rem, max_alloc_eff, tight, integrated);
+    uint64_t cap = slot_cap_locked(slot, pool_rem, max_alloc_eff, tight, integrated);
+    if (kv) cap = integrated ? 0 : std::min(cap, total_eff / 16);
     if (cap < need_min || cap == 0) {
         if (st.owned && st.ptr != nullptr && st.bytes >= need_min && need_min > 0) {
             return {st.ptr, st.bytes};
@@ -255,6 +269,7 @@ bool PrefillVramBudget::reserve_external(BudgetSlot slot, uint64_t bytes) {
 
     std::lock_guard<std::mutex> lock(mu_);
     SlotState& st = slots_[idx];
+    if (slot == BudgetSlot::KvStageDoubleBuf && st.owned) return false;
     if (st.owned && st.ptr != nullptr) {
         free_owned_locked(st, nullptr);
     }
@@ -296,6 +311,7 @@ uint64_t PrefillVramBudget::reclaim_optional(uint64_t need_bytes, void* stream) 
     uint64_t freed = 0;
     for (BudgetSlot slot : kOrder) {
         if (need_bytes > 0 && freed >= need_bytes) break;
+        if (slot == BudgetSlot::KvStageDoubleBuf) continue;  // active cross-stream lease
         SlotState& st = slots_[static_cast<size_t>(slot)];
         if (st.owned && st.ptr != nullptr) {
             const uint64_t b = st.bytes;
