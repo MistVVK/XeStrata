@@ -202,11 +202,13 @@ char time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float*
                 w32[i] = x ^ (x >> 15);
             }).wait_and_throw();
         }
-        int lay[4] = {0, 1, 0, 0};
+        int lay[5] = {0, 1, 0, 0, 0};
         int n_lay = 2;
+        if (n_out >= 2) lay[n_lay++] = 2;   // interleaved 2-row/SG sharing x (and Q4_K/Q5_K s2), including output heads
         int wave_cands[2] = {0, 0};
         const int n_wave = wave_row_candidates(dev, n_out, wave_cands);
-        for (int i = 0; i < n_wave; ++i) lay[n_lay++] = wave_cands[i];
+        for (int i = 0; i < n_wave; ++i)
+            if (wave_cands[i] != 2) lay[n_lay++] = wave_cands[i];
         const int base_idx = rule != 0 ? 1 : 0;
 
         uint64_t next = 0;
@@ -214,7 +216,8 @@ char time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float*
             const void* w = !at.empty()       ? (const void*) at[next++ % places]
                             : span != nullptr ? (const void*) (span + (next++ % places) * stride)
                                               : weights;
-            if (l > 1) launch_row_multi<F, 1, 4>(q, w, x_q8_1, y, n_in, n_out, l);
+            if (l == 2) launch_row2<F, 1, 4>(q, w, x_q8_1, y, n_in, n_out);
+            else if (l > 2) launch_row_multi<F, 1, 4>(q, w, x_q8_1, y, n_in, n_out, l);
             else if (l == 1) launch_row<F, 1, 8>(q, w, x_q8_1, y, n_in, n_out);
             else launch_group<F, 1>(q, w, x_q8_1, y, n_in, n_out);
         };
@@ -228,11 +231,12 @@ char time_layout(sycl::queue& q, const void* weights, const void* x_q8_1, float*
         q.wait_and_throw();
         const int reps = (int) std::clamp(kTuneUs / std::max(timed(lay[base_idx], 4), 1.0), 4.0, 2000.0);
         timed(lay[base_idx], reps);   // the GPU's clocks up before the rounds
-        double us[4] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
-                        std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
-        double ratio[4][kTuneRounds];   // candidate c's time over the rule's, a round
+        double us[5] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::infinity()};
+        double ratio[5][kTuneRounds];   // candidate c's time over the rule's, a round
         for (int round = 0; round < kTuneRounds; ++round) {
-            double cur[4] = {};
+            double cur[5] = {};
             for (int c = 0; c < n_lay; ++c) {
                 cur[c] = timed(lay[c], reps);
                 us[c] = std::min(us[c], cur[c]);
@@ -305,7 +309,8 @@ void launch_n(sycl::queue& q, const void* weights, const void* x_q8_1, float* y,
         launch_kernel<F, NCOLS, NW, 2>(q, weights, x_q8_1, y, n_in, n_out, (std::size_t(n_out) + 1) / 2);
         return;
     }
-    if (layout > 1) launch_row_multi<F, NCOLS, 4>(q, weights, x_q8_1, y, n_in, n_out, layout);
+    if (layout == 2) launch_row2<F, NCOLS, 4>(q, weights, x_q8_1, y, n_in, n_out);
+    else if (layout > 2) launch_row_multi<F, NCOLS, 4>(q, weights, x_q8_1, y, n_in, n_out, layout);
     else if (layout == 1) launch_row<F, NCOLS, 8>(q, weights, x_q8_1, y, n_in, n_out);
     else launch_group<F, NCOLS>(q, weights, x_q8_1, y, n_in, n_out);
 }
