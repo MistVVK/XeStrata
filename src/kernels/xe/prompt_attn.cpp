@@ -4,6 +4,7 @@
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/flash_attn.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "strata/core/graph.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/timed_choice.hpp"
@@ -108,13 +109,13 @@ struct Picks {
     int short_window = kPickUntimed, long_window = kPickUntimed;
     int64_t split = 0;   // a chunk reaching this many cells takes long_pick
 };
-using PickKey = std::tuple<int64_t, int64_t, int64_t, int>;   // head_dim, query heads, KV heads, the pools' format
+using PickKey = std::tuple<int64_t, int64_t, int64_t, int, int64_t>;
 std::mutex picks_mu;
 std::map<PickKey, std::unique_ptr<core::PerDevice<Picks>>> picks;
 
 core::PerDevice<Picks>& picks_for(const QsaShapes& s, int fmt) {
     std::lock_guard<std::mutex> lock(picks_mu);
-    auto& p = picks[PickKey{s.head_dim, s.n_head, s.n_head_kv, fmt}];
+    auto& p = picks[PickKey{s.head_dim, s.n_head, s.n_head_kv, fmt, s.page_size}];
     if (!p) p = std::make_unique<core::PerDevice<Picks>>();
     return *p;
 }
@@ -282,10 +283,16 @@ void gather16(sycl::queue& queue, const QsaAttnPools& pools, int64_t page_size, 
 
 // A sliding window: the keys from the first row's window on (k0), the makers' band over them (the last row's keys
 // window - 1 before its own at most, which aotriton's window takes)
+int forced_pick();
+
 bool run_maker(sycl::queue& queue, const float* q, const QsaAttnPools& pools, int64_t pos0, int64_t T,
                const QsaShapes& s, float* attn, void* stream, int64_t window) {
     const auto maker = sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim);
     if (maker == SdpaMaker::none) return false;
+#if STRATA_ONEDNN
+    static const bool force_maker = forced_pick() == kPickMaker;
+    if (maker == SdpaMaker::onednn && !onednn_sdpa_prompt_rows(T) && !force_maker) return false;
+#endif
     const int64_t k0 = window > 0 ? std::max<int64_t>(0, pos0 + 1 - window) : 0;
     const int64_t hd = s.head_dim, KH = s.n_head_kv, NH = s.n_head, Tk = pos0 + T - k0;
     if (window > 0 && pos0 + T <= window) window = 0;   // no key cut off: the causal mask alone
@@ -449,13 +456,19 @@ int time_pick(sycl::queue& queue, const QsaShapes& s, int fmt, int64_t cells, vo
         double probe[5] = {-1.0, -1.0, -1.0, -1.0, -1.0};
         int fastest = -1;
         for (int i = 0; i < 5; ++i) {
-            if (!run(i, tp, dqp)) continue;
+            int64_t probe_rows = tp;
+#if STRATA_ONEDNN
+            // The short-query policy does not rule out oneDNN in the full trial. Use the full shape once.
+            if (i == 0 && onednn_sdpa_prompt_rows(T) &&
+                sdpa_maker(queue, stream, SdpaUse::prompt, true, hd) == SdpaMaker::onednn) probe_rows = T;
+#endif
+            if (!run(i, probe_rows, dqp)) continue;
             queue.wait_and_throw();
             const auto t0 = std::chrono::steady_clock::now();
-            run(i, tp, dqp);
+            run(i, probe_rows, dqp);
             queue.wait_and_throw();
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            probe[i] = sec * (i == 4 ? (double) T / (double) dqp : (double) T / (double) tp);
+            probe[i] = sec * (i == 4 ? (double) T / (double) dqp : (double) T / (double) probe_rows);
             if (fastest < 0 || probe[i] < probe[fastest]) fastest = i;
         }
         for (int i = 0; i < 5; ++i) {
@@ -556,12 +569,31 @@ void prompt_attn_tune(const QsaShapes& s, int fmt, int64_t max_cells, void* stre
             }
             return p;
         }
+        const auto maker = sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim);   // resolve lazy libraries
+        const core::TuneCache cache(queue);
+        const auto key = core::tune_fields({s.head_dim, s.n_head, s.n_head_kv, fmt, a, b, s.page_size});
+        const auto valid = [&](int64_t pick) {
+            return pick >= kPickNone && pick <= kPickMaker && (pick != kPickMaker || maker != SdpaMaker::none) &&
+                   (pick != kPickFp16 || fmt == kFmtF16);
+        };
+        int64_t saved[5];
+        if (const auto value = cache.get("attn.prompt", key);
+            value && core::parse_tune_fields(*value, saved) && valid(saved[0]) && valid(saved[1]) && valid(saved[2]) &&
+            valid(saved[3]) && saved[2] != kPickI8 && saved[3] != kPickI8 && saved[4] == (a + b) / 2) {
+            // Selected paths take their existing on-demand scratch if needed, not the trial's dummy tensors.
+            return Picks{(int) saved[0], (int) saved[1], (int) saved[2], (int) saved[3], saved[4]};
+        }
         prepare_buffers(queue, s, a, b, stream);
         p.short_pick = time_pick(queue, s, fmt, a, stream, &p.short_window);
         p.long_pick = b > a ? time_pick(queue, s, fmt, b, stream, &p.long_window) : p.short_pick;
         if (b <= a) p.long_window = p.short_window;
         p.split = (a + b) / 2;
         release_unpicked(queue, stream, p);
+        if (valid(p.short_pick) && valid(p.long_pick) && valid(p.short_window) && valid(p.long_window)) {
+            const core::TuneCache settled(queue);
+            settled.put("attn.prompt", key, core::tune_fields({p.short_pick, p.long_pick, p.short_window, p.long_window, p.split}));
+            settled.flush();
+        }
         return p;
     });
 }

@@ -333,6 +333,12 @@ sycl::half* band_mask(Sdpa& d, sycl::queue& q, int64_t rows, int64_t keys, int64
 
 }  // namespace
 
+bool onednn_sdpa_prompt_rows(int64_t rows) {
+    // OneDNN specializes its graph on exact query and key counts. On B70 the first 32 and 256 queries added
+    // hundreds of milliseconds. The paged kernels use the real shapes and causal masks without that JIT.
+    return rows > 256;
+}
+
 bool onednn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t rows, int64_t keys,
                  int64_t heads, int64_t kv_heads, int64_t hd, uint16_t* out16, void* stream, bool causal,
                  int64_t batch, int64_t window) {
