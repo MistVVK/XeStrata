@@ -1415,7 +1415,7 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
         if (x16 == nullptr || w16 == nullptr || y == nullptr) throw std::bad_alloc();
         Gemm tg;
         std::string err;
-        if (!tg.init(stream, 10240 * 2560, err)) throw std::runtime_error(err);
+        if (!tg.init(stream, int64_t{10240} * 2560, err)) throw std::runtime_error(err);
         auto pass = [&](int64_t rows, int mode) {
             for (const Shape& sh : shapes) {
                 if (mode == 2) {
