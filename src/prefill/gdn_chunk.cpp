@@ -78,7 +78,6 @@ constexpr int CK = 16;          // tokens a chunk (generic / RDNA WMMA): T and P
 constexpr int CK_TC = 32;       // larger chunk for XMX / NVIDIA Tensor Core paths: halves state reload & WG barriers
 constexpr int KP = S + 8;       // the k and q rows in local memory (halves)
 constexpr int KTP = CK + 8;     // k^T's, T's and P's rows (halves)
-constexpr int KTP_TC = CK_TC + 8;
 constexpr int NB_MOST = 256;       // chunks a super-block at CK=16 (4096 tokens), scaled to budget
 constexpr int NB_MOST_TC = 128;    // chunks a super-block at CK_TC=32 (4096 tokens), scaled to budget
 
@@ -1429,483 +1428,15 @@ struct GdnChunkScanNv {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Fast CK_TC=32 Intel XMX (joint_matrix, P=0 Xe2 8x16x16 / P=1 Xe1 8x8x16) prep and scan
-// ---------------------------------------------------------------------------
-// Prep uses XMX joint_matrix (col-major B straight from row-major K_hi/K_lo in SLM) to compute K.K^T (hi/lo 3-product)
-// and Q.K^T over lower-triangular tiles of CK_TC=32, then 32-column parallel forward substitution per value head.
-template<int HK, int HV, int P>
-struct GdnChunkPrepXmx {
-    using Ops = typename attn::Path<P>::Ops;
-    static constexpr int TM = Ops::TM, TN = Ops::TN, TK = Ops::TK, SG = Ops::SG;
-    static constexpr int MB = CK_TC / TM, NB = CK_TC / TN, NW = MB * NB, NT = NW * SG;
-    static constexpr int C = 2 * HK * S + HV * S, VPK = HV / HK;
-    static constexpr int AP = CK_TC + 1;
-    static constexpr size_t O_KHI = 0, O_KLO = (size_t) CK_TC * KP, O_QHI = 2 * (size_t) CK_TC * KP,
-                            H_LOCAL = 3 * (size_t) CK_TC * KP;
-    static constexpr size_t O_KK = 0, O_QK = (size_t) CK_TC * CK_TC, O_A = 2 * (size_t) CK_TC * CK_TC,
-                            O_G = O_A + (size_t) VPK * CK_TC * AP, O_B = O_G + (size_t) VPK * CK_TC,
-                            F_LOCAL = O_B + (size_t) VPK * CK_TC;
-    static constexpr size_t BYTES = H_LOCAL * sizeof(half) + F_LOCAL * sizeof(float);
-    static_assert(NT == 128 && VPK * CK_TC <= NT, "XMX CK=32 prep: 128 threads, all VPK*32 columns parallel");
-
-    const float* h;
-    const float* gate;
-    const float* beta;
-    half* tp;
-    float* sc;
-    int64_t t0;
-    int64_t T;
-    bool grouped;
-    sycl::local_accessor<half, 1> lh;
-    sycl::local_accessor<float, 1> lf;
-
-    auto get(syclex::properties_tag) const {
-        return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const {
-#if defined(__SYCL_DEVICE_ONLY__) && !STRATA_DEVICE_NOT_INTEL
-        if constexpr (!attn::built(P)) {
-            return;
-        } else {
-            const int ch = (int) it.get_group(0) / HK, qh = (int) it.get_group(0) % HK;
-            const int tid = (int) it.get_local_id(0);
-            const sycl::sub_group sg = it.get_sub_group();
-            const int g = (int) sg.get_group_linear_id();
-            const int64_t tb = t0 + (int64_t) ch * CK_TC;
-
-            for (int p = tid; p < CK_TC * (S / 4); p += NT) {
-                const int t = p / (S / 4), r = (p % (S / 4)) * 4;
-                const int64_t tok = tb + t;
-                sycl::float4 xq(0.0f), xk(0.0f);
-                if (tok < T) {
-                    const float* ht = h + tok * C + (int64_t) (qh * S + r);
-                    xq = *reinterpret_cast<const sycl::float4*>(ht);
-                    xk = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
-                }
-                const auto qh4 = xq.template convert<half>();
-                const auto kh4 = xk.template convert<half>();
-                const auto kl4 = (xk - kh4.template convert<float>()).template convert<half>();
-                qh4.store(0, at(lh, O_QHI + (size_t) (t * KP + r)));
-                kh4.store(0, at(lh, O_KHI + (size_t) (t * KP + r)));
-                kl4.store(0, at(lh, O_KLO + (size_t) (t * KP + r)));
-            }
-            if (tid < VPK) {
-                const int vh = grouped ? qh * VPK + tid : qh + tid * HK;
-                float gm = 0.0f;
-                for (int t = 0; t < CK_TC; ++t) {
-                    const int64_t tok = tb + t;
-                    const bool ok = tok < T;
-                    gm += ok ? gate[tok * HV + vh] : 0.0f;
-                    lf[O_G + (size_t) (tid * CK_TC + t)] = gm;
-                    lf[O_B + (size_t) (tid * CK_TC + t)] = ok ? beta[tok * HV + vh] : 0.0f;
-                }
-            }
-            sycl::group_barrier(it.get_group());
-
-            // Phase 1: lower-triangular Gram tiles K.K^T (hi/lo 3-product) and Q.K^T on XMX
-            const int bm = g / NB, bn = g % NB;
-            if (bm * TM + TM - 1 >= bn * TN) {
-                typename Ops::C kk_c, qk_c;
-                Ops::zero(sg, kk_c);
-                Ops::zero(sg, qk_c);
-#pragma unroll
-                for (int kk = 0; kk < S / TK; ++kk) {
-                    typename Ops::A ahi, a_lo, aq;
-                    typename Ops::Bc bhi, blo;
-                    Ops::load(sg, ahi, at(lh, O_KHI + (size_t) (bm * TM * KP + kk * TK)), KP);
-                    Ops::load(sg, a_lo, at(lh, O_KLO + (size_t) (bm * TM * KP + kk * TK)), KP);
-                    Ops::load(sg, aq, at(lh, O_QHI + (size_t) (bm * TM * KP + kk * TK)), KP);
-                    Ops::load(sg, bhi, at(lh, O_KHI + (size_t) (bn * TN * KP + kk * TK)), KP);
-                    Ops::load(sg, blo, at(lh, O_KLO + (size_t) (bn * TN * KP + kk * TK)), KP);
-                    Ops::mad(sg, kk_c, ahi, bhi);
-                    Ops::mad(sg, kk_c, ahi, blo);
-                    Ops::mad(sg, kk_c, a_lo, bhi);
-                    Ops::mad(sg, qk_c, aq, bhi);
-                }
-                Ops::store(sg, kk_c, at(lf, O_KK + (size_t) (bm * TM * CK_TC + bn * TN)), CK_TC);
-                Ops::store(sg, qk_c, at(lf, O_QK + (size_t) (bm * TM * CK_TC + bn * TN)), CK_TC);
-            }
-            sycl::group_barrier(it.get_group());
-
-            // Phase 2: build A, P, and per-token scalars e, f, beta
-            for (int e = tid; e < VPK * CK_TC * CK_TC; e += NT) {
-                const int j = e / (CK_TC * CK_TC), t = (e / CK_TC) % CK_TC, i = e % CK_TC;
-                const int vh = grouped ? qh * VPK + j : qh + j * HK;
-                const float gt = lf[O_G + (size_t) (j * CK_TC + t)], gi = lf[O_G + (size_t) (j * CK_TC + i)];
-                const float egt = i <= t ? sycl::exp(gt - gi) : 0.0f;
-                lf[O_A + (size_t) ((j * CK_TC + t) * AP + i)] =
-                    i < t ? lf[O_B + (size_t) (j * CK_TC + t)] * egt * lf[O_KK + (size_t) (t * CK_TC + i)] : 0.0f;
-                half* pv = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC * CK_TC) +
-                           size_t{2} * CK_TC * CK_TC;
-                pv[t * CK_TC + i] = half(i <= t ? egt * lf[O_QK + (size_t) (t * CK_TC + i)] : 0.0f);
-            }
-            if (tid < VPK * CK_TC) {
-                const int j = tid / CK_TC, t = tid % CK_TC;
-                const int vh = grouped ? qh * VPK + j : qh + j * HK;
-                const float gt = lf[O_G + (size_t) (j * CK_TC + t)];
-                const float gl = lf[O_G + (size_t) (j * CK_TC + CK_TC - 1)];
-                float* s = sc + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC);
-                s[t] = sycl::exp(gt);
-                s[CK_TC + t] = sycl::exp(gl - gt);
-                s[2 * CK_TC + t] = lf[O_B + (size_t) (j * CK_TC + t)];
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (tid < VPK * CK_TC) {
-                const int j = tid / CK_TC, c = tid % CK_TC;
-                const int vh = grouped ? qh * VPK + j : qh + j * HK;
-                half* tv = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC * CK_TC);
-                float tc[CK_TC];
-                for (int t = 0; t < CK_TC; ++t) {
-                    if (t < c) {
-                        tc[t] = 0.0f;
-                        tv[t * CK_TC + c] = half(0.0f);
-                        tv[CK_TC * CK_TC + t * CK_TC + c] = half(0.0f);
-                    } else if (t == c) {
-                        tc[t] = 1.0f;
-                        tv[t * CK_TC + c] = half(1.0f);
-                        tv[CK_TC * CK_TC + t * CK_TC + c] = half(0.0f);
-                    } else {
-                        float v = 0.0f;
-                        for (int m = c; m < t; ++m)
-                            v = sycl::fma(-lf[O_A + (size_t) ((j * CK_TC + t) * AP + m)], tc[m], v);
-                        tc[t] = v;
-                        const half hi = half(v);
-                        tv[t * CK_TC + c] = hi;
-                        tv[CK_TC * CK_TC + t * CK_TC + c] = half(v - (float) hi);
-                    }
-                }
-            }
-        }
-#else
-        (void) it;
-#endif
-    }
-};
-
-// Compile-time struct pack of joint_matrix registers + fold-expression unroller.
-// Intel IGC rejects __spirv_AccessChain on pointers to CooperativeMatrixKHR arrays when Clang declines to unroll
-// a loop over a C array of joint_matrix; distinct struct members indexed by compile-time I guarantee SSA registers.
-template<typename T, int N>
-struct MatPack {
-    T head;
-    MatPack<T, N - 1> tail;
-    template<int I>
-    T& get() {
-        if constexpr (I == 0) return head;
-        else return tail.template get<I - 1>();
-    }
-};
-template<typename T>
-struct MatPack<T, 1> {
-    T head;
-    template<int I>
-    T& get() {
-        static_assert(I == 0);
-        return head;
-    }
-};
-template<typename F, size_t... Is>
-inline void unroll_seq(F&& f, std::index_sequence<Is...>) {
-    (f(std::integral_constant<int, (int) Is>{}), ...);
-}
-template<int N, typename F>
-inline void unroll_c(F&& f) {
-    unroll_seq(f, std::make_index_sequence<(size_t) N>{});
-}
-
-// Fast CK_TC=32 Intel XMX scan (P=0 Xe2 8x16x16 / P=1 Xe1 8x8x16, probe-verified col-linear layout: lane holds column
-// `lane`, rows 0..7). Uses VNNI-packed ext_intel_packed B tiles written via coalesced 32-bit half2 stores (avoiding
-// joint_matrix_apply on use::b, which loses the B70: iq_mmq_kernels.hpp), skips upper-triangular T/P blocks, reads V
-// straight from global L1 (no O_SV), and reduces NORM partial sums into O_SN (no O_SO). Total SLM ~52.4 KiB (< 64 KiB).
-template<int HK, int HV, int P, int NWI, bool NORM>
-struct GdnChunkScanXmx {
-    using Ops = typename attn::Path<P>::Ops;
-    static constexpr int TM = Ops::TM, TN = Ops::TN, TK = Ops::TK, SG = Ops::SG;
-    static constexpr int NW = (S / TN) >> NWI, NT = NW * SG, CPW = NW * TN, NG = S / CPW;
-    static constexpr int C = 2 * HK * S + HV * S, MT = CK_TC / TM, RT = S / TM, KT = S / TK;
-    static constexpr int KTP_T = CK_TC;
-    static constexpr size_t RS = (size_t) HV * S;
-    static constexpr size_t O_SK = 0, O_SQ = O_SK + (size_t) CK_TC * KP, O_SKT = O_SQ + (size_t) CK_TC * KP,
-                            O_SKTL = O_SKT + (size_t) S * KTP_TC, O_ST = O_SKTL + (size_t) S * KTP_TC,
-                            O_STL = O_ST + (size_t) CK_TC * KTP_T, O_SP = O_STL + (size_t) CK_TC * KTP_T,
-                            H_WG = O_SP + (size_t) CK_TC * KTP_T, H_SG = 2 * (size_t) TK * TN,
-                            H_ALL = H_WG + (size_t) NW * H_SG;
-    static constexpr size_t O_SE = 0, O_SF = O_SE + CK_TC, O_SB = O_SF + CK_TC, O_SN = O_SB + CK_TC,
-                            F_ALL = O_SN + (NORM ? (size_t) CK_TC * NW : 0);
-    static constexpr size_t BYTES = H_ALL * sizeof(half) + F_ALL * sizeof(float);
-    static constexpr int K4 = CK_TC * S / 4, TP4 = 3 * CK_TC * CK_TC / 4;
-    static_assert(TM == 8 && TK == 16 && TN == SG && MT == 4 && (!NORM || NWI == 0), "XMX CK=32 tile invariants");
-
-    float* state;
-    const float* h;
-    const half* tp;
-    const float* sc;
-    float* y;
-    uint16_t* y16;
-    const float* z;
-    int64_t z_ld_elems;
-    const float* gamma;
-    float eps;
-    bool silu;
-    bool grouped;
-    int64_t t0;
-    int nch;
-    int64_t T;
-    sycl::local_accessor<half, 1> lh;
-    sycl::local_accessor<float, 1> lf;
-
-    auto get(syclex::properties_tag) const {
-        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
-                                  syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const {
-#if defined(__SYCL_DEVICE_ONLY__) && !STRATA_DEVICE_NOT_INTEL
-        if constexpr (!attn::built(P)) {
-            return;
-        } else {
-            using Bp = mx::joint_matrix<sycl::sub_group, half, mx::use::b, TK, TN, mx::layout::ext_intel_packed>;
-            const sycl::sub_group sg = it.get_sub_group();
-            const int g = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-            const int tid = (int) it.get_local_id(0);
-            const int vh = (int) it.get_group(0) / NG, cg = (int) it.get_group(0) % NG;
-            const int qh = grouped ? vh / (HV / HK) : vh % HK;
-            const int c0 = cg * CPW + g * TN, col = c0 + lane;
-            float* scol = state + (size_t) vh * S + (size_t) col;
-
-            MatPack<typename Ops::C, RT> sacc;
-            unroll_c<RT>([&](auto jc) {
-                constexpr int j = jc.value;
-                auto& s = sacc.template get<j>();
-                Ops::zero(sg, s);
-                each(sg, s, [&](float& x, int i) { x = scol[(size_t) (j * TM + i) * RS]; });
-            });
-
-            const size_t o_sg = H_WG + (size_t) g * H_SG;
-            const auto bw_hi = local_as<uint32_t>(at(lh, o_sg));
-            const auto bw_lo = local_as<uint32_t>(at(lh, o_sg + (size_t) TK * TN));
-            auto pack_store_b = [&](const float (&v)[16], bool with_lo) {
-#pragma unroll
-                for (int p = 0; p < 8; ++p) {
-                    const float v0 = v[2 * p], v1 = v[2 * p + 1];
-                    const half h0 = half(v0), h1 = half(v1);
-                    bw_hi[(size_t) p * TN + (size_t) lane] = pack_h2(h0, h1);
-                    if (with_lo)
-                        bw_lo[(size_t) p * TN + (size_t) lane] = pack_h2(half(v0 - (float) h0), half(v1 - (float) h1));
-                }
-            };
-
-            const float osc = sycl::rsqrt((float) S);
-            [[maybe_unused]] const float g_col = NORM ? gamma[col] : 0.0f;
-
-            for (int ch = 0; ch < nch; ++ch) {
-                const int64_t tb = t0 + (int64_t) ch * CK_TC;
-                const int n = (int) sycl::min((int64_t) CK_TC, T - tb);
-
-                for (int p = tid; p < K4; p += NT) {
-                    const int t = p / (S / 4), r = (p % (S / 4)) * 4;
-                    const int64_t tok = tb + t;
-                    sycl::float4 xq(0.0f), xk(0.0f);
-                    if (tok < T) {
-                        const float* ht = h + tok * C + (int64_t) (qh * S + r);
-                        xq = *reinterpret_cast<const sycl::float4*>(ht);
-                        xk = *reinterpret_cast<const sycl::float4*>(ht + (size_t) HK * S);
-                    }
-                    const auto qh4 = xq.template convert<half>();
-                    const auto kh4 = xk.template convert<half>();
-                    const auto kl4 = (xk - kh4.template convert<float>()).template convert<half>();
-                    qh4.store(0, at(lh, O_SQ + (size_t) (t * KP + r)));
-                    kh4.store(0, at(lh, O_SK + (size_t) (t * KP + r)));
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        lh[O_SKT + (size_t) ((r + e) * KTP_TC + t)] = kh4[e];
-                        lh[O_SKTL + (size_t) ((r + e) * KTP_TC + t)] = kl4[e];
-                    }
-                }
-                const half* tpc = tp + ((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC * CK_TC);
-                for (int p = tid; p < TP4; p += NT) {
-                    const int m = p / (CK_TC * CK_TC / 4), w = p % (CK_TC * CK_TC / 4);
-                    const int t = w / (CK_TC / 4), i = (w % (CK_TC / 4)) * 4;
-                    const auto v4 = *reinterpret_cast<const sycl::vec<half, 4>*>(tpc + (size_t) p * 4);
-                    v4.store(0, at(lh, (m == 0 ? O_ST : m == 1 ? O_STL : O_SP) + (size_t) (t * KTP_T + i)));
-                }
-                for (int p = tid; p < 3 * CK_TC; p += NT)
-                    lf[O_SE + (size_t) p] = sc[((size_t) ch * HV + (size_t) vh) * (size_t{3} * CK_TC) + (size_t) p];
-                sycl::group_barrier(it.get_group());   // (1) chunk staged
-
-                // (a) X = K S0 and Q S0: each state VNNI-packed B slice feeds all MT=4 A tiles (2x reuse vs CK=16)
-                MatPack<typename Ops::C, MT> qs, x;
-                unroll_c<MT>([&](auto mc) {
-                    constexpr int m = mc.value;
-                    Ops::zero(sg, x.template get<m>());
-                    Ops::zero(sg, qs.template get<m>());
-                });
-                unroll_c<KT>([&](auto kkc) {
-                    constexpr int kk = kkc.value;
-                    float sv[16];
-                    each(sg, sacc.template get<2 * kk>(), [&](float& v, int i) { sv[i] = v; });
-                    each(sg, sacc.template get<2 * kk + 1>(), [&](float& v, int i) { sv[8 + i] = v; });
-                    pack_store_b(sv, true);
-                    sycl::group_barrier(sg);
-                    Bp bhi, blo;
-                    mx::joint_matrix_load(sg, bhi, at(lh, o_sg), (size_t) (2 * TN));
-                    mx::joint_matrix_load(sg, blo, at(lh, o_sg + (size_t) TK * TN), (size_t) (2 * TN));
-                    unroll_c<MT>([&](auto mc) {
-                        constexpr int m = mc.value;
-                        typename Ops::A a;
-                        Ops::load(sg, a, at(lh, O_SK + (size_t) (m * TM * KP + kk * TK)), KP);
-                        Ops::mad(sg, x.template get<m>(), a, bhi);
-                        Ops::mad(sg, x.template get<m>(), a, blo);
-                        Ops::load(sg, a, at(lh, O_SQ + (size_t) (m * TM * KP + kk * TK)), KP);
-                        Ops::mad(sg, qs.template get<m>(), a, bhi);
-                    });
-                    sycl::group_barrier(sg);
-                });
-
-                // (b)-(c) Y = beta (V - e X) -> D = T Y (3-product hi/lo; lower-triangular T skips T_{01} = 0).
-                MatPack<typename Ops::C, MT> d;
-                unroll_c<MT>([&](auto mc) { Ops::zero(sg, d.template get<mc.value>()); });
-                unroll_c<2>([&](auto blkc) {
-                    constexpr int blk = blkc.value;
-                    float yv[16];
-                    constexpr int tbase = blk * 16;
-                    each(sg, x.template get<2 * blk>(), [&](float& v, int i) {
-                        const int t = tbase + i;
-                        const float vv =
-                            t < n ? h[(size_t) (tb + t) * C + (size_t) (2 * HK * S + vh * S + col)] : 0.0f;
-                        yv[i] = lf[O_SB + (size_t) t] * (vv - lf[O_SE + (size_t) t] * v);
-                    });
-                    each(sg, x.template get<2 * blk + 1>(), [&](float& v, int i) {
-                        const int t = tbase + 8 + i;
-                        const float vv =
-                            t < n ? h[(size_t) (tb + t) * C + (size_t) (2 * HK * S + vh * S + col)] : 0.0f;
-                        yv[8 + i] = lf[O_SB + (size_t) t] * (vv - lf[O_SE + (size_t) t] * v);
-                    });
-                    pack_store_b(yv, true);
-                    sycl::group_barrier(sg);
-                    Bp bhi, blo;
-                    mx::joint_matrix_load(sg, bhi, at(lh, o_sg), (size_t) (2 * TN));
-                    mx::joint_matrix_load(sg, blo, at(lh, o_sg + (size_t) TK * TN), (size_t) (2 * TN));
-                    unroll_c<MT>([&](auto mc) {
-                        constexpr int m = mc.value;
-                        if constexpr (m >= blk * 2) {
-                            typename Ops::A ahi, a_lo;
-                            Ops::load(sg, ahi, at(lh, O_ST + (size_t) (m * TM * KTP_T + blk * 16)), KTP_T);
-                            Ops::load(sg, a_lo, at(lh, O_STL + (size_t) (m * TM * KTP_T + blk * 16)), KTP_T);
-                            Ops::mad(sg, d.template get<m>(), ahi, bhi);
-                            Ops::mad(sg, d.template get<m>(), ahi, blo);
-                            Ops::mad(sg, d.template get<m>(), a_lo, bhi);
-                        }
-                    });
-                    sycl::group_barrier(sg);
-                });
-
-                // (d)-(e) O = e Q S0 + P D (lower-triangular P skips P_{01} = 0)
-                unroll_c<MT>([&](auto mc) {
-                    constexpr int m = mc.value;
-                    each(sg, qs.template get<m>(), [&](float& v, int i) { v *= lf[O_SE + (size_t) (m * TM + i)]; });
-                });
-                unroll_c<2>([&](auto blkc) {
-                    constexpr int blk = blkc.value;
-                    float dv[16];
-                    each(sg, d.template get<2 * blk>(), [&](float& v, int i) { dv[i] = v; });
-                    each(sg, d.template get<2 * blk + 1>(), [&](float& v, int i) { dv[8 + i] = v; });
-                    pack_store_b(dv, false);
-                    sycl::group_barrier(sg);
-                    Bp b;
-                    mx::joint_matrix_load(sg, b, at(lh, o_sg), (size_t) (2 * TN));
-                    unroll_c<MT>([&](auto mc) {
-                        constexpr int m = mc.value;
-                        if constexpr (m >= blk * 2) {
-                            typename Ops::A a;
-                            Ops::load(sg, a, at(lh, O_SP + (size_t) (m * TM * KTP_T + blk * 16)), KTP_T);
-                            Ops::mad(sg, qs.template get<m>(), a, b);
-                        }
-                    });
-                    sycl::group_barrier(sg);
-                });
-
-                [[maybe_unused]] float ov[CK_TC];
-                unroll_c<MT>([&](auto mc) {
-                    constexpr int m = mc.value;
-                    each(sg, qs.template get<m>(), [&](float& v, int i) {
-                        const int t = m * TM + i;
-                        const float o = v * osc;
-                        if constexpr (NORM) {
-                            ov[t] = o;
-                            const float p = sycl::reduce_over_group(sg, o * o, sycl::plus<float>());
-                            if (lane == 0) lf[O_SN + (size_t) (t * NW + g)] = p;
-                        } else if (t < n) {
-                            y[(size_t) (tb + t) * RS + (size_t) vh * S + (size_t) col] = o;
-                        }
-                    });
-                });
-
-                // (f)-(g) S = e_L S + K^T (f D)
-                {
-                    const float el = lf[O_SE + CK_TC - 1];
-                    unroll_c<RT>([&](auto jc) {
-                        each(sg, sacc.template get<jc.value>(), [&](float& v, int) { v *= el; });
-                    });
-                    unroll_c<2>([&](auto blkc) {
-                        constexpr int blk = blkc.value;
-                        float fdv[16];
-                        constexpr int tbase = blk * 16;
-                        each(sg, d.template get<2 * blk>(),
-                             [&](float& v, int i) { fdv[i] = v * lf[O_SF + (size_t) (tbase + i)]; });
-                        each(sg, d.template get<2 * blk + 1>(),
-                             [&](float& v, int i) { fdv[8 + i] = v * lf[O_SF + (size_t) (tbase + 8 + i)]; });
-                        pack_store_b(fdv, true);
-                        sycl::group_barrier(sg);
-                        Bp bhi, blo;
-                        mx::joint_matrix_load(sg, bhi, at(lh, o_sg), (size_t) (2 * TN));
-                        mx::joint_matrix_load(sg, blo, at(lh, o_sg + (size_t) TK * TN), (size_t) (2 * TN));
-                        unroll_c<RT>([&](auto jc) {
-                            constexpr int j = jc.value;
-                            typename Ops::A ahi, a_lo;
-                            Ops::load(sg, ahi, at(lh, O_SKT + (size_t) (j * TM * KTP_TC + tbase)), KTP_TC);
-                            Ops::load(sg, a_lo, at(lh, O_SKTL + (size_t) (j * TM * KTP_TC + tbase)), KTP_TC);
-                            Ops::mad(sg, sacc.template get<j>(), ahi, bhi);
-                            Ops::mad(sg, sacc.template get<j>(), ahi, blo);
-                            Ops::mad(sg, sacc.template get<j>(), a_lo, bhi);
-                        });
-                        sycl::group_barrier(sg);
-                    });
-                }
-                sycl::group_barrier(it.get_group());   // (2) shared memory reads done and O_SN visible
-
-                if constexpr (NORM) {
-                    for (int t = 0; t < n; ++t) {
-                        float ss = 0.0f;
-#pragma unroll
-                        for (int w = 0; w < NW; ++w) ss += lf[O_SN + (size_t) (t * NW + w)];
-                        const float rs = sycl::rsqrt(ss * (1.0f / (float) S) + eps);
-                        const float zv = z[(size_t) (tb + t) * z_ld_elems + (size_t) vh * S + (size_t) col];
-                        const float zg = silu ? zv * sigm(zv) : sigm(zv);
-                        y16[(size_t) (tb + t) * RS + (size_t) vh * S + (size_t) col] =
-                            kernels::f16_gpu::f16_from_f32(ov[t] * rs * g_col * zg);
-                    }
-                }
-            }
-
-            unroll_c<RT>([&](auto jc) {
-                constexpr int j = jc.value;
-                each(sg, sacc.template get<j>(), [&](float& x, int i) { scol[(size_t) (j * TM + i) * RS] = x; });
-            });
-        }
-#else
-        (void) it;
-#endif
-    }
-};
+// Note: a CK_TC=32 Intel XMX joint_matrix specialization (24 live CooperativeMatrixKHR accumulators +
+// ext_intel_packed B tiles) causes Intel libigc.so.2 (IgcOclTranslationCtx::Translate) to segfault when
+// compiling the SPIR-V module on Arc Pro B70. Intel XMX devices therefore use the verified CK=16
+// GdnChunkScan generic joint_matrix path (which kernels.cpp times against GdnRecLane automatically),
+// while NVIDIA sm_80+ uses GdnChunkScanNv (CK_TC=32 PTX mma.sync) and AMD RDNA4 uses REG_B.
 
 enum class FastKind : uint8_t {
     None = 0,
     Rdna4 = 1,
-    IntelXmx = 2,
     NvidiaPtx = 3,
 };
 
@@ -2063,18 +1594,6 @@ void fit_forms_nv(sycl::queue& q, ChunkDev& r) {
     if (kernel_fits<GdnChunkScanNv<HK, HV, 2, false>>(q, 2, "PTX scan")) r.forms.push_back(2);
 }
 
-template<int HK, int HV, int P>
-void fit_forms_xmx(sycl::queue& q, ChunkDev& r) {
-    using Pr = GdnChunkPrepXmx<HK, HV, P>;
-    if (!prep_fits<Pr>(q, Pr::BYTES, (size_t) Pr::NT, "XMX")) return;
-    if (kernel_fits<GdnChunkScanXmx<HK, HV, P, 0, false>>(q, 0, "XMX scan")) {
-        r.forms.push_back(0);
-        r.norm = kernel_fits<GdnChunkScanXmx<HK, HV, P, 0, true>>(q, 0, "XMX scan+norm");
-    }
-    if (kernel_fits<GdnChunkScanXmx<HK, HV, P, 1, false>>(q, 1, "XMX scan")) r.forms.push_back(1);
-    if (kernel_fits<GdnChunkScanXmx<HK, HV, P, 2, false>>(q, 2, "XMX scan")) r.forms.push_back(2);
-}
-
 template<int HK, int HV>
 const ChunkDev& chunk_dev(sycl::queue& q) {
     static core::PerDevice<ChunkDev> per_device;
@@ -2112,14 +1631,7 @@ const ChunkDev& chunk_dev(sycl::queue& q) {
             }
         }
         if (r.forms.empty() && r.coord != nullptr) {
-            if (tc_on && col_linear && (path == 0 || path == 1)) {
-                if (path == 0) fit_forms_xmx<HK, HV, 0>(q, r);
-                else fit_forms_xmx<HK, HV, 1>(q, r);
-                if (!r.forms.empty()) {
-                    r.fast = FastKind::IntelXmx;
-                    r.ck = CK_TC;
-                }
-            }
+            (void) col_linear;
             if (r.forms.empty()) {
                 r.ck = CK;
                 switch (path) {
@@ -2151,7 +1663,6 @@ const ChunkDev& chunk_dev(sycl::queue& q) {
         if (!r.forms.empty()) {
             r.path = path;
             const char* mode_tag = r.fast == FastKind::NvidiaPtx ? "PTX TC, CK=32"
-                                   : r.fast == FastKind::IntelXmx ? "XMX packed, CK=32"
                                    : r.fast == FastKind::Rdna4    ? "WMMA REG_B, CK=16"
                                                                   : "generic, CK=16";
             std::fprintf(stderr, "xestrata: the chunked DeltaNet scan can run here (%s, %d forms, >=%d-token blocks)\n",
@@ -2181,20 +1692,6 @@ template<int HK, int HV, int NWI, bool NORM>
 void launch_scan_nv(sycl::queue& q, half* tp, float* sc, float* state, const float* h, float* y,
                     const GdnChunkNorm* nm, int64_t t0, int nch, int64_t T, bool grouped) {
     using K = GdnChunkScanNv<HK, HV, NWI, NORM>;
-    q.submit([&](sycl::handler& hd) {
-        hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
-                        K{state, h, tp, sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
-                          NORM && nm->z_ld_elems > 0 ? nm->z_ld_elems : 128ll * HV,
-                          NORM ? nm->gamma : nullptr, NORM ? nm->eps : 0.0f, NORM && nm->silu, grouped, t0, nch, T,
-                          sycl::local_accessor<half, 1>(sycl::range<1>(K::H_ALL), hd),
-                          sycl::local_accessor<float, 1>(sycl::range<1>(K::F_ALL), hd)});
-    });
-}
-
-template<int HK, int HV, int P, int NWI, bool NORM>
-void launch_scan_xmx(sycl::queue& q, half* tp, float* sc, float* state, const float* h, float* y,
-                     const GdnChunkNorm* nm, int64_t t0, int nch, int64_t T, bool grouped) {
-    using K = GdnChunkScanXmx<HK, HV, P, NWI, NORM>;
     q.submit([&](sycl::handler& hd) {
         hd.parallel_for(sycl::nd_range<1>((size_t) HV * K::NG * K::NT, (size_t) K::NT),
                         K{state, h, tp, sc, y, NORM ? nm->y16 : nullptr, NORM ? nm->z : nullptr,
@@ -2251,29 +1748,6 @@ bool run_nv(sycl::queue& q, const ChunkDev& dv, half* tp, float* sc, int nb, int
     return fused;
 }
 
-template<int HK, int HV, int P>
-bool run_xmx(sycl::queue& q, const ChunkDev& dv, half* tp, float* sc, int nb, int form, float* state, const float* h,
-             const float* gate, const float* beta, float* y, const GdnChunkNorm* nm, int64_t T) {
-    using Pr = GdnChunkPrepXmx<HK, HV, P>;
-    const bool fused = nm != nullptr && form == 0 && dv.norm;
-    const bool grouped = kernels::gdn_grouped_heads();
-    const int64_t span = (int64_t) nb * CK_TC;
-    for (int64_t t0 = 0; t0 < T; t0 += span) {
-        const int nch = (int) ((std::min<int64_t>(span, T - t0) + CK_TC - 1) / CK_TC);
-        q.submit([&](sycl::handler& hd) {
-            hd.parallel_for(sycl::nd_range<1>((size_t) nch * HK * Pr::NT, Pr::NT),
-                            Pr{h, gate, beta, tp, sc, t0, T, grouped,
-                               sycl::local_accessor<half, 1>(sycl::range<1>(Pr::H_LOCAL), hd),
-                               sycl::local_accessor<float, 1>(sycl::range<1>(Pr::F_LOCAL), hd)});
-        });
-        if (fused) launch_scan_xmx<HK, HV, P, 0, true>(q, tp, sc, state, h, y, nm, t0, nch, T, grouped);
-        else if (form == 0) launch_scan_xmx<HK, HV, P, 0, false>(q, tp, sc, state, h, y, nm, t0, nch, T, grouped);
-        else if (form == 1) launch_scan_xmx<HK, HV, P, 1, false>(q, tp, sc, state, h, y, nm, t0, nch, T, grouped);
-        else launch_scan_xmx<HK, HV, P, 2, false>(q, tp, sc, state, h, y, nm, t0, nch, T, grouped);
-    }
-    return fused;
-}
-
 template<int HK, int HV>
 bool run_shape(sycl::queue& q, int form, float* state, const float* h, const float* gate, const float* beta, float* y,
                const GdnChunkNorm* nm, int64_t T) {
@@ -2284,10 +1758,6 @@ bool run_shape(sycl::queue& q, int form, float* state, const float* h, const flo
     if (!acquire_chunk_scratch(q, HV, dv.ck, T, tp, sc, nb))
         throw core::DeviceError("gdn_chunk_run: PrefillVramBudget (AuxGdnChunk) allocation failed");
     if (dv.fast == FastKind::NvidiaPtx) return run_nv<HK, HV>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
-    if (dv.fast == FastKind::IntelXmx) {
-        if (dv.path == 0) return run_xmx<HK, HV, 0>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
-        return run_xmx<HK, HV, 1>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
-    }
     switch (dv.path) {
     case 0: return run_generic<HK, HV, 0, false>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
     case 1: return run_generic<HK, HV, 1, false>(q, dv, tp, sc, nb, form, state, h, gate, beta, y, nm, T);
