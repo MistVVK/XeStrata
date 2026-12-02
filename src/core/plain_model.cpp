@@ -420,6 +420,37 @@ void StepForm::init_probe(void* stream, const char* engine, bool dense, int64_t 
     };
 }
 
+void ShortPrefillGraphCache::init_probe(void* stream, const char* engine, bool dense, int64_t layers, int64_t width,
+                                        int64_t kv_format) {
+    if (probe_initialized_) return;
+    probe_initialized_ = true;
+    const int env = short_prefill_graph_env();
+    if (env == 0) {
+        form_ = 1;
+        return;
+    }
+    if (hip_dynamic_queues_guard_blocks(stream, &hip_guard_logged_)) {
+        form_ = 1;
+        return;
+    }
+    if (env == 1) {
+        form_ = 0;
+        return;
+    }
+    if (form_ != -1) return;
+    auto& queue = Runtime::get().stream(stream);
+    const std::string key = std::string(engine) + ',' + tune_fields({dense, layers, width, kv_format});
+    const TuneCache cache(queue);
+    int64_t val[1]{};
+    if (const auto found = cache.get("probe.short_prefill_graph", key);
+        found && parse_tune_fields(*found, val) && (val[0] == 0 || val[0] == 1))
+        form_ = (int) val[0];
+    store_probe_ = [cache, key](int form) {
+        cache.put("probe.short_prefill_graph", key, std::to_string(form));
+        cache.flush();
+    };
+}
+
 PlainModel::PlainModel() = default;
 
 PlainModel::~PlainModel() {
@@ -438,6 +469,11 @@ PlainModel::~PlainModel() {
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
     if (swap_cs_ != nullptr) strata::gpu::stream_sync(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    drop_short_prefill_graphs();
+    strata::gpu::free(d_short_meta_);
+    d_short_meta_ = nullptr;
+    strata::gpu::free(h_short_meta_);
+    h_short_meta_ = nullptr;
     kv_split_.free_all();
     ernie_.reset();
     loop_.reset();
@@ -3502,6 +3538,7 @@ bool PlainModel::load_qwen(std::string& err) {
             }
             allocs_.push_back(kv_stream_table_);
         }
+        ++page_table_epoch_;
         if (grow) {   // the first cells (STRATA_KV_GROW_INIT, 16384 by default) mapped now
             const char* iv = strata::env_get("KV_GROW_INIT");
             const long long init = iv != nullptr && std::strtoll(iv, nullptr, 10) > 0 ? std::strtoll(iv, nullptr, 10) : 16384;
@@ -5573,6 +5610,8 @@ bool PlainModel::kv_grow_to(int64_t cells, std::string& err) {
     if (!kv_map(target, err)) {
         if (conversation_park_vram_release_all() == 0 || !kv_map(target, err)) return false;
     }
+    ++kv_layout_epoch_;
+    short_prefill_graphs_.clear(cs_);
     std::fprintf(stderr, "xestrata plain: the K/V grown to %lld cells (%.2f GiB more); the expert tier %lld -> %lld slots, "
                          "in %.0f ms\n", (long long) kv_cells_, (double) need / 1073741824.0, (long long) slots0,
                  (long long) cache_.slots(),
@@ -5587,6 +5626,8 @@ bool PlainModel::kv_trim(int64_t cells, int64_t hold, std::string& err) {
     if (!advance_kv_generation(err)) return false;
     if (!settle_swaps(true, err)) return false;
     if (!strata::gpu::device_sync()) { err = std::string("plain model: ") + strata::gpu::last_error(); return false; }
+    ++kv_layout_epoch_;
+    short_prefill_graphs_.clear(cs_);
     const k::QsaShapes qs = attn_shapes();
     const uint64_t G = vmm_granularity();
     const int64_t pages = (target + qs.page_size - 1) / qs.page_size;
@@ -8666,7 +8707,69 @@ bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::st
     return true;
 }
 
+void PlainModel::drop_short_prefill_graphs() {
+    short_prefill_graphs_.clear(cs_);
+    if (loop_ != nullptr) loop_drop_short_prefill_graphs();
+}
+
+bool PlainModel::ensure_short_prefill_meta(std::string& err) {
+    if (d_short_meta_ == nullptr) {
+        if (!strata::gpu::alloc_device(&d_short_meta_, sizeof(ShortPrefillMeta))) {
+            err = std::string("plain model: short-prefill device meta: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    if (h_short_meta_ == nullptr) {
+        if (!strata::gpu::alloc_host(&h_short_meta_, sizeof(ShortPrefillMeta))) {
+            err = std::string("plain model: short-prefill host meta: ") + strata::gpu::last_error();
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t PlainModel::short_prefill_buf_fingerprint() const noexcept {
+    uint64_t h = fnv1a64_init();
+    h = fnv1a64_mix(h, static_cast<uint64_t>(pb_.T));
+    h = fnv1a64_ptr(h, pb_.x);
+    h = fnv1a64_ptr(h, pb_.x16);
+    h = fnv1a64_ptr(h, pb_.hn);
+    h = fnv1a64_ptr(h, pb_.mix);
+    h = fnv1a64_ptr(h, pb_.steps);
+    h = fnv1a64_ptr(h, pb_.pos_q);
+    h = fnv1a64_ptr(h, pb_.pos_k);
+    h = fnv1a64_ptr(h, pb_.dense_bounds);
+    h = fnv1a64_ptr(h, pb_.gemm_scratch);
+    h = fnv1a64_mix(h, static_cast<uint64_t>(pb_.gemm_elems));
+    h = fnv1a64_ptr(h, d_short_meta_);
+    h = fnv1a64_ptr(h, attn_scratch_);
+    h = fnv1a64_mix(h, static_cast<uint64_t>(attn_scratch_floats_));
+    h = fnv1a64_ptr(h, gdn_slab_);
+    h = fnv1a64_mix(h, static_cast<uint64_t>(gdn_slab_stride_));
+    if (!gdn_state_.empty()) h = fnv1a64_ptr(h, gdn_state_[0]);
+    if (!gdn_conv_.empty()) h = fnv1a64_ptr(h, gdn_conv_[0]);
+    h = fnv1a64_ptr(h, page_table_);
+    h = fnv1a64_ptr(h, swa_table_);
+    h = fnv1a64_ptr(h, kv_stream_table_);
+    h = fnv1a64_mix(h, static_cast<uint64_t>(ring_pages_));
+    if (!k_pool_.empty()) {
+        const KvPtrs kp = kv_ptrs(0, -1);
+        h = fnv1a64_ptr(h, kp.k_pool);
+        h = fnv1a64_ptr(h, kp.v_pool);
+        h = fnv1a64_ptr(h, kp.k_q);
+        h = fnv1a64_ptr(h, kp.v_q);
+        h = fnv1a64_ptr(h, kp.k_q4);
+        h = fnv1a64_ptr(h, kp.v_q4);
+        h = fnv1a64_ptr(h, kp.k_tc);
+        h = fnv1a64_ptr(h, kp.v_tc);
+        h = fnv1a64_ptr(h, kp.k_i4r);
+        h = fnv1a64_ptr(h, kp.v_i4r);
+    }
+    return h;
+}
+
 void PlainModel::drop_all_window_graphs() {
+    drop_short_prefill_graphs();
     auto drop_vec = [](std::vector<strata::gpu::Graph*>& vec) {
         for (auto*& g : vec) {
             if (g != nullptr) { strata::gpu::graph_destroy(g); g = nullptr; }
@@ -8729,6 +8832,7 @@ bool PlainModel::vram_pressure_tick(bool at_start, std::string& err) {
                                      : static_cast<int64_t>(core::vram_room(total_b_, 1, kTierRoomLeast) >> 20);
     std::string answer;
     if (act == VramPressureMonitor::Action::Shrink) {
+        drop_short_prefill_graphs();
         if (freeze_pool_) freeze_pool_->release_idle_vram();
         (void) PrefillVramBudget::for_device(dev_).reclaim_optional(
             static_cast<uint64_t>(vpr_.step_mib()) << 20, cs_);

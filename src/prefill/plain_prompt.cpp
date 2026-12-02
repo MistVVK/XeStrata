@@ -279,6 +279,7 @@ bool PlainModel::prompt_return(std::string& err) {
     const int64_t LS = (int64_t) moe_local_.size(), n = cache_.slots();
     if (dense_) borrow_first_ = -1;   // its own buffers: nothing to give back
     if (borrow_first_ < 0 || LS <= 0) return true;   // a borrow needs slots, and slots need MoE layers
+    if (borrow_first_ < n) short_prefill_graphs_.clear(cs_);   // W0-4 §2.3 B.2: borrowed tier slots released
     const auto& lay = k::cpu::expert_layout();
     if (!strata::gpu::stream_sync(cs_)) { err = std::string("plain prompt: ") + strata::gpu::last_error(); return false; }
     for (int64_t s = borrow_first_; s < n; ++s) free_[(size_t) slot_layer_[(size_t) s]].push_back((int32_t) s);
@@ -1626,8 +1627,17 @@ bool PlainModel::prompt_one(const int32_t* tokens, int64_t n, int64_t pos, int32
     if (opt_.prompt_chunk <= 0 || n <= 0 || prompt_host_ == nullptr) { err.clear(); return false; }
     if (pos < 0 || pos + n > opt_.max_cells) { err = "plain prompt: past the context"; return false; }
     const auto tb = std::chrono::steady_clock::now();
-    // one chunk the prompt's length, up to prompt_chunk (prompt_borrow may take fewer)
-    if (!prompt_borrow(std::min<int64_t>(n, opt_.prompt_chunk), err)) {
+    // one chunk the prompt's length, up to prompt_chunk (prompt_borrow may take fewer). For short prompts that can
+    // enter the bucketed SYCL/HIP/CUDA graph cache, carve at the bucket size {16,32,64,128} so pb_ buffer addresses
+    // stay stable across lengths in the same bucket (W0-4 §2.3 B.2).
+    int64_t borrow_T = std::min<int64_t>(n, opt_.prompt_chunk);
+    const int32_t sp_bucket = core::short_prefill_bucket(n);
+    if (sp_bucket > 0 && sp_bucket <= opt_.prompt_chunk &&
+        (dense_ ? sp_bucket <= prompt_dev_T_ : (!prompt_dev_.at.empty() && sp_bucket <= prompt_dev_T_)) &&
+        short_prefill_graphs_.enabled(cs_)) {
+        borrow_T = sp_bucket;
+    }
+    if (!prompt_borrow(borrow_T, err)) {
         // a report on WSL 2 (an RTX 2050, 4 GB): the tier lent too little for even a short chunk and every request
         // failed; the windows read the prompt instead (slower, but it answers), said once
         if (borrow_short_) {
@@ -1832,7 +1842,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             enc_row0_ = c0;   // the chunk's first row (block_hook_)
-            const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
+            const int64_t T_real = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
             // the staging buffers are pinned host memory the last chunk's copies read: written again only once those
             // copies ran (a dense model's chunk has nothing else that waits on the host, and its next inputs went
@@ -1843,13 +1853,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 return false;
             }
             if (first()) {
-                if (!prompt_embed(tokens + c0, T, p0, P, err)) return false;
-            } else if (!strata::gpu::copy_async(loop ? P.g_hs : P.x, hand, (size_t) (T * (loop ? 2 * N : N)) * 4, cs)) {
+                if (!prompt_embed(tokens + c0, T_real, p0, P, err)) return false;
+            } else if (!strata::gpu::copy_async(loop ? P.g_hs : P.x, hand, (size_t) (T_real * (loop ? 2 * N : N)) * 4, cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
             }
-            k::qsa_prompt_steps(P.steps, P.pos_q, P.pos_k, P.dense_bounds, p0, T, qs, cs);
-            if (loop && !first() && !s.mhc_active_before(lb_)) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
+            if (loop && !first() && !s.mhc_active_before(lb_)) k::glm5_hc_mean(P.g_hs, P.x, N, T_real, cs, 2);
             if (!staged.mark(cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
@@ -1862,186 +1871,122 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             if (fp32_ref) prefill::log_prefill_fp32_ref_once();
             const bool eff_half_sums = !fp32_ref && dense_half_sums_;
             const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
-            // Shared FP16 prefill fast path for .rad IQR-V4 weights: dequantize row strips directly to FP16 into
-            // `P.gemm_scratch` and multiply through `prefill::Gemm::f16_llm` (oneDNN / rocBLAS / cuBLASLt / xmx_gemm),
-            // paired with orthonormal FWHT128 in `P.x16` when T reaches the device-calibrated threshold.
-            auto can_rad_f16 = [&](const W& w) {
-                if (fp32_ref || !rad_f16_eligible(w)) return false;
-                if (const int64_t rows = rad_f16_override(); rows != 0) return T >= rows;
-                const auto it = rad_f16_rows_.find(rad_tune_shape(w));
-                return it != rad_f16_rows_.end() && T >= it->second;
-            };
-            auto rad_attn_f16 = [&](const Block& b) {
-                return !nemotron_ && (b.recurrent ? (b.qkv_all.iq != nullptr ? can_rad_f16(b.qkv_all)
-                                                                             : can_rad_f16(b.qkv) && can_rad_f16(b.z))
-                                                  : can_rad_f16(b.q) && can_rad_f16(b.k) && can_rad_f16(b.v));
-            };
-            auto rad_ffn_f16 = [&](const Block& b) {
-                return (dense_ || b.dense_ffn) && can_rad_f16(b.sh_down) &&
-                       (b.gu_all.iq != nullptr ? can_rad_f16(b.gu_all) : can_rad_f16(b.sh_gate) && can_rad_f16(b.sh_up));
-            };
-            auto rad_view = [&](int64_t cols) {
-                x16 = {P.x16, T, cols, cols, ActDtype::FP16, RotState::RadFwht128Orthonormal, k::iqr::kBlockK};
-                x16.saturated = true;
-                yskn_in_x = nullptr;
-            };
-            auto add_norm_fwht = [&](float* delta, const float* norm, float* hn) {
-                rad_view(N);
-                const ActView residual{P.x, T, N, N, ActDtype::FP32};
-                const ActView update{delta, T, N, N, ActDtype::FP32};
-                k::rad_ops::add_rmsnorm_fwht_f16(residual, update, norm, eps, x16, hn, cs);
-            };
-            int64_t norm_ready = -1;
-            auto proj_iqr_f16 = [&](const W& w, const ActView& x_rot, float* y, int64_t ldy = 0, bool add = false) {
-                x_rot.require_rot(RotState::RadFwht128Orthonormal, k::iqr::kBlockK);
-                prompt_rad_f16(w, x_rot.as_f16(), y, T, ldy, add);
-            };
-            auto proj_iqr_f16_16 = [&](const W& w, const uint16_t* x16_rot, uint16_t* y16, int64_t ldy = 0,
-                                       bool allow_half = true) -> prefill::ActDtype {
-                if (fp32_ref) return prefill::ActDtype::None;
-                const int64_t n_out = w.n_out, k_in = w.n_in;
-                const int64_t ld = ldy > 0 ? ldy : n_out;
-                const int64_t strip = std::min<int64_t>(n_out, (P.gemm_elems / k_in / 16) * 16);
-                if (strip <= 0) return prefill::ActDtype::None;
-                const bool half_avail = allow_half && gm.half_ok(cs);
-                if (strip == n_out) {
-                    const bool fp8_cand = T >= prefill::Gemm::kLlmFp8Rows && n_out >= 1024 && k_in % 32 == 0 &&
-                                          n_out % 16 == 0 && ld % 16 == 0 && gm.llm_fp8(cs, dense_);
-                    const bool w8_cand = T >= prefill::Gemm::kLlmW8a8Rows && n_out >= 1024 &&
-                                         k_in % k::kI8Rotate == 0 && gm.llm_w8a8_bf16(cs, dense_);
-                    if (!half_avail && !fp8_cand && !w8_cand) return prefill::ActDtype::None;
-                    k::rad_ops::iqr_dequant_f16(*w.iq, 0, n_out, P.gemm_scratch, cs);
-                    return gm.f16_llm_16(x16_rot, P.gemm_scratch, y16, T, n_out, k_in, dense_, ld, allow_half);
-                }
-                if (!half_avail) return prefill::ActDtype::None;
-                for (int64_t r0 = 0; r0 < n_out; r0 += strip) {
-                    const int64_t nr = std::min<int64_t>(strip, n_out - r0);
-                    k::rad_ops::iqr_dequant_f16(*w.iq, r0, nr, P.gemm_scratch, cs);
-                    gm.native_half(x16_rot, /*F16*/ 1, P.gemm_scratch, y16 + r0, T, nr, k_in, ld);
-                }
-                return prefill::ActDtype::FP16;
-            };
-            // from the normed rows: int8 where it can, else FP16 (x16, written once a layer if any product needs it),
-            // its sums in FP16 where that was measured faster (a norm's rows keep them in FP16's range)
-            auto proj_hn = [&](const W& w, float* y, int64_t ldy = 0) {
-                if (w.iq != nullptr) {
-                    k::iqr::gemm(*w.iq, P.iqr_xq, P.iqr_xs, (int) T, y, ldy > 0 ? ldy : w.n_out, cs);
-                    return;
-                }
-                if (!dense(w, P.hn, N, y, T, ldy)) {
-                    prep_x16(w, P.hn, T);
-                    proj(w, y, T, ldy, eff_half_sums);
-                }
-            };
-            // C2/C3/C4: 16-bit output path (W8A8 BF16 via i8_gemm_bf16, FP8 BF16, or FP16 native_half) when downstream
-            // consumes the output once via typed `swiglu_pair_16` / `add_16` / `gated_fwht_f16_from_16`.
-            const bool half_rows = eff_half_sums && !hooked && !plamo_ && !loop && yskn_ == nullptr &&
-                                   rad_ == nullptr && T >= dense_native_rows_ && gm.half_ok(cs);
-            const bool lowp_16_rows =
-                !fp32_ref && !hooked && !plamo_ && !loop && yskn_ == nullptr && rad_ == nullptr &&
-                T >= dense_native_rows_ &&
-                ((T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
-                 (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
-            const bool rad_16_rows =
-                !fp32_ref && !hooked && !plamo_ && !loop && rad_ != nullptr &&
-                ((eff_half_sums && gm.half_ok(cs)) ||
-                 (T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
-                 (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
             // the last token's logits, by the decode's head (an encoder's chunks write their rows instead, below)
             auto last_logits = [&] {
-                if (c0 + T < n || enc_out_ != nullptr) return;
-                k::native_qsa_rms_norm_weighted(P.x + (T - 1) * N, out_norm_, P.hn, (int) N, 1, eps, cs);
+                if (c0 + T_real < n || enc_out_ != nullptr) return;
+                k::native_qsa_rms_norm_weighted(P.x + (T_real - 1) * N, out_norm_, P.hn, (int) N, 1, eps, cs);
                 head_logits(P.hn, 1, cs);
-                pick(logits_, 1, p0 + T - 1, m_out_, cs);   // the last token's position, as forward counts
+                pick(logits_, 1, p0 + T_real - 1, m_out_, cs);   // the last token's position, as forward counts
             };
             // the MTP layer after the trunk, its K/V a cell ahead: row t pairs the trunk's normed row t with the token
             // after it (the prompt's last row with a stand-in, rewritten by spec_start once the token is picked).
             // Only its K/V cells are read after prefill, so Q, attention and FFN/MoE are skipped, and when MTP uses
             // sliding-window attention earlier cells outside the post-prompt window are skipped as well.
             const auto mtp_sl = strata::prefill::share_rules::mtp_prefill_slice(
-                has_mtp_, pos, n, c0, T, opt_.max_cells, mtp_.swa, s.swa_window);
+                has_mtp_, pos, n, c0, T_real, opt_.max_cells, mtp_.swa, s.swa_window);
             const bool mtp_chunk = mtp_sl.run;
             const int core_len = loop_ad_.active ? (loop_ad_.core_end - loop_ad_.core_start) : 0;
-            const size_t loop_row_bytes = (size_t) T * (size_t) N * sizeof(float);
             const int64_t gdn_c = 2 * HK * s.ssm_d_state + s.ssm_d_inner;
-            for (int64_t l = lb_; l < le_ + (mtp_chunk ? 1 : 0); ++l) {
-                const bool is_mtp = l == s.n_layer;
-                if (is_mtp) {
-                    last_logits();
-                    const int64_t t0 = mtp_sl.row0;
-                    const int64_t mT = mtp_sl.rows;
-                    k::native_qsa_rms_norm_weighted(P.x + t0 * N, out_norm_, P.hn, (int) N, (int) mT, eps, cs);
-                    if (c0 + T >= n &&
-                        !strata::gpu::copy_async(mtp_h_, P.hn + (mT - 1) * N, (size_t) N * 4, cs)) {
-                        err = std::string("plain prompt: the MTP layer's input: ") + strata::gpu::last_error();
-                        return false;
-                    }
-                    k::native_qsa_rms_norm_weighted(P.hn, mtp_hnorm_, P.mix, (int) N, (int) mT, eps, cs);
-                    if (!staged.wait()) {   // the staging again (above)
-                        err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
-                        return false;
-                    }
-                    const int64_t ci = std::min(c0 + t0 + 1, n - 1);
-                    const int64_t pi = p0 + t0 + 1;
-                    if (!prompt_embed(tokens + ci, mT, pi, P, err, std::min(mT, n - ci)))
-                        return false;
-                    k::qsa_prompt_steps(P.steps, nullptr, P.pos_k, P.dense_bounds, pi, mT, qs, cs);
-                    if (!staged.mark(cs)) {
-                        err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
-                        return false;
-                    }
-                    k::native_qsa_rms_norm_weighted(P.x, mtp_enorm_, P.hn, (int) N, (int) mT, eps, cs);
-                    k::concat_rows(P.qfull, P.hn, P.mix, N, mT, cs);
-                    if (!dense(mtp_eh_, P.qfull, 2 * N, P.x, mT)) {
-                        f16(P.qfull, mT, 2 * N);
-                        prep_x16(mtp_eh_, P.qfull, mT);
-                        proj(mtp_eh_, P.x, mT);
-                    }
-                    const Block& mb = mtp_;
-                    k::native_qsa_rms_norm_weighted(P.x, mb.attn_norm, P.hn, (int) N, (int) mT, eps, cs);
-                    f16(P.hn, mT, N);
-                    auto proj_mtp = [&](const W& w, float* y) {
-                        if (!dense(w, P.hn, N, y, mT)) {
-                            prep_x16(w, P.hn, mT);
-                            proj(w, y, mT, 0, eff_half_sums);
-                        }
-                    };
-                    proj_mtp(mb.k, P.kraw);
-                    proj_mtp(mb.v, P.vcur);
-                    const int64_t per = 65535 / NKV;
-                    for (int64_t rt = 0; rt < mT; rt += per)
-                        k::native_qsa_rms_norm_rope(P.kraw + rt * NKV * HD, (int) HD, mb.k_norm, P.kcur + rt * NKV * HD,
-                                                    (int) (std::min(per, mT - rt) * NKV), (int) HD, (int) s.rope_dims,
-                                                    eps, rope_of(mb), P.pos_k + rt * NKV, cs);
-                    if (opt_.kv_i4r != 0) {
-                        k::fwht_i4r(P.kcur, mT * NKV, (int) HD, false, cs);
-                        k::fwht_i4r(P.vcur, mT * NKV, (int) HD, false, cs);
-                    } else if (opt_.kv_tcq != 0) {
-                        k::fwht256_signed(P.kcur, mT * NKV, false, cs);
-                        k::fwht256_signed(P.vcur, mT * NKV, false, cs);
-                    } else if (opt_.kv_q4 == 1) {
-                        k::fwht256_inplace_cuda(P.kcur, mT * NKV, cs);
-                        k::fwht256_inplace_cuda(P.vcur, mT * NKV, cs);
-                    } else if (opt_.kv_q4 == 2) {
-                        k::fwht256_inplace_cuda(P.vcur, mT * NKV, cs);
-                    }
-                    // KV-only prefill under --kv-resident (plan A): write directly to VRAM ring + host copy,
-                    // skipping kv_stage_from_host of prior pages [0, pa) since MTP does not run prompt attention.
-                    kv_append_cells((size_t) mb.attn, -1, P.steps, (int) mT, P.kcur, P.vcur, cs);
-                    const int64_t mp0 = p0 + t0 + 1;
-                    if (kv_streamed((size_t) mb.attn) && kv_stream_slots_ > 0 &&
-                        (mp0 + mT - 1) / qs.page_size - mp0 / qs.page_size >= kv_stream_slots_) {
-                        const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
-                                      : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
-                                      : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
-                        const int64_t b1 = (mp0 + mT + qs.page_size - 1) / qs.page_size;
-                        const int64_t b0 = std::max<int64_t>(0, b1 - kv_stream_slots_);
-                        k::kv_ring_restore(kv_pools((size_t) mb.attn), kv_host_[(size_t) mb.attn], fmt, b0, b1,
-                                           kv_stream_slots_, qs, cs);
-                    }
-                    mark(4, t_mark);
-                    continue;
+
+            auto run_trunk = [&](int64_t T, bool for_graph, int64_t graph_attn_cap, bool graph_exact_t) -> bool {
+                x16 = {};
+                yskn_in_x = nullptr;
+                yskn_in_si = nullptr;
+                yskn_in_pi = nullptr;
+                yskn_in_cols = 0;
+                yskn_in_t = 0;
+                if (for_graph) {
+                    k::qsa_prompt_steps_meta(P.steps, P.pos_q, P.pos_k, P.dense_bounds, d_short_meta_, T, qs, cs);
+                } else {
+                    k::qsa_prompt_steps(P.steps, P.pos_q, P.pos_k, P.dense_bounds, p0, T, qs, cs);
                 }
+                // Shared FP16 prefill fast path for .rad IQR-V4 weights: dequantize row strips directly to FP16 into
+                // `P.gemm_scratch` and multiply through `prefill::Gemm::f16_llm` (oneDNN / rocBLAS / cuBLASLt / xmx_gemm),
+                // paired with orthonormal FWHT128 in `P.x16` when T reaches the device-calibrated threshold.
+                auto can_rad_f16 = [&](const W& w) {
+                    if (fp32_ref || !rad_f16_eligible(w)) return false;
+                    if (const int64_t rows = rad_f16_override(); rows != 0) return T >= rows;
+                    const auto it = rad_f16_rows_.find(rad_tune_shape(w));
+                    return it != rad_f16_rows_.end() && T >= it->second;
+                };
+                auto rad_attn_f16 = [&](const Block& b) {
+                    return !nemotron_ && (b.recurrent ? (b.qkv_all.iq != nullptr ? can_rad_f16(b.qkv_all)
+                                                                                 : can_rad_f16(b.qkv) && can_rad_f16(b.z))
+                                                      : can_rad_f16(b.q) && can_rad_f16(b.k) && can_rad_f16(b.v));
+                };
+                auto rad_ffn_f16 = [&](const Block& b) {
+                    return (dense_ || b.dense_ffn) && can_rad_f16(b.sh_down) &&
+                           (b.gu_all.iq != nullptr ? can_rad_f16(b.gu_all) : can_rad_f16(b.sh_gate) && can_rad_f16(b.sh_up));
+                };
+                auto rad_view = [&](int64_t cols) {
+                    x16 = {P.x16, T, cols, cols, ActDtype::FP16, RotState::RadFwht128Orthonormal, k::iqr::kBlockK};
+                    x16.saturated = true;
+                    yskn_in_x = nullptr;
+                };
+                auto add_norm_fwht = [&](float* delta, const float* norm, float* hn) {
+                    rad_view(N);
+                    const ActView residual{P.x, T, N, N, ActDtype::FP32};
+                    const ActView update{delta, T, N, N, ActDtype::FP32};
+                    k::rad_ops::add_rmsnorm_fwht_f16(residual, update, norm, eps, x16, hn, cs);
+                };
+                int64_t norm_ready = -1;
+                auto proj_iqr_f16 = [&](const W& w, const ActView& x_rot, float* y, int64_t ldy = 0, bool add = false) {
+                    x_rot.require_rot(RotState::RadFwht128Orthonormal, k::iqr::kBlockK);
+                    prompt_rad_f16(w, x_rot.as_f16(), y, T, ldy, add);
+                };
+                auto proj_iqr_f16_16 = [&](const W& w, const uint16_t* x16_rot, uint16_t* y16, int64_t ldy = 0,
+                                           bool allow_half = true) -> prefill::ActDtype {
+                    if (fp32_ref) return prefill::ActDtype::None;
+                    const int64_t n_out = w.n_out, k_in = w.n_in;
+                    const int64_t ld = ldy > 0 ? ldy : n_out;
+                    const int64_t strip = std::min<int64_t>(n_out, (P.gemm_elems / k_in / 16) * 16);
+                    if (strip <= 0) return prefill::ActDtype::None;
+                    const bool half_avail = allow_half && gm.half_ok(cs);
+                    if (strip == n_out) {
+                        const bool fp8_cand = T >= prefill::Gemm::kLlmFp8Rows && n_out >= 1024 && k_in % 32 == 0 &&
+                                              n_out % 16 == 0 && ld % 16 == 0 && gm.llm_fp8(cs, dense_);
+                        const bool w8_cand = T >= prefill::Gemm::kLlmW8a8Rows && n_out >= 1024 &&
+                                             k_in % k::kI8Rotate == 0 && gm.llm_w8a8_bf16(cs, dense_);
+                        if (!half_avail && !fp8_cand && !w8_cand) return prefill::ActDtype::None;
+                        k::rad_ops::iqr_dequant_f16(*w.iq, 0, n_out, P.gemm_scratch, cs);
+                        return gm.f16_llm_16(x16_rot, P.gemm_scratch, y16, T, n_out, k_in, dense_, ld, allow_half);
+                    }
+                    if (!half_avail) return prefill::ActDtype::None;
+                    for (int64_t r0 = 0; r0 < n_out; r0 += strip) {
+                        const int64_t nr = std::min<int64_t>(strip, n_out - r0);
+                        k::rad_ops::iqr_dequant_f16(*w.iq, r0, nr, P.gemm_scratch, cs);
+                        gm.native_half(x16_rot, /*F16*/ 1, P.gemm_scratch, y16 + r0, T, nr, k_in, ld);
+                    }
+                    return prefill::ActDtype::FP16;
+                };
+                // from the normed rows: int8 where it can, else FP16 (x16, written once a layer if any product needs it),
+                // its sums in FP16 where that was measured faster (a norm's rows keep them in FP16's range)
+                auto proj_hn = [&](const W& w, float* y, int64_t ldy = 0) {
+                    if (w.iq != nullptr) {
+                        k::iqr::gemm(*w.iq, P.iqr_xq, P.iqr_xs, (int) T, y, ldy > 0 ? ldy : w.n_out, cs);
+                        return;
+                    }
+                    if (!dense(w, P.hn, N, y, T, ldy)) {
+                        prep_x16(w, P.hn, T);
+                        proj(w, y, T, ldy, eff_half_sums);
+                    }
+                };
+                // C2/C3/C4: 16-bit output path (W8A8 BF16 via i8_gemm_bf16, FP8 BF16, or FP16 native_half) when downstream
+                // consumes the output once via typed `swiglu_pair_16` / `add_16` / `gated_fwht_f16_from_16`.
+                const bool half_rows = eff_half_sums && !hooked && !plamo_ && !loop && yskn_ == nullptr &&
+                                       rad_ == nullptr && T >= dense_native_rows_ && gm.half_ok(cs);
+                const bool lowp_16_rows =
+                    !fp32_ref && !hooked && !plamo_ && !loop && yskn_ == nullptr && rad_ == nullptr &&
+                    T >= dense_native_rows_ &&
+                    ((T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
+                     (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
+                const bool rad_16_rows =
+                    !fp32_ref && !hooked && !plamo_ && !loop && rad_ != nullptr &&
+                    ((eff_half_sums && gm.half_ok(cs)) ||
+                     (T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
+                     (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
+                const size_t loop_row_bytes = (size_t) T * (size_t) N * sizeof(float);
+                for (int64_t l = lb_; l < le_; ++l) {
                 if (loop_ad_.active && loop_ad_.visit_pass[(size_t) l] >= 1) {
                     const int p = loop_ad_.visit_pass[(size_t) l];
                     const int step = loop_ad_.visit_core_step[(size_t) l];
@@ -2229,13 +2174,15 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         } else {
                             kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs);
                         }
-                        const int64_t cap = std::min<int64_t>(opt_.max_cells, pa + T);
+                        const int64_t cap =
+                            (for_graph && graph_attn_cap > 0) ? graph_attn_cap : std::min<int64_t>(opt_.max_cells, pa + T);
                         const int64_t per_q = (int64_t) k::qsa_decode_attn_scratch_floats(cap, qs);
                         const int64_t nq_max =
                             std::max<int64_t>(1, std::min<int64_t>((int64_t) opt_.max_t * attn_scratch_floats_ / per_q,
                                                                    4096));
+                        const bool allow_batched = !for_graph || (pa == 0 && graph_exact_t);
                         const bool batched =
-                            prompt_attn_on && k::prompt_attn(P.qcur, pools, pa, T, qs, P.attn, cs, window_of(b));
+                            allow_batched && prompt_attn_on && k::prompt_attn(P.qcur, pools, pa, T, qs, P.attn, cs, window_of(b));
                         for (int64_t t = 0; !batched && t < T; t += nq_max) {
                             const int nq = (int) std::min<int64_t>(nq_max, T - t);
                             k::qsa_dense_attn_batch(P.qcur + t * NH * HD, pools, P.steps + t * k::kStepCount, cap, qs,
@@ -2634,11 +2581,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             }
                         }
                     } else {
-                        const int64_t cap = std::min<int64_t>(opt_.max_cells, pa + T);
+                        const int64_t cap =
+                            (for_graph && graph_attn_cap > 0) ? graph_attn_cap : std::min<int64_t>(opt_.max_cells, pa + T);
                         const int64_t per_q = (int64_t) k::qsa_decode_attn_scratch_floats(cap, qs);
                         const int64_t nq_max = std::max<int64_t>(1, std::min<int64_t>((int64_t) opt_.max_t * attn_scratch_floats_ / per_q, 4096));
+                        const bool allow_batched = !for_graph || (pa == 0 && graph_exact_t);
                         const bool batched =
-                            prompt_attn_on && k::prompt_attn(P.qcur, pools, pa, T, qs, P.attn, cs, window_of(b));
+                            allow_batched && prompt_attn_on && k::prompt_attn(P.qcur, pools, pa, T, qs, P.attn, cs, window_of(b));
                         for (int64_t t = 0; !batched && t < T; t += nq_max) {
                             const int nq = (int) std::min<int64_t>(nq_max, T - t);
                             k::qsa_dense_attn_batch(P.qcur + t * NH * HD, pools, P.steps + t * k::kStepCount, cap, qs,
@@ -3002,30 +2951,298 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 tap_rows(l, P.x, 1, T, p0, false, cs);
                 mark(3, t_mark);
             }
-            if (!prompt_taps_deliver(ptap_dev_, T, p0, cs, err)) return false;   // the chunk's DFlash2 taps
+            return true;
+            };
+
+            // Short-prefill SYCL/HIP/CUDA Graph capture/replay (W0-4 §2.3, B5):
+            // Buckets {16, 32, 64, 128} via ShortPrefillMeta* d_short_meta_; last_logits and MTP stay outside.
+            const int32_t sp_bucket = core::short_prefill_bucket(T_real);
+            bool sp_eligible = sp_bucket > 0 && sp_bucket <= P.T && c_begin == 0 && c_end >= n && c0 == 0 &&
+                               T_real == n && first() && last() && dense_ && !profile && !fp32_ref &&
+                               emb_rows_ == nullptr && enc_out_ == nullptr && !opt_.encoder && !hooked &&
+                               block_hook_ == nullptr && cpu_tail_ == nullptr && !opt_.stream_blocks &&
+                               block_src_ == nullptr && !loop_ad_.active && !loop && !taps_on_ &&
+                               ptap_dev_ == nullptr && !twindex_capture_enabled();
+            bool sp_non_paddable = nemotron_ || opt_.kv_tcq != 0;
+            bool sp_swa_active = false;
+            bool sp_has_qsa = false;
+            if (sp_eligible) {
+                for (int64_t l = lb_; l < le_; ++l) {
+                    const Block& b = blocks_[(size_t) l];
+                    if (b.recurrent) {
+                        sp_non_paddable = true;
+                    } else if (!nemotron_ || b.kind == BlockKind::Attention) {
+                        if (kv_streamed((size_t) b.attn)) {
+                            sp_eligible = false;
+                            break;
+                        }
+                        if (b.swa && p0 + T_real > s.swa_window) sp_swa_active = true;
+                        if (sparse_qsa_ && (size_t) b.attn < qsa_weights_.size() &&
+                            qsa_weights_[(size_t) b.attn].q.data != nullptr) {
+                            sp_has_qsa = true;
+                            sp_non_paddable = true;
+                        }
+                    }
+                }
+                // Sparse QSA indexer append takes host scalar pa: restrict to pa==0 (eager when resumed).
+                if (sp_has_qsa && p0 > 0) sp_eligible = false;
+            }
+            if (sp_eligible) {
+                const int kv_format = opt_.kv_int8 | (opt_.kv_q4 << 1) | (opt_.kv_tcq << 3) | (opt_.kv_i4r << 6);
+                short_prefill_graphs_.init_probe(cs, "plain", dense_, le_ - lb_, N, kv_format);
+                if (!short_prefill_graphs_.enabled(cs)) sp_eligible = false;
+            }
+            if (sp_eligible) {
+                if (!ensure_short_prefill_meta(err)) return false;
+                const int64_t T_graph = sp_non_paddable ? T_real : (int64_t) sp_bucket;
+                if (T_graph > T_real &&
+                    !strata::gpu::memset_async(P.x + T_real * N, 0, (size_t) ((T_graph - T_real) * N) * sizeof(float), cs)) {
+                    err = std::string("plain prompt: zeroing pad rows: ") + strata::gpu::last_error();
+                    return false;
+                }
+                *h_short_meta_ = ShortPrefillMeta{(int32_t) T_real, (int32_t) p0, (int32_t) (p0 + T_real),
+                                                  (int32_t) (T_real - 1), {}};
+                if (!strata::gpu::copy_async(d_short_meta_, h_short_meta_, sizeof(ShortPrefillMeta), cs)) {
+                    err = std::string("plain prompt: short-prefill meta upload: ") + strata::gpu::last_error();
+                    return false;
+                }
+                if (!staged.mark(cs)) {
+                    err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
+                    return false;
+                }
+                ShortPrefillGraphKey sp_key;
+                sp_key.bucket_T = sp_bucket;
+                sp_key.exact_T = sp_non_paddable ? (int32_t) T_real : 0;
+                int64_t sp_attn_cap = std::min<int64_t>(opt_.max_cells, T_graph);
+                if (p0 == 0) {
+                    sp_key.resume_class = 0;
+                } else if (p0 + T_real <= 4096) {
+                    sp_key.resume_class = 1;
+                    sp_attn_cap = std::min<int64_t>(opt_.max_cells, 4096);
+                } else {
+                    sp_key.resume_class = 2;
+                    sp_attn_cap = opt_.max_cells;
+                }
+                uint8_t sp_flags = 0;
+                if (sparse_qsa_ && qsa_runtime_on_) sp_flags |= ShortPrefillGraphKey::kFlagQsaOn;
+                if (sparse_qsa_ && (!qsa_runtime_on_ || p0 + T_real <= qs.idx_top_k))
+                    sp_flags |= ShortPrefillGraphKey::kFlagQsaBelowBound;
+                if (k::cvec().loaded() && k::cvec_enabled()) sp_flags |= ShortPrefillGraphKey::kFlagCvecOn;
+                if (sp_swa_active) sp_flags |= ShortPrefillGraphKey::kFlagSwaActive;
+                if (mtp_chunk) sp_flags |= ShortPrefillGraphKey::kFlagHasMtpChunk;
+                if (eff_half_sums) sp_flags |= ShortPrefillGraphKey::kFlagDenseHalfSums;
+                if (rad_ != nullptr) {
+                    const int64_t rad_ovr = rad_f16_override();
+                    bool any_rad_f16 = false;
+                    for (int64_t l = lb_; l < le_ && !any_rad_f16; ++l) {
+                        const W& probe_w = blocks_[(size_t) l].sh_down;
+                        if (rad_f16_eligible(probe_w)) {
+                            if (rad_ovr != 0) any_rad_f16 = T_graph >= rad_ovr;
+                            else {
+                                const auto it_r = rad_f16_rows_.find(rad_tune_shape(probe_w));
+                                any_rad_f16 = it_r != rad_f16_rows_.end() && T_graph >= it_r->second;
+                            }
+                        }
+                    }
+                    if (any_rad_f16) sp_flags |= ShortPrefillGraphKey::kFlagRadF16Path;
+                }
+                sp_key.flags = sp_flags;
+                sp_key.buf_fingerprint = short_prefill_buf_fingerprint();
+
+                // Save/restore hooks for one-time 2nd-call verification (W0-4 §2.3 C.2 & D).
+                std::vector<float> x_in_bak;
+                std::vector<uint8_t> gdn_bak;
+                ShortPrefillGraphCache::VerifyHooks vhooks;
+                vhooks.save_state = [&](std::string& verr) -> bool {
+                    if (!strata::gpu::stream_sync(cs)) {
+                        verr = std::string("plain prompt: verify sync: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    x_in_bak.resize((size_t) (T_graph * N));
+                    if (!strata::gpu::copy(x_in_bak.data(), P.x, x_in_bak.size() * sizeof(float))) {
+                        verr = std::string("plain prompt: verify save x: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    if (n_gdn_local_ > 0 && state_bytes_ > 0) {
+                        if (gdn_slab_ != nullptr && gdn_slab_stride_ > 0) {
+                            const size_t sb = (size_t) n_gdn_local_ * gdn_slab_stride_ * sizeof(float);
+                            gdn_bak.resize(sb);
+                            if (!strata::gpu::copy(gdn_bak.data(), gdn_slab_, sb)) {
+                                verr = std::string("plain prompt: verify save gdn slab: ") + strata::gpu::last_error();
+                                return false;
+                            }
+                        } else {
+                            const size_t per = state_bytes_ + conv_bytes_;
+                            gdn_bak.resize(gdn_state_.size() * per);
+                            for (size_t g = 0; g < gdn_state_.size(); ++g) {
+                                if (!strata::gpu::copy(gdn_bak.data() + g * per, gdn_state_[g], state_bytes_) ||
+                                    (conv_bytes_ > 0 &&
+                                     !strata::gpu::copy(gdn_bak.data() + g * per + state_bytes_, gdn_conv_[g], conv_bytes_))) {
+                                    verr = std::string("plain prompt: verify save gdn: ") + strata::gpu::last_error();
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                };
+                vhooks.restore_state = [&](std::string& verr) -> bool {
+                    if (!strata::gpu::stream_sync(cs)) {
+                        verr = std::string("plain prompt: verify restore sync: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    if (!x_in_bak.empty() &&
+                        !strata::gpu::copy(P.x, x_in_bak.data(), x_in_bak.size() * sizeof(float))) {
+                        verr = std::string("plain prompt: verify restore x: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    (void) strata::gpu::memset_async(P.hn, 0, (size_t) (T_graph * N) * sizeof(float), cs);
+                    (void) strata::gpu::memset_async(P.mix, 0, (size_t) (T_graph * N) * sizeof(float), cs);
+                    if (!gdn_bak.empty()) {
+                        if (gdn_slab_ != nullptr && gdn_slab_stride_ > 0) {
+                            if (!strata::gpu::copy(gdn_slab_, gdn_bak.data(), gdn_bak.size())) {
+                                verr = std::string("plain prompt: verify restore gdn slab: ") + strata::gpu::last_error();
+                                return false;
+                            }
+                        } else {
+                            const size_t per = state_bytes_ + conv_bytes_;
+                            for (size_t g = 0; g < gdn_state_.size(); ++g) {
+                                if (!strata::gpu::copy(gdn_state_[g], gdn_bak.data() + g * per, state_bytes_) ||
+                                    (conv_bytes_ > 0 &&
+                                     !strata::gpu::copy(gdn_conv_[g], gdn_bak.data() + g * per + state_bytes_, conv_bytes_))) {
+                                    verr = std::string("plain prompt: verify restore gdn: ") + strata::gpu::last_error();
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    return strata::gpu::stream_sync(cs);
+                };
+                vhooks.read_output = [&](std::vector<float>& dst, std::string& verr) -> bool {
+                    if (!strata::gpu::stream_sync(cs)) {
+                        verr = std::string("plain prompt: verify output sync: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    dst.resize((size_t) (T_real * N));
+                    if (!strata::gpu::copy(dst.data(), P.x, dst.size() * sizeof(float))) {
+                        verr = std::string("plain prompt: verify read output: ") + strata::gpu::last_error();
+                        return false;
+                    }
+                    return true;
+                };
+                if (!short_prefill_graphs_.run_monolithic(
+                        sp_key, cs, kv_layout_epoch_, page_table_epoch_,
+                        [&](bool fg, std::string& rerr) -> bool {
+                            const bool ok = run_trunk(fg ? T_graph : T_real, fg, fg ? sp_attn_cap : 0, sp_non_paddable);
+                            if (!ok && rerr.empty()) rerr = err;
+                            return ok;
+                        },
+                        vhooks, "xestrata plain", err))
+                    return false;
+            } else {
+                if (!run_trunk(T_real, false, 0, true)) return false;
+            }
+
+            // MTP KV-only prefill and last_logits always execute outside any short-prefill graph (W0-4 §2.3 A.4).
+            if (mtp_chunk && le_ == s.n_layer) {
+                last_logits();
+                const int64_t t0 = mtp_sl.row0;
+                const int64_t mT = mtp_sl.rows;
+                k::native_qsa_rms_norm_weighted(P.x + t0 * N, out_norm_, P.hn, (int) N, (int) mT, eps, cs);
+                if (c0 + T_real >= n &&
+                    !strata::gpu::copy_async(mtp_h_, P.hn + (mT - 1) * N, (size_t) N * 4, cs)) {
+                    err = std::string("plain prompt: the MTP layer's input: ") + strata::gpu::last_error();
+                    return false;
+                }
+                k::native_qsa_rms_norm_weighted(P.hn, mtp_hnorm_, P.mix, (int) N, (int) mT, eps, cs);
+                if (!staged.wait()) {   // the staging again (above)
+                    err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
+                    return false;
+                }
+                const int64_t ci = std::min(c0 + t0 + 1, n - 1);
+                const int64_t pi = p0 + t0 + 1;
+                if (!prompt_embed(tokens + ci, mT, pi, P, err, std::min(mT, n - ci)))
+                    return false;
+                k::qsa_prompt_steps(P.steps, nullptr, P.pos_k, P.dense_bounds, pi, mT, qs, cs);
+                if (!staged.mark(cs)) {
+                    err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
+                    return false;
+                }
+                k::native_qsa_rms_norm_weighted(P.x, mtp_enorm_, P.hn, (int) N, (int) mT, eps, cs);
+                k::concat_rows(P.qfull, P.hn, P.mix, N, mT, cs);
+                if (!dense(mtp_eh_, P.qfull, 2 * N, P.x, mT)) {
+                    f16(P.qfull, mT, 2 * N);
+                    prep_x16(mtp_eh_, P.qfull, mT);
+                    proj(mtp_eh_, P.x, mT);
+                }
+                const Block& mb = mtp_;
+                k::native_qsa_rms_norm_weighted(P.x, mb.attn_norm, P.hn, (int) N, (int) mT, eps, cs);
+                f16(P.hn, mT, N);
+                auto proj_mtp = [&](const W& w, float* y) {
+                    if (!dense(w, P.hn, N, y, mT)) {
+                        prep_x16(w, P.hn, mT);
+                        proj(w, y, mT, 0, eff_half_sums);
+                    }
+                };
+                proj_mtp(mb.k, P.kraw);
+                proj_mtp(mb.v, P.vcur);
+                const int64_t per = 65535 / NKV;
+                for (int64_t rt = 0; rt < mT; rt += per)
+                    k::native_qsa_rms_norm_rope(P.kraw + rt * NKV * HD, (int) HD, mb.k_norm, P.kcur + rt * NKV * HD,
+                                                (int) (std::min(per, mT - rt) * NKV), (int) HD, (int) s.rope_dims,
+                                                eps, rope_of(mb), P.pos_k + rt * NKV, cs);
+                if (opt_.kv_i4r != 0) {
+                    k::fwht_i4r(P.kcur, mT * NKV, (int) HD, false, cs);
+                    k::fwht_i4r(P.vcur, mT * NKV, (int) HD, false, cs);
+                } else if (opt_.kv_tcq != 0) {
+                    k::fwht256_signed(P.kcur, mT * NKV, false, cs);
+                    k::fwht256_signed(P.vcur, mT * NKV, false, cs);
+                } else if (opt_.kv_q4 == 1) {
+                    k::fwht256_inplace_cuda(P.kcur, mT * NKV, cs);
+                    k::fwht256_inplace_cuda(P.vcur, mT * NKV, cs);
+                } else if (opt_.kv_q4 == 2) {
+                    k::fwht256_inplace_cuda(P.vcur, mT * NKV, cs);
+                }
+                // KV-only prefill under --kv-resident (plan A): write directly to VRAM ring + host copy,
+                // skipping kv_stage_from_host of prior pages [0, pa) since MTP does not run prompt attention.
+                kv_append_cells((size_t) mb.attn, -1, P.steps, (int) mT, P.kcur, P.vcur, cs);
+                const int64_t mp0 = p0 + t0 + 1;
+                if (kv_streamed((size_t) mb.attn) && kv_stream_slots_ > 0 &&
+                    (mp0 + mT - 1) / qs.page_size - mp0 / qs.page_size >= kv_stream_slots_) {
+                    const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
+                                  : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
+                                  : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
+                    const int64_t b1 = (mp0 + mT + qs.page_size - 1) / qs.page_size;
+                    const int64_t b0 = std::max<int64_t>(0, b1 - kv_stream_slots_);
+                    k::kv_ring_restore(kv_pools((size_t) mb.attn), kv_host_[(size_t) mb.attn], fmt, b0, b1,
+                                       kv_stream_slots_, qs, cs);
+                }
+                mark(4, t_mark);
+            }
+            if (!prompt_taps_deliver(ptap_dev_, T_real, p0, cs, err)) return false;   // the chunk's DFlash2 taps
             if (enc_out_ != nullptr) {   // encode: every row through the final norm (or as it is), to the host
-                if (enc_norm_) k::native_qsa_rms_norm_weighted(P.x, out_norm_, P.hn, (int) N, (int) T, eps, cs);
+                if (enc_norm_) k::native_qsa_rms_norm_weighted(P.x, out_norm_, P.hn, (int) N, (int) T_real, eps, cs);
                 if (!strata::gpu::stream_sync(cs) ||
-                    !strata::gpu::copy(enc_out_ + (c0 - c_begin) * N, enc_norm_ ? P.hn : P.x, (size_t) (T * N) * 4)) {
+                    !strata::gpu::copy(enc_out_ + (c0 - c_begin) * N, enc_norm_ ? P.hn : P.x, (size_t) (T_real * N) * 4)) {
                     err = std::string("plain prompt: the encoder's rows: ") + strata::gpu::last_error();
                     return false;
                 }
             } else if (cpu_tail_ != nullptr) {   // --gpu-layers: the CPU's blocks over the chunk's rows, the head here
-                if (!strata::gpu::copy_async(hand_host_, P.x, (size_t) (T * N) * 4, cs) || !strata::gpu::stream_sync(cs)) {
+                if (!strata::gpu::copy_async(hand_host_, P.x, (size_t) (T_real * N) * 4, cs) || !strata::gpu::stream_sync(cs)) {
                     err = std::string("plain prompt: the rows to the CPU: ") + strata::gpu::last_error();
                     return false;
                 }
-                if (!cpu_tail_->run_blocks(hand_host_, T, p0, err)) return false;
-                if (c0 + T >= n) {   // the last row back, for the logits
-                    if (!strata::gpu::copy_async(P.x + (T - 1) * N, hand_host_ + (T - 1) * N, (size_t) N * 4, cs)) {
+                if (!cpu_tail_->run_blocks(hand_host_, T_real, p0, err)) return false;
+                if (c0 + T_real >= n) {   // the last row back, for the logits
+                    if (!strata::gpu::copy_async(P.x + (T_real - 1) * N, hand_host_ + (T_real - 1) * N, (size_t) N * 4, cs)) {
                         err = std::string("plain prompt: the rows from the CPU: ") + strata::gpu::last_error();
                         return false;
                     }
                     last_logits();
                 }
             } else if (!last()) {   // the rows to the next stage
-                if (loop && !s.mhc_active_before(le_)) k::glm5_hc_init(P.x, P.g_hs, N, T, cs, 2);
-                if (!strata::gpu::copy_async(hand, loop ? P.g_hs : P.x, (size_t) (T * hand_w_) * 4, cs)) {
+                if (loop && !s.mhc_active_before(le_)) k::glm5_hc_init(P.x, P.g_hs, N, T_real, cs, 2);
+                if (!strata::gpu::copy_async(hand, loop ? P.g_hs : P.x, (size_t) (T_real * hand_w_) * 4, cs)) {
                     err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
                     return false;
                 }
@@ -3036,10 +3253,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 // the counts start from the prompt's routing at the tier's steady state (seed_usage), as Qwen3.8-
                 // Flash-Next's; the rounds themselves are left to the decode (MTP is KV-only and not routed here)
                 for (int64_t ml : trunk_layers_)   // this stage's trunk layers' routes (seed_usage at the prompt's end)
-                    for (int64_t i = 0; i < T * K; ++i) ++prompt_routed_[(size_t) (ml * E + routes[(size_t) (ml * P.T * K + i)])];
+                    for (int64_t i = 0; i < T_real * K; ++i) ++prompt_routed_[(size_t) (ml * E + routes[(size_t) (ml * P.T * K + i)])];
             }
             // the whole prompt on one GPU (a layer split's chunks are told by prompt_split, through every stage)
-            if (prompt_progress_ && c_begin == 0 && c_end >= n) prompt_progress_(c0 + T, n);
+            if (prompt_progress_ && c_begin == 0 && c_end >= n) prompt_progress_(c0 + T_real, n);
         }
     } catch (const std::exception& e) {
         err = std::string("plain prompt: ") + e.what();
