@@ -9,6 +9,7 @@
 #include "gdn_chunk.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/bf16_to_f16.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/gdn.hpp"
@@ -1119,9 +1120,145 @@ void swiglu_pair_h(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int6
         h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * kernels::f32_from_f16(u16[i]));
     });
 }
+void swiglu_pair_bf16(const uint16_t* g_bf16, const uint16_t* u_bf16, uint16_t* h16, bool out_bf16, int64_t n,
+                      void* stream, int64_t width) {
+    if (n <= 0) return;
+    if (out_bf16) {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> i) {
+            const float a = sycl::bit_cast<float>(static_cast<uint32_t>(g_bf16[i]) << 16);
+            const float b = sycl::bit_cast<float>(static_cast<uint32_t>(u_bf16[i]) << 16);
+            h16[i] = bf(a / (1.0f + sycl::exp(-a)) * b);
+        });
+    } else {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> i) {
+            const float a = sycl::bit_cast<float>(static_cast<uint32_t>(g_bf16[i]) << 16);
+            const float b = sycl::bit_cast<float>(static_cast<uint32_t>(u_bf16[i]) << 16);
+            h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * b);
+        });
+    }
+}
+void swiglu_pair_16(const ActView& g, const ActView& u, const ActView& out, void* stream) {
+    if (out.rows <= 0 || out.cols <= 0) return;
+    if (!g.valid() || !out.valid()) throw std::logic_error("swiglu_pair_16: invalid ActView");
+    if (out.dtype != ActDtype::FP16 && out.dtype != ActDtype::BF16) {
+        throw std::logic_error("swiglu_pair_16: output ActView must be FP16 or BF16");
+    }
+    const bool packed = (u.data == nullptr);
+    const int64_t n = out.rows;
+    const int64_t w = out.cols;
+    const bool out_bf16 = (out.dtype == ActDtype::BF16);
+    if (!packed) {
+        if (!u.valid() || u.dtype != g.dtype || u.rows != n || u.cols != w || g.rows != n || g.cols != w) {
+            throw std::logic_error("swiglu_pair_16: mismatched gate/up ActView");
+        }
+        if (g.ld_elems == w && u.ld_elems == w && out.ld_elems == w) {
+            if (g.dtype == ActDtype::FP16 && !out_bf16) {
+                swiglu_pair_h(g.as_f16(), u.as_f16(), out.as_f16(), n, stream, w);
+                return;
+            }
+            if (g.dtype == ActDtype::BF16) {
+                swiglu_pair_bf16(g.as_bf16(), u.as_bf16(), out_bf16 ? out.as_bf16() : out.as_f16(), out_bf16, n, stream,
+                                 w);
+                return;
+            }
+            if (g.dtype == ActDtype::FP32 && !out_bf16) {
+                swiglu_pair(g.as_f32(), u.as_f32(), out.as_f16(), n, stream, w, w);
+                return;
+            }
+        }
+    } else if (g.rows != n || g.cols < 2 * w) {
+        throw std::logic_error("swiglu_pair_16: packed gate_up view too narrow");
+    }
+    const int64_t ld_g = g.ld_elems;
+    const int64_t ld_u = packed ? ld_g : u.ld_elems;
+    const int64_t ld_o = out.ld_elems;
+    uint16_t* dst = out_bf16 ? out.as_bf16() : out.as_f16();
+    auto run = [&](auto load_g, auto load_u) {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (n * w)), [=](sycl::id<1> id) {
+            const int64_t idx = (int64_t) id[0], r = idx / w, c = idx - r * w;
+            const float gv = load_g(r * ld_g + c);
+            const float uv = load_u(r * ld_u + (packed ? (c + w) : c));
+            const float y = gv / (1.0f + sycl::exp(-gv)) * uv;
+            dst[r * ld_o + c] = out_bf16 ? bf(y) : hf_sat(y);
+        });
+    };
+    if (g.dtype == ActDtype::FP16) {
+        const uint16_t* gp = g.as_f16();
+        const uint16_t* up = packed ? gp : u.as_f16();
+        run([=](int64_t i) { return kernels::f32_from_f16(gp[i]); },
+            [=](int64_t i) { return kernels::f32_from_f16(up[i]); });
+    } else if (g.dtype == ActDtype::BF16) {
+        const uint16_t* gp = g.as_bf16();
+        const uint16_t* up = packed ? gp : u.as_bf16();
+        run([=](int64_t i) { return sycl::bit_cast<float>(static_cast<uint32_t>(gp[i]) << 16); },
+            [=](int64_t i) { return sycl::bit_cast<float>(static_cast<uint32_t>(up[i]) << 16); });
+    } else if (g.dtype == ActDtype::FP32) {
+        const float* gp = g.as_f32();
+        const float* up = packed ? gp : u.as_f32();
+        run([=](int64_t i) { return gp[i]; }, [=](int64_t i) { return up[i]; });
+    } else {
+        throw std::logic_error("swiglu_pair_16: unsupported input ActDtype");
+    }
+}
 void add_h(float* x, const uint16_t* y16, int64_t n, void* stream) {
     if (n <= 0) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { x[i] += kernels::f32_from_f16(y16[i]); });
+}
+void add_bf16(float* x, const uint16_t* y_bf16, int64_t n, void* stream) {
+    if (n <= 0) return;
+    Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
+        x[i] += sycl::bit_cast<float>(static_cast<uint32_t>(y_bf16[i]) << 16);
+    });
+}
+void add_16(const ActView& residual_f32, const ActView& delta, void* stream) {
+    if (residual_f32.rows <= 0 || residual_f32.cols <= 0) return;
+    if (!residual_f32.valid() || !delta.valid()) throw std::logic_error("add_16: invalid ActView");
+    residual_f32.require(ActDtype::FP32);
+    if (residual_f32.rows != delta.rows || residual_f32.cols != delta.cols) {
+        throw std::logic_error("add_16: shape mismatch");
+    }
+    const int64_t n = residual_f32.rows * residual_f32.cols;
+    float* dst = residual_f32.as_f32();
+    if (residual_f32.ld_elems == residual_f32.cols && delta.ld_elems == delta.cols) {
+        if (delta.dtype == ActDtype::FP16) {
+            add_h(dst, delta.as_f16(), n, stream);
+            return;
+        }
+        if (delta.dtype == ActDtype::BF16) {
+            add_bf16(dst, delta.as_bf16(), n, stream);
+            return;
+        }
+        if (delta.dtype == ActDtype::FP32) {
+            const float* src = delta.as_f32();
+            Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { dst[i] += src[i]; });
+            return;
+        }
+        throw std::logic_error("add_16: unsupported delta ActDtype");
+    }
+    const int64_t cols = residual_f32.cols;
+    const int64_t ldx = residual_f32.ld_elems;
+    const int64_t ldy = delta.ld_elems;
+    if (delta.dtype == ActDtype::FP16) {
+        const uint16_t* src = delta.as_f16();
+        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], r = i / cols, c = i - r * cols;
+            dst[r * ldx + c] += kernels::f32_from_f16(src[r * ldy + c]);
+        });
+    } else if (delta.dtype == ActDtype::BF16) {
+        const uint16_t* src = delta.as_bf16();
+        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], r = i / cols, c = i - r * cols;
+            dst[r * ldx + c] += sycl::bit_cast<float>(static_cast<uint32_t>(src[r * ldy + c]) << 16);
+        });
+    } else if (delta.dtype == ActDtype::FP32) {
+        const float* src = delta.as_f32();
+        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], r = i / cols, c = i - r * cols;
+            dst[r * ldx + c] += src[r * ldy + c];
+        });
+    } else {
+        throw std::logic_error("add_16: unsupported delta ActDtype");
+    }
 }
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
