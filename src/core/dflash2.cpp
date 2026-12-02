@@ -11,6 +11,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/draft_head.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
@@ -111,6 +112,7 @@ void Dflash2Drafter::release() {
             if (dvocab_ && !subset_ && !vocab_borrowed_) strata::gpu::free(const_cast<int32_t*>(dvocab_));
         }
         subset_.reset();
+        head_int4_.reset();
         strata::gpu::free(h_logq_);
         strata::gpu::free(h_logd_);
         strata::gpu::free(h_meta_);
@@ -430,8 +432,40 @@ uint64_t Dflash2Drafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab, co
     const bool gathered = sub > 0 && sub < n_vocab;
     const int64_t dv = gathered ? sub : n_vocab;
     uint64_t bytes = (uint64_t) (requested_capacity_rows_ - 1) * (uint64_t) dv * 4;
-    if (gathered) bytes += (uint64_t) dv * head_row_bytes + (uint64_t) dv * 4;
+    if (gathered) {
+        uint64_t rows_b = (uint64_t) dv * head_row_bytes;
+        if (DraftHeadInt4::env_mode() == 1 && N_ > 0 && strata::kernels::int4_had_block(N_) > 0) {
+            const uint64_t int4_b = DraftHeadInt4::estimate_bytes(dv, N_);
+            if (int4_b > 0) rows_b = std::min(rows_b, int4_b);
+        }
+        bytes += rows_b + (uint64_t) dv * 4;
+    }
     return bytes;
+}
+
+bool Dflash2Drafter::try_enable_head_int4(int type, const void* src_rows, size_t row_bytes, int64_t n_rows,
+                                          const int32_t* subset_ids_dev, bool replaces_copy,
+                                          const std::function<void(float*, void*)>& full_probe, int probe_m) {
+    const int mode = DraftHeadInt4::env_mode();
+    if (mode == 0 || src_rows == nullptr || n_rows <= 0 || probe_m <= 0) return false;
+    if (!DraftHeadInt4::type_supported(type, N_)) return false;
+    if (mode != 1 && !DraftHeadInt4::auto_beneficial(type, N_)) return false;
+
+    auto h = std::make_unique<DraftHeadInt4>();
+    std::string int4_err;
+    if (!h->build_from_device(type, src_rows, row_bytes, n_rows, N_, subset_ids_dev, cs_, int4_err)) {
+        std::fprintf(stderr, "xestrata dflash2: INT4-G16 draft head skipped (%s)\n", int4_err.c_str());
+        return false;
+    }
+    // Zero fn_ + N_ before timing so neither the native probe nor INT4-G16 reads uninitialized floats (NaNs).
+    if (!strata::gpu::memset_async(fn_ + N_, 0, (size_t) probe_m * (size_t) N_ * sizeof(float), cs_)) return false;
+    strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, cs_);
+    if (!strata::gpu::stream_sync(cs_)) return false;
+    const uint64_t orig_bytes = row_bytes > 0 ? (uint64_t) n_rows * (uint64_t) row_bytes : 0;
+    if (!h->choose(fn_ + N_, probe_m, full_probe, logits_, cs_, "xestrata dflash2", replaces_copy, orig_bytes))
+        return false;
+    head_int4_ = std::move(h);
+    return true;
 }
 
 bool Dflash2Drafter::bind_raw(EmbedFn embed, HeadFn head, int head_type, int64_t head_rows,
@@ -463,13 +497,14 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, HeadFn head, int head_type, int64_t
 }
 
 bool Dflash2Drafter::bind_host(HostEmbedFn embed, HeadFn head, int64_t head_rows, const int32_t* vocab_dev,
-                               std::string& err) {
+                               std::string& err, const void* head_rows_dev, int head_type, size_t head_row_bytes) {
     const OnDevice on_device(device_);
     std::vector<float> mask((size_t) N_);
     if (!embed(mask_token_, mask.data())) { err = "dflash2: the mask token is outside the model's embedding"; return false; }
     if (!strata::gpu::copy(emb_mask_, mask.data(), mask.size() * 4)) { err = "dflash2: the mask row"; return false; }
     host_embed_ = std::move(embed);
     head_fn_ = std::move(head);
+    head_type_ = head_type;
     n_dvocab_ = head_rows;
     dvocab_ = vocab_dev;
     vocab_borrowed_ = vocab_dev != nullptr;
@@ -483,6 +518,19 @@ bool Dflash2Drafter::bind_host(HostEmbedFn embed, HeadFn head, int64_t head_rows
     }
     vram_ += (uint64_t) (capacity_rows_ - 1) * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
+    if (head_rows_dev != nullptr && head_type >= 0) {
+        const int probe_m = std::min(ndraft_, kDrafts);
+        auto full_probe = [this, probe_m](float* out, void* st) {
+            strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, st);
+            for (int r = 0; r < probe_m; r += 8) {
+                head_fn_(nullptr, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
+                         std::min(8, probe_m - r), out + (size_t) r * (size_t) n_dvocab_, st);
+            }
+        };
+        if (try_enable_head_int4(head_type, head_rows_dev, head_row_bytes, head_rows, nullptr, false, full_probe,
+                                 probe_m))
+            vram_ += head_int4_->bytes();
+    }
     return true;
 }
 
@@ -500,6 +548,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
     HeadFn head_fn = [this](const uint8_t* rows, const uint8_t* xq, const float*, int n, float* y, void* s) {
         strata::kernels::native_mmvq(head_type_, rows, xq, y, N_, (int) n_dvocab_, n, s);
     };
+    const int probe_m = std::min(ndraft_, kDrafts);
     if (!head_native() && shared_.rows != nullptr && shared_.n > 0) {   // the MTP drafter's gathered head: the same bytes, no second copy
         head_w_ = shared_.rows;
         dvocab_ = shared_.vocab_dev;
@@ -514,11 +563,79 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
         }
         vram_ += (uint64_t) (capacity_rows_ - 1) * (uint64_t) n_dvocab_ * 4;
         bound_ = true;
-        std::fprintf(stderr, "xestrata dflash2: %lld-token draft head shared with the MTP, drafter %.0f MiB of VRAM\n",
-                     (long long) n_dvocab_, (double) vram_ / 1048576.0);
+        auto full_probe = [this, probe_m](float* out, void* st) {
+            strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, st);
+            for (int r = 0; r < probe_m; r += 8) {
+                head_fn_(head_w_, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
+                         std::min(8, probe_m - r), out + (size_t) r * (size_t) n_dvocab_, st);
+            }
+        };
+        if (try_enable_head_int4(head_type_, head_w_, head->row_bytes(), n_dvocab_, nullptr, false, full_probe,
+                                 probe_m))
+            vram_ += head_int4_->bytes();
+        std::fprintf(stderr, "xestrata dflash2: %lld-token draft head %s, drafter %.0f MiB of VRAM\n",
+                     (long long) n_dvocab_, head_int4_ ? "INT4-G16 (shared vocab)" : "shared with the MTP",
+                     (double) vram_ / 1048576.0);
         return true;
     }
+    bool tried_subset_int4 = false;
     if (!head_native() && DraftSubset::file_tokens(vocab_file) > 0) {
+        const int int4_mode = DraftHeadInt4::env_mode();
+        const bool try_int4 = int4_mode != 0 && DraftHeadInt4::type_supported(head->type(), N_) &&
+                              (int4_mode == 1 || DraftHeadInt4::auto_beneficial(head->type(), N_));
+        if (try_int4) {
+            std::vector<int32_t> sub_ids;
+            if (std::FILE* vf = std::fopen(vocab_file.c_str(), "rb")) {
+                int32_t v = 0;
+                while (std::fread(&v, sizeof v, 1, vf) == 1)
+                    if (v >= 0 && v < head_rows) sub_ids.push_back(v);
+                std::fclose(vf);
+            }
+            const int64_t n_sub = (int64_t) sub_ids.size();
+            if (n_sub > 0 && n_sub <= head_rows &&
+                (n_sub + strata::kernels::kDf2TopBlocks - 1) / strata::kernels::kDf2TopBlocks <= 4096) {
+                tried_subset_int4 = true;
+                int32_t* dv = nullptr;
+                const bool alloc_logits = logits_ == nullptr;
+                const size_t logits_bytes = (size_t) (capacity_rows_ - 1) * (size_t) n_sub * 4;
+                if (strata::gpu::alloc_device(&dv, sub_ids.size() * 4) &&
+                    strata::gpu::copy(dv, sub_ids.data(), sub_ids.size() * 4) &&
+                    (!alloc_logits || strata::gpu::alloc_device(&logits_, logits_bytes))) {
+                    // Time native_mmvq over the first n_sub contiguous rows of head->weights() to match the subset's
+                    // exact shape without allocating a full-precision DraftSubset copy in VRAM.
+                    auto full_probe = [this, head, n_sub, probe_m](float* out, void* st) {
+                        strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, st);
+                        for (int r = 0; r < probe_m; r += 8) {
+                            strata::kernels::native_mmvq(head->type(), head->weights(),
+                                                         xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r),
+                                                         out + (size_t) r * (size_t) n_sub, N_, (int) n_sub,
+                                                         std::min(8, probe_m - r), st);
+                        }
+                    };
+                    if (try_enable_head_int4(head->type(), head->weights(), head->row_bytes(), n_sub, dv, true,
+                                             full_probe, probe_m)) {
+                        embed_ = std::move(embed);
+                        head_fn_ = std::move(head_fn);
+                        head_w_ = nullptr;
+                        head_type_ = head->type();
+                        n_dvocab_ = n_sub;
+                        dvocab_ = dv;
+                        vram_ += (uint64_t) sub_ids.size() * 4 + head_int4_->bytes() +
+                                 (alloc_logits ? (uint64_t) logits_bytes : 0);
+                        bound_ = true;
+                        std::fprintf(stderr,
+                                     "xestrata dflash2: %lld-token INT4-G16 draft head (%.1f MiB vs %.1f MiB native), "
+                                     "drafter %.0f MiB of VRAM\n",
+                                     (long long) n_dvocab_, (double) head_int4_->bytes() / 1048576.0,
+                                     (double) ((int64_t) n_dvocab_ * row_bytes) / 1048576.0,
+                                     (double) vram_ / 1048576.0);
+                        return true;
+                    }
+                }
+                if (dv != nullptr) strata::gpu::free(dv);
+                if (alloc_logits && logits_ != nullptr) { strata::gpu::free(logits_); logits_ = nullptr; }
+            }
+        }
         auto sub = std::make_shared<DraftSubset>();
         if (!sub->load(vocab_file, head_rows, head->weights(), head->row_bytes(), cs_, "xestrata dflash2", err))
             return false;
@@ -532,10 +649,26 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const ModelGeometry& g, const N
     if (!bind_raw(std::move(embed), std::move(head_fn), head->type(), subset_ ? subset_->size() : head_rows, {}, err))
         return false;
     if (subset_) dvocab_ = subset_->ids_device();   // the subset's own device ids (it owns them)
+    if (!subset_ && !tried_subset_int4) {
+        auto full_probe = [this, probe_m](float* out, void* st) {
+            strata::kernels::quantize_q8_1(fn_ + N_, xq_, N_, probe_m, strata::kernels::Q81Rule::Decode, st);
+            for (int r = 0; r < probe_m; r += 8) {
+                head_fn_(head_w_, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
+                         std::min(8, probe_m - r), out + (size_t) r * (size_t) n_dvocab_, st);
+            }
+        };
+        if (try_enable_head_int4(head_type_, head_w_, head->row_bytes(), n_dvocab_, nullptr, false, full_probe,
+                                 probe_m))
+            vram_ += head_int4_->bytes();
+    }
     if (subset_) {
         std::fprintf(stderr, "xestrata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n",
                      (long long) n_dvocab_, (double) ((int64_t) n_dvocab_ * row_bytes) / 1048576.0,
                      (double) vram_ / 1048576.0);
+    } else if (head_int4_) {
+        std::fprintf(stderr,
+                     "xestrata dflash2: %lld-token INT4-G16 draft head (%.1f MiB), drafter %.0f MiB of VRAM\n",
+                     (long long) n_dvocab_, (double) head_int4_->bytes() / 1048576.0, (double) vram_ / 1048576.0);
     } else {
         std::fprintf(stderr, "xestrata dflash2: %lld-token draft head (shared target head), drafter %.0f MiB of VRAM\n",
                      (long long) n_dvocab_, (double) vram_ / 1048576.0);
@@ -655,12 +788,16 @@ bool Dflash2Drafter::record_block(std::string& err) {
                            group_, eps_, xqp_, xdp_, cs_);
     }
     // rows 1..ndraft, the head's format (fp32: fn_ + N_)
-    quantize_q8_1(fn_ + N_, xq_, N_, drafts, Q81Rule::Decode, cs_);
+    if (!head_int4_) quantize_q8_1(fn_ + N_, xq_, N_, drafts, Q81Rule::Decode, cs_);
     df2_quant_rows(fn_ + N_, N_, drafts, xqp_, xdp_, cs_);   // and the selector projection's
     if (!gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, drafts, xqp_, xdp_, err)) return false;
-    for (int r = 0; r < drafts; r += 8)
-        head_fn_(head_w_, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
-                 std::min(8, drafts - r), logits_ + (size_t) r * n_dvocab_, cs_);
+    if (head_int4_) {
+        head_int4_->logits(fn_ + N_, drafts, logits_, cs_);
+    } else {
+        for (int r = 0; r < drafts; r += 8)
+            head_fn_(head_w_, xq_ + strata::kernels::native_q8_1_rows_bytes(N_, r), fn_ + (size_t) (r + 1) * N_,
+                     std::min(8, drafts - r), logits_ + (size_t) r * n_dvocab_, cs_);
+    }
     df2_topk(logits_, (int) n_dvocab_, dvocab_, drafts, topscratch_, topval_, toptok_, cs_);
     df2_select(hsel_, topval_, toptok_,
                reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
