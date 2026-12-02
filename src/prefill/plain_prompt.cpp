@@ -58,6 +58,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
+#include "strata/prefill/act_contract.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -523,7 +524,8 @@ void PlainModel::prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float
         const int64_t n = std::min(yskn_prompt_rows_, T - t0);
         if (!(reuse_in && t0 == 0 && T <= yskn_prompt_rows_))
             k::yskn_rotate_in_f16(d, x16 + (size_t) t0 * ldx, ldx, (int) n, yskn_x16_, cs_);
-        gm.f16(yskn_x16_, yskn_w16_, yskn_yrot_, n, d.rows, d.cols, 0, dense_half_sums_);
+        gm.f16(yskn_x16_, yskn_w16_, yskn_yrot_, n, d.rows, d.cols, 0,
+               !prefill::prefill_fp32_ref_enabled() && dense_half_sums_);
         k::yskn_rotate_out(d, yskn_yrot_, (int) n, y + (size_t) t0 * ld, ld, cs_);
     }
 }
@@ -539,8 +541,13 @@ bool PlainModel::prompt_dense_int8(const W& w, const float* x, int64_t ldx, floa
     const float* xin = x;
     int64_t xin_ld = ldx;
     if (w.hdmd_block > 0) {
-        if (ldx != w.n_in || P.gemm_elems <= 0 || (size_t) T * (size_t) w.n_in * 2 > (size_t) P.gemm_elems) return false;
-        auto* rot = reinterpret_cast<float*>(P.gemm_scratch);
+        if (ldx != w.n_in || P.gemm_elems <= 0) return false;
+        prefill::ActSlot scratch_slot{P.gemm_scratch, (size_t) P.gemm_elems * sizeof(uint16_t)};
+        const size_t need_bytes = (size_t) T * (size_t) w.n_in * sizeof(float);
+        if (need_bytes > scratch_slot.cap_bytes) return false;
+        const auto rot_view = scratch_slot.bind(prefill::ActDtype::FP32, T, w.n_in, w.n_in,
+                                                prefill::RotState::GgufHadamard, (uint16_t) w.hdmd_block, w.hdmd_signs);
+        float* rot = rot_view.as_f32();
         k::hadamard_rows(x, rot, T, w.n_in, w.hdmd_block, w.hdmd_signs, cs_);
         xin = rot;
         xin_ld = w.n_in;
@@ -1203,9 +1210,12 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     }
     mark(2);
     // routing entry i's output into row i, then the weighted sum (and the gated shared expert)
-    if (!use_mmq || f.tail_off != 0)
-        k::gather_rows(reinterpret_cast<const uint8_t*>(P.dm), N * 4, P.slot, T * K,
-                       reinterpret_cast<uint8_t*>(P.parts), cs);
+    if (!use_mmq || f.tail_off != 0) {
+        prefill::ActSlot dm_slot{P.dm, (size_t) (T * K) * (size_t) N * sizeof(float)};
+        const auto dm_view = dm_slot.bind(prefill::ActDtype::FP32, T * K, N, N);
+        k::gather_rows(reinterpret_cast<const uint8_t*>(dm_view.as_f32()), dm_view.row_bytes(),
+                       P.slot, T * K, reinterpret_cast<uint8_t*>(P.parts), cs);
+    }
     if ((!use_mmq || f.tail_off != 0) && !cpu_experts.empty() && !prompt_cpu_experts(ml, cpu_experts, count, start, err))
         return false;
     return true;
@@ -1458,7 +1468,26 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     const k::QsaShapes qs = attn_shapes();
     strata::gpu::Stream cs = cs_;
     prefill::Gemm& gm = prompt_gemm().gemm;
-    bool x16_rotated = false;
+    const bool fp32_ref = prefill::prefill_fp32_ref_enabled();
+    if (fp32_ref) prefill::log_prefill_fp32_ref_once();
+    const bool use_half_sums = !fp32_ref && dense_half_sums_;
+    const bool iqr_mma_on = k::iqr::mma_usable(cs);
+    const int64_t fs_buf = dense_ ? s.n_ff : std::max<int64_t>(s.n_ff_shexp, s.n_dense_lead > 0 ? s.n_ff : 0);
+    const int64_t gdn_c_buf = 2 * HK * s.ssm_d_state + s.ssm_d_inner;
+    const int64_t x16_max_in = std::max<int64_t>(
+        {N, s.ssm_d_inner, glm_ ? int64_t{0} : NH * HD, fs_buf, s.n_ff_exp, has_mtp_ ? 2 * N : int64_t{0},
+         (int64_t) (glm_ ? s.q_lora_rank : 0), (int64_t) (glm_ ? s.kv_lora_rank : 0)});
+    prefill::ActSlot x_slot{P.x, (size_t) P.T * (size_t) N * sizeof(float)};
+    prefill::ActSlot x16_slot{P.x16, (size_t) P.T * (size_t) x16_max_in * sizeof(uint16_t)};
+    prefill::ActSlot y16_slot{P.y16, (size_t) P.T * (size_t) s.ssm_d_inner * sizeof(uint16_t)};
+    prefill::ActSlot mix_slot{P.mix, (size_t) P.T * (size_t) N * sizeof(float)};
+    prefill::ActSlot moe_out_slot{P.moe_out, (size_t) P.T * (size_t) N * sizeof(float)};
+    const int64_t sh_gate_cols_buf =
+        rad_ != nullptr ? std::max<int64_t>(fs_buf * 2, gdn_c_buf + s.ssm_d_inner) : fs_buf;
+    prefill::ActSlot sh_gate_slot{P.sh_gate, (size_t) P.T * (size_t) sh_gate_cols_buf * sizeof(float)};
+    prefill::ActSlot sh_up_slot{P.sh_up, (size_t) P.T * (size_t) fs_buf * sizeof(float)};
+    prefill::ActSlot iqr_xq_slot{P.iqr_xq, (size_t) P.T * (size_t) x16_max_in};
+    prefill::ActView x16_view;
     const uint16_t* yskn_in_x = nullptr;
     const int8_t* yskn_in_si = nullptr;
     const int32_t* yskn_in_pi = nullptr;
@@ -1466,17 +1495,22 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     int64_t yskn_in_t = 0;
     auto f16 = [&](const float* x, int64_t rows, int64_t cols) {
         kernels::f32_to_f16_bulk(x, P.x16, rows * cols, cs);
-        x16_rotated = false;
+        x16_view = x16_slot.bind(prefill::ActDtype::FP16, rows, cols, cols, prefill::RotState::None);
         yskn_in_x = nullptr;
     };
     auto prep_x16 = [&](const W& w, const float* primal, int64_t rows) {
         if (w.hdmd_block > 0) {
-            if (!x16_rotated) {
-                k::hadamard_rows_f16(P.x16, rows, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
-                x16_rotated = true;
+            if (!x16_view.matches_rot(prefill::RotState::GgufHadamard, (uint16_t) w.hdmd_block, w.hdmd_signs) ||
+                x16_view.rows != rows || x16_view.cols != w.n_in) {
+                if (x16_view.rot != prefill::RotState::None || x16_view.rows != rows || x16_view.cols != w.n_in) {
+                    f16(primal, rows, w.n_in);
+                }
+                k::hadamard_rows_f16(x16_view.as_f16(), rows, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
+                x16_view = x16_slot.bind(prefill::ActDtype::FP16, rows, w.n_in, w.n_in,
+                                         prefill::RotState::GgufHadamard, (uint16_t) w.hdmd_block, w.hdmd_signs);
                 yskn_in_x = nullptr;
             }
-        } else if (x16_rotated) {
+        } else if (x16_view.rot != prefill::RotState::None || x16_view.rows != rows || x16_view.cols != w.n_in) {
             f16(primal, rows, w.n_in);
         }
     };
@@ -1496,7 +1530,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                        : (T <= yskn_prompt_rows_);
             const bool reuse = can_reuse && yskn_in_x == P.x16 && yskn_in_si == d.sign_in && yskn_in_pi == d.perm_in &&
                                yskn_in_cols == d.cols && yskn_in_t == T;
-            prompt_yskn(w, P.x16, w.n_in, y, T, ldy, reuse);
+            prompt_yskn(w, x16_view.as_f16(), w.n_in, y, T, ldy, reuse);
             if (can_reuse) {
                 yskn_in_x = P.x16;
                 yskn_in_si = d.sign_in;
@@ -1508,7 +1542,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             }
             return;
         }
-        gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
+        const uint16_t* x16_ptr = x16_view.as_f16();
+        if (fp32_ref) {
+            gm.native(x16_ptr, w.type, w.data, y, T, w.n_out, w.n_in, ldy, false);
+        } else {
+            gm.native_llm(x16_ptr, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
+        }
     };
     // the routed experts in their quantized blocks (int8 products, iq_mmq: on the matrix engines, else by dp4a where the
     // FP16 products have none either) where every layer's types are theirs (prompt_int8, decided with the buffers) and
@@ -1639,35 +1678,46 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 pg.identity = true;
             }
             const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
-            // Shared FP16 prefill fast path for .rad IQR-V4 weights: for T >= 64, dequantize row strips directly to
-            // FP16 into the already-allocated `P.gemm_scratch` and multiply through `prefill::Gemm::f16` (oneDNN on
-            // Arc, rocBLAS on AMD, cuBLAS on NVIDIA, xmx_gemm fallback), paired with orthonormal FWHT128 in `P.x16`.
+            const auto iqr_scale_gran =
+                iqr_act_mode_ == 1 ? prefill::ScaleGranularity::Group256 : prefill::ScaleGranularity::Group128;
+            const auto x_view = x_slot.bind(prefill::ActDtype::FP32, T, N, N);
+            // C7: when int8 matrix engines are available (Arc XMX, AMD WMMA, NVIDIA Tensor Core), run .rad IQR-V4
+            // through fused in-register trellis dequant + INT8 MMA (`iqr::gemm` / `iqr::gemm_bf16`) with zero full-weight
+            // FP16 VRAM round-trip. Keep `iqr_dequant_f16 + Gemm::f16` as the explicit `XESTRATA_PREFILL_FP32_REF=1`
+            // reference path and as the large-T fallback on DP4a-only devices without INT8 matrix engines.
             auto can_rad_f16 = [&](const W& w) {
-                return T >= 64 && w.iq != nullptr &&
+                const bool use_dequant_f16 = fp32_ref || (!iqr_mma_on && T >= 64);
+                return use_dequant_f16 && w.iq != nullptr &&
                        (w.iq->form.kind == k::iqr::Kind::TrellisMad || w.iq->form.kind == k::iqr::Kind::SignedI8) &&
                        (w.n_out % 16) == 0 && (w.n_in % k::iqr::kBlockK) == 0 && P.gemm_scratch != nullptr &&
                        (P.gemm_elems / w.n_in) >= 16;
             };
-            auto proj_iqr_f16 = [&](const W& w, const uint16_t* x16_rot, float* y, int64_t ldy = 0, bool add = false) {
+            auto proj_iqr_f16 = [&](const W& w, const prefill::ActView& x16_rot, float* y, int64_t ldy = 0,
+                                    bool add = false) {
+                x16_rot.require_rot(prefill::RotState::RadFwht128Orthonormal, (uint16_t) k::iqr::kBlockK);
+                const uint16_t* x16_ptr = x16_rot.as_f16();
                 const int64_t n_out = w.n_out, k_in = w.n_in;
                 const int64_t ld = ldy > 0 ? ldy : n_out;
                 const int64_t strip = std::min<int64_t>(n_out, (P.gemm_elems / k_in / 16) * 16);
                 for (int64_t r0 = 0; r0 < n_out; r0 += strip) {
                     const int64_t nr = std::min<int64_t>(strip, n_out - r0);
                     k::rad_ops::iqr_dequant_f16(*w.iq, r0, nr, P.gemm_scratch, cs);
-                    gm.f16(x16_rot, P.gemm_scratch, y + r0, T, nr, k_in, ld, false, add);
+                    gm.f16(x16_ptr, P.gemm_scratch, y + r0, T, nr, k_in, ld, false, add);
                 }
             };
             // from the normed rows: int8 where it can, else FP16 (x16, written once a layer if any product needs it),
             // its sums in FP16 where that was measured faster (a norm's rows keep them in FP16's range)
             auto proj_hn = [&](const W& w, float* y, int64_t ldy = 0) {
                 if (w.iq != nullptr) {
-                    k::iqr::gemm(*w.iq, P.iqr_xq, P.iqr_xs, (int) T, y, ldy > 0 ? ldy : w.n_out, cs);
+                    const auto xq_v = iqr_xq_slot.bind_i8(T, w.n_in, P.iqr_xs, iqr_scale_gran,
+                                                          prefill::RotState::RadFwht128UnnormI8,
+                                                          (uint16_t) k::iqr::kBlockK);
+                    k::iqr::gemm(*w.iq, xq_v.as_i8(), xq_v.scale, (int) T, y, ldy > 0 ? ldy : w.n_out, cs);
                     return;
                 }
                 if (!dense(w, P.hn, N, y, T, ldy)) {
                     prep_x16(w, P.hn, T);
-                    proj(w, y, T, ldy, dense_half_sums_);
+                    proj(w, y, T, ldy, use_half_sums);
                 }
             };
             // the products whose sums are read once, by the residual's add or the SwiGLU, in FP16 as they come where
@@ -1675,10 +1725,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             // prompt 75 ms of 1.0 s at 4K, 2026-11-07); y16 in the FP32 buffer's room
             // (not with plamo3's norms after the mixer and the FFN: their inputs are the products' FP32 rows)
             // (nor with a .yskn or .rad model's: their products' sums leave through their rotation in FP32)
-            const bool half_rows = dense_half_sums_ && !hooked && !plamo_ && !loop && yskn_ == nullptr &&
+            const bool half_rows = use_half_sums && !hooked && !plamo_ && !loop && yskn_ == nullptr &&
                                    rad_ == nullptr && T >= dense_native_rows_ && gm.half_ok(cs);
-            auto proj_h = [&](const W& w, void* y) {
-                gm.native_half(P.x16, w.type, w.data, static_cast<uint16_t*>(y), T, w.n_out, w.n_in);
+            auto proj_h = [&](const W& w, const prefill::ActView& dst) {
+                gm.native_half(x16_view.as_f16(), w.type, w.data, dst.as_f16(), T, w.n_out, w.n_in);
             };
             // the last token's logits, by the decode's head (an encoder's chunks write their rows instead, below)
             auto last_logits = [&] {
@@ -1752,7 +1802,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     auto proj_mtp = [&](const W& w, float* y) {
                         if (!dense(w, P.hn, N, y, mT)) {
                             prep_x16(w, P.hn, mT);
-                            proj(w, y, mT, 0, dense_half_sums_);
+                            proj(w, y, mT, 0, use_half_sums);
                         }
                     };
                     proj_mtp(mb.k, P.kraw);
@@ -1879,7 +1929,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     if (iqr_attn_f16) {
                         k::rad_ops::rmsnorm_fwht_f16(mhc ? P.g_y : P.x, b.attn_norm, (int) T, (int) N, eps, P.x16,
                                                      need_hn ? P.hn : nullptr, cs);
-                        x16_rotated = false;
+                        x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, N, N,
+                                                 prefill::RotState::RadFwht128Orthonormal,
+                                                 (uint16_t) k::iqr::kBlockK);
                         yskn_in_x = nullptr;
                     } else {
                         k::iqr::rmsnorm_had_quant_i8(mhc ? P.g_y : P.x, nullptr, b.attn_norm, (int) T, (int) N, eps,
@@ -1898,7 +1950,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                        P.y16, T, cs);
                         if (!dense(b.ssm_out, P.y, s.ssm_d_inner, P.mix, T))
                             gm.native(P.y16, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in,
-                                      0, dense_half_sums_);
+                                      0, use_half_sums);
                         steer_block_out(b, T, P.mix, cs);
                         k::add_inplace(P.x, P.mix, T * N, cs);
                         mark(0, t_mark);
@@ -1962,7 +2014,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (opt_.kv_i4r != 0) k::fwht_i4r(P.attn, T * NH, (int) HD, true, cs);
                         if (!dense(b.o, P.attn, NH * HD, P.mix, T)) {
                             f16(P.attn, T, NH * HD);
-                            proj(b.o, P.mix, T, 0, dense_half_sums_);
+                            proj(b.o, P.mix, T, 0, use_half_sums);
                         }
                         steer_block_out(b, T, P.mix, cs);
                         k::add_inplace(P.x, P.mix, T * N, cs);
@@ -2000,6 +2052,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     unbind_block(l);
                     continue;
                 }
+                bool mix_added_to_x = false;
+                prefill::ActView mix_view;
                 if (b.recurrent) {
                     auto part = [&](int stage) {   // the profile's GDN parts, summed into stage 0 as well
                         if (!profile) return;
@@ -2010,16 +2064,16 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     part(0);   // the norm and its FP16 copy
                     if (b.qkv_all.iq != nullptr) {
                         if (iqr_attn_f16) {
-                            proj_iqr_f16(b.qkv_all, P.x16, P.sh_gate, gdn_c + s.ssm_d_inner);
+                            proj_iqr_f16(b.qkv_all, x16_view, P.sh_gate, gdn_c + s.ssm_d_inner);
                         } else {
                             k::iqr::gemm(*b.qkv_all.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, gdn_c + s.ssm_d_inner, cs);
                         }
                         k::rad_ops::split_rows_f32(P.sh_gate, P.qkv, P.z, (int) T, gdn_c, s.ssm_d_inner, cs);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
                     } else if (iqr_attn_f16) {
-                        proj_iqr_f16(b.qkv, P.x16, P.qkv);
+                        proj_iqr_f16(b.qkv, x16_view, P.qkv);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
-                        proj_iqr_f16(b.z, P.x16, P.z);
+                        proj_iqr_f16(b.z, x16_view, P.z);
                     } else {
                         proj_hn(b.qkv, P.qkv);
                         if (lr) add_lora(lr->gdn_qkv, P.hn, N, P.qkv, gdn_c, N, gdn_c);
@@ -2028,7 +2082,6 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     hook(ProductHook::kQkv, b.qkv, P.x16, P.qkv);
                     hook(ProductHook::kZ, b.z, P.x16, P.z);
                     part(5);
-                    if (iqr_attn_f16 && b.alpha.type != 0) f16(P.hn, T, N);
                     if (b.beta_alpha_all.data != nullptr && b.alpha.data == b.beta_alpha_all.data && !hooked) {
                         if (b.beta_alpha_all.type == 0)
                             k::f32_gemm_rows(P.hn, N, static_cast<const float*>(b.beta_alpha_all.data), P.ab, 2 * HV,
@@ -2062,60 +2115,93 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     part(8);
                     // (y16, the normed and gated output, exists only in FP16: no float rows to round to int8; normed,
                     // its sums in FP16 as proj_hn's)
-                    const uint16_t* ssm_in = P.y16;
+                    const auto y16_view = y16_slot.bind(prefill::ActDtype::FP16, T, s.ssm_d_inner, s.ssm_d_inner);
+                    prefill::ActView ssm_in_view = y16_view;
                     if (b.ssm_out.hdmd_block > 0) {
                         if (b.ssm_out.hdmd_gdn_v_perm) {
-                            k::gdn_v_tiled_to_grouped_f16(P.y16, P.x16, T, (int) (b.ssm_out.n_in / HV), (int) HK,
-                                                          (int) (HV / HK), cs);
+                            k::gdn_v_tiled_to_grouped_f16(y16_view.as_f16(), P.x16, T,
+                                                          (int) (b.ssm_out.n_in / HV), (int) HK, (int) (HV / HK), cs);
                             k::hadamard_rows_f16(P.x16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block, b.ssm_out.hdmd_signs, cs);
-                            ssm_in = P.x16;
-                            x16_rotated = true;
-                        } else {
-                            k::hadamard_rows_f16(P.y16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block, b.ssm_out.hdmd_signs, cs);
-                        }
-                    }
-                    if (b.ssm_out.iq != nullptr) {
-                        if (can_rad_f16(b.ssm_out)) {
-                            k::rad_ops::fwht_f16_from_f16(P.y16, s.ssm_d_inner, (int) T, (int) s.ssm_d_inner, P.x16, cs);
-                            proj_iqr_f16(b.ssm_out, P.x16, P.mix, N);
-                            x16_rotated = false;
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, b.ssm_out.n_in, b.ssm_out.n_in,
+                                                     prefill::RotState::GgufHadamard, (uint16_t) b.ssm_out.hdmd_block,
+                                                     b.ssm_out.hdmd_signs);
+                            ssm_in_view = x16_view;
+                            yskn_in_x = nullptr;
+                        } else if ((lr && lr->gdn_out.a) || hooked) {
+                            // Keep unrotated P.y16 intact for LoRA / ProductHook by rotating a copy in P.x16.
+                            if (!strata::gpu::copy_async(P.x16, y16_view.as_f16(),
+                                                         (size_t) T * (size_t) b.ssm_out.n_in * sizeof(uint16_t), cs)) {
+                                err = std::string("plain prompt: ssm_out rotation copy: ") + strata::gpu::last_error();
+                                return false;
+                            }
+                            k::hadamard_rows_f16(P.x16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block, b.ssm_out.hdmd_signs, cs);
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, b.ssm_out.n_in, b.ssm_out.n_in,
+                                                     prefill::RotState::GgufHadamard, (uint16_t) b.ssm_out.hdmd_block,
+                                                     b.ssm_out.hdmd_signs);
+                            ssm_in_view = x16_view;
                             yskn_in_x = nullptr;
                         } else {
-                            k::rad_ops::had_quant_act_i8_f16(P.y16, s.ssm_d_inner, (int) T, (int) s.ssm_d_inner, P.iqr_xq,
-                                                             P.iqr_xs, iqr_mode, cs);
-                            k::iqr::gemm(*b.ssm_out.iq, P.iqr_xq, P.iqr_xs, (int) T, P.mix, N, cs);
+                            k::hadamard_rows_f16(P.y16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block, b.ssm_out.hdmd_signs, cs);
+                            ssm_in_view = y16_slot.bind(prefill::ActDtype::FP16, T, b.ssm_out.n_in, b.ssm_out.n_in,
+                                                        prefill::RotState::GgufHadamard, (uint16_t) b.ssm_out.hdmd_block,
+                                                        b.ssm_out.hdmd_signs);
+                        }
+                    }
+                    const uint16_t* ssm_in = ssm_in_view.as_f16();
+                    if (b.ssm_out.iq != nullptr) {
+                        if (can_rad_f16(b.ssm_out)) {
+                            k::rad_ops::fwht_f16_from_f16(y16_view.as_f16(), s.ssm_d_inner, (int) T,
+                                                          (int) s.ssm_d_inner, P.x16, cs);
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, s.ssm_d_inner, s.ssm_d_inner,
+                                                     prefill::RotState::RadFwht128Orthonormal,
+                                                     (uint16_t) k::iqr::kBlockK);
+                            proj_iqr_f16(b.ssm_out, x16_view, P.mix, N);
+                            yskn_in_x = nullptr;
+                        } else {
+                            k::rad_ops::had_quant_act_i8_f16(y16_view.as_f16(), s.ssm_d_inner,
+                                                             (int) T, (int) s.ssm_d_inner, P.iqr_xq, P.iqr_xs, iqr_mode,
+                                                             cs);
+                            const auto ssm_xq = iqr_xq_slot.bind_i8(T, s.ssm_d_inner, P.iqr_xs, iqr_scale_gran,
+                                                                    prefill::RotState::RadFwht128UnnormI8,
+                                                                    (uint16_t) k::iqr::kBlockK);
+                            const bool fused_mix_add = !fp32_ref && !mhc && b.attn_post == nullptr &&
+                                                       !(lr && lr->gdn_out.a) && !k::cvec().covers_block_out(cvec_l);
+                            const auto dst_v = fused_mix_add ? x_view : mix_slot.bind(prefill::ActDtype::FP32, T, N, N);
+                            k::iqr::gemm_view(*b.ssm_out.iq, ssm_xq, dst_v, cs, fused_mix_add);
+                            mix_added_to_x = fused_mix_add;
                         }
                         if (lr && lr->gdn_out.a) {
-                            k::loop_f16_to_f32(P.y16, P.y, T * s.ssm_d_inner, cs);
+                            k::loop_f16_to_f32(y16_view.as_f16(), P.y, T * s.ssm_d_inner, cs);
                             add_lora(lr->gdn_out, P.y, s.ssm_d_inner, P.mix, N, s.ssm_d_inner, N);
                         }
                     } else if (b.ssm_out.yk != nullptr) {
                         yskn_in_x = nullptr;
                         prompt_yskn(b.ssm_out, ssm_in, b.ssm_out.n_in, P.mix, T, 0);
                         if (lr && lr->gdn_out.a) {
-                            k::loop_f16_to_f32(P.y16, P.y, T * s.ssm_d_inner, cs);
+                            k::loop_f16_to_f32(y16_view.as_f16(), P.y, T * s.ssm_d_inner, cs);
                             add_lora(lr->gdn_out, P.y, s.ssm_d_inner, P.mix, N, s.ssm_d_inner, N);
                         }
-                        hook(ProductHook::kSsmOut, b.ssm_out, ssm_in, P.mix);
+                        hook(ProductHook::kSsmOut, b.ssm_out, y16_view.as_f16(), P.mix);
                     } else if (blk_half) {
-                        gm.native_half(ssm_in, b.ssm_out.type, b.ssm_out.data, reinterpret_cast<uint16_t*>(P.mix), T,
+                        mix_view = mix_slot.bind(prefill::ActDtype::FP16, T, N, N);
+                        gm.native_half(ssm_in, b.ssm_out.type, b.ssm_out.data, mix_view.as_f16(), T,
                                        b.ssm_out.n_out, b.ssm_out.n_in);
                     } else {
                         gm.native(ssm_in, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in, 0,
-                                  dense_half_sums_);
+                                  use_half_sums);
                         if (lr && lr->gdn_out.a) {
-                            k::loop_f16_to_f32(P.y16, P.y, T * s.ssm_d_inner, cs);
+                            k::loop_f16_to_f32(y16_view.as_f16(), P.y, T * s.ssm_d_inner, cs);
                             add_lora(lr->gdn_out, P.y, s.ssm_d_inner, P.mix, N, s.ssm_d_inner, N);
                         }
-                        hook(ProductHook::kSsmOut, b.ssm_out, ssm_in, P.mix);
+                        hook(ProductHook::kSsmOut, b.ssm_out, y16_view.as_f16(), P.mix);
                     }
                     part(9);
                 } else {
                     const int64_t a = b.attn;
                     if (iqr_attn_f16) {
-                        proj_iqr_f16(b.q, P.x16, P.qfull);
-                        proj_iqr_f16(b.k, P.x16, P.kraw);
-                        proj_iqr_f16(b.v, P.x16, P.vcur);
+                        proj_iqr_f16(b.q, x16_view, P.qfull);
+                        proj_iqr_f16(b.k, x16_view, P.kraw);
+                        proj_iqr_f16(b.v, x16_view, P.vcur);
                     } else {
                         proj_hn(b.q, P.qfull);
                         proj_hn(b.k, P.kraw);
@@ -2304,39 +2390,51 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     if (b.o.iq != nullptr) {
                         if (can_rad_f16(b.o)) {
                             k::rad_ops::fwht_f16_from_f32(ao, NH * HD, (int) T, (int) (NH * HD), P.x16, cs);
-                            proj_iqr_f16(b.o, P.x16, P.mix, N);
-                            x16_rotated = false;
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, NH * HD, NH * HD,
+                                                     prefill::RotState::RadFwht128Orthonormal,
+                                                     (uint16_t) k::iqr::kBlockK);
+                            proj_iqr_f16(b.o, x16_view, P.mix, N);
                             yskn_in_x = nullptr;
                         } else {
                             k::iqr::had_quant_act_i8(ao, NH * HD, (int) T, (int) (NH * HD), P.iqr_xq, P.iqr_xs, iqr_mode, cs);
-                            k::iqr::gemm(*b.o.iq, P.iqr_xq, P.iqr_xs, (int) T, P.mix, N, cs);
+                            const auto o_xq = iqr_xq_slot.bind_i8(T, NH * HD, P.iqr_xs, iqr_scale_gran,
+                                                                  prefill::RotState::RadFwht128UnnormI8,
+                                                                  (uint16_t) k::iqr::kBlockK);
+                            const bool fused_mix_add = !fp32_ref && !mhc && b.attn_post == nullptr &&
+                                                       !(lr && lr->attn_o.a) && !k::cvec().covers_block_out(cvec_l);
+                            const auto dst_v = fused_mix_add ? x_view : mix_slot.bind(prefill::ActDtype::FP32, T, N, N);
+                            k::iqr::gemm_view(*b.o.iq, o_xq, dst_v, cs, fused_mix_add);
+                            mix_added_to_x = fused_mix_add;
                         }
                         if (lr) add_lora(lr->attn_o, ao, NH * HD, P.mix, N, NH * HD, N);
                     } else if (blk_half) {
                         f16(ao, T, NH * HD);
                         prep_x16(b.o, ao, T);
-                        proj_h(b.o, P.mix);
+                        mix_view = mix_slot.bind(prefill::ActDtype::FP16, T, N, N);
+                        proj_h(b.o, mix_view);
                     } else {
                         if (!dense(b.o, ao, NH * HD, P.mix, T)) {
                             f16(ao, T, NH * HD);
                             prep_x16(b.o, ao, T);
-                            proj(b.o, P.mix, T, 0, dense_half_sums_);   // averages of V's rows: in FP16's range as well
+                            proj(b.o, P.mix, T, 0, use_half_sums);   // averages of V's rows: in FP16's range as well
                             hook(ProductHook::kO, b.o, P.x16, P.mix);
                         }
                         if (lr) add_lora(lr->attn_o, ao, NH * HD, P.mix, N, NH * HD, N);
                     }
                 }
-                if (!blk_half) steer_block_out(b, T, P.mix, cs);
-                if (mhc) {
-                    k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
-                    route(b.hc_ffn_fn, b.hc_ffn_bias);
-                } else if (blk_half) {
-                    prefill::add_h(P.x, reinterpret_cast<const uint16_t*>(P.mix), T * N, cs);
-                } else if (b.attn_post != nullptr) {   // plamo3: the mixer's output normed before the add
-                    k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, eps, cs);
-                    k::add_inplace(P.x, P.hn, T * N, cs);
-                } else {
-                    k::add_inplace(P.x, P.mix, T * N, cs);
+                if (!mix_added_to_x) {
+                    if (!blk_half) steer_block_out(b, T, P.mix, cs);
+                    if (mhc) {
+                        k::glm5_hc_post(P.mix, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
+                        route(b.hc_ffn_fn, b.hc_ffn_bias);
+                    } else if (blk_half) {
+                        prefill::add_16(x_view, mix_view, cs);
+                    } else if (b.attn_post != nullptr) {   // plamo3: the mixer's output normed before the add
+                        k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, eps, cs);
+                        k::add_inplace(P.x, P.hn, T * N, cs);
+                    } else {
+                        k::add_inplace(P.x, P.mix, T * N, cs);
+                    }
                 }
                 mark(b.recurrent ? 0 : 4, t_mark);
 
@@ -2346,6 +2444,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                          b.sh_down.iq != nullptr;
                     if (iqr_ffn) {
                         const bool has_down_lora = lr != nullptr && lr->mlp_down.a != nullptr;
+                        const bool has_up_lora = lr != nullptr && lr->mlp_up.a != nullptr;
                         const bool iqr_ffn_f16 =
                             (b.gu_all.iq != nullptr ? can_rad_f16(b.gu_all)
                                                     : (can_rad_f16(b.sh_gate) && can_rad_f16(b.sh_up))) &&
@@ -2355,38 +2454,74 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         if (iqr_ffn_f16) {
                             k::rad_ops::rmsnorm_fwht_f16(mhc ? P.g_y : P.x, b.post_norm, (int) T, (int) N, eps, P.x16,
                                                          lr ? P.hn : nullptr, cs);
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, N, N,
+                                                     prefill::RotState::RadFwht128Orthonormal,
+                                                     (uint16_t) k::iqr::kBlockK);
                             if (b.gu_all.iq != nullptr) {
-                                proj_iqr_f16(b.gu_all, P.x16, P.sh_gate, 2 * df);
-                                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_gate + df, 2 * df, N, df);
+                                proj_iqr_f16(b.gu_all, x16_view, P.sh_gate, 2 * df);
+                                if (has_up_lora) add_lora(lr->mlp_up, P.hn, N, P.sh_gate + df, 2 * df, N, df);
                                 k::rad_ops::gated_fwht_f16(P.sh_gate, nullptr, (int) T, (int) df, P.x16,
                                                            has_down_lora ? P.gu : nullptr, cs);
                             } else {
-                                proj_iqr_f16(b.sh_gate, P.x16, P.sh_gate, df);
-                                proj_iqr_f16(b.sh_up, P.x16, P.sh_up, df);
-                                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
+                                proj_iqr_f16(b.sh_gate, x16_view, P.sh_gate, df);
+                                proj_iqr_f16(b.sh_up, x16_view, P.sh_up, df);
+                                if (has_up_lora) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
                                 k::rad_ops::gated_fwht_f16(P.sh_gate, P.sh_up, (int) T, (int) df, P.x16,
                                                            has_down_lora ? P.gu : nullptr, cs);
                             }
-                            proj_iqr_f16(b.sh_down, P.x16, P.moe_out, N, false);
-                            x16_rotated = false;
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, df, df,
+                                                     prefill::RotState::RadFwht128Orthonormal,
+                                                     (uint16_t) k::iqr::kBlockK);
+                            proj_iqr_f16(b.sh_down, x16_view, P.moe_out, N, false);
                             yskn_in_x = nullptr;
                         } else {
+                            // C8: keep .rad FFN gate/up intermediates in BF16 (same exponent range as FP32, half the
+                            // VRAM bandwidth) when LoRA and XESTRATA_PREFILL_FP32_REF=1 are inactive.
+                            const bool iqr_bf16_act = !fp32_ref && !has_up_lora && !has_down_lora;
                             k::iqr::rmsnorm_had_quant_i8(mhc ? P.g_y : P.x, nullptr, b.post_norm, (int) T, (int) N, eps,
                                                          0.0f, P.iqr_xq, P.iqr_xs, lr ? P.hn : nullptr, iqr_mode, cs);
-                            if (b.gu_all.iq != nullptr) {
-                                k::iqr::gemm(*b.gu_all.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, 2 * df, cs);
-                                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_gate + df, 2 * df, N, df);
-                                k::iqr::gated_had_quant_i8(P.sh_gate, nullptr, (int) T, (int) df, k::iqr::ActMode::SiLU,
-                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode, cs);
+                            const auto ffn_xq = iqr_xq_slot.bind_i8(T, N, P.iqr_xs, iqr_scale_gran,
+                                                                    prefill::RotState::RadFwht128UnnormI8,
+                                                                    (uint16_t) k::iqr::kBlockK);
+                            if (iqr_bf16_act) {
+                                if (b.gu_all.iq != nullptr) {
+                                    const auto gu_bf16 = sh_gate_slot.bind(prefill::ActDtype::BF16, T, 2 * df, 2 * df);
+                                    k::iqr::gemm_view(*b.gu_all.iq, ffn_xq, gu_bf16, cs);
+                                    k::iqr::gated_had_quant_i8_bf16(gu_bf16.as_bf16(), nullptr, (int) T, (int) df,
+                                                                    k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs, nullptr,
+                                                                    iqr_mode, cs);
+                                } else {
+                                    const auto g_bf16 = sh_gate_slot.bind(prefill::ActDtype::BF16, T, df, df);
+                                    const auto u_bf16 = sh_up_slot.bind(prefill::ActDtype::BF16, T, df, df);
+                                    k::iqr::gemm_view(*b.sh_gate.iq, ffn_xq, g_bf16, cs);
+                                    k::iqr::gemm_view(*b.sh_up.iq, ffn_xq, u_bf16, cs);
+                                    k::iqr::gated_had_quant_i8_bf16(g_bf16.as_bf16(), u_bf16.as_bf16(), (int) T,
+                                                                    (int) df, k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs,
+                                                                    nullptr, iqr_mode, cs);
+                                }
+                            } else if (b.gu_all.iq != nullptr) {
+                                const auto gu_f32 = sh_gate_slot.bind(prefill::ActDtype::FP32, T, 2 * df, 2 * df);
+                                k::iqr::gemm_view(*b.gu_all.iq, ffn_xq, gu_f32, cs);
+                                if (has_up_lora) add_lora(lr->mlp_up, P.hn, N, P.sh_gate + df, 2 * df, N, df);
+                                k::iqr::gated_had_quant_i8(gu_f32.as_f32(), nullptr, (int) T, (int) df,
+                                                           k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs,
+                                                           has_down_lora ? P.gu : nullptr, iqr_mode, cs);
                             } else {
-                                k::iqr::gemm(*b.sh_gate.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_gate, df, cs);
-                                k::iqr::gemm(*b.sh_up.iq, P.iqr_xq, P.iqr_xs, (int) T, P.sh_up, df, cs);
-                                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
-                                k::iqr::gated_had_quant_i8(P.sh_gate, P.sh_up, (int) T, (int) df, k::iqr::ActMode::SiLU,
-                                                           P.iqr_xq, P.iqr_xs, has_down_lora ? P.gu : nullptr, iqr_mode, cs);
+                                const auto g_f32 = sh_gate_slot.bind(prefill::ActDtype::FP32, T, df, df);
+                                const auto u_f32 = sh_up_slot.bind(prefill::ActDtype::FP32, T, df, df);
+                                k::iqr::gemm_view(*b.sh_gate.iq, ffn_xq, g_f32, cs);
+                                k::iqr::gemm_view(*b.sh_up.iq, ffn_xq, u_f32, cs);
+                                if (has_up_lora) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
+                                k::iqr::gated_had_quant_i8(g_f32.as_f32(), u_f32.as_f32(), (int) T, (int) df,
+                                                           k::iqr::ActMode::SiLU, P.iqr_xq, P.iqr_xs,
+                                                           has_down_lora ? P.gu : nullptr, iqr_mode, cs);
                             }
-                            k::iqr::gemm(*b.sh_down.iq, P.iqr_xq, P.iqr_xs, (int) T, fused_add ? P.x : P.moe_out, N, cs,
-                                         fused_add);
+                            const auto down_xq = iqr_xq_slot.bind_i8(T, df, P.iqr_xs, iqr_scale_gran,
+                                                                     prefill::RotState::RadFwht128UnnormI8,
+                                                                     (uint16_t) k::iqr::kBlockK);
+                            const auto down_dst =
+                                fused_add ? x_view : moe_out_slot.bind(prefill::ActDtype::FP32, T, N, N);
+                            k::iqr::gemm_view(*b.sh_down.iq, down_xq, down_dst, cs, fused_add);
                         }
                         if (!fused_add) {
                             if (has_down_lora) add_lora(lr->mlp_down, P.gu, df, P.moe_out, N, df, N);
@@ -2413,19 +2548,24 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
                     f16(P.hn, T, N);
                     if (blk_half) {   // gate, up, the SwiGLU and down's sums for the residual all in FP16
+                        const auto g16_v = sh_gate_slot.bind(prefill::ActDtype::FP16, T, df, df);
+                        const auto u16_v = sh_up_slot.bind(prefill::ActDtype::FP16, T, df, df);
                         prep_x16(b.sh_gate, P.hn, T);
-                        proj_h(b.sh_gate, P.sh_gate);
+                        proj_h(b.sh_gate, g16_v);
                         prep_x16(b.sh_up, P.hn, T);
-                        proj_h(b.sh_up, P.sh_up);
-                        prefill::swiglu_pair_h(reinterpret_cast<const uint16_t*>(P.sh_gate),
-                                               reinterpret_cast<const uint16_t*>(P.sh_up), P.x16, T, cs, df);
-                        x16_rotated = false;
+                        proj_h(b.sh_up, u16_v);
+                        x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, df, df, prefill::RotState::None);
+                        prefill::swiglu_pair_16(g16_v, u16_v, x16_view, cs);
+                        yskn_in_x = nullptr;
                         if (b.sh_down.hdmd_block > 0) {
                             k::hadamard_rows_f16(P.x16, T, df, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
-                            x16_rotated = true;
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, df, df,
+                                                     prefill::RotState::GgufHadamard, (uint16_t) b.sh_down.hdmd_block,
+                                                     b.sh_down.hdmd_signs);
                         }
-                        proj_h(b.sh_down, P.moe_out);
-                        prefill::add_h(P.x, reinterpret_cast<const uint16_t*>(P.moe_out), T * N, cs);
+                        const auto moe16_v = moe_out_slot.bind(prefill::ActDtype::FP16, T, N, N);
+                        proj_h(b.sh_down, moe16_v);
+                        prefill::add_16(x_view, moe16_v, cs);
                         steer(b, T, P.x, cs);
                         tap_rows(l, P.x, 1, T, p0, false, cs);   // DFlash2's prompt taps
                         if (!after_loop_block()) return false;
@@ -2450,15 +2590,17 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, df);
                         if (lr && lr->mlp_down.a)
                             k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (df * T), 1, cs);
-                        x16_rotated = false;
+                        x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, df, df, prefill::RotState::None);
                         yskn_in_x = nullptr;
                         if (b.sh_down.hdmd_block > 0) {
                             k::hadamard_rows_f16(P.x16, T, df, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
-                            x16_rotated = true;
+                            x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, df, df,
+                                                     prefill::RotState::GgufHadamard, (uint16_t) b.sh_down.hdmd_block,
+                                                     b.sh_down.hdmd_signs);
                         }
                         // its sums in FP16 too where they were measured faster, as llama.cpp's cuBLAS products of FP16
                         // weights take every product's (its default precision): the SwiGLU's rows are in FP16 already
-                        proj(b.sh_down, P.moe_out, T, 0, dense_half_sums_);
+                        proj(b.sh_down, P.moe_out, T, 0, use_half_sums);
                         if (lr && lr->mlp_down.a) add_lora(lr->mlp_down, P.sh_gate, df, P.moe_out, N, df, N);
                         hook(ProductHook::kDown, b.sh_down, P.x16, P.moe_out);
                     }
@@ -2505,6 +2647,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 miss_n += rst.miss_n;
                 if (has_shared_) {   // shared = down(silu(gate) * up): the SwiGLU into FP16 (x16 is free again)
                     prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
+                    x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, FS, FS, prefill::RotState::None);
                     yskn_in_x = nullptr;
                     proj(b.sh_down, P.shared, T);
                 }
@@ -2818,7 +2961,16 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
         pg.identity = true;
     }
 
-    bool x16_rotated = false;
+    const bool fp32_ref = prefill::prefill_fp32_ref_enabled();
+    if (fp32_ref) prefill::log_prefill_fp32_ref_once();
+    const bool use_half_sums = !fp32_ref && dense_half_sums_;
+    const int64_t fs_buf = dense_ ? s.n_ff : std::max<int64_t>(s.n_ff_shexp, s.n_dense_lead > 0 ? s.n_ff : 0);
+    const int64_t x16_max_in = std::max<int64_t>(
+        {N, s.ssm_d_inner, glm_ ? int64_t{0} : NH * HD, fs_buf, s.n_ff_exp, has_mtp_ ? 2 * N : int64_t{0}});
+    prefill::ActSlot x_slot{P.x, (size_t) P.T * (size_t) N * sizeof(float)};
+    prefill::ActSlot x16_slot{P.x16, (size_t) P.T * (size_t) x16_max_in * sizeof(uint16_t)};
+    prefill::ActSlot mix_slot{P.mix, (size_t) P.T * (size_t) N * sizeof(float)};
+    prefill::ActView x16_view;
     const uint16_t* yskn_in_x = nullptr;
     const int8_t* yskn_in_si = nullptr;
     const int32_t* yskn_in_pi = nullptr;
@@ -2826,17 +2978,22 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     int64_t yskn_in_t = 0;
     auto f16 = [&](const float* x, int64_t rows, int64_t cols) {
         kernels::f32_to_f16_bulk(x, P.x16, rows * cols, cs);
-        x16_rotated = false;
+        x16_view = x16_slot.bind(prefill::ActDtype::FP16, rows, cols, cols, prefill::RotState::None);
         yskn_in_x = nullptr;
     };
     auto prep_x16 = [&](const W& w, const float* primal, int64_t rows) {
         if (w.hdmd_block > 0) {
-            if (!x16_rotated) {
-                k::hadamard_rows_f16(P.x16, rows, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
-                x16_rotated = true;
+            if (!x16_view.matches_rot(prefill::RotState::GgufHadamard, (uint16_t) w.hdmd_block, w.hdmd_signs) ||
+                x16_view.rows != rows || x16_view.cols != w.n_in) {
+                if (x16_view.rot != prefill::RotState::None || x16_view.rows != rows || x16_view.cols != w.n_in) {
+                    f16(primal, rows, w.n_in);
+                }
+                k::hadamard_rows_f16(x16_view.as_f16(), rows, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
+                x16_view = x16_slot.bind(prefill::ActDtype::FP16, rows, w.n_in, w.n_in,
+                                         prefill::RotState::GgufHadamard, (uint16_t) w.hdmd_block, w.hdmd_signs);
                 yskn_in_x = nullptr;
             }
-        } else if (x16_rotated) {
+        } else if (x16_view.rot != prefill::RotState::None || x16_view.rows != rows || x16_view.cols != w.n_in) {
             f16(primal, rows, w.n_in);
         }
     };
@@ -2851,7 +3008,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                        : (T <= yskn_prompt_rows_);
             const bool reuse = can_reuse && yskn_in_x == P.x16 && yskn_in_si == d.sign_in && yskn_in_pi == d.perm_in &&
                                yskn_in_cols == d.cols && yskn_in_t == T;
-            prompt_yskn(w, P.x16, w.n_in, y, T, ldy, reuse);
+            prompt_yskn(w, x16_view.as_f16(), w.n_in, y, T, ldy, reuse);
             if (can_reuse) {
                 yskn_in_x = P.x16;
                 yskn_in_si = d.sign_in;
@@ -2863,7 +3020,12 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
             }
             return;
         }
-        gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, false, ldy, half_sums);
+        const uint16_t* x16_ptr = x16_view.as_f16();
+        if (fp32_ref) {
+            gm.native(x16_ptr, w.type, w.data, y, T, w.n_out, w.n_in, ldy, false);
+        } else {
+            gm.native_llm(x16_ptr, w.type, w.data, y, T, w.n_out, w.n_in, false, ldy, half_sums);
+        }
     };
 
     struct Staged {
@@ -3012,7 +3174,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             auto proj_mtp = [&](const W& w, float* y) {
                                 if (!dense(w, P.hn, N, y, mT)) {
                                     prep_x16(w, P.hn, mT);
-                                    proj(w, y, mT, 0, dense_half_sums_);
+                                    proj(w, y, mT, 0, use_half_sums);
                                 }
                             };
                             proj_mtp(mb.k, P.kraw);
@@ -3076,21 +3238,23 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
 
                     const Block& b = blocks_[(size_t) l];
                     const int64_t cvec_l = phys_layer_of(l);
-                    const bool half_rows = dense_half_sums_ && !plamo_ && yskn_ == nullptr &&
+                    const bool half_rows = use_half_sums && !plamo_ && yskn_ == nullptr &&
                                            T >= dense_native_rows_ && gm.half_ok(cs);
                     const bool blk_half = half_rows && !k::cvec().covers_block_out(cvec_l);
                     auto proj_hn = [&](const W& w, float* y, int64_t ldy = 0) {
                         if (!dense(w, P.hn, N, y, T, ldy)) {
                             prep_x16(w, P.hn, T);
-                            proj(w, y, T, ldy, dense_half_sums_);
+                            proj(w, y, T, ldy, use_half_sums);
                         }
                     };
-                    auto proj_h = [&](const W& w, void* y) {
-                        gm.native_half(P.x16, w.type, w.data, static_cast<uint16_t*>(y), T, w.n_out, w.n_in);
+                    auto proj_h = [&](const W& w, const prefill::ActView& dst) {
+                        gm.native_half(x16_view.as_f16(), w.type, w.data, dst.as_f16(), T, w.n_out, w.n_in);
                     };
 
+                    const auto x_view = x_slot.bind(prefill::ActDtype::FP32, T, N, N);
                     k::native_qsa_rms_norm_weighted(P.x, b.attn_norm, P.hn, (int) N, (int) T, eps, cs);
                     f16(P.hn, T, N);
+                    prefill::ActView mix_view;
                     if (b.recurrent) {
                         proj_hn(b.qkv, P.qkv);
                         proj_hn(b.z, P.z);
@@ -3114,8 +3278,11 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                                               (int) (HV / HK), cs);
                                 k::hadamard_rows_f16(P.x16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block,
                                                      b.ssm_out.hdmd_signs, cs);
-                                ssm_in = P.x16;
-                                x16_rotated = true;
+                                x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, b.ssm_out.n_in, b.ssm_out.n_in,
+                                                         prefill::RotState::GgufHadamard, (uint16_t) b.ssm_out.hdmd_block,
+                                                         b.ssm_out.hdmd_signs);
+                                ssm_in = x16_view.as_f16();
+                                yskn_in_x = nullptr;
                             } else {
                                 k::hadamard_rows_f16(P.y16, T, b.ssm_out.n_in, b.ssm_out.hdmd_block,
                                                      b.ssm_out.hdmd_signs, cs);
@@ -3125,11 +3292,12 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             yskn_in_x = nullptr;
                             prompt_yskn(b.ssm_out, ssm_in, b.ssm_out.n_in, P.mix, T, 0);
                         } else if (blk_half) {
-                            gm.native_half(ssm_in, b.ssm_out.type, b.ssm_out.data, reinterpret_cast<uint16_t*>(P.mix),
-                                           T, b.ssm_out.n_out, b.ssm_out.n_in);
+                            mix_view = mix_slot.bind(prefill::ActDtype::FP16, T, N, N);
+                            gm.native_half(ssm_in, b.ssm_out.type, b.ssm_out.data, mix_view.as_f16(), T,
+                                           b.ssm_out.n_out, b.ssm_out.n_in);
                         } else {
                             gm.native(ssm_in, b.ssm_out.type, b.ssm_out.data, P.mix, T, b.ssm_out.n_out, b.ssm_out.n_in,
-                                      0, dense_half_sums_);
+                                      0, use_half_sums);
                         }
                     } else {
                         const int64_t a = b.attn;
@@ -3288,17 +3456,18 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         if (blk_half) {
                             f16(ao, T, NH * HD);
                             prep_x16(b.o, ao, T);
-                            proj_h(b.o, P.mix);
+                            mix_view = mix_slot.bind(prefill::ActDtype::FP16, T, N, N);
+                            proj_h(b.o, mix_view);
                         } else if (!dense(b.o, ao, NH * HD, P.mix, T)) {
                             f16(ao, T, NH * HD);
                             prep_x16(b.o, ao, T);
-                            proj(b.o, P.mix, T, 0, dense_half_sums_);
+                            proj(b.o, P.mix, T, 0, use_half_sums);
                         }
                     }
 
                     if (!blk_half) steer_block_out(b, T, P.mix, cs);
                     if (blk_half) {
-                        prefill::add_h(P.x, reinterpret_cast<const uint16_t*>(P.mix), T * N, cs);
+                        prefill::add_16(x_view, mix_view, cs);
                     } else if (b.attn_post != nullptr) {
                         k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, eps, cs);
                         k::add_inplace(P.x, P.hn, T * N, cs);
@@ -3329,6 +3498,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         proj_hn(b.sh_up, P.sh_up);
                         k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
                         prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, FS);
+                        x16_view = x16_slot.bind(prefill::ActDtype::FP16, T, FS, FS, prefill::RotState::None);
                         yskn_in_x = nullptr;
                         proj(b.sh_down, P.shared, T);
                         prefill::moe_shared_init(P.shared, P.sh_g, lm_acc + t0 * N, T, cs, N);

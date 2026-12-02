@@ -78,6 +78,11 @@ constexpr float kInvSqrt128 = 0.08838834764831844f;
     return static_cast<int8_t>(static_cast<int>(c));
 }
 
+// W0-2 contract: saturate finite FP16 overflow to +-65504 while preserving NaN.
+[[maybe_unused]] inline sycl::half dev_hf_sat(float f) noexcept {
+    return static_cast<sycl::half>(sycl::isnan(f) ? f : sycl::fmin(sycl::fmax(f, -65504.0f), 65504.0f));
+}
+
 inline float dev_e8m0(uint8_t e) noexcept {
     if (e == 0u) return 5.8774717541114375e-39f;   // 2^-127
     if (e == 255u) return 0.0f;
@@ -311,7 +316,7 @@ struct IqrDequantToF16Kernel {
                         for (int e = 0; e < 4; ++e) {
                             const uint32_t h = mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
                             const int wv = xe::dp4a(static_cast<int>(h), 0x01010101, -126);
-                            h4[e] = static_cast<sycl::half>(static_cast<float>(wv) * sc);
+                            h4[e] = dev_hf_sat(static_cast<float>(wv) * sc);
                         }
                         const size_t dst_row = static_cast<size_t>(local_rt) * 16u + static_cast<size_t>(r_loc);
                         *reinterpret_cast<sycl::half4*>(out + dst_row * static_cast<size_t>(c.K) + k_off +
@@ -345,10 +350,10 @@ struct IqrDequantI8ToF16Kernel {
         const int8_t b1 = static_cast<int8_t>((packed >> 8) & 0xFFu);
         const int8_t b2 = static_cast<int8_t>((packed >> 16) & 0xFFu);
         const int8_t b3 = static_cast<int8_t>((packed >> 24) & 0xFFu);
-        const sycl::half4 h4{static_cast<sycl::half>(static_cast<float>(b0) * sc),
-                             static_cast<sycl::half>(static_cast<float>(b1) * sc),
-                             static_cast<sycl::half>(static_cast<float>(b2) * sc),
-                             static_cast<sycl::half>(static_cast<float>(b3) * sc)};
+        const sycl::half4 h4{dev_hf_sat(static_cast<float>(b0) * sc),
+                             dev_hf_sat(static_cast<float>(b1) * sc),
+                             dev_hf_sat(static_cast<float>(b2) * sc),
+                             dev_hf_sat(static_cast<float>(b3) * sc)};
         *reinterpret_cast<sycl::half4*>(out + idx * 4u) = h4;
     }
 };
@@ -407,7 +412,7 @@ struct RmsNormFwhtF16Kernel {
                 xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
 #pragma unroll
                 for (int j = 0; j < kNv; ++j) {
-                    orow[base + j * SG + lane] = static_cast<sycl::half>(v[j] * kInvSqrt128);
+                    orow[base + j * SG + lane] = dev_hf_sat(v[j] * kInvSqrt128);
                 }
             }
         }
@@ -456,7 +461,7 @@ struct GatedFwhtF16Kernel {
             xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
 #pragma unroll
             for (int j = 0; j < kNv; ++j) {
-                orow[base + j * SG + lane] = static_cast<sycl::half>(v[j] * kInvSqrt128);
+                orow[base + j * SG + lane] = dev_hf_sat(v[j] * kInvSqrt128);
             }
         }
     }
@@ -496,7 +501,7 @@ struct FwhtToF16Kernel {
             sycl::half* orow = out_f16 + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(base);
 #pragma unroll
             for (int j = 0; j < kNv; ++j) {
-                orow[j * SG + lane] = static_cast<sycl::half>(v[j] * kInvSqrt128);
+                orow[j * SG + lane] = dev_hf_sat(v[j] * kInvSqrt128);
             }
         }
     }
@@ -1001,8 +1006,8 @@ struct Mxfp4DequantF16Kernel {
         const int64_t b = src_c2 >> 4;   // 16 byte-pairs = 32 elements per E8M0 scale
         const float sc = dev_e8m0(scales[r * (K_total >> 5) + b]);
         const uint8_t byte = codes[r * (K_total >> 1) + src_c2];
-        out[p * 2] = static_cast<sycl::half>(dev_e2m1(byte & 15u) * sc);
-        out[p * 2 + 1] = static_cast<sycl::half>(dev_e2m1(byte >> 4) * sc);
+        out[p * 2] = dev_hf_sat(dev_e2m1(byte & 15u) * sc);
+        out[p * 2 + 1] = dev_hf_sat(dev_e2m1(byte >> 4) * sc);
     }
 };
 
@@ -1020,7 +1025,7 @@ struct F32ToF16SliceKernel {
         if (i >= total) return;
         const int64_t r = i / cols;
         const int64_t c = i - r * cols;
-        dst[i] = static_cast<sycl::half>(src[r * lds + col0 + c]);
+        dst[i] = dev_hf_sat(src[r * lds + col0 + c]);
     }
 };
 
