@@ -1370,6 +1370,7 @@ struct GpuStage {
     std::vector<std::unique_ptr<strata::core::SessionState>> bslots;   ///< --batch: the slots' sessions on its GPU
     std::vector<void*> bslot_buf;
     int32_t* d_res = nullptr;                            ///< the residency table on its device
+    std::vector<int32_t> res_shadow;                     ///< the last values published to d_res
     strata::core::Verifier ver;
     strata::core::Verifier ver_b;                        ///< --pipeline-windows: the odd windows' verifier
     strata::prefill::Prefill sp;
@@ -7937,6 +7938,13 @@ int main(int argc, char** argv) {
     std::vector<int32_t> host_res;
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
+    std::vector<int32_t> res_shadow;
+    auto upload_residency = [&] {
+        std::string why;
+        if (strata::kernels::refresh_verify_residency(d_res, host_res, res_shadow, why)) return true;
+        std::fprintf(stderr, "xestrata: the residency table upload failed: %s\n", why.c_str());
+        return false;
+    };
 
     // ---- THE ELASTIC K/V (--kv-grow; vmm.hpp, upstream 9e3dbfe7).  Allocated for the whole --max-context up front,
     // the K/V of a long context takes VRAM the expert cache could hold more experts in.  Here the K/V pools hold
@@ -8088,8 +8096,7 @@ int main(int argc, char** argv) {
                 if (r.mapped(c))
                     if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
         }
-        if (gave > 0 && !strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t))) {
-            std::fprintf(stderr, "xestrata: the residency table upload failed: %s\n", strata::gpu::last_error());
+        if (gave > 0 && !upload_residency()) {
             return false;
         }
         if (release > 0) {
@@ -8228,7 +8235,7 @@ int main(int argc, char** argv) {
         }
         for (const auto& [i, s] : filled) host_res[i] = s;
         kvg.refilled += (int64_t) filled.size();
-        if (!strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t))) return false;
+        if (!upload_residency()) return false;
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
         ++kvg.trims;
@@ -8250,7 +8257,7 @@ int main(int argc, char** argv) {
             }
         if (!strata::gpu::alloc_device((void**) &d_res, host_res.size() * sizeof(int32_t)) ||
             !strata::gpu::alloc_device((void**) &d_hit_count, sizeof(int32_t)) ||
-            !strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t))) {
+            !upload_residency()) {
             std::fprintf(stderr, "xestrata generate: the device residency table could not be staged\n");
             return 1;
         }
@@ -8277,8 +8284,9 @@ int main(int argc, char** argv) {
         for (auto& st : stages) {   // layer split across GPUs: the same table on every device
             const strata::core::OnDevice on(st->dev);
             if (!strata::gpu::alloc_device((void**) &st->d_res, host_res.size() * sizeof(int32_t)) ||
-                !strata::gpu::copy(st->d_res, host_res.data(), host_res.size() * sizeof(int32_t))) {
-                std::fprintf(stderr, "xestrata generate: layer split: CUDA%d residency table failed\n", st->dev);
+                !strata::kernels::refresh_verify_residency(st->d_res, host_res, st->res_shadow, err)) {
+                std::fprintf(stderr, "xestrata generate: layer split: CUDA%d residency table failed: %s\n",
+                             st->dev, err.c_str());
                 return 1;
             }
         }
@@ -10185,10 +10193,12 @@ int main(int argc, char** argv) {
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload = [&]() {
             if (d_res != nullptr)
-                strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t));
+                upload_residency();
             for (auto& st : stages) {
                 const strata::core::OnDevice on(st->dev);
-                strata::gpu::copy(st->d_res, host_res.data(), host_res.size() * sizeof(int32_t));
+                std::string why;
+                if (!strata::kernels::refresh_verify_residency(st->d_res, host_res, st->res_shadow, why))
+                    std::fprintf(stderr, "xestrata: the residency table upload failed: %s\n", why.c_str());
             }
         };
         auto apply_pending = [&](bool wait) {
@@ -16396,7 +16406,7 @@ int main(int argc, char** argv) {
                         lent.emplace_back((int32_t) i, host_res[i]);
                         host_res[i] = strata::core::kNotResident;
                     }
-                strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t));
+                upload_residency();
                 borrow = xcache.device_slot(first);
                 borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
                                                      : (uint64_t) k * (uint64_t) blob;
@@ -16560,7 +16570,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
-            strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t));
+            upload_residency();
             std::fprintf(stderr, "xestrata generate: %zu lent slots refilled in %.1f ms\n", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }
@@ -17106,13 +17116,13 @@ int main(int argc, char** argv) {
         // adapt round did or did not swap
         static const bool trace_adapt = strata::env_get("TRACE_ADAPT") != nullptr;
         auto apply_pending = [&](bool wait) {
-            if (pending.empty()) return;
+            if (pending.empty()) return true;
             if (wait) strata::gpu::event_sync(adapt_ev);
             else if (!strata::gpu::event_query(adapt_ev)) {
                 if (trace_adapt)
                     std::fprintf(stderr, "xestrata: PENDING not landed, %zu stay non-resident this window\n",
                                  pending.size());
-                return;
+                return true;
             }
             if (trace_adapt)
                 std::fprintf(stderr, "xestrata: PENDING landed, %zu experts become resident\n", pending.size());
@@ -17123,8 +17133,7 @@ int main(int argc, char** argv) {
             src.commit_exchanges();
             pending.clear();
             pending_age = 0;
-            if (d_res != nullptr)
-                strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t));
+            return d_res == nullptr || upload_residency();
         };
         // Plan v0.3 P6: the VRAM tier follows the conversation.  Candidates are missing experts routed at least
         // twice (decayed); each is paired with its layer's least-routed resident expert and swapped when it was
@@ -17501,12 +17510,12 @@ int main(int argc, char** argv) {
             // round's lag costs: the wait the window took for the copies, or the swapped experts' CPU work over the
             // windows a swap waited.
             if (adapt_nowait()) {
-                apply_pending(false);
+                if (!apply_pending(false)) return 1;
             } else if (!pending.empty() && ++pending_age >= adapt_lag()) {
                 const int lag_now = adapt_lag();
                 const size_t n_swaps = pending.size();
                 const auto lag0 = Clock::now();
-                apply_pending(true);
+                if (!apply_pending(true)) return 1;
                 const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - lag0).count();
                 strata::core::adapt_lag_window(wait_ms + (lag_now > 1 ? (double) (lag_now - 1) * (double) n_swaps *
                                                                            per_expert_ms : 0.0));

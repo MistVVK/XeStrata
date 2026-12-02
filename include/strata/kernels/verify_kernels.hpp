@@ -20,6 +20,8 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -105,6 +107,12 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream);
 bool gpu_stamp_available();
 
 // ---- perf-review E-6: a layer whose routed experts are all in VRAM needs nothing from the host
+/// Whether the verify window uses packed L1 work and sparse residency updates (on by default).
+bool verify_compact_reuse_on() noexcept;
+/// Publish the host table before the next window, in one dispatch for sparse changes, or one copy for a full table.
+/// `shadow` belongs to this device table and is updated only after the upload completes.
+bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std::vector<int32_t>& shadow,
+                              std::string& err);
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
 /// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2, `capx` entries) and order (distinct experts in
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.
