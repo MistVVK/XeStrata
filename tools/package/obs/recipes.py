@@ -17,9 +17,9 @@ HOMEPAGE = "https://github.com/MistVVK/XeStrata"
 # Each entry: (obs_repo_name, [(path_project, path_repo), ...])
 OBS_REPOS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("Debian_13", (("Debian:13", "update"),)),
-    ("xUbuntu_24.04", (("Ubuntu:24.04", "universe-update"),)),
-    ("xUbuntu_26.04", (("Ubuntu:26.04", "universe-update"),)),
-    ("xUbuntu_26.10", (("Ubuntu:26.10", "universe-update"),)),
+    ("xUbuntu_24.04", (("Ubuntu:24.04", "universe-update"), ("Ubuntu:24.04", "update"))),
+    ("xUbuntu_26.04", (("Ubuntu:26.04", "universe-update"), ("Ubuntu:26.04", "update"))),
+    ("xUbuntu_26.10", (("Ubuntu:26.10", "universe-update"), ("Ubuntu:26.10", "update"))),
     ("Fedora_44", (("Fedora:44", "update"),)),
     ("Fedora_45", (("Fedora:45", "update"),)),
     ("openSUSE_Leap_16.1", (("openSUSE:Leap:16.1", "standard"), ("science:GPU:ROCm", "16.1"))),
@@ -287,6 +287,7 @@ def intel_llvm_deb_files(ver: str, rev: str) -> tuple[dict[str, str], str]:
         "\tdh $@\n\n"
         "override_dh_auto_build:\n"
         "\tunset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; \\\n"
+        "\texport HIP_PLATFORM=amd; \\\n"
         "\tROCM_ARGS=\"\"; \\\n"
         "\tif [ -d /usr/lib/xestrata-rocm7/include/hip ]; then \\\n"
         "\t  ROCM_ARGS=\"--rocm-dir /usr/lib/xestrata-rocm7 --rocm-lib-dir /usr/lib/xestrata-rocm7/lib\"; \\\n"
@@ -550,6 +551,7 @@ STAGE := $(CURDIR)/debian/xestrata-free
 override_dh_auto_build:
 \tset -e; \\
 \tunset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; \\
+\texport HIP_PLATFORM=amd; \\
 \tDISTRO=ubuntu; \\
 \tif grep -q '^ID=debian' /etc/os-release 2>/dev/null; then DISTRO=debian; fi; \\
 \tjson_list() {{ printf '["%s"]' "$$(echo "$$1" | sed 's/, */", "/g')"; }}; \\
