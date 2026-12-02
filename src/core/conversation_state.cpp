@@ -833,8 +833,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                      ms(p2, p3), ms(p3, p4), kvb >> 20, ms(p4, Steady::now()), kv_max, kv_sum, attrs_ms, resize_ms,
                      copy_ms);
     }
-    // The draft's final cell may not have been computed when the output cap was
-    // reached. Refresh that page even when the main prefix continued unchanged.
+    // The last layer is the draft K/V payload in the existing snapshot format. Its boundary cell conditions on
+    // the next token, so refresh that page even when the main prefix continued unchanged.
     if (!conversation_kv_save(captured.kv.back(), draft, g, upto, false, error,
                               std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
     abandon.on = false;

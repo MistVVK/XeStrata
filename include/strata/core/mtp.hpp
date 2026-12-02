@@ -42,6 +42,9 @@ namespace strata::core {
 
 class NativeHead;
 
+// Default-on native MTP optimizations; 0 keeps the previous path for comparison.
+bool mtp_kv_snap_enabled();
+
 class MtpDrafter {
 public:
     MtpDrafter() = default;

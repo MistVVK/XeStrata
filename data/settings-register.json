@@ -1703,6 +1703,11 @@
     "src/core/plain_model.cpp:8601"
    ]
   },
+  "MTP_KV_SNAP": {
+   "reads": [
+    "src/core/mtp.cpp:249"
+   ]
+  },
   "MTP_PREFILL_SYNC": {
    "reads": [
     "src/core/mtp.cpp:1273"
@@ -3225,6 +3230,11 @@
   "VISION_CPU_I8": {
    "reads": [
     "src/core/vision.cpp:337"
+   ]
+  },
+  "VMM_HOME_PIN": {
+   "reads": [
+    "src/core/vmm.cpp:70"
    ]
   },
   "VRAM_LIMIT_MIB": {

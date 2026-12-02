@@ -6,6 +6,9 @@
 // writable at once, so there is no separate access step.
 #include "strata/core/vmm.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/platform/env.hpp"
+
+#include <cstring>
 
 #include <mutex>
 
@@ -56,7 +59,7 @@ void vmm_chunk_free(VmmChunk h) {
     if (h != 0) strata::gpu::vmem_delete(seg(h));
 }
 
-bool VmmRange::reserve(uint64_t bytes) {
+bool VmmRange::reserve(uint64_t bytes, bool expert_home) {
     release();
     const Api& a = api();
     if (!a.ok || bytes == 0) return false;
@@ -64,16 +67,19 @@ bool VmmRange::reserve(uint64_t bytes) {
     void* p = strata::gpu::vmem_reserve((size_t) (n * a.gran));
     if (p == nullptr) return false;
     base_ = (unsigned long long) (uintptr_t) p;
+    const char* pin = expert_home ? strata::env_get("VMM_HOME_PIN") : nullptr;
+    home_pinned_ = expert_home && (pin == nullptr || std::strcmp(pin, "0") != 0) && strata::gpu::vmem_hip_backend();
     h_.assign((size_t) n, 0);
     return true;
 }
 
 void VmmRange::release() {
     if (base_ == 0) return;
-    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(unmap(i));
+    for (int64_t i = 0; i < chunks(); ++i) vmm_chunk_free(detach(i));
     strata::gpu::vmem_free((void*) (uintptr_t) base_, (size_t) ((uint64_t) h_.size() * api().gran));
     base_ = 0;
     h_.clear();
+    home_pinned_ = false;
 }
 
 int64_t VmmRange::mapped_count() const {
@@ -93,11 +99,20 @@ bool VmmRange::set_access(int64_t, int64_t) { return true; }   // a mapped segme
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
     if (set_access(lo, hi)) return true;
-    for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
+    for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(detach(c));
     return false;
 }
 
-VmmChunk VmmRange::unmap(int64_t i) {
+bool VmmRange::discard(int64_t i) {
+    const auto h = detach(i);
+    if (h == 0) return false;
+    vmm_chunk_free(h);
+    return true;
+}
+
+VmmChunk VmmRange::unmap(int64_t i) { return home_pinned_ ? 0 : detach(i); }
+
+VmmChunk VmmRange::detach(int64_t i) {
     if (!mapped(i)) return 0;
     const uint64_t G = api().gran;
     if (!strata::gpu::vmem_detach((void*) (uintptr_t) (base_ + (uint64_t) i * G), (size_t) G)) return 0;

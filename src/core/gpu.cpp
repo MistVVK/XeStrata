@@ -558,6 +558,11 @@ std::map<int, bool> g_vmem_ok;   // per engine device: vmem_usable's answer, fou
 
 }  // namespace
 
+bool vmem_hip_backend() {
+    try { return rt().device().get_backend() == sycl::backend::ext_oneapi_hip; }
+    catch (const std::exception&) { return false; }
+}
+
 bool vmem_supported() {
     try { return rt().device().has(sycl::aspect::ext_oneapi_virtual_mem); }
     catch (const std::exception& e) { return fail("vmem_supported", e); }
