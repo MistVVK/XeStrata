@@ -1278,8 +1278,17 @@ struct Prefill::HelperShare {
     std::vector<int32_t> toks, tok_of;
     bool live = false;
     int64_t rows = 0;
+    // XESTRATA_TP2_PEER: the rows' copy stream (this GPU's) and its events, and the thread that queues the helper's
+    // share once they have landed (its result read at the combine)
+    strata::gpu::Stream out = nullptr;
+    strata::gpu::Event* gathered = nullptr;
+    strata::gpu::Event* landed = nullptr;
+    std::unique_ptr<JobThread> worker;
+    std::future<bool> job;
+    std::string err;
     ~HelperShare() {
         try {
+            worker.reset();   // its last job run, before the buffers it queued from go
             if (dev >= 0) {
                 const core::OnDevice on(dev);
                 if (s != nullptr) strata::gpu::stream_sync(s);
@@ -1293,6 +1302,9 @@ struct Prefill::HelperShare {
             if (prim >= 0) {
                 const core::OnDevice on(prim);
                 strata::gpu::device_sync();
+                if (out != nullptr) strata::gpu::stream_destroy(out);
+                for (strata::gpu::Event* e : {gathered, landed})
+                    if (e != nullptr) strata::gpu::event_destroy(e);
                 strata::gpu::free(tok_dev);
                 strata::gpu::free(xg);
             }
@@ -1354,6 +1366,15 @@ bool Prefill::set_helper(core::RemoteExperts* helper, int64_t max_rows, std::str
             !strata::gpu::alloc_device(&hs->xg, rows_b)) {
             err = std::string("this GPU's buffers for the helper: ") + strata::gpu::last_error();
             return false;
+        }
+        if (strata::core::tp2_peer_on()) {
+            hs->out = strata::gpu::stream_create_copy();
+            if (hs->out == nullptr || !strata::gpu::event_create(&hs->gathered) ||
+                !strata::gpu::event_create(&hs->landed)) {
+                err = std::string("this GPU's copy stream for the helper: ") + strata::gpu::last_error();
+                return false;
+            }
+            hs->worker = std::make_unique<JobThread>();
         }
         for (float** p : {&hs->x_ex, &hs->d_ex}) {
             *p = static_cast<float*>(strata::platform::DirectFile::alloc_aligned(rows_b));
@@ -4504,9 +4525,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         // set_helper: its rows' tokens gathered here and copied to the shared host rows (the host waits
                         // for them: the helper's stream cannot wait on this GPU's), then its products, queued on its own
-                        // stream; the results come back at the combine
+                        // stream; the results come back at the combine.  XESTRATA_TP2_PEER: the rows go down on a copy
+                        // stream of their own, and the helper's thread waits for them and queues its products while this
+                        // one queues this GPU's experts (in line, this GPU idled from the rows' copy to its experts'
+                        // first launch: the copy, the host's wake-up and the helper's launches)
                         if (rows_help > 0) {
                             HelperShare& hs = *helper_;
+                            if (hs.job.valid()) hs.job.wait();   // (a prompt that failed before its combine)
                             const auto& hf = lay.fmt[(size_t) l];
                             const int64_t r0 = rows_gpu + rows_cpu;
                             if (hs.tok_of.size() < (size_t) T) hs.tok_of.resize((size_t) T);
@@ -4536,70 +4561,88 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                             gather_rows(m.mixed, hs.tok_dev, hs.xg, U, N, m.cs);
-                            if (!strata::gpu::copy_async(hs.x_ex, hs.xg, (size_t) U * N * sizeof(float), m.cs) ||
-                                !strata::gpu::stream_sync(m.cs)) {
+                            const bool async = hs.worker != nullptr;
+                            if (async ? !strata::gpu::event_record(hs.gathered, m.cs) ||
+                                            !strata::gpu::copy_async_after(hs.x_ex, hs.xg, (size_t) U * N * sizeof(float),
+                                                                           hs.out, hs.gathered, hs.landed)
+                                      : !strata::gpu::copy_async(hs.x_ex, hs.xg, (size_t) U * N * sizeof(float), m.cs) ||
+                                            !strata::gpu::stream_sync(m.cs)) {
                                 err = std::string("prefill: the helper's rows: ") + strata::gpu::last_error();
                                 return false;
                             }
-                            try {
-                                const core::OnDevice on(hs.dev);
-                                const strata::gpu::Stream q = hs.s;
-                                int32_t* d_src = hs.meta;
-                                int32_t* d_bounds = hs.meta + hs.cap;
-                                const int32_t* d_ident = hs.meta + 2 * hs.cap + 1;
-                                const bool up_mixed = strata::kernels::cpu::native_mixed_gu(hf);
-                                const int up_type = up_mixed ? hf.up_type : hf.gu_type;
-                                const bool up_xq2 = strata::kernels::iq_mmq_type_dup(up_type) != strata::kernels::iq_mmq_type_dup(hf.gu_type);
-                                strata::gpu::CopyOp h_ops[5];
-                                size_t n_h_ops = 0;
-                                h_ops[n_h_ops++] = {hs.x, hs.x_ex, (size_t) U * N * sizeof(float)};
-                                h_ops[n_h_ops++] = {d_src, src, (size_t) rows_help * sizeof(int32_t)};
-                                h_ops[n_h_ops++] = {d_bounds, bounds, (size_t) (ne + 1) * sizeof(int32_t)};
-                                if (!hs.live)
-                                    h_ops[n_h_ops++] = {const_cast<int32_t*>(d_ident), hs.h_meta + 2 * hs.cap + 1,
-                                                        (size_t) hs.cap * sizeof(int32_t)};
-                                h_ops[n_h_ops++] = {static_cast<void*>(hs.wtab), static_cast<const void*>(hs.h_wtab),
-                                                    (size_t) ne * sizeof(void*)};
-                                if (!strata::gpu::copy_batch_async(h_ops, n_h_ops, q, "prefill helper tables")) {
-                                    err = std::string("prefill: the helper's tables: ") + strata::gpu::last_error();
+                            const bool first = !hs.live;
+                            auto submit = [&hs, &hf, rows_help, ne, maxr, U, src, bounds, first](std::string& herr) -> bool {
+                                try {
+                                    const core::OnDevice on(hs.dev);
+                                    const strata::gpu::Stream q = hs.s;
+                                    int32_t* d_src = hs.meta;
+                                    int32_t* d_bounds = hs.meta + hs.cap;
+                                    const int32_t* d_ident = hs.meta + 2 * hs.cap + 1;
+                                    const bool up_mixed = strata::kernels::cpu::native_mixed_gu(hf);
+                                    const int up_type = up_mixed ? hf.up_type : hf.gu_type;
+                                    const bool up_xq2 = strata::kernels::iq_mmq_type_dup(up_type) != strata::kernels::iq_mmq_type_dup(hf.gu_type);
+                                    strata::gpu::CopyOp h_ops[5];
+                                    size_t n_h_ops = 0;
+                                    h_ops[n_h_ops++] = {hs.x, hs.x_ex, (size_t) U * N * sizeof(float)};
+                                    h_ops[n_h_ops++] = {d_src, src, (size_t) rows_help * sizeof(int32_t)};
+                                    h_ops[n_h_ops++] = {d_bounds, bounds, (size_t) (ne + 1) * sizeof(int32_t)};
+                                    if (first)
+                                        h_ops[n_h_ops++] = {const_cast<int32_t*>(d_ident), hs.h_meta + 2 * hs.cap + 1,
+                                                            (size_t) hs.cap * sizeof(int32_t)};
+                                    h_ops[n_h_ops++] = {static_cast<void*>(hs.wtab), static_cast<const void*>(hs.h_wtab),
+                                                        (size_t) ne * sizeof(void*)};
+                                    if (!strata::gpu::copy_batch_async(h_ops, n_h_ops, q, "prefill helper tables")) {
+                                        herr = std::string("prefill: the helper's tables: ") + strata::gpu::last_error();
+                                        return false;
+                                    }
+                                    mmq::quantize(hs.x, d_src, hs.xq, hf.gu_type, N, N, rows_help, q);
+                                    if (up_mixed && up_xq2) mmq::quantize(hs.x, d_src, hs.xq2, up_type, N, N, rows_help, q);
+                                    const int64_t ff = hf.n_ff;
+                                    mmq::Product gu;
+                                    gu.type = hf.gu_type; gu.w_rows = 2 * ff; gu.w_cols = N; gu.n = (int) ne; gu.xq = hs.xq;
+                                    gu.bounds = d_bounds; gu.ids = d_ident; gu.total_rows = rows_help; gu.max_rows = maxr;
+                                    gu.rows = rows_help; gu.dst = hs.gu; gu.ld_dst = 2 * ff; gu.wtab = hs.wtab; gu.woff = 0;
+                                    if (up_mixed) {   // the gate rows, then the up rows in their own type
+                                        gu.w_rows = ff;
+                                        hs.ctx->run(gu, q);
+                                        gu.type = up_type; gu.xq = up_xq2 ? hs.xq2 : hs.xq; gu.dst = hs.gu + ff; gu.woff = hf.up_off;
+                                    }
+                                    // NVFP4: the experts' tail scales (s_gate / s_up into the SwiGLU, s_down on the down
+                                    // rows), as the main path's: without them the helper's rows combine unscaled
+                                    const bool nv_tail = hf.tail_off != 0;
+                                    const bool fused = !up_mixed && !nv_tail &&
+                                                       hs.ctx->run_swiglu(gu, hs.hq, hf.d_type, rows_help, 0, false, q);
+                                    if (!fused) hs.ctx->run(gu, q);
+                                    mmq::Product dn;
+                                    dn.type = hf.d_type; dn.w_rows = N; dn.w_cols = ff; dn.n = (int) ne; dn.xq = hs.hq;
+                                    dn.bounds = d_bounds; dn.ids = d_ident; dn.total_rows = rows_help; dn.max_rows = maxr;
+                                    dn.rows = rows_help; dn.dst = hs.d; dn.ld_dst = N; dn.wtab = hs.wtab; dn.woff = hf.down_off;
+                                    const mmq::TailAt tails = mmq::tails_of(dn, mmq::matrix_bytes(hf.d_type, N, ff));
+                                    if (nv_tail) mmq::swiglu_tails(hs.gu, hs.hh, rows_help, ff, d_bounds, (int) ne, tails, q);
+                                    else if (!fused) mmq::swiglu(hs.gu, hs.hh, rows_help, ff, /*interleaved=*/false, q);
+                                    if (!fused) mmq::quantize(hs.hh, nullptr, hs.hq, hf.d_type, ff, ff, rows_help, q);
+                                    hs.ctx->run(dn, q);
+                                    if (nv_tail) mmq::scale_rows_tails(hs.d, N, N, rows_help, d_bounds, (int) ne, tails, q);
+                                    if (!strata::gpu::copy_async(hs.d_ex, hs.d, (size_t) rows_help * N * sizeof(float), q)) {
+                                        herr = std::string("prefill: the helper's results: ") + strata::gpu::last_error();
+                                        return false;
+                                    }
+                                } catch (const std::exception& e) {
+                                    herr = std::string("prefill: the helper GPU: ") + e.what();
                                     return false;
                                 }
-                                mmq::quantize(hs.x, d_src, hs.xq, hf.gu_type, N, N, rows_help, q);
-                                if (up_mixed && up_xq2) mmq::quantize(hs.x, d_src, hs.xq2, up_type, N, N, rows_help, q);
-                                const int64_t ff = hf.n_ff;
-                                mmq::Product gu;
-                                gu.type = hf.gu_type; gu.w_rows = 2 * ff; gu.w_cols = N; gu.n = (int) ne; gu.xq = hs.xq;
-                                gu.bounds = d_bounds; gu.ids = d_ident; gu.total_rows = rows_help; gu.max_rows = maxr;
-                                gu.rows = rows_help; gu.dst = hs.gu; gu.ld_dst = 2 * ff; gu.wtab = hs.wtab; gu.woff = 0;
-                                if (up_mixed) {   // the gate rows, then the up rows in their own type
-                                    gu.w_rows = ff;
-                                    hs.ctx->run(gu, q);
-                                    gu.type = up_type; gu.xq = up_xq2 ? hs.xq2 : hs.xq; gu.dst = hs.gu + ff; gu.woff = hf.up_off;
-                                }
-                                // NVFP4: the experts' tail scales (s_gate / s_up into the SwiGLU, s_down on the down
-                                // rows), as the main path's: without them the helper's rows combine unscaled
-                                const bool nv_tail = hf.tail_off != 0;
-                                const bool fused = !up_mixed && !nv_tail &&
-                                                   hs.ctx->run_swiglu(gu, hs.hq, hf.d_type, rows_help, 0, false, q);
-                                if (!fused) hs.ctx->run(gu, q);
-                                mmq::Product dn;
-                                dn.type = hf.d_type; dn.w_rows = N; dn.w_cols = ff; dn.n = (int) ne; dn.xq = hs.hq;
-                                dn.bounds = d_bounds; dn.ids = d_ident; dn.total_rows = rows_help; dn.max_rows = maxr;
-                                dn.rows = rows_help; dn.dst = hs.d; dn.ld_dst = N; dn.wtab = hs.wtab; dn.woff = hf.down_off;
-                                const mmq::TailAt tails = mmq::tails_of(dn, mmq::matrix_bytes(hf.d_type, N, ff));
-                                if (nv_tail) mmq::swiglu_tails(hs.gu, hs.hh, rows_help, ff, d_bounds, (int) ne, tails, q);
-                                else if (!fused) mmq::swiglu(hs.gu, hs.hh, rows_help, ff, /*interleaved=*/false, q);
-                                if (!fused) mmq::quantize(hs.hh, nullptr, hs.hq, hf.d_type, ff, ff, rows_help, q);
-                                hs.ctx->run(dn, q);
-                                if (nv_tail) mmq::scale_rows_tails(hs.d, N, N, rows_help, d_bounds, (int) ne, tails, q);
-                                if (!strata::gpu::copy_async(hs.d_ex, hs.d, (size_t) rows_help * N * sizeof(float), q)) {
-                                    err = std::string("prefill: the helper's results: ") + strata::gpu::last_error();
-                                    return false;
-                                }
-                            } catch (const std::exception& e) {
-                                err = std::string("prefill: the helper GPU: ") + e.what();
+                                return true;
+                            };
+                            if (async)
+                                hs.job = hs.worker->submit(std::packaged_task<bool()>([&hs, submit] {
+                                    if (!strata::gpu::event_sync(hs.landed)) {
+                                        hs.err = std::string("prefill: the helper's rows: ") + strata::gpu::last_error();
+                                        return false;
+                                    }
+                                    return submit(hs.err);
+                                }));
+                            else if (!submit(err))
                                 return false;
-                            }
                             hs.live = true;
                             hs.rows = rows_help;
                         }
@@ -5408,6 +5451,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         pt.mark(kPfCombine, cs);
                         if (rows_help > 0) {   // set_helper: its rows into Dm's tail, once its stream is done
                             HelperShare& hs = *helper_;
+                            // XESTRATA_TP2_PEER: the helper's thread queued its share
+                            if (hs.job.valid() && !hs.job.get()) {
+                                err = hs.err;
+                                return false;
+                            }
                             bool ok = false;
                             {
                                 const core::OnDevice on(hs.dev);
