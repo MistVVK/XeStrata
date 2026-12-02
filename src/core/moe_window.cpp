@@ -731,9 +731,9 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
         err = "moe window: a Hadamard-folded expert layer without its signs";
         return false;
     }
-    // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.  grid_groups: the VRAM call
-    // a row per possible group, the PCIe call kPcieGroupRows (it rarely has any group, and its rows stride over them)
-    auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t grid_groups) {
+    // The compact grid is only for VRAM hits. The PCIe share keeps its small grid (it rarely has any group).
+    auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t grid_groups,
+                       int verify_rows = 0) {
         if (fp != nullptr) {   // the layer's GGUF formats
             const auto& f = *fp;
             if (lay.mixed()) {
@@ -758,7 +758,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             }
             if (f.had_d) { L.had_block = f.had_block; L.d_signs = mode.had_signs; }   // APR: h is rotated in there
             native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap, nat_xq(tb), hit_scratch_, hit_out, cs,
-                                  grid_groups);
+                                  grid_groups, -1, verify_rows);
         } else {
             moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                   hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs, n);   // (<= n a group)
@@ -891,7 +891,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             }
             pcie_share(mode.fetch_side);
         }
-        grouped(p_ptr, p_start, p_counts, cap);
+        grouped(p_ptr, p_start, p_counts, cap, n <= kVerifyNarrowT && verify_compact_reuse_on() ? n : 0);
         stamp(20);
         if (mode.resident) {   // no PCIe share and no CPU share: the CPU's rows are zeros (skipped when combine reads hit_out directly)
             if (!mode.direct_combine) copy_or_zero_from_mapped(parts, ymiss, (long long) n * K * N, skip, ring, cs);

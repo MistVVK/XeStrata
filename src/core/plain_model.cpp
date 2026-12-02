@@ -9051,11 +9051,11 @@ bool PlainModel::stage(const int32_t* tokens, int T, int64_t pos, std::string& e
 bool PlainModel::all_resident(int64_t rings, const int64_t* layers, std::string& err) {
     if (res_d_ == nullptr) return false;
     if (res_shadow_ != res_) {
-        if (!strata::gpu::copy(res_d_, res_.data(), res_.size() * 4)) {
-            err = std::string("plain model: the residency table: ") + strata::gpu::last_error();
+        if (!k::refresh_verify_residency(res_d_, res_, res_shadow_, err)) {
+            err = "plain model: the residency table: " + err;
             return false;
         }
-        res_shadow_ = res_;
+        if (!k::verify_compact_reuse_on()) res_shadow_ = res_;
     }
     const int64_t E = spec_.n_expert;
     for (int64_t r = 0; r < rings; ++r)

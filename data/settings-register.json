@@ -3159,6 +3159,11 @@
     "include/strata/core/expert_tier.hpp:454"
    ]
   },
+  "VERIFY_COMPACT_REUSE": {
+   "reads": [
+    "src/kernels/xe/verify_kernels.cpp:1075"
+   ]
+  },
   "VERIFY_DEBUG": {
    "reads": [
     "src/core/verify.cpp:72"

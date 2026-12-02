@@ -13,6 +13,7 @@
 #include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/probe_cache.hpp"
 #include "device_caps.hpp"
 #include "strata/kernels/q8_act.hpp"
@@ -32,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -1067,6 +1069,50 @@ void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mi
     g_mirror_usage = usage;
     g_mirror_res = d_res;
     g_mirror_table = mirror_table;
+}
+
+bool verify_compact_reuse_on() noexcept {
+    static const bool on = strata::env_auto("VERIFY_COMPACT_REUSE") != 0;
+    return on;
+}
+
+bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std::vector<int32_t>& shadow,
+                              std::string& err) {
+    constexpr size_t kMaxUpdates = 64;
+    struct Update { uint32_t index; int32_t slot; };
+    std::array<Update, kMaxUpdates> patch{};
+    if (shadow.size() == res.size() && verify_compact_reuse_on() && res.size() <= std::numeric_limits<uint32_t>::max()) {
+        size_t n = 0;
+        for (size_t i = 0; i < res.size(); ++i) {
+            if (res[i] == shadow[i]) continue;
+            if (n == kMaxUpdates) { ++n; break; }
+            patch[n++] = {static_cast<uint32_t>(i), res[i]};
+        }
+        if (n == 0) return true;
+        if (n <= kMaxUpdates) {
+            // The unique index/value pairs travel as kernel arguments. No staging allocation, source lifetime or
+            // per-slot dispatch. The same in-order queue and completion rule as the full upload publish both
+            // evictions and admissions before any subsequent resident plan can use the table.
+            try {
+                done(nullptr, Q(nullptr).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+                    dst[patch[i[0]].index] = patch[i[0]].slot;
+                }), "verify residency scatter");
+            } catch (const std::exception& e) {
+                err = e.what();
+                shadow.clear();
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i) shadow[patch[i].index] = patch[i].slot;
+            return true;
+        }
+    }
+    if (!gpu::copy(dst, res.data(), res.size() * sizeof(int32_t))) {
+        err = gpu::last_error();
+        shadow.clear();
+        return false;
+    }
+    if (verify_compact_reuse_on()) shadow = res;
+    return true;
 }
 
 void resident_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert, const uint8_t* cache_base,
