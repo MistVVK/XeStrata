@@ -1342,6 +1342,12 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
         return e == nullptr ? -1 : std::strtol(e, nullptr, 10) != 0 ? 1 : 0;
     }();
     if (fixed >= 0) return fixed == 1 && Gemm::fp8_usable(stream);
+    // An explicit XESTRATA_LLM_W8A8=1 asks for the W8A8 route; auto FP8 must not hijack it.
+    static const bool explicit_w8a8 = [] {
+        const char* e = strata::env_get("LLM_W8A8");
+        return e != nullptr && std::strtol(e, nullptr, 10) != 0;
+    }();
+    if (explicit_w8a8) return false;
     if (!dense) return false;
     if (!Gemm::fp8_usable(stream)) return false;
     sycl::queue& q = core::Runtime::get().stream(stream);

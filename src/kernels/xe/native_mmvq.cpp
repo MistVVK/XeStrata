@@ -291,12 +291,21 @@ bool env_off(const char* name) {
     return v != nullptr && std::strtol(v, nullptr, 10) == 0;
 }
 
+// Canonical layout-cache key: repacked row layouts (kNativeQ8Rows / kNativeQ6KRows) keep the same reduction order
+// (work-group vs sub-group) as their GGUF-order counterpart so both produce bit-for-bit identical results.
+template<typename F>
+std::type_index layout_type_key() {
+    if constexpr (std::is_same_v<F, Q80RowTraits>) return std::type_index(typeid(Q80Traits));
+    else if constexpr (std::is_same_v<F, Q6KRowTraits>) return std::type_index(typeid(Q6KTraits));
+    else return std::type_index(typeid(F));
+}
+
 // the shape's layout on the queue's GPU (0: work-group, 1..5: rows per sub-group), timed over the call's buffers first
 template<typename F>
 int row_layout(sycl::queue& q, void* stream, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {
     static const bool tune = !env_off("MMVQ_TUNE");
     if (!tune) return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
-    return (int) layouts_for(LayoutKey{std::type_index(typeid(F)), n_in, n_out}).get(q.get_device(), [&]() -> char {
+    return (int) layouts_for(LayoutKey{layout_type_key<F>(), n_in, n_out}).get(q.get_device(), [&]() -> char {
         if (gpu::is_capturing(stream)) return steps_rule(n_in / F::DIV, WARP / F::T) ? 1 : 0;
         return time_layout<F>(q, weights, x_q8_1, y, n_in, n_out);
     });
@@ -371,7 +380,7 @@ void mmvq_tune(const void* weights, int n_in, int n_out, void* stream, const Reg
     validate_pointer(weights);
     auto& q = validate_stream(stream);
     if (env_off("MMVQ_TUNE") || gpu::is_capturing(stream)) return;
-    layouts_for(LayoutKey{std::type_index(typeid(F)), n_in, n_out}).get(q.get_device(), [&]() -> char {
+    layouts_for(LayoutKey{layout_type_key<F>(), n_in, n_out}).get(q.get_device(), [&]() -> char {
         void* x = sycl::malloc_device(native_q8_1_bytes(n_in, 1), q);
         float* y = sycl::malloc_device<float>((size_t) n_out, q);
         if (x == nullptr || y == nullptr) {   // no VRAM for it: the rule, as in a capture
