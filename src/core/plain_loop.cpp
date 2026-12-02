@@ -4828,6 +4828,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     //   3*v + 3 (C)   : MLP sconv + residual add
     //   3*n_visits + 1: final output attn_res + final norm + optional DSpark last tap copy
     const int last_stage = 3 * L.n_visits + 1;
+    static const bool loop_ops_on = strata::env_auto("LOOP_OPS_FUSE") != 0;
+    // Short/decode dispatch stays as before except when explicitly asking for the unfused FP32 reference.
+    const bool ops_ref = prefill::prefill_fp32_ref_enabled();
+    const bool fuse_ops = loop_ops_on && !ops_ref && is_prefill && M >= 32;
     auto emit_stage = [&](int stage) {
         if (stage == 0) {
             if (L.is_rad) {
@@ -4912,24 +4916,36 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             }
 
             if (has_msgs) {
+                // WO and MoE outputs are dead until the next stages. Use them for gate rows rather than
+                // allocating a second controller arena (the concatenated input slot is still reused).
+                const bool batch = fuse_ops && L.gate_rank <= D && D >= 64;
+                float* const gates[3] = {L.b_ctrl_gate, batch ? L.b_wo : L.b_ctrl_gate,
+                                        batch ? L.b_moe_out : L.b_ctrl_gate};
+                k::LoopCtrlApply ctrl[3]{};
+                auto apply = [&](const k::LoopCtrlApply& c) {
+                    k::loop_ctrl_apply_norm(c.cur, c.msg, c.gate, c.gain, c.forget, c.norm, c.out,
+                                            M, D, L.gate_rank, L.eps, true, cs);
+                };
                 for (int j = 0; j < 3; ++j) {
                     float* inp = L.b_in3 + (size_t) j * (size_t) M_stride;
                     const float* mp = L.b_msgs + (size_t) j * (size_t) M_stride;
                     k::loop_ctrl_cat_rms(inp, mp, L.b_cat, M, D, L.eps, cs);
                     if (L.is_strata) {
                         const auto& sl = L.slayers[(size_t) ip];
-                        loop_linear_strata(L, *sl.ctrl_down[j], L.b_cat, L.b_ctrl_gate, M, -1, cs);
+                        loop_linear_strata(L, *sl.ctrl_down[j], L.b_cat, gates[j], M, -1, cs);
                         const float* nw = is_swa ? sl.attn_norm : (j == 0 ? sl.q_norm : j == 1 ? sl.k_norm : sl.v_norm);
-                        k::loop_ctrl_apply_norm(inp, mp, L.b_ctrl_gate, sl.ctrl_gain[j], sl.ctrl_forget[j], nw, inp, M, D,
-                                                L.gate_rank, L.eps, true, cs);
+                        ctrl[j] = {inp, mp, gates[j], sl.ctrl_gain[j], sl.ctrl_forget[j], nw, inp};
                     } else {
                         const auto& gl = L.glayers[(size_t) ip];
                         loop_linear_gguf(L, gl.ctrl_down[j].data, gl.ctrl_down[j].type, gl.ctrl_down[j].n_in,
-                                         gl.ctrl_down[j].n_out, L.b_cat, L.b_ctrl_gate, M, -1, cs);
+                                         gl.ctrl_down[j].n_out, L.b_cat, gates[j], M, -1, cs);
                         const float* nw = is_swa ? gl.attn_norm : (j == 0 ? gl.q_norm : j == 1 ? gl.k_norm : gl.v_norm);
-                        k::loop_ctrl_apply_norm(inp, mp, L.b_ctrl_gate, gl.ctrl_gain[j], gl.ctrl_forget[j], nw, inp, M, D,
-                                                L.gate_rank, L.eps, true, cs);
+                        ctrl[j] = {inp, mp, gates[j], gl.ctrl_gain[j], gl.ctrl_forget[j], nw, inp};
                     }
+                    if (!batch) apply(ctrl[j]);
+                }
+                if (batch && !k::loop_ctrl_apply_norm3(ctrl, M, D, L.gate_rank, L.eps, cs)) {
+                    for (const auto& c : ctrl) apply(c);
                 }
             } else if (is_swa && !fused_swa_res_norm) {
                 const float* nw = L.is_strata ? L.slayers[(size_t) ip].attn_norm : L.glayers[(size_t) ip].attn_norm;
@@ -5018,7 +5034,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             const float* qcs = L.is_strata ? L.strata_q_clip[(size_t) ip] : L.glayers[(size_t) ip].q_clip_scale;
             const float* rcs = L.is_strata ? L.strata_r_clip[(size_t) ip] : L.glayers[(size_t) ip].r_clip_scale;
             const bool use_elastic_v = elastic_step && !is_swa && L.elastic_kv && L.elastic_kv->is_global_visit(visit);
-            if (M == 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
+            if (!ops_ref && M == 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
                 k::post_qkv_fused_m1(L.b_q, qcs, L.b_r, rcs, L.b_k_raw, L.b_v_raw, sc_layer + L.sconv_k_off,
                                      sc_layer + L.sconv_v_off, is_swa ? nullptr : L.b_kd_taps,
                                      is_swa ? nullptr : L.b_vd_taps, L.sc_hist_k[(size_t) visit],
@@ -5027,7 +5043,8 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                      (float) spec.relative_clip, (int) spec.log_scale_floor,
                                      (float) spec.log_scale_alpha, L.eps, is_swa, L.swa_win,
                                      L.visit_kv_stride[(size_t) visit], cs);
-            } else if (M > 1 && M < 32 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256) {
+            } else if (!ops_ref && M > 1 && n_active_slots == 1 && !save_ring && !use_elastic_v && L.HD <= 256 &&
+                       (M < 32 || (fuse_ops && (!is_swa || M <= L.visit_kv_stride[(size_t) visit])))) {
                 k::post_qkv_fused_multi(L.b_q, qcs, L.b_r, rcs, L.b_k_raw, L.b_v_raw, sc_layer + L.sconv_k_off,
                                         sc_layer + L.sconv_v_off, is_swa ? nullptr : L.b_kd_taps,
                                         is_swa ? nullptr : L.b_vd_taps, L.sc_hist_k[(size_t) visit],
@@ -5035,7 +5052,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                         d_slot_ids, d_pos, M, L.NH, L.NKV, L.HD, L.d_rel, (float) spec.qk_clip,
                                         (float) spec.relative_clip, (int) spec.log_scale_floor,
                                         (float) spec.log_scale_alpha, L.eps, is_swa, L.swa_win,
-                                        L.visit_kv_stride[(size_t) visit], cs);
+                                        L.visit_kv_stride[(size_t) visit], cs, /*tile_kv=*/M >= 32);
             } else {
                 k::shortconv4_multi(L.b_k_raw, sc_layer + L.sconv_k_off, is_swa ? nullptr : L.b_kd_taps,
                                     L.sc_hist_k[(size_t) visit], d_active_slots, d_slot_tok_off, d_slot_tok_cnt,
@@ -5099,16 +5116,23 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             // own taps and so does not commute with it.  Its output keeps the fused paths below; a vector switched off
             // for the request leaves b_wo_raw untouched.
             if (k::cvec().covers_block_out(ip)) k::cvec_apply_block_out(L.b_wo_raw, ip, M, D, cs);
-            if (M == 1 && n_active_slots == 1 && !save_ring) {
+            if (!ops_ref && M == 1 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_m1_res_or_block(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                           d_slot_ids, L.b_cur,
                                           L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride, D,
                                           (ip % L.block_size == 0), cs);
-            } else if (M > 1 && M < 32 && n_active_slots == 1 && !save_ring) {
+            } else if (!ops_ref && M > 1 && M < 32 && n_active_slots == 1 && !save_ring) {
                 k::sconv4_res_or_block_multi(L.b_wo_raw, sc_layer + L.sconv_attn_off, L.sc_hist_attn[(size_t) visit],
                                              d_slot_ids, L.b_cur,
                                              L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride, M, D,
                                              (ip % L.block_size == 0), cs);
+            } else if (fuse_ops) {
+                float* block_dst = ip % L.block_size == 0
+                                       ? L.b_blocks + (size_t) vm.n_blocks_pre * (size_t) block_stride : nullptr;
+                k::shortconv4_multi(L.b_wo_raw, sc_layer + L.sconv_attn_off, nullptr, L.sc_hist_attn[(size_t) visit],
+                                    d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, nullptr,
+                                    n_active_slots, D, 0, 0, cs, save_ring ? L.sc_ring_attn[(size_t) visit] : nullptr,
+                                    L.ring_cap, M, {L.b_cur, block_dst});
             } else {
                 k::shortconv4_multi(L.b_wo_raw, sc_layer + L.sconv_attn_off, nullptr, L.sc_hist_attn[(size_t) visit],
                                     d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, L.b_wo,
@@ -5152,7 +5176,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             const float ced_th = (!is_prefill && L.ced_theta > 0.0f) ? L.ced_theta : 0.0f;
             uint32_t* ced_acc =
                 (!is_prefill && (L.ced_theta > 0.0f || L.ced_native_k > 0)) ? L.d_ced_active_dec : nullptr;
-            const bool fused_moe_post = L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 &&
+            const bool fused_moe_post = !ops_ref && L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 &&
                                         !save_ring && !visit_moe_host(ip) && !k::cvec().covers(ip);
             if (L.is_strata) {
                 const auto& sl = L.slayers[(size_t) ip];
@@ -5177,7 +5201,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
         // part == 2: post-MoE ShortConv + residual add (block-project leaves the experts' output as it is: see part 1)
         const int k_used = k_for_layer(ip);
-        if (L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
+        if (!ops_ref && L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
             !k::cvec().covers(ip)) {
             const int32_t* ced_idx = (!is_prefill && L.ced_theta > 0.0f) ? L.b_topk_idx : nullptr;
             if (M == 1) {
@@ -5190,10 +5214,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             return;
         }
         k::shortconv4_multi(L.b_moe_raw, sc_layer + L.sconv_mlp_off, nullptr, L.sc_hist_mlp[(size_t) visit],
-                            d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, L.b_moe_out,
+                            d_active_slots, d_slot_tok_off, d_slot_tok_cnt, d_slot_tok_idx, fuse_ops ? nullptr : L.b_moe_out,
                             n_active_slots, D, 0, 0, cs, save_ring ? L.sc_ring_mlp[(size_t) visit] : nullptr,
-                            save_ring ? L.ring_cap : 0, M);
-        k::add_inplace(L.b_cur, L.b_moe_out, M_stride, cs);
+                            save_ring ? L.ring_cap : 0, M, {fuse_ops ? L.b_cur : nullptr, nullptr});
+        if (!fuse_ops) k::add_inplace(L.b_cur, L.b_moe_out, M_stride, cs);
         if (k::cvec().covers(ip)) k::cvec_apply(L.b_cur, ip, M, D, nullptr, 0, nullptr, 0, false, cs);
     };
 

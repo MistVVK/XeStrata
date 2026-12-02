@@ -53,6 +53,20 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
                           const float* w_forget, const float* norm_w, float* out_buf, int M, int D, int rank, float eps,
                           bool do_norm, void* stream);
 
+struct LoopCtrlApply {
+    const float *cur, *msg, *gate, *gain, *forget, *norm;
+    float* out;
+};
+
+/// Submit three independent tiled controller blends and their per-row norms in two launches.
+/// Returns false before submission if the tiled implementation cannot take the inputs.
+bool loop_ctrl_apply_norm3(const LoopCtrlApply (&ctrl)[3], int M, int D, int rank, float eps, void* stream);
+
+struct ShortConvResidual {
+    float* cur = nullptr;    ///< add to cur, or replace it when block is provided
+    float* block = nullptr;  ///< save the previous cur on a block boundary
+};
+
 /// B6: 4-tap causal depthwise short convolution across `n_active_slots` slots, each with its ordered token indices
 /// `(slot_tok_off, slot_tok_cnt, slot_tok_idx)`.  `static_w` is [C][4]; `dyn_taps` (optional, null when none) is
 /// [M][n_dyn_heads][4] where channel `c` maps to head `c / head_dim`.  `hist_pool` is [n_slots][3][C].
@@ -60,7 +74,8 @@ void loop_ctrl_apply_norm(const float* cur_buf, const float* msg_buf, const floa
 void shortconv4_multi(const float* x_in, const float* static_w, const float* dyn_taps, float* hist_pool,
                       const int32_t* active_slots, const int32_t* slot_tok_off, const int32_t* slot_tok_cnt,
                       const int32_t* slot_tok_idx, float* y_out, int n_active_slots, int C, int n_dyn_heads,
-                      int head_dim, void* stream, float* ring_out = nullptr, int ring_cap = 0, int total_M = 0);
+                      int head_dim, void* stream, float* ring_out = nullptr, int ring_cap = 0, int total_M = 0,
+                      ShortConvResidual residual = {});
 
 /// B7a: Per-head Q (and optional R) scale, L2 clip (`qk_clip`, `rel_clip`), and non-SWA log-scale
 /// `tau = 1 + log_scale_alpha * log(max(1, (pos + 1) / log_scale_floor))`.
@@ -141,7 +156,8 @@ void post_qkv_fused_multi(float* q_buf, const float* q_scale, float* r_buf, cons
                           const float* dyn_taps_v, float* hist_k, float* hist_v, uint16_t* k_cache, uint16_t* v_cache,
                           const int32_t* slot_ids, const int32_t* pos_buf, int M, int n_head, int n_head_kv,
                           int head_dim, int d_rel, float qk_clip, float rel_clip, int log_scale_floor,
-                          float log_scale_alpha, float eps, bool is_swa, int swa_win, int kv_stride, void* stream);
+                          float log_scale_alpha, float eps, bool is_swa, int swa_win, int kv_stride, void* stream,
+                          bool tile_kv = false);
 
 /// Fused single-slot multi-token ShortConv4 + residual add or block boundary save (`M >= 2`).
 void sconv4_res_or_block_multi(const float* x_in, const float* static_w, float* hist_pool, const int32_t* slot_ids,
