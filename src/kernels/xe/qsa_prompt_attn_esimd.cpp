@@ -304,10 +304,42 @@ template <bool FAST, int QL>
     slm_block_store<float, 128>(s_dst, sacc);
 }
 
-// ---- P.V for one step of 32 cells: O += P' V (this thread's 64 dims); lsum += sum p
-template <bool FAST, int PL, int I4R_BITS = 0>
-[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_step(const Args& a, simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
-                                        uint32_t s_row0, const simd<float, 32>& vsf, const simd<int, 32>& rowsV, int t) {
+// V: 32 rows x thread t's 64 dims, four cells to a dword ([k4][64 dims]): pv_core's B operand
+template <bool FAST, int I4R_BITS>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void v_tile(const Args& a, const simd<int, 32>& rowsV, int t, simd<int, 512>& vt) {
+#pragma unroll
+    for (int k4 = 0; k4 < 8; ++k4) {
+        simd<int, 64> w;
+        if constexpr (I4R_BITS > 0) {
+            constexpr int RB = HD * I4R_BITS / 8 + 4;
+            auto wb = w.template bit_cast_view<int8_t>();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t* rp = a.vi4 + (size_t) rowsV[4 * k4 + j] * (size_t) RB;
+                wb.template select<64, 4>(j) = unpack_i4r_64<I4R_BITS>(rp, 4 * t);
+            }
+        } else if constexpr (FAST) {
+            simd<uint8_t, 256> v2 = sycl::ext::intel::experimental::esimd::lsc_load_2d<uint8_t, 16, 4, 4, false, true>(
+                reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
+            w = v2.template bit_cast_view<int>();
+        } else {
+            auto wb = w.template bit_cast_view<uint8_t>();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const size_t r = (size_t) rowsV[4 * k4 + j];
+                wb.template select<64, 4>(j) =
+                    block_load<uint8_t, 64>(reinterpret_cast<const uint8_t*>(a.vq) + r * HD + (ptrdiff_t) t * 64);
+            }
+        }
+        vt.template select<64, 1>(64 * k4) = w;
+    }
+}
+
+// ---- P.V for one step of 32 cells: O += P' V (this thread's 64 dims); lsum += sum p.  fill_vt(vt) puts V's 32 rows x
+//      64 dims, four cells to a dword ([k4][64 dims]), after p is formed
+template <int PL, typename FillV>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_core(simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
+                                                         uint32_t s_row0, const simd<float, 32>& vsf, FillV&& fill_vt) {
     constexpr float COEF0P = PL == 2 ? 254.0f : 64516.0f;
     simd<int8_t, 256> ap[PL][2];   // [level][heads 0-7, 8-15]: 8 rows x 32 cells
     simd<float, 16> prow[32];
@@ -335,34 +367,8 @@ template <bool FAST, int PL, int I4R_BITS = 0>
             ap[l][1].template select<8, 32>(c) = pb[l].template select<8, 1>(8);
         }
     }
-    // V: 32 rows x this thread's 64 dims, four cells to a dword
-    simd<int, 512> vt;   // [k4][64 dims]
-#pragma unroll
-    for (int k4 = 0; k4 < 8; ++k4) {
-        simd<int, 64> w;
-        if constexpr (I4R_BITS > 0) {
-            constexpr int RB = HD * I4R_BITS / 8 + 4;
-            auto wb = w.template bit_cast_view<int8_t>();
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint8_t* rp = a.vi4 + (size_t) rowsV[4 * k4 + j] * (size_t) RB;
-                wb.template select<64, 4>(j) = unpack_i4r_64<I4R_BITS>(rp, 4 * t);
-            }
-        } else if constexpr (FAST) {
-            simd<uint8_t, 256> v2 = sycl::ext::intel::experimental::esimd::lsc_load_2d<uint8_t, 16, 4, 4, false, true>(
-                reinterpret_cast<const uint8_t*>(a.vq), 255u, SURF_H, 255u, 64 * t, (int) rowsV[4 * k4]);
-            w = v2.template bit_cast_view<int>();
-        } else {
-            auto wb = w.template bit_cast_view<uint8_t>();
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const size_t r = (size_t) rowsV[4 * k4 + j];
-                wb.template select<64, 4>(j) =
-                    block_load<uint8_t, 64>(reinterpret_cast<const uint8_t*>(a.vq) + r * HD + (ptrdiff_t) t * 64);
-            }
-        }
-        vt.template select<64, 1>(64 * k4) = w;
-    }
+    simd<int, 512> vt;
+    fill_vt(vt);
     simd<int, 64> aq[PL][2];
 #pragma unroll
     for (int l = 0; l < PL; ++l) {
@@ -390,6 +396,12 @@ template <bool FAST, int PL, int I4R_BITS = 0>
             O.template select<16, 1>((1 * 4 + nt) * 128 + 16 * i) += f1.template select<16, 1>(16 * i) * s1;
         }
     }
+}
+
+template <bool FAST, int PL, int I4R_BITS = 0>
+[[maybe_unused]] SYCL_ESIMD_FUNCTION inline void pv_step(const Args& a, simd<float, 1024>& O, simd<float, 16>& lsum, const simd<float, 16>& m_new,
+                                        uint32_t s_row0, const simd<float, 32>& vsf, const simd<int, 32>& rowsV, int t) {
+    pv_core<PL>(O, lsum, m_new, s_row0, vsf, [&](simd<int, 512>& vt) { v_tile<FAST, I4R_BITS>(a, rowsV, t, vt); });
 }
 
 #else
