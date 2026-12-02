@@ -68,7 +68,7 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, source: str | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -85,8 +85,8 @@ class ChatTemplate:
         env.globals["strftime_now"] = strftime_now
         # Hugging Face's {% generation %} ... {% endgeneration %} only mark the assistant's tokens for training
         # (Inkling-2-Mini's template has them): Jinja has no such tag, and rendering needs nothing of them
-        self.source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "",
-                             keep_thinking_switch(Path(path).read_text(encoding="utf-8")))
+        raw_src = source if source is not None else Path(path).read_text(encoding="utf-8") if path is not None else ""
+        self.source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", keep_thinking_switch(raw_src))
         self.template = env.from_string(self.source)
         # the Harmony format's templates (llm-jp-4.1, GPT-OSS): its replies are channels, read by HarmonyParser
         self.harmony = "<|channel|>" in self.source

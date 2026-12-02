@@ -14362,10 +14362,17 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
     tpath = Path(a.tokenizer)
     has_vocab = (tpath / "vocab.json").exists()
     has_hf = (tpath / "tokenizer.json").exists()
-    if a.engine == "xestrata" and not image_only and not (has_vocab or has_hf):
+    has_rad = False
+    if not image_only:
+        import strata_tokenizer as ST
+        has_rad = ST.is_rad_file(tpath)
+    if a.engine == "xestrata" and not image_only and not (has_vocab or has_hf or has_rad):
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if not image_only:
-        if has_vocab:
+        if has_rad:
+            import strata_tokenizer as ST
+            tok = ST.Tokenizer.from_rad(tpath)
+        elif has_vocab:
             import strata_tokenizer as ST
             tok = ST.Tokenizer.from_dir(tpath)
         elif has_hf:
@@ -14508,6 +14515,16 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         template = None
     elif ernie5_5_kind.is_ernie5_5(cfg):
         template = ernie5_5_kind.Ernie5_5Template()
+    elif has_rad:
+        import strata_tokenizer as ST
+        rad_tpl = ST.rad_chat_template(tpath)
+        if rad_tpl:
+            template = ChatTemplate(source=rad_tpl)
+        else:
+            tpl = ROOT / "third_party" / "nonfree" / "qwen3.8-flash-next" / "chat_template.jinja"
+            if not tpl.exists():
+                ap.error(f"no chat template in {tpath}")
+            template = ChatTemplate(tpl)
     else:
         tpl = tpath / "chat_template.jinja"
         if not tpl.exists():

@@ -21,6 +21,7 @@ from __future__ import annotations
 import bisect
 import json
 import pathlib
+import struct
 import sys
 import threading
 
@@ -28,6 +29,100 @@ import regex
 
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
+_RAD_MAGIC = 0x31444152  # "RAD1" little-endian
+_RAD_HEADER_FMT = "<IIQ5Q16Q8Q"
+_RAD_VOCAB_FMT = "<IIIIQQQQQiiiiiiIIQQ3Q"
+_RAD_STEP_FMT = "<IIQQq"
+
+
+def is_rad_file(path) -> bool:
+    """Return True if `path` is a readable .rad v2 container file."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return False
+    try:
+        with p.open("rb") as f:
+            head = f.read(8)
+        if len(head) < 8:
+            return False
+        magic, ver = struct.unpack("<II", head)
+        return magic == _RAD_MAGIC and ver == 2
+    except OSError:
+        return False
+
+
+def _read_rad_vocab(path, want_merges: bool = True):
+    p = pathlib.Path(path)
+    with p.open("rb") as f:
+        hdr_raw = f.read(248)
+        if len(hdr_raw) < 248:
+            raise ValueError(f"{p}: truncated .rad header")
+        hdr = struct.unpack(_RAD_HEADER_FMT, hdr_raw)
+        if hdr[0] != _RAD_MAGIC or hdr[1] != 2:
+            raise ValueError(f"{p}: not a .rad v2 container")
+        str_off, str_bytes = hdr[8], hdr[9]
+        vocab_off, vocab_bytes = hdr[18], hdr[19]
+        if vocab_off == 0 or vocab_bytes < 128:
+            raise ValueError(f"{p}: .rad container has no embedded vocabulary")
+        f.seek(str_off)
+        sblob = f.read(str_bytes)
+
+        def get_s(off: int) -> str:
+            if off == 0 or off >= len(sblob):
+                return ""
+            end = sblob.find(b"\x00", off)
+            if end < 0:
+                end = len(sblob)
+            return sblob[off:end].decode("utf-8", errors="surrogateescape")
+
+        f.seek(vocab_off)
+        vh_raw = f.read(128)
+        if len(vh_raw) < 128:
+            raise ValueError(f"{p}: truncated .rad vocab header")
+        vh = struct.unpack(_RAD_VOCAB_FMT, vh_raw)
+        kind, n_tok, n_mrg, n_stp = vh[:4]
+        tok_text_off, _tok_score_off, tok_type_off, merge_off, step_off = vh[4:9]
+        bos, eos, eot, pad_id, unk, sep = vh[9:15]
+        chat_tmpl = get_s(vh[17])
+        flags = vh[18]
+        if not want_merges:
+            return [], [], None, "qwen35", {}, chat_tmpl
+        if kind != 1:
+            raise ValueError(f"{p}: unsupported .rad tokenizer kind {kind} (expected BPE=1)")
+        f.seek(tok_text_off)
+        toffs = struct.unpack(f"<{n_tok}Q", f.read(n_tok * 8))
+        tokens = [get_s(o) for o in toffs]
+        types = None
+        if tok_type_off:
+            f.seek(tok_type_off)
+            types = list(f.read(n_tok))
+        merges: list[str] = []
+        if n_mrg and merge_off:
+            f.seek(merge_off)
+            mpairs = struct.unpack(f"<{n_mrg * 2}I", f.read(n_mrg * 8))
+            merges = [f"{tokens[mpairs[2 * i]]} {tokens[mpairs[2 * i + 1]]}" for i in range(n_mrg)]
+        regex_str = None
+        if n_stp and step_off:
+            f.seek(step_off)
+            for _ in range(n_stp):
+                sk, _sf, a0, _a1, _iarg = struct.unpack(_RAD_STEP_FMT, f.read(32))
+                if sk == 33:  # kRadPreSplit
+                    regex_str = get_s(a0)
+        ignore_merges = bool(flags & 1)
+        pre = Tokenizer._hf_pre(regex_str, ignore_merges) if regex_str else "qwen35"
+        special: dict[str, int] = {}
+        for name, val in (("bos", bos), ("eos", eos), ("eot", eot), ("pad", pad_id), ("unk", unk), ("sep", sep)):
+            if 0 <= val < n_tok:
+                special[f"tokenizer.ggml.{name}_token_id"] = val
+        return tokens, merges, types, pre, special, chat_tmpl
+
+
+def rad_chat_template(path) -> str:
+    """Return the embedded Jinja chat template from a .rad v2 container (empty string if absent)."""
+    _toks, _mrg, _ty, _pre, _sp, tmpl = _read_rad_vocab(path, want_merges=False)
+    return tmpl
+
+
 def bytes_to_unicode() -> dict[int, str]:
     """The GPT-2 byte encoder: 256 bytes -> 256 printable characters, reversibly.
 
@@ -428,6 +523,12 @@ class Tokenizer:
         if j.get("normalizer") is not None:
             raise ValueError("%s: a normalizer (%s) is not applied here" % (f, j["normalizer"].get("type")))
         return cls(tokens, merges, types, pre, special_ids)
+
+    @classmethod
+    def from_rad(cls, path) -> "Tokenizer":
+        """Read the embedded byte-level BPE tokenizer from a .rad v2 container without external files."""
+        tokens, merges, types, pre, special, _tmpl = _read_rad_vocab(path, want_merges=True)
+        return cls(tokens, merges, types, pre, special)
 
     @classmethod
     def from_dir(cls, path):

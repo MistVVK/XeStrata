@@ -190,6 +190,8 @@ HF_REVISIONS = {
     "yasakani-dev/Qwen3.8-27B-YASAKANI-quality": "51f51a19773750e2314723ab464e123c314dbd33",       # 2026-11-29
     "yasakani-dev/Qwen3.8-27B-YASAKANI-speed": "f13c58dbddcb84da575d595a86de419cd5c057ea",         # 2026-11-29
     "yasakani-dev/Qwen3.8-27B-YASAKANI-light": "5bdeb0254b5f4ec88d087179e7641159e398226d",         # 2026-11-29
+    # Qwen3.8-27B IQR-V4 (.rad v2: embedded vision + DFlash2 drafter)
+    "StillDeadcode/qwen3.8-27b-iqr-v4": "e5f1b3ef70741d705a64a28b852acf3fcefcead7",                # 2026-12-01
 }
 
 # The models' terms, the one place About > Model terms reads them from (serve/model_terms.py): for each repository
@@ -460,6 +462,7 @@ MODEL_TERMS: dict[str, dict] = {
     },
     "higa2515/Qwen3.8-27B-QSA-indexer-mix64k": {"license": "Apache License", "card": "apache-2.0"},
     "sliderforthewin/Looped-Qwen3.8-27B": {"license": "Apache License", "card": "apache-2.0"},
+    "StillDeadcode/qwen3.8-27b-iqr-v4": {"license": "Apache License", "card": "apache-2.0"},
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": {
         "license": "Apache License",
         "card": "apache-2.0",
@@ -2664,6 +2667,106 @@ PLAIN_FAMILIES["qwen38-yasakani-loop-qsa"] = {
     "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
     "models": YASAKANI_MODELS,
 }
+# Qwen3.8-27B IQR-V4 (.rad v2: all 15 sizes with embedded BF16 vision tower and embedded DFlash2 drafter) plus optional
+# external QSA indexers and/or Looped adapter + MTP, sharing the .rad file across all 4 variants via files_tag.
+_QWEN38_IQR_V4_REPO = "StillDeadcode/qwen3.8-27b-iqr-v4"
+_QWEN38_IQR_V4_FILES = (
+    ("iq2r-v4", "qwen3.8-27b-iq2r-v4.rad", 10893684736,
+     "6e16e5aa1d13e7076b0c81ee1c9f9bba1b5f1fb9acebaf258bbc961e8f1e5597",
+     "2.47 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~10.9 GB; fits a 12-16 GB GPU)", False),
+    ("iq2r-l-v4", "qwen3.8-27b-iq2r-l-v4.rad", 11990364160,
+     "89fb6bfbd602594ed8a79b655bee7e15e7732b7c2c78e34db3d145b2e58706bd",
+     "2.80 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~12.0 GB; fits a 16 GB GPU)", False),
+    ("iq3r-s-v4", "qwen3.8-27b-iq3r-s-v4.rad", 13202911232,
+     "cac179933e3f663ba2d60f104a51be327f3657643eb087d30fd8129112cf610",
+     "3.16 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~13.2 GB; fits a 16 GB GPU)", True),
+    ("iq3r-v4", "qwen3.8-27b-iq3r-v4.rad", 14261252096,
+     "99f306975bf5f48d6b023a177893fa85c6469ee080f2d7955caa3eaa16b84542",
+     "3.47 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~14.3 GB; fits a 16-24 GB GPU)", False),
+    ("iq3r-l-v4", "qwen3.8-27b-iq3r-l-v4.rad", 15377985536,
+     "c8b48d26b24e8782d3c1c464ef0933f69cf67d33b44f0083bb7dadf0e5849882",
+     "3.80 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~15.4 GB; fits a 24-32 GB GPU)", False),
+    ("iq4r-s-v4", "qwen3.8-27b-iq4r-s-v4.rad", 16512413696,
+     "228bde65c49b34a9130882db14d9906c88a56b3d4f07d577e85d50f22f4d5f25",
+     "4.14 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~16.5 GB; fits a 24-32 GB GPU)", False),
+    ("iq4r-v4", "qwen3.8-27b-iq4r-v4.rad", 17626689536,
+     "65e224ec909f14ea6370e5b58680927e106545fb76dc34ed6d2f7261055ac922",
+     "4.47 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~17.6 GB; fits a 24-32 GB GPU)", False),
+    ("iq4r-l-v4", "qwen3.8-27b-iq4r-l-v4.rad", 18700496896,
+     "d57d1428218e20a4cd578c3e286f30a2e566e589c832bf5004f49e164cb48ae4",
+     "4.79 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~18.7 GB; fits a 24-32 GB GPU)", False),
+    ("iq5r-s-v4", "qwen3.8-27b-iq5r-s-v4.rad", 19637497856,
+     "fa19567007e666d968c072432dcc8ef74a923b9d69c9f9ef384c3cc7b149e2e7",
+     "5.07 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~19.6 GB; fits a 24-32 GB GPU)", False),
+    ("iq5r-v4", "qwen3.8-27b-iq5r-v4.rad", 20854829056,
+     "91b626df7b09186f1af7a69f74fc48d85c63d2fea77ada27828b0beddfb16026",
+     "5.43 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~20.9 GB; fits a 32 GB GPU)", False),
+    ("iq6r-s-v4", "qwen3.8-27b-iq6r-s-v4.rad", 22971936768,
+     "f8fdb88249424161233b0c57cff41b6afe9bea412a9cee408fbf5416cb889149",
+     "6.06 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~23.0 GB; fits a 32 GB GPU)", False),
+    ("iq6r-v4", "qwen3.8-27b-iq6r-v4.rad", 24234201088,
+     "35f022d7ceb113711b1775bad7854887a6c91d5ba9841f4b69c3040a6b268ad9",
+     "6.44 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~24.2 GB; fits a 32 GB GPU)", False),
+    ("iq6r-l-v4", "qwen3.8-27b-iq6r-l-v4.rad", 25919483904,
+     "1339a9dcd442d6016550a82f405c322839d933f633117a4eff55002cdcabddde",
+     "6.94 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~25.9 GB; fits a 32 GB GPU)", False),
+    ("iq7r-v4", "qwen3.8-27b-iq7r-v4.rad", 27535077376,
+     "1b790efa38ddf86883c9d21f1e33a6b7b039aed899b9a11f7a63df944e71cb61",
+     "7.42 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~27.5 GB; fits a 32 GB+ GPU)", False),
+    ("iq8r-v4", "qwen3.8-27b-iq8r-v4.rad", 29618270208,
+     "474cb9fc49714a56455a26c0ab3049bd029dc1abae31e4eb9cc66026f0edf04d",
+     "8.04 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~29.6 GB; closest to full precision)", False),
+)
+QWEN38_IQR_V4_MODELS = {
+    name: {
+        "repo": _QWEN38_IQR_V4_REPO,
+        "file": fname,
+        "size": sz,
+        "sha256": sha,
+        "about": about,
+        **({"tested": True} if tested else {}),
+    }
+    for name, fname, sz, sha, about, tested in _QWEN38_IQR_V4_FILES
+}
+PLAIN_FAMILIES["qwen38-iqr-v4"] = {
+    "title": "Qwen3.8-27B IQR-V4", "by": "Qwen and StillDeadcode (Apache-2.0)",
+    "about": "27B dense: single-file .rad IQR-V4 trellis weights with embedded vision and DFlash 2 drafting",
+    "tag": "qwen3.8-27b-iqr-v4-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "kv_bytes": 65536,
+    "embedded_vision": "self", "refusal_cvec": "qwen38-27b",
+    "models": QWEN38_IQR_V4_MODELS,
+}
+PLAIN_FAMILIES["qwen38-iqr-v4-qsa"] = {
+    "title": "Qwen3.8-27B IQR-V4 (QSA)", "by": "Qwen, StillDeadcode and higa2515 (Apache-2.0)",
+    "about": "27B dense (.rad IQR-V4) with external long-context QSA indexers, embedded vision and DFlash 2 drafting",
+    "tag": "qwen3.8-27b-iqr-v4-qsa-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "qwen38_qsa": True,
+    "kv_bytes": 65536, "extra_vram_gb": 0.25, "embedded_vision": "self",
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "models": QWEN38_IQR_V4_MODELS,
+}
+PLAIN_FAMILIES["qwen38-iqr-v4-loop"] = {
+    "title": "Qwen3.8-27B IQR-V4 (Looped)", "by": "Qwen, StillDeadcode and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, embedded vision and calibrated MTP drafting",
+    "tag": "qwen3.8-27b-iqr-v4-loop-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4-loop", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.15, "embedded_vision": "self",
+    "refusal_cvec": "qwen38-27b", "models": QWEN38_IQR_V4_MODELS,
+}
+PLAIN_FAMILIES["qwen38-iqr-v4-loop-qsa"] = {
+    "title": "Qwen3.8-27B IQR-V4 (Looped + QSA)",
+    "by": "Qwen, StillDeadcode, higa2515 and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, external QSA indexers, embedded vision and MTP",
+    "tag": "qwen3.8-27b-iqr-v4-loop-qsa-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4-loop-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "qwen38_qsa": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.40, "embedded_vision": "self",
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "models": QWEN38_IQR_V4_MODELS,
+}
 FAMILIES.update(PLAIN_FAMILIES)
 for _fn in ("qwen", "swift", "coder", "unsloth", "gyro", "gyro-coder", "signal2", "atomicchat", "sync", "edge0"):
     FAMILIES[_fn]["refusal_cvec"] = "flash-next"
@@ -2701,6 +2804,7 @@ VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)
             "loop-qsa": "Looped + QSA"}
 QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
               "yasakani": "YASAKANI (trellis-coded .yskn)",
+              "iqr-v4": "IQR-V4 (.rad by StillDeadcode)",
               "gyro": "Gyro by agentionai", "sync": "Sync by hiruhiru2005",
               "ad": "AD by AtomicChat", "ornith-ai": "GGUFs by Ornith AI", "gsq-rco-pfeifferj": "GSQ-RCO by pfeifferj",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
@@ -2729,17 +2833,21 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "sc117-swift": ("qwen3.8-flash-next", "swift-sc117", "gsq-rco"),
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
-    # Qwen3.8-27B: Loop + QSA first (default ON for external add-ons), YASAKANI first among quantizers.
+    # Qwen3.8-27B: Loop + QSA first (default ON for external add-ons), YASAKANI and IQR-V4 first among quantizers.
     "qwen38-yasakani-loop-qsa": ("qwen3.8-27b", "loop-qsa", "yasakani"),
+    "qwen38-iqr-v4-loop-qsa": ("qwen3.8-27b", "loop-qsa", "iqr-v4"),
     "qwen38-27b-loop-qsa": ("qwen3.8-27b", "loop-qsa", "unsloth"),
     "qwen38-27b-loop-qsa-concept": ("qwen3.8-27b", "loop-qsa", "concept"),
     "qwen38-yasakani-qsa": ("qwen3.8-27b", "qsa", "yasakani"),
+    "qwen38-iqr-v4-qsa": ("qwen3.8-27b", "qsa", "iqr-v4"),
     "qwen38-27b-qsa": ("qwen3.8-27b", "qsa", "unsloth"),
     "qwen38-27b-qsa-concept": ("qwen3.8-27b", "qsa", "concept"),
     "qwen38-yasakani-loop": ("qwen3.8-27b", "loop", "yasakani"),
+    "qwen38-iqr-v4-loop": ("qwen3.8-27b", "loop", "iqr-v4"),
     "qwen38-27b-loop": ("qwen3.8-27b", "loop", "unsloth"),
     "qwen38-27b-loop-concept": ("qwen3.8-27b", "loop", "concept"),
     "qwen38-yasakani": ("qwen3.8-27b", "original", "yasakani"),
+    "qwen38-iqr-v4": ("qwen3.8-27b", "original", "iqr-v4"),
     "qwen38-27b": ("qwen3.8-27b", "original", "unsloth"),
     "qwen38-27b-concept": ("qwen3.8-27b", "original", "concept"),
     "sensenova-loop-qsa": ("sensenova-loop-9b", "original", "qsa"),
@@ -2947,7 +3055,7 @@ def family_supports_vision(family: str) -> bool:
     if fam.get("image_only"):
         return False
     if fam.get("plain"):
-        return bool(fam.get("mmproj") or fam.get("vision"))
+        return bool(fam.get("mmproj") or fam.get("vision") or fam.get("embedded_vision"))
     if fam.get("edge0"):
         return bool(fam.get("vision", True))
     return fam.get("vision") is not False or any(
@@ -11077,7 +11185,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         if not (mmproj.exists() and (done(mmproj) or own)):
             left += mm["size"] / 1e9
     elif vision != "none" and fam.get("embedded_vision"):
-        mmproj = models_dir / fam["embedded_vision"]
+        mmproj = gguf if fam["embedded_vision"] == "self" else models_dir / fam["embedded_vision"]
     if left and free_gb(models_dir) < left:
         fail(f"not enough free disk space in {models_dir}: need ~{left:.0f} GB, {free_gb(models_dir):.0f} GB free",
              "use --models-dir on a bigger drive")
@@ -11128,7 +11236,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
             ok(f"joined {len(part_files)} parts into {joined_path.name}")
     qwen38_adapters = fetch_qwen38_adapters(models_dir.parent, bool(fam.get("qwen38_qsa")),
                                             bool(fam.get("qwen38_loop")))
-    if own and fam.get("file_format") != ".strata" and not fam.get("yskn") and not fam.get("safetensors_dir"):
+    if (own and fam.get("file_format") != ".strata" and not fam.get("yskn") and not fam.get("rad")
+            and not fam.get("safetensors_dir")):
         check_gguf_security([gguf] if joined_path else [models_dir / n for n in names_of], yes=a.yes)
     more = f" and {len(parts) - 1} more beside it" if len(parts) > 1 and not joined_path else ""
     ok(f"model file present: {gguf}{more}")
@@ -11186,11 +11295,14 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--tokenizer-json",
              str(models_dir / "tokenizer.json"), "--chat-template", str(models_dir / "chat_template.jinja"), "--out",
              str(tok_dir)])
-    if not (tok_dir / "tokenizer" / "vocab.json").exists():
-        env = dict(os.environ, XESTRATA_GGUF_PY=str(llama / "gguf-py"))
-        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(tok_dir)],
-            env=env)
-    ok(f"tokenizer: {tok_dir / 'tokenizer'}")
+    if fam.get("rad"):
+        ok(f"tokenizer: embedded in {gguf.name}")
+    else:
+        if not (tok_dir / "tokenizer" / "vocab.json").exists():
+            env = dict(os.environ, XESTRATA_GGUF_PY=str(llama / "gguf-py"))
+            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out",
+                 str(tok_dir)], env=env)
+        ok(f"tokenizer: {tok_dir / 'tokenizer'}")
 
     # ---- 7. the settings
     step(7, "writing the model's settings" if PACKAGED else "writing the start script")
@@ -11251,7 +11363,9 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     drafting = getattr(a, "drafting", None) or saved_drafting(CONF / f"xestrata-{tag.lower()}.json") or "auto"
     df2_key = fam.get("dflash2")
     df2_pack = None
-    if fam.get("yskn") and not fam.get("qwen38_loop") and drafting in ("auto", "dflash2") and not on_cpu:
+    if fam.get("rad_dflash2") and not fam.get("qwen38_loop") and drafting in ("auto", "dflash2") and not on_cpu:
+        df2_pack = gguf
+    elif fam.get("yskn") and not fam.get("qwen38_loop") and drafting in ("auto", "dflash2") and not on_cpu:
         df2_pack = models_dir / "bdraft2_k8.yskn"
     elif fam.get("mtp_yskn") and drafting in ("auto", "mtp") and not on_cpu:
         cand_mtp = models_dir / fam["mtp_yskn"]
@@ -11327,7 +11441,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         ok("low-RAM mode: the engine keeps in RAM what the GPU does not hold as far as the RAM allows (its default)")
     arch_val = fam.get("arch") or ("inkling2_loop" if fam.get("file_format") == ".strata" else None)
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(STATE),
-                           "tokenizer": str(tok_dir / "tokenizer"), "model_name": served_name(family, model),
+                           "tokenizer": str(gguf) if fam.get("rad") else str(tok_dir / "tokenizer"),
+                           "model_name": served_name(family, model),
                            "family": family,
                            **({"arch": arch_val} if arch_val else {}),
                            "log": str(STATE / f"xestrata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}

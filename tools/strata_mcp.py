@@ -303,6 +303,29 @@ FALLBACK_FAMILIES = {
         "about": "27B dense (.yskn) with 2-pass Looped adapter, external QSA indexers and calibrated MTP",
         "tag": "qwen3.8-27b-yasakani-loop-qsa-",
     },
+    "qwen38-iqr-v4": {
+        "title": "Qwen3.8-27B IQR-V4",
+        "about": "27B dense: single-file .rad IQR-V4 trellis weights with embedded vision and DFlash 2 drafting",
+        "tag": "qwen3.8-27b-iqr-v4-",
+    },
+    "qwen38-iqr-v4-qsa": {
+        "title": "Qwen3.8-27B IQR-V4 (QSA)",
+        "about": (
+            "27B dense (.rad IQR-V4) with external long-context QSA indexers, "
+            "embedded vision and DFlash 2 drafting"
+        ),
+        "tag": "qwen3.8-27b-iqr-v4-qsa-",
+    },
+    "qwen38-iqr-v4-loop": {
+        "title": "Qwen3.8-27B IQR-V4 (Looped)",
+        "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, embedded vision and calibrated MTP drafting",
+        "tag": "qwen3.8-27b-iqr-v4-loop-",
+    },
+    "qwen38-iqr-v4-loop-qsa": {
+        "title": "Qwen3.8-27B IQR-V4 (Looped + QSA)",
+        "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, external QSA indexers, embedded vision and MTP",
+        "tag": "qwen3.8-27b-iqr-v4-loop-qsa-",
+    },
 }
 FALLBACK_CONTEXTS = [8192, 32768, 65536, 131072, 196608, 204800, 262144, 393216, 524288]
 BENCH_PROMPT = ("Write a short story (about 300 words) about a lighthouse keeper who finds a message in a bottle. "
