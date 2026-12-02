@@ -12,6 +12,7 @@
 #include "iqr_parts.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/kernels/f16_gpu.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_rad_ops
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -353,14 +354,46 @@ struct IqrDequantI8ToF16Kernel {
     }
 };
 
+// Contiguous values per lane give naturally aligned vector loads/stores. Do the low-index butterfly stages
+// in registers first, then the high-index stages across lanes, in the same order as the strided implementation.
+template<class T, int V>
+inline sycl::vec<T, V> load_vec(const T* p) {
+    sycl::vec<T, V> v;
+    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p));
+    return v;
+}
+
+template<class T, int V>
+inline void store_vec(T* p, sycl::vec<T, V> v) {
+    v.store(0, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p));
+}
+
 template<int SG>
+inline void store_fwht(const sycl::sub_group& sg, int lane, sycl::vec<float, kBlockK / SG> v, uint16_t* out) {
+    constexpr int V = kBlockK / SG;
+    float f[V];
+#pragma unroll
+    for (int j = 0; j < V; ++j) f[j] = v[j];
+    xe::hadamard_regs<V>(f);
+    xe::hadamard_lanes<SG, V>(sg, lane, f);
+    sycl::vec<uint16_t, V> result;
+#pragma unroll
+    for (int j = 0; j < V; ++j) result[j] = f16_gpu::hf_sat(f[j] * kInvSqrt128);
+    store_vec(out, result);
+}
+
+template<int SG, class Delta = void>
 struct RmsNormFwhtF16Kernel {
     static constexpr int kWg = 256;
-    static constexpr int kNv = kBlockK / SG;
+    static constexpr int V = kBlockK / SG;
     static constexpr int kNw = kWg / SG;
+    static constexpr bool kAdd = !std::is_void_v<Delta>;
+    static constexpr int kReg = kAddRmsnormMaxCols / (kWg * V);
     const float* x;
+    float* residual;
+    const Delta* delta;
     const float* norm_w;
-    sycl::half* out_f16;
+    uint16_t* out;
     float* norm_out;
     int K;
     float eps;
@@ -374,14 +407,34 @@ struct RmsNormFwhtF16Kernel {
             const auto sg = it.get_sub_group();
             const int lane = static_cast<int>(sg.get_local_linear_id());
             const int sgid = static_cast<int>(sg.get_group_linear_id());
-            const int m = static_cast<int>(it.get_group(0));
-            const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(K);
-            const float* xr = x + row_off;
-
+            const size_t row = it.get_group(0) * static_cast<size_t>(K);
+            const int start = sgid * kBlockK + lane * V;
+            constexpr int stride = kNw * kBlockK;
+            sycl::vec<float, V> rows[kAdd ? kReg : 1];
             float ss = 0.0f;
-            for (int i = static_cast<int>(it.get_local_id(0)); i < K; i += kWg) {
-                const float v = xr[i];
-                ss = sycl::fma(v, v, ss);
+            auto sum = [&](sycl::vec<float, V> v) {
+#pragma unroll
+                for (int j = 0; j < V; ++j) ss = sycl::fma(v[j], v[j], ss);
+            };
+            if constexpr (kAdd) {
+#pragma unroll
+                for (int r = 0; r < kReg; ++r) {
+                    const int i = start + r * stride;
+                    if (i < K) {
+                        const auto d = load_vec<Delta, V>(delta + row + i);
+                        auto v = load_vec<float, V>(x + row + i);
+#pragma unroll
+                        for (int j = 0; j < V; ++j) {
+                            if constexpr (std::is_same_v<Delta, uint16_t>) v[j] += f16_gpu::f32_from_f16(d[j]);
+                            else v[j] += d[j];
+                        }
+                        store_vec(residual + row + i, v);
+                        rows[r] = v;
+                        sum(v);
+                    }
+                }
+            } else {
+                for (int i = start; i < K; i += stride) sum(load_vec<float, V>(x + row + i));
             }
             ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
             if (lane == 0) sred[static_cast<size_t>(sgid)] = ss;
@@ -390,25 +443,19 @@ struct RmsNormFwhtF16Kernel {
 #pragma unroll
             for (int w = 0; w < kNw; ++w) total_ss += sred[static_cast<size_t>(w)];
             const float inv_rms = sycl::rsqrt(total_ss / static_cast<float>(K) + eps);
-
-            const int nblk = K / kBlockK;
-            sycl::half* orow = out_f16 + row_off;
-            float* nrow = norm_out != nullptr ? (norm_out + row_off) : nullptr;
-            for (int blk = sgid; blk < nblk; blk += kNw) {
-                const int base = blk * kBlockK;
-                float v[kNv];
+            auto apply = [&](int i, sycl::vec<float, V> v) {
+                v = (v * inv_rms) * load_vec<float, V>(norm_w + i);
+                if (norm_out != nullptr) store_vec(norm_out + row + i, v);
+                store_fwht<SG>(sg, lane, v, out + row + i);
+            };
+            if constexpr (kAdd) {
 #pragma unroll
-                for (int j = 0; j < kNv; ++j) {
-                    const int idx = base + j * SG + lane;
-                    const float nv = xr[idx] * inv_rms * norm_w[idx];
-                    if (nrow != nullptr) nrow[idx] = nv;
-                    v[j] = nv;
+                for (int r = 0; r < kReg; ++r) {
+                    const int i = start + r * stride;
+                    if (i < K) apply(i, rows[r]);
                 }
-                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
-#pragma unroll
-                for (int j = 0; j < kNv; ++j) {
-                    orow[base + j * SG + lane] = static_cast<sycl::half>(v[j] * kInvSqrt128);
-                }
+            } else {
+                for (int i = start; i < K; i += stride) apply(i, load_vec<float, V>(x + row + i));
             }
         }
     }
@@ -417,10 +464,10 @@ struct RmsNormFwhtF16Kernel {
 template<int SG>
 struct GatedFwhtF16Kernel {
     static constexpr int kWg = 64;
-    static constexpr int kNv = kBlockK / SG;
+    static constexpr int V = kBlockK / SG;
     const float* gate;
     const float* up;
-    sycl::half* out_f16;
+    uint16_t* out;
     float* act_out;
     int M, K;
 
@@ -431,33 +478,16 @@ struct GatedFwhtF16Kernel {
         } else {
             const auto sg = it.get_sub_group();
             const int lane = static_cast<int>(sg.get_local_linear_id());
-            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
-                                static_cast<int64_t>(sg.get_group_linear_id());
-            const int nblk = K / kBlockK;
-            if (gid >= static_cast<int64_t>(M) * static_cast<int64_t>(nblk)) return;
-            const int m = static_cast<int>(gid / nblk);
-            const int blk = static_cast<int>(gid - static_cast<int64_t>(m) * nblk);
-            const int base = blk * kBlockK;
-            const float* gr = gate + static_cast<size_t>(m) * static_cast<size_t>(up == nullptr ? 2 * K : K);
-            const float* ur = up == nullptr ? (gr + static_cast<size_t>(K))
-                                            : (up + static_cast<size_t>(m) * static_cast<size_t>(K));
-            float* arow = act_out != nullptr ? (act_out + static_cast<size_t>(m) * static_cast<size_t>(K)) : nullptr;
-            sycl::half* orow = out_f16 + static_cast<size_t>(m) * static_cast<size_t>(K);
-            float v[kNv];
-#pragma unroll
-            for (int j = 0; j < kNv; ++j) {
-                const int idx = base + j * SG + lane;
-                const float g = gr[idx];
-                const float u = ur[idx];
-                const float y = (g / (1.0f + sycl::exp(-g))) * u;
-                if (arow != nullptr) arow[idx] = y;
-                v[j] = y;
-            }
-            xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
-#pragma unroll
-            for (int j = 0; j < kNv; ++j) {
-                orow[base + j * SG + lane] = static_cast<sycl::half>(v[j] * kInvSqrt128);
-            }
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) + sg.get_group_linear_id();
+            if (gid >= static_cast<int64_t>(M) * (K / kBlockK)) return;
+            const size_t m = static_cast<size_t>(gid / (K / kBlockK));
+            const size_t i = static_cast<size_t>(gid % (K / kBlockK)) * kBlockK + lane * V;
+            const float* gr = gate + m * (up == nullptr ? 2 * K : K);
+            const float* ur = up == nullptr ? gr + K : up + m * K;
+            auto g = load_vec<float, V>(gr + i);
+            g = (g / (1.0f + sycl::exp(-g))) * load_vec<float, V>(ur + i);
+            if (act_out != nullptr) store_vec(act_out + m * K + i, g);
+            store_fwht<SG>(sg, lane, g, out + m * K + i);
         }
     }
 };
@@ -465,10 +495,10 @@ struct GatedFwhtF16Kernel {
 template<int SG, bool SRC_F16>
 struct FwhtToF16Kernel {
     static constexpr int kWg = 64;
-    static constexpr int kNv = kBlockK / SG;
+    static constexpr int V = kBlockK / SG;
     const void* x;
     int64_t ldx;
-    sycl::half* out_f16;
+    uint16_t* out;
     int M, K;
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
@@ -478,26 +508,19 @@ struct FwhtToF16Kernel {
         } else {
             const auto sg = it.get_sub_group();
             const int lane = static_cast<int>(sg.get_local_linear_id());
-            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
-                                static_cast<int64_t>(sg.get_group_linear_id());
-            const int nblk = K / kBlockK;
-            if (gid >= static_cast<int64_t>(M) * static_cast<int64_t>(nblk)) return;
-            const int m = static_cast<int>(gid / nblk);
-            const int blk = static_cast<int>(gid - static_cast<int64_t>(m) * nblk);
-            const int base = blk * kBlockK;
-            float v[kNv];
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) + sg.get_group_linear_id();
+            if (gid >= static_cast<int64_t>(M) * (K / kBlockK)) return;
+            const size_t m = static_cast<size_t>(gid / (K / kBlockK));
+            const size_t i = static_cast<size_t>(gid % (K / kBlockK)) * kBlockK + lane * V;
+            sycl::vec<float, V> v;
+            if constexpr (SRC_F16) {
+                const auto h = load_vec<uint16_t, V>(static_cast<const uint16_t*>(x) + m * ldx + i);
 #pragma unroll
-            for (int j = 0; j < kNv; ++j) {
-                const size_t off = static_cast<size_t>(m) * static_cast<size_t>(ldx) + static_cast<size_t>(base + j * SG + lane);
-                if constexpr (SRC_F16) v[j] = static_cast<float>(static_cast<const sycl::half*>(x)[off]);
-                else v[j] = static_cast<const float*>(x)[off];
+                for (int j = 0; j < V; ++j) v[j] = f16_gpu::f32_from_f16(h[j]);
+            } else {
+                v = load_vec<float, V>(static_cast<const float*>(x) + m * ldx + i);
             }
-            xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
-            sycl::half* orow = out_f16 + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(base);
-#pragma unroll
-            for (int j = 0; j < kNv; ++j) {
-                orow[j * SG + lane] = static_cast<sycl::half>(v[j] * kInvSqrt128);
-            }
+            store_fwht<SG>(sg, lane, v, out + m * K + i);
         }
     }
 };
@@ -1633,21 +1656,21 @@ void iqr_dequant_f16(const iqr::WeightDev& w, int64_t row0, int64_t n_rows, uint
     finish_launch(stream, ev, "rad_iqr_dequant_f16");
 }
 
-void rmsnorm_fwht_f16(const float* x, const float* norm_w, int M, int K, float eps, uint16_t* out_f16, float* norm_out,
-                      void* stream) {
-    if (M <= 0 || K <= 0 || (K % kBlockK) != 0 || !x || !norm_w || !out_f16) {
-        throw core::DeviceError("rad_ops::rmsnorm_fwht_f16: invalid arguments");
-    }
+namespace {
+template<class Delta>
+void norm_fwht(const float* x, float* residual, const Delta* delta, const float* norm_w, int M, int K, float eps,
+               uint16_t* out, float* norm_out, void* stream) {
+    if (M <= 0 || K <= 0 || (K % kBlockK) != 0 || !x || !norm_w || !out)
+        throw core::DeviceError("rad_ops: invalid RMSNorm/FWHT arguments");
     auto& q = queue_for(stream);
-    auto* oh = reinterpret_cast<sycl::half*>(out_f16);
     const int sg = pick_fwht_sg(q.get_device());
     auto go = [&](auto sg_tag) {
         constexpr int S = decltype(sg_tag)::value;
-        using K_t = RmsNormFwhtF16Kernel<S>;
+        using K_t = RmsNormFwhtF16Kernel<S, Delta>;
         return q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sred(sycl::range<1>(K_t::kNw), h);
             h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * K_t::kWg, K_t::kWg),
-                           K_t{x, norm_w, oh, norm_out, K, eps, sred});
+                           K_t{x, residual, delta, norm_w, out, norm_out, K, eps, sred});
         });
     };
     sycl::event ev;
@@ -1656,13 +1679,33 @@ void rmsnorm_fwht_f16(const float* x, const float* norm_w, int M, int K, float e
     else ev = go(std::integral_constant<int, 32>{});
     finish_launch(stream, ev, "rad_rmsnorm_fwht_f16");
 }
+}  // namespace
+
+void rmsnorm_fwht_f16(const float* x, const float* norm_w, int M, int K, float eps, uint16_t* out_f16, float* norm_out,
+                      void* stream) {
+    norm_fwht<void>(x, nullptr, nullptr, norm_w, M, K, eps, out_f16, norm_out, stream);
+}
+
+void add_rmsnorm_fwht_f16(prefill::ActView residual, prefill::ActView delta, const float* norm_w, float eps,
+                          prefill::ActView out, float* norm_out, void* stream) {
+    using namespace prefill;
+    out.require_rot(RotState::RadFwht128Orthonormal, kBlockK);
+    if (residual.cols > kAddRmsnormMaxCols || residual.ld_elems != residual.cols ||
+        delta.ld_elems != residual.cols || out.ld_elems != residual.cols || residual.rows != delta.rows ||
+        residual.rows != out.rows || residual.cols != delta.cols || residual.cols != out.cols ||
+        !residual.valid() || !delta.valid() || !out.valid())
+        throw core::DeviceError("rad_ops::add_rmsnorm_fwht_f16: incompatible views");
+    auto* x = residual.as_f32();
+    const int m = static_cast<int>(residual.rows), k = static_cast<int>(residual.cols);
+    if (delta.dtype == ActDtype::FP16) norm_fwht(x, x, delta.as_f16(), norm_w, m, k, eps, out.as_f16(), norm_out, stream);
+    else norm_fwht(x, x, delta.as_f32(), norm_w, m, k, eps, out.as_f16(), norm_out, stream);
+}
 
 void gated_fwht_f16(const float* gate, const float* up, int M, int K, uint16_t* out_f16, float* act_out, void* stream) {
     if (M <= 0 || K <= 0 || (K % kBlockK) != 0 || !gate || !out_f16) {
         throw core::DeviceError("rad_ops::gated_fwht_f16: invalid arguments");
     }
     auto& q = queue_for(stream);
-    auto* oh = reinterpret_cast<sycl::half*>(out_f16);
     const int sg = pick_fwht_sg(q.get_device());
     const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(K / kBlockK);
     auto go = [&](auto sg_tag) {
@@ -1670,7 +1713,7 @@ void gated_fwht_f16(const float* gate, const float* up, int M, int K, uint16_t* 
         using K_t = GatedFwhtF16Kernel<S>;
         constexpr int64_t per_wg = K_t::kWg / S;
         const size_t groups = static_cast<size_t>((total + per_wg - 1) / per_wg);
-        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{gate, up, oh, act_out, M, K});
+        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{gate, up, out_f16, act_out, M, K});
     };
     sycl::event ev;
     if (sg == 16) ev = go(std::integral_constant<int, 16>{});
@@ -1684,7 +1727,6 @@ void fwht_f16_from_f32(const float* x, int64_t ldx, int M, int K, uint16_t* out_
         throw core::DeviceError("rad_ops::fwht_f16_from_f32: invalid arguments");
     }
     auto& q = queue_for(stream);
-    auto* oh = reinterpret_cast<sycl::half*>(out_f16);
     const int sg = pick_fwht_sg(q.get_device());
     const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(K / kBlockK);
     auto go = [&](auto sg_tag) {
@@ -1692,7 +1734,7 @@ void fwht_f16_from_f32(const float* x, int64_t ldx, int M, int K, uint16_t* out_
         using K_t = FwhtToF16Kernel<S, false>;
         constexpr int64_t per_wg = K_t::kWg / S;
         const size_t groups = static_cast<size_t>((total + per_wg - 1) / per_wg);
-        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{x, ldx, oh, M, K});
+        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{x, ldx, out_f16, M, K});
     };
     sycl::event ev;
     if (sg == 16) ev = go(std::integral_constant<int, 16>{});
@@ -1706,7 +1748,6 @@ void fwht_f16_from_f16(const uint16_t* x_f16, int64_t ldx, int M, int K, uint16_
         throw core::DeviceError("rad_ops::fwht_f16_from_f16: invalid arguments");
     }
     auto& q = queue_for(stream);
-    auto* oh = reinterpret_cast<sycl::half*>(out_f16);
     const int sg = pick_fwht_sg(q.get_device());
     const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(K / kBlockK);
     auto go = [&](auto sg_tag) {
@@ -1714,7 +1755,7 @@ void fwht_f16_from_f16(const uint16_t* x_f16, int64_t ldx, int M, int K, uint16_
         using K_t = FwhtToF16Kernel<S, true>;
         constexpr int64_t per_wg = K_t::kWg / S;
         const size_t groups = static_cast<size_t>((total + per_wg - 1) / per_wg);
-        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{x_f16, ldx, oh, M, K});
+        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{x_f16, ldx, out_f16, M, K});
     };
     sycl::event ev;
     if (sg == 16) ev = go(std::integral_constant<int, 16>{});

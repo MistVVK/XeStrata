@@ -64,10 +64,7 @@ inline uint16_t bf(float f) {
 inline uint16_t bf_lo(float f, uint16_t hi) { return bf(f - sycl::bit_cast<float>((uint32_t) hi << 16)); }
 inline float sigm(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 inline uint16_t hf(float f) { return kernels::f16_gpu::f16_from_f32(f); }   // the GPU's conversion (f16_gpu.hpp)
-// A SwiGLU product for an FP16 GEMM: saturated, so a token with a massive activation cannot turn into inf and then
-// NaN in the down projection (decode's q8_1 has room to ~8e6; FP16 ends at 65504).  A NaN stays NaN; finite values
-// below 65504 round exactly as before (upstream 7bc505d, f8fe938).
-inline uint16_t hf_sat(float f) { return hf(sycl::isnan(f) ? f : sycl::fmin(sycl::fmax(f, -65504.0f), 65504.0f)); }
+using kernels::f16_gpu::hf_sat;
 
 // work-group sum for up to 1024 work-items, the result broadcast (CUDA's block_sum)
 inline float block_sum(const sycl::nd_item<1>& it, float v, float* sh) {

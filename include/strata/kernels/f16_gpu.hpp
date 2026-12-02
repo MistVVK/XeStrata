@@ -24,4 +24,9 @@ using strata::kernels::f16_from_f32;
 using strata::kernels::f32_from_f16;
 #endif
 
+// FP16 activation narrowing: saturate overflow without turning a NaN into a finite number.
+inline uint16_t hf_sat(float f) {
+    return f16_from_f32(sycl::isnan(f) ? f : sycl::fmin(sycl::fmax(f, -65504.0f), 65504.0f));
+}
+
 }  // namespace strata::kernels::f16_gpu

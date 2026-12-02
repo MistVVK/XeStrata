@@ -6,6 +6,8 @@
 // 2-bit asymmetric draft head GEMV, top-32 candidate selection, and exact target-head top-32 -> top-16 rescoring).
 #pragma once
 
+
+#include "strata/prefill/act_contract.hpp"
 #include "strata/kernels/iqr.hpp"
 
 #include <cstddef>
@@ -35,6 +37,11 @@ void rmsnorm_fwht_f16(const float* x, const float* norm_w, int M, int K, float e
 
 /// Fused SwiGLU (`silu(gate) * up`) + orthonormal `(1/sqrt(128)) * fwht128` -> FP16 `[M, K]`. When `up == nullptr`,
 /// `gate` is interleaved `[M, 2*K]` (`[gate(K), up(K)]`). Optionally writes unrotated FP32 `act_out [M, K]`.
+// Keeps the residual in FP32; performs squared sum and FWHT on the newly added register values.
+inline constexpr int kAddRmsnormMaxCols = 8192;
+void add_rmsnorm_fwht_f16(prefill::ActView residual, prefill::ActView delta, const float* norm_w, float eps,
+                          prefill::ActView out, float* norm_out, void* stream);
+
 void gated_fwht_f16(const float* gate, const float* up, int M, int K, uint16_t* out_f16, float* act_out, void* stream);
 
 /// Orthonormal `(1/sqrt(128)) * fwht128` from FP32 or FP16 rows -> FP16 `[M, K]`.

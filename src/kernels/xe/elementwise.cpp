@@ -52,9 +52,25 @@ void f16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream) {
 
 void add_inplace(float* dst, const float* src, int64_t n, void* stream, float a) {
     if (n <= 0) return;
-    // a src is exact for a = 1, so the residual's plain sum keeps its bits
-    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n),
-                                                      [=](sycl::id<1> i) { dst[i] += a * src[i]; });
+    // Not every residual subview is naturally aligned for a four-float vector.
+    if ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) % alignof(f32x4) != 0) {
+        const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n),
+                                                          [=](sycl::id<1> i) { dst[i] += a * src[i]; });
+        sync_if_needed(stream, event);
+        return;
+    }
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) ((n + 3) / 4)), [=](sycl::id<1> id) {
+        const size_t i = id[0] * 4;
+        if (i + 4 <= (size_t) n) {
+            f32x4 x, y;
+            __builtin_memcpy(&x, dst + i, sizeof(x));
+            __builtin_memcpy(&y, src + i, sizeof(y));
+            x += a * y;
+            __builtin_memcpy(dst + i, &x, sizeof(x));
+        } else {
+            for (size_t j = i; j < (size_t) n; ++j) dst[j] += a * src[j];
+        }
+    });
     sync_if_needed(stream, event);
 }
 
