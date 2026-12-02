@@ -89,12 +89,13 @@ RAM が足りないときの[省 RAM モード](DETAILS.ja.md#ram-がモデル�
 ## Inkling-2-Mini
 
 Thinking Machines の 1.8B 稼働の言語モデルです。128 のエキスパート、3 周のループ、混合注意を使います。
-**`[画像入力対応]`**（YASAKANI `.yskn` v2 のビジョンタワー、または `mmproj` 経由）に対応します。
+**`[画像入力対応]`**（IQR-V4 `.rad` の同梱ビジョンタワー、YASAKANI `.yskn` v2 のビジョンタワー、または `mmproj` 経由）に対応します。
 
-ベース系統として次の 4 配布元を選べます。いずれの系統でも **QSA**・**Twindex `.twx`**（[MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal)）が既定で有効になります（旧 SC117 `.strata` / `FIT-GGUF` ファミリーは廃止し、後方互換エイリアスでベース＋拒否除去 `cvec` へ誘導します）。
+ベース系統として次の 5 配布元を選べます。いずれの系統でも **QSA**・**Twindex `.twx`**（[MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal)）が既定で有効になります（旧 SC117 `.strata` / `FIT-GGUF` ファミリーは廃止し、後方互換エイリアスでベース＋拒否除去 `cvec` へ誘導します）。
 
 | 配布元 | 形式・大きさ | 特徴 |
 | --- | --- | --- |
+| **[IQR-V4](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4)** | `.rad` v2（14.43 GiB） | トークナイザ・チャットテンプレート・Vision を単一ファイルに収録。エキスパートは VRAM 優先、収まらない分は RAM に配置。内蔵 DFlash 2 は使用せず通常 decode |
 | **[YASAKANI](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)** | `.yskn` v2 | トレリス量子化 + Vision + `mtp_d4` 投機 + QSA に対応 |
 | **[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)** | GGUF（`UD-Q4_K_XL` 等） | `dspark` 下書き + `mmproj` 画像入力に対応 |
 | **[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)** | GSQ-RCO GGUF | `dspark` 下書き + `mmproj` 画像入力に対応 |

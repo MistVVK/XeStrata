@@ -8,6 +8,7 @@
 
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/strata_manifest.hpp"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/artifact/yskn.hpp"
@@ -30,6 +31,8 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/iqr.hpp"
+#include "strata/kernels/iqr_moe.hpp"
 #include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -60,6 +63,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -72,6 +76,8 @@ namespace {
 namespace k = strata::kernels;
 namespace art = strata::artifact;
 namespace sk = strata::quant::sk;
+namespace rad = strata::rad;
+namespace iqr = strata::kernels::iqr;
 using Clock = std::chrono::steady_clock;
 
 constexpr int kF32 = 0;
@@ -414,6 +420,91 @@ void yskn_trunk_bytes(const art::YsknFile& c, const art::YsknV2TensorDesc& t, co
     }
 }
 
+// ---- .rad v2 looped MoE (Inkling-2-Mini): the shape from the container metadata, and the trunk in IQR layouts ----
+
+// A .rad trunk matrix runs through the IQR kernels (iqr::gemm / logits_i8).  It is placed in L.strunk as a
+// StrataTensorMeta whose fmt is this tag and whose dev_ptr points at the device-resident iqr::WeightDev descriptor
+// (loop_linear_strata casts it back).  Every other trunk tensor keeps its BF16 / F32 strata fmt.
+constexpr int32_t kRadFmtIqr = 200;
+
+bool rad_loop_i64(const rad::RadReader& rd, std::initializer_list<const char*> keys, int64_t& out) {
+    for (const char* k : keys) {
+        if (rd.get_i(k, out)) return true;
+    }
+    return false;
+}
+
+bool rad_loop_f64(const rad::RadReader& rd, std::initializer_list<const char*> keys, double& out) {
+    for (const char* k : keys) {
+        if (rd.get_f(k, out)) return true;
+    }
+    return false;
+}
+
+// The ModelSpec of a .rad looped MoE from its metadata: the same fields yskn_spec reads from a .yskn text_config,
+// with the same defaults, so any inkling2_loop container (loop core, E, top_k, SiTU, SWA layers) loads dynamically.
+bool rad_loop_spec(const rad::RadReader& rd, ModelSpec& s, std::string& err) {
+    auto gi = [&](std::initializer_list<const char*> keys, int64_t def) -> int64_t {
+        int64_t v = 0;
+        return rad_loop_i64(rd, keys, v) ? v : def;
+    };
+    auto gf = [&](std::initializer_list<const char*> keys, double def) -> double {
+        double v = 0.0;
+        return rad_loop_f64(rd, keys, v) ? v : def;
+    };
+    s = ModelSpec{};
+    s.arch = ModelArch::Inkling2Loop;
+    s.arch_name = "inkling2_loop";
+    s.n_layer = gi({"n_layers", "text_config.num_hidden_layers"}, 0);
+    s.n_embd = gi({"n_embd", "text_config.hidden_size"}, 0);
+    s.n_ff_exp = gi({"n_ff", "text_config.intermediate_size"}, 0);
+    s.n_head = gi({"n_head", "text_config.num_attention_heads"}, 0);
+    const int64_t nkv = gi({"n_head_kv", "text_config.num_key_value_heads"}, 8);
+    s.key_length = gi({"head_dim", "text_config.head_dim"}, 0);
+    s.value_length = s.key_length;
+    s.n_expert = gi({"n_expert", "text_config.n_routed_experts"}, 0);
+    s.n_expert_used = gi({"n_expert_used", "text_config.num_experts_per_tok"}, 0);
+    s.vocab_padded = gi({"n_vocab", "text_config.vocab_size"}, 0);
+    s.vocab_unpadded = gi({"text_config.unpadded_vocab_size", "unpadded_vocab_size"}, s.vocab_padded);
+    if (s.n_layer <= 0 || s.n_embd <= 0 || s.n_head <= 0 || s.key_length <= 0 || s.n_ff_exp <= 0 ||
+        s.n_expert <= 0 || s.n_expert_used <= 0 || s.vocab_padded <= 0) {
+        err = "plain loop: the .rad metadata lacks the model's shape";
+        return false;
+    }
+    s.n_head_kv.assign((size_t) s.n_layer, nkv);
+    s.relative_length = gi({"text_config.d_rel", "d_rel"}, 16);
+    s.relative_extent = gi({"text_config.rel_extent", "rel_extent"}, 1024);
+    s.swa_window = gi({"text_config.sliding_window_size", "sliding_window_size"}, 1024);
+    s.sconv_l_cache = gi({"text_config.sconv_kernel_size", "sconv_kernel_size"}, 4);
+    s.attn_res_block = gi({"text_config.n_layers_per_attn_res_block", "n_layers_per_attn_res_block"}, 6);
+    s.gating = ExpertGating::Sigmoid;
+    s.expert_gate_bias = true;
+    s.expert_weights_scale = gf({"text_config.route_scale", "route_scale"}, 8.0);
+    s.context_length = gi({"text_config.model_max_length", "model_max_length"}, 1048576);
+    s.rms_eps = gf({"rms_eps", "text_config.rms_norm_eps"}, 1e-6);
+    s.qk_clip = gf({"text_config.qk_l2_clip_threshold", "qk_l2_clip_threshold"}, 22.627416997969522);
+    s.relative_clip = gf({"text_config.rel_l2_clip_threshold", "rel_l2_clip_threshold"}, 8.0);
+    s.log_scale_floor = gi({"text_config.log_scaling_n_floor", "log_scaling_n_floor"}, 8192);
+    s.log_scale_alpha = gf({"text_config.log_scaling_alpha", "log_scaling_alpha"}, 0.1);
+    s.situ_beta = gf({"text_config.mlp_gate_softcap", "mlp_gate_softcap"}, 4.0);
+    s.situ_linear_beta = gf({"text_config.mlp_up_softcap", "mlp_up_softcap"}, 25.0);
+    s.final_logit_softcap = gf({"text_config.final_logit_softcapping", "final_logit_softcapping"}, 30.0);
+    s.loop_start = gi({"text_config.loop_config.core_start", "loop_config.core_start"}, 0);
+    s.loop_end = gi({"text_config.loop_config.core_end", "loop_config.core_end"}, 0);
+    s.loop_count = gi({"text_config.loop_config.num_passes", "loop_config.num_passes"}, 1);
+    s.loop_gate_rank = gi({"text_config.loop_config.gate_rank", "loop_config.gate_rank"}, 0);
+    s.swa.assign((size_t) s.n_layer, false);
+    s.recurrent.assign((size_t) s.n_layer, false);
+    if (const char* lt = rd.get_s("text_config.local_layer_ids", rd.get_s("local_layer_ids", nullptr));
+        lt != nullptr) {
+        std::istringstream iss(lt);
+        int id = 0;
+        while (iss >> id)
+            if (id >= 0 && id < s.n_layer) s.swa[(size_t) id] = true;
+    }
+    return true;
+}
+
 }  // namespace
 
 struct PlainModel::LoopState {
@@ -555,6 +646,27 @@ struct PlainModel::LoopState {
     std::vector<float> h_s_rw;                             // [MB * K]: router weights per CPU pair
     std::vector<int> h_s_cpu_off, h_s_order, h_s_hq_rows;  // pre-allocated task-planning buffers
     std::vector<int32_t> g_moe_cnt, g_moe_head, g_moe_next, g_cpu_exps;
+
+    // ---- .rad v2 looped MoE (IQR trunk + tiered IQR experts) ----
+    bool is_rad = false;
+    std::vector<std::unique_ptr<iqr::WeightDev>> rad_wdevs;   // trunk / embed / head descriptors (dev_ptr targets)
+    iqr::WeightDev rad_embed{};                               // canonical repacked token table for embed_lookup
+    iqr::ExpertBlobLayout rad_blob{};                         // uniform [gu|dn] expert blob layout
+    iqr::MoeActParams rad_act{};                              // SiTU (beta, linear_beta) from the metadata
+    int32_t* d_rad_res = nullptr;                             // [n_phys * E] 0 = GPU-readable (VRAM or PCIe), -1 = CPU
+    uint64_t *d_rad_gu_codes = nullptr, *d_rad_gu_scale = nullptr, *d_rad_gu_scale2 = nullptr, *d_rad_gu_aux = nullptr;
+    uint64_t *d_rad_dn_codes = nullptr, *d_rad_dn_scale = nullptr, *d_rad_dn_scale2 = nullptr, *d_rad_dn_aux = nullptr;
+    std::vector<iqr::WeightDev> rad_host_gu, rad_host_dn;     // [n_phys * E] host-blob views for the CPU offload
+    void* rad_moe_scratch = nullptr;                          // moe_ffn scratch (max_batch * K rows)
+    int8_t* rad_lin_xq = nullptr;                             // fwht128 int8 trunk activations [max_batch, max_K]
+    float* rad_lin_xs = nullptr;                              // their per-128 scales [max_batch, max_K / 128]
+    float *h_rad_xin = nullptr, *h_rad_miss = nullptr, *d_rad_miss = nullptr;
+    int32_t* h_rad_topk = nullptr;
+    float* h_rad_topkw = nullptr;
+    std::vector<int8_t> h_rad_xq, h_rad_gxq;                  // [max_batch, D] token inputs; [max_pairs, D] gathered
+    std::vector<float> h_rad_xs, h_rad_gxs, h_rad_y;          // scales; gathered scales; [max_pairs, D] CPU outputs
+    std::vector<int32_t> h_rad_cpairs, h_rad_pairoff;         // compacted pair ids; pid -> compacted row (-1 resident)
+    std::vector<int32_t> rad_cpu_exp, rad_cpu_off, rad_cpu_cnt;
 
     // ---- Pre-oriented shared device tables ----
     float* msg_queries_dev = nullptr;    // [core_len, 4, D]
@@ -1391,7 +1503,366 @@ void loop_run_llkv(PlainModel::LoopState& L, const ModelSpec& spec, const int32_
     ll.tokens_applied += M;
 }
 
+// Defined below; load_loop's warm-up calls them.
+void loop_linear_strata(PlainModel::LoopState& L, const art::StrataTensorMeta& ti, const float* X, float* Y, int M,
+                        int N_override, strata::gpu::Stream cs, bool q8_ready = false, bool x16_ready = false);
+void loop_run_moe_rad(PlainModel::LoopState& L, int ip, int M, int k_used, k::cpu::ExpertPool* pool,
+                      strata::gpu::Stream cs, double* cpu_ms_acc = nullptr);
+
 }  // namespace
+
+// Repack one .rad IQR matrix into device buffers and return its WeightDev (owned by L.rad_wdevs).  `rows_override`
+// truncates the row count (the head is read at the unpadded vocabulary width).
+static const iqr::WeightDev* rad_upload_iqr(rad::RadReader& rd, const std::string& name, PlainModel::LoopState& L,
+                                            std::string& err, int rows_override = -1) {
+    const rad::RadFileEntry* e = rd.find(name);
+    if (e == nullptr) { err = "plain loop: .rad missing matrix " + name; return nullptr; }
+    iqr::Form form{};
+    int r = 0, c = 0;
+    iqr::CanonicalPlanes src{};
+    if (!iqr::extract_canonical_planes(rd, *e, form, r, c, src, &err)) {
+        err = "plain loop: .rad " + name + ": " + err;
+        return nullptr;
+    }
+    if (rows_override >= 0) r = rows_override;
+    const size_t cb = iqr::repacked_codes_bytes(form, r, c);
+    const size_t sb = iqr::repacked_scale_bytes(form, r, c);
+    const size_t s2b = (form.scale == iqr::ScaleKind::RowF32 && src.col_factor == nullptr)
+                           ? 0u : iqr::repacked_scale2_bytes(form, r, c);
+    const size_t ab = iqr::repacked_aux_bytes(form, r, c);
+    std::vector<uint8_t> hc(cb), hs(sb), hs2(s2b), ha(ab);
+    if (!iqr::repack_weight(form, r, c, src, hc.data(), cb, hs.data(), sb, s2b ? hs2.data() : nullptr, s2b,
+                            ab ? ha.data() : nullptr, ab, &err)) {
+        err = "plain loop: .rad repack " + name + ": " + err;
+        return nullptr;
+    }
+    rd.drop_cache(e->offset, e->bytes);
+    auto put = [&](const uint8_t* p, size_t n) -> void* {
+        if (n == 0) return nullptr;
+        void* d = L.dalloc<uint8_t>(n);
+        if (d == nullptr || !strata::gpu::copy(d, p, n)) return nullptr;
+        return d;
+    };
+    auto dev = std::make_unique<iqr::WeightDev>();
+    dev->form = form;
+    dev->rows = r;
+    dev->cols = c;
+    dev->codes = static_cast<const uint8_t*>(put(hc.data(), cb));
+    dev->scale = put(hs.data(), sb);
+    if (s2b) dev->scale2 = put(hs2.data(), s2b);
+    if (ab) {
+        void* da = put(ha.data(), ab);
+        if (da == nullptr) { err = "plain loop: no VRAM for .rad aux of " + name; return nullptr; }
+        if (form.kind == iqr::Kind::Zero) dev->zeros = static_cast<const uint8_t*>(da);
+        else dev->lut = static_cast<const int8_t*>(da);
+    }
+    if (dev->codes == nullptr || dev->scale == nullptr || (s2b && dev->scale2 == nullptr)) {
+        err = "plain loop: no VRAM for .rad matrix " + name;
+        return nullptr;
+    }
+    const iqr::WeightDev* out = dev.get();
+    L.rad_wdevs.push_back(std::move(dev));
+    return out;
+}
+
+// Place a .rad looped MoE's trunk into the .strata layouts the loop forward runs (L.strunk / L.slayers), the IQR
+// matrices tagged kRadFmtIqr, and build the pre-oriented ShortConv / relative-position / message-query / clip tables.
+static bool load_rad_trunk(rad::RadReader& rd, PlainModel::LoopState& L, const ModelSpec& spec,
+                           std::vector<float>& msg_q_host, std::vector<float>& sconv_host,
+                           std::vector<float>& rel_pad_host, std::string& err) {
+    const int D = L.D, NH = L.NH, NKV = L.NKV, HD = L.HD, FF = L.FF;
+    const int kv_dim = NKV * HD;
+
+    auto iqr_meta = [&](const std::string& rad_name, const std::string& strata_name, int rows_override = -1) -> bool {
+        const iqr::WeightDev* w = rad_upload_iqr(rd, rad_name, L, err, rows_override);
+        if (w == nullptr) return false;
+        art::StrataTensorMeta m;
+        m.name = strata_name;
+        m.fmt = kRadFmtIqr;
+        m.shape = {w->rows, w->cols};
+        m.dev_ptr = reinterpret_cast<const uint8_t*>(w);
+        L.strunk[strata_name] = std::move(m);
+        return true;
+    };
+    // A bf16 / f32 matrix kept in its stored form (router, sink, dynamic conv projections, controller down).
+    auto plain_meta = [&](const std::string& rad_name, const std::string& strata_name) -> bool {
+        const rad::RadFileEntry* e = rd.find(rad_name);
+        if (e == nullptr) { err = "plain loop: .rad missing matrix " + rad_name; return false; }
+        const rad::RadEncoding& enc = rd.encoding(*e);
+        if (!rad::rad_enc_is(enc, "plain")) { err = "plain loop: " + rad_name + " is not plain"; return false; }
+        const uint32_t dt = enc.plane[0].dtype;
+        if (dt != rad::kRadBf16 && dt != rad::kRadF32) {
+            err = "plain loop: " + rad_name + " has unsupported dtype";
+            return false;
+        }
+        int64_t rows = 0, cols = 0;
+        rad::rad_enc_view(e->rank, e->shape, rows, cols);
+        const size_t bytes = (size_t) rd.plane(*e, 0).bytes;
+        uint8_t* d = L.dalloc<uint8_t>(bytes);
+        if (d == nullptr || !strata::gpu::copy(d, rd.plane_data(*e, 0), bytes)) {
+            err = "plain loop: no VRAM for " + rad_name;
+            return false;
+        }
+        rd.drop_cache(e->offset, e->bytes);
+        art::StrataTensorMeta m;
+        m.name = strata_name;
+        m.fmt = dt == rad::kRadBf16 ? k::kStrataFmtBf16 : k::kStrataFmtF32;
+        m.shape = {rows, cols};
+        m.bytes = bytes;
+        m.dev_ptr = d;
+        L.strunk[strata_name] = std::move(m);
+        return true;
+    };
+    // A vector decoded to FP32 on the device (norms, biases, residual queries): st_ptr reads it as float*.
+    auto f32_vec = [&](const std::string& rad_name, const std::string& strata_name, size_t n) -> const float* {
+        const rad::RadFileEntry* e = rd.find(rad_name);
+        if (e == nullptr) { err = "plain loop: .rad missing vector " + rad_name; return nullptr; }
+        const rad::RadEncPlane* ep = nullptr;
+        const uint8_t* p = rd.find_plane(*e, "codes", nullptr, &ep);
+        if (p == nullptr || ep == nullptr) { err = "plain loop: " + rad_name + " has no codes"; return nullptr; }
+        std::vector<float> h(n);
+        if (ep->dtype == rad::kRadF32) {
+            std::memcpy(h.data(), p, n * 4);
+        } else if (ep->dtype == rad::kRadBf16) {
+            const auto* b = reinterpret_cast<const uint16_t*>(p);
+            for (size_t i = 0; i < n; ++i) { const uint32_t u = (uint32_t) b[i] << 16; std::memcpy(&h[i], &u, 4); }
+        } else {
+            err = "plain loop: " + rad_name + " has unsupported vector dtype";
+            return nullptr;
+        }
+        float* d = L.dalloc<float>(n);
+        if (d == nullptr || !strata::gpu::copy(d, h.data(), n * 4)) {
+            err = "plain loop: no VRAM for " + rad_name;
+            return nullptr;
+        }
+        rd.drop_cache(e->offset, e->bytes);
+        art::StrataTensorMeta m;
+        m.name = strata_name;
+        m.fmt = k::kStrataFmtF32;
+        m.shape = {(int64_t) n};
+        m.dev_ptr = reinterpret_cast<const uint8_t*>(d);
+        L.strunk[strata_name] = std::move(m);
+        return d;
+    };
+    auto fptr = [&](const std::string& strata_name) -> const float* {
+        return reinterpret_cast<const float*>(L.strunk.at(strata_name).dev_ptr);
+    };
+
+    // Embedding (full padded table, gathered by iqr::embed_lookup) and head (unpadded rows, iqr::logits_i8).
+    const iqr::WeightDev* emb = rad_upload_iqr(rd, "token_embd.weight", L, err);
+    if (emb == nullptr) return false;
+    L.rad_embed = *emb;
+    if (!iqr_meta("output.weight", "model.llm.unembed.weight", L.V_un)) return false;
+    {
+        art::StrataTensorMeta m;
+        m.name = "model.llm.embed.weight";
+        m.fmt = kRadFmtIqr;
+        m.shape = {emb->rows, emb->cols};
+        m.dev_ptr = reinterpret_cast<const uint8_t*>(emb);
+        L.strunk["model.llm.embed.weight"] = std::move(m);
+    }
+    if (!f32_vec("embed_norm.weight", "model.llm.embed_norm.weight", (size_t) D) ||
+        !f32_vec("output_norm.weight", "model.llm.norm.weight", (size_t) D) ||
+        !f32_vec("output_query", "model.llm.attn_res.output_query", (size_t) D))
+        return false;
+
+    L.strata_q_clip.resize((size_t) L.n_phys, nullptr);
+    L.strata_r_clip.resize((size_t) L.n_phys, nullptr);
+    L.slayers.resize((size_t) L.n_phys);
+    for (int il = 0; il < L.n_phys; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        const std::string p = "model.llm.layers." + std::to_string(il);
+        auto& sl = L.slayers[(size_t) il];
+        const bool is_swa = spec.layer_swa(il);
+
+        if (!iqr_meta(b + "wq", p + ".attn.wq_du.weight") ||
+            !iqr_meta(b + "wk", p + ".attn.wk_dv.weight") ||
+            !iqr_meta(b + "wv", p + ".attn.wv_dv.weight") ||
+            !iqr_meta(b + "wr", p + ".attn.wr_du.weight") ||
+            !iqr_meta(b + "gate", p + ".attn.gate_attn.weight") ||
+            !iqr_meta(b + "wo", p + ".attn.wo_ud.weight") ||
+            !plain_meta(b + "sink", p + ".attn.attn_sink_proj.weight") ||
+            !plain_meta(b + "router", p + ".mlp.gate.weight"))
+            return false;
+        sl.wq = &L.strunk.at(p + ".attn.wq_du.weight");
+        sl.wk = &L.strunk.at(p + ".attn.wk_dv.weight");
+        sl.wv = &L.strunk.at(p + ".attn.wv_dv.weight");
+        sl.wr = &L.strunk.at(p + ".attn.wr_du.weight");
+        sl.wsink = &L.strunk.at(p + ".attn.attn_sink_proj.weight");
+        sl.wgate_attn = &L.strunk.at(p + ".attn.gate_attn.weight");
+        sl.wo = &L.strunk.at(p + ".attn.wo_ud.weight");
+        sl.wrouter = &L.strunk.at(p + ".mlp.gate.weight");
+        if (!f32_vec(b + "router_bias", p + ".mlp.gate.bias", (size_t) L.E) ||
+            !f32_vec(b + "mlp_norm", p + ".mlp_norm.weight", (size_t) D) ||
+            !f32_vec(b + "mlpq", "model.llm.attn_res.mlp_queries." + std::to_string(il), (size_t) D))
+            return false;
+        sl.router_bias = fptr(p + ".mlp.gate.bias");
+        sl.mlp_norm = fptr(p + ".mlp_norm.weight");
+        sl.mlp_res_q = fptr("model.llm.attn_res.mlp_queries." + std::to_string(il));
+
+        // Attention-residual queries of the previous layer (SWA: 1, full: 3), concatenated as the loop reads them.
+        if (il > 0) {
+            const int nq = is_swa ? 1 : 3;
+            const std::string an = "model.llm.attn_res.attn_queries." + std::to_string(il - 1);
+            std::vector<float> aq((size_t) nq * (size_t) D);
+            for (int j = 0; j < nq; ++j) {
+                const rad::RadFileEntry* e = rd.find(b + "mixq" + std::to_string(j));
+                if (e == nullptr) { err = "plain loop: .rad missing " + b + "mixq" + std::to_string(j); return false; }
+                const rad::RadEncPlane* ep = nullptr;
+                const uint8_t* mp = rd.find_plane(*e, "codes", nullptr, &ep);
+                if (mp == nullptr || ep == nullptr || ep->dtype != rad::kRadF32) {
+                    err = "plain loop: " + b + "mixq" + std::to_string(j) + " is not f32";
+                    return false;
+                }
+                std::memcpy(aq.data() + (size_t) j * (size_t) D, mp, (size_t) D * 4);
+                rd.drop_cache(e->offset, e->bytes);
+            }
+            float* d = L.dalloc<float>(aq.size());
+            if (d == nullptr || !strata::gpu::copy(d, aq.data(), aq.size() * 4)) {
+                err = "plain loop: no VRAM for attn residual queries";
+                return false;
+            }
+            art::StrataTensorMeta m;
+            m.name = an;
+            m.fmt = k::kStrataFmtF32;
+            m.shape = {(int64_t) aq.size()};
+            m.dev_ptr = reinterpret_cast<const uint8_t*>(d);
+            L.strunk[an] = std::move(m);
+            sl.attn_res_q = d;
+        }
+
+        if (is_swa) {
+            if (!f32_vec(b + "attn_norm", p + ".attn_norm.weight", (size_t) D)) return false;
+            sl.attn_norm = fptr(p + ".attn_norm.weight");
+        } else {
+            if (!f32_vec(b + "norm0", p + ".q_input_norm.weight", (size_t) D) ||
+                !f32_vec(b + "norm1", p + ".k_input_norm.weight", (size_t) D) ||
+                !f32_vec(b + "norm2", p + ".v_input_norm.weight", (size_t) D) ||
+                !plain_meta(b + "dk", p + ".attn.k_sconv.weight_proj") ||
+                !plain_meta(b + "dv", p + ".attn.v_sconv.weight_proj"))
+                return false;
+            sl.q_norm = fptr(p + ".q_input_norm.weight");
+            sl.k_norm = fptr(p + ".k_input_norm.weight");
+            sl.v_norm = fptr(p + ".v_input_norm.weight");
+            sl.wk_dyn = &L.strunk.at(p + ".attn.k_sconv.weight_proj");
+            sl.wv_dyn = &L.strunk.at(p + ".attn.v_sconv.weight_proj");
+        }
+
+        // ShortConv taps: radiance stores them channel-major [C, k] (as the radiance-style GGUF), copied straight in.
+        float* sc = sconv_host.data() + (size_t) il * L.sconv_layer_floats;
+        auto conv = [&](const std::string& rad_name, size_t off, int C, bool rev) -> bool {
+            const rad::RadFileEntry* e = rd.find(rad_name);
+            if (e == nullptr) { err = "plain loop: .rad missing conv " + rad_name; return false; }
+            const rad::RadEncPlane* ep = nullptr;
+            const uint8_t* cp = rd.find_plane(*e, "codes", nullptr, &ep);
+            if (cp == nullptr || ep == nullptr || ep->dtype != rad::kRadBf16) {
+                err = "plain loop: " + rad_name + " is not bf16";
+                return false;
+            }
+            const auto* bh = reinterpret_cast<const uint16_t*>(cp);
+            const int k = L.sconv_k;
+            for (int c = 0; c < C; ++c)
+                for (int t = 0; t < k; ++t) {
+                    const uint32_t u = (uint32_t) bh[(size_t) c * k + (rev ? k - 1 - t : t)] << 16;
+                    std::memcpy(&sc[off + (size_t) c * k + t], &u, 4);
+                }
+            rd.drop_cache(e->offset, e->bytes);
+            return true;
+        };
+        if (!conv(b + "aconv", L.sconv_attn_off, D, false) || !conv(b + "mconv", L.sconv_mlp_off, D, false) ||
+            !conv(b + "kconv", L.sconv_k_off, kv_dim, false) || !conv(b + "vconv", L.sconv_v_off, kv_dim, false))
+            return false;
+
+        // Relative-position logits projection [d_rel, rel_extent], padded to rel_extent + 1.
+        {
+            const rad::RadFileEntry* e = rd.find(b + "rel");
+            if (e == nullptr) { err = "plain loop: .rad missing " + b + "rel"; return false; }
+            const rad::RadEncPlane* ep = nullptr;
+            const uint8_t* rp = rd.find_plane(*e, "codes", nullptr, &ep);
+            if (rp == nullptr || ep == nullptr || ep->dtype != rad::kRadBf16) {
+                err = "plain loop: " + b + "rel is not bf16";
+                return false;
+            }
+            const auto* bh = reinterpret_cast<const uint16_t*>(rp);
+            float* dst = rel_pad_host.data() + (size_t) il * (size_t) L.d_rel * (size_t) (L.rel_extent + 1);
+            for (size_t i = 0; i < (size_t) L.d_rel * (size_t) L.rel_extent; ++i) {
+                const uint32_t u = (uint32_t) bh[i] << 16;
+                const size_t j = i + i / (size_t) L.rel_extent;
+                std::memcpy(&dst[j], &u, 4);
+            }
+            rd.drop_cache(e->offset, e->bytes);
+        }
+
+        // Per-head Q / relative clip scales (already [NH, HD] / [NH, d_rel]).
+        auto clip = [&](const std::string& rad_name, int per_head, const float*& out) -> bool {
+            const rad::RadFileEntry* e = rd.find(rad_name);
+            if (e == nullptr) { err = "plain loop: .rad missing " + rad_name; return false; }
+            const rad::RadEncPlane* ep = nullptr;
+            const uint8_t* cp = rd.find_plane(*e, "codes", nullptr, &ep);
+            if (cp == nullptr || ep == nullptr || ep->dtype != rad::kRadBf16) {
+                err = "plain loop: " + rad_name + " is not bf16";
+                return false;
+            }
+            const size_t n = (size_t) NH * (size_t) per_head;
+            std::vector<float> h(n);
+            const auto* bh = reinterpret_cast<const uint16_t*>(cp);
+            for (size_t i = 0; i < n; ++i) { const uint32_t u = (uint32_t) bh[i] << 16; std::memcpy(&h[i], &u, 4); }
+            float* d = L.dalloc<float>(n);
+            if (d == nullptr || !strata::gpu::copy(d, h.data(), n * 4)) {
+                err = "plain loop: no VRAM for clip scales";
+                return false;
+            }
+            rd.drop_cache(e->offset, e->bytes);
+            out = d;
+            return true;
+        };
+        if (!clip(b + "qscale", HD, L.strata_q_clip[(size_t) il]) ||
+            !clip(b + "rscale", L.d_rel, L.strata_r_clip[(size_t) il]))
+            return false;
+
+        // Loop controllers and cross-pass message queries of the core layers.
+        if (L.num_passes > 1 && il >= L.core_start && il < L.core_end) {
+            static const char* cnames[4] = {"attn", "k", "v", "mlp"};
+            for (int mi = 0; mi < 4; ++mi) {
+                const std::string cb = b + "c" + std::to_string(mi) + ".";
+                const std::string cp = p + ".controllers." + cnames[mi] + ".";
+                if (!plain_meta(cb + "down", cp + "down_weight") ||
+                    !f32_vec(cb + "gain", cp + "gain_weight", (size_t) D * (size_t) L.gate_rank) ||
+                    !f32_vec(cb + "forget", cp + "forget_weight", (size_t) D * (size_t) L.gate_rank))
+                    return false;
+                sl.ctrl_down[mi] = &L.strunk.at(cp + "down_weight");
+                sl.ctrl_gain[mi] = fptr(cp + "gain_weight");
+                sl.ctrl_forget[mi] = fptr(cp + "forget_weight");
+            }
+            const int ci = il - L.core_start;
+            for (int j = 0; j < 4; ++j) {
+                const rad::RadFileEntry* e = rd.find(b + "msgq" + std::to_string(j));
+                if (e == nullptr) { err = "plain loop: .rad missing " + b + "msgq" + std::to_string(j); return false; }
+                const rad::RadEncPlane* ep = nullptr;
+                const uint8_t* mp = rd.find_plane(*e, "codes", nullptr, &ep);
+                if (mp == nullptr || ep == nullptr || ep->dtype != rad::kRadF32) {
+                    err = "plain loop: " + b + "msgq" + std::to_string(j) + " is not f32";
+                    return false;
+                }
+                std::memcpy(msg_q_host.data() + ((size_t) ci * 4u + (size_t) j) * (size_t) D, mp, (size_t) D * 4);
+                rd.drop_cache(e->offset, e->bytes);
+            }
+        }
+    }
+    L.s_embed = &L.strunk.at("model.llm.embed.weight");
+    L.s_unembed = &L.strunk.at("model.llm.unembed.weight");
+    L.s_embed_norm = fptr("model.llm.embed_norm.weight");
+    L.s_output_res_q = fptr("model.llm.attn_res.output_query");
+    L.s_final_norm = fptr("model.llm.norm.weight");
+    const int max_k = std::max<int>({D, NH * HD, 2 * D, FF});
+    L.rad_lin_xq = L.dalloc<int8_t>((size_t) L.max_batch * (size_t) max_k);
+    L.rad_lin_xs = L.dalloc<float>((size_t) L.max_batch * (size_t) ((max_k + 127) / 128));
+    if (L.rad_lin_xq == nullptr || L.rad_lin_xs == nullptr) {
+        err = "plain loop: no VRAM for .rad trunk activation quantization";
+        return false;
+    }
+    return true;
+}
 
 void PlainModel::loop_free(LoopState* p) { delete p; }
 
@@ -1400,6 +1871,9 @@ bool PlainModel::load_loop(std::string& err) {
     LoopState& L = *loop_;
     L.sampler = sampler_;
     L.is_strata = art::is_strata_file(opt_.gguf);
+    // A .rad v2 looped MoE (open_rad already ran in load()) places its trunk in the same .strata layouts.
+    L.is_rad = (rad_ != nullptr);
+    if (L.is_rad) L.is_strata = true;
     // A .yskn v2 text model runs the container path too: its tensors are placed in the .strata layouts at the load.
     std::unique_ptr<art::YsknFile> yf;
     if (!L.is_strata && art::is_yskn_text_file(opt_.gguf)) {
@@ -1420,7 +1894,23 @@ bool PlainModel::load_loop(std::string& err) {
     if (cs_ == nullptr) { err = "plain loop: stream create failed"; return false; }
 
     art::StrataFileReader srd;
-    if (L.is_yskn) {
+    if (L.is_rad) {
+        if (!rad_loop_spec(*rad_, spec_, err)) return false;
+        L.sman.spec = spec_;
+        L.build_label = "rad-" + std::string(rad_->arch_id());
+        if (opt_.draft != "off" && rad_->find("dflash.fc.weight") != nullptr) {
+            std::fprintf(stderr, "xestrata (inkling2_loop): embedded DFlash 2 is not supported; using ordinary decode\n");
+        }
+        if (const rad::RadVocabSection& v = rad_->vocab(); v) {
+            if (v.hdr->eos >= 0) L.eos_id = v.hdr->eos;
+            if (v.hdr->eot >= 0) L.eot_id = v.hdr->eot;
+        }
+        int64_t eos = 0;
+        if (rad_loop_i64(*rad_, {"eos_token_id", "generation.eos_token_id"}, eos) && eos >= 0) L.eos_id = (int32_t) eos;
+        if (const char* it = rad_->get_s("processor.image_token", nullptr); it != nullptr) {
+            if (const char* d = std::strstr(it, "unused_"); d != nullptr) L.image_pad_id = (int32_t) std::strtol(d + 7, nullptr, 10);
+        }
+    } else if (L.is_yskn) {
         const auto& md = yf->v2_model();
         if (!md.has_text_config || !yskn_spec(md.text_config, spec_, err)) {
             if (err.empty()) err = "plain loop: " + opt_.gguf + " has no text_config";
@@ -1551,7 +2041,9 @@ bool PlainModel::load_loop(std::string& err) {
     std::vector<float> sconv_host((size_t) L.n_phys * L.sconv_layer_floats, 0.0f);
     std::vector<float> rel_pad_host((size_t) L.n_phys * (size_t) L.d_rel * (size_t) (L.rel_extent + 1), 0.0f);
 
-    if (L.is_strata) {
+    if (L.is_rad) {
+        if (!load_rad_trunk(*rad_, L, spec_, msg_q_host, sconv_host, rel_pad_host, err)) return false;
+    } else if (L.is_strata) {
         // the trunk's tensors: the .strata manifest's, or the .yskn container's (all but the routed experts) in the
         // layouts the .strata path runs, each read into the staging buffer by read_tensor
         std::unordered_map<std::string, const art::YsknV2TensorDesc*> ydesc;
@@ -2184,7 +2676,228 @@ bool PlainModel::load_loop(std::string& err) {
     }
 
     // ---- 3. Load routed experts ----
-    if (L.is_strata) {
+    if (L.is_rad) {
+        // Put the reused core layers first in VRAM. The grouped GPU MoE can also read pinned host slabs in place.
+        const auto load_start = Clock::now();
+        const size_t n_total = (size_t) L.n_phys * (size_t) L.E;
+        const rad::RadReader& reader = *rad_;
+        auto expert_planes = [&](size_t gid, bool gate_up, iqr::Form& form, iqr::CanonicalPlanes& pl,
+                                 uint64_t& first, uint64_t& last, std::string& why) -> bool {
+            const std::string nm = "blk." + std::to_string(gid / (size_t) L.E) + ".e" +
+                                   std::to_string(gid % (size_t) L.E) + (gate_up ? ".gu" : ".dn");
+            const rad::RadFileEntry* en = reader.find(nm);
+            if (en == nullptr) { why = "plain loop: .rad missing expert " + nm; return false; }
+            int r = 0, c = 0;
+            if (!iqr::extract_canonical_planes(reader, *en, form, r, c, pl, &why)) {
+                why = "plain loop: .rad expert " + nm + ": " + why;
+                return false;
+            }
+            if (r != (gate_up ? 2 * L.FF : L.D) || c != (gate_up ? L.D : L.FF)) {
+                why = "plain loop: .rad expert " + nm + " has the wrong shape";
+                return false;
+            }
+            first = std::min(first, en->offset);
+            last = std::max(last, en->offset + en->bytes);
+            return true;
+        };
+        iqr::Form gu_form{}, dn_form{};
+        iqr::CanonicalPlanes gp{}, dp{};
+        uint64_t first = std::numeric_limits<uint64_t>::max(), last = 0;
+        if (!expert_planes(0, true, gu_form, gp, first, last, err) ||
+            !expert_planes(0, false, dn_form, dp, first, last, err)) return false;
+        const bool gu_cf = gp.col_factor != nullptr, dn_cf = dp.col_factor != nullptr;
+        L.rad_blob = iqr::make_expert_blob_layout(gu_form, dn_form, L.D, L.FF, true, gu_cf, dn_cf);
+        const size_t stride = L.rad_blob.total_bytes;
+        if (stride == 0) { err = "plain loop: invalid .rad expert layout"; return false; }
+        L.rad_act.kind = iqr::MoeActKind::SiTU;
+        L.rad_act.has_gate = true;
+        L.rad_act.beta = (float) spec_.situ_beta;
+        L.rad_act.linear_beta = (float) spec_.situ_linear_beta;
+
+        std::vector<size_t> order;
+        order.reserve(n_total);
+        for (int l = L.core_start; l < L.core_end; ++l)
+            for (int e = 0; e < L.E; ++e) order.push_back((size_t) l * (size_t) L.E + (size_t) e);
+        for (int l = 0; l < L.core_start; ++l)
+            for (int e = 0; e < L.E; ++e) order.push_back((size_t) l * (size_t) L.E + (size_t) e);
+        for (int l = L.core_end; l < L.n_phys; ++l)
+            for (int e = 0; e < L.E; ++e) order.push_back((size_t) l * (size_t) L.E + (size_t) e);
+
+        size_t free_b = 0, total_b = 0;
+        if (!strata::gpu::mem_info(&free_b, &total_b)) { err = "plain loop: GPU memory unknown"; return false; }
+        const size_t room = opt_.reserve_mib >= 0 ? ((size_t) opt_.reserve_mib << 20) : (size_t) vram_room(total_b);
+        size_t vram_budget = free_b > room ? (free_b - room) : 0;
+        if (opt_.vram_experts_gb >= 0.0) vram_budget = (size_t) (opt_.vram_experts_gb * 1073741824.0);
+        const size_t n_vram = std::min(order.size(), vram_budget / stride);
+        const size_t vram_acc = n_vram * stride;
+        L.n_vram_experts = (int) n_vram;
+        const char* wsl_env = strata::env_get("WSL_PCIE_SPLIT");
+        const bool allow_pcie = opt_.pcie_split && (!strata::platform::under_wsl() ||
+                                                   (wsl_env != nullptr && std::strtol(wsl_env, nullptr, 10) != 0));
+        size_t n_pcie = 0;
+        std::vector<const uint8_t*> dev_blobs(n_total, nullptr), cpu_blobs(n_total, nullptr);
+        const size_t slab_experts = std::max<size_t>(1, (max_alloc_bytes() / 8u * 7u) / stride);
+        // Bound temporary host memory independently of the device's largest allocation.
+        const size_t chunk_experts = std::max<size_t>(1, (128u << 20) / stride);
+        const size_t workers = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+        auto same_form = [](const iqr::Form& a, const iqr::Form& b) {
+            return a.kind == b.kind && a.scale == b.scale && a.bits == b.bits && a.state_bits == b.state_bits &&
+                   a.run_rows == b.run_rows && a.rotated == b.rotated && a.mad_a == b.mad_a && a.mad_b == b.mad_b;
+        };
+        struct RepackResult {
+            uint64_t first = std::numeric_limits<uint64_t>::max(), last = 0;
+            std::string error;
+        };
+        auto populate = [&](size_t start, size_t end, bool to_dev) -> bool {
+            std::vector<uint8_t> buf(to_dev ? std::min(chunk_experts, end - start) * stride : 0);
+            while (start < end) {
+                const size_t slab_end = start + std::min(slab_experts, end - start);
+                const size_t slab_size = (slab_end - start) * stride;
+                uint8_t* slab = to_dev ? L.dalloc<uint8_t>(slab_size) : L.halloc<uint8_t>(slab_size);
+                if (slab == nullptr) {
+                    err = to_dev ? "plain loop: no VRAM for expert slab" : "plain loop: no host RAM for expert slab";
+                    return false;
+                }
+                void* mapped = nullptr;
+                const bool pcie = !to_dev && allow_pcie && strata::gpu::kernels_read_host(slab) &&
+                                  strata::gpu::device_pointer(&mapped, slab);
+                const uint8_t* device_base = to_dev ? slab : static_cast<const uint8_t*>(mapped);
+                if (pcie) n_pcie += slab_end - start;
+                for (size_t begin = start; begin < slab_end;) {
+                    // Avoid dropping a broad mmap range when the core-first order moves between layers.
+                    const size_t end_layer = (order[begin] / (size_t) L.E + 1) * (size_t) L.E;
+                    const size_t count = std::min({chunk_experts, slab_end - begin, end_layer - order[begin]});
+                    uint8_t* dst = slab + (begin - start) * stride;
+                    uint8_t* out = to_dev ? buf.data() : dst;
+                    auto repack = [&](size_t j0, size_t j1) {
+                        RepackResult result;
+                        for (size_t j = j0; j < j1; ++j) {
+                            const size_t gid = order[begin + j];
+                            iqr::Form gf{}, df{};
+                            iqr::CanonicalPlanes gpl{}, dpl{};
+                            if (!expert_planes(gid, true, gf, gpl, result.first, result.last, result.error) ||
+                                !expert_planes(gid, false, df, dpl, result.first, result.last, result.error)) break;
+                            if (!same_form(gf, gu_form) || !same_form(df, dn_form) ||
+                                (gpl.col_factor != nullptr) != gu_cf || (dpl.col_factor != nullptr) != dn_cf) {
+                                result.error = "plain loop: .rad expert " + std::to_string(gid) + " has a mixed encoding";
+                                break;
+                            }
+                            if (!iqr::repack_expert_blob(L.rad_blob, gpl, dpl, out + j * stride, stride,
+                                                         &result.error)) break;
+                        }
+                        return result;
+                    };
+                    // RadReader lookups and mmap reads are const. Workers write into disjoint output slices.
+                    const size_t lanes = std::min(workers, count);
+                    std::vector<std::future<RepackResult>> pending;
+                    for (size_t lane = 1; lane < lanes; ++lane)
+                        pending.push_back(std::async(std::launch::async, repack, count * lane / lanes,
+                                                     count * (lane + 1) / lanes));
+                    RepackResult span = repack(0, count / lanes);
+                    for (auto& f : pending) {
+                        auto result = f.get();
+                        span.first = std::min(span.first, result.first);
+                        span.last = std::max(span.last, result.last);
+                        if (span.error.empty()) span.error = std::move(result.error);
+                    }
+                    if (!span.error.empty()) { err = std::move(span.error); return false; }
+                    if (to_dev && !strata::gpu::copy(dst, out, count * stride)) {
+                        err = "plain loop: copying expert chunk to VRAM failed: " + std::string(strata::gpu::last_error());
+                        return false;
+                    }
+                    if (span.last > span.first) reader.drop_cache(span.first, span.last - span.first);
+                    for (size_t j = 0; j < count; ++j) {
+                        const size_t gid = order[begin + j];
+                        if (device_base != nullptr) dev_blobs[gid] = device_base + (begin - start + j) * stride;
+                        else cpu_blobs[gid] = dst + j * stride;
+                    }
+                    begin += count;
+                }
+                start = slab_end;
+            }
+            return true;
+        };
+        if (!populate(0, n_vram, true) || !populate(n_vram, order.size(), false)) return false;
+        L.n_host_experts = (int) (n_total - n_vram - n_pcie);
+
+        // Per-expert device pointer tables (mode 3) and the residency flag the act/combine skip logic reads.
+        std::vector<int32_t> h_res(n_total, -1);
+        std::vector<uint64_t> gc(n_total, 0), gs(n_total, 0), gs2(n_total, 0), ga(n_total, 0);
+        std::vector<uint64_t> dc(n_total, 0), ds(n_total, 0), ds2(n_total, 0), da(n_total, 0);
+        L.rad_host_gu.assign(n_total, iqr::WeightDev{});
+        L.rad_host_dn.assign(n_total, iqr::WeightDev{});
+        auto plane_addr = [](const uint8_t* base, size_t off) -> uint64_t {
+            return base ? (uint64_t) (uintptr_t) (base + off) : 0u;
+        };
+        for (size_t gid = 0; gid < n_total; ++gid) {
+            const uint8_t* bp = dev_blobs[gid];
+            if (bp == nullptr) continue;
+            h_res[gid] = 0;
+            const uint8_t* gm = bp + L.rad_blob.gu_off;
+            const uint8_t* dm = bp + L.rad_blob.dn_off;
+            gc[gid] = plane_addr(gm, L.rad_blob.gu.codes_off);
+            gs[gid] = plane_addr(gm, L.rad_blob.gu.scale_off);
+            gs2[gid] = L.rad_blob.gu.has_scale2 ? plane_addr(gm, L.rad_blob.gu.scale2_off) : 0u;
+            ga[gid] = L.rad_blob.gu.has_aux ? plane_addr(gm, L.rad_blob.gu.aux_off) : 0u;
+            dc[gid] = plane_addr(dm, L.rad_blob.dn.codes_off);
+            ds[gid] = plane_addr(dm, L.rad_blob.dn.scale_off);
+            ds2[gid] = L.rad_blob.dn.has_scale2 ? plane_addr(dm, L.rad_blob.dn.scale2_off) : 0u;
+            da[gid] = L.rad_blob.dn.has_aux ? plane_addr(dm, L.rad_blob.dn.aux_off) : 0u;
+        }
+        L.layer_has_host.assign((size_t) L.n_phys, 0);
+        for (size_t gid = 0; gid < n_total; ++gid) {
+            const uint8_t* bp = cpu_blobs[gid];
+            if (bp == nullptr) continue;
+            L.layer_has_host[gid / (size_t) L.E] = 1;
+            L.rad_host_gu[gid] = iqr::weight_dev_from_blob(L.rad_blob.gu, bp + L.rad_blob.gu_off);
+            L.rad_host_dn[gid] = iqr::weight_dev_from_blob(L.rad_blob.dn, bp + L.rad_blob.dn_off);
+        }
+        auto up64 = [&](std::vector<uint64_t>& h, uint64_t*& d) -> bool {
+            d = L.dalloc<uint64_t>(n_total);
+            return d != nullptr && strata::gpu::copy(d, h.data(), n_total * sizeof(uint64_t));
+        };
+        L.d_rad_res = L.dalloc<int32_t>(n_total);
+        if (!L.d_rad_res || !strata::gpu::copy(L.d_rad_res, h_res.data(), n_total * sizeof(int32_t)) ||
+            !up64(gc, L.d_rad_gu_codes) || !up64(gs, L.d_rad_gu_scale) || !up64(gs2, L.d_rad_gu_scale2) ||
+            !up64(ga, L.d_rad_gu_aux) || !up64(dc, L.d_rad_dn_codes) || !up64(ds, L.d_rad_dn_scale) ||
+            !up64(ds2, L.d_rad_dn_scale2) || !up64(da, L.d_rad_dn_aux)) {
+            err = "plain loop: uploading expert tables failed";
+            return false;
+        }
+        const size_t max_pairs = MB * (size_t) L.K;
+        const size_t scr = iqr::moe_ffn_scratch_bytes(L.max_batch, L.K, L.E, L.D, L.FF, true, false);
+        L.rad_moe_scratch = L.dalloc<uint8_t>(scr);
+        if (L.rad_moe_scratch == nullptr) { err = "plain loop: no VRAM for .rad MoE scratch"; return false; }
+        if (L.n_host_experts > 0) {
+            L.h_rad_xin = L.halloc<float>(MB * (size_t) L.D);
+            L.h_rad_miss = L.halloc<float>(MB * (size_t) L.D);
+            L.d_rad_miss = L.dalloc<float>(MB * (size_t) L.D);
+            L.h_rad_topk = L.halloc<int32_t>(max_pairs);
+            L.h_rad_topkw = L.halloc<float>(max_pairs);
+            L.h_rad_xq.resize(MB * (size_t) L.D);
+            L.h_rad_xs.resize(MB * (size_t) (L.D / 128));
+            L.h_rad_gxq.resize(max_pairs * (size_t) L.D);
+            L.h_rad_gxs.resize(max_pairs * (size_t) (L.D / 128));
+            L.h_rad_y.resize(max_pairs * (size_t) L.D);
+            L.h_rad_cpairs.resize(max_pairs);
+            L.h_rad_pairoff.resize(max_pairs);
+            if (!L.h_rad_xin || !L.h_rad_miss || !L.d_rad_miss || !L.h_rad_topk || !L.h_rad_topkw) {
+                err = "plain loop: no memory for .rad host-overflow buffers";
+                return false;
+            }
+            if (pool_ == nullptr) {
+                pool_own_ = std::make_unique<k::cpu::ExpertPool>(opt_.pool_workers, /*pin=*/true, opt_.pool_host_works,
+                                                                 /*first_core=*/0, opt_.pool_tasks);
+                pool_ = pool_own_.get();
+            }
+        }
+        std::fprintf(stderr, "xestrata (inkling2_loop): loaded .rad (%s) | IQR VRAM experts=%d/%zu (%.2f GiB), "
+                     "PCIe=%zu, Host(CPU)=%d; expert tier loaded in %.1f s\n", L.build_label.c_str(), L.n_vram_experts,
+                     n_total, (double) vram_acc / 1073741824.0, n_pcie, L.n_host_experts,
+                     std::chrono::duration<double>(Clock::now() - load_start).count());
+        if (n_pcie > 0)
+            std::fprintf(stderr, "xestrata (inkling2_loop): IQR routing counts GPU-served pairs together (VRAM and PCIe)\n");
+    } else if (L.is_strata) {
         const size_t n_total = (size_t) L.n_phys * (size_t) L.E;
         const int max_sk_k = std::max<int>({L.D, q_dim, 2 * L.D, 9216});
         const size_t max_tile_cap = MB * (size_t) L.K;
@@ -2868,7 +3581,9 @@ bool PlainModel::load_loop(std::string& err) {
         strata::gpu::memset_async(L.b_v_raw, 0, (size_t) wm * (size_t) kv_dim * sizeof(float), cs_);
         strata::gpu::memset_async(L.kv_k[0], 0, (size_t) wm * (size_t) kv_dim * sizeof(uint16_t), cs_);
         strata::gpu::memset_async(L.kv_v[0], 0, (size_t) wm * (size_t) kv_dim * sizeof(uint16_t), cs_);
-        if (L.is_strata && L.s_embed != nullptr) {
+        if (L.is_rad) {
+            iqr::embed_lookup(L.rad_embed, L.b_tok_ids, 1, L.b_raw_emb, L.D, cs_);
+        } else if (L.is_strata && L.s_embed != nullptr) {
             k::strata_embed_lookup(L.s_embed->fmt, L.s_embed->dev_ptr, L.V_pad, L.D, L.b_tok_ids, L.b_raw_emb, 1, cs_);
         }
         if (emb_n != nullptr) {
@@ -2892,7 +3607,21 @@ bool PlainModel::load_loop(std::string& err) {
             k::relpos_sink_gqa_attn(L.b_q, L.b_r, L.rel_proj_pad_dev, L.b_sinks, L.b_gate_attn, L.kv_k[0], L.kv_v[0],
                                     L.b_slot_ids, L.b_pos, L.b_attn_out, 2, wsh, cs_);
         }
-        if (L.is_strata && !L.slayers.empty()) {
+        if (L.is_rad && !L.slayers.empty() && L.rad_moe_scratch != nullptr) {
+            // Warm the IQR trunk GEMM, the head and the grouped MoE so their module load is not charged to the first
+            // prompt.  Inputs are zeroed; the outputs are discarded.
+            const auto& sl0 = L.slayers[0];
+            strata::gpu::memset_async(L.b_in3, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            loop_linear_strata(L, *sl0.wq, L.b_in3, L.b_q, wm, -1, cs_);
+            loop_linear_strata(L, *sl0.wrouter, L.b_in3, L.b_r_logits, wm, -1, cs_);
+            strata::gpu::memset_async(L.b_topk_idx, 0, (size_t) wm * (size_t) L.K * sizeof(int32_t), cs_);
+            strata::gpu::memset_async(L.b_topk_w, 0, (size_t) wm * (size_t) L.K * sizeof(float), cs_);
+            strata::gpu::memset_async(L.b_mlp_in, 0, (size_t) wm * (size_t) L.D * sizeof(float), cs_);
+            loop_run_moe_rad(L, 0, wm, L.K, nullptr, cs_);
+            strata::gpu::memset_async(L.b_h_norm, 0, (size_t) L.D * sizeof(float), cs_);
+            loop_linear_strata(L, *L.s_unembed, L.b_h_norm, L.b_logits, 1, L.V_un, cs_);
+        }
+        if (L.is_strata && !L.is_rad && !L.slayers.empty()) {
             const auto& sl0 = L.slayers[0];
             if (wm >= 2 && L.D >= 64) {
                 k::strata_linear_decode(k::kStrataFmtF32, reinterpret_cast<const uint8_t*>(L.b_cur), 16, 16, 64,
@@ -3042,10 +3771,22 @@ bool is_sk_fmt(int32_t fmt) noexcept {
 }
 
 void loop_linear_strata(PlainModel::LoopState& L, const art::StrataTensorMeta& ti, const float* X, float* Y, int M,
-                        int N_override, strata::gpu::Stream cs, bool q8_ready = false, bool x16_ready = false) {
+                        int N_override, strata::gpu::Stream cs, bool q8_ready, bool x16_ready) {
     const int N = N_override > 0 ? N_override : (int) ti.rows();
     const int N_tot = (int) ti.rows();
     const int K = (int) ti.cols();
+    // A .rad IQR matrix: dev_ptr is the WeightDev descriptor.  An unrotated int8 head runs logits_i8 (its own input
+    // quantization); a rotated matrix quantizes the input to fwht128 int8 and runs the shared iqr::gemm.
+    if (ti.fmt == kRadFmtIqr) {
+        const auto* w = reinterpret_cast<const iqr::WeightDev*>(ti.dev_ptr);
+        if (w->form.kind == iqr::Kind::SignedI8 && !w->form.rotated) {
+            iqr::logits_i8(*w, X, K, M, Y, N, cs);
+            return;
+        }
+        iqr::had_quant_act_i8(X, K, M, K, L.rad_lin_xq, L.rad_lin_xs, iqr::ActScaleMode::Group128, cs);
+        iqr::gemm(*w, L.rad_lin_xq, L.rad_lin_xs, M, Y, N, cs);
+        return;
+    }
     const int x16_min_m = (ti.fmt == k::kStrataFmtBf16) ? 16 : 32;
     if (M >= x16_min_m && k::f16_matrix_engines()) {
         if (!x16_ready) k::f32_to_f16_bulk(X, L.x16_dev, (int64_t) M * K, cs);
@@ -3481,6 +4222,123 @@ void loop_run_moe_strata(PlainModel::LoopState& L, int ip, int M, int k_used, k:
     k::strata_moe_reduce(L.s_moe_yp, L.b_moe_raw, M, L.D, k_used, cs, ced_idx);
 }
 
+// One .rad MoE layer: the GPU grouped IQR FFN over the VRAM-resident experts (iqr::moe_ffn, which skips the host
+// misses through the residency flag), then the CPU pool computes the host experts (iqr::cpu::moe_expert_gu_dn) and
+// adds their router-weighted contribution to the same output row.
+void loop_run_moe_rad(PlainModel::LoopState& L, int ip, int M, int k_used, k::cpu::ExpertPool* pool,
+                      strata::gpu::Stream cs, double* cpu_ms_acc) {
+    const int P = M * k_used;
+    const size_t loff = (size_t) ip * (size_t) L.E;
+    const int xs_stride = L.D / 128;
+    iqr::MoeExpertWeights gu{}, dn{};
+    gu.mat = L.rad_blob.gu;
+    gu.n_expert = L.E;
+    gu.codes_ptrs = L.d_rad_gu_codes + loff;
+    gu.scale_ptrs = L.d_rad_gu_scale + loff;
+    gu.scale2_ptrs = L.d_rad_gu_scale2 + loff;
+    gu.aux_ptrs = L.d_rad_gu_aux + loff;
+    gu.res_slot = L.d_rad_res + loff;
+    dn.mat = L.rad_blob.dn;
+    dn.n_expert = L.E;
+    dn.codes_ptrs = L.d_rad_dn_codes + loff;
+    dn.scale_ptrs = L.d_rad_dn_scale + loff;
+    dn.scale2_ptrs = L.d_rad_dn_scale2 + loff;
+    dn.aux_ptrs = L.d_rad_dn_aux + loff;
+    dn.res_slot = L.d_rad_res + loff;
+    iqr::moe_ffn(gu, dn, L.b_mlp_in, L.D, L.b_topk_idx, L.b_topk_w, M, k_used, L.rad_act, L.b_moe_raw, L.D,
+                 L.rad_moe_scratch, cs);
+
+    const bool layer_host = !L.layer_has_host.empty() && L.layer_has_host[(size_t) ip] != 0;
+    if (!layer_host) {
+        L.strata_hits += P;
+        return;
+    }
+    // CPU fallback: bin the pairs not served by the GPU and add their weighted contributions to b_moe_raw.
+    strata::gpu::copy_async(L.h_rad_topk, L.b_topk_idx, (size_t) P * 4, cs);
+    strata::gpu::copy_async(L.h_rad_topkw, L.b_topk_w, (size_t) P * 4, cs);
+    strata::gpu::copy_async(L.h_rad_xin, L.b_mlp_in, (size_t) M * (size_t) L.D * 4, cs);
+    strata::gpu::stream_sync(cs);
+
+    L.rad_cpu_cnt.assign((size_t) L.E, 0);
+    for (int pid = 0; pid < P; ++pid) {
+        const int e = L.h_rad_topk[pid];
+        L.h_rad_pairoff[(size_t) pid] = -1;
+        if (e >= 0 && e < L.E && L.rad_host_gu[loff + (size_t) e].codes != nullptr) ++L.rad_cpu_cnt[(size_t) e];
+    }
+    L.rad_cpu_exp.clear();
+    L.rad_cpu_off.clear();
+    std::vector<int32_t> off_of((size_t) L.E, -1);
+    int off = 0;
+    for (int e = 0; e < L.E; ++e) {
+        if (L.rad_cpu_cnt[(size_t) e] == 0) continue;
+        off_of[(size_t) e] = off;
+        L.rad_cpu_exp.push_back(e);
+        L.rad_cpu_off.push_back(off);
+        off += L.rad_cpu_cnt[(size_t) e];
+    }
+    const int n_host_pairs = off;
+    L.strata_misses += n_host_pairs;
+    L.strata_hits += P - n_host_pairs;
+    if (n_host_pairs == 0) return;
+
+    // Quantize the layer's token rows once, then scatter the host pairs' ids and gather their quantized inputs.
+    iqr::cpu::had_quant_act_i8(L.h_rad_xin, L.D, M, L.D, L.h_rad_xq.data(), L.h_rad_xs.data(),
+                               iqr::ActScaleMode::Group128);
+    std::vector<int32_t> cursor((size_t) L.E, 0);
+    for (int pid = 0; pid < P; ++pid) {
+        const int e = L.h_rad_topk[pid];
+        if (e < 0 || e >= L.E || off_of[(size_t) e] < 0) continue;
+        const int row = off_of[(size_t) e] + cursor[(size_t) e]++;
+        L.h_rad_cpairs[(size_t) row] = pid;
+        L.h_rad_pairoff[(size_t) pid] = row;
+        const int tok = pid / k_used;
+        std::memcpy(L.h_rad_gxq.data() + (size_t) row * (size_t) L.D,
+                    L.h_rad_xq.data() + (size_t) tok * (size_t) L.D, (size_t) L.D);
+        std::memcpy(L.h_rad_gxs.data() + (size_t) row * (size_t) xs_stride,
+                    L.h_rad_xs.data() + (size_t) tok * (size_t) xs_stride, (size_t) xs_stride * 4);
+    }
+
+    const auto tc0 = Clock::now();
+    const int n_exp = (int) L.rad_cpu_exp.size();
+    const int W = pool != nullptr ? pool->size() : 1;
+    auto run_expert = [&](int idx) noexcept {
+        const int e = L.rad_cpu_exp[(size_t) idx];
+        const int co = L.rad_cpu_off[(size_t) idx];
+        const int cnt = L.rad_cpu_cnt[(size_t) e];
+        iqr::cpu::moe_expert_gu_dn(L.rad_host_gu[loff + (size_t) e], L.rad_host_dn[loff + (size_t) e],
+                                 L.h_rad_gxq.data() + (size_t) co * (size_t) L.D,
+                                 L.h_rad_gxs.data() + (size_t) co * (size_t) xs_stride, cnt, L.rad_act,
+                                 L.h_rad_y.data() + (size_t) co * (size_t) L.D, L.D);
+    };
+    if (W <= 1 || n_exp == 1) {
+        for (int idx = 0; idx < n_exp; ++idx) run_expert(idx);
+    } else {
+        pool->run(n_exp, [&](int tid) { run_expert(tid); });
+    }
+    // Race-free weighted reduction of the host pairs into one row per token.
+    std::memset(L.h_rad_miss, 0, (size_t) M * (size_t) L.D * 4);
+    auto reduce_token = [&](int m) noexcept {
+        float* dst = L.h_rad_miss + (size_t) m * (size_t) L.D;
+        for (int kk = 0; kk < k_used; ++kk) {
+            const int pid = m * k_used + kk;
+            const int row = L.h_rad_pairoff[(size_t) pid];
+            if (row < 0) continue;
+            const float w = L.h_rad_topkw[(size_t) pid];
+            const float* y = L.h_rad_y.data() + (size_t) row * (size_t) L.D;
+            for (int d = 0; d < L.D; ++d) dst[d] += w * y[d];
+        }
+    };
+    if (W <= 1 || M == 1) {
+        for (int m = 0; m < M; ++m) reduce_token(m);
+    } else {
+        pool->run(M, [&](int tid) { reduce_token(tid); });
+    }
+    if (cpu_ms_acc != nullptr)
+        *cpu_ms_acc += std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
+    strata::gpu::copy_async(L.d_rad_miss, L.h_rad_miss, (size_t) M * (size_t) L.D * 4, cs);
+    k::add_inplace(L.b_moe_raw, L.d_rad_miss, (int64_t) M * L.D, cs);
+}
+
 }  // namespace
 
 // Core forward for Inkling2Loop over M tokens across arbitrary slots/positions.
@@ -3626,8 +4484,11 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                                  std::min<int64_t>(L.res_plan_capx, L.gguf_dec_max_entries);
     const bool strata_gpu_tiled = L.is_strata && L.s_xq_g64 != nullptr && L.s_hq_g64 != nullptr &&
                                   L.s_moe_tile_exp != nullptr && (L.D & 255) == 0 && (L.FF & 63) == 0;
-    const bool strata_use_gemm = L.is_strata && !strata_gpu_tiled && (M >= 32 && k::f16_matrix_engines());
+    const bool strata_use_gemm = L.is_strata && !L.is_rad && !strata_gpu_tiled && (M >= 32 && k::f16_matrix_engines());
     auto visit_moe_host = [&](int ip) noexcept -> bool {
+        // .rad runs the grouped IQR FFN on the device at every batch size; only a layer with host experts needs the
+        // CPU boundary.
+        if (L.is_rad) return !L.layer_has_host.empty() && L.layer_has_host[(size_t) ip] != 0;
         if (L.is_strata) {
             if (!L.layer_has_host.empty() && L.layer_has_host[(size_t) ip] != 0) return true;
             if (M >= 32 && !L.layer_all_sf4_mx8.empty() && L.layer_all_sf4_mx8[(size_t) ip] != 0 &&
@@ -3638,8 +4499,9 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         }
         return !gguf_res_ok;
     };
-    bool moe_needs_host = !L.is_strata ? !gguf_res_ok : (L.n_host_experts > 0 || strata_use_gemm);
-    if (L.is_strata && !moe_needs_host && M >= 32 && !L.s_sf4_tc_ready && k::f16_matrix_engines()) {
+    bool moe_needs_host = L.is_rad ? (L.n_host_experts > 0)
+                                   : (!L.is_strata ? !gguf_res_ok : (L.n_host_experts > 0 || strata_use_gemm));
+    if (L.is_strata && !L.is_rad && !moe_needs_host && M >= 32 && !L.s_sf4_tc_ready && k::f16_matrix_engines()) {
         for (int ip = 0; ip < L.n_phys; ++ip) {
             if (!L.layer_all_sf4_mx8.empty() && L.layer_all_sf4_mx8[(size_t) ip] != 0) {
                 moe_needs_host = true;
@@ -3924,7 +4786,11 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     const int last_stage = 3 * L.n_visits + 1;
     auto emit_stage = [&](int stage) {
         if (stage == 0) {
-            if (L.is_strata) {
+            if (L.is_rad) {
+                iqr::embed_lookup(L.rad_embed, d_tok_ids, M, L.b_raw_emb, D, cs);
+                k::embed_norm_rows(L.b_raw_emb, L.s_embed_norm, any_img ? L.b_is_img : nullptr,
+                                   any_img ? L.b_img_emb : nullptr, L.b_cur, M, D, L.eps, cs);
+            } else if (L.is_strata) {
                 k::strata_embed_lookup(L.s_embed->fmt, L.s_embed->dev_ptr, L.V_pad, D, d_tok_ids, L.b_raw_emb, M, cs);
                 k::embed_norm_rows(L.b_raw_emb, L.s_embed_norm, any_img ? L.b_is_img : nullptr,
                                    any_img ? L.b_img_emb : nullptr, L.b_cur, M, D, L.eps, cs);
@@ -4235,15 +5101,18 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             const float ced_th = (!is_prefill && L.ced_theta > 0.0f) ? L.ced_theta : 0.0f;
             uint32_t* ced_acc =
                 (!is_prefill && (L.ced_theta > 0.0f || L.ced_native_k > 0)) ? L.d_ced_active_dec : nullptr;
-            const bool fused_moe_post = L.is_strata && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring &&
-                                        !visit_moe_host(ip) && !k::cvec().covers(ip);
+            const bool fused_moe_post = L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 &&
+                                        !save_ring && !visit_moe_host(ip) && !k::cvec().covers(ip);
             if (L.is_strata) {
                 const auto& sl = L.slayers[(size_t) ip];
                 loop_linear_strata(L, *sl.wrouter, L.b_mlp_in, L.b_r_logits, M, -1, cs);
                 k::router_sigmoid_bias_topk(L.b_r_logits, sl.router_bias, L.b_topk_idx, L.b_topk_w,
                                             M, L.E, k_used, (float) spec.expert_weights_scale, cs, ced_nk, ced_th,
                                             ced_acc);
-                if (!visit_moe_host(ip)) loop_run_moe_strata(L, ip, M, k_used, nullptr, cs, nullptr, fused_moe_post);
+                if (!visit_moe_host(ip)) {
+                    if (L.is_rad) loop_run_moe_rad(L, ip, M, k_used, nullptr, cs);
+                    else loop_run_moe_strata(L, ip, M, k_used, nullptr, cs, nullptr, fused_moe_post);
+                }
             } else {
                 const auto& gl = L.glayers[(size_t) ip];
                 loop_linear_gguf(L, gl.wrouter.data, gl.wrouter.type, gl.wrouter.n_in, gl.wrouter.n_out, L.b_mlp_in,
@@ -4257,7 +5126,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
         // part == 2: post-MoE ShortConv + residual add (block-project leaves the experts' output as it is: see part 1)
         const int k_used = k_for_layer(ip);
-        if (L.is_strata && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
+        if (L.is_strata && !L.is_rad && M >= 1 && M < 32 && n_active_slots == 1 && !save_ring && !visit_moe_host(ip) &&
             !k::cvec().covers(ip)) {
             const int32_t* ced_idx = (!is_prefill && L.ced_theta > 0.0f) ? L.b_topk_idx : nullptr;
             if (M == 1) {
@@ -4299,6 +5168,10 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
             // Full-attention visits never share in_q/in_k: in_q = L.b_in3, in_k = L.b_in3 + M_stride.
             loop_qsa_keys(L, b.qsa_f, L.b_in3 + M_stride, d_pos, M, cs);
             if (qsa_sparse) loop_qsa_select(L, b.qsa_f, L.b_in3, positions, M, cs);
+            return true;
+        }
+        if (L.is_rad) {
+            loop_run_moe_rad(L, b.ip, M, b.k_used, pool, cs, &cpu_ms_acc);
             return true;
         }
         if (L.is_strata) {
@@ -4967,9 +5840,13 @@ bool PlainModel::loop_selfcheck(std::string& err) {
 bool PlainModel::loop_embed_token(int32_t tok, float* dst) const {
     if (!loop_->is_strata) return embed(tok, -1, dst);
     const LoopState& L = *loop_;
-    const auto& emb_t = L.strunk.at("model.llm.embed.weight");
     strata::gpu::copy_async(L.b_tok_ids, &tok, 4, cs_);
-    k::strata_embed_lookup(emb_t.fmt, emb_t.dev_ptr, L.V_pad, L.D, L.b_tok_ids, L.b_raw_emb, 1, cs_);
+    if (L.is_rad) {
+        iqr::embed_lookup(L.rad_embed, L.b_tok_ids, 1, L.b_raw_emb, L.D, cs_);
+    } else {
+        const auto& emb_t = L.strunk.at("model.llm.embed.weight");
+        k::strata_embed_lookup(emb_t.fmt, emb_t.dev_ptr, L.V_pad, L.D, L.b_tok_ids, L.b_raw_emb, 1, cs_);
+    }
     strata::gpu::copy_async(dst, L.b_raw_emb, (size_t) L.D * 4, cs_);
     return strata::gpu::stream_sync(cs_);
 }
