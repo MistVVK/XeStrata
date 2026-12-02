@@ -11,8 +11,8 @@ SPDX-License-Identifier: LGPL-3.0-or-later
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>xestrata</AssemblyName>
-    <AssemblyName Condition="$(RuntimeIdentifier.StartsWith('linux'))">xestrata-gui</AssemblyName>
-    <InvariantGlobalization Condition="$(RuntimeIdentifier.StartsWith('linux'))">true</InvariantGlobalization>
+    <AssemblyName Condition="'$(RuntimeIdentifier)' != '' And !$(RuntimeIdentifier.StartsWith('win'))">xestrata-gui</AssemblyName>
+    <InvariantGlobalization Condition="'$(RuntimeIdentifier)' != '' And !$(RuntimeIdentifier.StartsWith('win'))">true</InvariantGlobalization>
     <RollForward>Major</RollForward>
     <RootNamespace>Xestrata.Launcher</RootNamespace>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
