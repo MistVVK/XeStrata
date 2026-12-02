@@ -6297,9 +6297,11 @@ int main(int argc, char** argv) {
         }
     }
     std::vector<std::pair<int32_t, int32_t>> profile;
+    std::vector<uint32_t> profile_frequency;
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
-        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
+        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err,
+                strata::core::profile_cov_quota_enabled() ? &profile_frequency : nullptr)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6313,6 +6315,8 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     std::vector<std::pair<int32_t, int32_t>> profile_all;   // a layer split: the whole ranking
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
+    if (!o.expert_cache_per_layer)
+        strata::core::equalize_profile_coverage(profile, g.n_layers, g.n_expert, profile_frequency);
     // ---- layer split across GPUs: "auto" places the split points by a cost model of one decode window, measured on
     // the 5080 + 3090 rig (bench/results/2026-09-29-layer-split):
     //   - every layer costs its GPU a time inversely proportional to SMs x clock (0.33 ms on an RTX 5080, 0.50 on a
@@ -6965,7 +6969,8 @@ int main(int argc, char** argv) {
         } else if (profile.empty()) {
             std::fprintf(stderr, "                 compulsory-miss (fills with whatever the run routes first).\n");
         } else {
-            std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
+            std::fprintf(stderr, "                 PROFILE, %s initial fill.\n",
+                         strata::core::profile_cov_quota_enabled() ? "coverage-equalized" : "ranked by routing frequency");
         }
     }
     // ---- R4.2e: fill the tier from the profile.  This is the only place the plan is applied, and it runs
@@ -10745,7 +10750,7 @@ int main(int argc, char** argv) {
             std::string e;
             const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                                    profile_loaded);
-            if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
+            if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e, &heat))
                 std::fprintf(stderr, "xestrata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
                              why);
             else

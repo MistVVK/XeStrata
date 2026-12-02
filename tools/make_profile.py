@@ -76,7 +76,7 @@ def read_trace(path, n_expert=N_EXPERT):
     return freq
 
 
-def write_profile(path, ranked, n_expert=N_EXPERT):
+def write_profile(path, ranked, n_expert=N_EXPERT, frequency=None):
     table = [[-1] * n_expert for _ in range(N_LAYER)]
     for slot, (layer, e) in enumerate(ranked):
         table[layer][e] = slot
@@ -86,6 +86,11 @@ def write_profile(path, ranked, n_expert=N_EXPERT):
             f.write(struct.pack("<HH", layer, e))
         for layer in range(N_LAYER):
             f.write(struct.pack("<%di" % n_expert, *table[layer]))
+        if frequency:
+            f.write(b"FREQ")
+            for layer in range(N_LAYER):
+                row = (min(frequency.get((layer, e), 0), 0xFFFFFFFF) for e in range(n_expert))
+                f.write(struct.pack("<%dI" % n_expert, *row))
 
 
 def rank_profile(base_pairs, trace_freq, n_expert=N_EXPERT, no_base=False, reorder=False):
@@ -137,7 +142,7 @@ def main():
             freq[p] += c
     base_pairs = [] if a.no_base else read_profile(a.base, ne)
     ranked, counts = rank_profile(base_pairs, freq, ne, no_base=a.no_base, reorder=a.reorder)
-    write_profile(a.out, ranked, ne)
+    write_profile(a.out, ranked, ne, freq)
     assert read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
     print(f"wrote {a.out}: {len(ranked)} ranked pairs ({counts['base']} from the base, {counts['trace']} from the "
           f"traces, {counts['fill']} filled in)")

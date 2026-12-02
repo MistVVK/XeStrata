@@ -2312,6 +2312,11 @@
     "src/upscale/seedvr2_probe.cpp:237"
    ]
   },
+  "PROFILE_COV_QUOTA": {
+   "reads": [
+    "src/core/expert_cache.cpp:188"
+   ]
+  },
   "PROMPT_ATTN_ESIMD": {
    "reads": [
     "src/kernels/xe/flash_attn.cpp:4184",

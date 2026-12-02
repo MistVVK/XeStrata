@@ -12,10 +12,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <numeric>
+#include <queue>
 #include <thread>
 #include <utility>
 #include <cstring>
@@ -23,7 +25,8 @@
 namespace strata::core {
 
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
+                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err, std::vector<uint32_t>* frequency) {
+    if (frequency != nullptr) frequency->clear();
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         err = "read_expert_profile: cannot open " + path;
@@ -75,6 +78,16 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         err = "read_expert_profile: the ranked list is truncated";
         return false;
     }
+    if (frequency != nullptr) {
+        const size_t n = (size_t) nl * ne;
+        // The rank table is retained in the format for old readers; skip it to reach the optional trailer.
+        char tag[4];
+        if (n <= (size_t) LONG_MAX / sizeof(int32_t) && std::fseek(f, (long) (n * sizeof(int32_t)), SEEK_CUR) == 0 &&
+            std::fread(tag, 1, sizeof tag, f) == sizeof tag && std::memcmp(tag, "FREQ", sizeof tag) == 0) {
+            frequency->resize(n);
+            if (std::fread(frequency->data(), sizeof(uint32_t), n, f) != n) frequency->clear();
+        }
+    }
     std::fclose(f);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
@@ -121,7 +134,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 }
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err, const std::vector<double>* heat) {
     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
         err = "write_expert_profile: the model's layout does not fit the format";
         return false;
@@ -151,6 +164,13 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     bool ok = std::fwrite("STRP", 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5 &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
               std::fwrite(table.data(), 4, table.size(), f) == table.size();
+    if (ok && heat != nullptr && heat->size() == table.size()) {
+        std::vector<uint32_t> counts(heat->size());
+        for (size_t i = 0; i < counts.size(); ++i)
+            counts[i] = (uint32_t) std::clamp((*heat)[i], 0.0, (double) UINT32_MAX);
+        ok = std::fwrite("FREQ", 1, 4, f) == 4 &&
+             std::fwrite(counts.data(), sizeof(uint32_t), counts.size(), f) == counts.size();
+    }
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
@@ -160,6 +180,62 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+bool profile_cov_quota_enabled() {
+    static const bool enabled = [] {
+        const char* v = strata::env_get("PROFILE_COV_QUOTA");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+void equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
+                               const std::vector<uint32_t>& frequency) {
+    if (ranked.empty() || !profile_cov_quota_enabled()) return;
+    using Pair = std::pair<int32_t, int32_t>;
+    std::vector<std::vector<size_t>> by_layer((size_t) layers);
+    std::vector<double> total((size_t) layers, 0.0), weight(ranked.size());
+    if (frequency.size() >= (size_t) (layers * experts))
+        for (int64_t l = 0; l < layers; ++l)
+            total[(size_t) l] = std::accumulate(frequency.data() + l * experts,
+                                              frequency.data() + (l + 1) * experts, 0.0);
+    for (size_t r = 0; r < ranked.size(); ++r) {
+        const auto [l, e] = ranked[r];
+        by_layer[(size_t) l].push_back(r);
+        if (total[(size_t) l] > 0.0) weight[r] = frequency[(size_t) (l * experts + e)] / total[(size_t) l];
+    }
+    // Old profiles contain ranks but no counts. Use reciprocal global rank as the routing-mass proxy.
+    for (size_t l = 0; l < by_layer.size(); ++l) {
+        auto& row = by_layer[l];
+        if (total[l] > 0.0) {
+            std::stable_sort(row.begin(), row.end(), [&](size_t a, size_t b) { return weight[a] > weight[b]; });
+        } else {
+            for (size_t r : row) total[l] += weight[r] = 1.0 / (1.0 + (double) r);
+            for (size_t r : row) weight[r] /= total[l];
+        }
+    }
+    struct Head { double covered; size_t rank, next; };
+    auto lower = [](const Head& a, const Head& b) {
+        return a.covered != b.covered ? a.covered > b.covered : a.rank > b.rank;
+    };
+    std::priority_queue<Head, std::vector<Head>, decltype(lower)> heads(lower);
+    for (const auto& row : by_layer)
+        if (!row.empty() && weight[row[0]] > 0.0) heads.push({0.0, row[0], 1});
+    std::vector<Pair> order;
+    order.reserve(ranked.size());
+    while (!heads.empty()) {
+        const Head head = heads.top();
+        heads.pop();
+        const Pair pair = ranked[head.rank];
+        order.push_back(pair);
+        const auto& row = by_layer[(size_t) pair.first];
+        if (head.next < row.size() && weight[row[head.next]] > 0.0)
+            heads.push({head.covered + weight[head.rank], row[head.next], head.next + 1});
+    }
+    for (size_t r = 0; r < ranked.size(); ++r)
+        if (weight[r] == 0.0) order.push_back(ranked[r]);
+    ranked.swap(order);
 }
 
 bool lend_prompt_refill_enabled() {

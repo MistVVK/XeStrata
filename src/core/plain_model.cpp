@@ -4417,12 +4417,13 @@ bool PlainModel::open_experts(std::string& err) {
     // without it: its pairs dropped)
     std::vector<char> local((size_t) L, 0);
     for (int64_t l : moe_local_) local[(size_t) l] = 1;
+    std::vector<uint32_t> profile_frequency;
     if (!opt_.profile.empty()) {
         int64_t ranked_slots = 0;
         std::string err2;
-        if (!read_expert_profile(opt_.profile, L, E, prior_, ranked_slots, err)) {
+        if (!read_expert_profile(opt_.profile, L, E, prior_, ranked_slots, err, &profile_frequency)) {
             const int64_t other = model_mtp_ ? L - 1 : L + 1;
-            if (!read_expert_profile(opt_.profile, other, E, prior_, ranked_slots, err2)) return false;
+            if (!read_expert_profile(opt_.profile, other, E, prior_, ranked_slots, err2, &profile_frequency)) return false;
             prior_.erase(std::remove_if(prior_.begin(), prior_.end(), [&](const auto& p) { return p.first >= L; }),
                          prior_.end());
             err.clear();
@@ -4430,7 +4431,8 @@ bool PlainModel::open_experts(std::string& err) {
     }
     // Ornith-1.5 (qwen35moe) the layers alike: the order over all the layers lost hits there (RTX 4070, Q6_K,
     // 256 tokens: 72.8-73.1% -> 70.8%, 91.1 / 90.8 -> 87.5 / 87.6 tok/s, 2026-10-26)
-    const bool alike = s.arch == ModelArch::Qwen35Moe;
+    equalize_profile_coverage(prior_, L, E, profile_frequency);
+    const bool alike = s.arch == ModelArch::Qwen35Moe && !profile_cov_quota_enabled();
     const std::vector<int64_t> quota =
         plan_tier_fill(opt_.profile.empty() ? nullptr : &prior_, L, E, fits,
                        [&](int64_t l) { return lay.bytes[(size_t) l]; },
@@ -10941,7 +10943,7 @@ bool PlainModel::save_profile(const std::string& path, std::string& err) const {
             resident[i] = resident[i] || st->res_[i] >= 0;
             heat[i] += st->heat_[i];
         }
-    return write_expert_profile(path, L, E, rank_learned_profile(L, E, resident, heat, prior_), err);
+    return write_expert_profile(path, L, E, rank_learned_profile(L, E, resident, heat, prior_), err, &heat);
 }
 
 // XeStrata's adaptive tier (generate.cpp's `adapt`): per MoE layer, a missing expert routed at least twice (decayed

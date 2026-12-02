@@ -50,7 +50,7 @@ inline constexpr int32_t kNotResident = -1;
 /// **THE STATIC RESIDENCY PLAN, READ BACK FROM THE FILE `tools/make_profile.py` WROTE.**
 ///
 /// `profile.bin` is `STRP`, then `version, n_layers, n_expert, slots, n_ranked`, then `n_ranked` `(layer,
-/// expert)` pairs ranked by descending routing frequency, then a `n_layers x n_expert` frequency table.
+/// expert)` pairs ranked by descending routing frequency, then a `n_layers x n_expert` rank table. A `FREQ` trailer may supply a layer-major uint32 routing histogram.
 ///
 /// **WHY A PROFILE AND NOT THE COMPULSORY-MISS POLICY THIS ENGINE ALREADY HAD.**  Compulsory-miss fills with
 /// the first `S` DISTINCT experts the run happens to route, which on this workload is whatever the prompt
@@ -59,10 +59,10 @@ inline constexpr int32_t kNotResident = -1;
 /// 4 ms of drain.  The point of reading it from a file is that a profile built on ONE prompt can be scored on
 /// ANOTHER, which is the only way to know whether it transfers.
 ///
-/// The frequency table is not returned: it is the profile's own working, and the engine measures `h` by
-/// running rather than by re-deriving what the file claims.
+/// Read the optional routing histogram when `frequency` is supplied.
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err);
+                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err,
+                         std::vector<uint32_t>* frequency = nullptr);
 
 /// #477 (--expert-profile-save): what the adaptive tier learned, as a profile ranking EVERY (layer, expert) pair -
 /// the experts resident in VRAM now first (where the swaps left the cache), then the rest; within each, by `heat`
@@ -80,7 +80,14 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 /// of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,
 /// so a reader (the next start) never sees half a file.  False with `err` when it could not be written.
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err,
+                          const std::vector<double>* heat = nullptr);
+
+bool profile_cov_quota_enabled();
+/// Interleave the layer rankings so every feasible prefix brings layers toward the same cumulative coverage.
+void equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
+                               const std::vector<uint32_t>& frequency);
+
 
 bool lend_prompt_refill_enabled();
 
