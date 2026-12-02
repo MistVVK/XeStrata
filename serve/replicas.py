@@ -348,6 +348,20 @@ class ReplicaEngine:
         for k in range(len(self.engines)):
             self.router.forget(k)
 
+    def sleep(self, level: int = 1, timeout: float = 120.0) -> dict:
+        out: dict = {"replicas": []}
+        for e in self.engines:
+            if e.alive() and hasattr(e, "sleep"):
+                out["replicas"].append(e.sleep(level, timeout=timeout))
+        return out
+
+    def wake(self, timeout: float = 120.0) -> dict:
+        out: dict = {"replicas": []}
+        for e in self.engines:
+            if e.alive() and hasattr(e, "wake"):
+                out["replicas"].append(e.wake(timeout=timeout))
+        return out
+
     def close(self):
         err = None
         for e in self.engines:
@@ -409,13 +423,15 @@ class ReplicaEngine:
         produced: list[int] = []
         held = False
         try:
-            self.router.note(k, ids)
             if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
                 while not lock.acquire(timeout=0.25):
                     if cancel is not None and cancel.is_set():
                         return
                 held = True
+            if cancel is not None and cancel.is_set():
+                return
+            self.router.note(k, ids)
             if embeddings is not None:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
             else:

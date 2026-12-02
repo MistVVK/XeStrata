@@ -53,7 +53,7 @@ upstream の Strata v0.2.8 から v0.2.20（`a34979fc94f3d126b9bb8210f4ad3113456
 - serve: ツール呼び出しの閉じタグ・コードの囲み・名前空間と Anthropic のツール検索を扱います。要求の停止やエラー後の処理、画像の読み手が使えない場合の CPU への切り替えも直しました。
 - setup と道具: ダウンロードの範囲の検査を再試行し、固定したファイルをハッシュで確かめます。パックの保存先の空き容量を調べ、GGUF の整数テンソルも読みます。
 - エンジン: 会話のキャッシュの退避で空いた RAM を返し、エキスパートの共有領域と PLE の固定を直しました。バッチのサンプリング、下書きの窓と長い文脈にも対応を足しました。
-- XeStrata の共通部品にはトレリス符号の K/V、固定小数点の積、層ごとの VRAM 予算と流す道を加えました。DeltaNet の塊の走査は `XESTRATA_GDN_CHUNKED=1` で選べます。
+- XeStrata の共通部品にはトレリス符号の K/V、固定小数点の積、層ごとの VRAM 予算と流す道、XeFlash 共有 KV マルチクエリ復号、レジスタ完結のサブグループ Walsh-Hadamard 変換、ウェーブ占有率駆動の `native_mmvq`/`iq_gemv` 行数選択、64 行適応 Copy+Hybrid 推測、3 社 GPU 共通の `--spill-scan` / GPU フェイルセーフ（`--clear-hang`）を加えました。DeltaNet の塊の走査は `XESTRATA_GDN_CHUNKED=1` で選べます。
 - upstream のアプリ・ターミナル・Mac・Metal は、XeStrata の対象でないため移していません。upstream の CUDA と HIP の専用カーネルは、共通の SYCL の部品を使うためそのまま移していません。
 
 Edge0-120B-NVFP4 の prefill / decode（tok/s）です。小さい構成は VRAM の上限を設定しています。「前」は一時領域の修正前の測定です。RX の 8192 MiB 相当は枠を前後で揃えた serve の測定、ほかは CLI です。

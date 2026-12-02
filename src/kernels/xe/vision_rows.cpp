@@ -116,6 +116,15 @@ void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream) {
     finish(stream, e, "qi_gelu_erf16");
 }
 
+void qi_quick_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream) {
+    if (n <= 0) return;
+    const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
+        const float v = x[i];
+        y16[i] = f16_from_f32(v / (1.0f + sycl::exp(-1.702f * v)));
+    });
+    finish(stream, e, "qi_quick_gelu16");
+}
+
 void qi_vit_qkv_rope16(const float* qkv, const int32_t* yx, int64_t T, int64_t heads, int64_t hd, float theta,
                        float q_scale, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* stream, bool neox) {
     if (T <= 0) return;

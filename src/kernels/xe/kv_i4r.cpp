@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// src/kernels/xe/kv_i4r.cpp - SYCL kernels for the rotated low-bit K/V cache (--kv i4r, i6r), after radiance's
+// abi/rad_kv_i4r.h.
+//
+// - fwht_i4r: register-resident sub-group signed Sylvester Hadamard transform (adapts to SG16 / SG32 / SG64 from
+//   device sub_group_sizes, with an SLM fallback) for head_dim 64, 128 and 256.
+// - kv_append_i4r: one 32-lane sub-group per (token, plane, kv_head) row, holding HD/32 contiguous elements per lane,
+//   evaluating all 16 clipping scale candidates in f32 with explicit FMAs and xor-butterfly lane reduction, then
+//   packing low 4-bit nibbles, high 2-bit pairs (i6r, aligned 32-bit dword per 16-element chunk) and f16 scale (+ 2 B
+//   zero padding) into VRAM, host copy and staging pools with zero SLM and zero work-group barriers.
+// - kv_gather_i4r_step: dequantizes selected cells into FP16 scratch for the fallback qsa_attend_step path.
+#include "strata/kernels/kv_i4r.hpp"
+#include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/kv_q8.hpp"
+#include "hadamard_device.hpp"
+#include "kv_i4r_parts.hpp"
+#include "strata/core/runtime.hpp"
+#define STRATA_DEVICE_ARCH_TAG_TU xe_kv_i4r
+#include "strata/kernels/device_arch_tag.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+
+namespace strata::kernels {
+namespace {
+
+constexpr int WARP = 32;
+
+sycl::queue& queue_for(void* stream) { return core::Runtime::get().stream(stream); }
+
+void finish(void* stream, const sycl::event& e, const char* what) {
+    if (!stream) core::Runtime::get().wait(e, what);
+}
+
+// ---- Signed Sylvester Hadamard rotation (R = H D / sqrt(HD), R^T = D H / sqrt(HD))
+
+template<int HD, int SG>
+struct FwhtI4rSgKernel {
+    static constexpr int WG_ITEMS = 128;
+    static constexpr int rows_per_group = WG_ITEMS / SG;
+    static_assert(WG_ITEMS % SG == 0);
+    static_assert(HD >= SG && (HD % SG) == 0);
+    float* data;
+    int64_t n_rows;
+    float norm;
+    bool inverse;
+
+    [[sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+            return;
+        } else {
+            constexpr int EL = HD / SG;
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t r = (int64_t) it.get_group(0) * rows_per_group + (int64_t) sg.get_group_linear_id();
+            if (r >= n_rows) return;   // uniform across the row's sub-group
+            float* row = data + r * HD;
+            const int lane = (int) sg.get_local_linear_id();
+            float reg[EL];
+            if (!inverse) {
+#pragma unroll
+                for (int i = 0; i < EL; ++i) {
+                    const int d = i * SG + lane;
+                    const float x = row[d];
+                    reg[i] = i4r::flip(d) ? -x : x;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < EL; ++i) reg[i] = row[i * SG + lane];
+            }
+            xe::hadamard_sub_group_block<HD, SG>(sg, lane, reg);
+            if (!inverse) {
+#pragma unroll
+                for (int i = 0; i < EL; ++i) row[i * SG + lane] = reg[i] * norm;
+            } else {
+#pragma unroll
+                for (int i = 0; i < EL; ++i) {
+                    const int d = i * SG + lane;
+                    const float y = reg[i] * norm;
+                    row[d] = i4r::flip(d) ? -y : y;
+                }
+            }
+        }
+    }
+};
+
+template<int HD, int SG>
+sycl::event launch_fwht_sg(sycl::queue& q, float* data, int64_t n_rows, float norm, bool inverse) {
+    using K = FwhtI4rSgKernel<HD, SG>;
+    const size_t groups = (size_t) ((n_rows + K::rows_per_group - 1) / K::rows_per_group);
+    return q.parallel_for(sycl::nd_range<1>(groups * (size_t) K::WG_ITEMS, (size_t) K::WG_ITEMS),
+                          K{data, n_rows, norm, inverse});
+}
+
+template<int HD>
+sycl::event launch_fwht_slm(sycl::queue& q, float* data, int64_t n_rows, float norm, bool inverse) {
+    constexpr int WG = HD < 128 ? HD : 128;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> buf(sycl::range<1>(HD), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_rows * WG, WG), [=](sycl::nd_item<1> it) {
+            const int lid = (int) it.get_local_id(0);
+            const int64_t r = (int64_t) it.get_group(0);
+            float* row = data + r * HD;
+            for (int d = lid; d < HD; d += WG) {
+                const float x = row[d];
+                buf[d] = (!inverse && i4r::flip(d)) ? -x : x;
+            }
+            xe::hadamard_block(&buf[0], HD, lid, WG, it.get_group());
+            sycl::group_barrier(it.get_group());
+            for (int d = lid; d < HD; d += WG) {
+                const float y = buf[d] * norm;
+                row[d] = (inverse && i4r::flip(d)) ? -y : y;
+            }
+        });
+    });
+}
+
+template<int HD>
+sycl::event dispatch_fwht(sycl::queue& q, float* data, int64_t n_rows, bool inverse) {
+    const float norm = 1.0f / std::sqrt((float) HD);
+    const int sg = xe::hadamard_sub_group_width(q.get_device(), HD);
+    if (sg == 16) return launch_fwht_sg<HD, 16>(q, data, n_rows, norm, inverse);
+    if (sg == 32) return launch_fwht_sg<HD, 32>(q, data, n_rows, norm, inverse);
+    if (sg == 64) return launch_fwht_sg<HD, 64>(q, data, n_rows, norm, inverse);
+    return launch_fwht_slm<HD>(q, data, n_rows, norm, inverse);
+}
+
+// ---- Midrise quantization with 16-candidate clipping MSE optimal scale search
+
+template<int HD, int BITS>
+sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int page_size, int planes,
+                          int64_t cur_stride, const KvHostPools& host, const KvHostPools& stage) {
+    static_assert(HD == 64 || HD == 128 || HD == 256);
+    static_assert(BITS == 4 || BITS == 6);
+    constexpr int VPL = HD / WARP;                 // 2, 4 or 8 contiguous elements per lane
+    constexpr int L_PER_CHUNK = 16 / VPL;          // 8, 4 or 2 lanes per 16-element high-bit chunk
+    constexpr int ROW_BYTES = HD * BITS / 8 + 4;   // 4-byte aligned
+    constexpr int CMIN = -(1 << (BITS - 1));
+    constexpr int CMAX = (1 << (BITS - 1)) - 1;
+    constexpr float SMAX = BITS == 6 ? 2048.0f : 8192.0f;
+    constexpr int rows_per_group = 4;
+    const int64_t total_rows = p.n_tok * (int64_t) planes * (int64_t) kv_heads;
+    const size_t groups = (size_t) ((total_rows + rows_per_group - 1) / rows_per_group);
+    return q.parallel_for(
+        sycl::nd_range<1>(groups * rows_per_group * WARP, (size_t) rows_per_group * WARP),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t r = (int64_t) it.get_group(0) * rows_per_group + (int64_t) sg.get_group_linear_id();
+            if (r >= total_rows) return;   // uniform across the row's sub-group
+            const int lane = (int) sg.get_local_linear_id();
+            const int h = (int) (r % kv_heads);
+            const int64_t jp = r / kv_heads;
+            const bool is_v = (jp % planes) == 1;
+            const int64_t j = jp / planes;
+            const long long pos = p.step ? (long long) p.step[j * p.step_stride + kStepPos]
+                                         : (long long) (p.pos0 + j);
+            const long long page = (long long) p.page_table[pos / page_size];
+            const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+            const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+
+            const float* src = (is_v ? p.v : p.k) + j * cur_stride + (int64_t) h * HD + (int64_t) lane * VPL;
+            float y[VPL];
+            float am = 0.0f;
+#pragma unroll
+            for (int k = 0; k < VPL; ++k) {
+                y[k] = src[k];
+                am = sycl::fmax(am, sycl::fabs(y[k]));
+            }
+            for (int m = 1; m < WARP; m <<= 1) am = sycl::fmax(am, sycl::permute_group_by_xor(sg, am, (size_t) m));
+
+            uint16_t best = 0;
+            float berr = 0.0f;
+            for (int cj = 0; cj < kI4rCands; ++cj) {
+                const float s0 = sycl::fmin(am * i4r::cand(BITS, cj), SMAX);
+                const uint16_t sh = f16_gpu::f16_from_f32(s0);
+                const float s = f16_gpu::f32_from_f16(sh);
+                const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                float e = 0.0f;
+#pragma unroll
+                for (int k = 0; k < VPL; ++k) {
+                    const float x = y[k];
+                    float d = -x;
+                    if (s > 0.0f) {
+                        float cf = sycl::floor(x * inv);
+                        cf = sycl::fmin(sycl::fmax(cf, (float) CMIN), (float) CMAX);
+                        d = sycl::fma(cf + 0.5f, s, -x);
+                    }
+                    e = sycl::fma(d, d, e);
+                }
+                for (int m = 1; m < WARP; m <<= 1) e += sycl::permute_group_by_xor(sg, e, (size_t) m);
+                if (cj == 0 || e < berr) {
+                    berr = e;
+                    best = sh;
+                }
+            }
+
+            const float s = f16_gpu::f32_from_f16(best);
+            const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+            int code[VPL];
+#pragma unroll
+            for (int k = 0; k < VPL; ++k) {
+                if (s > 0.0f) {
+                    float cf = sycl::floor(y[k] * inv);
+                    cf = sycl::fmin(sycl::fmax(cf, (float) CMIN), (float) CMAX);
+                    code[k] = (int) cf;
+                } else {
+                    code[k] = 0;
+                }
+            }
+
+            // Pack low 4-bit nibbles (VPL / 2 bytes per lane: 4 B at HD=256, 2 B at HD=128, 1 B at HD=64).
+            uint32_t lo_pack = 0u;
+#pragma unroll
+            for (int k = 0; k < VPL; ++k) lo_pack |= ((uint32_t) code[k] & 15u) << (4 * k);
+
+            // Pack high 2-bit pairs (i6r only): 16 elements per aligned dword across L_PER_CHUNK lanes.
+            uint32_t hi_word = 0u;
+            if constexpr (BITS == 6) {
+#pragma unroll
+                for (int k = 0; k < VPL; ++k) {
+                    const int d = lane * VPL + k;
+                    const uint32_t u = ((uint32_t) code[k] >> 4) & 3u;
+                    const int byte_in_dw = (d & 7) >> 1;
+                    const int bit_in_byte = 4 * ((d >> 3) & 1) + 2 * (d & 1);
+                    hi_word |= u << (byte_in_dw * 8 + bit_in_byte);
+                }
+#pragma unroll
+                for (int o = 1; o < L_PER_CHUNK; o <<= 1)
+                    hi_word |= sycl::permute_group_by_xor(sg, hi_word, (size_t) o);
+            }
+
+            const auto store_row = [&](uint8_t* pool, long long dst_row) {
+                uint8_t* dst = pool + dst_row * (long long) ROW_BYTES;
+                if constexpr (VPL == 8) {
+                    reinterpret_cast<uint32_t*>(dst)[lane] = lo_pack;
+                } else if constexpr (VPL == 4) {
+                    reinterpret_cast<uint16_t*>(dst)[lane] = (uint16_t) lo_pack;
+                } else {
+                    dst[lane] = (uint8_t) lo_pack;
+                }
+                if constexpr (BITS == 6) {
+                    if ((lane & (L_PER_CHUNK - 1)) == 0)
+                        reinterpret_cast<uint32_t*>(dst + HD / 2)[lane / L_PER_CHUNK] = hi_word;
+                }
+                if (lane == 0) *reinterpret_cast<uint32_t*>(dst + HD * BITS / 8) = (uint32_t) best;
+            };
+
+            if (page >= 0) store_row(is_v ? p.v_i4r : p.k_i4r, row);
+            if (host.k_i4r != nullptr) store_row(is_v ? host.v_i4r : host.k_i4r, row_id);
+            if (stage.k_i4r != nullptr) store_row(is_v ? stage.v_i4r : stage.k_i4r, row_id);
+        });
+}
+
+template<int HD>
+sycl::event dispatch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int page_size, int planes,
+                            int64_t cur_stride, const KvHostPools& host, const KvHostPools& stage) {
+    if (p.i4r_bits == 6) return launch_append<HD, 6>(q, p, kv_heads, page_size, planes, cur_stride, host, stage);
+    return launch_append<HD, 4>(q, p, kv_heads, page_size, planes, cur_stride, host, stage);
+}
+
+}  // namespace
+
+void fwht_i4r(float* data, int64_t n_rows, int head_dim, bool inverse, void* stream) {
+    if (n_rows <= 0) return;
+    if (!kv_i4r_hd_ok(head_dim))
+        throw core::DeviceError("fwht_i4r: head_dim " + std::to_string(head_dim) + " must be 64, 128 or 256");
+    sycl::queue& q = queue_for(stream);
+    sycl::event e;
+    if (head_dim == 256) e = dispatch_fwht<256>(q, data, n_rows, inverse);
+    else if (head_dim == 128) e = dispatch_fwht<128>(q, data, n_rows, inverse);
+    else e = dispatch_fwht<64>(q, data, n_rows, inverse);
+    finish(stream, e, "fwht_i4r");
+}
+
+void kv_append_i4r(const KvAppend& a, const QsaShapes& s, void* stream) {
+    if (!kv_i4r_hd_ok(s.head_dim) || s.n_head_kv <= 0 || s.page_size <= 0)
+        throw core::DeviceError("kv_append_i4r: head_dim " + std::to_string(s.head_dim) +
+                                " must be 64, 128 or 256 with positive n_head_kv and page_size");
+    if (!kv_i4r_bits_ok(a.i4r_bits))
+        throw core::DeviceError("kv_append_i4r: i4r_bits must be 4 (i4r) or 6 (i6r)");
+    if (a.k_i4r == nullptr || a.v_i4r == nullptr)
+        throw core::DeviceError("kv_append_i4r: missing i4r/i6r pools");
+    if (a.n_tok < 1) return;
+    const int kv_heads = (int) s.n_head_kv;
+    const int head_dim = (int) s.head_dim;
+    const int page_size = (int) s.page_size;
+    const int planes = a.k_i4r == a.v_i4r && a.k == a.v ? 1 : 2;
+    const int64_t cur_stride = a.cur_stride > 0 ? a.cur_stride : (int64_t) kv_heads * head_dim;
+    const KvHostPools host = a.host ? *a.host : KvHostPools{};
+    const KvHostPools stage = a.stage ? *a.stage : KvHostPools{};
+    sycl::queue& q = queue_for(stream);
+    sycl::event e;
+    if (head_dim == 256) e = dispatch_append<256>(q, a, kv_heads, page_size, planes, cur_stride, host, stage);
+    else if (head_dim == 128) e = dispatch_append<128>(q, a, kv_heads, page_size, planes, cur_stride, host, stage);
+    else e = dispatch_append<64>(q, a, kv_heads, page_size, planes, cur_stride, host, stage);
+    finish(stream, e, "kv_append_i4r");
+}
+
+void kv_append_i4r_steps(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
+                         int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
+                         void* stream, const KvHostPools* host) {
+    KvAppend a;
+    a.step = step;
+    a.step_stride = step_stride;
+    a.k = kcur;
+    a.v = vcur;
+    a.n_tok = n_steps;
+    a.k_i4r = k_i4r;
+    a.v_i4r = v_i4r;
+    a.i4r_bits = bits;
+    a.page_table = page_table;
+    a.host = host;
+    kv_append_i4r(a, s, stream);
+}
+
+void kv_append_i4r_step(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, const int32_t* step,
+                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                        const KvHostPools* host) {
+    kv_append_i4r_steps(k_i4r, v_i4r, bits, page_table, step, 0, 1, kcur, vcur, s, stream, host);
+}
+
+void kv_append_i4r_prompt(uint8_t* k_i4r, uint8_t* v_i4r, int bits, const int32_t* page_table, int64_t pos0, int64_t T,
+                          const float* K, const float* V, const QsaShapes& s, void* stream, const KvHostPools* host,
+                          const KvHostPools* stage) {
+    KvAppend a;
+    a.pos0 = pos0;
+    a.k = K;
+    a.v = V;
+    a.n_tok = T;
+    a.k_i4r = k_i4r;
+    a.v_i4r = v_i4r;
+    a.i4r_bits = bits;
+    a.page_table = page_table;
+    a.host = host;
+    a.stage = stage;
+    kv_append_i4r(a, s, stream);
+}
+
+void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
+                        const int32_t* ids, const int32_t* step, int64_t max_ids, const QsaShapes& s,
+                        uint16_t* k_scratch, uint16_t* v_scratch, void* stream) {
+    if (!kv_i4r_hd_ok(s.head_dim) || !kv_i4r_bits_ok(bits))
+        throw core::DeviceError("kv_gather_i4r_step: unsupported head_dim or bits");
+    if (max_ids <= 0) return;
+    const int kv_heads = (int) s.n_head_kv;
+    const int head_dim = (int) s.head_dim;
+    const int page_size = (int) s.page_size;
+    const int row_b = i4r::row_bytes(head_dim, bits);
+    const int64_t cap = max_ids * (int64_t) kv_heads * (int64_t) head_dim;
+    constexpr int WG = 256;
+    const size_t global = (size_t) ((cap + WG - 1) / WG) * WG;
+    const auto e = queue_for(stream).parallel_for(sycl::nd_range<1>(global, WG), [=](sycl::nd_item<1> it) {
+        const long long n_ids = (long long) step[kStepWidth];
+        const long long total = n_ids * kv_heads * head_dim;
+        const long long i = (long long) it.get_global_id(0);
+        if (i >= total) return;
+        const int d = (int) (i % head_dim);
+        const long long ih = i / head_dim;
+        const int h = (int) (ih % kv_heads);
+        const long long id = ih / kv_heads;
+        const int cell = ids[id];
+        const long long page = (long long) page_table[cell / page_size];
+        const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+        const float kv = i4r::value(k_i4r + row * (long long) row_b, head_dim, bits, d);
+        const float vv = i4r::value(v_i4r + row * (long long) row_b, head_dim, bits, d);
+        k_scratch[i] = f16_gpu::f16_from_f32(kv);
+        v_scratch[i] = f16_gpu::f16_from_f32(vv);
+    });
+    finish(stream, e, "kv_gather_i4r_step");
+}
+
+}  // namespace strata::kernels

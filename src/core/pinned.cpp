@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_arena.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/device.hpp"
 #include "strata/platform/memory.hpp"
@@ -60,8 +61,37 @@ constexpr uint64_t kHugePage = 2ull << 20;
 // the later GPUs' too: the UHD 770 behind a B70 copied wrong bytes from the B70's pieces.  `cuts` are the offsets a
 // piece may end at (a layer's start, so no expert crosses two registrations), or empty: every `limit`.
 namespace {
+std::mutex g_copy_devices_mu;
 std::vector<int> g_copy_devices;
-std::atomic<uint64_t> g_registered{0};   // what the arenas hold registered on their first GPU (pin_room's fallback)
+std::mutex g_pin_alloc_mu;               // process-wide atomic guard for WDDM non-local pinned allocations
+std::atomic<uint64_t> g_registered{0};   // process-wide known pinned/mapped bytes (arenas + guarded host USM)
+
+std::vector<int> copy_devices_snapshot() {
+    std::lock_guard<std::mutex> lock(g_copy_devices_mu);
+    return g_copy_devices;
+}
+
+#if defined(_WIN32)
+int split_gpu_count(int device) {
+    std::lock_guard<std::mutex> lock(g_copy_devices_mu);
+    if (g_copy_devices.empty()) return 1;
+    std::vector<int> unique_devs;
+    unique_devs.push_back(device < 0 ? current_device() : device);
+    for (int d : g_copy_devices) {
+        if (std::find(unique_devs.begin(), unique_devs.end(), d) == unique_devs.end())
+            unique_devs.push_back(d);
+    }
+    return static_cast<int>(unique_devs.size());
+}
+#endif
+
+void sub_registered(uint64_t bytes) noexcept {
+    uint64_t cur = g_registered.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        const uint64_t next = cur > bytes ? cur - bytes : 0;
+        if (g_registered.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) break;
+    }
+}
 
 // The arena's registration on its first GPU: all of it, or STRATA_ARENA_PIN_GIB GiB where that is set (0: all).  Not
 // pin_room: one GPU registered a 33 GiB arena past its shared-memory budget on a 64 GB Windows PC and ran steadily
@@ -82,7 +112,7 @@ uint64_t arena_pin_cap(uint64_t bytes, std::string& why) {
 uint64_t register_pieces(uint8_t* base, uint64_t bytes, const std::vector<uint64_t>& cuts, std::vector<void*>& reg,
                          std::vector<std::pair<void*, size_t>>& pieces, uint64_t cap) {
     uint64_t limit = max_alloc_bytes();
-    for (int d : g_copy_devices) {
+    for (int d : copy_devices_snapshot()) {
         const uint64_t m = Runtime::at(d).device().get_info<sycl::info::device::max_mem_alloc_size>();
         limit = std::min(limit, m);
     }
@@ -190,37 +220,112 @@ std::string thp_request_skipped(uint64_t bytes) {
 #endif
 }  // namespace
 
-void arena_copy_devices(const std::vector<int>& devices) { g_copy_devices = devices; }
+void arena_copy_devices(const std::vector<int>& devices) {
+    std::lock_guard<std::mutex> lock(g_copy_devices_mu);
+    g_copy_devices = devices;
+}
 
-uint64_t pin_room(int device, std::string& why) {
+uint64_t nonlocal_pin_room(uint64_t budget, uint64_t in_use, uint64_t known_mapped,
+                           int n_gpus, bool is_split) noexcept {
+    if (budget == 0) return UINT64_MAX;
+    const bool multi = is_split && n_gpus > 1;
+    const uint64_t div = multi ? static_cast<uint64_t>(n_gpus) : 1ull;
+    const uint64_t top = budget / div;
+    const uint64_t margin = multi ? std::max<uint64_t>(8ull << 30, top / 20)
+                                  : std::max<uint64_t>(4ull << 30, top / 40);
+    const uint64_t used = std::max(in_use, known_mapped);
+    return (top > used && top - used > margin) ? (top - used - margin) : 0;
+}
+
+bool nonlocal_may_take(uint64_t budget, uint64_t in_use, uint64_t known_mapped,
+                       uint64_t piece_bytes, int n_gpus, bool is_split) noexcept {
+    if (budget == 0) return true;
+    const bool multi = is_split && n_gpus > 1;
+    const uint64_t div = multi ? static_cast<uint64_t>(n_gpus) : 1ull;
+    const uint64_t top = budget / div;
+    const uint64_t reserve = std::min<uint64_t>(4ull << 30, top / 10);
+    const uint64_t used = std::max(in_use, known_mapped);
+    return piece_bytes <= top && reserve <= top - piece_bytes && used <= top - piece_bytes - reserve;
+}
+
+void note_pin_released(uint64_t bytes) noexcept { sub_registered(bytes); }
+
+namespace {
 #if defined(_WIN32)
-    constexpr uint64_t kMargin = 4ull << 30;   // upstream #243's margin below the budget
-    std::string pci, dx_why = "the GPU reports no PCI address";
+bool query_win_nonlocal_budget(int device, uint64_t& budget, uint64_t& usage, std::string& dx_why) {
+    std::string pci;
+    dx_why = "the GPU reports no PCI address";
     try {
         const sycl::device d = (device < 0 ? Runtime::get() : Runtime::at(device)).device();
         if (d.has(sycl::aspect::ext_intel_pci_address)) {
             pci = d.get_info<sycl::ext::intel::info::device::pci_address>();
-            for (auto& c : pci) c = (char) std::tolower((unsigned char) c);
+            for (auto& c : pci) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         }
     } catch (const std::exception& e) {
         dx_why = e.what();
     }
+    return !pci.empty() && platform::gpu_nonlocal_memory_budget(pci, budget, usage, dx_why);
+}
+#endif
+}  // namespace
+
+uint64_t pin_room(int device, std::string& why) {
+#if defined(_WIN32)
+    const int n_gpus = split_gpu_count(device);
+    const bool is_split = n_gpus > 1;
+    const uint64_t held = g_registered.load(std::memory_order_acquire);
     uint64_t budget = 0, usage = 0;
-    if (!pci.empty() && platform::gpu_nonlocal_memory_budget(pci, budget, usage, dx_why)) {
-        why = "Windows: the GPU's shared-memory budget " + gib_text(budget) + ", " + gib_text(usage) +
-              " of it in use, less 4 GiB";
-        return budget > usage + kMargin ? budget - usage - kMargin : 0;
+    std::string dx_why;
+    if (query_win_nonlocal_budget(device, budget, usage, dx_why)) {
+        const uint64_t room = nonlocal_pin_room(budget, usage, held, n_gpus, is_split);
+        why = "Windows: GPU shared-memory budget " + gib_text(budget) +
+              (is_split ? (" / " + std::to_string(n_gpus) + " GPUs") : std::string()) +
+              ", " + gib_text(std::max(usage, held)) + " used/mapped";
+        return room;
     }
-    // upstream's fallback where DXGI does not say: half the RAM less 8 GiB, less what the arenas hold already
-    const uint64_t ram = platform::total_physical_memory(), half = ram / 2 > (8ull << 30) ? ram / 2 - (8ull << 30) : 0;
-    const uint64_t held = g_registered.load();
-    why = "Windows: half the RAM less 8 GiB (" + dx_why + ")";
-    return half > held ? half - held : 0;
+    const uint64_t ram = platform::total_physical_memory();
+    const uint64_t half = ram / 2;
+    const uint64_t room = nonlocal_pin_room(half, 0, held, n_gpus, is_split);
+    why = "Windows: half RAM " + gib_text(half) +
+          (is_split ? (" / " + std::to_string(n_gpus) + " GPUs") : std::string()) +
+          " (" + dx_why + ")";
+    return room;
 #else
     (void) device;
     why.clear();
     return UINT64_MAX;
 #endif
+}
+
+bool guarded_pin_alloc(int device, uint64_t piece_bytes, const std::function<bool()>& alloc_fn, std::string& why) {
+    why.clear();
+    std::lock_guard<std::mutex> lock(g_pin_alloc_mu);
+#if defined(_WIN32)
+    const int n_gpus = split_gpu_count(device);
+    const bool is_split = n_gpus > 1;
+    const uint64_t held = g_registered.load(std::memory_order_acquire);
+    uint64_t budget = 0, usage = 0;
+    std::string dx_why;
+    if (!query_win_nonlocal_budget(device, budget, usage, dx_why)) {
+        budget = platform::total_physical_memory() / 2;
+        usage = 0;
+    }
+    if (!nonlocal_may_take(budget, usage, held, piece_bytes, n_gpus, is_split)) {
+        why = "Windows WDDM non-local budget guard refused " + gib_text(piece_bytes) +
+              " (budget " + gib_text(budget) +
+              (is_split ? (" / " + std::to_string(n_gpus) + " GPUs") : std::string()) +
+              ", used/mapped " + gib_text(std::max(usage, held)) + ")";
+        return false;
+    }
+#else
+    (void) device;
+#endif
+    if (!alloc_fn || !alloc_fn()) {
+        if (why.empty()) why = "pinned allocation refused by driver";
+        return false;
+    }
+    g_registered.fetch_add(piece_bytes, std::memory_order_acq_rel);
+    return true;
 }
 
 PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice) : PinnedArena(bytes, slice, std::vector<uint64_t>{}) {}
@@ -297,13 +402,22 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, ui
     }
     if (bounds.size() < 2 || bounds.back() > bytes) throw DeviceError("the expert arena's layer bounds are invalid");
     auto& runtime = Runtime::get();
+    const int hip_mode = hip_arena::active() ? hip_arena::choose((size_t) bytes) : hip_arena::kCoherent;
+    int hip_taken = hip_arena::kCoherent;
     layer_base.reserve(bounds.size() - 1);
     pieces_.reserve(bounds.size() - 1);
     slice_starts.reserve(bounds.size() - 1);
     try {
         for (size_t l = 0; l + 1 < bounds.size(); ++l) {
             const uint64_t n = bounds[l + 1] - bounds[l] + pad;
-            void* p = sycl::malloc_host((size_t) n, runtime.context());
+            void* p = nullptr;
+            if (hip_mode != hip_arena::kCoherent) {
+                int taken = hip_arena::kCoherent;
+                if (hip_arena::alloc(&p, (size_t) n, hip_mode, &taken) && taken != hip_arena::kCoherent)
+                    hip_taken = taken;
+            } else {
+                p = sycl::malloc_host((size_t) n, runtime.context());
+            }
             if (!p) throw DeviceError("host USM for the expert arena refused at layer " + std::to_string(l) + " (" +
                                       std::to_string(n) + " B)");
             layer_base.push_back((uint8_t*) p);
@@ -311,15 +425,19 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, ui
             slice_starts.push_back(bounds[l]);
         }
     } catch (...) {
-        for (uint8_t* q : layer_base) runtime.free(q);
+        for (uint8_t* q : layer_base) {
+            if (!hip_arena::free_if_owned(q)) runtime.free(q);
+        }
         throw;
     }
     base = layer_base[0];
     backing = PageBacking::NormalPages;   // the driver's pages; THP cannot be requested for them
     registered_bytes = bytes;
+    g_registered.fetch_add(piece_bytes(pieces_), std::memory_order_acq_rel);
     slice_bytes = 1;                      // nonzero: one device alias per layer
     registered_slices = (int) layer_base.size();
     note = "host USM, one block per layer (" + std::to_string(layer_base.size()) +
+           (hip_taken != hip_arena::kCoherent ? std::string(", HIP ") + hip_arena::mode_name(hip_taken) : std::string()) +
            "): pinned and readable by GPU kernels";
 }
 
@@ -706,6 +824,9 @@ bool PinnedArena::to_host_usm(uint64_t pad, std::string& err, const std::functio
         err = std::string("releasing the arena's registrations: ") + e.what();
         return false;
     }
+    const OnDevice on_owner(owner_);
+    const int hip_mode = hip_arena::active() ? hip_arena::choose((size_t) capacity) : hip_arena::kCoherent;
+    int hip_taken = hip_arena::kCoherent;
     std::vector<uint8_t*> blocks;
     const size_t layers = bounds_.size() - 1;
     for (size_t l = 0; l < layers; ++l) {
@@ -719,11 +840,20 @@ bool PinnedArena::to_host_usm(uint64_t pad, std::string& err, const std::functio
         }();
         const uint64_t avail = ram_available ? ram_available() : UINT64_MAX;   // the caller's reading of the RAM
         const bool room = avail >= n + pad + reserve;
-        void* q = room ? sycl::malloc_host((size_t) (n + pad), runtime.context()) : nullptr;
+        void* q = nullptr;
+        if (room) {
+            if (hip_mode != hip_arena::kCoherent) {
+                int taken = hip_arena::kCoherent;
+                if (hip_arena::alloc(&q, (size_t) (n + pad), hip_mode, &taken) && taken != hip_arena::kCoherent)
+                    hip_taken = taken;
+            } else {
+                q = sycl::malloc_host((size_t) (n + pad), runtime.context());
+            }
+        }
         if (q == nullptr) {   // back as it was: the moved layers into the mapping, then its registrations
             for (size_t k = 0; k < blocks.size(); ++k) {
                 std::memcpy((uint8_t*) base + bounds_[k], blocks[k], (size_t) (bounds_[k + 1] - bounds_[k]));
-                runtime.free(blocks[k]);
+                if (!hip_arena::free_if_owned(blocks[k])) runtime.free(blocks[k]);
             }
             try {
                 for (const auto& pc : pieces_) {
@@ -765,9 +895,11 @@ bool PinnedArena::to_host_usm(uint64_t pad, std::string& err, const std::functio
     base = layer_base[0];
     backing = PageBacking::NormalPages;
     registered_bytes = capacity;   // all of it, also where the registration was a prefix (arena_pin_cap)
+    g_registered.fetch_add(piece_bytes(pieces_), std::memory_order_acq_rel);
     slice_bytes = 1;
     registered_slices = (int) layers;
     note = "host USM, one block per layer (" + std::to_string(layers) +
+           (hip_taken != hip_arena::kCoherent ? std::string(", HIP ") + hip_arena::mode_name(hip_taken) : std::string()) +
            "), moved from the registered mapping: readable by GPU kernels for the PCIe share";
     return true;
 }
@@ -780,11 +912,13 @@ uint8_t* PinnedArena::at(uint64_t off) const {
 }
 
 bool PinnedArena::register_on(int device, std::string& err) {
+    std::lock_guard<std::mutex> guard(g_pin_alloc_mu);
     for (const auto& o : other_reg_)
         if (o.first == device) return true;
     {
-        // Windows: that GPU's shared-memory budget is its own; past it the registration is left out (copies are
-        // correct without it, only slower), as when the driver refuses it
+        // Windows: that GPU's shared-memory budget is its own (divided by N in a multi-GPU split); past it the
+        // registration is left out (copies are correct without it, only slower), as when the driver refuses it.
+        // Held under g_pin_alloc_mu so concurrent multi-GPU threads cannot race past the budget simultaneously.
         std::string why;
         const uint64_t room = pin_room(device, why), want = piece_bytes(pieces_);
         if (room != UINT64_MAX && want > room) {
@@ -938,6 +1072,56 @@ bool PinnedArena::release_hold() {
 #endif
 }
 
+uint64_t PinnedArena::unpin_tail(uint64_t target_bytes, std::string& out_note) {
+    out_note.clear();
+    if (!layer_base.empty() || reg_.empty() || pieces_.empty()) return 0;
+    namespace sx = sycl::ext::oneapi::experimental;
+    auto& runtime = Runtime::at(owner_);
+    try {
+        runtime.finish();
+        for (auto& o : other_reg_) Runtime::at(o.first).finish();
+    } catch (const std::exception& e) {
+        out_note = std::string("unpin_tail sync failed: ") + e.what();
+        return 0;
+    }
+    const bool had_hold = release_hold();
+    uint64_t freed = 0;
+    size_t dropped = 0;
+    while (!reg_.empty() && !pieces_.empty() && (target_bytes == 0 || freed < target_bytes)) {
+        void* p = reg_.back();
+        const size_t sz = pieces_.back().second;
+        for (auto& o : other_reg_) {
+            auto it = std::find(o.second.begin(), o.second.end(), p);
+            if (it != o.second.end()) {
+                try {
+                    sx::release_from_device_copy(p, Runtime::at(o.first).context());
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "xestrata: unpin_tail: releasing secondary GPU %d piece failed: %s\n",
+                                 o.first, e.what());
+                }
+                o.second.erase(it);
+            }
+        }
+        try {
+            sx::release_from_device_copy(p, runtime.context());
+        } catch (const std::exception& e) {
+            out_note = std::string("unpin_tail release failed: ") + e.what();
+            break;
+        }
+        reg_.pop_back();
+        pieces_.pop_back();
+        freed += static_cast<uint64_t>(sz);
+        g_registered -= std::min<uint64_t>(g_registered.load(), static_cast<uint64_t>(sz));
+        ++dropped;
+    }
+    registered_bytes = piece_bytes(pieces_);
+    if (freed > 0) {
+        out_note = "unregistered " + std::to_string(dropped) + " tail piece(s) (" + gib_text(freed) + ")" +
+                   (had_hold ? " and released hold_in_place" : "") + "; " + gib_text(registered_bytes) + " stays pinned";
+    }
+    return freed;
+}
+
 void PinnedArena::unmap(bool file_view) {
     if (map_ != nullptr) {
 #if defined(_WIN32)
@@ -973,7 +1157,10 @@ PinnedArena::~PinnedArena() {
         }
     }
     if (!layer_base.empty()) {
-        for (uint8_t* p : layer_base) Runtime::at(owner_).free(p);
+        for (uint8_t* p : layer_base) {
+            if (!hip_arena::free_if_owned(p)) Runtime::at(owner_).free(p);
+        }
+        sub_registered(piece_bytes(pieces_));
         return;
     }
     if (!base) return;

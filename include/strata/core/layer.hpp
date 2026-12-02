@@ -54,6 +54,8 @@
 
 namespace strata::core {
 
+class TwindexEngine;
+
 // Diagnostic vector-attention adapter; configure before capture, context <=256.
 void layer_set_native_flash_attn_short(bool enabled);
 
@@ -214,6 +216,10 @@ struct QsaState {
     bool kv_q4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
+    /// Rotated low-bit midrise K/V (`--kv i4r`, `--kv i6r`, kv_i4r.hpp): 4 or 6 bits per value, 132 / 196 B per head
+    int kv_i4r = 0;
+    uint8_t* k_i4r = nullptr;
+    uint8_t* v_i4r = nullptr;
     /// Hybrid K8V4 (qsa_set_kv_hybrid, upstream 2aa8f72): K in INT8 (unrotated, so the scores stay INT8's), V in
     /// rotated Q4_0 (kv_q4.hpp): 816 B per cell.  Uses k_q / k_scale and v_q4.  Mode 0 only (no KV streaming); the
     /// MTP drafter's state stays INT8.
@@ -237,6 +243,9 @@ struct QsaState {
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
+    bool idx_pooled_host = false;    ///< true when `idx_pooled` lives in pinned host USM (Twindex)
+    const TwindexEngine* twindex = nullptr; ///< optional Twindex runtime (non-owning; SessionState owns it)
+    int64_t twindex_layer = -1;      ///< global QSA layer ordinal inside `twindex` (-1: native QSA)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -277,6 +286,14 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// Simultaneous GPU+CPU split KV decode (--kv-vram N): keep `cells` trailing cells per QSA layer in a VRAM ring and
+/// compute older selected cells from pinned host RAM on parallel CPU threads via log-sum-exp partial/finalize.
+void qsa_set_kv_vram(int64_t cells);
+int64_t qsa_kv_vram();
+/// Twindex: allocate QSA pooled indexer keys in pinned host USM instead of VRAM (default off).
+/// Set before sizing and initializing the session; ring states keep their 2-row VRAM stub.
+void qsa_set_idx_host(bool enabled);
+bool qsa_idx_host();
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
@@ -313,8 +330,13 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
+/// Rotated low-bit midrise K/V (`--kv i4r` = 4, `--kv i6r` = 6, kv_i4r.hpp): 132 / 196 B per cell and head.
+void qsa_set_kv_i4r(int bits);
+int qsa_kv_i4r();
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16..kKvI6r).
 inline int qsa_kv_format(const QsaState& st) {
+    if (st.kv_i4r == 4) return strata::kernels::kKvI4r;
+    if (st.kv_i4r == 6) return strata::kernels::kKvI6r;
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }

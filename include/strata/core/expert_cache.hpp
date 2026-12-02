@@ -202,6 +202,14 @@ public:
     /// perf-review D-4: `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled
     /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    struct BatchFill {
+        int32_t slot = -1;
+        const uint8_t* host_blob = nullptr;
+        int64_t bytes = 0;
+    };
+    /// Queues a batch of independent slot fills on the default stream through `gpu::copy_batch_async` (CUDA 13+
+    /// batched DMA where available, individual `copy_async` elsewhere); callers finish with `sync_queued`.
+    bool fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err);
     bool sync_queued(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS

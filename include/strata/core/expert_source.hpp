@@ -81,6 +81,7 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t reclaimable_self_mmap = 0;  ///< resident buffered file-tier self-mmap bytes reclaimable on demand
 };
 
 /// Linux reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; the
@@ -229,6 +230,13 @@ public:
     /// A layer split's later GPU copies from the arena for as long as the engine runs: its registration (register_on)
     /// is kept, and where that GPU is of another runtime the arena stays out of host USM (PinnedArena::to_host_usm)
     virtual void hold_registration(int device) { (void) device; }
+    /// Dynamic unpin under RAM pressure: drains GPU queues and unpins/releases up to `target_bytes` (0 = all
+    /// releasable pinned pages) while keeping the source valid for CPU/GPU reads. Returns bytes unpinned.
+    virtual uint64_t unpin_under_pressure(uint64_t target_bytes, std::string& note) {
+        (void) target_bytes;
+        note.clear();
+        return 0;
+    }
     /// Disk sessions: the files this source read its experts from, as (role, path), resolved by the loader itself
     /// - the pack's experts.bin, or every GGUF tensor native_experts.txt named, per layer and role
     /// ("expert blk.L.ffn_up").  Filled by open(); empty before.
@@ -259,6 +267,12 @@ public:
     /// CS-T: the experts of `layer` a predictor expects next - a source that reads a file may start reading their
     /// pages now, in the background.  Only warms: what `blob` returns is unchanged.  Default: nothing.
     virtual void warm(int64_t layer, const int64_t* experts, int64_t n) { (void) layer; (void) experts; (void) n; }
+    /// `warm` with per-expert prediction confidence (0..1) and layers-ahead deadline (149-prefetch).  Default: `warm`.
+    virtual void warm_scored(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead) {
+        (void) conf; (void) ahead; warm(layer, experts, n);
+    }
+    /// Whether the predictor should compute the confidences for `warm_scored` (else it calls plain `warm`).
+    virtual bool wants_scores() const { return false; }
     /// Whether `warm` does anything (the predictor is not run otherwise).
     virtual bool warms() const { return false; }
     /// Whether a read ahead is wanted now (the decode gate of upstream 149): the predictor looks one layer ahead only
@@ -270,6 +284,8 @@ protected:
                        const strata::kernels::cpu::ExpertLayout& lay, bool from_gguf);
     std::vector<std::pair<std::string, std::string>> inputs_;
 };
+
+struct ForesightSwap;
 
 /// CS-T, routing-aware prefetch of the file tier: when the CPU pool starts layer `l`, a worker thread applies layer
 /// l+1's router (BF16, host copy) to layer l's MoE input - the residual stream changes little from one layer to the
@@ -284,10 +300,13 @@ public:
     RouterLookahead& operator=(const RouterLookahead&) = delete;
     /// `routers[l]`: layer l's ffn_gate_inp as BF16 bits, n_expert rows of n_embd.
     bool start(std::vector<std::vector<uint16_t>> routers, int64_t n_embd, int64_t n_expert, int k, ExpertSource* src,
-               std::string& err);
-    /// Layer `layer`'s MoE input for `n_tok` tokens (host floats): predict and warm layer + 1.  Never waits: a
-    /// prediction still running for an earlier layer makes this one skip.
+               std::string& err, bool allow_cold_source = false);
+    /// Layer `layer`'s MoE input for `n_tok` tokens (host floats): predict and warm layer + 1.  Never blocks on worker
+    /// execution: overwrites the pending slot with the freshest submission so the latest layer is never dropped.
     void submit(int64_t layer, const float* x, int64_t n_tok, const int32_t* host_res);
+    /// Attach/detach a ForesightSwap (opt-in XESTRATA_FS_SLOTS): null waits for any in-flight prediction before returning.
+    void set_foresight(ForesightSwap* fs);
+    void next_window() { gen_.fetch_add(1, std::memory_order_relaxed); }
     /// How many layers ahead of `layer` are predicted and warmed (STRATA_IO_PREFETCH_DEPTH; default 1, the next layer).
     /// A deeper one predicts layer + j from layer's input, which is less exact the further it looks.
     void set_depth(int d) { depth_ = d < 1 ? 1 : d > 4 ? 4 : d; }
@@ -303,13 +322,16 @@ private:
     int k_ = 10;
     int depth_ = 1;
     ExpertSource* src_ = nullptr;
+    ForesightSwap* fs_ = nullptr;
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    bool quit_ = false, pending_ = false, busy_ = false;
+    bool quit_ = false, pending_ = false, busy_ = false, has_res_ = false;
     int64_t layer_ = -1, n_tok_ = 0;
-    const int32_t* host_res_ = nullptr;
-    std::vector<float> x_;
+    std::vector<float> x_, work_x_;
+    std::vector<int32_t> res_, work_res_;
+    std::atomic<uint64_t> gen_{0};
+    uint64_t sub_gen_ = 0;
     std::atomic<int64_t> predicted_{0}, skipped_{0};
     std::atomic<uint64_t> busy_us_{0};
 };
@@ -348,6 +370,7 @@ struct ExpertDispatch {
     strata::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
     RouterLookahead* lookahead = nullptr;   ///< CS-T: warms the next layer's predicted file-tier experts
+    ForesightSwap* fs = nullptr;            ///< opt-in XESTRATA_FS_SLOTS: VRAM swap slots for recent/predicted misses
     RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
     int remote_count = 0;
     int64_t n_expert = strata::kernels::cpu::NE;
@@ -832,13 +855,36 @@ public:
     double file_ms() const { return (double) file_us_.load(std::memory_order_relaxed) / 1000.0; }
     /// Threads `prefetch` reads the GGUF with (STRATA_FETCH_THREADS, default 8).
     void set_fetch_threads(int n) { fetch_threads_ = n < 1 ? 1 : n; }
-    /// #286 (Windows): read the experts straight from the drive (FILE_FLAG_NO_BUFFERING, overlapped) instead of
+    /// #286 (Windows / Linux): read the experts straight from the drive (FILE_FLAG_NO_BUFFERING / O_DIRECT) instead of
     /// through the mapped files - the GGUF in place, or a pack's experts.bin - when the file cache could not keep them
-    /// beside `ram_bytes` (the RAM budget), cached now or not (their mapped pages would land in the working set); see
-    /// experts_unbuffered.  The mapped reads' page faults are one small request each, and the pages they bring in
-    /// take the RAM the budget was sized for.  `why` says what decided.
-    bool set_unbuffered(uint64_t ram_bytes, std::string& why);
+    /// beside `ram_bytes` (or when `force` is true).  `why` says what decided.
+    bool set_unbuffered(uint64_t ram_bytes, std::string& why, bool force = false);
     bool unbuffered() const { return !direct_.empty(); }
+    /// Resident reclaimable bytes held in this source's buffered file mappings (0 when unbuffered or unmapped).
+    uint64_t reclaimable_mapped_bytes() const;
+    uint64_t unpin_under_pressure(uint64_t target_bytes, std::string& note) override;
+    /// Windows startup fill: close the views and read unbuffered during profile fill and complement build so pages do
+    /// not double-populate the working set; `end_startup_unbuffered` remaps and releases experts.bin stage buffers
+    /// while keeping the GGUF-in-place stage pool (upstream 34cf13848e).
+    bool begin_startup_unbuffered(std::string& why);
+    bool end_startup_unbuffered(std::string& why);
+    /// The stage-pool step of `end_startup_unbuffered`: frees stage buffers for experts.bin only, preserving GGUF pool.
+    void release_startup_stage();
+    /// Attach/detach ForesightSwap so RAM exchanges and promotions hold affected slots before overwriting bytes (#2134).
+    void set_foresight_swap(ForesightSwap* fs) { fs_swap_.store(fs, std::memory_order_release); }
+    /// Async staged RAM promotions (149-prefetch, XESTRATA_RAM_ADAPT2): `ram_stage` queues the file read on a dedicated
+    /// I/O thread; `ram_install` copies landed buffers into the RAM copy at a window boundary.
+    bool ram_stage(int64_t layer, int64_t in, int64_t out);
+    int64_t ram_install(const int32_t* host_res, int64_t n_expert);
+    bool ram_queued(int64_t layer, int64_t expert) const;
+    int64_t ram_staged_reads() const { return ram_staged_reads_.load(std::memory_order_relaxed); }
+    int64_t ram_install_skips() const { return ram_install_skips_.load(std::memory_order_relaxed); }
+    int64_t ram_install_gpu() const { return ram_install_gpu_.load(std::memory_order_relaxed); }
+    /// Current host tier of (layer, expert): 0 = RAM complement, 1 = OS page cache, 2 = drive / unknown.
+    int tier_of(int64_t layer, int64_t expert) const;
+    uint64_t blob_bytes(int64_t layer) const {
+        return layer >= 0 && layer < (int64_t) layer_blob_bytes_.size() ? layer_blob_bytes_[(size_t) layer] : 0;
+    }
     /// #286, unbuffered: assembles the blobs of these pairs ahead of the `blob` calls that will ask for them (the
     /// GPU cache's fill from the profile) - one batch of reads instead of one blob at a time.  At most 64 pairs.
     void prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n);
@@ -864,6 +910,8 @@ public:
     /// CS-T: the GGUF in place asks the OS for the predicted experts' pages (PrefetchVirtualMemory on Windows,
     /// madvise(WILLNEED) elsewhere), skipping the RAM copy's.
     void warm(int64_t layer, const int64_t* experts, int64_t n) override;
+    void warm_scored(int64_t layer, const int64_t* experts, const float* conf, int64_t n, int ahead) override;
+    bool wants_scores() const override { return io_sched_ && io_pf_ && direct_.empty() && io_ahead_ && gate_open(); }
     /// Not when the reads are unbuffered: the warmed pages would be read through the file cache, a second time.
     bool warms() const override { return (!role_ptr_.empty() || io_pf_) && direct_.empty(); }
     /// Of the blobs the file tier read for the decode, how many had been warmed for their layer beforehand.
@@ -894,6 +942,7 @@ public:
         uint64_t cached_bytes = 0, uncached_bytes = 0;       ///< file reads at hand-out, by page-cache residency
         uint64_t pread_bytes = 0, pread_us = 0, pread_n = 0; ///< bytes read with pread, thread time, calls
         uint64_t pf_jobs = 0, pf_demand = 0, pf_read_blobs = 0, pf_resident_skips = 0, pf_dropped = 0;   ///< I/O threads
+        uint64_t pf_late = 0, pf_rej_conf = 0, pf_rej_budget = 0;                            ///< 149-prefetch scheduler
         uint64_t pf_used = 0, pf_unused = 0;                 ///< read-ahead blobs a layer then used / never used
         uint64_t pf_bytes = 0, pf_used_bytes = 0;            ///< the I/O threads' bytes; of them, a layer's then
         uint64_t crit_us = 0;                                ///< wall time the decode waited on file reads
@@ -963,11 +1012,29 @@ private:
     struct Fill { size_t v; int64_t layer, e; uint8_t* dst; };
     /// The claimed buffers' blobs: one overlapped batch when unbuffered, else the fetch threads' mapped copies.
     void fill_many(const std::vector<Fill>& todo);
-    /// #286: the blobs from the drive, unbuffered: every role's 4 KiB-aligned window is read at once (overlapped)
-    /// into this thread's aligned buffer, then copied into place.  False when a read fails.
+    /// #286: the blobs from the drive, unbuffered: every role's sector-aligned window is read at once (overlapped on
+    /// Windows, kernel AIO on Linux) into this thread's aligned buffer, then copied into place.  False when a read fails.
     bool read_direct(const Fill* fills, size_t n) const;
+    bool open_direct(std::string& why);
+    bool map_view(std::string& why);
+    /// Windows diagnostic (opt-in, XESTRATA_BLOB_VERIFY=1): re-read read_direct blobs through an independent buffered
+    /// handle and compare against direct output (upstream #6166).
+    void verify_blob(int64_t layer, int64_t expert, const uint8_t* dst) const;
+    void open_verify_handles();
+    bool install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src);
+    void fs_hold_staged(bool hold) const;
     std::vector<std::string> paths_;          ///< the mapped files, as maps_
-    std::vector<void*> direct_;               ///< #286: per file, an unbuffered overlapped handle (Windows)
+    std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
+    uint64_t direct_sector_ = 4096;           ///< sector alignment for unbuffered reads (>= 4096)
+    bool unmapped_ = false;
+    bool startup_ub_ = false;                 ///< begin_startup_unbuffered active until end_startup_unbuffered
+    uint64_t startup_blob_bytes_ = 0;
+    uint64_t startup_us_ = 0;
+    std::atomic<bool> verify_on_{false};
+    mutable std::atomic<uint64_t> verify_blob_n_{0}, verify_bad_n_{0}, verify_bad_logged_{0},
+        verify_channel_n_{0}, verify_arb_n_{0};
+    std::chrono::steady_clock::time_point verify_t0_{};
+    int64_t verify_delay_ms_ = 0;
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
     /// blobs assembled in the stage buffers (`blob` hands those out): the GGUF in place, or any unbuffered source
     bool staged() const { return !role_ptr_.empty() || !direct_.empty(); }
@@ -988,6 +1055,18 @@ private:
     std::mutex io_mu_;
     std::condition_variable io_cv_;
     std::deque<std::pair<int32_t, int32_t>> io_q_;   ///< (layer, expert) to read; the expert carries kIoAhead
+    struct IoJob { int32_t layer, expert; float conf; uint64_t deadline; uint64_t bytes; };
+    std::vector<IoJob> io_jobs_;                     ///< 149-prefetch: scored read-ahead queue
+    bool io_sched_ = false;
+    float io_minconf_ = 0.0f;
+    uint64_t io_budget_fixed_ = 0;
+    double io_budget_frac_ = 0.85, io_target_ = 0.0;
+    double io_bw_ = 0.0, io_win_us_ = 0.0, io_useful_ = -1.0, io_scale_ = 1.0;
+    std::chrono::steady_clock::time_point io_win_t0_{};
+    uint64_t io_q_bytes_ = 0, io_win_bytes_ = 0, io_prev_pf_ = 0, io_prev_used_ = 0;
+    std::atomic<uint64_t> io_epoch_{0}, io_pf_late_{0}, io_pf_rej_conf_{0}, io_pf_rej_budget_{0};
+    uint64_t io_budget_now() const;
+    void io_window_tick();
     static constexpr int32_t kIoAhead = 1 << 30;     ///< io_q_: a prediction (warm), not a layer's demand
     bool io_quit_ = false;
     std::vector<char> stage_pf_;              ///< per stage buffer: read ahead, not yet used by a layer
@@ -1026,6 +1105,7 @@ private:
         const uint8_t* base = nullptr;
         uint64_t bytes = 0;
         int fd = -1;
+        bool closed = false;
     };
     std::vector<Map> maps_;
     std::vector<const uint8_t*> role_ptr_;    ///< 3 x n_layers: gate / up / down of the layer's expert 0
@@ -1051,6 +1131,17 @@ private:
     int64_t ram_adapts_ = 0;                  ///< replace_resident(_staged): experts moved into the compact copy
     int64_t ram_staged_ = 0;                  ///< replace_resident_staged: of those, copied out of a stage buffer
     std::vector<uint8_t> ram_adapt_buf_;      ///< ...one blob, read here before it replaces another
+    // 149-prefetch: async staged RAM promotions (ram_stage / ram_install)
+    struct RamJob { int64_t layer = 0, in = 0, out = 0; std::vector<uint8_t> buf; int state = 0; };   ///< 0 queued, 1 reading, 2 landed, 3 failed
+    mutable std::mutex ram_mu_;
+    std::condition_variable ram_cv_;
+    std::vector<std::unique_ptr<RamJob>> ram_jobs_;
+    std::thread ram_thread_;
+    bool ram_quit_ = false;
+    std::atomic<int64_t> ram_staged_reads_{0}, ram_install_skips_{0}, ram_install_gpu_{0};
+    void ram_worker();
+    void ram_stop();
+    std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
     uint64_t epoch_ = 0;
     int64_t last_layer_ = -1;
     bool stage_grew_ = false;
@@ -1165,6 +1256,7 @@ public:
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool make_kernel_readable(std::string& err) override;
+    uint64_t unpin_under_pressure(uint64_t target_bytes, std::string& note) override;
     void prefetch(int64_t layer, int64_t expert) override;
     uint64_t release(int64_t layer, int64_t expert) override;
 
@@ -1224,5 +1316,13 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
 std::vector<std::string> native_layer_problems(bool mixed_gu);
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst,
                           const strata::kernels::cpu::ExpertLayout& lay, int threads);
+
+/// Checks available host RAM against the low-water threshold (XESTRATA_RAM_UNPIN_LOW_MIB, default 2048 MiB, 0 = off)
+/// plus `need_bytes`; when RAM is below the threshold, asks `src` to dynamically unpin pages to relieve pressure.
+/// Returns bytes unpinned (0 when RAM is sufficient, disabled, or nothing is unpinnable).
+uint64_t maybe_unpin_on_ram_pressure(ExpertSource* src, uint64_t need_bytes, std::string& note);
+
+/// Whether graduated startup relaxation retry is enabled (XESTRATA_STARTUP_RETRY=0 disables; enabled by default).
+bool startup_retry_enabled();
 
 }  // namespace strata::core

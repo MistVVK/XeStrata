@@ -7,6 +7,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "hadamard_device.hpp"
 #include "kv_q4_parts.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_kv_q4
@@ -27,46 +28,79 @@ void finish(void* stream, const sycl::event& e, const char* what) {
     if (!stream) core::Runtime::get().wait(e, what);
 }
 
+template<int SG>
+struct Fwht256SgKernel {
+    static constexpr int N = 256;
+    static constexpr int WG_ITEMS = 128;
+    static constexpr int rows_per_group = WG_ITEMS / SG;
+    static_assert(WG_ITEMS % SG == 0);
+    const float* src;
+    float* dst;
+    int64_t n_rows;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+            return;
+        } else {
+            constexpr int el_w = N / SG;
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t r = (int64_t) it.get_group(0) * rows_per_group + (int64_t) sg.get_group_linear_id();
+            if (r >= n_rows) return;   // uniform across the row's sub-group
+            const float* row_src = src + r * N;
+            float* row_dst = dst + r * N;
+            float reg[el_w];
+            const int lane = (int) sg.get_local_linear_id();
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) reg[i] = row_src[i * SG + lane] * scale;
+            xe::hadamard_sub_group_block<N, SG>(sg, lane, reg);
+#pragma unroll
+            for (int i = 0; i < el_w; ++i) row_dst[i * SG + lane] = reg[i];
+        }
+    }
+};
+
+template<int SG>
+sycl::event launch_fwht256_sg(sycl::queue& q, const float* src, float* dst, int64_t n_rows) {
+    using K = Fwht256SgKernel<SG>;
+    const size_t groups = (size_t) ((n_rows + K::rows_per_group - 1) / K::rows_per_group);
+    // one dimension: a prompt's rows (tokens x heads) pass the 65,535 work-groups a GPU's first dimension takes
+    return q.parallel_for(sycl::nd_range<1>(groups * (size_t) K::WG_ITEMS, (size_t) K::WG_ITEMS),
+                          K{src, dst, n_rows, 1.0f / 16.0f});
+}
+
+sycl::event launch_fwht256_slm(sycl::queue& q, const float* src, float* dst, int64_t n_rows) {
+    constexpr int N = 256;
+    constexpr int WG = 128;
+    const float scale = 1.0f / 16.0f;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> buf(sycl::range<1>(N), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_rows * WG, WG), [=](sycl::nd_item<1> it) {
+            const int lid = (int) it.get_local_id(0);
+            const int64_t r = (int64_t) it.get_group(0);
+            const float* row_src = src + r * N;
+            float* row_dst = dst + r * N;
+            for (int i = lid; i < N; i += WG) buf[i] = row_src[i] * scale;
+            xe::hadamard_block(&buf[0], N, lid, WG, it.get_group());
+            sycl::group_barrier(it.get_group());
+            for (int i = lid; i < N; i += WG) row_dst[i] = buf[i];
+        });
+    });
+}
+
 }  // namespace
 
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     if (n_rows <= 0) return;
-    constexpr int rows_per_group = 4;
-    const size_t groups = (size_t) ((n_rows + rows_per_group - 1) / rows_per_group);
-    const float scale = 1.0f / 16.0f;
-    // one dimension: a prompt's rows (tokens x heads) pass the 65,535 work-groups a GPU's first dimension takes
-    const auto e = queue_for(stream).parallel_for(sycl::nd_range<1>(groups * rows_per_group * WARP, (size_t) rows_per_group * WARP),
-                                                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        constexpr int N = 256;
-        constexpr int el_w = N / WARP;   // 8
-        const sycl::sub_group sg = it.get_sub_group();
-        const int64_t r = (int64_t) it.get_group(0) * rows_per_group + (int64_t) sg.get_group_linear_id();
-        if (r >= n_rows) return;                              // uniform across the row's sub-group
-        const float* row_src = src + r * N;
-        float* row_dst = dst + r * N;
-        float reg[el_w];
-        const int lane = (int) sg.get_local_linear_id();
-        for (int i = 0; i < el_w; ++i) reg[i] = row_src[i * WARP + lane] * scale;
-        for (int h = 1; h < WARP; h *= 2) {
-            for (int j = 0; j < el_w; ++j) {
-                const float val = reg[j];
-                const float val2 = sycl::permute_group_by_xor(sg, val, h);
-                reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
-            }
-        }
-        for (int h = WARP; h < N; h *= 2) {
-            const int step = h / WARP;
-            for (int j = 0; j < el_w; j += 2 * step) {
-                for (int k = 0; k < step; ++k) {
-                    const float x = reg[j + k];
-                    const float y = reg[j + k + step];
-                    reg[j + k] = x + y;
-                    reg[j + k + step] = x - y;
-                }
-            }
-        }
-        for (int i = 0; i < el_w; ++i) row_dst[i * WARP + lane] = reg[i];
-    });
+    sycl::queue& q = queue_for(stream);
+    const int sg = xe::hadamard_sub_group_width(q.get_device(), 256);
+    sycl::event e;
+    if (sg == 16) e = launch_fwht256_sg<16>(q, src, dst, n_rows);
+    else if (sg == 32) e = launch_fwht256_sg<32>(q, src, dst, n_rows);
+    else if (sg == 64) e = launch_fwht256_sg<64>(q, src, dst, n_rows);
+    else e = launch_fwht256_slm(q, src, dst, n_rows);
     finish(stream, e, "fwht256");
 }
 

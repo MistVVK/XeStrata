@@ -1,0 +1,1868 @@
+// SPDX-FileCopyrightText: 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later AND Apache-2.0
+// src/kernels/xe/iqr.cpp - IQR-V4 non-matrix SYCL kernels and public dispatchers (fused fwht128 activation quantizers,
+// 0-LUT Split-K DP4a GEMV for decode and fallback, single-launch vhead decode, unrotated i8 logits, and quantized
+// embedding lookup). Kept separate from src/kernels/xe/iqr_mma.cpp so this device image requires no matrix hardware.
+
+#include "strata/kernels/iqr.hpp"
+
+#include "cuda_intrinsics.hpp"
+#include "device_caps.hpp"
+#include "device_target.hpp"
+#include "hadamard_device.hpp"
+#include "iqr_parts.hpp"
+#include "strata/core/gpu.hpp"
+#include "strata/core/per_device.hpp"
+#include "strata/core/runtime.hpp"
+#define STRATA_DEVICE_ARCH_TAG_TU xe_iqr
+#include "strata/kernels/device_arch_tag.hpp"
+
+#include <sycl/sycl.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
+namespace strata::kernels::iqr {
+namespace {
+
+using namespace xe_detail;
+namespace xe = strata::kernels::xe;
+
+sycl::queue& queue_for(void* stream) { return core::Runtime::get().stream(stream); }
+
+void finish_launch(void* stream, const sycl::event& e, const char* what) {
+    if (!stream) core::Runtime::get().wait(e, what);
+}
+
+[[maybe_unused]] inline int8_t dev_quant_i8(float x) noexcept {
+    const float r = sycl::rint(x);
+    const float c = sycl::fmin(sycl::fmax(r, -127.0f), 127.0f);
+    return static_cast<int8_t>(static_cast<int>(c));
+}
+
+// ============================================================================
+// 1. Fused fwht128 + int8 activation quantization kernels
+// ============================================================================
+
+template<int SG, bool BF16, bool G256>
+struct HadQuantGroupKernel {
+    static constexpr int kWg = 64;
+    static constexpr int kNv = kBlockK / SG;
+    const void* x;
+    int64_t ldx;
+    int8_t* q;
+    float* s;
+    int M, K;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
+                                static_cast<int64_t>(sg.get_group_linear_id());
+            const int grp = G256 ? 256 : kBlockK;
+            const int ngrp = K / grp;
+            const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(ngrp);
+            if (gid >= total) return;
+            const int m = static_cast<int>(gid / ngrp);
+            const int g = static_cast<int>(gid - static_cast<int64_t>(m) * ngrp);
+            const int base = g * grp;
+
+            auto load_el = [&](int idx) -> float {
+                if constexpr (BF16) {
+                    return dev_f32_from_bf16(
+                        static_cast<const uint16_t*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
+                                                        static_cast<size_t>(idx)]);
+                } else {
+                    return static_cast<const float*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
+                                                        static_cast<size_t>(idx)];
+                }
+            };
+
+            if constexpr (!G256) {
+                float v[kNv];
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) v[j] = load_el(base + j * SG + lane);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                if (lane == 0) s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] = sc;
+                int8_t* qr = q + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(base);
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) qr[j * SG + lane] = dev_quant_i8(v[j] * inv);
+            } else {
+                float v0[kNv], v1[kNv];
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    v0[j] = load_el(base + j * SG + lane);
+                    v1[j] = load_el(base + kBlockK + j * SG + lane);
+                }
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v0);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v1);
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    amax = sycl::fmax(amax, sycl::fabs(v0[j]));
+                    amax = sycl::fmax(amax, sycl::fabs(v1[j]));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                if (lane == 0) s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] = sc;
+                int8_t* qr = q + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(base);
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    qr[j * SG + lane] = dev_quant_i8(v0[j] * inv);
+                    qr[kBlockK + j * SG + lane] = dev_quant_i8(v1[j] * inv);
+                }
+            }
+        }
+    }
+};
+
+template<int SG, bool BF16>
+struct HadQuantPerRowKernel {
+    static constexpr int kWg = 256;
+    static constexpr int kNv = kBlockK / SG;
+    static constexpr int kNw = kWg / SG;
+    const void* x;
+    int64_t ldx;
+    int8_t* q;
+    float* s;
+    int K;
+    sycl::local_accessor<float, 1> smax;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int sgid = static_cast<int>(sg.get_group_linear_id());
+            const int m = static_cast<int>(it.get_group(0));
+            const int nblk = K / kBlockK;
+
+            auto load_el = [&](int idx) -> float {
+                if constexpr (BF16) {
+                    return dev_f32_from_bf16(
+                        static_cast<const uint16_t*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
+                                                        static_cast<size_t>(idx)]);
+                } else {
+                    return static_cast<const float*>(x)[static_cast<size_t>(m) * static_cast<size_t>(ldx) +
+                                                        static_cast<size_t>(idx)];
+                }
+            };
+
+            float amax = 0.0f;
+            for (int blk = sgid; blk < nblk; blk += kNw) {
+                float v[kNv];
+                const int base = blk * kBlockK;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) v[j] = load_el(base + j * SG + lane);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+            }
+            amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+            if (lane == 0) smax[static_cast<size_t>(sgid)] = amax;
+            sycl::group_barrier(it.get_group());
+
+            float row_max = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kNw; ++w) row_max = sycl::fmax(row_max, smax[static_cast<size_t>(w)]);
+            row_max = sycl::fmax(row_max, 1e-8f);
+            const float inv = 127.0f / row_max;
+            if (it.get_local_id(0) == 0) s[m] = row_max / (127.0f * sycl::sqrt(static_cast<float>(kBlockK)));
+
+            int8_t* qr = q + static_cast<size_t>(m) * static_cast<size_t>(K);
+            for (int blk = sgid; blk < nblk; blk += kNw) {
+                float v[kNv];
+                const int base = blk * kBlockK;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) v[j] = load_el(base + j * SG + lane);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) qr[base + j * SG + lane] = dev_quant_i8(v[j] * inv);
+            }
+        }
+    }
+};
+
+template<int SG, bool BF16>
+struct RmsNormHadQuantKernel {
+    static constexpr int kWg = 256;
+    static constexpr int kNv = kBlockK / SG;
+    static constexpr int kNw = kWg / SG;
+    const void* x;
+    void* residual;
+    const void* norm_w;
+    void* out_norm;
+    int8_t* q;
+    float* s;
+    int K;
+    float eps, wadd;
+    int mode;
+    sycl::local_accessor<float, 1> sred;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int sgid = static_cast<int>(sg.get_group_linear_id());
+            const int m = static_cast<int>(it.get_group(0));
+            const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(K);
+
+            float ss = 0.0f;
+            for (int i = lid; i < K; i += kWg) {
+                float v = 0.0f;
+                if constexpr (BF16) {
+                    const float xv = dev_f32_from_bf16(static_cast<const uint16_t*>(x)[row_off + static_cast<size_t>(i)]);
+                    if (residual != nullptr) {
+                        auto* rr = static_cast<uint16_t*>(residual) + row_off;
+                        const uint16_t sum_h = dev_bf16_from_f32(xv + dev_f32_from_bf16(rr[i]));
+                        rr[i] = sum_h;
+                        v = dev_f32_from_bf16(sum_h);
+                    } else {
+                        v = xv;
+                    }
+                } else {
+                    const float xv = static_cast<const float*>(x)[row_off + static_cast<size_t>(i)];
+                    if (residual != nullptr) {
+                        auto* rr = static_cast<float*>(residual) + row_off;
+                        v = xv + rr[i];
+                        rr[i] = v;
+                    } else {
+                        v = xv;
+                    }
+                }
+                ss = sycl::fma(v, v, ss);
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            if (lane == 0) sred[static_cast<size_t>(sgid)] = ss;
+            sycl::group_barrier(it.get_group());
+
+            float total_ss = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kNw; ++w) total_ss += sred[static_cast<size_t>(w)];
+            const float inv_rms = sycl::rsqrt(total_ss / static_cast<float>(K) + eps);
+
+            auto load_normed = [&](int idx) -> float {
+                if constexpr (BF16) {
+                    const uint16_t raw = residual != nullptr
+                                             ? static_cast<const uint16_t*>(residual)[row_off + static_cast<size_t>(idx)]
+                                             : static_cast<const uint16_t*>(x)[row_off + static_cast<size_t>(idx)];
+                    const float src = dev_f32_from_bf16(raw);
+                    const float gw = dev_f32_from_bf16(static_cast<const uint16_t*>(norm_w)[idx]) + wadd;
+                    const uint16_t h = dev_bf16_from_f32(src * inv_rms * gw);
+                    if (out_norm != nullptr) static_cast<uint16_t*>(out_norm)[row_off + static_cast<size_t>(idx)] = h;
+                    return dev_f32_from_bf16(h);
+                } else {
+                    const float src = residual != nullptr
+                                          ? static_cast<const float*>(residual)[row_off + static_cast<size_t>(idx)]
+                                          : static_cast<const float*>(x)[row_off + static_cast<size_t>(idx)];
+                    const float gw = static_cast<const float*>(norm_w)[idx] + wadd;
+                    const float nv = src * inv_rms * gw;
+                    if (out_norm != nullptr) static_cast<float*>(out_norm)[row_off + static_cast<size_t>(idx)] = nv;
+                    return nv;
+                }
+            };
+
+            int8_t* qr = q + row_off;
+            if (mode == static_cast<int>(ActScaleMode::Group128)) {
+                const int nblk = K / kBlockK;
+                float* sr = s + static_cast<size_t>(m) * static_cast<size_t>(nblk);
+                for (int blk = sgid; blk < nblk; blk += kNw) {
+                    const int base = blk * kBlockK;
+                    float v[kNv];
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) v[j] = load_normed(base + j * SG + lane);
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                    float amax = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+                    amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                    if (lane == 0) sr[blk] = sc;
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) qr[base + j * SG + lane] = dev_quant_i8(v[j] * inv);
+                }
+            } else if (mode == static_cast<int>(ActScaleMode::Group256)) {
+                const int ngrp = K / 256;
+                float* sr = s + static_cast<size_t>(m) * static_cast<size_t>(ngrp);
+                for (int g = sgid; g < ngrp; g += kNw) {
+                    const int base = g * 256;
+                    float v0[kNv], v1[kNv];
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) {
+                        v0[j] = load_normed(base + j * SG + lane);
+                        v1[j] = load_normed(base + kBlockK + j * SG + lane);
+                    }
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v0);
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v1);
+                    float amax = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) {
+                        amax = sycl::fmax(amax, sycl::fabs(v0[j]));
+                        amax = sycl::fmax(amax, sycl::fabs(v1[j]));
+                    }
+                    amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                    const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                    if (lane == 0) sr[g] = sc;
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) {
+                        qr[base + j * SG + lane] = dev_quant_i8(v0[j] * inv);
+                        qr[base + kBlockK + j * SG + lane] = dev_quant_i8(v1[j] * inv);
+                    }
+                }
+            } else {
+                const int nblk = K / kBlockK;
+                float amax = 0.0f;
+                for (int blk = sgid; blk < nblk; blk += kNw) {
+                    const int base = blk * kBlockK;
+                    float v[kNv];
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) v[j] = load_normed(base + j * SG + lane);
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                if (lane == 0) sred[static_cast<size_t>(sgid)] = amax;
+                sycl::group_barrier(it.get_group());
+                float row_max = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kNw; ++w) row_max = sycl::fmax(row_max, sred[static_cast<size_t>(w)]);
+                row_max = sycl::fmax(row_max, 1e-8f);
+                const float inv = 127.0f / row_max;
+                if (lid == 0) s[m] = row_max / (127.0f * sycl::sqrt(static_cast<float>(kBlockK)));
+                for (int blk = sgid; blk < nblk; blk += kNw) {
+                    const int base = blk * kBlockK;
+                    float v[kNv];
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) {
+                        if constexpr (BF16) {
+                            const uint16_t raw =
+                                residual != nullptr
+                                    ? static_cast<const uint16_t*>(residual)[row_off + static_cast<size_t>(base + j * SG + lane)]
+                                    : static_cast<const uint16_t*>(x)[row_off + static_cast<size_t>(base + j * SG + lane)];
+                            const float gw =
+                                dev_f32_from_bf16(static_cast<const uint16_t*>(norm_w)[base + j * SG + lane]) + wadd;
+                            v[j] = dev_f32_from_bf16(dev_bf16_from_f32(dev_f32_from_bf16(raw) * inv_rms * gw));
+                        } else {
+                            const float src =
+                                residual != nullptr
+                                    ? static_cast<const float*>(residual)[row_off + static_cast<size_t>(base + j * SG + lane)]
+                                    : static_cast<const float*>(x)[row_off + static_cast<size_t>(base + j * SG + lane)];
+                            const float gw = static_cast<const float*>(norm_w)[base + j * SG + lane] + wadd;
+                            v[j] = src * inv_rms * gw;
+                        }
+                    }
+                    xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+#pragma unroll
+                    for (int j = 0; j < kNv; ++j) qr[base + j * SG + lane] = dev_quant_i8(v[j] * inv);
+                }
+            }
+        }
+    }
+};
+
+template<int SG, bool BF16, bool G256>
+struct GatedHadQuantGroupKernel {
+    static constexpr int kWg = 64;
+    static constexpr int kNv = kBlockK / SG;
+    const void* gate_up;
+    const void* up_opt;
+    void* out_gated;
+    int8_t* q;
+    float* s;
+    int M, K;
+    int act_mode;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
+                                static_cast<int64_t>(sg.get_group_linear_id());
+            const int grp = G256 ? 256 : kBlockK;
+            const int ngrp = K / grp;
+            const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(ngrp);
+            if (gid >= total) return;
+            const int m = static_cast<int>(gid / ngrp);
+            const int g = static_cast<int>(gid - static_cast<int64_t>(m) * ngrp);
+            const int base = g * grp;
+            const size_t g_stride = static_cast<size_t>(up_opt != nullptr ? K : 2 * K);
+            const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(K);
+
+            auto eval_gated = [&](int idx) -> float {
+                float gv = 0.0f, uv = 0.0f;
+                if constexpr (BF16) {
+                    const auto* gp = static_cast<const uint16_t*>(gate_up) + static_cast<size_t>(m) * g_stride;
+                    const auto* up = up_opt != nullptr ? (static_cast<const uint16_t*>(up_opt) + row_off) : (gp + K);
+                    gv = dev_f32_from_bf16(gp[idx]);
+                    uv = dev_f32_from_bf16(up[idx]);
+                } else {
+                    const auto* gp = static_cast<const float*>(gate_up) + static_cast<size_t>(m) * g_stride;
+                    const auto* up = up_opt != nullptr ? (static_cast<const float*>(up_opt) + row_off) : (gp + K);
+                    gv = gp[idx];
+                    uv = up[idx];
+                }
+                const float sig = 1.0f / (1.0f + sycl::exp(-gv));
+                const float val = (act_mode == static_cast<int>(ActMode::SiLU) ? gv * sig : sig) * uv;
+                if constexpr (BF16) {
+                    const uint16_t h = dev_bf16_from_f32(val);
+                    if (out_gated != nullptr) static_cast<uint16_t*>(out_gated)[row_off + static_cast<size_t>(idx)] = h;
+                    return dev_f32_from_bf16(h);
+                } else {
+                    if (out_gated != nullptr) static_cast<float*>(out_gated)[row_off + static_cast<size_t>(idx)] = val;
+                    return val;
+                }
+            };
+
+            int8_t* qr = q + row_off + static_cast<size_t>(base);
+            if constexpr (!G256) {
+                float v[kNv];
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) v[j] = eval_gated(base + j * SG + lane);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                if (lane == 0) s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] = sc;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) qr[j * SG + lane] = dev_quant_i8(v[j] * inv);
+            } else {
+                float v0[kNv], v1[kNv];
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    v0[j] = eval_gated(base + j * SG + lane);
+                    v1[j] = eval_gated(base + kBlockK + j * SG + lane);
+                }
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v0);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v1);
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    amax = sycl::fmax(amax, sycl::fabs(v0[j]));
+                    amax = sycl::fmax(amax, sycl::fabs(v1[j]));
+                }
+                amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                const float inv = amax > 0.0f ? 1.0f / sc : 0.0f;
+                if (lane == 0) s[static_cast<size_t>(m) * static_cast<size_t>(ngrp) + static_cast<size_t>(g)] = sc;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    qr[j * SG + lane] = dev_quant_i8(v0[j] * inv);
+                    qr[kBlockK + j * SG + lane] = dev_quant_i8(v1[j] * inv);
+                }
+            }
+        }
+    }
+};
+
+template<int SG, bool BF16>
+struct GatedHadQuantPerRowKernel {
+    static constexpr int kWg = 256;
+    static constexpr int kNv = kBlockK / SG;
+    static constexpr int kNw = kWg / SG;
+    const void* gate_up;
+    const void* up_opt;
+    void* out_gated;
+    int8_t* q;
+    float* s;
+    int K;
+    int act_mode;
+    sycl::local_accessor<float, 1> smax;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int sgid = static_cast<int>(sg.get_group_linear_id());
+            const int m = static_cast<int>(it.get_group(0));
+            const int nblk = K / kBlockK;
+            const size_t g_stride = static_cast<size_t>(up_opt != nullptr ? K : 2 * K);
+            const size_t row_off = static_cast<size_t>(m) * static_cast<size_t>(K);
+
+            auto eval_gated = [&](int idx, bool write_out) -> float {
+                float gv = 0.0f, uv = 0.0f;
+                if constexpr (BF16) {
+                    const auto* gp = static_cast<const uint16_t*>(gate_up) + static_cast<size_t>(m) * g_stride;
+                    const auto* up = up_opt != nullptr ? (static_cast<const uint16_t*>(up_opt) + row_off) : (gp + K);
+                    gv = dev_f32_from_bf16(gp[idx]);
+                    uv = dev_f32_from_bf16(up[idx]);
+                } else {
+                    const auto* gp = static_cast<const float*>(gate_up) + static_cast<size_t>(m) * g_stride;
+                    const auto* up = up_opt != nullptr ? (static_cast<const float*>(up_opt) + row_off) : (gp + K);
+                    gv = gp[idx];
+                    uv = up[idx];
+                }
+                const float sig = 1.0f / (1.0f + sycl::exp(-gv));
+                const float val = (act_mode == static_cast<int>(ActMode::SiLU) ? gv * sig : sig) * uv;
+                if constexpr (BF16) {
+                    const uint16_t h = dev_bf16_from_f32(val);
+                    if (write_out && out_gated != nullptr)
+                        static_cast<uint16_t*>(out_gated)[row_off + static_cast<size_t>(idx)] = h;
+                    return dev_f32_from_bf16(h);
+                } else {
+                    if (write_out && out_gated != nullptr)
+                        static_cast<float*>(out_gated)[row_off + static_cast<size_t>(idx)] = val;
+                    return val;
+                }
+            };
+
+            float amax = 0.0f;
+            for (int blk = sgid; blk < nblk; blk += kNw) {
+                float v[kNv];
+                const int base = blk * kBlockK;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) v[j] = eval_gated(base + j * SG + lane, true);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+            }
+            amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+            if (lane == 0) smax[static_cast<size_t>(sgid)] = amax;
+            sycl::group_barrier(it.get_group());
+            float row_max = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kNw; ++w) row_max = sycl::fmax(row_max, smax[static_cast<size_t>(w)]);
+            row_max = sycl::fmax(row_max, 1e-8f);
+            const float inv = 127.0f / row_max;
+            if (it.get_local_id(0) == 0) s[m] = row_max / (127.0f * sycl::sqrt(static_cast<float>(kBlockK)));
+
+            int8_t* qr = q + row_off;
+            for (int blk = sgid; blk < nblk; blk += kNw) {
+                float v[kNv];
+                const int base = blk * kBlockK;
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) v[j] = eval_gated(base + j * SG + lane, false);
+                xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) qr[base + j * SG + lane] = dev_quant_i8(v[j] * inv);
+            }
+        }
+    }
+};
+
+template<int SG, bool BF16>
+struct VocabQuant16Kernel {
+    static constexpr int kWg = 64;
+    static constexpr int kNv = kBlockK / SG;
+    const void* x;
+    int64_t ldx;
+    int8_t* xh;
+    int8_t* xl;
+    float* xs;
+    int M, K;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
+                                static_cast<int64_t>(sg.get_group_linear_id());
+            const int nkb = K / kBlockK;
+            if (gid >= static_cast<int64_t>(M) * static_cast<int64_t>(nkb)) return;
+            const int m = static_cast<int>(gid / nkb);
+            const int kb = static_cast<int>(gid - static_cast<int64_t>(m) * nkb);
+            const int base = kb * kBlockK;
+
+            float v[kNv];
+#pragma unroll
+            for (int j = 0; j < kNv; ++j) {
+                const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(ldx) +
+                                   static_cast<size_t>(base + j * SG + lane);
+                if constexpr (BF16) v[j] = dev_f32_from_bf16(static_cast<const uint16_t*>(x)[idx]);
+                else v[j] = static_cast<const float*>(x)[idx];
+            }
+            xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+            float amax = 0.0f;
+#pragma unroll
+            for (int j = 0; j < kNv; ++j) amax = sycl::fmax(amax, sycl::fabs(v[j]));
+            amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+            const float inv = amax > 0.0f ? kVocabQMax / amax : 0.0f;
+            if (lane == 0) xs[static_cast<size_t>(m) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)] = amax / kVocabQMax;
+
+            const size_t obase = static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(base);
+#pragma unroll
+            for (int j = 0; j < kNv; ++j) {
+                const float cl = sycl::fmin(sycl::fmax(sycl::rint(v[j] * inv), -kVocabQMax), kVocabQMax);
+                const int qv = static_cast<int>(cl);
+                const int hi = (qv + 64) >> 7;
+                const int lo = qv - (hi << 7);
+                const size_t off = obase + static_cast<size_t>(j * SG + lane);
+                xh[off] = static_cast<int8_t>(hi);
+                xl[off] = static_cast<int8_t>(lo);
+            }
+        }
+    }
+};
+
+// ============================================================================
+// 2. Butterfly 16-row sub-group reduction (15-16 shuffles for all 16 rows)
+// ============================================================================
+
+template<int SG>
+inline float reduce16_rows(const sycl::sub_group& sg, int lane, const float (&a)[16]) noexcept {
+    if constexpr (SG == 32) {
+        const bool h4 = (lane & 16) != 0;
+        float b[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const float keep = h4 ? a[q + 8] : a[q];
+            const float send = h4 ? a[q] : a[q + 8];
+            b[q] = keep + sycl::permute_group_by_xor(sg, send, 16u);
+        }
+        const bool h3 = (lane & 8) != 0;
+        float c[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float keep = h3 ? b[q + 4] : b[q];
+            const float send = h3 ? b[q] : b[q + 4];
+            c[q] = keep + sycl::permute_group_by_xor(sg, send, 8u);
+        }
+        const bool h2 = (lane & 4) != 0;
+        float d[2];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const float keep = h2 ? c[q + 2] : c[q];
+            const float send = h2 ? c[q] : c[q + 2];
+            d[q] = keep + sycl::permute_group_by_xor(sg, send, 4u);
+        }
+        const bool h1 = (lane & 2) != 0;
+        const float keep = h1 ? d[1] : d[0];
+        const float send = h1 ? d[0] : d[1];
+        float e = keep + sycl::permute_group_by_xor(sg, send, 2u);
+        e += sycl::permute_group_by_xor(sg, e, 1u);
+        return e;   // lane 2*r (and 2*r+1) holds sum of row r (0..15)
+    } else {
+        // SG == 16: lane r (0..15) ends up holding sum of row r.
+        const bool h3 = (lane & 8) != 0;
+        float b[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const float keep = h3 ? a[q + 8] : a[q];
+            const float send = h3 ? a[q] : a[q + 8];
+            b[q] = keep + sycl::permute_group_by_xor(sg, send, 8u);
+        }
+        const bool h2 = (lane & 4) != 0;
+        float c[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float keep = h2 ? b[q + 4] : b[q];
+            const float send = h2 ? b[q] : b[q + 4];
+            c[q] = keep + sycl::permute_group_by_xor(sg, send, 4u);
+        }
+        const bool h1 = (lane & 2) != 0;
+        float d[2];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const float keep = h1 ? c[q + 2] : c[q];
+            const float send = h1 ? c[q] : c[q + 2];
+            d[q] = keep + sycl::permute_group_by_xor(sg, send, 2u);
+        }
+        const bool h0 = (lane & 1) != 0;
+        const float keep = h0 ? d[1] : d[0];
+        const float send = h0 ? d[0] : d[1];
+        return keep + sycl::permute_group_by_xor(sg, send, 1u);
+    }
+}
+
+// ============================================================================
+// 3. Split-K 0-LUT DP4a GEMV for TrellisMad (M = 1 and small MT = 1..4)
+// ============================================================================
+
+template<int B, int SC, int MT, int KW, int SG, bool BF16_OUT>
+struct IqrGemvMadKernel {
+    static constexpr int kWg = KW * SG;
+    static constexpr int kVlanesPerLane = 32 / SG;   // 1 for SG32, 2 for SG16
+    DevCtx c;
+    const int8_t* xq;
+    const float* xs;
+    float* y_f32;
+    uint16_t* y_bf16;
+    int64_t ldy;
+    int m0, m_cnt;
+    bool add;
+    sycl::local_accessor<float, 1> s_red;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int wave = static_cast<int>(sg.get_group_linear_id());
+            const uint32_t rt = static_cast<uint32_t>(it.get_group(0));
+            const uint32_t row0 = rt * 16u;
+            const uint32_t st_mask = (1u << c.state_bits) - 1u;
+            const uint32_t a24 = c.mad_a24;
+            const uint32_t mb = c.mad_b;
+
+            float acc[16][MT];
+#pragma unroll
+            for (int q = 0; q < 16; ++q) {
+#pragma unroll
+                for (int m = 0; m < MT; ++m) acc[q][m] = 0.0f;
+            }
+
+            RawUnit<B, true> cur[kVlanesPerLane];
+            RawUnit<B, true> nxt[kVlanesPerLane];
+#pragma unroll
+            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                cur[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, static_cast<uint32_t>(wave), vlane,
+                                              static_cast<uint32_t>(wave) < c.nkb);
+            }
+
+            for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                if (kb + static_cast<uint32_t>(KW) < c.nkb) {
+#pragma unroll
+                    for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                        const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                        nxt[vl] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb + static_cast<uint32_t>(KW),
+                                                      vlane, true);
+                    }
+                }
+
+                float as[MT];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT == 1 || m < m_cnt) {
+                        as[m] = xs[static_cast<size_t>(m0 + m) * static_cast<size_t>(c.nkb) + static_cast<size_t>(kb)];
+                    } else {
+                        as[m] = 0.0f;
+                    }
+                }
+
+                float cf_val = 1.0f;
+                if constexpr (SC == static_cast<int>(ScaleKind::RowF32)) {
+                    cf_val = eval_fold_scale<SC>(c, row0, kb);
+                }
+                float sc_m[MT];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) sc_m[m] = cf_val * as[m];
+
+#pragma unroll
+                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                    uint32_t cw[4][RawUnit<B, true>::NW];
+                    uint32_t mw[4][RawUnit<B, true>::NW];
+                    build_trellis_columns<B>(cur[vl], cw);
+                    build_trellis_mids<B>(cw, mw);
+
+                    uint32_t xs_rep[MT][4];
+                    int xsum[MT];
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        uint32_t xv = 0u;
+                        if (MT == 1 || m < m_cnt) {
+                            const size_t xoff = static_cast<size_t>(m0 + m) * static_cast<size_t>(c.K) +
+                                                static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
+                            xv = *reinterpret_cast<const uint32_t*>(xq + xoff);
+                        }
+                        xsum[m] = xe::dp4a(static_cast<int>(xv), 0x7E7E7E7E, 0);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) xs_rep[m][e] = splat_byte(xv, static_cast<uint32_t>(e));
+                    }
+
+                    dispatch_mad24(a24, [&](auto mad24_tag) {
+                        constexpr bool kM24 = decltype(mad24_tag)::value;
+#pragma unroll
+                        for (int q = 0; q < 16; ++q) {
+                            const int r_loc = 15 - q;
+                            uint32_t h[4];
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                h[e] = mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
+                            }
+                            const float ws = (SC == static_cast<int>(ScaleKind::RowF32))
+                                                 ? 1.0f
+                                                 : eval_fold_scale<SC>(c, row0 + static_cast<uint32_t>(r_loc), kb);
+#pragma unroll
+                            for (int m = 0; m < MT; ++m) {
+                                if (MT == 1 || m < m_cnt) {
+                                    int d = -xsum[m];
+#pragma unroll
+                                    for (int e = 0; e < 4; ++e) {
+                                        d = xe::dp4a(static_cast<int>(h[e]), static_cast<int>(xs_rep[m][e]), d);
+                                    }
+                                    const float scale_q =
+                                        (SC == static_cast<int>(ScaleKind::RowF32)) ? sc_m[m] : (ws * as[m]);
+                                    acc[r_loc][m] = sycl::fma(static_cast<float>(d), scale_q, acc[r_loc][m]);
+                                }
+                            }
+                        }
+                    });
+                    cur[vl] = nxt[vl];
+                }
+            }
+
+            // Reduce 16 rows across sub-group lanes (15-16 shuffles), then across KW waves in SLM
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (MT == 1 || m < m_cnt) {
+                    float a16[16];
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) a16[q] = acc[q][m];
+                    const float rv = reduce16_rows<SG>(sg, lane, a16);
+                    if constexpr (SG == 32) {
+                        if ((lane & 1) == 0) {
+                            const int r_loc = lane >> 1;
+                            const size_t roff =
+                                (static_cast<size_t>(wave) * 16u + static_cast<size_t>(r_loc)) * static_cast<size_t>(MT) +
+                                static_cast<size_t>(m);
+                            s_red[roff] = rv;
+                        }
+                    } else {
+                        const size_t roff =
+                            (static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane)) * static_cast<size_t>(MT) +
+                            static_cast<size_t>(m);
+                        s_red[roff] = rv;
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (tid < 16 * MT) {
+                const int r_loc = tid / MT;
+                const int m = tid % MT;
+                if (MT == 1 || m < m_cnt) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < KW; ++w) {
+                        const size_t roff =
+                            (static_cast<size_t>(w) * 16u + static_cast<size_t>(r_loc)) * static_cast<size_t>(MT) +
+                            static_cast<size_t>(m);
+                        sum += s_red[roff];
+                    }
+                    sum *= eval_row_scale<SC>(c, row0 + static_cast<uint32_t>(r_loc));
+                    const size_t yoff = static_cast<size_t>(m0 + m) * static_cast<size_t>(ldy) +
+                                        static_cast<size_t>(row0 + static_cast<uint32_t>(r_loc));
+                    if constexpr (BF16_OUT) {
+                        y_bf16[yoff] = dev_bf16_from_f32(sum);
+                    } else {
+                        y_f32[yoff] = add ? (y_f32[yoff] + sum) : sum;
+                    }
+                }
+            }
+        }
+    }
+};
+
+// ============================================================================
+// 4. Split-K DP4a GEMV for TrellisLut / ScalarTable / Zero
+// ============================================================================
+
+template<int B, int KIND_V, int SC, int KW, bool BF16_OUT>
+struct IqrGemvLutKernel {
+    static constexpr int kWg = KW * 32;
+    static constexpr bool IS_TR = (KIND_V == static_cast<int>(Kind::TrellisLut));
+    static constexpr bool IS_ZERO = (KIND_V == static_cast<int>(Kind::Zero));
+    DevCtx c;
+    const int8_t* xq;
+    const float* xs;
+    float* y_f32;
+    uint16_t* y_bf16;
+    int64_t ldy;
+    int M;
+    bool add;
+    sycl::local_accessor<int8_t, 1> s_lut;
+    sycl::local_accessor<float, 1> s_red;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int wave = static_cast<int>(sg.get_group_linear_id());
+        const uint32_t rt = static_cast<uint32_t>(it.get_group(0));
+        const uint32_t row0 = rt * 16u;
+
+        if constexpr (!IS_ZERO) {
+            const uint32_t ntab = IS_TR ? (1u << c.state_bits) : 256u;
+            for (uint32_t i = static_cast<uint32_t>(tid); i < ntab; i += static_cast<uint32_t>(kWg)) {
+                s_lut[i] = c.lut[i];
+            }
+            sycl::group_barrier(it.get_group());
+        }
+
+        const int8_t* lut_ptr = IS_ZERO ? nullptr : &s_lut[0];
+        for (int m = 0; m < M; ++m) {
+            float acc[16];
+#pragma unroll
+            for (int q = 0; q < 16; ++q) acc[q] = 0.0f;
+
+            for (uint32_t kb = static_cast<uint32_t>(wave); kb < c.nkb; kb += static_cast<uint32_t>(KW)) {
+                const auto raw =
+                    fetch_unit<B, IS_TR>(c.w_u32, c.nkb, c.run_tiles, rt, kb, static_cast<uint32_t>(lane), true);
+                uint32_t w[16];
+                if constexpr (IS_TR) {
+                    decode_trellis_unit_i8<B, false>(raw, c, lut_ptr, w);
+                } else {
+                    decode_scalar_unit_i8<B, IS_ZERO>(raw, c, lut_ptr, rt, kb, w);
+                }
+                const size_t xoff = static_cast<size_t>(m) * static_cast<size_t>(c.K) +
+                                    static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(lane) * 4u;
+                const int xv = *reinterpret_cast<const int*>(xq + xoff);
+                const float as = xs[static_cast<size_t>(m) * static_cast<size_t>(c.nkb) + static_cast<size_t>(kb)];
+#pragma unroll
+                for (int q = 0; q < 16; ++q) {
+                    const int d = xe::dp4a(static_cast<int>(w[q]), xv, 0);
+                    const float ws = eval_fold_scale<SC>(c, row0 + static_cast<uint32_t>(q), kb);
+                    acc[q] = sycl::fma(static_cast<float>(d), ws * as, acc[q]);
+                }
+            }
+            const float rv = reduce16_rows<32>(sg, lane, acc);
+            if ((lane & 1) == 0) s_red[static_cast<size_t>(wave) * 16u + static_cast<size_t>(lane >> 1)] = rv;
+            sycl::group_barrier(it.get_group());
+            if (tid < 16) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < KW; ++w) sum += s_red[static_cast<size_t>(w) * 16u + static_cast<size_t>(tid)];
+                sum *= eval_row_scale<SC>(c, row0 + static_cast<uint32_t>(tid));
+                const size_t yoff =
+                    static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(row0 + static_cast<uint32_t>(tid));
+                if constexpr (BF16_OUT) {
+                    y_bf16[yoff] = dev_bf16_from_f32(sum);
+                } else {
+                    y_f32[yoff] = add ? (y_f32[yoff] + sum) : sum;
+                }
+            }
+            sycl::group_barrier(it.get_group());
+        }
+    }
+};
+
+// ============================================================================
+// 5. Split-K DP4a GEMV for SignedI8 (group=128 bf16 or group=256 u8*bf16)
+// ============================================================================
+
+template<int SC, bool BF16_OUT>
+struct IqrGemvI8Kernel {
+    static constexpr int kWg = 128;   // 4 rows/WG x 32 lanes per row
+    DevCtx c;
+    const int8_t* xq;
+    const float* xs;
+    float* y_f32;
+    uint16_t* y_bf16;
+    int64_t ldy;
+    int M;
+    bool add;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const uint32_t r = static_cast<uint32_t>(it.get_group(0)) * 4u + static_cast<uint32_t>(sgid);
+        if (r >= c.N) return;
+        const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r) * static_cast<size_t>(c.K);
+        constexpr bool kG256 = (SC == static_cast<int>(ScaleKind::U8Group256RowBf16));
+        const uint32_t ngrp = kG256 ? (c.K / 256u) : (c.K / 128u);
+        const float r_s2 = kG256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r]) : 1.0f;
+
+        for (int m = 0; m < M; ++m) {
+            const int8_t* xr = xq + static_cast<size_t>(m) * static_cast<size_t>(c.K);
+            const float* xsr = xs + static_cast<size_t>(m) * static_cast<size_t>(ngrp);
+            float acc = 0.0f;
+            if constexpr (!kG256) {
+                const auto* sr =
+                    static_cast<const uint16_t*>(c.scale) + static_cast<size_t>(r) * static_cast<size_t>(ngrp);
+                for (uint32_t g = 0; g < ngrp; ++g) {
+                    const size_t off = static_cast<size_t>(g) * 128u + static_cast<size_t>(lane) * 4u;
+                    const int wv = *reinterpret_cast<const int*>(w8 + off);
+                    const int xv = *reinterpret_cast<const int*>(xr + off);
+                    const int d = xe::dp4a(wv, xv, 0);
+                    acc = sycl::fma(static_cast<float>(d), dev_f32_from_bf16(sr[g]) * xsr[g], acc);
+                }
+            } else {
+                const auto* sr =
+                    static_cast<const uint8_t*>(c.scale) + static_cast<size_t>(r) * static_cast<size_t>(ngrp);
+                for (uint32_t g = 0; g < ngrp; ++g) {
+                    const size_t off = static_cast<size_t>(g) * 256u + static_cast<size_t>(lane) * 8u;
+                    const u32x2 wv = *reinterpret_cast<const u32x2*>(w8 + off);
+                    const u32x2 xv = *reinterpret_cast<const u32x2*>(xr + off);
+                    int d = xe::dp4a(static_cast<int>(wv[0]), static_cast<int>(xv[0]), 0);
+                    d = xe::dp4a(static_cast<int>(wv[1]), static_cast<int>(xv[1]), d);
+                    const float ws = static_cast<float>(sr[g]) * r_s2;
+                    acc = sycl::fma(static_cast<float>(d), ws * xsr[g], acc);
+                }
+            }
+            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) {
+                const size_t yoff = static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(r);
+                if constexpr (BF16_OUT) {
+                    y_bf16[yoff] = dev_bf16_from_f32(sum);
+                } else {
+                    y_f32[yoff] = add ? (y_f32[yoff] + sum) : sum;
+                }
+            }
+        }
+    }
+};
+
+// ============================================================================
+// 6. Single-launch multi-class vhead DP4a kernel (M = 1 hot path + fallback)
+// ============================================================================
+
+struct VheadClassArg {
+    DevCtx c{};
+    const int32_t* ids = nullptr;
+    uint32_t bits = 3;
+    uint32_t blk0 = 0;
+};
+
+struct VheadArg {
+    VheadClassArg cls[kMaxVheadClasses]{};
+    uint32_t n_classes = 0;
+    int32_t vocab_offset = 0;
+    uint32_t n_vocab = 0;
+    uint32_t K = 0;
+    uint32_t nkb = 0;
+};
+
+template<int B, int KW, int SG>
+inline void vhead_dp4a_class(const sycl::nd_item<1>& it, const VheadArg& h, const VheadClassArg& cl, uint32_t rt,
+                             const int8_t* xh, const int8_t* xl, const float* xs, int M, float* logits,
+                             int64_t ld_logits, float* s_red) noexcept {
+    constexpr int kVlanesPerLane = 32 / SG;
+    const auto sg = it.get_sub_group();
+    const int tid = static_cast<int>(it.get_local_id(0));
+    const int lane = static_cast<int>(sg.get_local_linear_id());
+    const int wave = static_cast<int>(sg.get_group_linear_id());
+    const uint32_t row0 = rt * 16u;
+    const uint32_t st_mask = (1u << cl.c.state_bits) - 1u;
+    const uint32_t a24 = cl.c.mad_a24;
+    const uint32_t mb = cl.c.mad_b;
+
+    for (int m = 0; m < M; ++m) {
+        float acc[16];
+#pragma unroll
+        for (int q = 0; q < 16; ++q) acc[q] = 0.0f;
+
+        RawUnit<B, true> cur[kVlanesPerLane];
+        RawUnit<B, true> nxt[kVlanesPerLane];
+#pragma unroll
+        for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+            const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+            cur[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt, static_cast<uint32_t>(wave), vlane,
+                                          static_cast<uint32_t>(wave) < cl.c.nkb);
+        }
+
+        for (uint32_t kb = static_cast<uint32_t>(wave); kb < cl.c.nkb; kb += static_cast<uint32_t>(KW)) {
+            if (kb + static_cast<uint32_t>(KW) < cl.c.nkb) {
+#pragma unroll
+                for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                    const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                    nxt[vl] = fetch_unit<B, true>(cl.c.w_u32, cl.c.nkb, cl.c.run_tiles, rt,
+                                                  kb + static_cast<uint32_t>(KW), vlane, true);
+                }
+            }
+            const float cf = eval_fold_scale<static_cast<int>(ScaleKind::RowF32)>(cl.c, row0, kb);
+            const float as = xs[static_cast<size_t>(m) * static_cast<size_t>(h.nkb) + static_cast<size_t>(kb)];
+            const float s_comb = cf * as;
+
+#pragma unroll
+            for (int vl = 0; vl < kVlanesPerLane; ++vl) {
+                const uint32_t vlane = static_cast<uint32_t>(lane + vl * SG);
+                uint32_t cw[4][RawUnit<B, true>::NW];
+                uint32_t mw[4][RawUnit<B, true>::NW];
+                build_trellis_columns<B>(cur[vl], cw);
+                build_trellis_mids<B>(cw, mw);
+
+                const size_t xoff = static_cast<size_t>(m) * static_cast<size_t>(h.K) +
+                                    static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(vlane) * 4u;
+                const uint32_t xhv = *reinterpret_cast<const uint32_t*>(xh + xoff);
+                const uint32_t xlv = *reinterpret_cast<const uint32_t*>(xl + xoff);
+                const int xh_sum = xe::dp4a(static_cast<int>(xhv), 0x7E7E7E7E, 0);
+                const int xl_sum = xe::dp4a(static_cast<int>(xlv), 0x7E7E7E7E, 0);
+                uint32_t xh_rep[4], xl_rep[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    xh_rep[e] = splat_byte(xhv, static_cast<uint32_t>(e));
+                    xl_rep[e] = splat_byte(xlv, static_cast<uint32_t>(e));
+                }
+
+                dispatch_mad24(a24, [&](auto mad24_tag) {
+                    constexpr bool kM24 = decltype(mad24_tag)::value;
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) {
+                        const int r_loc = 15 - q;
+                        int dhi = -xh_sum;
+                        int dlo = -xl_sum;
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const uint32_t hv =
+                                mad_hash_t<kM24>(trellis_state_fast<B>(cw, mw, q, e, st_mask), a24, mb);
+                            dhi = xe::dp4a(static_cast<int>(hv), static_cast<int>(xh_rep[e]), dhi);
+                            dlo = xe::dp4a(static_cast<int>(hv), static_cast<int>(xl_rep[e]), dlo);
+                        }
+                        const int d = (dhi << 7) + dlo;
+                        acc[r_loc] = sycl::fma(static_cast<float>(d), s_comb, acc[r_loc]);
+                    }
+                });
+                cur[vl] = nxt[vl];
+            }
+        }
+
+        const float rv = reduce16_rows<SG>(sg, lane, acc);
+        if constexpr (SG == 32) {
+            if ((lane & 1) == 0) s_red[wave * 16 + (lane >> 1)] = rv;
+        } else {
+            s_red[wave * 16 + lane] = rv;
+        }
+        sycl::group_barrier(it.get_group());
+
+        if (tid < 16) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < KW; ++w) sum += s_red[w * 16 + tid];
+            const uint32_t r = row0 + static_cast<uint32_t>(tid);
+            const float val = sum * static_cast<const float*>(cl.c.scale)[r];
+            const int32_t vid = cl.ids[r] - h.vocab_offset;
+            if (vid >= 0 && static_cast<uint32_t>(vid) < h.n_vocab) {
+                logits[static_cast<size_t>(m) * static_cast<size_t>(ld_logits) + static_cast<size_t>(vid)] = val;
+            }
+        }
+        if (M > 1) sycl::group_barrier(it.get_group());
+    }
+}
+
+template<int KW, int SG>
+struct VheadDp4aKernel {
+    static constexpr int kWg = KW * SG;
+    VheadArg h;
+    const int8_t* xh;
+    const int8_t* xl;
+    const float* xs;
+    int M;
+    float* logits;
+    int64_t ld_logits;
+    sycl::local_accessor<float, 1> s_red;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const uint32_t gx = static_cast<uint32_t>(it.get_group(0));
+            VheadClassArg cl = h.cls[0];
+#pragma unroll
+            for (uint32_t i = 1; i < static_cast<uint32_t>(kMaxVheadClasses); ++i) {
+                if (i < h.n_classes && gx >= h.cls[i].blk0) cl = h.cls[i];
+            }
+            const uint32_t rt = gx - cl.blk0;
+            float* red = &s_red[0];
+            switch (cl.bits) {
+                case 2u: vhead_dp4a_class<2, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 3u: vhead_dp4a_class<3, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 4u: vhead_dp4a_class<4, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 5u: vhead_dp4a_class<5, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 6u: vhead_dp4a_class<6, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                case 7u: vhead_dp4a_class<7, KW, SG>(it, h, cl, rt, xh, xl, xs, M, logits, ld_logits, red); break;
+                default: break;
+            }
+        }
+    }
+};
+
+// ============================================================================
+// 7. Unrotated i8 lm_head and Embedding lookup kernels
+// ============================================================================
+
+template<int SC>
+struct LogitsI8Kernel {
+    static constexpr int kWg = 128;
+    DevCtx c;
+    const float* x;
+    int64_t ldx;
+    int M;
+    float* logits;
+    int64_t ld_logits;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const uint32_t r = static_cast<uint32_t>(it.get_group(0)) * 4u + static_cast<uint32_t>(sgid);
+        if (r >= c.N) return;
+        const auto* w8 = reinterpret_cast<const int8_t*>(c.w_u32) + static_cast<size_t>(r) * static_cast<size_t>(c.K);
+        constexpr bool kG256 = (SC == static_cast<int>(ScaleKind::U8Group256RowBf16));
+        const uint32_t grp = kG256 ? 256u : 128u;
+        const uint32_t ngrp = c.K / grp;
+        const float r_s2 = kG256 ? dev_f32_from_bf16(static_cast<const uint16_t*>(c.scale2)[r]) : 1.0f;
+
+        for (int m = 0; m < M; ++m) {
+            const float* xr = x + static_cast<size_t>(m) * static_cast<size_t>(ldx);
+            float acc = 0.0f;
+            for (uint32_t g = 0; g < ngrp; ++g) {
+                float sub = 0.0f;
+                const uint32_t k0 = g * grp;
+                for (uint32_t i = static_cast<uint32_t>(lane); i < grp; i += 32u) {
+                    sub = sycl::fma(xr[k0 + i], static_cast<float>(w8[k0 + i]), sub);
+                }
+                float ws = 1.0f;
+                if constexpr (!kG256) {
+                    ws = dev_f32_from_bf16(
+                        static_cast<const uint16_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]);
+                } else {
+                    ws = static_cast<float>(
+                             static_cast<const uint8_t*>(c.scale)[static_cast<size_t>(r) * static_cast<size_t>(ngrp) + g]) *
+                         r_s2;
+                }
+                acc = sycl::fma(sub, ws, acc);
+            }
+            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) {
+                logits[static_cast<size_t>(m) * static_cast<size_t>(ld_logits) + static_cast<size_t>(r)] = sum;
+            }
+        }
+    }
+};
+
+[[maybe_unused]] inline uint32_t dev_get_bits_row(const uint8_t* row, int64_t bit_off, int width) noexcept {
+    const uint8_t* b = row + (bit_off >> 3);
+    const int sh = static_cast<int>(bit_off & 7);
+    const int nbytes = (sh + width + 7) >> 3;
+    uint32_t w = 0u;
+    for (int i = 0; i < nbytes; ++i) w |= static_cast<uint32_t>(b[i]) << static_cast<unsigned>(8 * i);
+    return (w >> static_cast<unsigned>(sh)) & ((1u << static_cast<unsigned>(width)) - 1u);
+}
+
+template<int SG, bool BF16_OUT>
+struct EmbedLookupKernel {
+    static constexpr int kWg = 64;
+    static constexpr int kNv = kBlockK / SG;
+    WeightDev em;
+    const int32_t* token_ids;
+    int M;
+    void* out;
+    int64_t ld_out;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
+                                static_cast<int64_t>(sg.get_group_linear_id());
+            const int K = em.cols;
+            const int nkb = K / kBlockK;
+            if (gid >= static_cast<int64_t>(M) * static_cast<int64_t>(nkb)) return;
+            const int m = static_cast<int>(gid / nkb);
+            const int kb = static_cast<int>(gid - static_cast<int64_t>(m) * nkb);
+            const int id = token_ids[m];
+            const int k0 = kb * kBlockK;
+
+            float v[kNv];
+            if (id < 0 || id >= em.rows) {
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) v[j] = 0.0f;
+            } else {
+                float sc = 1.0f;
+                if (em.form.scale == ScaleKind::RowF32) {
+                    const float rs = static_cast<const float*>(em.scale)[id];
+                    const float cf = em.scale2 != nullptr ? static_cast<const float*>(em.scale2)[kb] : 1.0f;
+                    sc = rs * cf;
+                } else if (em.form.scale == ScaleKind::Bf16Group128) {
+                    sc = dev_f32_from_bf16(
+                        static_cast<const uint16_t*>(em.scale)[static_cast<size_t>(id) * static_cast<size_t>(nkb) +
+                                                               static_cast<size_t>(kb)]);
+                } else if (em.form.scale == ScaleKind::E4m3Group128TensorF32 ||
+                           em.form.scale == ScaleKind::E4m3Group128RowF32) {
+                    const uint8_t e = static_cast<const uint8_t*>(
+                        em.scale)[static_cast<size_t>(id) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)];
+                    const float s2 =
+                        static_cast<const float*>(em.scale2)[em.form.scale == ScaleKind::E4m3Group128RowF32 ? id : 0];
+                    sc = dev_f32_from_bf16(dev_bf16_from_f32(s2 * dev_f32_from_e4m3(e)));
+                } else {
+                    const int nkb256 = K / 256;
+                    const uint8_t s1 = static_cast<const uint8_t*>(
+                        em.scale)[static_cast<size_t>(id) * static_cast<size_t>(nkb256) + static_cast<size_t>(kb / 2)];
+                    const float s2 = dev_f32_from_bf16(static_cast<const uint16_t*>(em.scale2)[id]);
+                    sc = static_cast<float>(s1) * s2;
+                }
+
+                const int B = em.form.bits;
+                const int64_t crow_bytes =
+                    em.form.kind == Kind::SignedI8 ? static_cast<int64_t>(K) : (static_cast<int64_t>(K) * B + 7) / 8;
+                const int run_rows = em.form.run_rows > 0 ? em.form.run_rows : 256;
+                const int run0 = (id / run_rows) * run_rows;
+                const int r_in_run = id - run0;
+                const int span = trellis_span(em.form.state_bits, B);
+                const uint32_t st_mask = (1u << static_cast<unsigned>(em.form.state_bits)) - 1u;
+                const uint32_t a24 = em.form.mad_a & 0xFFFFFFu;
+                const uint32_t mb = em.form.mad_b;
+
+#pragma unroll
+                for (int j = 0; j < kNv; ++j) {
+                    const int k = k0 + j * SG + lane;
+                    int8_t qv = 0;
+                    if (em.form.kind == Kind::SignedI8) {
+                        qv = reinterpret_cast<const int8_t*>(em.codes)[static_cast<size_t>(id) * static_cast<size_t>(K) +
+                                                                       static_cast<size_t>(k)];
+                    } else if (is_trellis(em.form.kind)) {
+                        uint32_t st = 0u;
+                        for (int s = 0; s < span; ++s) {
+                            const int rp = run0 + ((r_in_run - s + run_rows) % run_rows);
+                            const uint32_t code = dev_get_bits_row(
+                                em.codes + static_cast<size_t>(rp) * static_cast<size_t>(crow_bytes),
+                                static_cast<int64_t>(k) * B, B);
+                            st |= code << static_cast<unsigned>(s * B);
+                        }
+                        st &= st_mask;
+                        if (em.form.kind == Kind::TrellisMad) {
+                            const uint32_t hv = mad_hash(st, a24, mb);
+                            qv = static_cast<int8_t>(xe::dp4a(static_cast<int>(hv), 0x01010101, -126));
+                        } else {
+                            qv = em.lut[st];
+                        }
+                    } else if (em.form.kind == Kind::ScalarTable) {
+                        const uint32_t code = dev_get_bits_row(
+                            em.codes + static_cast<size_t>(id) * static_cast<size_t>(crow_bytes),
+                            static_cast<int64_t>(k) * B, B);
+                        qv = em.lut[code];
+                    } else {
+                        const uint32_t code = dev_get_bits_row(
+                            em.codes + static_cast<size_t>(id) * static_cast<size_t>(crow_bytes),
+                            static_cast<int64_t>(k) * B, B);
+                        const int z = em.zeros[static_cast<size_t>(id) * static_cast<size_t>(nkb) + static_cast<size_t>(kb)];
+                        qv = static_cast<int8_t>(static_cast<int>(code) - z);
+                    }
+                    v[j] = static_cast<float>(qv) * sc;
+                }
+                if (em.form.rotated) xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+            }
+
+#pragma unroll
+            for (int j = 0; j < kNv; ++j) {
+                const size_t oidx = static_cast<size_t>(m) * static_cast<size_t>(ld_out) +
+                                    static_cast<size_t>(k0 + j * SG + lane);
+                if constexpr (BF16_OUT) static_cast<uint16_t*>(out)[oidx] = dev_bf16_from_f32(v[j]);
+                else static_cast<float*>(out)[oidx] = v[j];
+            }
+        }
+    }
+};
+
+// ============================================================================
+// Launch helpers
+// ============================================================================
+
+int pick_fwht_sg(const sycl::device& d) {
+    if (xe::has_sub_group(d, 16)) return 16;
+    if (xe::has_sub_group(d, 32)) return 32;
+    if (xe::has_sub_group(d, 64)) return 64;
+    return 32;
+}
+
+int pick_gemv_sg(const sycl::device& d) {
+    // Prefer SG16 where the device reports it (Intel Xe2: 15-30% faster than SG32 due to native SIMD16 and lower
+    // GRF pressure), else SG32 (NVIDIA / AMD RDNA3/4).
+    if (xe::has_sub_group(d, 16)) return 16;
+    return 32;
+}
+
+template<bool BF16>
+void launch_had_quant(const void* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode, void* stream) {
+    if (M <= 0 || K <= 0 || (K % kBlockK) != 0) throw core::DeviceError("iqr::had_quant_act_i8: invalid shape");
+    if (mode == ActScaleMode::Group256 && (K % 256) != 0) {
+        throw core::DeviceError("iqr::had_quant_act_i8: Group256 requires K % 256 == 0");
+    }
+    auto& queue = queue_for(stream);
+    const int sg = pick_fwht_sg(queue.get_device());
+    sycl::event ev;
+    if (mode == ActScaleMode::PerRow) {
+        auto go = [&](auto sg_tag) {
+            constexpr int S = decltype(sg_tag)::value;
+            using K_t = HadQuantPerRowKernel<S, BF16>;
+            return queue.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> smax(sycl::range<1>(K_t::kNw), h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * K_t::kWg, K_t::kWg),
+                               K_t{x, ldx, q, s, K, smax});
+            });
+        };
+        if (sg == 16) ev = go(std::integral_constant<int, 16>{});
+        else if (sg == 64) ev = go(std::integral_constant<int, 64>{});
+        else ev = go(std::integral_constant<int, 32>{});
+    } else {
+        const bool g256 = (mode == ActScaleMode::Group256);
+        const int64_t ngrp = static_cast<int64_t>(M) * (K / (g256 ? 256 : kBlockK));
+        auto go = [&](auto sg_tag, auto g256_tag) {
+            constexpr int S = decltype(sg_tag)::value;
+            constexpr bool G2 = decltype(g256_tag)::value;
+            using K_t = HadQuantGroupKernel<S, BF16, G2>;
+            constexpr int64_t per_wg = K_t::kWg / S;
+            const size_t groups = static_cast<size_t>((ngrp + per_wg - 1) / per_wg);
+            return queue.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{x, ldx, q, s, M, K});
+        };
+        if (sg == 16) {
+            ev = g256 ? go(std::integral_constant<int, 16>{}, std::true_type{})
+                      : go(std::integral_constant<int, 16>{}, std::false_type{});
+        } else if (sg == 64) {
+            ev = g256 ? go(std::integral_constant<int, 64>{}, std::true_type{})
+                      : go(std::integral_constant<int, 64>{}, std::false_type{});
+        } else {
+            ev = g256 ? go(std::integral_constant<int, 32>{}, std::true_type{})
+                      : go(std::integral_constant<int, 32>{}, std::false_type{});
+        }
+    }
+    finish_launch(stream, ev, "iqr_had_quant_act_i8");
+}
+
+template<bool BF16>
+void launch_rmsnorm_had_quant(const void* x, void* residual, const void* norm_w, int M, int K, float eps, float wadd,
+                              int8_t* q, float* s, void* out_norm, ActScaleMode mode, void* stream) {
+    if (M <= 0 || K <= 0 || (K % kBlockK) != 0) throw core::DeviceError("iqr::rmsnorm_had_quant_i8: invalid shape");
+    auto& queue = queue_for(stream);
+    const int sg = pick_fwht_sg(queue.get_device());
+    auto go = [&](auto sg_tag) {
+        constexpr int S = decltype(sg_tag)::value;
+        using K_t = RmsNormHadQuantKernel<S, BF16>;
+        return queue.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sred(sycl::range<1>(K_t::kNw), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * K_t::kWg, K_t::kWg),
+                           K_t{x, residual, norm_w, out_norm, q, s, K, eps, wadd, static_cast<int>(mode), sred});
+        });
+    };
+    sycl::event ev;
+    if (sg == 16) ev = go(std::integral_constant<int, 16>{});
+    else if (sg == 64) ev = go(std::integral_constant<int, 64>{});
+    else ev = go(std::integral_constant<int, 32>{});
+    finish_launch(stream, ev, "iqr_rmsnorm_had_quant_i8");
+}
+
+template<bool BF16>
+void launch_gated_had_quant(const void* gate_up, const void* up_opt, int M, int K, ActMode act, int8_t* q, float* s,
+                            void* out_gated, ActScaleMode mode, void* stream) {
+    if (M <= 0 || K <= 0 || (K % kBlockK) != 0) throw core::DeviceError("iqr::gated_had_quant_i8: invalid shape");
+    auto& queue = queue_for(stream);
+    const int sg = pick_fwht_sg(queue.get_device());
+    sycl::event ev;
+    if (mode == ActScaleMode::PerRow) {
+        auto go = [&](auto sg_tag) {
+            constexpr int S = decltype(sg_tag)::value;
+            using K_t = GatedHadQuantPerRowKernel<S, BF16>;
+            return queue.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> smax(sycl::range<1>(K_t::kNw), h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * K_t::kWg, K_t::kWg),
+                               K_t{gate_up, up_opt, out_gated, q, s, K, static_cast<int>(act), smax});
+            });
+        };
+        if (sg == 16) ev = go(std::integral_constant<int, 16>{});
+        else if (sg == 64) ev = go(std::integral_constant<int, 64>{});
+        else ev = go(std::integral_constant<int, 32>{});
+    } else {
+        const bool g256 = (mode == ActScaleMode::Group256);
+        const int64_t ngrp = static_cast<int64_t>(M) * (K / (g256 ? 256 : kBlockK));
+        auto go = [&](auto sg_tag, auto g256_tag) {
+            constexpr int S = decltype(sg_tag)::value;
+            constexpr bool G2 = decltype(g256_tag)::value;
+            using K_t = GatedHadQuantGroupKernel<S, BF16, G2>;
+            constexpr int64_t per_wg = K_t::kWg / S;
+            const size_t groups = static_cast<size_t>((ngrp + per_wg - 1) / per_wg);
+            return queue.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                      K_t{gate_up, up_opt, out_gated, q, s, M, K, static_cast<int>(act)});
+        };
+        if (sg == 16) {
+            ev = g256 ? go(std::integral_constant<int, 16>{}, std::true_type{})
+                      : go(std::integral_constant<int, 16>{}, std::false_type{});
+        } else if (sg == 64) {
+            ev = g256 ? go(std::integral_constant<int, 64>{}, std::true_type{})
+                      : go(std::integral_constant<int, 64>{}, std::false_type{});
+        } else {
+            ev = g256 ? go(std::integral_constant<int, 32>{}, std::true_type{})
+                      : go(std::integral_constant<int, 32>{}, std::false_type{});
+        }
+    }
+    finish_launch(stream, ev, "iqr_gated_had_quant_i8");
+}
+
+template<int B, int SC, int MT, int KW, int SG, bool BF16_OUT>
+sycl::event submit_gemv_mad(sycl::queue& q, const DevCtx& c, const int8_t* xq, const float* xs, float* y_f32,
+                            uint16_t* y_bf16, int64_t ldy, int m0, int m_cnt, bool add) {
+    using K_t = IqrGemvMadKernel<B, SC, MT, KW, SG, BF16_OUT>;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(static_cast<size_t>(KW) * 16u * static_cast<size_t>(MT)), h);
+        const size_t groups = static_cast<size_t>(c.N / 16u);
+        h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                       K_t{c, xq, xs, y_f32, y_bf16, ldy, m0, m_cnt, add, s_red});
+    });
+}
+
+template<int B, int SC, bool BF16_OUT>
+sycl::event dispatch_gemv_mad_kw(sycl::queue& q, const DevCtx& c, const int8_t* xq, const float* xs, int M,
+                                 float* y_f32, uint16_t* y_bf16, int64_t ldy, bool add) {
+    const int sg = pick_gemv_sg(q.get_device());
+    const bool use_kw8 = (c.N < 4096u) && (c.nkb >= 8u);
+    sycl::event last;
+    if (M == 1) {
+        if (sg == 16) {
+            return use_kw8 ? submit_gemv_mad<B, SC, 1, 8, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add)
+                           : submit_gemv_mad<B, SC, 1, 4, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add);
+        }
+        return use_kw8 ? submit_gemv_mad<B, SC, 1, 8, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add)
+                       : submit_gemv_mad<B, SC, 1, 4, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, 0, 1, add);
+    }
+    for (int m0 = 0; m0 < M; m0 += 4) {
+        const int mc = std::min(4, M - m0);
+        if (sg == 16) {
+            last = use_kw8 ? submit_gemv_mad<B, SC, 4, 8, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, m0, mc, add)
+                           : submit_gemv_mad<B, SC, 4, 4, 16, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, m0, mc, add);
+        } else {
+            last = use_kw8 ? submit_gemv_mad<B, SC, 4, 8, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, m0, mc, add)
+                           : submit_gemv_mad<B, SC, 4, 4, 32, BF16_OUT>(q, c, xq, xs, y_f32, y_bf16, ldy, m0, mc, add);
+        }
+    }
+    return last;
+}
+
+template<int B, bool BF16_OUT>
+sycl::event dispatch_gemv_mad_sc(sycl::queue& q, const DevCtx& c, const int8_t* xq, const float* xs, int M,
+                                 float* y_f32, uint16_t* y_bf16, int64_t ldy, bool add) {
+    switch (static_cast<ScaleKind>(c.scale_kind)) {
+        case ScaleKind::RowF32:
+            return dispatch_gemv_mad_kw<B, static_cast<int>(ScaleKind::RowF32), BF16_OUT>(q, c, xq, xs, M, y_f32,
+                                                                                          y_bf16, ldy, add);
+        case ScaleKind::Bf16Group128:
+            return dispatch_gemv_mad_kw<B, static_cast<int>(ScaleKind::Bf16Group128), BF16_OUT>(q, c, xq, xs, M, y_f32,
+                                                                                                y_bf16, ldy, add);
+        case ScaleKind::E4m3Group128TensorF32:
+            return dispatch_gemv_mad_kw<B, static_cast<int>(ScaleKind::E4m3Group128TensorF32), BF16_OUT>(
+                q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
+        case ScaleKind::E4m3Group128RowF32:
+            return dispatch_gemv_mad_kw<B, static_cast<int>(ScaleKind::E4m3Group128RowF32), BF16_OUT>(
+                q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
+        default: throw core::DeviceError("iqr::gemm: unsupported TrellisMad scale kind");
+    }
+}
+
+template<int B, int KIND_V, int SC, bool BF16_OUT>
+sycl::event submit_gemv_lut(sycl::queue& q, const DevCtx& c, const int8_t* xq, const float* xs, int M, float* y_f32,
+                            uint16_t* y_bf16, int64_t ldy, bool add) {
+    using K_t = IqrGemvLutKernel<B, KIND_V, SC, 4, BF16_OUT>;
+    const size_t lut_n = (KIND_V == static_cast<int>(Kind::TrellisLut))
+                             ? (size_t{1} << c.state_bits)
+                             : (KIND_V == static_cast<int>(Kind::ScalarTable) ? 256u : 4u);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<int8_t, 1> s_lut(sycl::range<1>(lut_n), h);
+        sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
+        const size_t groups = static_cast<size_t>(c.N / 16u);
+        h.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                       K_t{c, xq, xs, y_f32, y_bf16, ldy, M, add, s_lut, s_red});
+    });
+}
+
+template<int B, bool BF16_OUT>
+sycl::event dispatch_gemv_lut(sycl::queue& q, const DevCtx& c, const int8_t* xq, const float* xs, int M, float* y_f32,
+                              uint16_t* y_bf16, int64_t ldy, bool add) {
+    if (c.kind == static_cast<uint32_t>(Kind::TrellisLut)) {
+        switch (static_cast<ScaleKind>(c.scale_kind)) {
+            case ScaleKind::E4m3Group128TensorF32:
+                return submit_gemv_lut<B, static_cast<int>(Kind::TrellisLut),
+                                       static_cast<int>(ScaleKind::E4m3Group128TensorF32), BF16_OUT>(
+                    q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
+            case ScaleKind::Bf16Group128:
+                return submit_gemv_lut<B, static_cast<int>(Kind::TrellisLut),
+                                       static_cast<int>(ScaleKind::Bf16Group128), BF16_OUT>(q, c, xq, xs, M, y_f32,
+                                                                                            y_bf16, ldy, add);
+            case ScaleKind::RowF32:
+                return submit_gemv_lut<B, static_cast<int>(Kind::TrellisLut), static_cast<int>(ScaleKind::RowF32),
+                                       BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
+            default:
+                return submit_gemv_lut<B, static_cast<int>(Kind::TrellisLut),
+                                       static_cast<int>(ScaleKind::E4m3Group128RowF32), BF16_OUT>(
+                    q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
+        }
+    }
+    if (c.kind == static_cast<uint32_t>(Kind::ScalarTable)) {
+        return submit_gemv_lut<B, static_cast<int>(Kind::ScalarTable), static_cast<int>(ScaleKind::Bf16Group128),
+                               BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
+    }
+    return submit_gemv_lut<B, static_cast<int>(Kind::Zero), static_cast<int>(ScaleKind::Bf16Group128), BF16_OUT>(
+        q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
+}
+
+template<bool BF16_OUT>
+void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y_f32, uint16_t* y_bf16,
+                      int64_t ldy, void* stream, bool add) {
+    if (!w.codes || !w.scale || !xq || !xs || (BF16_OUT ? !y_bf16 : !y_f32) || M <= 0 || w.rows <= 0 || w.cols <= 0 ||
+        (w.cols % kBlockK) != 0) {
+        throw core::DeviceError("iqr::gemm: invalid arguments");
+    }
+    if (w.form.kind != Kind::SignedI8 && (w.rows % kTileRows) != 0) {
+        throw core::DeviceError("iqr::gemm: rows must be a multiple of 16");
+    }
+    auto& q = queue_for(stream);
+
+    // Prefer 3-GPU matrix engine path for M >= 2 (or M >= 1 if MMA reports faster) when usable.
+    if (M >= 2) {
+        sycl::event ev;
+        if (iqr_mma_gemm(q, w, xq, xs, M, y_f32, y_bf16, ldy, add, ev)) {
+            finish_launch(stream, ev, "iqr_mma_gemm");
+            return;
+        }
+    }
+
+    const DevCtx c = make_dev_ctx(w);
+    sycl::event ev;
+    if (w.form.kind == Kind::SignedI8) {
+        const size_t groups = static_cast<size_t>((w.rows + 3) / 4);
+        if (w.form.scale == ScaleKind::U8Group256RowBf16) {
+            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::U8Group256RowBf16), BF16_OUT>;
+            ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                K_t{c, xq, xs, y_f32, y_bf16, ldy, M, add});
+        } else {
+            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::Bf16Group128), BF16_OUT>;
+            ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                                K_t{c, xq, xs, y_f32, y_bf16, ldy, M, add});
+        }
+    } else if (w.form.kind == Kind::TrellisMad) {
+        switch (w.form.bits) {
+            case 2: ev = dispatch_gemv_mad_sc<2, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 3: ev = dispatch_gemv_mad_sc<3, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 4: ev = dispatch_gemv_mad_sc<4, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 5: ev = dispatch_gemv_mad_sc<5, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 6: ev = dispatch_gemv_mad_sc<6, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 7: ev = dispatch_gemv_mad_sc<7, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            default: throw core::DeviceError("iqr::gemm: unsupported TrellisMad bit width");
+        }
+    } else {
+        switch (w.form.bits) {
+            case 2: ev = dispatch_gemv_lut<2, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 3: ev = dispatch_gemv_lut<3, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 4: ev = dispatch_gemv_lut<4, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 5: ev = dispatch_gemv_lut<5, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 6: ev = dispatch_gemv_lut<6, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 7: ev = dispatch_gemv_lut<7, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            default: throw core::DeviceError("iqr::gemm: unsupported bit width");
+        }
+    }
+    finish_launch(stream, ev, "iqr_gemm");
+}
+
+template<bool BF16_IN>
+void launch_logits_vocab_impl(const VheadDev& head, const void* x, int64_t ldx, int M, float* logits, int64_t ld_logits,
+                              void* scratch, void* stream) {
+    if (head.n_classes <= 0 || head.n_classes > kMaxVheadClasses || head.n_vocab <= 0 || head.cols <= 0 ||
+        (head.cols % kBlockK) != 0 || M <= 0 || !x || !logits || !scratch) {
+        throw core::DeviceError("iqr::logits_vocab: invalid arguments");
+    }
+    auto& q = queue_for(stream);
+    const size_t x_bytes = align256(static_cast<size_t>(M) * static_cast<size_t>(head.cols));
+    auto* xh = static_cast<int8_t*>(scratch);
+    auto* xl = xh + x_bytes;
+    auto* xs = reinterpret_cast<float*>(xl + x_bytes);
+
+    // Step 1: 16-bit split int8 rotated activation quantization
+    const int sg_q = pick_fwht_sg(q.get_device());
+    const int64_t nblk = static_cast<int64_t>(M) * static_cast<int64_t>(head.cols / kBlockK);
+    auto launch_q = [&](auto sg_tag) {
+        constexpr int S = decltype(sg_tag)::value;
+        using K_t = VocabQuant16Kernel<S, BF16_IN>;
+        constexpr int64_t per_wg = K_t::kWg / S;
+        const size_t groups = static_cast<size_t>((nblk + per_wg - 1) / per_wg);
+        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
+                              K_t{x, ldx, xh, xl, xs, M, head.cols});
+    };
+    if (sg_q == 16) (void) launch_q(std::integral_constant<int, 16>{});
+    else if (sg_q == 64) (void) launch_q(std::integral_constant<int, 64>{});
+    else (void) launch_q(std::integral_constant<int, 32>{});
+
+    // Step 2: For M >= 2 try 3-GPU MMA vhead kernel first
+    if (M >= 2) {
+        sycl::event ev;
+        if (iqr_mma_logits_vocab(q, head, xh, xl, xs, M, logits, ld_logits, ev)) {
+            finish_launch(stream, ev, "iqr_mma_logits_vocab");
+            return;
+        }
+    }
+
+    // Sort classes widest bit-width first so cheap narrow classes fill the GPU tail
+    int ord[kMaxVheadClasses];
+    for (int i = 0; i < head.n_classes; ++i) ord[i] = i;
+    std::sort(ord, ord + head.n_classes, [&](int a, int b) {
+        return head.classes[a].weight.form.bits > head.classes[b].weight.form.bits;
+    });
+
+    VheadArg arg{};
+    arg.n_classes = static_cast<uint32_t>(head.n_classes);
+    arg.vocab_offset = head.vocab_offset;
+    arg.n_vocab = static_cast<uint32_t>(head.n_vocab);
+    arg.K = static_cast<uint32_t>(head.cols);
+    arg.nkb = static_cast<uint32_t>(head.cols / kBlockK);
+    uint32_t total_blocks = 0;
+    for (int i = 0; i < head.n_classes; ++i) {
+        const VheadClassDev& src = head.classes[ord[i]];
+        if (!src.weight.codes || !src.weight.scale || !src.ids || src.weight.rows <= 0 || (src.weight.rows % 16) != 0) {
+            throw core::DeviceError("iqr::logits_vocab: invalid class");
+        }
+        VheadClassArg& dst = arg.cls[i];
+        dst.c = make_dev_ctx(src.weight);
+        dst.ids = src.ids;
+        dst.bits = static_cast<uint32_t>(src.weight.form.bits);
+        dst.blk0 = total_blocks;
+        total_blocks += static_cast<uint32_t>(src.weight.rows / 16);
+    }
+
+    const int sg = pick_gemv_sg(q.get_device());
+    sycl::event ev;
+    if (sg == 16) {
+        using K_t = VheadDp4aKernel<4, 16>;
+        ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total_blocks) * K_t::kWg, K_t::kWg),
+                           K_t{arg, xh, xl, xs, M, logits, ld_logits, s_red});
+        });
+    } else {
+        using K_t = VheadDp4aKernel<4, 32>;
+        ev = q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> s_red(sycl::range<1>(64u), h);
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total_blocks) * K_t::kWg, K_t::kWg),
+                           K_t{arg, xh, xl, xs, M, logits, ld_logits, s_red});
+        });
+    }
+    finish_launch(stream, ev, "iqr_logits_vocab");
+}
+
+template<bool BF16_OUT>
+void launch_embed_impl(const WeightDev& em, const int32_t* token_ids, int M, void* out, int64_t ld_out, void* stream) {
+    if (!em.codes || !em.scale || !token_ids || !out || M <= 0 || em.rows <= 0 || em.cols <= 0 ||
+        (em.cols % kBlockK) != 0) {
+        throw core::DeviceError("iqr::embed_lookup: invalid arguments");
+    }
+    auto& q = queue_for(stream);
+    const int sg = pick_fwht_sg(q.get_device());
+    const int64_t nblk = static_cast<int64_t>(M) * static_cast<int64_t>(em.cols / kBlockK);
+    auto go = [&](auto sg_tag) {
+        constexpr int S = decltype(sg_tag)::value;
+        using K_t = EmbedLookupKernel<S, BF16_OUT>;
+        constexpr int64_t per_wg = K_t::kWg / S;
+        const size_t groups = static_cast<size_t>((nblk + per_wg - 1) / per_wg);
+        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{em, token_ids, M, out, ld_out});
+    };
+    sycl::event ev;
+    if (sg == 16) ev = go(std::integral_constant<int, 16>{});
+    else if (sg == 64) ev = go(std::integral_constant<int, 64>{});
+    else ev = go(std::integral_constant<int, 32>{});
+    finish_launch(stream, ev, "iqr_embed_lookup");
+}
+
+}  // namespace
+
+void had_quant_act_i8(const float* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode, void* stream) {
+    launch_had_quant<false>(x, ldx, M, K, q, s, mode, stream);
+}
+
+void had_quant_act_i8_bf16(const uint16_t* x, int64_t ldx, int M, int K, int8_t* q, float* s, ActScaleMode mode,
+                           void* stream) {
+    launch_had_quant<true>(x, ldx, M, K, q, s, mode, stream);
+}
+
+void rmsnorm_had_quant_i8(const float* x, float* residual_inout, const float* norm_w, int M, int K, float eps,
+                          float wadd, int8_t* q, float* s, float* out_norm_opt, ActScaleMode mode, void* stream) {
+    launch_rmsnorm_had_quant<false>(x, residual_inout, norm_w, M, K, eps, wadd, q, s, out_norm_opt, mode, stream);
+}
+
+void rmsnorm_had_quant_i8_bf16(const uint16_t* x, uint16_t* residual_inout, const uint16_t* norm_w, int M, int K,
+                               float eps, float wadd, int8_t* q, float* s, uint16_t* out_norm_opt, ActScaleMode mode,
+                               void* stream) {
+    launch_rmsnorm_had_quant<true>(x, residual_inout, norm_w, M, K, eps, wadd, q, s, out_norm_opt, mode, stream);
+}
+
+void gated_had_quant_i8(const float* gate_up, const float* up_opt, int M, int K, ActMode act, int8_t* q, float* s,
+                        float* out_gated_opt, ActScaleMode mode, void* stream) {
+    launch_gated_had_quant<false>(gate_up, up_opt, M, K, act, q, s, out_gated_opt, mode, stream);
+}
+
+void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, int M, int K, ActMode act, int8_t* q,
+                             float* s, uint16_t* out_gated_opt, ActScaleMode mode, void* stream) {
+    launch_gated_had_quant<true>(gate_up, up_opt, M, K, act, q, s, out_gated_opt, mode, stream);
+}
+
+void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream, bool add) {
+    launch_gemm_impl<false>(w, xq, xs, M, y, nullptr, ldy, stream, add);
+}
+
+void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy, void* stream) {
+    launch_gemm_impl<true>(w, xq, xs, M, nullptr, y, ldy, stream, false);
+}
+
+void logits_vocab(const VheadDev& head, const float* x, int64_t ldx, int M, float* logits, int64_t ld_logits,
+                  void* scratch, void* stream) {
+    launch_logits_vocab_impl<false>(head, x, ldx, M, logits, ld_logits, scratch, stream);
+}
+
+void logits_vocab_bf16(const VheadDev& head, const uint16_t* x, int64_t ldx, int M, float* logits, int64_t ld_logits,
+                       void* scratch, void* stream) {
+    launch_logits_vocab_impl<true>(head, x, ldx, M, logits, ld_logits, scratch, stream);
+}
+
+void logits_i8(const WeightDev& head_i8, const float* x, int64_t ldx, int M, float* logits, int64_t ld_logits,
+               void* stream) {
+    if (head_i8.form.kind != Kind::SignedI8 || !head_i8.codes || !head_i8.scale || !x || !logits || M <= 0 ||
+        head_i8.rows <= 0 || head_i8.cols <= 0 || (head_i8.cols % kBlockK) != 0) {
+        throw core::DeviceError("iqr::logits_i8: invalid arguments");
+    }
+    auto& q = queue_for(stream);
+    const DevCtx c = make_dev_ctx(head_i8);
+    const size_t groups = static_cast<size_t>((head_i8.rows + 3) / 4);
+    sycl::event ev;
+    if (head_i8.form.scale == ScaleKind::U8Group256RowBf16) {
+        using K_t = LogitsI8Kernel<static_cast<int>(ScaleKind::U8Group256RowBf16)>;
+        ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{c, x, ldx, M, logits, ld_logits});
+    } else {
+        using K_t = LogitsI8Kernel<static_cast<int>(ScaleKind::Bf16Group128)>;
+        ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{c, x, ldx, M, logits, ld_logits});
+    }
+    finish_launch(stream, ev, "iqr_logits_i8");
+}
+
+void embed_lookup(const WeightDev& embed_canonical, const int32_t* token_ids, int M, float* out, int64_t ld_out,
+                  void* stream) {
+    launch_embed_impl<false>(embed_canonical, token_ids, M, out, ld_out, stream);
+}
+
+void embed_lookup_bf16(const WeightDev& embed_canonical, const int32_t* token_ids, int M, uint16_t* out,
+                       int64_t ld_out, void* stream) {
+    launch_embed_impl<true>(embed_canonical, token_ids, M, out, ld_out, stream);
+}
+
+}  // namespace strata::kernels::iqr

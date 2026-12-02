@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-// include/strata/core/coupled_draft.hpp - COUPLED DRAFT SAMPLING (STRATA_SPEC_COUPLED=1, off by default).
+// include/strata/core/coupled_draft.hpp - COUPLED DRAFT SAMPLING (on by default for temperature sampling;
+// XESTRATA_SPEC_COUPLED=0 or --no-coupled-draft turns it off).
 //
 // Under sampling the verify window samples row t of a window at position pos0 as Philox(seed, pos0 + t) over the
 // sampler chain (penalties -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
@@ -53,15 +54,20 @@ namespace strata::core {
 /// The longest penalty window the coupled drafter mirrors (serve's kPenaltyWindowCap).
 inline constexpr int kCoupledHistCap = 4096;
 
+/// The default for coupled draft sampling: ON for temperature sampling, off only when XESTRATA_SPEC_COUPLED=0.
+/// Greedy decoding (temperature == 0) is bit-exact regardless (SpecTree::walk_greedy), so the ON default only changes
+/// sampled requests.  --coupled-draft / --no-coupled-draft override it per run.
+inline bool coupled_draft_default() {
+    const char* e = strata::env_get("SPEC_COUPLED");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+}
+
 inline bool& coupled_draft_state() {
-    static bool on = [] {
-        const char* e = strata::env_get("SPEC_COUPLED");
-        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
-    }();
+    static bool on = coupled_draft_default();
     return on;
 }
 
-/// Whether coupled draft sampling is enabled (via STRATA_SPEC_COUPLED=1 or --coupled-draft CLI flag).
+/// Whether coupled draft sampling is enabled (the ON default, XESTRATA_SPEC_COUPLED=0, or the --coupled-draft flag).
 inline bool coupled_draft_env() {
     return coupled_draft_state();
 }
@@ -70,11 +76,49 @@ inline void set_coupled_draft(bool on) {
     coupled_draft_state() = on;
 }
 
+/// Verification mode for coupled draft sampling (XESTRATA_DRAFT_VERIFY=traversal|token).
+/// Greedy decoding (temperature == 0) always uses bit-exact argmax / SpecTree::walk_greedy regardless of this setting.
+enum class DraftVerifyMode {
+    Token,       ///< row-wise coupled verification (shared Philox/Gumbel uniform + exact token equality)
+    Traversal,   ///< exact Traversal Verification (Weng et al., arXiv:2505.12398) + RRS with top-K draft Q
+};
+
+inline DraftVerifyMode& draft_verify_mode_state() {
+    static DraftVerifyMode mode = [] {
+        const char* e = strata::env_get("DRAFT_VERIFY");
+        if (e != nullptr && std::strcmp(e, "token") == 0) return DraftVerifyMode::Token;
+        return DraftVerifyMode::Traversal;
+    }();
+    return mode;
+}
+
+/// Active coupled-draft verification mode (XESTRATA_DRAFT_VERIFY=traversal|token; default traversal).
+inline DraftVerifyMode draft_verify_mode() {
+    return draft_verify_mode_state();
+}
+
+inline void set_draft_verify_mode(DraftVerifyMode mode) {
+    draft_verify_mode_state() = mode;
+}
+
+inline bool draft_verify_traversal_active() {
+    return draft_verify_mode() == DraftVerifyMode::Traversal;
+}
+
 /// The MTP cell of chain step j after a window at `p` with `a` drafts accepted (draft() runs step j there).
 STRATA_COUPLED_HD inline int64_t coupled_draft_cell(int64_t p, int a, int j) { return p + a + j; }
 
 /// The Philox counter the verify window will draw for the row that checks the draft made at MTP cell `cell`.
 STRATA_COUPLED_HD inline uint64_t coupled_draft_counter(int64_t cell) { return (uint64_t) (cell + 1); }
+
+/// Next window's starting sequence position after a verify window (neural or wide 32-64 row Copy D0) at `p` accepts
+/// `accepted` drafts (commits `accepted + 1` tokens), preserving exact Philox counter alignment across hybrid rounds.
+STRATA_COUPLED_HD inline int64_t coupled_window_next_pos(int64_t p, int accepted) { return p + accepted + 1; }
+
+/// Philox counter for verify row `row` (0..63) of a window starting at `pos0`.
+STRATA_COUPLED_HD inline uint64_t coupled_window_counter(int64_t pos0, int row) {
+    return (uint64_t) (pos0 + (int64_t) row);
+}
 
 /// The penalty window the draft layer and the target use: min(penalty_last_n, cap), 0 when penalties are off.
 STRATA_COUPLED_HD inline int coupled_hist_len(int penalty_last_n, int cap) {

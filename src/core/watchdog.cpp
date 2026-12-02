@@ -9,21 +9,27 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/gpu_pause_time.hpp"
 #include "strata/core/stream_watch.hpp"
+#include "strata/core/vram_profile.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/env.hpp"
 #include "strata/platform/thread_name.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -33,6 +39,8 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <dbghelp.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -364,7 +372,402 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
             if (!line.empty()) std::fprintf(f, "%s\n", line.c_str());
             if (pass == 0) gpu_pause_before = now;
         }
+        if (pass == 0) dump_launch_ring(f, 16);
         std::fflush(f);
+    }
+}
+
+namespace {
+
+constexpr size_t kLaunchRingSize = 64;
+struct LaunchRingSlot {
+    std::atomic<uint64_t> seq{0};
+    int64_t ts_ms = 0;
+    const char* name = nullptr;
+    uint32_t g0 = 0, g1 = 0, g2 = 0;
+    uint32_t l0 = 0, l1 = 0, l2 = 0;
+    int32_t layer = -1;
+    int32_t rows = -1;
+    int32_t device = 0;
+};
+std::array<LaunchRingSlot, kLaunchRingSize> g_launch_ring;
+std::atomic<uint64_t> g_launch_seq{0};
+
+struct RegisteredDevice {
+    bool valid = false;
+    bool integrated = false;
+    std::string name;
+    std::string pci;
+};
+constexpr size_t kMaxRegDevices = 16;
+std::mutex g_reg_dev_mu;
+std::array<RegisteredDevice, kMaxRegDevices> g_reg_devices;
+
+RegisteredDevice lookup_registered_device(int ordinal) {
+    std::lock_guard<std::mutex> lock(g_reg_dev_mu);
+    if (ordinal >= 0 && static_cast<size_t>(ordinal) < kMaxRegDevices &&
+        g_reg_devices[static_cast<size_t>(ordinal)].valid) {
+        return g_reg_devices[static_cast<size_t>(ordinal)];
+    }
+    for (const auto& d : g_reg_devices) {
+        if (d.valid) return d;
+    }
+    return {};
+}
+
+std::string sanitize_pci_for_filename(const std::string& pci) {
+    if (pci.empty() || pci == "?") return "unknown";
+    std::string out;
+    out.reserve(pci.size());
+    for (char c : pci) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc)) out.push_back(static_cast<char>(std::tolower(uc)));
+        else out.push_back('_');
+    }
+    return out.empty() ? "unknown" : out;
+}
+
+std::filesystem::path hang_marker_dir() {
+#if defined(_WIN32)
+    if (const char* local = std::getenv("LOCALAPPDATA"); local != nullptr && *local != '\0')
+        return std::filesystem::path(local) / "xestrata";
+    if (const char* home = std::getenv("USERPROFILE"); home != nullptr && *home != '\0')
+        return std::filesystem::path(home) / ".config" / "xestrata";
+    return std::filesystem::temp_directory_path() / "xestrata";
+#else
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && *xdg != '\0')
+        return std::filesystem::path(xdg) / "xestrata";
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0')
+        return std::filesystem::path(home) / ".config" / "xestrata";
+    return std::filesystem::path("/tmp") / ("xestrata-" + std::to_string(static_cast<unsigned long>(getuid())));
+#endif
+}
+
+std::string utc_now_iso8601() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_utc{};
+#if defined(_WIN32)
+    gmtime_s(&tm_utc, &now);
+#else
+    gmtime_r(&now, &tm_utc);
+#endif
+    char buf[32] = {};
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    return buf;
+}
+
+std::string trim_copy(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+}  // namespace
+
+void record_gpu_launch(const char* name, int32_t layer, int32_t rows,
+                       uint32_t g0, uint32_t g1, uint32_t g2,
+                       uint32_t l0, uint32_t l1, uint32_t l2,
+                       int32_t device) noexcept {
+    const uint64_t seq = g_launch_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    LaunchRingSlot& slot = g_launch_ring[static_cast<size_t>((seq - 1) % kLaunchRingSize)];
+    // Odd sequence number marks an in-progress write; even (2 * seq) marks a committed snapshot.
+    slot.seq.store(seq * 2 - 1, std::memory_order_release);
+    slot.ts_ms = progress_now_ms();
+    slot.name = name != nullptr ? name : "<unnamed>";
+    slot.g0 = g0;
+    slot.g1 = g1;
+    slot.g2 = g2;
+    slot.l0 = l0;
+    slot.l1 = l1;
+    slot.l2 = l2;
+    slot.layer = layer;
+    slot.rows = rows;
+    slot.device = device;
+    slot.seq.store(seq * 2, std::memory_order_release);
+}
+
+LaunchRingEntry last_gpu_launch() noexcept {
+    const uint64_t head = g_launch_seq.load(std::memory_order_acquire);
+    if (head == 0) return {};
+    const LaunchRingSlot& slot = g_launch_ring[static_cast<size_t>((head - 1) % kLaunchRingSize)];
+    for (int tries = 0; tries < 4; ++tries) {
+        const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0) continue;
+        LaunchRingEntry e;
+        e.seq = s1 / 2;
+        e.ts_ms = slot.ts_ms;
+        e.name = slot.name;
+        e.g0 = slot.g0;
+        e.g1 = slot.g1;
+        e.g2 = slot.g2;
+        e.l0 = slot.l0;
+        e.l1 = slot.l1;
+        e.l2 = slot.l2;
+        e.layer = slot.layer;
+        e.rows = slot.rows;
+        e.device = slot.device;
+        const uint64_t s2 = slot.seq.load(std::memory_order_acquire);
+        if (s1 == s2) return e;
+    }
+    return {};
+}
+
+void dump_launch_ring(std::FILE* f, size_t max_entries) noexcept {
+    if (f == nullptr) f = stderr;
+    const uint64_t head = g_launch_seq.load(std::memory_order_acquire);
+    if (head == 0) return;
+    const size_t cap = std::min<size_t>(std::min<size_t>(max_entries, kLaunchRingSize), static_cast<size_t>(head));
+    if (cap == 0) return;
+    const uint64_t first = head - static_cast<uint64_t>(cap) + 1;
+    const int64_t now_ms = progress_now_ms();
+    std::fprintf(f, "  recent GPU launches (last %zu of %llu total, oldest first):\n",
+                 cap, static_cast<unsigned long long>(head));
+    for (uint64_t s = first; s <= head; ++s) {
+        const LaunchRingSlot& slot = g_launch_ring[static_cast<size_t>((s - 1) % kLaunchRingSize)];
+        const uint64_t v1 = slot.seq.load(std::memory_order_acquire);
+        if (v1 != s * 2) continue;
+        const char* nm = slot.name != nullptr ? slot.name : "<unnamed>";
+        const int64_t age = now_ms >= slot.ts_ms ? (now_ms - slot.ts_ms) : 0;
+        const int32_t layer = slot.layer;
+        const int32_t rows = slot.rows;
+        const int32_t dev = slot.device;
+        const uint32_t g0 = slot.g0, g1 = slot.g1, g2 = slot.g2;
+        const uint32_t l0 = slot.l0, l1 = slot.l1, l2 = slot.l2;
+        if (slot.seq.load(std::memory_order_acquire) != v1) continue;
+        std::fprintf(f, "    #%llu [-%lld ms] dev=%d %s layer=%d rows=%d",
+                     static_cast<unsigned long long>(s), static_cast<long long>(age),
+                     dev, nm, layer, rows);
+        if (g0 != 0 || l0 != 0)
+            std::fprintf(f, " grid=(%u,%u,%u) local=(%u,%u,%u)", g0, g1, g2, l0, l1, l2);
+        std::fprintf(f, "\n");
+    }
+}
+
+void watchdog_register_device(int ordinal, const std::string& name, const std::string& pci, bool integrated) {
+    if (ordinal < 0 || static_cast<size_t>(ordinal) >= kMaxRegDevices) return;
+    std::lock_guard<std::mutex> lock(g_reg_dev_mu);
+    auto& slot = g_reg_devices[static_cast<size_t>(ordinal)];
+    slot.valid = true;
+    slot.integrated = integrated;
+    slot.name = name;
+    slot.pci = pci;
+}
+
+std::string hang_marker_path(const std::string& pci) {
+    const std::filesystem::path p = hang_marker_dir() / ("gpu_hang_" + sanitize_pci_for_filename(pci) + ".txt");
+    return p.string();
+}
+
+std::string current_boot_id() {
+#if defined(_WIN32)
+    const uint64_t up_s = GetTickCount64() / 1000ull;
+    const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+    const int64_t boot_s = now_s - static_cast<int64_t>(up_s);
+    return std::to_string(static_cast<long long>(boot_s));
+#else
+    std::ifstream in("/proc/sys/kernel/random/boot_id");
+    std::string id;
+    if (std::getline(in, id)) {
+        id = trim_copy(id);
+        if (!id.empty()) return id;
+    }
+    return "unknown";
+#endif
+}
+
+bool boot_ids_match(const std::string& recorded_boot, const std::string& current_boot) {
+    if (recorded_boot.empty() || current_boot.empty() || recorded_boot == "unknown" || current_boot == "unknown")
+        return false;
+#if defined(_WIN32)
+    char* e1 = nullptr;
+    char* e2 = nullptr;
+    const long long t1 = std::strtoll(recorded_boot.c_str(), &e1, 10);
+    const long long t2 = std::strtoll(current_boot.c_str(), &e2, 10);
+    if (e1 != recorded_boot.c_str() && *e1 == '\0' && e2 != current_boot.c_str() && *e2 == '\0') {
+        const long long diff = t1 >= t2 ? (t1 - t2) : (t2 - t1);
+        return diff <= 120;
+    }
+    return recorded_boot == current_boot;
+#else
+    return recorded_boot == current_boot;
+#endif
+}
+
+bool write_hang_marker(const GpuHangMarker& m) {
+    try {
+        const std::filesystem::path target(hang_marker_path(m.pci));
+        std::error_code ec;
+        std::filesystem::create_directories(target.parent_path(), ec);
+#if defined(_WIN32)
+        const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+        const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+        const std::filesystem::path tmp = target.string() + ".tmp." + std::to_string(pid);
+        std::FILE* f = std::fopen(tmp.string().c_str(), "wb");
+        if (f == nullptr) return false;
+        std::fprintf(f, "time=%s\n", m.time_utc.c_str());
+        std::fprintf(f, "program=%s\n", m.program.c_str());
+        std::fprintf(f, "kernel=%s\n", m.kernel.c_str());
+        std::fprintf(f, "kind=%s\n", m.kind.c_str());
+        std::fprintf(f, "gpu=%s\n", m.gpu.c_str());
+        std::fprintf(f, "pci=%s\n", m.pci.c_str());
+        std::fprintf(f, "integrated=%d\n", m.integrated ? 1 : 0);
+        std::fprintf(f, "boot=%s\n", m.boot.c_str());
+        std::fprintf(f, "grid=%s\n", m.grid.c_str());
+        std::fprintf(f, "local=%s\n", m.local.c_str());
+        std::fprintf(f, "layer=%d\n", m.layer);
+        std::fprintf(f, "rows=%d\n", m.rows);
+        std::fprintf(f, "elapsed_s=%lld\n", static_cast<long long>(m.elapsed_s));
+        std::fprintf(f, "exit_code=%d\n", m.exit_code);
+        const bool ok = std::fflush(f) == 0 && std::ferror(f) == 0;
+        std::fclose(f);
+        if (!ok) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        std::filesystem::rename(tmp, target, ec);
+        if (ec) {
+            std::filesystem::remove(target, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, target, ec);
+            if (ec) {
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool read_hang_marker(const std::string& pci, GpuHangMarker& out, bool* corrupt) {
+    if (corrupt != nullptr) *corrupt = false;
+    out = GpuHangMarker{};
+    const std::filesystem::path target(hang_marker_path(pci));
+    std::error_code ec;
+    if (!std::filesystem::exists(target, ec) || ec) return false;
+    std::ifstream in(target);
+    if (!in) {
+        if (corrupt != nullptr) *corrupt = true;
+        return false;
+    }
+    std::string line;
+    int fields = 0;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = trim_copy(line.substr(0, eq));
+        const std::string v = trim_copy(line.substr(eq + 1));
+        if (k == "time") { out.time_utc = v; ++fields; }
+        else if (k == "program") { out.program = v; ++fields; }
+        else if (k == "kernel") { out.kernel = v; ++fields; }
+        else if (k == "kind") { out.kind = v; ++fields; }
+        else if (k == "gpu") { out.gpu = v; ++fields; }
+        else if (k == "pci") { out.pci = v; ++fields; }
+        else if (k == "integrated") { out.integrated = (v == "1" || v == "true"); ++fields; }
+        else if (k == "boot") { out.boot = v; ++fields; }
+        else if (k == "grid") { out.grid = v; ++fields; }
+        else if (k == "local") { out.local = v; ++fields; }
+        else if (k == "layer") { out.layer = static_cast<int32_t>(std::strtol(v.c_str(), nullptr, 10)); ++fields; }
+        else if (k == "rows") { out.rows = static_cast<int32_t>(std::strtol(v.c_str(), nullptr, 10)); ++fields; }
+        else if (k == "elapsed_s") { out.elapsed_s = std::strtoll(v.c_str(), nullptr, 10); ++fields; }
+        else if (k == "exit_code") { out.exit_code = static_cast<int>(std::strtol(v.c_str(), nullptr, 10)); ++fields; }
+    }
+    if (fields == 0 || out.boot.empty()) {
+        if (corrupt != nullptr) *corrupt = true;
+        return false;
+    }
+    return true;
+}
+
+bool clear_hang_marker(const std::string& pci) {
+    std::error_code ec;
+    return std::filesystem::remove(hang_marker_path(pci), ec) && !ec;
+}
+
+int clear_all_hang_markers() {
+    int removed = 0;
+    std::error_code ec;
+    const std::filesystem::path dir = hang_marker_dir();
+    if (!std::filesystem::is_directory(dir, ec) || ec) return 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("gpu_hang_", 0) == 0 && name.size() > 4 && name.compare(name.size() - 4, 4, ".txt") == 0) {
+            std::error_code rm_ec;
+            if (std::filesystem::remove(entry.path(), rm_ec) && !rm_ec) ++removed;
+        }
+    }
+    return removed;
+}
+
+bool ignore_hang_marker_env() {
+    const char* v = strata::env_get("IGNORE_HANG");
+    if (v == nullptr || *v == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "yes") == 0;
+}
+
+[[noreturn]] void gpu_fatal(int exit_code, const char* kind, const char* detail,
+                            int device_ordinal, int64_t elapsed_s) {
+    static std::atomic<bool> entered{false};
+    if (entered.exchange(true, std::memory_order_acq_rel)) {
+        std::_Exit(exit_code);
+    }
+    const RegisteredDevice dev = lookup_registered_device(device_ordinal);
+    const LaunchRingEntry last = last_gpu_launch();
+    // An integrated GPU shares system display memory: escalate hang exits to fatal (reboot required).
+    const int eff_code = (dev.valid && dev.integrated && exit_code == kExitGpuRecoverable)
+                             ? kExitGpuFatal
+                             : exit_code;
+    std::fprintf(stderr, "xestrata gpu-failsafe: FATAL (%s, exit %d) on GPU \"%s\" (pci=%s, integrated=%d): %s\n",
+                 kind != nullptr ? kind : "gpu_fault", eff_code,
+                 dev.valid ? dev.name.c_str() : "unknown",
+                 dev.valid ? dev.pci.c_str() : "?",
+                 dev.integrated ? 1 : 0,
+                 detail != nullptr ? detail : "");
+    dump_launch_ring(stderr, kLaunchRingSize);
+
+    GpuHangMarker m;
+    m.time_utc = utc_now_iso8601();
+    m.program = "xestrata-engine";
+    m.kernel = last.name != nullptr ? last.name : "none";
+    m.kind = kind != nullptr ? kind : "gpu_fault";
+    m.gpu = dev.valid ? dev.name : "unknown";
+    m.pci = dev.valid ? dev.pci : "?";
+    m.integrated = dev.integrated;
+    m.boot = current_boot_id();
+    char gbuf[64], lbuf[64];
+    std::snprintf(gbuf, sizeof gbuf, "%u,%u,%u", last.g0, last.g1, last.g2);
+    std::snprintf(lbuf, sizeof lbuf, "%u,%u,%u", last.l0, last.l1, last.l2);
+    m.grid = gbuf;
+    m.local = lbuf;
+    m.layer = last.layer;
+    m.rows = last.rows;
+    m.elapsed_s = elapsed_s;
+    m.exit_code = eff_code;
+    if (write_hang_marker(m)) {
+        std::fprintf(stderr, "xestrata gpu-failsafe: wrote hang marker %s\n", hang_marker_path(m.pci).c_str());
+    }
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(eff_code);
+}
+
+void maybe_inject_gpu_fault_test(int device_ordinal) {
+    const char* mode = strata::env_get("GPU_FAULT_TEST");
+    if (mode == nullptr || *mode == '\0') return;
+    if (std::strcmp(mode, "hang") == 0) {
+        record_gpu_launch("fault_test_kernel", 0, 1, 64, 1, 1, 32, 1, 1, device_ordinal);
+        gpu_fatal(kExitGpuRecoverable, "fault_test_hang",
+                  "injected GPU hang via XESTRATA_GPU_FAULT_TEST=hang", device_ordinal, 0);
+    }
+    if (std::strcmp(mode, "lost") == 0) {
+        record_gpu_launch("fault_test_kernel", 0, 1, 64, 1, 1, 32, 1, 1, device_ordinal);
+        gpu_fatal(kExitGpuFatal, "fault_test_lost",
+                  "injected GPU device-lost via XESTRATA_GPU_FAULT_TEST=lost", device_ordinal, 0);
     }
 }
 
@@ -399,13 +802,14 @@ void start_serve_watchdog() {
             uint64_t ticks_seen = ticks_at;
             auto tick_at = since;        // the last second a layer finished
             bool io_noted = false, tick_noted = false;
+            bool redo_released = false;
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 const auto now = std::chrono::steady_clock::now();
                 const uint64_t b = p.beats.load();
                 if (!p.busy.load() || b != last) {
                     last = b; ticks_at = ticks_seen = p.ticks.load(); since = io_since = io_active_at = tick_at = now;
-                    io_noted = tick_noted = false; io_last = file_tier_activity();
+                    io_noted = tick_noted = redo_released = false; io_last = file_tier_activity();
                     continue;
                 }
                 if (const uint64_t tk = p.ticks.load(); tk != ticks_seen) { ticks_seen = tk; tick_at = now; }
@@ -441,6 +845,21 @@ void start_serve_watchdog() {
                 // a blocking step's explicit allowance (session files): still within it, not yet stuck
                 if (progress_now_ms() < p.allow_until_ms.load()) continue;
                 const auto secs = [&](auto t) { return (long long) std::chrono::duration_cast<std::chrono::seconds>(now - t).count(); };
+                // WINDOW_REDO (#19): on a stalled verify window, soft-release GPU waits once so the engine can recover
+                // and retry the window instead of immediately aborting.
+                const char* cur_where = p.where.load(std::memory_order_relaxed);
+                if (window_redo_on() && !redo_released && cur_where != nullptr &&
+                    std::strncmp(cur_where, "verify window", 13) == 0 && release_gpu_fn().load() != nullptr) {
+                    redo_released = true;
+                    since = now;
+                    std::fprintf(stderr,
+                                 "xestrata serve: verify window stalled for %lld s (%s) - soft-releasing GPU waits "
+                                 "for WINDOW_REDO\n",
+                                 secs(io_since), stage_text().c_str());
+                    release_gpu_waits(stderr);
+                    std::fflush(stderr);
+                    continue;
+                }
                 // #44: how long it was, and why the allowance ended where there was one
                 std::string why;
                 if (io_limit > limit)
@@ -452,8 +871,10 @@ void start_serve_watchdog() {
                                      "the engine so the server starts it again (issue #29)\n",
                              secs(since), stage_text().c_str(), why.c_str());
                 stall_report(stderr, p.ticks.load() - ticks_at);
+                release_gpu_waits(stderr);
                 std::fflush(stderr);
-                std::abort();
+                gpu_fatal(kExitGpuRecoverable, "watchdog_stall",
+                          why.empty() ? "serve watchdog timeout" : why.c_str(), 0, secs(since));
             }
         }).detach();
 }

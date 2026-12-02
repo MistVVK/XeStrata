@@ -32,23 +32,32 @@
 #pragma once
 
 #include "strata/artifact/model_spec.hpp"
+#include "strata/core/conversation_arena.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/graph.hpp"
+#include "strata/core/kv_split_decode.hpp"
 #include "strata/core/moe_window.hpp"
+#include "strata/core/pcie_auto.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
+#include "strata/core/vram_profile.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/mamba2.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/guess_gate.hpp"
+#include "strata/spec/spec_tree.hpp"
+#include "strata/spec/wide_copy.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -61,9 +70,30 @@
 
 namespace strata {
 class GgufModel;
+namespace artifact {
+class SafeTensorsDir;
+}
+}
+namespace strata::yskn {
+class Container;
+struct TensorDesc;
+}
+namespace strata::rad {
+class RadReader;
+}
+namespace strata::kernels {
+struct YsknDev;
+namespace iqr {
+struct WeightDev;
+struct VheadDev;
+}
 }
 
 namespace strata::core {
+
+/// The prompt's rows a part of a .yskn product (PlainModel::prompt_yskn): the rotated input and output rows of the
+/// scratch are this many of the widest / tallest matrix's
+inline constexpr int64_t kYsknPromptRows = 1024;
 
 
 class RemoteExperts;
@@ -83,9 +113,16 @@ struct PlainOptions {
     /// rotation (kv_tcq.hpp, the query rotated the same way and the output back): 132 and 164 B a head's row, against
     /// Q4_0's 144 and INT8's 264.  head_dim 256 only; not GLM-5.3-Flash's caches.
     int kv_tcq = 0;
+    /// --kv i4r / i6r (4, 6): K and V quantized with midrise 4- or 6-bit codes and 16-candidate MSE-optimal clipping
+    /// scale after the signed Sylvester Hadamard rotation R = H D / sqrt(HD) (kv_i4r.hpp): 132 / 196 B a head's row at
+    /// head_dim 256 (68 / 100 B at 128).  head_dim 128 or 256; not GLM-5.3-Flash's caches.
+    int kv_i4r = 0;
     /// --kv not given: a dense model whose blocks the GPU would not all hold with the FP16 cache takes the first of
     /// INT8, tcq5 and tcq4 with which it holds them (auto_gpu_layers), else tcq4
     bool kv_auto = true;
+    /// Prefer rotated i6r (or i4r on tight VRAM) over FP16 inside auto_kv_format.  Set by the LLM CLI/server entry
+    /// (plain_generate.cpp) when --kv is not given; image pipelines and TextEncoder leave it false to stay FP16.
+    bool kv_prefer_rot = false;
     /// --kv-ram on|off (GLM-5.3-Flash): the DSA layers' MLA latent cells in host memory instead of VRAM, which goes to
     /// the expert tier: a window copies the cells each token selected into VRAM once (glm5_latent_gather), a prompt
     /// chunk the layer's cells up to it (Project Maya #86's idea, written anew: there the cells live in VRAM slots).
@@ -93,6 +130,8 @@ struct PlainOptions {
     /// of RAM; the RTX 4070 started at all (it had 161 MiB left for the tier), and at 64K went 86 -> 172 slots, its
     /// prompt 3.3 -> 7.1 tok/s and decode 2.32 -> 2.30 (UD-IQ3_XXS, 1K + 256, 2026-10-26).  The other models: off.
     bool kv_ram = true;
+    /// Whether `--kv-ram on|off` was passed explicitly (otherwise MLA latent stays in VRAM when it fits comfortably).
+    bool kv_ram_explicit = false;
     /// --kv-resident N|auto|off: stream the attention layers' K/V (Qwen3.8-Flash-Next's --kv-resident, the same shape).
     /// The authoritative K/V lives in pinned host memory; VRAM keeps a ring of the last N cells a layer, and the decode
     /// attention reads the older cells from the host copy over PCIe (the shared qsa_dense_attn kernel). A prompt chunk
@@ -100,6 +139,9 @@ struct PlainOptions {
     /// default, -1): from 64K up when the RAM holds the experts beside the KV host copy; off (0): every cell in VRAM.
     /// The sliding-window layers keep their own ring; GLM-5.3-Flash's DSA caches stream with --kv-ram, not this.
     int64_t kv_resident = -1;
+    /// --kv-vram N: simultaneous GPU+CPU split KV decode (keep N trailing cells per attention layer in VRAM, compute
+    /// older cells in pinned host RAM on parallel CPU threads and merge via log-sum-exp partial/finalize). 0: off.
+    int64_t kv_vram = 0;
     /// --vision (qwen35, qwen35moe): pictures among the prompt's tokens (plain_generate's GENI): their rows in place
     /// of the token embeddings (set_embeddings) and every cell's M-RoPE position from a table (set_positions)
     bool vision = false;
@@ -172,6 +214,9 @@ struct PlainOptions {
     /// The experts read from the GGUF in place (the page cache, the drive) instead of loaded into pinned RAM: the
     /// low-RAM mode, taken by itself when the RAM available is less than the experts.  It has no PCIe share.
     bool mmap_experts = false;
+    /// --stream-experts (XESTRATA_STREAM_EXPERTS=1): stream experts on demand straight from the GGUF shards without
+    /// allocating a host arena; experts outside the VRAM tier can be mirrored into bounded host USM chunks for PCIe.
+    bool stream_experts = false;
     /// generate.cpp's resident low-RAM mode: the experts read in place, and those no VRAM tier holds copied into RAM
     /// in the profile's order (finish_experts) while they fit `resident_gib` GiB (< 0: --resident-experts, as many as
     /// the RAM allows; 0: none beyond what the RAM's own shortage picks); `resident_pageable` (--resident-cpu-experts):
@@ -187,6 +232,10 @@ struct PlainOptions {
     /// (--expert-cache-remote-placement)
     std::array<int, 3> expert_cache_remote{};
     std::string expert_cache_remote_placement = "stripe";
+    /// --remote-device D[,D2..]|auto: explicit helper GPU(s) (engine index or PCI address, or "auto" for all other
+    /// discrete GPUs) used as static remote expert tiers; auto-sizes slots to fit free VRAM when
+    /// --expert-cache-deviceN is not set for that helper.
+    std::string remote_device;
     /// --split-roles any|helper and --split-skip-if-fits: the second GPU's role in --layer-split auto (a stage of the
     /// split, a helper expert cache, or none), as Qwen3.8-Flash-Next's (core/split_role.hpp)
     bool split_roles_helper = false;
@@ -232,6 +281,8 @@ struct PlainOptions {
     /// such tokens after the MTP's drafts.  0: off.  The recurrent states' copies for the longer windows are taken then.
     int suffix_draft = 0, lookup_chain = 0;
     int lookup_chain_min = 3;   ///< --lookup-chain-min: the shortest match --lookup-chain extends on
+    /// --ngram-chain N: append up to N prompt/output n-gram continuation tokens onto MTP/drafter proposals (0: off)
+    int ngram_chain = 0;
     /// --spec-window: how many of the drafts a window checks.  "all": every draft made (the fixed window of spec
     /// tokens); "auto": the drafts kept while the tokens each is expected to add, at its calibrated acceptance, raise
     /// the window's expected tokens per ms at the measured window costs (strata::spec::DraftPolicy, as Qwen3.8-Flash-
@@ -258,6 +309,9 @@ struct PlainOptions {
     /// --draft dflash2 under --wide-window auto: the 16-row windows' drafts, taken before the tier only where the tier
     /// cannot give up their room later (not --vram-elastic), so the start can measure them; 0: none
     int draft_windows_wide = 0;
+    /// --draft dflash2 with a post-load drafter (.yskn block drafter): VRAM left free beside dense prompt buffers and
+    /// counted by auto_gpu_layers / auto_kv_format so the drafter fits after PlainModel::load
+    uint64_t draft_reserve_bytes = 0;
     std::string draft_rule = "learn";   ///< --draft-rule: a request without a draft= key (--draft auto)
     /// --serve, --draft-costs FILE: the window costs' table (as generate.cpp's); draft_costs_key: the server's part of
     /// its key on the command line, the whole key (strata::spec::draft_costs_key) once the devices are up
@@ -269,17 +323,48 @@ struct PlainOptions {
     bool split_auto = false;
     /// The engine's GPUs the later stages take (--split-device), in order; empty: the other cards
     std::vector<int> split_devices;
-    /// Inkling2Loop / external QSA indexer (QSAW v1): path, default on/off, budget/local/sink token counts
+    /// External QSA indexer (QSAW v1 for Inkling2Loop, or qsa-indexers.safetensors for Qwen35): path, default on/off,
+    /// budget/local/sink token counts
     std::string qsa_indexer;
     bool qsa_default = false;
+    bool qsa_default_set = false;   ///< true when --qsa on|off was given explicitly on the command line
     int qsa_budget = 2048;
     int qsa_local = 256;
     int qsa_sink = 16;
+    /// --moe-top-k / --moe-top-k-prefill / --moe-top-k-core (shared_options.hpp): the routed experts a token takes in
+    /// decode and verify windows, in the prompt's windows, and in a looped model's core layers during the prompt.  0
+    /// keeps the model's own count (spec.n_expert_used); a set value is at most that count.
+    int moe_top_k = 0;
+    int moe_top_k_prefill = 0;
+    int moe_top_k_core = 0;
+    /// --moe-ced-theta / --moe-ced-native-k (shared_options.hpp): Multi-Gear Non-Renormalized CED-MoE
+    /// (arXiv:2611.34983).  native_k > 0 normalizes over top-native_k before truncating without renormalization;
+    /// theta in (0, 0.99) enables prefix-relative deferral on decode/verify steps.
+    float moe_ced_theta = 0.0f;
+    int moe_ced_native_k = 0;
+    /// --llkv-path / --llkv-min-tokens (shared_options.hpp): Coda-preserving 24/48L or 36/48L LLKV+QSA projector
+    /// (`LLK1` binary) for Inkling2Loop intermediate prefill chunks of at least llkv_min_tokens tokens.
+    std::string llkv_path;
+    int llkv_min_tokens = 256;
+    /// Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it), loop pass count (0: auto,
+    /// 3 when loop_ckpt is set else 1), and optional calibrated BF16 1-layer MTP safetensors (--mtp-safetensors)
+    std::string loop_ckpt;
+    int loop_passes = 0;
+    std::string mtp_safetensors;
     /// Explicit VRAM/RAM expert budget overrides in GiB (< 0: automatic from free VRAM / RAM)
     double vram_experts_gb = -1.0;
     double ram_experts_gb = -1.0;
     /// Optional explicit vision shard / mmproj path (--vision FILE)
     std::string vision_path;
+    /// ERNIE 5.5 Flash Preview options (Maya-GGUF / XQ-Uncensored / secondary MXFP4 safetensors)
+    bool ernie_fp8_quant = true;       ///< default FP8 quantized weights/KV (false for --fp-base / --quant fp)
+    bool ernie_act_fp8 = false;        ///< --act-fp8: dynamic per-token 128-wide FP8 UE8M0 activation quantization
+    std::string ernie_kv_format;       ///< --kv-format fp8|bf16|f32 (empty: auto from ernie_fp8_quant)
+    int64_t ernie_expert_vram_mib = -1;  ///< --expert-vram-mib (-1: auto from free VRAM)
+    int64_t ernie_expert_ram_mib = -1;   ///< --expert-ram-mib (-1: auto, 0: drop OS cache / pure SSD)
+    bool ernie_profile = false;        ///< --profile: stage & Track H scheduler timing breakdown
+    int64_t ernie_layers = -1;         ///< --layers N: cap loaded layers for parity/smoke tests (-1: all)
+    std::string ernie_dump;            ///< --dump DIR: parity tensor dump directory
 };
 
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding): one object, its members grouped by what they serve
@@ -438,6 +523,14 @@ public:
     void set_serve(bool on) { for (PlainModel* st : chain()) st->serve_ = on; }
     /// The draft policy of the MTP's windows (--draft-costs fixes its costs, strata::spec::DraftCosts)
     strata::spec::DraftPolicy& draft_policy() { return policy_; }
+    /// Flushes any converged PCIe auto-tuner state to disk (no-op if unchanged or disabled).
+    void flush_pcie_auto();
+    /// Evaluates VRAM pressure and dynamically shrinks/restores the elastic expert cache when needed.
+    bool vram_pressure_tick(bool at_start, std::string& err);
+    /// Whether the tight-VRAM auto profile is active on this device.
+    bool tight_vram() const noexcept { return tight_vram_; }
+    /// Whether any dense trunk blocks spilled onto the CPU tail.
+    bool has_cpu_tail() const noexcept { return cpu_tail_ != nullptr; }
     /// The PCIe share of the missed experts for this request (setup's calibration, pcie_frac=); < 0: the engine's own
     void set_pcie_frac(double f);
     /// Runs each dense product the prompt takes once, so the products' library has loaded its kernels before the
@@ -504,7 +597,10 @@ public:
     int64_t prompt_int8_below() const;
 
     /// Drafts a window can check (0: no speculative decoding): spec - 1 when the model has its MTP layer.
-    int drafts() const { return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0); }
+    int drafts() const {
+        if (ernie_) return ernie_drafts();
+        return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0);
+    }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
     /// startup summary reads it.  A GLM-5.3-Flash (nope MLA) keeps the identity (its rotation is none).
     const strata::kernels::RopeScaling& rope_full() const { return tail().rope_full_; }
@@ -523,6 +619,13 @@ public:
         const int32_t* vocab_dev = nullptr;   ///< row i's token (null: row i is token i)
     };
     HeadView draft_head_view() const;
+    /// The target's whole yskn head, owned by the model (null for a GGUF head). It outlives an attached drafter.
+    const strata::kernels::YsknDev* yskn_draft_head() const;
+    /// The target's .rad vocabulary-weighted head, inverse row map, or unrotated i8 head (null for non-.rad models).
+    const strata::kernels::iqr::VheadDev* rad_vhead() const;
+    const int32_t* rad_vhead_vrow() const;
+    const strata::kernels::iqr::WeightDev* rad_i8_head() const;
+    bool is_rad() const { return rad_ != nullptr; }
     /// After load: room for windows of `drafts` drafts (the recurrent states' copies, the extra ones from the VRAM free
     /// now; fewer than the load made: the extra ones freed).  False with `err`, nothing changed, when they do not fit.
     /// The window graphs are captured again.  One GPU only.
@@ -546,12 +649,16 @@ public:
     uint64_t release_mtp(bool keep_head);
     /// The most drafts a window can check (spec_step's `ext`): the recurrent states' copies, else a window less one
     int window_drafts() const {
+        if (ernie_) return ernie_window_drafts();
         if (loop_) return loop_window_drafts();
         const PlainModel& t = tail();
         return recurrent() || t.glm_ ? t.n_snap_ : t.opt_.max_t - 1;
     }
     /// The MTP layer's drafts after the pending token (spec_step checks them next)
-    const std::vector<int32_t>& pending_drafts() const { return loop_ ? loop_pending_drafts() : tail().drafts_; }
+    const std::vector<int32_t>& pending_drafts() const {
+        if (ernie_) return ernie_pending_drafts();
+        return loop_ ? loop_pending_drafts() : tail().drafts_;
+    }
     /// After prompt() (or the windows of a prompt): `first`, the token picked after it, at position `pos`, the next
     /// window's first token; the MTP layer reads it and drafts the tokens after it.
     /// `no_mtp`: an outside drafter (DFlash2) drafts this request: the MTP layer makes no draft.
@@ -566,7 +673,10 @@ public:
     /// made on its windows (a start without it makes them on the first request's)
     void set_frozen(bool on) { root_->frozen_ = on; }
     /// A token's embedding row on the host (n_embd floats; DFlash2's anchor and mask rows)
-    bool embed_token(int32_t tok, float* dst) const { return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst); }
+    bool embed_token(int32_t tok, float* dst) const {
+        if (ernie_) return ernie_embed_token(tok, dst);
+        return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst);
+    }
     /// --pipeline-windows 2: a guessed window the first stage computed for a next window that will not come (the
     /// request ended) is given back, so the state holds the accepted tokens only.  Before the next use of the state.
     bool spec_end(std::string& err);
@@ -585,18 +695,49 @@ public:
     bool spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                    std::string& err, const int32_t* follow = nullptr, const int32_t* ext = nullptr, int n_ext = 0,
                    int match = 0, bool ext_only = false);
+    /// Whether this model/config supports single-pass parallel ancestor-mask speculative tree verify (omega mode).
+    bool tree_verify_supported() const;
+    /// Verify a multi-branch / multi-level speculative tree in parallel with ancestor masks and greedy exact walk.
+    bool spec_step_tree(const strata::spec::SpecTree& tree, const std::vector<int32_t>& stop, int64_t limit,
+                        int32_t* emitted, int& n_emit, strata::spec::SpecTree::WalkResult& walk_out,
+                        std::string& err, bool ext_only = false,
+                        const strata::spec::DraftDist* node_states = nullptr);
+    /// Wide Copy Pass (32/48/64 width): verify up to `n_ext` copy/edit tokens in back-to-back sub-windows with
+    /// immediate early-exit on first mismatch and a single drafter catch-up at the end.
+    bool spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
+                        int32_t* emitted, int& n_emit, std::string& err, bool ext_only = false);
+    /// Startup GPU bitwise width-invariance and latency auto-calibration (no GPU/model name branching).
+    strata::spec::WideCalibResult calibrate_wide_copy(std::string& err);
     /// --window-hashes: this window's fingerprint line (strata/spec/window_hash.hpp), from the last stage's final
     /// normed rows.  Opens the file on the first call; a no-op when --window-hashes was not given.
     bool write_window_hash(int64_t index, int64_t pos, int T, const int32_t* argmax, std::string& err);
     /// The position of the pending token (spec_start's, then each window's).
-    int64_t pending_pos() const { return loop_ ? loop_pending_pos() : tail().cur_pos_; }
+    int64_t pending_pos() const {
+        if (ernie_) return ernie_pending_pos();
+        return loop_ ? loop_pending_pos() : tail().cur_pos_;
+    }
     /// The windows and the drafts they checked and accepted since the load, for the report.
-    int64_t spec_windows() const { return loop_ ? loop_spec_windows() : tail().spec_windows_; }
-    int64_t spec_drafted() const { return loop_ ? loop_spec_drafted() : tail().spec_drafted_; }
-    int64_t spec_accepted() const { return loop_ ? loop_spec_accepted() : tail().spec_accepted_; }
+    int64_t spec_windows() const {
+        if (ernie_) return ernie_spec_windows();
+        return loop_ ? loop_spec_windows() : tail().spec_windows_;
+    }
+    int64_t spec_drafted() const {
+        if (ernie_) return ernie_spec_drafted();
+        return loop_ ? loop_spec_drafted() : tail().spec_drafted_;
+    }
+    int64_t spec_accepted() const {
+        if (ernie_) return ernie_spec_accepted();
+        return loop_ ? loop_spec_accepted() : tail().spec_accepted_;
+    }
     /// The time spent in the windows that checked drafts, and in making the drafts (ms, since the load).
-    double spec_ms_check() const { return loop_ ? loop_spec_ms_check() : tail().spec_ms_check_; }
-    double spec_ms_draft() const { return loop_ ? loop_spec_ms_draft() : tail().spec_ms_draft_; }
+    double spec_ms_check() const {
+        if (ernie_) return ernie_spec_ms_check();
+        return loop_ ? loop_spec_ms_check() : tail().spec_ms_check_;
+    }
+    double spec_ms_draft() const {
+        if (ernie_) return ernie_spec_ms_draft();
+        return loop_ ? loop_spec_ms_draft() : tail().spec_ms_draft_;
+    }
     /// --pipeline-windows 2: the guessed windows started and held
     const strata::spec::GuessGate& pl_gate() const { return tail().pl_gate_; }
 
@@ -637,12 +778,22 @@ public:
     /// --kv-resident: the trailing cells a streamed attention layer keeps in VRAM (0: not streaming)
     int64_t kv_resident() const { return kv_resident_cells_; }
     /// --control-vector: the loaded vector's tables (kernels/cvec.hpp, cvec_upload) on every stage's GPU too, before
-    /// the first window; the blocks then apply it after their FFN (steer)
+    /// the first window; the blocks then apply it on block outputs (block-project) or after their FFN (add/project).
     bool replicate_cvec(std::string& err);
+    /// Physical layer count indexed by control vectors (physical layers when looped adapter expands visits).
+    int64_t cvec_layers() const {
+        if (loop_ad_.active) return loop_ad_.phys_layers;
+        if (spec_.arch == ModelArch::SenseNovaLoop && spec_.loop_count > 1)
+            return spec_.n_layer - (spec_.loop_count - 1) * (spec_.loop_end - spec_.loop_start);
+        return spec_.n_layer;
+    }
     /// STRATA_RAM_ADAPT's moves into the RAM copy so far
     int64_t ram_adapts() const { return complement_ != nullptr ? complement_->ram_adapts() : 0; }
     /// ...of them, copied out of a stage buffer
     int64_t ram_staged() const { return complement_ != nullptr ? complement_->ram_staged() : 0; }
+    /// Conversation-adaptive NVMe<->RAM swaps during --serve idle tool-execution gaps (bit-exact, yields immediately).
+    int idle_arena_swap(const std::function<bool()>& should_yield);
+    std::string idle_arena_report() const { return conv_arena_.report(); }
     /// The layer split's first blocks after GPU 0's (empty: one GPU).
     std::vector<int64_t> split_points() const;
     /// The attention's shapes the kernels take (heads, head_dim, rotated dims, the K/V cache's cells a page: the layout
@@ -651,6 +802,8 @@ public:
     /// Writes what this run learned as a profile (rank_learned_profile: the experts in VRAM now, then by the routing
     /// counted since the load, then by the profile it started from), for the next load's `profile`.
     bool save_profile(const std::string& path, std::string& err) const;
+    /// XESTRATA_QSA_SCAN_PROFILE=1: QSA index scan (block scores + top-k) and attention timing share over decode windows.
+    std::string qsa_scan_profile_report() const;
 
     /// Inkling2Loop: per-request QSA indexer toggle (no reload), embedded DSpark query, and selfcheck.
     struct LoopState;
@@ -662,7 +815,56 @@ public:
     std::string loop_build() const;
     std::vector<int32_t> loop_eos_tokens() const;
 
+    /// ERNIE 5.5 Flash Preview (Maya-GGUF / XQ-Uncensored / secondary MXFP4 safetensors) inside PlainModel.
+    struct ErnieState;
+    bool is_ernie() const noexcept { return ernie_ != nullptr; }
+    void ernie_print_profile() const;
+
+    /// Secondary remote expert tiers (core/remote_experts.hpp), opened on helper GPUs by --remote-device /
+    /// --expert-cache-device1..3.
+    const std::array<std::unique_ptr<RemoteExperts>, 3>& remote_helpers() const { return helpers_; }
+
 private:
+    static void ernie_free(ErnieState*);
+    std::unique_ptr<ErnieState, void (*)(ErnieState*)> ernie_{nullptr, &ernie_free};
+    bool load_ernie(std::string& err);
+    bool ernie_reset(std::string& err);
+    bool ernie_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool ernie_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool ernie_prompt_warm(std::string& err);
+    bool ernie_spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp);
+    bool ernie_spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
+                         std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, bool ext_only);
+    bool ernie_save_state(int64_t tokens, Snapshot& snap, std::string& err);
+    bool ernie_restore_state(const Snapshot& snap, std::string& err);
+    size_t ernie_state_bytes(int64_t tokens) const;
+    int ernie_drafts() const;
+    int ernie_window_drafts() const;
+    const std::vector<int32_t>& ernie_pending_drafts() const;
+    int64_t ernie_pending_pos() const;
+    bool ernie_embed_token(int32_t tok, float* dst) const;
+    void ernie_set_sampler(const strata::kernels::SamplerParams& sp);
+    bool ernie_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool ernie_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
+    bool ernie_set_history(const int32_t* tokens, int n, std::string& err);
+    void ernie_set_pcie_frac(double f);
+    int64_t ernie_slots() const;
+    int64_t ernie_resident() const;
+    int64_t ernie_hits() const;
+    int64_t ernie_misses() const;
+    int64_t ernie_swaps() const;
+    int64_t ernie_offloaded() const;
+    int64_t ernie_ram_reads() const;
+    int64_t ernie_file_reads() const;
+    uint64_t ernie_file_read_bytes() const;
+    int64_t ernie_experts_ram() const;
+    uint64_t ernie_experts_ram_bytes() const;
+    int64_t ernie_spec_windows() const;
+    int64_t ernie_spec_drafted() const;
+    int64_t ernie_spec_accepted() const;
+    double ernie_spec_ms_check() const;
+    double ernie_spec_ms_draft() const;
+
     static void loop_free(LoopState*);
     std::unique_ptr<LoopState, void (*)(LoopState*)> loop_{nullptr, &loop_free};
     bool load_loop(std::string& err);
@@ -715,9 +917,11 @@ private:
     int64_t lb_ = 0, le_ = 0;
     int dev_ = -1;
     std::vector<int> split_devs_;   ///< the root's: the engine's GPUs the stages take, in order
-    /// the root's --expert-cache-device1..3: each helper's GPU (-1: none) and its cache, every stage's dispatch's
+    /// the root's --remote-device / --expert-cache-device1..3: each helper's GPU (-1: none) and its cache
     std::array<int, 3> helper_dev_{-1, -1, -1};
+    std::array<bool, 3> helper_fit_{false, false, false};
     std::array<std::unique_ptr<RemoteExperts>, 3> helpers_;
+    bool preflight_helpers(const std::vector<int>& exclude_devs, std::string& err);
     bool open_helpers(std::string& err);
     /// The free slots of each layer take `want`'s (layer, expert) pairs in order, read in parallel; `filled`: how many
     bool fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want, int64_t& filled, std::string& err);
@@ -739,6 +943,30 @@ private:
     /// experts no GPU holds, each stage's PCIe split, the report
     bool load_arch(std::string& err);
     bool load_qwen(std::string& err);
+    /// --moe-top-k / --moe-top-k-prefill / --moe-top-k-core against the model read: a value past its routed experts
+    /// refused, those it has no use for said once and dropped (a dense model's; the core one without a looped core)
+    bool moe_top_k_check(std::string& err);
+    /// The routed experts a token takes in the windows (decode, verify, the MTP layer's, and a prompt read through
+    /// them: the windows' buffers, graphs and expert pool are built for this one count) and in the prompt's chunks.
+    /// The buffers sized by the model's count hold either.
+    int64_t moe_ced_native_k_eff() const {
+        if (opt_.moe_ced_native_k > 0) return (int64_t) opt_.moe_ced_native_k;
+        return opt_.moe_ced_theta > 0.0f ? spec_.n_expert_used : 0;
+    }
+    int64_t moe_k() const {
+        int64_t k = opt_.moe_top_k > 0 ? (int64_t) opt_.moe_top_k : spec_.n_expert_used;
+        if (opt_.moe_ced_theta > 0.0f && opt_.moe_ced_theta < 0.99f && k > 0) {
+            const int64_t k_sel = std::max(moe_ced_native_k_eff(), k);
+            const int64_t cap = std::clamp<int64_t>((int64_t) std::ceil(1.0 / (double) opt_.moe_ced_theta - 1e-9) - 1,
+                                                    1, std::max<int64_t>(1, k_sel));
+            k = std::min(k, cap);
+        }
+        return k;
+    }
+    int64_t moe_kp() const {
+        if (opt_.moe_top_k_prefill > 0) return (int64_t) opt_.moe_top_k_prefill;
+        return opt_.moe_top_k > 0 ? (int64_t) opt_.moe_top_k : spec_.n_expert_used;
+    }
     void finish_experts();
     void pinned_split();
     /// One stage's part of a window: its blocks over the T rows (from `hand_in`, the previous stage's rows, after the
@@ -775,19 +1003,28 @@ private:
         int hdmd_block = 0;                ///< > 0: apply prism.hadamard signs + normalized Sylvester WHT to input
         const float* hdmd_signs = nullptr; ///< device sign vector of length n_in (nullptr for identity sign mode)
         bool hdmd_gdn_v_perm = false;      ///< true: permute GDN V heads [hd, nk, rep] -> [hd, rep, nk] before rotate
+        /// a .yskn matrix (open_yskn): its codes in data, read by the yskn kernels from FP32 rows, never by the GGUF
+        /// types' kernels
+        const strata::kernels::YsknDev* yk = nullptr;
+        /// an IQR-V4 / rotated i8 matrix loaded from a .rad v2 container (open_rad / upload_rad)
+        const strata::kernels::iqr::WeightDev* iq = nullptr;
     };
-    /// Whether w's products read the q8_1 rows the norms and kernels write (not BF16 or F32)
+    /// Whether w's products read the q8_1 rows the norms and kernels write (not BF16, F32 or .yskn matrices)
     static bool q8_in(const W& w);
     struct Block {
+        BlockKind kind = BlockKind::Attention;
         bool recurrent = false;
-        int64_t gdn = -1, attn = -1;    ///< index among the GDN / attention blocks
+        bool dense_ffn = false;         ///< true for leading dense FFN blocks in an MoE model (n_dense_lead > 0)
+        int64_t gdn = -1, attn = -1;    ///< index among the GDN / Mamba-2 / attention blocks
         const float *attn_norm = nullptr, *post_norm = nullptr;
         W qkv, z, alpha, beta, ssm_out;                       // GDN
+        W ssm_in;                                             // Mamba-2 fused [z | x | B | C | dt] projection
         // alpha and beta widened to F32 for the decode's fused kernel (gdn_ab_multi reads BF16 or F32) where the file
         // has another type; the prompt keeps the file's (its F32 product cost Qwen3.5-9B Q4_K_M's 1K and 32K prompts
         // 3 to 5% on the B70, 2026-11-12).  Unset (data null): the decode reads alpha and beta.
         W alpha_f, beta_f;
-        const float *conv = nullptr, *dt = nullptr, *a = nullptr, *ssm_norm = nullptr;
+        const float *conv = nullptr, *conv_bias = nullptr, *dt = nullptr, *a = nullptr, *ssm_d = nullptr,
+                    *ssm_norm = nullptr;
         W q, k, v, o;                                         // attention
         const float *q_norm = nullptr, *k_norm = nullptr;
         /// plamo3: the RMSNorms after the attention and after the FFN (their outputs normed before the residual's add),
@@ -799,6 +1036,7 @@ private:
         const float *hc_attn_bias = nullptr, *hc_ffn_bias = nullptr;
         bool swa = false;
         const float* router = nullptr;                        // F32 [n_embd, n_expert]
+        const float* router_b = nullptr;                      // F32 [n_expert] (optional sigmoid router bias)
         const float* sh_gate_inp = nullptr;                   // F32 [n_embd]
         W sh_gate, sh_up, sh_down;                            // the shared expert, or qwen35's dense FFN
     };
@@ -807,15 +1045,81 @@ private:
         W q, k;
         const float *q_norm = nullptr, *k_norm = nullptr, *block_norm = nullptr;
     };
+    enum class QsaMode { All, PreLoop, Off };
+    QsaMode qsa_mode_ = QsaMode::All;
     bool sparse_qsa_ = false;
-    /// This window's rows all within the indexer's budget, where the selection is every cell: the QSA layers append
-    /// their indexer keys and attend densely, without the query, the scores and the top-k (stage_forward; sexec_)
+    bool qsa_runtime_on_ = true;
+    bool qsa_bf16_table_ = false;
+    /// Dense runtime override (!qsa_runtime_on_, e.g. --qsa off / multimodal dense policy): keep indexer keys current
+    /// and attend densely without the query, scores and top-k (stage_forward; sexec_)
     bool qsa_short_ = false;
+    /// Below the QSA exactness bound (pos + 1 <= qsa_exact_bound(qs), non-streamed, non-Twindex, !XESTRATA_QSA_EAGER):
+    /// fill qsa_ids_ once per window via qsa_fill_exact_sel, skip per-layer query/scores/top-k, and attend with the
+    /// exact same qsa_decode_attn_batch kernel.
+    bool qsa_below_bound_ = false;
+    /// Active selection mode for the window being recorded/run when twindex_ is ready (Stage 3b guard).
+    bool qsa_use_tw_ = false;
     std::vector<QsaWeights> qsa_weights_;
     std::vector<strata::kernels::QsaIndexerBuffers> qsa_index_;
     std::vector<std::vector<float*>> qsa_tail_snap_;
     float *qsa_raw_ = nullptr, *qsa_query_ = nullptr, *qsa_scores_ = nullptr;
     int32_t* qsa_ids_ = nullptr;
+
+    // Looped-Qwen3.8-27B adapter state (non-exclusive with QSA: per-visit KV, GDN and QSA indexers share base weights)
+    struct LoopLoraPair {
+        const float* a = nullptr;      // [rank, n_in]
+        const float* b_eff = nullptr;  // [n_out, rank], pre-folded with scale * (1 + pass_delta + rem_delta)
+        int rank = 0;
+    };
+    struct BlockLoopLoras {
+        LoopLoraPair gdn_qkv, gdn_a, gdn_b, gdn_out;
+        LoopLoraPair attn_q, attn_k, attn_v, attn_o;
+        LoopLoraPair mlp_up, mlp_down;
+        bool any() const {
+            return gdn_qkv.a || gdn_a.a || gdn_b.a || gdn_out.a || attn_q.a || attn_k.a || attn_v.a || attn_o.a ||
+                   mlp_up.a || mlp_down.a;
+        }
+    };
+    struct LoopWorkspaceEntryW {
+        const float *norm_a = nullptr, *norm_s = nullptr;
+        const float *entry_a = nullptr, *entry_b = nullptr;
+        const float *gs_eff = nullptr, *gm_eff = nullptr;
+        int rank = 0;
+    };
+    struct LoopCrossPassMixerW {
+        const float *norm_w = nullptr, *mix_a = nullptr, *mix_b = nullptr;
+        const float *g_eff = nullptr, *dk_eff = nullptr;
+        int rank = 0;
+    };
+    struct LoopAdapterState {
+        bool active = false;
+        int64_t phys_layers = 0;
+        int core_start = 24, core_end = 40;
+        int num_passes = 1;
+        int entry_rank = 128, mixer_rank = 128;
+        int lora_rank = 16, coda_lora_layers = 12;
+        float lora_alpha = 32.0f;
+        bool per_pass_conditioning = true;
+        int max_slot = -1;
+        float cd_omega = 0.0f;
+        bool cd_ref_first = false;
+        bool cd_rms_match = true;
+        float cd_outlier_thresh = 0.0f;
+        std::vector<int64_t> visit_phys;
+        std::vector<int> visit_pass;
+        std::vector<int> visit_core_step;
+        std::vector<LoopWorkspaceEntryW> workspace_entries;
+        std::vector<std::vector<LoopCrossPassMixerW>> cross_pass_mixers;
+        std::vector<BlockLoopLoras> visit_loras;
+        float *anchor = nullptr, *m0 = nullptr, *m_prev = nullptr, *m_penult = nullptr, *rank_buf = nullptr;
+        int max_rank = 128;
+    };
+    LoopAdapterState loop_ad_;
+    int64_t phys_layer_of(int64_t l) const;
+    bool prepare_loop_adapter(std::string& err);
+    bool load_loop_adapter(std::string& err);
+    bool load_qsa_indexers(const GgufModel* m, int64_t n_attn, std::string& err);
+    bool load_mtp_safetensors(std::string& err);
 
     /// stream_blocks: each block's matrices in the mapped file (W::data set as the block is bound), and their source
     struct Streamed {
@@ -844,25 +1148,58 @@ private:
     /// An F32 vector or matrix, or a BF16 one widened to F32 at load (exact: Qwen3.6's MTP layer keeps its two routers
     /// in BF16).
     bool upload_f32(const GgufModel& m, const std::string& name, uint64_t elements, const float*& out, std::string& err);
+    /// A .yskn model (YASAKANI's trellis-coded Qwen3.8-27B): the GGUF is a skeleton (tools/yskn_skeleton.py: the
+    /// metadata, the tokenizer, the norms and the GDN's small tensors) whose `xestrata.yskn.file` names the .yskn
+    /// beside it, and the matrices the skeleton lacks are read from that file (upload_yskn), the embedding's rows
+    /// decoded on the host (embed).  false with err on a .yskn that is not this model's.
+    bool open_yskn(std::string& err);
+    /// GGUF tensor `name`'s matrix from the .yskn: its codes in the device order, its tables, signs and the GDN's
+    /// V-head order (grouped in the file, tiled in the engine) as row or column maps; false: none there (err unset)
+    /// or a failure (err set)
+    bool upload_yskn(const std::string& name, W& w, std::string& err);
+    /// The scratch the .yskn products share, taken at the load (the VRAM estimate counts the same bytes): the decode's
+    /// sized for the largest matrix and max_t rows, the prompt's FP16 matrix and rotated rows (yskn_prompt_sizes)
+    bool yskn_scratch(std::string& err);
+    /// The prompt's product of a .yskn matrix: compressed int8/MMA below yskn_dequant_rows_, else x16 [T] rotated, the
+    /// matrix decoded to FP16 rows and multiplied by prefill::Gemm (with dense_half_sums_), and the rows rotated back
+    /// into y (row stride ldy, 0: n_out) in parts of yskn_prompt_rows_ rows; reuse_in skips input rotation when x16
+    /// already holds the same rotated/quantized input from the previous product.
+    void prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float* y, int64_t T, int64_t ldy,
+                     bool reuse_in = false);
+    /// Model-agnostic .rad v2 container loading (open_rad, upload_rad, load_block_rad, rad_scratch).
+    bool open_rad(std::string& err);
+    bool load_rad_embedding(std::string& err);
+    bool load_rad_head(std::string& err);
+    bool upload_rad(const std::string& name, W& w, std::string& err, bool optional = false);
+    bool upload_rad_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err,
+                        float add_offset = 0.0f, bool neg_exp = false);
+    bool load_block_rad(int64_t l, Block& b, std::string& err);
+    bool rad_scratch(std::string& err);
     /// The head's tensor: output.weight, or token_embd.weight where the file ties the two (as llama.cpp reads Qwen3.5's
     /// small models, which have no output.weight)
     const char* head_name() const;
     bool open_experts(std::string& err);
     /// qwen35's in place of open_experts: no tiers, the prompt's buffers beside the weights
     bool open_dense(std::string& err);
+    /// Size every per-window-length graph slot vector (`exec_`, `segs_`, `sexec_`, `ssegs_`, `mexec_`, `msegs_`,
+    /// `rexec_`, `mrexec_`, `exec_tw_`, `rexec_tw_`) to `opt_.max_t + 1` (shared by `load_qwen` and `load_glm5`).
+    void init_exec_slots();
     bool record(int T, bool mtp, std::string& err);
     /// The window (record_window, or the MTP layer's) captured into `exec`, or its segments into `segs`
     bool capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs, std::string& err);
+    /// Free the largest other single-request window graph when `capture` runs out of VRAM (#3702).
+    bool evict_window_graph(int keep_t, bool mtp, bool& evicted, std::string& err);
     bool run_window(int T, bool mtp, std::string& err);
     /// The window's inputs (embeddings, steps, positions) for `tokens` at pos .. pos + T - 1 into the mapped staging;
     /// `emb` false: no embeddings (a later stage's window, which reads the rows handed on).
     /// `rows_pos`: row t at rows_pos[t] instead (a batch window's rows)
     bool stage(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb = true,
-               const int64_t* rows_pos = nullptr);
+               const int64_t* rows_pos = nullptr, bool mtp = false);
     /// `segs`: where a segmented window's graphs go (null: segs_[T])
     bool record_window(int T, strata::gpu::Stream cs, std::string& err, std::vector<strata::gpu::Graph*>* segs = nullptr);
     /// The control vector after block b's FFN write, on T rows of x (kernels/cvec.hpp), where it covers the layer
     void steer(const Block& b, int64_t T, float* x, strata::gpu::Stream cs) const;
+    void steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs) const;
     void tap_block(const Block& b, int T, strata::gpu::Stream cs);
     /// set_taps' layers on this stage and the window's tap staging (both loads: load_qwen's and load_glm5's)
     bool setup_taps(std::string& err);
@@ -881,6 +1218,7 @@ private:
         std::vector<int8_t*> k_q, v_q;
         std::vector<uint8_t*> k_q4, v_q4;
         std::vector<uint8_t*> k_tc, v_tc, tc_ring;
+        std::vector<uint8_t*> k_i4r, v_i4r;
     };
     std::vector<SlotSession> bslots_;
     bool bslot_snaps_ = false;   ///< the slots keep the states after their first row (--batch-mtp)
@@ -913,15 +1251,25 @@ private:
     int64_t batch_rows_ = 0;   ///< the batch windows' rows so far (the adaptive rounds' clock in them)
     /// The head over T normed rows `x` into logits_.
     void head_logits(const float* x, int T, strata::gpu::Stream cs);
-    /// The MTP layer's head for its last row (hn_ into logits_): the drafts' token subset or the whole head, at 2 bits
-    /// where that measured faster on this device (int2_); `pos` is that row's position (device).
+    /// The MTP layer's head for its last row (hn_ into logits_): the drafts' token subset, dynamic shortlist, or the
+    /// whole head, at 2 bits where that measured faster on this device (int2_); `pos` is that row's position (device).
     void draft_logits(const int32_t* pos, strata::gpu::Stream cs);
+    /// Exact full-vocabulary draft head projection on hn_ into logits_ (used for low-confidence shortlist fallback).
+    void draft_logits_exact(strata::gpu::Stream cs);
+    /// Seeds or updates the dynamic shortlist (when active on the tail stage) from prompt or accepted tokens.
+    void seed_draft_shortlist(const int32_t* tokens, int64_t n);
+    void observe_draft_shortlist(const int32_t* tokens, int64_t n);
+    /// Dynamic shortlist setup before int2_; returns true if the shortlist won the device benchmark.
+    bool setup_shortlist();
+    /// Whether record_mtp(T) can compute KV-only catch-up for rows 0..T-2 and full block for row T-1 only.
+    bool mtp_tail_only_ok(int T) const;
     /// int2_ from the model file's head rows, kept where it measures faster (a failure keeps the head as it is).
     void setup_int2();
     /// One block over the window's T rows of x_ (MoE layer `ml` of the tiers, ring `ring` + 1): a segmented window's
-    /// graphs go into `segs`.
+    /// graphs go into `segs`.  `tail_only` (record_mtp when T > 1): update K/V for all T rows, then run Q, attention,
+    /// O and FFN/MoE for row T - 1 only.
     bool record_block(const Block& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
-                      strata::gpu::Stream cs, std::string& err);
+                      strata::gpu::Stream cs, std::string& err, bool tail_only = false);
     /// The MTP layer over T rows: the embeddings staged in m_emb_, the trunk's rows in mtp_h_; the last row's normed
     /// output into mtp_h_'s first row (the next draft step's input) and its logits.
     bool record_mtp(int T, strata::gpu::Stream cs, std::string& err);
@@ -931,7 +1279,8 @@ private:
     /// The window's graph for every routed expert in VRAM (rexec_ / mrexec_, `mtp` the MTP layer's), recorded as first
     /// needed: where res_window says so, in place of launch_serve; the host counts after the window (res_count).
     bool res_window(int64_t rings, const int64_t* layers, std::string& err);
-    bool launch_res(int T, bool mtp, strata::gpu::Graph*& exec, int64_t rings, const int64_t* layers, std::string& err);
+    bool launch_res(int T, bool mtp, strata::gpu::Graph*& exec, int64_t rings, const int64_t* layers, std::string& err,
+                    int res_t = -1);
     bool all_resident(int64_t rings, const int64_t* layers, std::string& err);
     bool capture_res(int T, bool mtp, strata::gpu::Graph*& exec, std::string& err);
     void res_count();
@@ -980,12 +1329,16 @@ private:
         float *x = nullptr, *hn = nullptr, *mix = nullptr;
         uint16_t* x16 = nullptr;           ///< T rows of the widest projection input, FP16
         float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *h = nullptr, *y = nullptr;
+        float *m2_proj = nullptr, *m2_ssd = nullptr;   ///< Mamba-2 fused projection [T, proj_dim] and chunk-128 SSD scratch
         uint16_t* y16 = nullptr;
         float *qfull = nullptr, *qcur = nullptr, *kraw = nullptr, *kcur = nullptr, *vcur = nullptr, *attn = nullptr,
               *attn32 = nullptr;
         int32_t *steps = nullptr, *pos_q = nullptr, *pos_k = nullptr;
         float *qsa_raw = nullptr, *qsa_query = nullptr, *qsa_scores = nullptr;
         int32_t* qsa_ids = nullptr;
+        int64_t qsa_rows = 64;
+        float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_m_prev = nullptr, *loop_m_penult = nullptr,
+              *loop_rank = nullptr;
         float *rlog = nullptr, *w = nullptr, *shared = nullptr, *sh_g = nullptr, *sh_gate = nullptr, *sh_up = nullptr;
         int32_t* ids = nullptr;
         uint16_t* xs16 = nullptr;          ///< the routed rows grouped by expert, FP16 [T * k, n_embd]
@@ -998,6 +1351,8 @@ private:
         uint8_t* h_stage = nullptr;        ///< pinned host: the same two halves, a source's assembled blobs bounced
                                            ///< through them (plain_prompt.cpp)
         uint8_t *xq = nullptr, *hq = nullptr;   ///< the int8 products' activations: the routed rows, the SwiGLU's
+        int8_t* iqr_xq = nullptr;               ///< .rad IQR-V4 rotated int8 prompt activations
+        float* iqr_xs = nullptr;                ///< .rad IQR-V4 prompt activation group scales
         uint8_t* xq2 = nullptr;            ///< the routed rows for the up product of a layer whose gate and up
                                            ///< differ in the blocks' repetition (iq_mmq_type_dup); else null
         int32_t* identity = nullptr;       ///< row i is row i (the int8 products' output map)
@@ -1021,8 +1376,8 @@ private:
         int32_t* h_dense_bounds = nullptr;
         uint8_t* h_nact = nullptr;         ///< the CPU's activations: a token's in the layer's native format
         int32_t* h_rbounds = nullptr;
-        // GLM-5.3-Flash's (plain_prompt_glm5.cpp): the four streams, the mHC's mixes, the window's selection steps, the
-        // KDA and DSA intermediates, the dense FFN's gate and up
+        // MLA/DSA hybrid models (GLM-5.3-Flash, GigaChat 4: plain_prompt_glm5.cpp): optional mHC streams, selection
+        // steps, KDA and DSA/MLA intermediates, GatedNorm scratch, dense FFN / shared expert gate and up
         float *g_hs = nullptr, *g_mixes = nullptr, *g_post = nullptr, *g_comb = nullptr, *g_y = nullptr;
         int32_t* g_steps = nullptr;
         float *g_q = nullptr, *g_k = nullptr, *g_v = nullptr, *g_qc = nullptr, *g_kc = nullptr, *g_vc = nullptr,
@@ -1031,6 +1386,9 @@ private:
         float *g_qa = nullptr, *g_qr = nullptr, *g_qb = nullptr, *g_qbT = nullptr, *g_absT = nullptr, *g_abs = nullptr,
               *g_kv = nullptr, *g_lat = nullptr, *g_latT = nullptr, *g_voT = nullptr, *g_vo = nullptr, *g_iq = nullptr,
               *g_ik = nullptr, *g_ig = nullptr, *g_iw = nullptr, *g_scores = nullptr;
+        float *g_qpe = nullptr, *g_kpe = nullptr, *g_kvraw = nullptr, *g_agate = nullptr, *g_gn_h = nullptr,
+              *g_gn_g = nullptr;
+        int64_t g_score_rows = 0;
         int32_t* g_ids = nullptr;
         float *g_ffg = nullptr, *g_ffu = nullptr;
     };
@@ -1071,6 +1429,12 @@ private:
     /// later stage's from `hand_in`
     bool prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err,
                        int64_t c_begin, int64_t c_end, const float* hand_in);
+    /// Layer-major prefill for small-VRAM long prompts (XESTRATA_PREFILL_LAYER_MAJOR=auto|1|0): runs each layer's
+    /// attention/GDN over sub-chunks in order and stages each routed expert once per super-chunk, borrowing extra
+    /// workspace from `cache_` slots when free VRAM is tight. Sets `ran=false` and returns true to fall back to
+    /// `prompt_chunks`.
+    bool prompt_layer_major(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, bool& ran,
+                            std::string& err);
     bool prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
                             std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in);
     /// prompt() of one stage; with a split, the chunks' agreed length first (prompt_split)
@@ -1105,7 +1469,7 @@ private:
     bool prompt_share_pending_ = false, prompt_share_arm_ = false;
     int64_t prompt_share_layer_ = 0, prompt_share_missed_ = 0;
     bool prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large_share, int64_t max_cpu, int32_t* routes,
-                       const std::function<void(int)>& mark, PromptRouted& st, std::string& err);
+                       const std::function<void(int)>& mark, PromptRouted& st, std::string& err, int k_override = 0);
     bool prompt_routed_tuned(int64_t ml, int64_t T, bool cpu_share, int32_t* routes,
                              const std::function<void(int)>& mark, PromptRouted& st, std::string& err);
     bool prompt_cpu_experts(int64_t ml, const std::vector<int32_t>& experts, const std::vector<int32_t>& count,
@@ -1121,52 +1485,78 @@ private:
     static void pool_fn(void* user, const float* x_f, const int32_t* ids, const float* w, int64_t n_tok, int64_t k,
                         float* out, int64_t tb, int64_t layer);
 
-    // GLM-5.3-Flash (glm5-next), plain_glm5.cpp
+    // MLA/DSA hybrid models (GLM-5.3-Flash, GigaChat 4), plain_glm5.cpp
+    struct GatedNormW {
+        const float *w = nullptr, *gate_up = nullptr, *gate_down = nullptr;
+        bool gated() const { return gate_up != nullptr && gate_down != nullptr; }
+    };
     struct GBlock {
         bool kda = false;
-        int64_t idx = -1;                     ///< among the KDA blocks, or among the DSA blocks
-        W hc_attn_fn, hc_ffn_fn;              ///< the mHC mixes (Q8_0 [4 n_embd, 24])
+        bool gdn = false;
+        bool indexed = true;                  ///< whether this MLA block uses the sparse DSA indexer
+        int64_t idx = -1;                     ///< among the recurrent (KDA/GDN) blocks, or among the MLA/DSA blocks
+        W hc_attn_fn, hc_ffn_fn;              ///< the mHC mixes (Q8_0 [4 n_embd, 24]) when g_hc_ > 1
         const float *hc_attn_base = nullptr, *hc_attn_scale = nullptr, *hc_ffn_base = nullptr, *hc_ffn_scale = nullptr;
         const float *attn_norm = nullptr, *ffn_norm = nullptr;
+        GatedNormW attn_norm_g, attn_post_g, ffn_norm_g, ffn_post_g, q_a_norm_g, kv_a_norm_g;
         W q, k, v, f_a, f_b, beta, g_a, g_b;  // KDA
         const float *conv_q = nullptr, *conv_k = nullptr, *conv_v = nullptr, *dt = nullptr, *a = nullptr,
                     *o_norm = nullptr;
-        W q_a, q_b, kv_a, k_b, v_b;           // DSA: the MLA (k_b, v_b per head)
+        W gdn_qkv, gdn_z, gdn_alpha, gdn_beta, gdn_alpha_f, gdn_beta_f;   // GDN (GigaChat 4)
+        const float *gdn_conv = nullptr;
+        W q_a, q_b, kv_a, k_b, v_b, attn_gate;   // DSA: the MLA (k_b, v_b per head; optional attn_gate)
         const float *q_a_norm = nullptr, *kv_a_norm = nullptr;
-        W idx_q_b, idx_k, idx_gate;           // DSA: the indexer
-        const float *idx_k_norm = nullptr, *idx_k_norm_b = nullptr, *idx_proj = nullptr, *idx_ape = nullptr;
+        W idx_q_b, idx_k, idx_gate, idx_proj_w;   // DSA: the indexer (idx_proj_w: F32 in GLM-5, quantized in GigaChat 4)
+        const float *idx_k_norm = nullptr, *idx_k_norm_b = nullptr, *idx_ape = nullptr;
         W o;                                  // either mixer's output projection
-        W ffn_gate, ffn_up, ffn_down;         ///< a leading layer's dense FFN, else the shared expert
+        W ffn_gate, ffn_up, ffn_down;         ///< a leading/MTP layer's dense FFN, else the shared expert
         const float *router = nullptr, *router_b = nullptr;   // F32 [n_embd, n_expert], [n_expert]
         float clamp = 0.0f;                   ///< the dense FFN's / shared expert's SwiGLU limit
     };
     bool glm_ = false;
+    int64_t g_hc_ = 4;                        ///< residual streams: 4 for GLM-5 mHC, 1 for plain/pre_post residual
+    int64_t g_qk_rope_ = 0;                   ///< MLA rotary dims (0 for NoPE GLM-5, 64 for GigaChat 4)
+    int64_t g_lat_w_ = 0;                     ///< MLA cache row width: kv_lora_rank + g_qk_rope_
+    bool g_pre_post_ = false;                 ///< pre_post GatedNorm residuals (GigaChat 4)
+    bool g_gated_attn_ = false;               ///< sigmoid output gate on MLA (GigaChat 4)
+    bool g_mla_scale_ = false;                ///< sqrt(n_embd / lora_rank) MLA latent scaling (GigaChat 4)
+    float g_kq_scale_ = 0.0f;                 ///< MLA softmax score scale (YaRN mscale^2 / sqrt(key_length_mla))
+    bool mtp_dense_ = false;                  ///< MTP block has a dense FFN instead of MoE (GigaChat 4)
+    GatedNormW out_norm_g_, mtp_enorm_g_, mtp_hnorm_g_, mtp_head_norm_g_;
     std::function<void(int64_t, int64_t)> prompt_progress_;   ///< set_prompt_progress (the root's only)
     std::vector<GBlock> gblocks_;
-    GBlock gmtp_;                             ///< GLM's MTP layer (has_mtp_): a DSA block of one stream
+    GBlock gmtp_;                             ///< MLA/DSA MTP layer (has_mtp_): a single-stream MLA/DSA block
     bool load_glm5(std::string& err);
     /// `mtp`: the MTP layer's block, without the mHC mixes
     bool load_gblock(const GgufModel& m, int64_t l, GBlock& b, std::string& err, bool mtp = false);
+    bool upload_gated_norm(const GgufModel& m, const std::string& base, uint64_t dim, GatedNormW& out,
+                           std::string& err, bool optional = false);
     bool reset_glm5(std::string& err);
     bool record_window_glm5(int T, strata::gpu::Stream cs, std::string& err);
     bool record_gblock(const GBlock& b, int64_t l, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
                        strata::gpu::Stream cs, std::string& err);
-    /// A DSA block's mixer over T rows: hn_ (its q8_1 in g_xq_) into mix_
-    void record_dsa(const GBlock& b, int T, strata::gpu::Stream cs);
-    /// A MoE block's FFN over T rows from hn_ (its q8_1 in g_xq_): the routed experts of MoE layer `ml` and the shared
-    /// expert into moe_out_
+    /// A DSA/MLA block's mixer over T rows: hn_ (its q8_1 in g_xq_ when quantized) into mix_.
+    /// When `tail_only` is true and T > 1 (record_mtp_glm5), updates KV and indexer caches for all T rows and
+    /// computes Q, indexer scoring, MLA attention, and output projection for row T - 1 only.
+    void record_dsa(const GBlock& b, int T, strata::gpu::Stream cs, bool tail_only = false);
+    /// A GDN block's mixer inside the MLA/DSA hybrid path over T rows: hn_ into mix_
+    void record_gdn_hybrid(const GBlock& b, int T, strata::gpu::Stream cs);
+    /// A MoE block's FFN over T rows from hn_: the routed experts of MoE layer `ml` and the shared expert into moe_out_
     bool record_moe(const GBlock& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
                     strata::gpu::Stream cs, std::string& err);
-    /// record_mtp for GLM-5.3-Flash: eh_proj, the DSA block, the MoE, the shared head's norm
+    /// record_mtp for MLA/DSA models: eh_proj, the DSA block, the MoE or dense FFN, the shared head's norm
     bool record_mtp_glm5(int T, strata::gpu::Stream cs, std::string& err);
-    /// x [T][n_in] through w into y [T][n_out] (q8_1 of x into g_xq_ first unless `quantized`)
+    /// x [T][n_in] through w into y [T][n_out] (q8_1 of x into g_xq_ first unless `quantized` or F32/BF16)
     void gproj(const W& w, const float* x, float* y, int T, bool quantized, strata::gpu::Stream cs);
-    // GLM's per-sequence state: per KDA block its recurrence (H S S) and its three convolutions' last inputs (3 C 3);
-    // per DSA block the indexer's key | gate per cell, its pooled keys, the MLA latent per cell (FP16)
+    /// Decode GatedNorm or plain RMSNorm (when !g.gated()), optional in_stride, scale and residual add
+    void gnorm(const GatedNormW& g, const float* plain_w, const float* x, float* out, int64_t dim, int64_t in_stride,
+               int T, float eps, float scale, bool add_to_out, strata::gpu::Stream cs);
+    // MLA/DSA per-sequence state: per recurrent block its state and conv history (gdn_state_/gdn_conv_);
+    // per DSA block the indexer's key|gate per cell (null when idx_kpool == 1), its pooled keys, the MLA latent (FP16)
     std::vector<float*> g_idx_cache_, g_pooled_;
     std::vector<uint16_t*> g_latent_;
     int64_t g_max_blocks_ = 0, g_cap_ = 0;
-    // GLM's window buffers (device)
+    // MLA/DSA window buffers (device)
     float *g_hs_ = nullptr, *g_mixes_ = nullptr, *g_post_ = nullptr, *g_comb_ = nullptr, *g_y_ = nullptr;
     uint8_t* g_xq_ = nullptr;
     float *g_q_ = nullptr, *g_k_ = nullptr, *g_v_ = nullptr, *g_qc_ = nullptr, *g_kc_ = nullptr, *g_vc_ = nullptr,
@@ -1174,6 +1564,7 @@ private:
           *g_o_ = nullptr, *g_oy_ = nullptr;
     float *g_qa_ = nullptr, *g_qr_ = nullptr, *g_qb_ = nullptr, *g_qbT_ = nullptr, *g_absT_ = nullptr, *g_abs_ = nullptr,
           *g_kv_ = nullptr, *g_lat_ = nullptr, *g_latT_ = nullptr, *g_voT_ = nullptr, *g_vo_ = nullptr;
+    float *g_qpe_ = nullptr, *g_kpe_ = nullptr, *g_kvraw_ = nullptr, *g_agate_ = nullptr;
     float *g_iq_ = nullptr, *g_ik_ = nullptr, *g_ig_ = nullptr, *g_iw_ = nullptr, *g_scores_ = nullptr;
     int32_t *g_ids_ = nullptr, *g_steps_ = nullptr;
     float *g_ffg_ = nullptr, *g_ffu_ = nullptr;
@@ -1183,6 +1574,13 @@ private:
     PlainOptions opt_;
     ModelSpec spec_;
     std::unique_ptr<GgufModel> model_;
+    std::unique_ptr<strata::artifact::SafeTensorsDir> st_dir_;   ///< safetensors directory (DeepSeek-V2 non-MLA)
+    bool load_block_st(int64_t l, Block& b, std::string& err);
+    bool upload_st_bf16(const std::string& name, int64_t expect_out, int64_t expect_in, W& out, std::string& err);
+    bool upload_st_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err);
+    bool softmax_router_norm() const {
+        return spec_.arch == ModelArch::DeepseekV2 ? spec_.expert_weights_norm : true;
+    }
     // --device cpu: the forward, and the picks' constraints on the host (set_logit_bias, set_allowed, set_history)
     std::unique_ptr<PlainCpu> cpu_;
     /// --gpu-layers not given, a dense model on one GPU: the blocks its free VRAM holds after the head, their K/V and a
@@ -1210,6 +1608,18 @@ private:
     bool has_shared_ = false;        ///< the gated shared expert (qwen35moe)
     bool dense_ = false;             ///< a dense FFN in every block and no experts (qwen35, plamo3)
     bool plamo_ = false;             ///< plamo3: fused products, norms after the mixer and the FFN, sliding windows
+    bool nemotron_ = false;          ///< nemotron_h / nemotron_h_moe: single-mixer Mamba-2 + NoPE Attention + 2-proj ReLU^2 MoE
+    strata::kernels::Mamba2Params mamba2_params() const {
+        strata::kernels::Mamba2Params p;
+        p.d_inner = spec_.ssm_d_inner;
+        p.n_heads = spec_.ssm_dt_rank;
+        p.head_dim = spec_.ssm_dt_rank > 0 ? spec_.ssm_d_inner / spec_.ssm_dt_rank : 0;
+        p.d_state = spec_.ssm_d_state;
+        p.n_groups = spec_.ssm_n_group;
+        p.d_conv = spec_.ssm_d_conv;
+        p.rms_eps = (float) spec_.rms_eps;
+        return p;
+    }
     /// the rotation of the full-attention layers (the file's scaling) and of the sliding-window ones (their own base,
     /// no scaling: llama.cpp's freq_base_swa with freq_scale_swa 1)
     strata::kernels::RopeScaling rope_full_, rope_swa_;
@@ -1223,17 +1633,46 @@ private:
     StepForm step_form_{"PLAIN_EAGER"};
     int emb_type_ = -1;
     const uint8_t* emb_ = nullptr;   ///< token_embd in the GGUF mapping (rows dequantized on the host)
+    int mtp_emb_type_ = -1;
+    const uint8_t* mtp_emb_ = nullptr;   ///< optional blk.N.nextn.embed_tokens in the GGUF mapping
+    size_t mtp_emb_row_ = 0;
     const std::vector<const float*>* emb_rows_ = nullptr;   ///< set_embeddings'
     /// The embedding of token `tok` at position `pos` into `dst` (n_embd floats): a picture's row there, else the
-    /// token's; false for a token outside the vocabulary or a row the host cannot dequantize
-    bool embed(int32_t tok, int64_t pos, float* dst) const;
+    /// token's (`mtp` reads mtp_emb_ when present); false for a token outside the vocabulary or a row the host cannot
+    /// dequantize
+    bool embed(int32_t tok, int64_t pos, float* dst, bool mtp = false) const;
     /// The embedding rows of `n` tokens asked of the system ahead, all at once, before embed reads them one at a time
     void embed_ahead(const int32_t* tokens, int64_t n) const;
     /// token_embd.weight's place in the mapping and its row format, for `embed` (every model's load)
     bool load_embedding(std::string& err);
     int32_t* mrope_ = nullptr;       ///< --vision: the cells' (t, h, w), device [max_cells][3]
     size_t emb_row_ = 0;
-    W head_;
+    std::unique_ptr<strata::yskn::Container> yskn_;
+    std::vector<std::unique_ptr<strata::kernels::YsknDev>> yskn_devs_;
+    std::map<std::tuple<std::string, uint64_t, uint64_t, int>, const int8_t*> yskn_signs_;
+    std::map<int, const int32_t*> yskn_perms_;
+    const strata::yskn::TensorDesc* yskn_emb_ = nullptr;
+    std::vector<const strata::yskn::TensorDesc*> yskn_emb_extra_;
+    std::vector<int8_t> yskn_emb_signs_;
+    void* yskn_scratch_ = nullptr;
+    uint16_t *yskn_w16_ = nullptr, *yskn_x16_ = nullptr;
+    float* yskn_yrot_ = nullptr;
+    int64_t yskn_prompt_rows_ = kYsknPromptRows;
+    int64_t yskn_dequant_rows_ = 64;
+    // .rad v2 container state (generic for any dense IQR-V4 / rotated-i8 / plain-BF16 model)
+    std::unique_ptr<strata::rad::RadReader> rad_;
+    bool rad_zero_centered_norm_ = false;
+    std::vector<std::unique_ptr<strata::kernels::iqr::WeightDev>> iqr_devs_;
+    std::unique_ptr<strata::kernels::iqr::VheadDev> rad_vhead_;
+    const int32_t* rad_vrow_ = nullptr;
+    void* rad_vhead_scratch_ = nullptr;
+    std::unique_ptr<strata::kernels::iqr::WeightDev> rad_emb_;
+    int8_t* iqr_xq_ = nullptr;
+    float* iqr_xs_ = nullptr;
+    float* rad_inz_ = nullptr;
+    int iqr_act_mode_ = 0;   ///< 0: Group128, 1: Group256
+    W head_, mtp_head_;
+    std::string mtp_head_name_;      ///< tensor name of mtp_head_ (empty: shares head_)
     const float* out_norm_ = nullptr;
     std::vector<Block> blocks_;
     // the MTP layer (has_mtp_): its block, the projection of [norm(embedding) | norm(trunk row)], the two norms, the
@@ -1280,6 +1719,7 @@ private:
         uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
         uint8_t *k_tc = nullptr, *v_tc = nullptr;
         uint8_t* tc_ring = nullptr;   ///< --kv tcq's INT8 ring of the cells not coded yet (deferred coding)
+        uint8_t *k_i4r = nullptr, *v_i4r = nullptr;
     };
     KvPtrs kv_ptrs(size_t a, int slot) const;
     /// The buffers of attention block a in session `slot` for `cells` (cell, KV head) pairs and their bytes, in one
@@ -1317,6 +1757,8 @@ private:
     int64_t adapt_period_ = 0;
     bool adapt_auto_ = false;
     int64_t adapt_rows_ = 0;
+    LecarState lecar_;
+    uint64_t lecar_step_ = 0;
     bool serve_ = false;   ///< --serve: the window probes that change when a swap is applied stay off (set_serve)
     double pool_ms_ = 0, win_ms_ = 0;   ///< this stage's windows: the CPU pool's host time and the whole
     /// The root's period and the stages' phases from it: the rounds in turn, a share of the period apart.
@@ -1353,6 +1795,32 @@ private:
     size_t mtp_allocs_[2] = {0, 0};    ///< allocs_[0] .. [1]: the MTP layer's own weights (release_mtp)
     bool frozen_ = false;              ///< set_frozen (the root's)
     std::vector<std::vector<float*>> gdn_snap_, conv_snap_;
+    // Compact verify-then-commit GDN state (replaces n_snap_ full copies with per-layer verify inputs for
+    // gdn_commit_layers, saving ~1 GiB VRAM at 7 drafts and avoiding writing state snapshots during verify):
+    float* gdn_slab_ = nullptr;
+    int64_t gdn_slab_stride_ = 0, gdn_conv_off_ = 0;
+    int n_gdn_local_ = 0;
+    std::vector<int64_t> gdn_local_idx_;
+    std::vector<const float*> gdn_norm_;
+    float *gdn_rec_qkv_ = nullptr, *gdn_rec_h_ = nullptr, *gdn_rec_gate_ = nullptr, *gdn_rec_beta_ = nullptr;
+    int64_t gdn_qkv_stride_ = 0, gdn_h_stride_ = 0, gdn_gb_stride_ = 0;
+    uint64_t gdn_rec_bytes() const;
+    bool alloc_gdn_rec(std::string& err);
+    void free_gdn_rec();
+    bool commit_gdn_stage(int n_keep, int T, std::string& err);
+    bool commit_gdn(int n_keep, int T, std::string& err);
+    // Speculative tree verify (omega mode): per-node ancestor mask and single-layer reusable GDN parent scratch.
+    const strata::spec::SpecTree* tree_cur_ = nullptr;
+    int32_t tree_pos0_ = 0;
+    uint32_t* tree_mask_dev_ = nullptr;
+    std::vector<float*> tree_gdn_tmp_;
+    std::vector<float*> tree_conv_tmp_;
+    float* tree_gdn_work_ = nullptr;
+    float* tree_conv_work_ = nullptr;
+    bool ensure_tree_bufs(std::string& err);
+    bool forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, int32_t* out, std::string& err);
+    bool commit_tree(const strata::spec::SpecTree::WalkResult& walk, int64_t pos0, std::string& err);
+    bool promote_kv_cell(size_t a, int64_t src_cell, int64_t dst_cell, std::string& err);
     /// --pipeline-windows 2, a stage before the last: the rows' copies of the window before a guess and the state that
     /// window left (per GDN block), whether the copies are there, and (the last stage's) the guessed window the first
     /// stage computed: its tokens from position pl_pos_ and the rows it handed on
@@ -1373,6 +1841,7 @@ private:
     int64_t cur_pos_ = 0;
     std::vector<int32_t> drafts_;
     std::vector<float> dprob_;   ///< drafts_[j]'s probability under the MTP layer, for the window rule
+    std::vector<strata::spec::DraftDist> draft_dists_;   ///< top-K draft distributions for Traversal Verification
     strata::spec::DraftPolicy policy_{strata::kernels::kVerifyNarrowT};   ///< (load: the window, max_t)
     /// Whether the window rule keeps another draft after the n drafts made (opt_.spec_window).
     bool draft_more(int n) const;
@@ -1380,7 +1849,11 @@ private:
     // the drafts' head over opt_.draft_vocab's subset (null: the whole head); a draft's pick is its index there
     void* dhead_ = nullptr;
     std::unique_ptr<DraftSubset> subset_;   ///< the token subset dhead_, dvocab_ and n_dvocab_ come from
+    std::unique_ptr<DraftShortlist> shortlist_;   ///< dynamic hot-vocabulary shortlist (null: off)
     std::unique_ptr<DraftHeadInt2> int2_;   ///< the drafts' head at 2 bits (null: as it is)
+    std::unique_ptr<ForesightSwap> fs_swap_; ///< opt-in XESTRATA_FS_SLOTS VRAM swap slots (root owns)
+    RamAdapt2State ram_adapt2_;              ///< opt-in XESTRATA_RAM_ADAPT2 async staged RAM promotions
+    ConversationArena conv_arena_;           ///< idle tool-gap NVMe<->RAM adaptive expert arena
     /// --kv-ram: a window's gathered latent rows [max_t][g_gather_stride_][L] and a prompt chunk's layer of cells
     uint16_t *g_lat_gather_ = nullptr, *g_lat_stage_ = nullptr;
     int64_t g_gather_stride_ = 0;
@@ -1396,6 +1869,7 @@ private:
     std::vector<uint8_t*> k_q4_, v_q4_;           ///< ...kv_q4's Q4_0 blocks (K8V4's V)
     std::vector<uint8_t*> k_tc_, v_tc_;           ///< ...kv_tcq's trellis-coded rows
     std::vector<uint8_t*> tc_ring_;               ///< ...and their INT8 ring (kv_tcq.hpp), null when not deferred
+    std::vector<uint8_t*> k_i4r_, v_i4r_;         ///< ...kv_i4r's rotated midrise 4/6-bit rows
     /// --kv tcq: the cells kept as INT8 until their block of 16 is complete, then coded (kv_tcq.hpp); 0 with
     /// STRATA_KV_TCQ_DEFER=0 (each cell coded as it is written), for the comparison
     bool tcq_defer_ = true;
@@ -1417,10 +1891,23 @@ private:
     /// sliding-window layers keep their own ring (attn_swa_), never streamed; the MTP layer's attention streams too.
     int64_t kv_resident_cells_ = 0;
     int64_t kv_stream_slots_ = 0;             ///< the ring's pages (0: not streaming)
+    bool kv_split_cpu_ = false;               ///< --kv-vram: simultaneous GPU+CPU split KV decode active
+    bool eager_kv_split_ = false;             ///< current window runs eagerly for per-layer GPU+CPU KV split
+    KvSplitDecode kv_split_;                  ///< shared GPU+CPU split KV decode coordinator
+    bool kv_split_active(int64_t pos, int T) const {
+        return kv_split_cpu_ && kv_stream_slots_ > 0 && kv_resident_cells_ > 0 && (pos + T) > kv_resident_cells_;
+    }
     std::vector<strata::kernels::KvHostPools> kv_host_;   ///< per attention block: the host copy (empty: not streamed)
     int32_t* kv_stream_table_ = nullptr;      ///< the ring table, block % kv_stream_slots_ (the streamed layers)
     std::vector<bool> attn_stream_;           ///< per attention block: streamed
     bool kv_streamed(size_t a) const { return kv_stream_slots_ > 0 && a < attn_stream_.size() && attn_stream_[a]; }
+    bool any_qsa_kv_streamed() const {
+        if (kv_stream_slots_ <= 0) return false;
+        for (size_t a = 0; a < qsa_weights_.size(); ++a) {
+            if (qsa_weights_[a].q.data != nullptr && kv_streamed(a)) return true;
+        }
+        return false;
+    }
     /// resolve --kv-resident (auto/off/N) to the resident cells a layer (0: off), before the K/V is sized; the root
     /// writes the resolved value into opt_.kv_resident so the layer split's stages inherit it
     bool resolve_kv_resident(std::string& err);
@@ -1451,8 +1938,10 @@ private:
     std::vector<std::vector<strata::gpu::Graph*>> ssegs_;        ///< per T: its segments
     std::vector<strata::gpu::Graph*> mexec_;                     ///< per T: the MTP layer
     std::vector<strata::gpu::Graph*> rexec_, mrexec_;            ///< per T: the two with every routed expert in VRAM
+    std::vector<int8_t> exec_tw_, rexec_tw_, sexec_qsa_mode_;    ///< per T: captured QSA mode (-1 none, 0 native, 1 twindex, 2 below bound, 3 dense override)
     bool res_rec_ = false;                                       ///< recording rexec_ / mrexec_
     int32_t* res_d_ = nullptr;                                   ///< res_ on the device (null: no resident graphs)
+    unsigned long long* mirror_table_d_ = nullptr;               ///< device mirror table for resident_plan_set_mirror
     std::vector<int32_t> res_shadow_;                            ///< res_ as res_d_ holds it
     int32_t *h_rroute_ = nullptr, *m_rroute_ = nullptr;          ///< mapped: a resident window's ids, max_t x k a ring
     std::vector<int64_t> res_rings_;                             ///< the MoE layers of the resident window to count
@@ -1462,6 +1951,9 @@ private:
     int32_t *h_step_ = nullptr, *m_step_ = nullptr;              ///< mapped: T x kStepCount
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr;                ///< mapped: T x n_head, then T x n_head_kv
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;                ///< mapped: T picked tokens
+    strata::kernels::SampleCandidates *h_cand_ = nullptr, *m_cand_ = nullptr;   ///< mapped: T filtered candidates
+    bool capture_cands_ = false;
+    bool ensure_cand_buf(std::string& err);
     float *h_prob_ = nullptr, *m_prob_ = nullptr;                ///< mapped: the last draft's probability
     // the picks' constraints (set_logit_bias, set_allowed, set_history) on the device, and whether each is set
     float* bias_dev_ = nullptr;
@@ -1496,6 +1988,7 @@ private:
     float *x_ = nullptr, *hn_ = nullptr, *mix_ = nullptr;
     uint8_t* xq_ = nullptr;
     float *qkv_ = nullptr, *hc_ = nullptr, *z_ = nullptr, *beta_ = nullptr, *gate_ = nullptr, *y_ = nullptr;
+    float* m2_proj_ = nullptr;       ///< Mamba-2 decode window fused projection [max_t, proj_dim]
     int32_t* counts_ = nullptr;   ///< 0 .. max_t on the device: a window's rows, as the GDN kernels read their count
     float *qfull_ = nullptr, *qcur_ = nullptr, *kraw_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr,
           *attn32_ = nullptr, *attn_scratch_ = nullptr;
@@ -1513,6 +2006,31 @@ private:
     std::map<int, const float*> hdmd_dev_signs_;
     const float* emb_inv_signs_ = nullptr;
     float* hdmd_buf_ = nullptr;
+    // XESTRATA_QSA_SCAN_PROFILE=1: per-window QSA scan (scores + top-k) and attention timing
+    bool qsa_scan_prof_ = false;
+    bool qsa_scan_prof_events_ = false;
+    unsigned long long* qsa_prof_dev_ = nullptr;
+    std::vector<unsigned long long> qsa_prof_host_;
+    std::array<strata::gpu::Event*, 2> qsa_prof_win_ev_{nullptr, nullptr};
+    std::vector<std::array<strata::gpu::Event*, 4>> qsa_prof_layer_ev_;
+    double qsa_prof_scores_ = 0.0, qsa_prof_topk_ = 0.0, qsa_prof_attn_ = 0.0, qsa_prof_win_ = 0.0;
+    double qsa_prof_wall_ms_ = 0.0;
+    int64_t qsa_prof_wins_ = 0, qsa_prof_toks_ = 0;
+    // Twindex model-independent indexer SHA-256 (blk.<l>.indexer.* in layer order) and optional metadata hash
+    std::string twindex_indexer_hash_;
+    std::string twindex_extra_hash_;
+    std::vector<int64_t> qsa_ord_of_;
+    std::unique_ptr<TwindexEngine> twindex_;
+    // 2-point PCIe auto-tuner, tight-VRAM profile, VRAM pressure monitor, and dynamic MMVQ scratch.
+    PcieAutoTuner pcie_auto_;
+    VramPressureMonitor vpr_;
+    DynamicDeviceScratch xq_dyn_;
+    int xq_max_in_ = 0;
+    bool dyn_scratch_ = false;
+    bool tight_vram_ = false;
+    bool tight_omit_mtp_ = false;
+    bool ensure_batch_scratch(int batch_t, std::string& err);
+    void drop_all_window_graphs();
 };
 
 }  // namespace strata::core

@@ -5,7 +5,8 @@
 // decode attention over the selected cells for fp16, INT8 and Q4_0 KV, then a merge of the chunk partials.
 //
 // The head size HD and the query heads per KV head G are template parameters: (256, 12) is Qwen3.8's QSA, (256, 8)
-// Ornith-1.5's, (128, 10) llm-jp-4.1's and (128, 6), (128, 16) and (128, 8) PLaMo 3 Translate's (2B, 0.8B and 8B)
+// Ornith-1.5's, (256, 6) Qwen3.8-27B's QSA and full attention, (256, 4) Qwen3.5-9B's, (128, 10) llm-jp-4.1's and
+// (128, 6), (128, 16) and (128, 8) PLaMo 3 Translate's (2B, 0.8B and 8B)
 // full attention, which read EVERY cell (`qsa_dense_attn_*`: no selection, cell c of the cache for slot c), or with a
 // window the last `window` cells only (cell lo + c for slot c, lo = max(0, n_kv - window): PLaMo 3's sliding-window
 // layers).  A work-group has HD work-items, one per dimension in the value loop; a lane holds HD/32 dimensions in the
@@ -30,9 +31,9 @@ bool with_split(int heads_per_group, auto&& f) {
     case 12: if constexpr (HD == 256) { f.template operator()<12>(); return true; } return false;
     case 10: if constexpr (HD == 128) { f.template operator()<10>(); return true; } return false;
     case 8: f.template operator()<8>(); return true;
-    case 6: if constexpr (HD == 128) { f.template operator()<6>(); return true; } return false;
+    case 6: f.template operator()<6>(); return true;
     case 4: f.template operator()<4>(); return true;
-    case 3: if constexpr (HD == 128) { f.template operator()<3>(); return true; } return false;
+    case 3: f.template operator()<3>(); return true;
     case 2: f.template operator()<2>(); return true;
     case 1: f.template operator()<1>(); return true;
     default: return false;
@@ -42,17 +43,23 @@ bool with_split(int heads_per_group, auto&& f) {
 template <int HD, int G>
 void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
               const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window,
-              const QsaAttnPoolsRows& rows = {}) {
+              const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr) {
     const Form f = form_of<HD, G>(queue_for(stream));
+    // Multi-query dense windows (n_q > 1, no selection, single pool) share KV reads across queries in launch_chunk_mq
+    // without splitting a KV head across work-groups (splitting multiplies KV DRAM traffic when queries already fill
+    // the device).  Keep an explicit XESTRATA_QSA_SPLIT override for A/B tests.
+    const int eff_split = (n_q > 1 && ids == nullptr && rows.n == 0 && strata::env_get("QSA_SPLIT") == nullptr)
+                              ? 1 : f.split;
     // streamed dense attention reads the host copy with the SAME form as a resident layer (the split, the cells a
     // step, the chunk size): the chunk distribution sets the online-softmax folding order, so a different form would
     // change the answer's bits. A split > 1 reads each host cell once per group (the traffic the form costs); the
     // long contexts streaming engages usually time split 1.
-    const bool ok = with_split<HD>(G / f.split, [&]<int GS>() {
-        qsa_xe::shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, f.split,
-                              f.min_chunk, rows);
+    const bool ok = with_split<HD>(G / eff_split, [&]<int GS>() {
+        qsa_xe::shape<HD, GS>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, eff_split,
+                              f.min_chunk, rows, out_m, out_l);
     });
-    if (!ok) qsa_xe::shape<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, 1, CHUNK, rows);
+    if (!ok) qsa_xe::shape<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, f.nc, 1,
+                                  CHUNK, rows, out_m, out_l);
 }
 
 // The shapes this file is built for: (head_dim, query heads per KV head).  A model with another shape needs its line
@@ -60,7 +67,8 @@ void run_form(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
 bool shape_ok(const QsaShapes& s) {
     if (s.n_head_kv <= 0 || s.n_head % s.n_head_kv) return false;
     const int64_t g = s.n_head / s.n_head_kv;
-    return (s.head_dim == 256 && (g == 12 || g == 8 || g == 4)) || (s.head_dim == 128 && (g == 10 || g == 6 || g == 16 || g == 8));
+    return (s.head_dim == 256 && (g == 12 || g == 8 || g == 6 || g == 4)) ||
+           (s.head_dim == 128 && (g == 10 || g == 6 || g == 16 || g == 8 || g == 1));
 }
 
 // `f` on the shape's (head_dim, query heads per KV head)
@@ -68,20 +76,22 @@ bool with_shape(const QsaShapes& s, auto&& f) {
     const int64_t g = s.n_head / s.n_head_kv;
     if (s.head_dim == 256 && g == 12) f.template operator()<256, 12>();
     else if (s.head_dim == 256 && g == 8) f.template operator()<256, 8>();
+    else if (s.head_dim == 256 && g == 6) f.template operator()<256, 6>();
     else if (s.head_dim == 256 && g == 4) f.template operator()<256, 4>();
     else if (g == 6) f.template operator()<128, 6>();
     else if (g == 16) f.template operator()<128, 16>();
     else if (g == 8) f.template operator()<128, 8>();
     else if (g == 10) f.template operator()<128, 10>();
+    else if (g == 1) f.template operator()<128, 1>();
     else return false;
     return true;
 }
 
 void run(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
          const QsaShapes& s, float* scratch, float* attn, size_t n_q, long long stride, void* stream, int window = 0,
-         const QsaAttnPoolsRows& rows = {}) {
+         const QsaAttnPoolsRows& rows = {}, float* out_m = nullptr, float* out_l = nullptr) {
     with_shape(s, [&]<int HD, int G>() {
-        run_form<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, rows);
+        run_form<HD, G>(q, pools, ids, steps, cap, s, scratch, attn, n_q, stride, stream, window, rows, out_m, out_l);
     });
 }
 
@@ -127,7 +137,8 @@ double time_form(void* stream, const QsaShapes& s, int64_t cells, int nc, int sp
     sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(), q.get_device());
     graph.begin_recording(q);
     for (int i = 0; i < 16; ++i)
-        qsa_xe::shape<HD, GS>(qv, pools, nullptr, step, cells, s, scratch, attn, 1, 0, stream, 0, nc, split, CHUNK, {});
+        qsa_xe::shape<HD, GS>(qv, pools, nullptr, step, cells, s, scratch, attn, 1, 0, stream, 0, nc, split, CHUNK, {},
+                              nullptr, nullptr);
     graph.end_recording(q);
     auto exec = graph.finalize();
     double best = 0.0;
@@ -155,7 +166,7 @@ int split_for(int g, int64_t n_kv, int hd) {
     for (int split = 2; split <= g && n_kv * pick < 8; ++split) {
         const int gs = g / split;
         const bool inst = gs == 8 || gs == 4 || (hd == 128 && (gs == 16 || gs == 10 || gs == 6 || gs == 3)) ||
-                          (hd == 256 && gs == 12);
+                          (hd == 256 && (gs == 12 || gs == 6 || gs == 3));
         if (g % split == 0 && gs >= 3 && inst) pick = split;
     }
     return pick;
@@ -182,7 +193,8 @@ Form time_forms(void* stream, const QsaShapes& s, int64_t cells) {
 
 bool pools_ok(const QsaAttnPools& pools) {
     const int kv_mode = kv_mode_of(pools);
-    return kv_mode == 4 ? pools.v_tc != nullptr && (pools.tc_bits == 4 || pools.tc_bits == 5)
+    return kv_mode == 5 ? pools.v_i4r != nullptr && kv_i4r_bits_ok(pools.i4r_bits)
+         : kv_mode == 4 ? pools.v_tc != nullptr && (pools.tc_bits == 4 || pools.tc_bits == 5)
          : kv_mode == 3 ? pools.k_scale != nullptr
          : kv_mode == 2 ? pools.v_q4 != nullptr
          : kv_mode == 1 ? (pools.v_q && pools.k_scale && pools.v_scale) : (pools.k_pool && pools.v_pool);
@@ -256,5 +268,89 @@ void qsa_dense_attn_batch(const float* q, const QsaAttnPools& pools, const int32
     run(q, pools, nullptr, steps, max_cells, s, scratch, attn, (size_t) n_q,
         (long long) qsa_decode_attn_scratch_floats(max_cells, s), stream, (int) window);
 }
+
+void qsa_decode_attn_partial_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                   int64_t cap, const QsaShapes& s, float* scratch, float* out_o, float* out_m,
+                                   float* out_l, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (!shape_ok(s) || cap <= 0 || !scratch || !ids || !steps || !pools.page_table || !out_o || !out_m || !out_l ||
+        n_q > 65535)
+        throw core::DeviceError("qsa_decode_attn_partial_batch: unsupported geometry (" + shape_name(s) +
+                                ") or missing buffers");
+    if (!pools_ok(pools)) throw core::DeviceError("qsa_decode_attn_partial_batch: incomplete KV pools");
+    run(q, pools, ids, steps, cap, s, scratch, out_o, (size_t) n_q,
+        (long long) qsa_decode_attn_scratch_floats(cap, s), stream, 0, {}, out_m, out_l);
+}
+
+void qsa_dense_attn_partial_batch(const float* q, const QsaAttnPools& pools, const int32_t* steps, int64_t max_cells,
+                                  const QsaShapes& s, float* scratch, float* out_o, float* out_m, float* out_l,
+                                  int64_t n_q, void* stream, int64_t window) {
+    if (n_q <= 0) return;
+    if (!shape_ok(s) || max_cells <= 0 || !scratch || !steps || !pools.page_table || !out_o || !out_m || !out_l ||
+        n_q > 65535)
+        throw core::DeviceError("qsa_dense_attn_partial_batch: unsupported geometry (" + shape_name(s) +
+                                ") or missing buffers");
+    if (!pools_ok(pools)) throw core::DeviceError("qsa_dense_attn_partial_batch: incomplete KV pools");
+    run(q, pools, nullptr, steps, max_cells, s, scratch, out_o, (size_t) n_q,
+        (long long) qsa_decode_attn_scratch_floats(max_cells, s), stream, (int) window, {}, out_m, out_l);
+}
+
+void qsa_attn_partial_finalize(const float* o_a, const float* m_a, const float* l_a, const float* o_b,
+                               const float* m_b, const float* l_b, float* attn, int64_t n_head, int64_t head_dim,
+                               int64_t n_q, void* stream) {
+    if (n_q <= 0 || n_head <= 0 || head_dim <= 0) return;
+    if (!o_a || !m_a || !l_a || !o_b || !m_b || !l_b || !attn)
+        throw core::DeviceError("qsa_attn_partial_finalize: missing buffers");
+    auto& queue = queue_for(stream);
+    const size_t nq = (size_t) n_q;
+    const size_t nh = (size_t) n_head;
+    const size_t hd = (size_t) head_dim;
+    const auto e = queue.parallel_for(sycl::nd_range<2>({nq, nh * hd}, {1, hd}), [=](sycl::nd_item<2> it) {
+        const size_t y = it.get_group(0);
+        const size_t h = it.get_group(1);
+        const size_t d = it.get_local_id(1);
+        const size_t mh = y * nh + h;
+        const size_t off = mh * hd + d;
+        const float ma = m_a[mh];
+        const float mb = m_b[mh];
+        const bool va = ma > -FLT_MAX;
+        const bool vb = mb > -FLT_MAX;
+        if (!va && !vb) {
+            attn[off] = 0.0f;
+            return;
+        }
+        const float M = va && vb ? sycl::fmax(ma, mb) : (va ? ma : mb);
+        const float wa = va ? sycl::exp(ma - M) : 0.0f;
+        const float wb = vb ? sycl::exp(mb - M) : 0.0f;
+        const float L = sycl::fma(l_a[mh], wa, l_b[mh] * wb);
+        const float acc = sycl::fma(o_a[off], wa, o_b[off] * wb);
+        attn[off] = L > 0.0f ? acc / L : 0.0f;
+    });
+    if (!stream) core::Runtime::get().wait(e, "qsa_attn_partial_finalize");
+}
+
+namespace qsa_xe {
+struct NvAttnProbe {};
+bool nv_mma_attn_ok(sycl::queue& q) {
+    static core::PerDevice<bool> cache;
+    return cache.get(q.get_device(), [&] {
+        if (strata::env_auto("NO_XMX") == 1) return false;
+        sycl::queue probe(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
+        auto* flag = sycl::malloc_device<int>(1, probe);
+        if (!flag) return false;
+        probe.single_task<NvAttnProbe>([=]() {
+#if STRATA_NV_MMA
+            *flag = 1;
+#else
+            *flag = 0;
+#endif
+        });
+        int host = 0;
+        probe.memcpy(&host, flag, sizeof(int)).wait_and_throw();
+        sycl::free(flag, probe);
+        return host == 1;
+    });
+}
+}  // namespace qsa_xe
 
 }  // namespace strata::kernels

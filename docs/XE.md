@@ -51,7 +51,7 @@ The changes of upstream Strata v0.2.8 through v0.2.20 (`a34979fc94f3d126b9bb8210
 - Serve handles tool-call closing tags, code fences, namespaces and Anthropic tool search. It also fixes request stopping, cleanup after errors and CPU fallback when the image reader cannot run.
 - Setup and tools retry the download range probe and verify pinned files by hash. They check free space at the pack's destination and read GGUF integer tensors.
 - The engine returns freed RAM when evicting conversation cache entries and fixes the shared expert arena and PLE locking. Batch sampling, drafting windows and long contexts gain support as well.
-- XeStrata's shared parts add trellis-coded K/V, fixed-point products, per-layer VRAM budgets and streaming. The DeltaNet chunk scan is selected with `XESTRATA_GDN_CHUNKED=1`.
+- XeStrata's shared parts add trellis-coded K/V, fixed-point products, per-layer VRAM budgets and streaming, XeFlash shared-KV multi-query decode, register-only subgroup Walsh-Hadamard transforms, wave-occupancy-driven `native_mmvq`/`iq_gemv` row selection, 64-row adaptive Copy+Hybrid speculation, and 3-vendor `--spill-scan` / GPU failsafe (`--clear-hang`). The DeltaNet chunk scan is selected with `XESTRATA_GDN_CHUNKED=1`.
 - Upstream's app, terminal, Mac and Metal are outside XeStrata's targets and are not taken. Its CUDA and HIP kernels are not carried over as they stand: shared SYCL parts are used instead.
 
 Edge0-120B-NVFP4 prefill / decode (tok/s). Small configurations use a VRAM limit. “Before” marks a measurement before the temporary-region change. The RX equivalent to 8192 MiB uses serve with matching cache sizes before and after; the others use the CLI.

@@ -9,12 +9,14 @@
 // CUDA implementation (upstream src/core/remote_experts.cpp, v0.1.44.1), without its cache reads for the prompt path
 // and its reduction on the helper.
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/device.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -22,8 +24,10 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +58,79 @@ std::string failed(int device, const char* what) {
 
 bool remote_fp16_auto_choose(double link_gbs) {
     return link_gbs > 0.0 && link_gbs < 12.0;
+}
+
+bool parse_remote_devices(const std::string& spec, const std::vector<int>& exclude_devs,
+                          std::vector<int>& out, bool& is_auto, std::string& err) {
+    out.clear();
+    is_auto = false;
+    err.clear();
+    if (spec.empty()) return true;
+    const int n_dev = Runtime::count();
+    auto is_excluded = [&](int d) {
+        if (d <= 0) return true;
+        return std::find(exclude_devs.begin(), exclude_devs.end(), d) != exclude_devs.end();
+    };
+    if (spec == "auto") {
+        is_auto = true;
+        for (int d = 1; d < n_dev && out.size() < 3; ++d) {
+            if (is_excluded(d)) continue;
+            if (device_info(d).integrated) continue;
+            out.push_back(d);
+        }
+        return true;
+    }
+    size_t a = 0;
+    while (a < spec.size()) {
+        size_t b = spec.find(',', a);
+        if (b == std::string::npos) b = spec.size();
+        std::string t = spec.substr(a, b - a);
+        if (t.empty()) {
+            err = "--remote-device: empty entry in \"" + spec + "\"";
+            return false;
+        }
+        int found = -1;
+        if (t.find_first_not_of("0123456789") == std::string::npos) {
+            found = (int) std::strtol(t.c_str(), nullptr, 10);
+            if (found < 0 || found >= n_dev) {
+                err = "--remote-device: GPU " + t + " is out of range (0.." + std::to_string(std::max(0, n_dev - 1)) + ")";
+                return false;
+            }
+        } else {
+            std::string low = t;
+            for (char& c : low) c = (char) std::tolower((unsigned char) c);
+            for (int d = 0; d < n_dev && found < 0; ++d) {
+                if (device_info(d).pci == low) found = d;
+            }
+            if (found < 0) {
+                err = "--remote-device: no usable GPU at \"" + t + "\"";
+                return false;
+            }
+        }
+        if (found == 0) {
+            err = "--remote-device: GPU 0 is the primary GPU; pick a secondary GPU";
+            return false;
+        }
+        if (is_excluded(found)) {
+            err = "--remote-device: GPU " + std::to_string(found) + " is already used by a layer-split stage";
+            return false;
+        }
+        if (std::find(out.begin(), out.end(), found) != out.end()) {
+            err = "--remote-device: GPU " + std::to_string(found) + " listed more than once";
+            return false;
+        }
+        if (out.size() >= 3) {
+            err = "--remote-device: at most 3 helper GPUs are supported";
+            return false;
+        }
+        out.push_back(found);
+        a = b + 1;
+    }
+    if (out.empty()) {
+        err = "--remote-device: no device given";
+        return false;
+    }
+    return true;
 }
 
 RemoteExperts::~RemoteExperts() { close(); }
@@ -154,7 +231,7 @@ void RemoteExperts::close() {
                               (const void*) d_q8_, (const void*) d_scales_,
                               (const void*) d_scratch_, (const void*) d_meta_, (const void*) d_types_,
                               (const void*) h_x_, (const void*) h_out_, (const void*) h_x16_, (const void*) h_out16_,
-                              (const void*) h_meta_})
+                              (const void*) h_meta_, (const void*) read_stage_})
             gpu::free(p);
         if (stream_) gpu::stream_destroy(stream_);
         if (read_stream_) gpu::stream_destroy(read_stream_);
@@ -164,6 +241,8 @@ void RemoteExperts::close() {
     device_ = -1;
     stream_ = nullptr;
     read_stream_ = nullptr;
+    read_stage_ = nullptr;
+    read_stage_bytes_ = 0;
     h_x_ = h_out_ = d_x_ = d_out_ = nullptr;
     h_x16_ = h_out16_ = d_x16_ = d_out16_ = nullptr;
     h_meta_ = d_meta_ = nullptr;
@@ -202,11 +281,22 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         const auto& lay = strata::kernels::cpu::expert_layout();
         size_t free_bytes = 0, total_bytes = 0;
         if (!gpu::mem_info(&free_bytes, &total_bytes)) { err = failed(device, "free memory"); close(); return false; }
-        // the arena is registered for copies with GPU 0's context only: fill from it as fast on this one
+        // Runtime check for cross-backend / foreign host-USM registration safety (e.g. Level Zero host USM cannot be
+        // registered with a CUDA context): only register the arena on `device` when both GPUs share a SYCL backend;
+        // otherwise (or if registration fails / blobs are transient) bounce each expert through a device-local pinned
+        // host staging buffer so copies always DMA safely at full link speed.
+        const bool same_be = gpu::same_backend(0, device);
         std::string why;
-        if (!source.register_on(device, why))
-            std::fprintf(stderr, "xestrata generate: GPU%d experts: %s; its fill from the arena is slower\n", device,
-                         why.c_str());
+        const bool reg_ok = same_be && source.register_on(device, why);
+        if (!same_be) {
+            std::fprintf(stderr,
+                         "xestrata: GPU%d experts: cross-backend helper (%s vs %s); using dedicated host staging\n",
+                         device, gpu::device_name(0).c_str(), gpu::device_name(device).c_str());
+        } else if (!reg_ok) {
+            std::fprintf(stderr,
+                         "xestrata: GPU%d experts: %s; using dedicated host staging\n",
+                         device, why.c_str());
+        }
         uint64_t needed = 0;
         selected.reserve((size_t) std::min<int64_t>(slots, layers * experts));
         std::vector<uint8_t> picked(claimed.size(), 0);
@@ -239,18 +329,70 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                                          : cache_.open((int64_t) selected.size(), layers, experts,
                                                        (int64_t) lay.max_blob, err);
         if (!cache_ok) { err = "GPU" + std::to_string(device) + " experts: " + err; close(); return false; }
+        // Device-local pinned staging buffer for startup fills (and readback verification) whenever direct copy from
+        // `source` is not backend-registered or is transient.
+        uint8_t* fill_stage = nullptr;
+        struct StageGuard {
+            uint8_t*& p;
+            ~StageGuard() { if (p != nullptr) gpu::free(p); }
+        } stage_guard{fill_stage};
+        bool force_stage = !same_be || !reg_ok;
+        auto ensure_stage = [&](std::string& serr) -> bool {
+            if (fill_stage != nullptr) return true;
+            const size_t sb = std::max<size_t>((size_t) lay.max_blob, 256);
+            if (!gpu::alloc_host(&fill_stage, sb) || fill_stage == nullptr) {
+                serr = failed(device, "host fill staging");
+                return false;
+            }
+            return true;
+        };
+        auto load_staged = [&](int32_t l, int32_t e, int64_t nb, std::string& serr) -> const uint8_t* {
+            if (!ensure_stage(serr)) return nullptr;
+            const bool tr = source.transient(l, e);
+            const uint8_t* raw = tr ? nullptr : source.blob(l, e);
+            if (raw != nullptr) {
+                std::memcpy(fill_stage, raw, (size_t) nb);
+                return fill_stage;
+            }
+            if (!source.copy_blob(l, e, fill_stage)) {
+                serr = "expert source copy_blob failed";
+                return nullptr;
+            }
+            return fill_stage;
+        };
         for (const auto& pair : selected) {
             const int32_t slot = cache_.admit(pair.first, pair.second);
-            const uint8_t* blob = source.blob(pair.first, pair.second);
-            if (slot < 0 || !blob ||
-                !cache_.fill_slot_blocking(slot, blob, err, (int64_t) lay.blob_bytes(pair.first, pair.second))) {
-                err = "GPU" + std::to_string(device) + " experts: " + (err.empty() ? "cache fill failed" : err);
+            const int64_t nb = (int64_t) lay.blob_bytes(pair.first, pair.second);
+            if (slot < 0) {
+                err = "GPU" + std::to_string(device) + " experts: cache admit failed";
                 close(); return false;
+            }
+            const bool tr = source.transient(pair.first, pair.second);
+            const uint8_t* blob = (!force_stage && !tr) ? source.blob(pair.first, pair.second) : nullptr;
+            bool ok_fill = false;
+            if (blob != nullptr) {
+                ok_fill = cache_.fill_slot_blocking(slot, blob, err, nb);
+                if (!ok_fill) {
+                    // Runtime fallback: direct copy from source failed, switch to device-owned host staging.
+                    err.clear();
+                    force_stage = true;
+                }
+            }
+            if (!ok_fill) {
+                const uint8_t* sb = load_staged(pair.first, pair.second, nb, err);
+                if (sb == nullptr || !cache_.fill_slot_blocking(slot, sb, err, nb)) {
+                    err = "GPU" + std::to_string(device) + " experts: " + (err.empty() ? "cache fill failed" : err);
+                    close(); return false;
+                }
             }
         }
         const auto& first = selected.front();
-        if (!cache_.verify_slot(cache_.slot_of(first.first, first.second), source.blob(first.first, first.second),
-                                err, (int64_t) lay.blob_bytes(first.first, first.second))) {
+        const int64_t first_nb = (int64_t) lay.blob_bytes(first.first, first.second);
+        const uint8_t* first_ref = (!force_stage && !source.transient(first.first, first.second))
+                                       ? source.blob(first.first, first.second)
+                                       : load_staged(first.first, first.second, first_nb, err);
+        if (first_ref == nullptr ||
+            !cache_.verify_slot(cache_.slot_of(first.first, first.second), first_ref, err, first_nb)) {
             err = "GPU" + std::to_string(device) + " experts: " + err;
             close(); return false;
         }
@@ -463,7 +605,14 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                                                strata::kernels::hadamard_device_signs(fmt.gu_signs, (int) h_), s);
                 xin = d_x_;
             }
-            strata::kernels::quantize_q8_1(xin, d_q8_, h_, n_tok, strata::kernels::Q81Rule::Canon, s);
+            auto small_blk = [](int t) {
+                return t < 0 || t == 2 || t == 3 || t == 6 || t == 7 || t == 8 || t == 20 || t == 40 || t == 42;
+            };
+            const auto q8_rule =
+                (fmt.act == strata::kernels::kActSitu && small_blk(fmt.gu_type) && small_blk(fmt.up_type))
+                    ? strata::kernels::Q81Rule::Decode
+                    : strata::kernels::Q81Rule::Canon;
+            strata::kernels::quantize_q8_1(xin, d_q8_, h_, n_tok, q8_rule, s);
             // APR: and the down weights the rotated h
             const float* d_signs = fmt.had_d ? strata::kernels::hadamard_device_signs(fmt.d_signs, (int) fmt.n_ff)
                                              : nullptr;
@@ -482,7 +631,10 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                                                    (int64_t) dst_.size(), d_q8_, d_scratch_, out, s);
             } else {
                 auto L = strata::kernels::native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff,
-                                                               fmt.up_type);
+                                                               fmt.up_type, fmt.has_gate);
+                L.act = fmt.act;
+                L.situ_beta = fmt.situ_beta;
+                L.situ_linear_beta = fmt.situ_linear_beta;
                 if (fmt.had_d) {
                     L.had_block = fmt.had_block;
                     L.d_signs = d_signs;
@@ -539,7 +691,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
                 if (st == gpu::Status::Failed) { err = failed(device_, "finish"); return false; }
                 if (st == gpu::Status::Done) { done = true; break; }
                 if (std::chrono::steady_clock::now() > bound) break;
-                for (int i = 0; i < 16; ++i) _mm_pause();
+                strata::platform::spin_pause(4096, 16);
             }
         }
         if (!done && !gpu::stream_sync(stream_)) { err = failed(device_, "finish"); return false; }
@@ -572,6 +724,32 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
     std::lock_guard<std::mutex> lock(read_mu_);
     try {
         const OnDevice on(device_);
+        const bool same_be = gpu::same_backend(0, device_);
+        if (!same_be) {
+            const size_t need = std::max<size_t>((size_t) lay.max_blob, 256);
+            if (read_stage_ == nullptr || read_stage_bytes_ < need) {
+                if (read_stage_ != nullptr) { gpu::free(read_stage_); read_stage_ = nullptr; read_stage_bytes_ = 0; }
+                if (!gpu::alloc_host(&read_stage_, need) || read_stage_ == nullptr) {
+                    err = failed(device_, "cache read staging");
+                    return false;
+                }
+                read_stage_bytes_ = need;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (dst[i] == nullptr) continue;
+                const int32_t slot = cache_.slot_of(layers[i], experts[i]);
+                if (slot < 0) continue;
+                const size_t nb = (size_t) lay.blob_bytes(layers[i], experts[i]);
+                if (!gpu::copy_async(read_stage_, cache_.device_slot(slot), nb, read_stream_) ||
+                    !gpu::stream_sync(read_stream_)) {
+                    err = failed(device_, "cache read");
+                    return false;
+                }
+                std::memcpy(dst[i], read_stage_, nb);
+                hit[i] = 1;
+            }
+            return true;
+        }
         bool queued = false;
         for (size_t i = 0; i < n; ++i) {
             if (dst[i] == nullptr) continue;

@@ -185,6 +185,7 @@ def setup_names(vram_mib: int, ram_mib: int, root: Path, families=(), versions: 
     out += ["florence-2-large", "florence-2-base", "florence-2-tokenizer", "birefnet-general", "birefnet-lite"]
     if versions:
         out += [f"birefnet-{v}" for v in q.BIREFNET_VERSIONS if v not in ("general", "lite")]
+        out += ["unlimited-svg", "unlimited-svg-config", "unlimited-svg-tokenizer", "unlimited-svg-license"]
     caps = [q.family_capabilities(f) for f in families]
     kinds: set[str] = set()
     for c in caps:
@@ -232,6 +233,7 @@ def _run(name: str, root: Path, job: dict, say: Callable[[str], None]) -> None:
     src = out if a.get("convert") not in CONVERTERS else root / Path(rpath).name
     try:
         root.mkdir(parents=True, exist_ok=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
         while True:
             with _file_lock(out.with_name(out.name + ".lock")) as held:
                 if held is not None:

@@ -63,8 +63,17 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                                void* stream, int64_t h_k = 16, int64_t h_v = 48);
 // ---- MoE
-/// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
+/// softmax over n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router).
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int k = 10);
+/// Device-side CSR dispatch lists for top-K routed MoE (`kernels::moe_route_lists`): groups `T * K` assignments into
+/// per-expert spans `[bounds[e], bounds[e + 1])` with token indices `rows`, optional weights `w`, and optional inverse
+/// map `slot`.
+void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E, int32_t* bounds,
+                     int32_t* rows, float* w, int32_t* cursor, void* stream, int32_t* slot = nullptr);
+/// Gate scores -> top-K routing (softmax or sigmoid with optional bias/norm/scale) + per-expert CSR dispatch lists.
+void moe_route_dispatch_lists(const float* logits, const float* bias, bool sigmoid, bool norm, float scale, int64_t T,
+                              int64_t E, int64_t K, int32_t* idx, float* wt, int32_t* bounds, int32_t* rows, float* w,
+                              int32_t* cursor, void* stream, int32_t* slot = nullptr);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
@@ -86,10 +95,12 @@ void gather_rows(const float* x, const int32_t* src, float* dst, int64_t n, int6
 void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream);
+                 int64_t T, void* stream, int k = 10);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
-void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream);
+/// Layer-major prefill: initialize the super-chunk's MoE output accumulator with the gated shared expert,
+/// `acc[t, d] = shared[t, d] * sigmoid(sg[t])`.  Rows of `width` (0: Qwen3.8-Flash-Next's 2560).
+void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream, int64_t width = 0);
 /// Layer-major prefill: one expert group's rows added into the super-chunk's accumulator, per token in a fixed order
 /// (deterministic, no atomics): for each u < n_u, acc[u_tok[u], :] += sum_{j in [u_off[u], u_off[u+1])} u_w[j] *
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).  Rows of

@@ -259,7 +259,7 @@ AUX_FIELDS = ("name", "status", "bytes", "total", "license", "source", "error", 
 # a step's time against the image's pixels, above the largest size measured (estimate_s): the attention's share grows
 # with them (the B70, Qwen-Image Turbo: 6.5 times the time at 4 times the pixels, 1.35); taken higher, to err long
 SIZE_EXP = 1.5
-FILE_NAME = re.compile(r"^[0-9a-f]{32}\.(png|jpeg|webp|jxl)$")
+FILE_NAME = re.compile(r"^[0-9a-f]{32}\.(png|jpeg|webp|jxl|svg)$")
 # OpenAI's output_format, and JPEG XL beside them -> the file's MIME type (Pillow writes jpeg and webp, libjxl's cjxl
 # jxl; PNG is png_rgba's)
 FORMATS = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp", "jxl": "image/jxl"}
@@ -295,6 +295,13 @@ HUNYUANIMAGE3_GUIDANCE = _qimage().HUNYUANIMAGE3_GUIDANCE
 HUNYUANIMAGE3_MAX_REFS = _qimage().HUNYUANIMAGE3_MAX_REFS
 HUNYUANIMAGE3_VIT_PATCH = 16       # SigLIP2's patch, and the slots a reference's features take (its processor's)
 HUNYUANIMAGE3_VIT_SLOTS = 1024
+# Nemotron-Labs-Image-30B-A3B: English prompt template (autoregressive visual token generation, text-to-image only)
+NEMOTRON_LABS_IMAGE_STEPS = _qimage().DITS["nemotron-labs-image"][1]
+NEMOTRON_LABS_IMAGE_TEMP = _qimage().NEMOTRON_LABS_IMAGE_TEMP
+NEMOTRON_LABS_IMAGE_SYSTEM = (
+    "Generate an image matching the requested resolution by detailing the color, quantity, text, shape, size, "
+    "texture, spatial relationships of the objects and background."
+)
 # MOSS-Image's prompt (its pipeline's encode_prompt: the chat template with thinking on, the user's turn alone), all of
 # it the DiT's (no system turn to drop), at most its max_sequence_length
 MOSS_PROMPT_HEAD = "<|im_start|>user\n"
@@ -462,8 +469,11 @@ def model_defaults(cfg: dict) -> dict:
     hunyuan = _pipeline(cfg.get("family")) == "guided_token"
     moss = _pipeline(cfg.get("family")) == "latent_chat"
     anima = _pipeline(cfg.get("family")) == "dual_tokenizer"
+    nemotron = _pipeline(cfg.get("family")) == "autoregressive_vis"
     if cfg.get("schedule") == "base":
         steps, least, fixed = int(cfg.get("steps") or _qimage().DITS["base"][1]), 2, False
+    elif nemotron:   # Nemotron-Labs-Image-30B-A3B: autoregressive visual token generation
+        steps, least, fixed = NEMOTRON_LABS_IMAGE_STEPS, NEMOTRON_LABS_IMAGE_STEPS, True
     elif anima:   # Anima: any count on its shift
         steps, least, fixed = int(cfg.get("steps") or ANIMA_STEPS), 1, False
     elif cfg.get("schedule") == "mage":
@@ -493,7 +503,8 @@ def model_defaults(cfg: dict) -> dict:
            "prompt_start": (MAGETRAIL_QUALITY if mage and str(cfg.get("model_name", "")).startswith("magetrail")
                             else (cfg.get("prompt_start", ANIMA_QUALITY) or "") if anima else ""),
            "transparency": cfg.get("transparency") is not False,
-           "mask": True, "img2img": not can_edit(cfg), "strength": 1.0 if can_edit(cfg) else STRENGTH_IMG2IMG,
+           "mask": not nemotron, "img2img": (not nemotron) and (not can_edit(cfg)),
+           "strength": 1.0 if can_edit(cfg) else STRENGTH_IMG2IMG,
            # an edit with a mask: its part cut out by default (crop_wanted), MOSS-Image's second pass on request
            "crop_edit": cfg.get("crop_edit") is not False, "refine": bool(moss and can_edit(cfg)),
            # the image tools a chat may use with it (and the Images API's operations): the config's image_tools
@@ -511,6 +522,9 @@ def model_defaults(cfg: dict) -> dict:
                                 for name in guidance_methods(cfg)}}
     if hunyuan:
         out["buckets"] = [[b["width"], b["height"]] for b in hunyuanimage3_buckets(cfg)]
+    if nemotron:
+        out["temperature"] = float(cfg.get("temperature", NEMOTRON_LABS_IMAGE_TEMP))
+        out["english_only"] = True
     if anima:
         out.update(shift=float(cfg.get("shift") or ANIMA_SHIFT), samplers=list(ANIMA_SAMPLERS),
                    sampler=cfg.get("sampler") or ANIMA_SAMPLERS[0])
@@ -678,6 +692,10 @@ def parse_request(req: dict, cfg: dict, min_side: int = MIN_SIDE) -> dict:
     job = {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "partial_images": partial,
            "quality": quality or "auto", "response_format": fmt, "output_format": out_fmt,
            "output_compression": compression, "background": background, "bucket": bucket, **requested, **cfg_fields}
+    if _pipeline(cfg.get("family")) == "autoregressive_vis":
+        temp = parse_number(req.get("temperature"), "temperature", 0.0, 2.0,
+                            default=float(cfg.get("temperature", NEMOTRON_LABS_IMAGE_TEMP)))
+        job["temperature"] = temp
     bmap = cfg.get("lora_block_map")
     if loras and bmap:   # Anima-2.9B: block weights in the release's numbering (its adapters'), to the DiT's blocks
         n_blocks = max(int(b) for b in bmap) + 1
@@ -1457,6 +1475,9 @@ def parse_edit_request(req: dict, images: list[bytes], cfg: dict, mask: bytes | 
     mage = _pipeline(cfg.get("family")) == "flow"
     hunyuan = _pipeline(cfg.get("family")) == "guided_token"
     moss = _pipeline(cfg.get("family")) == "latent_chat"
+    if _pipeline(cfg.get("family")) == "autoregressive_vis":
+        raise ImageRequestError("Nemotron-Labs-Image-30B-A3B supports text-to-image generation only "
+                                "(/v1/images/edits is not supported)")
     edits = can_edit(cfg)
     strength = parse_strength(req)
     if not images:
@@ -2470,13 +2491,56 @@ def png_rgba(rgba: bytes, width: int, height: int, made_w: int, made_h: int) -> 
     return out.getvalue()
 
 
+_PH3_EDIT_VERBATIM = re.compile(r"\s*(Edit <Picture \d+>|subject_definitions:)")
+
+
+def p_h3_image_upsample_prompt(tok, request: str, width: int, height: int, refs: int = 0) -> list[int]:
+    """Build Mode C Qwen3.5-9B upsampler token IDs (T2I aspect-ratio template or Edit <Picture N> template)."""
+    if refs > 0:
+        head = "<|im_start|>user\n" + "".join(
+            f"<Picture {i + 1}>: <|vision_start|><|image_pad|><|vision_end|>" for i in range(refs)
+        )
+        body = request.strip() if _PH3_EDIT_VERBATIM.match(request) else f"Edit <Picture 1>. {request}"
+    else:
+        g = math.gcd(max(1, width), max(1, height))
+        head = f"<|im_start|>user\nAspect ratio: {max(1, width) // g}:{max(1, height) // g}\nRequest: "
+        body = request
+    tail = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    text = head + body + tail
+    return tok.encode(text, parse_special=True, plain=[(len(head), len(head) + len(body))])
+
+
+def p_h3_image_strip_think(text: str) -> str:
+    """Strip `<think>...</think>` prefix from dedicated upsampler output."""
+    idx = text.find("</think>")
+    if idx >= 0:
+        return text[idx + 8:].strip()
+    t = text.strip()
+    return "" if t.startswith("<think>") else t
+
+
+def p_h3_image_validate_edit_upsample(text: str) -> bool:
+    """Validate Mode C Edit upsampler output before passing to P-H3-Image text encoder."""
+    t = text.strip()
+    return bool(t and ("subject_definitions:" in t or _PH3_EDIT_VERBATIM.match(t)))
+
+
 def prompt_ids(tok, prompt: str, refs: int = 0, family: str = "qwen-image") -> list[int]:
     """The prompt in the model's chat form, tokenized (Qwen3-VL's tokenizer): the user's text plain, so a special
     token spelled in it stays text; an edit's `refs` reference images before it, one pad each (stable-diffusion.cpp's
     prompt for Qwen-Image-2.1's edits, the pads widened by the engine).  Mage-Flow's in its own forms (MF_PROMPT_HEAD;
     an edit's MF_EDIT_HEAD, each reference "Image j: <pad>" before the instruction); MOSS-Image's in its pipeline's
     (the user's turn and the assistant's opened with <think>, MOSS_PROMPT_HEAD and MOSS_PROMPT_TAIL; Qwen3.5-9B's
-    tokenizer)."""
+    tokenizer); P-H3-Image's raw prompt without chat template (with `<Picture i>: <vision>` blocks for edits)."""
+    if _pipeline(family) == "p_h3_image":
+        if refs > 0:
+            head = "".join(f"<Picture {i + 1}>: <|vision_start|><|image_pad|><|vision_end|>" for i in range(refs))
+            body = prompt.strip() if _PH3_EDIT_VERBATIM.match(prompt) else f"Edit <Picture 1>. {prompt}"
+            text = head + body
+            ids = tok.encode(text, parse_special=True, plain=[(len(head), len(text))])
+        else:
+            ids = tok.encode(prompt, parse_special=False) if prompt else []
+        return ids or [151643]
     # ai-toolkit edit pictures each put "Picture N: <pad>" before the prompt
     if _pipeline(family) == "latent_chat":
         head = MOSS_PROMPT_HEAD + "".join(f"Picture {i + 1}: <|vision_start|><|image_pad|><|vision_end|>"
@@ -2638,6 +2702,18 @@ def hunyuanimage3_ids(tok, prompt: str, bucket: dict, base_size: int = 1024, sys
     return ids + tok.encode("\n\n", parse_special=False)
 
 
+def nemotron_labs_image_ids(tok, prompt: str, width: int, height: int,
+                            system: str | None = None) -> list[int]:
+    """Nemotron-Labs-Image-30B-A3B prompt template (Tekken tokenizer, English prompts): system turn, user turn with
+    explicit `{width}x{height}` request, and assistant prefix ending in `<think></think>`.  User prompt text is encoded
+    with `parse_special=False` so literal special-token spellings stay plain text."""
+    sys_text = NEMOTRON_LABS_IMAGE_SYSTEM if system is None else system
+    head = f"<|im_start|>system\n{sys_text}<|im_end|>\n<|im_start|>user\nGenerate a {width}x{height} image.\n\n"
+    tail = "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    return (tok.encode(head, parse_special=True) + tok.encode(prompt, parse_special=False) +
+            tok.encode(tail, parse_special=True))
+
+
 def _tokenizer_module():
     tools = str(Path(__file__).resolve().parent.parent / "tools")
     if tools not in sys.path:
@@ -2647,10 +2723,10 @@ def _tokenizer_module():
 
 
 def load_tokenizer(path: str, family: str = "qwen-image"):
-    """The prompt's tokenizer (tools/strata_tokenizer.py): HunyuanImage 3.0's own `tokenizer.json` (a byte-level BPE,
-    from_hf) or Qwen3-VL's (Anima's Qwen3's), from the text encoder's GGUF."""
+    """The prompt's tokenizer (tools/strata_tokenizer.py): HunyuanImage 3.0's or P-H3-Image's `tokenizer.json`
+    (byte-level BPE, from_hf) or Qwen3-VL's (Anima's Qwen3's), from the text encoder's GGUF."""
     strata_tokenizer = _tokenizer_module()
-    if _pipeline(family) == "guided_token":
+    if _pipeline(family) in ("guided_token", "p_h3_image"):
         return strata_tokenizer.Tokenizer.from_hf(path)
     return strata_tokenizer.Tokenizer.from_gguf(path)
 
@@ -2658,10 +2734,13 @@ def load_tokenizer(path: str, family: str = "qwen-image"):
 def can_edit(cfg: dict) -> bool:
     """Whether the image model of the config section `cfg` edits (takes reference images): Qwen-Image-2.1's and
     Mage-Flow's with their vision encoder (and Mage-Flow's edit model), HunyuanImage 3.0's with its vision model's
-    file, MOSS-Image's with its edit adapter (edit_lora); MageTrail does not."""
-    if _pipeline(cfg.get("family")) == "latent_chat":
+    file, MOSS-Image's with its edit adapter (edit_lora), P-H3-Image natively; MageTrail and Nemotron do not."""
+    pipe = _pipeline(cfg.get("family"))
+    if pipe == "p_h3_image":
+        return True
+    if pipe == "latent_chat":
         return bool(cfg.get("edit_lora"))
-    return bool(cfg.get("vision")) and not (_pipeline(cfg.get("family")) == "flow" and not cfg.get("edit_model"))
+    return bool(cfg.get("vision")) and not (pipe == "flow" and not cfg.get("edit_model"))
 
 
 def moss_edit_adapter(cfg: dict) -> dict:
@@ -3018,6 +3097,10 @@ class ImageEngine:
             cmd += ["--text", str(self.cfg["llm"])]
         if self.cfg.get("vision"):
             cmd += ["--vision", str(self.cfg["vision"])]
+        if self.cfg.get("upsampler"):
+            cmd += ["--upsampler", str(self.cfg["upsampler"])]
+        if self.cfg.get("upsampler_vision"):
+            cmd += ["--upsampler-vision", str(self.cfg["upsampler_vision"])]
         if self.cfg.get("ratio_head"):   # HunyuanImage 3.0's own size choice
             cmd += ["--ratio-head", str(self.cfg["ratio_head"])]
         if self.cfg.get("dit_q8") is not None:   # Mage-Flow's DiT: 8 bits or FP16 as the config says, else by the VRAM
@@ -3295,7 +3378,8 @@ class ImageGen:
                              "uses (run setup with --images again)")
         self.policy, self.reload = policy, reload
         # the ids the DiT does not take: the leading system turn's (HunyuanImage 3.0's DiT reads all of its own)
-        self.drop = (0 if _pipeline(self.family) in ("guided_token", "latent_chat", "dual_tokenizer")
+        self.drop = (0 if _pipeline(self.family) in ("guided_token", "latent_chat", "dual_tokenizer",
+                                                     "autoregressive_vis")
                      else MF_DROP if _pipeline(self.family) == "flow" else DROP)
         self.model = self.cfg.get("model_name") or MODEL_NAME
         self.log = log
@@ -3413,10 +3497,17 @@ class ImageGen:
     def _file_keys(self) -> tuple[str, ...]:
         """The config keys that name this model's files: HunyuanImage 3.0's tokenizer and system prompt stand where the
         others' text encoder does."""
-        if _pipeline(self.family) == "guided_token":
+        pipe = _pipeline(self.family)
+        if pipe == "guided_token":
             return ("exe", "diffusion_model", "vae", "tokenizer", "system_prompt") + \
                 (("vision",) if self.cfg.get("vision") else ())
-        if _pipeline(self.family) == "dual_tokenizer":   # its LLM adapter's queries come from the T5 tokenizer
+        if pipe == "autoregressive_vis":
+            return ("exe", "diffusion_model", "vae")
+        if pipe == "p_h3_image":
+            return ("exe", "diffusion_model", "vae", "llm", "tokenizer") + \
+                (("upsampler",) if self.cfg.get("upsampler") else ()) + \
+                (("upsampler_vision",) if self.cfg.get("upsampler_vision") else ())
+        if pipe == "dual_tokenizer":   # its LLM adapter's queries come from the T5 tokenizer
             return ("exe", "diffusion_model", "vae", "llm", "t5_tokenizer")
         return ("exe", "diffusion_model", "vae", "llm") + (("vision",) if self.cfg.get("vision") else ())
 
@@ -3436,8 +3527,13 @@ class ImageGen:
             raise ImageJobFailed(error)
 
     def _tokenizer_path(self) -> str:
-        """HunyuanImage 3.0's tokenizer.json or Qwen3-VL's text encoder GGUF, as the config names them."""
-        return self.cfg["tokenizer"] if _pipeline(self.family) == "guided_token" else self.cfg["llm"]
+        """HunyuanImage 3.0 / P-H3-Image tokenizer.json, Nemotron-Labs-Image GGUF, or Qwen3-VL text encoder GGUF."""
+        pipe = _pipeline(self.family)
+        if pipe in ("guided_token", "p_h3_image"):
+            return self.cfg["tokenizer"]
+        if pipe == "autoregressive_vis":
+            return self.cfg["diffusion_model"]
+        return self.cfg["llm"]
 
     def system_text(self) -> str:
         """HunyuanImage 3.0's system prompt (setup's en_unified.txt), read once: the ids start with it."""
@@ -3555,6 +3651,8 @@ class ImageGen:
                 job["ref_buckets"] = [hunyuanimage3_bucket(self.cfg, *image_dims(r)) for r in job.get("refs") or ()]
                 job["ids"] = hunyuanimage3_ids(self.tok, model_prompt(job), bucket, self._base_size(),
                                                self.system_text(), job["ref_buckets"])
+            elif _pipeline(self.family) == "autoregressive_vis":
+                job["ids"] = nemotron_labs_image_ids(self.tok, model_prompt(job), job["width"], job["height"])
             elif _pipeline(self.family) == "dual_tokenizer":
                 if self.t5 is None:
                     _tokenizer_module()   # tools/ on the path
@@ -3935,12 +4033,13 @@ class ImageGen:
                 self._say(f"video job failed: {why}")
                 raise ImageJobFailed(why) from e
 
-    def aux_ask(self, line: str, want: str, timeout: float = 600) -> dict:
-        """One request of the image tools' auxiliary models (image_regions: SEGMENT, FLORENCE, POLYMASK, MATTE) -> its
+    def aux_ask(self, line: str, want: str, timeout: float = 600,
+                cancel: threading.Event | None = None, step=None) -> dict:
+        """One request of the image tools' auxiliary models (image_regions, image_vectorize) -> its
         answer's fields."""
         with self.lock:
             self._ready()
-            return self.engine.ask(line, want, timeout)
+            return self.engine.ask(line, want, timeout, cancel=cancel, step=step)
 
     def detect(self, weights: Path, picture: bytes, threshold: float = FIX_THRESHOLD,
                masks: bool = False) -> tuple[list[dict], float]:
@@ -4061,6 +4160,8 @@ class ImageGen:
                 # HunyuanImage 3.0's sigmas are the engine's own (from the step count): its step count and the
                 # guidance token's scale go instead
                 guide = (f" STEPS:{job['steps']} GUID:{job['guidance']:g}" if sched == "hunyuanimage3" else
+                         f" TEMP:{job['temperature']:g}"
+                         if _pipeline(self.family) == "autoregressive_vis" and job.get("temperature") is not None else
                          self._moss_words(job) if _pipeline(self.family) == "latent_chat" else
                          self._anima_words(job) if _pipeline(self.family) == "dual_tokenizer" else
                          f" SCHED:base STEPS:{job['steps']}" if sched == "base" else
@@ -4240,6 +4341,7 @@ class ImageGen:
                     "text": "Reading the prompt", "sampling": "Sampling", "decode": "Decoding the image (VAE)",
                     "upscale": "Upscaling", "upscale-video": "Upscaling a video",
                     "segment-video": "Finding objects in a video", "segment": "Finding the region",
+                    "vectorize": "Vectorizing (SVG)",
                     "matte": "Removing the background", "control": "Making the control image",
                     "detect": "Finding the parts", "load": "Loading the weights",
                     "gpu-turn": "Waiting for another server's image job on this GPU"}
@@ -4303,7 +4405,7 @@ class ImageGen:
         # starts its bar again.  A model's weights read first (load) leave the bar where it is
         part = j.get("part", 0.0)   # a run that tells its share: the upscalers, Florence-2, SAM 3
         within = {"waiting": 0.0, "size": 0.01, "refs": 0.02, "text": 0.05, "sampling": 0.1 + 0.8 * done / steps,
-                  "decode": 0.9, "upscale": part, "segment": part}.get(stage, 0.0)
+                  "decode": 0.9, "upscale": part, "segment": part, "vectorize": part}.get(stage, 0.0)
         pieces = j.get("pieces") or 0   # a tiled drawing's tiles, the parts' fix's parts: each a share of the image
         if pieces > 0:
             within = (max(0, j.get("piece", 1) - 1) + within) / pieces
@@ -4730,6 +4832,13 @@ TOOLS: list[dict[str, Any]] = [
          "image": IMAGE_ARG,
          "version": {"type": "string", "enum": ["general", "lite", "lite-2k", "portrait", "matting", "hr", "dynamic"]},
          "background_color": {"type": "string", "description": "e.g. #ffffff"}}}},
+    {"name": "vectorize_image",
+     "description": "Convert a raster image (logo, icon, diagram, illustration, photo) into an editable SVG vector.",
+     "parameters": {"type": "object", "properties": {
+         "image": IMAGE_ARG,
+         "temperature": {"type": "number",
+                         "description": "0 (default) for logos/diagrams; 0.5-0.8 for photos/illustrations"},
+         "max_tokens": {"type": "integer", "description": "maximum SVG tokens to generate (default 30000)"}}}},
     {"name": "train_lora",
      "description": "Open the LoRA training panel in the chat: the user puts the pictures in, picks the kind "
                     "(character, style, other), the name, the trigger word and the model, captions the pictures and "
@@ -4743,7 +4852,7 @@ TOOLS: list[dict[str, Any]] = [
 CORE_TOOLS = ("generate_image", "edit_image")
 # the tools that start from an image
 EDIT_TOOLS = ("edit_image", "extend_image", "upscale_image", "fix_image", "edit_region", "find_region",
-              "remove_background", "control")
+              "remove_background", "vectorize_image", "control")
 # the always-shown skill of the image tools (serve/skills/image-tools), and the catalog load_skill reads: what each
 # image model offered is made for (the tools' "model" choice)
 SKILL_ALWAYS = "image-tools"
@@ -5419,7 +5528,7 @@ class ImageTools:
         # the request's "text": every GPU job on the text model's GPU, lent to the images, one after another
         lane = LENT_LANE if self.gpu == "text" and can_lend(self.models or getattr(self.svc, "images", None)) \
             else "images"
-        if name in ("find_region", "remove_background"):
+        if name in ("find_region", "remove_background", "vectorize_image"):
             gens = self._gens()
             return lane, gens[0].model if gens else self.gen.model, False
         if args.get("layout") not in (None, "", {}):
@@ -5689,6 +5798,22 @@ class ImageTools:
                            " Boxes only, no mask: edit_region with the same words draws the part."))
                 if not got["instances"]:
                     text = f"no {region!r} found by {got['model']}: try other words."
+            elif name == "vectorize_image":
+                from serve import image_vectorize
+                temp = float(parse_number(args.get("temperature"), "temperature", 0.0, 2.0, 0.0))
+                max_tok = int(parse_number(args.get("max_tokens"), "max_tokens", image_vectorize.MIN_MAX_TOKENS,
+                                           image_vectorize.MAX_MAX_TOKENS, image_vectorize.DEFAULT_MAX_TOKENS,
+                                           whole=True))
+                got = image_vectorize.vectorize(self.svc, gen, picture, temperature=temp, max_tokens=max_tok,
+                                                cancel=cancel)
+                url = f"/v1/images/files/{gen.store(got['svg'].encode('utf-8'), 'svg')}"
+                text = (f"Vectorized the image to SVG (Unlimited-SVG, {got['tokens']} tokens, {got['seconds']:.1f} s) "
+                        f"and the user sees it: {url}.")
+                text += place_words(moved or got.get("gpu"))
+                urls = [url]
+                ok = True
+                return {"ok": ok, "text": text, "chars": len(text), "truncated": False,
+                        "ms": int((time.monotonic() - t0) * 1000), "server": None, "tool": name, "images": urls}
             else:
                 version = image_regions.birefnet_version(args.get("version"))
                 bg = image_regions.parse_color(args.get("background_color"))
@@ -5750,8 +5875,9 @@ class ImageTools:
         self.calls += merged or 1
         if name == "train_lora":
             return self._train_lora_tool(args, t0)
-        if name in ("find_region", "remove_background", "upscale_video", "segment_video"):
-            r = (self._aux_tool(name, args, t0, cancel, lend) if name in ("find_region", "remove_background") else
+        if name in ("find_region", "remove_background", "vectorize_image", "upscale_video", "segment_video"):
+            r = (self._aux_tool(name, args, t0, cancel, lend)
+                 if name in ("find_region", "remove_background", "vectorize_image") else
                  self._video_tool(args, t0) if name == "upscale_video" else self._segment_video_tool(args, t0))
             if r["ok"]:
                 self.done_calls[key] = (r.get("images") or ["done"])[0]

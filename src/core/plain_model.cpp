@@ -20,19 +20,33 @@
 // in every block and in the MTP layer: no experts, so none of the tiers, the CPU pool or the window protocol.
 #include "strata/core/context_fit.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/ernie5_5_layout.hpp"
+#include "strata/core/foresight_swap.hpp"
+#include "strata/core/gguf_expert_source.hpp"
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
+#include "strata/core/mapped_pages.hpp"
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/window_evict.hpp"
 #include "strata/core/constraint_upload.hpp"
+#include "strata/kernels/resident_plan_mirror.hpp"
 
 #include "strata/core/plain_cpu.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/rad_reader.hpp"
+#include "strata/artifact/safetensors_dir.hpp"
 #include "strata/artifact/strata_manifest.hpp"
+#include "strata/image/safetensors.hpp"
+#include "strata/kernels/iqr.hpp"
+#include "strata/kernels/rad_ops.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
 #include "strata/core/split_role.hpp"
+#include "strata/core/twindex_capture.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -43,6 +57,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -59,15 +74,21 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_tcq.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/yskn.hpp"
+#include "strata/artifact/yskn.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/spec/copy_edit.hpp"
+#include "strata/spec/spec_tree.hpp"
 #include "strata/spec/window_hash.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -89,6 +110,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <type_traits>
 #include <thread>
 #include <utility>
@@ -103,6 +126,185 @@ constexpr int kQ80 = 8;
 constexpr int kBF16 = 30;   // a BF16 file's projections: bf16_gemv_fp32_mmvf_multi on the FP32 rows
 constexpr int kF32 = 0;
 constexpr int kF16 = 1;
+
+bool build_safetensors_expert_layout(const ModelSpec& s, std::string& err) {
+    k::cpu::ExpertLayout lay{};
+    const int64_t L = s.n_moe_layers();
+    const int64_t E = s.n_expert;
+    if (L <= 0 || E <= 0) {
+        err = "plain model: safetensors model has no MoE layers";
+        return false;
+    }
+    k::cpu::NativeFmt f{};
+    if (!k::cpu::native_fmt(kBF16, kBF16, s.n_embd, s.n_ff_exp, f, err)) return false;
+    lay.native = true;
+    lay.n_layers = L;
+    lay.n_expert = E;
+    lay.fmt.assign((size_t) L, f);
+    lay.bytes.assign((size_t) L, f.bytes);
+    lay.offset.resize((size_t) L);
+    for (int64_t l = 0; l < L; ++l)
+        lay.offset[(size_t) l] = (uint64_t) l * (uint64_t) E * f.bytes;
+    lay.block.clear();
+    lay.block.reserve((size_t) L);
+    for (int64_t l = 0; l < s.n_layer; ++l)
+        if (s.layer_routes(l)) lay.block.push_back(l);
+    lay.max_blob = f.bytes;
+    lay.total = (uint64_t) L * (uint64_t) E * f.bytes;
+    k::cpu::expert_layout_set(lay);
+    return true;
+}
+
+/// ExpertSource backed by a mapped SafeTensorsDir (BF16 gate/up/down tensors per expert).
+/// When host RAM permits, assembles all experts into one pinned (or pageable) arena for fast H2D / PCIe;
+/// otherwise serves transient assembled blobs directly from the mapped safetensors shards.
+class SafeTensorsExpertSource final : public ExpertSource {
+public:
+    bool open(artifact::SafeTensorsDir& dir, const ModelSpec& s, bool want_ram, std::string& err) {
+        const auto& lay = k::cpu::expert_layout();
+        n_layers_ = lay.n_layers;
+        n_expert_ = lay.n_expert;
+        if (n_layers_ <= 0 || n_expert_ <= 0 || lay.fmt.empty()) {
+            err = "SafeTensorsExpertSource: invalid expert layout";
+            return false;
+        }
+        const auto& f = lay.fmt[0];
+        up_off_ = f.up_off;
+        down_off_ = f.down_off;
+        blob_bytes_ = f.bytes;
+        gu_bytes_ = f.up_off;
+        up_bytes_ = f.down_off - f.up_off;
+        down_bytes_ = f.bytes - f.down_off;
+        refs_.resize((size_t) (n_layers_ * n_expert_));
+        try {
+            for (int64_t ml = 0; ml < n_layers_; ++ml) {
+                const int64_t blk = lay.block_of(ml);
+                const std::string pfx = "model.layers." + std::to_string(blk) + ".mlp.experts.";
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    const std::string ep = pfx + std::to_string(e) + ".";
+                    const auto vg = dir.view(ep + "gate_proj.weight", "BF16", {s.n_ff_exp, s.n_embd});
+                    const auto vu = dir.view(ep + "up_proj.weight", "BF16", {s.n_ff_exp, s.n_embd});
+                    const auto vd = dir.view(ep + "down_proj.weight", "BF16", {s.n_embd, s.n_ff_exp});
+                    if (vg.bytes != gu_bytes_ || vu.bytes != up_bytes_ || vd.bytes != down_bytes_) {
+                        err = "SafeTensorsExpertSource: byte size mismatch at " + ep;
+                        return false;
+                    }
+                    refs_[(size_t) (ml * n_expert_ + e)] = Ref{vg.data, vu.data, vd.data};
+                }
+            }
+        } catch (const std::exception& ex) {
+            err = std::string("SafeTensorsExpertSource: ") + ex.what();
+            return false;
+        }
+        if (want_ram) {
+            const size_t total = (size_t) lay.total;
+            strata::gpu::pin_reserve_take();
+            void* p = nullptr;
+            const bool pin_ok = strata::gpu::alloc_host(&p, total);
+            strata::gpu::pin_reserve_release_soft();
+            if (pin_ok && p != nullptr) {
+                pinned_buf_ = static_cast<uint8_t*>(p);
+                arena_base_ = pinned_buf_;
+                is_pinned_ = true;
+            } else {
+                try {
+                    pageable_buf_.resize(total);
+                    arena_base_ = pageable_buf_.data();
+                } catch (...) {
+                    arena_base_ = nullptr;
+                }
+            }
+            if (arena_base_ != nullptr) {
+                const int64_t n_total = n_layers_ * n_expert_;
+                const int nt = (int) std::max<unsigned>(1u, std::min<unsigned>(6u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> ts;
+                ts.reserve((size_t) nt);
+                for (int t = 0; t < nt; ++t) {
+                    const int64_t i0 = n_total * t / nt;
+                    const int64_t i1 = n_total * (t + 1) / nt;
+                    ts.emplace_back([&, i0, i1] {
+                        for (int64_t idx = i0; idx < i1; ++idx) {
+                            const Ref& r = refs_[(size_t) idx];
+                            uint8_t* dst = arena_base_ + (size_t) idx * blob_bytes_;
+                            std::memcpy(dst, r.g, gu_bytes_);
+                            std::memcpy(dst + up_off_, r.u, up_bytes_);
+                            std::memcpy(dst + down_off_, r.d, down_bytes_);
+                        }
+                    });
+                }
+                for (auto& th : ts) th.join();
+                return true;
+            }
+        }
+        // Fallback: transient ring buffer for CPU pool / on-demand reads without duplicating 4.5 GiB in RAM.
+        // Allocated lazily on first blob() call so full-VRAM resident runs spend 0 bytes / 0 ms here.
+        ring_slots_ = 32;
+        return true;
+    }
+
+    ~SafeTensorsExpertSource() override {
+        if (pinned_buf_ != nullptr) {
+            strata::gpu::free(pinned_buf_);
+            pinned_buf_ = nullptr;
+        }
+    }
+
+    const uint8_t* blob(int64_t layer, int64_t expert) override {
+        if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+        const size_t idx = (size_t) (layer * n_expert_ + expert);
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        if (arena_base_ != nullptr) return arena_base_ + idx * blob_bytes_;
+        {
+            std::lock_guard<std::mutex> lk(ring_mu_);
+            if (ring_buf_.empty()) ring_buf_.resize((size_t) ring_slots_ * blob_bytes_);
+        }
+        const size_t slot = ring_next_.fetch_add(1, std::memory_order_relaxed) % (size_t) ring_slots_;
+        uint8_t* dst = ring_buf_.data() + slot * blob_bytes_;
+        const Ref& r = refs_[idx];
+        std::memcpy(dst, r.g, gu_bytes_);
+        std::memcpy(dst + up_off_, r.u, up_bytes_);
+        std::memcpy(dst + down_off_, r.d, down_bytes_);
+        return dst;
+    }
+
+    bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override {
+        if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || dst == nullptr) return false;
+        const size_t idx = (size_t) (layer * n_expert_ + expert);
+        if (arena_base_ != nullptr) {
+            std::memcpy(dst, arena_base_ + idx * blob_bytes_, blob_bytes_);
+            return true;
+        }
+        const Ref& r = refs_[idx];
+        std::memcpy(dst, r.g, gu_bytes_);
+        std::memcpy(dst + up_off_, r.u, up_bytes_);
+        std::memcpy(dst + down_off_, r.d, down_bytes_);
+        return true;
+    }
+
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
+    bool pinned(int64_t, int64_t) const override { return is_pinned_; }
+    const uint8_t* device_alias(int64_t layer, int64_t expert) const override {
+        if (!is_pinned_ || arena_base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
+            return nullptr;
+        return arena_base_ + (size_t) (layer * n_expert_ + expert) * blob_bytes_;
+    }
+    bool transient(int64_t, int64_t) const override { return arena_base_ == nullptr; }
+
+private:
+    struct Ref { const uint8_t *g = nullptr, *u = nullptr, *d = nullptr; };
+    int64_t n_layers_ = 0, n_expert_ = 0;
+    size_t up_off_ = 0, down_off_ = 0, blob_bytes_ = 0, gu_bytes_ = 0, up_bytes_ = 0, down_bytes_ = 0;
+    std::vector<Ref> refs_;
+    uint8_t* pinned_buf_ = nullptr;
+    std::vector<uint8_t> pageable_buf_;
+    uint8_t* arena_base_ = nullptr;
+    bool is_pinned_ = false;
+    int64_t ring_slots_ = 0;
+    std::mutex ring_mu_;
+    std::vector<uint8_t> ring_buf_;
+    std::atomic<size_t> ring_next_{0};
+    std::atomic<int64_t> reads_{0};
+};
 
 // Matrices loaded by upload keep F16's exact values in F32; routed experts keep their file layout.
 uint64_t uploaded_bytes(const TensorInfo& t) {
@@ -128,6 +330,73 @@ bool timings_left_out(bool kv_streams) {
     return kv_streams && Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_hip;
 }
 
+int clamp_loop_slot(int idx, int n_slots, int max_slot) {
+    int cap = n_slots - 1;
+    if (max_slot >= 0) cap = std::min(cap, std::max(0, max_slot));
+    return std::max(0, std::min(idx, cap));
+}
+
+bool json_find_val(const std::string& text, const std::string& key, size_t& pos) {
+    const std::string pat = "\"" + key + "\"";
+    size_t at = 0;
+    while ((at = text.find(pat, at)) != std::string::npos) {
+        size_t i = at + pat.size();
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+        if (i < text.size() && text[i] == ':') {
+            ++i;
+            while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+            pos = i;
+            return true;
+        }
+        at += pat.size();
+    }
+    return false;
+}
+
+bool json_get_int(const std::string& text, const std::string& key, int& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos)) return false;
+    char* end = nullptr;
+    const long v = std::strtol(text.c_str() + pos, &end, 10);
+    if (end == text.c_str() + pos) return false;
+    out = (int) v;
+    return true;
+}
+
+bool json_get_float(const std::string& text, const std::string& key, float& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos)) return false;
+    char* end = nullptr;
+    const double v = std::strtod(text.c_str() + pos, &end);
+    if (end == text.c_str() + pos || !std::isfinite(v)) return false;
+    out = (float) v;
+    return true;
+}
+
+bool json_get_bool(const std::string& text, const std::string& key, bool& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos)) return false;
+    if (text.compare(pos, 4, "true") == 0) { out = true; return true; }
+    if (text.compare(pos, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+bool json_get_string(const std::string& text, const std::string& key, std::string& out) {
+    size_t pos = 0;
+    if (!json_find_val(text, key, pos) || pos >= text.size() || text[pos] != '"') return false;
+    const size_t end = text.find('"', pos + 1);
+    if (end == std::string::npos) return false;
+    out = text.substr(pos + 1, end - pos - 1);
+    return true;
+}
+
+uint64_t file_size_or_zero(const std::string& path) {
+    if (path.empty()) return 0;
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    return ec ? 0 : (uint64_t) sz;
+}
+
 }  // namespace
 
 PlainModel::PlainModel() = default;
@@ -140,9 +409,15 @@ PlainModel::~PlainModel() {
     }
     next_.clear();   // the later stages read the root's experts and pool
     const OnDevice on(dev_);
+    if (complement_ != nullptr && root_ == this) complement_->set_foresight_swap(nullptr);
+    disp_.fs = nullptr;
+    fs_swap_.reset();
+    if (mirror_table_d_ != nullptr) k::resident_plan_set_mirror(nullptr, nullptr);
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
     if (swap_cs_ != nullptr) strata::gpu::stream_sync(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    kv_split_.free_all();
+    ernie_.reset();
     loop_.reset();
     strata::gpu::free(tap_dev_);
     strata::gpu::free(ptap_dev_);
@@ -172,21 +447,827 @@ PlainModel::~PlainModel() {
             strata::gpu::free(gdn_snap_[g][t]);
             strata::gpu::free(conv_snap_[g][t]);
         }
+    free_gdn_rec();
     strata::gpu::free(hist_dev_);
+    twindex_.reset();
     for (void* p : allocs_) strata::gpu::free(p);
-    for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_prob_, (void*) fill_tmp_,
-                    (void*) hand_host_, (void*) h_rroute_})
+    for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_cand_, (void*) h_prob_,
+                    (void*) fill_tmp_, (void*) hand_host_, (void*) h_rroute_})
         strata::gpu::free(p);
     if (swap_ev_ != nullptr) strata::gpu::event_destroy(swap_ev_);
+    for (auto* e : qsa_prof_win_ev_) if (e != nullptr) strata::gpu::event_destroy(e);
+    for (auto& arr : qsa_prof_layer_ev_)
+        for (auto* e : arr) if (e != nullptr) strata::gpu::event_destroy(e);
     if (swap_cs_ != nullptr) strata::gpu::stream_destroy(swap_cs_);
     if (cs_ != nullptr) strata::gpu::stream_destroy(cs_);
+    src_own_.reset();   // release mapped pointers into st_dir_ before st_dir_ closes
 }
 
-bool PlainModel::q8_in(const W& w) { return w.type != kBF16 && w.type != kF32; }
+// ---- .yskn matrices (strata/artifact/yskn.hpp, strata/kernels/yskn.hpp)
+
+namespace {
+
+// The .yskn's name of a GGUF matrix (YASAKANI's engine35.cpp names, llama.cpp's qwen35 ones), and how the GDN's V heads
+// lie: 0 as they are, 1 the rows past q and k grouped (in_proj_qkv), 2 every row grouped (in_proj_z), 3 the columns
+// grouped (out_proj).  llama.cpp's converter puts the V heads in tiled order (_LinearAttentionVReorderBase); YASAKANI
+// keeps Hugging Face's grouped order, and the rotations mix the rows of a 512-block, so the order is mapped at the
+// product's input or output instead of moving the codes.
+bool yskn_name(const std::string& gguf, std::string& out, int& vorder) {
+    vorder = 0;
+    if (gguf == "output.weight") { out = "lm_head"; return true; }
+    if (gguf.rfind("blk.", 0) != 0) return false;
+    const size_t dot = gguf.find('.', 4);
+    if (dot == std::string::npos) return false;
+    const std::string l = gguf.substr(4, dot - 4), w = gguf.substr(dot + 1);
+    static const struct { const char* g; const char* y; int v; } kMap[] = {
+        {"attn_q.weight", "self_attn.q_proj", 0},       {"attn_k.weight", "self_attn.k_proj", 0},
+        {"attn_v.weight", "self_attn.v_proj", 0},       {"attn_output.weight", "self_attn.o_proj", 0},
+        {"attn_qkv.weight", "linear_attn.in_proj_qkv", 1}, {"attn_gate.weight", "linear_attn.in_proj_z", 2},
+        {"ssm_out.weight", "linear_attn.out_proj", 3},  {"ffn_gate.weight", "mlp.gate_proj", 0},
+        {"ffn_up.weight", "mlp.up_proj", 0},            {"ffn_down.weight", "mlp.down_proj", 0},
+    };
+    for (const auto& e : kMap)
+        if (w == e.g) {
+            out = "layers." + l + "." + e.y;
+            vorder = e.v;
+            return true;
+        }
+    return false;
+}
+
+// the work-items a row's columns are divided among: enough rows x workers to fill the device (its compute units times
+// 256 lanes), clamped to 1 .. G (workers split the 512-groups unevenly when G is not divisible); XESTRATA_YSKN_WORKERS
+// fixes it.  The load's upload and the VRAM estimate (auto_gpu_layers) ask the same question of the same device.
+int yskn_workers(int rows, int cols, int64_t lanes) {
+    const int G = cols / strata::yskn::kGroup;
+    int want = (int) std::max<int64_t>(1, (lanes + rows - 1) / rows);
+    if (const char* e = strata::env_get("YSKN_WORKERS"); e != nullptr) {
+        char* end = nullptr;
+        long v = std::strtol(e, &end, 10);
+        if (end != e && v > 0) want = (int) std::min<long>(v, G);
+    }
+    return std::clamp(want, 1, G);
+}
+
+int64_t yskn_prompt_rows_for(uint64_t total_b) {
+    return total_b > 0 && total_b <= (14ull << 30) ? 512 : kYsknPromptRows;
+}
+
+// the prompt scratch's three buffers (prompt_yskn, yskn_scratch): the FP16 matrix of the largest matrix but the head,
+// the rotated input rows of the widest one, the rotated output rows of the tallest one (`prompt_rows` rows; the head
+// takes the decode's product).  From the container's header, so the VRAM estimate (auto_gpu_layers, before the upload)
+// and the load's allocation take the same bytes
+void yskn_prompt_sizes(const strata::yskn::Container& c, int64_t prompt_rows, size_t& w16, size_t& x16, size_t& yrot) {
+    size_t wmax = 0, cmax = 0, rmax = 0;
+    for (const strata::yskn::TensorDesc& t : c.tensors()) {
+        if (t.role == "embedding" || t.name == "lm_head") continue;
+        wmax = std::max(wmax, (size_t) t.physical_rows * t.cols);
+        cmax = std::max(cmax, (size_t) t.cols);
+        rmax = std::max(rmax, (size_t) t.physical_rows);
+    }
+    w16 = wmax * 2;
+    x16 = (size_t) prompt_rows * cmax * 2;
+    yrot = (size_t) prompt_rows * rmax * 4;
+}
+
+}  // namespace
+
+bool PlainModel::open_yskn(std::string& err) {
+    const MetaValue* mv = model_->meta().get("xestrata.yskn.file");
+    if (mv == nullptr || mv->type != MetaType::STRING || mv->s.empty()) return true;
+    const std::string path = (std::filesystem::path(opt_.gguf).parent_path() / mv->s).string();
+    try {
+        yskn_ = std::make_unique<strata::yskn::Container>(path);
+    } catch (const std::exception& e) {
+        err = std::string("plain model: ") + e.what();
+        return false;
+    }
+    const strata::yskn::ModelDesc& d = yskn_->model();
+    if (d.arch != "qwen3_5" || spec_.arch != ModelArch::Qwen35 || d.hidden != spec_.n_embd || d.layers != spec_.n_layer ||
+        d.ffn != spec_.n_ff) {
+        err = "plain model: " + path + " is another model than its skeleton (" + d.arch + ", hidden " +
+              std::to_string(d.hidden) + ", " + std::to_string(d.layers) + " layers)";
+        return false;
+    }
+    if (opt_.cpu || opt_.encoder) {
+        err = "plain model: a .yskn model runs on the GPU, as a chat model (no --device cpu or encoder)";
+        return false;
+    }
+    std::fprintf(stderr, "xestrata plain: the matrices from %s (%zu coded)\n", path.c_str(), yskn_->tensors().size());
+    return true;
+}
+
+bool PlainModel::upload_yskn(const std::string& name, W& w, std::string& err) {
+    std::string yn;
+    int vorder = 0;
+    if (!yskn_name(name, yn, vorder)) return false;
+    const strata::yskn::TensorDesc* t = yskn_->find_tensor(yn);
+    if (t == nullptr) return false;
+    if (t->role == "embedding") {
+        err = "plain model: " + yn + " is an embedding table, not a matrix";
+        return false;
+    }
+    auto dev = std::make_unique<k::YsknDev>();
+    k::YsknDev& d = *dev;
+    d.rows = t->physical_rows;
+    d.rows_used = t->rows;
+    d.cols = t->cols;
+    d.bits = t->bits;
+    std::vector<uint16_t> lut8;
+    std::vector<float> tau;
+    std::vector<int32_t> perm;
+    try {
+        strata::yskn::lut8_tau(*yskn_, *t, lut8, tau);
+        if (vorder != 0) {   // grouped (k head, v per k, dim) -> tiled (v per k, k head, dim): llama.cpp's index map
+            const int64_t nk = spec_.ssm_n_group, nv = spec_.ssm_dt_rank, dv = spec_.ssm_d_inner / nv,
+                          vpk = nv / nk, qk = 2 * nk * spec_.ssm_d_state;
+            const int64_t n = vorder == 3 ? d.cols : d.rows_used, base = vorder == 1 ? qk : 0;
+            if (nv % nk != 0 || n - base != nv * dv) {
+                err = "plain model: " + yn + "'s V heads are not the GDN's (" + std::to_string(n) + " rows)";
+                return false;
+            }
+            perm.resize((size_t) n);
+            for (int64_t i = 0; i < n; ++i) perm[(size_t) i] = (int32_t) i;
+            for (int64_t i = 0; i < nk; ++i)
+                for (int64_t j = 0; j < vpk; ++j)
+                    for (int64_t c = 0; c < dv; ++c)
+                        perm[(size_t) (base + (i * vpk + j) * dv + c)] = (int32_t) (base + (j * nk + i) * dv + c);
+        }
+        std::vector<uint32_t> words = strata::yskn::device_order(*yskn_, *t);
+        d.lno_packed =
+            strata::kernels::yskn_pack_lno_if_preferred(words.data(), words.size(), d.rows, d.cols, d.bits, cs_);
+        auto put = [&](const void* src, size_t bytes) -> void* {
+            void* p = strata::gpu::alloc_device(bytes);
+            if (p == nullptr) return nullptr;
+            allocs_.push_back(p);
+            return strata::gpu::copy(p, src, bytes) ? p : nullptr;
+        };
+        auto get_signs = [&](const strata::yskn::RotDesc& rot, int len) -> const int8_t* {
+            const auto key = std::make_tuple(rot.rule, rot.sign_seed, rot.sign_offset, len);
+            if (const auto it = yskn_signs_.find(key); it != yskn_signs_.end()) return it->second;
+            const std::vector<int8_t> s = strata::yskn::sign_stream(rot.rule, rot.sign_seed, rot.sign_offset, (size_t) len);
+            const auto* p = static_cast<const int8_t*>(put(s.data(), s.size()));
+            if (p != nullptr) yskn_signs_.emplace(key, p);
+            return p;
+        };
+        d.words = static_cast<const uint32_t*>(put(words.data(), words.size() * 4));
+        d.lut8 = static_cast<const uint16_t*>(put(lut8.data(), lut8.size() * 2));
+        d.lut16 = static_cast<const uint16_t*>(put(yskn_->lut16(*t), (size_t) strata::yskn::kStates * 4));
+        d.tau = static_cast<const float*>(put(tau.data(), tau.size() * 4));
+        d.scale16 = static_cast<const uint16_t*>(put(yskn_->scale16(*t), (size_t) d.rows * 2));
+        d.sign_in = get_signs(t->rot_in, d.cols);
+        const bool ok_out = !t->has_rot_out || (d.sign_out = get_signs(t->rot_out, d.rows)) != nullptr;
+        bool ok_perm = true;
+        if (!perm.empty()) {
+            const int32_t* p = nullptr;
+            if (const auto it = yskn_perms_.find(vorder); it != yskn_perms_.end()) {
+                p = it->second;
+            } else {
+                p = static_cast<const int32_t*>(put(perm.data(), perm.size() * 4));
+                if (p != nullptr) yskn_perms_.emplace(vorder, p);
+            }
+            ok_perm = p != nullptr;
+            (vorder == 3 ? d.perm_in : d.perm_out) = p;
+        }
+        if (!d.words || !d.lut8 || !d.lut16 || !d.tau || !d.scale16 || !d.sign_in || !ok_out || !ok_perm) {
+            err = "plain model: no VRAM for " + yn + " (" + strata::gpu::last_error() + ")";
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = "plain model: " + yn + ": " + e.what();
+        return false;
+    }
+    // the work-items a row's columns are divided among (yskn_workers): the device's lanes from its compute units
+    const int64_t lanes =
+        (int64_t) Runtime::get().stream(cs_).get_device().get_info<sycl::info::device::max_compute_units>() * 256;
+    d.n_workers = yskn_workers(d.rows, d.cols, lanes);
+    w.type = -1;   // no GGUF type: every reader of w checks yk first
+    w.data = d.words;
+    w.n_in = d.cols;
+    w.n_out = d.rows_used;
+    w.hdmd_block = 0;
+    w.hdmd_signs = nullptr;
+    w.hdmd_gdn_v_perm = false;
+    w.yk = dev.get();
+    yskn_devs_.push_back(std::move(dev));
+    return true;
+}
+
+bool PlainModel::yskn_scratch(std::string& err) {
+    if (yskn_devs_.empty()) return true;
+    size_t bytes = 0;
+    for (const auto& d : yskn_devs_) bytes = std::max(bytes, k::yskn_scratch_bytes(*d, opt_.max_t));
+    // the prompt's scratch too, taken here (not at the first prompt): the VRAM the load leaves for the K/V pool and
+    // the context's guidance (auto_gpu_layers counts the same bytes) must not hold it
+    size_t fb = 0, tb = 0;
+    strata::gpu::mem_info(&fb, &tb);
+    yskn_prompt_rows_ = yskn_prompt_rows_for(tb);
+    size_t w16 = 0, x16 = 0, yrot = 0;
+    yskn_prompt_sizes(*yskn_, yskn_prompt_rows_, w16, x16, yrot);
+    auto take = [&](size_t b) -> void* {
+        void* p = strata::gpu::alloc_device(b);
+        if (p != nullptr) allocs_.push_back(p);
+        return p;
+    };
+    yskn_scratch_ = take(bytes);
+    yskn_w16_ = static_cast<uint16_t*>(take(w16));
+    yskn_x16_ = static_cast<uint16_t*>(take(x16));
+    yskn_yrot_ = static_cast<float*>(take(yrot));
+    if (yskn_scratch_ == nullptr || yskn_w16_ == nullptr || yskn_x16_ == nullptr || yskn_yrot_ == nullptr) {
+        err = "plain model: no VRAM for the .yskn products' scratch";
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+bool rad_meta_i64(const strata::rad::RadReader& rd, std::initializer_list<const char*> keys, int64_t& out) {
+    for (const char* k : keys) {
+        if (rd.get_i(k, out)) return true;
+        double d = 0.0;
+        if (rd.get_f(k, d)) {
+            out = (int64_t) std::llround(d);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool rad_meta_f64(const strata::rad::RadReader& rd, std::initializer_list<const char*> keys, double& out) {
+    for (const char* k : keys) {
+        if (rd.get_f(k, out)) return true;
+        int64_t iv = 0;
+        if (rd.get_i(k, iv)) {
+            out = (double) iv;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> rad_split_ws(const char* s) {
+    std::vector<std::string> out;
+    if (s == nullptr) return out;
+    std::istringstream iss(s);
+    std::string tok;
+    while (iss >> tok) out.push_back(tok);
+    return out;
+}
+
+bool read_rad_model_spec(const strata::rad::RadReader& rd, ModelSpec& s, bool& zero_centered_norm, std::string& err) {
+    s = ModelSpec{};
+    zero_centered_norm = false;
+    const std::string arch_id(rd.arch_id());
+    const char* mt = rd.get_s("text_config.model_type", rd.get_s("model_type", ""));
+    const std::string mtype = mt != nullptr ? std::string(mt) : std::string();
+
+    // Inkling-2-Mini's looped MoE (.rad arch "inkling2"): the whole shape, loop core and expert tiers are read by
+    // plain_loop.cpp's rad_loop_spec / load_loop, not the dense path.  Recognise it here so load() dispatches there.
+    if (arch_id == "inkling2" || mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
+        s.arch = ModelArch::Inkling2Loop;
+        s.arch_name = "inkling2_loop";
+        return true;
+    }
+
+    int64_t n_exp = 0;
+    rad_meta_i64(rd, {"n_expert", "text_config.num_experts", "num_experts"}, n_exp);
+    if (n_exp > 0) {
+        err = "plain model: .rad MoE container (" + arch_id + ", " + std::to_string(n_exp) +
+              " experts) is not wired to dense PlainModel yet";
+        return false;
+    }
+
+    if (arch_id == "qwen35" || mtype == "qwen3_5" || mtype == "qwen3_5_text") {
+        s.arch = ModelArch::Qwen35;
+        s.arch_name = "qwen35";
+        zero_centered_norm = true;
+    } else if (arch_id == "qwen3" || mtype == "qwen3") {
+        s.arch = ModelArch::Qwen3;
+        s.arch_name = "qwen3";
+        zero_centered_norm = false;
+    } else {
+        err = "plain model: unsupported .rad architecture '" + arch_id + "' (model_type='" + mtype + "')";
+        return false;
+    }
+
+    if (!rad_meta_i64(rd, {"n_layers", "text_config.num_hidden_layers", "num_hidden_layers"}, s.n_layer) ||
+        !rad_meta_i64(rd, {"n_embd", "text_config.hidden_size", "hidden_size"}, s.n_embd) ||
+        !rad_meta_i64(rd, {"n_head", "text_config.num_attention_heads", "num_attention_heads"}, s.n_head) ||
+        !rad_meta_i64(rd, {"n_ff", "text_config.intermediate_size", "intermediate_size"}, s.n_ff) ||
+        s.n_layer <= 0 || s.n_embd <= 0 || s.n_head <= 0 || s.n_ff <= 0) {
+        err = "plain model: .rad metadata is missing required model dimensions";
+        return false;
+    }
+    int64_t nkv = s.n_head;
+    rad_meta_i64(rd, {"n_head_kv", "text_config.num_key_value_heads", "num_key_value_heads"}, nkv);
+    int64_t hd = s.n_embd / s.n_head;
+    rad_meta_i64(rd, {"head_dim", "text_config.head_dim"}, hd);
+    s.key_length = hd;
+    s.value_length = hd;
+
+    s.context_length = 32768;
+    rad_meta_i64(rd, {"n_ctx_train", "text_config.max_position_embeddings", "max_position_embeddings"},
+                 s.context_length);
+    s.rms_eps = 1e-6;
+    rad_meta_f64(rd, {"rms_eps", "text_config.rms_norm_eps", "rms_norm_eps"}, s.rms_eps);
+    s.rope_base = 1000000.0;
+    rad_meta_f64(rd, {"rope_theta", "text_config.rope_parameters.rope_theta", "rope_parameters.rope_theta"},
+                 s.rope_base);
+    double prf = 1.0;
+    rad_meta_f64(rd, {"text_config.partial_rotary_factor", "partial_rotary_factor",
+                      "text_config.rope_parameters.partial_rotary_factor", "rope_parameters.partial_rotary_factor"},
+                 prf);
+    s.rope_dims = (prf > 0.0 && prf < 1.0) ? (int64_t) std::llround((double) hd * prf) : hd;
+
+    if (const char* ms = rd.get_s("text_config.rope_parameters.mrope_section",
+                                  rd.get_s("rope_parameters.mrope_section", nullptr));
+        ms != nullptr) {
+        for (const std::string& tok : rad_split_ws(ms)) {
+            char* end = nullptr;
+            const long long v = std::strtoll(tok.c_str(), &end, 10);
+            if (end != tok.c_str() && v > 0) s.rope_sections.push_back((int64_t) v);
+        }
+    }
+
+    s.n_head_kv.assign((size_t) s.n_layer, nkv);
+    s.swa.assign((size_t) s.n_layer, false);
+    s.recurrent.assign((size_t) s.n_layer, false);
+
+    if (s.arch == ModelArch::Qwen35) {
+        const char* lt = rd.get_s("text_config.layer_types", rd.get_s("layer_types", nullptr));
+        const std::vector<std::string> ltypes = rad_split_ws(lt);
+        int64_t full_iv = 4;
+        rad_meta_i64(rd, {"text_config.full_attention_interval", "full_attention_interval"}, full_iv);
+        s.full_attention_interval = full_iv;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if ((size_t) l < ltypes.size()) {
+                s.recurrent[(size_t) l] = (ltypes[(size_t) l] == "linear_attention");
+            } else {
+                s.recurrent[(size_t) l] = full_iv > 0 ? (((l + 1) % full_iv) != 0) : false;
+            }
+        }
+        s.ssm_d_conv = 4;
+        s.ssm_d_state = 128;
+        s.ssm_n_group = 16;
+        s.ssm_dt_rank = 48;
+        int64_t v_hd = 128;
+        rad_meta_i64(rd, {"text_config.linear_conv_kernel_dim", "linear_conv_kernel_dim"}, s.ssm_d_conv);
+        rad_meta_i64(rd, {"text_config.linear_key_head_dim", "linear_key_head_dim"}, s.ssm_d_state);
+        rad_meta_i64(rd, {"text_config.linear_num_key_heads", "linear_num_key_heads"}, s.ssm_n_group);
+        rad_meta_i64(rd, {"text_config.linear_num_value_heads", "linear_num_value_heads"}, s.ssm_dt_rank);
+        rad_meta_i64(rd, {"text_config.linear_value_head_dim", "linear_value_head_dim"}, v_hd);
+        s.ssm_d_inner = s.ssm_dt_rank * v_hd;
+    }
+    return true;
+}
+
+uint64_t rad_repacked_entry_bytes(const strata::rad::RadReader& rd, const strata::rad::RadFileEntry& e) {
+    const strata::rad::RadEncoding& enc = rd.encoding(e);
+    int64_t rows = 0, cols = 0;
+    strata::rad::rad_enc_view(e.rank, e.shape, rows, cols);
+    if (strata::rad::rad_enc_is(enc, "plain")) {
+        const uint32_t dt = enc.plane[0].dtype;
+        if (dt == strata::rad::kRadBf16 && e.rank >= 2) return (uint64_t) rows * (uint64_t) cols * 2u;
+        return (uint64_t) rows * (uint64_t) cols * 4u;
+    }
+    strata::kernels::iqr::Form f{};
+    if (!strata::kernels::iqr::classify_encoding(enc, f, nullptr)) return e.bytes;
+    return strata::kernels::iqr::repacked_codes_bytes(f, (int) rows, (int) cols) +
+           strata::kernels::iqr::repacked_scale_bytes(f, (int) rows, (int) cols) +
+           strata::kernels::iqr::repacked_scale2_bytes(f, (int) rows, (int) cols) +
+           strata::kernels::iqr::repacked_aux_bytes(f, (int) rows, (int) cols);
+}
+
+}  // namespace
+
+bool PlainModel::open_rad(std::string& err) {
+    rad_ = std::make_unique<strata::rad::RadReader>();
+    if (!rad_->open(opt_.gguf, err)) {
+        rad_.reset();
+        return false;
+    }
+    if (!read_rad_model_spec(*rad_, spec_, rad_zero_centered_norm_, err)) {
+        rad_.reset();
+        return false;
+    }
+    if (opt_.cpu || opt_.encoder) {
+        err = "plain model: a .rad model runs on the GPU as a chat model (no --device cpu or encoder)";
+        rad_.reset();
+        return false;
+    }
+    std::fprintf(stderr, "xestrata plain: .rad v2 container %s (arch=%s, quant=%s, %zu entries)\n", opt_.gguf.c_str(),
+                 std::string(rad_->arch_id()).c_str(), std::string(rad_->quant()).c_str(), rad_->entry_count());
+    return true;
+}
+
+bool PlainModel::upload_rad_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err,
+                                float add_offset, bool neg_exp) {
+    const strata::rad::RadFileEntry* e = rad_->find(name);
+    if (e == nullptr) {
+        err = "plain model: .rad missing tensor " + name;
+        return false;
+    }
+    const strata::rad::RadEncoding& enc = rad_->encoding(*e);
+    if (!strata::rad::rad_enc_is(enc, "plain")) {
+        err = "plain model: .rad tensor " + name + " is not plain (" + strata::rad::rad_enc_format(enc) + ")";
+        return false;
+    }
+    uint64_t count = 1;
+    for (uint32_t d = 0; d < e->rank; ++d) count *= (uint64_t) e->shape[d];
+    if (count != elements) {
+        err = "plain model: .rad tensor " + name + " has " + std::to_string(count) + " elements, expected " +
+              std::to_string(elements);
+        return false;
+    }
+    const uint32_t dt = enc.plane[0].dtype;
+    const uint8_t* raw = rad_->plane_data(*e, 0);
+    std::vector<float> vals((size_t) elements);
+    if (dt == strata::rad::kRadF32) {
+        std::memcpy(vals.data(), raw, (size_t) elements * sizeof(float));
+    } else if (dt == strata::rad::kRadBf16) {
+        const auto* h = reinterpret_cast<const uint16_t*>(raw);
+        for (uint64_t i = 0; i < elements; ++i) vals[(size_t) i] = k::f32_from_bf16(h[i]);
+    } else {
+        err = "plain model: .rad tensor " + name + " has unsupported dtype " + strata::rad::rad_dtype_name(dt);
+        return false;
+    }
+    if (neg_exp) {
+        for (float& v : vals) v = -std::exp(v);
+    } else if (add_offset != 0.0f) {
+        for (float& v : vals) v += add_offset;
+    }
+    void* d = nullptr;
+    if (!strata::gpu::alloc_device(&d, (size_t) elements * sizeof(float))) {
+        err = "plain model: no VRAM for .rad tensor " + name;
+        return false;
+    }
+    allocs_.push_back(d);
+    if (!strata::gpu::copy(d, vals.data(), (size_t) elements * sizeof(float))) {
+        err = "plain model: uploading .rad tensor " + name + " failed";
+        return false;
+    }
+    rad_->drop_cache(e->offset, e->bytes);
+    out = static_cast<const float*>(d);
+    return true;
+}
+
+bool PlainModel::upload_rad(const std::string& name, W& w, std::string& err, bool optional) {
+    const strata::rad::RadFileEntry* e = rad_->find(name);
+    if (e == nullptr) {
+        if (optional) return true;
+        err = "plain model: .rad missing matrix " + name;
+        return false;
+    }
+    const strata::rad::RadEncoding& enc = rad_->encoding(*e);
+    int64_t rows = 0, cols = 0;
+    strata::rad::rad_enc_view(e->rank, e->shape, rows, cols);
+    if (strata::rad::rad_enc_is(enc, "plain")) {
+        const uint32_t dt = enc.plane[0].dtype;
+        const uint8_t* raw = rad_->plane_data(*e, 0);
+        const size_t bytes = (size_t) rad_->plane(*e, 0).bytes;
+        if (dt != strata::rad::kRadBf16 && dt != strata::rad::kRadF32) {
+            err = "plain model: .rad plain matrix " + name + " has unsupported dtype " + strata::rad::rad_dtype_name(dt);
+            return false;
+        }
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, bytes)) {
+            err = "plain model: no VRAM for .rad matrix " + name;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, raw, bytes)) {
+            err = "plain model: uploading .rad matrix " + name + " failed";
+            return false;
+        }
+        rad_->drop_cache(e->offset, e->bytes);
+        w = W{};
+        w.data = d;
+        w.type = dt == strata::rad::kRadBf16 ? kBF16 : kF32;
+        w.n_in = (int) cols;
+        w.n_out = (int) rows;
+        weight_at_.push_back(d);
+        weight_bytes_.push_back(bytes);
+        return true;
+    }
+
+    namespace iq = strata::kernels::iqr;
+    iq::Form form{};
+    int r_i = 0, c_i = 0;
+    iq::CanonicalPlanes src{};
+    if (!iq::extract_canonical_planes(*rad_, *e, form, r_i, c_i, src, &err)) {
+        err = "plain model: .rad " + name + ": " + err;
+        return false;
+    }
+    const size_t cb = iq::repacked_codes_bytes(form, r_i, c_i);
+    const size_t sb = iq::repacked_scale_bytes(form, r_i, c_i);
+    const size_t s2b = (form.scale == iq::ScaleKind::RowF32 && src.col_factor == nullptr)
+                           ? 0u
+                           : iq::repacked_scale2_bytes(form, r_i, c_i);
+    const size_t ab = iq::repacked_aux_bytes(form, r_i, c_i);
+
+    std::vector<uint8_t> h_codes(cb), h_scale(sb), h_scale2(s2b), h_aux(ab);
+    if (!iq::repack_weight(form, r_i, c_i, src, h_codes.data(), cb, h_scale.data(), sb,
+                           s2b > 0 ? h_scale2.data() : nullptr, s2b, ab > 0 ? h_aux.data() : nullptr, ab, &err)) {
+        err = "plain model: .rad repack " + name + ": " + err;
+        return false;
+    }
+    rad_->drop_cache(e->offset, e->bytes);
+
+    auto put = [&](const void* p, size_t n) -> void* {
+        if (n == 0) return nullptr;
+        void* d = strata::gpu::alloc_device(n);
+        if (d == nullptr) return nullptr;
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, p, n)) return nullptr;
+        weight_at_.push_back(d);
+        weight_bytes_.push_back(n);
+        return d;
+    };
+
+    auto dev = std::make_unique<iq::WeightDev>();
+    dev->form = form;
+    dev->rows = r_i;
+    dev->cols = c_i;
+    dev->codes = static_cast<const uint8_t*>(put(h_codes.data(), cb));
+    dev->scale = put(h_scale.data(), sb);
+    if (s2b > 0) dev->scale2 = put(h_scale2.data(), s2b);
+    if (ab > 0) {
+        void* da = put(h_aux.data(), ab);
+        if (da == nullptr) {
+            err = "plain model: no VRAM for .rad aux of " + name;
+            return false;
+        }
+        if (form.kind == iq::Kind::Zero) dev->zeros = static_cast<const uint8_t*>(da);
+        else dev->lut = static_cast<const int8_t*>(da);
+    }
+    if (dev->codes == nullptr || dev->scale == nullptr || (s2b > 0 && dev->scale2 == nullptr)) {
+        err = "plain model: no VRAM for .rad matrix " + name + " (" + strata::gpu::last_error() + ")";
+        return false;
+    }
+    if (form.rotated && form.scale == iq::ScaleKind::U8Group256RowBf16) iqr_act_mode_ = 1;
+
+    w = W{};
+    w.data = dev->codes;
+    w.type = -1;
+    w.n_in = c_i;
+    w.n_out = r_i;
+    w.iq = dev.get();
+    iqr_devs_.push_back(std::move(dev));
+    return true;
+}
+
+bool PlainModel::load_rad_embedding(std::string& err) {
+    const strata::rad::RadFileEntry* e = rad_->find("token_embd.weight");
+    if (e == nullptr) {
+        err = "plain model: .rad missing token_embd.weight";
+        return false;
+    }
+    int64_t rows = 0, cols = 0;
+    strata::rad::rad_enc_view(e->rank, e->shape, rows, cols);
+    if (cols != spec_.n_embd || rows <= 0) {
+        err = "plain model: .rad token_embd.weight shape mismatch";
+        return false;
+    }
+    n_vocab_ = rows;
+    const strata::rad::RadEncoding& enc = rad_->encoding(*e);
+    if (strata::rad::rad_enc_is(enc, "plain")) {
+        const uint32_t dt = enc.plane[0].dtype;
+        if (dt == strata::rad::kRadBf16) {
+            emb_type_ = kBF16;
+            emb_row_ = (size_t) spec_.n_embd * 2u;
+        } else if (dt == strata::rad::kRadF32) {
+            emb_type_ = kF32;
+            emb_row_ = (size_t) spec_.n_embd * 4u;
+        } else {
+            err = "plain model: .rad plain token_embd.weight has unsupported dtype";
+            return false;
+        }
+        emb_ = rad_->plane_data(*e, 0);
+        return true;
+    }
+
+    namespace iq = strata::kernels::iqr;
+    iq::Form form{};
+    int r_i = 0, c_i = 0;
+    iq::CanonicalPlanes src{};
+    if (!iq::extract_canonical_planes(*rad_, *e, form, r_i, c_i, src, &err)) {
+        err = "plain model: .rad token_embd.weight: " + err;
+        return false;
+    }
+    rad_emb_ = std::make_unique<iq::WeightDev>();
+    rad_emb_->form = form;
+    rad_emb_->rows = r_i;
+    rad_emb_->cols = c_i;
+    rad_emb_->codes = src.codes;
+    rad_emb_->scale = src.scale;
+    rad_emb_->scale2 = (form.scale == iq::ScaleKind::RowF32) ? static_cast<const void*>(src.col_factor) : src.scale2;
+    rad_emb_->lut = src.table;
+    rad_emb_->zeros = src.zero;
+    emb_ = nullptr;
+    emb_type_ = -1;
+    emb_row_ = 0;
+    return true;
+}
+
+bool PlainModel::load_rad_head(std::string& err) {
+    const float wadd = rad_zero_centered_norm_ ? 1.0f : 0.0f;
+    if (!upload_rad_f32("output_norm.weight", (uint64_t) spec_.n_embd, out_norm_, err, wadd)) return false;
+    if (opt_.encoder) return true;
+
+    namespace iq = strata::kernels::iqr;
+    int n_cls = 0;
+    iq::VheadDev vh{};
+    vh.n_vocab = (int) n_vocab_;
+    vh.vocab_offset = 0;
+    vh.cols = (int) spec_.n_embd;
+    for (int b = 2; b <= 7; ++b) {
+        const std::string wn = "output.k" + std::to_string(b) + ".weight";
+        const std::string in = "output.k" + std::to_string(b) + ".ids";
+        if (rad_->find(wn) == nullptr) continue;
+        W cw{};
+        if (!upload_rad(wn, cw, err)) return false;
+        if (cw.iq == nullptr || cw.n_in != spec_.n_embd) {
+            err = "plain model: .rad vhead class " + wn + " is not IQR or wrong width";
+            return false;
+        }
+        const strata::rad::RadFileEntry* ie = rad_->find(in);
+        if (ie == nullptr || rad_->plane(*ie, 0).bytes != (uint64_t) cw.n_out * sizeof(int32_t)) {
+            err = "plain model: .rad vhead ids " + in + " missing or wrong size";
+            return false;
+        }
+        void* d_ids = strata::gpu::alloc_device((size_t) cw.n_out * sizeof(int32_t));
+        if (d_ids == nullptr || !strata::gpu::copy(d_ids, rad_->plane_data(*ie, 0), (size_t) cw.n_out * sizeof(int32_t))) {
+            err = "plain model: uploading " + in + " failed";
+            return false;
+        }
+        allocs_.push_back(d_ids);
+        rad_->drop_cache(ie->offset, ie->bytes);
+        vh.classes[n_cls].weight = *cw.iq;
+        vh.classes[n_cls].ids = static_cast<const int32_t*>(d_ids);
+        ++n_cls;
+    }
+    if (n_cls > 0) {
+        vh.n_classes = n_cls;
+        if (const strata::rad::RadFileEntry* ve = rad_->find("output.vrow");
+            ve != nullptr && rad_->plane(*ve, 0).bytes == (uint64_t) n_vocab_ * sizeof(int32_t)) {
+            void* d_vrow = strata::gpu::alloc_device((size_t) n_vocab_ * sizeof(int32_t));
+            if (d_vrow == nullptr ||
+                !strata::gpu::copy(d_vrow, rad_->plane_data(*ve, 0), (size_t) n_vocab_ * sizeof(int32_t))) {
+                err = "plain model: uploading output.vrow failed";
+                return false;
+            }
+            allocs_.push_back(d_vrow);
+            rad_->drop_cache(ve->offset, ve->bytes);
+            rad_vrow_ = static_cast<const int32_t*>(d_vrow);
+            vh.vrow = rad_vrow_;
+        }
+        rad_vhead_ = std::make_unique<iq::VheadDev>(vh);
+        head_ = W{};
+        head_.type = -1;
+        head_.n_in = (int) spec_.n_embd;
+        head_.n_out = (int) n_vocab_;
+        return true;
+    }
+
+    if (!upload_rad("output.weight", head_, err)) return false;
+    if (head_.n_in != spec_.n_embd || head_.n_out != n_vocab_) {
+        err = "plain model: .rad output.weight shape mismatch";
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::load_block_rad(int64_t l, Block& b, std::string& err) {
+    const ModelSpec& s = spec_;
+    const uint64_t N = (uint64_t) s.n_embd;
+    const float wadd = rad_zero_centered_norm_ ? 1.0f : 0.0f;
+    const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".";
+    const std::string ffn_norm_name =
+        rad_->find(p + "ffn_norm.weight") != nullptr ? (p + "ffn_norm.weight") : (p + "post_attention_norm.weight");
+    if (!upload_rad_f32(p + "attn_norm.weight", N, b.attn_norm, err, wadd) ||
+        !upload_rad_f32(ffn_norm_name, N, b.post_norm, err, wadd))
+        return false;
+
+    if (b.recurrent) {
+        const uint64_t C = (uint64_t) (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner);
+        const int64_t HV = s.ssm_dt_rank;
+        if (rad_->find(p + "ssm_inz.weight") != nullptr) {
+            if (!upload_rad(p + "ssm_inz.weight", b.qkv_all, err)) return false;
+            if (b.qkv_all.n_in != s.n_embd || b.qkv_all.n_out != (int64_t) C + s.ssm_d_inner) {
+                err = "plain model: .rad " + p + "ssm_inz.weight shape mismatch";
+                return false;
+            }
+            b.qkv.n_in = (int) s.n_embd;
+            b.qkv.n_out = (int) C;
+            b.z.n_in = (int) s.n_embd;
+            b.z.n_out = (int) s.ssm_d_inner;
+        } else {
+            if (!upload_rad(p + "attn_qkv.weight", b.qkv, err) || !upload_rad(p + "attn_gate.weight", b.z, err))
+                return false;
+        }
+        if (rad_->find(p + "ssm_ab.weight") != nullptr) {
+            if (!upload_rad(p + "ssm_ab.weight", b.beta_alpha_all, err)) return false;
+            if (b.beta_alpha_all.n_in != s.n_embd || b.beta_alpha_all.n_out != 2 * HV ||
+                (b.beta_alpha_all.type != kBF16 && b.beta_alpha_all.type != kF32)) {
+                err = "plain model: .rad " + p + "ssm_ab.weight shape or type mismatch";
+                return false;
+            }
+            b.alpha = row_view(b.beta_alpha_all, 0, HV);
+            b.beta = row_view(b.beta_alpha_all, HV, 2 * HV);
+        } else {
+            if (!upload_rad(p + "ssm_alpha.weight", b.alpha, err) || !upload_rad(p + "ssm_beta.weight", b.beta, err))
+                return false;
+        }
+        const bool has_a_log = rad_->find(p + "ssm_a_log") != nullptr;
+        if (!upload_rad(p + "ssm_out.weight", b.ssm_out, err) ||
+            !upload_rad_f32(p + "ssm_conv1d.weight", C * (uint64_t) s.ssm_d_conv, b.conv, err, 0.0f) ||
+            !upload_rad_f32(p + "ssm_dt.bias", (uint64_t) HV, b.dt, err, 0.0f) ||
+            !upload_rad_f32(has_a_log ? (p + "ssm_a_log") : (p + "ssm_a"), (uint64_t) HV, b.a, err, 0.0f, has_a_log) ||
+            !upload_rad_f32(p + "ssm_norm.weight", (uint64_t) s.ssm_d_state, b.ssm_norm, err, 0.0f))
+            return false;
+        if (b.ssm_out.n_in != s.ssm_d_inner || b.ssm_out.n_out != s.n_embd) {
+            err = "plain model: .rad " + p + "ssm_out.weight shape mismatch";
+            return false;
+        }
+    } else {
+        const int64_t nkv = s.n_head_kv[(size_t) l], hd = s.key_length;
+        const std::string qname =
+            (has_gate_ && rad_->find(p + "attn_qg.weight") != nullptr) ? (p + "attn_qg.weight") : (p + "attn_q.weight");
+        if (!upload_rad(qname, b.q, err) || !upload_rad(p + "attn_k.weight", b.k, err) ||
+            !upload_rad(p + "attn_v.weight", b.v, err) || !upload_rad(p + "attn_output.weight", b.o, err))
+            return false;
+        if (rad_->find(p + "attn_q_norm.weight") != nullptr &&
+            !upload_rad_f32(p + "attn_q_norm.weight", (uint64_t) hd, b.q_norm, err, wadd))
+            return false;
+        if (rad_->find(p + "attn_k_norm.weight") != nullptr &&
+            !upload_rad_f32(p + "attn_k_norm.weight", (uint64_t) hd, b.k_norm, err, wadd))
+            return false;
+        const int64_t expect_q = (has_gate_ ? 2 : 1) * s.n_head * hd;
+        if (b.q.n_out != expect_q || b.k.n_out != nkv * hd || b.v.n_out != nkv * hd || b.o.n_in != s.n_head * hd ||
+            b.o.n_out != s.n_embd) {
+            err = "plain model: .rad block " + std::to_string(l) + " attention projection shape mismatch";
+            return false;
+        }
+        nkv_ = nkv;
+    }
+
+    if (rad_->find(p + "ffn_gate_up.weight") != nullptr) {
+        if (!upload_rad(p + "ffn_gate_up.weight", b.gu_all, err) || !upload_rad(p + "ffn_down.weight", b.sh_down, err))
+            return false;
+        if (b.gu_all.n_in != s.n_embd || b.gu_all.n_out != 2 * s.n_ff || b.sh_down.n_in != s.n_ff ||
+            b.sh_down.n_out != s.n_embd) {
+            err = "plain model: .rad block " + std::to_string(l) + " FFN shape mismatch";
+            return false;
+        }
+        b.sh_gate.n_in = (int) s.n_embd;
+        b.sh_gate.n_out = (int) s.n_ff;
+        b.sh_up.n_in = (int) s.n_embd;
+        b.sh_up.n_out = (int) s.n_ff;
+    } else {
+        if (!upload_rad(p + "ffn_gate.weight", b.sh_gate, err) || !upload_rad(p + "ffn_up.weight", b.sh_up, err) ||
+            !upload_rad(p + "ffn_down.weight", b.sh_down, err))
+            return false;
+    }
+    return true;
+}
+
+bool PlainModel::rad_scratch(std::string& err) {
+    if (rad_ == nullptr) return true;
+    const ModelSpec& s = spec_;
+    const int64_t max_k = std::max<int64_t>({s.n_embd, s.n_ff, s.ssm_d_inner, s.n_head * s.key_length});
+    const int64_t C = 2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner;
+    const size_t xq_b = strata::kernels::iqr::align256((size_t) opt_.max_t * (size_t) max_k);
+    const size_t xs_b = strata::kernels::iqr::align256((size_t) opt_.max_t * (size_t) (max_k / 128) * sizeof(float));
+    const size_t inz_b = C > 0 ? strata::kernels::iqr::align256((size_t) opt_.max_t * (size_t) (C + s.ssm_d_inner) * sizeof(float)) : 0u;
+    const size_t vh_b = rad_vhead_ ? strata::kernels::iqr::logits_vocab_scratch_bytes(opt_.max_t, (int) s.n_embd) : 0u;
+    auto take = [&](size_t b) -> void* {
+        if (b == 0) return nullptr;
+        void* p = strata::gpu::alloc_device(b);
+        if (p != nullptr) allocs_.push_back(p);
+        return p;
+    };
+    iqr_xq_ = static_cast<int8_t*>(take(xq_b));
+    iqr_xs_ = static_cast<float*>(take(xs_b));
+    rad_inz_ = inz_b > 0 ? static_cast<float*>(take(inz_b)) : nullptr;
+    rad_vhead_scratch_ = vh_b > 0 ? take(vh_b) : nullptr;
+    if (iqr_xq_ == nullptr || iqr_xs_ == nullptr || (inz_b > 0 && rad_inz_ == nullptr) ||
+        (vh_b > 0 && rad_vhead_scratch_ == nullptr)) {
+        err = "plain model: no VRAM for .rad IQR decode scratch";
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::q8_in(const W& w) { return w.type != kBF16 && w.type != kF32 && w.yk == nullptr && w.iq == nullptr; }
 
 bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::string& err, bool f32, bool widen) {
     size_t at = 0;
     const TensorInfo* t = m.find(name, &at);
+    if (t == nullptr && yskn_) {
+        if (upload_yskn(name, w, err)) return true;
+        if (!err.empty()) return false;
+    }
     if (t == nullptr || t->shape.size() < 2 || !m.in_bounds(*t, at)) {
         err = "plain model: " + name + " is missing, not a matrix, or truncated";
         return false;
@@ -223,8 +1304,10 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
     uint64_t rows = 1;
     for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
     w.n_out = (int) rows;
-    const void* src = m.shard(at).tensor_data(*t);
-    uint64_t bytes = tensor_payload_bytes(*t);
+    const void* raw_src = m.shard(at).tensor_data(*t);
+    const uint64_t raw_bytes = tensor_payload_bytes(*t);
+    const void* src = raw_src;
+    uint64_t bytes = raw_bytes;
     std::vector<float> wide;
     if (w.type == kF16 || (widen && w.type != kBF16 && w.type != kF32)) {
         f32 = true;
@@ -259,6 +1342,8 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
         err = "plain model: uploading " + name + " failed";
         return false;
     }
+    // Keep token_embd.weight resident when tied with the output head: emb_ reads it from the mapping on CPU.
+    if (name != "token_embd.weight") strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     if (w.type == kQ6K && k::native_q6_k_rows_ok(w.n_in)) {   // the same results, each row's loads aligned
         k::native_q6_k_to_rows(d, w.n_in, w.n_out, cs_);
         w.type = k::kNativeQ6KRows;
@@ -290,7 +1375,10 @@ bool PlainModel::tune_uploaded(std::string& err) {
 }
 
 const char* PlainModel::head_name() const {
+    if (st_dir_ != nullptr) return "lm_head.weight";
+    if (rad_ != nullptr) return "output.weight";
     size_t at = 0;
+    if (yskn_ && yskn_->find_tensor("lm_head") != nullptr) return "output.weight";
     return model_->find("output.weight", &at) != nullptr ? "output.weight" : "token_embd.weight";
 }
 
@@ -302,7 +1390,9 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
         err = "plain model: " + name + " is missing, not F32 or BF16 or not " + std::to_string(elements) + " values";
         return false;
     }
-    const void* src = m.shard(at).tensor_data(*t);
+    const void* raw_src = m.shard(at).tensor_data(*t);
+    const uint64_t raw_bytes = tensor_payload_bytes(*t);
+    const void* src = raw_src;
     std::vector<float> wide;
     if (t->type == kBF16) {
         wide.resize(elements);
@@ -323,7 +1413,105 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
         err = "plain model: uploading " + name + " failed";
         return false;
     }
+    strata::core::release_mapped_pages(raw_src, (size_t) raw_bytes);
     out = (const float*) d;
+    return true;
+}
+
+bool PlainModel::upload_st_bf16(const std::string& name, int64_t expect_out, int64_t expect_in, W& out,
+                                std::string& err) {
+    try {
+        const auto v = st_dir_->view(name, "BF16", {expect_out, expect_in});
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, (size_t) v.bytes)) {
+            err = "plain model: no VRAM for " + name;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, v.data, (size_t) v.bytes)) {
+            err = "plain model: uploading " + name + " failed";
+            return false;
+        }
+        strata::core::release_mapped_pages(v.data, (size_t) v.bytes);
+        out = W{};
+        out.data = d;
+        out.type = kBF16;
+        out.n_in = (int) expect_in;
+        out.n_out = (int) expect_out;
+        weight_at_.push_back(d);
+        weight_bytes_.push_back(v.bytes);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("plain model: ") + e.what();
+        return false;
+    }
+}
+
+bool PlainModel::upload_st_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err) {
+    try {
+        const auto v = st_dir_->view(name);
+        if ((uint64_t) v.elements() != elements || (v.dtype != "BF16" && v.dtype != "F32")) {
+            err = "plain model: " + name + ": unexpected dtype " + v.dtype + " or element count";
+            return false;
+        }
+        std::vector<float> wide;
+        const void* src = v.data;
+        if (v.dtype == "BF16") {
+            wide.resize((size_t) elements);
+            const auto* h = reinterpret_cast<const uint16_t*>(v.data);
+            for (uint64_t i = 0; i < elements; ++i) {
+                const uint32_t u = (uint32_t) h[i] << 16;
+                std::memcpy(&wide[(size_t) i], &u, 4);
+            }
+            src = wide.data();
+        }
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, (size_t) elements * 4)) {
+            err = "plain model: no VRAM for " + name;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, src, (size_t) elements * 4)) {
+            err = "plain model: uploading " + name + " failed";
+            return false;
+        }
+        strata::core::release_mapped_pages(v.data, (size_t) v.bytes);
+        out = static_cast<const float*>(d);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("plain model: ") + e.what();
+        return false;
+    }
+}
+
+bool PlainModel::load_block_st(int64_t l, Block& b, std::string& err) {
+    const ModelSpec& s = spec_;
+    const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
+    const int64_t nkv = s.n_head_kv[(size_t) l], hd = s.key_length;
+    const std::string p = "model.layers." + std::to_string(l) + ".";
+    if (!upload_st_f32(p + "input_layernorm.weight", N, b.attn_norm, err) ||
+        !upload_st_f32(p + "post_attention_layernorm.weight", N, b.post_norm, err))
+        return false;
+    if (!upload_st_bf16(p + "self_attn.q_proj.weight", s.n_head * hd, s.n_embd, b.q, err) ||
+        !upload_st_bf16(p + "self_attn.k_proj.weight", nkv * hd, s.n_embd, b.k, err) ||
+        !upload_st_bf16(p + "self_attn.v_proj.weight", nkv * hd, s.n_embd, b.v, err) ||
+        !upload_st_bf16(p + "self_attn.o_proj.weight", s.n_embd, s.n_head * hd, b.o, err))
+        return false;
+    b.q_norm = nullptr;
+    b.k_norm = nullptr;
+    nkv_ = nkv;
+    if (b.dense_ffn) {
+        return upload_st_bf16(p + "mlp.gate_proj.weight", s.n_ff, s.n_embd, b.sh_gate, err) &&
+               upload_st_bf16(p + "mlp.up_proj.weight", s.n_ff, s.n_embd, b.sh_up, err) &&
+               upload_st_bf16(p + "mlp.down_proj.weight", s.n_embd, s.n_ff, b.sh_down, err);
+    }
+    if (!upload_st_f32(p + "mlp.gate.weight", N * E, b.router, err)) return false;
+    if (has_shared_) {
+        if (!upload_st_bf16(p + "mlp.shared_experts.gate_proj.weight", s.n_ff_shexp, s.n_embd, b.sh_gate, err) ||
+            !upload_st_bf16(p + "mlp.shared_experts.up_proj.weight", s.n_ff_shexp, s.n_embd, b.sh_up, err) ||
+            !upload_st_bf16(p + "mlp.shared_experts.down_proj.weight", s.n_embd, s.n_ff_shexp, b.sh_down, err))
+            return false;
+    }
     return true;
 }
 
@@ -339,12 +1527,72 @@ PlainModel::W PlainModel::row_view(const W& all, int64_t r0, int64_t r1) {
     return v;
 }
 
+int64_t PlainModel::phys_layer_of(int64_t l) const {
+    if (loop_ad_.active) {
+        if (l >= 0 && l < (int64_t) loop_ad_.visit_phys.size()) return loop_ad_.visit_phys[(size_t) l];
+        if (l == spec_.n_layer) return loop_ad_.phys_layers;
+    }
+    return spec_.tensor_layer(l);
+}
+
 bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string& err) {
     const ModelSpec& s = spec_;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || loop;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
-    const std::string p = "blk." + std::to_string(s.tensor_layer(l)) + ".";
+    const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".";
+    if (nemotron_) {
+        if (!upload_f32(m, p + "attn_norm.weight", N, b.attn_norm, err)) return false;
+        if (b.kind == BlockKind::Mamba2) {
+            const k::Mamba2Params mp = mamba2_params();
+            const uint64_t C = (uint64_t) mp.conv_channels();
+            if (!upload(m, p + "ssm_in.weight", b.ssm_in, err) ||
+                !upload(m, p + "ssm_out.weight", b.ssm_out, err) ||
+                !upload_f32(m, p + "ssm_conv1d.weight", C * (uint64_t) s.ssm_d_conv, b.conv, err) ||
+                !upload_f32(m, p + "ssm_dt.bias", (uint64_t) s.ssm_dt_rank, b.dt, err) ||
+                !upload_f32(m, p + "ssm_a", (uint64_t) s.ssm_dt_rank, b.a, err) ||
+                !upload_f32(m, p + "ssm_d", (uint64_t) s.ssm_dt_rank, b.ssm_d, err) ||
+                !upload_f32(m, p + "ssm_norm.weight", (uint64_t) s.ssm_d_inner, b.ssm_norm, err))
+                return false;
+            if (m.find(p + "ssm_conv1d.bias") != nullptr &&
+                !upload_f32(m, p + "ssm_conv1d.bias", C, b.conv_bias, err))
+                return false;
+            if (b.ssm_in.n_in != s.n_embd || b.ssm_in.n_out != mp.proj_dim() ||
+                b.ssm_out.n_in != s.ssm_d_inner || b.ssm_out.n_out != s.n_embd) {
+                err = "plain model: block " + std::to_string(l) + "'s Mamba-2 projections have unexpected shapes";
+                return false;
+            }
+            return true;
+        }
+        if (b.kind == BlockKind::Attention) {
+            const int64_t nkv = s.n_head_kv[(size_t) l], hd = s.key_length;
+            if (!upload(m, p + "attn_q.weight", b.q, err) || !upload(m, p + "attn_k.weight", b.k, err) ||
+                !upload(m, p + "attn_v.weight", b.v, err) || !upload(m, p + "attn_output.weight", b.o, err))
+                return false;
+            if (b.q.n_out != s.n_head * hd || b.k.n_out != nkv * hd || b.v.n_out != nkv * hd ||
+                b.o.n_in != s.n_head * hd || nkv <= 0 || s.n_head % nkv != 0 || (nkv_ != 0 && nkv != nkv_)) {
+                err = "plain model: block " + std::to_string(l) + "'s attention projections have unexpected shapes";
+                return false;
+            }
+            nkv_ = nkv;
+            return true;
+        }
+        if (!upload_f32(m, p + "ffn_gate_inp.weight", N * E, b.router, err)) return false;
+        if (m.find(p + "exp_probs_b.bias") != nullptr &&
+            !upload_f32(m, p + "exp_probs_b.bias", E, b.router_b, err))
+            return false;
+        if (has_shared_) {
+            if (!upload(m, p + "ffn_up_shexp.weight", b.sh_up, err) ||
+                !upload(m, p + "ffn_down_shexp.weight", b.sh_down, err))
+                return false;
+            if (b.sh_up.n_in != s.n_embd || b.sh_up.n_out != s.n_ff_shexp ||
+                b.sh_down.n_in != s.n_ff_shexp || b.sh_down.n_out != s.n_embd) {
+                err = "plain model: block " + std::to_string(l) + "'s shared expert has unexpected shapes";
+                return false;
+            }
+        }
+        return true;
+    }
     if (!upload_f32(m, p + "attn_norm.weight", N, b.attn_norm, err) ||
         !upload_f32(m, p + (q35 ? "post_attention_norm.weight" : "ffn_norm.weight"), N, b.post_norm, err))
         return false;
@@ -529,21 +1777,85 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             return false;
         }
     }
-    // .strata v1.1 container (Inkling-2-Mini): dispatch directly to load_loop without opening as GGUF.
-    if (strata::artifact::is_strata_file(opt_.gguf)) return load_loop(err);
-    // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
-    // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
-    // allocation (B70, 2026-10-19).  So the model's own files leave the cache first; they are read from the drive.
-    try {
-        if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
-            for (const std::string& path : gguf_split_paths(opt_.gguf)) strata::platform::drop_file_cache(path);
-        model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
-    } catch (const std::exception& e) {
-        err = std::string("plain model: ") + e.what();
-        return false;
+    // .strata v1.1 container (Inkling-2-Mini), or a .yskn v2 Inkling-2-Mini text model: dispatch directly to load_loop
+    // without opening as GGUF.
+    if (strata::artifact::is_strata_file(opt_.gguf) || strata::artifact::is_yskn_text_file(opt_.gguf)) {
+        if (opt_.kv_i4r != 0) {
+            err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
+            return false;
+        }
+        return load_loop(err);
     }
-    if (!read_model_spec(model_->meta(), spec_, err)) return false;
-    if (spec_.arch == ModelArch::Inkling2Loop) return load_loop(err);
+    // Secondary ERNIE 5.5 safetensors directory (`ernie5_5_moe`): dispatch directly to load_ernie.
+    if (ernie5_5::is_ernie5_5_dir(opt_.gguf)) {
+        if (opt_.kv_i4r != 0) {
+            err = "plain model: --kv i4r/i6r is not supported for ERNIE 5.5 models";
+            return false;
+        }
+        return load_ernie(err);
+    }
+    // Generic .rad v2 container: open directly via RadReader without GGUF skeleton.
+    if (strata::rad::RadReader::probe(opt_.gguf)) {
+        if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+            strata::platform::drop_file_cache(opt_.gguf);
+        if (!open_rad(err)) return false;
+        // A looped MoE .rad (Inkling-2-Mini) runs through the loop engine, as the GGUF / .yskn / .strata ones do.
+        if (spec_.arch == ModelArch::Inkling2Loop) {
+            if (opt_.kv_i4r != 0) {
+                err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
+                return false;
+            }
+            return load_loop(err);
+        }
+        if (!prepare_loop_adapter(err)) return false;
+    } else if (is_deepseek_v2_safetensors_dir(opt_.gguf)) {
+        try {
+            const std::filesystem::path cfg_path = std::filesystem::path(opt_.gguf) / "config.json";
+            std::ifstream cf(cfg_path, std::ios::binary);
+            if (!cf) {
+                err = "plain model: cannot open " + cfg_path.string();
+                return false;
+            }
+            const std::string cfg((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+            if (!read_deepseek_v2_config_json(cfg, spec_, err)) return false;
+            st_dir_ = std::make_unique<artifact::SafeTensorsDir>(opt_.gguf);
+            if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+                for (const std::string& sp : st_dir_->shard_paths()) strata::platform::drop_file_cache(sp);
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
+            return false;
+        }
+    } else {
+        // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
+        // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
+        // allocation (B70, 2026-10-19).  So the model's own files leave the cache first; they are read from the drive.
+        try {
+            if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+                for (const std::string& path : gguf_split_paths(opt_.gguf)) strata::platform::drop_file_cache(path);
+            model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
+            return false;
+        }
+        if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
+        if (spec_.arch == ModelArch::Ernie55) {
+            if (opt_.kv_i4r != 0) {
+                err = "plain model: --kv i4r/i6r is not supported for ERNIE 5.5 models";
+                return false;
+            }
+            model_.reset();
+            return load_ernie(err);
+        }
+        if (spec_.arch == ModelArch::Inkling2Loop) {
+            if (opt_.kv_i4r != 0) {
+                err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
+                return false;
+            }
+            return load_loop(err);
+        }
+        if (!prepare_loop_adapter(err)) return false;
+    }
+    if (!moe_top_k_check(err)) return false;
     if (spec_.arch == ModelArch::SenseNovaLoop) {
         if (opt_.cpu || opt_.encoder || opt_.stream_blocks || !tap_req_.empty() ||
             (opt_.gpu_layers >= 0 && opt_.gpu_layers < spec_.n_layer)) {
@@ -592,6 +1904,18 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     if (spec_.arch == ModelArch::SenseNovaLoop && opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
         err = "plain model: SenseNova-Loop does not run blocks on the CPU"; return false;
     }
+    if (loop_ad_.active && opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
+        err = "plain model: Looped Qwen3.8 requires all " + std::to_string(nl) +
+              " visits resident on GPU (refusing CPU offload across loop core layers " +
+              std::to_string(loop_ad_.core_start) + ".." + std::to_string(loop_ad_.core_end - 1) +
+              "; try --kv int8 / --kv tcq4, --kv-resident auto, shorter --max-cells, or --loop-passes 1)";
+        return false;
+    }
+    if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl && (yskn_ || rad_)) {
+        err = "plain model: a .yskn or .rad model's matrices run on the GPU only: every block on it (--gpu-layers, the "
+              "free VRAM)";
+        return false;
+    }
     if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
         if (!spec_.dense() || !at.empty() || opt_.split_auto || opt_.batch_slots > 0 || opt_.encoder || opt_.vision) {
             err = "plain model: --gpu-layers splits a dense model (qwen35, plamo3) between one GPU and the CPU, with no "
@@ -613,28 +1937,12 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         std::fprintf(stderr, "xestrata plain: blocks %lld .. %lld on the CPU (%s), the first %lld and the head on the GPU\n",
                      (long long) le_, (long long) (nl - 1), cpu_tail_->describe().c_str(), (long long) le_);
     }
-    // --expert-cache-device1..3: the first GPUs no stage runs on, their contexts made before the experts' RAM copy is
-    // registered with any GPU (RemoteExperts::preflight, as generate.cpp's)
-    if (opt_.expert_cache_remote_placement != "stripe" && opt_.expert_cache_remote_placement != "layer") {
-        err = "plain model: --expert-cache-remote-placement takes stripe or layer";
-        return false;
-    }
-    for (int r = 0, next = 1; r < 3; ++r) {
-        if (opt_.expert_cache_remote[(size_t) r] <= 0) continue;
-        while (next < Runtime::count() && !at.empty() &&
-               std::find(split_devs_.begin(), split_devs_.begin() + (std::ptrdiff_t) at.size() + 1, next) !=
-                   split_devs_.begin() + (std::ptrdiff_t) at.size() + 1)
-            ++next;
-        double free_gib = 0;
-        if (next >= Runtime::count() || !RemoteExperts::preflight(next, free_gib, err)) {
-            err = "plain model: --expert-cache-device" + std::to_string(r + 1) + ": " +
-                  (next >= Runtime::count() ? std::string("no GPU left that runs no stage") : err);
-            return false;
-        }
-        std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy\n", next,
-                     strata::gpu::device_name(next).c_str(), free_gib);
-        helper_dev_[(size_t) r] = next++;
-    }
+    // --remote-device / --expert-cache-device1..3: helper GPUs no stage runs on, their contexts made before the
+    // experts' RAM copy is registered with any GPU (RemoteExperts::preflight, as generate.cpp's)
+    std::vector<int> split_excl;
+    if (!at.empty())
+        split_excl.assign(split_devs_.begin(), split_devs_.begin() + (std::ptrdiff_t) at.size() + 1);
+    if (!preflight_helpers(split_excl, err)) return false;
     {
         const OnDevice on(dev_);
         if (!load_arch(err)) return false;
@@ -674,18 +1982,61 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
     dev_ = dev;
     route_dump_ = root->route_dump_;
     const OnDevice on(dev_);
+    if (strata::rad::RadReader::probe(opt_.gguf)) {
+        if (!open_rad(err)) return false;
+        return load_arch(err);
+    }
     try {
         model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
     } catch (const std::exception& e) {
         err = std::string("plain model: ") + e.what();
         return false;
     }
-    if (!read_model_spec(model_->meta(), spec_, err)) return false;
+    if (!read_model_spec(model_->meta(), spec_, err) || !open_yskn(err)) return false;
     return load_arch(err);
 }
 
 bool PlainModel::load_arch(std::string& err) {
-    return spec_.arch == ModelArch::Glm5Next ? load_glm5(err) : load_qwen(err);
+    return (spec_.arch == ModelArch::Glm5Next || spec_.arch == ModelArch::GigaChat4) ? load_glm5(err) : load_qwen(err);
+}
+
+// The Usuzumi llama.cpp patch's three counts: K for the windows, Kp for the prompt's chunks (unset: K), Kc for a looped
+// core during the prompt (plain_loop.cpp's; none here).  Checked once, on the root (a later stage takes its options).
+bool PlainModel::moe_top_k_check(std::string& err) {
+    PlainOptions& o = opt_;
+    if (o.moe_top_k_core > 0) {
+        std::fprintf(stderr, "xestrata plain: --moe-top-k-core %d: this model has no looped core (ignored)\n",
+                     o.moe_top_k_core);
+        o.moe_top_k_core = 0;
+    }
+    if (!o.llkv_path.empty()) {
+        std::fprintf(stderr, "xestrata plain: --llkv-path: this model has no looped core (ignored)\n");
+        o.llkv_path.clear();
+    }
+    if (o.moe_top_k <= 0 && o.moe_top_k_prefill <= 0 && o.moe_ced_native_k <= 0 && o.moe_ced_theta <= 0.0f) return true;
+    if (spec_.n_expert <= 0 || spec_.n_expert_used <= 0) {
+        std::fprintf(stderr, "xestrata plain: --moe-top-k/--moe-ced-*: this model routes no experts (ignored)\n");
+        o.moe_top_k = o.moe_top_k_prefill = o.moe_ced_native_k = 0;
+        o.moe_ced_theta = 0.0f;
+        return true;
+    }
+    for (const auto& [name, v] : {std::pair<const char*, int>{"--moe-top-k", o.moe_top_k},
+                                  std::pair<const char*, int>{"--moe-top-k-prefill", o.moe_top_k_prefill}})
+        if (v > spec_.n_expert_used) {
+            err = std::string("plain model: ") + name + " " + std::to_string(v) + " is past the model's " +
+                  std::to_string(spec_.n_expert_used) + " routed experts a token";
+            return false;
+        }
+    if (o.moe_ced_native_k > spec_.n_expert) {
+        err = "plain model: --moe-ced-native-k " + std::to_string(o.moe_ced_native_k) +
+              " exceeds expert count " + std::to_string(spec_.n_expert);
+        return false;
+    }
+    std::fprintf(stderr, "xestrata plain: routed experts a token: %lld in the windows, %lld in the prompt's chunks (the "
+                         "model's %lld; CED native_k=%lld, theta=%.3f)\n",
+                 (long long) moe_k(), (long long) moe_kp(), (long long) spec_.n_expert_used,
+                 (long long) moe_ced_native_k_eff(), (double) o.moe_ced_theta);
+    return true;
 }
 
 // --kv not given: the FP16 cache unless it leaves blocks off the GPU (whose CPU forward costs far more than the
@@ -697,10 +2048,32 @@ bool PlainModel::load_arch(std::string& err) {
 // explicit --kv is untouched.
 template <typename Fits, typename KvRow>
 void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
-    if (!(opt_.kv_auto && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8)) return;
+    if (!(opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8)) return;
+    const ModelSpec& s = spec_;
+    const int hd = (int) s.key_length;
+    // i6r is the default K/V where the model takes the rotated midrise codes (kv_i4r.hpp): head_dim 128 or 256, no
+    // sliding-window ring, and not an architecture with its own cache (MLA's latent, ERNIE-5.5's fp8, Inkling-2-Mini /
+    // PLaMo 3's window, NemotronH's hybrid).  Anything else keeps the FP16 / int8 / trellis pick below.  The row bytes
+    // are computed here (not through kv_row, whose MoE form has no i4r term) so both the dense and MoE fits agree.
+    const bool rot_ok = (hd == 128 || hd == 256) && s.swa_window == 0 &&
+        s.arch != ModelArch::Glm5Next && s.arch != ModelArch::GigaChat4 && s.arch != ModelArch::DeepseekV2 &&
+        s.arch != ModelArch::Ernie55 && s.arch != ModelArch::Inkling2Loop && s.arch != ModelArch::Plamo3 &&
+        s.arch != ModelArch::NemotronH;
+    if (opt_.kv_prefer_rot && rot_ok) {
+        // tight VRAM prefers the smaller i4r to keep expert headroom; otherwise i6r (the default) first
+        const int order[2] = {tight_vram_ ? 4 : 6, tight_vram_ ? 6 : 4};
+        for (int bits : order) {
+            if (fits(2 * k::kv_i4r_bytes_per_head(hd, bits), nullptr) == nl) {
+                opt_.kv_i4r = bits;
+                std::fprintf(stderr, "xestrata plain: the K/V cache in i%dr (rotated %d-bit; --kv fp16 keeps 16-bit%s)\n",
+                             bits, bits, bits == 4 ? ", tight VRAM" : "");
+                return;
+            }
+        }
+        // neither rotated form holds every block: fall through to the int8 / trellis pick (and the caller's streaming)
+    }
     const int64_t f16 = fits(kv_row(false, 0, 0), nullptr);
     if (f16 >= nl) return;   // FP16 holds every block: keep it
-    const ModelSpec& s = spec_;
     // (a streamed cache takes no trellis code: it has no host copy)
     const bool tc_ok = s.key_length == 256 && s.arch != ModelArch::Plamo3 && kv_stream_slots_ == 0;
     struct Pick { bool i8; int tcq; const char* name; };
@@ -733,57 +2106,150 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
         if (!strata::gpu::mem_info(&f, &t)) { err = "plain model: the device's memory is unknown"; return false; }
     }
     const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);   // (mem_info applies XESTRATA_VRAM_LIMIT_MIB)
+    const VramTierProfile vp = detect_vram_tier_profile(t, free_b);
+    tight_vram_ = vp.tight;
+    tight_omit_mtp_ = false;
     // each block's weights; the head and the final norm; a block's K/V (a sliding-window layer's ring: the window and
-    // a prompt chunk) or recurrent state
+    // a prompt chunk) or recurrent state.  When loop_ad_.active, base weights belong only to physical layers (shared
+    // across passes), while per-visit GDN state, Full-Attn KV and QSA indexers count for every visit.
+    const int64_t phys_nl = loop_ad_.active ? loop_ad_.phys_layers : nl;
+    std::vector<uint64_t> phys_block((size_t) phys_nl, 0);
     std::vector<uint64_t> block((size_t) nl, 0);
     uint64_t head = 0, mtp_weights = 0;
-    const bool mtp = opt_.spec >= 2 && s.n_nextn == 1 &&
-                     (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop) &&
-                     model_->find("blk." + std::to_string(nl) + ".nextn.eh_proj.weight") != nullptr;
-    for (size_t i = 0; i < model_->size(); ++i)
-        for (const TensorInfo& ti : model_->shard(i).tensors()) {
-            const uint64_t b = uploaded_bytes(ti);
-            if (ti.name.rfind("blk.", 0) == 0) {
-                const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
-                if (l >= 0 && l < nl) block[(size_t) l] += b;
-                else if (mtp && l == nl) mtp_weights += b;
-            } else if (ti.name == head_name() || ti.name == "output_norm.weight") {
-                head += b;
+    const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 &&
+                         (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop);
+    const bool mtp = ext_mtp || (model_ != nullptr && opt_.spec >= 2 && s.n_nextn == 1 &&
+                                 (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop) &&
+                                 model_->find("blk." + std::to_string(phys_nl) + ".nextn.eh_proj.weight") != nullptr);
+    if (rad_ != nullptr) {
+        for (size_t i = 0; i < rad_->entry_count(); ++i) {
+            const strata::rad::RadFileEntry& e = rad_->entry(i);
+            const std::string_view nm = rad_->entry_name(e);
+            if (nm.rfind("blk.", 0) == 0) {
+                const int64_t l = std::strtoll(nm.data() + 4, nullptr, 10);
+                if (l >= 0 && l < phys_nl) phys_block[(size_t) l] += rad_repacked_entry_bytes(*rad_, e);
+            } else if (nm == "output_norm.weight" || nm == "output.weight" || nm == "output.vrow" ||
+                       nm.rfind("output.k", 0) == 0) {
+                head += rad_repacked_entry_bytes(*rad_, e);
             }
         }
+    } else if (model_ != nullptr) {
+        for (size_t i = 0; i < model_->size(); ++i)
+            for (const TensorInfo& ti : model_->shard(i).tensors()) {
+                const uint64_t b = uploaded_bytes(ti);
+                if (ti.name.rfind("blk.", 0) == 0) {
+                    const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
+                    if (l >= 0 && l < phys_nl) phys_block[(size_t) l] += b;
+                    else if (mtp && !ext_mtp && l == phys_nl) mtp_weights += b;
+                } else if (ti.name == head_name() || ti.name == "output_norm.weight") {
+                    head += b;
+                }
+            }
+    }
+    if (ext_mtp) mtp_weights = file_size_or_zero(opt_.mtp_safetensors);
+    if (loop_ad_.active) {
+        // Pre-folded WorkspaceEntry, CrossPassMixer and per-pass LoRAs beside base weights
+        const uint64_t ckpt_b = file_size_or_zero(opt_.loop_ckpt);
+        head += ckpt_b + (uint64_t) std::max(0, loop_ad_.num_passes - 1) * (100ull << 20);
+    }
+    uint64_t yskn_scratch_b = 0;
+    if (yskn_) {   // the matrices the skeleton lacks: their codes, tables, scales and signs, and the products' scratch
+        const int64_t lanes = (int64_t) Runtime::get().device().get_info<sycl::info::device::max_compute_units>() * 256;
+        for (const strata::yskn::TensorDesc& t : yskn_->tensors()) {
+            if (t.role == "embedding") continue;
+            // the codes in the device order, the int8 and FP16 tables (24 KiB), tau and the scale (6 a row), the
+            // signs, the GDN's V-head order (upload_yskn)
+            uint64_t b = t.stream_bytes + 24576 + (uint64_t) t.physical_rows * 6 + (uint64_t) t.cols +
+                         (t.has_rot_out ? (uint64_t) t.physical_rows : 0);
+            if (t.name.find("linear_attn.out_proj") != std::string::npos) b += (uint64_t) t.cols * 4;
+            else if (t.name.find("linear_attn.in_proj_qkv") != std::string::npos ||
+                     t.name.find("linear_attn.in_proj_z") != std::string::npos)
+                b += (uint64_t) t.rows * 4;
+            if (t.name.rfind("layers.", 0) == 0) {
+                const int64_t l = std::strtoll(t.name.c_str() + 7, nullptr, 10);
+                if (l >= 0 && l < nl) block[(size_t) l] += b;
+            } else if (t.name == "lm_head") {
+                head += b;
+            }
+            k::YsknDev d;
+            d.rows = t.physical_rows;
+            d.cols = t.cols;
+            d.n_workers = yskn_workers(d.rows, d.cols, lanes);
+            yskn_scratch_b = std::max<uint64_t>(yskn_scratch_b, k::yskn_scratch_bytes(d, opt_.max_t));
+        }
+        size_t w16 = 0, x16 = 0, yrot = 0;
+        yskn_prompt_sizes(*yskn_, yskn_prompt_rows_for(t), w16, x16, yrot);
+        yskn_scratch_b += w16 + x16 + yrot;
+    }
     const int64_t nkv = std::max<int64_t>(1, s.n_head_kv.empty() ? 1 : *std::max_element(s.n_head_kv.begin(), s.n_head_kv.end()));
     const int64_t chunk = std::max<int64_t>(opt_.prompt_chunk, opt_.max_t);
-    // a cell's K and V of one KV head in the --kv format (int8, q4: kv_q4 1 or 2, tcq: its bits)
-    const auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
+    // a cell's K and V of one KV head in the --kv format (int8, q4: kv_q4 1 or 2, tcq: its bits, i4r: its bits)
+    const auto kv_row = [&](bool i8, int q4, int tcq, int i4r = 0) -> uint64_t {
         const int hd = (int) s.key_length;
         const uint64_t i8_row = (uint64_t) hd + (uint64_t) hd / k::KV_Q8_GROUP * 2;
+        if (i4r != 0) return 2 * k::kv_i4r_bytes_per_head(hd, i4r);
         if (tcq != 0) return 2 * k::kv_tcq_bytes_per_head(hd, tcq);
         if (q4 == 1) return 2 * k::kv_q4_bytes_per_head(hd);
         if (q4 == 2) return i8_row + k::kv_q4_bytes_per_head(hd);
         return i8 ? 2 * i8_row : 4 * (uint64_t) hd;
     };
     std::vector<uint64_t> kv_cells((size_t) nl, 0);
+    const char* qsa_mode_env = strata::env_get("QSA_MODE");
+    const std::string qsa_mode_s = qsa_mode_env ? std::string(qsa_mode_env) : std::string();
+    const bool qsa_env_off = qsa_mode_s == "off";
+    const bool qsa_pre_loop = qsa_mode_s == "pre_loop";
     const char* qsa_dense = strata::env_get("SENSENOVA_QSA_DENSE");
-    const bool qsa = s.arch == ModelArch::SenseNovaLoop && !(qsa_dense && std::strtol(qsa_dense, nullptr, 10) != 0);
+    const bool qsa_sn = s.arch == ModelArch::SenseNovaLoop && !qsa_env_off &&
+                        !(qsa_dense && std::strtol(qsa_dense, nullptr, 10) != 0);
+    const bool qsa_q35_sidecar = s.arch == ModelArch::Qwen35 && !qsa_env_off && !opt_.qsa_indexer.empty();
+    const bool qsa_q35_gguf = s.arch == ModelArch::Qwen35 && !qsa_env_off && opt_.qsa_indexer.empty();
+    if (qsa_q35_sidecar) head += file_size_or_zero(opt_.qsa_indexer);
+    const int64_t qsa_cut = loop_ad_.active ? loop_ad_.core_start : 24;
+    const int64_t snap_mult = 1 + (mtp ? std::min<int64_t>(opt_.spec - 1, opt_.max_t - 1) : 0);
+    const bool gdn_defer_auto = !glm_ && !(mtp && opt_.pipeline_windows >= 2);
+    uint64_t rec_snap_b = 0;
+    int64_t n_gdn_auto = 0;
     for (int64_t l = 0; l < nl; ++l) {
-        if (qsa && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight"))
+        const int64_t pl = phys_layer_of(l);
+        if (!loop_ad_.active || loop_ad_.visit_pass[(size_t) l] <= 0)
+            block[(size_t) l] += phys_block[(size_t) pl];
+        const bool has_qsa_here =
+            !s.recurrent[(size_t) l] && (!qsa_pre_loop || pl < qsa_cut) &&
+            ((qsa_sn && model_ != nullptr && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight") != nullptr) ||
+             qsa_q35_sidecar ||
+             (qsa_q35_gguf && model_ != nullptr && model_->find("blk." + std::to_string(pl) + ".indexer.q_proj.weight") != nullptr));
+        if (has_qsa_here)
             block[(size_t) l] += (uint64_t) (opt_.max_cells / 4 + 1) * 128 * 4 +
                                  (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
         const int64_t cells = s.layer_swa(l) ? std::min<int64_t>(opt_.max_cells, s.swa_window + chunk) : opt_.max_cells;
-        if (s.recurrent[(size_t) l])
-            block[(size_t) l] += (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state + (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
-        else
+        if (s.recurrent[(size_t) l]) {
+            const uint64_t rb = (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
+                                            (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
+            block[(size_t) l] += (gdn_defer_auto ? uint64_t{1} : (uint64_t) snap_mult) * rb;
+            rec_snap_b += rb;
+            ++n_gdn_auto;
+        } else {
             kv_cells[(size_t) l] = (uint64_t) (cells * nkv);
+        }
     }
+    const uint64_t gdn_rec_b = (uint64_t) n_gdn_auto * (uint64_t) opt_.max_t *
+                               (uint64_t) (2 * (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) + 2 * s.ssm_dt_rank) * 4;
+    const uint64_t draft_snap_b = opt_.draft_windows > 0
+                                      ? (gdn_defer_auto ? gdn_rec_b : (uint64_t) opt_.draft_windows * rec_snap_b)
+                                      : (mtp && gdn_defer_auto ? gdn_rec_b : 0);
     uint64_t mtp_kv_cells = mtp ? (uint64_t) opt_.max_cells * (uint64_t) nkv : 0;
     // the window's and the prompt's buffers and the driver's share: the layer split's reserve (split_auto_points)
-    // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take
-    const uint64_t reserve = opt_.reserve_mib >= 0
-                                 ? (uint64_t) opt_.reserve_mib << 20
-                                 : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + (1ull << 30);
+    // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take (a .yskn model
+    // counts its prompt scratch in yskn_scratch_b and open_dense shrinks the chunk when a post-load drafter reserves
+    // VRAM beside it)
+    const uint64_t prompt_pad = (yskn_ || rad_) && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vp.prompt_pad_bytes;
+    const uint64_t reserve = (opt_.reserve_mib >= 0
+                                  ? (uint64_t) opt_.reserve_mib << 20
+                                  : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + prompt_pad) +
+                             draft_snap_b + opt_.draft_reserve_bytes;
     // the blocks the GPU holds in order with the K/V's rows of `row` bytes, and the bytes they take
     const auto fits = [&](uint64_t row, uint64_t* bytes) {
-        uint64_t used = head + reserve + mtp_weights + mtp_kv_cells * row;
+        uint64_t used = head + reserve + yskn_scratch_b + mtp_weights + mtp_kv_cells * row;
         int64_t n = 0;
         while (n < nl && used + block[(size_t) n] + kv_cells[(size_t) n] * row <= free_b) {
             used += block[(size_t) n] + kv_cells[(size_t) n] * row;
@@ -796,7 +2262,29 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     };
     auto_kv_format(fits, kv_row, nl);
     uint64_t total = 0;
-    int64_t fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq), &total);
+    int64_t fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r), &total);
+    // Tight VRAM profile (#18): omit optional built-in MTP head when keeping it would spill trunk blocks onto CPU.
+    if (fit < nl && vp.omit_aux_head_on_spill && mtp && !ext_mtp) {
+        const uint64_t saved_w = mtp_weights, saved_kv = mtp_kv_cells;
+        mtp_weights = 0;
+        mtp_kv_cells = 0;
+        uint64_t total_no_mtp = 0;
+        const int64_t fit_no_mtp = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r), &total_no_mtp);
+        if (fit_no_mtp > fit) {
+            const int64_t fit_before = fit;
+            tight_omit_mtp_ = true;
+            fit = fit_no_mtp;
+            total = total_no_mtp;
+            std::fprintf(stderr,
+                         "xestrata plain: tight VRAM profile (%.1f GiB): omitting optional MTP head to avoid "
+                         "spilling trunk blocks (%lld -> %lld of %lld blocks on GPU; XESTRATA_TIGHT_VRAM=0 keeps it)\n",
+                         static_cast<double>(t) / 1073741824.0, static_cast<long long>(fit_before),
+                         static_cast<long long>(fit_no_mtp), static_cast<long long>(nl));
+        } else {
+            mtp_weights = saved_w;
+            mtp_kv_cells = saved_kv;
+        }
+    }
     // --kv-resident auto: where no K/V format keeps every block on the GPU, plan the streaming ring instead
     // (resolve_kv_resident checks the RAM and plans it): streaming reads the whole non-resident context over PCIe
     // every token, so it is only for the contexts the resident form cannot hold -- where that form fits, streaming
@@ -815,16 +2303,27 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
             std::fprintf(stderr, "xestrata plain: the K/V cache in %s for KV streaming\n", opt_.kv_int8 ? "int8" : "fp16");
         }
         total = 0;
-        fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq), &total);
+        fit = fits(kv_row(opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r), &total);
         kv_stream_auto_ = true;
         if (first())
             std::fprintf(stderr, "xestrata plain: the resident K/V does not fit beside the weights: KV streaming "
                                  "(auto), the last 32768 cells a layer in VRAM\n");
     }
     if (fit == nl) return true;   // every block on the GPU (gpu_layers stays -1)
-    opt_.gpu_layers = head + reserve > free_b ? 0 : fit;   // below the head and the reserve: the CPU alone
+    if (loop_ad_.active) {
+        std::fprintf(stderr, "xestrata plain: WARNING: %.2f GiB VRAM free, Looped (T=%d) needs %.2f GiB for all %lld "
+                             "visits (head+adapter+reserve %.2f GiB, blocks+KV+state %.2f GiB; only %lld visits fit); "
+                             "not offloading loop core layers %d..%d onto CPU\n",
+                     static_cast<double>(free_b) / 1073741824.0, loop_ad_.num_passes,
+                     static_cast<double>(head + reserve + yskn_scratch_b + total) / 1073741824.0, (long long) nl,
+                     static_cast<double>(head + reserve + yskn_scratch_b) / 1073741824.0,
+                     static_cast<double>(total) / 1073741824.0,
+                     (long long) fit, loop_ad_.core_start, loop_ad_.core_end - 1);
+    }
+    opt_.gpu_layers = head + reserve + yskn_scratch_b > free_b ? 0 : fit;   // below the head and the reserve: the CPU alone
     std::fprintf(stderr, "xestrata plain: %.2f GiB of VRAM free, the head and a reserve %.2f GiB, the blocks %.2f GiB: %s\n",
-                 static_cast<double>(free_b) / 1073741824.0, static_cast<double>(head + reserve) / 1073741824.0,
+                 static_cast<double>(free_b) / 1073741824.0,
+                 static_cast<double>(head + reserve + yskn_scratch_b) / 1073741824.0,
                  static_cast<double>(total) / 1073741824.0,
                  opt_.gpu_layers == 0 ? "the CPU alone" : ("the first " + std::to_string(fit) + " blocks on the GPU").c_str());
     return true;
@@ -888,7 +2387,9 @@ bool PlainModel::split_auto_points(std::string& err) {
 bool PlainModel::split_auto_role(std::string& err) {
     const int n = (int) split_devs_.size();
     if (n != 2) return true;
-    if (opt_.expert_cache_remote[0] > 0 || opt_.expert_cache_remote[1] > 0 || opt_.expert_cache_remote[2] > 0) return true;
+    if (opt_.expert_cache_remote[0] > 0 || opt_.expert_cache_remote[1] > 0 || opt_.expert_cache_remote[2] > 0 ||
+        !opt_.remote_device.empty())
+        return true;
     const ModelSpec& s = spec_;
     const int64_t L = s.n_layer, E = s.n_expert, M = s.n_moe_layers();
     if (M < 1 || E < 1 || opt_.profile.empty()) return true;
@@ -1019,7 +2520,7 @@ bool PlainModel::split_auto_role(std::string& err) {
     model.prompt_min = 0;
     model.cpu_bw = cpu_bw;
     model.rows = rows;
-    model.experts_per_row = (double) s.n_expert_used;
+    model.experts_per_row = (double) moe_k();
     model.dense_layer = (double) dense_all / (double) L;
     model.tail_keep = 1.0;   // the plain engine skips no route tail
     model.head_bytes = (double) head;
@@ -1070,7 +2571,7 @@ bool PlainModel::split_auto_role(std::string& err) {
         hi.cpu_bw = cpu_bw;
         hi.link_scale0 = link_scale[0];
         hi.rows = rows;
-        hi.experts_per_row = (double) s.n_expert_used;
+        hi.experts_per_row = (double) moe_k();
         hi.dense_layer = model.dense_layer;
         hi.tail_keep = model.tail_keep;
         hi.head_bytes = (double) head;
@@ -1119,6 +2620,11 @@ bool PlainModel::split_auto_role(std::string& err) {
 
 bool PlainModel::rope_scalings(const ModelSpec& s, const PlainOptions& opt, k::RopeScaling& full, k::RopeScaling& swa,
                                std::string& err) {
+    if (s.no_rope) {
+        full = k::RopeScaling{};
+        swa = k::RopeScaling{};
+        return true;
+    }
     using RST = k::RopeScalingType;
     k::RopeScaling rs;
     rs.freq_base = opt.rope_freq_base > 0 ? opt.rope_freq_base : s.rope_base;
@@ -1135,7 +2641,11 @@ bool PlainModel::rope_scalings(const ModelSpec& s, const PlainOptions& opt, k::R
         rs.ext_factor = opt.yarn_ext_factor >= 0 ? opt.yarn_ext_factor : rs.type == RST::YaRN ? 1.0 : 0.0;
     }
     rs.attn_factor = opt.yarn_attn_factor;
-    // the file's ramp bounds where it writes them (plamo3), else the options'
+    // MLA with YaRN (GigaChat 4 / DeepSeek): RoPE keeps unit amplitude (cancelling rope_scaled_angle's log term)
+    // while softmax kq_scale carries the full mscale^2 (llama-context.cpp yarn_attn_factor_adjust).
+    if (s.arch == ModelArch::GigaChat4 && rs.type != RST::None && rs.ext_factor != 0.0)
+        rs.attn_factor = opt.yarn_attn_factor / (1.0 + 0.1 * std::log(1.0 / rs.freq_scale()));
+    // the file's ramp bounds where it writes them (plamo3, gigachat4), else the options'
     rs.beta_fast = s.yarn_beta_fast > 0 ? s.yarn_beta_fast : opt.yarn_beta_fast;
     rs.beta_slow = s.yarn_beta_slow > 0 ? s.yarn_beta_slow : opt.yarn_beta_slow;
     if (opt.rope_freq_scale > 0 && rs.type == RST::None) {   // llama.cpp: a linear scaling of 1 / scale
@@ -1155,13 +2665,16 @@ bool PlainModel::rope_scalings(const ModelSpec& s, const PlainOptions& opt, k::R
 bool PlainModel::load_qwen(std::string& err) {
     const ModelSpec& s = spec_;
     if (s.arch != ModelArch::Qwen35Moe && s.arch != ModelArch::Qwen3Moe && s.arch != ModelArch::Qwen35 &&
-        s.arch != ModelArch::Plamo3 && s.arch != ModelArch::Qwen3 && s.arch != ModelArch::SenseNovaLoop) {
+        s.arch != ModelArch::Plamo3 && s.arch != ModelArch::Qwen3 && s.arch != ModelArch::SenseNovaLoop &&
+        s.arch != ModelArch::NemotronH && s.arch != ModelArch::DeepseekV2) {
         err = "plain model: " + s.arch_name + " is not run by this engine yet";
         return false;
     }
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop;
+    const bool ds2 = s.arch == ModelArch::DeepseekV2;
     dense_ = s.dense();
     plamo_ = s.arch == ModelArch::Plamo3;
+    nemotron_ = s.arch == ModelArch::NemotronH;
     // a dense model's decode windows with a graph or straight onto the stream, whichever is faster on this GPU
     // (StepForm, timed in stage_forward).  The other models keep their graphs: their windows answer the CPU's rings
     // between graph segments
@@ -1175,15 +2688,19 @@ bool PlainModel::load_qwen(std::string& err) {
         err = "plain model: plamo3 is not an encoder, has no pictures and keeps its K/V in FP16 or int8";
         return false;
     }
-    if (opt_.encoder) opt_.spec = 0;   // no decode: no MTP layer, no drafts
+    if (opt_.encoder || nemotron_ || ds2) opt_.spec = 0;   // no decode / stateless v1: no MTP layer, no drafts
     has_gate_ = q35;
-    has_shared_ = q35 && !dense_;
+    has_shared_ = (q35 && !dense_) || (nemotron_ && s.n_ff_shexp > 0) || (ds2 && s.n_ff_shexp > 0);
     bool shape_ok = s.key_length == s.value_length && (s.key_length == 128 || s.key_length == 256) &&
-                    (s.rope_dims == 64 || s.rope_dims == s.key_length) && s.n_expert_used <= 15 && s.n_dense_lead == 0;
+                    (s.no_rope || s.rope_dims == 64 || s.rope_dims == s.key_length) && s.n_expert_used <= 15 &&
+                    (s.n_dense_lead == 0 || (ds2 && s.n_dense_lead > 0 && s.n_dense_lead < s.n_layer && s.n_ff > 0));
     if (q35)
         shape_ok = shape_ok && s.ssm_d_state == 128 && s.ssm_d_conv == 4 && s.ssm_n_group > 0 && s.n_embd % 8 == 0 &&
                    s.ssm_dt_rank % s.ssm_n_group == 0 && s.ssm_d_inner == s.ssm_dt_rank * s.ssm_d_state &&
                    (dense_ ? s.n_ff > 0 : s.n_ff_shexp > 0);
+    if (nemotron_ || ds2)
+        shape_ok = shape_ok && s.n_embd % 32 == 0 && s.n_ff_exp % 32 == 0 &&
+                   (s.n_ff_shexp == 0 || s.n_ff_shexp % 32 == 0);
     if (!shape_ok) {
         err = "plain model: a shape this engine's kernels are not built for";
         return false;
@@ -1195,17 +2712,45 @@ bool PlainModel::load_qwen(std::string& err) {
     if (!rope_scalings(s, opt_, rope_full_, rope_swa_, err)) return false;
     k::rope_scaling_set(rope_full_);
     k::gdn_set_silu_gate(q35);
+    k::gdn_set_grouped_heads(rad_ != nullptr && q35);
 
-    const GgufModel& m = *model_;
-    if (!load_hadamard(err)) return false;
-    if (!load_embedding(err)) return false;
-    if (last() || cpu_tail_ != nullptr) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here)
-        if ((!opt_.encoder && !upload(m, head_name(), head_, err)) ||
-            !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err))
+    if (rad_ != nullptr) {
+        if (!load_rad_embedding(err)) return false;
+        if (last() || cpu_tail_ != nullptr) {
+            if (!load_rad_head(err)) return false;
+        }
+    } else if (st_dir_ != nullptr) {
+        try {
+            const auto ev = st_dir_->view("model.embed_tokens.weight", "BF16");
+            if (ev.shape.size() != 2 || ev.shape[1] != s.n_embd) {
+                err = "plain model: model.embed_tokens.weight has unexpected shape";
+                return false;
+            }
+            n_vocab_ = ev.shape[0];
+            emb_type_ = kBF16;
+            emb_row_ = (size_t) s.n_embd * 2;
+            emb_ = ev.data;
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
             return false;
-        if (!opt_.encoder && (head_.n_in != s.n_embd || head_.n_out != n_vocab_)) {
-            err = std::string("plain model: ") + head_name() + "'s shape";
-            return false;
+        }
+        if (last() || cpu_tail_ != nullptr) {
+            if (!upload_st_bf16("lm_head.weight", n_vocab_, s.n_embd, head_, err) ||
+                !upload_st_f32("model.norm.weight", (uint64_t) s.n_embd, out_norm_, err))
+                return false;
+        }
+    } else {
+        const GgufModel& m = *model_;
+        if (!load_hadamard(err)) return false;
+        if (!load_embedding(err)) return false;
+        if (last() || cpu_tail_ != nullptr) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here)
+            if ((!opt_.encoder && !upload(m, head_name(), head_, err)) ||
+                !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err))
+                return false;
+            if (!opt_.encoder && (head_.n_in != s.n_embd || head_.n_out != n_vocab_)) {
+                err = std::string("plain model: ") + head_name() + "'s shape";
+                return false;
+            }
         }
     }
 
@@ -1213,97 +2758,55 @@ bool PlainModel::load_qwen(std::string& err) {
     blocks_.resize((size_t) s.n_layer);
     // the attention's K/V heads, the same in every block (checked as the blocks load)
     for (int64_t l = 0; l < s.n_layer && nkv_ == 0; ++l)
-        if (!s.recurrent[(size_t) l]) nkv_ = s.n_head_kv[(size_t) l];
+        if (s.single_mixer ? s.block_kind[(size_t) l] == BlockKind::Attention : !s.recurrent[(size_t) l])
+            nkv_ = s.n_head_kv[(size_t) l];
     int64_t n_gdn = 0, n_attn = 0;
     for (int64_t l = 0; l < s.n_layer; ++l) {   // the indices count every block; this stage loads its own
         Block& b = blocks_[(size_t) l];
+        b.kind = s.single_mixer ? s.block_kind[(size_t) l]
+                                : (s.recurrent[(size_t) l] ? BlockKind::Gdn : BlockKind::Attention);
         b.recurrent = s.recurrent[(size_t) l];
+        b.dense_ffn = (!dense_ && l < s.n_dense_lead);
         if (b.recurrent) b.gdn = n_gdn++;
-        else b.attn = n_attn++;
+        else if (!s.single_mixer || b.kind == BlockKind::Attention) b.attn = n_attn++;
         if (opt_.stream_blocks) {
             streamed_.resize((size_t) s.n_layer);
             stream_into_ = &streamed_[(size_t) l];
         }
         bool ok = true;
         if (l >= lb_ && l < le_) {
-            int64_t prior = lb_;
-            if (s.arch == ModelArch::SenseNovaLoop)
-                while (prior < l && s.tensor_layer(prior) != s.tensor_layer(l)) ++prior;
-            else prior = l;
-            if (prior < l) {
-                const int64_t gdn = b.gdn, attn = b.attn;
-                b = blocks_[(size_t) prior];
-                b.gdn = gdn; b.attn = attn;
+            if (st_dir_ != nullptr) {
+                ok = load_block_st(l, b, err);
             } else {
-                ok = load_block(m, l, b, err);
+                int64_t prior = lb_;
+                if (s.arch == ModelArch::SenseNovaLoop || loop_ad_.active)
+                    while (prior < l && phys_layer_of(prior) != phys_layer_of(l)) ++prior;
+                else prior = l;
+                if (prior < l) {
+                    const int64_t gdn = b.gdn, attn = b.attn;
+                    b = blocks_[(size_t) prior];
+                    b.gdn = gdn; b.attn = attn;
+                } else {
+                    ok = (rad_ != nullptr) ? load_block_rad(l, b, err) : load_block(*model_, l, b, err);
+                }
             }
         }
         stream_into_ = nullptr;
         if (!ok) return false;
     }
-    if (s.arch == ModelArch::SenseNovaLoop) {
-        const char* const names[] = {"q_proj.weight", "k_proj.weight", "q_norm.weight", "k_norm.weight",
-                                     "k_block_norm.weight"};
-        bool any_indexer = m.meta().get("sensenova_loop.qsa.head_count") != nullptr;
-        for (int64_t l = 0; l < s.n_layer; ++l) {
-            if (s.recurrent[(size_t) l]) continue;
-            const std::string p = "blk." + std::to_string(l) + ".indexer.";
-            for (const char* name : names) any_indexer = any_indexer || m.find(p + name) != nullptr;
-        }
-        if (any_indexer) {
-            for (int64_t l = 0; l < s.n_layer; ++l) {
-                if (s.recurrent[(size_t) l]) continue;
-                const std::string p = "blk." + std::to_string(l) + ".indexer.";
-                for (const char* name : names)
-                    if (!m.find(p + name)) { err = "plain model: missing QSA tensor " + p + name; return false; }
-            }
-            const struct { const char* key; uint64_t value; } fields[] = {
-                {"head_count", 4}, {"key_length", 128}, {"rope_length", 64}, {"block_size", 4}, {"budget", 2048}};
-            for (const auto& field : fields) {
-                const auto* v = m.meta().get(std::string("sensenova_loop.qsa.") + field.key);
-                if (!v || v->type != MetaType::U32 || v->u != field.value) {
-                    err = std::string("plain model: invalid QSA metadata ") + field.key; return false;
-                }
-            }
-            const auto* dtype = m.meta().get("sensenova_loop.qsa.rope_table_dtype");
-            if (!dtype || dtype->type != MetaType::STRING || dtype->s != "bf16") {
-                err = "plain model: unsupported QSA rotary table dtype"; return false;
-            }
-            const auto* hash = m.meta().get("sensenova_loop.qsa.indexer_sha256");
-            if (!hash || hash->type != MetaType::STRING || hash->s.size() != 64 ||
-                hash->s.find_first_not_of("0123456789abcdef") != std::string::npos) {
-                err = "plain model: invalid QSA indexer SHA-256"; return false;
-            }
-        }
-        const char* dense = strata::env_get("SENSENOVA_QSA_DENSE");
-        sparse_qsa_ = any_indexer && !(dense && std::strtol(dense, nullptr, 10) != 0);
-        if (sparse_qsa_) {
-            if (opt_.batch_slots > 0) { err = "plain model: QSA does not yet support --batch"; return false; }
-            qsa_weights_.resize((size_t) n_attn);
-            for (int64_t l = lb_; l < le_; ++l) {
-                const Block& b = blocks_[(size_t) l];
-                if (b.recurrent) continue;
-                QsaWeights& w = qsa_weights_[(size_t) b.attn];
-                const std::string p = "blk." + std::to_string(l) + ".indexer.";
-                if (!upload(m, p + "q_proj.weight", w.q, err, true) ||
-                    !upload(m, p + "k_proj.weight", w.k, err, true) ||
-                    !upload_f32(m, p + "q_norm.weight", 128, w.q_norm, err) ||
-                    !upload_f32(m, p + "k_norm.weight", 128, w.k_norm, err) ||
-                    !upload_f32(m, p + "k_block_norm.weight", 128, w.block_norm, err)) return false;
-                if (w.q.type != kF32 || w.k.type != kF32 || w.q.n_in != s.n_embd || w.k.n_in != s.n_embd ||
-                    w.q.n_out != 512 || w.k.n_out != 128) {
-                    err = "plain model: invalid QSA indexer at visit " + std::to_string(l);
-                    return false;
-                }
-            }
-        }
+    if (st_dir_ == nullptr) {
+        if (!load_qsa_indexers(model_.get(), n_attn, err)) return false;
+        if (loop_ad_.active && !load_loop_adapter(err)) return false;
     }
     if (!setup_taps(err)) return false;
-    // the MTP layer, when the window checks drafts and the file has it (its K/V the last attention block's): the last
-    // stage's
+    // the MTP layer, when the window checks drafts and either --mtp-safetensors or the GGUF has it (its K/V the last
+    // attention block's): the last stage's
+    const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 && q35;
     {
-        const std::string p = "blk." + std::to_string(s.n_layer) + ".nextn.";
-        model_mtp_ = opt_.spec >= 2 && q35 && s.n_nextn == 1 && m.find(p + "eh_proj.weight") != nullptr;
+        const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
+        model_mtp_ = st_dir_ == nullptr &&
+                     (ext_mtp || (model_ != nullptr && !tight_omit_mtp_ && opt_.spec >= 2 && q35 && s.n_nextn == 1 &&
+                                  model_->find(p + "eh_proj.weight") != nullptr));
         has_mtp_ = model_mtp_ && last();
     }
     if (opt_.dry) {   // the sizes only (encoder_buffer_bytes takes nkv_ and the blocks' shapes, read above)
@@ -1314,21 +2817,26 @@ bool PlainModel::load_qwen(std::string& err) {
         return true;
     }
     if (has_mtp_) {
-        const std::string p = "blk." + std::to_string(s.n_layer) + ".nextn.";
         mtp_allocs_[0] = allocs_.size();   // the layer's own weights (release_mtp)
         mtp_.attn = n_attn++;
-        if (!load_block(m, s.n_layer, mtp_, err) || !upload(m, p + "eh_proj.weight", mtp_eh_, err) ||
-            !upload_f32(m, p + "enorm.weight", N, mtp_enorm_, err) ||
-            !upload_f32(m, p + "hnorm.weight", N, mtp_hnorm_, err))
-            return false;
-        if (mtp_eh_.n_in != 2 * s.n_embd || mtp_eh_.n_out != s.n_embd) {
-            err = "plain model: the MTP layer's eh_proj has another shape";
-            return false;
+        if (ext_mtp) {
+            if (!load_mtp_safetensors(err)) return false;
+        } else {
+            const GgufModel& m = *model_;
+            const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
+            if (!load_block(m, s.n_layer, mtp_, err) || !upload(m, p + "eh_proj.weight", mtp_eh_, err) ||
+                !upload_f32(m, p + "enorm.weight", N, mtp_enorm_, err) ||
+                !upload_f32(m, p + "hnorm.weight", N, mtp_hnorm_, err))
+                return false;
+            if (mtp_eh_.n_in != 2 * s.n_embd || mtp_eh_.n_out != s.n_embd) {
+                err = "plain model: the MTP layer's eh_proj has another shape";
+                return false;
+            }
+            mtp_head_norm_ = out_norm_;
+            if (m.find(p + "shared_head_norm.weight") != nullptr &&
+                !upload_f32(m, p + "shared_head_norm.weight", N, mtp_head_norm_, err))
+                return false;
         }
-        mtp_head_norm_ = out_norm_;
-        if (m.find(p + "shared_head_norm.weight") != nullptr &&
-            !upload_f32(m, p + "shared_head_norm.weight", N, mtp_head_norm_, err))
-            return false;
         mtp_allocs_[1] = allocs_.size();
     }
 
@@ -1338,72 +2846,277 @@ bool PlainModel::load_qwen(std::string& err) {
               "are " + std::to_string((long long) s.key_length) + " wide";
         return false;
     }
-    if (!tune_uploaded(err)) return false;
-    // the BF16 projections' two GEMV forms timed for each shape a window takes, before any graph is recorded; the
-    // head is left to the default form (its timing would allocate a second copy of it)
+    if (opt_.kv_i4r != 0 && (!k::kv_i4r_hd_ok(s.key_length) || (s.key_length != 128 && s.key_length != 256))) {
+        err = "plain model: --kv i4r and i6r require power-of-two head_dim 128 or 256 (kv_i4r.hpp); this model's "
+              "are " + std::to_string((long long) s.key_length) + " wide";
+        return false;
+    }
+    if (!tune_uploaded(err) || !yskn_scratch(err) || !rad_scratch(err)) return false;
+    if (yskn_ != nullptr && !yskn_devs_.empty()) {
+        // the decode's matrix form: time its row boundary on the largest body matrix (once a GPU, before any graph)
+        const k::YsknDev* big = nullptr;
+        for (const auto& d : yskn_devs_) {
+            if (d.get() == head_.yk) continue;
+            if (big == nullptr || (int64_t) d->rows * d->cols > (int64_t) big->rows * big->cols) big = d.get();
+        }
+        if (big == nullptr) big = yskn_devs_.front().get();
+        k::yskn_mma_tune(*big, yskn_scratch_, cs_);
+    }
+    // the BF16 projections' GEMV forms timed in place (using already-uploaded weights, no duplicate allocation) for
+    // each shape a window takes, including lm_head, before any graph is recorded
     try {
         auto tune = [&](const Block& b) {
-            for (const W* w : {&b.qkv, &b.z, &b.alpha, &b.beta, &b.ssm_out, &b.q, &b.k, &b.v, &b.o, &b.sh_gate, &b.sh_up,
-                               &b.sh_down})
-                if (w->type == kBF16) k::bf16_gemv_fp32_mmvf_multi_tune(w->n_in, w->n_out, cs_);
+            for (const W* w : {&b.qkv, &b.z, &b.alpha, &b.beta, &b.ssm_in, &b.ssm_out, &b.q, &b.k, &b.v, &b.o,
+                               &b.sh_gate, &b.sh_up, &b.sh_down})
+                if (w->type == kBF16 && w->data != nullptr)
+                    k::bf16_gemv_fp32_mmvf_multi_tune(w->n_in, w->n_out, cs_,
+                                                      static_cast<const uint16_t*>(w->data), opt_.max_t);
         };
         for (int64_t l = lb_; l < le_; ++l) tune(blocks_[(size_t) l]);
+        if (head_.type == kBF16 && head_.data != nullptr)
+            k::bf16_gemv_fp32_mmvf_multi_tune(head_.n_in, head_.n_out, cs_,
+                                              static_cast<const uint16_t*>(head_.data), opt_.max_t);
         // the GDN recurrence's forms (Qwen3.8's verify-window kernel), one a window size
-        if (std::any_of(blocks_.begin() + lb_, blocks_.begin() + le_, [](const Block& b) { return b.recurrent; }))
+        if (!nemotron_ && std::any_of(blocks_.begin() + lb_, blocks_.begin() + le_, [](const Block& b) { return b.recurrent; }))
             k::gdn_step_tune((int) (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner), (int) s.ssm_n_group,
                              (int) s.ssm_dt_rank, cs_);
         if (has_mtp_) {
             tune(mtp_);
-            if (mtp_eh_.type == kBF16) k::bf16_gemv_fp32_mmvf_multi_tune(mtp_eh_.n_in, mtp_eh_.n_out, cs_);
+            if (mtp_eh_.type == kBF16 && mtp_eh_.data != nullptr)
+                k::bf16_gemv_fp32_mmvf_multi_tune(mtp_eh_.n_in, mtp_eh_.n_out, cs_,
+                                                  static_cast<const uint16_t*>(mtp_eh_.data), opt_.max_t);
         }
     } catch (const std::exception& e) {
         err = std::string("plain model: timing the BF16 products and the GDN recurrence: ") + e.what();
         return false;
     }
-    // per-sequence state
+    // per-sequence state (for GDN: ssm_d_inner == ssm_dt_rank * ssm_d_state; for Mamba-2: H * P * S == ssm_d_inner * ssm_d_state)
     const int64_t C = 2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner;
-    state_bytes_ = (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4;
+    state_bytes_ = (size_t) (s.ssm_d_inner * s.ssm_d_state) * 4;
     conv_bytes_ = (size_t) (C * (s.ssm_d_conv - 1)) * 4;
     const k::QsaShapes qs = attn_shapes();
     gdn_state_.assign((size_t) n_gdn, nullptr);
     gdn_conv_.assign((size_t) n_gdn, nullptr);
+    gdn_local_idx_.assign((size_t) n_gdn, -1);
+    gdn_norm_.assign((size_t) n_gdn, nullptr);
+    n_gdn_local_ = 0;
     for (int64_t l = lb_; l < le_; ++l) {
         const Block& b = blocks_[(size_t) l];
         if (b.recurrent) {
-            float *st = nullptr, *cv = nullptr;
-            if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
-                !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
-                err = "plain model: no VRAM for the recurrent states";
-                return false;
+            gdn_local_idx_[(size_t) b.gdn] = n_gdn_local_++;
+            gdn_norm_[(size_t) b.gdn] = b.ssm_norm;
+        }
+    }
+    gdn_conv_off_ = (int64_t) (state_bytes_ / 4);
+    gdn_slab_stride_ = ((gdn_conv_off_ + (int64_t) (conv_bytes_ / 4) + 63) / 64) * 64;
+    gdn_qkv_stride_ = (int64_t) opt_.max_t * C;
+    gdn_h_stride_ = (int64_t) opt_.max_t * C;
+    gdn_gb_stride_ = (int64_t) opt_.max_t * s.ssm_dt_rank;
+    gdn_slab_ = nullptr;
+    if (n_gdn_local_ > 0 &&
+        strata::gpu::alloc_device(&gdn_slab_, (size_t) n_gdn_local_ * (size_t) gdn_slab_stride_ * 4)) {
+        allocs_.push_back(gdn_slab_);
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (!b.recurrent) continue;
+            const int64_t idx = gdn_local_idx_[(size_t) b.gdn];
+            gdn_state_[(size_t) b.gdn] = gdn_slab_ + idx * gdn_slab_stride_;
+            gdn_conv_[(size_t) b.gdn] = gdn_slab_ + idx * gdn_slab_stride_ + gdn_conv_off_;
+        }
+    } else {
+        gdn_slab_ = nullptr;
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (b.recurrent) {
+                float *st = nullptr, *cv = nullptr;
+                if (!strata::gpu::alloc_device(&st, state_bytes_) || !strata::gpu::alloc_device(&cv, conv_bytes_)) {
+                    strata::gpu::free(st);
+                    err = "plain model: no VRAM for the recurrent states";
+                    return false;
+                }
+                allocs_.push_back(st);
+                allocs_.push_back(cv);
+                gdn_state_[(size_t) b.gdn] = st;
+                gdn_conv_[(size_t) b.gdn] = cv;
             }
-            allocs_.push_back(st);
-            allocs_.push_back(cv);
-            gdn_state_[(size_t) b.gdn] = st;
-            gdn_conv_[(size_t) b.gdn] = cv;
         }
     }
     if (sparse_qsa_) {
         qsa_index_.resize((size_t) n_attn);
         qsa_tail_snap_.resize((size_t) n_attn);
+        qsa_ord_of_.assign((size_t) n_attn, -1);
+        std::vector<int64_t> phys_qsa;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if (s.recurrent[(size_t) l]) continue;
+            const int64_t pl = phys_layer_of(l);
+            if (std::find(phys_qsa.begin(), phys_qsa.end(), pl) == phys_qsa.end()) phys_qsa.push_back(pl);
+        }
+        std::sort(phys_qsa.begin(), phys_qsa.end());
+        const int64_t unique_qsa = (int64_t) phys_qsa.size();
+        int64_t total_qsa = 0;
+        std::vector<int64_t> visit_phys_idx;
+        const int64_t pre_loop_cut = loop_ad_.active ? loop_ad_.core_start : 24;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (!s.recurrent[(size_t) l] && b.attn >= 0 && (size_t) b.attn < qsa_ord_of_.size() &&
+                !(qsa_mode_ == QsaMode::PreLoop && phys_layer_of(l) >= pre_loop_cut)) {
+                qsa_ord_of_[(size_t) b.attn] = total_qsa++;
+                const int64_t pl = phys_layer_of(l);
+                const auto it = std::lower_bound(phys_qsa.begin(), phys_qsa.end(), pl);
+                visit_phys_idx.push_back((int64_t) (it - phys_qsa.begin()));
+            }
+        }
+        // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
+        const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
+        const int64_t qsa_blocks = cells / 4 + 1;
+        const int64_t tw_max_nq = std::max<int64_t>(16, opt_.max_t);
+        TwindexFit tw_fit;
+        TwindexStartupDecision tw_dec;
+        bool tw_want = false;
+        int64_t tw_native_first = 0;
+        if (twindex_requested() && total_qsa > 0 && unique_qsa > 0 && !twindex_indexer_hash_.empty()) {
+            const auto& tw_cfg = twindex_config();
+            tw_native_first = std::clamp<int64_t>(tw_cfg.native_first, 0, total_qsa);
+            std::string tw_err;
+            bool tw_not_found = false;
+            std::vector<std::string> tw_hints;
+            if (!opt_.gguf.empty()) tw_hints.push_back(opt_.gguf);
+            if (!opt_.qsa_indexer.empty()) tw_hints.push_back(opt_.qsa_indexer);
+            TwindexFit base_fit;
+            if (twindex_load_fit(twindex_indexer_hash_, unique_qsa, base_fit, tw_err, tw_hints, &tw_not_found)) {
+                bool identity_map = (total_qsa == unique_qsa);
+                for (int64_t i = 0; identity_map && i < unique_qsa; ++i)
+                    identity_map = (visit_phys_idx[(size_t) i] == i);
+                if (identity_map) {
+                    tw_fit = std::move(base_fit);
+                } else {
+                    tw_fit.path = base_fit.path;
+                    tw_fit.indexer_sha256 = base_fit.indexer_sha256;
+                    tw_fit.n_layers = total_qsa;
+                    tw_fit.idx_dim = base_fit.idx_dim;
+                    tw_fit.proj_dim = base_fit.proj_dim;
+                    tw_fit.idx_rot = base_fit.idx_rot;
+                    tw_fit.flags = base_fit.flags;
+                    tw_fit.mu.resize((size_t) total_qsa);
+                    tw_fit.proj_a.resize((size_t) total_qsa);
+                    tw_fit.proj_bt.resize((size_t) total_qsa);
+                    for (int64_t qi = 0; qi < total_qsa; ++qi) {
+                        const size_t pi = (size_t) visit_phys_idx[(size_t) qi];
+                        tw_fit.mu[(size_t) qi] = base_fit.mu[pi];
+                        tw_fit.proj_a[(size_t) qi] = base_fit.proj_a[pi];
+                        tw_fit.proj_bt[(size_t) qi] = base_fit.proj_bt[pi];
+                    }
+                }
+                int64_t stage_qsa = 0;
+                for (size_t a = 0; a < qsa_weights_.size(); ++a)
+                    if (qsa_weights_[a].q.data && a < qsa_ord_of_.size() && qsa_ord_of_[a] >= tw_native_first)
+                        ++stage_qsa;
+                int64_t stage_attn = 0;
+                for (int64_t i = 0; i < n_attn; ++i) {
+                    bool mine = has_mtp_ && i == mtp_.attn;
+                    for (int64_t l = lb_; l < le_ && !mine; ++l) mine = blocks_[(size_t) l].attn == i;
+                    if (mine && !(opt_.encoder && i > 0)) ++stage_attn;
+                }
+                const uint64_t hd = static_cast<uint64_t>(qs.head_dim);
+                const uint64_t i8_row = hd + hd / k::KV_Q8_GROUP * 2;
+                const uint64_t kv_row =
+                    opt_.kv_i4r != 0 ? 2 * k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r)
+                    : opt_.kv_tcq != 0 ? 2 * k::kv_tcq_bytes_per_head((int) hd, opt_.kv_tcq)
+                    : opt_.kv_q4 == 1 ? 2 * static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd))
+                    : opt_.kv_q4 == 2 ? (i8_row + static_cast<uint64_t>(k::kv_q4_bytes_per_head((int) hd)))
+                    : opt_.kv_int8 ? 2 * i8_row : 4 * hd;
+                const uint64_t est_kv = static_cast<uint64_t>(stage_attn) * static_cast<uint64_t>(cells) *
+                                        static_cast<uint64_t>(qs.n_head_kv) * kv_row;
+                const uint64_t reserve_b =
+                    opt_.reserve_mib >= 0 ? (static_cast<uint64_t>(opt_.reserve_mib) << 20) : (512ull << 20);
+                size_t f_vram = 0, t_vram = 0;
+                const bool vram_ok = strata::gpu::mem_info(&f_vram, &t_vram) && f_vram > 0;
+                const uint64_t free_b = vram_ok ? counted_free(f_vram, f_vram, opt_.vram_free_mib) : 0;
+                const uint64_t avail_vram =
+                    (vram_ok && free_b > est_kv + reserve_b) ? (free_b - est_kv - reserve_b) : 0;
+                if (stage_qsa > 0) {
+                    tw_dec = twindex_decide_startup(stage_qsa, qsa_blocks, tw_max_nq, avail_vram, vram_ok,
+                                                    /*with_current=*/true, /*native_use_rows=*/false, rope_full_,
+                                                    qsa_bf16_table_, tw_fit, "xestrata plain", cs_);
+                    tw_want = tw_dec.enable;
+                }
+            } else if (!tw_not_found || tw_cfg.force_on()) {
+                std::fprintf(stderr, "xestrata plain: twindex disabled: %s (falling back to native QSA)\n",
+                             tw_err.c_str());
+            }
+        }
         auto take = [&](auto*& p, size_t bytes) {
             if (!strata::gpu::alloc_device(&p, bytes)) return false;
             allocs_.push_back(p);
             return strata::gpu::memset(p, 0, bytes);
         };
-        // the pooled keys of max_cells as it is rounded up to whole pages below, which reset() clears
-        const int64_t cells = (opt_.max_cells + qs.page_size - 1) / qs.page_size * qs.page_size;
+        std::vector<const float*> tw_pooled((size_t) std::max<int64_t>(total_qsa, 0), nullptr);
         for (size_t a = 0; a < qsa_weights_.size(); ++a) {
             if (!qsa_weights_[a].q.data) continue;
             auto& ib = qsa_index_[a];
+            const int64_t qi = a < qsa_ord_of_.size() ? qsa_ord_of_[a] : -1;
+            const bool layer_tw = tw_want && qi >= tw_native_first;
+            bool pool_ok = false;
+            if (layer_tw) {
+                const size_t pbytes = (size_t) qsa_blocks * 128 * 4;
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (strata::gpu::alloc_host(&hp, pbytes) && strata::gpu::device_pointer(&dp, hp)) {
+                    std::memset(hp, 0, pbytes);
+                    ib.pooled = static_cast<float*>(dp);
+                    allocs_.push_back(dp);
+                    pool_ok = true;
+                } else {
+                    std::fprintf(stderr, "xestrata plain: twindex: cannot pin %.1f MiB of host RAM (falling back to VRAM)\n",
+                                 (double) pbytes / 1048576.0);
+                    tw_want = false;
+                }
+            }
+            if (!pool_ok) pool_ok = take(ib.pooled, (size_t) qsa_blocks * 128 * 4);
             if (!take(ib.tail, size_t(3) * 128 * 4) || !take(ib.dead, size_t(128) * 4) ||
-                !take(ib.pooled, (size_t) (cells / 4 + 1) * 128 * 4) || !take(ib.block_pos, 4)) {
+                !pool_ok || !take(ib.block_pos, 4)) {
                 err = "plain model: no VRAM for the QSA indexer state";
                 return false;
             }
+            if (tw_want && qi >= tw_native_first) tw_pooled[(size_t) qi] = ib.pooled;
             for (int t = 0; t < opt_.max_t - 1; ++t) {
                 float* copy = nullptr;
                 if (!take(copy, size_t(3) * 128 * 4)) { err = "plain model: no VRAM for QSA tail copies"; return false; }
                 qsa_tail_snap_[a].push_back(copy);
+            }
+        }
+        if (tw_want) {
+            auto tw = std::make_unique<TwindexEngine>();
+            std::string tw_err;
+            if (tw->init(tw_fit, tw_pooled, qsa_blocks, tw_max_nq, rope_full_, qsa_bf16_table_, tw_err, 0, true, &tw_dec)) {
+                twindex_ = std::move(tw);
+            } else {
+                std::fprintf(stderr, "xestrata plain: twindex init failed: %s (falling back to native QSA)\n",
+                             tw_err.c_str());
+            }
+        }
+        if (const char* pe = strata::env_get("QSA_SCAN_PROFILE"); pe != nullptr && pe[0] != '\0' && std::strtol(pe, nullptr, 10) != 0) {
+            qsa_scan_prof_ = true;
+            const bool want_events = !k::gpu_stamp_available() || step_form_.form() == 1;
+            if (!want_events) {
+                const size_t n_stamps = 2 + (size_t) n_attn * 4;
+                if (take(qsa_prof_dev_, n_stamps * sizeof(unsigned long long))) {
+                    qsa_prof_host_.assign(n_stamps, 0);
+                } else {
+                    qsa_scan_prof_ = false;
+                }
+            } else {
+                qsa_scan_prof_events_ = true;
+                step_form_.fix(1);
+                bool ok_ev = strata::gpu::event_create(&qsa_prof_win_ev_[0], true) &&
+                             strata::gpu::event_create(&qsa_prof_win_ev_[1], true);
+                qsa_prof_layer_ev_.assign((size_t) n_attn, {nullptr, nullptr, nullptr, nullptr});
+                for (size_t a = 0; ok_ev && a < qsa_weights_.size(); ++a) {
+                    if (!qsa_weights_[a].q.data) continue;
+                    for (int k = 0; ok_ev && k < 4; ++k)
+                        ok_ev = strata::gpu::event_create(&qsa_prof_layer_ev_[a][(size_t) k], true);
+                }
+                if (!ok_ev) { qsa_scan_prof_ = false; qsa_scan_prof_events_ = false; }
             }
         }
     }
@@ -1413,31 +3126,40 @@ bool PlainModel::load_qwen(std::string& err) {
     // (--draft dflash2: DFlash2's windows, draft_windows.  Those past what the MTP layer and the lookup need are the
     // drafter's, as set_window_drafts' are: set_window_drafts may free them, n_snap_load_ marks where they start)
     const int widest = std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1;
-    const int lookup = opt_.suffix_draft > 0 || opt_.lookup_chain > 0 ? widest : 0;
+    const bool want_pl = model_mtp_ && opt_.pipeline_windows >= 2 && !last();
+    const bool host_spec_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                              strata::spec::CopyEditDrafter::edit_copy_enabled() ||
+                              strata::spec::OmegaTreeBuilder::enabled();
+    const int lookup = (opt_.suffix_draft > 0 || opt_.lookup_chain > 0 || opt_.ngram_chain > 0 ||
+                        (host_spec_on && widest > 0 && !glm_ && !want_pl)) ? widest : 0;
     const int beside = std::min(opt_.draft_windows, widest);
-    if (model_mtp_ || lookup > 0 || beside > 0) {
+    if (!nemotron_ && (model_mtp_ || lookup > 0 || beside > 0)) {
         if (model_mtp_) opt_.spec = std::min({opt_.spec, opt_.max_t, k::kVerifyMaxT + 1});
         n_mtp_ = model_mtp_ ? opt_.spec - 1 : 0;
         n_snap_load_ = std::max(n_mtp_, lookup);
         n_snap_ = std::max(n_snap_load_, beside);
-        gdn_snap_.assign(gdn_state_.size(), {});
-        conv_snap_.assign(gdn_state_.size(), {});
-        for (size_t g = 0; g < gdn_state_.size(); ++g)
-            for (int t = 0; t < n_snap_ && gdn_state_[g] != nullptr; ++t) {
-                float *st = nullptr, *cv = nullptr;
-                if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
-                    !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
-                    strata::gpu::free(st);
-                    err = "plain model: no VRAM for the recurrent states' copies (--spec)";
-                    return false;
+        if (!glm_ && !want_pl && n_gdn_local_ > 0) {
+            if (n_snap_ > 0 && !alloc_gdn_rec(err)) return false;
+        } else {
+            gdn_snap_.assign(gdn_state_.size(), {});
+            conv_snap_.assign(gdn_state_.size(), {});
+            for (size_t g = 0; g < gdn_state_.size(); ++g)
+                for (int t = 0; t < n_snap_ && gdn_state_[g] != nullptr; ++t) {
+                    float *st = nullptr, *cv = nullptr;
+                    if (!strata::gpu::alloc_device(&st, (size_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state) * 4) ||
+                        !strata::gpu::alloc_device(&cv, (size_t) (C * (s.ssm_d_conv - 1)) * 4)) {
+                        strata::gpu::free(st);
+                        err = "plain model: no VRAM for the recurrent states' copies (--spec)";
+                        return false;
+                    }
+                    if (t < n_snap_load_) {
+                        allocs_.push_back(st);
+                        allocs_.push_back(cv);
+                    }
+                    gdn_snap_[g].push_back(st);
+                    conv_snap_[g].push_back(cv);
                 }
-                if (t < n_snap_load_) {
-                    allocs_.push_back(st);
-                    allocs_.push_back(cv);
-                }
-                gdn_snap_[g].push_back(st);
-                conv_snap_[g].push_back(cv);
-            }
+        }
     }
     // the CPU tail's recurrent layers keep the same row copies in RAM (its blocks run row by row to take them)
     if (cpu_tail_ != nullptr) cpu_tail_->set_snap_rows(n_snap_);
@@ -1523,28 +3245,39 @@ bool PlainModel::load_qwen(std::string& err) {
             kv_resident_cells_ = 0;   // the whole context fits the ring: fully resident, as without --kv-resident
         }
     }
-    if (kv_stream_slots_ > 0 && first())
-        std::fprintf(stderr, "xestrata plain: KV streaming: the last %lld cells a layer in VRAM, the rest in RAM "
-                             "(~%.2f GiB of host copy)\n", (long long) kv_resident_cells_,
-                     (double) kv_host_bytes() / 1073741824.0);
+    if (kv_stream_slots_ > 0 && first()) {
+        if (kv_split_cpu_)
+            std::fprintf(stderr, "xestrata plain: split GPU+CPU KV decode: the last %lld cells a layer in VRAM, "
+                                 "older cells in RAM on %d CPU threads (~%.2f GiB of host copy)\n",
+                         (long long) kv_resident_cells_, kv_split_cpu_threads(),
+                         (double) kv_host_bytes() / 1073741824.0);
+        else
+            std::fprintf(stderr, "xestrata plain: KV streaming: the last %lld cells a layer in VRAM, the rest in RAM "
+                                 "(~%.2f GiB of host copy)\n", (long long) kv_resident_cells_,
+                         (double) kv_host_bytes() / 1073741824.0);
+    }
     // --kv not given, a MoE model: the same auto pick as the dense one (auto_kv_format), the same order.  The K/V is
     // allocated before the experts' tier (open_experts takes what VRAM is left), so the
     // pick sizes the cache against the free VRAM less a reserve and the tier's estimate: the experts it would hold,
     // capped at half the free VRAM so a large expert set (read from RAM) does not push the cache below FP16.
-    if (!dense_ && root_ == this && !opt_.encoder && opt_.kv_auto && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 &&
-        !opt_.kv_int8) {
+    if (!dense_ && root_ == this && !opt_.encoder && opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 &&
+        opt_.kv_q4 == 0 && !opt_.kv_int8) {
         size_t f = 0, t = 0;
         std::vector<int64_t> moe_blocks;
         for (int64_t l = 0; l < s.n_layer; ++l)
             if (s.layer_routes(l)) moe_blocks.push_back(l);
         if (model_mtp_) moe_blocks.push_back(s.n_layer);
         if (strata::gpu::mem_info(&f, &t) &&
-            expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, err)) {
+            (st_dir_ != nullptr ? build_safetensors_expert_layout(s, err)
+                                : expert_layout_from_gguf(opt_.gguf, moe_blocks, s.n_expert, s.n_embd, s.n_ff_exp, err))) {
             const auto& lay = k::cpu::expert_layout();
             const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);
+            const VramTierProfile vp = detect_vram_tier_profile(t, free_b, lay.total);
+            tight_vram_ = vp.tight;
             const uint64_t reserve = opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
-                                     : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + (1ull << 30);
-            const uint64_t tier_b = std::min<uint64_t>(lay.total + lay.max_blob, free_b / 2);
+                                     : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + vp.prompt_pad_bytes;
+            const uint64_t tier_cap = vp.prefer_compressed_kv ? (free_b * 3 / 4) : (free_b / 2);
+            const uint64_t tier_b = std::min<uint64_t>(lay.total + lay.max_blob, tier_cap);
             const uint64_t kv_room = free_b > reserve + tier_b ? free_b - reserve - tier_b : 0;
             const int hd = static_cast<int>(qs.head_dim);
             auto kv_row = [&](bool i8, int q4, int tcq) -> uint64_t {
@@ -1573,7 +3306,7 @@ bool PlainModel::load_qwen(std::string& err) {
     }
     // the decode attention's form for this GPU (an fp16 cache), timed before any graph is recorded and before the cache
     // takes its VRAM (an encoder does not decode)
-    if (!opt_.kv_int8 && opt_.kv_q4 == 0 && opt_.kv_tcq == 0 && !opt_.encoder) {
+    if (!opt_.kv_int8 && opt_.kv_q4 == 0 && opt_.kv_tcq == 0 && opt_.kv_i4r == 0 && !opt_.encoder) {
         try {
             k::qsa_dense_attn_tune(qs, opt_.max_cells, cs_);
         } catch (const std::exception& e) {
@@ -1584,7 +3317,7 @@ bool PlainModel::load_qwen(std::string& err) {
     // and the prompt attention's kernel (prompt_attn: the matrix engines', the FP16 one or the decode one), as long
     // as the VRAM is free; GLM-5.3-Flash's prompt takes its own (plain_prompt_glm5.cpp)
     if (opt_.prompt_chunk > 0 && !glm_)
-        k::prompt_attn_tune(qs, opt_.kv_tcq != 0 ? 4 : opt_.kv_q4 == 1 ? 2 : opt_.kv_q4 == 2 ? 3 : opt_.kv_int8 ? 1 : 0,
+        k::prompt_attn_tune(qs, opt_.kv_i4r != 0 ? 5 : opt_.kv_tcq != 0 ? 4 : opt_.kv_q4 == 1 ? 2 : opt_.kv_q4 == 2 ? 3 : opt_.kv_int8 ? 1 : 0,
                             opt_.max_cells, cs_, !timings_left_out(kv_stream_slots_ > 0));
     {
         const size_t cells = (size_t) (n_pages_ * qs.n_head_kv * qs.page_size);
@@ -1599,6 +3332,8 @@ bool PlainModel::load_qwen(std::string& err) {
         k_tc_.assign((size_t) n_attn, nullptr);
         v_tc_.assign((size_t) n_attn, nullptr);
         tc_ring_.assign((size_t) n_attn, nullptr);
+        k_i4r_.assign((size_t) n_attn, nullptr);
+        v_i4r_.assign((size_t) n_attn, nullptr);
         tcq_defer_ = strata::env_auto("KV_TCQ_DEFER") != 0;
         // --kv-grow: Qwen3.8-Flash-Next's rule for the default (the B70 reports 64 KiB pages, and that engine's cache
         // in 2 MiB segments ran its prompts 45% slower there; the RTX 4070 reports 2 MiB and was faster)
@@ -1626,7 +3361,8 @@ bool PlainModel::load_qwen(std::string& err) {
             const uint64_t cells = (uint64_t) std::max<int64_t>(want, 0) * (uint64_t) qs.n_head_kv;
             const uint64_t codes = cells * kv_head_dim, scales = cells * (kv_head_dim / k::KV_Q8_GROUP) * 2,
                            q4 = cells * (uint64_t) k::kv_q4_bytes_per_head((int) kv_head_dim);
-            return opt_.kv_tcq != 0 ? 2 * cells * k::kv_tcq_bytes_per_head((int) kv_head_dim, opt_.kv_tcq)
+            return opt_.kv_i4r != 0 ? 2 * cells * k::kv_i4r_bytes_per_head((int) kv_head_dim, opt_.kv_i4r)
+                   : opt_.kv_tcq != 0 ? 2 * cells * k::kv_tcq_bytes_per_head((int) kv_head_dim, opt_.kv_tcq)
                    : opt_.kv_q4 == 1 ? 2 * q4
                    : opt_.kv_q4 == 2 ? codes + scales + q4
                    : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
@@ -1637,8 +3373,11 @@ bool PlainModel::load_qwen(std::string& err) {
                 bool mine2 = has_mtp_ && i2 == mtp_.attn;
                 for (int64_t l = lb_; l < le_ && !mine2; ++l) mine2 = blocks_[(size_t) l].attn == i2;
                 if (!mine2 || (opt_.encoder && i2 > 0)) continue;   // an encoder's layers share the first's cells
-                if (sparse_qsa_ && (size_t) i2 < qsa_index_.size() && qsa_index_[(size_t) i2].tail)
-                    total += (uint64_t) (want / 4 + 1) * 128 * 4 + (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
+                if (sparse_qsa_ && (size_t) i2 < qsa_index_.size() && qsa_index_[(size_t) i2].tail) {
+                    if (!(twindex_ && twindex_->ready()))
+                        total += (uint64_t) (want / 4 + 1) * 128 * 4;
+                    total += (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
+                }
                 if (kv_streamed((size_t) i2))   // streamed: the ring's VRAM, fixed (the rest is the host copy, in RAM)
                     total += kv_block_bytes(kv_stream_slots_ * qs.page_size);
                 else
@@ -1657,7 +3396,8 @@ bool PlainModel::load_qwen(std::string& err) {
             // wrote itself: every layer shares the first's cells (Qwen3-VL-8B's 36 layers of 4096 cells: 16 MiB, not
             // 590)
             if (opt_.encoder && i > 0 &&
-                (k_pool_[0] != nullptr || k_q_[0] != nullptr || k_q4_[0] != nullptr || k_tc_[0] != nullptr)) {
+                (k_pool_[0] != nullptr || k_q_[0] != nullptr || k_q4_[0] != nullptr || k_tc_[0] != nullptr ||
+                 k_i4r_[0] != nullptr)) {
                 k_pool_[a] = k_pool_[0];
                 v_pool_[a] = v_pool_[0];
                 k_scale_[a] = k_scale_[0];
@@ -1669,6 +3409,8 @@ bool PlainModel::load_qwen(std::string& err) {
                 k_tc_[a] = k_tc_[0];
                 v_tc_[a] = v_tc_[0];
                 tc_ring_[a] = tc_ring_[0];
+                k_i4r_[a] = k_i4r_[0];
+                v_i4r_[a] = v_i4r_[0];
                 continue;
             }
             const size_t vram_cells = kv_streamed(a) ? (size_t) (kv_stream_slots_ * qs.n_head_kv * qs.page_size)
@@ -1685,6 +3427,8 @@ bool PlainModel::load_qwen(std::string& err) {
             k_tc_[a] = p.k_tc;
             v_tc_[a] = p.v_tc;
             tc_ring_[a] = p.tc_ring;
+            k_i4r_[a] = p.k_i4r;
+            v_i4r_[a] = p.v_i4r;
             if (ok && kv_streamed(a) && !alloc_kv_host(a, err)) return false;
             if (!ok) {
                 err = "plain model: no VRAM for the K/V cache (" + std::to_string(opt_.max_cells) + " cells)";
@@ -1763,7 +3507,8 @@ bool PlainModel::load_qwen(std::string& err) {
     // the window's buffers
     const uint64_t T = (uint64_t) opt_.max_t, NH = (uint64_t) s.n_head, HD = (uint64_t) s.key_length;
     const uint64_t NKV = (uint64_t) qs.n_head_kv, HV = (uint64_t) s.ssm_dt_rank, ZV = (uint64_t) s.ssm_d_inner;
-    const uint64_t K = (uint64_t) s.n_expert_used, FS = (uint64_t) (dense_ ? s.n_ff : s.n_ff_shexp);
+    const uint64_t K = (uint64_t) s.n_expert_used,
+                   FS = (uint64_t) (dense_ ? s.n_ff : std::max<int64_t>(s.n_ff_shexp, s.n_dense_lead > 0 ? s.n_ff : 0));
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
     hand_w_ = loop ? 2 * s.n_embd : s.n_embd;
     if (!mapped(T * N * 4, (void**) &h_emb_, (void**) &m_emb_) ||
@@ -1778,6 +3523,8 @@ bool PlainModel::load_qwen(std::string& err) {
     attn_scratch_floats_ = (int64_t) k::qsa_decode_attn_scratch_floats(
         sparse_qsa_ ? std::max<int64_t>(opt_.max_cells, 2052) : opt_.max_cells, qs);
     const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, has_mtp_ ? 2 * N : 0});
+    xq_max_in_ = static_cast<int>(max_in);
+    dyn_scratch_ = dynamic_mmvq_scratch_on();
     auto dev = [&](auto** p, uint64_t bytes) {
         void* d = nullptr;
         if (!strata::gpu::alloc_device(&d, (size_t) std::max<uint64_t>(bytes, 256))) return false;
@@ -1786,8 +3533,10 @@ bool PlainModel::load_qwen(std::string& err) {
         return true;
     };
     if (!dev(&step_, T * k::kStepCount * 4) || !dev(&pos_, T * (NH + NKV) * 4) || !dev(&x_, T * N * 4) ||
-        !dev(&hn_, T * N * 4) || !dev(&mix_, T * N * 4) || !dev(&xq_, k::native_q8_1_bytes((int) max_in, (int) T)) ||
+        !dev(&hn_, T * N * 4) || !dev(&mix_, T * N * 4) ||
+        (!dyn_scratch_ && !dev(&xq_, k::native_q8_1_bytes((int) max_in, (int) T))) ||
         (hdmd_block_ > 0 && !dev(&hdmd_buf_, T * max_in * 4)) ||
+        (nemotron_ && !dev(&m2_proj_, T * (uint64_t) mamba2_params().proj_dim() * 4)) ||
         !dev(&qkv_, T * (uint64_t) C * 4) || !dev(&hc_, T * (uint64_t) C * 4) || !dev(&z_, T * ZV * 4) ||
         !dev(&beta_, T * HV * 4) || !dev(&gate_, T * HV * 4) || !dev(&y_, T * ZV * 4) || !dev(&counts_, (T + 1) * 4) ||
         !dev(&qfull_, T * std::max(NH * 2 * HD, 2 * N) * 4) ||
@@ -1795,7 +3544,8 @@ bool PlainModel::load_qwen(std::string& err) {
         !dev(&vcur_, T * NKV * HD * 4) || !dev(&attn_, T * NH * HD * 4) || !dev(&attn32_, T * NH * HD * 4) ||
         !dev(&attn_scratch_, T * (uint64_t) attn_scratch_floats_ * 4) || !dev(&rlog_, T * E * 4) ||
         !dev(&ids_, T * K * 4) || !dev(&w_, T * K * 4) || !dev(&shared_, T * N * 4) || !dev(&sh_g_, (T + 4) * 4) ||
-        !dev(&sh_gate_, T * FS * 2 * 4) || !dev(&sh_up_, T * FS * 4) || !dev(&moe_out_, T * N * 4) ||
+        !dev(&sh_gate_, T * std::max<uint64_t>(FS * 2, (uint64_t) C + ZV) * 4) || !dev(&sh_up_, T * FS * 4) ||
+        !dev(&moe_out_, T * N * 4) ||
         !dev(&logits_, T * (uint64_t) n_vocab_ * 4) || (has_mtp_ && !dev(&mtp_h_, T * N * 4))) {
         err = "plain model: no VRAM for the window's buffers";
         return false;
@@ -1808,24 +3558,49 @@ bool PlainModel::load_qwen(std::string& err) {
                  !dev(&g_post_, T * 2 * 4) || !dev(&g_comb_, T * 4 * 4) || !dev(&g_y_, T * N * 4))) {
         err = "plain model: no VRAM for the loop's mHC buffers"; return false;
     }
+    if (loop_ad_.active &&
+        (!dev(&loop_ad_.anchor, T * N * 4) || !dev(&loop_ad_.m0, T * N * 4) || !dev(&loop_ad_.m_prev, T * N * 4) ||
+         !dev(&loop_ad_.m_penult, T * N * 4) || !dev(&loop_ad_.rank_buf, T * (uint64_t) loop_ad_.max_rank * 4))) {
+        err = "plain model: no VRAM for the looped adapter window buffers"; return false;
+    }
     std::vector<int32_t> counts((size_t) T + 1);
     for (size_t i = 0; i < counts.size(); ++i) counts[i] = (int32_t) i;
     if (!strata::gpu::copy(counts_, counts.data(), counts.size() * 4)) { err = "plain model: the uploads failed"; return false; }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
+    const int init_cap = std::max(1, std::min(opt_.max_t, 4));
+    if (dyn_scratch_ && xq_max_in_ > 0) {
+        const size_t need = k::native_q8_1_bytes(xq_max_in_, init_cap);
+        if (!xq_dyn_.ensure(need, err)) {
+            err = "plain model dynamic MMVQ scratch: " + err;
+            return false;
+        }
+        xq_ = xq_dyn_.data();
+        xq_dyn_.set_batch_cap(init_cap);
+    }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
-    exec_.assign((size_t) opt_.max_t + 1, nullptr);
-    segs_.assign((size_t) opt_.max_t + 1, {});
-    sexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    ssegs_.assign((size_t) opt_.max_t + 1, {});
-    mexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    msegs_.assign((size_t) opt_.max_t + 1, {});
-    rexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    mrexec_.assign((size_t) opt_.max_t + 1, nullptr);
+    init_exec_slots();
+    if (dyn_scratch_ && !ensure_batch_scratch(init_cap, err)) return false;
     return true;
 }
 
+void PlainModel::init_exec_slots() {
+    const size_t n = (size_t) opt_.max_t + 1;
+    exec_.assign(n, nullptr);
+    segs_.assign(n, {});
+    sexec_.assign(n, nullptr);
+    ssegs_.assign(n, {});
+    mexec_.assign(n, nullptr);
+    msegs_.assign(n, {});
+    rexec_.assign(n, nullptr);
+    mrexec_.assign(n, nullptr);
+    exec_tw_.assign(n, int8_t{-1});
+    rexec_tw_.assign(n, int8_t{-1});
+    sexec_qsa_mode_.assign(n, int8_t{-1});
+}
+
 bool PlainModel::prompt_int8() const {
+    if (!spec_.moe_has_gate) return false;
     const char* v = strata::env_get("PLAIN_MMQ");
     if (v != nullptr && std::strtol(v, nullptr, 10) == 0) return false;
     if (!prefill::mmq::chosen()) return false;
@@ -1863,17 +3638,21 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     const uint64_t HV = (uint64_t) s.ssm_dt_rank, ZV = (uint64_t) s.ssm_d_inner;
     const uint64_t C = (uint64_t) (2 * s.ssm_n_group * s.ssm_d_state) + ZV, E = (uint64_t) s.n_expert;
     // FS: the shared expert's width, or qwen35's dense FFN's (its products go through the same buffers)
-    const uint64_t K = (uint64_t) s.n_expert_used, FS = (uint64_t) (dense_ ? s.n_ff : s.n_ff_shexp);
+    const uint64_t K = (uint64_t) s.n_expert_used,
+                   FS = (uint64_t) (dense_ ? s.n_ff : std::max<int64_t>(s.n_ff_shexp, s.n_dense_lead > 0 ? s.n_ff : 0));
     const uint64_t FF = (uint64_t) s.n_ff_exp;
     // the MTP layer's input rows ([embedding | trunk row], 2 N wide) go through qfull and x16
-    const uint64_t U = (uint64_t) T, TK = U * K, QW = std::max<uint64_t>((has_gate_ ? 2u : 1u) * NH * HD, has_mtp_ ? 2 * N : 0);
-    // GLM-5.3-Flash's widest inputs: the four streams (the mHC's mixes), the MLA's output, the dense FFN's down, KDA's
-    const uint64_t gw = glm_ ? std::max<uint64_t>({4 * N, NH * (uint64_t) s.value_length_mla, (uint64_t) s.n_ff,
-                                                   NH * (uint64_t) s.kda_head_dim})
+    const uint64_t U = (uint64_t) T, TK = U * K,
+                   QW = std::max<uint64_t>((has_gate_ ? 2u : 1u) * NH * HD, (has_mtp_ || loop_ad_.active) ? 2 * N : 0);
+    // MLA/DSA models' widest inputs: mHC streams (when g_hc_ > 1), MLA output, dense/shared FFN, KDA, LoRA ranks
+    const uint64_t gw = glm_ ? std::max<uint64_t>({(uint64_t) g_hc_ * N, NH * (uint64_t) s.value_length_mla,
+                                                   (uint64_t) s.n_ff, (uint64_t) s.n_ff_shexp,
+                                                   NH * (uint64_t) s.kda_head_dim,
+                                                   (uint64_t) s.q_lora_rank, (uint64_t) s.kv_lora_rank})
                              : 0;
-    const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, FF, has_mtp_ ? 2 * N : 0, gw});
+    const uint64_t max_in = std::max<uint64_t>({N, ZV, glm_ ? uint64_t{0} : NH * HD, FS, FF, has_mtp_ ? 2 * N : 0, gw});
     b.T = T;
-    b.gu_elems = (int64_t) (2 * FF * N);
+    b.gu_elems = (int64_t) ((s.moe_has_gate ? 2 : 1) * FF * N);
     b.d_elems = (int64_t) (N * FF);
     b.int8 = prompt_int8();
     b.int8_below = b.int8 ? prompt_int8_below() : INT64_MAX;
@@ -1888,13 +3667,18 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     for (const Block& bl : blocks_) all.push_back(&bl);
     if (has_mtp_) all.push_back(&mtp_);
     for (const Block* bl : all)
-        for (const W* w : {&bl->qkv, &bl->z, &bl->alpha, &bl->beta, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o,
-                           &bl->sh_gate, &bl->sh_up, &bl->sh_down})
+        for (const W* w : {&bl->qkv, &bl->z, &bl->alpha, &bl->beta, &bl->ssm_in, &bl->ssm_out, &bl->q, &bl->k, &bl->v,
+                           &bl->o, &bl->sh_gate, &bl->sh_up, &bl->sh_down})
             b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
-    for (const GBlock& g : gblocks_)
-        for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b, &g.q_a,
-                           &g.q_b, &g.kv_a, &g.idx_q_b, &g.idx_k, &g.idx_gate, &g.o, &g.ffn_gate, &g.ffn_up, &g.ffn_down})
+    auto scan_gblock = [&](const GBlock& g) {
+        for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b,
+                           &g.gdn_qkv, &g.gdn_z, &g.gdn_alpha, &g.gdn_beta, &g.q_a, &g.q_b, &g.kv_a, &g.attn_gate,
+                           &g.idx_q_b, &g.idx_k, &g.idx_gate, &g.idx_proj_w, &g.o, &g.ffn_gate, &g.ffn_up,
+                           &g.ffn_down})
             b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
+    };
+    for (const GBlock& g : gblocks_) scan_gblock(g);
+    if (glm_ && has_mtp_) scan_gblock(gmtp_);
     b.gemm_elems = std::min<int64_t>(b.gemm_elems, (int64_t) 1 << 25);
     uint64_t at = 0, in = 0;   // in: the bytes taken in piece pi
     size_t pi = 0;
@@ -1922,20 +3706,71 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         at += n;
     };
     take(b.x, U * N * 4); take(b.hn, U * N * 4); take(b.mix, U * N * 4); take(b.x16, U * max_in * 2);
-    take(b.qkv, U * C * 4); take(b.z, U * ZV * 4); take(b.ab, U * 2 * HV * 4); take(b.gate, U * HV * 4);
-    take(b.beta, U * HV * 4); take(b.h, U * C * 4); take(b.y, U * ZV * 4); take(b.y16, U * ZV * 2);
-    take(b.qfull, U * QW * 4); take(b.qcur, U * NH * HD * 4); take(b.kraw, U * NKV * HD * 4);
-    take(b.kcur, U * NKV * HD * 4); take(b.vcur, U * NKV * HD * 4); take(b.attn, U * NH * HD * 4);
-    take(b.attn32, U * NH * HD * 4);
-    take(b.steps, U * k::kStepCount * 4); take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4);
+    // For MLA/DSA models (glm_), two per-chunk ping-pong slabs g_absT / g_abs ([U][NH * KVR]) cover every
+    // mutually disjoint phase scratch (GDN qkv/z/y/h/y16, MLA abs/lat/vo/iq, MoE gu/hh, dense/shared SwiGLU ffg/ffu),
+    // cutting device scratch per token in half so prompt_borrow fits 2x longer chunks with half as many PCIe misses.
+    const uint64_t glm_slab_w = glm_ ? NH * (uint64_t) s.kv_lora_rank : 0;
+    const bool glm_alias_gdn = glm_ && s.kda_head_dim == 0 && C > 0 && (C + 2 * ZV) <= glm_slab_w &&
+                               (C * 4 + ZV * 2) <= glm_slab_w * 4;
+    const bool glm_alias_moe = glm_ && !dense_ && (K * 2 * FF) <= glm_slab_w && (K * FF) <= glm_slab_w;
+    if (glm_) {
+        take(b.g_absT, U * glm_slab_w * 4);
+        take(b.g_abs, U * glm_slab_w * 4);
+    }
+    if (glm_alias_gdn) {
+        b.qkv = b.g_absT;
+        b.z = b.g_absT != nullptr ? b.g_absT + U * C : nullptr;
+        b.y = b.g_absT != nullptr ? b.g_absT + U * (C + ZV) : nullptr;
+        b.h = b.g_abs;
+        b.y16 = b.g_abs != nullptr ? reinterpret_cast<uint16_t*>(b.g_abs + U * C) : nullptr;
+    } else {
+        take(b.qkv, nemotron_ ? 0 : U * C * 4); take(b.z, nemotron_ ? 0 : U * ZV * 4);
+        take(b.h, U * C * 4); take(b.y, U * ZV * 4); take(b.y16, U * ZV * 2);
+        if (nemotron_) {
+            const k::Mamba2Params mp = mamba2_params();
+            take(b.m2_proj, U * (uint64_t) mp.proj_dim() * 4);
+            take(b.m2_ssd, k::mamba2_ssd_scratch_bytes(mp));
+        }
+    }
+    take(b.ab, nemotron_ ? 0 : U * 2 * HV * 4); take(b.gate, nemotron_ ? 0 : U * HV * 4);
+    take(b.beta, nemotron_ ? 0 : U * HV * 4);
+    if (!glm_) {
+        take(b.qfull, U * QW * 4); take(b.qcur, U * NH * HD * 4); take(b.kraw, U * NKV * HD * 4);
+        take(b.kcur, U * NKV * HD * 4); take(b.vcur, U * NKV * HD * 4); take(b.attn, U * NH * HD * 4);
+        take(b.attn32, U * NH * HD * 4);
+    }
+    take(b.steps, U * k::kStepCount * 4);
+    if (!glm_) { take(b.pos_q, U * NH * 4); take(b.pos_k, U * NKV * 4); }
     if (sparse_qsa_) {
-        const uint64_t rows = std::min<uint64_t>(U, 64);
+        const uint64_t qsa_row_bytes = ((uint64_t) (opt_.max_cells / 4 + 1) + 2052) * 4;
+        const uint64_t qsa_cap_bytes = (tight_vram_ ? 16ull : 32ull) << 20;
+        const uint64_t rows = std::min<uint64_t>(
+            U, std::clamp<uint64_t>(qsa_cap_bytes / std::max<uint64_t>(qsa_row_bytes, 1), 64, 512));
+        b.qsa_rows = (int64_t) rows;
         take(b.qsa_raw, U * 128 * 4); take(b.qsa_query, U * 512 * 4);
         take(b.qsa_scores, rows * (uint64_t) (opt_.max_cells / 4 + 1) * 4);
         take(b.qsa_ids, rows * 2052 * 4);
     }
+    if (loop_ad_.active) {
+        take(b.loop_anchor, U * N * 4);
+        take(b.loop_m0, U * N * 4);
+        take(b.loop_m_prev, U * N * 4);
+        take(b.loop_m_penult, U * N * 4);
+        take(b.loop_rank, U * (uint64_t) loop_ad_.max_rank * 4);
+    }
     take(b.rlog, U * E * 4); take(b.ids, TK * 4); take(b.w, TK * 4); take(b.shared, U * N * 4);
-    take(b.sh_g, (U + 4) * 4); take(b.sh_gate, U * FS * 4); take(b.sh_up, U * FS * 4);
+    if (!glm_) {
+        take(b.sh_g, (U + 4) * 4);
+        if (rad_ != nullptr) {
+            take(b.sh_gate, U * std::max<uint64_t>(FS * 2, C + ZV) * 4);
+            b.sh_up = b.sh_gate != nullptr ? b.sh_gate + U * FS : nullptr;
+            take(b.iqr_xq, U * max_in);
+            take(b.iqr_xs, U * (max_in / 128) * 4);
+        } else {
+            take(b.sh_gate, U * FS * 4);
+            take(b.sh_up, U * FS * 4);
+        }
+    }
     // the FP16 path's: the routed rows and the SwiGLU in FP16, kGroup experts' FP16 weights, the down product's rows
     // in grouped order (the int8 one writes them in routing order, straight into parts); beside the int8 products'
     // where a chunk of T tokens reaches int8_below rows an expert spread over every expert.  They are 0.9 GB at 8192
@@ -1951,7 +3786,16 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     bool any_tail = false;
     for (const auto& f : lay.fmt) any_tail = any_tail || f.tail_off != 0;
     const uint64_t dm_need = (b.f16 || any_tail) ? 1 : 0;
-    take(b.xs16, f16 * TK * N * 2); take(b.gu, TK * 2 * FF * 4); take(b.hh, TK * FF * 4); take(b.h16, f16 * TK * FF * 2);
+    take(b.xs16, f16 * TK * N * 2);
+    if (glm_alias_moe) {
+        b.gu = b.g_absT;
+        b.hh = b.g_abs;
+    } else if (rad_ != nullptr && dense_ && loop_ad_.active) {
+        take(b.gu, U * FS * 4); take(b.hh, 0);
+    } else {
+        take(b.gu, TK * (s.moe_has_gate ? 2 : 1) * FF * 4); take(b.hh, TK * FF * 4);
+    }
+    take(b.h16, f16 * TK * FF * 2);
     take(b.dm, dm_need * TK * N * 4); take(b.parts, TK * N * 4); take(b.moe_out, U * N * 4);
     take(b.src, TK * 4); take(b.slot, TK * 4); take(b.bounds, (E + 1) * 4); take(b.entry, TK * 4);
     take(b.dq_gu, f16 * (uint64_t) PromptBufs::kGroup * (uint64_t) b.gu_elems * 2);
@@ -1969,9 +3813,13 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     for (const Block* bl : all)
         for (const W* w : {&bl->qkv, &bl->z, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o})
             dup = dup || k::iq_mmq_type_dup(w->type);
-    for (const GBlock& g : gblocks_)
-        for (const W* w : {&g.q, &g.k, &g.v, &g.o, &g.q_a, &g.q_b, &g.ffn_gate, &g.ffn_down})
+    auto scan_dup = [&](const GBlock& g) {
+        for (const W* w : {&g.q, &g.k, &g.v, &g.gdn_qkv, &g.gdn_z, &g.o, &g.q_a, &g.q_b, &g.kv_a, &g.k_b, &g.v_b,
+                           &g.attn_gate, &g.idx_q_b, &g.idx_k, &g.idx_proj_w, &g.ffn_gate, &g.ffn_up, &g.ffn_down})
             dup = dup || k::iq_mmq_type_dup(w->type);
+    };
+    for (const GBlock& g : gblocks_) scan_dup(g);
+    if (glm_ && has_mtp_) scan_dup(gmtp_);
     dup = dup || (has_mtp_ && k::iq_mmq_type_dup(mtp_eh_.type));
     const uint64_t rep = dup ? 2 : 1;
     const uint64_t xq_cols = rep * std::max<uint64_t>(TK * N, U * max_in);   // the routed rows', or a dense input's
@@ -1989,7 +3837,11 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         const uint64_t pairs = (uint64_t) n_pages_ * NKV * (uint64_t) qs.page_size;
         const uint64_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
                        q4 = pairs * (uint64_t) k::kv_q4_bytes_per_head((int) HD);
-        if (opt_.kv_q4 == 1) { take(b.kv_stage.k_q4, q4); take(b.kv_stage.v_q4, q4); }
+        if (opt_.kv_i4r != 0) {
+            const uint64_t i4 = pairs * (uint64_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
+            take(b.kv_stage.k_i4r, i4); take(b.kv_stage.v_i4r, i4);
+            b.kv_stage.i4r_bits = opt_.kv_i4r;
+        } else if (opt_.kv_q4 == 1) { take(b.kv_stage.k_q4, q4); take(b.kv_stage.v_q4, q4); }
         else if (opt_.kv_q4 == 2) {
             take(b.kv_stage.k_q, codes); take(b.kv_stage.k_scale, scales); take(b.kv_stage.v_q4, q4);
         } else if (opt_.kv_int8) {
@@ -2002,27 +3854,68 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         take(b.g_comb, U * 4 * 4); take(b.g_y, U * N * 4);
     }
     if (glm_) {   // plain_prompt_glm5.cpp
-        const uint64_t HC = 4, MIX = (2 + HC) * HC, S = (uint64_t) s.kda_head_dim, GC = NH * S;
+        const uint64_t HC = (uint64_t) g_hc_, MIX = HC > 1 ? (2 + HC) * HC : 0;
+        const uint64_t S = (uint64_t) s.kda_head_dim, GC = NH * S;
         const uint64_t QLR = (uint64_t) s.q_lora_rank, KVR = (uint64_t) s.kv_lora_rank;
         const uint64_t QK = (uint64_t) s.key_length_mla, VD = (uint64_t) s.value_length_mla;
         const uint64_t IH = (uint64_t) s.idx_n_head, ID = (uint64_t) s.idx_key_length;
         const uint64_t FW = (uint64_t) std::max<int64_t>(s.n_ff, s.n_ff_shexp);
-        const uint64_t blocks = (uint64_t) (opt_.max_cells / s.idx_kpool + 1);
-        k::QsaShapes qs;
-        qs.idx_block = s.idx_kpool;
-        qs.idx_top_k = s.idx_top_k;
-        const uint64_t cap = (uint64_t) k::qsa_selection_width(k::kTopkMaxCells, qs);
-        take(b.g_hs, U * HC * N * 4); take(b.g_mixes, U * MIX * 4); take(b.g_post, U * HC * 4);
-        take(b.g_comb, U * HC * HC * 4); take(b.g_y, U * N * 4); take(b.g_steps, U * k::kStepCount * 4);
-        for (float** p : {&b.g_q, &b.g_k, &b.g_v, &b.g_qc, &b.g_kc, &b.g_vc, &b.g_f, &b.g_gate, &b.g_g2, &b.g_o, &b.g_oy})
-            take(*p, U * GC * 4);
-        take(b.g_fa, U * S * 4); take(b.g_ga, U * S * 4); take(b.g_beta, U * NH * 4);
-        take(b.g_qa, U * QLR * 4); take(b.g_qr, U * QLR * 4); take(b.g_qb, U * NH * QK * 4); take(b.g_qbT, U * NH * QK * 4);
-        for (float** p : {&b.g_absT, &b.g_abs, &b.g_lat, &b.g_latT}) take(*p, U * NH * KVR * 4);
-        take(b.g_kv, U * KVR * 4); take(b.g_voT, U * NH * VD * 4); take(b.g_vo, U * NH * VD * 4);
-        take(b.g_iq, U * IH * ID * 4); take(b.g_ik, U * ID * 4); take(b.g_ig, U * ID * 4); take(b.g_iw, U * IH * 4);
-        take(b.g_scores, U * blocks * 4); take(b.g_ids, U * cap * 4);
-        take(b.g_ffg, U * FW * 4); take(b.g_ffu, U * FW * 4);
+        const uint64_t blocks = s.idx_kpool > 0 ? (uint64_t) (opt_.max_cells / s.idx_kpool + 1) : 0;
+        const uint64_t score_rows = s.idx_kpool == 1 ? std::min<uint64_t>(U, 64) : U;
+        b.g_score_rows = (int64_t) score_rows;
+        uint64_t cap = 0;
+        if (s.idx_top_k > 0 && s.idx_kpool > 0) {
+            k::QsaShapes qs;
+            qs.idx_block = s.idx_kpool;
+            qs.idx_top_k = s.idx_top_k;
+            cap = (uint64_t) k::qsa_selection_width(k::kTopkMaxCells, qs);
+        }
+        if (HC > 1) {
+            take(b.g_hs, U * HC * N * 4); take(b.g_mixes, U * MIX * 4); take(b.g_post, U * HC * 4);
+            take(b.g_comb, U * HC * HC * 4); take(b.g_y, U * N * 4);
+        }
+        take(b.g_steps, U * k::kStepCount * 4);
+        if (S > 0) {
+            for (float** p : {&b.g_q, &b.g_k, &b.g_v, &b.g_qc, &b.g_kc, &b.g_vc, &b.g_f, &b.g_gate, &b.g_g2, &b.g_o, &b.g_oy})
+                take(*p, U * GC * 4);
+            take(b.g_fa, U * S * 4); take(b.g_ga, U * S * 4); take(b.g_beta, U * NH * 4);
+        }
+        take(b.g_qa, U * QLR * 4); take(b.g_qr, U * QLR * 4); take(b.g_qb, U * NH * QK * 4);
+        take(b.g_qbT, U * std::max<uint64_t>(NH * QK, has_mtp_ ? 2 * N : 0) * 4);
+        b.g_lat = b.g_absT;
+        b.g_latT = b.g_abs;
+        take(b.g_kv, U * KVR * 4);
+        if (VD <= KVR) {
+            b.g_voT = b.g_absT;
+            b.g_vo = b.g_abs;
+        } else {
+            take(b.g_voT, U * NH * VD * 4);
+            take(b.g_vo, U * NH * VD * 4);
+        }
+        if (g_qk_rope_ > 0) {
+            take(b.g_qpe, U * NH * (uint64_t) g_qk_rope_ * 4);
+            take(b.g_kpe, U * (uint64_t) g_qk_rope_ * 4);
+            take(b.g_kvraw, U * (uint64_t) g_lat_w_ * 4);
+        }
+        if (g_gated_attn_) take(b.g_agate, U * NH * VD * 4);
+        if (s.norm_gate_rank > 0) {
+            take(b.g_gn_h, U * (uint64_t) s.norm_gate_rank * 4);
+            take(b.g_gn_g, U * std::max<uint64_t>({N, QLR, KVR}) * 4);
+        }
+        if (s.idx_top_k > 0) {
+            if (IH * ID <= glm_slab_w) b.g_iq = b.g_absT;
+            else take(b.g_iq, U * IH * ID * 4);
+            take(b.g_ik, U * ID * 4);
+            if (s.idx_kpool > 1) take(b.g_ig, U * ID * 4);
+            take(b.g_iw, U * IH * 4);
+            take(b.g_scores, score_rows * blocks * 4); take(b.g_ids, U * cap * 4);
+        }
+        if (FW <= glm_slab_w) {
+            b.g_ffg = b.g_absT;
+            b.g_ffu = b.g_abs;
+        } else {
+            take(b.g_ffg, U * FW * 4); take(b.g_ffu, U * FW * 4);
+        }
     }
     dev_bytes = at;
     at = 0;
@@ -2103,22 +3996,32 @@ uint64_t PlainModel::encoder_buffer_bytes(int64_t T) {
 
 bool PlainModel::open_experts(std::string& err) {
     const ModelSpec& s = spec_;
-    n_moe_ = s.n_moe_layers() + (model_mtp_ ? 1 : 0);
+    const bool mtp_moe = model_mtp_ && !mtp_dense_;
+    n_moe_ = s.n_moe_layers() + (mtp_moe ? 1 : 0);
     const int64_t L = n_moe_, E = s.n_expert;
     // this stage's MoE layers: its blocks', then the MTP layer's (the tiers' last MoE layer)
     moe_local_.clear();
     for (int64_t l = lb_; l < le_; ++l)
         if (s.layer_routes(l)) moe_local_.push_back(s.moe_index(l));
     moe_trunk_ = (int64_t) moe_local_.size();
-    if (has_mtp_) moe_local_.push_back(L - 1);
+    if (has_mtp_ && !mtp_dense_) moe_local_.push_back(L - 1);
     const int64_t LS = (int64_t) moe_local_.size();
     level_zero_ = Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero;
     if (root_ == this) {
-        std::vector<int64_t> blocks;
-        for (int64_t l = 0; l < s.n_layer; ++l)
-            if (s.layer_routes(l)) blocks.push_back(l);
-        if (model_mtp_) blocks.push_back(s.n_layer);   // the MTP layer's experts: the tiers' last MoE layer
-        if (!expert_layout_from_gguf(opt_.gguf, blocks, E, s.n_embd, s.n_ff_exp, err)) return false;
+        if (st_dir_ != nullptr) {
+            if (!build_safetensors_expert_layout(s, err)) return false;
+        } else {
+            std::vector<int64_t> blocks;
+            for (int64_t l = 0; l < s.n_layer; ++l)
+                if (s.layer_routes(l)) blocks.push_back(l);
+            if (mtp_moe) blocks.push_back(s.n_layer);   // the MTP layer's experts: the tiers' last MoE layer
+            if (!expert_layout_from_gguf(opt_.gguf, blocks, E, s.n_embd, s.n_ff_exp, err)) return false;
+        }
+        if (s.moe_act != 0) {
+            auto lay_copy = k::cpu::expert_layout();
+            for (auto& f : lay_copy.fmt) f.act = s.moe_act;
+            k::cpu::expert_layout_set(lay_copy);
+        }
     }
     const auto& lay = k::cpu::expert_layout();
     if (const std::vector<std::string> bad = native_layer_problems(true); !bad.empty()) {
@@ -2133,7 +4036,9 @@ bool PlainModel::open_experts(std::string& err) {
     // with 85 GiB and 29 GiB left, 24 GiB of them ran (2026-10-19).  So the room there counts the VRAM as well (every
     // Level Zero GPU's, with a layer split).  The root opens the tier; the later stages read from it.
     if (root_ == this) {
-        in_ram_ = !opt_.mmap_experts && opt_.resident_gib == 0;
+        const bool stream_req = (opt_.stream_experts || strata::env_auto("STREAM_EXPERTS") == 1) &&
+                                !opt_.mmap_experts && opt_.resident_gib == 0;
+        in_ram_ = !opt_.mmap_experts && !stream_req && opt_.resident_gib == 0;
         // a shared arena an engine before this one filled (the server's, across an image job's unload) is in RAM
         // already, and counted as used: its RAM is not asked for again
         if (in_ram_ && !(!opt_.shared_arena.empty() && PinnedArena::shared_filled(opt_.shared_arena))) {
@@ -2161,25 +4066,63 @@ bool PlainModel::open_experts(std::string& err) {
                 in_ram_ = false;
             }
         }
-        if (in_ram_) {
+        if (st_dir_ != nullptr) {
+            // If all experts fit in VRAM on a single non-elastic GPU, skip allocating and copying a multi-GiB pinned
+            // host arena: fill_tier copies straight from mapped safetensors via small per-thread pinned buffers.
+            bool want_st_ram = in_ram_;
+            if (want_st_ram && !opt_.vram_elastic && first() && last()) {
+                size_t fb = 0, tb = 0;
+                if (strata::gpu::mem_info(&fb, &tb)) {
+                    const uint64_t avail = counted_free(fb, fb, opt_.vram_free_mib);
+                    if (avail >= lay.total + (1536ull << 20)) want_st_ram = false;
+                }
+            }
+            auto st_src = std::make_unique<SafeTensorsExpertSource>();
+            if (!st_src->open(*st_dir_, s, want_st_ram, err)) return false;
+            in_ram_ = !st_src->transient(0, 0);
+            src_own_ = std::move(st_src);
+        } else if (in_ram_) {
             auto arena = std::make_unique<ArenaExpertSource>();
             arena->set_gguf(opt_.gguf);
             strata::gpu::pin_reserve_take();   // the pinned buffers after the arena keep their room (gpu.hpp)
             const bool arena_ok = arena->open(std::string(), L, E, /*threads=*/6, err, opt_.shared_arena);
             strata::gpu::pin_reserve_release_soft();
-            if (!arena_ok) return false;
-            if (!arena->ram_warning().empty())
-                std::fprintf(stderr, "xestrata plain: WARNING: %s\n", arena->ram_warning().c_str());
-            std::fprintf(stderr, "xestrata plain: experts in RAM, %.2f GiB at %.2f GiB/s\n",
-                         (double) lay.total / 1073741824.0, arena->load_gib_per_second());
-            src_own_ = std::move(arena);
-        } else {
-            auto file = std::make_unique<FileExpertSource>();
-            file->set_gguf(opt_.gguf);
-            if (const char* v = strata::env_get("FETCH_THREADS"))   // the prompt's read-ahead threads, as generate.cpp
-                if (const long n = std::strtol(v, nullptr, 10); n > 0) file->set_fetch_threads((int) std::min<long>(n, 256));
-            if (!file->open(std::string(), L, E, err)) return false;
-            src_own_ = std::move(file);
+            if (!arena_ok) {
+                if (startup_retry_enabled()) {
+                    std::fprintf(stderr,
+                                 "xestrata plain: expert arena open failed (%s); relaxing startup to file-backed "
+                                 "resident mode (XESTRATA_STARTUP_RETRY=0 disables)\n",
+                                 err.c_str());
+                    err.clear();
+                    in_ram_ = false;
+                    opt_.mmap_experts = false;
+                    opt_.resident_gib = 0;
+                    opt_.shared_arena.clear();
+                } else {
+                    return false;
+                }
+            } else {
+                if (!arena->ram_warning().empty())
+                    std::fprintf(stderr, "xestrata plain: WARNING: %s\n", arena->ram_warning().c_str());
+                std::fprintf(stderr, "xestrata plain: experts in RAM, %.2f GiB at %.2f GiB/s\n",
+                             (double) lay.total / 1073741824.0, arena->load_gib_per_second());
+                src_own_ = std::move(arena);
+            }
+        }
+        if (st_dir_ == nullptr && !in_ram_) {
+            if (stream_req) {
+                auto gguf = std::make_unique<GgufExpertSource>();
+                if (!gguf->open(opt_.gguf, L, E, err)) return false;
+                std::fprintf(stderr, "xestrata plain: experts streamed from GGUF on demand (--stream-experts): no host arena\n");
+                src_own_ = std::move(gguf);
+            } else {
+                auto file = std::make_unique<FileExpertSource>();
+                file->set_gguf(opt_.gguf);
+                if (const char* v = strata::env_get("FETCH_THREADS"))   // the prompt's read-ahead threads, as generate.cpp
+                    if (const long n = std::strtol(v, nullptr, 10); n > 0) file->set_fetch_threads((int) std::min<long>(n, 256));
+                if (!file->open(std::string(), L, E, err)) return false;
+                src_own_ = std::move(file);
+            }
         }
         src_ = src_own_.get();
         pool_own_ = std::make_unique<k::cpu::ExpertPool>(opt_.pool_workers, /*pin=*/true, opt_.pool_host_works,
@@ -2247,7 +4190,11 @@ bool PlainModel::open_experts(std::string& err) {
             prompt_carve(opt_.prompt_chunk, pb_, nullptr, (uint8_t*) prompt_host_, db, hb);
         }
     }
-    const uint64_t window_b = tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay.max_blob);
+    const VramTierProfile vp_win = detect_vram_tier_profile(total_b_, free_b, lay.total);
+    tight_vram_ = vp_win.tight;
+    const uint64_t scratch_pad = dynamic_mmvq_scratch_on() ? (32ull << 20) : (64ull << 20);
+    const uint64_t window_b =
+        tier_window_bytes(opt_.max_t, s.n_expert_used, s.n_embd, lay.max_blob, vp_win.moe_staging_blobs, scratch_pad);
     uint64_t per_layer_b = 0;
     for (int64_t l : moe_local_) per_layer_b += lay.bytes[(size_t) l];
     // the room, the reserve and the slots a layer takes by the tiers' one rule (plan_tier_room, expert_tier.hpp)
@@ -2323,14 +4270,53 @@ bool PlainModel::open_experts(std::string& err) {
     for (auto& f : free_) std::reverse(f.begin(), f.end());   // taken from the back: the lowest slot first
     cache_.set_max_piece(max_alloc_bytes());   // in pieces where the tier passes the device's largest allocation
     if (opt_.vram_elastic) cache_.set_segment_bytes(opt_.vram_segment_mib << 20);   // (whether it can: above)
-    if (!slot_bytes.empty() && !cache_.open_sized(slot_bytes, L, E, err)) return false;
+    if (!slot_bytes.empty()) {
+        int fake_fails = strata::env_get("TEST_CACHE_FAIL")
+                             ? static_cast<int>(std::strtol(strata::env_get("TEST_CACHE_FAIL"), nullptr, 10))
+                             : 0;
+        const bool can_retry = opt_.expert_slots < 0 && startup_retry_enabled();
+        int failed = 0;
+        for (;;) {
+            bool ok = false;
+            if (fake_fails > 0) {
+                --fake_fails;
+                err = "ExpertCache: device allocation failed: out of memory (XESTRATA_TEST_CACHE_FAIL)";
+            } else {
+                ok = cache_.open_sized(slot_bytes, L, E, err);
+            }
+            if (ok) break;
+            if (!can_retry || failed >= 8 || slot_bytes.size() <= 1) return false;
+            uint64_t total_req = 0;
+            for (const int64_t sb : slot_bytes) total_req += static_cast<uint64_t>((sb + 255) / 256 * 256);
+            uint64_t target = total_req / 4 * 3;
+            size_t fb = 0, tb = 0;
+            if (strata::gpu::mem_info(&fb, &tb)) {
+                const uint64_t now = counted_free(fb, fb, opt_.vram_free_mib);
+                const uint64_t lim = now > window_b + reserve + (64ull << 20) ? now - window_b - reserve - (64ull << 20) : 0;
+                if (lim > 0) target = std::min<uint64_t>(target, lim);
+            }
+            size_t keep = tier_slots_within(slot_bytes, target);
+            if (keep >= slot_bytes.size()) keep = slot_bytes.size() * 3 / 4;
+            if (keep == 0) return false;
+            // Rebuild free_ per-layer queues symmetrically after trimming the tail slots.
+            slot_bytes.resize(keep);
+            slot_layer_.resize(keep);
+            for (auto& fv : free_) fv.clear();
+            for (size_t idx = 0; idx < keep; ++idx) free_[static_cast<size_t>(slot_layer_[idx])].push_back(static_cast<int32_t>(idx));
+            for (auto& fv : free_) std::reverse(fv.begin(), fv.end());
+            ++failed;
+            std::fprintf(stderr, "xestrata plain: %s; retrying a smaller expert tier (%zu slots, attempt %d)\n",
+                         err.c_str(), slot_bytes.size(), failed);
+            err.clear();
+        }
+    }
     n_slots_ = (int64_t) slot_bytes.size();
-    tier_whole_ = q == E;
+    tier_whole_ = (q == E) && (n_slots_ == static_cast<int64_t>(moe_local_.size()) * E);
     if (!opt_.prompt_chunk_given && opt_.prompt_chunk > 0 && prompt_host_ != nullptr && first() && last())
-        auto_prompt_chunk(q == E ? room - per_layer_b * (uint64_t) q : 0);
+        auto_prompt_chunk(tier_whole_ ? room - per_layer_b * (uint64_t) q : 0);
     // every expert has its slot and VRAM is left beside the tier: the prompt's buffers there, for the longest chunk
     // they fit (prompt_borrow then lends no slot, so the prompt reads no expert from RAM)
-    if (q == E && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
+    if (tier_whole_ && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
         const uint64_t left = room - per_layer_b * (uint64_t) q;
         for (int64_t T = opt_.prompt_chunk; T >= 16; T /= 2)
             if (alloc_prompt_dev(T, left)) {
@@ -2357,7 +4343,7 @@ bool PlainModel::open_experts(std::string& err) {
     MoeWindowShape ws;
     ws.n_embd = s.n_embd;
     ws.n_expert = E;
-    ws.k = s.n_expert_used;
+    ws.k = moe_k();
     ws.max_t = opt_.max_t;
     MoeWindowTier tier;
     tier.cache_base = cache_.device_slot(0);
@@ -2366,9 +4352,10 @@ bool PlainModel::open_experts(std::string& err) {
     tier.n_slots = n_slots_;
     if (!win_.init(ws, tier, err)) return false;
     win_.sink()->pcie_mode = 2;   // the PCIe share staged by the copy kernel inside the window (the split's timing)
+    (void) vpr_.init(serve_, cache_.elastic(), "xestrata plain");
     // the windows with every routed expert in VRAM run without the host (resident_plan), as Qwen3.8-Flash-Next's:
     // the residency table on the device, and the ids the host counts after the window (res_count)
-    if (win_.device_plans() && MoeWindow::resident_graph_on() && (int64_t) opt_.max_t * s.n_expert_used <= 256) {
+    if (win_.device_plans() && MoeWindow::resident_graph_on() && (int64_t) opt_.max_t * moe_k() <= 256) {
         void* d = nullptr;
         if (strata::gpu::alloc_device(&d, res_.size() * 4) &&
             mapped((uint64_t) L * (uint64_t) opt_.max_t * (uint64_t) s.n_expert_used * 4, (void**) &h_rroute_,
@@ -2442,15 +4429,29 @@ bool PlainModel::open_experts(std::string& err) {
     if (!opt_.profile.empty())
         std::fprintf(stderr, "xestrata plain: the VRAM tier filled from %s: %lld experts\n", opt_.profile.c_str(),
                      (long long) filled);
-    // the slots the prompt path lends for its longest chunk (prompt_borrow): their experts are kept in RAM too
+    // the slots the prompt path lends for its longest chunk (prompt_borrow): their experts are kept in RAM too.
+    // When lendable VRAM cannot even hold prompt_carve(16), fall back automatically to decode-window prefill (--prompt-chunk 0).
     lend_from_ = -1;
-    if (opt_.prompt_chunk > 0 && prompt_dev_.at.empty() && n_slots_ > 1) {
-        uint64_t db = 0, hb = 0;
-        prompt_carve(opt_.prompt_chunk, pb_, nullptr, nullptr, db, hb);
+    if (opt_.prompt_chunk > 0 && prompt_dev_.at.empty()) {
         const uint64_t* off = cache_.slot_offsets();
-        const int64_t lowest = lend_lowest(n_slots_);
-        lend_from_ = n_slots_;
-        while (off != nullptr && lend_from_ > lowest && off[n_slots_] - off[lend_from_] < db) --lend_from_;
+        const int64_t lowest = n_slots_ > 1 ? lend_lowest(n_slots_) : n_slots_;
+        const uint64_t lendable =
+            (off != nullptr && n_slots_ > 1 && lowest < n_slots_) ? (off[n_slots_] - off[lowest]) : 0;
+        uint64_t min_db = 0, min_hb = 0;
+        prompt_carve(16, pb_, nullptr, nullptr, min_db, min_hb);
+        if (lendable < min_db) {
+            std::fprintf(stderr, "xestrata plain: lendable VRAM (%.1f MiB) < prompt_carve(16) (%.1f MiB): "
+                                 "prompts fall back to decode windows (--prompt-chunk 0)\n",
+                         (double) lendable / 1048576.0, (double) min_db / 1048576.0);
+            if (prompt_host_ != nullptr) { strata::gpu::free(prompt_host_); prompt_host_ = nullptr; }
+            if (hand_host_ != nullptr) { strata::gpu::free(hand_host_); hand_host_ = nullptr; }
+            opt_.prompt_chunk = 0;
+        } else {
+            uint64_t db = 0, hb = 0;
+            prompt_carve(opt_.prompt_chunk, pb_, nullptr, nullptr, db, hb);
+            lend_from_ = n_slots_;
+            while (lend_from_ > lowest && off[n_slots_] - off[lend_from_] < db) --lend_from_;
+        }
     }
     if (!prompt_dev_.at.empty())
         std::fprintf(stderr, "xestrata plain: the prompt's buffers beside the tier, chunks of up to %lld tokens\n",
@@ -2495,9 +4496,11 @@ bool PlainModel::open_dense(std::string& err) {
         total_b_ = t;
         free_b = counted_free(free_b, free_b, opt_.vram_free_mib);   // (mem_info applies STRATA_VRAM_LIMIT_MIB)
     }
-    // what is allocated after (the products' libraries, the graphs) and the driver's margin, as open_experts leaves
-    const uint64_t reserve = opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
-                                                   : core::vram_room(total_b_, /*parts*/ 1, kTierRoomLeast);
+    // what is allocated after (the products' libraries, the graphs, and any post-load drafter) and the driver's
+    // margin, as open_experts leaves
+    const uint64_t reserve = (opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
+                                                    : core::vram_room(total_b_, /*parts*/ 1, kTierRoomLeast)) +
+                             opt_.draft_reserve_bytes;
     const uint64_t room = free_b > reserve ? free_b - reserve : 0;
     if (opt_.prompt_chunk > 0) {
         const int64_t asked = opt_.prompt_chunk;
@@ -2603,6 +4606,10 @@ void PlainModel::pinned_split() {
     if (fixed) keep = "--pcie-frac is given";
     const bool measured = setup_pcie_split(disp_, n_moe_, split_, false, keep, fixed ? opt_.pcie_frac : 0.0,
                                            "xestrata plain");   // overlap: after the hits
+    const std::string model_key = std::filesystem::path(opt_.gguf).filename().string() + ":L" +
+                                  std::to_string(spec_.n_layer) + ":E" + std::to_string(spec_.n_expert);
+    const int cpu_w = disp_.pool != nullptr ? disp_.pool->workers() : 0;
+    const int pmode = win_.sink() != nullptr ? win_.sink()->pcie_mode : 2;
     if (fixed) {   // --pcie-frac: that share in every window, read where the GPU can read it
         disp_.pcie_split = nullptr;
         disp_.pcie_num = (int) std::lround(std::clamp(opt_.pcie_frac, 0.0, 1.0) * 256.0);
@@ -2615,11 +4622,18 @@ void PlainModel::pinned_split() {
         }
         return;
     }
+    const int gpu_idx = dev_ >= 0 ? dev_ : current_device();
+    pcie_auto_.init(model_key, strata::gpu::device_name(gpu_idx), cpu_w, pmode, /*explicit_frac=*/false, disp_,
+                    measured ? &split_ : nullptr, "xestrata plain");
     if (!measured) return;
     // the decode's PCIe share (its size from the times: pcie_split_m): chosen by the first windows (pcie_probe), which
-    // Qwen3.8-Flash-Next's engine does not do; STRATA_PLAIN_DECODE_PCIE=1 / 0: on / off
+    // Qwen3.8-Flash-Next's engine does not do; STRATA_PLAIN_DECODE_PCIE=1 / 0: on / off.
+    // Warm-start from persisted pcie-share.json when available.
     if (const char* v = strata::env_get("PLAIN_DECODE_PCIE")) {
         disp_.pcie_num = std::strtol(v, nullptr, 10) != 0 ? 256 : 0;
+    } else if (pcie_auto_.saved_decode_pcie() >= 0) {
+        disp_.pcie_num = pcie_auto_.saved_decode_pcie() > 0 ? 256 : 0;
+        pcie_probe_ = -1;
     } else {
         disp_.pcie_num = 256;
         pcie_probe_ = 0;
@@ -2694,27 +4708,95 @@ bool PlainModel::fill_tier(const std::vector<std::pair<int64_t, int32_t>>& want,
     return true;
 }
 
+bool PlainModel::preflight_helpers(const std::vector<int>& exclude_devs, std::string& err) {
+    helper_dev_.fill(-1);
+    helper_fit_.fill(false);
+    if (opt_.expert_cache_remote_placement != "stripe" && opt_.expert_cache_remote_placement != "layer") {
+        err = "plain model: --expert-cache-remote-placement takes stripe or layer";
+        return false;
+    }
+    if (!opt_.remote_device.empty()) {
+        std::vector<int> rdevs;
+        bool is_auto = false;
+        if (!parse_remote_devices(opt_.remote_device, exclude_devs, rdevs, is_auto, err)) {
+            err.insert(0, "plain model: ");
+            return false;
+        }
+        if (rdevs.empty() && is_auto) {
+            std::fprintf(stderr, "xestrata plain: --remote-device auto: no secondary discrete GPU available\n");
+            return true;
+        }
+        for (size_t r = 0; r < rdevs.size() && r < 3; ++r) {
+            double free_gib = 0;
+            if (!RemoteExperts::preflight(rdevs[r], free_gib, err)) {
+                err.insert(0, "plain model: --remote-device GPU " + std::to_string(rdevs[r]) + ": ");
+                return false;
+            }
+            helper_dev_[r] = rdevs[r];
+            helper_fit_[r] = opt_.expert_cache_remote[r] <= 0;
+            std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy%s\n",
+                         rdevs[r], strata::gpu::device_name(rdevs[r]).c_str(), free_gib,
+                         helper_fit_[r] ? " (auto-fit)" : "");
+        }
+        return true;
+    }
+    for (int r = 0, next = 1; r < 3; ++r) {
+        if (opt_.expert_cache_remote[(size_t) r] <= 0) continue;
+        while (next < Runtime::count() &&
+               std::find(exclude_devs.begin(), exclude_devs.end(), next) != exclude_devs.end())
+            ++next;
+        double free_gib = 0;
+        if (next >= Runtime::count() || !RemoteExperts::preflight(next, free_gib, err)) {
+            err = "plain model: --expert-cache-device" + std::to_string(r + 1) + ": " +
+                  (next >= Runtime::count() ? std::string("no GPU left that runs no stage") : err);
+            return false;
+        }
+        std::fprintf(stderr, "xestrata plain: helper GPU %d (%s), %.2f GiB free before the experts' RAM copy\n", next,
+                     strata::gpu::device_name(next).c_str(), free_gib);
+        helper_dev_[(size_t) r] = next++;
+    }
+    return true;
+}
+
 bool PlainModel::open_helpers(std::string& err) {
     if (dense_ || std::all_of(helper_dev_.begin(), helper_dev_.end(), [](int d) { return d < 0; })) return true;
     const int64_t L = n_moe_, E = spec_.n_expert;
+    if (L <= 0 || E <= 0 || src_ == nullptr) return true;
     std::vector<uint8_t> claimed((size_t) (L * E), 0);
     for (PlainModel* st : chain())
         for (size_t i = 0; i < st->res_.size() && i < claimed.size(); ++i)
             if (st->res_[i] >= 0) claimed[i] = 1;
     std::array<int, 3> caps{};
-    for (int r = 0; r < 3; ++r) caps[(size_t) r] = helper_dev_[(size_t) r] >= 0 ? opt_.expert_cache_remote[(size_t) r] : 0;
+    const int max_slots = (int) std::min<int64_t>(INT32_MAX, L * E);
+    for (int r = 0; r < 3; ++r) {
+        if (helper_dev_[(size_t) r] < 0) continue;
+        caps[(size_t) r] = helper_fit_[(size_t) r] ? max_slots : opt_.expert_cache_remote[(size_t) r];
+    }
     const auto by = remote_placement(remote_ranking(prior_, L, E), L, E, caps,
                                      opt_.expert_cache_remote_placement == "layer",
                                      [&](int32_t l, int32_t e) { return claimed[(size_t) (l * E + e)] != 0; });
     for (int r = 0; r < 3; ++r) {
         if (helper_dev_[(size_t) r] < 0) continue;
+        if (by[(size_t) r].empty()) {
+            if (helper_fit_[(size_t) r]) {
+                std::fprintf(stderr,
+                             "xestrata plain: helper GPU %d skipped (all experts already resident on GPU 0)\n",
+                             helper_dev_[(size_t) r]);
+                continue;
+            }
+            err = "plain model: GPU" + std::to_string(helper_dev_[(size_t) r]) +
+                  " experts: no unclaimed experts remain";
+            return false;
+        }
         auto h = std::make_unique<RemoteExperts>();
-        if (!h->open(helper_dev_[(size_t) r], caps[(size_t) r], L, E, by[(size_t) r], cache_, *src_, claimed, err)) {
+        if (!h->open(helper_dev_[(size_t) r], caps[(size_t) r], L, E, by[(size_t) r], cache_, *src_, claimed, err,
+                     helper_fit_[(size_t) r])) {
             err.insert(0, "plain model: ");
             return false;
         }
-        std::fprintf(stderr, "xestrata plain: helper GPU %d holds %lld more experts (%.2f GiB), placed %s\n",
-                     helper_dev_[(size_t) r], (long long) h->resident(), h->gib(),
+        std::fprintf(stderr, "xestrata plain: helper GPU %d (%s) holds %lld more experts (%.2f GiB), placed %s\n",
+                     helper_dev_[(size_t) r], strata::gpu::device_name(helper_dev_[(size_t) r]).c_str(),
+                     (long long) h->resident(), h->gib(),
                      opt_.expert_cache_remote_placement.c_str());
         for (PlainModel* st : chain())
             if (st->disp_.remote_count < 3) st->disp_.remote[st->disp_.remote_count++] = h.get();
@@ -2731,8 +4813,89 @@ void PlainModel::finish_experts() {
         return;
     }
     const int64_t E = spec_.n_expert;
-    if (!in_ram_ && (!opt_.mmap_experts || opt_.resident_gib != 0)) {
-        auto* file = static_cast<FileExpertSource*>(src_);
+    if (auto* gguf = dynamic_cast<GgufExpertSource*>(src_); gguf != nullptr) {
+        std::vector<uint8_t> in_vram((size_t) (n_moe_ * E), 0);
+        std::vector<uint8_t> queued((size_t) (n_moe_ * E), 0);
+        for (PlainModel* st : chain())
+            for (int64_t l : st->moe_local_)
+                for (int64_t e = 0; e < E; ++e)
+                    if (st->res_[(size_t) (l * E + e)] >= 0) in_vram[(size_t) (l * E + e)] = 1;
+        std::vector<std::pair<int64_t, int64_t>> miss;
+        auto push_miss = [&](int64_t l, int64_t e) {
+            if (l < 0 || l >= n_moe_ || e < 0 || e >= E) return;
+            const size_t idx = (size_t) (l * E + e);
+            if (in_vram[idx] != 0 || queued[idx] != 0) return;
+            queued[idx] = 1;
+            miss.emplace_back(l, e);
+        };
+        for (const auto& [l, e] : prior_) push_miss(l, e);
+        for (int64_t e = 0; e < E; ++e)
+            for (int64_t l = 0; l < n_moe_; ++l) push_miss(l, e);
+        const size_t n_true_miss = miss.size();
+        if (lend_from_ >= 0) {
+            for (int64_t l : moe_local_)
+                for (int64_t e = 0; e < E; ++e)
+                    if (const int32_t sl = res_[(size_t) (l * E + e)]; sl >= lend_from_)
+                        miss.emplace_back(l, e);
+        }
+        uint64_t cap = 0;
+        const char* mv = strata::env_get("MIRROR_MIB");
+        if (mv != nullptr && mv[0] != '\0') {
+            const long long mib = std::strtoll(mv, nullptr, 10);
+            cap = mib > 0 ? (uint64_t) mib << 20 : 0;
+        } else if (!integrated_gpu(Runtime::get().device())) {
+            detail::HostMemory hm;
+            uint64_t headroom = 8ull << 30;
+            for (PlainModel* st : chain())
+                if (st->level_zero_) headroom += st->total_b_ / 2;
+            headroom = detail::ram_headroom(headroom);
+            if (detail::host_available_memory(hm)) {
+                const uint64_t cma = strata::platform::cma_free_bytes();
+                const uint64_t avail = std::min(hm.available - std::min(hm.available, cma), hm.cgroup_limit);
+                cap = avail > headroom ? avail - headroom : 0;
+            }
+        }
+        if (!miss.empty() && cap > 0) {
+            std::string merr;
+            const auto tm = std::chrono::steady_clock::now();
+            const int64_t got = gguf->mirror(miss, cap, 8, merr);
+            if (got < 0) {
+                std::fprintf(stderr, "xestrata plain: mirroring experts outside VRAM: %s (read from GGUF)\n",
+                             merr.c_str());
+            } else if (got > 0) {
+                std::fprintf(stderr, "xestrata plain: %lld of %zu experts outside VRAM (+ %zu lent) mirrored in pinned "
+                                     "host memory (%.2f GiB, %.1f s)\n",
+                             (long long) got, n_true_miss, miss.size() - n_true_miss,
+                             (double) gguf->mirrored_bytes() / 1073741824.0,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count());
+                if (res_d_ != nullptr) {
+                    std::vector<unsigned long long> tab((size_t) (n_moe_ * E), 0ull);
+                    bool any_readable = false;
+                    for (int64_t l = 0; l < n_moe_; ++l)
+                        for (int64_t e = 0; e < E; ++e) {
+                            const unsigned long long addr = gguf->mirror_address(l, e);
+                            if (addr != 0ull && strata::gpu::kernels_read_host(reinterpret_cast<const void*>(addr))) {
+                                tab[(size_t) (l * E + e)] = addr;
+                                any_readable = true;
+                            }
+                        }
+                    if (any_readable) {
+                        void* td = nullptr;
+                        if (strata::gpu::alloc_device(&td, tab.size() * sizeof(unsigned long long)) &&
+                            strata::gpu::copy(td, tab.data(), tab.size() * sizeof(unsigned long long))) {
+                            allocs_.push_back(td);
+                            mirror_table_d_ = static_cast<unsigned long long*>(td);
+                            k::resident_plan_set_mirror(res_d_, mirror_table_d_, nullptr,
+                                                        static_cast<long long>(n_moe_) * static_cast<long long>(E));
+                        } else if (td != nullptr) {
+                            strata::gpu::free(td);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (auto* file = dynamic_cast<FileExpertSource*>(src_);
+               file != nullptr && !in_ram_ && (!opt_.mmap_experts || opt_.resident_gib != 0)) {
         std::vector<std::pair<int32_t, int32_t>> held, others;
         std::vector<int32_t> slots;
         uint64_t headroom = 8ull << 30;
@@ -2771,7 +4934,26 @@ void PlainModel::finish_experts() {
         // --resident-budget-gib: at most that much, still within what the RAM allows
         const uint64_t budget = opt_.resident_gib > 0 ? (uint64_t) (opt_.resident_gib * 1073741824.0)
                                                       : FileExpertSource::kResidentWhatFits;
-        if (!file->pin_complement(n_slots_, held, slots, why, pin, others, lend_from_, headroom, budget, &order)) {
+#if defined(_WIN32)
+        if (!file->unbuffered()) {
+            std::string uwhy;
+            if (file->begin_startup_unbuffered(uwhy))
+                std::fprintf(stderr, "xestrata plain: RAM copy reads unbuffered (%s)\n", uwhy.c_str());
+        }
+#endif
+        bool comp_ok = file->pin_complement(n_slots_, held, slots, why, pin, others, lend_from_, headroom, budget, &order);
+        if (!comp_ok && pin != Pin::off && startup_retry_enabled()) {
+            const uint64_t relaxed_budget = (budget > 0 && budget != FileExpertSource::kResidentWhatFits)
+                                                ? (budget / 2)
+                                                : FileExpertSource::kResidentWhatFits;
+            std::fprintf(stderr,
+                         "xestrata plain: pinned resident complement failed (%s); retrying pageable with relaxed budget\n",
+                         why.c_str());
+            why.clear();
+            comp_ok = file->pin_complement(n_slots_, held, slots, why, Pin::off, others, lend_from_, headroom,
+                                           relaxed_budget, &order);
+        }
+        if (!comp_ok) {
             std::fprintf(stderr, "xestrata plain: the experts outside the VRAM tier do not fit in RAM (%s): read in "
                                  "place\n", why.c_str());
         } else {
@@ -2783,6 +4965,13 @@ void PlainModel::finish_experts() {
                          file->complement_pinned() ? ", pinned" : "");
             for (PlainModel* st : chain()) st->complement_ = file;
         }
+#if defined(_WIN32)
+        {
+            std::string ewhy;
+            if (!file->end_startup_unbuffered(ewhy))
+                std::fprintf(stderr, "xestrata plain: startup unbuffered end: %s\n", ewhy.c_str());
+        }
+#endif
     }
     // a later stage's GPU copies from the root's RAM copy as from its own pinned memory once it is registered there.
     // Where it cannot be (one maker's pinned host memory on another's GPU: the B70's on the RTX 4070), each copy is a
@@ -2808,8 +4997,28 @@ void PlainModel::finish_experts() {
     }
     for (PlainModel* st : chain()) {   // the GPU reads its share of the misses from the pinned RAM
         const OnDevice on(st->dev_);
-        if ((st->complement_ != nullptr && st->complement_->complement_pinned()) || (in_ram_ && st != this))
+        const auto* gguf_mirror = dynamic_cast<const GgufExpertSource*>(src_);
+        const bool gguf_can_pcie = gguf_mirror != nullptr && gguf_mirror->mirrored_bytes() > 0 &&
+                                   (st == this || gguf_mirror->registered_on(st->dev_));
+        if ((st->complement_ != nullptr && st->complement_->complement_pinned()) || (in_ram_ && st != this) ||
+            gguf_can_pcie)
             st->pinned_split();
+    }
+    ram_adapt2_.init_from_env();
+    if (!opt_.cpu && n_moe_ > 0 && opt_.batch_slots <= 0) {
+        std::vector<int> fs_devs;
+        std::vector<int> fs_card((size_t) n_moe_, 0);
+        const auto ch = chain();
+        for (size_t ci = 0; ci < ch.size(); ++ci) {
+            fs_devs.push_back(ch[ci]->dev_);
+            for (int64_t l : ch[ci]->moe_local_)
+                if (l >= 0 && l < n_moe_) fs_card[(size_t) l] = (int) ci;
+        }
+        fs_swap_.reset(foresight_swap_from_env(n_moe_, E, fs_card, fs_devs));
+        if (fs_swap_) {
+            for (PlainModel* st : ch) st->disp_.fs = fs_swap_.get();
+            if (complement_ != nullptr) complement_->set_foresight_swap(fs_swap_.get());
+        }
     }
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
@@ -2822,6 +5031,7 @@ void PlainModel::finish_experts() {
 }
 
 int64_t PlainModel::resident() const {
+    if (ernie_) return ernie_resident();
     if (loop_) return loop_resident();
     int64_t n = 0;
     for (int32_t r : res_) n += r >= 0;
@@ -2837,16 +5047,27 @@ std::vector<int> PlainModel::pool_worker_cpus() const {
 }
 
 const char* PlainModel::experts_ram() const {
-    return dense_ ? "none" : in_ram_ ? "arena" : complement_ != nullptr && complement_->resident_count() > 0 ? "resident" : "none";
+    if (ernie_) return ernie_experts_ram() > 0 ? "resident" : "none";
+    if (dense_) return "none";
+    if (in_ram_) return "arena";
+    if (complement_ != nullptr && complement_->resident_count() > 0) return "resident";
+    if (const auto* gguf = dynamic_cast<const GgufExpertSource*>(src_); gguf != nullptr && gguf->mirrored_bytes() > 0)
+        return "resident";
+    return "none";
 }
 
 uint64_t PlainModel::experts_ram_bytes() const {
+    if (ernie_) return ernie_experts_ram_bytes();
     if (dense_) return 0;
     if (in_ram_) return (uint64_t) k::cpu::expert_layout().total;
-    return complement_ != nullptr ? (uint64_t) complement_->resident_bytes() : 0;
+    if (complement_ != nullptr) return (uint64_t) complement_->resident_bytes();
+    if (const auto* gguf = dynamic_cast<const GgufExpertSource*>(src_); gguf != nullptr)
+        return gguf->mirrored_bytes();
+    return 0;
 }
 
 int64_t PlainModel::slots() const {
+    if (ernie_) return ernie_slots();
     if (loop_) return loop_slots();
     int64_t n = cache_.slots();   // the live ones: --vram-elastic's shrinks give the tail back
     for (const auto& st : next_) n += st->slots();
@@ -2854,6 +5075,7 @@ int64_t PlainModel::slots() const {
 }
 
 int64_t PlainModel::hits() const {
+    if (ernie_) return ernie_hits();
     if (loop_) return loop_hits();
     int64_t n = disp_.cache_hits;
     for (const auto& st : next_) n += st->hits();
@@ -2861,6 +5083,7 @@ int64_t PlainModel::hits() const {
 }
 
 int64_t PlainModel::misses() const {
+    if (ernie_) return ernie_misses();
     if (loop_) return loop_misses();
     int64_t n = disp_.cache_refused;
     for (const auto& st : next_) n += st->misses();
@@ -2868,6 +5091,7 @@ int64_t PlainModel::misses() const {
 }
 
 int64_t PlainModel::swaps() const {
+    if (ernie_) return ernie_swaps();
     if (loop_) return loop_swaps();
     int64_t n = swaps_total_;
     for (const auto& st : next_) n += st->swaps();
@@ -2879,10 +5103,10 @@ PlainModel::KvPtrs PlainModel::kv_ptrs(size_t a, int slot) const {
     if (slot >= 0) {
         const SlotSession& ss = bslots_[(size_t) slot];
         p = {ss.k_pool[a], ss.v_pool[a], ss.k_scale[a], ss.v_scale[a], ss.k_q[a], ss.v_q[a], ss.k_q4[a], ss.v_q4[a],
-             ss.k_tc[a], ss.v_tc[a], ss.tc_ring[a]};
+             ss.k_tc[a], ss.v_tc[a], ss.tc_ring[a], ss.k_i4r[a], ss.v_i4r[a]};
     } else {
         p = {k_pool_[a], v_pool_[a], k_scale_[a], v_scale_[a], k_q_[a], v_q_[a], k_q4_[a], v_q4_[a], k_tc_[a],
-             v_tc_[a], tc_ring_[a]};
+             v_tc_[a], tc_ring_[a], k_i4r_[a], v_i4r_[a]};
     }
     return p;
 }
@@ -2903,12 +5127,19 @@ k::QsaAttnPools PlainModel::kv_pools(size_t a, int slot) const {
     pools.tc_bits = opt_.kv_tcq;
     pools.tc_ring = p.tc_ring;
     pools.tc_ring_kv = (int) attn_shapes().n_head_kv;
+    pools.k_i4r = p.k_i4r;
+    pools.v_i4r = p.v_i4r;
+    pools.i4r_bits = opt_.kv_i4r;
     pools.page_table = table_of(a);   // the identity (a ring's for a sliding-window layer): a slot's pools have the
                                       // live session's shape
     if (slot < 0 && kv_streamed(a)) {   // the streamed layer: the host copy and the trailing cells the ring holds
         pools.host = kv_host_[a];
         pools.resident = (int32_t) kv_resident_cells_;
         pools.sparse_host = sparse_qsa_;
+    }
+    if (slot < 0 && tree_cur_ != nullptr && tree_mask_dev_ != nullptr) {
+        pools.tree_mask = tree_mask_dev_;
+        pools.tree_pos0 = tree_pos0_;
     }
     return pools;
 }
@@ -2918,9 +5149,12 @@ std::vector<PlainModel::StatePart> PlainModel::kv_planes(size_t a, int slot, siz
     const size_t HD = (size_t) attn_shapes().head_dim;
     const size_t codes = cells * HD, scales = cells * (HD / k::KV_Q8_GROUP) * 2,
                  q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD),
-                 tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq);
+                 tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq),
+                 i4 = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
     std::vector<StatePart> v;
-    if (p.k_tc != nullptr) {
+    if (p.k_i4r != nullptr) {
+        v = {{p.k_i4r, i4}, {p.v_i4r, i4}};
+    } else if (p.k_tc != nullptr) {
         v = {{p.k_tc, tc}, {p.v_tc, tc}};
         if (p.tc_ring != nullptr)   // the whole ring and its coded bound, whatever the cells
             v.push_back({p.tc_ring, k::kv_tcq_ring_bytes((int) HD, (int) attn_shapes().n_head_kv)});
@@ -2936,9 +5170,11 @@ std::vector<PlainModel::StatePart> PlainModel::kv_host_planes(size_t a, size_t c
     const k::KvHostPools& h = kv_host_[a];
     const size_t HD = (size_t) attn_shapes().head_dim;
     const size_t codes = cells * HD, scales = cells * (HD / k::KV_Q8_GROUP) * 2,
-                 q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD);
+                 q4 = cells * (size_t) k::kv_q4_bytes_per_head((int) HD),
+                 i4 = opt_.kv_i4r != 0 ? cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
     std::vector<StatePart> v;
-    if (h.k_pool != nullptr) v = {{h.k_pool, codes * 2, 2}, {h.v_pool, codes * 2, 2}};
+    if (h.k_i4r != nullptr) v = {{h.k_i4r, i4}, {h.v_i4r, i4}};
+    else if (h.k_pool != nullptr) v = {{h.k_pool, codes * 2, 2}, {h.v_pool, codes * 2, 2}};
     else if (h.k_q4 != nullptr) v = {{h.k_q4, q4}, {h.v_q4, q4}};
     else if (h.v_q4 != nullptr) v = {{h.k_q, codes}, {h.k_scale, scales}, {h.v_q4, q4}};
     else if (h.k_q != nullptr) v = {{h.k_q, codes}, {h.v_q, codes}, {h.k_scale, scales}, {h.v_scale, scales}};
@@ -2951,7 +5187,8 @@ uint64_t PlainModel::kv_host_bytes() const {
     const uint64_t pairs = (uint64_t) n_pages_ * qs.n_head_kv * qs.page_size;   // one layer, the whole context
     const uint64_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
                    q4 = pairs * (uint64_t) k::kv_q4_bytes_per_head((int) HD);
-    const uint64_t per = opt_.kv_q4 == 1 ? 2 * q4
+    const uint64_t per = opt_.kv_i4r != 0 ? 2 * pairs * (uint64_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r)
+                       : opt_.kv_q4 == 1 ? 2 * q4
                        : opt_.kv_q4 == 2 ? codes + scales + q4
                        : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
     uint64_t layers = 0;   // the attention layers that would stream: non-recurrent, non-sliding-window, and the MTP's
@@ -2961,9 +5198,9 @@ uint64_t PlainModel::kv_host_bytes() const {
     return per * layers;
 }
 
-// Does the whole context's K/V fit the VRAM beside this stage's own weights (the dense part and the head; the
-// expert tier is elastic, its partial residency normal)?  The auto rule's VRAM half (resolve_kv_resident): the
-// weights from the metadata, nothing allocated yet, the same reserve auto_gpu_layers takes.
+// Does the whole context's K/V fit the remaining VRAM at the point resolve_kv_resident runs (all dense weights, head,
+// MTP, Looped adapter, QSA indexers, GDN states and draft head are already allocated in VRAM and reflected in
+// mem_info's free memory; only the elastic MoE expert tier and prompt scratch are allocated afterward)?
 bool PlainModel::kv_resident_fits_vram() const {
     size_t f = 0, t = 0;
     {
@@ -2971,23 +5208,6 @@ bool PlainModel::kv_resident_fits_vram() const {
         if (!strata::gpu::mem_info(&f, &t)) return true;   // unknown: the RAM rule alone decides
     }
     const uint64_t free_b = counted_free(f, f, opt_.vram_free_mib);
-    const ModelSpec& s = spec_;
-    const bool last = le_ == s.n_layer;
-    uint64_t weights = 0;
-    for (size_t i = 0; i < model_->size(); ++i)
-        for (const TensorInfo& ti : model_->shard(i).tensors()) {
-            if (ti.name.rfind("blk.", 0) == 0) {
-                if (ti.name.find("_exps.") != std::string::npos) continue;   // the expert tier: elastic
-                const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
-                if ((l >= lb_ && l < le_) || (has_mtp_ && l == s.n_layer)) weights += uploaded_bytes(ti);
-            } else if (last && (ti.name == head_name() || ti.name == "output_norm.weight")) {
-                weights += uploaded_bytes(ti);
-            }
-        }
-    for (int64_t l = lb_; l < le_; ++l)
-        if (s.recurrent[(size_t) l])
-            weights += (uint64_t) (s.ssm_d_state * s.ssm_dt_rank * s.ssm_d_state +
-                                   (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner) * 3) * 4;
     const uint64_t reserve = opt_.reserve_mib >= 0
                                  ? (uint64_t) opt_.reserve_mib << 20
                                  : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + (1ull << 30);
@@ -2996,31 +5216,51 @@ bool PlainModel::kv_resident_fits_vram() const {
     const uint64_t cells = (uint64_t) opt_.max_cells * (uint64_t) qs.n_head_kv;
     const uint64_t codes = cells * (size_t) qs.head_dim, scales = cells * ((size_t) qs.head_dim / k::KV_Q8_GROUP) * 2,
                    q4 = cells * (uint64_t) k::kv_q4_bytes_per_head((int) qs.head_dim);
-    const uint64_t one = opt_.kv_q4 == 1 ? 2 * q4
+    const uint64_t one = opt_.kv_i4r != 0 ? 2 * cells * (uint64_t) k::kv_i4r_bytes_per_head((int) qs.head_dim, opt_.kv_i4r)
+                       : opt_.kv_q4 == 1 ? 2 * q4
                        : opt_.kv_q4 == 2 ? codes + scales + q4
                        : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes;
     uint64_t kv = 0;
     for (int64_t l = lb_; l < le_; ++l)
         if (blocks_[(size_t) l].attn >= 0 && !attn_swa_[(size_t) blocks_[(size_t) l].attn]) kv += one;
     if (has_mtp_ && !attn_swa_[(size_t) mtp_.attn]) kv += one;
-    return weights + reserve + kv <= free_b;
+    return reserve + kv <= free_b;
 }
 
 bool PlainModel::resolve_kv_resident(std::string& err) {
     kv_resident_cells_ = 0;
+    kv_split_cpu_ = false;
+    int64_t kv_vram = opt_.kv_vram;
+    if (kv_vram <= 0) {
+        if (const char* e = strata::env_get("KV_VRAM")) {
+            const long long v = std::strtoll(e, nullptr, 10);
+            if (v > 0) kv_vram = v;
+        }
+    }
     if (glm_ || opt_.cpu || cpu_tail_ != nullptr || opt_.encoder || opt_.batch_slots > 0) {
-        if (opt_.kv_resident > 0 && first())
-            std::fprintf(stderr, "xestrata plain: --kv-resident is off: %s\n",
-                         glm_ ? "GLM-5.3-Flash's DSA caches stream with --kv-ram"
+        if ((opt_.kv_resident > 0 || kv_vram > 0) && first())
+            std::fprintf(stderr, "xestrata plain: %s is off: %s\n", kv_vram > 0 ? "--kv-vram" : "--kv-resident",
+                         glm_ ? "MLA/DSA caches stream with --kv-ram"
                               : opt_.encoder ? "an encoder reads no decode context"
                               : opt_.batch_slots > 0 ? "--batch" : "the CPU's forward");
         opt_.kv_resident = 0;
+        opt_.kv_vram = 0;
         return true;
     }
     if (opt_.kv_tcq != 0) {   // the trellis-coded pools have no host copy (kv_q8.hpp)
-        if (opt_.kv_resident > 0 && first())
-            std::fprintf(stderr, "xestrata plain: --kv-resident is off: the trellis-coded K/V (tcq4/tcq5) has no host copy\n");
+        if ((opt_.kv_resident > 0 || kv_vram > 0) && first())
+            std::fprintf(stderr, "xestrata plain: %s is off: the trellis-coded K/V (tcq4/tcq5) has no host copy\n",
+                         kv_vram > 0 ? "--kv-vram" : "--kv-resident");
         opt_.kv_resident = 0;
+        opt_.kv_vram = 0;
+        return true;
+    }
+    if (kv_vram > 0) {
+        const int64_t want = std::max<int64_t>(kv_vram, attn_shapes().page_size);
+        opt_.kv_vram = want;
+        opt_.kv_resident = want;
+        kv_resident_cells_ = want;
+        kv_split_cpu_ = true;
         return true;
     }
     int64_t want = opt_.kv_resident;
@@ -3070,9 +5310,11 @@ bool PlainModel::alloc_kv_host(size_t a, std::string& err) {
     const size_t HD = (size_t) qs.head_dim;
     const size_t pairs = (size_t) (n_pages_ * qs.n_head_kv * qs.page_size);
     const size_t codes = pairs * HD, scales = pairs * (HD / k::KV_Q8_GROUP) * 2,
-                 q4 = pairs * (size_t) k::kv_q4_bytes_per_head((int) HD);
+                 q4 = pairs * (size_t) k::kv_q4_bytes_per_head((int) HD),
+                 i4 = opt_.kv_i4r != 0 ? pairs * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r) : 0;
     // One pinned block a layer, the pools its slices (Qwen3.8-Flash-Next's layer.cpp, the same form).
-    const size_t bytes = (opt_.kv_q4 == 1 ? 2 * q4
+    const size_t bytes = (opt_.kv_i4r != 0 ? 2 * i4
+                        : opt_.kv_q4 == 1 ? 2 * q4
                         : opt_.kv_q4 == 2 ? codes + scales + q4
                         : opt_.kv_int8 ? 2 * codes + 2 * scales : 4 * codes) + size_t{4} * 256;
     void* hp = nullptr;
@@ -3087,7 +5329,8 @@ bool PlainModel::alloc_kv_host(size_t a, std::string& err) {
         used = (used + n * sizeof(std::remove_pointer_t<P>) + 15) & ~(uint64_t) 15;
     };
     k::KvHostPools h;
-    if (opt_.kv_q4 == 1) { take(h.k_q4, q4); take(h.v_q4, q4); }
+    if (opt_.kv_i4r != 0) { take(h.k_i4r, i4); take(h.v_i4r, i4); h.i4r_bits = opt_.kv_i4r; }
+    else if (opt_.kv_q4 == 1) { take(h.k_q4, q4); take(h.v_q4, q4); }
     else if (opt_.kv_q4 == 2) { take(h.k_q, codes); take(h.k_scale, scales / 2); take(h.v_q4, q4); }
     else if (opt_.kv_int8) { take(h.k_q, codes); take(h.v_q, codes); take(h.k_scale, scales / 2); take(h.v_scale, scales / 2); }
     else { take(h.k_pool, codes); take(h.v_pool, codes); }
@@ -3114,7 +5357,11 @@ bool PlainModel::alloc_kv(KvPtrs& p, size_t cells, bool vmm) {
         allocs_.push_back(q);
         return true;
     };
-    if (opt_.kv_tcq != 0) {
+    if (opt_.kv_i4r != 0) {
+        const size_t i4 = cells * (size_t) k::kv_i4r_bytes_per_head((int) HD, opt_.kv_i4r);
+        take(p.k_i4r, i4);
+        take(p.v_i4r, i4);
+    } else if (opt_.kv_tcq != 0) {
         const size_t tc = cells * (size_t) k::kv_tcq_bytes_per_head((int) HD, opt_.kv_tcq);
         take(p.k_tc, tc);
         take(p.v_tc, tc);
@@ -3187,7 +5434,9 @@ bool PlainModel::kv_grow_to(int64_t cells, std::string& err) {
         std::string answer;
         if (!vram(reserve + (int64_t) (need >> 20) + 1, answer, err)) return false;
     }
-    if (!kv_map(target, err)) return false;
+    if (!kv_map(target, err)) {
+        if (conversation_park_vram_release_all() == 0 || !kv_map(target, err)) return false;
+    }
     std::fprintf(stderr, "xestrata plain: the K/V grown to %lld cells (%.2f GiB more); the expert tier %lld -> %lld slots, "
                          "in %.0f ms\n", (long long) kv_cells_, (double) need / 1073741824.0, (long long) slots0,
                  (long long) cache_.slots(),
@@ -3210,9 +5459,10 @@ bool PlainModel::kv_trim(int64_t cells, int64_t hold, std::string& err) {
         kv_elastic_unmap(r, keep, r.chunks(), [](VmmChunk h) { vmm_chunk_free(h); });
     }
     const int64_t from = kv_cells_, slots0 = cache_.slots();
-    kv_cells_ = pages * qs.page_size;
+    kv_cells_ = std::min<int64_t>(opt_.max_cells, pages * qs.page_size);
     std::string answer;
     if (cache_.segmented() && !vram(-1, answer, err)) return false;   // the tier takes the VRAM back
+    pcie_auto_.flush();
     std::fprintf(stderr, "xestrata plain: the K/V trimmed from %lld to %lld cells; the expert tier %lld -> %lld slots\n",
                  (long long) from, (long long) kv_cells_, (long long) slots0, (long long) cache_.slots());
     return true;
@@ -3235,9 +5485,15 @@ void PlainModel::kv_append_cells(size_t a, int slot, const int32_t* steps, int n
         ap.k_pool = p.k_pool; ap.v_pool = p.v_pool;
         ap.k_q = p.k_q; ap.v_q = p.v_q; ap.k_scale = p.k_scale; ap.v_scale = p.v_scale;
         ap.k_q4 = p.k_q4; ap.v_q4 = p.v_q4;
+        ap.k_i4r = p.k_i4r; ap.v_i4r = p.v_i4r; ap.i4r_bits = opt_.kv_i4r;
         return ap;
     };
-    if (p.k_tc != nullptr) {   // trellis-coded (Y5): no host copy, the ring and the codebook on the device
+    if (p.k_i4r != nullptr) {   // rotated midrise 4/6-bit (kv_i4r.hpp)
+        k::KvAppend ap = base();
+        ap.k = kc; ap.v = vc;
+        ap.host = streamed ? &host : nullptr; ap.stage = stage;
+        k::kv_append_cells(ap, qs, cs);
+    } else if (p.k_tc != nullptr) {   // trellis-coded (Y5): no host copy, the ring and the codebook on the device
         k::KvAppend ka;
         ka.step = steps;
         ka.step_stride = k::kStepCount;
@@ -3322,6 +5578,8 @@ bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err
         for (auto& f : free_) f.erase(std::remove_if(f.begin(), f.end(), [&](int32_t s) { return s >= live; }), f.end());
     } else if (mapped < cache_.full_bytes()) {
         const int64_t had = cache_.slots();
+        if (std::string unpin_note; maybe_unpin_on_ram_pressure(src_, 0, unpin_note) > 0)
+            std::fprintf(stderr, "xestrata plain: dynamic unpin under RAM pressure: %s\n", unpin_note.c_str());
         std::string gerr;
         if (!cache_.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = cache_.slots();
@@ -3375,6 +5633,7 @@ bool PlainModel::vram(int64_t reserve_mib, std::string& answer, std::string& err
 }
 
 int64_t PlainModel::offloaded() const {
+    if (ernie_) return ernie_offloaded();
     if (loop_) return loop_offloaded();
     int64_t n = disp_.offload_entries;
     for (const auto& st : next_) n += st->offloaded();
@@ -3383,19 +5642,29 @@ int64_t PlainModel::offloaded() const {
 
 // the arena holds every expert in RAM; read in place, the RAM copy and the files count apart (FileExpertSource)
 int64_t PlainModel::ram_reads() const {
+    if (ernie_) return ernie_ram_reads();
     if (loop_) return loop_ram_reads();
     if (src_ == nullptr) return 0;   // a dense model
-    return in_ram_ ? src_->reads() : static_cast<const FileExpertSource*>(src_)->ram_reads();
+    if (in_ram_) return src_->reads();
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->ram_reads();
+    return 0;
 }
 
 int64_t PlainModel::file_reads() const {
+    if (ernie_) return ernie_file_reads();
     if (loop_) return loop_file_reads();
-    return in_ram_ || src_ == nullptr ? 0 : static_cast<const FileExpertSource*>(src_)->file_reads();
+    if (in_ram_ || src_ == nullptr) return 0;
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->file_reads();
+    if (const auto* gguf = dynamic_cast<const GgufExpertSource*>(src_)) return gguf->reads();
+    return 0;
 }
 
 uint64_t PlainModel::file_read_bytes() const {
+    if (ernie_) return ernie_file_read_bytes();
     if (loop_) return loop_file_read_bytes();
-    return in_ram_ || src_ == nullptr ? 0 : static_cast<const FileExpertSource*>(src_)->file_read_bytes();
+    if (in_ram_ || src_ == nullptr) return 0;
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(src_)) return file->file_read_bytes();
+    return 0;
 }
 
 k::QsaShapes PlainModel::attn_shapes() const {
@@ -3418,6 +5687,7 @@ std::vector<int64_t> PlainModel::split_points() const {
 
 bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err) {
     if (n < 0 || n > opt_.max_cells) { err = "plain model: positions past the context"; return false; }
+    if (ernie_) return true;
     if (loop_) return true;   // Inkling2Loop uses 1D relative positions, not 3D M-RoPE
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
@@ -3551,6 +5821,30 @@ bool PlainModel::load_embedding(std::string& err) {
     const GgufModel& m = *model_;
     size_t at = 0;
     const TensorInfo* t = m.find("token_embd.weight", &at);
+    if (t == nullptr && yskn_ != nullptr) yskn_emb_ = yskn_->find_tensor("embed_tokens");
+    if (t == nullptr && yskn_emb_ != nullptr) {
+        // YASAKANI's coded table (engine35.cpp's checks): rows of the vocabulary, the hidden size, row layout, an H512
+        // input rotation; its residual tables (.res, .res2) of the same rotation add before it
+        const strata::yskn::TensorDesc& d = *yskn_emb_;
+        if (d.role != "embedding" || d.layout != "row" || d.cols != spec_.n_embd || d.has_rot_out) {
+            err = "plain model: the .yskn's embed_tokens is not the coded embedding this engine reads";
+            return false;
+        }
+        for (const char* r : {"embed_tokens.res", "embed_tokens.res2"})
+            if (const strata::yskn::TensorDesc* e = yskn_->find_tensor(r)) {
+                if (e->layout != "row" || e->rows != d.rows || e->cols != d.cols ||
+                    e->rot_in.sign_offset != d.rot_in.sign_offset || e->rot_in.sign_seed != d.rot_in.sign_seed) {
+                    err = std::string("plain model: the .yskn's ") + r + " is not a residual of embed_tokens";
+                    return false;
+                }
+                yskn_emb_extra_.push_back(e);
+            }
+        yskn_emb_signs_ = strata::yskn::sign_stream(d.rot_in.rule, d.rot_in.sign_seed, d.rot_in.sign_offset, (size_t) d.cols);
+        n_vocab_ = d.rows;
+        emb_ = nullptr;
+        emb_row_ = 0;
+        return true;
+    }
     if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) spec_.n_embd || !m.in_bounds(*t, at)) {
         err = "plain model: token_embd.weight is missing or of another width";
         return false;
@@ -3567,14 +5861,36 @@ void PlainModel::set_embeddings(const std::vector<const float*>* rows) {
     for (PlainModel* st : chain()) st->emb_rows_ = rows;
 }
 
-bool PlainModel::embed(int32_t tok, int64_t pos, float* dst) const {
+bool PlainModel::embed(int32_t tok, int64_t pos, float* dst, bool mtp) const {
     if (tok < 0 || tok >= n_vocab_) return false;
-    if (emb_rows_ != nullptr && pos >= 0 && pos < (int64_t) emb_rows_->size() && (*emb_rows_)[(size_t) pos] != nullptr) {
+    if (!mtp && emb_rows_ != nullptr && pos >= 0 && pos < (int64_t) emb_rows_->size() &&
+        (*emb_rows_)[(size_t) pos] != nullptr) {
         std::memcpy(dst, (*emb_rows_)[(size_t) pos], (size_t) spec_.n_embd * 4);
         return true;
     }
-    if (!k::cpu::native_row_to_float(emb_type_, emb_ + (size_t) tok * emb_row_, dst, spec_.n_embd)) return false;
-    if (hdmd_block_ > 0 && hdmd_inv_weights_.count("token_embd.weight") != 0) {
+    const bool use_mtp = mtp && mtp_emb_ != nullptr;
+    if (!use_mtp && rad_emb_ != nullptr) {
+        strata::kernels::iqr::cpu::embed_lookup(*rad_emb_, &tok, 1, dst, spec_.n_embd);
+        return true;
+    }
+    if (!use_mtp && yskn_emb_ != nullptr) {   // decoded on the host, rounded to BF16 as YASAKANI's embedding kernel writes it
+        strata::yskn::embedding_row(*yskn_, *yskn_emb_, yskn_emb_extra_, yskn_emb_signs_, tok, dst);
+        for (int64_t i = 0; i < spec_.n_embd; ++i) dst[i] = k::f32_from_bf16(k::bf16_from_f32(dst[i]));
+        return true;
+    }
+    const uint8_t* src = use_mtp ? mtp_emb_ : emb_;
+    const int etype = use_mtp ? mtp_emb_type_ : emb_type_;
+    const size_t erow = use_mtp ? mtp_emb_row_ : emb_row_;
+    if (etype == kBF16) {
+        const auto* h = reinterpret_cast<const uint16_t*>(src + (size_t) tok * erow);
+        for (int64_t i = 0; i < spec_.n_embd; ++i) {
+            const uint32_t u = (uint32_t) h[i] << 16;
+            std::memcpy(&dst[i], &u, 4);
+        }
+    } else if (!k::cpu::native_row_to_float(etype, src + (size_t) tok * erow, dst, spec_.n_embd)) {
+        return false;
+    }
+    if (!use_mtp && hdmd_block_ > 0 && hdmd_inv_weights_.count("token_embd.weight") != 0) {
         k::cpu::hadamard_rotate(dst, (int) spec_.n_embd, hdmd_block_, nullptr);
         if (emb_inv_signs_ != nullptr)
             for (int64_t i = 0; i < spec_.n_embd; ++i) dst[i] *= emb_inv_signs_[i];
@@ -3595,6 +5911,7 @@ void PlainModel::embed_ahead(const int32_t* tokens, int64_t n) const {
 
 void PlainModel::set_sampler(const strata::kernels::SamplerParams& sp) {
     sampler_ = sp;
+    if (ernie_) ernie_set_sampler(sp);
     if (loop_) loop_set_sampler(sp);
     for (auto& st : next_) st->sampler_ = sp;
 }
@@ -3612,7 +5929,7 @@ bool PlainModel::cpu_load(std::string& err) {
         err = std::string("plain model: ") + e.what();
         return false;
     }
-    if (!read_model_spec(model_->meta(), spec_, err)) return false;
+    if (!read_model_spec(model_->meta(), spec_, err) || !moe_top_k_check(err)) return false;
     if (opt_.vision || opt_.encoder || opt_.batch_slots > 0 || !opt_.split_at.empty() || opt_.split_auto) {
         err = "plain model: --device cpu runs one conversation of text: no pictures, batches or layer split";
         return false;
@@ -3649,6 +5966,7 @@ bool PlainModel::cpu_run(const int32_t* tokens, int64_t n, int64_t pos, int rows
 }
 
 bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err) {
+    if (ernie_) return ernie_set_logit_bias(bias, err);
     if (loop_) return loop_set_logit_bias(bias, err);
     if (cpu_ != nullptr) {
         if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
@@ -3674,6 +5992,7 @@ bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err
 }
 
 bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
+    if (ernie_) return ernie_set_allowed_rows(row, row != nullptr ? 1 : 0, err);
     if (loop_) return loop_set_allowed(row, err);
     if (cpu_ != nullptr) {   // the same row for each of a window's rows
         const size_t words = (size_t) (n_vocab_ + 31) / 32;
@@ -3702,6 +6021,7 @@ bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
 }
 
 bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err) {
+    if (ernie_) return ernie_set_allowed_rows(rows, T, err);
     if (loop_) return loop_set_allowed_rows(rows, T, err);
     if (cpu_ != nullptr) {
         if (rows != nullptr && (T < 1 || T > opt_.max_t)) { err = "plain model: mask rows out of range"; return false; }
@@ -3729,6 +6049,7 @@ bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err)
 }
 
 bool PlainModel::set_history(const int32_t* tokens, int n, std::string& err) {
+    if (ernie_) return ernie_set_history(tokens, n, err);
     if (loop_) return loop_set_history(tokens, n, err);
     if (cpu_ != nullptr) {   // the same history for each of a window's rows
         cpu_hist_len_ = std::max(0, n);
@@ -3804,12 +6125,27 @@ bool PlainModel::set_slot_logit_bias(int slot, const std::vector<float>& bias, s
     return true;
 }
 
+bool PlainModel::ensure_cand_buf(std::string& err) {
+    if (h_cand_ != nullptr) return true;
+    const size_t rows = (size_t) std::max(opt_.max_t, (int) k::kWindowMaxT);
+    if (!mapped(rows * sizeof(k::SampleCandidates), (void**) &h_cand_, (void**) &m_cand_)) {
+        err = "plain model: mapped candidate staging allocation failed";
+        return false;
+    }
+    return true;
+}
+
 void PlainModel::pick(const float* logits, int T, int64_t pos, int32_t* out, strata::gpu::Stream cs) const {
     k::SamplerParams sp = sampler_;
     sp.counter = (uint64_t) pos;   // row t's draw: position pos + t
     sp.logit_bias = bias_on_ ? bias_dev_ : nullptr;
     sp.allowed = allowed_on_ ? allowed_dev_ : nullptr;
     const bool hist = hist_len_ > 0 && sp.penalty_last_n > 0;
+    if (capture_cands_ && m_cand_ != nullptr && !sp.greedy && sp.temperature > 0.0f) {
+        k::sample_candidates(logits, T, (int) n_vocab_, hist ? hist_dev_ : nullptr, hist ? hist_len_ : 0, sp, m_cand_,
+                             out, cs);
+        return;
+    }
     k::sample_tokens(logits, T, (int) n_vocab_, hist ? hist_dev_ : nullptr, hist ? hist_len_ : 0, sp, out, cs);
 }
 
@@ -3842,14 +6178,15 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens, bool 
         parts.push_back({ib.block_pos, 4, 4});
     }
     if (recurrent_only && ring_pages_ == 0) return parts;
-    if (glm_) {   // per DSA block: its latent and indexer rows a cell, the pools that the cells close
-        const int64_t KVR = s.kv_lora_rank, ID = s.idx_key_length;
-        const int64_t pools = std::min<int64_t>(g_max_blocks_, tokens / s.idx_kpool + 1);
+    if (glm_) {   // per DSA/MLA block: its latent and indexer rows a cell, the pools that the cells close
+        const int64_t lat_w = g_lat_w_ > 0 ? g_lat_w_ : s.kv_lora_rank;
+        const int64_t ID = s.idx_key_length;
+        const int64_t pools = s.idx_kpool > 0 ? std::min<int64_t>(g_max_blocks_, tokens / s.idx_kpool + 1) : 0;
         for (size_t d = 0; d < g_latent_.size(); ++d) {
             if (g_latent_[d] == nullptr) continue;
-            parts.push_back({g_latent_[d], (size_t) (tokens * KVR) * 2, 2});
-            parts.push_back({g_idx_cache_[d], (size_t) (tokens * 2 * ID) * 4, 4});
-            parts.push_back({g_pooled_[d], (size_t) (pools * ID) * 4, 4});
+            parts.push_back({g_latent_[d], (size_t) (tokens * lat_w) * 2, 2});
+            if (g_idx_cache_[d] != nullptr) parts.push_back({g_idx_cache_[d], (size_t) (tokens * 2 * ID) * 4, 4});
+            if (g_pooled_[d] != nullptr && pools > 0) parts.push_back({g_pooled_[d], (size_t) (pools * ID) * 4, 4});
         }
         return parts;
     }
@@ -3893,6 +6230,7 @@ size_t PlainModel::Snapshot::bytes() const {
 }
 
 size_t PlainModel::state_bytes(int64_t tokens) const {
+    if (ernie_) return ernie_state_bytes(tokens);
     if (loop_) return loop_state_bytes(tokens);
     if (cpu_ != nullptr) return cpu_->state_bytes(tokens, true);
     size_t n = 0;
@@ -3911,6 +6249,7 @@ static void cpu_snapshot(const PlainCpu& c, int64_t tokens, bool kv, PlainModel:
 }
 
 bool PlainModel::recurrent() const {
+    if (ernie_) return true;   // HCA ring buffer + compressor tail
     if (loop_) return true;
     if (cpu_ != nullptr || (cpu_tail_ != nullptr && cpu_tail_->recurrent())) return true;
     for (const PlainModel* st : const_cast<PlainModel*>(this)->chain())
@@ -3919,6 +6258,7 @@ bool PlainModel::recurrent() const {
 }
 
 bool PlainModel::can_rewind(int64_t to, int64_t end) const {
+    if (ernie_) return false;
     if (loop_) return false;
     if (cpu_ != nullptr) return !cpu_->recurrent() && to >= 0;   // its K/V keeps every cell
     if (cpu_tail_ != nullptr && cpu_tail_->recurrent()) return false;
@@ -3955,24 +6295,32 @@ bool PlainModel::tail_and_head(int T, int64_t pos, std::string& err) {
 }
 
 bool PlainModel::save_state(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
+    if (ernie_) return ernie_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, true, snap); return true; }
     return save_parts(tokens, false, snap, err);
 }
 
 bool PlainModel::restore_state(const Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
+    if (ernie_) return ernie_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, true, err);
     return restore_parts(snap, false, err);
 }
 
 bool PlainModel::save_recurrent(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
+    if (ernie_) return ernie_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (cpu_ != nullptr) { cpu_snapshot(*cpu_, tokens, false, snap); return true; }
     return save_parts(tokens, true, snap, err);
 }
 
 bool PlainModel::restore_recurrent(const Snapshot& snap, std::string& err) {
+    if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
+    if (ernie_) return ernie_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (cpu_ != nullptr) return cpu_->restore(snap.parts, false, err);
     return restore_parts(snap, true, err);
@@ -4000,11 +6348,14 @@ bool PlainModel::copy_session(int from, int to, int64_t tokens, bool recurrent_o
         if (!st->settle_swaps(true, err)) return false;
         const std::vector<StatePart> src = st->state_parts(tokens, recurrent_only, from);
         const std::vector<StatePart> dst = st->state_parts(tokens, recurrent_only, to);
+        std::vector<strata::gpu::CopyOp> ops;
+        ops.reserve(src.size());
         for (size_t i = 0; i < src.size(); ++i)
-            if (src[i].bytes > 0 && !strata::gpu::copy_async(dst[i].dev, src[i].dev, src[i].bytes, st->cs_)) {
-                err = std::string("plain model: copying a session: ") + strata::gpu::last_error();
-                return false;
-            }
+            if (src[i].bytes > 0) ops.push_back({dst[i].dev, src[i].dev, src[i].bytes});
+        if (!ops.empty() && !strata::gpu::copy_batch_async(ops.data(), ops.size(), st->cs_, "plain session copy")) {
+            err = std::string("plain model: copying a session: ") + strata::gpu::last_error();
+            return false;
+        }
         if (!strata::gpu::stream_sync(st->cs_)) {
             err = std::string("plain model: copying a session: ") + strata::gpu::last_error();
             return false;
@@ -4012,6 +6363,7 @@ bool PlainModel::copy_session(int from, int to, int64_t tokens, bool recurrent_o
         if (to < 0) {
             st->cur_ = -1;
             st->drafts_.clear();
+            st->draft_dists_.clear();
             st->mtp_h_set_ = false;
         }
     }
@@ -4042,7 +6394,8 @@ bool PlainModel::alloc_batch_slots(std::string& err) {
         ss.conv_snap.assign(snaps ? gdn_conv_.size() : 0, nullptr);
         for (auto* v : {&ss.k_pool, &ss.v_pool, &ss.k_scale, &ss.v_scale}) v->assign(k_pool_.size(), nullptr);
         for (auto* v : {&ss.k_q, &ss.v_q}) v->assign(k_pool_.size(), nullptr);
-        for (auto* v : {&ss.k_q4, &ss.v_q4, &ss.k_tc, &ss.v_tc, &ss.tc_ring}) v->assign(k_pool_.size(), nullptr);
+        for (auto* v : {&ss.k_q4, &ss.v_q4, &ss.k_tc, &ss.v_tc, &ss.tc_ring, &ss.k_i4r, &ss.v_i4r})
+            v->assign(k_pool_.size(), nullptr);
         bool ok = true;
         auto take = [&](auto*& p, size_t bytes) {
             if (!ok || !strata::gpu::alloc_device(&p, bytes) || !strata::gpu::memset(p, 0, bytes)) return ok = false;
@@ -4073,6 +6426,8 @@ bool PlainModel::alloc_batch_slots(std::string& err) {
             ss.k_tc[a] = p.k_tc;
             ss.v_tc[a] = p.v_tc;
             ss.tc_ring[a] = p.tc_ring;
+            ss.k_i4r[a] = p.k_i4r;
+            ss.v_i4r[a] = p.v_i4r;
         }
         if (!ok) break;   // what this slot took stays in allocs_ (freed with the model)
         bslots_.push_back(std::move(ss));
@@ -4153,6 +6508,7 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
         }
         st->cur_ = -1;
         st->drafts_.clear();
+        st->draft_dists_.clear();
         st->mtp_h_set_ = false;
         // the rings hold the window before the state's tokens, and nothing older
         st->ring_end_ = snap.tokens;
@@ -4161,18 +6517,21 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
             const k::QsaShapes qs = st->attn_shapes();
             const int64_t pages = (snap.tokens + qs.page_size - 1) / qs.page_size;
             const int64_t b0 = std::max<int64_t>(0, pages - st->kv_stream_slots_);
-            const int fmt = st->opt_.kv_q4 == 1 ? k::kKvQ4 : st->opt_.kv_q4 == 2 ? k::kKvHybrid
+            const int fmt = st->opt_.kv_i4r == 4 ? k::kKvI4r : st->opt_.kv_i4r == 6 ? k::kKvI6r
+                          : st->opt_.kv_q4 == 1 ? k::kKvQ4 : st->opt_.kv_q4 == 2 ? k::kKvHybrid
                           : st->opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
             for (size_t a = 0; a < st->k_pool_.size(); ++a)
                 if (st->kv_streamed(a))
                     k::kv_ring_restore(st->kv_pools(a), st->kv_host_[a], fmt, b0, pages, st->kv_stream_slots_, qs,
                                        st->cs_);
         }
+        if (st->twindex_ && st->twindex_->ready()) st->twindex_->recompress_all(snap.tokens / 4, st->cs_);
     }
     return true;
 }
 
 bool PlainModel::reset(std::string& err) {
+    if (ernie_) return ernie_reset(err);
     if (loop_) return loop_reset(err);
     if (cpu_ != nullptr) {
         cpu_->reset();
@@ -4183,6 +6542,10 @@ bool PlainModel::reset(std::string& err) {
         if (!st->reset(err)) return false;
     }
     if (glm_) return reset_glm5(err);
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = std::string("plain model: ") + strata::gpu::last_error();
+        return false;
+    }
     if (cpu_tail_ != nullptr) cpu_tail_->reset();
     bool ok = true;
     for (float* p : gdn_state_) ok = ok && (p == nullptr || strata::gpu::memset(p, 0, state_bytes_));
@@ -4206,9 +6569,11 @@ bool PlainModel::reset(std::string& err) {
              strata::gpu::memset(ib.pooled, 0, (size_t) (opt_.max_cells / 4 + 1) * 128 * 4) &&
              strata::gpu::memset(ib.block_pos, 0, 4);
     }
+    if (twindex_ && twindex_->ready()) twindex_->reset_all(nullptr);
     ring_end_ = ring_from_ = 0;
     cur_ = -1;
     drafts_.clear();
+    draft_dists_.clear();
     if (!ok) err = "plain model: resetting the state failed";
     return ok;
 }
@@ -4230,11 +6595,11 @@ void PlainModel::pool_fn(void* user, const float* x_f, const int32_t* ids, const
 }
 
 bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring, std::vector<strata::gpu::Graph*>& segs,
-                              strata::gpu::Stream cs, std::string& err) {
+                              strata::gpu::Stream cs, std::string& err, bool tail_only) {
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, HV = s.ssm_dt_rank, HK = s.ssm_n_group;
     const int64_t ZV = s.ssm_d_inner, S = s.ssm_d_state, C = 2 * HK * S + ZV, E = s.n_expert;
-    const int64_t FS = dense_ ? s.n_ff : s.n_ff_shexp;
+    const int64_t FS = (dense_ || b.dense_ffn) ? s.n_ff : s.n_ff_shexp;
     const float eps = (float) s.rms_eps;
     const k::QsaShapes qs = attn_shapes();
     const int64_t NKV = qs.n_head_kv;
@@ -4242,7 +6607,45 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const int32_t* pos_q = pos_;
     const int32_t* pos_k = pos_ + (size_t) opt_.max_t * NH;
     bool xq_is_rot = false;
+    const float* yskn_x_cur = nullptr;
+    const int8_t* yskn_si_cur = nullptr;
+    const int32_t* yskn_pi_cur = nullptr;
+    int yskn_cols_cur = 0, yskn_t_cur = 0;
+    const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+    const float* iqr_x_cur = nullptr;
+    int iqr_k_cur = 0, iqr_t_cur = 0;
     auto proj = [&](const W& w, const float* x, float* y, int ncols, bool quantize) {
+        if (w.iq != nullptr) {
+            const bool reuse = x == iqr_x_cur && w.n_in == iqr_k_cur && ncols == iqr_t_cur;
+            if (!reuse) {
+                k::iqr::had_quant_act_i8(x, w.n_in, ncols, w.n_in, iqr_xq_, iqr_xs_, iqr_mode, cs);
+                iqr_x_cur = x == hn_ ? x : nullptr;
+                iqr_k_cur = w.n_in;
+                iqr_t_cur = ncols;
+            }
+            k::iqr::gemm(*w.iq, iqr_xq_, iqr_xs_, ncols, y, w.n_out, cs);
+            return;
+        }
+        if (w.yk != nullptr) {   // a .yskn matrix: from the FP32 rows (its own rotation and int8, reused across shared inputs)
+            const k::YsknDev& d = *w.yk;
+            if (ncols <= k::kYsknMaxRows || (ncols <= k::kYsknMmaRows && k::yskn_mma_take(ncols, cs))) {
+                const k::YsknScratch ys = k::yskn_scratch_parts(d, yskn_scratch_);
+                const bool reuse = x == yskn_x_cur && d.sign_in == yskn_si_cur && d.perm_in == yskn_pi_cur &&
+                                   d.cols == yskn_cols_cur && ncols == yskn_t_cur;
+                if (!reuse) k::yskn_act(d, x, w.n_in, ncols, ys.xq, ys.alpha, cs);
+                k::yskn_gemv_auto(d, ys.xq, ys.alpha, ncols, ys.part, cs);
+                k::yskn_finish(d, ys.part, ys.alpha, ncols, y, w.n_out, cs);
+                yskn_x_cur = x == hn_ ? x : nullptr;
+                yskn_si_cur = d.sign_in;
+                yskn_pi_cur = d.perm_in;
+                yskn_cols_cur = d.cols;
+                yskn_t_cur = ncols;
+            } else {
+                yskn_x_cur = nullptr;
+                k::yskn_proj(d, x, w.n_in, ncols, y, w.n_out, yskn_scratch_, cs);
+            }
+            return;
+        }
         if (w.hdmd_block > 0) {
             if (!quantize && xq_is_rot && !w.hdmd_gdn_v_perm && x == hn_ && w.type != kBF16 && w.type != kF32) {
                 k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
@@ -4286,7 +6689,17 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
     };
     const bool mhc = b.hc_attn_fn.data != nullptr;
-    const int64_t visit = mhc ? &b - blocks_.data() : -1;
+    const int64_t visit = (&b >= blocks_.data() && &b < blocks_.data() + blocks_.size()) ? &b - blocks_.data() : -1;
+    const BlockLoopLoras* lr =
+        (loop_ad_.active && visit >= 0 && (size_t) visit < loop_ad_.visit_loras.size() &&
+         loop_ad_.visit_loras[(size_t) visit].any())
+            ? &loop_ad_.visit_loras[(size_t) visit]
+            : nullptr;
+    auto add_lora = [&](const LoopLoraPair& p, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in,
+                        int64_t n_out) {
+        if (p.a != nullptr)
+            k::loop_lora_add(x, ldx, p.a, p.b_eff, y, ldy, loop_ad_.rank_buf, T, (int) n_in, (int) n_out, p.rank, cs);
+    };
     auto route = [&](const W& fn, const float* bias) {
         k::f32_gemv_fp32_mmvf_multi(g_hs_, 2 * N, static_cast<const float*>(fn.data), g_mixes_, 8, 2 * N, 8, T, cs);
         k::glm5_hc_pre(g_hs_, g_mixes_, nullptr, bias, 1e-6f, 0, (int) s.mhc_iterations,
@@ -4296,20 +6709,112 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (s.physical_layer(visit) == s.mhc_start) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
         route(b.hc_attn_fn, b.hc_attn_bias);
     }
-    // the norm writes the q8_1 rows the projections read as well
-    k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    // the norm writes the q8_1 rows the projections read as well (not needed when every matrix is .yskn, .rad or BF16/F32)
+    yskn_x_cur = nullptr;
+    iqr_x_cur = nullptr;
+    const bool iqr_attn = !nemotron_ && (b.recurrent ? (b.qkv_all.iq != nullptr || b.qkv.iq != nullptr) : (b.q.iq != nullptr));
+    const bool attn_no_q8 = yskn_ || rad_ || (!b.recurrent && !nemotron_ && !sparse_qsa_ && b.qkv_all.data == nullptr &&
+                                              !q8_in(b.q) && !q8_in(b.k) && !q8_in(b.v));
+    if (iqr_attn) {
+        const bool need_hn = b.recurrent || lr != nullptr ||
+                             (sparse_qsa_ && (size_t) b.attn < qsa_weights_.size() &&
+                              qsa_weights_[(size_t) b.attn].q.data != nullptr);
+        k::iqr::rmsnorm_had_quant_i8(mhc ? g_y_ : x_, nullptr, b.attn_norm, T, (int) N, eps, 0.0f, iqr_xq_, iqr_xs_,
+                                     need_hn ? hn_ : nullptr, iqr_mode, cs);
+        iqr_x_cur = hn_;
+        iqr_k_cur = (int) N;
+        iqr_t_cur = T;
+    } else if (attn_no_q8) {
+        k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
+    } else {
+        k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    }
+    if (nemotron_) {
+        if (b.kind == BlockKind::Mamba2) {
+            proj(b.ssm_in, hn_, m2_proj_, T, false);
+            k::mamba2_step(mamba2_params(), m2_proj_, b.conv, b.conv_bias, b.dt, b.a, b.ssm_d, b.ssm_norm,
+                           gdn_conv_[(size_t) b.gdn], gdn_state_[(size_t) b.gdn], hc_, y_, nullptr, y_, nullptr, T, cs);
+            proj(b.ssm_out, y_, mix_, T, true);
+            steer_block_out(b, T, mix_, cs);
+            k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+        } else if (b.kind == BlockKind::Attention) {
+            const int64_t a = b.attn;
+            proj(b.q, hn_, qcur_, T, false);
+            proj(b.k, hn_, kcur_, T, false);
+            proj(b.v, hn_, vcur_, T, false);
+            for (int t = 0; t < T; ++t)
+                kv_append_cells((size_t) a, -1, step_ + (size_t) t * k::kStepCount, 1,
+                                kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, cs);
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_, h_step_, opt_.max_cells, qs,
+                                            attn_scratch_, attn_, T, window_of(b), cs, err))
+                    return false;
+            } else {
+                k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T,
+                                        cs, window_of(b));
+            }
+            proj(b.o, attn_, mix_, T, true);
+            steer_block_out(b, T, mix_, cs);
+            k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+        } else {
+            k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
+            k::glm5_router_sigmoid(rlog_, b.router_b, T, (int) E, (int) moe_k(), s.expert_weights_norm,
+                                   (float) s.expert_weights_scale, ids_, w_, cs, (int) moe_ced_native_k_eff(),
+                                   opt_.moe_ced_theta);
+            moe_ring(ml, T, ring, nullptr, cs);
+            if (has_shared_) {
+                if (q8_in(b.sh_up) && q8_in(b.sh_down)) {
+                    k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                    k::relu2_q8_1(sh_up_, xq_, (int) FS, T, cs);
+                    k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, T, cs);
+                } else {
+                    proj(b.sh_up, hn_, sh_up_, T, true);
+                    k::relu2_f32(sh_up_, sh_up_, (int64_t) T * FS, cs);
+                    proj(b.sh_down, sh_up_, shared_, T, true);
+                }
+            }
+            if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
+            win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, nullptr, cs, res_rec_);
+            steer_block_out(b, T, moe_out_, cs);
+            k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
+        }
+        steer(b, T, x_, cs);
+        tap_block(b, T, cs);
+        return true;
+    }
     // a batch window (row_slot_): each row reads and writes its own slot's state, the rows' products shared
     const bool rows = !row_slot_.empty();
+    const bool tail_cut = tail_only && T > 1 && !rows && !mhc && !b.recurrent && b.attn >= 0 && !sparse_qsa_ &&
+                          tree_cur_ == nullptr && !lr && b.qkv_all.data == nullptr;
     auto slot_of = [&](int t) -> const SlotSession& { return bslots_[(size_t) row_slot_[(size_t) t]]; };
     if (b.recurrent) {
         float* state = gdn_state_[(size_t) b.gdn];
         float* hist = gdn_conv_[(size_t) b.gdn];
-        proj(b.qkv, hn_, qkv_, T, false);
-        proj(b.z, hn_, z_, T, false);
+        const bool defer_gdn = !rows && T > 1 && gdn_rec_qkv_ != nullptr && gdn_local_idx_[(size_t) b.gdn] >= 0;
+        const int64_t gidx = defer_gdn ? gdn_local_idx_[(size_t) b.gdn] : 0;
+        float* qkv_buf = defer_gdn ? gdn_rec_qkv_ + gidx * gdn_qkv_stride_ : qkv_;
+        float* z_buf = z_;
+        float* hc_buf = defer_gdn ? gdn_rec_h_ + gidx * gdn_h_stride_ : hc_;
+        float* gate_buf = defer_gdn ? gdn_rec_gate_ + gidx * gdn_gb_stride_ : gate_;
+        float* beta_buf = defer_gdn ? gdn_rec_beta_ + gidx * gdn_gb_stride_ : beta_;
+        if (b.qkv_all.iq != nullptr) {
+            k::iqr::gemm(*b.qkv_all.iq, iqr_xq_, iqr_xs_, T, rad_inz_, C + ZV, cs);
+            if (T == 1 && !defer_gdn && !lr) {
+                qkv_buf = rad_inz_;
+                z_buf = rad_inz_ + C;
+            } else {
+                k::rad_ops::split_rows_f32(rad_inz_, qkv_buf, z_buf, T, C, ZV, cs);
+                if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
+            }
+        } else {
+            proj(b.qkv, hn_, qkv_buf, T, false);
+            if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
+            proj(b.z, hn_, z_buf, T, false);
+        }
         // Qwen3.8's verify-window kernels (verify_kernels.hpp), at most kVerifyMaxT rows a launch: alpha/beta with their
         // gates in one; the conv, SiLU and q/k norms of every row in one; the recurrence and the output norm in one,
-        // writing ssm_out's q8_1 input as well.  The conv history and the state go on over the rows (counts_[n]: the
-        // kernels' count of rows kept), and the drafts' rows to go back to are written beside (spec_step).
+        // writing ssm_out's q8_1 input as well.  With defer_gdn (T > 1), state and conv history stay untouched during
+        // verify and commit_gdn commits only the accepted rows via gdn_commit_layers.
         const bool q8_out = q8_in(b.ssm_out) && b.ssm_out.hdmd_block == 0;
         const size_t q8_row = (size_t) (ZV / 32) * 36;
         const W& wa = b.alpha_f.type >= 0 ? b.alpha_f : b.alpha;
@@ -4317,28 +6822,61 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         auto ab = [&](int t0, int n) {
             if (wa.type == kBF16)
                 k::gdn_ab_multi(hn_ + (size_t) t0 * N, static_cast<const uint16_t*>(wa.data),
-                                static_cast<const uint16_t*>(wb.data), b.dt, b.a, gate_ + (size_t) t0 * HV,
-                                beta_ + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
+                                static_cast<const uint16_t*>(wb.data), b.dt, b.a, gate_buf + (size_t) t0 * HV,
+                                beta_buf + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
             else
                 k::gdn_ab_multi(hn_ + (size_t) t0 * N, static_cast<const float*>(wa.data),
-                                static_cast<const float*>(wb.data), b.dt, b.a, gate_ + (size_t) t0 * HV,
-                                beta_ + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
+                                static_cast<const float*>(wb.data), b.dt, b.a, gate_buf + (size_t) t0 * HV,
+                                beta_buf + (size_t) t0 * HV, (int) N, (int) HV, n, cs);
         };
-        // rows [t0, t0 + n) from the conv history `hist` and the state `st`, both left after the n rows; conv_snaps /
-        // st_snaps: the history and the state after rows t0 .. (t0 + n_snaps - 1)
+        // rows [t0, t0 + n) from the conv history `hist` and the state `st`, both left after the n rows unless
+        // defer_gdn holds them for commit_gdn; conv_snaps / st_snaps: per-row copies when not deferred
         auto run = [&](float* hist, float* st, int t0, int n, const k::GdnRowCopies& conv_snaps,
                        const k::GdnRowCopies& st_snaps) {
-            const float* q = qkv_ + (size_t) t0 * C;
-            k::gdn_conv_l2_multi(hist, q, b.conv, hc_ + (size_t) t0 * C, (int) C, (int) (2 * HK), eps, n, cs, 0, n == 1,
-                                 &conv_snaps);
-            if (n > 1) k::gdn_conv_commit(hist, q, (int) C, counts_ + n, cs);
-            k::gdn_step_norm_multi(st, hc_ + (size_t) t0 * C, (int) C, gate_ + (size_t) t0 * HV, beta_ + (size_t) t0 * HV,
-                                   z_ + (size_t) t0 * ZV, b.ssm_norm, eps, y_ + (size_t) t0 * ZV, (int) HK, (int) HV, n,
-                                   counts_ + n, cs, 0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr, &st_snaps);
+            const float* q = qkv_buf + (size_t) t0 * C;
+            k::gdn_conv_l2_multi(hist, q, b.conv, hc_buf + (size_t) t0 * C, (int) C, (int) (2 * HK), eps, n, cs, 0,
+                                 n == 1, defer_gdn ? nullptr : &conv_snaps);
+            if (n > 1 && !defer_gdn) k::gdn_conv_commit(hist, q, (int) C, counts_ + n, cs);
+            k::gdn_step_norm_multi(st, hc_buf + (size_t) t0 * C, (int) C, gate_buf + (size_t) t0 * HV,
+                                   beta_buf + (size_t) t0 * HV, z_buf + (size_t) t0 * ZV, b.ssm_norm, eps,
+                                   y_ + (size_t) t0 * ZV, (int) HK, (int) HV, n, defer_gdn ? nullptr : counts_ + n, cs,
+                                   0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr,
+                                   defer_gdn ? nullptr : &st_snaps);
         };
-        const int n_snaps = rows ? 0 : std::min(T - 1, n_snap_);   // the states after rows 0 .. n_snaps - 1, for spec_step
-        for (int t0 = 0; t0 < T; t0 += k::kVerifyMaxT) ab(t0, std::min(T - t0, k::kVerifyMaxT));
-        if (rows)
+        const int n_snaps = (rows || defer_gdn) ? 0 : std::min(T - 1, n_snap_);
+        if (lr && (lr->gdn_a.a || lr->gdn_b.a)) {
+            float* araw = qfull_;
+            float* braw = qfull_ + (size_t) T * (size_t) HV;
+            proj(wa, hn_, araw, T, false);
+            proj(wb, hn_, braw, T, false);
+            add_lora(lr->gdn_a, hn_, N, araw, HV, N, HV);
+            add_lora(lr->gdn_b, hn_, N, braw, HV, N, HV);
+            k::loop_gdn_ab_gates(araw, braw, b.dt, b.a, gate_buf, beta_buf, T, (int) HV, cs);
+        } else {
+            for (int t0 = 0; t0 < T; t0 += k::kVerifyMaxT) ab(t0, std::min(T - t0, k::kVerifyMaxT));
+        }
+        if (tree_cur_ != nullptr) {
+            // Speculative tree verify (omega mode): evaluate each tree node in topological order from its parent's
+            // GDN state & conv history, leaving gdn_state_ / gdn_conv_ untouched until commit_tree commits the winning
+            // accepted path (100% bitwise identical to sequential autoregressive GDN recurrence).
+            const strata::spec::SpecTree& tr = *tree_cur_;
+            for (int i = 0; i < T; ++i) {
+                const float* src_s = i == 0 ? state : tree_gdn_tmp_[(size_t) tr.parent[i]];
+                const float* src_c = i == 0 ? hist : tree_conv_tmp_[(size_t) tr.parent[i]];
+                if (!strata::gpu::copy_async(tree_gdn_tmp_[(size_t) i], src_s, state_bytes_, cs) ||
+                    !strata::gpu::copy_async(tree_conv_tmp_[(size_t) i], src_c, conv_bytes_, cs)) {
+                    err = std::string("plain model: tree GDN parent copy: ") + strata::gpu::last_error();
+                    return false;
+                }
+                k::gdn_conv_l2_multi(tree_conv_tmp_[(size_t) i], qkv_buf + (size_t) i * C, b.conv,
+                                     hc_buf + (size_t) i * C, (int) C, (int) (2 * HK), eps, 1, cs, 0, true, nullptr);
+                k::gdn_step_norm_multi(tree_gdn_tmp_[(size_t) i], hc_buf + (size_t) i * C, (int) C,
+                                       gate_buf + (size_t) i * HV, beta_buf + (size_t) i * HV,
+                                       z_buf + (size_t) i * ZV, b.ssm_norm, eps, y_ + (size_t) i * ZV,
+                                       (int) HK, (int) HV, 1, counts_ + 1, cs, 0,
+                                       q8_out ? (void*) (xq_ + (size_t) i * q8_row) : nullptr, nullptr);
+            }
+        } else if (rows)
             for (int t = 0; t < T;) {   // a slot's rows from its own state (--batch-mtp: two, the state after the first kept)
                 const SlotSession& sl = slot_of(t);
                 const int n = first_of_two(t) ? 2 : 1;
@@ -4364,6 +6902,71 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             }
         if (q8_out) k::native_mmvq(b.ssm_out.type, b.ssm_out.data, xq_, mix_, (int) ZV, (int) N, T, cs);
         else proj(b.ssm_out, y_, mix_, T, b.ssm_out.hdmd_block > 0);
+        if (lr) add_lora(lr->gdn_out, y_, ZV, mix_, N, ZV, N);
+    } else if (tail_cut) {
+        // KV-only catch-up for rows 0..T-2; compute Q, attention, O and FFN/MoE for row T - 1 only.
+        const int64_t a = b.attn;
+        const int64_t t_last = T - 1;
+        proj(b.k, hn_, kraw_, T, false);
+        proj(b.v, hn_, vcur_, T, false);
+        if (b.k_norm != nullptr)
+            k::native_qsa_rms_norm_rope(kraw_, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_k, cs);
+        else
+            k::native_rope_apply(kraw_, kcur_, (int) (T * NKV), (int) HD, (int) s.rope_dims, rs, pos_k, cs);
+        if (opt_.kv_i4r != 0) {
+            k::fwht_i4r(kcur_, (int64_t) T * NKV, (int) HD, false, cs);
+            k::fwht_i4r(vcur_, (int64_t) T * NKV, (int) HD, false, cs);
+        } else if (opt_.kv_tcq != 0) {
+            k::fwht256_signed(kcur_, (int64_t) T * NKV, false, cs);
+            k::fwht256_signed(vcur_, (int64_t) T * NKV, false, cs);
+        } else if (opt_.kv_q4 == 1) {
+            k::fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
+            k::fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
+        } else if (opt_.kv_q4 == 2) {
+            k::fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
+        }
+        for (int t = 0; t < T; ++t)
+            kv_append_cells((size_t) a, -1, step_ + (size_t) t * k::kStepCount, 1,
+                            kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, cs);
+
+        if (b.q.iq != nullptr && iqr_x_cur == hn_ && iqr_k_cur == (int) N && iqr_t_cur == T) {
+            const int64_t s_stride = N / (iqr_act_mode_ == 1 ? 256 : 128);
+            k::iqr::gemm(*b.q.iq, iqr_xq_ + (size_t) t_last * (size_t) N, iqr_xs_ + (size_t) t_last * (size_t) s_stride,
+                         1, qfull_, b.q.n_out, cs);
+        } else {
+            const float* hn_last = hn_ + (size_t) t_last * N;
+            proj(b.q, hn_last, qfull_, 1, true);
+        }
+        if (b.q_norm != nullptr)
+            k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) NH, (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_q + (size_t) t_last * NH, cs);
+        else
+            k::native_rope_apply(qfull_, qcur_, (int) NH, (int) HD, (int) s.rope_dims, rs,
+                                 pos_q + (size_t) t_last * NH, cs);
+        if (opt_.kv_i4r != 0) k::fwht_i4r(qcur_, NH, (int) HD, false, cs);
+        else if (opt_.kv_tcq != 0) k::fwht256_signed(qcur_, NH, false, cs);
+        else if (opt_.kv_q4 == 1) k::fwht256_inplace_cuda(qcur_, NH, cs);
+
+        const int32_t* step_last = step_ + (size_t) t_last * k::kStepCount;
+        if (eager_kv_split_ && kv_streamed((size_t) a)) {
+            if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_last,
+                                        h_step_ + (size_t) t_last * k::kStepCount, opt_.max_cells, qs, attn_scratch_,
+                                        attn_, 1, window_of(b), cs, err))
+                return false;
+        } else {
+            k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_last, opt_.max_cells, qs, attn_scratch_, attn_, 1,
+                                    cs, window_of(b));
+        }
+        if (opt_.kv_i4r != 0) k::fwht_i4r(attn_, NH, (int) HD, true, cs);
+        else if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, NH, true, cs);
+        else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(attn_, NH, cs);
+        if (has_gate_) {
+            k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) NH, (int) HD, cs);
+            proj(b.o, attn32_, mix_, 1, true);
+        } else {
+            proj(b.o, attn_, mix_, 1, true);
+        }
     } else {
         const int64_t a = b.attn;
         // plamo3's fused Q, K and V: one product for one row (its Q, K and V side by side in qfull_, which holds twice
@@ -4373,18 +6976,39 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(b.qkv_all, hn_, qfull_, T, false);
             kr = qfull_ + NH * HD;
             vc = kr + NKV * HD;
+        } else if (T == 1 && b.q.type == kBF16 && b.k.type == kBF16 && b.v.type == kBF16 &&
+                   b.q.hdmd_block == 0 && b.k.hdmd_block == 0 && b.v.hdmd_block == 0 &&
+                   k::bf16_gemv_fp32_triple(hn_, static_cast<const uint16_t*>(b.q.data), qfull_, b.q.n_out,
+                                            static_cast<const uint16_t*>(b.k.data), kraw_, b.k.n_out,
+                                            static_cast<const uint16_t*>(b.v.data), vcur_, b.v.n_out, b.q.n_in, cs)) {
         } else {
             proj(b.q, hn_, qfull_, T, false);
             proj(b.k, hn_, kraw_, T, false);
             proj(b.v, hn_, vcur_, T, false);
         }
-        k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) (T * NH), (int) HD,
-                                    (int) s.rope_dims, eps, rs, pos_q, cs);
-        k::native_qsa_rms_norm_rope(kr, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
-                                    (int) s.rope_dims, eps, rs, pos_k, cs);
-        // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5: all three with the signs
-        // (kv_tcq.hpp); the output back below
-        if (opt_.kv_tcq != 0) {
+        if (lr) {
+            const int64_t qw = (has_gate_ ? 2 : 1) * NH * HD;
+            add_lora(lr->attn_q, hn_, N, qfull_, qw, N, qw);
+            add_lora(lr->attn_k, hn_, N, kr, NKV * HD, N, NKV * HD);
+            add_lora(lr->attn_v, hn_, N, vc, NKV * HD, N, NKV * HD);
+        }
+        if (b.q_norm != nullptr)
+            k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) (T * NH), (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_q, cs);
+        else
+            k::native_rope_apply(qfull_, qcur_, (int) (T * NH), (int) HD, (int) s.rope_dims, rs, pos_q, cs);
+        if (b.k_norm != nullptr)
+            k::native_qsa_rms_norm_rope(kr, (int) HD, b.k_norm, kcur_, (int) (T * NKV), (int) HD,
+                                        (int) s.rope_dims, eps, rs, pos_k, cs);
+        else
+            k::native_rope_apply(kr, kcur_, (int) (T * NKV), (int) HD, (int) s.rope_dims, rs, pos_k, cs);
+        // --kv q4_0: K, V and the queries rotated (kv_q4.hpp); k8v4: V alone; tcq4/5 or i4r/i6r: all three with signs
+        // (kv_tcq.hpp, kv_i4r.hpp); the output back below
+        if (opt_.kv_i4r != 0) {
+            k::fwht_i4r(kcur_, (int64_t) T * NKV, (int) HD, false, cs);
+            k::fwht_i4r(vc, (int64_t) T * NKV, (int) HD, false, cs);
+            k::fwht_i4r(qcur_, (int64_t) T * NH, (int) HD, false, cs);
+        } else if (opt_.kv_tcq != 0) {
             k::fwht256_signed(kcur_, (int64_t) T * NKV, false, cs);
             k::fwht256_signed(vc, (int64_t) T * NKV, false, cs);
             k::fwht256_signed(qcur_, (int64_t) T * NH, false, cs);
@@ -4399,148 +7023,365 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             kv_append_cells((size_t) a, rows ? row_slot_[(size_t) t] : -1, step_ + (size_t) t * k::kStepCount, 1,
                             kcur_ + (size_t) t * NKV * HD, vc + (size_t) t * NKV * HD, cs);
         if (sparse_qsa_ && qsa_short_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
-            // every cell selected: the keys for the later windows, the attention as the dense one's
+            // dense runtime override (!qsa_runtime_on_): keep indexer keys current, attend densely
             const QsaWeights& w = qsa_weights_[(size_t) a];
             const auto& ib = qsa_index_[(size_t) a];
             proj(w.k, hn_, qsa_raw_, T, false);
             for (int t = 0; t < T; ++t) {
                 k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
-                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm, true);
+                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
+                                             qsa_bf16_table_);
                 if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
                     !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
-            k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs,
-                                    window_of(b));
+            if (twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a])) {
+                const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0);
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &rp);
+            }
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_, h_step_, opt_.max_cells, qs,
+                                            attn_scratch_, attn_, T, window_of(b), cs, err))
+                    return false;
+            } else {
+                k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T,
+                                        cs, window_of(b));
+            }
+        } else if (sparse_qsa_ && qsa_below_bound_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
+            // Below the QSA exactness bound (pos + 1 <= 2051): keep indexer keys current, reuse qsa_ids_ filled once
+            // at the start of record_window, skip per-layer query/scores/top-k, and attend with qsa_decode_attn_batch.
+            const QsaWeights& w = qsa_weights_[(size_t) a];
+            const auto& ib = qsa_index_[(size_t) a];
+            proj(w.k, hn_, qsa_raw_, T, false);
+            for (int t = 0; t < T; ++t) {
+                k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
+                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
+                                             qsa_bf16_table_);
+                if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
+                    !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
+                    err = "plain model: copying the QSA tail"; return false;
+                }
+            }
+            if (twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a])) {
+                const k::TwindexRopeArgs rp = k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0);
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &rp);
+            }
+            const bool prof = qsa_scan_prof_ && !qsa_short_;
+            auto prof_mark = [&](int slot) {
+                if (!prof) return;
+                if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_layer_ev_[(size_t) a][(size_t) slot], cs);
+                else k::gpu_stamp(qsa_prof_dev_, (int) (2 + (size_t) a * 4 + (size_t) slot), cs);
+            };
+            prof_mark(0);
+            prof_mark(1);
+            prof_mark(2);
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_sparse(qcur_, kv_pools((size_t) a), qsa_ids_, step_, h_step_, 2052, qs,
+                                             attn_scratch_, attn_, T, cs, err))
+                    return false;
+            } else {
+                k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_,
+                                         T, cs);
+            }
+            prof_mark(3);
         } else if (sparse_qsa_ && (size_t) a < qsa_weights_.size() && qsa_weights_[(size_t) a].q.data) {
             const QsaWeights& w = qsa_weights_[(size_t) a];
             const auto& ib = qsa_index_[(size_t) a];
             proj(w.q, hn_, qsa_query_, T, false);
             proj(w.k, hn_, qsa_raw_, T, false);
-            k::native_qsa_rms_norm_rope(qsa_query_, 128, w.q_norm, qsa_query_, T * 4, 128, 64, eps, rs, pos_k, cs, true);
+            k::native_qsa_rms_norm_rope(qsa_query_, 128, w.q_norm, qsa_query_, T * 4, 128, 64, eps, rs, pos_k, cs,
+                                        qsa_bf16_table_);
             for (int t = 0; t < T; ++t) {
                 k::native_qsa_indexer_append(qsa_raw_ + (size_t) t * 128, step_ + (size_t) t * k::kStepCount,
-                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm, true);
+                                             0, w.k_norm, eps, ib, qs, opt_.max_cells, rs, cs, w.block_norm,
+                                             qsa_bf16_table_);
                 if (t < T - 1 && t < (int) qsa_tail_snap_[(size_t) a].size() &&
                     !strata::gpu::copy_async(qsa_tail_snap_[(size_t) a][(size_t) t], ib.tail, size_t(3) * 128 * 4, cs)) {
                     err = "plain model: copying the QSA tail"; return false;
                 }
             }
+            const bool tw_ready =
+                twindex_ && (size_t) a < qsa_ord_of_.size() && twindex_->has_layer(qsa_ord_of_[(size_t) a]);
+            const k::TwindexRopeArgs tw_rp =
+                tw_ready ? k::twindex_make_rope_args(rs, 64, qsa_bf16_table_, 0) : k::TwindexRopeArgs{};
+            if (tw_ready)
+                twindex_->compress_steps(qsa_ord_of_[(size_t) a], step_ + k::kStepPos, k::kStepCount, T, opt_.max_cells,
+                                         cs, &tw_rp);
+            const bool use_tw = tw_ready && qsa_use_tw_;
             const int64_t blocks = opt_.max_cells / 4 + 1;
-            k::qsa_block_scores(ib.pooled, ib.dead, qsa_query_, step_, T, blocks, qs, qsa_scores_, cs);
-            k::qsa_block_topk_with_current(qsa_scores_, step_, T, blocks, 2052, qs, qsa_ids_, cs);
-            k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_, T, cs);
+            const bool prof = qsa_scan_prof_ && !qsa_short_;
+            auto prof_mark = [&](int slot) {
+                if (!prof) return;
+                if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_layer_ev_[(size_t) a][(size_t) slot], cs);
+                else k::gpu_stamp(qsa_prof_dev_, (int) (2 + (size_t) a * 4 + (size_t) slot), cs);
+            };
+            prof_mark(0);
+            if (use_tw) {
+                twindex_->select(qsa_ord_of_[(size_t) a], ib.dead, qsa_query_, step_, T, 2052, true, qs, qsa_ids_, cs,
+                                 0, &tw_rp);
+                prof_mark(1);
+                prof_mark(2);
+            } else {
+                k::qsa_block_scores(ib.pooled, ib.dead, qsa_query_, step_, T, blocks, qs, qsa_scores_, cs);
+                prof_mark(1);
+                k::qsa_block_topk_with_current(qsa_scores_, step_, T, blocks, 2052, qs, qsa_ids_, cs);
+                prof_mark(2);
+            }
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_sparse(qcur_, kv_pools((size_t) a), qsa_ids_, step_, h_step_, 2052, qs,
+                                             attn_scratch_, attn_, T, cs, err))
+                    return false;
+            } else {
+                k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), qsa_ids_, step_, 2052, qs, attn_scratch_, attn_,
+                                         T, cs);
+            }
+            prof_mark(3);
         } else if (rows) {   // each row over its own slot's cells
             for (int t = 0; t < T; ++t)
                 k::qsa_dense_attn_batch(qcur_ + (size_t) t * NH * HD, kv_pools((size_t) a, row_slot_[(size_t) t]),
                                         step_ + (size_t) t * k::kStepCount, opt_.max_cells, qs, attn_scratch_,
                                         attn_ + (size_t) t * NH * HD, 1, cs, window_of(b));
         } else {
-            k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs,
-                                    window_of(b));
+            if (eager_kv_split_ && kv_streamed((size_t) a)) {
+                if (!kv_split_.attend_dense(qcur_, kv_pools((size_t) a), step_, h_step_, opt_.max_cells, qs,
+                                            attn_scratch_, attn_, T, window_of(b), cs, err))
+                    return false;
+            } else {
+                k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T,
+                                        cs, window_of(b));
+            }
         }
-        if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, (int64_t) T * NH, true, cs);
+        if (opt_.kv_i4r != 0) k::fwht_i4r(attn_, (int64_t) T * NH, (int) HD, true, cs);
+        else if (opt_.kv_tcq != 0) k::fwht256_signed(attn_, (int64_t) T * NH, true, cs);
         else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         if (has_gate_) {
             k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
             proj(b.o, attn32_, mix_, T, true);
+            if (lr) add_lora(lr->attn_o, attn32_, NH * HD, mix_, N, NH * HD, N);
         } else {
             proj(b.o, attn_, mix_, T, true);
+            if (lr) add_lora(lr->attn_o, attn_, NH * HD, mix_, N, NH * HD, N);
         }
     }
+    const int ffn_t = tail_cut ? 1 : T;
+    float* const ffn_x = tail_cut ? x_ + (size_t) (T - 1) * N : x_;
+    steer_block_out(b, ffn_t, mix_, cs);
+    bool ffn_add_pending = false;
     if (mhc) {
         k::glm5_hc_post(mix_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
         route(b.hc_ffn_fn, b.hc_ffn_bias);
     } else if (b.attn_post != nullptr) {   // plamo3: the mixer's output normed before the add
-        k::native_qsa_rms_norm_weighted(mix_, b.attn_post, hn_, (int) N, T, eps, cs);
-        k::add_inplace(x_, hn_, (int64_t) T * N, cs);
+        k::native_qsa_rms_norm_weighted(mix_, b.attn_post, hn_, (int) N, ffn_t, eps, cs);
+        k::add_inplace(ffn_x, hn_, (int64_t) ffn_t * N, cs);
     } else {
-        k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+        ffn_add_pending = true;
     }
 
-    if (dense_) {   // qwen35's FFN: the shared expert's products, from the norm's q8_1 rows where the weights take them
-        const bool hdmd_ffn = b.sh_gate.hdmd_block > 0 && b.sh_gate.hdmd_block == b.sh_up.hdmd_block &&
+    auto post_norm = [&](bool with_q8) {
+        if (ffn_add_pending) {
+            k::native_qsa_add_rms_norm_weighted(ffn_x, mix_, b.post_norm, hn_, (int) N, ffn_t, eps, cs,
+                                                with_q8 ? xq_ : nullptr);
+            ffn_add_pending = false;
+        } else if (with_q8) {
+            k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : ffn_x, b.post_norm, hn_, xq_, (int) N, ffn_t, eps, cs);
+        } else {
+            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : ffn_x, b.post_norm, hn_, (int) N, ffn_t, eps, cs);
+        }
+    };
+
+    if (dense_ || b.dense_ffn) {   // qwen35's FFN or a leading dense block: the shared expert's products, from the norm's q8_1 rows where the weights take them
+        const bool iqr_ffn = (b.gu_all.iq != nullptr || (b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr)) &&
+                             b.sh_down.iq != nullptr;
+        const bool hdmd_ffn = !iqr_ffn && b.sh_gate.hdmd_block > 0 && b.sh_gate.hdmd_block == b.sh_up.hdmd_block &&
                               b.sh_gate.hdmd_signs == b.sh_up.hdmd_signs && q8_in(b.sh_gate) && q8_in(b.sh_up) &&
                               q8_in(b.sh_down);
-        const bool q8 = q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down) && b.sh_gate.hdmd_block == 0 &&
-                        b.sh_up.hdmd_block == 0 && b.sh_down.hdmd_block == 0;
-        if (hdmd_ffn) {
-            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
-            k::hadamard_rows(hn_, hdmd_buf_, T, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
-            k::quantize_q8_1(hdmd_buf_, xq_, (int) N, T, k::Q81Rule::Decode, cs);
+        const bool q8 = !iqr_ffn && q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down) &&
+                        b.sh_gate.hdmd_block == 0 && b.sh_up.hdmd_block == 0 && b.sh_down.hdmd_block == 0;
+        if (iqr_ffn) {
+            const float* fn_in = ffn_add_pending ? mix_ : (mhc ? g_y_ : ffn_x);
+            float* fn_res = ffn_add_pending ? ffn_x : nullptr;
+            k::iqr::rmsnorm_had_quant_i8(fn_in, fn_res, b.post_norm, ffn_t, (int) N, eps, 0.0f, iqr_xq_, iqr_xs_,
+                                         lr ? hn_ : nullptr, iqr_mode, cs);
+            ffn_add_pending = false;
+            const bool has_down_lora = lr != nullptr && lr->mlp_down.a != nullptr;
+            if (b.gu_all.iq != nullptr) {
+                k::iqr::gemm(*b.gu_all.iq, iqr_xq_, iqr_xs_, ffn_t, sh_gate_, 2 * FS, cs);
+                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, hn_, N, sh_gate_ + FS, 2 * FS, N, FS);
+                k::iqr::gated_had_quant_i8(sh_gate_, nullptr, ffn_t, (int) FS, k::iqr::ActMode::SiLU, iqr_xq_, iqr_xs_,
+                                           has_down_lora ? sh_up_ : nullptr, iqr_mode, cs);
+            } else {
+                k::iqr::gemm(*b.sh_gate.iq, iqr_xq_, iqr_xs_, ffn_t, sh_gate_, FS, cs);
+                k::iqr::gemm(*b.sh_up.iq, iqr_xq_, iqr_xs_, ffn_t, sh_up_, FS, cs);
+                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
+                k::iqr::gated_had_quant_i8(sh_gate_, sh_up_, ffn_t, (int) FS, k::iqr::ActMode::SiLU, iqr_xq_, iqr_xs_,
+                                           has_down_lora ? sh_up_ : nullptr, iqr_mode, cs);
+            }
+            const bool fused_add = !mhc && b.ffn_post == nullptr && !has_down_lora &&
+                                   !k::cvec().covers_block_out(s.physical_layer(visit));
+            k::iqr::gemm(*b.sh_down.iq, iqr_xq_, iqr_xs_, ffn_t, fused_add ? ffn_x : moe_out_, N, cs, fused_add);
+            if (fused_add) {
+                steer(b, ffn_t, ffn_x, cs);
+                if (!tail_cut) tap_block(b, T, cs);
+                return true;
+            }
+            if (has_down_lora) add_lora(lr->mlp_down, sh_up_, FS, moe_out_, N, FS, N);
+        } else if (hdmd_ffn) {
+            post_norm(false);
+            k::hadamard_rows(hn_, hdmd_buf_, ffn_t, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
+            k::quantize_q8_1(hdmd_buf_, xq_, (int) N, ffn_t, k::Q81Rule::Decode, cs);
             if (b.sh_gate.type != b.sh_up.type ||
                 !k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_, (int) N,
-                                     (int) FS, T, cs)) {
-                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
-                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                                     (int) FS, ffn_t, cs)) {
+                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
+                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
             }
-            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
-            proj(b.sh_down, sh_gate_, moe_out_, T, true);
+            if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
+            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+            proj(b.sh_down, sh_gate_, moe_out_, ffn_t, true);
+            if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
         } else if (!q8) {
-            k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.post_norm, hn_, (int) N, T, eps, cs);
-            proj(b.sh_gate, hn_, sh_gate_, T, true);   // (each quantizes hn_ again: a file may mix the types)
-            proj(b.sh_up, hn_, sh_up_, T, true);
-            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
-            proj(b.sh_down, sh_gate_, moe_out_, T, true);
+            yskn_x_cur = nullptr;
+            post_norm(false);
+            const bool yskn_ffn = b.sh_gate.yk != nullptr && b.sh_up.yk != nullptr && b.sh_down.yk != nullptr && !lr &&
+                                  (ffn_t <= k::kYsknMaxRows || (ffn_t <= k::kYsknMmaRows && k::yskn_mma_take(ffn_t, cs))) &&
+                                  b.sh_up.yk->perm_out == nullptr && b.sh_down.yk->perm_in == nullptr &&
+                                  b.sh_up.yk->rows == b.sh_up.yk->rows_used && b.sh_up.yk->rows == b.sh_down.yk->cols;
+            if (yskn_ffn) {
+                const k::YsknDev& wg = *b.sh_gate.yk;
+                const k::YsknDev& wu = *b.sh_up.yk;
+                const k::YsknDev& wd = *b.sh_down.yk;
+                const k::YsknScratch sg = k::yskn_scratch_parts(wg, yskn_scratch_);
+                k::yskn_act(wg, hn_, b.sh_gate.n_in, ffn_t, sg.xq, sg.alpha, cs);
+                // sh_up_ ([max_t, FS] FP32) is unused here and holds xq_down + alpha_down without aliasing yskn_scratch_
+                auto* tmp = reinterpret_cast<uint8_t*>(sh_up_);
+                const size_t xq_bytes = (((size_t) ffn_t * (size_t) wd.cols) + 255) / 256 * 256;
+                auto* xq_d = reinterpret_cast<int8_t*>(tmp);
+                auto* alpha_d = reinterpret_cast<float*>(tmp + xq_bytes);
+                const bool dual_fuse = wg.n_workers == 1 && wg.perm_out == nullptr && wg.rows == wg.rows_used &&
+                                       wg.rows == wd.cols && wu.sign_in == wg.sign_in && wu.perm_in == wg.perm_in &&
+                                       wu.cols == wg.cols;
+                if (dual_fuse) {
+                    // sh_gate_ is allocated as T * FS * 8 bytes (exact fit for nw=1 int64 part_gate)
+                    auto* part_g = reinterpret_cast<int64_t*>(sh_gate_);
+                    k::yskn_gemv_auto(wg, sg.xq, sg.alpha, ffn_t, part_g, cs);
+                    const k::YsknScratch su = k::yskn_scratch_parts(wu, yskn_scratch_);
+                    k::yskn_gemv_auto(wu, su.xq, su.alpha, ffn_t, su.part, cs);
+                    k::yskn_finish_gate_up_swiglu_act(wg, part_g, wu, su.part, su.alpha, wd, ffn_t, xq_d, alpha_d, cs);
+                } else {
+                    k::yskn_gemv_auto(wg, sg.xq, sg.alpha, ffn_t, sg.part, cs);
+                    k::yskn_finish(wg, sg.part, sg.alpha, ffn_t, sh_gate_, FS, cs);
+                    const k::YsknScratch su = k::yskn_scratch_parts(wu, yskn_scratch_);
+                    if (wu.sign_in != wg.sign_in || wu.perm_in != wg.perm_in || wu.cols != wg.cols)
+                        k::yskn_act(wu, hn_, b.sh_up.n_in, ffn_t, su.xq, su.alpha, cs);
+                    k::yskn_gemv_auto(wu, su.xq, su.alpha, ffn_t, su.part, cs);
+                    k::yskn_finish_swiglu_act(wu, su.part, su.alpha, sh_gate_, FS, wd, ffn_t, xq_d, alpha_d, cs);
+                }
+                const k::YsknScratch sd = k::yskn_scratch_parts(wd, yskn_scratch_);
+                k::yskn_gemv_auto(wd, xq_d, alpha_d, ffn_t, sd.part, cs);
+                const bool fused_add = !mhc && b.ffn_post == nullptr && !k::cvec().covers_block_out(s.physical_layer(visit));
+                if (fused_add) {
+                    k::yskn_finish(wd, sd.part, alpha_d, ffn_t, ffn_x, N, cs, true);
+                    steer(b, ffn_t, ffn_x, cs);
+                    if (!tail_cut) tap_block(b, T, cs);
+                    return true;
+                }
+                k::yskn_finish(wd, sd.part, alpha_d, ffn_t, moe_out_, N, cs);
+            } else {
+                if (ffn_t == 1 && !lr && b.sh_gate.type == kBF16 && b.sh_up.type == kBF16 &&
+                    b.sh_gate.hdmd_block == 0 && b.sh_up.hdmd_block == 0 &&
+                    k::bf16_gemv_fp32_swiglu(hn_, static_cast<const uint16_t*>(b.sh_gate.data),
+                                             static_cast<const uint16_t*>(b.sh_up.data), sh_gate_, N, FS, cs)) {
+                } else {
+                    proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);   // (each quantizes hn_ again: a file may mix the types)
+                    proj(b.sh_up, hn_, sh_up_, ffn_t, true);
+                    if (lr) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
+                    k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+                }
+                proj(b.sh_down, sh_gate_, moe_out_, ffn_t, true);
+                if (lr) add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
+            }
         } else {
-            k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
+            post_norm(true);
             float* up = sh_up_;
-            if (b.gu_all.data != nullptr && T == 1) {   // plamo3's fused gate and up: one product for one row
-                k::native_mmvq(b.gu_all.type, b.gu_all.data, xq_, sh_gate_, (int) N, (int) (2 * FS), T, cs);
+            if (b.gu_all.data != nullptr && ffn_t == 1) {   // plamo3's fused gate and up: one product for one row
+                k::native_mmvq(b.gu_all.type, b.gu_all.data, xq_, sh_gate_, (int) N, (int) (2 * FS), ffn_t, cs);
                 up = sh_gate_ + FS;
             } else if (b.sh_gate.type != b.sh_up.type ||
                        !k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_,
-                                            (int) N, (int) FS, T, cs)) {
-                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
-                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                                            (int) N, (int) FS, ffn_t, cs)) {
+                k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
+                k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
             }
-            k::native_swiglu_q8_1(sh_gate_, up, xq_, (int) FS, T, cs);
-            k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, T, cs);
+            if (lr) add_lora(lr->mlp_up, hn_, N, up, FS, N, FS);
+            if (lr && lr->mlp_down.a) {
+                k::native_swiglu_f32(sh_gate_, up, sh_gate_, (int) FS, ffn_t, cs);
+                k::quantize_q8_1(sh_gate_, xq_, (int) FS, ffn_t, k::Q81Rule::Decode, cs);
+                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, ffn_t, cs);
+                add_lora(lr->mlp_down, sh_gate_, FS, moe_out_, N, FS, N);
+            } else {
+                k::native_swiglu_q8_1(sh_gate_, up, xq_, (int) FS, ffn_t, cs);
+                k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, moe_out_, (int) FS, (int) N, ffn_t, cs);
+            }
         }
+        steer_block_out(b, ffn_t, moe_out_, cs);
         if (mhc) {
             k::glm5_hc_post(moe_out_, g_hs_, g_post_, g_comb_, g_hs_, N, T, cs, 2);
             if (s.physical_layer(visit) == s.mhc_end - 1) k::glm5_hc_mean(g_hs_, x_, N, T, cs, 2);
         } else if (b.ffn_post != nullptr) {   // plamo3: the FFN's output normed before the add
-            k::native_qsa_rms_norm_weighted(moe_out_, b.ffn_post, hn_, (int) N, T, eps, cs);
-            k::add_inplace(x_, hn_, (int64_t) T * N, cs);
+            k::native_qsa_rms_norm_weighted(moe_out_, b.ffn_post, hn_, (int) N, ffn_t, eps, cs);
+            k::add_inplace(ffn_x, hn_, (int64_t) ffn_t * N, cs);
         } else {
-            k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
+            k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
         }
         if (!mhc || s.physical_layer(visit) == s.mhc_end - 1) {
-            steer(b, T, x_, cs);
-            tap_block(b, T, cs);
+            steer(b, ffn_t, ffn_x, cs);
+            if (!tail_cut) tap_block(b, T, cs);
         }
         return true;
     }
 
     // the MoE: route, publish, the shared expert while the host serves, then the experts and the combine
     const bool sh_q8 = has_shared_ && q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down);
-    if (sh_q8) k::native_qsa_rms_norm_weighted_q8_1(x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
-    else k::native_qsa_rms_norm_weighted(x_, b.post_norm, hn_, (int) N, T, eps, cs);
-    k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
-    moe_ring(ml, T, ring, rlog_, cs);
+    post_norm(sh_q8);
+    k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, ffn_t, cs);
+    moe_ring(ml, ffn_t, ring, rlog_, cs);
+    const bool gated_sh = has_shared_ && s.shared_expert_gated;
     if (has_shared_ && !sh_q8) {   // in FP32 between the products
-        proj(b.sh_gate, hn_, sh_gate_, T, true);
-        proj(b.sh_up, hn_, sh_up_, T, true);
-        k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, T, cs);
-        proj(b.sh_down, sh_gate_, shared_, T, true);
-        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, T, cs);
+        if (ffn_t == 1 && b.sh_gate.type == kBF16 && b.sh_up.type == kBF16 &&
+            b.sh_gate.hdmd_block == 0 && b.sh_up.hdmd_block == 0 &&
+            k::bf16_gemv_fp32_swiglu(hn_, static_cast<const uint16_t*>(b.sh_gate.data),
+                                     static_cast<const uint16_t*>(b.sh_up.data), sh_gate_, N, FS, cs)) {
+        } else {
+            proj(b.sh_gate, hn_, sh_gate_, ffn_t, true);
+            proj(b.sh_up, hn_, sh_up_, ffn_t, true);
+            k::native_swiglu_f32(sh_gate_, sh_up_, sh_gate_, (int) FS, ffn_t, cs);
+        }
+        proj(b.sh_down, sh_gate_, shared_, ffn_t, true);
+        if (gated_sh) k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     } else if (has_shared_) {
         if (!k::native_mmvq_pair(b.sh_gate.type, b.sh_gate.data, b.sh_up.data, xq_, sh_gate_, sh_up_, (int) N,
-                                 (int) FS, T, cs)) {
-            k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, T, cs);
-            k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, T, cs);
+                                 (int) FS, ffn_t, cs)) {
+            k::native_mmvq(b.sh_gate.type, b.sh_gate.data, xq_, sh_gate_, (int) N, (int) FS, ffn_t, cs);
+            k::native_mmvq(b.sh_up.type, b.sh_up.data, xq_, sh_up_, (int) N, (int) FS, ffn_t, cs);
         }
-        k::native_swiglu_q8_1(sh_gate_, sh_up_, xq_, (int) FS, T, cs);
-        k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, T, cs);
-        k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, T, cs);
+        k::native_swiglu_q8_1(sh_gate_, sh_up_, xq_, (int) FS, ffn_t, cs);
+        k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, ffn_t, cs);
+        if (gated_sh) k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, ffn_t, cs);
     }
-    if (!moe_experts(ml, T, ring, segs, cs, err)) return false;
-    win_.combine(0, 0, T, w_, has_shared_ ? shared_ : nullptr, moe_out_, has_shared_ ? sh_g_ : nullptr, cs);
-    k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
-    steer(b, T, x_, cs);
-    tap_block(b, T, cs);
+    if (!moe_experts(ml, ffn_t, ring, segs, cs, err)) return false;
+    const bool fuse_add = res_rec_ && !k::cvec().covers_block_out(s.physical_layer(visit));
+    if (fuse_add) {
+        win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, ffn_x, gated_sh ? sh_g_ : nullptr, cs, true, true);
+    } else {
+        win_.combine(0, 0, ffn_t, w_, has_shared_ ? shared_ : nullptr, moe_out_, gated_sh ? sh_g_ : nullptr, cs, res_rec_);
+        steer_block_out(b, ffn_t, moe_out_, cs);
+        k::add_inplace(ffn_x, moe_out_, (int64_t) ffn_t * N, cs);
+    }
+    steer(b, ffn_t, ffn_x, cs);
+    if (!tail_cut) tap_block(b, T, cs);
     return true;
 }
 
@@ -4549,22 +7390,45 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
 // (res_count); then the experts' input rows.  `rlog`: the router's logits, routed here (the softmax top k, with the
 // doorbell in the same launch where that takes the shape); null: ids_ / w_ routed already (GLM's sigmoid router).
 void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, strata::gpu::Stream cs) {
-    const int64_t E = spec_.n_expert, K = spec_.n_expert_used;
+    const int64_t E = spec_.n_expert, K = moe_k();
+    const bool rnorm = softmax_router_norm();
+    const float rscale = (float) spec_.routed_scaling_factor;
+    const int ced_nk = (int) moe_ced_native_k_eff();
+    const float ced_th = opt_.moe_ced_theta;
+    const bool ced_on = (ced_nk > (int) K) || (ced_th > 0.0f && ced_th < 0.99f);
     ++ring;
     if (res_rec_) {
-        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs);
+        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale, ced_nk, ced_th);
         win_.resident_plan(res_d_ + ml * E, 0, T, ids_, ring, cs);
-        k::copy_i32_from_mapped(m_rroute_ + (size_t) (ring - 1) * (size_t) (opt_.max_t * K), ids_, (int64_t) T * K, cs);
-    } else if (rlog == nullptr || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
-        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs);
+        if (!tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty())
+            k::copy_i32_from_mapped(m_rroute_ + (size_t) (ring - 1) * (size_t) (opt_.max_t * K), ids_, (int64_t) T * K, cs);
+    } else if (rlog == nullptr || !rnorm || rscale != 1.0f || ced_on || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
+        if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale, ced_nk, ced_th);
         win_.doorbell(0, T, hn_, ids_, w_, cs);
     }
-    win_.expert_input(0, T, hn_, cs);
+    win_.expert_input(0, T, hn_, cs, false, true);
 }
 
 // The ring's experts into win_.parts() (a segmented window's graph ends first, where the host answers the ring)
 bool PlainModel::moe_experts(int64_t ml, int T, uint32_t ring, std::vector<strata::gpu::Graph*>& segs,
                              strata::gpu::Stream cs, std::string& err) {
+    if (eager_kv_split_) {
+        if (!res_rec_) {
+            if (!strata::gpu::stream_sync(cs)) {
+                err = std::string("plain model: eager MoE sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            win_.answer(ring, 0, 1, 0, T, ml, &PlainModel::pool_fn, this);
+            if (!win_.sync_copies()) {
+                err = std::string("plain model: eager MoE copy sync: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        MoeExpertsMode mode;
+        mode.resident = res_rec_;
+        mode.direct_combine = res_rec_;
+        return win_.experts(ml, ring, 0, 1, 0, T, cs, err, mode);
+    }
     if (win_.segmented() && !res_rec_) {
         strata::gpu::Graph* g = nullptr;
         if (!strata::gpu::end_capture(cs, &g)) {
@@ -4576,6 +7440,7 @@ bool PlainModel::moe_experts(int64_t ml, int T, uint32_t ring, std::vector<strat
     }
     MoeExpertsMode mode;
     mode.resident = res_rec_;
+    mode.direct_combine = res_rec_;
     return win_.experts(ml, ring, 0, 1, 0, T, cs, err, mode);
 }
 
@@ -4631,16 +7496,29 @@ bool PlainModel::set_prompt_taps(int64_t first_pos, int64_t cap_rows,
         prompt_taps_ = nullptr;
         return true;
     }
-    if (ptap_dev_ == nullptr || ptap_cap_ != cap_rows) {
+    // Windowed prefill (prompt_chunk <= 0) delivers taps directly through tap_dev_ and needs no ptap_dev_; chunked
+    // prefill delivers at most opt_.prompt_chunk rows per chunk.
+    const int64_t want_cap = opt_.prompt_chunk > 0 ? std::min<int64_t>(cap_rows, opt_.prompt_chunk) : 0;
+    if (want_cap <= 0) {
+        if (ptap_dev_ != nullptr) {
+            if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+            strata::gpu::free(ptap_dev_);
+            ptap_dev_ = nullptr;
+            ptap_cap_ = 0;
+        }
+        prompt_taps_ = std::move(on);
+        return true;
+    }
+    if (ptap_dev_ == nullptr || ptap_cap_ != want_cap) {
         if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
         strata::gpu::free(ptap_dev_);
         ptap_dev_ = nullptr;
         ptap_cap_ = 0;
-        if (!strata::gpu::alloc_device(&ptap_dev_, (size_t) cap_rows * tap_local_.size() * (size_t) spec_.n_embd * 4)) {
+        if (!strata::gpu::alloc_device(&ptap_dev_, (size_t) want_cap * tap_local_.size() * (size_t) spec_.n_embd * 4)) {
             err = "plain model: the DFlash2 prompt taps' staging does not fit";
             return false;
         }
-        ptap_cap_ = cap_rows;
+        ptap_cap_ = want_cap;
     }
     prompt_taps_ = std::move(on);
     return true;
@@ -4670,6 +7548,74 @@ void PlainModel::drop_window_graphs() {
         }
     for (auto& g : rexec_)
         if (g) { strata::gpu::graph_destroy(g); g = nullptr; }
+    std::fill(exec_tw_.begin(), exec_tw_.end(), int8_t{-1});
+    std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
+    std::fill(sexec_qsa_mode_.begin(), sexec_qsa_mode_.end(), int8_t{-1});
+}
+
+uint64_t PlainModel::gdn_rec_bytes() const {
+    if (n_gdn_local_ <= 0) return 0;
+    return (uint64_t) n_gdn_local_ *
+           ((uint64_t) gdn_qkv_stride_ + (uint64_t) gdn_h_stride_ + 2 * (uint64_t) gdn_gb_stride_) * 4;
+}
+
+bool PlainModel::alloc_gdn_rec(std::string& err) {
+    if (n_gdn_local_ <= 0 || gdn_rec_qkv_ != nullptr) return true;
+    const size_t qb = (size_t) n_gdn_local_ * (size_t) gdn_qkv_stride_ * 4;
+    const size_t hb = (size_t) n_gdn_local_ * (size_t) gdn_h_stride_ * 4;
+    const size_t gb = (size_t) n_gdn_local_ * (size_t) gdn_gb_stride_ * 4;
+    if (!strata::gpu::alloc_device(&gdn_rec_qkv_, qb) || !strata::gpu::alloc_device(&gdn_rec_h_, hb) ||
+        !strata::gpu::alloc_device(&gdn_rec_gate_, gb) || !strata::gpu::alloc_device(&gdn_rec_beta_, gb)) {
+        free_gdn_rec();
+        err = "plain model: no VRAM for the recurrent verify buffers (--spec)";
+        return false;
+    }
+    return true;
+}
+
+void PlainModel::free_gdn_rec() {
+    for (float** p : {&gdn_rec_qkv_, &gdn_rec_h_, &gdn_rec_gate_, &gdn_rec_beta_}) {
+        strata::gpu::free(*p);
+        *p = nullptr;
+    }
+}
+
+bool PlainModel::commit_gdn_stage(int n_keep, int T, std::string& err) {
+    if (gdn_rec_qkv_ == nullptr || n_gdn_local_ <= 0 || T <= 1) return true;
+    const ModelSpec& s = spec_;
+    const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank, S = s.ssm_d_state, ZV = s.ssm_d_inner;
+    const int64_t C = 2 * HK * S + ZV;
+    try {
+        if (gdn_slab_ != nullptr &&
+            k::gdn_commit_layers(gdn_slab_, gdn_slab_stride_, gdn_conv_off_, gdn_rec_qkv_, gdn_qkv_stride_,
+                                 gdn_rec_h_, gdn_h_stride_, gdn_rec_gate_, gdn_rec_beta_, gdn_gb_stride_,
+                                 (int) C, (int) HK, (int) HV, T, n_gdn_local_, counts_ + n_keep, cs_)) {
+            return true;
+        }
+        for (size_t g = 0; g < gdn_state_.size(); ++g) {
+            const int64_t idx = gdn_local_idx_[g];
+            if (idx < 0 || gdn_state_[g] == nullptr) continue;
+            k::gdn_conv_commit(gdn_conv_[g], gdn_rec_qkv_ + idx * gdn_qkv_stride_, (int) C, counts_ + n_keep, cs_);
+            k::gdn_step_norm_multi(gdn_state_[g], gdn_rec_h_ + idx * gdn_h_stride_, (int) C,
+                                   gdn_rec_gate_ + idx * gdn_gb_stride_, gdn_rec_beta_ + idx * gdn_gb_stride_,
+                                   z_, gdn_norm_[g], (float) s.rms_eps, y_, (int) HK, (int) HV, T,
+                                   counts_ + n_keep, cs_, T);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("plain model: committing the recurrent states: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::commit_gdn(int n_keep, int T, std::string& err) {
+    if (T <= 1) return true;
+    for (PlainModel* st : chain()) {
+        if (st->gdn_rec_qkv_ == nullptr) continue;
+        const OnDevice on(st->dev_);
+        if (!st->commit_gdn_stage(n_keep, T, err)) return false;
+    }
+    return true;
 }
 
 uint64_t PlainModel::window_drafts_bytes(int drafts) const {
@@ -4678,6 +7624,7 @@ uint64_t PlainModel::window_drafts_bytes(int drafts) const {
     drafts = std::min(drafts, std::min(opt_.max_t, k::kVerifyMaxT + 1) - 1);
     if (glm_) drafts = std::min(drafts, k::kGlm5MaxSnaps);
     if (drafts <= n_snap_) return 0;
+    if (!glm_ && !pl_ready_ && n_gdn_local_ > 0) return gdn_rec_qkv_ != nullptr ? 0 : gdn_rec_bytes();
     const int64_t states = std::count_if(gdn_state_.begin(), gdn_state_.end(), [](const float* p) { return p != nullptr; });
     return (uint64_t) states * (uint64_t) (drafts - n_snap_) * (state_bytes_ + conv_bytes_);
 }
@@ -4690,6 +7637,14 @@ bool PlainModel::set_window_drafts(int drafts, std::string& err) {
     if (glm_) drafts = std::min(drafts, k::kGlm5MaxSnaps);
     if (drafts == n_snap_) return true;
     if (cs_ != nullptr) strata::gpu::stream_sync(cs_);
+    if (!glm_ && !pl_ready_ && n_gdn_local_ > 0) {
+        if (drafts > 0 && gdn_rec_qkv_ == nullptr && !alloc_gdn_rec(err)) return false;
+        if (drafts == 0 && gdn_rec_qkv_ != nullptr) free_gdn_rec();
+        n_snap_ = drafts;
+        if (cpu_tail_ != nullptr) cpu_tail_->set_snap_rows(drafts);
+        drop_window_graphs();
+        return true;
+    }
     if (drafts > n_snap_) {
         std::vector<void*> made;
         for (size_t g = 0; g < gdn_state_.size(); ++g) {
@@ -4745,9 +7700,21 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
     strata::gpu::mem_info(&fb0, &tb);
     // the layer's own weights: the allocations its load made (the K/V pool stays: a saved state carries it)
     for (size_t i = mtp_allocs_[0]; i < mtp_allocs_[1] && i < allocs_.size(); ++i) {
-        strata::gpu::free(allocs_[i]);
-        allocs_[i] = nullptr;
+        void* p = allocs_[i];
+        if (p != nullptr) {
+            for (size_t j = 0; j < weight_at_.size();) {
+                if (weight_at_[j] == p) {
+                    weight_at_.erase(weight_at_.begin() + (ptrdiff_t) j);
+                    weight_bytes_.erase(weight_bytes_.begin() + (ptrdiff_t) j);
+                } else {
+                    ++j;
+                }
+            }
+            strata::gpu::free(p);
+            allocs_[i] = nullptr;
+        }
     }
+    shortlist_.reset();
     int2_.reset();
     if (!keep_head) {   // the drafts' subset (DFlash2 reads it when it stays)
         subset_.reset();
@@ -4756,23 +7723,44 @@ uint64_t PlainModel::release_mtp(bool keep_head) {
         n_dvocab_ = 0;
     }
     has_mtp_ = false;
+    mtp_dense_ = false;
+    mtp_eh_ = W{};
+    mtp_enorm_ = nullptr;
+    mtp_hnorm_ = nullptr;
+    mtp_head_norm_ = nullptr;
+    mtp_head_ = W{};
+    mtp_head_name_.clear();
     n_mtp_ = 0;
     drafts_.clear();
     dprob_.clear();
+    draft_dists_.clear();
     strata::gpu::mem_info(&fb1, &tb);
     return fb1 > fb0 ? (uint64_t) (fb1 - fb0) : 0;
 }
 
-// the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last; every model's load
+// the DFlash2 drafter's taps (set_taps): this stage's share of the layers, below the last; every model's load.
+// When a looped adapter repeats physical core layers across visits, map each requested physical layer index to its
+// final visit so the drafter sees the post-loop hidden state at the exact physical depths it was trained on.
 bool PlainModel::setup_taps(std::string& err) {
     const ModelSpec& s = spec_;
     tap_local_.clear();
     tap_slot_.assign((size_t) s.n_layer, -1);
-    for (int l : tap_req_)
-        if (l >= lb_ && l < le_ && l < s.n_layer - 1) {
-            tap_slot_[(size_t) l] = (int) tap_local_.size();
-            tap_local_.push_back(l);
+    for (int l : tap_req_) {
+        int v = l;
+        if (loop_ad_.active) {
+            v = -1;
+            for (int i = (int) loop_ad_.visit_phys.size() - 1; i >= 0; --i) {
+                if (loop_ad_.visit_phys[(size_t) i] == l) {
+                    v = i;
+                    break;
+                }
+            }
         }
+        if (v >= lb_ && v < le_ && v < s.n_layer - 1) {
+            tap_slot_[(size_t) v] = (int) tap_local_.size();
+            tap_local_.push_back(v);
+        }
+    }
     if (!tap_local_.empty() && tap_dev_ == nullptr &&
         !strata::gpu::alloc_device(&tap_dev_, (size_t) opt_.max_t * tap_local_.size() * s.n_embd * 4)) {
         err = "plain model: the DFlash2 tap staging does not fit";
@@ -4781,6 +7769,26 @@ bool PlainModel::setup_taps(std::string& err) {
     return true;
 }
 
+
+const strata::kernels::YsknDev* PlainModel::yskn_draft_head() const {
+    return tail().head_.yk;
+}
+
+const strata::kernels::iqr::VheadDev* PlainModel::rad_vhead() const {
+    return tail().rad_vhead_.get();
+}
+
+const int32_t* PlainModel::rad_vhead_vrow() const {
+    return tail().rad_vrow_;
+}
+
+const strata::kernels::iqr::WeightDev* PlainModel::rad_i8_head() const {
+    const PlainModel& t = tail();
+    return (t.head_.iq != nullptr && t.head_.iq->form.kind == strata::kernels::iqr::Kind::SignedI8 &&
+            !t.head_.iq->form.rotated)
+               ? t.head_.iq
+               : nullptr;
+}
 
 PlainModel::HeadView PlainModel::draft_head_view() const {
     const PlainModel& t = tail();
@@ -4800,11 +7808,20 @@ PlainModel::HeadView PlainModel::draft_head_view() const {
 
 void PlainModel::steer(const Block& b, int64_t T, float* x, strata::gpu::Stream cs) const {
     const int64_t l = &b >= blocks_.data() && &b < blocks_.data() + blocks_.size() ? &b - blocks_.data() : -1;
-    if (l >= 0 && k::cvec().covers(l)) k::cvec_apply(x, l, T, spec_.n_embd, nullptr, 0, nullptr, 0, false, cs);
+    const int64_t cl = l >= 0 ? phys_layer_of(l) : -1;
+    if (cl >= 0 && k::cvec().covers(cl)) k::cvec_apply(x, cl, T, spec_.n_embd, nullptr, 0, nullptr, 0, false, cs);
     if (l >= 0 && block_hook_ != nullptr && enc_out_ != nullptr) block_hook_->after(l, x, enc_row0_, T, cs);
 }
 
+void PlainModel::steer_block_out(const Block& b, int64_t T, float* bo, strata::gpu::Stream cs) const {
+    const int64_t l = &b >= blocks_.data() && &b < blocks_.data() + blocks_.size() ? &b - blocks_.data() : -1;
+    if (l < 0) return;
+    const int64_t cl = phys_layer_of(l);
+    if (k::cvec().covers_block_out(cl)) k::cvec_apply_block_out(bo, cl, T, spec_.n_embd, cs);
+}
+
 bool PlainModel::replicate_cvec(std::string& err) {
+    if (cpu_ != nullptr) return true;
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);
         if (!k::cvec_replicate(err)) return false;
@@ -4820,6 +7837,11 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
     const float eps = (float) s.rms_eps;
     const int64_t NKV = attn_shapes().n_head_kv;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
+    const bool prof = qsa_scan_prof_ && !qsa_short_;
+    if (prof) {
+        if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_win_ev_[0], cs);
+        else k::gpu_stamp(qsa_prof_dev_, 0, cs);
+    }
     if (loop && !first()) {
         k::copy_from_mapped(g_hs_, m_in_, (int64_t) T * 2 * N, cs);
         if (!s.mhc_active_before(lb_)) k::glm5_hc_mean(g_hs_, x_, N, T, cs, 2);
@@ -4827,12 +7849,56 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
         k::copy_from_mapped(x_, first() ? m_emb_ : m_in_, (int64_t) T * N, cs);
     }
     k::copy_i32_from_mapped(step_, m_step_, (int64_t) T * k::kStepCount, cs);
+    if (qsa_below_bound_ && qsa_ids_ != nullptr) k::qsa_fill_exact_sel(step_, T, 2052, qsa_ids_, cs);
     k::copy_i32_from_mapped(pos_, m_pos_, (int64_t) opt_.max_t * (NH + NKV), cs);
     uint32_t ring = 0;
-    for (int64_t l = lb_; l < le_; ++l)
+    const int core_len = loop_ad_.active ? (loop_ad_.core_end - loop_ad_.core_start) : 0;
+    const size_t row_bytes = (size_t) T * (size_t) N * sizeof(float);
+    for (int64_t l = lb_; l < le_; ++l) {
+        if (loop_ad_.active && loop_ad_.visit_pass[(size_t) l] >= 1) {
+            const int p = loop_ad_.visit_pass[(size_t) l];
+            const int step = loop_ad_.visit_core_step[(size_t) l];
+            if (step == 0) {
+                if (!strata::gpu::copy_async(loop_ad_.m_penult, loop_ad_.m_prev, row_bytes, cs)) {
+                    err = "plain model: copying looped m_penult"; return false;
+                }
+                const auto& we = loop_ad_.workspace_entries[(size_t) (p - 1)];
+                k::loop_workspace_entry(loop_ad_.anchor, loop_ad_.m_prev, we.norm_a, we.norm_s, we.gs_eff, we.gm_eff,
+                                        we.entry_a, we.entry_b, x_, qfull_, loop_ad_.rank_buf, hn_, T, (int) N,
+                                        we.rank, 1e-5f, 1e-6f, cs);
+            }
+            const auto& mx = loop_ad_.cross_pass_mixers[(size_t) (p - 1)][(size_t) step];
+            k::loop_cross_pass_mix(loop_ad_.m_prev, mx.norm_w, mx.mix_a, mx.mix_b, mx.g_eff, mx.dk_eff, x_, hn_,
+                                   loop_ad_.rank_buf, mix_, T, (int) N, mx.rank, 1e-5f, cs);
+        }
         if (!record_block(blocks_[(size_t) l], s.moe_index(l), T, ring, segs != nullptr ? *segs : segs_[(size_t) T], cs,
                           err))
             return false;
+        if (loop_ad_.active) {
+            const int p = loop_ad_.visit_pass[(size_t) l];
+            const int step = loop_ad_.visit_core_step[(size_t) l];
+            if (l == loop_ad_.core_start - 1) {
+                if (!strata::gpu::copy_async(loop_ad_.anchor, x_, row_bytes, cs)) {
+                    err = "plain model: copying looped anchor"; return false;
+                }
+            } else if (p == 0 && step == core_len - 1) {
+                if (!strata::gpu::copy_async(loop_ad_.m0, x_, row_bytes, cs) ||
+                    !strata::gpu::copy_async(loop_ad_.m_prev, x_, row_bytes, cs) ||
+                    !strata::gpu::copy_async(loop_ad_.m_penult, x_, row_bytes, cs)) {
+                    err = "plain model: copying looped m0"; return false;
+                }
+            } else if (p >= 1 && step == core_len - 1) {
+                if (!strata::gpu::copy_async(loop_ad_.m_prev, x_, row_bytes, cs)) {
+                    err = "plain model: copying looped m_prev"; return false;
+                }
+                if (p == loop_ad_.num_passes - 1 && loop_ad_.cd_omega != 0.0f) {
+                    const float* m_ref = loop_ad_.cd_ref_first ? loop_ad_.m0 : loop_ad_.m_penult;
+                    k::loop_cd_hidden(x_, m_ref, loop_ad_.cd_omega, loop_ad_.cd_rms_match, loop_ad_.cd_outlier_thresh,
+                                      1e-6f, T, (int) N, cs);
+                }
+            }
+        }
+    }
     if (!last()) {   // the rows to the next stage
         if (loop) {
             if (!s.mhc_active_before(le_)) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
@@ -4840,14 +7906,40 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
         } else {
             k::copy_from_mapped(m_hand_, x_, (int64_t) T * N, cs);
         }
+        if (prof) {
+            if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_win_ev_[1], cs);
+            else k::gpu_stamp(qsa_prof_dev_, 1, cs);
+        }
         return true;
     }
     k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N, T, eps, cs);
     head_logits(hn_, T, cs);   // the tokens are picked after the graph (forward), with the run's sampler
+    if (prof) {
+        if (qsa_scan_prof_events_) strata::gpu::event_record(qsa_prof_win_ev_[1], cs);
+        else k::gpu_stamp(qsa_prof_dev_, 1, cs);
+    }
     return true;
 }
 
 void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
+    if (rad_vhead_ != nullptr) {
+        k::iqr::logits_vocab(*rad_vhead_, x, head_.n_in, T, logits_, head_.n_out, rad_vhead_scratch_, cs);
+        return;
+    }
+    if (head_.iq != nullptr) {
+        if (head_.iq->form.kind == k::iqr::Kind::SignedI8 && !head_.iq->form.rotated) {
+            k::iqr::logits_i8(*head_.iq, x, head_.n_in, T, logits_, head_.n_out, cs);
+        } else {
+            const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+            k::iqr::had_quant_act_i8(x, head_.n_in, T, head_.n_in, iqr_xq_, iqr_xs_, iqr_mode, cs);
+            k::iqr::gemm(*head_.iq, iqr_xq_, iqr_xs_, T, logits_, head_.n_out, cs);
+        }
+        return;
+    }
+    if (head_.yk != nullptr) {
+        k::yskn_proj(*head_.yk, x, head_.n_in, T, logits_, head_.n_out, yskn_scratch_, cs);
+        return;
+    }
     if (head_.hdmd_block > 0) {
         k::hadamard_rows(x, hdmd_buf_, T, head_.n_in, head_.hdmd_block, head_.hdmd_signs, cs);
         x = hdmd_buf_;
@@ -4855,15 +7947,15 @@ void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
     if (head_.type == kBF16) {
         k::bf16_gemv_fp32_mmvf_multi(x, head_.n_in, static_cast<const uint16_t*>(head_.data), logits_, head_.n_out,
                                      head_.n_in, head_.n_out, T, cs);
-        return;
-    }
-    if (head_.type == kF32) {
+    } else if (head_.type == kF32) {
         k::f32_gemv_fp32_mmvf_multi(x, head_.n_in, static_cast<const float*>(head_.data), logits_, head_.n_out,
                                     head_.n_in, head_.n_out, T, cs);
-        return;
+    } else {
+        k::quantize_q8_1(x, xq_, head_.n_in, T, k::Q81Rule::Decode, cs);
+        k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, T, cs);
     }
-    k::quantize_q8_1(x, xq_, head_.n_in, T, k::Q81Rule::Decode, cs);
-    k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, T, cs);
+    if (spec_.final_logit_softcap > 0.0)
+        k::logit_softcap(logits_, (int64_t) T * head_.n_out, (float) spec_.final_logit_softcap, cs);
 }
 
 bool PlainModel::record_mtp(int T, strata::gpu::Stream cs, std::string& err) {
@@ -4887,7 +7979,7 @@ bool PlainModel::record_mtp(int T, strata::gpu::Stream cs, std::string& err) {
         k::native_mmvq(mtp_eh_.type, mtp_eh_.data, xq_, x_, (int) (2 * N), (int) N, T, cs);
     }
     uint32_t ring = 0;
-    if (!record_block(mtp_, n_moe_ - 1, T, ring, msegs_[(size_t) T], cs, err)) return false;
+    if (!record_block(mtp_, n_moe_ - 1, T, ring, msegs_[(size_t) T], cs, err, mtp_tail_only_ok(T))) return false;
     // the last row only: its norm is the next step's trunk row, and its logits pick the draft
     k::native_qsa_rms_norm_weighted(x_ + (size_t) (T - 1) * N, mtp_head_norm_, hn_, (int) N, 1, eps, cs);
     k::copy_from_mapped(mtp_h_, hn_, N, cs);
@@ -4928,108 +8020,359 @@ bool PlainModel::record_mtp_slots(int T, strata::gpu::Stream cs, std::string& er
     return true;
 }
 
+bool PlainModel::mtp_tail_only_ok(int T) const {
+    static const bool on = [] {
+        const char* v = strata::env_get("MTP_KV_CATCHUP");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (!on || T <= 1 || !row_slot_.empty() || tree_cur_ != nullptr) return false;
+    if (glm_) return !gmtp_.kda && !gmtp_.gdn;
+    return !mtp_.recurrent && mtp_.attn >= 0 && mtp_.hc_attn_fn.data == nullptr && !sparse_qsa_ &&
+           mtp_.qkv_all.data == nullptr;
+}
+
+void PlainModel::draft_logits_exact(strata::gpu::Stream cs) {
+    if (mtp_head_.data == nullptr && (rad_vhead_ != nullptr || head_.iq != nullptr || head_.yk != nullptr)) {
+        head_logits(hn_, 1, cs);
+        return;
+    }
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    const int n_in = hw.n_in;
+    const void* rows = dhead_ != nullptr ? dhead_ : hw.data;
+    const int n = (int) (dhead_ != nullptr ? n_dvocab_ : hw.n_out);
+    if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
+    if (hw.type == kBF16) {
+        k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(rows), logits_, n, n_in, n, 1, cs);
+    } else if (hw.type == kF32) {
+        k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(rows), logits_, n, n_in, n, 1, cs);
+    } else {
+        k::native_mmvq(hw.type, rows, xq_, logits_, n_in, n, 1, cs);
+    }
+    if (spec_.final_logit_softcap > 0.0)
+        k::logit_softcap(logits_, n, (float) spec_.final_logit_softcap, cs);
+}
+
 void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
-    const int n_in = head_.n_in;
-    // the head's own product of n rows in its form (the subset's, the whole head's, or int2_'s candidates)
-    auto exact = [this, n_in](const void* rows, int n, float* y, void* s) {
-        if (head_.type == kBF16) {
+    if (mtp_head_.data == nullptr && (rad_vhead_ != nullptr || head_.iq != nullptr || head_.yk != nullptr)) {
+        head_logits(hn_, 1, cs);
+        return;
+    }
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    const int n_in = hw.n_in;
+    // the head's own product of n rows in its form (the subset's, the shortlist's, the whole head's, or int2_'s)
+    auto exact = [this, &hw, n_in](const void* rows, int n, float* y, void* s) {
+        if (hw.type == kBF16) {
             k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(rows), y, n, n_in, n, 1, s);
-        } else if (head_.type == kF32) {
+        } else if (hw.type == kF32) {
             k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(rows), y, n, n_in, n, 1, s);
         } else {
-            k::native_mmvq(head_.type, rows, xq_, y, n_in, n, 1, s);
+            k::native_mmvq(hw.type, rows, xq_, y, n_in, n, 1, s);
         }
     };
-    const void* rows = dhead_ != nullptr ? dhead_ : head_.data;   // the subset's rows: logits_[i] is token dvocab_[i]'s
-    const int n = (int) (dhead_ != nullptr ? n_dvocab_ : head_.n_out);
-    if (q8_in(head_)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
-    if (int2_ != nullptr)
+    const bool use_shortlist = shortlist_ != nullptr && shortlist_->active();
+    const void* rows = use_shortlist ? (const void*) shortlist_->rows() : (dhead_ != nullptr ? dhead_ : hw.data);
+    const int n = (int) (use_shortlist ? shortlist_->count() : (dhead_ != nullptr ? n_dvocab_ : hw.n_out));
+    if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, cs);
+    if (int2_ != nullptr && !use_shortlist)
         int2_->logits(hn_, static_cast<const uint8_t*>(rows),
                       [&](const uint8_t* r, int m, float* y, void* s) { exact(r, m, y, s); }, logits_, cs, pos);
     else
         exact(rows, n, logits_, cs);
+    if (spec_.final_logit_softcap > 0.0)
+        k::logit_softcap(logits_, n, (float) spec_.final_logit_softcap, cs);
+}
+
+void PlainModel::seed_draft_shortlist(const int32_t* tokens, int64_t n) {
+    PlainModel& t = tail();
+    if (!t.shortlist_ || !t.shortlist_->active() || tokens == nullptr || n <= 0) return;
+    const OnDevice on(t.dev_);
+    const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
+    t.shortlist_->seed_tokens(tokens, n, hw.data, t.cs_);
+}
+
+void PlainModel::observe_draft_shortlist(const int32_t* tokens, int64_t n) {
+    PlainModel& t = tail();
+    if (!t.shortlist_ || !t.shortlist_->active() || tokens == nullptr || n <= 0) return;
+    const OnDevice on(t.dev_);
+    const W& hw = t.mtp_head_.data != nullptr ? t.mtp_head_ : t.head_;
+    t.shortlist_->observe_tokens(tokens, n, hw.data, t.cs_);
+}
+
+bool PlainModel::setup_shortlist() {
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    if (!has_mtp_ || n_mtp_ < 1 || dhead_ != nullptr || opt_.coupled_draft || hw.data == nullptr || hw.yk != nullptr ||
+        hw.hdmd_block > 0)
+        return false;
+    const int gguf = hw.type == k::kNativeQ8Rows ? kQ80 : hw.type == k::kNativeQ6KRows ? kQ6K : hw.type;
+    const size_t row = gguf == kBF16 ? (size_t) hw.n_in * 2
+                       : gguf == kF32 ? (size_t) hw.n_in * 4
+                                      : k::cpu::native_row_bytes(gguf, hw.n_in);
+    if (row == 0) return false;
+    strata::gpu::Stream s = strata::gpu::stream_create();
+    if (s == nullptr) return false;
+    auto sl = std::make_unique<DraftShortlist>();
+    std::string e;
+    bool on = false;
+    if (sl->init(hw.n_out, hw.data, row, s, "xestrata plain", e)) {
+        const int n_in = hw.n_in;
+        auto proj = [this, &hw, n_in](const void* r, int m, float* out, void* st) {
+            if (hw.type == kBF16)
+                k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const uint16_t*>(r), out, m, n_in, m, 1, st);
+            else if (hw.type == kF32)
+                k::f32_gemv_fp32_mmvf_multi(hn_, n_in, static_cast<const float*>(r), out, m, n_in, m, 1, st);
+            else
+                k::native_mmvq(hw.type, r, xq_, out, n_in, m, 1, st);
+        };
+        if (strata::gpu::memset(hn_, 0, (size_t) n_in * 4)) {
+            if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, s);
+            on = sl->choose([&](float* out, void* st) { proj(sl->rows(), (int) sl->count(), out, st); },
+                            [&](float* out, void* st) { proj(hw.data, (int) hw.n_out, out, st); },
+                            logits_, s, "xestrata plain");
+        }
+    }
+    strata::gpu::stream_destroy(s);
+    if (on) {
+        shortlist_ = std::move(sl);
+        return true;
+    }
+    return false;
 }
 
 void PlainModel::setup_int2() {
+    if (st_dir_ != nullptr || model_ == nullptr) return;
+    if (DraftShortlist::env_cap() > 0 && setup_shortlist()) return;
     const char* v = strata::env_get("DRAFT_INT2");
-    if (!has_mtp_ || n_mtp_ < 1 || head_.n_in % k::kInt2Group != 0 ||
-        (v != nullptr && v[0] != 0 && std::strtol(v, nullptr, 10) == 0))
+    const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
+    if (!has_mtp_ || n_mtp_ < 1 || hw.n_in % k::kInt2Group != 0 ||
+        (v != nullptr && v[0] != 0 && std::strtol(v, nullptr, 10) == 0)) {
+        (void) setup_shortlist();
         return;
+    }
     size_t at = 0;
-    const TensorInfo* t = model_->find(head_name(), &at);
-    if (t == nullptr) return;
+    const char* hname = !mtp_head_name_.empty() ? mtp_head_name_.c_str() : head_name();
+    const TensorInfo* t = model_->find(hname, &at);
+    if (t == nullptr) {
+        (void) setup_shortlist();
+        return;
+    }
     const auto* src = static_cast<const uint8_t*>(model_->shard(at).tensor_data(*t));
     const int type = (int) t->type;
-    const size_t file_row = type == kBF16 ? (size_t) head_.n_in * 2 : k::cpu::native_row_bytes(type, head_.n_in);
+    const size_t file_row = type == kBF16 ? (size_t) hw.n_in * 2 : k::cpu::native_row_bytes(type, hw.n_in);
     // the head's rows on the GPU keep their GGUF size in the engine's layouts (upload)
-    const size_t row = head_.type == kBF16 ? (size_t) head_.n_in * 2
-                       : head_.type == kF32 ? (size_t) head_.n_in * 4 : file_row;
-    const int64_t n = dhead_ != nullptr ? n_dvocab_ : head_.n_out;
+    const size_t row = hw.type == kBF16 ? (size_t) hw.n_in * 2
+                       : hw.type == kF32 ? (size_t) hw.n_in * 4 : file_row;
+    const int64_t n = dhead_ != nullptr ? n_dvocab_ : hw.n_out;
     auto h = std::make_unique<DraftHeadInt2>();
     std::string e;
-    if (file_row == 0 || !h->build(type, n, head_.n_in, [&](int64_t i) {
+    if (file_row == 0 || !h->build(type, n, hw.n_in, [&](int64_t i) {
             return src + (size_t) (dhead_ != nullptr ? dvocab_[(size_t) i] : i) * file_row;
         }, row, e)) {
         std::fprintf(stderr, "xestrata plain: the drafts' head stays as it is (%s)\n", e.c_str());
+        (void) setup_shortlist();
         return;
     }
-    const void* rows = dhead_ != nullptr ? dhead_ : head_.data;
-    const int n_in = head_.n_in;
-    auto exact = [this, n_in](const uint8_t* r, int m, float* y, void* s) {
-        if (head_.type == kBF16) k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const uint16_t*>(r), y, m, n_in, m, 1, s);
-        else if (head_.type == kF32) k::f32_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const float*>(r), y, m, n_in, m, 1, s);
-        else k::native_mmvq(head_.type, r, xq_, y, n_in, m, 1, s);
+    const void* rows = dhead_ != nullptr ? dhead_ : hw.data;
+    const int n_in = hw.n_in;
+    auto exact = [this, &hw, n_in](const uint8_t* r, int m, float* y, void* s) {
+        if (hw.type == kBF16) k::bf16_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const uint16_t*>(r), y, m, n_in, m, 1, s);
+        else if (hw.type == kF32) k::f32_gemv_fp32_mmvf_multi(hn_, n_in, reinterpret_cast<const float*>(r), y, m, n_in, m, 1, s);
+        else k::native_mmvq(hw.type, r, xq_, y, n_in, m, 1, s);
     };
     // the timing reads hn_ before any window has written it: cleared, so the coarse logits are numbers (left as they
     // were, NaNs made every top-k slot empty, and an RTX 4070 start faulted 7 times in 10, 2026-11-08)
     strata::gpu::Stream s = strata::gpu::stream_create();
-    const bool on = s != nullptr && strata::gpu::memset(hn_, 0, (size_t) n_in * 4) &&
-                    h->choose(hn_, static_cast<const uint8_t*>(rows), exact,
-                              [&](float* out, void* st) { exact(static_cast<const uint8_t*>(rows), (int) n, out, st); },
-                              logits_, s, "xestrata plain");
+    bool on = false;
+    if (s != nullptr && strata::gpu::memset(hn_, 0, (size_t) n_in * 4) && (!q8_in(hw) || xq_ != nullptr)) {
+        if (q8_in(hw)) k::quantize_q8_1(hn_, xq_, n_in, 1, k::Q81Rule::Decode, s);
+        on = h->choose(hn_, static_cast<const uint8_t*>(rows), exact,
+                       [&](float* out, void* st) { exact(static_cast<const uint8_t*>(rows), (int) n, out, st); },
+                       logits_, s, "xestrata plain");
+    }
     if (s != nullptr) strata::gpu::stream_destroy(s);
     if (on) int2_ = std::move(h);
+    else (void) setup_shortlist();
 }
 
 // The graph of a window of T rows, the trunk's or (`mtp`) the MTP layer's, recorded once.
 bool PlainModel::record(int T, bool mtp, std::string& err) {
     if (step_form_.form() == 1) return true;   // run by run_window each time
-    return capture(T, mtp, (mtp ? mexec_ : qsa_short_ ? sexec_ : exec_)[(size_t) T],
-                   (mtp ? msegs_ : qsa_short_ ? ssegs_ : segs_)[(size_t) T], err);
+    const bool use_short_slot = qsa_short_ || qsa_below_bound_;
+    return capture(T, mtp, (mtp ? mexec_ : use_short_slot ? sexec_ : exec_)[(size_t) T],
+                   (mtp ? msegs_ : use_short_slot ? ssegs_ : segs_)[(size_t) T], err);
+}
+
+bool PlainModel::evict_window_graph(int keep_t, bool mtp, bool& evicted, std::string& err) {
+    evicted = false;
+    const int top = std::min<int>(opt_.max_t, strata::kernels::kWindowMaxT);
+    if (keep_t < 1 || top < 1) return true;
+    bool have[strata::kernels::kWindowMaxT + 1] = {};
+    for (int t = 1; t <= top; ++t) {
+        const size_t i = (size_t) t;
+        if (mtp) {
+            have[t] = (i < mexec_.size() && mexec_[i] != nullptr) || (i < msegs_.size() && !msegs_[i].empty()) ||
+                      (i < mrexec_.size() && mrexec_[i] != nullptr);
+        } else {
+            have[t] = (i < exec_.size() && exec_[i] != nullptr) || (i < segs_.size() && !segs_[i].empty()) ||
+                      (i < sexec_.size() && sexec_[i] != nullptr) || (i < ssegs_.size() && !ssegs_[i].empty()) ||
+                      (i < rexec_.size() && rexec_[i] != nullptr);
+        }
+    }
+    const int victim = strata::core::pick_window_victim(have, top, keep_t, 0);
+    if (victim == 0) return true;
+    if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+        err = "plain model: synchronizing before window graph eviction failed";
+        return false;
+    }
+    const size_t v = (size_t) victim;
+    auto drop = [](std::vector<strata::gpu::Graph*>& vec, size_t idx) {
+        if (idx < vec.size() && vec[idx] != nullptr) {
+            strata::gpu::graph_destroy(vec[idx]);
+            vec[idx] = nullptr;
+        }
+    };
+    auto drop_segs = [](std::vector<std::vector<strata::gpu::Graph*>>& vec, size_t idx) {
+        if (idx < vec.size()) {
+            for (auto* g : vec[idx]) strata::gpu::graph_destroy(g);
+            vec[idx].clear();
+        }
+    };
+    if (mtp) {
+        drop(mexec_, v);
+        drop_segs(msegs_, v);
+        drop(mrexec_, v);
+    } else {
+        drop(exec_, v);
+        drop_segs(segs_, v);
+        drop(sexec_, v);
+        drop_segs(ssegs_, v);
+        drop(rexec_, v);
+        if (v < exec_tw_.size()) exec_tw_[v] = -1;
+        if (v < rexec_tw_.size()) rexec_tw_[v] = -1;
+        if (v < sexec_qsa_mode_.size()) sexec_qsa_mode_[v] = -1;
+    }
+    evicted = true;
+    return true;
+}
+
+void PlainModel::drop_all_window_graphs() {
+    auto drop_vec = [](std::vector<strata::gpu::Graph*>& vec) {
+        for (auto*& g : vec) {
+            if (g != nullptr) { strata::gpu::graph_destroy(g); g = nullptr; }
+        }
+    };
+    auto drop_segs_vec = [](std::vector<std::vector<strata::gpu::Graph*>>& vec) {
+        for (auto& s : vec) {
+            for (auto* g : s) strata::gpu::graph_destroy(g);
+            s.clear();
+        }
+    };
+    drop_vec(exec_);
+    drop_segs_vec(segs_);
+    drop_vec(sexec_);
+    drop_segs_vec(ssegs_);
+    drop_vec(mexec_);
+    drop_segs_vec(msegs_);
+    drop_vec(rexec_);
+    drop_vec(mrexec_);
+    std::fill(exec_tw_.begin(), exec_tw_.end(), int8_t{-1});
+    std::fill(rexec_tw_.begin(), rexec_tw_.end(), int8_t{-1});
+    std::fill(sexec_qsa_mode_.begin(), sexec_qsa_mode_.end(), int8_t{-1});
+}
+
+bool PlainModel::ensure_batch_scratch(int batch_t, std::string& err) {
+    const int want_t = std::clamp(batch_t, 1, opt_.max_t);
+    bool moved_xq = false;
+    if (dyn_scratch_ && xq_max_in_ > 0 && xq_dyn_.batch_cap() < want_t) {
+        if (cs_ != nullptr && !strata::gpu::stream_sync(cs_)) {
+            err = std::string("plain model: sync before dynamic MMVQ scratch resize: ") + strata::gpu::last_error();
+            return false;
+        }
+        const size_t need = k::native_q8_1_bytes(xq_max_in_, want_t);
+        if (!xq_dyn_.ensure(need, err, &moved_xq)) {
+            err = "plain model dynamic MMVQ scratch: " + err;
+            return false;
+        }
+        xq_ = xq_dyn_.data();
+        xq_dyn_.set_batch_cap(want_t);
+    }
+    bool moved_win = false;
+    if (!dense_ && !win_.ensure_batch_scratch(want_t, err, &moved_win)) return false;
+    if (moved_xq || moved_win) drop_all_window_graphs();
+    return true;
+}
+
+void PlainModel::flush_pcie_auto() {
+    for (PlainModel* st : chain()) st->pcie_auto_.flush();
+}
+
+bool PlainModel::vram_pressure_tick(bool at_start, std::string& err) {
+    if (!vpr_.active() || !cache_.elastic()) return true;
+    size_t fb = 0, tb = 0;
+    if (!strata::gpu::mem_info(&fb, &tb)) return true;
+    const bool has_shrunk = cache_.mapped_bytes() < cache_.full_bytes();
+    const VramPressureMonitor::Action act = vpr_.tick(fb, has_shrunk, at_start);
+    if (act == VramPressureMonitor::Action::None) return true;
+    const int64_t base_reserve = opt_.reserve_mib >= 0
+                                     ? opt_.reserve_mib
+                                     : static_cast<int64_t>(core::vram_room(total_b_, 1, kTierRoomLeast) >> 20);
+    std::string answer;
+    if (act == VramPressureMonitor::Action::Shrink) {
+        const int64_t target_free = static_cast<int64_t>(fb >> 20) + vpr_.step_mib();
+        if (!vram(std::max(base_reserve, target_free), answer, err)) return false;
+        vpr_.note_shrink();
+    } else if (act == VramPressureMonitor::Action::Grow) {
+        if (!vram(base_reserve, answer, err)) return false;
+        vpr_.note_grow();
+    }
+    return true;
 }
 
 bool PlainModel::capture(int T, bool mtp, strata::gpu::Graph*& exec, std::vector<strata::gpu::Graph*>& segs,
                          std::string& err) {
+    if (!ensure_batch_scratch(T, err)) return false;
     if (exec != nullptr || !segs.empty()) return true;
-    if (!strata::gpu::begin_capture(cs_)) {
-        err = std::string("plain model: begin capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    bool ok = false;
-    try {
-        ok = mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err) : record_mtp(T, cs_, err))
-                 : record_window(T, cs_, err, &segs);
-    } catch (const std::exception& e) {
-        err = std::string("plain model: recording the window: ") + e.what();
-    }
-    if (!ok) {
-        strata::gpu::abandon_capture(cs_);
-        for (auto* g : segs) strata::gpu::graph_destroy(g);
+    int freed_sizes = 0;
+    for (;;) {
+        if (!strata::gpu::begin_capture(cs_)) {
+            err = std::string("plain model: begin capture: ") + strata::gpu::last_error();
+            return false;
+        }
+        bool ok = false;
+        try {
+            ok = mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err) : record_mtp(T, cs_, err))
+                     : record_window(T, cs_, err, &segs);
+        } catch (const std::exception& e) {
+            err = std::string("plain model: recording the window: ") + e.what();
+        }
+        if (!ok) {
+            strata::gpu::abandon_capture(cs_);
+            for (auto* g : segs) strata::gpu::graph_destroy(g);
+            segs.clear();
+            return false;
+        }
+        strata::gpu::Graph* g = nullptr;
+        if (strata::gpu::end_capture(cs_, &g)) {
+            if (freed_sizes > 0)
+                std::fprintf(stderr, "xestrata plain: no VRAM for the %d-token window graph: freed the graphs of %d "
+                                     "other window sizes (they are captured again when used)\n", T, freed_sizes);
+            if (win_.segmented() && !res_rec_ && !(mtp && mtp_dense_)) segs.push_back(g);
+            else exec = g;
+            return true;
+        }
+        for (auto* sg : segs) strata::gpu::graph_destroy(sg);
         segs.clear();
-        return false;
+        const std::string cap_err = std::string("plain model: end capture: ") + strata::gpu::last_error();
+        bool evicted = false;
+        std::string eerr;
+        if (!evict_window_graph(T, mtp, evicted, eerr)) { err = eerr; return false; }
+        if (!evicted) { err = cap_err; return false; }
+        ++freed_sizes;
     }
-    strata::gpu::Graph* g = nullptr;
-    if (!strata::gpu::end_capture(cs_, &g)) {
-        err = std::string("plain model: end capture: ") + strata::gpu::last_error();
-        return false;
-    }
-    if (win_.segmented() && !res_rec_) segs.push_back(g);
-    else exec = g;
-    return true;
 }
 
 // STRATA_PLAIN_EAGER's window: what record() would have put in the graph, onto the stream as it is
 bool PlainModel::run_window(int T, bool mtp, std::string& err) {
+    if (!ensure_batch_scratch(T, err)) return false;
     try {
         return mtp ? (glm_ ? record_mtp_glm5(T, cs_, err) : !row_slot_.empty() ? record_mtp_slots(T, cs_, err)
                                                                               : record_mtp(T, cs_, err))
@@ -5041,14 +8384,15 @@ bool PlainModel::run_window(int T, bool mtp, std::string& err) {
 }
 
 // The window's inputs in the mapped staging: the tokens' embedding rows, their step records and rotary positions.
-bool PlainModel::stage(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb, const int64_t* rows_pos) {
+bool PlainModel::stage(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb, const int64_t* rows_pos,
+                       bool mtp) {
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head;
     const k::QsaShapes qs = attn_shapes();
     for (int t = 0; t < T; ++t) {
         if (tokens[t] < 0 || tokens[t] >= n_vocab_) { err = "plain model: a token is out of the vocabulary"; return false; }
         const int64_t p = rows_pos != nullptr ? rows_pos[t] : pos + t;
-        if (emb && !embed(tokens[t], p, h_emb_ + (size_t) t * N)) {
+        if (emb && !embed(tokens[t], p, h_emb_ + (size_t) t * N, mtp)) {
             err = "plain model: the embedding row could not be dequantized";
             return false;
         }
@@ -5090,15 +8434,18 @@ bool PlainModel::capture_res(int T, bool mtp, strata::gpu::Graph*& exec, std::st
 // What the pool would have counted for the window that ran without it (pool_fn's counts, expert_pool_count)
 void PlainModel::res_count() {
     if (res_rings_.empty()) return;
-    const int64_t E = spec_.n_expert, K = spec_.n_expert_used;
+    const int64_t E = spec_.n_expert, K = moe_k();
+    const bool track = !tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty();
     for (size_t r = 0; r < res_rings_.size(); ++r) {
         const int64_t layer = res_rings_[r];
-        const int32_t* ids = h_rroute_ + r * (size_t) (opt_.max_t * K);
-        for (int64_t i = 0; i < (int64_t) res_t_ * K; ++i)
-            if (ids[i] >= 0 && ids[i] < E) heat_[(size_t) (layer * E + ids[i])] += 1.0;
-        dump_routes(layer, ids, res_t_, K);
-        disp_.layers = layer;
-        expert_pool_count(disp_, ids, res_t_, K);
+        if (track) {
+            const int32_t* ids = h_rroute_ + r * (size_t) (opt_.max_t * K);
+            for (int64_t i = 0; i < (int64_t) res_t_ * K; ++i)
+                if (ids[i] >= 0 && ids[i] < E) heat_[(size_t) (layer * E + ids[i])] += 1.0;
+            dump_routes(layer, ids, res_t_, K);
+            disp_.layers = layer;
+            expert_pool_count(disp_, ids, res_t_, K);
+        }
         disp_.cache_hits += (int64_t) res_t_ * K;   // every routed entry a VRAM hit, as the pool's plan counts them
     }
     res_rings_.clear();
@@ -5114,38 +8461,64 @@ bool PlainModel::res_window(int64_t rings, const int64_t* layers, std::string& e
 }
 
 bool PlainModel::launch_res(int T, bool mtp, strata::gpu::Graph*& exec, int64_t rings, const int64_t* layers,
-                            std::string& err) {
+                            std::string& err, int res_t) {
     if (!capture_res(T, mtp, exec, err)) return false;
     if (!strata::gpu::graph_launch(exec, cs_)) {
         err = std::string("plain model: launch: ") + strata::gpu::last_error();
         return false;
     }
     res_rings_.assign(layers, layers + rings);
-    res_t_ = T;
+    res_t_ = res_t > 0 ? res_t : T;
     return true;
 }
 
 bool PlainModel::launch_serve(strata::gpu::Graph* g, std::vector<strata::gpu::Graph*>& segs, int64_t rings,
                               const int64_t* layers, int T, std::string& err) {
-    if (dense_) {   // no rings to answer: the window's graph alone
+    if (dense_ || rings == 0) {   // no rings to answer: the window's graph alone
         if (strata::gpu::graph_launch(g, cs_)) return true;
         err = std::string("plain model: launch: ") + strata::gpu::last_error();
         return false;
     }
-    win_.reset();
     const bool seg = win_.segmented();
-    if (!strata::gpu::graph_launch(seg ? segs[0] : g, cs_)) {
-        err = std::string("plain model: launch: ") + strata::gpu::last_error();
-        return false;
-    }
-    (void) strata::gpu::stream_idle(cs_);
+    const bool redo_safe = window_redo_on() && (n_gdn_local_ == 0 || (T > 1 && gdn_rec_qkv_ != nullptr));
+    const int max_redos = redo_safe ? window_redo_max() : 0;
     std::vector<int> grps((size_t) rings, 0), tbs((size_t) rings, 0), ns((size_t) rings, T);
-    if (seg) win_.set_segments(&segs);
-    return win_.serve(rings, layers, grps.data(), 1, tbs.data(), ns.data(), &PlainModel::pool_fn, this, cs_, err);
+    for (int attempt = 0;; ++attempt) {
+        const int64_t misses0 = disp_.multi_misses;
+        const int64_t pcie0 = disp_.pcie_experts;
+        win_.reset();
+        if (!strata::gpu::graph_launch(seg ? segs[0] : g, cs_)) {
+            err = std::string("plain model: launch: ") + strata::gpu::last_error();
+            return false;
+        }
+        (void) strata::gpu::stream_idle(cs_);
+        if (seg) win_.set_segments(&segs);
+        if (win_.serve(rings, layers, grps.data(), 1, tbs.data(), ns.data(), &PlainModel::pool_fn, this, cs_, err)) {
+            if (!pcie_req_ && pcie_probe_ < 0 && pcie_auto_.active()) {
+                pcie_auto_.observe_window(win_.last_answer_ms(), win_.last_wait_ms(), disp_.multi_misses - misses0,
+                                          disp_.pcie_experts - pcie0, disp_);
+            }
+            return true;
+        }
+        if (!win_.was_released() || attempt >= max_redos) return false;
+        std::fprintf(stderr, "xestrata plain: WINDOW_REDO attempt %d/%d after stalled window (%s)\n", attempt + 1,
+                     max_redos, err.c_str());
+        std::string rec_err;
+        if (!win_.recover_after_release(cs_, rec_err)) {
+            err = rec_err;
+            return false;
+        }
+        if (!vram_pressure_tick(true, rec_err)) {
+            err = rec_err;
+            return false;
+        }
+        err.clear();
+    }
 }
 
 bool PlainModel::forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err,
                          bool defer) {
+    if (ernie_) return ernie_forward(tokens, T, pos, out, logits, err);
     if (loop_) return loop_forward(tokens, T, pos, out, logits, err, defer);
     if (T < 1 || T > opt_.max_t || pos < 0 || pos + T > opt_.max_cells) {
         err = "plain model: the window is out of range";
@@ -5197,6 +8570,7 @@ bool PlainModel::forward_run(const int32_t* tokens, int64_t n, int64_t pos, int3
             if (t.prompt_taps_ && !t.prompt_taps_deliver(t.tap_dev_, w.T, pos + w.at, t.cs_, err)) return false;
             if (progress) progress(w.at + w.T);
         }
+        seed_draft_shortlist(tokens, n);
         return true;
     }
     if (pos < 0 || pos + n > opt_.max_cells) { err = "plain model: the window is out of range"; return false; }
@@ -5249,26 +8623,118 @@ bool PlainModel::forward_run(const int32_t* tokens, int64_t n, int64_t pos, int3
 
 bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const float* hand_in, std::string& err,
                                bool defer) {
+    if (T < 1 || (size_t) T >= exec_.size() || (size_t) T >= segs_.size() || (size_t) T >= sexec_.size() ||
+        (size_t) T >= ssegs_.size() || (size_t) T >= rexec_.size() || (size_t) T >= exec_tw_.size() ||
+        (size_t) T >= rexec_tw_.size() || (size_t) T >= sexec_qsa_mode_.size()) {
+        err = "plain model: window graph slots are not initialized for T=" + std::to_string(T);
+        return false;
+    }
     if (!settle_window(err) || !stage(tokens, T, pos, err, first())) return false;
     if (hand_in != nullptr) std::memcpy(h_in_, hand_in, (size_t) T * (size_t) hand_w_ * 4);
     ring_advance(pos, T);
     pcie_probe_before();
     const double pool0 = disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run;
     // while the form is timed, the one-row windows take the two in turns (the same tokens either way)
-    const bool timing = step_form_.form() == -1 && T == 1;
-    const bool eager = step_form_.form() == 1 || (timing && step_form_.straight());
+    const bool kv_cpu_split = kv_split_active(pos, T);
+    const bool timing = !kv_cpu_split && step_form_.form() == -1 && T == 1;
+    const bool eager = kv_cpu_split || step_form_.form() == 1 || (timing && step_form_.straight());
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
-    // the last row within the budget: every row's selection is all its cells (qsa_block_topk_with_current)
-    qsa_short_ = sparse_qsa_ && !res && pos + T <= attn_shapes().idx_top_k;
-    auto& ex = qsa_short_ ? sexec_ : exec_;
-    auto& sg = qsa_short_ ? ssegs_ : segs_;
-    if (!err.empty() || (!res && !record(T, false, err))) { qsa_short_ = false; return false; }
+    const k::QsaShapes qs = attn_shapes();
+    // Runtime QSA disabled (!qsa_runtime_on_, e.g. multimodal dense policy): keep indexer keys current and attend
+    // densely. Below the exactness bound (pos + T <= 2051, non-streamed, non-Twindex, !XESTRATA_QSA_EAGER): fill
+    // qsa_ids_ once per window and reuse across every QSA layer with the exact same qsa_decode_attn_batch kernel.
+    const bool dense_override = sparse_qsa_ && !qsa_runtime_on_;
+    const bool has_tw = sparse_qsa_ && qsa_runtime_on_ && twindex_ && twindex_->ready();
+    const bool want_tw = has_tw && twindex_->should_select(pos + T, T, qs.idx_top_k);
+    const bool below_bound = sparse_qsa_ && qsa_runtime_on_ && !want_tw && !any_qsa_kv_streamed() &&
+                             k::qsa_below_exact_bound(pos + T, qs);
+    const bool use_short_slot = dense_override || below_bound;
+    const int8_t target =
+        dense_override ? int8_t{3} : (below_bound ? int8_t{2} : (want_tw ? int8_t{1} : int8_t{0}));
+    qsa_short_ = dense_override;
+    qsa_below_bound_ = below_bound;
+    qsa_use_tw_ = want_tw;
+    struct QsaReset {
+        bool &sh, &bb, &tw;
+        ~QsaReset() { sh = false; bb = false; tw = false; }
+    } qsa_reset{qsa_short_, qsa_below_bound_, qsa_use_tw_};
+    if (!eager && sparse_qsa_) {
+        if (res) {
+            if (rexec_[(size_t) T] != nullptr && rexec_tw_[(size_t) T] != target) {
+                if (!strata::gpu::stream_sync(cs_)) {
+                    err = std::string("plain model: QSA mode switch sync: ") + strata::gpu::last_error();
+                    return false;
+                }
+                strata::gpu::graph_destroy(rexec_[(size_t) T]);
+                rexec_[(size_t) T] = nullptr;
+                rexec_tw_[(size_t) T] = -1;
+                if (want_tw)
+                    std::fprintf(stderr,
+                                 "xestrata plain: twindex switched on for %d-token resident window at pos %lld "
+                                 "(%lld blocks >= %lld)\n",
+                                 T, (long long) pos, (long long) ((pos + T) / 4),
+                                 (long long) twindex_->runtime_threshold(T));
+            }
+        } else if (use_short_slot) {
+            if ((sexec_[(size_t) T] != nullptr || !ssegs_[(size_t) T].empty()) &&
+                sexec_qsa_mode_[(size_t) T] != target) {
+                if (!strata::gpu::stream_sync(cs_)) {
+                    err = std::string("plain model: QSA mode switch sync: ") + strata::gpu::last_error();
+                    return false;
+                }
+                if (sexec_[(size_t) T] != nullptr) {
+                    strata::gpu::graph_destroy(sexec_[(size_t) T]);
+                    sexec_[(size_t) T] = nullptr;
+                }
+                for (auto* g : ssegs_[(size_t) T]) strata::gpu::graph_destroy(g);
+                ssegs_[(size_t) T].clear();
+                sexec_qsa_mode_[(size_t) T] = -1;
+            }
+        } else if ((exec_[(size_t) T] != nullptr || !segs_[(size_t) T].empty()) && exec_tw_[(size_t) T] != target) {
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = std::string("plain model: QSA mode switch sync: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (exec_[(size_t) T] != nullptr) {
+                strata::gpu::graph_destroy(exec_[(size_t) T]);
+                exec_[(size_t) T] = nullptr;
+            }
+            for (auto* g : segs_[(size_t) T]) strata::gpu::graph_destroy(g);
+            segs_[(size_t) T].clear();
+            exec_tw_[(size_t) T] = -1;
+            if (want_tw)
+                std::fprintf(stderr,
+                             "xestrata plain: twindex switched on for %d-token window at pos %lld "
+                             "(%lld blocks >= %lld)\n",
+                             T, (long long) pos, (long long) ((pos + T) / 4),
+                             (long long) twindex_->runtime_threshold(T));
+        }
+    }
+    auto& ex = use_short_slot ? sexec_ : exec_;
+    auto& sg = use_short_slot ? ssegs_ : segs_;
+    if (!err.empty() || (!eager && !res && !record(T, false, err))) return false;
+    if (!eager && !res) {
+        if (use_short_slot) sexec_qsa_mode_[(size_t) T] = target;
+        else exec_tw_[(size_t) T] = target;
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = eager ? run_window(T, false, err)
-                    : res ? launch_res(T, false, rexec_[(size_t) T], moe_trunk_, moe_local_.data(), err)
-                          : launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
+    bool ok = false;
+    if (eager) {
+        eager_kv_split_ = kv_cpu_split;
+        if (kv_cpu_split && !dense_) win_.reset();
+        ok = run_window(T, false, err);
+        eager_kv_split_ = false;
+    } else if (res) {
+        ok = launch_res(T, false, rexec_[(size_t) T], moe_trunk_, moe_local_.data(), err);
+    } else {
+        ok = launch_serve(ex[(size_t) T], sg[(size_t) T], moe_trunk_, moe_local_.data(), T, err);
+    }
+    if (ok && !eager && res) rexec_tw_[(size_t) T] = target;
     qsa_short_ = false;   // (the batch windows and the MTP layer record the full form)
+    qsa_below_bound_ = false;
+    qsa_use_tw_ = false;
     if (!ok) return false;
+    if (T > 1 && !defer && gdn_rec_qkv_ != nullptr && !commit_gdn_stage(T, T, err)) return false;
     if (cpu_tail_ != nullptr && !tail_and_head(T, pos, err)) return false;
     if (last()) pick(logits_, T, pos, m_out_, cs_);
     if (!strata::gpu::stream_sync(cs_)) {
@@ -5276,7 +8742,54 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
         return false;
     }
     res_count();
+    if (vpr_.active() && !vram_pressure_tick(false, err)) return false;
     const double win_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (qsa_scan_prof_ && !dense_override) {
+        if (qsa_scan_prof_events_) {
+            float wms = 0.0f;
+            if (strata::gpu::event_elapsed_ms(&wms, qsa_prof_win_ev_[0], qsa_prof_win_ev_[1])) {
+                double sc = 0.0, tk = 0.0, at = 0.0;
+                for (size_t a = 0; a < qsa_weights_.size(); ++a) {
+                    if (!qsa_weights_[a].q.data) continue;
+                    float ms0 = 0.0f, ms1 = 0.0f, ms2 = 0.0f;
+                    if (strata::gpu::event_elapsed_ms(&ms0, qsa_prof_layer_ev_[a][0], qsa_prof_layer_ev_[a][1])) sc += ms0;
+                    if (strata::gpu::event_elapsed_ms(&ms1, qsa_prof_layer_ev_[a][1], qsa_prof_layer_ev_[a][2])) tk += ms1;
+                    if (strata::gpu::event_elapsed_ms(&ms2, qsa_prof_layer_ev_[a][2], qsa_prof_layer_ev_[a][3])) at += ms2;
+                }
+                qsa_prof_scores_ += sc;
+                qsa_prof_topk_ += tk;
+                qsa_prof_attn_ += at;
+                qsa_prof_win_ += (double) wms;
+                qsa_prof_wall_ms_ += win_ms;
+                ++qsa_prof_wins_;
+                qsa_prof_toks_ += T;
+            }
+        } else if (qsa_prof_dev_ != nullptr &&
+                   strata::gpu::copy(qsa_prof_host_.data(), qsa_prof_dev_,
+                                     qsa_prof_host_.size() * sizeof(unsigned long long))) {
+            const auto diff = [](unsigned long long b, unsigned long long a) {
+                return (a != 0 && b >= a) ? (double) (b - a) : 0.0;
+            };
+            const double w = diff(qsa_prof_host_[1], qsa_prof_host_[0]);
+            if (w > 0.0) {
+                double sc = 0.0, tk = 0.0, at = 0.0;
+                for (size_t a = 0; a < qsa_weights_.size(); ++a) {
+                    if (!qsa_weights_[a].q.data) continue;
+                    const size_t base = 2 + a * 4;
+                    sc += diff(qsa_prof_host_[base + 1], qsa_prof_host_[base + 0]);
+                    tk += diff(qsa_prof_host_[base + 2], qsa_prof_host_[base + 1]);
+                    at += diff(qsa_prof_host_[base + 3], qsa_prof_host_[base + 2]);
+                }
+                qsa_prof_scores_ += sc;
+                qsa_prof_topk_ += tk;
+                qsa_prof_attn_ += at;
+                qsa_prof_win_ += w;
+                qsa_prof_wall_ms_ += win_ms;
+                ++qsa_prof_wins_;
+                qsa_prof_toks_ += T;
+            }
+        }
+    }
     if (timing) step_form_.timed(win_ms, "xestrata plain", "the decode windows");
     pcie_probe_after(win_ms, T);
     if (disp_.failed) {
@@ -5286,6 +8799,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     pool_ms_ += disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run - pool0;
     win_ms_ += win_ms;
     ++windows_;
+    if (root_->fs_swap_) root_->fs_swap_->completed.fetch_add(1, std::memory_order_release);
     progress_beat();   // the serve watchdog: a window (decode or prompt) is still moving
     progress_tick();   // plain's windows run as one graph launch: the tick counts windows, not their layers
     return defer || after_rows(T, pos, err);
@@ -5317,6 +8831,7 @@ bool PlainModel::forward_slots(const int32_t* tokens, const int* slot, const int
     for (PlainModel* st : chain()) {   // the live session's drafting starts again at its next request
         st->cur_ = -1;
         st->drafts_.clear();
+        st->draft_dists_.clear();
         st->mtp_h_set_ = false;
     }
     return true;
@@ -5383,6 +8898,7 @@ bool PlainModel::pipe_tick(GroupWindow* enter, GroupWindow*& done, std::string& 
     for (PlainModel* m : st) {   // the live session's drafting starts again at its next request, as forward_slots'
         m->cur_ = -1;
         m->drafts_.clear();
+        m->draft_dists_.clear();
         m->mtp_h_set_ = false;
     }
     return true;
@@ -5439,10 +8955,15 @@ bool PlainModel::mtp_slots(const int* slot, const int* rows, const int32_t* toke
         }
     const uint64_t key = slots_key(slot, T) | (uint64_t{1} << 63);   // (a key apart from a pattern of two rows a slot)
     row_slot_.assign(slot, slot + T);
+    qsa_use_tw_ = sparse_qsa_ && twindex_ && twindex_->ready();
     struct Clear {
         std::vector<int>& v;
-        ~Clear() { v.clear(); }
-    } clear{row_slot_};
+        bool& tw;
+        ~Clear() {
+            v.clear();
+            tw = false;
+        }
+    } clear{row_slot_, qsa_use_tw_};
     const bool eager = step_form_.form() == 1;
     if ((!eager && !capture(T, true, mbexec_[key], mbsegs_[key], err)) || !stage(tokens, T, 0, err, true, pos))
         return false;
@@ -5483,10 +9004,15 @@ bool PlainModel::stage_slots(const int32_t* tokens, const int* slot, const int64
                              int T, const float* hand_in, std::string& err) {
     const uint64_t set = slots_key(slot, T);
     row_slot_.assign(slot, slot + T);
+    qsa_use_tw_ = sparse_qsa_ && twindex_ && twindex_->ready();
     struct Clear {
         std::vector<int>& v;
-        ~Clear() { v.clear(); }
-    } clear{row_slot_};
+        bool& tw;
+        ~Clear() {
+            v.clear();
+            tw = false;
+        }
+    } clear{row_slot_, qsa_use_tw_};
     const bool eager = step_form_.form() == 1;
     if ((!eager && !capture(T, false, bexec_[set], bsegs_[set], err)) || !settle_window(err) ||
         !stage(tokens, T, 0, err, first(), pos))
@@ -5582,7 +9108,7 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
     if (root_->frozen_) return true;   // the start's measurement (set_frozen)
     tokens_since_adapt_ += rows;
     if (disp_.usage.empty()) return true;
-    add_route_rows(disp_.usage, disp_.route_rec, trunk_layers_, spec_.n_expert, opt_.max_t, spec_.n_expert_used, rows);
+    add_route_rows(disp_.usage, disp_.route_rec, trunk_layers_, spec_.n_expert, opt_.max_t, moe_k(), rows);
     // --batch-groups: the routing is counted, and no round starts beside the other stages' windows (as
     // Qwen3.8-Flash-Next's pipelined groups); the tier moves again once the slots are back to the serial windows
     if (root_->piping_) return true;
@@ -5590,9 +9116,12 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
     if (this == root_ && adapt_auto_ && adapt_rows_ >= kAdaptDecideAt) {   // the whole chain's windows
         adapt_auto_ = false;
         double pool = 0, win = 0;
+        int64_t cpu_misses = 0, pcie_misses = 0;
         for (PlainModel* st : chain()) {
             pool += st->pool_ms_;
             win += st->win_ms_;
+            cpu_misses += st->disp_.multi_misses;
+            pcie_misses += st->disp_.pcie_experts;
         }
         // the experts the GPU does not hold are read from the files, some or all (no RAM copy, or one that does not
         // hold them all): a swap's blob is a file read too, and the period stays.  llm-jp-4.1 Q4_K_M at 20 GB of RAM
@@ -5608,7 +9137,7 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
         // each, 2026-10-26) every 4 tokens decoded 31.7 / 31.9 / 40.7 tok/s against 42.5 / 42.7 / 42.5 at 16 (the
         // engine before these rounds: 43.3 / 43.2 / 42.9); the counts the prompt seeded decay away 4 times as fast
         // a token, and scaling the decay to the period gave 36.3-37.9
-        const double share = win > 0.0 ? pool / win : 0.0;
+        const double share = adapt_miss_share(win > 0.0 ? pool / win : 0.0, cpu_misses, pcie_misses);
         if (spec_.arch == ModelArch::Qwen3Moe)
             std::fprintf(stderr, "xestrata plain: adaptive tier every %lld tokens: the CPU pool took %.0f%% of the verify "
                                  "windows, and this model keeps the period (--adapt-every sets it)\n",
@@ -5644,7 +9173,19 @@ void PlainModel::ram_adapt() {
     if (n <= 0 || complement_ == nullptr || !complement_->complement_ready() || disp_.usage.empty() ||
         !next_.empty() || root_ != this || !pending_.empty() || windows_ < 2)
         return;
-    ram_adapt_round(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
+    if (ram_adapt2_.on)
+        ram_adapt2_round(ram_adapt2_, disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
+    else
+        ram_adapt_round(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_, n);
+}
+
+int PlainModel::idle_arena_swap(const std::function<bool()>& should_yield) {
+    if (dense_ || !next_.empty() || complement_ == nullptr || !complement_->complement_ready() ||
+        disp_.usage.empty() || res_.empty() || !pending_.empty()) {
+        return 0;
+    }
+    return conv_arena_.run_idle_gap(disp_.usage.data(), res_.data(), n_moe_, spec_.n_expert, *complement_,
+                                    should_yield);
 }
 
 // The decode's PCIe share, measured: whether the GPU reading a share of the missed experts over PCIe beats the CPU
@@ -5657,6 +9198,7 @@ constexpr int kPcieBlock = 8, kPcieRounds = 3;
 }
 
 void PlainModel::set_pcie_frac(double f) {
+    if (ernie_) { ernie_set_pcie_frac(f); return; }
     for (PlainModel* st : chain()) {
         if (f >= 0.0) {
             if (!st->pcie_req_) {   // (the decode's first windows' choice waits for the next request)
@@ -5692,19 +9234,27 @@ void PlainModel::pcie_probe_after(double ms, int T) {
     const double b = pcie_probe_ms_[0] / (double) std::max<int64_t>(pcie_probe_tok_[0], 1);
     disp_.pcie_num = a <= b ? 256 : 0;
     pcie_probe_ = -1;
+    pcie_auto_.record_decode_pcie(a <= b);
+    pcie_auto_.flush();
     std::fprintf(stderr, "xestrata plain: the decode's PCIe share: %.2f ms a token with it, %.2f without: %s\n", a, b,
                  a <= b ? "on" : "off");
 }
 
 bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* draft, std::string& err) {
-    if (!stage(tokens, T, pos, err)) return false;   // the swaps: settle_window
-    const int64_t ml = n_moe_ - 1;
+    if (T < 1 || (size_t) T >= mexec_.size() || (size_t) T >= msegs_.size() || (size_t) T >= mrexec_.size()) {
+        err = "plain model: MTP window graph slots are not initialized for T=" + std::to_string(T);
+        return false;
+    }
+    if (!stage(tokens, T, pos, err, true, nullptr, true)) return false;   // the swaps: settle_window
+    const int64_t rings = mtp_dense_ ? 0 : 1;
+    const int64_t ml = mtp_dense_ ? 0 : n_moe_ - 1;
+    const int moe_t = mtp_tail_only_ok(T) ? 1 : T;
     const bool eager = step_form_.form() == 1;
-    const bool res = !eager && res_window(1, &ml, err);
+    const bool res = !eager && !mtp_dense_ && res_window(1, &ml, err);
     if (!err.empty() || (!res && !record(T, true, err))) return false;
     if (!(eager ? run_window(T, true, err)
-                : res ? launch_res(T, true, mrexec_[(size_t) T], 1, &ml, err)
-                      : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], 1, &ml, T, err)))
+                : res ? launch_res(T, true, mrexec_[(size_t) T], 1, &ml, err, moe_t)
+                      : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], rings, &ml, moe_t, err)))
         return false;
     // the drafts are greedy; --coupled-draft samples them as the window will (row t at position p + t draws with
     // counter p + t): the draft from the row at pos + T - 1 is checked by the window row at that position, with the
@@ -5712,16 +9262,56 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
     k::SamplerParams sp;
     sp.greedy = true;
     sp.temperature = 0.0f;
-    if (opt_.coupled_draft && !sampler_.greedy) {
+    const bool coupled = opt_.coupled_draft && !sampler_.greedy && sampler_.temperature > 0.0f;
+    const bool trav_draft = coupled && strata::core::draft_verify_traversal_active();
+    if (coupled) {
         sp = sampler_;
         sp.counter = (uint64_t) (pos + T - 1);
         sp.logit_bias = nullptr;
         sp.allowed = nullptr;
     }
-    const int nv = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_);
+    const bool use_shortlist = shortlist_ != nullptr && shortlist_->active();
+    const float fallback_p = use_shortlist && !coupled ? DraftShortlist::fallback_prob_threshold() : 0.0f;
+    const int nv = (int) (use_shortlist ? shortlist_->count() : (dhead_ != nullptr ? n_dvocab_ : n_vocab_));
+    if (trav_draft) {
+        if (!ensure_cand_buf(err)) return false;
+        k::sample_candidates(logits_, 1, nv, nullptr, 0, sp, m_cand_, nullptr, cs_);
+        if (!strata::gpu::stream_sync(cs_)) {
+            err = std::string("plain model: the MTP layer: ") + strata::gpu::last_error();
+            return false;
+        }
+        res_count();
+        if (disp_.failed) {
+            err = std::string("plain model: the CPU experts: ") + (disp_.fail ? disp_.fail : "failed");
+            return false;
+        }
+        const int cnt = std::clamp((int) h_cand_[0].count, 0, k::SampleCandidates::kMaxCand);
+        int32_t mapped_ids[k::SampleCandidates::kMaxCand] = {};
+        for (int i = 0; i < cnt; ++i) {
+            int32_t id = h_cand_[0].ids[i];
+            if (use_shortlist) id = shortlist_->map_id(id);
+            else if (dhead_ != nullptr) id = (id >= 0 && id < n_dvocab_) ? dvocab_[(size_t) id] : -1;
+            mapped_ids[i] = id;
+        }
+        strata::spec::DraftDist dist;
+        float prob = 1.0f;
+        const int round = (int) drafts_.size() + 1;
+        const uint64_t verify_pos = (uint64_t) (pos + T - 1);
+        const uint64_t base_pos = (uint64_t) cur_pos_;
+        if (strata::spec::draft_dist_sample_chain(mapped_ids, h_cand_[0].val, cnt, n_vocab_, sampler_.seed, base_pos,
+                                                  verify_pos, round, &dist, &prob)) {
+            *draft = dist.x;
+        } else {
+            dist.status = -1;
+            *draft = cnt > 0 && mapped_ids[0] >= 0 ? mapped_ids[0] : 0;
+        }
+        draft_dists_.push_back(dist);
+        if (h_prob_ != nullptr) dprob_.push_back(prob);
+        return true;
+    }
     k::sample_tokens(logits_, 1, nv, nullptr, 0, sp, m_out_, cs_);
-    // the draft's probability, for the window rule and --pipeline-windows 2's estimate
-    const bool probs = opt_.spec_window != "all" || pipelined_spec();
+    // the draft's probability, for the window rule, --pipeline-windows 2's estimate, and shortlist exact fallback
+    const bool probs = opt_.spec_window != "all" || pipelined_spec() || fallback_p > 0.0f;
     if (probs) k::row_top_prob(logits_, 1, nv, m_out_, m_prob_, cs_);
     if (!strata::gpu::stream_sync(cs_)) {
         err = std::string("plain model: the MTP layer: ") + strata::gpu::last_error();
@@ -5732,9 +9322,33 @@ bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* dra
         err = std::string("plain model: the CPU experts: ") + (disp_.fail ? disp_.fail : "failed");
         return false;
     }
-    *draft = ((volatile int32_t*) h_out_)[0];
-    if (dhead_ != nullptr) *draft = *draft >= 0 && *draft < n_dvocab_ ? dvocab_[(size_t) *draft] : -1;
-    if (h_prob_ != nullptr) dprob_.push_back(probs ? ((volatile float*) h_prob_)[0] : 1.0f);
+    int32_t pick = ((volatile int32_t*) h_out_)[0];
+    float prob = (probs && h_prob_ != nullptr) ? ((volatile float*) h_prob_)[0] : 1.0f;
+    if (use_shortlist) {
+        if (fallback_p > 0.0f && prob < fallback_p) {
+            // Low-confidence shortlist prediction: project exact full head on hn_ and promote exact token.
+            draft_logits_exact(cs_);
+            const int full_nv = (int) (dhead_ != nullptr ? n_dvocab_ : n_vocab_);
+            k::sample_tokens(logits_, 1, full_nv, nullptr, 0, sp, m_out_, cs_);
+            if (opt_.spec_window != "all" || pipelined_spec())
+                k::row_top_prob(logits_, 1, full_nv, m_out_, m_prob_, cs_);
+            if (!strata::gpu::stream_sync(cs_)) {
+                err = std::string("plain model: the MTP layer exact fallback: ") + strata::gpu::last_error();
+                return false;
+            }
+            pick = ((volatile int32_t*) h_out_)[0];
+            if (dhead_ != nullptr) pick = pick >= 0 && pick < n_dvocab_ ? dvocab_[(size_t) pick] : -1;
+            if ((opt_.spec_window != "all" || pipelined_spec()) && h_prob_ != nullptr)
+                prob = ((volatile float*) h_prob_)[0];
+            if (pick >= 0 && pick < n_vocab_) observe_draft_shortlist(&pick, 1);
+        } else {
+            pick = shortlist_->map_id(pick);
+        }
+    } else if (dhead_ != nullptr) {
+        pick = pick >= 0 && pick < n_dvocab_ ? dvocab_[(size_t) pick] : -1;
+    }
+    *draft = pick;
+    if (h_prob_ != nullptr) dprob_.push_back(prob);
     return true;
 }
 
@@ -5759,6 +9373,7 @@ bool PlainModel::mtp_chain(int want, int64_t pos, std::string& err, bool all) {
 }
 
 bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp) {
+    if (ernie_) return ernie_spec_start(first, pos, err, no_mtp);
     if (loop_) return loop_spec_start(first, pos, err, no_mtp);
     if (!next_.empty()) {   // the MTP layer is the last stage's
         const OnDevice on(tail().dev_);
@@ -5767,6 +9382,7 @@ bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool n
     if (!spec_end(err)) return false;
     drafts_.clear();
     dprob_.clear();
+    draft_dists_.clear();
     cur_ = first;
     cur_pos_ = pos;
     if (!has_mtp_ || n_mtp_ < 1 || no_mtp) return true;
@@ -5777,6 +9393,7 @@ bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool n
         return false;
     }
     if (pos >= opt_.max_cells) return true;
+    observe_draft_shortlist(&first, 1);
     int32_t d = -1;
     if (!mtp_run(1, &first, pos, &d, err)) return false;
     drafts_.push_back(d);
@@ -5809,6 +9426,7 @@ bool PlainModel::write_window_hash(int64_t index, int64_t pos, int T, const int3
 bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                            std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, int match,
                            bool ext_only) {
+    if (ernie_) return ernie_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, ext_only);
     if (loop_) return loop_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, match, ext_only);
     if (!next_.empty()) {   // the drafts are the last stage's; its window goes through every stage (root_->forward)
         const OnDevice on(tail().dev_);
@@ -5850,17 +9468,53 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         for (int i = 0; i < nd; ++i) win[i + 1] = ext[i];
         from_ext = false;
     } else if (from_ext) {
-        const strata::spec::DraftPolicy::Pick pk = policy_.choose(nd + 1, cap, match);
-        from_ext = pk.lookup && pk.t - 1 > nd;
-        if (from_ext) {
-            nd = std::min(cap, pk.t - 1);
+        if (opt_.ngram_chain > 0 && match > 0) {
+            // Explicit --ngram-chain extension directly appends matched n-gram tokens onto MTP proposals.
+            nd = cap;
             for (int i = 0; i < nd; ++i) win[i + 1] = ext[i];
+        } else {
+            const strata::spec::DraftPolicy::Pick pk = policy_.choose(nd + 1, cap, match);
+            from_ext = pk.lookup && pk.t - 1 > nd;
+            if (from_ext) {
+                nd = std::min(cap, pk.t - 1);
+                for (int i = 0; i < nd; ++i) win[i + 1] = ext[i];
+            }
         }
     }
     const int T = nd + 1;
     if (window_masks_ && !window_masks_(win, T, err)) return false;
+    const bool sampled = !sampler_.greedy && sampler_.temperature > 0.0f;
+    int valid_trav_nd = 0;
+    if (sampled && opt_.coupled_draft && strata::core::draft_verify_traversal_active() && !from_ext && !ext_only &&
+        follow == nullptr && nd > 0 && !draft_dists_.empty()) {
+        const int cap_d = std::min(nd, (int) draft_dists_.size());
+        while (valid_trav_nd < cap_d &&
+               strata::spec::draft_dist_binds(draft_dists_[(size_t) valid_trav_nd], sampler_.seed,
+                                              (uint64_t) (cur_pos_ + valid_trav_nd), win[valid_trav_nd + 1],
+                                              n_vocab_)) {
+            ++valid_trav_nd;
+        }
+        if (valid_trav_nd > 0 && !ensure_cand_buf(err)) return false;
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    if (!root_->forward(win, T, cur_pos_, out, logits, err, true)) return false;
+    {
+        struct CandGuard {
+            bool& flag;
+            ~CandGuard() { flag = false; }
+        } guard{capture_cands_};
+        capture_cands_ = (valid_trav_nd > 0);
+        if (!root_->forward(win, T, cur_pos_, out, logits, err, true)) return false;
+    }
+    if (valid_trav_nd > 0 && h_cand_ != nullptr) {
+        strata::spec::TargetRowView rows[k::kVerifyMaxT];
+        for (int t = 0; t < T; ++t) {
+            rows[t].ids = h_cand_[t].ids;
+            rows[t].val = h_cand_[t].val;
+            rows[t].n = h_cand_[t].count;
+        }
+        (void) strata::spec::trav_verify_chain(win, T, draft_dists_.data(), valid_trav_nd, rows, n_vocab_,
+                                               sampler_.seed, (uint64_t) cur_pos_, out);
+    }
     const auto t1 = std::chrono::steady_clock::now();
     spec_ms_check_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
     // --window-hashes: the window's own picks (before --spec-follow stands in for them), as generate.cpp writes them
@@ -5882,7 +9536,8 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     if (opt_.spec_window == "auto" && !from_ext && !ext_only) policy_.observe_mtp_drafts(probs, T, n);
     for (int j = 0; j <= n; ++j) emitted[j] = out[j];
     n_emit = n + 1;
-    // the recurrent states back to the last accepted row's (the attention's later cells are rewritten in turn)
+    // commit deferred GDN states to the n + 1 accepted rows; roll back snapshots where present
+    if (T > 1 && !root_->commit_gdn(n + 1, T, err)) return false;
     if (n < T - 1 && !root_->rollback(n, err)) return false;
     // the MTP layer catches up over the accepted rows (row t: the window's trunk row t and the token after it), whose
     // last row drafts the token after the new pending one; then the chain
@@ -5891,6 +9546,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     cur_pos_ = pos + n + 1;
     drafts_.clear();
     dprob_.clear();
+    draft_dists_.clear();
     // the round's time (the window, the rollback, the drafts) for the window rule's costs, once the drafts are made
     // (the lookup's rounds too: the rule needs their costs and their acceptance by match length)
     auto observe = [&] {
@@ -5904,6 +9560,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();
         return false;
     }
+    observe_draft_shortlist(out, n + 1);
     int32_t d = -1;
     if (!mtp_run(n + 1, out, pos + 1, &d, err)) return false;
     drafts_.push_back(d);
@@ -5911,6 +9568,381 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
     spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     observe();
     return ok;
+}
+
+bool PlainModel::tree_verify_supported() const {
+    if (ernie_ || loop_ || glm_ || !next_.empty() || cpu_ != nullptr || cpu_tail_ != nullptr ||
+        opt_.kv_tcq != 0 || sparse_qsa_ || opt_.max_t < 2 || loop_ad_.active) {
+        return false;
+    }
+    if (!kv_host_.empty()) {
+        for (size_t a = 0; a < kv_host_.size(); ++a)
+            if (kv_streamed(a)) return false;
+    }
+    if (!dense_) {
+        // MoE tree verify runs eagerly on cs_ when all routed experts of local MoE layers are VRAM-resident.
+        if (res_d_ == nullptr) return false;
+        const int64_t E = spec_.n_expert;
+        for (int64_t r = 0; r < moe_trunk_; ++r)
+            for (int64_t e = 0; e < E; ++e)
+                if (res_[(size_t) (moe_local_[(size_t) r] * E + e)] < 0) return false;
+    }
+    return true;
+}
+
+bool PlainModel::ensure_tree_bufs(std::string& err) {
+    if (tree_mask_dev_ == nullptr) {
+        if (!strata::gpu::alloc_device(&tree_mask_dev_, (size_t) k::kWindowMaxT * sizeof(uint32_t))) {
+            err = std::string("plain model: tree mask allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+        allocs_.push_back(tree_mask_dev_);
+    }
+    if (!gdn_state_.empty()) {
+        if (gdn_rec_qkv_ == nullptr && !alloc_gdn_rec(err)) return false;
+        if (tree_gdn_tmp_.empty()) {
+            tree_gdn_tmp_.assign((size_t) k::kWindowMaxT, nullptr);
+            tree_conv_tmp_.assign((size_t) k::kWindowMaxT, nullptr);
+            for (int i = 0; i < k::kWindowMaxT; ++i) {
+                if (!strata::gpu::alloc_device(&tree_gdn_tmp_[(size_t) i], state_bytes_) ||
+                    !strata::gpu::alloc_device(&tree_conv_tmp_[(size_t) i], conv_bytes_)) {
+                    err = std::string("plain model: tree GDN scratch allocation failed: ") + strata::gpu::last_error();
+                    return false;
+                }
+                allocs_.push_back(tree_gdn_tmp_[(size_t) i]);
+                allocs_.push_back(tree_conv_tmp_[(size_t) i]);
+            }
+        }
+    }
+    return true;
+}
+
+bool PlainModel::promote_kv_cell(size_t a, int64_t src_cell, int64_t dst_cell, std::string& err) {
+    if (src_cell == dst_cell) return true;
+    const k::QsaShapes qs = attn_shapes();
+    const int64_t ps = qs.page_size;
+    const int64_t nkv = qs.n_head_kv;
+    const int64_t hd = qs.head_dim;
+    const int64_t src_blk = src_cell / ps, dst_blk = dst_cell / ps;
+    const int64_t src_in = src_cell % ps, dst_in = dst_cell % ps;
+    const int64_t src_pg = ringed(a) ? (src_blk % ring_pages_) : src_blk;
+    const int64_t dst_pg = ringed(a) ? (dst_blk % ring_pages_) : dst_blk;
+    auto copy_plane = [&](void* base, size_t cell_bytes) -> bool {
+        if (base == nullptr) return true;
+        auto* p = static_cast<uint8_t*>(base);
+        for (int64_t h = 0; h < nkv; ++h) {
+            const size_t src_off = (size_t) ((src_pg * nkv + h) * ps + src_in) * cell_bytes;
+            const size_t dst_off = (size_t) ((dst_pg * nkv + h) * ps + dst_in) * cell_bytes;
+            if (!strata::gpu::copy_async(p + dst_off, p + src_off, cell_bytes, cs_)) {
+                err = std::string("plain model: promoting tree KV cell: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        return true;
+    };
+    const KvPtrs kp = kv_ptrs(a, -1);
+    const size_t fp16_b = (size_t) hd * 2;
+    const size_t q8_b = (size_t) hd;
+    const size_t sc_b = (size_t) (hd / k::KV_Q8_GROUP) * 2;
+    const size_t q4_b = (size_t) k::kv_q4_bytes_per_head((int) hd);
+    const size_t i4_b = opt_.kv_i4r != 0 ? (size_t) k::kv_i4r_bytes_per_head((int) hd, opt_.kv_i4r) : 0;
+    return copy_plane(kp.k_pool, fp16_b) && copy_plane(kp.v_pool, fp16_b) &&
+           copy_plane(kp.k_q, q8_b) && copy_plane(kp.v_q, q8_b) &&
+           copy_plane(kp.k_scale, sc_b) && copy_plane(kp.v_scale, sc_b) &&
+           copy_plane(kp.k_q4, q4_b) && copy_plane(kp.v_q4, q4_b) &&
+           copy_plane(kp.k_i4r, i4_b) && copy_plane(kp.v_i4r, i4_b);
+}
+
+bool PlainModel::forward_tree(const strata::spec::SpecTree& tree, int64_t pos0, int32_t* out, std::string& err) {
+    const int M = tree.n_nodes;
+    if (M < 1 || M > opt_.max_t || pos0 < 0 || pos0 + M > opt_.max_cells) {
+        err = "plain model: tree verify window out of range";
+        return false;
+    }
+    const OnDevice on(dev_);
+    if (!ensure_batch_scratch(M, err) || !ensure_tree_bufs(err) || !settle_window(err)) return false;
+    if (!dense_ && !all_resident(moe_trunk_, moe_local_.data(), err)) {
+        err = "plain model: tree verify requires resident MoE experts";
+        return false;
+    }
+    const ModelSpec& s = spec_;
+    const int64_t N = s.n_embd, NH = s.n_head;
+    const k::QsaShapes qs = attn_shapes();
+    for (int t = 0; t < M; ++t) {
+        if (tree.token[t] < 0 || tree.token[t] >= n_vocab_) {
+            err = "plain model: a tree token is out of the vocabulary";
+            return false;
+        }
+        const int64_t rope_p = pos0 + tree.depth[t];
+        if (!embed(tree.token[t], rope_p, h_emb_ + (size_t) t * N, false)) {
+            err = "plain model: tree embedding row could not be dequantized";
+            return false;
+        }
+        // KV cell is stored at logical slot pos0 + t; n_kv = pos0 + t + 1 covers all ancestors (parent[t] < t).
+        k::qsa_step_fill(h_step_ + (size_t) t * k::kStepCount, pos0 + t, qs);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[(size_t) (t * NH + h)] = (int32_t) rope_p;
+        int32_t* pk = h_pos_ + (size_t) opt_.max_t * NH;
+        for (int64_t h = 0; h < qs.n_head_kv; ++h) pk[(size_t) (t * qs.n_head_kv + h)] = (int32_t) rope_p;
+    }
+    if (!strata::gpu::copy_async(tree_mask_dev_, tree.ancestor_mask, (size_t) M * sizeof(uint32_t), cs_)) {
+        err = std::string("plain model: uploading tree ancestor masks: ") + strata::gpu::last_error();
+        return false;
+    }
+    ring_advance(pos0, M);
+    tree_cur_ = &tree;
+    tree_pos0_ = (int32_t) pos0;
+    const bool prev_res_rec = res_rec_;
+    const bool prev_short = qsa_short_;
+    const bool prev_below = qsa_below_bound_;
+    const bool prev_tw = qsa_use_tw_;
+    const bool dense_override = sparse_qsa_ && !qsa_runtime_on_;
+    const bool has_tw = sparse_qsa_ && qsa_runtime_on_ && twindex_ && twindex_->ready();
+    const bool want_tw = has_tw && twindex_->should_select(pos0 + M, M, qs.idx_top_k);
+    qsa_short_ = dense_override;
+    qsa_use_tw_ = want_tw;
+    qsa_below_bound_ = sparse_qsa_ && qsa_runtime_on_ && !want_tw && !any_qsa_kv_streamed() &&
+                       k::qsa_below_exact_bound(pos0 + M, qs);
+    if (!dense_) res_rec_ = true;
+    struct TreeGuard {
+        PlainModel& m;
+        bool prev_res, prev_short, prev_below, prev_tw;
+        ~TreeGuard() {
+            m.tree_cur_ = nullptr;
+            m.res_rec_ = prev_res;
+            m.qsa_short_ = prev_short;
+            m.qsa_below_bound_ = prev_below;
+            m.qsa_use_tw_ = prev_tw;
+        }
+    } guard{*this, prev_res_rec, prev_short, prev_below, prev_tw};
+    if (!run_window(M, false, err)) return false;
+    pick(logits_, M, pos0, m_out_, cs_);
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = std::string("plain model: tree verify sync: ") + strata::gpu::last_error();
+        return false;
+    }
+    for (int i = 0; i < M; ++i) out[i] = ((volatile int32_t*) h_out_)[i];
+    last_T_ = M;
+    mtp_h_set_ = false;
+    return true;
+}
+
+bool PlainModel::commit_tree(const strata::spec::SpecTree::WalkResult& walk, int64_t pos0, std::string& err) {
+    const OnDevice on(dev_);
+    const ModelSpec& s = spec_;
+    const int64_t HK = s.ssm_n_group, HV = s.ssm_dt_rank, S = s.ssm_d_state, ZV = s.ssm_d_inner;
+    const int64_t C = 2 * HK * S + ZV;
+    // 1. Commit winning tree path into GDN recurrent state & conv history.
+    if (gdn_rec_qkv_ != nullptr && n_gdn_local_ > 0) {
+        try {
+            for (size_t g = 0; g < gdn_state_.size(); ++g) {
+                const int64_t idx = gdn_local_idx_[g];
+                if (idx < 0 || gdn_state_[g] == nullptr) continue;
+                for (int d = 0; d < walk.n_rows; ++d) {
+                    const int r = walk.accepted_rows[d];
+                    k::gdn_conv_commit(gdn_conv_[g],
+                                       gdn_rec_qkv_ + idx * gdn_qkv_stride_ + (size_t) r * C,
+                                       (int) C, counts_ + 1, cs_);
+                    k::gdn_step_norm_multi(gdn_state_[g],
+                                           gdn_rec_h_ + idx * gdn_h_stride_ + (size_t) r * C, (int) C,
+                                           gdn_rec_gate_ + idx * gdn_gb_stride_ + (size_t) r * HV,
+                                           gdn_rec_beta_ + idx * gdn_gb_stride_ + (size_t) r * HV,
+                                           z_, gdn_norm_[g], (float) s.rms_eps, y_, (int) HK, (int) HV, 1,
+                                           counts_ + 1, cs_, 0);
+                }
+            }
+        } catch (const std::exception& e) {
+            err = std::string("plain model: committing tree GDN state: ") + e.what();
+            return false;
+        }
+    }
+    // 2. Promote accepted off-trunk KV cells to contiguous positions [pos0, pos0 + n_rows).
+    // Ascending d guarantees src_cell > dst_cell, so in-place compaction never overwrites an unread source cell.
+    if (walk.off_trunk) {
+        const size_t n_attn = std::max({k_pool_.size(), k_q_.size(), k_q4_.size()});
+        for (int d = 1; d < walk.n_rows; ++d) {
+            if (walk.accepted_rows[d] == d) continue;
+            for (size_t a = 0; a < n_attn; ++a) {
+                if (!promote_kv_cell(a, pos0 + walk.accepted_rows[d], pos0 + d, err)) return false;
+            }
+        }
+        // Compact final normed hidden states hn_ and tap_dev_ rows along the accepted path for MTP / DFlash2 / Bdraft2.
+        const size_t h_bytes = (size_t) s.n_embd * sizeof(float);
+        for (int d = 1; d < walk.n_rows; ++d) {
+            if (walk.accepted_rows[d] == d) continue;
+            if (!strata::gpu::copy_async(hn_ + (size_t) d * s.n_embd,
+                                         hn_ + (size_t) walk.accepted_rows[d] * s.n_embd, h_bytes, cs_)) {
+                err = std::string("plain model: compacting tree hidden rows: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (tap_dev_ != nullptr && !tap_req_.empty()) {
+                const size_t t_bytes = tap_req_.size() * (size_t) s.n_embd * sizeof(float);
+                if (!strata::gpu::copy_async(tap_dev_ + (size_t) d * tap_req_.size() * (size_t) s.n_embd,
+                                             tap_dev_ + (size_t) walk.accepted_rows[d] * tap_req_.size() *
+                                                            (size_t) s.n_embd,
+                                             t_bytes, cs_)) {
+                    err = std::string("plain model: compacting tree tap rows: ") + strata::gpu::last_error();
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::vector<int32_t>& stop, int64_t limit,
+                                int32_t* emitted, int& n_emit, strata::spec::SpecTree::WalkResult& walk_out,
+                                std::string& err, bool ext_only, const strata::spec::DraftDist* node_states) {
+    n_emit = 0;
+    walk_out = strata::spec::SpecTree::WalkResult{};
+    if (cur_ < 0) { err = "plain model: spec_step_tree before spec_start"; return false; }
+    if (!tree.has_branches() || !tree_verify_supported() || window_masks_) {
+        // Fall back to standard linear spec_step over the trunk when there are no branches or tree verify is unsupported.
+        const int nd = std::max(0, tree.trunk_len - 1);
+        int32_t trunk_drafts[k::kVerifyMaxT] = {};
+        for (int i = 0; i < nd; ++i) trunk_drafts[i] = tree.token[i + 1];
+        if (!spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr,
+                       nd > 0 ? trunk_drafts : nullptr, nd, 0, ext_only || nd > 0)) {
+            return false;
+        }
+        walk_out.n_rows = n_emit;
+        walk_out.n_emit = n_emit;
+        walk_out.trunk_matched = std::max(0, n_emit - 1);
+        for (int i = 0; i < n_emit; ++i) {
+            walk_out.accepted_rows[i] = i;
+            walk_out.emitted[i] = emitted[i];
+        }
+        return true;
+    }
+
+    const bool use_trav = !sampler_.greedy && sampler_.temperature > 0.0f && node_states != nullptr &&
+                          strata::core::draft_verify_traversal_active();
+    if (use_trav && !ensure_cand_buf(err)) return false;
+    int32_t out[k::kVerifyMaxT] = {};
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        struct CandGuard {
+            bool& flag;
+            ~CandGuard() { flag = false; }
+        } guard{capture_cands_};
+        capture_cands_ = use_trav;
+        if (!forward_tree(tree, cur_pos_, out, err)) return false;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    spec_ms_check_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (use_trav && h_cand_ != nullptr) {
+        strata::spec::TargetRowView rows[k::kVerifyMaxT];
+        for (int t = 0; t < tree.n_nodes; ++t) {
+            rows[t].ids = h_cand_[t].ids;
+            rows[t].val = h_cand_[t].val;
+            rows[t].n = h_cand_[t].count;
+        }
+        walk_out = tree.walk_traversal(rows, node_states, n_vocab_, sampler_.seed, (uint64_t) cur_pos_, stop, limit,
+                                       out);
+        if (walk_out.n_emit <= 0) walk_out = tree.walk_greedy(out, stop, limit);
+    } else {
+        walk_out = tree.walk_greedy(out, stop, limit);
+    }
+    if (walk_out.n_emit <= 0 || walk_out.n_emit > strata::spec::SpecTree::kMaxNodes) {
+        err = "plain model: invalid tree walk output";
+        return false;
+    }
+    const int n_keep = walk_out.n_rows;
+    const int accepted = std::max(0, n_keep - 1);
+    ++spec_windows_;
+    spec_drafted_ += tree.n_nodes - 1;
+    spec_accepted_ += accepted;
+    if (!after_rows(n_keep, cur_pos_, err)) return false;
+    if (!commit_tree(walk_out, cur_pos_, err)) return false;
+
+    for (int i = 0; i < walk_out.n_emit; ++i) emitted[i] = walk_out.emitted[i];
+    n_emit = walk_out.n_emit;
+    const int64_t pos = cur_pos_;
+    cur_ = walk_out.emitted[walk_out.n_emit - 1];
+    cur_pos_ = pos + n_keep;
+    drafts_.clear();
+    dprob_.clear();
+    draft_dists_.clear();
+    if (ext_only || cur_pos_ >= opt_.max_cells || !has_mtp_ || n_mtp_ < 1) return true;
+    if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) n_keep * (size_t) spec_.n_embd * 4, cs_)) {
+        err = std::string("plain model: the MTP layer's tree input: ") + strata::gpu::last_error();
+        return false;
+    }
+    int32_t d = -1;
+    if (!mtp_run(n_keep, walk_out.emitted, pos + 1, &d, err)) return false;
+    drafts_.push_back(d);
+    const bool ok = mtp_chain(n_mtp_, cur_pos_ + 1, err);
+    spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    return ok;
+}
+
+bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
+                                int32_t* emitted, int& n_emit, std::string& err, bool ext_only) {
+    n_emit = 0;
+    if (ernie_ || loop_) {
+        return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
+    }
+    if (cur_ < 0) { err = "plain model: spec_step_wide before spec_start"; return false; }
+    if (!next_.empty()) {
+        const OnDevice on(tail().dev_);
+        return tail().spec_step_wide(ext, n_ext, stop, limit, emitted, n_emit, err, ext_only);
+    }
+    if (n_ext <= window_drafts()) {
+        return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
+    }
+    const int sub_drafts = std::max(1, window_drafts());
+    int offset = 0;
+    while (offset < n_ext && (int64_t) n_emit < limit && cur_pos_ < opt_.max_cells) {
+        const int64_t rem_limit = limit - (int64_t) n_emit;
+        const int64_t rem_ctx = opt_.max_cells - cur_pos_ - 1;
+        const int take = (int) std::min<int64_t>({(int64_t) (n_ext - offset), (int64_t) sub_drafts,
+                                                  rem_limit - 1, rem_ctx});
+        if (take <= 0) {
+            if (n_emit == 0) return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, nullptr, 0, 0, ext_only);
+            break;
+        }
+        const bool is_last_sub = (offset + take + 1 >= n_ext) || ((int64_t) n_emit + take + 1 >= limit);
+        int sub_emit = 0;
+        // Intermediate sub-windows skip MTP drafting (`ext_only = true`); only the final sub-window catches up MTP.
+        if (!spec_step(stop, rem_limit, emitted + n_emit, sub_emit, nullptr, err, nullptr,
+                       ext + offset, take, 8, ext_only || !is_last_sub)) {
+            return false;
+        }
+        n_emit += sub_emit;
+        const bool hit_stop = sub_emit > 0 &&
+            std::find(stop.begin(), stop.end(), emitted[n_emit - 1]) != stop.end();
+        const bool full_sub = (sub_emit == take + 1);
+        const bool bonus_matches_next = full_sub && (offset + take < n_ext) && (cur_ == ext[offset + take]);
+        offset += take + 1;
+        if (!bonus_matches_next || hit_stop || offset >= n_ext) {
+            // Early exit on first mismatch or EOS; run MTP catch-up once if skipped on this sub-window.
+            if (!ext_only && !is_last_sub && !hit_stop && (int64_t) n_emit < limit &&
+                cur_pos_ < opt_.max_cells && has_mtp_ && n_mtp_ >= 1) {
+                const int64_t sub_pos0 = cur_pos_ - sub_emit;
+                if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) sub_emit * (size_t) spec_.n_embd * 4, cs_)) {
+                    err = std::string("plain model: wide MTP catch-up: ") + strata::gpu::last_error();
+                    return false;
+                }
+                int32_t d = -1;
+                if (!mtp_run(sub_emit, emitted + n_emit - sub_emit, sub_pos0 + 1, &d, err)) return false;
+                drafts_.push_back(d);
+                if (!mtp_chain(n_mtp_, cur_pos_ + 1, err)) return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err) {
+    if (ernie_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
+        return {};
+    }
+    auto run_chunk = [&](const int32_t* toks, int n, int64_t pos0, int32_t* out, std::string& e) -> bool {
+        return forward(toks, n, pos0, out, nullptr, e, false);
+    };
+    auto do_reset = [&](std::string& e) -> bool { return reset(e); };
+    return strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err);
 }
 
 bool PlainModel::pipelined_spec() const {
@@ -6174,11 +10206,13 @@ bool PlainModel::spec_step_pl(const std::vector<int32_t>& stop, int64_t limit, i
     // it), and drafts on past the next window to its guess
     drafts_.clear();
     dprob_.clear();
+    draft_dists_.clear();
     if (cur_pos_ >= opt_.max_cells) { observe(); return true; }
     if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) (n + 1) * (size_t) spec_.n_embd * 4, cs_)) {
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();
         return false;
     }
+    observe_draft_shortlist(out, n + 1);
     int32_t d = -1;
     if (!mtp_run(n + 1, out, pos + 1, &d, err)) return false;
     drafts_.push_back(d);
@@ -6190,6 +10224,7 @@ bool PlainModel::spec_step_pl(const std::vector<int32_t>& stop, int64_t limit, i
 
 bool PlainModel::rollback(int n, std::string& err) {
     for (PlainModel* st : chain()) {
+        if (st->gdn_rec_qkv_ != nullptr) continue;   // committed directly to n + 1 rows by commit_gdn
         const OnDevice on(st->dev_);
         for (size_t g = 0; g < st->gdn_state_.size(); ++g)
             if (st->gdn_state_[g] != nullptr &&
@@ -6259,9 +10294,20 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
     if (!settle_swaps(max_swaps > 0, err)) return false;
     if (!pending_.empty()) return true;   // the last round's copies are still landing: no new round yet
     using Swap = TierSwap;   // out < 0: a free slot
-    std::vector<Swap> swaps = choose_swaps(
-        disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
-        [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
+    const bool use_lecar = expert_evict_lecar();
+    if (use_lecar) {
+        if (lecar_.n_layers != L || lecar_.n_expert != E) lecar_.init(L, E);
+        ++lecar_step_;
+        lecar_.observe_usage(disp_.usage.data(), res_.data(), lecar_step_);
+    }
+    std::vector<Swap> swaps =
+        use_lecar
+            ? choose_swaps_lecar(
+                  disp_.usage.data(), res_.data(), lecar_, L, E, opt_.adapt_min_gain,
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; })
+            : choose_swaps(
+                  disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
     // with the RAM copy of what VRAM does not hold (complement_), an expert evicted for one the RAM has goes back into
     // the RAM in its place through an exchange buffer; past the buffers it would be read from the files from then on
     // while the one that came in is held twice, so such a swap waits for a round with room.  The round after a prompt
@@ -6299,6 +10345,7 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
         if (w.out < 0) {
             if (free_[(size_t) w.layer].empty()) continue;
         } else {   // the evicted expert's slot becomes the layer's free one, which the fill takes
+            if (use_lecar) lecar_.record_eviction(w.layer, w.out, w.by_lru, lecar_step_);
             const int32_t slot = res_[(size_t) (w.layer * E + w.out)];
             res_[(size_t) (w.layer * E + w.out)] = -1;
             free_[(size_t) w.layer].push_back(slot);
@@ -6367,6 +10414,738 @@ bool PlainModel::settle_swaps(bool wait, std::string& err) {
     pending_.clear();
     if (complement_ != nullptr) complement_->commit_exchanges();
     return true;
+}
+
+bool PlainModel::prepare_loop_adapter(std::string& err) {
+    loop_ad_ = LoopAdapterState{};
+    if (opt_.loop_ckpt.empty()) {
+        if (opt_.loop_passes > 1) {
+            err = "plain model: --loop-passes " + std::to_string(opt_.loop_passes) + " requires --loop-ckpt";
+            return false;
+        }
+        return true;
+    }
+    const int T = opt_.loop_passes > 0 ? opt_.loop_passes : 3;
+    if (T <= 1) {
+        std::fprintf(stderr, "xestrata plain: --loop-passes 1: exact T=1 identity (loop adapter bypassed)\n");
+        return true;
+    }
+    if (spec_.arch != ModelArch::Qwen35) {
+        err = "plain model: --loop-ckpt is only supported on qwen35 models (got " + spec_.arch_name + ")";
+        return false;
+    }
+    if (opt_.cpu || opt_.encoder || opt_.stream_blocks || opt_.batch_slots > 0 || !opt_.split_at.empty() ||
+        opt_.split_auto) {
+        err = "plain model: --loop-ckpt requires single-GPU resident dense inference (no --device cpu, --batch, "
+              "--layer-split or encoder mode)";
+        return false;
+    }
+    if (!std::filesystem::is_regular_file(opt_.loop_ckpt)) {
+        err = "plain model: --loop-ckpt file not found: " + opt_.loop_ckpt;
+        return false;
+    }
+    loop_ad_.num_passes = T;
+    loop_ad_.cd_omega = T >= 3 ? 0.15f : 0.0f;
+    // Read sibling .json metadata if present (matching jasontitus/loopedqwen resolve_loop_config)
+    std::filesystem::path jp(opt_.loop_ckpt);
+    jp.replace_extension(".json");
+    if (std::filesystem::is_regular_file(jp)) {
+        std::ifstream jf(jp);
+        const std::string text((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+        json_get_int(text, "core_start", loop_ad_.core_start);
+        json_get_int(text, "core_end", loop_ad_.core_end);
+        json_get_int(text, "mixer_rank", loop_ad_.mixer_rank);
+        loop_ad_.entry_rank = loop_ad_.mixer_rank;
+        json_get_int(text, "entry_rank", loop_ad_.entry_rank);
+        json_get_int(text, "lora_rank", loop_ad_.lora_rank);
+        json_get_float(text, "lora_alpha", loop_ad_.lora_alpha);
+        json_get_int(text, "coda_lora_layers", loop_ad_.coda_lora_layers);
+        json_get_bool(text, "per_pass_conditioning", loop_ad_.per_pass_conditioning);
+        int t_max = 0;
+        if ((json_get_int(text, "T_max", t_max) || json_get_int(text, "t_max", t_max)) && t_max >= 2)
+            loop_ad_.max_slot = std::max(0, t_max - 2);
+        int clamp_idx = -1;
+        if (json_get_int(text, "clamp_pass_idx", clamp_idx) && clamp_idx >= 0)
+            loop_ad_.max_slot = loop_ad_.max_slot < 0 ? clamp_idx : std::min(loop_ad_.max_slot, clamp_idx);
+        json_get_float(text, "loop_cd_omega", loop_ad_.cd_omega);
+        std::string cd_ref;
+        if (json_get_string(text, "loop_cd_ref", cd_ref)) loop_ad_.cd_ref_first = (cd_ref == "first");
+        json_get_bool(text, "loop_cd_rms_match", loop_ad_.cd_rms_match);
+        json_get_float(text, "loop_cd_outlier_thresh", loop_ad_.cd_outlier_thresh);
+    }
+    const int64_t phys = spec_.n_layer;
+    if (loop_ad_.core_start < 0 || loop_ad_.core_end <= loop_ad_.core_start || loop_ad_.core_end > phys) {
+        err = "plain model: invalid loop core [" + std::to_string(loop_ad_.core_start) + ", " +
+              std::to_string(loop_ad_.core_end) + ") for " + std::to_string(phys) + " physical layers";
+        return false;
+    }
+    const int64_t core_len = loop_ad_.core_end - loop_ad_.core_start;
+    const int64_t n_visits = phys + (int64_t) (T - 1) * core_len;
+    loop_ad_.phys_layers = phys;
+    loop_ad_.visit_phys.reserve((size_t) n_visits);
+    loop_ad_.visit_pass.reserve((size_t) n_visits);
+    loop_ad_.visit_core_step.reserve((size_t) n_visits);
+    for (int64_t i = 0; i < loop_ad_.core_start; ++i) {
+        loop_ad_.visit_phys.push_back(i);
+        loop_ad_.visit_pass.push_back(-1);
+        loop_ad_.visit_core_step.push_back(-1);
+    }
+    for (int p = 0; p < T; ++p) {
+        for (int64_t i = 0; i < core_len; ++i) {
+            loop_ad_.visit_phys.push_back(loop_ad_.core_start + i);
+            loop_ad_.visit_pass.push_back(p);
+            loop_ad_.visit_core_step.push_back((int) i);
+        }
+    }
+    for (int64_t i = loop_ad_.core_end; i < phys; ++i) {
+        loop_ad_.visit_phys.push_back(i);
+        loop_ad_.visit_pass.push_back(-1);
+        loop_ad_.visit_core_step.push_back(-1);
+    }
+    // Expand per-layer spec vectors from physical layers to visits, preserving trailing MTP entries
+    std::vector<bool> v_rec((size_t) (n_visits + spec_.n_nextn), false);
+    std::vector<int64_t> v_kv((size_t) (n_visits + spec_.n_nextn), 0);
+    std::vector<bool> v_swa((size_t) (n_visits + spec_.n_nextn), false);
+    for (int64_t v = 0; v < n_visits; ++v) {
+        const size_t pl = (size_t) loop_ad_.visit_phys[(size_t) v];
+        if (pl < spec_.recurrent.size()) v_rec[(size_t) v] = spec_.recurrent[pl];
+        if (pl < spec_.n_head_kv.size()) v_kv[(size_t) v] = spec_.n_head_kv[pl];
+        if (pl < spec_.swa.size()) v_swa[(size_t) v] = spec_.swa[pl];
+    }
+    for (int64_t k = 0; k < spec_.n_nextn; ++k) {
+        const size_t src = (size_t) (phys + k);
+        const size_t dst = (size_t) (n_visits + k);
+        if (src < spec_.recurrent.size()) v_rec[dst] = spec_.recurrent[src];
+        if (src < spec_.n_head_kv.size()) v_kv[dst] = spec_.n_head_kv[src];
+        if (src < spec_.swa.size()) v_swa[dst] = spec_.swa[src];
+    }
+    spec_.n_layer = n_visits;
+    spec_.recurrent = std::move(v_rec);
+    spec_.n_head_kv = std::move(v_kv);
+    spec_.swa = std::move(v_swa);
+    loop_ad_.max_rank = std::max({loop_ad_.entry_rank, loop_ad_.mixer_rank, loop_ad_.lora_rank, 16});
+    loop_ad_.active = true;
+    return true;
+}
+
+bool PlainModel::load_qsa_indexers(const GgufModel* mp, int64_t n_attn, std::string& err) {
+    const ModelSpec& s = spec_;
+    sparse_qsa_ = false;
+    qsa_runtime_on_ = false;
+    qsa_bf16_table_ = false;
+    qsa_weights_.clear();
+
+    // Parse XESTRATA_QSA_MODE=all|pre_loop|off (default: all)
+    qsa_mode_ = QsaMode::All;
+    if (const char* mv = strata::env_get("QSA_MODE"); mv != nullptr && mv[0] != '\0') {
+        const std::string ms(mv);
+        if (ms == "all") qsa_mode_ = QsaMode::All;
+        else if (ms == "pre_loop") qsa_mode_ = QsaMode::PreLoop;
+        else if (ms == "off") qsa_mode_ = QsaMode::Off;
+        else {
+            err = "plain model: XESTRATA_QSA_MODE takes all, pre_loop or off (got \"" + ms + "\")";
+            return false;
+        }
+    }
+    if (s.arch == ModelArch::SenseNovaLoop) {
+        const char* dense = strata::env_get("SENSENOVA_QSA_DENSE");
+        if (dense && std::strtol(dense, nullptr, 10) != 0) qsa_mode_ = QsaMode::Off;
+    }
+    if (qsa_mode_ == QsaMode::Off) return true;
+
+    const int64_t pre_loop_cut = loop_ad_.active ? loop_ad_.core_start : 24;
+
+    if (s.arch == ModelArch::SenseNovaLoop) {
+        if (mp == nullptr) return true;
+        const GgufModel& m = *mp;
+        const char* const names[] = {"q_proj.weight", "k_proj.weight", "q_norm.weight", "k_norm.weight",
+                                     "k_block_norm.weight"};
+        bool any_indexer = m.meta().get("sensenova_loop.qsa.head_count") != nullptr;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if (s.recurrent[(size_t) l]) continue;
+            const std::string p = "blk." + std::to_string(l) + ".indexer.";
+            for (const char* name : names) any_indexer = any_indexer || m.find(p + name) != nullptr;
+        }
+        if (!any_indexer) return true;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if (s.recurrent[(size_t) l]) continue;
+            const std::string p = "blk." + std::to_string(l) + ".indexer.";
+            for (const char* name : names)
+                if (!m.find(p + name)) { err = "plain model: missing QSA tensor " + p + name; return false; }
+        }
+        const struct { const char* key; uint64_t value; } fields[] = {
+            {"head_count", 4}, {"key_length", 128}, {"rope_length", 64}, {"block_size", 4}, {"budget", 2048}};
+        for (const auto& field : fields) {
+            const auto* v = m.meta().get(std::string("sensenova_loop.qsa.") + field.key);
+            if (!v || v->type != MetaType::U32 || v->u != field.value) {
+                err = std::string("plain model: invalid QSA metadata ") + field.key; return false;
+            }
+        }
+        const auto* dtype = m.meta().get("sensenova_loop.qsa.rope_table_dtype");
+        if (!dtype || dtype->type != MetaType::STRING || dtype->s != "bf16") {
+            err = "plain model: unsupported QSA rotary table dtype"; return false;
+        }
+        const auto* hash = m.meta().get("sensenova_loop.qsa.indexer_sha256");
+        if (!hash || hash->type != MetaType::STRING || hash->s.size() != 64 ||
+            hash->s.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            err = "plain model: invalid QSA indexer SHA-256"; return false;
+        }
+        if (opt_.batch_slots > 0) { err = "plain model: QSA does not yet support --batch"; return false; }
+        if (nkv_ != 4) { err = "plain model: QSA requires 4 KV heads (got " + std::to_string(nkv_) + ")"; return false; }
+        sparse_qsa_ = true;
+        qsa_bf16_table_ = true;
+        qsa_runtime_on_ = opt_.qsa_default_set ? opt_.qsa_default : true;
+        twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
+        if (const auto* tw_h = m.meta().get("sensenova_loop.qsa.indexer_sha256");
+            tw_h && tw_h->type == MetaType::STRING)
+            twindex_extra_hash_ = tw_h->s;
+        qsa_weights_.resize((size_t) n_attn);
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (b.recurrent) continue;
+            QsaWeights& w = qsa_weights_[(size_t) b.attn];
+            const std::string p = "blk." + std::to_string(l) + ".indexer.";
+            if (!upload(m, p + "q_proj.weight", w.q, err, true) ||
+                !upload(m, p + "k_proj.weight", w.k, err, true) ||
+                !upload_f32(m, p + "q_norm.weight", 128, w.q_norm, err) ||
+                !upload_f32(m, p + "k_norm.weight", 128, w.k_norm, err) ||
+                !upload_f32(m, p + "k_block_norm.weight", 128, w.block_norm, err))
+                return false;
+            if (w.q.type != kF32 || w.k.type != kF32 || w.q.n_in != s.n_embd || w.k.n_in != s.n_embd ||
+                w.q.n_out != 512 || w.k.n_out != 128) {
+                err = "plain model: invalid QSA indexer at visit " + std::to_string(l);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (s.arch != ModelArch::Qwen35) return true;
+
+    // Qwen35: prefer external sidecar --qsa-indexer (.safetensors), else check embedded GGUF blk.*.indexer.*
+    const bool use_sidecar = !opt_.qsa_indexer.empty();
+    bool has_gguf_idx = false;
+    if (!use_sidecar && mp != nullptr) {
+        for (int64_t l = lb_; l < le_ && !has_gguf_idx; ++l) {
+            if (blocks_[(size_t) l].recurrent) continue;
+            const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".indexer.q_proj.weight";
+            has_gguf_idx = mp->find(p) != nullptr;
+        }
+    }
+    if (!use_sidecar && !has_gguf_idx) return true;
+    if (opt_.batch_slots > 0) { err = "plain model: QSA does not yet support --batch"; return false; }
+    if (nkv_ != 4) { err = "plain model: QSA requires 4 KV heads (got " + std::to_string(nkv_) + ")"; return false; }
+
+    auto upload_vec_f32 = [&](const std::vector<float>& v, const float*& out, const std::string& label) -> bool {
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, v.size() * sizeof(float))) {
+            err = "plain model: no VRAM for " + label;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, v.data(), v.size() * sizeof(float))) {
+            err = "plain model: uploading " + label + " failed";
+            return false;
+        }
+        out = static_cast<const float*>(d);
+        return true;
+    };
+
+    qsa_weights_.resize((size_t) n_attn);
+    std::map<int64_t, QsaWeights> by_phys;
+    int active_visits = 0;
+
+    if (use_sidecar) {
+        try {
+            strata::image::SafeTensors st(opt_.qsa_indexer);
+            // Collect all unique physical attention layers in ascending order so sidecar SHA-256 matches
+            // twindex_indexer_sha256_gguf(m) bit-for-bit across T=1, Looped (T=2/3), pre_loop, and split loads.
+            std::vector<int64_t> all_phys;
+            for (int64_t l = 0; l < s.n_layer; ++l) {
+                if (s.recurrent[(size_t) l]) continue;
+                const int64_t pl = phys_layer_of(l);
+                if (std::find(all_phys.begin(), all_phys.end(), pl) == all_phys.end()) all_phys.push_back(pl);
+            }
+            std::sort(all_phys.begin(), all_phys.end());
+            auto needs_upload = [&](int64_t pl) {
+                if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) return false;
+                for (int64_t l = lb_; l < le_; ++l)
+                    if (!s.recurrent[(size_t) l] && phys_layer_of(l) == pl) return true;
+                return false;
+            };
+            strata::artifact::manifest_detail::Sha256 hasher;
+            for (int64_t pl : all_phys) {
+                std::string pfx = "model.language_model.layers." + std::to_string(pl) + ".self_attn._qsa_indexer.";
+                if (st.find(pfx + "q_proj.weight") == nullptr)
+                    pfx = "model.layers." + std::to_string(pl) + ".self_attn._qsa_indexer.";
+                if (st.find(pfx + "q_proj.weight") == nullptr) {
+                    err = "plain model: QSA sidecar missing layer " + std::to_string(pl) + " (" + pfx + "q_proj.weight)";
+                    return false;
+                }
+                std::vector<float> qp = st.f32(pfx + "q_proj.weight");
+                std::vector<float> kp = st.f32(pfx + "k_proj.weight");
+                std::vector<float> qn = st.f32(pfx + "q_norm");
+                std::vector<float> kn = st.f32(pfx + "k_norm");
+                std::vector<float> kbn = st.f32(pfx + "k_block_norm");
+                if ((int64_t) qp.size() != 512 * s.n_embd || (int64_t) kp.size() != 128 * s.n_embd ||
+                    qn.size() != 128 || kn.size() != 128 || kbn.size() != 128) {
+                    err = "plain model: invalid QSA sidecar tensor shape at layer " + std::to_string(pl);
+                    return false;
+                }
+                // higa2515 safetensors stores zero-centered RMSNorm weights (1 + weight at run time)
+                for (float& v : qn) v += 1.0f;
+                for (float& v : kn) v += 1.0f;
+                for (float& v : kbn) v += 1.0f;
+                // Hash in exact GGUF alphabetical suffix order:
+                // k_norm.pre_weight, k_norm.weight (=k_block_norm), k_proj.weight, q_norm.weight, q_proj.weight
+                hasher.update(reinterpret_cast<const uint8_t*>(kn.data()), kn.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(kbn.data()), kbn.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(kp.data()), kp.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(qn.data()), qn.size() * sizeof(float));
+                hasher.update(reinterpret_cast<const uint8_t*>(qp.data()), qp.size() * sizeof(float));
+                if (!needs_upload(pl)) continue;
+                QsaWeights w;
+                const float *qd = nullptr, *kd = nullptr;
+                if (!upload_vec_f32(qp, qd, pfx + "q_proj.weight") ||
+                    !upload_vec_f32(kp, kd, pfx + "k_proj.weight") ||
+                    !upload_vec_f32(qn, w.q_norm, pfx + "q_norm") ||
+                    !upload_vec_f32(kn, w.k_norm, pfx + "k_norm") ||
+                    !upload_vec_f32(kbn, w.block_norm, pfx + "k_block_norm"))
+                    return false;
+                w.q = {qd, kF32, (int) s.n_embd, 512};
+                w.k = {kd, kF32, (int) s.n_embd, 128};
+                by_phys[pl] = w;
+            }
+            const auto dig = hasher.finish();
+            static const char kHex[] = "0123456789abcdef";
+            twindex_indexer_hash_.assign(64, '0');
+            for (size_t i = 0; i < 32; ++i) {
+                twindex_indexer_hash_[2 * i] = kHex[dig[i] >> 4];
+                twindex_indexer_hash_[2 * i + 1] = kHex[dig[i] & 0x0fu];
+            }
+            for (int64_t l = lb_; l < le_; ++l) {
+                const Block& b = blocks_[(size_t) l];
+                if (b.recurrent) continue;
+                const int64_t pl = phys_layer_of(l);
+                if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) continue;
+                qsa_weights_[(size_t) b.attn] = by_phys.at(pl);
+                ++active_visits;
+            }
+        } catch (const std::exception& e) {
+            err = std::string("plain model: loading --qsa-indexer: ") + e.what();
+            return false;
+        }
+    } else {
+        // Embedded GGUF indexers (higa2515 Qwen3.8-27B-QSA-GGUF)
+        const GgufModel& m = *mp;
+        twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
+        const struct { const char* key; uint64_t value; } opt_fields[] = {
+            {"head_count", 4}, {"key_length", 128}, {"top_k", 2048}};
+        for (const auto& f : opt_fields) {
+            if (const auto* v = m.meta().get(std::string("qwen35.attention.indexer.") + f.key);
+                v && v->type == MetaType::U32 && v->u != f.value) {
+                err = std::string("plain model: unsupported qwen35 QSA metadata ") + f.key;
+                return false;
+            }
+        }
+        for (int64_t l = lb_; l < le_; ++l) {
+            const Block& b = blocks_[(size_t) l];
+            if (b.recurrent) continue;
+            const int64_t pl = phys_layer_of(l);
+            if (qsa_mode_ == QsaMode::PreLoop && pl >= pre_loop_cut) continue;
+            if (auto it = by_phys.find(pl); it != by_phys.end()) {
+                qsa_weights_[(size_t) b.attn] = it->second;
+                ++active_visits;
+                continue;
+            }
+            const std::string p = "blk." + std::to_string(pl) + ".indexer.";
+            if (m.find(p + "q_proj.weight") == nullptr) {
+                err = "plain model: missing embedded QSA tensor " + p + "q_proj.weight";
+                return false;
+            }
+            QsaWeights w;
+            // higa2515 GGUF names pre-pooling k_norm as k_norm.pre_weight and post-pooling block norm as k_norm.weight
+            const bool higa_names = m.find(p + "k_norm.pre_weight") != nullptr;
+            const std::string kn_name = higa_names ? (p + "k_norm.pre_weight") : (p + "k_norm.weight");
+            const std::string kbn_name = higa_names ? (p + "k_norm.weight") : (p + "k_block_norm.weight");
+            if (!upload(m, p + "q_proj.weight", w.q, err, true) ||
+                !upload(m, p + "k_proj.weight", w.k, err, true) ||
+                !upload_f32(m, p + "q_norm.weight", 128, w.q_norm, err) ||
+                !upload_f32(m, kn_name, 128, w.k_norm, err) ||
+                !upload_f32(m, kbn_name, 128, w.block_norm, err))
+                return false;
+            if (w.q.type != kF32 || w.k.type != kF32 || w.q.n_in != s.n_embd || w.k.n_in != s.n_embd ||
+                w.q.n_out != 512 || w.k.n_out != 128) {
+                err = "plain model: invalid embedded QSA indexer at layer " + std::to_string(pl);
+                return false;
+            }
+            by_phys[pl] = w;
+            qsa_weights_[(size_t) b.attn] = w;
+            ++active_visits;
+        }
+    }
+
+    if (active_visits > 0) {
+        sparse_qsa_ = true;
+        qsa_bf16_table_ = false;
+        qsa_runtime_on_ = opt_.qsa_default_set ? opt_.qsa_default : true;
+        std::fprintf(stderr, "xestrata plain: QSA enabled (%s, mode=%s, %d/%lld attention visits, %zu unique layers, "
+                             "FP32 RoPE, default=%s, sha256=%.12s)\n",
+                     use_sidecar ? "sidecar safetensors" : "embedded GGUF",
+                     qsa_mode_ == QsaMode::PreLoop ? "pre_loop" : "all", active_visits, (long long) n_attn,
+                     by_phys.size(), qsa_runtime_on_ ? "on" : "off", twindex_indexer_hash_.c_str());
+    }
+    return true;
+}
+
+bool PlainModel::load_loop_adapter(std::string& err) {
+    const ModelSpec& s = spec_;
+    const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_;
+    const int64_t HV = s.ssm_dt_rank, HK = s.ssm_n_group, ZV = s.ssm_d_inner;
+    const int64_t C = 2 * HK * s.ssm_d_state + ZV, FS = s.n_ff;
+    const int64_t qw = (has_gate_ ? 2 : 1) * NH * HD;
+    const int T = loop_ad_.num_passes;
+    const int core_len = loop_ad_.core_end - loop_ad_.core_start;
+
+    auto upload_vec = [&](const std::vector<float>& v, const float*& out, const std::string& label) -> bool {
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, v.size() * sizeof(float))) {
+            err = "plain model: no VRAM for loop adapter tensor " + label;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, v.data(), v.size() * sizeof(float))) {
+            err = "plain model: uploading loop adapter tensor " + label + " failed";
+            return false;
+        }
+        out = static_cast<const float*>(d);
+        return true;
+    };
+
+    try {
+        strata::image::SafeTensors st(opt_.loop_ckpt);
+        // 1. WorkspaceEntry shared tensors + per-pass pre-folded gs_eff / gm_eff
+        const float *we_na = nullptr, *we_ns = nullptr, *we_a = nullptr, *we_b = nullptr;
+        const auto* st_ea = st.find("workspace_entry.entry_a");
+        if (!st_ea || st_ea->shape.size() != 2 || st_ea->shape[1] != 2 * N) {
+            err = "plain model: loop ckpt workspace_entry.entry_a shape mismatch";
+            return false;
+        }
+        const int entry_rank = (int) st_ea->shape[0];
+        loop_ad_.entry_rank = entry_rank;
+        loop_ad_.max_rank = std::max(loop_ad_.max_rank, entry_rank);
+        const std::vector<float> v_na = st.f32("workspace_entry.norm_a.weight");
+        const std::vector<float> v_ns = st.f32("workspace_entry.norm_s.weight");
+        const std::vector<float> v_ea = st.f32("workspace_entry.entry_a");
+        const std::vector<float> v_eb = st.f32("workspace_entry.entry_b");
+        if ((int64_t) v_na.size() != N || (int64_t) v_ns.size() != N ||
+            (int64_t) v_eb.size() != N * entry_rank) {
+            err = "plain model: loop ckpt workspace_entry tensor size mismatch";
+            return false;
+        }
+        if (!upload_vec(v_na, we_na, "workspace_entry.norm_a.weight") ||
+            !upload_vec(v_ns, we_ns, "workspace_entry.norm_s.weight") ||
+            !upload_vec(v_ea, we_a, "workspace_entry.entry_a") ||
+            !upload_vec(v_eb, we_b, "workspace_entry.entry_b"))
+            return false;
+
+        const std::vector<float> gs_base = st.f32("workspace_entry.g_state_base");
+        const std::vector<float> gm_base = st.f32("workspace_entry.g_mix_base");
+        const bool has_we_pass = loop_ad_.per_pass_conditioning && st.find("workspace_entry.g_state_pass") != nullptr;
+        std::vector<float> gs_pass, gs_rem, gm_pass, gm_rem;
+        int we_nslots = 0;
+        if (has_we_pass) {
+            we_nslots = (int) st.find("workspace_entry.g_state_pass")->shape[0];
+            gs_pass = st.f32("workspace_entry.g_state_pass");
+            gs_rem = st.f32("workspace_entry.g_state_rem");
+            gm_pass = st.f32("workspace_entry.g_mix_pass");
+            gm_rem = st.f32("workspace_entry.g_mix_rem");
+        }
+        loop_ad_.workspace_entries.resize((size_t) (T - 1));
+        for (int p = 1; p < T; ++p) {
+            const int p_idx = p - 1, rem_idx = T - 1 - p;
+            std::vector<float> gs = gs_base, gm = gm_base;
+            if (has_we_pass) {
+                const int pi = clamp_loop_slot(p_idx, we_nslots, loop_ad_.max_slot);
+                const int ri = clamp_loop_slot(rem_idx, we_nslots, loop_ad_.max_slot);
+                for (int64_t d = 0; d < N; ++d) {
+                    gs[(size_t) d] += gs_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                      gs_rem[(size_t) ri * (size_t) N + (size_t) d];
+                    gm[(size_t) d] += gm_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                      gm_rem[(size_t) ri * (size_t) N + (size_t) d];
+                }
+            }
+            for (float& v : gs) v = std::tanh(v);
+            LoopWorkspaceEntryW& we = loop_ad_.workspace_entries[(size_t) (p - 1)];
+            we.norm_a = we_na;
+            we.norm_s = we_ns;
+            we.entry_a = we_a;
+            we.entry_b = we_b;
+            we.rank = entry_rank;
+            if (!upload_vec(gs, we.gs_eff, "workspace_entry.gs_eff") ||
+                !upload_vec(gm, we.gm_eff, "workspace_entry.gm_eff"))
+                return false;
+        }
+
+        // 2. CrossPassMixers: shared (norm, mix_a, mix_b) per step + pre-folded (g_eff, dk_eff) per pass
+        loop_ad_.cross_pass_mixers.assign((size_t) (T - 1), std::vector<LoopCrossPassMixerW>((size_t) core_len));
+        for (int i = 0; i < core_len; ++i) {
+            const std::string pfx = "core_steps." + std::to_string(i) + ".mixer.";
+            const auto* st_ma = st.find(pfx + "mix_a");
+            if (!st_ma || st_ma->shape.size() != 2 || st_ma->shape[1] != N) {
+                err = "plain model: loop ckpt " + pfx + "mix_a shape mismatch";
+                return false;
+            }
+            const int mrank = (int) st_ma->shape[0];
+            loop_ad_.max_rank = std::max(loop_ad_.max_rank, mrank);
+            const float *mw_n = nullptr, *mw_a = nullptr, *mw_b = nullptr;
+            if (!upload_vec(st.f32(pfx + "norm.weight"), mw_n, pfx + "norm.weight") ||
+                !upload_vec(st.f32(pfx + "mix_a"), mw_a, pfx + "mix_a") ||
+                !upload_vec(st.f32(pfx + "mix_b"), mw_b, pfx + "mix_b"))
+                return false;
+            const std::vector<float> g_base = st.f32(pfx + "gamma");
+            const std::vector<float> dk_base = st.f32(pfx + "delta_kappa");
+            const bool has_mp = loop_ad_.per_pass_conditioning && st.find(pfx + "gamma_pass") != nullptr;
+            std::vector<float> g_pass, g_rem, dk_pass, dk_rem;
+            int ns = 0;
+            if (has_mp) {
+                ns = (int) st.find(pfx + "gamma_pass")->shape[0];
+                g_pass = st.f32(pfx + "gamma_pass");
+                g_rem = st.f32(pfx + "gamma_rem");
+                dk_pass = st.f32(pfx + "dkappa_pass");
+                dk_rem = st.f32(pfx + "dkappa_rem");
+            }
+            for (int p = 1; p < T; ++p) {
+                const int p_idx = p - 1, rem_idx = T - 1 - p;
+                std::vector<float> g = g_base, dk = dk_base;
+                if (has_mp) {
+                    const int pi = clamp_loop_slot(p_idx, ns, loop_ad_.max_slot);
+                    const int ri = clamp_loop_slot(rem_idx, ns, loop_ad_.max_slot);
+                    for (int64_t d = 0; d < N; ++d) {
+                        g[(size_t) d] += g_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                         g_rem[(size_t) ri * (size_t) N + (size_t) d];
+                        dk[(size_t) d] += dk_pass[(size_t) pi * (size_t) N + (size_t) d] +
+                                          dk_rem[(size_t) ri * (size_t) N + (size_t) d];
+                    }
+                }
+                LoopCrossPassMixerW& mx = loop_ad_.cross_pass_mixers[(size_t) (p - 1)][(size_t) i];
+                mx.norm_w = mw_n;
+                mx.mix_a = mw_a;
+                mx.mix_b = mw_b;
+                mx.rank = mrank;
+                if (!upload_vec(g, mx.g_eff, pfx + "g_eff") || !upload_vec(dk, mx.dk_eff, pfx + "dk_eff"))
+                    return false;
+            }
+        }
+
+        // 3. Pre-folded LoRAs for extra core passes (p >= 1) and coda layers (core_end .. core_end + coda_lora_layers - 1)
+        std::map<std::string, std::pair<const float*, int>> cached_a;
+        int total_loras = 0;
+        auto load_lora = [&](const std::string& pfx, int p_idx, int rem_idx, bool per_pass, int64_t expect_in,
+                             int64_t expect_out, LoopLoraPair& out) -> bool {
+            const std::string ka = pfx + ".lora_a", kb = pfx + ".lora_b";
+            const auto* ta = st.find(ka);
+            const auto* tb = st.find(kb);
+            if (!ta || !tb) return true;
+            if (ta->shape.size() != 2 || tb->shape.size() != 2 || ta->shape[1] != expect_in ||
+                tb->shape[0] != expect_out || ta->shape[0] != tb->shape[1]) {
+                err = "plain model: loop LoRA shape mismatch for " + pfx;
+                return false;
+            }
+            const int r = (int) ta->shape[0];
+            loop_ad_.max_rank = std::max(loop_ad_.max_rank, r);
+            const float* dev_a = nullptr;
+            if (auto it = cached_a.find(ka); it != cached_a.end()) {
+                dev_a = it->second.first;
+            } else {
+                if (!upload_vec(st.f32(ka), dev_a, ka)) return false;
+                cached_a[ka] = {dev_a, r};
+            }
+            const float scale = (r > 0 && loop_ad_.lora_alpha > 0.0f) ? (loop_ad_.lora_alpha / (float) r) : 1.0f;
+            std::vector<float> gate((size_t) r, 1.0f);
+            if (per_pass && p_idx >= 0 && rem_idx >= 0) {
+                const std::string kp = pfx + ".pass_delta", kr = pfx + ".rem_delta";
+                const auto* tp = st.find(kp);
+                const auto* tr = st.find(kr);
+                if (tp && tr && tp->shape.size() == 2 && tr->shape.size() == 2 && tp->shape[1] == r &&
+                    tr->shape[1] == r) {
+                    const int ns = (int) tp->shape[0];
+                    const int pi = clamp_loop_slot(p_idx, ns, loop_ad_.max_slot);
+                    const int ri = clamp_loop_slot(rem_idx, ns, loop_ad_.max_slot);
+                    const std::vector<float> vp = st.f32(kp), vr = st.f32(kr);
+                    for (int k = 0; k < r; ++k)
+                        gate[(size_t) k] += vp[(size_t) pi * (size_t) r + (size_t) k] +
+                                            vr[(size_t) ri * (size_t) r + (size_t) k];
+                }
+            }
+            std::vector<float> b_eff = st.f32(kb);   // [expect_out, r]
+            for (int64_t o = 0; o < expect_out; ++o)
+                for (int k = 0; k < r; ++k)
+                    b_eff[(size_t) o * (size_t) r + (size_t) k] *= gate[(size_t) k] * scale;
+            const float* dev_b = nullptr;
+            if (!upload_vec(b_eff, dev_b, kb)) return false;
+            out = {dev_a, dev_b, r};
+            ++total_loras;
+            return true;
+        };
+
+        loop_ad_.visit_loras.resize((size_t) s.n_layer);
+        for (int64_t l = lb_; l < le_; ++l) {
+            const int p = loop_ad_.visit_pass[(size_t) l];
+            const int step = loop_ad_.visit_core_step[(size_t) l];
+            const int64_t pl = loop_ad_.visit_phys[(size_t) l];
+            std::string pfx;
+            int p_idx = -1, rem_idx = -1;
+            bool per_pass = false;
+            if (p >= 1 && step >= 0) {
+                pfx = "core_steps." + std::to_string(step) + ".layer";
+                p_idx = p - 1;
+                rem_idx = T - 1 - p;
+                per_pass = loop_ad_.per_pass_conditioning;
+            } else if (p < 0 && pl >= loop_ad_.core_end && pl < loop_ad_.core_end + loop_ad_.coda_lora_layers) {
+                pfx = "coda." + std::to_string(pl - loop_ad_.core_end);
+            } else {
+                continue;
+            }
+            BlockLoopLoras& bl = loop_ad_.visit_loras[(size_t) l];
+            if (blocks_[(size_t) l].recurrent) {
+                if (!load_lora(pfx + ".linear_attn.in_proj_qkv", p_idx, rem_idx, per_pass, N, C, bl.gdn_qkv) ||
+                    !load_lora(pfx + ".linear_attn.in_proj_a", p_idx, rem_idx, per_pass, N, HV, bl.gdn_a) ||
+                    !load_lora(pfx + ".linear_attn.in_proj_b", p_idx, rem_idx, per_pass, N, HV, bl.gdn_b) ||
+                    !load_lora(pfx + ".linear_attn.out_proj", p_idx, rem_idx, per_pass, ZV, N, bl.gdn_out))
+                    return false;
+            } else {
+                if (!load_lora(pfx + ".self_attn.q_proj", p_idx, rem_idx, per_pass, N, qw, bl.attn_q) ||
+                    !load_lora(pfx + ".self_attn.k_proj", p_idx, rem_idx, per_pass, N, NKV * HD, bl.attn_k) ||
+                    !load_lora(pfx + ".self_attn.v_proj", p_idx, rem_idx, per_pass, N, NKV * HD, bl.attn_v) ||
+                    !load_lora(pfx + ".self_attn.o_proj", p_idx, rem_idx, per_pass, NH * HD, N, bl.attn_o))
+                    return false;
+            }
+            if (!load_lora(pfx + ".mlp.up_proj", p_idx, rem_idx, per_pass, N, FS, bl.mlp_up) ||
+                !load_lora(pfx + ".mlp.down_proj", p_idx, rem_idx, per_pass, FS, N, bl.mlp_down))
+                return false;
+        }
+        std::fprintf(stderr, "xestrata plain: loaded Looped Qwen3.8 adapter %s (T=%d, core=[%d,%d), visits=%lld, "
+                             "%d pre-folded LoRAs, max_slot=%d, cd_omega=%.3f, cd_ref=%s, cd_rms=%d)\n",
+                     opt_.loop_ckpt.c_str(), T, loop_ad_.core_start, loop_ad_.core_end, (long long) s.n_layer,
+                     total_loras, loop_ad_.max_slot, (double) loop_ad_.cd_omega,
+                     loop_ad_.cd_ref_first ? "first" : "prev", loop_ad_.cd_rms_match ? 1 : 0);
+    } catch (const std::exception& e) {
+        err = std::string("plain model: loading --loop-ckpt: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::load_mtp_safetensors(std::string& err) {
+    const ModelSpec& s = spec_;
+    const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_, FS = s.n_ff;
+    const int64_t qw = (has_gate_ ? 2 : 1) * NH * HD;
+    try {
+        strata::image::SafeTensors st(opt_.mtp_safetensors);
+        auto upload_bf16 = [&](const std::string& name, int64_t expect_in, int64_t expect_out, W& w) -> bool {
+            const auto* t = st.find(name);
+            if (!t || t->dtype != "BF16" || t->shape.size() != 2 || t->shape[0] != expect_out ||
+                t->shape[1] != expect_in) {
+                err = "plain model: --mtp-safetensors " + name + " missing, not BF16, or shape mismatch";
+                return false;
+            }
+            const std::vector<uint8_t> raw = st.raw_bytes(name);
+            void* d = nullptr;
+            if (!strata::gpu::alloc_device(&d, raw.size())) {
+                err = "plain model: no VRAM for MTP tensor " + name;
+                return false;
+            }
+            allocs_.push_back(d);
+            if (!strata::gpu::copy(d, raw.data(), raw.size())) {
+                err = "plain model: uploading MTP tensor " + name + " failed";
+                return false;
+            }
+            w = {d, kBF16, (int) expect_in, (int) expect_out};
+            weight_at_.push_back(d);
+            weight_bytes_.push_back(raw.size());
+            return true;
+        };
+        int folded_norms = 0;
+        auto upload_norm = [&](const std::string& name, int64_t expect_n, const float*& out) -> bool {
+            std::vector<float> v = st.f32(name);
+            if ((int64_t) v.size() != expect_n) {
+                err = "plain model: --mtp-safetensors " + name + " size mismatch";
+                return false;
+            }
+            // Per-tensor zero-centered RMSNorm detection (sliderforthewin/Looped-Qwen3.8-27B model-mtp.safetensors
+            // stores q_norm, k_norm, and mtp.norm zero-centered while layernorms/pre_fc_norms are 1-centered).
+            const float min_v = *std::min_element(v.begin(), v.end());
+            if (min_v < 0.0f) {
+                for (float& x : v) x += 1.0f;
+                ++folded_norms;
+            }
+            void* d = nullptr;
+            if (!strata::gpu::alloc_device(&d, v.size() * sizeof(float))) {
+                err = "plain model: no VRAM for MTP norm " + name;
+                return false;
+            }
+            allocs_.push_back(d);
+            if (!strata::gpu::copy(d, v.data(), v.size() * sizeof(float))) {
+                err = "plain model: uploading MTP norm " + name + " failed";
+                return false;
+            }
+            out = static_cast<const float*>(d);
+            return true;
+        };
+
+        mtp_.recurrent = false;
+        mtp_.swa = false;
+        if (!upload_bf16("mtp.fc.weight", 2 * N, N, mtp_eh_) ||
+            !upload_norm("mtp.pre_fc_norm_embedding.weight", N, mtp_enorm_) ||
+            !upload_norm("mtp.pre_fc_norm_hidden.weight", N, mtp_hnorm_) ||
+            !upload_norm("mtp.norm.weight", N, mtp_head_norm_) ||
+            !upload_norm("mtp.layers.0.input_layernorm.weight", N, mtp_.attn_norm) ||
+            !upload_norm("mtp.layers.0.post_attention_layernorm.weight", N, mtp_.post_norm) ||
+            !upload_bf16("mtp.layers.0.self_attn.q_proj.weight", N, qw, mtp_.q) ||
+            !upload_bf16("mtp.layers.0.self_attn.k_proj.weight", N, NKV * HD, mtp_.k) ||
+            !upload_bf16("mtp.layers.0.self_attn.v_proj.weight", N, NKV * HD, mtp_.v) ||
+            !upload_bf16("mtp.layers.0.self_attn.o_proj.weight", NH * HD, N, mtp_.o) ||
+            !upload_norm("mtp.layers.0.self_attn.q_norm.weight", HD, mtp_.q_norm) ||
+            !upload_norm("mtp.layers.0.self_attn.k_norm.weight", HD, mtp_.k_norm) ||
+            !upload_bf16("mtp.layers.0.mlp.gate_proj.weight", N, FS, mtp_.sh_gate) ||
+            !upload_bf16("mtp.layers.0.mlp.up_proj.weight", N, FS, mtp_.sh_up) ||
+            !upload_bf16("mtp.layers.0.mlp.down_proj.weight", FS, N, mtp_.sh_down))
+            return false;
+        std::fprintf(stderr, "xestrata plain: loaded external BF16 MTP %s (%d/7 norms +1-folded)\n",
+                     opt_.mtp_safetensors.c_str(), folded_norms);
+    } catch (const std::exception& e) {
+        err = std::string("plain model: loading --mtp-safetensors: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+std::string PlainModel::qsa_scan_profile_report() const {
+    if (!qsa_scan_prof_ || qsa_prof_wins_ <= 0 || qsa_prof_win_ <= 0.0) return std::string();
+    const double n = (double) qsa_prof_wins_;
+    const double sc = qsa_prof_scores_ / n;
+    const double tk = qsa_prof_topk_ / n;
+    const double scan = sc + tk;
+    const double at = qsa_prof_attn_ / n;
+    const double win = qsa_prof_win_ / n;
+    const double wall = qsa_prof_wall_ms_ / n;
+    const double scan_pct = 100.0 * scan / win;
+    const double attn_pct = 100.0 * at / win;
+    char buf[320];
+    if (qsa_scan_prof_events_) {
+        std::snprintf(buf, sizeof buf,
+                      "qsa scan profile (events): scores %.3f + topk %.3f = scan %.3f ms (%.2f%%), "
+                      "attn %.3f ms (%.2f%%) of %.3f ms/win GPU (%.3f ms wall) over %lld windows",
+                      sc, tk, scan, scan_pct, at, attn_pct, win, wall, (long long) qsa_prof_wins_);
+    } else {
+        std::snprintf(buf, sizeof buf,
+                      "qsa scan profile (stamps): scores %.2f + topk %.2f = scan %.2f (%.2f%%), "
+                      "attn %.2f (%.2f%%) of %.2f M ticks/win (%.3f ms wall) over %lld windows",
+                      sc / 1e6, tk / 1e6, scan / 1e6, scan_pct, at / 1e6, attn_pct, win / 1e6, wall,
+                      (long long) qsa_prof_wins_);
+    }
+    return buf;
 }
 
 }  // namespace strata::core

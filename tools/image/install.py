@@ -49,7 +49,7 @@ import setup as S  # noqa: E402
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--quant", choices=["Q4_K_M", "Q6_K", "Q8_0", *QI.HUNYUANIMAGE3_QUANTS])
+    ap.add_argument("--quant", choices=list(QI.all_quant_choices()))
     ap.add_argument("--auto-largest", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--models-dir", help="where the model files go (default: the data folder's models)")
     ap.add_argument("--config", help="a run config (xestrata-<model>.json) to write the \"images\" section into")
@@ -62,7 +62,9 @@ def main(argv=None) -> int:
                          "model, 20 steps), mage-flow-base (its base model, 30 steps), magetrail (30 steps) or "
                          "hunyuan-image-3-distil (HunyuanImage 3.0 Instruct-Distil, 8 steps, guidance 2.5, its own "
                          "tokenizer and system prompt: no text encoder), moss-image-sft (MOSS-Image-SFT, 50 steps, "
-                         "guidance 3) or moss-image-base (its base model), or several, comma-separated (the first the "
+                         "guidance 3) or moss-image-base (its base model), p-h3-image (P-H3-Image, 8 steps, Mode C "
+                         "upsampler on by default), nemotron-labs-image-30b (Nemotron-Labs-Image-30B-A3B, English "
+                         "prompts, NVIDIA non-commercial license), or several, comma-separated (the first the "
                          "default); -uncensored: the text encoder (Qwen3-VL-8B, Mage-Flow's 4B, MOSS-Image's "
                          "Qwen3.5-9B) with the refusal direction removed")
     ap.add_argument("--lora-training", action="store_true", default=None,
@@ -106,7 +108,9 @@ def main(argv=None) -> int:
     # the RAM the model was set up to leave free (setup's --ram-reserve-gib, its engine's --ram-reserve-mib)
     rr = S.choices_from_config(path).get("ram_reserve_gib") if cfg and path is not None else None
     ns.ram_reserve_gib = rr
-    eng = Path(cfg["exe"]).parent if cfg.get("exe") else ROOT / "engine"     # the text engine's folder
+    eng = (Path(cfg["exe"]).parent if cfg.get("exe")
+           else Path(cfg["images"]["exe"]).parent if isinstance(cfg.get("images"), dict) and cfg["images"].get("exe")
+           else (S.packaged_engine_dir() if S.PACKAGED else ROOT / "engine"))     # the engine's folder
     # the RAM the text model of that config keeps (its size by the name setup gave it), none without a config; a
     # model of PLAIN_FAMILIES (`xestrata-engine --native`) as setup_plain estimates it, its GGUF the file a text encoder
     # can share (MOSS-Image's Qwen3.5-9B)

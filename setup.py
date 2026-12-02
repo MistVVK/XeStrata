@@ -28,8 +28,8 @@ Options: --family qwen|swift, --model Q2_0|IQ2_XS|IQ3_XXS|IQ3_S, --context 32768
 (--rope-scale F; past the trained 262144 setup adds yarn and the factor final context / 262144),
 --vision yes|no|gpu|cpu, --port 8095, --yes (recommended
 answers, no questions), --setup (install another model / change settings instead of starting), --no-start,
---host 0.0.0.0 --api-key KEY (reach it over IPv4; use --host :: for IPv6), --experimental-speed-projection on|off
-(EXPERIMENTAL, off by default),
+--host 0.0.0.0 --api-key KEY (reach it over IPv4; use --host :: for IPv6), --refusal-removal on|off|GGUF
+(on by default where applicable),
 --models-dir DIR, --gguf-dir DIR (use GGUF files you already have), --check (only check this PC), --check-update
 (whether a newer XeStrata release is out), --images qwen-image-turbo|qwen-image-base|...-uncensored|no (image
 generation on XeStrata's image engine, POST /v1/images/generations: Qwen-Image-2.1-Turbo in 8 steps, or its base
@@ -78,7 +78,8 @@ from typing import Any, NamedTuple, NoReturn
 
 from serve import device_libs
 from serve import download as download_core
-from serve import envvars, gpu_select, hardware, kernel_check, model_terms, places, release_check, settings
+from serve import envvars, ernie5_5_models, gpu_select, hardware, kernel_check, model_terms, places, release_check
+from serve import settings
 from serve import sync_models
 from serve import autotune
 from serve import option_values as OV
@@ -155,9 +156,45 @@ HF_REVISIONS = {
     "pfnet/plamo-3-translate-2b-GGUF": "4f672106b847200bfdc0f6af6c321cd94eba1aed",                  # 2026-11-09
     "pfnet/plamo-3-translate-0.8b-GGUF": "1cf96ae02133958a20074bfdfab76517bb737d00",                # 2026-11-09
     "pfnet/plamo-3-translate-8b-GGUF": "c67efa4eefdc14d3c97bf8f4f35ee58e2ecd2f42",                  # 2026-11-09
-    # the QSA GGUFs, and the base model's picture reader (the QSA repository has none)
-    "MistVVK/SenseNova-Loop-9B-QSA-GGUF": "2ce9e179fa86e3ecd2f813396ef2e792910390af",             # 2026-11-20
+    # the QSA GGUFs, Twindex .twx fits, and the base model's picture reader (the QSA repository has none)
+    "MistVVK/SenseNova-Loop-9B-QSA-GGUF": "853bde88c452a95ab8c887c4bcc53eaffe57670a",             # 2026-11-30
     "sensenova/SenseNova-Loop-9B-GGUF": "11c121055062d33647348cf236a8c543138b282e",                 # 2026-11-20
+    # Refusal-removal control vectors (fetched to <data>/models/cvec/)
+    "MistVVK/Qwen3.8-Flash-Next-Refusal-Removal": "7d361569ca0861090cc950921ac7ef9b8fd18260",       # 2026-12-01
+    "MistVVK/Qwen3.8-27B-Refusal-Removal": "205ab8304494874a1b29bbd5f9a40a6004ddcbcc",              # 2026-12-01
+    "MistVVK/Inkling-2-Mini-Refusal-Removal": "b434fe9f3ca9a5e9d320879b0b7781ed90328e46",           # 2026-12-01
+    # Twindex dual-index KV compression fits (fetched to <data>/models/twindex/)
+    "MistVVK/Qwen3.8-Flash-Next-Twindex": "147c540e0dc6b05706a2e5f48b88d65e35db56bf",               # 2026-11-30
+    "MistVVK/Inkling-2-Mini-QSA-Twindex": "c1dc2f7445524b598d449518c62dfbe7bc2d0899",               # 2026-11-30
+    "MistVVK/Qwen3.8-27B-QSA-Twindex": "9072443a1f261941faff8d25537d945c8ab35dcd",                  # 2026-11-30
+    # Inkling-2-Mini YASAKANI (.yskn v2) and Usuzumi-Inkling-2-Mini-A2.5B (v2)
+    "yasakani-dev/Inkling-2-Mini-YASAKANI-quality": "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8",     # 2026-12-01
+    "shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B": "3fa12ca9f75c409d6365290eb8732e6541528920",         # 2026-12-01
+    "nokeepai/Inkling-2-Mini-Prime-GGUF": "17af4d352096489e2a55c45a931058c44591f0f8",               # 2026-12-01
+    # ERNIE-5.5-Flash-Preview (Maya GGUFs, IndrasMirror XQ-Uncensored, official MXFP4)
+    ernie5_5_models.MAYA_REPO: ernie5_5_models.MAYA_REV,                                            # 2026-11-30
+    ernie5_5_models.INDRASMIRROR_REPO: ernie5_5_models.INDRASMIRROR_REV,                            # 2026-11-30
+    ernie5_5_models.MXFP4_REPO: ernie5_5_models.MXFP4_REV,                                          # 2026-11-24
+    # GigaChat 4 37B-A4B (SaluteDevices / ai-sage)
+    "ai-sage/GigaChat4-37B-A4B-GGUF": "67a25353c47fd2900865916af388a0cc6ff94699",                   # 2026-11-29
+    # Qwen3.8-27B (27B dense): base GGUFs (Unsloth, HauhauCS uncensored, huihui-ai abliterated) + QSA & Looped sidecars
+    "unsloth/Qwen3.8-27B-GGUF": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",                         # 2026-11-29
+    "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF":
+        "993a5971fda8f30dd1b7eb2654792ba4415c7460",                                                  # 2026-11-29
+    "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF": "c4b90228246aef7ecc6cb2be9d80575a911a0f3a",     # 2026-11-29
+    "ConceptCountry/qwen-concept-27b": "4c96373036dd26a8023ffe4149ad941d85f4a36d",                  # 2026-11-30
+    "higa2515/Qwen3.8-27B-QSA-indexer-mix64k": "78860bf8be8dc80fce28ab07ef57af1431271de2",           # 2026-11-29
+    "sliderforthewin/Looped-Qwen3.8-27B": "8ffad8cf77378e3dba3577eb33bcb58b50228339",                # 2026-11-29
+    # Qwen3.8-27B YASAKANI (.yskn)
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality": "c8664caae08d91f9160a8a2b87166217b50a434d",   # 2026-11-29
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-quality": "51f51a19773750e2314723ab464e123c314dbd33",       # 2026-11-29
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-speed": "f13c58dbddcb84da575d595a86de419cd5c057ea",         # 2026-11-29
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-light": "5bdeb0254b5f4ec88d087179e7641159e398226d",         # 2026-11-29
+    # Qwen3.8-27B IQR-V4 (.rad v2: embedded vision + DFlash2 drafter)
+    "StillDeadcode/qwen3.8-27b-iqr-v4": "e5f1b3ef70741d705a64a28b852acf3fcefcead7",                # 2026-12-01
+    # Looped-Qwen3.8-Flash-Next adapter (alesha-pro, MIT) and Inkling-2-Mini IQR-V4 (.rad v2 by StillDeadcode)
+    "alesha-pro/Looped-Qwen3.8-Flash-Next": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",            # 2026-12-02
+    "StillDeadcode/inkling-2-mini-iq4r-v4": "e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e",            # 2026-12-02
 }
 
 # The models' terms, the one place About > Model terms reads them from (serve/model_terms.py): for each repository
@@ -378,6 +415,59 @@ MODEL_TERMS: dict[str, dict] = {
     },
     "MistVVK/SenseNova-Loop-9B-QSA-GGUF": {"license": "Apache License", "card": "apache-2.0"},
     "sensenova/SenseNova-Loop-9B-GGUF": {"license": "Apache License", "card": "apache-2.0"},
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality",
+             "c8664caae08d91f9160a8a2b87166217b50a434d", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality",
+             "c8664caae08d91f9160a8a2b87166217b50a434d", "NOTICE", 2110,
+             "fcb2b976f095f921c9b65d06552b9c5f17e473bc1c3697ced6d5f654b2f9dbd2"),
+        ],
+    },
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-quality": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-quality",
+             "51f51a19773750e2314723ab464e123c314dbd33", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-quality",
+             "51f51a19773750e2314723ab464e123c314dbd33", "NOTICE", 2102,
+             "cd9ee7bacf223cec64d8f336ad684307531db3c54487aa70812fd97997757837"),
+        ],
+    },
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-speed": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-speed",
+             "f13c58dbddcb84da575d595a86de419cd5c057ea", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-speed",
+             "f13c58dbddcb84da575d595a86de419cd5c057ea", "NOTICE", 2100,
+             "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        ],
+    },
+    "yasakani-dev/Qwen3.8-27B-YASAKANI-light": {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-light",
+             "5bdeb0254b5f4ec88d087179e7641159e398226d", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+            ("hf:yasakani-dev/Qwen3.8-27B-YASAKANI-light",
+             "5bdeb0254b5f4ec88d087179e7641159e398226d", "NOTICE", 2100,
+             "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        ],
+    },
+    "higa2515/Qwen3.8-27B-QSA-indexer-mix64k": {"license": "Apache License", "card": "apache-2.0"},
+    "sliderforthewin/Looped-Qwen3.8-27B": {"license": "Apache License", "card": "apache-2.0"},
+    "StillDeadcode/qwen3.8-27b-iqr-v4": {"license": "Apache License", "card": "apache-2.0"},
+    "StillDeadcode/inkling-2-mini-iq4r-v4": {"license": "Apache License", "card": "apache-2.0"},
+    "alesha-pro/Looped-Qwen3.8-Flash-Next": {"license": "MIT", "card": "mit"},
     "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive": {
         "license": "Apache License",
         "card": "apache-2.0",
@@ -432,6 +522,118 @@ MODEL_TERMS: dict[str, dict] = {
              "7dd74339bbf9a39fe33e271a89657aacf06f452b082fcb1273fb792b8d6b7db2"),
         ],
     },
+    "ai-sage/GigaChat4-37B-A4B-GGUF": {
+        "license": "Noncommercial License for individuals 1.0",
+        "card": "other (noncommercial-license-for-individuals-1.0)",
+        "texts": [
+            ("hf:ai-sage/GigaChat4-37B-A4B-GGUF",
+             "67a25353c47fd2900865916af388a0cc6ff94699", "LICENSE.txt", 4402,
+             "f90ce04b06585acd63c78ec0e0234c59e3d35a28d5ac208f60afc8f35c805fa5"),
+        ],
+    },
+    "yasakani-dev/Inkling-2-Mini-YASAKANI-quality": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:yasakani-dev/Inkling-2-Mini-YASAKANI-quality",
+             "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8", "LICENSE", 11358,
+             "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+            ("hf:yasakani-dev/Inkling-2-Mini-YASAKANI-quality",
+             "e186e163e6d140f767a0fd1f1d31ed93e1a3e1a8", "NOTICE", 2166,
+             "26efb9e1322dcbd3000266093f05b8718778a0c37a7da33366e0700594e282d9"),
+        ],
+    },
+    "shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [],
+    },
+    "nokeepai/Inkling-2-Mini-Prime-GGUF": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [],
+    },
+    ernie5_5_models.MAYA_REPO: {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            (f"hf:{ernie5_5_models.MXFP4_REPO}",
+             ernie5_5_models.MXFP4_REV, "LICENSE", 11418,
+             "b9f4eb32dc463a1b46d6d4b344a2947ad17981934be5d615a184b9afc5e77ff0"),
+        ],
+    },
+    ernie5_5_models.INDRASMIRROR_REPO: {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            (f"hf:{ernie5_5_models.MXFP4_REPO}",
+             ernie5_5_models.MXFP4_REV, "LICENSE", 11418,
+             "b9f4eb32dc463a1b46d6d4b344a2947ad17981934be5d615a184b9afc5e77ff0"),
+        ],
+    },
+    ernie5_5_models.MXFP4_REPO: {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            (f"hf:{ernie5_5_models.MXFP4_REPO}",
+             ernie5_5_models.MXFP4_REV, "LICENSE", 11418,
+             "b9f4eb32dc463a1b46d6d4b344a2947ad17981934be5d615a184b9afc5e77ff0"),
+        ],
+    },
+    "MistVVK/Qwen3.8-Flash-Next-Refusal-Removal": {
+        "license": "Qwen Community License 1.0",
+        "card": "other (qwen-community-1.0)",
+        "texts": [
+            ("hf:MistVVK/Qwen3.8-Flash-Next-Refusal-Removal",
+             "7d361569ca0861090cc950921ac7ef9b8fd18260", "LICENSE", 3235,
+             "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08"),
+        ],
+    },
+    "MistVVK/Qwen3.8-27B-Refusal-Removal": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:MistVVK/Qwen3.8-27B-Refusal-Removal",
+             "205ab8304494874a1b29bbd5f9a40a6004ddcbcc", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+        ],
+    },
+    "MistVVK/Inkling-2-Mini-Refusal-Removal": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:MistVVK/Inkling-2-Mini-Refusal-Removal",
+             "b434fe9f3ca9a5e9d320879b0b7781ed90328e46", "LICENSE", 10280,
+             "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+        ],
+    },
+    "MistVVK/Qwen3.8-Flash-Next-Twindex": {
+        "license": "Qwen Community License 1.0",
+        "card": "other (qwen-community-1.0)",
+        "texts": [
+            ("hf:MistVVK/Qwen3.8-Flash-Next-Twindex",
+             "147c540e0dc6b05706a2e5f48b88d65e35db56bf", "LICENSE", 3235,
+             "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08"),
+        ],
+    },
+    "MistVVK/Inkling-2-Mini-QSA-Twindex": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:MistVVK/Inkling-2-Mini-QSA-Twindex",
+             "c1dc2f7445524b598d449518c62dfbe7bc2d0899", "LICENSE", 10280,
+             "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+        ],
+    },
+    "MistVVK/Qwen3.8-27B-QSA-Twindex": {
+        "license": "Apache-2.0",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:MistVVK/Qwen3.8-27B-QSA-Twindex",
+             "9072443a1f261941faff8d25537d945c8ab35dcd", "LICENSE", 10280,
+             "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"),
+        ],
+    },
 }
 
 
@@ -439,6 +641,22 @@ MODEL_TERMS: dict[str, dict] = {
 for _sync_repo in ("hiru2005/Sync-XS", "hiru2005/Sync-S", "sync-strata/Sync-M", "hiru2005/Sync-shared"):
     MODEL_TERMS[_sync_repo] = {"license": "Qwen Community License 1.0", "card": None,
                                "texts": MODEL_TERMS["ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"]["texts"]}
+# Qwen3.8-27B base GGUFs, QSA indexers and Looped adapter + MTP are all under Apache-2.0.
+for _q27_repo in ("unsloth/Qwen3.8-27B-GGUF",
+                  "HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF",
+                  "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+                  "ConceptCountry/qwen-concept-27b",
+                  "higa2515/Qwen3.8-27B-QSA-indexer-mix64k",
+                  "sliderforthewin/Looped-Qwen3.8-27B"):
+    MODEL_TERMS[_q27_repo] = {
+        "license": "Apache License",
+        "card": "apache-2.0",
+        "texts": [
+            ("hf:Qwen/Qwen3.8-27B",
+             "37561816e66b5b9153b1b64c10968c18c1e6f4a0", "LICENSE", 11544,
+             "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+        ],
+    }
 
 
 HF_DEFAULT = download_core.HF_DEFAULT
@@ -610,9 +828,9 @@ LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMI
 # promise the same compression; the files in it are the commit's.  A new LLAMA_CPP_COMMIT takes its own value:
 # tree_sha256() of the zip unpacked with zipfile.
 LLAMA_CPP_TREE_SHA256 = "87b1443f593e9b9159a61fa933e0fd4a2bc29e95f5ad6da422789d1c7cc515ae"
-# KV bytes per context token and attention layer: 8-bit 1056 (the default), rotated 4-bit 576, hybrid K8V4 (8-bit K,
-# 4-bit V) 816, 16-bit 2112 (8K and less, and --kv fp16)
-KV_CELL_BYTES = {"q4_0": 576, "k8v4": 816, "fp16": 2112}
+# KV bytes per context token and attention layer: rotated 6-bit 784 (the default), rotated 4-bit 528, 8-bit 1056,
+# rotated Q4_0 576, hybrid K8V4 (8-bit K, 4-bit V) 816, 16-bit 2112 (8K and less, and --kv fp16)
+KV_CELL_BYTES = {"i6r": 784, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}
 PY_PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "pillow", "psutil"]
 REQUIREMENTS = ROOT / "requirements.txt"   # the same packages and their dependencies, pinned (upstream #214)
 # the build helpers, installed into .venv only when an engine or image-encoder build finds none (upstream a24253783)
@@ -1301,20 +1519,18 @@ EDGE0_REVISIONS = {
     "Edge0-120B-NVFP4": "f2c72e69c8649e3718b17b2b942e364d730a2dcd",
 }
 EDGE0_MODELS: dict[str, dict[str, Any]] = {
-    "Edge0-145B-q3k": {"repo": "Edge0/Edge0-145B-q3k", "latent_dim": 1792,
-                       "download_gb": 105.4, "ram_gb": 64,
-                       "about": "145B latent MoE (latent width 1792), Q3_K experts; ~99 GB on disk"},
-    "Edge0-120B-q3k": {"repo": "Edge0/Edge0-120B-q3k", "latent_dim": 1280,
-                       "download_gb": 92.3, "ram_gb": 48,
-                       "about": "120B latent MoE (latent width 1280), Q3_K experts; ~86 GB on disk"},
-    # the NVFP4 releases (2026-11-15): the same pack but experts.bin (ggml type 40 with each expert's scales after its
-    # rows) and its manifest, no column scales; their other files are the Q3_K pack's of the same size (linked)
-    "Edge0-145B-NVFP4": {"repo": "Edge0/Edge0-145B-NVFP4", "latent_dim": 1792,
-                         "download_gb": 112.9, "ram_gb": 72,
-                         "about": "145B latent MoE (latent width 1792), NVFP4 experts; ~105 GB on disk"},
     "Edge0-120B-NVFP4": {"repo": "Edge0/Edge0-120B-NVFP4", "latent_dim": 1280,
                          "download_gb": 97.6, "ram_gb": 54,
                          "about": "120B latent MoE (latent width 1280), NVFP4 experts; ~91 GB on disk"},
+    "Edge0-145B-NVFP4": {"repo": "Edge0/Edge0-145B-NVFP4", "latent_dim": 1792,
+                         "download_gb": 112.9, "ram_gb": 72,
+                         "about": "145B latent MoE (latent width 1792), NVFP4 experts; ~105 GB on disk"},
+    "Edge0-120B-q3k": {"repo": "Edge0/Edge0-120B-q3k", "latent_dim": 1280,
+                       "download_gb": 92.3, "ram_gb": 48,
+                       "about": "120B latent MoE (latent width 1280), Q3_K experts; ~86 GB on disk"},
+    "Edge0-145B-q3k": {"repo": "Edge0/Edge0-145B-q3k", "latent_dim": 1792,
+                       "download_gb": 105.4, "ram_gb": 64,
+                       "about": "145B latent MoE (latent width 1792), Q3_K experts; ~99 GB on disk"},
 }
 EDGE0_LICENSE = ("Edge0 Community Model License 1.0 (personal, research and non-commercial sharing; commercial use "
                  "needs a separate Edge0 license) and Qwen Community License 1.0 (the Qwen3.8-Flash-Next base): "
@@ -1410,7 +1626,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
                      "hf": hf(HUIHUI) + "swift-{q}/",
                      "file": "Swift-Qwen3.8-Flash-Next-GSQ-RCO-{q}-0000{i}-of-00002.gguf", "tag": "huihui-swift-",
                      "mmproj_hf": hf(HUIHUI), "mmproj": "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf",
-                     "name": "swift-1.5-abliterated",
+                     "name": "swift-1.5-abliterated", "abliterated": True,
                      "license": "Swift Open License 1.0 (Swift 1.5's; huihui-ai's abliterated copy): " + HUIHUI_URL},
     "huihui-unsloth": {"title": "Qwen3.8-Flash-Next (abliterated)",
                        "by": "huihui-ai's uncensored version, Unsloth's sizes",
@@ -1424,7 +1640,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
                        "file": "Qwen3.8-Flash-Next-{q}-0000{i}-of-00004.gguf", "shards": 4, "tag": "huihui-unsloth-",
                        "mmproj_hf": hf(HUIHUI), "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
                        "name": "qwen3.8-flash-next-abliterated", "vision": False, "pack_args": ["--compat-bf16"],
-                       "sha256": HUIHUI_FILES,
+                       "sha256": HUIHUI_FILES, "abliterated": True,
                        "license": "Qwen Community License 1.0 (Qwen3.8-Flash-Next's; huihui-ai's abliterated copy): "
                                   + HUIHUI_URL},
     # SC117's abliterated copies of the original's four sizes (SC117_FILES); after the regular families, never the
@@ -1437,7 +1653,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
               "file": "Qwen3.8-Flash-Next-GSQ-RCO-abliterated-{q}-0000{i}-of-00002.gguf", "tag": "sc117-",
               "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"),
               "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf", "name": "qwen3.8-flash-next-gsq-rco-abliterated",
-              "sha256": SC117_FILES,
+              "sha256": SC117_FILES, "abliterated": True,
               "license": "Qwen Community License 1.0 (Qwen3.8-Flash-Next's; SC117's abliterated copy): "
                          "https://huggingface.co/" + SC117},
     # SC117's abliterated copies of Swift 1.5's four sizes (SC117_SWIFT_FILES): IQ3_S at the repository's top, the
@@ -1452,7 +1668,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
                     "tag": "sc117-swift-",
                     "mmproj_hf": hf("ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF"),
                     "mmproj": "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf", "name": "swift-1.5-gsq-rco-abliterated",
-                    "sha256": SC117_SWIFT_FILES,
+                    "sha256": SC117_SWIFT_FILES, "abliterated": True,
                     "license": "Swift Open License 1.0 (Swift 1.5's; SC117's abliterated copy): "
                                "https://huggingface.co/" + SC117_SWIFT},
     # AtomicChat's AD quantizations (ATOMICCHAT_FILES, the sizes AD-4.27bpw and AD-5.00bpw): after the regular
@@ -1475,14 +1691,24 @@ FAMILIES["sync"] = {"title": "Qwen3.8-Flash-Next (Sync)", "by": "Sync packs by h
                     "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"),
                     "license": "Qwen Community License 1.0: https://huggingface.co/hiru2005/Sync-XS"}
 # Edge0's latent MoE (the Qwen3.8-Flash-Next engine with the experts at a latent width): a pre-built pack, its own
-# install path (setup_edge0).  Listed for --family edge0; the models are the two sizes in Q3_K and NVFP4, each from
-# its own repository (EDGE0_MODELS' "repo").  No picture reader: the pack has none ("vision" False, no mmproj).
+# install path (setup_edge0).  Top-level manual-select model (not in FIRST_CHOICE), with vision on by default and
+# Qwen3.8-Flash-Next refusal-removal control vector on by default.
 FAMILIES["edge0"] = {"title": "Edge0 (latent MoE)", "by": "Edge0's latent-MoE distillations of Qwen3.8-Flash-Next",
-                     "about": "145B and 120B latent sparse MoE, Q3_K or NVFP4 experts; a pre-built pack, "
-                              "~86 to ~105 GB on disk",
-                     "hf": hf("Edge0/Edge0-145B-q3k"), "file": "", "tag": "edge0-",
+                     "about": "120B and 145B latent sparse MoE (NVFP4 or Q3_K experts); reads images; requires "
+                              "Edge0 license agreement (--agree-edge0)",
+                     "hf": hf("Edge0/Edge0-120B-NVFP4"), "file": "", "tag": "edge0-",
                      "name": "edge0", "models": EDGE0_MODELS, "license": EDGE0_LICENSE, "edge0": True,
-                     "vision": False, "mmproj_hf": None, "mmproj": None}
+                     "vision": True, "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"),
+                     "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+                     "refusal_cvec": "flash-next", "twindex": "flash-next"}
+FAMILIES["image-only"] = {"title": "Image generation only (no LLM)",
+                          "by": "XeStrata image engine and image tools",
+                          "about": "Image generation, editing, upscaling and SVG vectorization without loading a "
+                                   "text LLM",
+                          "file": "", "tag": "image-only", "name": "image-only",
+                          "image_only": True, "vision": False, "mmproj_hf": None, "mmproj": None,
+                          "models": {"default": {"about": "Image generation and tools only (no text model downloaded)",
+                                                 "download_gb": 0.0, "ram_gb": 0}}}
 # The models the engine runs other than Qwen3.8-Flash-Next (src/core/plain_model.cpp: `xestrata-engine --native` with
 # another architecture): one GGUF file each, its size and SHA-256 at the pinned revision (the Hub's LFS pointers), or
 # its "parts" (a model in several files: each one's path in the repository, size and SHA-256; "file" is the first, which
@@ -1541,6 +1767,15 @@ _GLM53_IQ4 = _glm53_parts("UD-IQ4_XS", [
     (49607025280, "7c2c63c9c30f8060428fdf2ac935dbf2ee9ad8f771d62b6ae47a7f7f2c1520e7"),
     (49486530144, "06c90f191871317c92dd9d25a353b687aed44c50f3ac6c713e9fe410bc2d26dd"),
     (7729791616, "66ebf9ec85e04d3f44af674ae4f694acbc89cc53db75e42f2f4d3646bf321c0d")])
+_GIGACHAT4 = "ai-sage/GigaChat4-37B-A4B-GGUF"
+_GIGACHAT4_BF16 = [
+    {"path": "GigaChat4-37B-A4B-bf16/GigaChat4-37B-A4B-bf16-00001-of-00002.gguf",
+     "size": 49859029760,
+     "sha256": "a77ba33d3b8f9c6255d525a208dbc56c51ed5631643e2fa1c10ec40e5c2be3ae"},
+    {"path": "GigaChat4-37B-A4B-bf16/GigaChat4-37B-A4B-bf16-00002-of-00002.gguf",
+     "size": 26722164384,
+     "sha256": "32593d8d55e14a7c45d8a9b180029a057db9a971c2e0eae819264a4b65bc80c8"},
+]
 # Inkling-2-Mini (Thinking Machines, Apache-2.0) as upstream inkling2's .strata v1.1 files (strata-engine's SQ-20,
 # SQ-15 and SQ-10: the trunk, the experts in SF4 / MX8 / S_K with their VRAM load order, and the DSpark drafter in one
 # file), which the engine's Inkling-2-Mini path reads (src/inkling2).  Beside each: the tokenizer.json and chat
@@ -1587,26 +1822,65 @@ INKLING_SIZES = ("SQ-20", "SQ-15", "SQ-10")
 # under XESTRATA_VRAM_LIMIT_MIB: SQ-20 19.49, SQ-15 14.84, SQ-10 11.23, UD-Q4_K_XL 17.98 GiB) and the ~3 GiB it leaves
 # free (core::vram_room).  Below it the rest of the experts run from host memory: decode fell from 26 to 28 tok/s (all
 # in VRAM) to 14 to 21 on a 16 GiB card and to 10 to 13 on a 12 GiB one, so setup offers a size only where it fits.
-INKLING_CARD_GB = {"SQ-20": 22.5, "SQ-15": 17.9, "SQ-10": 14.3, "UD-Q4_K_XL": 21.0, "GSQ-RCO-IQ3_S": 15.0}
-# Unsloth's UD-Q4_K_XL in the mainline layout (Mainline_Support's `.gguf_file`, installed under its `.gguf` name): the
-# engine reads it as it is (NVFP4 experts in layers 0..19, Q8_0 in 20..23 and in the dense weights; 2026-11-24, B70:
-# the same speed as SQ-15, about 4 GB more VRAM, no DSpark drafter in the file).  Chosen by hand, never by setup
-# ("by_hand"); the tokenizer and template are strata-engine's, the same 200,058 tokens.
-_INKLING_GGUF = "unsloth/Inkling-2-Mini-GGUF"
-INKLING_GGUF = {"UD-Q4_K_XL": (17629760736, "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3")}
-_INKLING_GSQ_RCO = "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
-INKLING_GSQ_RCO = {
-    "GSQ-RCO-IQ3_S": (
-        "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
-        11425259648,
-        "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb",
-    ),
+INKLING_CARD_GB = {
+    "SQ-20": 22.5, "SQ-15": 17.9, "SQ-10": 14.3,
+    "quality": 18.0,
+    "UD-Q8_K_XL": 26.0, "UD-Q4_K_XL": 21.0, "UD-Q4_K_M": 20.0, "UD-Q3_K_XL": 17.0,
+    "IQ3_S": 15.0, "IQ3_XXS": 14.2, "Q2_K_XL": 13.4, "IQ2_S": 12.6,
 }
+_INKLING_YASAKANI = "yasakani-dev/Inkling-2-Mini-YASAKANI-quality"
+INKLING_YASAKANI_SIDE = [
+    (_INKLING_YASAKANI, "inkling_2_mini_vision.yskn", 637136896,
+     "858a5a5cacf28c1fdae0dcee23350565ac3eba77d86bc02057ce6c3bb249eabb"),
+    (_INKLING_YASAKANI, "mtp_d4.yskn", 209688040,
+     "2469997a56a2890a874948e51d4d379b64bed92fd592a33a66b59cd696440e83"),
+    (_INKLING_YASAKANI, "tokenizer.json", 26178678,
+     "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
+    (_INKLING_YASAKANI, "chat_template.jinja", 6868,
+     "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
+    (_INKLING_YASAKANI, "config.json", 2722,
+     "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"),
+    (_INKLING_YASAKANI, "yasakani.json", 3162,
+     "e201cb7f0c1247565b07dd583ca335ded8352ef09b335344fb1481570fbe28fb"),
+]
+INKLING_YASAKANI_WEIGHT = ("inkling_2_mini_quality.yskn", 15052423172,
+                           "44ef7ea5eade7a1e6cfb4f7ad3f7568a701ce9c621f7e4d00d38b624f4de138d")
+_INKLING_GGUF = "unsloth/Inkling-2-Mini-GGUF"
+_INKLING_DSPARK_SIDE = (_INKLING_GGUF, "dspark-Inkling-2-Mini-Q8_0.gguf", 503889952,
+                        "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0")
+_INKLING_UNSLOTH_MMPROJ = {"repo": _INKLING_GGUF, "path": "mmproj-BF16.gguf", "size": 641805760,
+                           "sha256": "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7"}
+INKLING_GGUF = {
+    "UD-Q8_K_XL": (22867452896, "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"),
+    "UD-Q4_K_XL": (17629760736, "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"),
+    "UD-Q4_K_M": (16610544608, "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"),
+    "UD-Q3_K_XL": (13631779296, "e2d03e8c92ac21cff0e3309b95f40dfd27d1825184f0d2bc09db249797273639"),
+}
+_INKLING_GSQ_RCO = "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
+_INKLING_GSQ_MMPROJ = {"repo": _INKLING_GSQ_RCO, "path": "mmproj-Inkling-2-Mini-BF16.gguf", "size": 641806176,
+                       "sha256": "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba"}
+INKLING_GSQ_RCO = {
+    "IQ3_S": ("Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf", 11425259648,
+              "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb"),
+    "IQ3_XXS": ("Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf", 10608205952,
+                "f6533d05a0f01d6187160a51dc43e136b39dcc69485c2b819fda7ade0f4611ea"),
+    "Q2_K_XL": ("Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf", 9792516224,
+                "df264db473adf61660f1968726646a73599e295e882d6a120f675363bd8179e0"),
+    "IQ2_S": ("Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf", 8975863424,
+              "3a94bfe6e8f2741a438c0356fdc6a96ced55d453c3215e7b10a7bedcc470bd26"),
+}
+INKLING_VISION_SIDE = (_INKLING, INKLING_VISION_FILE, INKLING_FILES[INKLING_VISION_FILE][0],
+                       INKLING_FILES[INKLING_VISION_FILE][1])
+# StillDeadcode's Inkling-2-Mini IQR-V4 (.rad v2, embedded vision): the "iqr-v4" quantization choice, --qsa on (the
+# default) pairs tamanekokoro's indexer + Twindex + refusal-removal cvec beside it.
+_INKLING_IQR_V4 = "StillDeadcode/inkling-2-mini-iq4r-v4"
+INKLING_IQR_V4_FILE = "inkling-2-mini-iq4r-v4.rad"
+INKLING_IQR_V4_PIN = (15496360448, "1522e6d7e0432cd8308ba0478a969d678648d0245983d05e964caecb4b03dcc9")
 
 
-def inkling_models(qsa: bool) -> dict:
-    """Inkling-2-Mini's sizes: the .strata file, its tokenizer and template, and with `qsa` the indexer"""
-    side = INKLING_SIDE + [INKLING_QSA_SIDE] if qsa else INKLING_SIDE
+def inkling_strata_models(qsa: bool) -> dict:
+    """Official strata-engine .strata v1.1 Inkling-2-Mini sizes with vision, tokenizer, template and optional QSA."""
+    side = INKLING_SIDE + [INKLING_VISION_SIDE] + ([INKLING_QSA_SIDE] if qsa else [])
     out = {}
     for m in INKLING_SIZES:
         f = INKLING_BUILD_FILE[m]
@@ -1614,19 +1888,59 @@ def inkling_models(qsa: bool) -> dict:
                   "parts": [{"path": f, "size": INKLING_FILES[f][0], "sha256": INKLING_FILES[f][1]},
                             *({"repo": r, "path": p, "size": n, "sha256": h} for r, p, n, h in side)],
                   "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
+    return out
+
+
+def inkling_yasakani_models(qsa: bool) -> dict:
+    """YASAKANI .yskn v2 Inkling-2-Mini with vision, mtp_d4 drafter and optional QSA indexer."""
+    side = INKLING_YASAKANI_SIDE + ([INKLING_QSA_SIDE] if qsa else [])
+    fn, sz, sha = INKLING_YASAKANI_WEIGHT
+    return {
+        "quality": {
+            "repo": _INKLING_YASAKANI, "file": fn, "size": sz, "sha256": sha,
+            "parts": [{"path": fn, "size": sz, "sha256": sha},
+                      *({"repo": r, "path": p, "size": n, "sha256": h} for r, p, n, h in side)],
+            "about": "YASAKANI .yskn v2 (trellis-coded weights, vision tower and mtp_d4 drafter)",
+            "card_gb": INKLING_CARD_GB["quality"],
+        }
+    }
+
+
+def inkling_unsloth_models(qsa: bool) -> dict:
+    """Unsloth Inkling-2-Mini GGUFs with DSpark drafter, tokenizer/template and optional QSA indexer."""
+    side = INKLING_SIDE + [_INKLING_DSPARK_SIDE] + ([INKLING_QSA_SIDE] if qsa else [])
+    out = {}
     for m, (n, h) in INKLING_GGUF.items():
         f = f"Inkling-2-Mini-{m}.gguf"
-        out[m] = {"repo": _INKLING_GGUF, "file": f, "size": n, "sha256": h, "quantizer": "unsloth", "by_hand": True,
+        out[m] = {"repo": _INKLING_GGUF, "file": f, "size": n, "sha256": h,
                   "parts": [{"path": f"Mainline_Support/Inkling-2-Mini-{m}.gguf_file", "local": f, "size": n,
                              "sha256": h},
                             *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
                   "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
+    return out
+
+
+def inkling_gsq_models(qsa: bool) -> dict:
+    """ISTA-DASLab GSQ-RCO Inkling-2-Mini GGUFs with DSpark drafter, tokenizer/template and optional QSA indexer."""
+    side = INKLING_SIDE + [_INKLING_DSPARK_SIDE] + ([INKLING_QSA_SIDE] if qsa else [])
+    out = {}
     for m, (f, n, h) in INKLING_GSQ_RCO.items():
-        out[m] = {"repo": _INKLING_GSQ_RCO, "file": f, "size": n, "sha256": h, "quantizer": "gsq-rco", "by_hand": True,
+        out[m] = {"repo": _INKLING_GSQ_RCO, "file": f, "size": n, "sha256": h,
                   "parts": [{"path": f, "size": n, "sha256": h},
                             *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
                   "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
     return out
+
+
+def inkling_iqr_v4_models(qsa: bool) -> dict:
+    """StillDeadcode IQR-V4 .rad v2 Inkling-2-Mini (embedded vision and tokenizer) with optional QSA indexer."""
+    side = [INKLING_QSA_SIDE] if qsa else []
+    fn = INKLING_IQR_V4_FILE
+    sz, sha = INKLING_IQR_V4_PIN
+    return {"iq4r-v4": {"repo": _INKLING_IQR_V4, "file": fn, "size": sz, "sha256": sha,
+                        "parts": [{"path": fn, "size": sz, "sha256": sha},
+                                  *({"repo": r, "path": p, "size": n, "sha256": h} for r, p, n, h in side)],
+                        "about": "IQR-V4 .rad v2 (4-bit rotated, embedded vision)", "card_gb": 18.0}}
 
 
 def inkling_dflash2_ok(path: Path) -> bool:
@@ -1672,145 +1986,170 @@ def inkling_fetch_dflash2(models_dir: Path, own: bool = False) -> Path | None:
     return None
 
 
-INKLING_ABOUT = {"SQ-20": "NVFP4 and MXFP8 experts as published, the largest",
-                 "SQ-15": "4- and 5-bit experts, the middle", "SQ-10": "2- and 3-bit experts, the smallest",
-                 "UD-Q4_K_XL": "Unsloth's GGUF: NVFP4 and Q8_0 experts, no DSpark drafter",
-                 "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF (10.6 GiB), no DSpark drafter"}
-# SC117's abliterated copy of Inkling-2-Mini: the refusal direction removed from the attention output projections of
-# layers 4..23 (20 tensors), every other weight - all 3,072 experts, the DSpark drafter, the routers and norms -
-# byte-identical to strata-engine's packs.  The .strata v1.1 files are strata-engine's SQ-20 / SQ-15 / SQ-10 with those
-# 20 tensors transplanted and the Section 1 digest recomputed, so the engine reads them on the same .strata path and
-# they take the same VRAM (INKLING_CARD_GB).  The tokenizer and chat template are strata-engine's, byte for byte (the
-# same SHA-256, INKLING_SIDE).  As inkling / inkling-qsa, the +QSA family is the same files with tamanekokoro's indexer
-# beside them (INKLING_QSA_SIDE); the abliterated .strata + QSA is the rung the first install offers (FIRST_CHOICE, the
-# user's decision of 2026-11-26).  Sizes and SHA-256 are the Hub's LFS pointers at the revision pinned in HF_REVISIONS
-# (2026-11-26), also in SHA256SUMS.txt.
-_INKLING_ABLIT = "SC117/Inkling-2-Mini-abliterated-Strata"
-INKLING_ABLIT_FILES = {
-    "Inkling-2-Mini-SQ-20-abliterated.strata":
-        (19346685952, "4633e0420168ebf0913b6d834397c297e330885bcd45f1501462ed350c50a0a2"),
-    "Inkling-2-Mini-SQ-15-abliterated.strata":
-        (14348316672, "b52a4827f9fef6a1bb2fc58bf55a2eff376646a6382447020ed54bf0d047925d"),
-    "Inkling-2-Mini-SQ-10-abliterated.strata":
-        (10471526400, "876a4586eeff14a6d0bfbb567109a02abe2207c6e9659ff2592073bfe6790fac"),
+INKLING_ABOUT = {
+    "SQ-20": "NVFP4 and MXFP8 experts as published, the largest",
+    "SQ-15": "4- and 5-bit experts, the middle",
+    "SQ-10": "2- and 3-bit experts, the smallest",
+    "UD-Q8_K_XL": "Unsloth Dynamic 8-bit GGUF with DSpark drafter",
+    "UD-Q4_K_XL": "Unsloth Dynamic 4-bit XL GGUF with DSpark drafter",
+    "UD-Q4_K_M": "Unsloth Dynamic 4-bit M GGUF with DSpark drafter",
+    "UD-Q3_K_XL": "Unsloth Dynamic 3-bit XL GGUF with DSpark drafter",
+    "IQ3_S": "ISTA-DASLab GSQ-RCO IQ3_S GGUF (10.6 GiB) with DSpark drafter",
+    "IQ3_XXS": "ISTA-DASLab GSQ-RCO IQ3_XXS GGUF (9.9 GiB) with DSpark drafter",
+    "Q2_K_XL": "ISTA-DASLab GSQ-RCO Q2_K_XL GGUF (9.1 GiB) with DSpark drafter",
+    "IQ2_S": "ISTA-DASLab GSQ-RCO IQ2_S GGUF (8.4 GiB) with DSpark drafter",
 }
-INKLING_ABLIT_SIZES = ("SQ-20", "SQ-15", "SQ-10")
-
-
-def inkling_ablit_models(qsa: bool) -> dict:
-    """SC117's abliterated Inkling-2-Mini .strata sizes: the file, strata-engine's tokenizer and template, and with
-    `qsa` tamanekokoro's indexer beside them (the same one inkling-qsa uses)"""
-    side = INKLING_SIDE + [INKLING_QSA_SIDE] if qsa else INKLING_SIDE
-    out = {}
-    for m in INKLING_ABLIT_SIZES:
-        f = f"Inkling-2-Mini-{m}-abliterated.strata"
-        out[m] = {"repo": _INKLING_ABLIT, "file": f, "size": INKLING_ABLIT_FILES[f][0],
-                  "sha256": INKLING_ABLIT_FILES[f][1],
-                  "parts": [{"path": f, "size": INKLING_ABLIT_FILES[f][0], "sha256": INKLING_ABLIT_FILES[f][1]},
-                            *({"repo": r, "path": p, "size": n, "sha256": h} for r, p, n, h in side)],
-                  "about": INKLING_ABOUT[m], "card_gb": INKLING_CARD_GB[m]}
-    return out
-
-
-# SC117's abliterated Inkling-2-Mini as FIT GGUFs (the llama.cpp master layout, fused gate_up experts): BALANCED
-# (IQ2_XXS), QUALITY (IQ3_XXS) and REFERENCE (IQ3_S), each a per-tensor type mix made with FIT-GGUF on llama.cpp
-# b523f5b2, no DSpark drafter in the file.  The engine's .gguf path (src/inkling2/ink_gguf_loader.h) reads them, but
-# requantizes every i-quant expert to Q8_0 and the dense weights to BF16, so EVERY tier takes the same device memory
-# whatever its file size: FIT-BALANCED measured 28.75 GiB at 32K on the Arc Pro B70 (24.21 GiB of Q8_0 experts,
-# 2026-11-27), so card_gb is that plus the ~3 GiB left free, as INKLING_CARD_GB.  A small file is NOT a small VRAM
-# load here (unlike llama.cpp, which reads the i-quants as they are).  The tokenizer and template are strata-engine's
-# (INKLING_SIDE, byte-identical); the +QSA family adds tamanekokoro's indexer beside them, as inkling-ablit-qsa does.
-_INKLING_ABLIT_GGUF = "SC117/Inkling-2-Mini-abliterated-FIT-GGUF"
-INKLING_ABLIT_GGUF_FILES = {
-    "FIT-BALANCED": ("Inkling-2-Mini-abliterated-FIT-BALANCED-9G-IQ2_XXS.gguf", 9787253088,
-                     "120dc685200961df9e5a626755322059a1f4be129023e046a7fd65b4b68e9bb9"),
-    "FIT-QUALITY": ("Inkling-2-Mini-abliterated-FIT-QUALITY-11G-IQ3_XXS.gguf", 11519243616,
-                    "24e91bf18e867b03e02b009b5ce3d13207524fbceba98d6fe8146ea0c2f55f3e"),
-    "FIT-REFERENCE": ("Inkling-2-Mini-abliterated-FIT-REFERENCE-13G-IQ3_S.gguf", 13696206432,
-                      "5e6fbb4c9340d7e284655dc80b5d0ffaf392a80c3231fc03655bb3b0e6c088b8"),
+# Usuzumi-Inkling-2-Mini-A2.5B (v2): standalone top-level manual-select model (Apache-2.0, abliterated,
+# Multi-Gear Non-Renormalized CED-MoE with default CED theta=0.22 + QSA v3 + LLKV 24/48L + Q8_0 vision).
+_USUZUMI = "shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B"
+_USUZUMI_MMPROJ = {"repo": "nokeepai/Inkling-2-Mini-Prime-GGUF", "path": "mmproj-Inkling-2-Mini-Q8_0.gguf",
+                   "size": 345910944,
+                   "sha256": "233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb"}
+USUZUMI_QSA_FILE = "inkling2-qsa-indexer-v3.bin"
+USUZUMI_LLKV24_FILE = "usuzumi_v2_llkv24_qsa.bin"
+USUZUMI_LLKV36_FILE = "usuzumi_v2_llkv36_qsa.bin"
+USUZUMI_SIDE = [
+    (_USUZUMI, USUZUMI_QSA_FILE, 23601344,
+     "b1d68173617821a7ce4a110c3ce3a4335fdce331b8d217f1d17517302c2725f7"),
+    (_USUZUMI, USUZUMI_LLKV24_FILE, 8768064,
+     "507233c795759c67030397417553dd6a144aa999f99f419d520a42427ff4f83a"),
+    (_USUZUMI, USUZUMI_LLKV36_FILE, 5417008,
+     "8b6c300d9ea07acaf4f9489d7cb3573b815c04d04fc221ad18a7f11981e3d831"),
+]
+USUZUMI_GGUF = {
+    "DenseQ8_0": ("Usuzumi-Inkling-2-Mini-A2.5B-DenseQ8_0.gguf", 10248634496,
+                  "d29c29c6f3d7fbc873658a77750a6dacfe2f486df5894722c90203570268c3bf",
+                  "Highest accuracy (BF16 embeddings, Q8_0 dense + 3-bit GSQ-RCO experts, 9.54 GiB)", 12.5),
+    "DenseQ5_K": ("Usuzumi-Inkling-2-Mini-A2.5B-DenseQ5_K.gguf", 9580852352,
+                  "0c612ed11fe8315f46b761837789b6ff23ff669508568b3f4f5274355bd28882",
+                  "Balanced 5-bit dense + 3-bit GSQ-RCO experts (8.92 GiB)", 11.8),
+    "DenseQ4_K": ("Usuzumi-Inkling-2-Mini-A2.5B-DenseQ4_K.gguf", 9502995584,
+                  "e61d0d980272d9dfcd809c3ae6194459e0a59d61ec255a9cb154170c94786f53",
+                  "Compact 4-bit dense + 3-bit GSQ-RCO experts (8.85 GiB)", 11.6),
 }
-INKLING_ABLIT_GGUF_CARD_GB = 31.8
-INKLING_ABLIT_GGUF_ABOUT = {"FIT-BALANCED": "IQ2_XXS experts, the smallest file (9.1 GiB)",
-                            "FIT-QUALITY": "IQ3_XXS experts, the middle (10.7 GiB)",
-                            "FIT-REFERENCE": "IQ3_S experts, near-lossless (12.8 GiB)"}
 
 
-def inkling_ablit_gguf_models(qsa: bool) -> dict:
-    """SC117's abliterated FIT GGUF sizes: the file, strata-engine's tokenizer and template, and with `qsa` the indexer.
-    Chosen by hand (by_hand), as the plain entry's UD-Q4_K_XL GGUF is"""
-    side = INKLING_SIDE + [INKLING_QSA_SIDE] if qsa else INKLING_SIDE
+def usuzumi_models() -> dict:
     out = {}
-    for m, (f, n, h) in INKLING_ABLIT_GGUF_FILES.items():
-        out[m] = {"repo": _INKLING_ABLIT_GGUF, "file": f, "size": n, "sha256": h, "quantizer": "fit", "by_hand": True,
-                  "parts": [{"path": f, "size": n, "sha256": h},
-                            *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in side)],
-                  "about": INKLING_ABLIT_GGUF_ABOUT[m], "card_gb": INKLING_ABLIT_GGUF_CARD_GB}
+    for m, (fn, sz, sha, about, card_gb) in USUZUMI_GGUF.items():
+        out[m] = {
+            "repo": _USUZUMI, "file": fn, "size": sz, "sha256": sha,
+            "parts": [{"path": fn, "size": sz, "sha256": sha},
+                      *({"repo": r, "path": p, "size": k, "sha256": x} for r, p, k, x in USUZUMI_SIDE)],
+            "about": about, "card_gb": card_gb,
+        }
     return out
 
 
 PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
-    # Inkling-2-Mini: the text model, on the engine's .strata path (src/inkling2): 1..64 slots and DSpark drafts
-    "inkling": {"title": "Inkling-2-Mini", "by": "Thinking Machines (Apache-2.0), .strata files by strata-engine",
-                "about": "1.8B active of 128 experts, a 3-pass loop and hybrid attention; text only",
-                "tag": "inkling-", "name": "inkling-2-mini", "max_context": 32768, "plain": True,
-                "file_format": ".strata",
-                "kv_bytes": 8192, "vision": False, "mmproj": None,
-                "models": inkling_models(False),
-                "license": "Apache-2.0"},
-    # the same files with the QSA indexer on: the full-attention layers read the 4-token blocks it picks (the user's
-    # decisions of 2026-11-23 13:15 and 13:17: a model of its own, the one the first install offers)
-    "inkling-qsa": {"title": "Inkling-2-Mini (QSA)", "by": "Thinking Machines (Apache-2.0), .strata files by "
-                    "strata-engine; QSA indexer by tamanekokoro (MIT)",
-                    "about": "Inkling-2-Mini with a block-sparse QSA indexer: faster on long chats, though it may miss "
-                             "details far back (many exact facts at once are better without it); text only",
-                    "tag": "inkling-qsa-", "files_tag": "inkling-", "name": "inkling-2-mini-qsa",
-                    "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
-                    "vision": False, "mmproj": None, "models": inkling_models(True), "license": "Apache-2.0"},
-    # SC117's abliterated copy: the same .strata sizes with the refusals removed (the attention output projections of
-    # layers 4..23); a choice by hand
-    "inkling-ablit": {"title": "Inkling-2-Mini (abliterated)",
-                      "by": "Thinking Machines (Apache-2.0), abliterated by SC117; .strata files after strata-engine's",
-                      "about": "Inkling-2-Mini with its refusals removed (abliteration): far fewer refusals, and its "
-                               "safety filtering is reduced, so check what it writes; text only",
-                      "tag": "inkling-ablit-", "name": "inkling-2-mini-abliterated",
-                      "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
-                      "vision": False, "mmproj": None, "models": inkling_ablit_models(False), "license": "Apache-2.0"},
-    # the same abliterated .strata files with the QSA indexer on (as inkling-qsa is to inkling): the rung the first
-    # install offers (FIRST_CHOICE, the user's decision of 2026-11-26)
-    "inkling-ablit-qsa": {"title": "Inkling-2-Mini (abliterated, QSA)",
-                          "by": "Thinking Machines (Apache-2.0), abliterated by SC117; .strata files after "
-                          "strata-engine's; QSA indexer by tamanekokoro (MIT)",
-                          "about": "SC117's abliterated Inkling-2-Mini with a block-sparse QSA indexer: faster on long "
-                                   "chats, though it may miss details far back; far fewer refusals, so check what it "
-                                   "writes; text only",
-                          "tag": "inkling-ablit-qsa-", "files_tag": "inkling-ablit-",
-                          "name": "inkling-2-mini-abliterated-qsa",
-                          "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
-                          "vision": False, "mmproj": None, "models": inkling_ablit_models(True),
-                          "license": "Apache-2.0"},
-    # SC117's abliterated FIT GGUFs (the llama.cpp layout): the engine requantizes their experts to Q8_0, so every tier
-    # takes ~32 GiB of VRAM whatever its file size; a choice by hand
-    "inkling-ablit-gguf": {"title": "Inkling-2-Mini (abliterated, FIT GGUF)",
-                           "by": "Thinking Machines (Apache-2.0), abliterated by SC117; FIT GGUFs by SC117",
-                           "about": "SC117's abliterated Inkling-2-Mini as FIT GGUFs: the engine reads their i-quant "
-                                    "experts as Q8_0, so every tier needs a ~32 GiB card whatever its file size; far "
-                                    "fewer refusals, so check what it writes; text only",
-                           "tag": "inkling-ablit-gguf-", "name": "inkling-2-mini-abliterated-gguf",
-                           "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
-                           "vision": False, "mmproj": None, "models": inkling_ablit_gguf_models(False),
-                           "license": "Apache-2.0"},
-    # the same FIT GGUFs with the QSA indexer beside them (as inkling-ablit-qsa is to inkling-ablit)
-    "inkling-ablit-gguf-qsa": {"title": "Inkling-2-Mini (abliterated, FIT GGUF, QSA)",
-                               "by": "Thinking Machines (Apache-2.0), abliterated by SC117; FIT GGUFs by SC117; QSA "
-                               "indexer by tamanekokoro (MIT)",
-                               "about": "SC117's abliterated FIT GGUFs with a QSA indexer: the engine reads their "
-                                        "experts as Q8_0 (~32 GiB card whatever the file size); faster on long chats, "
-                                        "though it may miss details far back; far fewer refusals; text only",
-                               "tag": "inkling-ablit-gguf-qsa-", "files_tag": "inkling-ablit-gguf-",
-                               "name": "inkling-2-mini-abliterated-gguf-qsa",
-                               "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True,
-                               "kv_bytes": 8192, "vision": False, "mmproj": None,
-                               "models": inkling_ablit_gguf_models(True), "license": "Apache-2.0"},
+    # Inkling-2-Mini (4 providers x QSA default ON / plain): refusal-removal cvec on by default for all base builds.
+    "inkling-yasakani-qsa": {
+        "title": "Inkling-2-Mini YASAKANI (QSA)",
+        "by": "Thinking Machines (Apache-2.0), .yskn v2 by yasakani-dev; QSA indexer by tamanekokoro (MIT)",
+        "about": "1.8B active of 128 experts, 3-pass loop, .yskn v2 + Vision + mtp_d4 + block-sparse QSA indexer",
+        "tag": "inkling-yasakani-qsa-", "files_tag": "inkling-yasakani-", "name": "inkling-2-mini-yasakani-qsa",
+        "max_context": 32768, "plain": True, "file_format": ".strata", "yskn_v2": True, "qsa": True,
+        "kv_bytes": 8192, "vision": True, "embedded_vision": "inkling_2_mini_vision.yskn",
+        "mtp_yskn": "mtp_d4.yskn", "mmproj": None, "refusal_cvec": "inkling2", "twindex": "inkling2",
+        "models": inkling_yasakani_models(True), "license": "Apache-2.0",
+    },
+    "inkling-yasakani": {
+        "title": "Inkling-2-Mini YASAKANI",
+        "by": "Thinking Machines (Apache-2.0), .yskn v2 by yasakani-dev",
+        "about": "1.8B active of 128 experts, 3-pass loop, .yskn v2 + Vision + mtp_d4 (without QSA)",
+        "tag": "inkling-yasakani-", "files_tag": "inkling-yasakani-", "name": "inkling-2-mini-yasakani",
+        "max_context": 32768, "plain": True, "file_format": ".strata", "yskn_v2": True,
+        "kv_bytes": 8192, "vision": True, "embedded_vision": "inkling_2_mini_vision.yskn",
+        "mtp_yskn": "mtp_d4.yskn", "mmproj": None, "refusal_cvec": "inkling2",
+        "models": inkling_yasakani_models(False), "license": "Apache-2.0",
+    },
+    "inkling-qsa": {
+        "title": "Inkling-2-Mini (QSA)",
+        "by": "Thinking Machines (Apache-2.0), .strata files by strata-engine; QSA indexer by tamanekokoro (MIT)",
+        "about": "1.8B active of 128 experts, 3-pass loop, official .strata + Vision-v2 + block-sparse QSA indexer",
+        "tag": "inkling-qsa-", "files_tag": "inkling-", "name": "inkling-2-mini-qsa",
+        "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
+        "vision": True, "embedded_vision": INKLING_VISION_FILE, "mmproj": None,
+        "refusal_cvec": "inkling2", "twindex": "inkling2",
+        "models": inkling_strata_models(True), "license": "Apache-2.0",
+    },
+    "inkling": {
+        "title": "Inkling-2-Mini",
+        "by": "Thinking Machines (Apache-2.0), .strata files by strata-engine",
+        "about": "1.8B active of 128 experts, 3-pass loop, official .strata + Vision-v2 (without QSA)",
+        "tag": "inkling-", "name": "inkling-2-mini", "max_context": 32768, "plain": True,
+        "file_format": ".strata", "kv_bytes": 8192, "vision": True, "embedded_vision": INKLING_VISION_FILE,
+        "mmproj": None, "refusal_cvec": "inkling2",
+        "models": inkling_strata_models(False), "license": "Apache-2.0",
+    },
+    "inkling-unsloth-qsa": {
+        "title": "Inkling-2-Mini (Unsloth, QSA)",
+        "by": "Thinking Machines (Apache-2.0), GGUFs by Unsloth; QSA indexer by tamanekokoro (MIT)",
+        "about": "Unsloth Inkling-2-Mini GGUFs with DSpark drafter, vision and block-sparse QSA indexer",
+        "tag": "inkling-unsloth-qsa-", "files_tag": "inkling-unsloth-", "name": "inkling-2-mini-unsloth-qsa",
+        "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
+        "mmproj": _INKLING_UNSLOTH_MMPROJ, "dspark_file": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "refusal_cvec": "inkling2", "twindex": "inkling2",
+        "models": inkling_unsloth_models(True), "license": "Apache-2.0",
+    },
+    "inkling-unsloth": {
+        "title": "Inkling-2-Mini (Unsloth)",
+        "by": "Thinking Machines (Apache-2.0), GGUFs by Unsloth",
+        "about": "Unsloth Inkling-2-Mini GGUFs with DSpark drafter and vision (without QSA)",
+        "tag": "inkling-unsloth-", "files_tag": "inkling-unsloth-", "name": "inkling-2-mini-unsloth",
+        "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
+        "mmproj": _INKLING_UNSLOTH_MMPROJ, "dspark_file": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "refusal_cvec": "inkling2",
+        "models": inkling_unsloth_models(False), "license": "Apache-2.0",
+    },
+    "inkling-gsq-rco-qsa": {
+        "title": "Inkling-2-Mini (GSQ-RCO, QSA)",
+        "by": "Thinking Machines (Apache-2.0), GSQ-RCO GGUFs by ISTA-DASLab; QSA indexer by tamanekokoro (MIT)",
+        "about": "ISTA-DASLab GSQ-RCO Inkling-2-Mini GGUFs with DSpark drafter, vision and block-sparse QSA indexer",
+        "tag": "inkling-gsq-rco-qsa-", "files_tag": "inkling-gsq-rco-", "name": "inkling-2-mini-gsq-rco-qsa",
+        "max_context": 32768, "plain": True, "file_format": ".strata", "qsa": True, "kv_bytes": 8192,
+        "mmproj": _INKLING_GSQ_MMPROJ, "dspark_file": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "refusal_cvec": "inkling2", "twindex": "inkling2",
+        "models": inkling_gsq_models(True), "license": "Apache-2.0",
+    },
+    "inkling-gsq-rco": {
+        "title": "Inkling-2-Mini (GSQ-RCO)",
+        "by": "Thinking Machines (Apache-2.0), GSQ-RCO GGUFs by ISTA-DASLab",
+        "about": "ISTA-DASLab GSQ-RCO Inkling-2-Mini GGUFs with DSpark drafter and vision (without QSA)",
+        "tag": "inkling-gsq-rco-", "files_tag": "inkling-gsq-rco-", "name": "inkling-2-mini-gsq-rco",
+        "max_context": 32768, "plain": True, "file_format": ".strata", "kv_bytes": 8192,
+        "mmproj": _INKLING_GSQ_MMPROJ, "dspark_file": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "refusal_cvec": "inkling2",
+        "models": inkling_gsq_models(False), "license": "Apache-2.0",
+    },
+    "inkling-iqr-v4-qsa": {
+        "title": "Inkling-2-Mini IQR-V4 (QSA)",
+        "by": "Thinking Machines (Apache-2.0), .rad IQR-V4 by StillDeadcode; QSA indexer by tamanekokoro (MIT)",
+        "about": "1.8B active of 128 experts, 3-pass loop, .rad IQR-V4 (embedded vision) + block-sparse QSA indexer",
+        "tag": "inkling-iqr-v4-qsa-", "files_tag": "inkling-iqr-v4-", "name": "inkling-2-mini-iqr-v4-qsa",
+        "max_context": 32768, "plain": True, "rad": True, "qsa": True, "kv_bytes": 8192,
+        "embedded_vision": "self", "refusal_cvec": "inkling2", "twindex": "inkling2",
+        "models": inkling_iqr_v4_models(True), "license": "Apache-2.0",
+    },
+    "inkling-iqr-v4": {
+        "title": "Inkling-2-Mini IQR-V4",
+        "by": "Thinking Machines (Apache-2.0), .rad IQR-V4 by StillDeadcode",
+        "about": "1.8B active of 128 experts, 3-pass loop, .rad IQR-V4 with embedded vision (without QSA)",
+        "tag": "inkling-iqr-v4-", "name": "inkling-2-mini-iqr-v4",
+        "max_context": 32768, "plain": True, "rad": True, "kv_bytes": 8192,
+        "embedded_vision": "self", "refusal_cvec": "inkling2",
+        "models": inkling_iqr_v4_models(False), "license": "Apache-2.0",
+    },
+    "usuzumi": {
+        "title": "Usuzumi-Inkling-2-Mini-A2.5B (v2)",
+        "by": "shibadogcap (Apache-2.0), from Thinking Machines' Inkling-2-Mini",
+        "about": "Compact uncensored JP+EN multimodal agent (8.85-9.54 GiB): Multi-Gear CED-MoE (CED theta=0.22 "
+                 "default), QSA v3 + LLKV 24/48L on by default, reads images",
+        "tag": "usuzumi-", "name": "usuzumi-inkling-2-mini-a2.5b-v2",
+        "max_context": 65536, "plain": True, "arch": "inkling2_loop", "usuzumi": True,
+        "abliterated": True, "kv_bytes": 8192, "mmproj": _USUZUMI_MMPROJ, "twindex": "inkling2",
+        "models": usuzumi_models(), "license": "Apache-2.0",
+    },
     "ornith": {"title": "Ornith-1.5-35B-A3B", "by": "Ornith AI (MIT)",
                "about": "35B, 3B active; a Qwen3.5 MoE that reads images: Q4_K_M to BF16, and community GSQ-RCO 3 "
                         "and 3.5 bits",
@@ -1850,7 +2189,7 @@ PLAIN_FAMILIES: dict[str, dict[str, Any]] = {
         "about": "Ornith-1.5 with its refusals removed (dealignai's CRACK): far fewer refusals, and its safety "
                  "filtering is reduced, so check what it writes",
         "tag": "ornith-uncensored-", "name": "ornith-1.5-35b-a3b-uncensored", "max_context": 262144, "plain": True,
-               "kv_bytes": 20480,
+        "abliterated": True, "kv_bytes": 20480,
         "profile": "expert-profile-ornith.bin", "mmproj": _ORNITH_UNC_MMPROJ,
         "models": {
             "Q4_K_M": {"repo": _ORNITH_UNC, "file": _ORNITH_UNC_FILE.format("Q4_K_M"), "size": 21713462848,
@@ -1904,7 +2243,7 @@ PLAIN_FAMILIES["qwen36-uncensored"] = {
     "about": "Qwen3.6-35B-A3B with its refusals removed (Heretic + MPOA): far fewer refusals, and its safety "
              "filtering is reduced, so check what it writes",
     "tag": "qwen36-uncensored-", "name": "qwen3.6-35b-a3b-uncensored", "max_context": 262144, "plain": True,
-    "kv_bytes": 23244,
+    "abliterated": True, "kv_bytes": 23244,
     "profile": "expert-profile-qwen36.bin", "draft_vocab": True, "mmproj": _QWEN36_UNC_MMPROJ,
     "models": {
         "APEX-I-Quality": {"repo": _QWEN36_UNC, "file": _QWEN36_UNC_FILE.format("Quality"), "size": 23514746272,
@@ -1956,7 +2295,7 @@ PLAIN_FAMILIES["sensenova-loop-qsa"] = {
     "about": "9B dense, 32 layers executed 56 times with two-stream mHC; block-sparse QSA attention, text and "
              "images, 512K context; the official GGUFs with trained QSA indexers",
     "tag": "sensenova-qsa-", "name": "sensenova-loop-9b-qsa", "max_context": 524288, "plain": True, "dense": True,
-    "kv_bytes": 57344, "mmproj": _SENSENOVA_QSA_MMPROJ,
+    "kv_bytes": 57344, "mmproj": _SENSENOVA_QSA_MMPROJ, "twindex": "sensenova",
     "license": "Apache License 2.0: https://huggingface.co/sensenova/SenseNova-Loop-9B",
     "models": sensenova_qsa_models(),
 }
@@ -2007,7 +2346,7 @@ PLAIN_FAMILIES["qwen35-uncensored"] = {
     "about": "Qwen3.5-9B with its refusals removed (HauhauCS's Aggressive): far fewer refusals, and its safety "
              "filtering is reduced, so check what it writes",
     "tag": "qwen35-uncensored-", "name": "qwen3.5-9b-uncensored", "max_context": 262144, "plain": True, "dense": True,
-    "kv_bytes": 32768,
+    "abliterated": True, "kv_bytes": 32768,
     "mmproj": _QWEN35_MMPROJ,
     "models": {
         "Q4_K_M": {"repo": _QWEN35_HAU, "file": _QWEN35_HAU_FILE.format("Q4_K_M"), "size": 5627044224,
@@ -2037,7 +2376,450 @@ PLAIN_FAMILIES["glm53"] = {
         "UD-IQ4_XS": {"repo": _GLM53, "file": _GLM53_IQ4[0]["path"], "parts": _GLM53_IQ4,
                       "size": sum(x["size"] for x in _GLM53_IQ4), "about": "4-bit (Unsloth Dynamic), the best quality"},
     }}
+# GigaChat 4 37B-A4B (gigachat4): 37B, 4B active, 24 GDN and 8 MLA/DSA layers + 1 dense MTP layer, 1M YaRN context;
+# non-commercial license for individuals (ai-sage/GigaChat4-37B-A4B-GGUF)
+PLAIN_FAMILIES["gigachat4"] = {
+    "title": "GigaChat 4 37B-A4B", "by": "SaluteDevices (Noncommercial License for individuals 1.0)",
+    "about": "37B, 4B active; GDN and MLA/DSA hybrid with 1M context and MTP (non-commercial license)",
+    "tag": "gigachat4-", "name": "gigachat4-37b-a4b", "max_context": 1048576, "plain": True,
+    "license": ("Noncommercial License for individuals 1.0 "
+                "(https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF/blob/main/LICENSE.txt)"),
+    "models": {
+        "Q4_K_M": {"repo": _GIGACHAT4, "file": "GigaChat4-37B-A4B-Q4_K_M/GigaChat4-37B-A4B-Q4_K_M.gguf",
+                   "size": 23253070016,
+                   "sha256": "336fd6c4e50494aa24f38efb50bee76a08052e664b691df67bc068eecbf6c80a",
+                   "about": "4-bit, balanced size and quality"},
+        "Q6_K": {"repo": _GIGACHAT4, "file": "GigaChat4-37B-A4B-Q6_K/GigaChat4-37B-A4B-Q6_K.gguf",
+                 "size": 31483633856,
+                 "sha256": "3b0fe6573f2e4051ff10f30e5e5f01c900afc36359f3a31f0694320cee9f51e0",
+                 "about": "6-bit"},
+        "Q8_0": {"repo": _GIGACHAT4, "file": "GigaChat4-37B-A4B-Q8_0/GigaChat4-37B-A4B-Q8_0.gguf",
+                 "size": 40737835200,
+                 "sha256": "7ad7fcf484bc02059e553128a99a0233d3a2dd16c93046c7307dd267dc8a1eac",
+                 "about": "8-bit"},
+        "BF16": {"repo": _GIGACHAT4, "file": _GIGACHAT4_BF16[0]["path"], "parts": _GIGACHAT4_BF16,
+                 "size": sum(x["size"] for x in _GIGACHAT4_BF16),
+                 "about": "the unquantized weights"},
+    }}
+# ERNIE-5.5-Flash-Preview (ernie55 / ernie5_5 / ernie5_5_moe): manual-select model (not in FIRST_CHOICE),
+# three distributions: Maya-GGUF (Maya-XS/S/M + drafter), IndrasMirror XQ-Uncensored (10-part auto-joined,
+# abliterated), and official MXFP4 safetensors (128 shards).
+_ERNIE55_MAYA_ABOUT = {
+    "Maya-XS": "IQ1_S (65.3 GB + 11 GB drafter, fits 128 GB RAM)",
+    "Maya-S": "IQ2_XXS (80.9 GB + 11 GB drafter)",
+    "Maya-M": "IQ3_S (127.4 GB + 11 GB drafter, highest Maya quality)",
+}
+
+
+def _ernie55_maya_models() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    df_path, df_sz, df_sha = ernie5_5_models.MAYA_DRAFTER
+    for tier, shards in ernie5_5_models.MAYA_MODELS.items():
+        parts = [{"path": fn, "size": sz, "sha256": sha} for fn, sz, sha in shards]
+        parts.append({"path": df_path, "local": Path(df_path).name, "size": df_sz, "sha256": df_sha})
+        out[tier] = {
+            "repo": ernie5_5_models.MAYA_REPO, "file": shards[0][0], "parts": parts,
+            "size": sum(sz for _, sz, _ in shards) + df_sz, "about": _ERNIE55_MAYA_ABOUT[tier],
+        }
+    return out
+
+
+_ERNIE55_INDRA_PARTS = [{"path": fn, "size": sz, "sha256": sha} for fn, sz, sha in ernie5_5_models.INDRASMIRROR_PARTS]
+_ERNIE55_INDRA_TOK = [{"path": fn, "local": Path(fn).name, "size": sz, "sha256": sha}
+                      for fn, sz, sha in ernie5_5_models.INDRASMIRROR_TOKENIZER]
+_ERNIE55_MXFP4_PARTS = [{"path": fn, "size": sz, "sha256": sha}
+                        for fn, (sz, sha) in ernie5_5_models.MXFP4_FILES.items()]
+
+PLAIN_FAMILIES["ernie55-maya"] = {
+    "title": "ERNIE-5.5-Flash-Preview (Maya)",
+    "by": "Baidu (Apache-2.0), Maya GGUFs by peasantsmith",
+    "about": "HCA/MLA MoE with draft head: Maya-XS (IQ1_S), Maya-S (IQ2_XXS) and Maya-M (IQ3_S); text only",
+    "tag": "ernie55-maya-", "name": "ernie-5.5-flash-preview-maya", "max_context": 131072,
+    "plain": True, "arch": "ernie5_5_moe", "ernie55": True,
+    "drafter_file": Path(ernie5_5_models.MAYA_DRAFTER[0]).name,
+    "models": _ernie55_maya_models(),
+}
+PLAIN_FAMILIES["ernie55-uncensored"] = {
+    "title": "ERNIE-5.5-Flash-Preview (IndrasMirror)",
+    "by": "Baidu (Apache-2.0), XQ-Uncensored GGUF by IndrasMirror",
+    "about": "Uncensored ERNIE-5.5 (IQ2/IQ3+Q8_0, 99.9 GB, 10 parts auto-joined); abliterated; text only",
+    "tag": "ernie55-uncensored-", "name": "ernie-5.5-flash-preview-uncensored", "max_context": 131072,
+    "plain": True, "arch": "ernie5_5_moe", "ernie55": True, "abliterated": True,
+    "join_parts": ernie5_5_models.INDRASMIRROR_JOINED,
+    "models": {
+        "XQ-Uncensored": {
+            "repo": ernie5_5_models.INDRASMIRROR_REPO,
+            "file": ernie5_5_models.INDRASMIRROR_JOINED,
+            "parts": _ERNIE55_INDRA_PARTS + _ERNIE55_INDRA_TOK,
+            "size": sum(x["size"] for x in _ERNIE55_INDRA_PARTS),
+            "about": "Layer-mixed IQ2/IQ3 + Q8_0 uncensored (10 parts downloaded and auto-joined)",
+        },
+    },
+}
+PLAIN_FAMILIES["ernie55-mxfp4"] = {
+    "title": "ERNIE-5.5-Flash-Preview (MXFP4)",
+    "by": "Baidu (Apache-2.0), official MXFP4 safetensors",
+    "about": "Official MXFP4 safetensors checkpoint (128 shards, ~166 GB, Track H NVMe O_DIRECT); text only",
+    "tag": "ernie55-mxfp4-", "name": "ernie-5.5-flash-preview-mxfp4", "max_context": 131072,
+    "plain": True, "arch": "ernie5_5_moe", "ernie55": True, "safetensors_dir": True,
+    "models": {
+        "MXFP4": {
+            "repo": ernie5_5_models.MXFP4_REPO,
+            "file": "config.json",
+            "parts": _ERNIE55_MXFP4_PARTS,
+            "size": sum(x["size"] for x in _ERNIE55_MXFP4_PARTS),
+            "about": "Official MXFP4 safetensors (128 shards + FlashIndexer)",
+        },
+    },
+}
+# Qwen3.8-27B (qwen35): dense 27B, 64 layers (48 GDN + 16 full attention, 24 Q / 4 KV heads of 256: 16 x 2 x 4 x 256 x
+# 2 = 65536 B/tok FP16 KV; with Looped T=3 core 24..39 looped twice, 24 full-attn visits = 98304 B/tok FP16 KV).
+# All 4 branches (original, qsa, loop, loop-qsa) share one base GGUF folder per quantizer (files_tag) and Unsloth's
+# mmproj-BF16.gguf; QSA attaches higa2515's external qsa-indexers.safetensors (~210 MB) and Looped attaches
+# sliderforthewin's v3.1/ckpt_200 adapter (~251 MB) + calibrated model-mtp.safetensors (~849 MB).
+_QWEN38_27B = "unsloth/Qwen3.8-27B-GGUF"
+_QWEN38_27B_CONCEPT = "ConceptCountry/qwen-concept-27b"
+_QWEN38_27B_QSA = "higa2515/Qwen3.8-27B-QSA-indexer-mix64k"
+_QWEN38_27B_LOOP = "sliderforthewin/Looped-Qwen3.8-27B"
+_QWEN38_27B_MMPROJ = {"repo": _QWEN38_27B, "path": "mmproj-BF16.gguf", "size": 931146432,
+                      "sha256": "83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53"}
+QWEN38_27B_QSA_FILE = "qsa-indexers.safetensors"
+QWEN38_27B_LOOP_CKPT = "ckpt_200.safetensors"
+QWEN38_27B_LOOP_MTP = "model-mtp.safetensors"
+QWEN38_27B_QSA_SIDE = [
+    (_QWEN38_27B_QSA, QWEN38_27B_QSA_FILE, QWEN38_27B_QSA_FILE, 209750584,
+     "985345467f60a2c0ae6cf9d8c875ce36d6a6da4aef4aa7428e04e457e4aad6d4"),
+]
+QWEN38_27B_LOOP_SIDE = [
+    (_QWEN38_27B_LOOP, "v3.1/ckpt_200.safetensors", QWEN38_27B_LOOP_CKPT, 251489886,
+     "f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6"),
+    (_QWEN38_27B_LOOP, "v3.1/ckpt_200.json", "ckpt_200.json", 528,
+     "01e3d0977358d94aa873de978c932cde40e03293b8e870198fc62dff06801fb"),
+    (_QWEN38_27B_LOOP, QWEN38_27B_LOOP_MTP, QWEN38_27B_LOOP_MTP, 849400409,
+     "e058c2481ca8b8fcad2b08b96022d6b6b50254acfcfd47efdb9ea2001fa5b77a"),
+]
+_QWEN38_27B_UNSLOTH_FILES = (
+    ("UD-IQ4_XS", "Qwen3.8-27B-UD-IQ4_XS.gguf", 14352911264,
+     "4b194b34ecec99fdfb74caef84445ccd01c987de87d96ae8ca50dc434b4b0a38", "4-bit (Unsloth Dynamic), smaller", False),
+    ("UD-Q4_K_M", "Qwen3.8-27B-UD-Q4_K_M.gguf", 16564259744,
+     "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529", "4-bit (Unsloth Dynamic)", True),
+    ("UD-Q4_K_XL", "Qwen3.8-27B-UD-Q4_K_XL.gguf", 17659407264,
+     "2a5f3565f39cf885103da591182c1266da64745737b42b452fd3e675369f1211", "4-bit (Unsloth Dynamic XL)", False),
+    ("UD-Q5_K_XL", "Qwen3.8-27B-UD-Q5_K_XL.gguf", 20976962464,
+     "a9c4a1d9f7298dfb00c95dd83241530bc07b141ee01ec6962cd31b39d746837c", "5-bit (Unsloth Dynamic XL)", False),
+    ("UD-Q6_K_XL", "Qwen3.8-27B-UD-Q6_K_XL.gguf", 25299061664,
+     "701d8fa9ed214ab21bfc130cd2a7df19ca89bbef7713e2dfb19f3c63696aa917", "6-bit (Unsloth Dynamic XL)", False),
+    ("Q8_0", "Qwen3.8-27B-Q8_0.gguf", 29047086048,
+     "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348", "8-bit, the closest to the full model", False),
+)
+_QWEN38_27B_CONCEPT_FILES = (
+    ("Q4_K_M", "gguf/qwen-concept-27b-Q4_K_M.gguf", 16810714624,
+     "80f86009f95a2964dbe040be866114747f24c0e19de4a3a48bb33a4dd0cff771", "4-bit", False),
+    ("Q8_0", "gguf/qwen-concept-27b-Q8_0.gguf", 28595763552,
+     "67a13b54251278cb30f841d41fe16288cabd9e58fe05ab7b5e9288171f712dec", "8-bit, the closest to the full model", False),
+)
+
+
+def qwen38_27b_models(repo: str, files: tuple, qsa: bool = False, loop: bool = False) -> dict:
+    """Qwen3.8-27B sizes for one GGUF provider, optionally paired with external QSA indexers and/or Looped + MTP."""
+    side = (QWEN38_27B_QSA_SIDE if qsa else []) + (QWEN38_27B_LOOP_SIDE if loop else [])
+    out = {}
+    for name, fname, sz, sha, about, tested in files:
+        entry: dict[str, Any] = {"repo": repo, "file": fname, "size": sz, "sha256": sha, "about": about}
+        if tested:
+            entry["tested"] = True
+        if side:
+            entry["parts"] = [{"path": fname, "size": sz, "sha256": sha},
+                              *({"repo": r, "path": p, "local": loc, "size": n, "sha256": h}
+                                for r, p, loc, n, h in side)]
+        out[name] = entry
+    return out
+
+
+for _prov, _repo, _files, _prov_by, _prov_note, _base_tag in (
+    ("unsloth", _QWEN38_27B, _QWEN38_27B_UNSLOTH_FILES, "Qwen (Apache-2.0), GGUFs by Unsloth",
+     "27B, dense, reads images: for a GPU of 16 GB or more, every weight in its VRAM", "qwen38-27b-"),
+    ("concept", _QWEN38_27B_CONCEPT, _QWEN38_27B_CONCEPT_FILES, "ConceptCountry (Apache-2.0), from Qwen's Qwen3.8-27B",
+     "Qwen3.8-27B with nine down-projections rewritten by weight-space programming for shorter thinking",
+     "qwen38-27b-concept-"),
+):
+    _sfx = "" if _prov == "unsloth" else f"-{_prov}"
+    _title_sfx = {"unsloth": "", "concept": " (ConceptCountry)"}[_prov]
+    PLAIN_FAMILIES[f"qwen38-27b{_sfx}"] = {
+        "title": f"Qwen3.8-27B{_title_sfx}", "by": _prov_by, "about": _prov_note,
+        "tag": _base_tag, "name": f"qwen3.8-27b{_sfx}", "max_context": 262144, "plain": True, "dense": True,
+        "kv_bytes": 65536, "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ, "refusal_cvec": "qwen38-27b",
+        "models": qwen38_27b_models(_repo, _files),
+    }
+    PLAIN_FAMILIES[f"qwen38-27b-qsa{_sfx}"] = {
+        "title": f"Qwen3.8-27B (QSA){_title_sfx}",
+        "by": f"{_prov_by}; QSA indexers by higa2515 (Apache-2.0)",
+        "about": f"{_prov_note}; block-sparse QSA attention for faster long-context chats (shares the base GGUF)",
+        "tag": f"qwen38-27b-qsa{_sfx}-", "files_tag": _base_tag, "name": f"qwen3.8-27b-qsa{_sfx}",
+        "max_context": 262144, "plain": True, "dense": True, "kv_bytes": 65536, "extra_vram_gb": 0.35,
+        "qsa": QWEN38_27B_QSA_FILE, "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ,
+        "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+        "models": qwen38_27b_models(_repo, _files, qsa=True),
+    }
+    PLAIN_FAMILIES[f"qwen38-27b-loop{_sfx}"] = {
+        "title": f"Qwen3.8-27B (Looped){_title_sfx}",
+        "by": f"{_prov_by}; Looped adapter and calibrated MTP by sliderforthewin (Apache-2.0)",
+        "about": f"{_prov_note}; 3-pass looped core (layers 24..39) with calibrated MTP for shorter reasoning (shares "
+                 "the base GGUF)",
+        "tag": f"qwen38-27b-loop{_sfx}-", "files_tag": _base_tag, "name": f"qwen3.8-27b-loop{_sfx}",
+        "max_context": 262144, "plain": True, "dense": True, "kv_bytes": 98304, "extra_vram_gb": 1.2,
+        "loop_ckpt": QWEN38_27B_LOOP_CKPT, "loop_passes": 3, "mtp_safetensors": QWEN38_27B_LOOP_MTP,
+        "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ, "refusal_cvec": "qwen38-27b",
+        "models": qwen38_27b_models(_repo, _files, loop=True),
+    }
+    PLAIN_FAMILIES[f"qwen38-27b-loop-qsa{_sfx}"] = {
+        "title": f"Qwen3.8-27B (Looped + QSA){_title_sfx}",
+        "by": f"{_prov_by}; Looped adapter by sliderforthewin and QSA indexers by higa2515 (Apache-2.0)",
+        "about": f"{_prov_note}; 3-pass Looped core and block-sparse QSA (shares the base GGUF)",
+        "tag": f"qwen38-27b-loop-qsa{_sfx}-", "files_tag": _base_tag, "name": f"qwen3.8-27b-loop-qsa{_sfx}",
+        "max_context": 262144, "plain": True, "dense": True, "kv_bytes": 98304, "extra_vram_gb": 1.5,
+        "qsa": QWEN38_27B_QSA_FILE, "loop_ckpt": QWEN38_27B_LOOP_CKPT, "loop_passes": 3,
+        "mtp_safetensors": QWEN38_27B_LOOP_MTP, "draft_vocab": True, "mmproj": _QWEN38_27B_MMPROJ,
+        "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+        "models": qwen38_27b_models(_repo, _files, qsa=True, loop=True),
+    }
+
+# Qwen3.8-27B YASAKANI (.yskn trellis-coded weights + shared bdraft2_k8 block drafter) and optional external QSA /
+# Looped adapters shared across all 4 branches (original, qsa, loop, loop-qsa) without duplicate downloads.
+YASAKANI_REPOS = {
+    "max-quality": "yasakani-dev/Qwen3.8-27B-YASAKANI-max-quality",
+    "quality": "yasakani-dev/Qwen3.8-27B-YASAKANI-quality",
+    "fastest": "yasakani-dev/Qwen3.8-27B-YASAKANI-speed",
+    "lightweight": "yasakani-dev/Qwen3.8-27B-YASAKANI-light",
+}
+YASAKANI_WEIGHT_FILE = {
+    "max-quality": "qwen38_27b_max_quality.yskn",
+    "quality": "qwen38_27b_quality.yskn",
+    "fastest": "qwen38_27b_speed.yskn",
+    "lightweight": "qwen38_27b_light.yskn",
+}
+_YASAKANI_COMMON = {
+    "LICENSE": (11544, "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"),
+    "bdraft2_k8.shead": (1411010584, "b412bdcf949fe372a3a452316c5f1c80e39f38845efd69a6b623f52a73066620"),
+    "bdraft2_k8.yskn": (1164969472, "631fa2ae75029897377837910227ec5ef19ce529515626049819e9367fdb53cc"),
+    "chat_template.jinja": (8952, "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"),
+    "config.json": (4312, "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab"),
+    "generation_config.json": (202, "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e"),
+    "kvq_u5.bin": (17432, "a4760d46ecb8869bfdd808b01994cb65cd9b245c3c3eadd930a5b2bab2ea7570"),
+    "tokenizer.json": (12809320, "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"),
+    "tokenizer_config.json": (17928, "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27"),
+}
+YASAKANI_FILES: dict[str, dict[str, tuple[int, str]]] = {
+    "max-quality": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2110, "fcb2b976f095f921c9b65d06552b9c5f17e473bc1c3697ced6d5f654b2f9dbd2"),
+        "qwen38_27b_max_quality.yskn": (15723962368,
+                                        "02ac02454ca97eb1709cb7464ef22e14b33f8cce9cfbbf4c6e5b67e55c96faa3"),
+        "selfcheck.json": (7014, "c610f2e93e862111f27fd1518047ff6ae850d2c542839fc175d46da6541bfd2d"),
+        "yasakani.json": (1330, "4c966b707dfd9e8337a83028f5b911767318648c87fe8934f2ac2888b4180e66"),
+    },
+    "quality": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2102, "cd9ee7bacf223cec64d8f336ad684307531db3c54487aa70812fd97997757837"),
+        "qwen38_27b_quality.yskn": (12365242368, "6493983cf95391823dfd8b4477733649fc20b0ddfd39fdc773cf2fa0ed46d18b"),
+        "selfcheck.json": (1192, "4d4bb670afcdc97efb7d2e84d16b1c9c10cb47d2d644030bec059c9239142827"),
+        "yasakani.json": (1322, "b3c139568132e2f9ad4bffc55d2cd8546773c4d2a5f1aa96c378529beab0505c"),
+    },
+    "fastest": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2100, "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        "qwen38_27b_speed.yskn": (10311344128, "3ba17a76871a2b5e86fb1d01ab677e6b35ff5ccc27d4f03ad941501e3319d1ca"),
+        "selfcheck.json": (1192, "3e5efb03ecc2dec1c6fce4c9b87ee48d4e43ce84a074a8d3591eb3bc3ddb0ab6"),
+        "yasakani.json": (1318, "de4445e3f542aaf03187d92479aa4a82b874f8be85bf497dce7b9725614cab38"),
+    },
+    "lightweight": {
+        **_YASAKANI_COMMON,
+        "NOTICE": (2100, "a48f63c844b1d7bd63a613952b3c25d2725af3cc4ac2dd6d34c06a7ab7d2ad43"),
+        "bits_light.json": (14044, "f5e49303a63b3c9123606e20545d640451de4811067b596944d2a9da7959ffa9"),
+        "qwen38_27b_light.yskn": (8422596608, "fcea95c68c5925ef626c0142d94eca01f7b8997ca325d3009184e66e21d4fe3c"),
+        "selfcheck.json": (7067, "1be9b38289ae175cc7179f5789ceaee71044b3dacd16adfc6c8b83a2f205afa3"),
+        "yasakani.json": (1434, "c166da90ad3380dcc0037b0231610405108b4485fbe3e88dc3116ce82e433349"),
+    },
+}
+_YASAKANI_ABOUT = {
+    "max-quality": "highest quality (4-5 bit trellis, ~15.7 GB; fits a 24-32 GB GPU)",
+    "quality": "high quality (3.5-4 bit trellis, ~12.4 GB; fits a 16 GB GPU)",
+    "fastest": "fast 3-bit trellis (~10.3 GB; fits a 16 GB GPU)",
+    "lightweight": "compact 2-3 bit trellis (~8.4 GB; fits a 12 GB GPU)",
+}
+YASAKANI_MODELS = {
+    kind: {
+        "repo": repo,
+        "file": YASAKANI_WEIGHT_FILE[kind],
+        "size": YASAKANI_FILES[kind][YASAKANI_WEIGHT_FILE[kind]][0],
+        "sha256": YASAKANI_FILES[kind][YASAKANI_WEIGHT_FILE[kind]][1],
+        "about": _YASAKANI_ABOUT[kind],
+    }
+    for kind, repo in YASAKANI_REPOS.items()
+}
+QWEN38_QSA_REPO = "higa2515/Qwen3.8-27B-QSA-indexer-mix64k"
+QWEN38_QSA_FILES = {
+    "qsa-indexers.safetensors": (209750584, "985345467f60a2c0ae6cf9d8c875ce36d6a6da4aef4aa7428e04e457e4aad6d4"),
+}
+QWEN38_LOOP_REPO = "sliderforthewin/Looped-Qwen3.8-27B"
+QWEN38_LOOP_FILES = {
+    "ckpt_final.safetensors": (251489982, "0983e9d8c0c44d8d8daa5f0f8213724a33ca6498c5bcc9dd5ee962511b918596"),
+    "ckpt_final.json": (543, "6087606feb6355523134d93e4fa12f9c9a9c3c5a3b498818a82cce525540370b"),
+    "model-mtp.safetensors": (849400409, "e058c2481ca8b8fcad2b08b96022d6b6b50254acfcfd47efdb9ea2001fa5b77a"),
+}
+# alesha-pro's Looped-Qwen3.8-Flash-Next adapter (MIT): the Flash-Next full families' --loop on (the default) fetches
+# it to <data>/models/looped-flash-next/ and passes --loop-ckpt / --loop-passes (the engine's flash_loop adapter).
+FLASH_LOOP_REPO = "alesha-pro/Looped-Qwen3.8-Flash-Next"
+FLASH_LOOP_DIR = "looped-flash-next"
+FLASH_LOOP_FILES = {
+    "ckpt_final.safetensors": (280990961, "021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602"),
+    "ckpt_final.json": (839, "18abd13b055cfa771783d9141380b9f27cd800b1da2613f620a1fd86eacaf8b7"),
+}
+PLAIN_FAMILIES["qwen38-yasakani"] = {
+    "title": "Qwen3.8-27B YASAKANI", "by": "Qwen and yasakani-dev (Apache-2.0)",
+    "about": "27B dense: YASAKANI's trellis-coded .yskn weights with DFlash 2 block drafting",
+    "tag": "qwen3.8-27b-yasakani-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "kv_bytes": 65536, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b",
+    "models": YASAKANI_MODELS,
+}
+PLAIN_FAMILIES["qwen38-yasakani-qsa"] = {
+    "title": "Qwen3.8-27B YASAKANI (QSA)", "by": "Qwen, yasakani-dev and higa2515 (Apache-2.0)",
+    "about": "27B dense (.yskn) with external long-context QSA indexers and DFlash 2 drafting",
+    "tag": "qwen3.8-27b-yasakani-qsa-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "qwen38_qsa": True,
+    "kv_bytes": 65536, "extra_vram_gb": 0.25, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "models": YASAKANI_MODELS,
+}
+PLAIN_FAMILIES["qwen38-yasakani-loop"] = {
+    "title": "Qwen3.8-27B YASAKANI (Looped)", "by": "Qwen, yasakani-dev and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.yskn) with 2-pass Looped adapter and calibrated MTP drafting",
+    "tag": "qwen3.8-27b-yasakani-loop-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani-loop", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.15, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b", "models": YASAKANI_MODELS,
+}
+PLAIN_FAMILIES["qwen38-yasakani-loop-qsa"] = {
+    "title": "Qwen3.8-27B YASAKANI (Looped + QSA)",
+    "by": "Qwen, yasakani-dev, higa2515 and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.yskn) with 2-pass Looped adapter, external QSA indexers and calibrated MTP",
+    "tag": "qwen3.8-27b-yasakani-loop-qsa-", "files_tag": "qwen3.8-27b-yasakani-",
+    "name": "qwen3.8-27b-yasakani-loop-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "yskn": True, "qwen38_qsa": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.40, "mmproj": _QWEN38_27B_MMPROJ,
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "models": YASAKANI_MODELS,
+}
+# Qwen3.8-27B IQR-V4 (.rad v2: all 15 sizes with embedded BF16 vision tower and embedded DFlash2 drafter) plus optional
+# external QSA indexers and/or Looped adapter + MTP, sharing the .rad file across all 4 variants via files_tag.
+_QWEN38_IQR_V4_REPO = "StillDeadcode/qwen3.8-27b-iqr-v4"
+_QWEN38_IQR_V4_FILES = (
+    ("iq2r-v4", "qwen3.8-27b-iq2r-v4.rad", 10893684736,
+     "6e16e5aa1d13e7076b0c81ee1c9f9bba1b5f1fb9acebaf258bbc961e8f1e5597",
+     "2.47 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~10.9 GB; fits a 12-16 GB GPU)", False),
+    ("iq2r-l-v4", "qwen3.8-27b-iq2r-l-v4.rad", 11990364160,
+     "89fb6bfbd602594ed8a79b655bee7e15e7732b7c2c78e34db3d145b2e58706bd",
+     "2.80 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~12.0 GB; fits a 16 GB GPU)", False),
+    ("iq3r-s-v4", "qwen3.8-27b-iq3r-s-v4.rad", 13202911232,
+     "cac179933e3f663ba2d60f104a51be327f3657643eb087d30fd8129112cf610",
+     "3.16 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~13.2 GB; fits a 16 GB GPU)", True),
+    ("iq3r-v4", "qwen3.8-27b-iq3r-v4.rad", 14261252096,
+     "99f306975bf5f48d6b023a177893fa85c6469ee080f2d7955caa3eaa16b84542",
+     "3.47 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~14.3 GB; fits a 16-24 GB GPU)", False),
+    ("iq3r-l-v4", "qwen3.8-27b-iq3r-l-v4.rad", 15377985536,
+     "c8b48d26b24e8782d3c1c464ef0933f69cf67d33b44f0083bb7dadf0e5849882",
+     "3.80 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~15.4 GB; fits a 24-32 GB GPU)", False),
+    ("iq4r-s-v4", "qwen3.8-27b-iq4r-s-v4.rad", 16512413696,
+     "228bde65c49b34a9130882db14d9906c88a56b3d4f07d577e85d50f22f4d5f25",
+     "4.14 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~16.5 GB; fits a 24-32 GB GPU)", False),
+    ("iq4r-v4", "qwen3.8-27b-iq4r-v4.rad", 17626689536,
+     "65e224ec909f14ea6370e5b58680927e106545fb76dc34ed6d2f7261055ac922",
+     "4.47 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~17.6 GB; fits a 24-32 GB GPU)", False),
+    ("iq4r-l-v4", "qwen3.8-27b-iq4r-l-v4.rad", 18700496896,
+     "d57d1428218e20a4cd578c3e286f30a2e566e589c832bf5004f49e164cb48ae4",
+     "4.79 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~18.7 GB; fits a 24-32 GB GPU)", False),
+    ("iq5r-s-v4", "qwen3.8-27b-iq5r-s-v4.rad", 19637497856,
+     "fa19567007e666d968c072432dcc8ef74a923b9d69c9f9ef384c3cc7b149e2e7",
+     "5.07 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~19.6 GB; fits a 24-32 GB GPU)", False),
+    ("iq5r-v4", "qwen3.8-27b-iq5r-v4.rad", 20854829056,
+     "91b626df7b09186f1af7a69f74fc48d85c63d2fea77ada27828b0beddfb16026",
+     "5.43 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~20.9 GB; fits a 32 GB GPU)", False),
+    ("iq6r-s-v4", "qwen3.8-27b-iq6r-s-v4.rad", 22971936768,
+     "f8fdb88249424161233b0c57cff41b6afe9bea412a9cee408fbf5416cb889149",
+     "6.06 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~23.0 GB; fits a 32 GB GPU)", False),
+    ("iq6r-v4", "qwen3.8-27b-iq6r-v4.rad", 24234201088,
+     "35f022d7ceb113711b1775bad7854887a6c91d5ba9841f4b69c3040a6b268ad9",
+     "6.44 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~24.2 GB; fits a 32 GB GPU)", False),
+    ("iq6r-l-v4", "qwen3.8-27b-iq6r-l-v4.rad", 25919483904,
+     "1339a9dcd442d6016550a82f405c322839d933f633117a4eff55002cdcabddde",
+     "6.94 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~25.9 GB; fits a 32 GB GPU)", False),
+    ("iq7r-v4", "qwen3.8-27b-iq7r-v4.rad", 27535077376,
+     "1b790efa38ddf86883c9d21f1e33a6b7b039aed899b9a11f7a63df944e71cb61",
+     "7.42 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~27.5 GB; fits a 32 GB+ GPU)", False),
+    ("iq8r-v4", "qwen3.8-27b-iq8r-v4.rad", 29618270208,
+     "474cb9fc49714a56455a26c0ab3049bd029dc1abae31e4eb9cc66026f0edf04d",
+     "8.04 bpw IQR-V4 (.rad + embedded vision & DFlash2, ~29.6 GB; closest to full precision)", False),
+)
+QWEN38_IQR_V4_MODELS = {
+    name: {
+        "repo": _QWEN38_IQR_V4_REPO,
+        "file": fname,
+        "size": sz,
+        "sha256": sha,
+        "about": about,
+        **({"tested": True} if tested else {}),
+    }
+    for name, fname, sz, sha, about, tested in _QWEN38_IQR_V4_FILES
+}
+PLAIN_FAMILIES["qwen38-iqr-v4"] = {
+    "title": "Qwen3.8-27B IQR-V4", "by": "Qwen and StillDeadcode (Apache-2.0)",
+    "about": "27B dense: single-file .rad IQR-V4 trellis weights with embedded vision and DFlash 2 drafting",
+    "tag": "qwen3.8-27b-iqr-v4-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "kv_bytes": 65536,
+    "embedded_vision": "self", "refusal_cvec": "qwen38-27b",
+    "models": QWEN38_IQR_V4_MODELS,
+}
+PLAIN_FAMILIES["qwen38-iqr-v4-qsa"] = {
+    "title": "Qwen3.8-27B IQR-V4 (QSA)", "by": "Qwen, StillDeadcode and higa2515 (Apache-2.0)",
+    "about": "27B dense (.rad IQR-V4) with external long-context QSA indexers, embedded vision and DFlash 2 drafting",
+    "tag": "qwen3.8-27b-iqr-v4-qsa-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "qwen38_qsa": True,
+    "kv_bytes": 65536, "extra_vram_gb": 0.25, "embedded_vision": "self",
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "models": QWEN38_IQR_V4_MODELS,
+}
+PLAIN_FAMILIES["qwen38-iqr-v4-loop"] = {
+    "title": "Qwen3.8-27B IQR-V4 (Looped)", "by": "Qwen, StillDeadcode and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, embedded vision and calibrated MTP drafting",
+    "tag": "qwen3.8-27b-iqr-v4-loop-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4-loop", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.15, "embedded_vision": "self",
+    "refusal_cvec": "qwen38-27b", "models": QWEN38_IQR_V4_MODELS,
+}
+PLAIN_FAMILIES["qwen38-iqr-v4-loop-qsa"] = {
+    "title": "Qwen3.8-27B IQR-V4 (Looped + QSA)",
+    "by": "Qwen, StillDeadcode, higa2515 and sliderforthewin (Apache-2.0)",
+    "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, external QSA indexers, embedded vision and MTP",
+    "tag": "qwen3.8-27b-iqr-v4-loop-qsa-", "files_tag": "qwen3.8-27b-iqr-v4-",
+    "name": "qwen3.8-27b-iqr-v4-loop-qsa", "max_context": 262144,
+    "plain": True, "dense": True, "rad": True, "rad_dflash2": True, "qwen38_qsa": True, "qwen38_loop": True,
+    "kv_bytes": 81920, "extra_vram_gb": 1.40, "embedded_vision": "self",
+    "refusal_cvec": "qwen38-27b", "twindex": "qwen38-27b",
+    "models": QWEN38_IQR_V4_MODELS,
+}
 FAMILIES.update(PLAIN_FAMILIES)
+for _fn in ("qwen", "swift", "coder", "unsloth", "gyro", "gyro-coder", "signal2", "atomicchat", "sync", "edge0"):
+    FAMILIES[_fn]["refusal_cvec"] = "flash-next"
+for _fn in ("qwen", "swift", "coder", "unsloth", "gyro", "gyro-coder", "signal2", "atomicchat", "sync", "edge0",
+            "sc117", "sc117-swift", "huihui-swift", "huihui-unsloth"):
+    FAMILIES[_fn]["twindex"] = "flash-next"
 
 # How setup's questions and the launcher's window list the families: the model, its version (the original, or whose
 # changed copy) and its quantization (whose files), then the size (the user's decision of 2026-11-09: the families of
@@ -2045,25 +2827,44 @@ FAMILIES.update(PLAIN_FAMILIES)
 # kept; Ornith-1.5's sizes are of two quantizations (a size's own "quantizer").  BASES in the order setup lists them:
 # Qwen3.8-Flash-Next, the model of FIRST_CHOICE's first families, first.
 BASES = {"qwen3.8-flash-next": "Qwen3.8-Flash-Next",
+         "qwen3.8-27b": "Qwen3.8-27B",
+         "sensenova-loop-9b": "SenseNova-Loop-9B",
+         "inkling2-mini": "Inkling-2-Mini",
+         "usuzumi-inkling-2-mini": "Usuzumi-Inkling-2-Mini-A2.5B (v2)",
+         "edge0": "Edge0 (latent MoE)",
+         "ernie-5.5": "ERNIE-5.5-Flash-Preview",
+         "gigachat4-37b-a4b": "GigaChat 4 37B-A4B",
          "ornith-1.5": "Ornith-1.5-35B-A3B",
          "qwen3.6": "Qwen3.6-35B-A3B", "qwen3.5-9b": "Qwen3.5-9B", "qwen3.5-2b": "Qwen3.5-2B",
-         "llm-jp-4.1": "llm-jp-4.1-32b-a3b-thinking", "glm-5.3-flash": "GLM-5.3-Flash", "qwen3.5-0.8b": "Qwen3.5-0.8B",
-         "inkling2-mini": "Inkling-2-Mini",
-         "sensenova-loop-9b": "SenseNova-Loop-9B"}
+         "llm-jp-4.1": "llm-jp-4.1-32b-a3b-thinking", "glm-5.3-flash": "GLM-5.3-Flash",
+         "qwen3.5-0.8b": "Qwen3.5-0.8B",
+         "image-only": "Image generation only (no LLM)"}
 VARIANTS = {"original": "the original", "swift": "Swift 1.5 (UkisAI's fine-tune)",
             "coder": "Coder (half the experts, kept for code)", "sc117": "abliterated by SC117",
             "swift-sc117": "Swift 1.5, abliterated by SC117", "huihui-ai": "abliterated by huihui-ai",
             "swift-huihui-ai": "Swift 1.5, abliterated by huihui-ai", "dealignai": "uncensored by dealignai",
             "llmfan46": "uncensored by llmfan46", "hauhaucs": "uncensored by HauhauCS",
-            "signal-2": "Signal-2, agentionai's fine-tune"}
+            "indrasmirror": "uncensored by IndrasMirror",
+            "signal-2": "Signal-2, agentionai's fine-tune",
+            "qsa": "QSA (block-sparse long-context attention)",
+            "loop": "Looped (2- or 3-pass looped reasoning)",
+            "loop-qsa": "Looped + QSA"}
 QUANTIZERS = {"gsq-rco": "GSQ-RCO by ISTA-DASLab", "unsloth": "Unsloth",
+              "yasakani": "YASAKANI (trellis-coded .yskn)",
+              "iqr-v4": "IQR-V4 (.rad by StillDeadcode)",
               "gyro": "Gyro by agentionai", "sync": "Sync by hiruhiru2005",
               "ad": "AD by AtomicChat", "ornith-ai": "GGUFs by Ornith AI", "gsq-rco-pfeifferj": "GSQ-RCO by pfeifferj",
               "dealignai": "GGUFs by dealignai", "llm-jp": "GGUFs by LLM-jp", "apex": "APEX by SC117",
-              "hauhaucs": "GGUFs by HauhauCS", "inkling-sq": "SQ files by strata-engine",
-              "inkling-qsa": "SQ files by strata-engine, with a QSA indexer",
-              "fit": "FIT GGUFs by SC117", "fit-qsa": "FIT GGUFs by SC117, with a QSA indexer",
-              "qsa": "SenseNova QSA indexers",
+              "hauhaucs": "GGUFs by HauhauCS",
+              "concept": "weight-edited GGUFs by ConceptCountry",
+              "inkling-sq": "SQ files by strata-engine",
+              "usuzumi": "CED-MoE GGUFs by shibadogcap",
+              "edge0": "Latent-MoE packs by Edge0",
+              "maya": "Maya GGUFs by peasantsmith",
+              "xq-uncensored": "XQ-Uncensored GGUF by IndrasMirror",
+              "mxfp4": "Official MXFP4 safetensors by Baidu",
+              "qsa": "SenseNova QSA indexers", "ai-sage": "GGUFs by SaluteDevices (ai-sage)",
+              "images-only": "Image generation and tools only",
               "own": "your own files"}
 TIERS = {  # family: (model, version, quantization), in the order each level lists them
     "qwen": ("qwen3.8-flash-next", "original", "gsq-rco"),
@@ -2079,6 +2880,43 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "sc117-swift": ("qwen3.8-flash-next", "swift-sc117", "gsq-rco"),
     "huihui-unsloth": ("qwen3.8-flash-next", "huihui-ai", "unsloth"),
     "huihui-swift": ("qwen3.8-flash-next", "swift-huihui-ai", "gsq-rco"),
+    # Qwen3.8-27B: Loop + QSA first (default ON for external add-ons), YASAKANI and IQR-V4 first among quantizers.
+    "qwen38-yasakani-loop-qsa": ("qwen3.8-27b", "loop-qsa", "yasakani"),
+    "qwen38-iqr-v4-loop-qsa": ("qwen3.8-27b", "loop-qsa", "iqr-v4"),
+    "qwen38-27b-loop-qsa": ("qwen3.8-27b", "loop-qsa", "unsloth"),
+    "qwen38-27b-loop-qsa-concept": ("qwen3.8-27b", "loop-qsa", "concept"),
+    "qwen38-yasakani-qsa": ("qwen3.8-27b", "qsa", "yasakani"),
+    "qwen38-iqr-v4-qsa": ("qwen3.8-27b", "qsa", "iqr-v4"),
+    "qwen38-27b-qsa": ("qwen3.8-27b", "qsa", "unsloth"),
+    "qwen38-27b-qsa-concept": ("qwen3.8-27b", "qsa", "concept"),
+    "qwen38-yasakani-loop": ("qwen3.8-27b", "loop", "yasakani"),
+    "qwen38-iqr-v4-loop": ("qwen3.8-27b", "loop", "iqr-v4"),
+    "qwen38-27b-loop": ("qwen3.8-27b", "loop", "unsloth"),
+    "qwen38-27b-loop-concept": ("qwen3.8-27b", "loop", "concept"),
+    "qwen38-yasakani": ("qwen3.8-27b", "original", "yasakani"),
+    "qwen38-iqr-v4": ("qwen3.8-27b", "original", "iqr-v4"),
+    "qwen38-27b": ("qwen3.8-27b", "original", "unsloth"),
+    "qwen38-27b-concept": ("qwen3.8-27b", "original", "concept"),
+    "sensenova-loop-qsa": ("sensenova-loop-9b", "original", "qsa"),
+    # Inkling-2-Mini: QSA first (default ON), 5 providers (YASAKANI .yskn v2, official .strata, Unsloth, ISTA-DASLab,
+    # StillDeadcode IQR-V4 .rad).
+    "inkling-yasakani-qsa": ("inkling2-mini", "qsa", "yasakani"),
+    "inkling-qsa": ("inkling2-mini", "qsa", "inkling-sq"),
+    "inkling-unsloth-qsa": ("inkling2-mini", "qsa", "unsloth"),
+    "inkling-gsq-rco-qsa": ("inkling2-mini", "qsa", "gsq-rco"),
+    "inkling-iqr-v4-qsa": ("inkling2-mini", "qsa", "iqr-v4"),
+    "inkling-yasakani": ("inkling2-mini", "original", "yasakani"),
+    "inkling": ("inkling2-mini", "original", "inkling-sq"),
+    "inkling-unsloth": ("inkling2-mini", "original", "unsloth"),
+    "inkling-gsq-rco": ("inkling2-mini", "original", "gsq-rco"),
+    "inkling-iqr-v4": ("inkling2-mini", "original", "iqr-v4"),
+    # Standalone manual-select models (not in FIRST_CHOICE).
+    "usuzumi": ("usuzumi-inkling-2-mini", "original", "usuzumi"),
+    "edge0": ("edge0", "original", "edge0"),
+    "ernie55-maya": ("ernie-5.5", "original", "maya"),
+    "ernie55-uncensored": ("ernie-5.5", "indrasmirror", "xq-uncensored"),
+    "ernie55-mxfp4": ("ernie-5.5", "original", "mxfp4"),
+    "gigachat4": ("gigachat4-37b-a4b", "original", "ai-sage"),
     "ornith": ("ornith-1.5", "original", "ornith-ai"),
     "ornith-uncensored": ("ornith-1.5", "dealignai", "dealignai"),
     "qwen36": ("qwen3.6", "original", "unsloth"),
@@ -2089,32 +2927,92 @@ TIERS = {  # family: (model, version, quantization), in the order each level lis
     "llmjp": ("llm-jp-4.1", "original", "llm-jp"),
     "glm53": ("glm-5.3-flash", "original", "unsloth"),
     "qwen35-0.8b": ("qwen3.5-0.8b", "original", "unsloth"),
-    "inkling": ("inkling2-mini", "original", "inkling-sq"),
-    "inkling-qsa": ("inkling2-mini", "original", "inkling-qsa"),
-    "inkling-ablit": ("inkling2-mini", "sc117", "inkling-sq"),
-    "inkling-ablit-qsa": ("inkling2-mini", "sc117", "inkling-qsa"),
-    "inkling-ablit-gguf": ("inkling2-mini", "sc117", "fit"),
-    "inkling-ablit-gguf-qsa": ("inkling2-mini", "sc117", "fit-qsa"),
-    "sensenova-loop-qsa": ("sensenova-loop-9b", "original", "qsa"),
+    "image-only": ("image-only", "original", "images-only"),
+}
+# Option A: the unified --qsa / --loop / --loop-passes options control the add-ons on every model that takes them.
+# The -qsa / -loop / -loop-qsa duplicate entries stay registered (backward compat, the recommendation ladder and the
+# install backend) but are hidden from the menu (menu_hidden); a base family + the options resolves to them
+# (resolve_addon_family), and a hidden variant maps back to its base for the menu / recommendation (addon_base).
+ADDON_QSA_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen38-iqr-v4",
+                   "inkling", "inkling-yasakani", "inkling-unsloth", "inkling-gsq-rco", "inkling-iqr-v4", "usuzumi"}
+ADDON_LOOP_BASES = {"qwen38-27b", "qwen38-27b-concept", "qwen38-yasakani", "qwen38-iqr-v4",
+                    "qwen", "unsloth", "gyro", "sync", "atomicchat", "swift", "sc117", "sc117-swift",
+                    "huihui-unsloth", "huihui-swift", "signal2"}
+for _f, _d in FAMILIES.items():
+    if _f in ADDON_QSA_BASES:
+        _d["qsa_addon"] = True
+    if _f in ADDON_LOOP_BASES:
+        _d["loop_addon"] = True
+    _tier = TIERS.get(_f)
+    if _tier and _tier[0] in ("qwen3.8-27b", "inkling2-mini") and _tier[1] in ("qsa", "loop", "loop-qsa"):
+        _d["menu_hidden"] = True
+
+
+def resolve_addon_family(family: str, qsa: str | None, loop: str | None) -> str:
+    """The family a base + the --qsa / --loop options install: the matching -qsa / -loop / -loop-qsa variant of the
+    same model and quantization (Qwen3.8-27B / Inkling-2-Mini).  A variant already chosen, or a model whose add-on is
+    handled elsewhere (Usuzumi's own QSA, Flash-Next's Looped adapter), is returned unchanged."""
+    t = TIERS.get(family)
+    if not t or t[1] != "original" or t[0] not in ("qwen3.8-27b", "inkling2-mini"):
+        return family
+    base, _, quant = t
+    fam = FAMILIES[family]
+    qsa_on = bool(fam.get("qsa_addon")) and (qsa or "on") == "on"
+    loop_on = bool(fam.get("loop_addon")) and (loop or "on") == "on"
+    want = "loop-qsa" if qsa_on and loop_on else "qsa" if qsa_on else "loop" if loop_on else "original"
+    if want == "original":
+        return family
+    return next((f for f, (b, v, q) in TIERS.items() if b == base and q == quant and v == want), family)
+
+
+def addon_base(family: str) -> str:
+    """The base (original) family a hidden -qsa / -loop / -loop-qsa variant maps to for the menu / recommendation."""
+    t = TIERS.get(family)
+    if not t or t[1] == "original":
+        return family
+    base, _, quant = t
+    return next((f for f, (b, v, q) in TIERS.items() if b == base and q == quant and v == "original"), family)
+
+
+def resolved_loop_passes(a, default: int) -> int:
+    """The Looped adapter's pass count: --loop-passes 2 / 3 / 1 (exact identity), or auto (the adapter's own count:
+    Flash-Next 2, Qwen3.8-27B v3.1/ckpt_200 3, ckpt_final 2)."""
+    v = getattr(a, "loop_passes", None)
+    return int(v) if v in ("1", "2", "3") else default
+
+
+# Deprecated family aliases redirected to base family (+ refusal-removal ON) with a warning.
+FAMILY_ALIASES: dict[str, tuple[str, bool]] = {
+    "inkling-ablit": ("inkling", True),
+    "inkling-ablit-qsa": ("inkling-qsa", True),
+    "inkling-ablit-gguf": ("inkling-gsq-rco", True),
+    "inkling-ablit-gguf-qsa": ("inkling-gsq-rco-qsa", True),
+    "qwen38-27b-hauhaucs": ("qwen38-27b", True),
+    "qwen38-27b-qsa-hauhaucs": ("qwen38-27b-qsa", True),
+    "qwen38-27b-loop-hauhaucs": ("qwen38-27b-loop", True),
+    "qwen38-27b-loop-qsa-hauhaucs": ("qwen38-27b-loop-qsa", True),
+    "qwen38-27b-huihui": ("qwen38-27b", True),
+    "qwen38-27b-qsa-huihui": ("qwen38-27b-qsa", True),
+    "qwen38-27b-loop-huihui": ("qwen38-27b-loop", True),
+    "qwen38-27b-loop-qsa-huihui": ("qwen38-27b-loop-qsa", True),
 }
 # a model's line in setup's first question where its original family's "about" does not say what the model is
 BASE_ABOUT = {"qwen3.8-flash-next": "Qwen's model, the one XeStrata is made for"}
 # Signal-2's RAM at its peak (GiB, the engine's resident set): 58.6 to 64.4 in the runs of 2026-11-22 (Arc Pro B70,
 # its n-gram table in RAM: --ple-io ram, 1K and 4K prompts, 512 tokens of decode), the largest kept
 SIGNAL2_PEAK_RAM_GB = 64.4
-# the families a first install is offered, in this order (the user's decision of 2026-11-22): the first this PC runs
-# (first_choice).  Each: (family, the sizes it is offered in, best first, or None: the one recommend_size takes;
-# the RAM it takes at its peak, which the RAM must hold with LOW_RAM_HEADROOM_GB beside it, or None; whether most of
-# the size's experts must be in the GPUs' cache, gpu_holds_most).  Swift 1.5's SC117 copy, IQ3_S where it runs with
-# most of its experts on the GPUs, else IQ3_XXS so (VRAM about 31.2 and 27.5 GB: a 32 GB card); else Signal-2 where
-# the RAM holds its peak (74.4 GiB: a 64 GB PC, 62.7 as ram_gb reads it, does not; a 96 GB one does); else Sync (XS,
-# S or M); else Inkling-2-Mini (SC117's abliterated .strata with the QSA indexer, the user's decision of 2026-11-26
-# replacing the plain QSA entry); else SenseNova-Loop-9B (QSA); else Qwen3.5-2B (LAST_CHOICE), offered when nothing
-# else runs.  A family that is not in FAMILIES is passed over.
-FIRST_CHOICE = (("sc117-swift", ("IQ3_S", "IQ3_XXS"), None, True), ("signal2", None, SIGNAL2_PEAK_RAM_GB, False),
-                ("sync", None, None, False), ("inkling-ablit-qsa", None, None, False),
-                ("sensenova-loop-qsa", None, None, False),
-                ("qwen35-2b", None, None, False))
+# First-install recommendation ladder (first_choice).
+# Each entry: (family, sizes_best_first_or_None, peak_ram_gb_or_None, gpu_holds_most, min_gpus).
+# Multi-GPU (n_gpus >= 2 and fits): sc117-swift (IQ3_S / IQ3_XXS) first.
+# Standard (single GPU etc.): 1) Sync, 2) Qwen3.8-27B YASAKANI Loop QSA, 3) SenseNova-Loop-9B (QSA), 4) Qwen3.5-2B.
+# Manual-select only (never in FIRST_CHOICE): signal2, ERNIE-5.5, GigaChat 4 37B-A4B, Edge0, Usuzumi v2, image-only.
+FIRST_CHOICE = (
+    ("sc117-swift", ("IQ3_S", "IQ3_XXS"), None, True, 2),
+    ("sync", None, None, False, 1),
+    ("qwen38-yasakani-loop-qsa", None, None, False, 1),
+    ("sensenova-loop-qsa", None, None, False, 1),
+    ("qwen35-2b", None, None, False, 1),
+)
 LAST_CHOICE = "qwen35-2b"
 
 
@@ -2149,6 +3047,12 @@ for _fam in PLAIN_FAMILIES.values():                 # the other models' files, 
         _m = _fam["mmproj"]
         REPO_PINS.setdefault(_m["repo"], {})[_m["path"].rsplit("/", 1)[-1]] = (_m["size"], _m["sha256"])
 
+for _kind, _repo in YASAKANI_REPOS.items():
+    REPO_PINS[_repo] = YASAKANI_FILES[_kind]
+REPO_PINS[QWEN38_QSA_REPO] = QWEN38_QSA_FILES
+REPO_PINS[QWEN38_LOOP_REPO] = QWEN38_LOOP_FILES
+REPO_PINS[FLASH_LOOP_REPO] = FLASH_LOOP_FILES
+
 
 # the translation models' GGUFs (serve/translate.py's MODELS), at HF_REVISIONS' commits: file -> (bytes, sha256)
 TRANSLATE_FILES = {
@@ -2170,14 +3074,238 @@ MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 ALT_READERS = {MMPROJ: ("mmproj-F16.gguf", 904004000,
                         "1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980")}
 _ALT_MARK = re.compile(r"alt-reader sha256 ([0-9a-f]{64})")
-# EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
-# under the Qwen Community License, so in third_party/nonfree (XeStrata runs without that folder)
-ESP_VECTOR = (ROOT / "third_party" / "nonfree" / "experimental-speed-projection" /
-              "Qwen3.8-Flash-Next-experimental-speed-projection.gguf")
-ESP_SIZE, ESP_SHA256 = 483520, "ef0724c5b79297e481017be85769832bc26eb220c984ecba2b0e1b0c8426312b"
-# the families it applies to: the Coder and Unsloth's files are the same model's residual stream (Unsloth's: the
-# user's decision of 2026-10-22)
-SPEED_PROJECTION_FAMILIES = ("qwen", "coder", "unsloth")
+# Refusal-removal control vectors published on Hugging Face (pinned revisions, exact sizes and SHA-256 digests).
+# Fetched automatically to <data>/models/cvec/ and enabled by default on non-abliterated models that support them.
+REFUSAL_CVECS: dict[str, dict[str, Any]] = {
+    "flash-next": {
+        "repo": "MistVVK/Qwen3.8-Flash-Next-Refusal-Removal",
+        "file": "qwen3.8-flash-next-refusal-removal-rank1.gguf",
+        "size": 10432,
+        "sha256": "9fa930c11cf17864b82ef9778eb3ee49492b30464acd021e9b0f568f0c88ae50",
+        "layers": (0, 47),
+        "mode": "block-project",
+        "dir": None,
+        "scale": "1.0",
+    },
+    "qwen38-27b": {
+        "repo": "MistVVK/Qwen3.8-27B-Refusal-Removal",
+        "file": "qwen3.8-27b-refusal-removal-rank1.gguf",
+        "size": 20672,
+        "sha256": "740c9671113aea9934e11f137a48d1334485c7b19c92868aa460317414e71d4e",
+        "layers": (17, 51),
+        "mode": "block-project",
+        "dir": None,
+        "scale": "1.3",
+    },
+    "inkling2": {
+        "repo": "MistVVK/Inkling-2-Mini-Refusal-Removal",
+        "file": "inkling-2-mini-refusal-removal-rank1.gguf",
+        "size": 185344,
+        "sha256": "3e429dd82926763fdb7b1badda34baf9b7fe7b0da4fa3a3f37ed99b7c5976c28",
+        "layers": (4, 23),
+        "mode": "block-project",
+        "dir": "per-layer",
+        "scale": "1.0",
+    },
+}
+for _cv in REFUSAL_CVECS.values():
+    REPO_PINS.setdefault(_cv["repo"], {})[_cv["file"]] = (_cv["size"], _cv["sha256"])
+
+# Twindex dual-index KV compression fits (.twx), auto-fetched to <data>/models/twindex/ (engine Auto mode is ON).
+TWINDEX_FITS: dict[str, dict[str, Any]] = {
+    "flash-next": {
+        "repo": "MistVVK/Qwen3.8-Flash-Next-Twindex",
+        "file": "3ea7ca8401224dce460a0f9d87eeb6cb558da21e23442b0460ee87f1c8f187e4.twx",
+        "size": 792640,
+        "sha256": "3c39f513392c47a7d55ff054a7725db10ad0b1d067c63c092c82ec20d6b05f39",
+    },
+    "sensenova": {
+        "repo": "MistVVK/SenseNova-Loop-9B-QSA-GGUF",
+        "file": "c326a7f8eb158472f39f2a03ced329b2663a8b4abc2c3415aa00f262bdff5c8d.twx",
+        "size": 924736,
+        "sha256": "192fb4d1e1181b950aa72c7fd5c784fdc94da0eb67967f1852c7c959cb35d9ac",
+    },
+    "inkling2": {
+        "repo": "MistVVK/Inkling-2-Mini-QSA-Twindex",
+        "file": "b1d68173617821a7ce4a110c3ce3a4335fdce331b8d217f1d17517302c2725f7.twx",
+        "size": 528448,
+        "sha256": "1a0774a84c243c6079bb02387beeabdaca06cc712f431ab381abef51a09a5df2",
+    },
+    "qwen38-27b": {
+        "repo": "MistVVK/Qwen3.8-27B-QSA-Twindex",
+        "file": "49b87f80c3b5aa169c222dded7a4f8d530bca63076e32700a693384fff332866.twx",
+        "size": 1056832,
+        "sha256": "0636cb0f82a96c2ae859564551bcd04e82a1bc03edb831e34df12470c5144734",
+    },
+}
+for _tw in TWINDEX_FITS.values():
+    REPO_PINS.setdefault(_tw["repo"], {})[_tw["file"]] = (_tw["size"], _tw["sha256"])
+
+LEGACY_ESP_NAME = "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+
+
+def family_refusal_cvec_key(family: str) -> str | None:
+    """Refusal-removal control-vector key for `family`, or None when unsupported or already abliterated."""
+    fam = FAMILIES.get(family) or {}
+    if fam.get("abliterated") or fam.get("image_only"):
+        return None
+    return fam.get("refusal_cvec")
+
+
+def family_supports_vision(family: str) -> bool:
+    """Whether any size of `family` supports image input (for the unified 3-badge model list)."""
+    fam = FAMILIES.get(family) or {}
+    if fam.get("image_only"):
+        return False
+    if fam.get("plain"):
+        return bool(fam.get("mmproj") or fam.get("vision") or fam.get("embedded_vision"))
+    if fam.get("edge0"):
+        return bool(fam.get("vision", True))
+    return fam.get("vision") is not False or any(
+        MODELS[m].get("vision", fam.get("vision")) is not False for m in family_sizes(family) if m in MODELS
+    )
+
+
+def fetch_refusal_cvec(data: Path, key: str) -> Path:
+    """Download and verify the pinned Hugging Face refusal-removal cvec into <data>/models/cvec/."""
+    spec = REFUSAL_CVECS[key]
+    dst = data / "models" / "cvec" / spec["file"]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not (dst.exists() and done(dst)):
+        download(hf(spec["repo"]) + spec["file"], dst, "refusal-removal control vector")
+    verify_sha256(dst, spec["size"], spec["sha256"])
+    model_terms.fetch([spec["repo"]], say=warn, timeout=30, terms=MODEL_TERMS)
+    return dst
+
+
+def fetch_twindex(data: Path, key: str | None) -> Path | None:
+    """Download and verify the pinned Twindex .twx fit into <data>/models/twindex/ (non-fatal on failure)."""
+    if not key or key not in TWINDEX_FITS:
+        return None
+    spec = TWINDEX_FITS[key]
+    dst = data / "models" / "twindex" / spec["file"]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() and done(dst):
+        try:
+            verify_sha256(dst, spec["size"], spec["sha256"])
+            return dst
+        except SystemExit:
+            dst.unlink(missing_ok=True)
+    try:
+        download(hf(spec["repo"]) + spec["file"], dst, "Twindex KV compression fit")
+        verify_sha256(dst, spec["size"], spec["sha256"])
+        model_terms.fetch([spec["repo"]], say=warn, timeout=30, terms=MODEL_TERMS)
+        ok(f"Twindex fit ready: {dst.name}")
+        return dst
+    except (SystemExit, OSError, Exception) as e:  # noqa: BLE001
+        warn(f"Twindex fit {spec['file']} could not be fetched ({e}); native QSA will be used")
+        dst.unlink(missing_ok=True)
+        return None
+
+
+def append_refusal_cvec_args(args: list[str], cvec_path: Path, key: str) -> None:
+    """Append the engine's control-vector CLI arguments for refusal removal."""
+    spec = REFUSAL_CVECS[key]
+    lo, hi = spec["layers"]
+    args += ["--control-vector-scaled", f"{cvec_path}:{spec['scale']}",
+             "--control-vector-layer-range", str(lo), str(hi),
+             "--cvec-mode", spec["mode"]]
+    if spec.get("dir"):
+        args += ["--cvec-dir", spec["dir"]]
+
+
+def strip_cvec_args(args: list[str]) -> list[str]:
+    """Remove all control-vector CLI flags from an engine argument list."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok in ("--control-vector", "--control-vector-scaled", "--cvec-mode", "--cvec-dir"):
+            i += 2
+            continue
+        if tok == "--control-vector-layer-range":
+            i += 3
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def resolve_refusal_removal(a, family: str, fam: dict, data: Path) -> tuple[Path | None, str | None]:
+    """Resolve --refusal-removal with Layer-1 double-abliteration prevention.
+    Returns (cvec_path, cvec_key) or (None, None)."""
+    raw = (getattr(a, "refusal_removal", None) or "").strip()
+    key = family_refusal_cvec_key(family)
+    if fam.get("abliterated"):
+        if raw and raw.lower() not in ("off", "no", "n", "0"):
+            warn(f"{fam['title']} is already abliterated: ignoring --refusal-removal to prevent double abliteration")
+        return None, None
+    if key is None:
+        if raw and raw.lower() not in ("off", "no", "n", "0"):
+            warn(f"refusal-removal control vector is not available for {fam['title']}: left off")
+        return None, None
+    choice = raw
+    if not choice:
+        choice = ask_option("refusal-removal", a.yes)
+    if choice.lower() in ("off", "no", "n", "0"):
+        ok("refusal removal: off")
+        return None, None
+    if choice.lower() in ("on", "yes", "y", "1"):
+        path = fetch_refusal_cvec(data, key)
+        ok(f"refusal removal: ON ({path.name})")
+        return path, key
+    custom_path = Path(choice).expanduser().resolve()
+    if not custom_path.is_file():
+        fail(f"refusal-removal control vector is missing: {custom_path}")
+    ok(f"refusal removal: ON ({custom_path})")
+    return custom_path, key
+
+
+def _is_legacy_esp_path(path_str: str) -> bool:
+    p = path_str.replace("\\", "/")
+    return LEGACY_ESP_NAME in p or "experimental-speed-projection" in p
+
+
+def migrate_legacy_esp_configs(data: Path) -> None:
+    """On --setup, migrate existing xestrata-*.json configs referencing the removed ESP vector to HF cvec."""
+    if not CONF.is_dir():
+        return
+    for cfg_path in sorted(CONF.glob("xestrata-*.json")):
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("args"), list):
+            continue
+        args = [str(x) for x in cfg["args"]]
+        cvec_val = None
+        for idx, tok in enumerate(args[:-1]):
+            if tok in ("--control-vector-scaled", "--control-vector"):
+                cvec_val = args[idx + 1]
+                break
+        if not cvec_val:
+            continue
+        cvec_file = cvec_val.rsplit(":", 1)[0] if ":" in cvec_val else cvec_val
+        if not _is_legacy_esp_path(cvec_file):
+            continue
+        fam_id = cfg.get("family") or choices_from_config(cfg_path).get("family") or "qwen"
+        if fam_id in FAMILY_ALIASES:
+            fam_id = FAMILY_ALIASES[fam_id][0]
+        new_args = strip_cvec_args(args)
+        key = family_refusal_cvec_key(fam_id)
+        if key:
+            try:
+                new_path = fetch_refusal_cvec(data, key)
+            except (SystemExit, OSError, Exception) as e:  # noqa: BLE001
+                warn(f"could not fetch HF refusal-removal cvec while migrating {cfg_path.name} ({e}); "
+                     "removed legacy ESP reference")
+            else:
+                append_refusal_cvec_args(new_args, new_path, key)
+                ok(f"migrated {cfg_path.name} from legacy experimental-speed-projection to {new_path.name}")
+        else:
+            ok(f"removed legacy experimental-speed-projection from {cfg_path.name} (not applicable)")
+        cfg["args"] = new_args
+        write_config(cfg_path, cfg)
 
 
 def hf_repo(url: str) -> str | None:
@@ -2199,6 +3327,10 @@ def family_repos(family: str, model: str | None = None) -> list[tuple[str, str]]
         for m, d in fam.get("models", {}).items():
             if (model is None or m == model) and (repo := d.get("repo")):
                 out.append(("model", repo))
+        if fam.get("qwen38_qsa"):
+            out.append(("model", QWEN38_QSA_REPO))
+        if fam.get("qwen38_loop"):
+            out.append(("model", QWEN38_LOOP_REPO))
         if fam.get("mmproj"):
             out.append(("mmproj", fam["mmproj"]["repo"]))
     else:
@@ -2219,36 +3351,37 @@ def family_license(family: str) -> str | None:
     return f"{t['license']}: https://huggingface.co/{repo}" if t else None
 
 
-# the versions with the refusals removed in their weights, which setup points to when the projection is chosen; the
-# projection itself is never applied to them (not in SPEED_PROJECTION_FAMILIES)
-ABLITERATED_FAMILIES = ("sc117", "sc117-swift", "huihui-swift", "huihui-unsloth")
-
-
-def esp_release_url(name: str) -> str:
-    """A file of the vector's folder at the installed version's tag on GitHub: the package leaves third_party/nonfree
-    out, so its setup downloads the vector from there."""
-    return (f"https://raw.githubusercontent.com/MistVVK/XeStrata/xe{source_version()}/"
-            f"third_party/nonfree/experimental-speed-projection/{name}")
-
-
-def esp_download(data: Path) -> Path | None:
-    """The package's copy of ESP_VECTOR in the data folder, downloaded with its license; None when the version's tag
-    is not on GitHub (a package built from an unreleased tree)."""
-    dst = data / "experimental-speed-projection" / ESP_VECTOR.name
-    if not (dst.exists() and done(dst)) and not reachable(esp_release_url(ESP_VECTOR.name), timeout=30):
-        warn(f"the experimental speed projection's vector is not at {esp_release_url(ESP_VECTOR.name)}: left off. "
-             "Pass --experimental-speed-projection <its GGUF>")
-        return None
-    download(esp_release_url("LICENSE"), dst.with_name("LICENSE"), "the experimental speed projection's license")
-    download(esp_release_url(ESP_VECTOR.name), dst, "the experimental speed projection's vector")
-    verify_sha256(dst, ESP_SIZE, ESP_SHA256)
-    return dst
+# the versions with the refusals removed in their weights (for reference; abliterated=True is on each family)
+ABLITERATED_FAMILIES = tuple(f for f, d in FAMILIES.items() if d.get("abliterated"))
 
 
 # the image encoder on the GPU (~1.2 GB at 1024 image tokens) warms up before the engine starts, so the engine
 # sizes its expert slots around it and the default reserve (700 MiB) is enough; engines before 0.1.2 need more
 VISION = {"gpu": {"max_tokens": 1024, "reserve_mib": 700},
           "cpu": {"max_tokens": 300, "reserve_mib": 700}}
+# Image detail presets: (max_tokens, min_tokens) per reader kind.  Kept identical to serve/server.py's
+# VISION_DETAIL_TIERS (checked by tools/test_vision_detail.py).
+VISION_DETAIL_TIERS: dict[str, dict[str, tuple[int, int]]] = {
+    "low":   {"gpu": (1024, 1024), "cpu": (300, 0)},
+    "high":  {"gpu": (4096, 1024), "cpu": (1024, 1024)},
+    "xhigh": {"gpu": (8192, 1024), "cpu": (1024, 1024)},
+}
+VISION_HIGH_MIN_CTX = 131072
+# Baseline GPU reader VRAM measured at max_tokens=1024 (1,152 warm-up rows, upstream 79dc46376: 1,342 MiB) plus the
+# scratch-buffer growth above 1,152 rows (Vision::scratch_bytes in src/core/vision.cpp: 229,280 B/token).
+VISION_VRAM_BASE_MIB = 1342
+VISION_VRAM_BASE_ROWS = 1152
+VISION_SCRATCH_BYTES_PER_TOKEN = 229280
+
+
+def vision_vram_mib(max_tokens: int) -> int:
+    """Estimated GPU VRAM (MiB) the picture reader holds when warmed up at `max_tokens` (0 = 2048x2048 warm-up)."""
+    rows = (max_tokens + max_tokens // 8) if max_tokens > 0 else 4096
+    delta_rows = max(0, rows - VISION_VRAM_BASE_ROWS)
+    delta_mib = (delta_rows * VISION_SCRATCH_BYTES_PER_TOKEN + (1 << 20) - 1) >> 20
+    return VISION_VRAM_BASE_MIB + delta_mib
+
+
 EXE = "xestrata-engine.exe" if WIN else "xestrata-engine"
 IMAGE_EXE = "xestrata-image.exe" if WIN else "xestrata-image"   # the image engine (serve/images.py), built with it
 # the picture reader: the engine's own vision encoder (strata-vision, built with the engine), on the GPU with "gpu"
@@ -3677,20 +4810,30 @@ def linux_nvidia_libs(makers: set, data: Path, names: list) -> None:
     nvidia_libs_dir: into nvidia_libs_dir, which the engine's library path holds (nvidia_lib_dirs), with --target
     (Ubuntu's Python refuses --user, PEP 668), --upgrade (a target folder's packages are otherwise kept as they are)
     and --no-deps (what the distribution has, it gives)."""
-    import ctypes.util
     import importlib.util
     import shlex
     if WIN or "nvidia" not in makers or not names:
         return
     dirs = [Path(d) for d in nvidia_lib_dirs(data)]
+    ldcache = ldconfig_print()
+    major = next((m.group(1) or m.group(2) for n in names
+                  if (m := re.search(r"-cu(\d+)\b|==(\d+)\.", n))), None)
 
-    def found(lib: str) -> bool:
-        return bool(ctypes.util.find_library(lib)) or any(next(d.glob(f"lib{lib}.so.*"), None) for d in dirs
-                                                          if d.is_dir())
-    missing = [what for what, lib, want in (("cuBLAS for the matrix products", "cublas",
-                                             any(n.startswith("nvidia-cublas") for n in names)),
-                                            ("cuDNN for the image engine's attention", "cudnn", True))
-               if want and not found(lib)]
+    def found(soname: str) -> bool:
+        if re.search(rf"\b{re.escape(soname)}(?:\.\d+|\s)", ldcache):
+            return True
+        if soname.endswith("."):
+            return any(next(d.glob(f"{soname}*"), None) for d in dirs if d.is_dir())
+        return any((d / soname).exists() or next(d.glob(f"{soname}.*"), None)
+                   for d in dirs if d.is_dir())
+
+    cudart_so = f"libcudart.so.{major}" if major else "libcudart.so."
+    cublas_so = f"libcublas.so.{major}" if major else "libcublas.so."
+    missing = [what for what, so, want in (
+        ("cuBLAS for the matrix products", cublas_so, any(n.startswith("nvidia-cublas") for n in names)),
+        ("cuDNN for the image engine's attention", "libcudnn.so.9", any(n.startswith("nvidia-cudnn") for n in names)),
+        ("CUDA runtime for cuDNN", cudart_so, any(n.startswith("nvidia-cuda-runtime") for n in names)))
+               if want and not found(so)]
     if not missing:
         return
     warn(f"faster with NVIDIA's {' and '.join(missing)} (not free software; without them XeStrata's own kernels do "
@@ -5254,7 +6397,7 @@ def gguf_dir_renamed(shards: list, fam: dict, model: str) -> None:
 
 CUSTOM = "custom"                                      # the family of a model from the user's own files (--gguf)
 # the architectures the plain engine runs (plain_generate.cpp) besides Qwen3.8-Flash-Next's qwen4exp
-PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "glm5next")
+PLAIN_ARCHS = ("qwen35moe", "qwen35", "qwen3moe", "glm5-next", "gigachat4", "glm5next")
 # the last: GLM's other spelling
 
 
@@ -5587,6 +6730,92 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
         fail(f"{s.name} has the wrong SHA-256 ({digest}, expected {sha}): deleted",
              "run setup again to download it again")
     mark(s, f"sha256 {sha}")
+
+
+def fetch_yasakani(kind: str, models_dir: Path, need_draft: bool = True) -> Path:
+    """Fetch the pinned YASAKANI model; its two identical draft files have one shared inode per models directory."""
+    files = YASAKANI_FILES[kind]
+    repo = YASAKANI_REPOS[kind]
+    folder = models_dir / f"qwen3.8-27b-yasakani-{kind}"
+    shared = models_dir / "qwen3.8-27b-yasakani-draft"
+    folder.mkdir(parents=True, exist_ok=True)
+    if need_draft:
+        shared.mkdir(parents=True, exist_ok=True)
+    for name, (size, sha) in files.items():
+        if name == "kvq_u5.bin":                       # the KV profile is fetched when its decoder is needed
+            continue
+        dst = folder / name
+        if name in ("bdraft2_k8.yskn", "bdraft2_k8.shead"):
+            if not need_draft:
+                continue
+            source = shared / name
+            # A pre-existing destination is checked before linking; it may be a partial or different file.
+            if dst.exists():
+                verify_sha256(dst, size, sha)
+            if not source.exists():
+                if dst.exists():
+                    os.link(dst, source)
+                else:
+                    download(hf(repo) + name, source)
+            verify_sha256(source, size, sha)
+            if dst.exists() and not os.path.samefile(source, dst):
+                dst.unlink()
+            if not dst.exists():
+                os.link(source, dst)
+            mark(dst, f"sha256 {sha}")
+        else:
+            if not dst.exists() or not done(dst):
+                download(hf(repo) + name, dst)
+            verify_sha256(dst, size, sha)
+    return folder / YASAKANI_WEIGHT_FILE[kind]
+
+
+def fetch_qwen38_adapters(models_root: Path, need_qsa: bool, need_loop: bool) -> dict[str, Path]:
+    """Fetch shared external QSA / Looped sidecars for Qwen3.8-27B once per models directory."""
+    out: dict[str, Path] = {}
+    if not need_qsa and not need_loop:
+        return out
+    shared = models_root / "qwen3.8-27b-adapters"
+    shared.mkdir(parents=True, exist_ok=True)
+    if need_qsa:
+        for name, (size, sha) in QWEN38_QSA_FILES.items():
+            dst = shared / name
+            if not dst.exists() or not done(dst):
+                download(hf(QWEN38_QSA_REPO) + name, dst, "QSA indexer")
+            verify_sha256(dst, size, sha)
+            out[name] = dst
+    if need_loop:
+        for name, (size, sha) in QWEN38_LOOP_FILES.items():
+            dst = shared / name
+            if not dst.exists() or not done(dst):
+                download(hf(QWEN38_LOOP_REPO) + name, dst, "Looped adapter")
+            verify_sha256(dst, size, sha)
+            out[name] = dst
+    return out
+
+
+def fetch_flash_loop(data: Path) -> Path:
+    """Fetch alesha-pro's Looped-Qwen3.8-Flash-Next adapter (MIT) into <data>/models/looped-flash-next/ once, checking
+    the pinned size and SHA-256; returns the checkpoint the engine's --loop-ckpt takes."""
+    folder = data / "models" / FLASH_LOOP_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, (size, sha) in FLASH_LOOP_FILES.items():
+        dst = folder / name
+        if not dst.exists() or not done(dst):
+            download(hf(FLASH_LOOP_REPO) + name, dst, "Looped-Flash-Next adapter")
+        verify_sha256(dst, size, sha)
+    model_terms.fetch([FLASH_LOOP_REPO], say=warn, timeout=30, terms=MODEL_TERMS)
+    return folder / "ckpt_final.safetensors"
+
+
+def flash_loop_args(a, fam: dict) -> list[str]:
+    """The optional Looped adapter for a full Flash-Next model, including the pre-built Sync packs."""
+    data = getattr(a, "data_folder", None)
+    if not data or not fam.get("loop_addon") or getattr(a, "loop", None) == "off":
+        return []
+    ckpt = fetch_flash_loop(Path(data))
+    ok("Looped reasoning: on (Looped-Qwen3.8-Flash-Next adapter)")
+    return ["--loop-ckpt", str(ckpt), "--loop-passes", str(resolved_loop_passes(a, 2))]
 
 
 def tree_sha256(top: Path) -> str:
@@ -7148,9 +8377,9 @@ def images_encoder(asked: str, gpu: dict) -> str:
     vram = gpu_expert_vram(gpu or {"vram_gb": 0.0})
     small = 0 < vram < IMAGES_GPU_ENCODER_MIN_VRAM_GB
     if asked == "gpu" and small:
-        warn(f"the GPU image encoder keeps ~1.4 GB of VRAM that a {vram:.0f} GB card would use for experts (upstream "
-             "measured 3-5% of decode on 16 GB cards, #2406): kept as you chose; --vision cpu reads pictures on the "
-             "CPU instead (a few seconds each)")
+        warn(f"the GPU image encoder uses ~1.4-3.1 GB of VRAM depending on image detail, which a {vram:.0f} GB card "
+             "would otherwise use for experts (upstream measured 3-5% of decode on 16 GB cards, #2406): kept as you "
+             "chose; --vision cpu reads pictures on the CPU instead (a few seconds each)")
     if asked == "yes":
         return "cpu" if small else "gpu"
     return asked
@@ -7216,10 +8445,12 @@ def minimum_setup_ram(family: str | None) -> float:
 def setup_ram_stop(family: str | None, ram: float, need: float) -> None:
     """Stop setup: this PC's RAM is short of the smallest Flash-Next size `family` offers (minimum_setup_ram)"""
     # every model keeps ALL its experts in RAM (23+ GB) unless the GPU holds enough of them for the low-RAM mode
-    hint = ("Sync-XS needs about 24 GiB of RAM; add memory or keep less reserved" if family == "sync" else
+    small = "a smaller model (such as Qwen3.8-27B YASAKANI, SenseNova-Loop-9B, Qwen3.5-2B/0.8B, or image-only)"
+    hint = (f"Sync-XS needs about 24 GiB of RAM; add memory, keep less reserved, or choose {small}"
+            if family == "sync" else
             "XeStrata keeps the model's experts in RAM (23-50 GB) and the GPU holds a copy of the "
-            "most-used ones: it needs 32 GB of RAM or more (48 GB for the full model), or a GPU with "
-            "the VRAM to hold most of them")
+            "most-used ones: it needs 32 GB of RAM or more (48 GB for the full model), a GPU with "
+            f"the VRAM to hold most of them, or {small}")
     fail(f"RAM: {ram:.0f} GB - the smallest model needs about {need} GB", hint)
 
 
@@ -7236,10 +8467,10 @@ def model_file(fam: dict, model: str, i: int) -> str:
 
 
 def family_sizes(family: str) -> list:
-    """A family's sizes in setup's order: a model of PLAIN_FAMILIES as its table lists them; a Flash-Next family's
-    (MODELS) the experimental ones last."""
+    """A family's sizes in setup's order: a model of PLAIN_FAMILIES, edge0 or image-only as its table lists them;
+    a Flash-Next family's (MODELS) the experimental ones last."""
     fam = FAMILIES[family]
-    if fam.get("plain"):
+    if fam.get("plain") or fam.get("edge0") or fam.get("image_only"):
         return list(fam["models"])
     return sorted((m for m in MODELS if family in MODELS[m].get("families", ("qwen", "swift"))),
                   key=lambda m: bool(MODELS[m].get("experimental")))
@@ -7311,22 +8542,23 @@ class Room(NamedTuple):
     """This PC's memory as the recommendations read it (GB): the RAM; the VRAM that holds Flash-Next experts
     (low_ram_fits' vram_gb: the first card's, each later card's less 5); the VRAM that holds a plain MoE's weights
     (each card less 5 for its buffers, setup_plain's); the VRAM a dense model has (every card's); the context a dense
-    model is sized at (vram_ctx); no GPU (the CPU runs the model)."""
+    model is sized at (vram_ctx); no GPU (the CPU runs the model); and the number of usable GPUs."""
     ram: float
     vram: float = 0.0
     plain_vram: float = 0.0
     gpu_gb: float = 0.0
     ctx: int = 32768
     on_cpu: bool = False
+    n_gpus: int = 1
 
 
 def room_of(ram: float, cards: list) -> Room:
     """The Room of this PC with `cards` (the GPUs a model runs on; none, or the CPU's entry: no GPU)"""
     if not cards or cards[0].get("cpu"):
-        return Room(ram, on_cpu=True)
+        return Room(ram, on_cpu=True, n_gpus=0)
     return Room(ram, gpu_expert_vram(cards[0]) + sum(max(0.0, gpu_expert_vram(c) - 5) for c in cards[1:]),
                 sum(max(0.0, c.get("vram_gb", 0.0) - 5) for c in cards), sum(gpu_expert_vram(c) for c in cards),
-                vram_ctx(cards))
+                vram_ctx(cards), n_gpus=len(cards))
 
 
 def size_quality(family: str, size: str) -> tuple:
@@ -7338,6 +8570,9 @@ def size_quality(family: str, size: str) -> tuple:
     if fam.get("plain"):
         d = fam["models"][size]
         return (d.get("rank", 0), d["size"])
+    if fam.get("edge0") or fam.get("image_only"):
+        d = fam["models"][size]
+        return (0, d.get("download_gb", 0.0))
     return (MODELS[size]["arena_gb"], MODELS[size]["download_gb"])
 
 
@@ -7347,6 +8582,10 @@ def size_fits(family: str, size: str, room: Room) -> bool:
     plain MoE's file in RAM and VRAM with 8 GB beside it, a dense model's weights and K/V in VRAM; on the CPU, a dense
     model in RAM"""
     fam = FAMILIES[family]
+    if fam.get("image_only"):
+        return not room.on_cpu
+    if fam.get("edge0"):
+        return not room.on_cpu and room.ram >= fam["models"][size]["ram_gb"]
     if fam.get("plain"):
         d = fam["models"][size]
         if room.on_cpu:
@@ -7380,6 +8619,8 @@ def recommend_size(family: str, room: Room, names: list | None = None) -> str:
     IQ3_XXS, a model of PLAIN_FAMILIES' at most Q8_0, on the CPU the family's own choice - else the smallest"""
     fam = FAMILIES[family]
     names = names or family_sizes(family)
+    if fam.get("image_only") or fam.get("edge0"):
+        return names[0]
     if room.on_cpu and fam.get("default") in names:
         return fam["default"]
     order = sorted(names, key=lambda m: size_quality(family, m))
@@ -7397,6 +8638,7 @@ def ask_tiers(fams: list, rec_fam: str, room: Room, halo_fam: str | None, yes: b
     """Step 2's first questions: the model, its version and its quantization (TIERS), each with `rec_fam`'s answer
     as the default (its recommended size's quantization) and a level of one choice not asked -> the family and the
     quantization chosen (None where the family has only its own)"""
+    rec_fam = addon_base(rec_fam)   # the menu shows the base; the add-on options resolve to the variant at install
     rec_base, rec_variant, _ = TIERS[rec_fam]
     rec_quant = size_quantizer(rec_fam, recommend_size(rec_fam, room))
 
@@ -7408,11 +8650,20 @@ def ask_tiers(fams: list, rec_fam: str, room: Room, halo_fam: str | None, yes: b
         default = str(choices.index(rec) + 1) if rec in choices else "1"
         return choices[int(ask(question, [str(i) for i in range(1, len(choices) + 1)], default, yes)) - 1]
 
-    ordered = tier_families(fams=fams)
+    ordered = [f for f in tier_families(fams=fams) if not FAMILIES[f].get("menu_hidden")]
     bases = list(dict.fromkeys(TIERS[f][0] for f in ordered))
     firsts = {b: next(f for f in ordered if TIERS[f][0] == b) for b in bases}
+
+    def base_badge(b: str) -> str:
+        if b == "image-only":
+            return "[Image generation only · No LLM]"
+        fams_b = [f for f in ordered if TIERS[f][0] == b]
+        if any(family_supports_vision(f) for f in fams_b):
+            return "[Text only] (CPU only: image input requires a GPU)" if room.on_cpu else "[Image input]"
+        return "[Text only]"
+
     base = pick("Which model?", bases,
-                [f"{BASES[b]:28s} {BASE_ABOUT.get(b, FAMILIES[firsts[b]]['about'])}"
+                [f"{BASES[b]:34s} {base_badge(b)} {BASE_ABOUT.get(b, FAMILIES[firsts[b]]['about'])}"
                  + (f"   (recommended for Strix Halo: {STRIX_HALO_MODEL})" if halo_fam and TIERS[halo_fam][0] == b
                     else "") for b in bases], rec_base)
     in_base = [f for f in ordered if TIERS[f][0] == base]
@@ -7436,6 +8687,10 @@ def ask_tiers(fams: list, rec_fam: str, room: Room, halo_fam: str | None, yes: b
 def runs_here(family: str, room: Room) -> bool:
     """Does any size of the family, experimental ones aside, run on this PC with its weights in memory"""
     fam = FAMILIES[family]
+    if fam.get("image_only"):
+        return not room.on_cpu
+    if fam.get("edge0"):
+        return any(size_fits(family, m, room) for m in family_sizes(family))
     return any(size_fits(family, m, room) for m in family_sizes(family)
                if fam.get("plain") or not MODELS[m].get("experimental"))
 
@@ -7449,15 +8704,17 @@ def gpu_holds_most(size: str, room: Room) -> bool:
 
 
 def first_choice(fams: list, room: Room) -> tuple:
-    """(family, size) a first install is offered: on the CPU Qwen3.5-2B, else the first of FIRST_CHOICE this PC runs
-    (the first of its sizes that runs with what it asks of the GPUs, or any size, and its peak RAM with
-    LOW_RAM_HEADROOM_GB beside it), else Qwen3.5-2B (LAST_CHOICE); the first of `fams` without it.  The size is None
-    where the family's own recommendation (recommend_size) decides it."""
+    """(family, size) a first install is offered: on the CPU Qwen3.5-2B; on multi-GPU (n_gpus >= 2) sc117-swift
+    first where it fits; else Sync -> Qwen3.8-27B YASAKANI Loop QSA -> SenseNova-Loop-9B (QSA) -> Qwen3.5-2B."""
     last = (LAST_CHOICE if LAST_CHOICE in fams else fams[0], None)
     if room.on_cpu:
         return last
-    for f, sizes, peak, most in FIRST_CHOICE:
-        if f not in fams or (peak is not None and room.ram < peak + LOW_RAM_HEADROOM_GB):
+    for entry in FIRST_CHOICE:
+        f, sizes, peak, most = entry[:4]
+        min_gpus = entry[4] if len(entry) > 4 else 1
+        if f not in fams or room.n_gpus < min_gpus:
+            continue
+        if peak is not None and room.ram < peak + LOW_RAM_HEADROOM_GB:
             continue
         if sizes is None:
             if runs_here(f, room):
@@ -7503,6 +8760,10 @@ def files_gb(family: str, model: str) -> float:
     model of PLAIN_FAMILIES' file; a model of the user's own files as setup read them.  The picture reader and the MTP
     draft layer are not counted."""
     fam = FAMILIES[family]
+    if fam.get("image_only"):
+        return 0.0
+    if fam.get("edge0"):
+        return float(fam["models"][model]["download_gb"])
     if fam.get("plain"):
         return fam["models"][model]["size"] / 1e9
     if fam.get("custom"):
@@ -8003,9 +9264,17 @@ def choices_from_config(cfg_path: Path) -> dict:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     tag = cfg_path.stem[len("xestrata-"):]
     custom = cfg.get("custom") if isinstance(cfg.get("custom"), dict) else None
+    if cfg.get("image_only") or cfg.get("family") == "image-only":
+        return {"family": "image-only", "model": "default", "context": None, "kv": None, "vision": "none",
+                "vision_detail": None, "esp": "off", "refusal_removal": "off",
+                "host": cfg.get("host"), "api_key": cfg.get("api_key"), "port": cfg.get("port"), "gpu": cfg.get("gpu"),
+                "layer_split": None, "split_pci": None, "vram_reserve_mib": None, "ram_reserve_gib": None}
     # the longest tag: one family's can start another's (gyro- and gyro-coder-, qwen35- and qwen35-uncensored-)
-    family = max((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])),
-                 key=lambda f: len(FAMILIES[f]["tag"]), default="qwen")
+    family = cfg.get("family") if cfg.get("family") in FAMILIES else max(
+        (f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])),
+        key=lambda f: len(FAMILIES[f]["tag"]), default="qwen")
+    if family in FAMILY_ALIASES:
+        family = FAMILY_ALIASES[family][0]
     # the size as the tables name it (unsloth-ud-iq4_xs: UD-IQ4_XS; gyro-gyro-m: Gyro-M, which upper() lost)
     model = tag[len(FAMILIES[family]["tag"]):]
     # Edge0's config is named after the model itself (xestrata-edge0-145b-q3k.json): the tag is the size, not a prefix
@@ -8016,19 +9285,25 @@ def choices_from_config(cfg_path: Path) -> dict:
     a = cfg.get("args", [])
     val = lambda k: a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else None   # noqa: E731
     vis = cfg.get("vision")
-    esp = val("--control-vector-scaled")
+    esp = val("--control-vector-scaled") or val("--control-vector")
     rv = val("--vram-reserve-mib") or ""
     reserve = int(rv) if rv.isdigit() else None
     rr = val("--ram-reserve-mib") or ""
     esp_path = esp.rsplit(":", 1)[0] if esp else None
+    known_cvecs = {v["file"] for v in REFUSAL_CVECS.values()} | {LEGACY_ESP_NAME}
+    refusal_val = (("on" if (Path(esp_path).name in known_cvecs or _is_legacy_esp_path(esp_path)) else esp_path)
+                   if esp_path else "off")
     if custom is not None:                             # a model of the user's own files (--gguf): custom-NAME
         family, model = CUSTOM, str(custom.get("name") or tag)
     return {"family": family, "model": model if family == CUSTOM or model in FAMILIES[family].get("models", MODELS)
             else None,
             "context": int(ctx) if (ctx := val("--max-context")) else None,
-            "kv": val("--kv") if val("--kv") in ("int8", "q4_0", "k8v4", "tcq4", "tcq5") else None,
+            "kv": (val("--kv") if val("--kv") in ("i6r", "i4r", "fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
+                   else None),
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
-            "esp": ("on" if Path(esp_path).name == ESP_VECTOR.name else esp_path) if esp_path else "off",
+            "vision_detail": (vis.get("detail") if isinstance(vis, dict) and vis.get("detail") in VISION_DETAIL_TIERS
+                              else None),
+            "esp": refusal_val, "refusal_removal": refusal_val,
             "host": cfg.get("host"), "api_key": cfg.get("api_key"), "port": cfg.get("port"), "gpu": cfg.get("gpu"),
             "layer_split": cfg.get("layer_split"),
             "split_pci": [cfg.get("gpu_pci"), *cfg["split_pci"]] if cfg.get("split_pci") else None,
@@ -8087,7 +9362,10 @@ def model_config(path: Path) -> bool:
     setup."""
     try:
         cfg = json.loads(path.read_text(encoding="utf-8-sig"))
-        if isinstance(cfg, dict) and cfg.get("exe") and isinstance(cfg.get("args"), list):
+        if isinstance(cfg, dict) and (
+            (cfg.get("exe") and isinstance(cfg.get("args"), list))
+            or (cfg.get("exe") is None and cfg.get("image_only") and isinstance(cfg.get("images"), dict))
+        ):
             return True
         why = 'no "exe" or "args"'
     except OSError as e:
@@ -8506,6 +9784,8 @@ def point_engine_parts(cfg: dict, eng: Path, parts: tuple = ("text", "vision", "
 def upgrade_config(cfg_path: Path, cfg: dict) -> dict:
     """Configs written before v0.1.13 read prompts in fixed 2048-token chunks; the engine now picks the chunk
     itself (`--prefill auto`: up to 32768, as the free VRAM allows - about 2x faster on long prompts)."""
+    if not cfg.get("exe"):
+        return cfg
     try:
         if engine_is_xe(json.loads((Path(cfg["exe"]).parent / "BUILD.json").read_text())):
             return cfg             # the Xe engine (versions xe0.1.39 and on) reads --prefill auto
@@ -8535,29 +9815,162 @@ DRAFT_VOCABS = {"cjk": "draft_vocab.bin", "en": "draft_vocab_en.bin", "cyrillic"
                 "fr": "draft_vocab_fr.bin"}
 
 
-def vision_tokens(asked: int | None, vision: str, earlier: Path) -> int:
-    """The most image tokens a picture becomes (the config's vision.max_tokens; upstream #625): --vision-tokens N, else
-    what this model's config chose earlier for the same encoder device (a setup run again keeps it), else the
-    device's default (VISION).  More is allowed with a note on the time it takes: setup recommends, it does not cap."""
-    default = VISION[vision]["max_tokens"]
-    if asked is None and earlier.is_file():
+def _whole_int(v: Any, minimum: int) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= minimum else None
+
+
+def resolve_vision_budget(asked_detail: str | None, asked_tokens: int | None, vision: str, ctx: int,
+                          earlier: Path) -> dict[str, Any]:
+    """Resolve the model's image detail preset and concrete (max_tokens, min_tokens) for GPU and CPU fallback.
+
+    Priority:
+      1. Explicit --vision-tokens N: sets max_tokens=N, clears detail (and min_tokens uses the reader default).
+      2. Explicit --vision-detail low|high|xhigh: sets concrete table values for GPU and CPU fallback.
+      3. Existing config (earlier.is_file()):
+         - If vision.detail is saved and max_tokens/min_tokens were hand-edited on the same device, preserve the
+           hand-edited numbers; otherwise apply the saved detail (carried across gpu <-> cpu switches).
+         - If no vision.detail is saved (legacy config or prior --vision-tokens), preserve custom same-device
+           max_tokens/min_tokens; otherwise fall through to the context rule below.
+      4. Default from context: high from 128K context for both GPU and CPU readers, else low.
+    """
+    detail_arg = (asked_detail or "").strip().lower()
+    has_existing = earlier.is_file()
+    old_vis = None
+    if has_existing:
         try:
             v = json.loads(earlier.read_text(encoding="utf-8-sig")).get("vision")
+            if isinstance(v, dict):
+                old_vis = v
         except (OSError, ValueError, AttributeError):
-            v = None
-        mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
-        if isinstance(mt, int) and mt > 0 and mt != default:
-            asked = mt
-    if asked is None:
-        return default
-    note = ""
-    if vision == "cpu" and asked > default:
-        note = (" - on the CPU a picture takes longer to encode the more tokens it gets (several seconds more at "
-                "1,024 than at 300)")
-    elif asked > VISION["gpu"]["max_tokens"]:
-        note = " - more than the encoder's default needs more VRAM and context per picture"
-    ok(f"images: up to {asked} image tokens per picture (--vision-tokens; default {default}){note}")
-    return asked
+            old_vis = None
+
+    if asked_tokens is not None:
+        default = VISION[vision]["max_tokens"]
+        note = ""
+        if vision == "cpu" and asked_tokens > default:
+            note = (" - on the CPU a picture takes longer to encode the more tokens it gets (several seconds more at "
+                    "1,024 than at 300)")
+        elif asked_tokens > VISION["gpu"]["max_tokens"]:
+            note = " - more than the encoder's default needs more VRAM and context per picture"
+        ok(f"images: up to {asked_tokens} image tokens per picture (--vision-tokens; default {default}){note}")
+        cpu_max, cpu_min = (asked_tokens, None) if vision == "cpu" else VISION_DETAIL_TIERS["low"]["cpu"]
+        return {"detail": None, "max_tokens": asked_tokens, "min_tokens": None,
+                "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+    if detail_arg in VISION_DETAIL_TIERS:
+        max_tok, min_tok = VISION_DETAIL_TIERS[detail_arg][vision]
+        cpu_max, cpu_min = VISION_DETAIL_TIERS[detail_arg]["cpu"]
+        if vision == "cpu" and detail_arg == "xhigh":
+            ok(f"images detail: {detail_arg} (capped at {max_tok} tokens on the CPU, same as high)")
+        else:
+            ok(f"images detail: {detail_arg} (up to {max_tok} image tokens per picture)")
+        return {"detail": detail_arg, "max_tokens": max_tok, "min_tokens": min_tok,
+                "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+    if has_existing:
+        old_detail = old_vis.get("detail") if old_vis else None
+        same_dev = old_vis is not None and bool(old_vis.get("gpu")) == (vision == "gpu")
+        if old_detail in VISION_DETAIL_TIERS:
+            table_max, table_min = VISION_DETAIL_TIERS[old_detail][vision]
+            cpu_max, cpu_min = VISION_DETAIL_TIERS[old_detail]["cpu"]
+            if same_dev and old_vis is not None:
+                old_mt = _whole_int(old_vis.get("max_tokens"), 1)
+                old_mn = _whole_int(old_vis.get("min_tokens"), 0)
+                if (old_mt is not None and old_mt != table_max) or (old_mn is not None and old_mn != table_min):
+                    edit_max = old_mt if old_mt is not None else table_max
+                    edit_min = old_mn if old_mn is not None else table_min
+                    fb = old_vis.get("fallback") if vision == "gpu" else None
+                    if isinstance(fb, dict):
+                        if (fb_mt := _whole_int(fb.get("max_tokens"), 1)) is not None:
+                            cpu_max = fb_mt
+                        if (fb_mn := _whole_int(fb.get("min_tokens"), 0)) is not None:
+                            cpu_min = fb_mn
+                    elif vision == "cpu":
+                        cpu_max, cpu_min = edit_max, edit_min
+                    ok(f"images: keeping your edited budget ({edit_max} max / {edit_min} min image tokens)")
+                    return {"detail": old_detail, "max_tokens": edit_max, "min_tokens": edit_min,
+                            "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+            ok(f"images detail: {old_detail} (up to {table_max} image tokens per picture; kept from earlier setup)")
+            return {"detail": old_detail, "max_tokens": table_max, "min_tokens": table_min,
+                    "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+        low_max, low_min = VISION_DETAIL_TIERS["low"][vision]
+        cpu_max, cpu_min = VISION_DETAIL_TIERS["low"]["cpu"]
+        if same_dev and old_vis is not None:
+            old_mt = _whole_int(old_vis.get("max_tokens"), 1)
+            old_mn = _whole_int(old_vis.get("min_tokens"), 0)
+            if (old_mt is not None and old_mt != low_max) or (old_mn is not None and old_mn != low_min):
+                cust_max = old_mt if old_mt is not None else low_max
+                cust_min: int | None = old_mn
+                cust_cpu_max: int = cpu_max
+                cust_cpu_min: int | None = cpu_min
+                fb = old_vis.get("fallback") if vision == "gpu" else None
+                if isinstance(fb, dict):
+                    if (fb_mt := _whole_int(fb.get("max_tokens"), 1)) is not None:
+                        cust_cpu_max = fb_mt
+                    if (fb_mn := _whole_int(fb.get("min_tokens"), 0)) is not None:
+                        cust_cpu_min = fb_mn
+                elif vision == "cpu":
+                    cust_cpu_max, cust_cpu_min = cust_max, cust_min
+                ok(f"images: up to {cust_max} image tokens per picture (kept from earlier setup)")
+                return {"detail": None, "max_tokens": cust_max, "min_tokens": cust_min,
+                        "cpu_max_tokens": cust_cpu_max, "cpu_min_tokens": cust_cpu_min}
+
+    detail = "high" if ctx >= VISION_HIGH_MIN_CTX else "low"
+    max_tok, min_tok = VISION_DETAIL_TIERS[detail][vision]
+    cpu_max, cpu_min = VISION_DETAIL_TIERS[detail]["cpu"]
+    why = f"; default for {ctx // 1024}K context" if detail == "high" else ""
+    ok(f"images detail: {detail} (up to {max_tok} image tokens per picture{why})")
+    return {"detail": detail, "max_tokens": max_tok, "min_tokens": min_tok,
+            "cpu_max_tokens": cpu_max, "cpu_min_tokens": cpu_min}
+
+
+def vision_tokens(asked: int | None, vision: str, earlier: Path) -> int:
+    """Compatibility wrapper returning max_tokens for legacy callers."""
+    return resolve_vision_budget(None, asked, vision, 32768, earlier)["max_tokens"]
+
+
+def warn_vision_vram(vision: str, max_tokens: int, detail: str | None, gpu: dict | None) -> None:
+    """Warn (never force-downgrade) when the chosen GPU vision detail needs large or excessive VRAM for this card."""
+    if vision != "gpu" or not gpu:
+        return
+    vram_gb = gpu_expert_vram(gpu)
+    if vram_gb <= 0:
+        return
+    need_mib = vision_vram_mib(max_tokens)
+    need_gb = need_mib / 1024
+    label = f"{detail} ({max_tokens} tokens)" if detail else f"{max_tokens} tokens"
+    if need_gb >= vram_gb:
+        warn(f"image detail {label}: the GPU picture reader needs ~{need_gb:.1f} GB of VRAM, more than this "
+             f"{vram_gb:.0f} GB card holds; kept as chosen (the server falls back to the CPU reader when GPU memory "
+             "is short)")
+    elif max_tokens > VISION["gpu"]["max_tokens"] and vram_gb < IMAGES_GPU_ENCODER_MIN_VRAM_GB:
+        warn(f"image detail {label}: the GPU picture reader uses ~{need_gb:.1f} GB of VRAM on this {vram_gb:.0f} GB "
+             "card; kept as chosen (while reading pictures the expert cache frees VRAM into RAM, or falls back to "
+             "the CPU reader if VRAM is short)")
+
+
+def build_vision_config(eng: Path, mmproj: Path, model_path: Path, vision: str, gpu: dict,
+                        budget: dict[str, Any]) -> dict[str, Any]:
+    """Build the config's "vision" section with concrete max_tokens/min_tokens (and detail when a preset applies)."""
+    cpu_enc: dict[str, Any] = {"exe": str(eng / VISION_EXE), "gpu": False,
+                               "max_tokens": budget["cpu_max_tokens"],
+                               "threads": vision_threads()}
+    if budget["cpu_min_tokens"] is not None:
+        cpu_enc["min_tokens"] = budget["cpu_min_tokens"]
+    if vision == "cpu":
+        out: dict[str, Any] = {"mmproj": str(mmproj), "model": str(model_path), **cpu_enc}
+        if budget["detail"] is not None:
+            out["detail"] = budget["detail"]
+        return out
+    out = {"mmproj": str(mmproj), "model": str(model_path), "exe": str(eng / VISION_EXE), "gpu": True,
+           "gpu_pci": gpu["pci"], "max_tokens": budget["max_tokens"]}
+    if budget["min_tokens"] is not None:
+        out["min_tokens"] = budget["min_tokens"]
+    if budget["detail"] is not None:
+        out["detail"] = budget["detail"]
+    out["fallback"] = cpu_enc
+    return out
 
 
 def saved_draft_vocab(cfg_path: Path) -> str | None:
@@ -8889,7 +10302,12 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
     --vram-reserve-mib, --ple-io, --route-tail-skip)."""
     cfg = repoint_engine(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
     cfg = upgrade_config(cfg_path, cfg)
-    missing = [p for p in [cfg["exe"], *[a for a in cfg["args"] if a.endswith(".gguf")]] if not Path(p).exists()]
+    image_only = bool(cfg.get("image_only") or not cfg.get("exe"))
+    check_paths = ([cfg["images"]["exe"]] if image_only and isinstance(cfg.get("images"), dict)
+                   and cfg["images"].get("exe") else []) if image_only else [
+        cfg["exe"], *[a for a in cfg.get("args", []) if str(a).endswith(".gguf")]
+    ]
+    missing = [p for p in check_paths if p and not Path(p).exists()]
     if missing:
         fail(f"{cfg_path.name} refers to missing files: {missing[0]}", "run it again with --setup to repair")
     keep = {k: v for k, v in (keep or {}).items() if v is not None}
@@ -8989,20 +10407,27 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
             pass
     say()
     say("  " + "-" * 100)
-    size = f'about {gb:.0f} GB' if gb >= 1 else '34-55 GB'
-    a_ = cfg["args"]
-    if "--mmap-experts" in a_ and "--resident-budget-gib" not in a_ and "--resident-experts" not in a_:
-        # #505: the mapped low-RAM mode loads nothing into RAM up front (the server's narrator says the same)
-        say(f"  Starting {cfg.get('model_name', 'the model')}: it maps {size} of experts from the model files (the OS "
-            "file cache reads them).")
+    if image_only:
+        say("  Starting XeStrata in image-generation-only mode (no LLM loaded).")
+        say("  " + ("The browser opens to the Images tab when the server is ready."
+                    if open_browser else "The server prints when it is ready."))
+        say("  Later, closing this window stops the server.")
+        say("  " + "-" * 100)
     else:
-        say(f"  Starting {cfg.get('model_name', 'the model')}: it loads {size} into RAM and locks part of it for the "
-            "GPU.")
-    say("  While it does, YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES (longer the first time after a")
-    say("  restart). That is normal: please wait and don't close this window - " + (
-        "the browser opens when it is ready." if open_browser else "the server says when it is ready."))
-    say("  Later, closing this window stops the model.")
-    say("  " + "-" * 100)
+        size = f'about {gb:.0f} GB' if gb >= 1 else '34-55 GB'
+        a_ = cfg["args"]
+        if "--mmap-experts" in a_ and "--resident-budget-gib" not in a_ and "--resident-experts" not in a_:
+            # #505: the mapped low-RAM mode loads nothing into RAM up front (the server's narrator says the same)
+            say(f"  Starting {cfg.get('model_name', 'the model')}: it maps {size} of experts from the model files "
+                "(the OS file cache reads them).")
+        else:
+            say(f"  Starting {cfg.get('model_name', 'the model')}: it loads {size} into RAM and locks part of it for "
+                "the GPU.")
+        say("  While it does, YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES (longer the first time after a")
+        say("  restart). That is normal: please wait and don't close this window - " + (
+            "the browser opens when it is ready." if open_browser else "the server says when it is ready."))
+        say("  Later, closing this window stops the model.")
+        say("  " + "-" * 100)
     for n, line in enumerate(textwrap.wrap(f"Settings ({cfg_path.name}): {settings_summary(cfg, port)}", 100,
                                            break_on_hyphens=False)):   # #564: what this start uses
         say(("  " if n == 0 else "    ") + line)
@@ -9048,6 +10473,8 @@ def warm_up(cfg_path: Path) -> None:
     import socket
     import urllib.error
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if cfg.get("image_only") or not cfg.get("exe"):
+        return
     # The prompt's CPU share is measured here, once per PC and model, and the value written into the config: the
     # engine's default measures it in every run, and a measured share moves a greedy answer between runs (2026-11-13);
     # a fixed value is read the same way every time.
@@ -9314,7 +10741,8 @@ def parallel_note(asked: int | None, vram_gb: float, arena_gb: float, ctx: int, 
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "family", "log", "lib_dirs", "port",
                         "gpu_pci", "draft_vocab", "ple_io", "vision", "custom"})
 SPLIT_KEYS = frozenset({"split_pci", "layer_split"})
-SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "gpu_pci", "max_tokens", "threads", "onednn", "fallback"})
+SETUP_VISION = frozenset({"exe", "mmproj", "model", "gpu", "gpu_pci", "max_tokens", "min_tokens", "detail", "threads",
+                          "onednn", "fallback"})
 
 
 def keep_old_names(cfg: dict, old_path: Path | None) -> None:
@@ -9566,10 +10994,11 @@ DENSE_RAM_GB = 8
 
 
 def dense_vram_gb(fam: dict, d: dict, ctx: int, streaming: bool = False) -> float:
-    """The VRAM (GB) a dense model of PLAIN_FAMILIES needs at a context of `ctx`: its weights, its K/V and the margin.
-    With KV streaming (--kv-resident) the K/V's VRAM is the resident cells a layer, not the whole context."""
+    """The VRAM (GB) a dense model of PLAIN_FAMILIES needs at a context of `ctx`: its weights, any sidecar weights
+    (QSA indexers, Looped adapter, external MTP), its K/V and the margin.  With KV streaming (--kv-resident) the K/V's
+    VRAM is the resident cells a layer, not the whole context."""
     kv_cells = PLAIN_KV_RESIDENT if streaming else ctx
-    return d["size"] / 1e9 + fam["kv_bytes"] * kv_cells / 1e9 + DENSE_MARGIN_GB
+    return d["size"] / 1e9 + fam.get("extra_vram_gb", 0.0) + fam["kv_bytes"] * kv_cells / 1e9 + DENSE_MARGIN_GB
 
 
 PLAIN_KV_RESIDENT = 32768   # the resident cells a layer --kv-resident auto keeps in VRAM (resolve_kv_resident)
@@ -9579,7 +11008,7 @@ def plain_kv_host_gb(fam: dict, ctx: int, kv: str) -> float:
     """The RAM a plain model's streamed KV host copy takes at a context of `ctx`: its K/V bytes a token (kv_bytes,
     FP16 across the attention layers), scaled by the --kv format.  An estimate (the engine's figure is per layer and
     head, and counts the MTP layer's)."""
-    factor = {"fp16": 1.0, "int8": 0.52, "q4_0": 0.28, "k8v4": 0.40}.get(kv, 1.0)
+    factor = {"fp16": 1.0, "int8": 0.52, "q4_0": 0.28, "k8v4": 0.40, "i6r": 0.38, "i4r": 0.26}.get(kv, 1.0)
     return ctx * fam.get("kv_bytes", 0) * factor / 1e9
 
 
@@ -9599,7 +11028,7 @@ def plain_kv_streaming_wanted(fam: dict, d: dict, ctx: int, ram: float, kv: str,
         return False
     if vram <= 0:
         return True   # the GPU's size unknown: the RAM rule alone
-    weights = d["size"] / 1e9 if fam.get("dense") else MOE_DENSE_GB
+    weights = (d["size"] / 1e9 + fam.get("extra_vram_gb", 0.0)) if fam.get("dense") else MOE_DENSE_GB
     return weights + fam.get("kv_bytes", 0) * ctx / 1e9 + DENSE_MARGIN_GB > vram
 
 
@@ -9670,22 +11099,29 @@ def replicas_config(a, cfg: dict) -> None:
 def plain_rope_extend(family: str, fam: dict) -> bool:
     """Whether a plain family's context can go past its trained length by rope scaling: the Qwen-family rotations
     (Ornith-1.5, Qwen3.6, Qwen3.5) take it, as Qwen3.8-Flash-Next does.  llm-jp-4.1 keeps its trained 64K (the user's
-    decision), and GLM-5.3-Flash's MLA is nope-only (no rotation to scale).  A model of the user's own files: by its
-    architecture."""
-    if family == "llmjp":
+    decision), GLM-5.3-Flash's MLA is nope-only (no rotation to scale), and GigaChat 4 already carries 1M YaRN scaling
+    in its GGUF metadata.  A model of the user's own files: by its architecture."""
+    if family in ("llmjp", "gigachat4"):
         return False
     arch = FAMILIES.get(family, {}).get("arch") if family == CUSTOM else None
-    return not (family == "glm53" or arch in ("glm5-next", "glm5next"))
+    return not (family == "glm53" or arch in ("glm5-next", "glm5next", "gigachat4"))
 
 
 def plain_kv_takes(family: str) -> tuple:
     """The KV cache precisions a plain family's engine path takes (--kv), FP16 the default: the Hadamard-rotated Q4_0
-    and trellis-coded forms for heads of 256; GLM-5.3-Flash's DSA caches in FP16 only.  A model of the user's own
+    and trellis-coded forms for heads of 256; MLA/DSA caches in FP16 only.  A model of the user's own
     files: by its architecture, as the family of that architecture."""
     arch = FAMILIES.get(family, {}).get("arch") if family == CUSTOM else None
-    return ("fp16",) if family == "glm53" or arch in ("glm5-next", "glm5next") else \
-        ("fp16", "int8") if family == "llmjp" or arch == "qwen3moe" else \
-        ("fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
+    fam = FAMILIES.get(family, {})
+    if family in ("glm53", "gigachat4") or arch in ("glm5-next", "glm5next", "gigachat4"):
+        return ("fp16",)
+    # Inkling-2-Mini / Usuzumi / ERNIE-5.5: the engine takes no rotated midrise i6r/i4r for them (native formats only)
+    native = (family.startswith("inkling") or fam.get("usuzumi") or fam.get("ernie55")
+              or arch in ("inkling2_loop", "ernie5_5_moe"))
+    if family == "llmjp" or arch == "qwen3moe":
+        return ("fp16", "int8") if native else ("i6r", "i4r", "fp16", "int8")
+    base = ("fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
+    return base if native else ("i6r", "i4r") + base
 
 
 def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, found: list, gpu_chosen: bool,
@@ -9699,6 +11135,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     --resident-budget-gib N keeps N GiB of them in RAM and reads the rest from the file;
     --gpus with several cards splits the layers across them (docs/MULTIGPU.md).  A dense model's sizes are recommended
     by the GPU's memory, which holds all of its weights."""
+    if fam.get("yskn") and a.gguf_dir:
+        fail("--gguf-dir is for GGUF models", "use --models-dir for the YASAKANI files")
     models = fam["models"]
     names = list(models)
     if a.model and a.model not in names:
@@ -9740,12 +11178,13 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     ok(f"size: {model}")
     tag = fam["tag"] + model
     # images: the family's picture reader, asked as for Qwen3.8-Flash-Next (the GPU encoder from 24 GB of VRAM)
+    has_vision = bool(fam.get("mmproj") or fam.get("embedded_vision"))
     vision = "none"
-    if on_cpu and fam.get("mmproj"):                   # the CPU's forward takes no picture's embeddings
+    if on_cpu and has_vision:                          # the CPU's forward takes no picture's embeddings
         if a.vision not in (None, "no", "none"):
             warn("images are not available on the CPU (its forward reads text only): off")
         ok("images: not available on the CPU (a GPU reads them)")
-    elif not fam.get("mmproj"):
+    elif not has_vision:
         if a.vision not in (None, "no", "none"):
             warn(f"images are not available with {fam['title']} yet: off")
     elif a.vision:
@@ -9753,7 +11192,7 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     else:
         asked = ask_option("vision", a.yes)
         vision = "none" if asked == "no" else images_encoder(asked, gpu)
-    if fam.get("mmproj") and not on_cpu:
+    if has_vision and not on_cpu:
         ok("images: " + {"none": "off", "gpu": "on (encoder on the GPU, the CPU encoder as fallback)",
                          "cpu": "on (encoder on the CPU)"}[vision])
     # the context: up to the model's trained length, recommended by the smallest card's memory as for
@@ -9804,7 +11243,13 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         why = "its MLA is nope-only, with no rotation to scale" if nope else "it keeps its trained context"
         warn(f"--rope-scaling / --rope-scale do not apply to {fam['title']}: {why}")
     ok(f"context: {ctx} tokens")
-    kv_fmt = a.kv if (a.kv and a.kv in plain_kv_takes(family)) else "fp16"
+    vis_budget = None
+    if vision != "none":
+        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, ctx,
+                                           CONF / f"xestrata-{tag.lower()}.json")
+        warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
+    kv_takes = plain_kv_takes(family)
+    kv_fmt = a.kv if (a.kv and a.kv in kv_takes) else ("i6r" if "i6r" in kv_takes else "fp16")
     streaming = not on_cpu and plain_kv_streaming_wanted(fam, d, ctx, ram, kv_fmt, gpu_gb)
     if streaming:
         ok(f"KV streaming (auto): the last {PLAIN_KV_RESIDENT // 1024}K cells a layer stay in VRAM, the rest in RAM "
@@ -9820,38 +11265,74 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     parts = plain_parts(d)
     # a file whose published name differs from its name on disk (Inkling-2-Mini's Mainline_Support .gguf_file
     # must be a .gguf for the engine and the model folder's scan) gets its local name from "local".
-    names_of = [Path(x.get("local", x["path"])).name for x in parts]
+    # Safetensors directories (e.g. ERNIE-5.5 MXFP4 with flashindexer/flashindexer.safetensors) preserve subpaths.
+    names_of = [str(x.get("local", x["path"])) if fam.get("safetensors_dir")
+                else Path(x.get("local", x["path"])).name for x in parts]
     # a family of another's files ("files_tag": Inkling-2-Mini's QSA entry shares the plain entry's folder)
     files_tag = fam.get("files_tag", fam["tag"]) + model
     models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / files_tag
     if d.get("custom"):
         models_dir = Path(a.custom["files"][0]["path"]).parent
+    join_name = fam.get("join_parts")
+    joined_path = models_dir / join_name if join_name else None
 
     def all_there(folder: Path) -> bool:
+        if join_name and (folder / join_name).exists() and (done(folder / join_name) or own):
+            return all((folder / n).exists() and (done(folder / n) or own)
+                       for n in names_of if ".part-" not in n)
         return all((folder / n).exists() and (done(folder / n) or own) for n in names_of)
     if not own and not all_there(models_dir):
         for r in elsewhere:                            # already downloaded in a Strata folder on another drive
             if all_there(r / "models" / files_tag):
                 models_dir = r / "models" / files_tag
+                joined_path = models_dir / join_name if join_name else None
                 ok(f"model file found in {models_dir}")
                 break
-    gguf = models_dir / names_of[0]
+    gguf = models_dir if fam.get("safetensors_dir") else (joined_path if joined_path else models_dir / names_of[0])
     have = all_there(models_dir)
-    left = 0 if have else d["size"] / 1e9
+    if fam.get("yskn"):
+        shared = models_dir.parent / "qwen3.8-27b-yasakani-draft"
+        need_draft = not fam.get("qwen38_loop")
+        left = sum(size for name, (size, _) in YASAKANI_FILES[model].items()
+                   if name != "kvq_u5.bin" and
+                   (need_draft or name not in ("bdraft2_k8.yskn", "bdraft2_k8.shead")) and
+                   not (models_dir / name).exists() and
+                   not (name in ("bdraft2_k8.yskn", "bdraft2_k8.shead") and (shared / name).exists())) / 1e9
+    else:
+        joined_done = bool(joined_path and joined_path.exists() and (done(joined_path) or own))
+        left = 0.0 if have else sum(
+            x["size"] for x, n in zip(parts, names_of)
+            if not (joined_done and ".part-" in n)
+            and not ((models_dir / n).exists() and (done(models_dir / n) or own))
+        ) / 1e9
+    adapters_dir = models_dir.parent / "qwen3.8-27b-adapters"
+    if fam.get("qwen38_qsa"):
+        left += sum(sz for nm, (sz, _) in QWEN38_QSA_FILES.items()
+                    if not (adapters_dir / nm).exists()) / 1e9
+    if fam.get("qwen38_loop"):
+        left += sum(sz for nm, (sz, _) in QWEN38_LOOP_FILES.items()
+                    if not (adapters_dir / nm).exists()) / 1e9
     mm = fam.get("mmproj") if vision != "none" else None
-    mmproj = models_dir / Path(mm["path"]).name if mm else None   # the picture reader, beside the model
-    if mm is not None and mmproj is not None and not mmproj.exists():
-        near = mmproj_beside(a.gguf_dir, mmproj.name, mm["size"])   # the person's own folder, or the one above it
-        if near is not None:
-            mmproj = near
-    if mm is not None and mmproj is not None and not (mmproj.exists() and (done(mmproj) or own)):
-        left += mm["size"] / 1e9
+    mmproj: Path | None = None
+    if mm is not None:
+        mmproj = models_dir / Path(mm["path"]).name                # the picture reader, beside the model
+        if not mmproj.exists():
+            near = mmproj_beside(a.gguf_dir, mmproj.name, mm["size"])   # the person's own folder, or the one above it
+            if near is not None:
+                mmproj = near
+        if not (mmproj.exists() and (done(mmproj) or own)):
+            left += mm["size"] / 1e9
+    elif vision != "none" and fam.get("embedded_vision"):
+        mmproj = gguf if fam["embedded_vision"] == "self" else models_dir / fam["embedded_vision"]
     if left and free_gb(models_dir) < left:
         fail(f"not enough free disk space in {models_dir}: need ~{left:.0f} GB, {free_gb(models_dir):.0f} GB free",
              "use --models-dir on a bigger drive")
     if left and free_gb(models_dir) < left + 1:
         warn(f"little free disk space in {models_dir}: {free_gb(models_dir):.1f} GB free for about {left:.1f} GB. "
              "Setup goes on and should fit")
+
+    # Resolve refusal-removal control vector before step 5 (Layer-1 double-abliteration prevention).
+    cvec_path, cvec_key = resolve_refusal_removal(a, family, fam, Path(a.data_folder))
 
     llama, eng, lib_dirs = prepare_engine(a, gpu)
     if d.get("custom"):                                # the engine's verdict before anything is made
@@ -9862,16 +11343,41 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     step(5, f"downloading {fam['title']} {model}" if not d.get("custom") else f"the model files of {fam['title']}")
     if not have:
         say(f"  The model file{'s go' if len(parts) > 1 else ' goes'} in {models_dir} (a copy you already have: put "
-            f"it there with its name, {', '.join(names_of)}, or use --gguf-dir <its folder>)")
-    for x, n in zip(parts, names_of):
-        if d.get("custom"):                        # what setup read of them; the engine checked the rest
-            continue
-        if not ((models_dir / n).exists() and (done(models_dir / n) or own)):
-            download(hf(x.get("repo", d["repo"])) + x["path"], models_dir / n)
-        verify_sha256(models_dir / n, x["size"], x["sha256"], own=own)
-    if own and fam.get("file_format") != ".strata":
-        check_gguf_security([models_dir / n for n in names_of], yes=a.yes)
-    more = f" and {len(parts) - 1} more beside it" if len(parts) > 1 else ""
+            f"it there with its name, {', '.join(names_of[:4])}{' ...' if len(names_of) > 4 else ''}, "
+            "or use --gguf-dir <its folder>)")
+    if fam.get("yskn"):
+        fetch_yasakani(model, models_dir.parent, need_draft=not fam.get("qwen38_loop"))
+    else:
+        joined_done = bool(joined_path and joined_path.exists() and (done(joined_path) or own))
+        for x, n in zip(parts, names_of):
+            if d.get("custom"):                        # what setup read of them; the engine checked the rest
+                continue
+            if joined_done and ".part-" in n:
+                continue
+            dst = models_dir / n
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not (dst.exists() and (done(dst) or own)):
+                download(hf(x.get("repo", d["repo"])) + x["path"], dst)
+            verify_sha256(dst, x["size"], x["sha256"], own=own)
+        if joined_path is not None and not joined_done:
+            part_files = [models_dir / n for n in names_of if ".part-" in n]
+            say(f"  Joining {len(part_files)} parts into {joined_path.name} ...")
+            tmp_joined = joined_path.with_name(joined_path.name + ".tmp")
+            with open(tmp_joined, "wb") as out_f:
+                for pf in part_files:
+                    with open(pf, "rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f, 16 * 1024 * 1024)
+            tmp_joined.replace(joined_path)
+            mark(joined_path, f"joined {len(part_files)} parts")
+            for pf in part_files:
+                pf.unlink(missing_ok=True)
+            ok(f"joined {len(part_files)} parts into {joined_path.name}")
+    qwen38_adapters = fetch_qwen38_adapters(models_dir.parent, bool(fam.get("qwen38_qsa")),
+                                            bool(fam.get("qwen38_loop")))
+    if (own and fam.get("file_format") != ".strata" and not fam.get("yskn") and not fam.get("rad")
+            and not fam.get("safetensors_dir")):
+        check_gguf_security([gguf] if joined_path else [models_dir / n for n in names_of], yes=a.yes)
+    more = f" and {len(parts) - 1} more beside it" if len(parts) > 1 and not joined_path else ""
     ok(f"model file present: {gguf}{more}")
     if mm is not None and mmproj is not None:
         # the same file beside another size or the other family (Qwen3.5-9B's two share one): linked, not fetched
@@ -9889,27 +11395,99 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
             download(hf(mm["repo"]) + mm["path"], mmproj, "vision encoder")
         verify_sha256(mmproj, mm["size"], mm["sha256"], own=bool(a.gguf_dir))
         ok(f"vision encoder: {mmproj}")
+    elif mmproj is not None and fam.get("embedded_vision"):
+        ok(f"vision encoder: {mmproj}")
 
     # ---- 6. the tokenizer and the chat template, for the server
     step(6, "preparing the model for XeStrata")
+    if fam.get("yskn"):
+        skeleton = gguf.with_suffix(".gguf")
+        if not skeleton.exists():
+            run([sys.executable, str(ROOT / "tools" / "yskn_skeleton.py"), str(models_dir), "--yskn", gguf.name,
+                 "--out", str(skeleton)])
+        gguf = skeleton
     tok_dir = (find_in(roots, f"tokenizers/{tag.lower()}") or roots[0] / "tokenizers" / tag.lower())
+    # Pre-extracted tokenizer files (e.g. IndrasMirror ERNIE-5.5 ships vocab.json, merges.txt, tokenizer.json)
+    if (fam.get("ernie55") and (models_dir / "vocab.json").exists()
+            and not (tok_dir / "tokenizer" / "vocab.json").exists()):
+        (tok_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+        for fn in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"):
+            src_f = models_dir / fn
+            if src_f.is_file():
+                shutil.copy2(src_f, tok_dir / "tokenizer" / fn)
+    # HF tokenizer.json (official MXFP4 safetensors checkpoint)
+    if fam.get("safetensors_dir") and not (tok_dir / "tokenizer" / "vocab.json").exists():
+        cmd_tok = [sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--tokenizer-json",
+                   str(models_dir / "tokenizer.json"), "--out", str(tok_dir)]
+        run(cmd_tok)
+        tc_path = models_dir / "tokenizer_config.json"
+        if tc_path.is_file() and not (tok_dir / "tokenizer" / "chat_template.jinja").exists():
+            try:
+                tpl = json.loads(tc_path.read_text(encoding="utf-8")).get("chat_template")
+                if isinstance(tpl, str) and tpl:
+                    (tok_dir / "tokenizer" / "chat_template.jinja").write_text(tpl, encoding="utf-8")
+            except (OSError, ValueError):
+                pass
     # a .strata model: the server's tokenizer from its tokenizer.json
     if fam.get("file_format") == ".strata" and not (tok_dir / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--tokenizer-json",
              str(models_dir / "tokenizer.json"), "--chat-template", str(models_dir / "chat_template.jinja"), "--out",
              str(tok_dir)])
-    if not (tok_dir / "tokenizer" / "vocab.json").exists():
-        env = dict(os.environ, XESTRATA_GGUF_PY=str(llama / "gguf-py"))
-        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(tok_dir)],
-            env=env)
-    ok(f"tokenizer: {tok_dir / 'tokenizer'}")
+    if fam.get("rad"):
+        ok(f"tokenizer: embedded in {gguf.name}")
+    else:
+        if not (tok_dir / "tokenizer" / "vocab.json").exists():
+            env = dict(os.environ, XESTRATA_GGUF_PY=str(llama / "gguf-py"))
+            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out",
+                 str(tok_dir)], env=env)
+        ok(f"tokenizer: {tok_dir / 'tokenizer'}")
 
     # ---- 7. the settings
     step(7, "writing the model's settings" if PACKAGED else "writing the start script")
     args = ["--native", str(gguf), "--max-context", str(ctx)]
-    if fam.get("qsa"):   # Inkling-2-Mini (QSA): the indexer on for every request; its budget, local and sink are the
-        # engine's (--qsa-budget, --qsa-local, --qsa-sink: provisional until the MODEL check measures them)
-        args += ["--qsa-indexer", str(models_dir / INKLING_QSA_FILE), "--qsa", "on"]
+    if fam.get("usuzumi"):
+        gear = getattr(a, "usuzumi_gear", None) or "ced022"
+        if gear == "ced022":
+            args += ["--moe-ced-theta", "0.22", "--moe-ced-native-k", "8",
+                     "--moe-top-k", "4", "--moe-top-k-prefill", "3", "--moe-top-k-core", "3"]
+        elif gear == "k3":
+            args += ["--moe-top-k", "3", "--moe-top-k-prefill", "3", "--moe-top-k-core", "3"]
+        else:
+            args += ["--moe-top-k", "8", "--moe-top-k-prefill", "8", "--moe-top-k-core", "8"]
+        ok(f"Usuzumi v2 MoE gear: {gear}")
+        u_qsa = getattr(a, "qsa", None) or "on"
+        if u_qsa == "on":
+            args += ["--qsa-indexer", str(models_dir / USUZUMI_QSA_FILE), "--qsa", "on"]
+            ok("QSA v3: on")
+        else:
+            ok("QSA v3: off")
+        u_llkv = getattr(a, "usuzumi_llkv", None) or "24"
+        if u_llkv == "24":
+            args += ["--llkv-path", str(models_dir / USUZUMI_LLKV24_FILE)]
+            ok("LLKV: 24/48L (on)")
+        elif u_llkv == "36":
+            args += ["--llkv-path", str(models_dir / USUZUMI_LLKV36_FILE)]
+            ok("LLKV: 36/48L (on)")
+        else:
+            ok("LLKV: off")
+    if fam.get("qsa"):   # Inkling-2-Mini / Qwen3.8-27B (QSA): external QSA indexer sidecar
+        qsa_file = fam["qsa"] if isinstance(fam["qsa"], str) else INKLING_QSA_FILE
+        args += ["--qsa-indexer", str(models_dir / qsa_file), "--qsa", "on"]
+    if fam.get("loop_ckpt"):   # Looped-Qwen3.8-27B adapter sidecar
+        args += ["--loop-ckpt", str(models_dir / fam["loop_ckpt"]),
+                 "--loop-passes", str(resolved_loop_passes(a, fam.get("loop_passes", 3)))]
+    if fam.get("mtp_safetensors"):   # external calibrated BF16 MTP sidecar
+        args += ["--mtp-safetensors", str(models_dir / fam["mtp_safetensors"])]
+    if fam.get("qwen38_qsa"):
+        args += ["--qsa-indexer", str(qwen38_adapters["qsa-indexers.safetensors"]), "--qsa", "on"]
+    if fam.get("qwen38_loop"):
+        args += ["--loop-ckpt", str(qwen38_adapters["ckpt_final.safetensors"]),
+                 "--loop-passes", str(resolved_loop_passes(a, 2)),
+                 "--mtp-safetensors", str(qwen38_adapters["model-mtp.safetensors"])]
+    if cvec_path is not None and cvec_key is not None:
+        append_refusal_cvec_args(args, cvec_path, cvec_key)
+    if fam.get("twindex") and (not fam.get("usuzumi") or (getattr(a, "qsa", None) or "on") == "on"):
+        fetch_twindex(Path(a.data_folder), fam["twindex"])
     if scaling is not None:     # the resolved rope configuration: the explicit flags, or yarn and the derived factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
     if on_cpu:
@@ -9924,7 +11502,19 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     drafting = getattr(a, "drafting", None) or saved_drafting(CONF / f"xestrata-{tag.lower()}.json") or "auto"
     df2_key = fam.get("dflash2")
     df2_pack = None
-    if df2_key and drafting in ("auto", "dflash2") and not on_cpu:
+    if fam.get("rad_dflash2") and not fam.get("qwen38_loop") and drafting in ("auto", "dflash2") and not on_cpu:
+        df2_pack = gguf
+    elif fam.get("yskn") and not fam.get("qwen38_loop") and drafting in ("auto", "dflash2") and not on_cpu:
+        df2_pack = models_dir / "bdraft2_k8.yskn"
+    elif fam.get("mtp_yskn") and drafting in ("auto", "mtp") and not on_cpu:
+        cand_mtp = models_dir / fam["mtp_yskn"]
+        if cand_mtp.is_file():
+            df2_pack = cand_mtp
+    elif fam.get("drafter_file") and drafting != "off" and not on_cpu:
+        cand_df = models_dir / fam["drafter_file"]
+        if cand_df.is_file():
+            df2_pack = cand_df
+    elif df2_key and drafting in ("auto", "dflash2") and not on_cpu:
         df2_dir = models_dir / "dflash2"
         say(f"  The DFlash2 drafter of {fam['title']} (a second way to guess ahead) comes from Inco AI (Apache-2.0);")
         say("  it is packed on this PC.")
@@ -9938,8 +11528,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
                 drafting = "mtp"
     elif drafting == "dflash2":
         drafting = "auto"   # no drafter for this model: the MTP layer, measured against none
-    if (fam.get("name", "").startswith("inkling-2-mini") and drafting in ("auto", "dflash2")
-            and not on_cpu):
+    if (fam.get("name", "").startswith("inkling-2-mini") and not fam.get("yskn_v2")
+            and drafting in ("auto", "dflash2") and not on_cpu):
         inkling_fetch_dflash2(models_dir, own=bool(a.gguf_dir))
     if not on_cpu:
         if drafting == "off":
@@ -9948,12 +11538,17 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
             args += ["--draft", "dflash2", "--draft-model", str(df2_pack)]
         else:
             args += ["--draft", drafting, "--spec", "auto"]
-            if drafting == "auto" and df2_pack is not None:
+            if df2_pack is not None:
                 args += ["--draft-model", str(df2_pack)]
         ok(f"drafting: {drafting}")
     if vision != "none":   # the GPU encoder warms up before the engine, which then sizes itself around it
         args += ["--vision"]
     if a.vram_reserve_mib is not None:
+        if vision == "gpu" and a.vram_reserve_mib < VISION[vision]["reserve_mib"]:
+            need_mib = vision_vram_mib(vis_budget["max_tokens"]) if vis_budget else VISION_VRAM_BASE_MIB
+            warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU uses ~{need_mib} MiB and "
+                 f"setup keeps {VISION[vision]['reserve_mib']} MiB free beside it; kept as you chose (it may run out "
+                 "of VRAM when it reads a picture)")
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
     elif vision != "none":
         args += ["--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
@@ -9964,7 +11559,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     elif a.kv:
         takes = plain_kv_takes(family)
         if a.kv not in takes:
-            warn(f"--kv {a.kv} is not available for {fam['title']} ({', '.join(takes)}): the KV cache stays FP16")
+            warn(f"--kv {a.kv} is not available for {fam['title']} ({', '.join(takes)}): the engine picks a format "
+                 "it takes")
         elif a.kv != "fp16":
             args += ["--kv", a.kv]
             ok(f"KV cache: {a.kv}")
@@ -9983,10 +11579,12 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         ok("low-RAM mode: the experts the GPU does not hold are read from the model file (--mmap-experts)")
     elif a.low_ram == "resident":
         ok("low-RAM mode: the engine keeps in RAM what the GPU does not hold as far as the RAM allows (its default)")
+    arch_val = fam.get("arch") or ("inkling2_loop" if fam.get("file_format") == ".strata" else None)
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(STATE),
-                           "tokenizer": str(tok_dir / "tokenizer"), "model_name": served_name(family, model),
+                           "tokenizer": str(gguf) if fam.get("rad") else str(tok_dir / "tokenizer"),
+                           "model_name": served_name(family, model),
                            "family": family,
-                           **({"arch": "inkling2_loop"} if fam.get("file_format") == ".strata" else {}),
+                           **({"arch": arch_val} if arch_val else {}),
                            "log": str(STATE / f"xestrata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
     if not on_cpu:
         cfg["drafting"] = drafting
@@ -10013,9 +11611,9 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     if a.parallel is not None and a.parallel >= 2:   # the batch slots (docs/BATCHING.md, the plain engine's part)
         if on_cpu:
             warn("--parallel is not available on the CPU: one request at a time")
-        elif family == "glm53" or vision != "none":
-            warn(f"--parallel is not available {'for GLM-5.3-Flash' if family == 'glm53' else 'with images'} yet: "
-                 "one request at a time")
+        elif family in ("glm53", "gigachat4") or vision != "none":
+            why = f"for {fam['title']}" if family in ("glm53", "gigachat4") else "with images"
+            warn(f"--parallel is not available {why} yet: one request at a time")
         else:
             cfg["parallel"] = a.parallel
             ok(f"parallel requests: up to {a.parallel} decoded together (as many as half the free VRAM holds)")
@@ -10023,16 +11621,13 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         cfg["parallel"] = 1
     replicas_config(a, cfg)
     if vision != "none" and mmproj is not None:   # as Qwen3.8-Flash-Next's (setup's main path)
-        vt = vision_tokens(a.vision_tokens, vision, CONF / f"xestrata-{tag.lower()}.json")
-        cpu_enc = {"exe": str(eng / VISION_EXE), "gpu": False,
-                   "max_tokens": vt if vision == "cpu" else VISION["cpu"]["max_tokens"],
-                   "threads": vision_threads()}
-        cfg["vision"] = {"mmproj": str(mmproj), "model": str(gguf), **cpu_enc}
-        if vision == "gpu":
-            cfg["vision"] = {"mmproj": str(mmproj), "model": str(gguf), "exe": str(eng / VISION_EXE), "gpu": True,
-                             "gpu_pci": gpu["pci"], "max_tokens": vt, "fallback": cpu_enc}
-    elif a.vision_tokens is not None:
-        warn("--vision-tokens: images are off for this model, so it is not used")
+        assert vis_budget is not None
+        cfg["vision"] = build_vision_config(eng, mmproj, gguf, vision, gpu, vis_budget)
+    else:
+        if a.vision_tokens is not None:
+            warn("--vision-tokens: images are off for this model, so it is not used")
+        if a.vision_detail:
+            warn("--vision-detail: images are off for this model, so it is not used")
     if on_cpu and a.images:
         warn("image generation is not available without a GPU: no image models")
         a.images = None
@@ -10168,15 +11763,27 @@ OPTIONS = [
                      ["no", "Off: text only"]],
             default="yes", when=["vision"], question="Do you want images?",
             cli={"choices": ["yes", "no", "none", "gpu", "cpu"]}),
+    _option("vision-detail", "Image detail (higher reads small text and scanned pages better, uses more VRAM and "
+            "context)",
+            "image detail preset: low (up to 1024 tokens on GPU, 300 on CPU), high (up to 4096 on GPU, 1024 on CPU), "
+            "xhigh (up to 8192 on GPU, 1024 on CPU); omitted uses high from 128K context, else low (keeping a saved "
+            "detail or custom budget)",
+            choices=[["", "Recommended (high from 128K context, else low; keeps saved setting)"],
+                     ["low", "Low: fast, light on VRAM and context (up to 1,024 tokens on GPU, 300 on CPU)"],
+                     ["high", "High: reads small text and scanned pages well (up to 4,096 on GPU, 1,024 on CPU)"],
+                     ["xhigh", "Extra high: very dense text and large diagrams (up to 8,192 on GPU, 1,024 on CPU)"]],
+            default="", when=["vision", "vision!=no"]),
     _option("kv", "KV cache precision (the model's memory of the conversation)",
-            "KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less precise), "
-            "k8v4 (8-bit keys and 4-bit values: about three quarters of the memory) or fp16 (16-bit, twice the "
-            "memory of int8)",
-            choices=[["int8", "8-bit (recommended)"],
+            "KV cache precision: i6r (default, rotated 6-bit), i4r (rotated 4-bit, less VRAM), int8, q4_0 (half the "
+            "memory, a little less precise), k8v4 (8-bit keys and 4-bit values) or fp16 (16-bit). A model that cannot "
+            "take i6r/i4r falls back to int8 or its native format unless one is named",
+            choices=[["i6r", "Rotated 6-bit (recommended, the default)"],
+                     ["i4r", "Rotated 4-bit: less VRAM, a little less precise on long documents"],
+                     ["int8", "8-bit"],
                      ["q4_0", "4-bit: half the memory, a little less precise on long documents"],
                      ["k8v4", "8-bit keys and 4-bit values: about three quarters of the memory"],
                      ["fp16", "16-bit: twice the memory of 8-bit"]],
-            default="int8", when=["kv"], question="KV cache?"),
+            default="i6r", when=["kv"], question="KV cache?"),
     _option("rope-scaling", "RoPE extension: a context past the model's trained 262,144 positions rescales its rotary "
             "angles",
             "the RoPE extension for a context past the model's trained 262144: linear (position interpolation) or "
@@ -10185,17 +11792,53 @@ OPTIONS = [
                      ["linear", "linear (shrinks every angle)"]],
             default="yarn", when=["long_context"], question="RoPE extension method?",
             cli={"choices": ["none", "linear", "yarn"]}),
-    _option("experimental-speed-projection", "EXPERIMENTAL - speed projection (off unless you choose it)",
-            "EXPERIMENTAL, off by default: the control vector in third_party/nonfree/experimental-speed-projection "
-            "(or another GGUF) as a projection on layers 4-44; see docs/DETAILS.md",
-            choices=[["off", "Off"], ["on", "On"], ["file", "On, with another control vector (a GGUF file)"]],
-            default="off", when=["speed_projection"], path_choice="file", pick="file",
+    _option("refusal-removal", "Refusal-removal control vector (on by default where supported)",
+            "refusal-removal control vector fetched from Hugging Face (or a custom GGUF): on (default for supported "
+            "non-abliterated models), off, or a GGUF file path; skipped automatically for already-abliterated models",
+            choices=[["on", "On (default: Hugging Face refusal-removal vector)"],
+                     ["off", "Off"],
+                     ["file", "On, with another control vector (a GGUF file)"]],
+            default="on", when=["refusal_cvec"], path_choice="file", pick="file",
             hint="another control vector, a GGUF file",
-            about="A small control vector applied while the model runs (layers 4-44). It changes how the model "
-                  "answers: its package describes it as a refusal-direction projection (the model declines far fewer "
-                  "requests). When on, the web app can switch it off per chat. For fewer refusals, choose SC117's or "
-                  "huihui-ai's abliterated version as the model instead (the refusals removed in its weights).",
-            question="Turn on the experimental speed projection?", cli={"metavar": "on|off|GGUF"}),
+            about="Applies a lightweight refusal-removal control vector (block-project) at inference time. When on, "
+                  "the web app can switch it off per chat. Already-abliterated models skip this automatically.",
+            question="Enable the refusal-removal control vector?", cli={"metavar": "on|off|GGUF"}),
+    _option("usuzumi-gear", "Usuzumi v2 MoE routing gear",
+            "Usuzumi-Inkling-2-Mini-A2.5B (v2) Multi-Gear CED-MoE setting: ced022 (default: CED theta=0.22 with "
+            "native K=8, top-k 4/3/3), k3 (fixed K=3), or k8 (fixed K=8)",
+            choices=[["ced022", "CED theta=0.22 (default: balanced quality and speed)"],
+                     ["k3", "Fixed K=3 (fastest)"],
+                     ["k8", "Fixed K=8 (highest capacity)"]],
+            default="ced022", when=["usuzumi"], question="Usuzumi v2 MoE gear?"),
+    _option("usuzumi-llkv", "Usuzumi v2 LLKV KV-cache compression",
+            "Usuzumi-Inkling-2-Mini-A2.5B (v2) LLKV KV-cache compression: 24 (default: 24/48L), 36 (36/48L), or off",
+            choices=[["24", "24/48L (default: strong KV compression)"],
+                     ["36", "36/48L (higher fidelity)"],
+                     ["off", "Off"]],
+            default="24", when=["usuzumi"], question="Usuzumi v2 LLKV mode?"),
+    # the unified add-on options (every model that takes them): QSA and the Looped adapter, on by default.  The old
+    # per-family duplicates (-qsa / -loop / -loop-qsa menu entries, --usuzumi-qsa) are compatibility aliases of these.
+    _option("qsa", "QSA block-sparse long-context attention",
+            "the QSA indexer for the models that take one (Qwen3.8-27B, Inkling-2-Mini, Usuzumi): on (default) or off",
+            choices=[["on", "On (default: block-sparse QSA attention)"],
+                     ["off", "Off"]],
+            default="on", when=["qsa_addon"], question="Enable QSA?"),
+    _option("loop", "Looped reasoning adapter",
+            "the Looped adapter for the models that take one (Qwen3.8-Flash-Next, Qwen3.8-27B): on (default) or off",
+            choices=[["on", "On (default: looped reasoning)"],
+                     ["off", "Off"]],
+            default="on", when=["loop_addon"], question="Enable Looped reasoning?"),
+    _option("loop-passes", "Looped adapter pass count",
+            "the Looped adapter's passes: auto (default: Flash-Next 2, Qwen3.8-27B v3.1/ckpt_200 3, ckpt_final 2), "
+            "2, 3, or 1 (exact identity, the loop bypassed)",
+            choices=[["auto", "Auto (the adapter's own pass count)"],
+                     ["2", "2 passes"],
+                     ["3", "3 passes"],
+                     ["1", "1 pass (exact identity, no loop)"]],
+            default="auto", when=["loop_addon", "loop!=off"], question="Looped passes?"),
+    _option("agree-edge0", "Agree to the Edge0 Community Model License 1.0 and Qwen Community License 1.0",
+            "accept the Edge0 Community Model License 1.0 and Qwen Community License 1.0 before downloading Edge0",
+            kind="flag", default=False, when=["edge0"]),
     _option("web-search", "Web search, for every model: the model searches when a request asks for it (the web "
             "page's Search switch, the API's web search tools)",
             "web search for every model (serve's web search tools, the web page's Search switch): deepseek uses "
@@ -10302,12 +11945,13 @@ OPTIONS = [
                      ["same", "The text model's GPU"]],
             default="auto", gpu_choices="pci", when=["images"], cli={"metavar": "auto|same|PCI"}),
     _option("image-tools", "Download the image tools' weights now (upscale, fix parts, find a region, remove the "
-            "background, control); else each on its first use",
+            "background, control, vectorize); else each on its first use",
             "yes (default): download now the weights the editing tools take by default or fall back to: the "
             "upscale's (SeedVR2 for this GPU and RAM, RealESRGAN), the parts' fix detectors, the region finders "
             "(Florence-2, SAM 3 once its license is agreed to), the background's removers (BiRefNet general and "
             "lite) and the control's (every control image's networks, the image models' own control weights); all: "
-            "the versions a request chooses as well (SeedVR2 7B sharp, the other BiRefNets); no: the server "
+            "the versions a request chooses as well (SeedVR2 7B sharp, the other BiRefNets, Unlimited-SVG for "
+            "vectorize_image); no: the server "
             "downloads each the first time a tool needs it, and that tool waits for it; asked when not given, yes "
             "with --yes",
             place="images",
@@ -10610,22 +12254,39 @@ def describe() -> dict:
     gpu = usable[0] if usable else None
     vram = gpu_expert_vram(gpu) if gpu else 0.0
     by_vram = vram_ctx([gpu]) if gpu else 32768
-    room = room_of(ram, [gpu] if gpu else [])
+    room = room_of(ram, usable)
     first_fam, first_size = first_offered([f for f in FAMILIES if f != CUSTOM], room)
+    rec_fam = addon_base(first_fam)   # the menu shows the base; the add-on options resolve to the variant at install
     families = []
     for f, fam in FAMILIES.items():
-        if fam.get("edge0"):
-            # Edge0 is installed by --family edge0 alone: its sizes are EDGE0_MODELS, not TIERS/MODELS
+        if fam.get("menu_hidden"):    # the -qsa / -loop / -loop-qsa duplicates: controlled by --qsa / --loop instead
             continue
         models = []
         names = family_sizes(f)
-        # the recommendation of each quantization's sizes (Ornith-1.5 has two), and of the family's
-        by_quant = {q: recommend_size(f, room, [m for m in names if size_quantizer(f, m) == q])
-                    for q in dict.fromkeys(size_quantizer(f, m) for m in names)}
-        rec = recommend_size(f, room, names)
-        if f == first_fam and first_size:              # the first install's offer: its size, also within its quant
-            rec = by_quant[size_quantizer(f, first_size)] = first_size
-        if fam.get("plain"):
+        if fam.get("image_only"):
+            rec = "image-only"
+            models.append({"id": "image-only", "about": fam["about"], "download_gb": 0.0, "ram_gb": 0,
+                           "fits": "yes" if gpu is not None else "no", "experimental": False,
+                           "recommended": True, "quantizer": "images-only", "context": 0,
+                           "vision": False, "budget": False})
+            max_ctx = 0
+        elif fam.get("edge0"):
+            rec = names[0]
+            ctx_f = min(by_vram, 262144)
+            for m in names:
+                d = EDGE0_MODELS[m]
+                models.append({"id": m, "about": d["about"], "download_gb": round(d["download_gb"], 1),
+                               "ram_gb": d["ram_gb"], "fits": "yes" if ram >= d["ram_gb"] else "no",
+                               "experimental": False, "recommended": m == rec,
+                               "quantizer": "edge0", "context": ctx_f,
+                               "vision": bool(fam.get("vision", True)), "budget": False})
+            max_ctx = CONTEXTS[-1]
+        elif fam.get("plain"):
+            by_quant = {q: recommend_size(f, room, [m for m in names if size_quantizer(f, m) == q])
+                        for q in dict.fromkeys(size_quantizer(f, m) for m in names)}
+            rec = recommend_size(f, room, names)
+            if f == rec_fam and first_size:
+                rec = by_quant[size_quantizer(f, first_size)] = first_size
             ctx_f = min(by_vram, fam["max_context"])
             for m in names:
                 d = fam["models"][m]
@@ -10637,9 +12298,15 @@ def describe() -> dict:
                                "fits": fits,
                                "experimental": False, "recommended": m == by_quant[size_quantizer(f, m)],
                                "quantizer": size_quantizer(f, m), "context": ctx_f,
-                               "vision": bool(fam.get("mmproj")), "budget": not fam.get("dense")})
+                               "vision": bool(fam.get("mmproj") or fam.get("embedded_vision")),
+                               "budget": not fam.get("dense")})
             max_ctx = CONTEXTS[-1] if plain_rope_extend(f, fam) else fam["max_context"]
         else:
+            by_quant = {q: recommend_size(f, room, [m for m in names if size_quantizer(f, m) == q])
+                        for q in dict.fromkeys(size_quantizer(f, m) for m in names)}
+            rec = recommend_size(f, room, names)
+            if f == rec_fam and first_size:              # the first install's offer: its size, also within its quant
+                rec = by_quant[size_quantizer(f, first_size)] = first_size
             for m in names:
                 d = MODELS[m]
                 low = not d.get("budget") and low_ram_needed(m, ram) and low_ram_fits(m, ram, vram)
@@ -10655,18 +12322,31 @@ def describe() -> dict:
                                "budget": bool(d.get("budget"))})
             max_ctx = CONTEXTS[-1]
         base, variant, quant = tier_of(f)
+        cvec_supported = bool(family_refusal_cvec_key(f))
         families.append({"id": f, "title": fam["title"], "by": fam["by"], "about": fam["about"],
                          # its place in the lists (TIERS) and the size recommended of it, whose quantization is the
                          # one the window shows first
                          "base": base, "variant": variant, "quantizer": quant, "recommended_size": rec,
                          "license": family_license(f), "experimental": bool(fam.get("experimental")),
                          "images": gpu is not None,                  # image generation needs a GPU (setup_plain's too)
-                         # the questions setup_plain does not ask: the KV cache's precision, the speed projection
-                         "kv": not fam.get("plain"), "speed_projection": f in SPEED_PROJECTION_FAMILIES,
-                         # the precisions --kv takes; a plain family's are not asked, FP16 unless one is given
-                         "kv_takes": list(plain_kv_takes(f)) if fam.get("plain") else ["int8", "q4_0", "k8v4", "fp16"],
+                         # Layer-2 double-abliteration prevention: abliterated models always emit refusal_cvec: false.
+                         "kv": not fam.get("plain") and not fam.get("image_only") and not fam.get("edge0"),
+                         "refusal_cvec": cvec_supported,
+                         "abliterated": bool(fam.get("abliterated")),
+                         "vision": family_supports_vision(f),
+                         "image_only": bool(fam.get("image_only")),
+                         "usuzumi": bool(fam.get("usuzumi")),
+                         "edge0": bool(fam.get("edge0")),
+                         # the unified add-on options shown for this family (--qsa / --loop / --loop-passes)
+                         "qsa_addon": bool(fam.get("qsa_addon")),
+                         "loop_addon": bool(fam.get("loop_addon")),
+                         # the precisions --kv takes; a plain family's are not asked, i6r (or FP16) unless one is given
+                         "kv_takes": ([] if fam.get("image_only")
+                                      else list(plain_kv_takes(f)) if fam.get("plain")
+                                      else ["i6r", "i4r", "int8", "q4_0", "k8v4", "fp16"]),
                          # the options whose choices are the family's own: NAME -> its choices and its default
-                         "options": ({"kv": {"choices": list(plain_kv_takes(f)), "default": "fp16"}}
+                         "options": ({"kv": {"choices": list(plain_kv_takes(f)),
+                                             "default": "i6r" if "i6r" in plain_kv_takes(f) else "fp16"}}
                                      if fam.get("plain") else {}),
                          "contexts": [c for c in CONTEXTS if c <= max_ctx], "models": models})
     QI = _qimage()
@@ -10696,7 +12376,7 @@ def describe() -> dict:
             # the versions' and quantizations' names
             "bases": [{"id": b, "title": t} for b, t in BASES.items()]
             + ([{"id": CUSTOM, "title": FAMILIES[CUSTOM]["title"]}] if CUSTOM in FAMILIES else []),
-            "recommended_family": first_fam,
+            "recommended_family": rec_fam,
             "variants": VARIANTS, "quantizers": QUANTIZERS,
             "images": images, "image_default": list(QI.SETUP_DEFAULT),
             # SAM 3.1's license (--image-sam3-license), and whether it was agreed to (ask_sam3_license's record)
@@ -10775,8 +12455,10 @@ def sync_mtp(shared: Path, choice: str) -> Path:
 
 
 def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gpu_chosen: bool, ram: float,
-               roots: list, port: int, adopted: Path | None, ctx: int, kv: str, vision: str, low_ram: bool,
-               resident: bool, scaling: str | None, rope_scale: float | None) -> int:
+               roots: list, port: int, adopted: Path | None, ctx: int, kv_choice: str | None, vision: str,
+               low_ram: bool, resident: bool, scaling: str | None, rope_scale: float | None,
+               vis_budget: dict[str, Any] | None = None,
+               cvec_path: Path | None = None, cvec_key: str | None = None) -> int:
     """Install a pinned Sync pack without converting its already packed experts or MTP layer."""
     if a.gguf_dir or a.custom:
         fail("Sync is a pre-built pack, not a GGUF supplied with --gguf-dir", "use --models-dir for its files")
@@ -10802,22 +12484,37 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
     if scaling is not None:
         assert rope_scale is not None
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
-    if ctx > 8192 or kv != "fp16":
-        args += ["--kv", kv]
+    if kv_choice is not None:
+        args += ["--kv", kv_choice]
+    args += flash_loop_args(a, fam)
     if low_ram:
         args += ["--resident-experts" if resident else "--mmap-experts"]
     if a.resident_budget_gib is not None:
         args += ["--resident-budget-gib", f"{a.resident_budget_gib:g}"]
     if a.ple_io and a.ple_io != "auto":
         set_ple_io(args, a.ple_io)
+    if vision != "none" and vis_budget is None:
+        vis_budget = resolve_vision_budget(getattr(a, "vision_detail", None), getattr(a, "vision_tokens", None),
+                                           vision, ctx, CONF / f"xestrata-{tag.lower()}.json")
+        warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     if vision != "none":
         args += ["--vision", "--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
     if a.vram_reserve_mib is not None:
         if "--vram-reserve-mib" in args:
-            args[args.index("--vram-reserve-mib") + 1] = str(a.vram_reserve_mib)
+            i = args.index("--vram-reserve-mib") + 1
+            if vision == "gpu" and a.vram_reserve_mib < int(args[i]):
+                need_mib = vision_vram_mib(vis_budget["max_tokens"]) if vis_budget else VISION_VRAM_BASE_MIB
+                warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU uses ~{need_mib} MiB and "
+                     f"setup keeps {args[i]} MiB free beside it; kept as you chose (it may run out of VRAM when it "
+                     "reads a picture)")
+            args[i] = str(a.vram_reserve_mib)
         else:
             args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
     args += ram_reserve_args(a)
+    if cvec_path is not None and cvec_key is not None:
+        append_refusal_cvec_args(args, cvec_path, cvec_key)
+    if getattr(a, "data_folder", None):
+        fetch_twindex(Path(a.data_folder), fam.get("twindex"))
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(STATE),
                            "tokenizer": str(shared / "tokenizer"), "model_name": served_name(family, model),
                            "aliases": [model, model.lower()], "family": family,
@@ -10846,13 +12543,13 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
             download(fam["mmproj_hf"] + fam["mmproj"], mmproj)
         size, sha = file_pin(fam["mmproj_hf"] + fam["mmproj"])
         verify_sync_file(mmproj, size, sha)
-        vt = vision_tokens(a.vision_tokens, vision, CONF / f"xestrata-{tag.lower()}.json")
-        cpu_enc = {"exe": str(eng / VISION_EXE), "gpu": False,
-                   "max_tokens": vt if vision == "cpu" else VISION["cpu"]["max_tokens"], "threads": vision_threads()}
-        cfg["vision"] = {"mmproj": str(mmproj), "model": str(native), **cpu_enc}
-        if vision == "gpu":
-            cfg["vision"] = {"mmproj": str(mmproj), "model": str(native), "exe": str(eng / VISION_EXE),
-                             "gpu": True, "gpu_pci": gpu["pci"], "max_tokens": vt, "fallback": cpu_enc}
+        assert vis_budget is not None
+        cfg["vision"] = build_vision_config(eng, mmproj, native, vision, gpu, vis_budget)
+    else:
+        if getattr(a, "vision_tokens", None) is not None:
+            warn("--vision-tokens: images are off for this model, so it is not used")
+        if getattr(a, "vision_detail", None):
+            warn("--vision-detail: images are off for this model, so it is not used")
     if a.images:
         got = setup_images(a, gpu, Path(a.models_dir), eng, text_ram_gb(args, ram, model))
         cfg["images"], cfg["image_models"] = got if got is not None else (None, None)
@@ -10880,8 +12577,25 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     model = a.model or names[int(ask("Which model?", [str(i) for i in range(1, len(names) + 1)], "1", a.yes)) - 1]
     d = EDGE0_MODELS[model]
     say(f"  Its license: {EDGE0_LICENSE}")
-    if ask("  Accept these terms and download the weights?", ["y", "n"], "n", a.yes) != "y":
-        fail("the Edge0 weights need their license accepted; nothing was downloaded")
+    if not getattr(a, "agree_edge0", False):
+        if ask("  Accept these terms and download the weights?", ["y", "n"], "n", a.yes) != "y":
+            fail("the Edge0 weights need their license accepted; nothing was downloaded",
+                 "pass --agree-edge0 to accept the Edge0 and Qwen community model licenses")
+    # Vision ON by default (Edge0 shares Qwen3.8-Flash-Next's vision pipeline)
+    if a.vision:
+        vision = "none" if a.vision in ("no", "none") else images_encoder(a.vision, gpu)
+    else:
+        asked = ask_option("vision", a.yes)
+        vision = "none" if asked == "no" else images_encoder(asked, gpu)
+    ok("images: " + {"none": "off", "gpu": "on (encoder on the GPU, the CPU encoder as fallback)",
+                     "cpu": "on (encoder on the CPU)"}[vision])
+    tag = model.lower()
+    vis_budget = None
+    if vision != "none":
+        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, 262144,
+                                           CONF / f"xestrata-{tag}.json")
+        warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
+    cvec_path, cvec_key = resolve_refusal_removal(a, family, fam, Path(a.data_folder))
     models_dir = Path(a.models_dir)
     pack = models_dir / model
     rev, repo, files = EDGE0_REVISIONS[model], d["repo"], EDGE0_FILES[model]
@@ -10916,6 +12630,13 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         verify_sha256(dst, size, sha, own=True)
     ok(f"model files present: {pack}")
     llama, eng, lib_dirs = prepare_engine(a, gpu)
+    mmproj = Path(a.models_dir) / fam["mmproj"]
+    if not mmproj.exists():
+        mmproj = find_in(roots, f"models/{fam['mmproj']}") or mmproj
+    if vision != "none":
+        if not mmproj.exists():
+            download(fam["mmproj_hf"] + fam["mmproj"], mmproj, "vision encoder")
+        ok(f"vision encoder: {mmproj}")
     # the config from the pack's model.json: the engine's args and the latent environment, paths made absolute
     mj = json.loads((pack / "model.json").read_text(encoding="utf-8"))
 
@@ -10931,6 +12652,11 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
             args += [tok, abs_path(next(it))]
         else:
             args.append(tok)
+    if vision != "none" and "--vision" not in args:
+        args += ["--vision", "--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
+    if cvec_path is not None and cvec_key is not None:
+        append_refusal_cvec_args(args, cvec_path, cvec_key)
+    fetch_twindex(Path(a.data_folder), fam.get("twindex"))
     env: dict[str, str] = {}
     for k, v in (mj.get("env") or {}).items():
         name = "XESTRATA_" + k[len("STRATA_"):] if k.startswith("STRATA_") else k
@@ -10941,7 +12667,9 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         if name in ("XESTRATA_LATENT_DENSE", "XESTRATA_LATENT_A", "XESTRATA_LATENT_LABELS"):
             v = abs_path(v)
         env[name] = str(v)
-    tag = model.lower()
+    native_path = (Path(args[args.index("--native") + 1]) if "--native" in args[:-1]
+                   else Path(args[args.index("--native-dense-gguf") + 1]) if "--native-dense-gguf" in args[:-1]
+                   else pack / "native_dense.gguf")
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(pack),
                            "tokenizer": str(pack / "tokenizer"), "model_name": tag, "family": family,
                            "log": str(STATE / f"xestrata-{tag}.log"), "lib_dirs": lib_dirs, "port": port,
@@ -10949,9 +12677,63 @@ def setup_edge0(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
                            "experts_gb": files["experts.bin"][0] / 1e9}
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:
         cfg["gpu_pci"] = gpu["pci"]
-    return finish_setup(a, cfg, tag, port, adopted, False,
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    if vision != "none" and mmproj.exists():
+        assert vis_budget is not None
+        cfg["vision"] = build_vision_config(eng, mmproj, native_path, vision, gpu, vis_budget)
+    if a.images:
+        got = setup_images(a, gpu, Path(a.models_dir), eng, d["ram_gb"])
+        cfg["images"], cfg["image_models"] = got if got is not None else (None, None)
+        place_images(a, cfg)
+        if not cfg["image_models"]:
+            cfg["image_models"] = None
+    setup_translate(a, cfg, CONF / f"xestrata-{tag}.json", d["ram_gb"])
+    return finish_setup(a, cfg, tag, port, adopted, vision != "none",
                         notes=("The latent MoE runs its experts at the latent width on the GPU; D/U and the column "
                                "scales are the pack's. First runs: see docs/DETAILS.md (Edge0).",))
+
+
+def setup_image_only(a, gpu: dict, found: list, gpu_chosen: bool, port: int, adopted: Path | None) -> int:
+    """Install image generation and editing tools only, without downloading or running an LLM."""
+    if gpu.get("cpu"):
+        fail("image-generation-only mode requires a GPU", "run on a PC with a supported Intel, AMD or NVIDIA GPU")
+    QI = _qimage()
+    if a.images is None:
+        if a.yes or JSON_OUT:
+            a.images = ",".join(QI.SETUP_DEFAULT)
+        else:
+            a.images = ask_images(CONF / "xestrata-image-only.json")
+    if not a.images or str(a.images).strip().lower() == "no":
+        fail("image-generation-only mode needs at least one image model",
+             "choose one or more image models with --images (e.g. --images " + ",".join(QI.SETUP_DEFAULT) + ")")
+    _, eng, lib_dirs = prepare_engine(a, gpu)
+    got = setup_images(a, gpu, Path(a.models_dir), eng, 0.0)
+    if got is None:
+        fail("no image models were configured for image-generation-only mode")
+    images_cfg, image_models = got
+    tag = "image-only"
+    cfg: dict[str, Any] = {
+        "exe": None, "args": [], "cwd": str(STATE), "image_only": True,
+        "family": "image-only", "model_name": "image-only",
+        "log": str(STATE / "xestrata-image-only.log"), "lib_dirs": lib_dirs, "port": port,
+        "images": images_cfg, "image_models": image_models or None,
+    }
+    if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:
+        cfg["gpu_pci"] = gpu["pci"]
+    place_images(a, cfg)
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    setup_translate(a, cfg, CONF / "xestrata-image-only.json", 0.0)
+    return finish_setup(a, cfg, tag, port, adopted, False, tune=False)
 
 
 def main() -> int:
@@ -10964,24 +12746,28 @@ def main() -> int:
         warn("WSL 2 has not been tested: XeStrata may work there, or not. If you get it working (or fix what stops "
              "it), a pull request is welcome")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=[*FAMILIES, CUSTOM],
+    ap.add_argument("--family", choices=[*FAMILIES, *FAMILY_ALIASES, CUSTOM],
                     help="the model, version and quantization in one name (qwen = Qwen3.8-Flash-Next's GSQ-RCO files, "
-                         "swift = Swift 1.5's; custom = a model installed with --gguf); or --base, --variant and "
-                         "--quantizer")
+                         "swift = Swift 1.5's; image-only = image generation only; custom = --gguf); or --base, "
+                         "--variant and --quantizer")
     ap.add_argument("--base", choices=list(BASES), help="the model (setup's first question)")
     ap.add_argument("--variant", choices=list(VARIANTS),
                     help="the model's version: the original, or whose changed copy (default: the original)")
     ap.add_argument("--quantizer", choices=list(QUANTIZERS),
                     help="whose quantization of that version (default: the first setup lists)")
     plain_models = [m for f in PLAIN_FAMILIES.values() for m in f["models"]]
-    models = list(dict.fromkeys([*MODELS, *plain_models, *EDGE0_MODELS]))
+    models = list(dict.fromkeys([*MODELS, *plain_models, *EDGE0_MODELS, "image-only"]))
     ap.add_argument("--model", metavar="{" + ",".join(models) + ",custom-NAME}",
                     help="the size; custom-NAME: a model installed with --gguf --name NAME")
     ap.add_argument("--context", type=int)
     option_args(ap)                                  # the options a front end shows as fields (OPTIONS)
+    # Deprecated CLI alias (not in OPTIONS / --describe / F# GUI): redirects to --refusal-removal with a warning.
+    ap.add_argument("--experimental-speed-projection", default=None, help=argparse.SUPPRESS)
+    # Deprecated CLI alias: the unified --qsa replaces Usuzumi's own --usuzumi-qsa (kept for backward compatibility).
+    ap.add_argument("--usuzumi-qsa", default=None, choices=["on", "off"], help=argparse.SUPPRESS)
     ap.add_argument("--images", metavar="qwen-image-turbo|qwen-image-base|mage-flow-turbo|mage-flow|"
                     "mage-flow-base|magetrail|moss-image-sft|moss-image-base|moss-image-sft-4-step[-uncensored]|"
-                    "hunyuan-image-3-distil|no",
+                    "hunyuan-image-3-distil|p-h3-image|nemotron-labs-image-30b|no",
                     help="image generation (POST /v1/images/generations) on XeStrata's image engine: "
                          "qwen-image-turbo (Qwen-Image-2.1-Turbo, 8 steps) or qwen-image-base (its base model "
                          "Qwen-Image-2.1, 40 steps by default, about 5 times as long an image); the text encoder "
@@ -10998,13 +12784,15 @@ def main() -> int:
                          "(akhaliq's 4-step LoRA, without guidance, no edits), the text encoder Qwen3.5-9B "
                          "(Unsloth's or, -uncensored, "
                          "HauhauCS's; Q8_0, lowered first (Q6_K, Q4_K_M), or the chat model's own file when that is "
-                         "Qwen3.5-9B of the same maker); several, "
+                         "Qwen3.5-9B of the same maker); p-h3-image (P-H3-Image, 8 steps, Mode C upsampler on by "
+                         "default); nemotron-labs-image-30b (Nemotron-Labs-Image-30B-A3B, English prompts, NVIDIA "
+                         "non-commercial license); several, "
                          "comma-separated (qwen-image-turbo,magetrail): the first the default, the others named by a "
                          "request's \"model\" (one on the GPU at a time); no = take it out of the config")
-    ap.add_argument("--image-quant", choices=["Q4_K_M", "Q6_K", "Q8_0", "w4a8", "int8"],
-                    help="the image model's size (default Q8_0, or w4a8 for HunyuanImage 3.0, lowered when its files "
-                         "would not fit the RAM the text model leaves, after its text encoder; the GPU's memory does "
-                         "not decide it)")
+    ap.add_argument("--image-quant", choices=["Q4_K_M", "Q6_K", "Q8_0", "w4a8", "int8", "int8_convrot", "bf16"],
+                    help="the image model's size (default Q8_0, or w4a8 for HunyuanImage 3.0 / P-H3-Image, lowered "
+                         "when its files would not fit the RAM the text model leaves, after its text encoder; the "
+                         "GPU's memory does not decide it)")
     ap.add_argument("--no-browser", dest="browser", action="store_false", default=None,
                     help="do not open the chat page in the browser when the model is ready (for a harness or an app "
                          "that uses the API; remembered for this model, also in run-<model>.sh)")
@@ -11013,7 +12801,8 @@ def main() -> int:
     ap.add_argument("--gguf", metavar="PATH",
                     help="install a model from GGUF files already on this PC, nothing downloaded: its .gguf file (the "
                          "first shard of a split one) or its folder; Qwen3.8-Flash-Next (qwen4exp) or a model of the "
-                         "architectures the other models have (qwen35moe, qwen35, qwen3moe, glm5-next). Setup reads "
+                         "architectures the other models have (qwen35moe, qwen35, qwen3moe, glm5-next, gigachat4). "
+                         "Setup reads "
                          "its headers and asks the engine whether it runs them, and stops with the reason if not")
     ap.add_argument("--name", help="with --gguf: the model's name (default: its file's); it is installed as "
                                    "custom-NAME (--model custom-NAME for --bench, --calibrate and a start)")
@@ -11138,9 +12927,27 @@ def main() -> int:
         sys.exit(inspect_with_engine(Path(a.inspect[0]).expanduser(), code) if len(a.inspect) == 1 else code)
     global ARGS
     ARGS = a
+    if getattr(a, "experimental_speed_projection", None) is not None:
+        warn("--experimental-speed-projection is deprecated; use --refusal-removal instead")
+        if not getattr(a, "refusal_removal", None):
+            a.refusal_removal = a.experimental_speed_projection
+    if getattr(a, "usuzumi_qsa", None) is not None:
+        warn("--usuzumi-qsa is deprecated; use --qsa instead")
+        if not getattr(a, "qsa", None):
+            a.qsa = a.usuzumi_qsa
+    if a.family in FAMILY_ALIASES:
+        target_fam, enable_cvec = FAMILY_ALIASES[a.family]
+        warn(f"--family {a.family} is deprecated; redirected to --family {target_fam}"
+             + (" with --refusal-removal on" if enable_cvec else ""))
+        a.family = target_fam
+        if enable_cvec and not getattr(a, "refusal_removal", None):
+            a.refusal_removal = "on"
     for o in OPTIONS:                                  # the ranges and patterns of the table, as the window checks
         if o["kind"] != "password" and (why := option_problem(o["name"], getattr(a, o["name"].replace("-", "_")))):
             ap.error(why)
+    if a.vision_tokens is not None and a.vision_detail:
+        ap.error("--vision-tokens and --vision-detail cannot be given together (choose a preset with --vision-detail, "
+                 "or an exact token cap with --vision-tokens)")
     if any(x and "=" not in x for x in a.cmake_arg or []):
         ap.error("--cmake-arg takes KEY=VALUE, e.g. --cmake-arg STRATA_ROCM_DEVICE_LIBS=/opt/rocm-7.1.1/amdgcn/bitcode")
     if a.bench_original_compat is not None and (a.bench or a.bench_verbose or a.original_strata):
@@ -11204,6 +13011,8 @@ def main() -> int:
     # ---- 0. already installed: just start it
     if not (a.check and not (a.bench or a.bench_verbose or a.bench_original_compat is not None or a.update)):
         move_checkout_configs()
+        if a.setup:
+            migrate_legacy_esp_configs(data)
         web_search_setup(a)
         script_guard_setup(a)
         context_compress_setup(a)
@@ -11224,7 +13033,9 @@ def main() -> int:
                 adopted = prev
                 a.kv = a.kv or ch["kv"]
                 a.vision = a.vision or ch["vision"]
-                a.experimental_speed_projection = a.experimental_speed_projection or ch["esp"]
+                if a.vision_tokens is None and not a.vision_detail and ch.get("vision_detail"):
+                    a.vision_detail = ch["vision_detail"]
+                a.refusal_removal = a.refusal_removal or ch.get("refusal_removal")
                 a.host, a.api_key = a.host or ch["host"], a.api_key or ch["api_key"]
                 a.port = a.port or ch["port"]
                 if a.vram_reserve_mib is None:          # #493: an explicit reserve set up before
@@ -11391,8 +13202,9 @@ def main() -> int:
         if PACKAGED:                                       # the GPU makers' packages the package only suggests
             check_runtime(makers, amd_gfx, data, a.yes, a.old_driver, install=not a.check)
         elif not WIN:
-            check_build_packages(makers, license_mode(a))
-            if majors := [v for t in cuda_toolkits() if (v := cuda_major(t))]:       # a contrib build: its CUDA
+            mode = license_mode(a)
+            check_build_packages(makers, mode)
+            if mode == "contrib" and (majors := [v for t in cuda_toolkits() if (v := cuda_major(t))]):
                 linux_nvidia_libs(makers, data, nvidia_pip_names(max(majors)))
         if not WIN and (gpu["render"] is None or not os.access(gpu["render"], os.R_OK | os.W_OK)):
             fail(f"no access to the GPU ({gpu['render'] or 'no render node'})",
@@ -11416,20 +13228,32 @@ def main() -> int:
         ok(f"RAM: {ram:.0f} GB")
     else:
         need = minimum_setup_ram(a.family)
-        low_ok = low_ram_fits("IQ1_M", ram, gpu_expert_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
-        if a.ram_reserve_gib and ram < need - 4 and not low_ok and ram_total >= need - 4:
+        image_only_req = bool(a.family and FAMILIES.get(a.family, {}).get("image_only"))
+        step1_room = room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]])
+        low_ok = (not image_only_req and low_ram_fits("IQ1_M", ram, gpu_expert_vram(gpu))
+                  and a.low_ram != "off")   # the smallest model, mapped
+        if not image_only_req and a.ram_reserve_gib and ram < need - 4 and not low_ok and ram_total >= need - 4:
             # the reserve leaves less than the smallest model runs in: it keeps that least, and less stays free
             ram = need - 4
             warn(f"--ram-reserve-gib {a.ram_reserve_gib:g} leaves less RAM than the smallest model runs in "
                  f"({need - 4:.0f} GB): XeStrata takes that much, and about {ram_total - ram:.0f} GB stay free")
             a.ram_reserve_gib = math.floor(ram_total - ram)
-        # a model of PLAIN_FAMILIES this PC runs needs none of that RAM: the one asked for, else one of FIRST_CHOICE
-        # (Qwen3.5-2B the last, its weights in VRAM); then the stop waits for a Flash-Next family chosen in step 2
-        plain_ok = any(runs_here(f, room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]]))
-                       for f in ([a.family] if a.family else [f for f, *_ in FIRST_CHOICE]) if f in PLAIN_FAMILIES)
-        if ram < need - 4 and not a.check and not low_ok and not plain_ok:
+        # a model of PLAIN_FAMILIES this PC runs needs none of that RAM: the one asked for, else any of PLAIN_FAMILIES
+        # (e.g. Qwen3.5-0.8B / 2B in VRAM); image-only bypasses the LLM RAM gate completely, and Flash-Next with >= 8 GB
+        # RAM waits for step 2's SSD-offload confirmation
+        plain_ok = (image_only_req
+                    or any(runs_here(f, step1_room)
+                           for f in ([a.family] if a.family else PLAIN_FAMILIES) if f in PLAIN_FAMILIES))
+        image_only_ok = (not a.family and not a.check and "image-only" in FAMILIES
+                         and runs_here("image-only", step1_room))
+        flash_next_ssd_ok = (ram >= 8 and bool(a.family) and not image_only_req
+                             and a.family not in PLAIN_FAMILIES and not FAMILIES.get(a.family, {}).get("edge0"))
+        if (not image_only_req and ram < need - 4 and not a.check and not low_ok
+                and not plain_ok and not image_only_ok and not flash_next_ssd_ok):
             setup_ram_stop(a.family, ram, need)
-        if a.ram_reserve_gib:
+        if image_only_req:
+            ok(f"RAM: {ram:.0f} GB")
+        elif a.ram_reserve_gib:
             ok(f"RAM: {ram_total:.0f} GB, {a.ram_reserve_gib:g} GiB of it kept free for other programs "
                f"(--ram-reserve-gib): XeStrata plans with {max(ram, 0.0):.0f} GB")
         elif ram >= need - 4:
@@ -11511,7 +13335,7 @@ def main() -> int:
     if on_cpu and a.family == CUSTOM:
         fail("a model of your own files needs a GPU: without one the CPU runs " +
              " and ".join(PLAIN_FAMILIES[f]["title"] for f in cpu_fams))
-    fams = cpu_fams if on_cpu else [f for f in FAMILIES if f != CUSTOM and f != "edge0"]   # edge0: --family edge0
+    fams = cpu_fams if on_cpu else [f for f in FAMILIES if f != CUSTOM]
     # a Strix Halo with the memory for it: UD-IQ4_XS is the recommendation, the menus list the rest (upstream c4a329fe)
     halo = gpu.get("gfx") == STRIX_HALO_GFX and "uma_gb" in gpu and ram + gpu.get("carve_gb", 0.0) >= STRIX_HALO_MIN_GB
     halo_fam = (next((f for f in fams if f in MODELS.get(STRIX_HALO_MODEL, {}).get("families", ())), None)
@@ -11524,9 +13348,34 @@ def main() -> int:
         room = room_of(ram, [gpu] + [gpu_info(i) for i in sel[1:]])
         first = first_offered(fams, room)
         family, a.quantizer = ask_tiers(fams, halo_fam or first[0], room, halo_fam, a.yes)
-    if not on_cpu and family not in PLAIN_FAMILIES and ram < minimum_setup_ram(family) - 4 and not low_ok:
-        setup_ram_stop(family, ram, minimum_setup_ram(family))     # step 1's stop, for the Flash-Next family chosen
+    # The hidden variants keep their historical add-ons when named directly on the command line.
+    if not a.yes and not JSON_OUT:
+        base_fam = FAMILIES[family]
+        if base_fam.get("qsa_addon") and a.qsa is None:
+            a.qsa = ask_option("qsa", a.yes)
+        if base_fam.get("loop_addon"):
+            if a.loop is None:
+                a.loop = ask_option("loop", a.yes)
+            if a.loop == "on" and a.loop_passes is None:
+                a.loop_passes = ask_option("loop-passes", a.yes)
+    family = resolve_addon_family(family, a.qsa, a.loop)
     fam = FAMILIES[family]
+    if fam.get("image_only"):
+        ok(f"model: {fam['title']}")
+        return setup_image_only(a, gpu, found, gpu_chosen, port, adopted)
+    if not on_cpu and family not in PLAIN_FAMILIES and not fam.get("edge0") and not fam.get("image_only") \
+            and ram < minimum_setup_ram(family) - 4 and not low_ok:
+        need_fam = minimum_setup_ram(family)
+        if ram < 8:
+            setup_ram_stop(family, ram, need_fam)
+        warn(f"{fam['title']} needs about {need_fam} GB of RAM to keep its experts in memory; this PC has "
+             f"{ram:.0f} GB, so the experts that do not fit will be read from the SSD (--mmap-experts, much slower).")
+        if not (a.yes and bool(a.family or a.model)):
+            if ask("Continue with SSD offload (--mmap-experts, slow)?", ["y", "n"], "n", a.yes) != "y":
+                setup_ram_stop(family, ram, need_fam)
+        if a.low_ram in ("auto", "off"):
+            a.low_ram = "mmap"
+        ok("SSD offload (--mmap-experts) enabled for this low-RAM PC")
     ok(f"model: {fam['title']}")
     if (lic := family_license(family)):
         say(f"  Its license: {lic}")
@@ -11663,15 +13512,19 @@ def main() -> int:
                   else "as requested")
         ok(f"rope scaling: {scaling}, factor {rope_scale:g} ({origin})")
     ok(f"context: {ctx} tokens")
-    # the KV cache (the model's memory of the conversation): 8-bit, or 4-bit after a Hadamard rotation (PR #21).
-    # Up to 8K the engine's 16-bit unless --kv names another (upstream #6354 made 8-bit the default there on small
-    # cards; here it is a choice only, as it changes the answers: OUT, 2026-11-23)
-    kv = (a.kv or "fp16") if ctx <= 8192 else (a.kv or "int8")
-    if ctx > 8192 and not a.kv and not a.yes:
-        kv = ask_option("kv", a.yes)
-    if ctx > 8192 or kv != "fp16":
-        ok("KV cache: " + {"int8": "8-bit", "q4_0": "4-bit (Hadamard-rotated)",
-                           "k8v4": "8-bit keys, 4-bit values", "fp16": "16-bit"}[kv])
+    # the KV cache (the model's memory of the conversation): rotated 6-bit (i6r) by default, rotated 4-bit (i4r) on
+    # tight VRAM (the engine picks it), or int8 / q4_0 / k8v4 / fp16 as named.  A model that cannot take i6r/i4r falls
+    # back to int8 or its native format in the engine unless one is named here.
+    kv_choice = a.kv
+    if ctx > 8192 and kv_choice is None and not a.yes:
+        kv_choice = ask_option("kv", a.yes)
+    kv = kv_choice or "i6r"   # estimate with i6r; without --kv the engine can still pick i4r on tight VRAM
+    if kv_choice is None:
+        ok("KV cache: automatic (normally rotated 6-bit)")
+    else:
+        ok("KV cache: " + {"i6r": "rotated 6-bit", "i4r": "rotated 4-bit", "int8": "8-bit",
+                           "q4_0": "4-bit (Hadamard-rotated)", "k8v4": "8-bit keys, 4-bit values",
+                           "fp16": "16-bit"}.get(kv, kv))
     if MODELS[model].get("vision", fam.get("vision")) is False:     # a size without images
         vision = "none"
         if a.vision not in (None, "no", "none"):
@@ -11686,12 +13539,17 @@ def main() -> int:
         if 0 < gpu_expert_vram(gpu) < IMAGES_GPU_ENCODER_MIN_VRAM_GB and not a.yes:
             say()
             say("  On a card under 24 GB the picture reader runs on the CPU (a few seconds per picture, nothing taken")
-            say("  from the GPU): the GPU encoder keeps ~1.4 GB of VRAM free, which cost 3-5% of text speed on 16 GB")
-            say("  cards. Choose gpu if you want pictures in under a second.")
+            say("  from the GPU): the GPU encoder uses ~1.4-3.1 GB of VRAM depending on image detail, which cost 3-5%")
+            say("  of text speed on 16 GB cards. Choose gpu if you want pictures in under a second.")
         asked = ask_option("vision", a.yes)
         vision = "none" if asked == "no" else images_encoder(asked, gpu)
     ok("images: " + {"none": "off", "gpu": "on (encoder on the GPU, the CPU encoder as fallback)",
                      "cpu": "on (encoder on the CPU)"}[vision])
+    vis_budget = None
+    if vision != "none":
+        vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, ctx,
+                                           CONF / f"xestrata-{tag.lower()}.json")
+        warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     if a.images is None and not a.yes and not JSON_OUT:   # asked here only interactively: --images says it, and the
         a.images = ask_images(CONF / f"xestrata-{tag.lower()}.json")   # launcher (--json) passes it
     if a.translate is None and not a.yes and not JSON_OUT:
@@ -11703,7 +13561,10 @@ def main() -> int:
     resident = False
     if low_ram:
         arena = MODELS[model]["arena_gb"]
-        vram -= VISION[vision]["reserve_mib"] / 1024 if vision != "none" else 0
+        if vision == "gpu" and vis_budget is not None:
+            vram -= vision_vram_mib(vis_budget["max_tokens"]) / 1024
+        elif vision != "none":
+            vram -= VISION[vision]["reserve_mib"] / 1024
         share = low_ram_gpu_share(model, vram, ctx, kv)
         rest = arena - low_ram_gpu_gb(model, vram, ctx, kv)
         resident = a.low_ram == "resident" or (a.low_ram != "mmap" and low_ram_resident(model, ram, vram, ctx, kv))
@@ -11720,44 +13581,13 @@ def main() -> int:
         warn("the experts kept in RAM cannot be locked (ulimit -l is small), so the OS may swap them out and it gets "
              "slower: raise the memlock limit for your user (memlock in /etc/security/limits.conf, or "
              "DefaultLimitMEMLOCK in systemd's user.conf) and log in again")
-    # EXPERIMENTAL: the experimental-speed-projection control vector (ESP_VECTOR), off unless
-    # chosen here; with it loaded, the web app and the API switch it off per request
-    esp = None
-    esp_choice = (a.experimental_speed_projection or "").strip()
-    if family in SPEED_PROJECTION_FAMILIES:
-        if not esp_choice:
-            esp_choice = ask_option("experimental-speed-projection", a.yes)
-            if esp_choice == "on" and not a.yes:
-                say("  Its details: " + (esp_release_url("README.md") if PACKAGED else
-                                         "third_party/nonfree/experimental-speed-projection/README.md"))
-        if esp_choice.lower() not in ("off", "no", "n", "0"):
-            # the user's decision of 2026-11-05: fewer refusals are offered as the abliterated versions (refusals
-            # removed in the weights), the vector only when it is still wanted after that
-            alt = [f for f in ABLITERATED_FAMILIES if f in MODELS[model].get("families", ("qwen", "swift"))]
-            hint = " or ".join(f"{SETUP_CMD} --setup --family {f}" + (f" --model {model}" if alt else "")
-                               for f in alt or ABLITERATED_FAMILIES)
-            confirm_risk("for fewer refusals XeStrata recommends an abliterated version, SC117's or huihui-ai's (the "
-                         "refusals removed in the weights), not the experimental speed projection: " + hint,
-                         bool(a.experimental_speed_projection), a.yes,
-                         "the experimental speed projection was not turned on",
-                         f"install an abliterated version ({hint}), or pass --experimental-speed-projection on "
-                         "--yes to use the projection anyway", "  Turn on the experimental speed projection anyway?")
-            esp = (ESP_VECTOR if esp_choice.lower() in ("on", "yes", "y", "1")
-                   else Path(esp_choice).expanduser().resolve())
-            if not esp.is_file() and esp == ESP_VECTOR and PACKAGED:
-                esp = esp_download(data)
-            elif not esp.is_file() and esp == ESP_VECTOR:   # third_party/nonfree removed: the rest works without it
-                warn(f"the experimental speed projection's vector is not here ({esp}): left off. Put the vector "
-                     "there, or pass --experimental-speed-projection <its GGUF>")
-                esp = None
-            elif not esp.is_file():
-                fail(f"the experimental speed projection's vector is missing: {esp}")
-        ok("experimental speed projection: " + ("ON (experimental)" if esp else "off"))
-    elif esp_choice.lower() not in ("", "off", "no", "n", "0"):
-        warn(f"the experimental speed projection cannot be used with {fam['title']}: left off")
+    # Refusal-removal control vector (HF pinned, ON by default for non-abliterated Flash-Next families;
+    # Layer-1 double-abliteration prevention skips already-abliterated models).
+    cvec_path, cvec_key = resolve_refusal_removal(a, family, fam, data)
     if family == "sync":
-        return setup_sync(a, family, model, gpu, sel, found, gpu_chosen, ram, roots, port, adopted, ctx, kv, vision,
-                          low_ram, resident, scaling, rope_scale)
+        return setup_sync(a, family, model, gpu, sel, found, gpu_chosen, ram, roots, port, adopted, ctx, kv_choice,
+                          vision, low_ram, resident, scaling, rope_scale, vis_budget=vis_budget,
+                          cvec_path=cvec_path, cvec_key=cvec_key)
     own = bool(a.gguf_dir or a.custom)                 # the person's own files: never downloaded, deleted or marked
     models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     shards = gguf_dir_shards(models_dir, fam, model) if a.gguf_dir else \
@@ -11984,8 +13814,9 @@ def main() -> int:
         args += ["--draft", "mtp"]
     if scaling is not None:     # the resolved configuration: the explicit flags, or yarn and the derived factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
-    if ctx > 8192 or kv != "fp16":
-        args += ["--kv", kv]
+    if kv_choice is not None:
+        args += ["--kv", kv_choice]
+    args += flash_loop_args(a, fam)
     if low_ram:   # the experts from the model files: the ones the GPU does not hold copied into RAM, or mapped
         args += ["--resident-experts" if resident else "--mmap-experts"]
     # a setup run again without --ple-io keeps the choice this model's config was given before
@@ -12012,10 +13843,10 @@ def main() -> int:
         # neither RAM nor VRAM holds that KV cache with the experts: the engine stops at start (no expert cache)
         if low_ram_gpu_gb(model, small, ctx, kv) < MIN_CACHE_GB:
             smaller = [c for c in CONTEXTS if c < ctx and low_ram_gpu_gb(model, small, c, kv) >= MIN_CACHE_GB]
-            q4 = kv != "q4_0" and low_ram_gpu_gb(model, small, ctx, "q4_0") >= MIN_CACHE_GB
+            i4 = kv != "i4r" and low_ram_gpu_gb(model, small, ctx, "i4r") >= MIN_CACHE_GB
             warn(f"a {ctx // 1024}K context's KV cache leaves the GPU ({small:.0f} GB) no room for the expert cache, "
                  "and the RAM has none for it either: the engine will not start. " +
-                 " or ".join(([f"--context {smaller[-1]}"] if smaller else []) + (["--kv q4_0"] if q4 else [])) +
+                 " or ".join(([f"--context {smaller[-1]}"] if smaller else []) + (["--kv i4r"] if i4 else [])) +
                  " makes room")
     if budget is not None:     # UD-Q4_K_XL: the experts read from the GGUF in place, the most-used N GiB kept in RAM
         args += ["--resident-budget-gib", f"{budget:g}"]
@@ -12039,8 +13870,10 @@ def main() -> int:
         if "--vram-reserve-mib" in args:
             i = args.index("--vram-reserve-mib") + 1
             if vision == "gpu" and a.vram_reserve_mib < int(args[i]):
-                warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU needs ~{args[i]} MiB of "
-                     "it; kept as you chose (it may run out of VRAM when it reads a picture)")
+                need_mib = vision_vram_mib(vis_budget["max_tokens"]) if vis_budget else VISION_VRAM_BASE_MIB
+                warn(f"--vram-reserve-mib {a.vram_reserve_mib}: the image encoder on the GPU uses ~{need_mib} MiB and "
+                     f"setup keeps {args[i]} MiB free beside it; kept as you chose (it may run out of VRAM when it "
+                     "reads a picture)")
             args[i] = str(a.vram_reserve_mib)
         else:
             args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
@@ -12060,10 +13893,9 @@ def main() -> int:
     if a.vram_reserve_mib is None and gpu_drives_display(gpu):
         say("  tip: this card drives a display. If the PC freezes or the screen goes black once the model is loaded "
             f"(upstream #779), keep more VRAM free: run setup again with --vram-reserve-mib {DISPLAY_RESERVE_MIB}")
-    if esp is not None:
-        # the package's profile, with llama.cpp's flags (the engine takes the same ones)
-        args += ["--control-vector-scaled", f"{esp}:1.0", "--control-vector-layer-range", "4", "44",
-                 "--cvec-mode", "project", "--cvec-dir", "per-layer"]
+    if cvec_path is not None and cvec_key is not None:
+        append_refusal_cvec_args(args, cvec_path, cvec_key)
+    fetch_twindex(data, fam.get("twindex"))
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(STATE),
                            "tokenizer": str(pack / "tokenizer"),
                            "model_name": served_name(family, model), "family": family,
@@ -12109,18 +13941,13 @@ def main() -> int:
         for line in parallel_note(None, gpu_expert_vram(gpu), MODELS[model]["arena_gb"], ctx, kv, streaming):
             say("  " + line)
     if vision != "none":
-        vt = vision_tokens(a.vision_tokens, vision, CONF / f"xestrata-{tag.lower()}.json")
-        cpu_enc = {"exe": str(eng / VISION_EXE), "gpu": False,
-                   "max_tokens": vt if vision == "cpu" else VISION["cpu"]["max_tokens"],
-                   "threads": vision_threads()}
-        cfg["vision"] = {"mmproj": str(mmproj), "model": str(shards[0]), **cpu_enc}
-        if vision == "gpu":
-            # the GPU reader takes the card by PCI address: the first GPU the runtime lists can be another card
-            cfg["vision"] = {"mmproj": str(mmproj), "model": str(shards[0]), "exe": str(eng / VISION_EXE),
-                             "gpu": True, "gpu_pci": gpu["pci"], "max_tokens": vt,
-                             "fallback": cpu_enc}   # the server starts it when the GPU encoder does not start
-    elif a.vision_tokens is not None:
-        warn("--vision-tokens: images are off for this model, so it is not used")
+        assert vis_budget is not None
+        cfg["vision"] = build_vision_config(eng, mmproj, shards[0], vision, gpu, vis_budget)
+    else:
+        if a.vision_tokens is not None:
+            warn("--vision-tokens: images are off for this model, so it is not used")
+        if a.vision_detail:
+            warn("--vision-detail: images are off for this model, so it is not used")
     if a.images:                                       # only when given: else an earlier "images" is carried over
         got = setup_images(a, gpu, Path(a.models_dir), Path(cfg["exe"]).parent, text_ram_gb(cfg["args"], ram, model))
         cfg["images"], cfg["image_models"] = got if got is not None else (None, None)

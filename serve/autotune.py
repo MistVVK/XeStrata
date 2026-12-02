@@ -33,10 +33,15 @@ PARALLEL_OFFER = 4            # the slots a machine is offered by the rule
 PARALLEL_SHARE = 0.2          # the slots' sessions may take this share of the VRAM the expert cache would hold
 PARALLEL_HELD = 0.5           # ... and the cache keeps this share of the experts beside them
 CACHE_RESERVE_GB = 5.0        # a card's VRAM beside the expert cache: the runtime, the reserve and the prompt's buffers
-KV_CELL_BYTES = {"q4_0": 576, "k8v4": 816, "fp16": 2112}   # a context token's K/V: 13 layers (12 + the drafter)
+KV_CELL_BYTES = {"i6r": 784, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}   # a token's K/V (13 layers)
 SLOT_STATE_GB = 0.17          # one slot's GDN recurrence and its own caches
 MODEL_MARGIN_GB = 1.5         # a model's buffers, its libraries and the driver's reserve, beside its weights and K/V
 REPLICA_CACHE_GB = 2.0        # the expert cache a replica wants on its card too, however large the card is
+VISION_ELASTIC_IDLE_DEFAULT_S = 120.0
+VISION_ELASTIC_DEFAULT_MIB = 2048       # default elastic room at 1024 image tokens (serve/server.py:vision_elastic_mib)
+VISION_VRAM_BASE_ROWS = 1152
+VISION_SCRATCH_BYTES_PER_TOKEN = 229280
+VISION_ELASTIC_SHARE = 0.15             # tight VRAM when the encoder takes more than this share of the expert cache
 PARALLEL_COST_NOTE = ("parallel N reduces waiting for several users but costs about 10-25% speed per request on this "
                       "card")
 
@@ -88,7 +93,7 @@ class Machine:
     model: float = 0.0        # the model's files
     experts: float = 0.0      # of them, the part the expert cache holds (a dense model: 0)
     ctx: int = 4096
-    kv: str = "fp16"
+    kv: str = "i6r"
     streaming: bool = False   # --kv-resident: a slot's K/V stays in RAM
     cards: tuple = ("",)
     slots_ok: bool = True     # the engine runs the batch slots with this model
@@ -168,12 +173,12 @@ def read(cfg: dict) -> Machine:
     if experts is None:                                # a config from an older setup: the Qwen3.8 packs keep their
         experts = model if any(a in args for a in ("--pack", "--ple-gguf")) else 0.0   # experts in the model's files
     experts = min(experts, model)
-    # the models whose engine does not run the batch slots: GLM-5.3-Flash's own cache, the GPU encoder's pictures, and
+    # the models whose engine does not run the batch slots: MLA/DSA's own cache, the GPU encoder's pictures, and
     # the CPU's forward (which reads text only and has no slots)
     cpu = "--device" in args and str(_arg(args, "--device")).strip() == "cpu"
-    slots_ok = not cfg.get("vision") and cfg.get("family") != "glm53" and not cpu
+    slots_ok = not cfg.get("vision") and cfg.get("family") not in ("glm53", "gigachat4") and not cpu
     return Machine(vram=tuple(vram), free=tuple(free), ram=ram, model=model, experts=experts,
-                   ctx=int(_arg(args, "--max-context", 4096)), kv=str(_arg(args, "--kv", "fp16")),
+                   ctx=int(_arg(args, "--max-context", 4096)), kv=str(_arg(args, "--kv", "i6r")),
                    streaming="--kv-resident" in args, cards=cards, slots_ok=slots_ok, why=why)
 
 
@@ -233,6 +238,37 @@ def elastic(m: Machine, borrower: bool, encoder: bool = False) -> bool:
     its picture, and its VRAM has to be free: the server says so)."""
     n = len([v for v in m.vram if v > 0])
     return bool(borrower) and (n <= 1 or encoder)
+
+
+def _vision_elastic_mib(vsec: dict) -> int:
+    """Estimated VRAM (MiB) an elastic GPU vision encoder keeps free (matching serve/server.py:vision_elastic_mib)."""
+    raw = vsec.get("elastic_mib")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return int(raw)
+    toks = vsec.get("max_tokens")
+    max_tokens = int(toks) if isinstance(toks, (int, float)) and not isinstance(toks, bool) and toks >= 0 else 1024
+    rows = (max_tokens + max_tokens // 8) if max_tokens > 0 else 4096
+    delta_rows = max(0, rows - VISION_VRAM_BASE_ROWS)
+    delta_mib = (delta_rows * VISION_SCRATCH_BYTES_PER_TOKEN + (1 << 20) - 1) >> 20
+    return VISION_ELASTIC_DEFAULT_MIB + ((delta_mib + 255) // 256) * 256
+
+
+def vision_elastic_idle_s(m: Machine, elastic_mib: int = VISION_ELASTIC_DEFAULT_MIB) -> float:
+    """Idle timeout (seconds) before an elastic GPU vision encoder stops and returns its VRAM to the expert cache.
+    Returns 0.0 (stop synchronously right after encoding) on tight-VRAM setups, else 120.0."""
+    vram_list = [v for v in m.vram if v > 0]
+    if not vram_list:
+        return VISION_ELASTIC_IDLE_DEFAULT_S
+    vision_gb = max(0.0, float(elastic_mib)) / 1024.0
+    card_vram = min(vram_list)
+    cache_gb = max(0.0, card_vram - CACHE_RESERVE_GB)
+    if m.known and m.experts <= 0:
+        return 0.0 if (card_vram - m.need_gb()) < 2.0 * vision_gb else VISION_ELASTIC_IDLE_DEFAULT_S
+    if m.known and m.experts > 0 and (m.cache_gb() - vision_gb) >= m.experts:
+        return VISION_ELASTIC_IDLE_DEFAULT_S
+    if cache_gb <= 0.0 or vision_gb > VISION_ELASTIC_SHARE * cache_gb:
+        return 0.0
+    return VISION_ELASTIC_IDLE_DEFAULT_S
 
 
 def _split_wanted(cfg: dict) -> bool:
@@ -407,6 +443,21 @@ def resolve(cfg: dict, m: Machine) -> Plan:
                                          "off (auto: nothing borrows the VRAM between requests)"))
     elif isinstance(want, bool):
         notes.append(f"vram_elastic: {'on' if want else 'off'}, as the config says")
+
+    if encoder and isinstance(vsec, dict):
+        v_elastic = vsec.get("elastic") if isinstance(vsec.get("elastic"), bool) else bool(c.get("vram_elastic"))
+        if v_elastic:
+            want_idle = vsec.get("elastic_idle_s")
+            if _left_alone(want_idle):
+                idle_s = vision_elastic_idle_s(one, _vision_elastic_mib(vsec))
+                vsec["elastic_idle_s"] = idle_s
+                if idle_s == 0:
+                    notes.append("vision.elastic_idle_s: 0 s (auto: tight VRAM - stop the image encoder right after "
+                                 "encoding)")
+                else:
+                    notes.append(f"vision.elastic_idle_s: {idle_s:g} s (auto)")
+            elif isinstance(want_idle, (int, float)) and not isinstance(want_idle, bool):
+                notes.append(f"vision.elastic_idle_s: {max(0.0, float(want_idle)):g} s, as the config says")
 
     # the conversation cache: the engine sizes it unless the config says otherwise
     if _left_alone(c.get("conversation_cache_mib")):

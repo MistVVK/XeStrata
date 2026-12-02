@@ -57,7 +57,9 @@ class SizeByQuality(unittest.TestCase):
         self.assertTrue(setup.size_fits("sync", "Sync-XS", room(24, 16)))
         self.assertFalse(setup.size_fits("sync", "Sync-S", room(32, 11.99)))
         self.assertTrue(setup.size_fits("sync", "Sync-S", room(48, 0)))
-        self.assertEqual(setup.recommend_family(FirstModel.fams, room(64, 32)), "sc117-swift")
+        self.assertEqual(setup.recommend_family(FirstModel.fams, room(64, 32)), "sync")
+        two = setup.room_of(64, [{"vram_gb": 32.0, "integrated": False}] * 2)
+        self.assertEqual(setup.recommend_family(FirstModel.fams, two), "sc117-swift")
 
     def test_a_plain_moe_takes_the_best_that_ram_and_vram_hold_tested_or_not(self):
         self.assertEqual(setup.recommend_size("ornith", room(36, 4)), "Q5_K_M")    # untested, as the user chose
@@ -120,29 +122,27 @@ class FirstModel(unittest.TestCase):
         return f, size or setup.recommend_size(f, r)
 
     def test_the_first_this_pc_runs_in_the_users_order(self):
-        # the user's order of 2026-11-22: SC117's Swift 1.5 (IQ3_S, else IQ3_XXS, each where it runs with most of its
-        # experts on the GPUs), Signal-2 where the RAM holds its peak else Sync, then Inkling-2-Mini (SC117's
-        # abliterated .strata with the QSA indexer, the user's decision of 2026-11-26), SenseNova, Qwen3.5-2B.
-        # Inkling's step takes a size whose experts all fit the card at 32K (the MODEL check's INKLING_CARD_GB,
-        # 2026-11-24): SQ-10 from 14.3 GiB, SQ-15 from 17.9, SQ-20 from 22.5
-        cases = [((123.2, 32), ("sc117-swift", "IQ3_S")),        # 128 GB of RAM, a 32 GB card
-                 ((123.2, 31.89), ("sc117-swift", "IQ3_S")),     # as an Arc Pro B70 reads
-                 ((123.2, 30), ("sc117-swift", "IQ3_XXS")),      # most of IQ3_XXS's experts on it, not of IQ3_S's
-                 ((123.2, 24), ("signal2", "S")),                # a 24 GB card: SC117 mostly on the CPU
-                 ((123.2, 12), ("signal2", "S")),
-                 ((93.0, 16), ("signal2", "S")),                 # 96 GB of RAM
-                 ((74.4, 16), ("signal2", "S")),
+        # Single-GPU first-install recommendation ladder:
+        # 1) Sync, 2) Qwen3.8-27B YASAKANI (Looped + QSA), 3) SenseNova-Loop-9B (QSA), 4) Qwen3.5-2B.
+        # Multi-GPU (n_gpus >= 2 and fits): sc117-swift (IQ3_S / IQ3_XXS) first.
+        cases = [((123.2, 32), ("sync", "Sync-M")),
+                 ((123.2, 31.89), ("sync", "Sync-M")),
+                 ((123.2, 30), ("sync", "Sync-M")),
+                 ((123.2, 24), ("sync", "Sync-M")),
+                 ((123.2, 12), ("sync", "Sync-M")),
+                 ((93.0, 16), ("sync", "Sync-M")),
+                 ((74.4, 16), ("sync", "Sync-M")),
                  ((74.3, 16), ("sync", "Sync-M")),
-                 ((62.7, 32), ("sc117-swift", "IQ3_S")),         # 64 GB of RAM, a 32 GB card
+                 ((62.7, 32), ("sync", "Sync-M")),
                  ((62.7, 16), ("sync", "Sync-M")),
-                 ((32, 32), ("sc117-swift", "IQ3_S")),           # in the low-RAM mode
                  ((52, 0), ("sync", "Sync-M")),
+                 ((32, 32), ("sync", "Sync-S")),
                  ((32, 12), ("sync", "Sync-S")),
                  ((24, 8), ("sync", "Sync-XS")),
-                 ((20, 24), ("inkling-ablit-qsa", "SQ-20")),
-                 ((20, 20), ("inkling-ablit-qsa", "SQ-15")),
-                 ((20, 16), ("inkling-ablit-qsa", "SQ-10")),
-                 ((20, 12), ("sensenova-loop-qsa", "Q5_K_M")),    # Inkling's experts would run from host memory
+                 ((20, 24), ("qwen38-yasakani-loop-qsa", "max-quality")),
+                 ((20, 20), ("qwen38-yasakani-loop-qsa", "quality")),
+                 ((20, 16), ("qwen38-yasakani-loop-qsa", "fastest")),
+                 ((20, 12), ("sensenova-loop-qsa", "Q5_K_M")),
                  ((16, 8), ("qwen35-2b", "Q8_0")),
                  ((12, 8), ("qwen35-2b", "Q8_0")),
                  ((2, 1), ("qwen35-2b", "Q4_K_M"))]               # nothing runs: the last choice
@@ -152,8 +152,8 @@ class FirstModel(unittest.TestCase):
                     self.assertEqual(self.first(ram, vram), expected)
 
     def test_sensenova_where_inkling_does_not_run(self):
-        # the ladder's step after Inkling-2-Mini (abliterated, QSA): where it is not offered, SenseNova, then Qwen3.5-2B
-        fams = [f for f in self.fams if f != "inkling-ablit-qsa"] + list(OTHER_BRANCHES["FAMILIES"])
+        # the ladder's step after Qwen3.8-27B YASAKANI (Looped + QSA): SenseNova, then Qwen3.5-2B
+        fams = [f for f in self.fams if f != "qwen38-yasakani-loop-qsa"] + list(OTHER_BRANCHES["FAMILIES"])
         with with_other_branches():
             for (ram, vram), expected in [((20, 16), ("sensenova-loop-qsa", "Q8_0")),
                                           ((20, 10), ("sensenova-loop-qsa", "Q5_K_M")),
@@ -164,10 +164,10 @@ class FirstModel(unittest.TestCase):
 
     def test_inkling_ablit_qsa_is_the_ladders_and_plain_inkling_is_not(self):
         steps = [f for f, *_ in setup.FIRST_CHOICE]
-        self.assertEqual(steps.index("inkling-ablit-qsa"), steps.index("sync") + 1)
-        self.assertEqual(steps.index("sensenova-loop-qsa"), steps.index("inkling-ablit-qsa") + 1)
-        self.assertNotIn("inkling", steps)
-        self.assertNotIn("inkling-qsa", steps)
+        self.assertEqual(steps.index("qwen38-yasakani-loop-qsa"), steps.index("sync") + 1)
+        self.assertEqual(steps.index("sensenova-loop-qsa"), steps.index("qwen38-yasakani-loop-qsa") + 1)
+        for manual in ("signal2", "edge0", "usuzumi", "gigachat4", "ernie55-maya", "inkling", "inkling-qsa"):
+            self.assertNotIn(manual, steps)
 
     def test_sc117_needs_most_of_its_experts_on_the_gpus(self):
         self.assertTrue(setup.gpu_holds_most("IQ3_S", room(128, 31.16)))
@@ -179,24 +179,21 @@ class FirstModel(unittest.TestCase):
         self.assertFalse(setup.gpu_holds_most("IQ3_XXS", two))
 
     def test_signal2_where_the_ram_is_plenty_else_sync(self):
-        # the step itself, SC117 aside: Signal-2's peak, 64.4 GiB, with LOW_RAM_HEADROOM_GB beside it
-        fams = [f for f in self.fams if f != "sc117-swift"] + list(OTHER_BRANCHES["FAMILIES"])
+        # Signal-2 is manual-select only; single-GPU prefers Sync, multi-GPU prefers SC117 Swift.
+        fams = [f for f in self.fams] + list(OTHER_BRANCHES["FAMILIES"])
         with with_other_branches():
-            self.assertEqual(self.first(123.2, 32, fams), ("signal2", "S"))    # 128 GB installed
-            self.assertEqual(self.first(92, 16, fams), ("signal2", "S"))       # 96 GB installed
-            self.assertEqual(self.first(74.4, 16, fams), ("signal2", "S"))
-            self.assertEqual(self.first(74.3, 16, fams), ("sync", "Sync-M"))
-            self.assertEqual(self.first(62.7, 16, fams), ("sync", "Sync-M"))   # 64 GB installed
+            self.assertEqual(self.first(123.2, 32, fams), ("sync", "Sync-M"))
+            self.assertEqual(self.first(92, 16, fams), ("sync", "Sync-M"))
+            self.assertEqual(self.first(62.7, 16, fams), ("sync", "Sync-M"))
+            two = setup.room_of(123.2, [{"vram_gb": 24.0, "integrated": False}] * 2)
+            self.assertEqual(setup.first_choice(fams, two), ("sc117-swift", "IQ3_S"))
 
     def test_a_family_not_registered_is_passed_over(self):
-        # a tree without Signal-2's, Inkling's (abliterated, QSA) and SenseNova's entries, whatever this one registers:
-        # SC117, Sync, Qwen3.5-2B
-        gone = ("signal2", "inkling-ablit-qsa", "sensenova-loop-qsa")
+        gone = ("qwen38-yasakani-loop-qsa", "sensenova-loop-qsa")
         self.assertTrue(set(gone) <= {f for f, *_ in setup.FIRST_CHOICE})
         with without_families(*gone):
-            fams = [f for f in setup.FAMILIES if f not in (setup.CUSTOM, "edge0")]
-            self.assertEqual(self.first(123.2, 32, fams), ("sc117-swift", "IQ3_S"))
-            self.assertEqual(self.first(123.2, 24, fams), ("sync", "Sync-M"))
+            fams = [f for f in setup.FAMILIES if f not in (setup.CUSTOM, "edge0", "image-only")]
+            self.assertEqual(self.first(123.2, 32, fams), ("sync", "Sync-M"))
             self.assertEqual(self.first(48, 0, fams), ("sync", "Sync-M"))
             self.assertEqual(self.first(20, 16, fams), ("qwen35-2b", "Q8_0"))
 
@@ -214,14 +211,14 @@ class FilesSize(unittest.TestCase):
                 self.assertEqual(round(setup.files_gb(family, model), 1), gb)
 
     def test_every_listed_size_has_its_files_size(self):
-        for f in (f for f in setup.FAMILIES if f not in (setup.CUSTOM, "edge0")):
+        for f in (f for f in setup.FAMILIES if f not in (setup.CUSTOM, "edge0", "image-only")):
             for m in setup.family_sizes(f):
                 self.assertGreater(setup.files_gb(f, m), 0.5, f"{f} {m}")
 
 
 class Levels(unittest.TestCase):
     def test_every_family_has_its_place(self):
-        self.assertEqual(set(setup.TIERS), {f for f in setup.FAMILIES if f not in (setup.CUSTOM, "edge0")})
+        self.assertEqual(set(setup.TIERS), {f for f in setup.FAMILIES if f != setup.CUSTOM})
         self.assertEqual(len(set(setup.TIERS.values())), len(setup.TIERS))
 
     def test_the_levels_name_the_family(self):

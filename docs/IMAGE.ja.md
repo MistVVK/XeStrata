@@ -7,9 +7,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 [English](IMAGE.md) | 日本語
 
 XeStrata は、文章のモデルと同じ PC、同じ GPU で画像も作ります（All in One）。
-画像を作るモデルは任意で、`xestrata --setup` の質問か `--images` で、文章のモデルと一緒に入れます。
+画像を作るモデルは任意で、`xestrata --setup` の質問か `--images` で、文章のモデルと一緒に入れます。文章のモデルを入れずに画像生成・道具・動画だけを使う **`image-only`**（`[画像生成専用・LLMなし]`）モードも選べ、その場合 Web UI は起動直後に Images / Tools タブを開きます。
 画像は XeStrata 自身の画像のエンジン `xestrata-image` が作ります。文章のエンジンと同じ SYCL のカーネルで、Intel・AMD・NVIDIA のどの GPU でも動きます。
-文章のモデルと組み合わせられ（`xestrata --setup` はほかの系統でも画像のモデルを尋ねます）、同じサーバーの、Web のページの Images のタブ、チャット、API（vLLM-Omni 互換（OpenAI 互換））から使えます。
+文章のモデルと組み合わせられ（`xestrata --setup` はほかの系統でも画像のモデルを尋ねます）、同じサーバーの、Web のページの Images・Tools タブ、チャット、API（vLLM-Omni 互換（OpenAI 互換））から使えます。
 文章と画像は 1 枚の GPU を順番に使い、VRAM を分け合います。画像を作る間の文章のモデルの扱い（そのまま残す、VRAM を一時的に空ける、外してあとで戻す）は、その画像に要る VRAM から自動で選びます（[GPU のメモリの分け合い](#gpu-のメモリの分け合い)）。
 
 > **目次:** [モデルの選び方](#モデルの選び方) · [入れ方](#入れ方) · [大きさとメモリ](#大きさとメモリ) · [オプション](#オプション) ·
@@ -36,6 +36,8 @@ XeStrata は、文章のモデルと同じ PC、同じ GPU で画像も作りま
 | `anima-turbo` | [Anima-Turbo](https://huggingface.co/circlestone-labs/Anima) | 10 | 速さのために蒸留した版（CFG なし） |
 | `anima-2.9b` | [Anima-2.9B](https://huggingface.co/Gazingstars123/Anima-2.9B) | 30（CFG） | Gazingstars123 が Anima のブロックを 28 から 40 に増やした版（試作） |
 | `anima:<名前>` | Anima の派生モデル | 30（CFG） | データのフォルダーの `models/anima` に置いた派生モデル（下の「Anima の派生モデル」） |
+| `p-h3-image` | **P-H3-Image**（PrunaAI/P-Image-OSS pruned 20.15B） | 8 | 50 層 DiT + 36 層タイル化 ViT VAE。専用の Qwen3.5-9B プロンプト拡張（Mode C）が既定 ON。編集は参照画像 8 枚まで、最大 8 MP（2912×2912）。LoRA 対応、内蔵スキル `p-h3-image` |
+| `nemotron-labs-image-30b` | [Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B) | 自己回帰 | NVIDIA の 30B-A3B Mamba-2/MoE + L24SQ 視覚デコーダ。**英語プロンプト特化**・テキストからの画像生成専用（編集・マスク・LoRA 非対応）。**NVIDIA 非商用研究ライセンス**、内蔵スキル `nemotron-labs-image` |
 
 この文書で「Qwen-Image-2.1」は Turbo と元のモデルの両方を指し、片方だけのことは「Turbo」「元のモデル」と書きます。
 
@@ -58,7 +60,9 @@ XeStrata は、文章のモデルと同じ PC、同じ GPU で画像も作りま
   VAE は Wan 2.1 の VAE（Anima のリポジトリにあるもの）です。文の読み手の非検閲版はありません。
 - **Anima の派生モデル**: Anima を微調整したモデルの safetensors（`model.diffusion_model.` の接頭辞の付いた 1 つのファイルでも、接頭辞のない形でも）をデータのフォルダーの `models/anima` に置くと、setup がヘッダーを読んで Anima の派生モデルと見分け、Anima の版として並べます。`anima:<拡張子を除いたファイル名>` の画像のモデルとして選べます。VAE と文の読み手は公式のものを共有します。
   `--images anima:<名前>` で名指すこともできます。Anima の形でないファイル（LoRA など）は、理由を示して使いません。
-- **マスクと strength**: どのモデルも、マスク（描き直す部分）と strength（元の画像からどれだけ変えるか）を受けます。どちらもモデル自身の機能ではなく、生成の途中で潜在を元の画像のものに戻す、モデルによらないやり方です（diffusers と同じ）。
+- **P-H3-Image**: PrunaAI の P-Image-OSS（pruned 20.15B・50 層 DiT・8 ステップ Euler、CFG なし）を 4 段階逐次パイプラインで動かします。Stage 1 に専用の Qwen3.5-9B プロンプト拡張器（**Mode C、既定 ON**）を持ち、終了時に VRAM を完全解放してから Stage 2（テキストエンコーダ＋編集時のみ VAE エンコーダ）→ Stage 3（DiT、`w4a8` 既定 / `int8` / `bf16`）→ Stage 4（256×256 タイル化 36 層 ViT VAE 復号、8 MP 2912×2912 まで対応）へ進みます。編集は参照画像 8 枚まで、辺は 32 の倍数です。内蔵スキルは `p-h3-image` です。
+- **Nemotron-Labs-Image-30B-A3B**: NVIDIA の 30B-A3B 自己回帰型 Mamba-2/MoE バックボーン（Stage 1、GGUF: `Q4_0` / `Q5_0` / `Q4_K_M`（既定） / `Q8_0`、明示指定で `Q2_K` / `Q3_K_S` / `Q6_K` / `BF16`）が視覚トークン列を生成し、VRAM を 100% 解放してから Stage 2 の L24SQ 24 層 ViT デコーダで画像へ復号します。文の読み手を別に持ちません。**英語プロンプト特化**かつテキストからの画像生成専用（編集・マスク・img2img・LoRA は非対応）で、**NVIDIA の非商用研究ライセンス**が適用されます。内蔵スキルは `nemotron-labs-image` です。
+- **マスクと strength**: 編集または img2img に対応する各モデルは、マスク（描き直す部分）と strength（元の画像からどれだけ変えるか）を受けます（Nemotron-Labs-Image-30B-A3B は非対応）。どちらもモデル自身の機能ではなく、生成の途中で潜在を元の画像のものに戻す、モデルによらないやり方です（diffusers と同じ）。
   編集のあるモデルでは、1 枚目の参照画像が元の画像になります。編集のないモデル（MageTrail、編集のモデルを入れていない Mage-Flow）は、1 枚の画像から始める img2img になります。
 
 ## 入れ方
@@ -360,7 +364,7 @@ MOSS-Image は、公式のパイプラインと同じ名前の項目も受けま
    - 応答の `xestrata-engine` の `fix` に、描いた部分（`regions`: 部分の名前、画像の上の箱、点数、seed、切り出した範囲、描いた大きさ、秒数。飛ばしたものはその理由）と、検出の時間（`detect_s`）が入ります。
 - **言葉の場所（`region`）**: `region` に `"hair"` のような言葉を付けると、マスクを塗る代わりに、1 枚目の画像からその言葉の場所を見つけてマスクにし、そこだけ描き直します（上の「マスク」と同じ道筋）。見つけたものをすべて合わせ、短い辺の 1%（4 ピクセル以上）広げます。見つけるのは下の「言葉からマスク」と同じモデルで、`region_model` で選べます。マスクとは一緒に使えません。
 - **補助の重み**: 道具が使う重み（部分を直す道具の検出器など）は、初めて使うときにサーバーが Hugging Face から取ります（版と SHA-256 を固定し、`HF_ENDPOINT` のミラーも使えます）。置き場所は画像のモデルと同じフォルダーの `image-tools/` です。取っている間は画像を作らず、Images API は 503（`code` が `weights_downloading`、`downloads` に大きさと進み具合とライセンス）、チャットの道具は「取っている途中」と返します。終わったら、もう一度頼むと使えます。Web の画面は進み具合を出して待ち、取り終わったら自動で同じ依頼を出し直します（取得中の重みは `/metrics` の `image_aux`）。取れなかったとき（オフライン、ディスクがいっぱい、書き込めないフォルダー）は、その理由を返します。進み具合はサーバーのログに出ます。
-  道具が既定で使う重みと、自分で代わりに使う重みは、setup が画像のモデルと一緒に取っておきます（`--image-tools yes`、既定。`xestrata images` では `--tools`）。拡大はその GPU と RAM に合う SeedVR2 の 8 ビットの 7B か 3B、その VAE、RealESRGAN、部分を直すのは検出器、場所を見つけるのは Florence-2 の large と base（ライセンスに同意していれば SAM 3.1 も）、背景の切り抜きは BiRefNet の general と lite、コントロールは入れた画像のモデルが使う種類のコントロール画像の前処理の重みと、そのモデルの重み（Qwen-Image の ControlNet Union、MOSS-Image のアダプターとコントロールの LoRA）です。Qwen-Image は法線と領域分けの地図を使わないので、その前処理の重みは取りません。`all` にすると、依頼で選ぶ版（SeedVR2 7B sharp、ほかの BiRefNet）も取ります。`no` にすると、それぞれ初めて使うときに取ります。
+  道具が既定で使う重みと、自分で代わりに使う重みは、setup が画像のモデルと一緒に取っておきます（`--image-tools yes`、既定。`xestrata images` では `--tools`）。拡大はその GPU と RAM に合う SeedVR2 の 8 ビットの 7B か 3B、その VAE、RealESRGAN、部分を直すのは検出器、場所を見つけるのは Florence-2 の large と base（ライセンスに同意していれば SAM 3.1 も）、背景の切り抜きは BiRefNet の general と lite、コントロールは入れた画像のモデルが使う種類のコントロール画像の前処理の重みと、そのモデルの重み（Qwen-Image の ControlNet Union、MOSS-Image のアダプターとコントロールの LoRA）です。Qwen-Image は法線と領域分けの地図を使わないので、その前処理の重みは取りません。`all` にすると、依頼で選ぶ版（SeedVR2 7B sharp、ほかの BiRefNet、SVG ベクター化の **Unlimited-SVG** 約 6.7 GB）も事前に取ります（既定では Unlimited-SVG は初回使用時に自動取得します）。`no` にすると、それぞれ初めて使うときに取ります。
   SAM 3.1 の重みは、利用者が SAM License に同意するまで取りません（setup の問いか `--image-sam3-license agree`（`xestrata images` では `--sam3-license agree`）、ランチャーの画像の設定のチェック、または Web の画像の画面の「SAM 3 のライセンス…」で同意します。同意は `image-tools/sam3.accepted` に残ります）。同意するまでは Florence-2 が場所を見つけます。
 - **strength**: 0 より大きく 1 以下。1 枚目の画像からどれだけ変えるかで、小さいほど元の画像を多く残します。diffusers の img2img と同じく、ステップの表の先頭 floor(ステップ数 × (1 − strength)) を飛ばし、元の画像の潜在にその時点の分のノイズを混ぜて始めます（回すステップ数が減るので、その分速くなります）。
   既定は、編集では 1（今までの編集）、img2img では 0.87（ただし少なくとも 1 ステップ飛ばすよう、1 − 1/ステップ数 を超えない。4 ステップなら 0.75）、マスクだけの img2img では 1 です。1 ステップも回らない値は断ります。`denoise` は受けません（denoise 0.5 の 20 ステップは、`strength` 0.5 の 40 ステップと同じです）。
@@ -405,6 +409,16 @@ BiRefNet で、1 枚の画像の被写体を切り抜きます。multipart の `
 
 `control` に渡す図を作って返します（Web のページの「図を確かめる」）。multipart の `image` と `type` と種類ごとの欄、または JSON（`image` に data: URL か http(s) の URL）で送ります。応答は `created`・`type`・`width`・`height`・`data[]`（`b64_json` か `url`）と、秒数の `xestrata-engine` です。返した図は、`control` に `preprocess: false`（MOSS-Image の色と深度）か `type: none` で送れば、作り直さずに使えます。
 
+### 画像を SVG にする（`POST /v1/images/vectorize`）
+
+**[baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)**（MIT）を使い、ラスター画像（ロゴ・アイコン・図解・イラスト・写真）を編集可能な SVG ベクター文書へ変換します。`/v1/models` にも `unlimited-svg` として現れ、Web の **Tools** タブの 5 番目の道具 **`Vectorize (SVG)`**（サンドボックス付きプレビューと `.svg` 保存に対応）およびチャット道具 `vectorize_image`（内蔵スキル `vectorize-image`）から使えます。
+
+- **入力**: multipart の `image` または JSON（`image` に data: URL か http(s) の URL、またはこのサーバーの `/v1/images/files/...` リンク）。EXIF の向き補正・透明アルファの白背景合成・縦横比を保った 2048×2048 への BICUBIC パディングを自動で行います。
+- **パラメーター**: `temperature`（0.0〜2.0、既定 `0.0` の貪欲生成。ロゴや図形は `0.0`、写真や豊かなイラストは `0.5`〜`0.8` が目安）、`top_p`（0.01〜1.0、既定 `1.0`）、`top_k`（0〜10000、既定 `0`）、`max_tokens`（64〜30000、既定 `30000`）、`seed`（既定 `0`）、`response_format`（`json` 既定、または `svg`）。
+- **応答**: `<svg>...</svg>` を抽出して XML 構文を検証したうえで、`svg` 本文と `/v1/images/files/<id>.svg` の `url`、`xestrata`（`seconds`・`tokens`・`encode_s`・`load_s`・`prefill_s`・`decode_s`）を返します。
+- **メモリ管理**: 2 段階逐次パイプライン（Stage 1 DeepEncoder → VRAM `0.00 MiB` 解放 → Stage 2 DeepSeek-V2 non-MLA BF16 → VRAM `0.00 MiB` 解放）により既定では都度 `0.00 MiB` まで完全解放します。連続リクエスト時に VRAM に十分な余裕がある場合は、常駐セッション（`KEEP` / `UnlimitedSvgSession`）で Stage 1・Stage 2 を保持して再ロードを省くこともでき、`RELEASE` や別モデルへの切替時に `0.00 MiB` へ戻します。
+- **重み**: 約 6.7 GB（`image-tools/unlimited-svg/`）。初回利用時に自動取得するほか、`--image-tools all` で事前取得できます。
+
 ### 応答
 
 - `data[]`: 画像（`b64_json` か `url`）と、`revised_prompt`、`seed`、`background`（その画像に使った値: `auto`・`transparent`・`opaque`。`opaque` はアルファを白の上に重ねた 8 ビットの RGB の PNG です）。アダプターを当てたときは `lora`（当てたものの `name` と `scale`）も。
@@ -426,7 +440,7 @@ BiRefNet で、1 枚の画像の被写体を切り抜きます。multipart の `
   `extend_image` は、会話の最後の画像の外側を描き足します（上の「描き足し」と同じ。引数は上下左右の画素か `aspect`）。
   `upscale_image` は、会話の最後の画像を大きくし、`redraw` で細かく描き直します（上の「拡大」と同じ。引数は `scale`（既定は 2）・`method`・`redraw`（既定は描き直さない）・`strength`）。「そのまま大きく」なら描き直さず、「大きく、細かく描き込んで」なら描き直す、という使い分けは、スキルの `upscale-image` に書いてあります。
   `fix_image` は、会話の最後の画像の顔・手・人物を見つけて描き直します（上の「部分を直す」と同じ。引数は `parts` と `strength`）。重みを取っている間は、その旨を返し、チャットのモデルは後で呼び直します。
-  `edit_region` は、言葉の場所（`region`）だけを `prompt` のとおりに描き直し（上の「言葉の場所」と同じ）、`find_region` は言葉の場所を赤で塗った画像を見せ（描き直さない）、`remove_background` は背景を消すか単色を敷きます（引数は `version` と `background_color`）。使いどころはスキルの `edit-region`・`find-region`・`remove-background` に書いてあります。
+  `edit_region` は、言葉の場所（`region`）だけを `prompt` のとおりに描き直し（上の「言葉の場所」と同じ）、`find_region` は言葉の場所を赤で塗った画像を見せ（描き直さない）、`remove_background` は背景を消すか単色を敷きます（引数は `version` と `background_color`）。`vectorize_image` はラスター画像を Unlimited-SVG で編集可能な SVG（`/v1/images/files/<id>.svg`）へ変換します（引数は `image`・`temperature`・`max_tokens`）。使いどころはスキルの `edit-region`・`find-region`・`remove-background`・`vectorize-image` に書いてあります。
   `control` は、会話の最後の画像（添付したものか、会話で作ったもの）の姿勢・輪郭・深度などに沿って新しい画像を作ります（上の「構図の制御」と同じ。引数は `type`・`prompt`・`strength`・`end`）。「このポーズで」「この構図で」のときの使い分けは、スキルの `control` に書いてあります。
   Qwen-Image-2.1 と Mage-Flow では、`generate_image` と `edit_image` に `guidance`（上の「サンプリングのガイダンス」の名前の配列）も渡します。CFG の要る 3 つは、モデルの既定で CFG が掛かるときだけ並べます。使いどころはスキルの `guidance` に書いてあります。
 - 道具の結果は、途中のものも含めて、どれも `/v1/images/files/...` のリンクで返り、次の道具の入力に使えます。`find_region` は見つけた場所のマスク（白黒）を、`edit_region` は描き直した場所のマスクを、`control` は作った図（姿勢の図など）を返します。マスクは `edit_image` の `mask` に、図は `control` の `type: none` に渡せます。
@@ -529,7 +543,7 @@ vLLM-Omni の動画の分割と同じ形です。multipart の `video`（動画�
 ## LoRA（アダプター）
 
 画像のモデルに、よく配られている形の LoRA を、画像を作るたびに当てられます。
-当てられるのは Qwen-Image-2.1（Turbo と元のモデル）、MOSS-Image、Mage-Flow、MageTrail、Anima（派生モデルも）です。HunyuanImage 3.0 は当てられません（`lora` を付けた要求も、プロンプトのタグも 400 です）。
+当てられるのは Qwen-Image-2.1（Turbo と元のモデル）、MOSS-Image、Mage-Flow、MageTrail、Anima（派生モデルも）、P-H3-Image です。HunyuanImage 3.0 と Nemotron-Labs-Image-30B-A3B は当てられません（`lora` を付けた要求も、プロンプトのタグも 400 です）。
 
 ### 置き場所と一覧
 
@@ -568,7 +582,7 @@ curl http://127.0.0.1:8095/v1/images/generations -H 'Content-Type: application/j
 
 **会話**: 会話の道具（`generate_image`・`edit_image`、Responses API の `image_generation` も）は、モデルの一覧が空でなければ同じ `lora` を引数に持ちます。チャットのモデルは `lora` のスキルに従い、利用者が名前を言ったものか、頼まれたキャラクターや画風に合うものだけを選びます。キャラクターの LoRA は強さ 1 で、`character` の形があるモデルではその形で当て、画風の言葉をプロンプトに足して、LoRA の学習画像の画風まで持ち込まないようにします（強さを下げると、画風より先にキャラクターが抜けます）。利用者が強さやブロック重みを言えば、それを使います。
 
-**当てないモデル**: HunyuanImage 3.0 は `lora` の欄もタグも 400 で断ります。
+**当てないモデル**: HunyuanImage 3.0 と Nemotron-Labs-Image-30B-A3B は `lora` の欄もタグも 400 で断ります。
 
 ### 当てる形式
 
@@ -715,6 +729,9 @@ HunyuanImage 3.0（`hunyuan-image-3-distil`、w4a8、1024x1024、8 ステップ�
 - Anima（Base、Aesthetic、Turbo）の重みは CircleStone Labs の非商用のライセンスと、土台の Cosmos-Predict2 の NVIDIA Open Model License です。モデルを商用に使うことはできません（作った画像は使えます）。使う前に [Anima のページ](https://huggingface.co/circlestone-labs/Anima) を読んでください。
   Anima-2.9B（Gazingstars123）と派生モデルには、それぞれの公開元のライセンスが適用されます。
   VAE は Anima のリポジトリにある Wan 2.1 の VAE、プロンプトの区切りに使う T5 の `tokenizer.json`（google-t5/t5-base）は Apache 2.0 です。
+- P-H3-Image（PrunaAI の P-Image-OSS）の重み・VAE・専用プロンプト拡張器には、公開元のライセンスが適用されます。使う前に公開元のライセンス条件を確認してください。
+- Nemotron-Labs-Image-30B-A3B（[nvidia/Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B)、GGUF は [AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF](https://huggingface.co/AtomicChat/Nemotron-Labs-Image-30B-A3B-GGUF)）の重みと L24SQ トークナイザは **NVIDIA の非商用研究ライセンス**（商用利用不可）です。英語プロンプト特化モデルであり、使う前に NVIDIA のライセンス条件を確認してください。
+- 画像の SVG ベクター化に使う Unlimited-SVG（[baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)）の重みとトークナイザは MIT です。
 - 文の読み手（Qwen3-VL、AtomicChat と huihui-ai の版、Qwen3.5-9B と HauhauCS の版、Qwen3-0.6B-Base）には、それぞれのライセンスが適用されます。
 - 拡大の SeedVR2（7B、7B sharp、3B）の重みと VAE は、ByteDance Seed の [SeedVR](https://github.com/ByteDance-Seed/SeedVR) で、Apache-2.0 です。サーバーは Comfy-Org の [SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2) にあるもの（16 ビットと int8_convrot）をそのまま使います。
 - 拡大の RealESRGAN x4plus の重みは、Xintao Wang・Liangbin Xie・Chao Dong・Ying Shan の [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) で、BSD-3-Clause です。

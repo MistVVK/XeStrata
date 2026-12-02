@@ -4,6 +4,8 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/twindex.hpp"
+#include "strata/kernels/flash_loop_adapter.hpp"
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -17,6 +19,7 @@
 
 #include "strata/core/gpu.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -26,17 +29,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <vector>
-
-// `_mm_pause` for the doorbell spin.  Guarded because it is x86-only; a target without it still builds, the
-// spin is just less polite to the pipeline.
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#define STRATA_SPIN_PAUSE() _mm_pause()
-#else
-#define STRATA_SPIN_PAUSE() ((void) 0)
-#endif
 
 namespace strata::core {
 namespace {
@@ -67,8 +62,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    const int64_t extra_q = strata::kernels::flash_loop::extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::flash_loop::extra_gdn_slots(layer_lo, layer_hi, I);
+    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
+    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + extra_g;
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
@@ -100,10 +97,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.layer_hi = layer_hi;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t extra_q = strata::kernels::flash_loop::extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::flash_loop::extra_gdn_slots(layer_lo, layer_hi, I);
     s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
@@ -114,7 +113,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // nulls.  The first allocated one (the primary, ordinal qsa_ord0) owns the RoPE table the others borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
+    s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -137,12 +137,101 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     return used;
 }
 
-void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[s.qsa_ord0 + j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[s.qsa_ord0 + j].cos_tab);
-            s.qsa_states[s.qsa_ord0 + j].owns_rope = false;
+bool session_init_twindex(SessionState& s, const ModelGeometry& g, const TwindexFit& fit, int64_t max_nq,
+                          std::string& err, bool log_summary, const TwindexStartupDecision* decision) {
+    const int64_t n_qsa = g.n_qsa_layers();
+    if (n_qsa <= 0 || !s.qsa_states) {
+        err = "session_init_twindex: session has no QSA states";
+        return false;
+    }
+    std::vector<const float*> ptrs((size_t) n_qsa, nullptr);
+    int64_t max_blocks = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const int64_t qi = s.qsa_ord0 + j;
+        if (qi < 0 || qi >= n_qsa) continue;
+        const QsaState& st = s.qsa_states[qi];
+        if (!st.idx_pooled || st.idx_pooled_rows <= 2) continue;
+        ptrs[(size_t) qi] = st.idx_pooled;
+        if (max_blocks == 0 || st.idx_pooled_rows < max_blocks) max_blocks = st.idx_pooled_rows;
+    }
+    if (max_blocks <= 0) {
+        err = "session_init_twindex: no active QSA pooled layers in session";
+        return false;
+    }
+    TwindexStartupDecision stage_dec;
+    const TwindexStartupDecision* use_dec = decision;
+    if (decision != nullptr && !decision->force_on) {
+        // Ensure heterogeneous multi-GPU stages calibrate on their own device (O(1) TimedCache hit on primary GPU).
+        stage_dec = *decision;
+        stage_dec.calib = twindex_calibrate(/*with_current=*/false, /*native_use_rows=*/true,
+                                            strata::kernels::rope_scaling(), /*rope_bf16_table=*/false, fit);
+        use_dec = &stage_dec;
+    }
+    auto tw = std::make_shared<TwindexEngine>();
+    if (!tw->init(fit, ptrs, max_blocks, max_nq, strata::kernels::rope_scaling(), false, err, 0, log_summary, use_dec))
+        return false;
+    s.twindex = tw;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const int64_t qi = s.qsa_ord0 + j;
+        if (qi >= 0 && qi < n_qsa && tw->has_layer(qi)) {
+            s.qsa_states[qi].twindex = tw.get();
+            s.qsa_states[qi].twindex_layer = qi;
         }
+    }
+    // Looped adapter: each extra core pass holds its own indexer keys, so it compresses and selects through
+    // its own engine (the physical layer's fit), bound to the pass's states by the schedule's slot ordinals.
+    const auto& la = strata::kernels::flash_loop::adapter();
+    if (la.loaded()) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        const int64_t hi = s.layer_hi > 0 ? s.layer_hi : g.n_layers;
+        const auto plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, s.layer_lo, hi);
+        std::map<int, std::vector<std::pair<int64_t, int64_t>>> by_pass;   // pass -> (slot ordinal, physical QSA ordinal)
+        for (const auto& stp : plan)
+            if (stp.pass >= 1 && stp.qsa_slot >= 0)
+                by_pass[stp.pass].emplace_back(stp.qsa_slot, stp.layer / I);
+        for (const auto& [pass, slots] : by_pass) {
+            std::vector<const float*> pptrs((size_t) n_qsa, nullptr);
+            int64_t pblocks = 0;
+            for (const auto& [slot, qi] : slots) {
+                const QsaState& st = s.qsa_states[slot];
+                if (!st.idx_pooled || st.idx_pooled_rows <= 2) continue;
+                pptrs[(size_t) qi] = st.idx_pooled;
+                if (pblocks == 0 || st.idx_pooled_rows < pblocks) pblocks = st.idx_pooled_rows;
+            }
+            if (pblocks <= 0) continue;
+            auto ptw = std::make_shared<TwindexEngine>();
+            if (!ptw->init(fit, pptrs, pblocks, max_nq, strata::kernels::rope_scaling(), false, err, 0, false,
+                           use_dec))
+                return false;
+            for (const auto& [slot, qi] : slots) {
+                if (ptw->has_layer(qi)) {
+                    s.qsa_states[slot].twindex = ptw.get();
+                    s.qsa_states[slot].twindex_layer = qi;
+                }
+            }
+            s.twindex_passes.push_back(std::move(ptw));
+        }
+    }
+    return true;
+}
+
+void session_release(SessionState& s) {
+    for (int64_t j = 0; s.qsa_states && j < s.qsa_alloc; ++j) {
+        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        st.twindex = nullptr;
+        st.twindex_layer = -1;
+        if (st.idx_pooled_host && st.idx_pooled != nullptr) {
+            strata::gpu::free(st.idx_pooled);
+            st.idx_pooled = nullptr;
+            st.idx_pooled_host = false;
+        }
+        if (st.owns_rope) {
+            strata::kernels::rope_table_release(st.cos_tab);
+            st.owns_rope = false;
+        }
+    }
+    s.twindex.reset();
+    s.twindex_passes.clear();
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
@@ -199,23 +288,35 @@ void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionS
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split) {
     if (gr.captured) return true;
-    gr.execs = new strata::gpu::Graph*[(size_t) g.n_layers];
-    gr.posts = new strata::gpu::Graph*[(size_t) g.n_layers];
-    for (int64_t i = 0; i < g.n_layers; ++i) gr.posts[i] = nullptr;
+    const int64_t n_layers = g.n_layers;
+    if (n_layers <= 0) {
+        err = "session_capture: invalid layer count";
+        return false;
+    }
+    gr.execs = new strata::gpu::Graph*[(size_t) n_layers];
+    gr.posts = new strata::gpu::Graph*[(size_t) n_layers];
+    for (int64_t i = 0; i < n_layers; ++i) { gr.execs[i] = nullptr; gr.posts[i] = nullptr; }
     if (split) {
-        gr.preA = new strata::gpu::Graph*[(size_t) g.n_layers];
-        gr.preB = new strata::gpu::Graph*[(size_t) g.n_layers];
-        for (int64_t i = 0; i < g.n_layers; ++i) { gr.preA[i] = nullptr; gr.preB[i] = nullptr; }
+        gr.preA = new strata::gpu::Graph*[(size_t) n_layers];
+        gr.preB = new strata::gpu::Graph*[(size_t) n_layers];
+        for (int64_t i = 0; i < n_layers; ++i) { gr.preA[i] = nullptr; gr.preB[i] = nullptr; }
         for (int k = 0; k < 5; ++k) {
-            gr.preP[k] = new strata::gpu::Graph*[(size_t) g.n_layers];
-            for (int64_t i = 0; i < g.n_layers; ++i) gr.preP[k][i] = nullptr;
+            gr.preP[k] = new strata::gpu::Graph*[(size_t) n_layers];
+            for (int64_t i = 0; i < n_layers; ++i) gr.preP[k][i] = nullptr;
         }
     }
     gr.split_captured = split;
     gr.n = 0;
 
+    auto fail_cleanup = [&](int64_t up_to) -> bool {
+        if (up_to > gr.n) gr.n = up_to;
+        if (gr.n > n_layers) gr.n = n_layers;
+        session_graphs_free(gr);
+        return false;
+    };
+
     int64_t qsa_index = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    for (int64_t l = 0; l < n_layers; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_primary()];
@@ -228,21 +329,29 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                            int stage_prefix = 0) -> bool {
             strata::gpu::Stream cs = strata::gpu::stream_create();
             if (!cs) {
-                err = std::string("session_capture: stream create failed");
+                err = std::string("session_capture: stream create failed: ") + strata::gpu::last_error();
                 return false;
             }
             if (!strata::gpu::begin_capture(cs)) {
-                err = "session_capture: begin failed at layer " + std::to_string(l);
+                strata::gpu::stream_destroy(cs);
+                err = "session_capture: begin failed at layer " + std::to_string(l) + ": " +
+                      strata::gpu::last_error();
                 return false;
             }
             err.clear();
             // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
             // stages so the mixer and the FFN-front-plus-router can be timed separately.
-            const bool ok = post
-                                ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
-                                : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
-                                                  s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
-                                                  half, stage_prefix);
+            bool ok = false;
+            try {
+                ok = post
+                         ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
+                         : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
+                                           s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
+                                           half, stage_prefix);
+            } catch (const std::exception& e) {
+                ok = false;
+                err = e.what();
+            }
             if (!ok) {
                 strata::gpu::abandon_capture(cs);
                 strata::gpu::stream_destroy(cs);
@@ -259,16 +368,16 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             }
             return true;
         };
-        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
-        if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
+        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return fail_cleanup(l + 1);
+        if (!capture(/*post=*/true, &gr.posts[l], "post")) return fail_cleanup(l + 1);
         if (split) {
-            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return false;
-            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return false;
+            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return fail_cleanup(l + 1);
+            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return fail_cleanup(l + 1);
             // Prefixes 1..5, ALL through the new parameter - including the fifth, so that it and the fourth
             // differ only in the one stage between them and not in how many nodes their graphs carry.
             for (int k = 1; k <= 5; ++k)
                 if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
-                    return false;
+                    return fail_cleanup(l + 1);
         }
         ++gr.n;
         if (qsa) ++qsa_index;
@@ -489,7 +598,8 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 
 void session_graphs_free(SessionGraphs& gr) {
     if (gr.execs) {
-        for (int64_t i = 0; i < gr.n; ++i) strata::gpu::graph_destroy(gr.execs[i]);
+        for (int64_t i = 0; i < gr.n; ++i)
+            if (gr.execs[i] != nullptr) strata::gpu::graph_destroy(gr.execs[i]);
         delete[] gr.execs;
     }
     if (gr.posts) {
@@ -698,7 +808,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             }
             if (done) break;              // the graph has ended
             if (rang) break;                             // rung, and the graph is still running: the overlap
-            STRATA_SPIN_PAUSE();
+            strata::platform::spin_wait_u32_lt(seq, want, 4096);
         }
         if (mid_graph) ++gr.rings_mid_graph;
         // the window, from just before the launch to the instant the ring was seen
@@ -852,10 +962,13 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     strata::gpu::Stream cs = strata::gpu::stream_create();
-    if (!cs) { err = "session_capture_token: stream create failed"; return false; }
+    if (!cs) {
+        err = std::string("session_capture_token: stream create failed: ") + strata::gpu::last_error();
+        return false;
+    }
     if (!strata::gpu::begin_capture(cs)) {
         strata::gpu::stream_destroy(cs);
-        err = "session_capture_token: begin capture failed";
+        err = std::string("session_capture_token: begin capture failed: ") + strata::gpu::last_error();
         return false;
     }
     int64_t qsa_index = 0;
@@ -865,25 +978,31 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_primary()];
         err.clear();
-        ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
-                             s.ple.ready() ? &s.ple : nullptr);
-        if (!ok) { err.insert(0, "session_capture_token: pre layer " + std::to_string(l) + ": "); break; }
-        if (hits != nullptr) {
-            // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
-            strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
-                                            (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
-            strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
-            strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
-                                                    hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
-                                                    hits->x_scale);
+        try {
+            ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
+                                 s.ple.ready() ? &s.ple : nullptr);
+            if (!ok) { err.insert(0, "session_capture_token: pre layer " + std::to_string(l) + ": "); break; }
+            if (hits != nullptr) {
+                // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
+                strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
+                                                (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
+                strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
+                strata::kernels::moe_hit_grouped_s2_dev(hits->cache_base, hits->d_slot, hits->d_dst, hits->d_count, s.k,
+                                                        hits->blob, hits->x_q8, hits->scratch, hits->hit_out, (void*) cs,
+                                                        hits->x_scale);
+            }
+            strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
+            // A kernel keeps this copy on the compute queue, in the same graph as the surrounding work.
+            strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
+            if (hits != nullptr)
+                strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
+            ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
+            if (!ok) { err.insert(0, "session_capture_token: post layer " + std::to_string(l) + ": "); break; }
+        } catch (const std::exception& e) {
+            ok = false;
+            err = "session_capture_token: layer " + std::to_string(l) + ": " + e.what();
+            break;
         }
-        strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
-        // A kernel keeps this copy on the compute queue, in the same graph as the surrounding work.
-        strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
-        if (hits != nullptr)
-            strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
-        ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
-        if (!ok) { err.insert(0, "session_capture_token: post layer " + std::to_string(l) + ": "); break; }
         if (qsa) ++qsa_index;
     }
     if (!ok) {
@@ -935,9 +1054,10 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         auto last_flush = t0;
         uint32_t spins = 0;
         progress_at("token: waiting for the GPU to reach layer", l);
+        const uint32_t check_mask = strata::platform::spin_check_mask();
         while (*seq < want) {
-            STRATA_SPIN_PAUSE();
-            if ((++spins & 1023u) != 0) continue;
+            strata::platform::spin_wait_u32_lt(seq, want);
+            if ((++spins & check_mask) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(flush_us)) {
                 // A slow ring: flush the submission queue once more, and notice a fault or a finished graph.

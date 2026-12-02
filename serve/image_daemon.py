@@ -45,7 +45,7 @@ ANSWERS = {"IMG": ("IMAGE",), "NEED": ("NEED",), "FREE": ("FREE",), "W8": ("W8",
            "UPS": ("UPSCALED",), "UPSNEED": ("NEED",), "SEGMENT": ("SEGMENT",), "FLORENCE": ("FLORENCE",),
            "POLYMASK": ("POLYMASK",), "MATTE": ("MATTE",), "AUXNEED": ("NEED",), "UPSV": ("UPSVIDEO",),
            "UPSVNEED": ("NEED",), "SEGV": ("SEGVIDEO",), "CONTROL": ("CONTROL",),
-           "COLORMAP": ("COLORMAP",)}
+           "COLORMAP": ("COLORMAP",), "VECTORIZE": ("VECTORIZED",)}
 START_TIMEOUT_S = 600
 # A running request's engine silent this long is stalled, not slow: a step, a tile, a video's frame and a load's share
 # each print a line, and the slowest seen take minutes (a layer read from a slow SSD, HunyuanImage 3.0's step).  The

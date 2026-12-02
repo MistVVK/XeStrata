@@ -8,15 +8,17 @@
 // After layer l's FFN write - llama.cpp's `build_cvec(res_hc, il)` right after the layer's second
 // `build_hc_combine` - every one of the hc residual streams h of every token becomes
 //
-//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|, d = the scaled direction
-//   add:      h <- h + d                        llama.cpp's stock additive control vector
+//   project:        h <- h - s_l (h . v_l) v_l    v_l = d / |d|, s_l = |d|, d = the scaled direction
+//   add:            h <- h + d                    llama.cpp's stock additive control vector
+//   block-project:  bo <- bo - s_l (bo . v_l) v_l on each attention and FFN block output before gr_write (layers 0..L-1)
 //
 // for l in [first, last].  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
-// src = l (per-layer) or one fixed layer (single:L, project mode only), exactly as llama.cpp's loader places it;
-// layer 0 has no direction.  Off unless a vector is loaded (--control-vector-scaled); a loaded one is switched
-// per request through a device flag, so the captured graphs are the same either way.  With the flag off the
-// result is bit-identical to the engine without a vector: the kernel then only applies the pending residual
-// write, with the fused read's own arithmetic.
+// src = l (per-layer) or one fixed layer (single:L, project / block-project modes), as llama.cpp's loader places it;
+// residual-stream modes skip layer 0, while block-project allows layer 0 (`direction.0`, `single:0`).  Off unless a
+// vector is loaded (--control-vector-scaled); a loaded one is switched per request through a device flag, so the
+// captured graphs are the same either way.  With the flag off the result is bit-identical to the engine without a
+// vector: `cvec_apply` then only applies the pending residual write with the fused read's own arithmetic, and
+// `cvec_apply_block_out` returns without modifying `bo`.
 #pragma once
 
 #include <cstdint>
@@ -26,16 +28,28 @@
 namespace strata::kernels {
 
 struct Cvec {
-    const float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
-    const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
-    const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
-    int mode = 0;                 ///< 0 = project, 1 = add
-    int first = 0, last = -1;     ///< the steered layers, inclusive
+    const float* dir = nullptr;      ///< device, n_layers * n_embd: project/block-project = unit v_l, add = d_l; zero elsewhere
+    const float* s = nullptr;        ///< device, n_layers: project/block-project = s_l, add = 1; 0 = the layer is not steered
+    const int* on = nullptr;         ///< device int: 0 = this request runs the stock model
+    const float* host_dir = nullptr; ///< host copy of `dir`, for CPU-offloaded layers (`PlainCpu`)
+    const float* host_s = nullptr;   ///< host copy of `s`, for CPU-offloaded layers (`PlainCpu`)
+    int mode = 0;                    ///< 0 = project, 1 = add, 2 = block-project
+    int first = 0, last = -1;        ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
-    bool loaded() const { return dir != nullptr; }
-    /// Layer l's FFN write is followed by the vector (with a real direction there).  Decided at load time, never
-    /// per request: it changes where the residual write happens, so the graphs depend on it.
-    bool covers(int64_t l) const { return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l]; }
+    bool loaded() const { return dir != nullptr || host_dir != nullptr; }
+    /// Layer l's FFN write is followed by the vector on the residual stream (`project` / `add` only, with a real
+    /// direction there).  Decided at load time, never per request: it changes where the residual write happens, so
+    /// the graphs depend on it.
+    bool covers(int64_t l) const {
+        return loaded() && mode != 2 && l >= first && l <= last && l < (int64_t) steered.size() &&
+               steered[(size_t) l];
+    }
+    /// Layer l's attention and FFN block outputs are projected before `gr_write` (`block-project` mode only, with a
+    /// real direction there).  Decided at load time, never per request.
+    bool covers_block_out(int64_t l) const {
+        return loaded() && mode == 2 && l >= first && l <= last && l < (int64_t) steered.size() &&
+               steered[(size_t) l];
+    }
     std::vector<bool> steered;    ///< host copy of s_l != 0
 };
 
@@ -63,5 +77,9 @@ bool cvec_enabled();
 /// whose writes are folded into the next layer's read; without it, R must already hold the layer's output.
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);
+
+/// Layer `layer`'s `block-project` vector on T tokens' block outputs (`bo + t * bo_ld`, n_embd floats each), in place:
+/// `bo[t] -= s_l * (bo[t] . v_l) * v_l` when the per-request device flag is on, no-op (bitwise untouched) when off.
+void cvec_apply_block_out(float* bo, int64_t layer, int64_t T, int64_t bo_ld, void* stream);
 
 }  // namespace strata::kernels

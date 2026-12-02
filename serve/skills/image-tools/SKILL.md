@@ -41,7 +41,8 @@ Choose the tool by the request, the first that fits:
       picture and adds around it).
    1. upscale_image `{"image": "<its link>", "size": "2670x1200"}`.
 1. Larger or finer: upscale_image. Wider or another shape: extend_image. A cut-out or a plain background:
-   remove_background. Rough faces or hands: fix_image. Where something is: find_region.
+   remove_background. Convert an image to an SVG vector file: vectorize_image. Rough faces or hands: fix_image.
+   Where something is: find_region.
 
 For a named LoRA or control, set `model` to one that takes it; tell the user if it differs from the default.
 

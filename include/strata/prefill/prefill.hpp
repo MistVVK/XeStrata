@@ -232,6 +232,10 @@ public:
     static void set_expert_group(int g);
     static int expert_group();
 
+    /// --moe-top-k-prefill: routed experts per token in prefill chunks (0: follow SessionState::k).  Set before init.
+    static void set_moe_top_k(int64_t k);
+    static int64_t moe_top_k();
+
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
 

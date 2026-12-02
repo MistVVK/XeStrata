@@ -16,6 +16,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #if STRATA_CUTLASS
@@ -306,6 +307,10 @@ struct Dnnl {
     bool failed = false;
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t, bool>, dnnl::matmul> prims;
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, dnnl::matmul> prims_s32;   // int32 out, no scales
+    // the dense FP16 / BF16 products (onednn_dense, onednn_dense_ex): none where oneDNN refused the shape
+    using DenseKey = std::tuple<bool, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                int64_t, int64_t, int64_t, uint32_t>;
+    std::map<DenseKey, std::optional<dnnl::matmul>> dense;
 };
 
 // oneDNN's stream on a queue: the queue's own belonging (Runtime::queue_item), gone when its stream is destroyed -
@@ -404,6 +409,66 @@ bool onednn_gemm_s32(sycl::queue& q, const int8_t* X, const int8_t* W, int32_t* 
         return false;
     }
 }
+
+// The dense FP16 or BF16 product with FP32 sums out (prefill::Gemm's, where own_first / batch_ex_pick takes oneDNN's):
+// single (batch == 1) or 3D batched, with optional transposes (x_t, w_nk) and `beta` scaling of Y (oneDNN's sum
+// post-op).  A shape oneDNN takes only with its reference kernels (slow, and compiled a shape at a time) is refused,
+// as a failure: none of its errors leave here.
+bool onednn_dense_gemm_ex(sycl::queue& q, bool bf16, bool x_t, bool w_nk, const uint16_t* X, const uint16_t* W,
+                          float* Y, int64_t T, int64_t N, int64_t K, int64_t batch, int64_t sx, int64_t sw, int64_t sy,
+                          int64_t ldx, int64_t ldw, int64_t ldy, float beta) {
+    using namespace dnnl;
+    if (!onednn_ok(q)) return false;
+    std::lock_guard<std::mutex> lock(g_dnnl_mu);
+    Dnnl& d = g_dnnl[q.get_device()];
+    const auto dt = bf16 ? memory::data_type::bf16 : memory::data_type::f16;
+    const memory::desc a_md =
+        batch == 1 ? memory::desc({T, K}, dt, x_t ? memory::dims{1, ldx} : memory::dims{ldx, 1})
+                   : memory::desc({batch, T, K}, dt, x_t ? memory::dims{sx, 1, ldx} : memory::dims{sx, ldx, 1});
+    const memory::desc w_md =
+        batch == 1 ? memory::desc({K, N}, dt, w_nk ? memory::dims{1, ldw} : memory::dims{ldw, 1})
+                   : memory::desc({batch, K, N}, dt, w_nk ? memory::dims{sw, 1, ldw} : memory::dims{sw, ldw, 1});
+    const memory::desc y_md = batch == 1 ? memory::desc({T, N}, memory::data_type::f32, memory::dims{ldy, 1})
+                                         : memory::desc({batch, T, N}, memory::data_type::f32, memory::dims{sy, ldy, 1});
+    uint32_t beta_bits = 0;
+    if (beta != 0.0f) std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
+    const Dnnl::DenseKey key =
+        std::make_tuple(bf16, x_t, w_nk, T, N, K, batch, batch == 1 ? 0 : sx, batch == 1 ? 0 : sw,
+                        batch == 1 ? 0 : sy, ldx, ldw, ldy, beta_bits);
+    auto it = d.dense.find(key);
+    if (it == d.dense.end()) {
+        if (d.dense.size() >= 512) d.dense.clear();   // a prompt's last chunks each a row count of their own
+        std::optional<matmul> prim;
+        try {
+            primitive_attr attr;
+            if (beta != 0.0f) {
+                post_ops po;
+                po.append_sum(beta);
+                attr.set_post_ops(po);
+            }
+            const matmul::primitive_desc pd(*d.eng, a_md, w_md, y_md, attr);
+            if (std::strncmp(pd.impl_info_str(), "ref", 3) != 0) prim.emplace(pd);
+        } catch (const std::exception&) {
+            prim.reset();   // refused: none for the shape
+        }
+        it = d.dense.emplace(key, std::move(prim)).first;
+    }
+    if (!it->second) return false;
+    try {
+        DnnlStream& ds = core::Runtime::of_queue(q).queue_item<DnnlStream>(q);
+        if (!ds.s) ds.s = sycl_interop::make_stream(*d.eng, q);
+        const auto usm = sycl_interop::memory_kind::usm;
+        auto mem = [&](const memory::desc& md, const void* p) {
+            return sycl_interop::make_memory(md, *d.eng, usm, const_cast<void*>(p));
+        };
+        it->second->execute(*ds.s, {{DNNL_ARG_SRC, mem(a_md, X)}, {DNNL_ARG_WEIGHTS, mem(w_md, W)},
+                                    {DNNL_ARG_DST, mem(y_md, Y)}});
+        return true;
+    } catch (const std::exception&) {
+        it->second.reset();
+        return false;
+    }
+}
 #endif
 
 }  // namespace
@@ -484,6 +549,41 @@ bool i8_gemm_s32([[maybe_unused]] const int8_t* X, [[maybe_unused]] const int8_t
     (void) stream;
     return false;
 #endif
+}
+
+bool onednn_dense_ok([[maybe_unused]] void* stream) {
+#if STRATA_ONEDNN_I8
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    const sycl::device dev = q.get_device();
+    return dev.is_gpu() && dev.get_info<sycl::info::device::vendor_id>() == 0x8086 && onednn_ok(q);
+#else
+    return false;
+#endif
+}
+
+bool onednn_dense_ex([[maybe_unused]] bool bf16, [[maybe_unused]] bool x_t, [[maybe_unused]] bool w_nk,
+                     [[maybe_unused]] const uint16_t* X, [[maybe_unused]] const uint16_t* W, [[maybe_unused]] float* Y,
+                     int64_t T, int64_t N, [[maybe_unused]] int64_t K, int64_t batch, [[maybe_unused]] int64_t sx,
+                     [[maybe_unused]] int64_t sw, [[maybe_unused]] int64_t sy, [[maybe_unused]] int64_t ldx,
+                     [[maybe_unused]] int64_t ldw, [[maybe_unused]] int64_t ldy, [[maybe_unused]] float beta,
+                     [[maybe_unused]] void* stream) {
+    if (T <= 0 || N <= 0 || batch <= 0) return true;
+#if STRATA_ONEDNN_I8
+    sycl::queue& q = core::Runtime::get().stream(stream);
+    if (!onednn_dense_gemm_ex(q, bf16, x_t, w_nk, X, W, Y, T, N, K, batch, sx, sw, sy, ldx, ldw, ldy > 0 ? ldy : N,
+                              beta))
+        return false;
+    if (!stream) q.wait();
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool onednn_dense(bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                  int64_t ldy, bool accumulate, void* stream) {
+    return onednn_dense_ex(bf16, false, true, X, W, Y, T, N, K, 1, 0, 0, 0, K, K, ldy > 0 ? ldy : N,
+                           accumulate ? 1.0f : 0.0f, stream);
 }
 
 }  // namespace strata::kernels

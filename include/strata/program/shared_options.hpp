@@ -10,6 +10,7 @@
 #include "strata/core/window_rows.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -67,6 +68,7 @@ struct SharedOptionFields {
     std::string* draft_costs_key = nullptr;
     // memory
     bool* mmap_experts = nullptr;
+    bool* stream_experts = nullptr;
     int64_t* vram_free_mib = nullptr;
     bool* vram_elastic = nullptr;
     int64_t* vram_segment_mib = nullptr;
@@ -97,12 +99,18 @@ struct SharedOptionFields {
     /// --kv-resident N|auto|off (the plain engine): -1 auto, 0 off, >0 the resident cells a layer. generate.cpp keeps
     /// its own parse (N, 0 off; setup decides its auto), so it leaves this null
     int64_t* kv_resident = nullptr;
+    /// --kv-vram N|off: simultaneous GPU+CPU split KV decode (keep N trailing cells per layer in VRAM, attend older
+    /// cells from pinned host RAM on parallel CPU threads and merge via log-sum-exp partial/finalize). 0: off.
+    int64_t* kv_vram = nullptr;
+    /// --prefix-cache DIR: persistent exact prefix cache folder (0700, page-cache-bypass direct I/O across restarts).
+    std::string* prefix_cache = nullptr;
     std::string* conversation_save = nullptr;
     std::string* dump_logits = nullptr;
     std::string* dump_routing = nullptr;
     std::string* pool_cores = nullptr;
     std::string* shared_expert_arena = nullptr;
     std::string* expert_cache_remote_placement = nullptr;
+    std::string* remote_device = nullptr; ///< --remote-device D[,D2..]|auto: helper GPU(s) for remote expert tier
     int* expert_cache = nullptr;         ///< auto -> -1
     bool gpu_consume = false;            ///< --gpu: applied at startup, before the runtime
     std::vector<std::pair<std::string, float>>* cvec_files = nullptr;
@@ -110,12 +118,32 @@ struct SharedOptionFields {
     int* cvec_last = nullptr;
     int* cvec_mode = nullptr;
     int* cvec_single = nullptr;
+    /// --moe-top-k K / --moe-top-k-prefill K / --moe-top-k-core K: the routed experts a token takes in decode (and
+    /// the verify windows), in the prompt's windows, and in a looped model's core layers during the prompt; 0 keeps
+    /// the model's own count, an unset prefill value follows --moe-top-k and an unset core value the prefill one.
+    /// Defaults from XESTRATA_MOE_TOPK / _PREFILL / _CORE (moe_top_k_from_env); the engine checks K against its model.
+    int* moe_top_k = nullptr;
+    int* moe_top_k_prefill = nullptr;
+    int* moe_top_k_core = nullptr;
+    /// --moe-ced-theta T / --moe-ced-native-k N: Multi-Gear Non-Renormalized CED-MoE (arXiv:2611.34983).
+    /// Native top-N weights normalized over N experts and truncated without renormalization; T in (0, 0.99)
+    /// enables prefix-relative deferral (skipping deferred experts with 0 FLOPs / 0 PCIe / 0 CPU compute).
+    /// Defaults from XESTRATA_MOE_CED_THETA / XESTRATA_MOE_CED_NATIVE_K.
+    float* moe_ced_theta = nullptr;
+    int* moe_ced_native_k = nullptr;
+    /// --llkv-path PATH / --llkv-min-tokens N: Coda-preserving 24/48L or 36/48L LLKV+QSA projector (`LLK1` binary)
+    /// for looped models on intermediate prefill chunks of at least N tokens (default 256; final chunk and decode stay
+    /// exact 48L).  Defaults from XESTRATA_LLKV_PATH / XESTRATA_LLKV_MIN_TOKENS.
+    std::string* llkv_path = nullptr;
+    int* llkv_min_tokens = nullptr;
     int* prompt_cache = nullptr;         ///< max 0
     int* suffix_draft = nullptr;         ///< max 0
     int* lookup_chain = nullptr;
     int lookup_chain_lo = 0, lookup_chain_hi = -1;   ///< generate 0..7; plain 0.. (hi < lo: no upper bound)
     int* lookup_chain_min = nullptr;
     int lookup_chain_min_lo = 1;         ///< generate 3; plain 1
+    int* ngram_chain = nullptr;          ///< --ngram-chain N: append up to N prompt/output n-gram tokens onto drafts
+    int ngram_chain_lo = 0, ngram_chain_hi = -1;
     int* pipeline_windows = nullptr;
     int pipeline_windows_hi = -1;        ///< generate 2; plain no upper bound
     bool wide_window = false;            ///< --wide-window auto|off|on (core::set_wide_window, window_rows.hpp)
@@ -171,6 +199,76 @@ struct SharedOptionFields {
     int64_t* memory_limit_mib = nullptr;
     int64_t* ram_reserve_mib = nullptr;
 };
+
+/// A --moe-top-k value: a whole number of experts, 0 for the model's own count.
+inline bool parse_moe_top_k(const char* v, int& out) {
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 0 || n > 65536) return false;
+    out = (int) n;
+    return true;
+}
+
+/// A --moe-ced-theta value: finite float in [0, 0.99), 0 disables dynamic CED deferral.
+inline bool parse_moe_ced_theta(const char* v, float& out) {
+    char* end = nullptr;
+    const double d = std::strtod(v, &end);
+    if (end == v || *end != '\0' || !std::isfinite(d) || d < 0.0 || d >= 0.99) return false;
+    out = (float) d;
+    return true;
+}
+
+/// A --llkv-min-tokens value: whole number >= 64.
+inline bool parse_llkv_min_tokens(const char* v, int& out) {
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 64 || n > INT32_MAX) return false;
+    out = (int) n;
+    return true;
+}
+
+/// XESTRATA_MOE_TOPK / _PREFILL / _CORE, XESTRATA_MOE_CED_THETA / _NATIVE_K, and XESTRATA_LLKV_PATH / _MIN_TOKENS:
+/// defaults set before the command line is parsed (CLI overrides them).  False (said on stderr) on an invalid value.
+inline bool moe_top_k_from_env(const SharedOptionFields& f) {
+    bool ok = true;
+    auto apply = [&](const char* name, const char* v, int* field) {
+        if (field == nullptr || v == nullptr || *v == '\0') return;
+        if (!parse_moe_top_k(v, *field)) {
+            std::fprintf(stderr, "%s: XESTRATA_%s takes a whole number of experts (0: the model's own), not \"%s\"\n",
+                         f.who, name, v);
+            ok = false;
+        }
+    };
+    // Keep literal keys in strata::env_get(...) so tools/settings_register.py tracks each setting.
+    apply("MOE_TOPK", strata::env_get("MOE_TOPK"), f.moe_top_k);
+    apply("MOE_TOPK_PREFILL", strata::env_get("MOE_TOPK_PREFILL"), f.moe_top_k_prefill);
+    apply("MOE_TOPK_CORE", strata::env_get("MOE_TOPK_CORE"), f.moe_top_k_core);
+    apply("MOE_CED_NATIVE_K", strata::env_get("MOE_CED_NATIVE_K"), f.moe_ced_native_k);
+    if (f.moe_ced_theta != nullptr) {
+        if (const char* v = strata::env_get("MOE_CED_THETA"); v != nullptr && *v != '\0') {
+            if (!parse_moe_ced_theta(v, *f.moe_ced_theta)) {
+                std::fprintf(stderr, "%s: XESTRATA_MOE_CED_THETA takes a number in [0, 0.99), not \"%s\"\n",
+                             f.who, v);
+                ok = false;
+            }
+        }
+    }
+    if (f.llkv_path != nullptr) {
+        if (const char* v = strata::env_get("LLKV_PATH"); v != nullptr && *v != '\0') {
+            *f.llkv_path = v;
+        }
+    }
+    if (f.llkv_min_tokens != nullptr) {
+        if (const char* v = strata::env_get("LLKV_MIN_TOKENS"); v != nullptr && *v != '\0') {
+            if (!parse_llkv_min_tokens(v, *f.llkv_min_tokens)) {
+                std::fprintf(stderr, "%s: XESTRATA_LLKV_MIN_TOKENS takes an integer >= 64, not \"%s\"\n",
+                             f.who, v);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
 
 /// 1: `a` was one of them (its value taken through `next(name)`), 0: it is not (or this engine does not take it),
 /// -1: a value it refuses (said on stderr; the engine stops with 2).
@@ -248,6 +346,7 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--draft-costs" && f.draft_costs) { *f.draft_costs = next(a.c_str()); return 1; }
     if (a == "--draft-costs-key" && f.draft_costs_key) { *f.draft_costs_key = next(a.c_str()); return 1; }
     if (a == "--mmap-experts" && f.mmap_experts) { *f.mmap_experts = true; return 1; }
+    if (a == "--stream-experts" && f.stream_experts) { *f.stream_experts = true; return 1; }
     if (a == "--vram-free-mib" && f.vram_free_mib) {
         *f.vram_free_mib = std::max<int64_t>(0, std::strtoll(next(a.c_str()), nullptr, 10));
         return 1;
@@ -307,6 +406,22 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
         }
         return 1;
     }
+    if (a == "--kv-vram" && f.kv_vram) {
+        const std::string v = next(a.c_str());
+        if (v == "off") {
+            *f.kv_vram = 0;
+        } else {
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || n < 0) {
+                std::fprintf(stderr, "%s: --kv-vram takes N (>= 0) or off, not \"%s\"\n", f.who, v.c_str());
+                return -1;
+            }
+            *f.kv_vram = n;
+        }
+        return 1;
+    }
+    if (a == "--prefix-cache" && f.prefix_cache) { *f.prefix_cache = next(a.c_str()); return 1; }
     if (a == "--conversation-save" && f.conversation_save) { *f.conversation_save = next(a.c_str()); return 1; }
     if (a == "--dump-logits" && f.dump_logits) { *f.dump_logits = next(a.c_str()); return 1; }
     if (a == "--dump-routing" && f.dump_routing) { *f.dump_routing = next(a.c_str()); return 1; }
@@ -314,6 +429,9 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     if (a == "--shared-expert-arena" && f.shared_expert_arena) { *f.shared_expert_arena = next(a.c_str()); return 1; }
     if (a == "--expert-cache-remote-placement" && f.expert_cache_remote_placement) {
         *f.expert_cache_remote_placement = next(a.c_str()); return 1;
+    }
+    if (a == "--remote-device" && f.remote_device) {
+        *f.remote_device = next(a.c_str()); return 1;
     }
     if (a == "--expert-cache" && f.expert_cache) {
         const std::string v = next(a.c_str());
@@ -344,18 +462,61 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     }
     if (a == "--cvec-mode" && f.cvec_mode) {
         const std::string m = next(a.c_str());
-        if (m != "project" && m != "add") {
-            std::fprintf(stderr, "--cvec-mode: add or project, got '%s'\n", m.c_str());
+        if (m == "project") *f.cvec_mode = 0;
+        else if (m == "add") *f.cvec_mode = 1;
+        else if (m == "block-project") *f.cvec_mode = 2;
+        else {
+            std::fprintf(stderr, "--cvec-mode: add, project or block-project, got '%s'\n", m.c_str());
             return -1;
         }
-        *f.cvec_mode = m == "project" ? 0 : 1;
         return 1;
     }
     if (a == "--cvec-dir" && f.cvec_single) {
         const std::string d = next(a.c_str());
         if (d == "per-layer") *f.cvec_single = -1;
-        else if (d.rfind("single:", 0) == 0) *f.cvec_single = (int) std::strtol(d.c_str() + 7, nullptr, 10);
+        else if (d.rfind("single:", 0) == 0) {
+            char* end = nullptr;
+            const long v = std::strtol(d.c_str() + 7, &end, 10);
+            if (end == d.c_str() + 7 || *end != '\0' || v < 0 || v > INT32_MAX) {
+                std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str());
+                return -1;
+            }
+            *f.cvec_single = (int) v;
+        }
         else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return -1; }
+        return 1;
+    }
+    for (const auto& [name, field] : {std::pair<const char*, int*>{"--moe-top-k", f.moe_top_k},
+                                      std::pair<const char*, int*>{"--moe-top-k-prefill", f.moe_top_k_prefill},
+                                      std::pair<const char*, int*>{"--moe-top-k-core", f.moe_top_k_core},
+                                      std::pair<const char*, int*>{"--moe-ced-native-k", f.moe_ced_native_k}}) {
+        if (a != name || field == nullptr) continue;
+        const char* v = next(a.c_str());
+        if (!parse_moe_top_k(v, *field)) {
+            std::fprintf(stderr, "%s: %s takes a whole number of experts (0: the model's own), not \"%s\"\n", f.who,
+                         name, v);
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--moe-ced-theta" && f.moe_ced_theta != nullptr) {
+        const char* v = next(a.c_str());
+        if (!parse_moe_ced_theta(v, *f.moe_ced_theta)) {
+            std::fprintf(stderr, "%s: --moe-ced-theta takes a number in [0, 0.99), not \"%s\"\n", f.who, v);
+            return -1;
+        }
+        return 1;
+    }
+    if (a == "--llkv-path" && f.llkv_path != nullptr) {
+        *f.llkv_path = next(a.c_str());
+        return 1;
+    }
+    if (a == "--llkv-min-tokens" && f.llkv_min_tokens != nullptr) {
+        const char* v = next(a.c_str());
+        if (!parse_llkv_min_tokens(v, *f.llkv_min_tokens)) {
+            std::fprintf(stderr, "%s: --llkv-min-tokens takes an integer >= 64, not \"%s\"\n", f.who, v);
+            return -1;
+        }
         return 1;
     }
     if (a == "--prompt-cache" && f.prompt_cache) { *f.prompt_cache = std::max(0, (int) std::strtol(next(a.c_str()), nullptr, 10)); return 1; }
@@ -368,6 +529,12 @@ int parse_shared_option(const std::string& a, Next&& next, const SharedOptionFie
     }
     if (a == "--lookup-chain-min" && f.lookup_chain_min) {
         *f.lookup_chain_min = std::max(f.lookup_chain_min_lo, (int) std::strtol(next(a.c_str()), nullptr, 10));
+        return 1;
+    }
+    if (a == "--ngram-chain" && f.ngram_chain) {
+        const int v = (int) std::strtol(next(a.c_str()), nullptr, 10);
+        *f.ngram_chain = f.ngram_chain_hi < f.ngram_chain_lo ? std::max(f.ngram_chain_lo, v)
+                                                             : std::clamp(v, f.ngram_chain_lo, f.ngram_chain_hi);
         return 1;
     }
     if (a == "--pipeline-windows" && f.pipeline_windows) {

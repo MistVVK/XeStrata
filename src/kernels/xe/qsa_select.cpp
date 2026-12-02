@@ -26,6 +26,7 @@
 
 namespace strata::kernels {
 
+template <int BlockSize>
 class TopkWideKernel;   // the wide top-k's kernel, asked for its work-group size (topk_wide_fits)
 
 namespace {
@@ -77,6 +78,7 @@ inline void pick_digit(const G& grp, int t, int h, int above, int64_t width, A& 
 }
 
 // the reference top-k: 256 work-items, each over a contiguous run of blocks, one shared histogram per digit
+template <int BlockSize>
 sycl::event launch_topk_ref(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
                             int64_t cap, int32_t* ids) {
     return q.submit([&](sycl::handler& h) {
@@ -97,7 +99,7 @@ sycl::event launch_topk_ref(sycl::queue& q, const float* scores, const int32_t* 
             const int64_t nb = n_bid + 1;
             const int64_t per = (nb + TOPK_T - 1) / TOPK_T;
             const int64_t b0 = int64_t(t) * per, b1 = (b0 + per < nb) ? b0 + per : nb;
-            auto weight = [&](int64_t b) -> int { return b < n_bid ? R : int(n_kv - n_bid * R); };
+            auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
             uint32_t prefix = 0;
             int above = 0;
             for (int shift = 24; shift >= 0; shift -= 8) {
@@ -138,9 +140,9 @@ sycl::event launch_topk_ref(sycl::queue& q, const float* scores, const int32_t* 
                 if (w == 0) continue;
                 const uint32_t k = order_key(sc[b]);
                 if (k > thr) {
-                    for (int c = 0; c < w; ++c) out[wpos++] = int32_t(b * R + c);
+                    for (int c = 0; c < w; ++c) out[wpos++] = int32_t(b * BlockSize + c);
                 } else if (k == thr) {
-                    for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = int32_t(b * R + c);
+                    for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = int32_t(b * BlockSize + c);
                 }
             }
         });
@@ -154,6 +156,7 @@ sycl::event launch_topk_ref(sycl::queue& q, const float* scores, const int32_t* 
 // faster at every context and batch measured, 4K-135K cells and 1-2,048 queries (B70 1.1-2.3x, RTX 4070 1.05-1.25x).  The cells are emitted ascending in the order (sub-group, row, lane):
 // sub-group w holds the `per` rows of WARP consecutive blocks from block w * WARP * per.  launch_topk_ref's selection
 // rule (radix threshold, ties to the lowest index): identical ids.
+template <int BlockSize>
 sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
                              int64_t cap, int32_t* ids) {
     return q.submit([&](sycl::handler& h) {
@@ -161,7 +164,7 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
         sycl::local_accessor<int, 1> s_gt(sycl::range<1>(TK_T / WARP), h);
         sycl::local_accessor<int, 1> s_eq(sycl::range<1>(TK_T / WARP), h);
         sycl::local_accessor<int, 1> s_digit_above(sycl::range<1>(2), h);
-        h.parallel_for<TopkWideKernel>(sycl::nd_range<1>(size_t(nq) * TK_T, TK_T), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for<TopkWideKernel<BlockSize>>(sycl::nd_range<1>(size_t(nq) * TK_T, TK_T), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const auto grp = it.get_group();
             const sycl::sub_group sg = it.get_sub_group();
             const int64_t qi = int64_t(it.get_group(0));
@@ -176,7 +179,7 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
             const float* sc = scores + qi * max_blocks;
             const int64_t nb = n_bid + 1;
             const int64_t per = (nb + TK_T - 1) / TK_T;   // rows of WARP blocks per sub-group
-            auto weight = [&](int64_t b) -> int { return b < n_bid ? R : int(n_kv - n_bid * R); };
+            auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
             uint32_t prefix = 0;
             int above = 0;
             for (int shift = 24; shift >= 0; shift -= 8) {
@@ -241,7 +244,7 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
                 const int my_sel = my_gt + take;
                 const int ps = sycl::inclusive_scan_over_group(sg, my_sel, sycl::plus<int>());
                 int32_t* dst = out + run_sel + ps - my_sel;
-                for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * R + c);
+                for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
                 run_eq += sycl::group_broadcast(sg, pe, WARP - 1);
                 run_sel += sycl::group_broadcast(sg, ps, WARP - 1);
             }
@@ -250,6 +253,30 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
 }
 
 }  // namespace
+
+bool qsa_eager_enabled() {
+    static const bool eager = [] {
+        const char* v = strata::env_get("QSA_EAGER");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return eager;
+}
+
+void qsa_fill_exact_sel(const int32_t* steps, int64_t nq, int64_t cap, int32_t* ids, void* stream) {
+    if (nq <= 0) return;
+    if (cap <= 0 || !steps || !ids || nq > 65535)
+        throw core::DeviceError("qsa_fill_exact_sel: unsupported geometry or missing buffers");
+    auto& q = queue_for(stream);
+    const auto e = q.parallel_for(sycl::nd_range<1>((size_t) nq * TOPK_T, TOPK_T), [=](sycl::nd_item<1> it) {
+        const int64_t qi = int64_t(it.get_group(0));
+        const int32_t* st = steps + qi * kStepCount;
+        const int64_t n_kv = st[kStepNKv];
+        const int64_t lim = n_kv < cap ? n_kv : cap;
+        int32_t* out = ids + qi * cap;
+        for (int64_t j = int64_t(it.get_local_id(0)); j < lim; j += TOPK_T) out[j] = int32_t(j);
+    });
+    finish(stream, e, "qsa_fill_exact_sel");
+}
 
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
@@ -583,10 +610,12 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream) {
     if (nq <= 0) return;
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s))
+    if ((s.idx_block != R && s.idx_block != 1) || cap < qsa_selection_width(kTopkMaxCells, s))
         throw core::DeviceError("qsa_block_topk: unsupported geometry or cap");
     auto& q = queue_for(stream);
-    finish(stream, launch_topk_ref(q, scores, steps, nq, max_blocks, cap, ids), "qsa_block_topk_ref");
+    const auto e = s.idx_block == 1 ? launch_topk_ref<1>(q, scores, steps, nq, max_blocks, cap, ids)
+                                    : launch_topk_ref<R>(q, scores, steps, nq, max_blocks, cap, ids);
+    finish(stream, e, "qsa_block_topk_ref");
 }
 
 // Whether the wide top-k's own kernel takes TK_T work-items on q's device.  The device's largest work-group is not
@@ -594,6 +623,7 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 // the 65,536 of a block, and a GPU newer than the package's newest code (an RTX 5090 running sm_90's PTX) gets what its
 // driver compiles - so its launch failed with "Exceeded the number of registers available on the hardware".  Asked
 // of the kernel itself (kernel_device_specific::work_group_size), once a device.
+template <int BlockSize>
 static bool topk_wide_fits(sycl::queue& q) {
     static std::mutex mu;
     static std::unordered_map<sycl::device, bool> fits;
@@ -603,9 +633,9 @@ static bool topk_wide_fits(sycl::queue& q) {
     bool ok = xe::max_work_group(q) >= (size_t) TK_T;
     if (ok) {
         try {
-            const auto id = sycl::get_kernel_id<TopkWideKernel>();
+            const auto id = sycl::get_kernel_id<TopkWideKernel<BlockSize>>();
             const auto bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {dev}, {id});
-            ok = bundle.get_kernel(id).get_info<sycl::info::kernel_device_specific::work_group_size>(dev) >=
+            ok = bundle.get_kernel(id).template get_info<sycl::info::kernel_device_specific::work_group_size>(dev) >=
                  (size_t) TK_T;
         } catch (const sycl::exception&) {
             ok = false;                                // not built for this device: the other kernel
@@ -620,13 +650,17 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // work-group (topk_wide_fits) runs as well; the same ids
     static const bool old = strata::env_get("TOPK_OLD") != nullptr;
     if (nq <= 0) return;
-    if (old || !topk_wide_fits(queue_for(stream))) {
+    if ((s.idx_block != R && s.idx_block != 1) || cap < qsa_selection_width(kTopkMaxCells, s))
+        throw core::DeviceError("qsa_block_topk: unsupported geometry or cap");
+    auto& q = queue_for(stream);
+    const bool wide = !old && (s.idx_block == 1 ? topk_wide_fits<1>(q) : topk_wide_fits<R>(q));
+    if (!wide) {
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s))
-        throw core::DeviceError("qsa_block_topk: unsupported geometry or cap");
-    finish(stream, launch_topk_wide(queue_for(stream), scores, steps, nq, max_blocks, cap, ids), "qsa_block_topk");
+    const auto e = s.idx_block == 1 ? launch_topk_wide<1>(q, scores, steps, nq, max_blocks, cap, ids)
+                                    : launch_topk_wide<R>(q, scores, steps, nq, max_blocks, cap, ids);
+    finish(stream, e, "qsa_block_topk");
 }
 
 void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -740,7 +774,8 @@ void qsa_rmsnorm_scatter_blocks(const float* kraw, const float* k_norm, const in
     finish(stream, ev, "qsa_rmsnorm_scatter_blocks");
 }
 
-void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream) {
+void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int d_idx, float eps, void* stream,
+                               const float* w_head, int h_idx, float extra_scale) {
     if (n_rows <= 0 || d_idx <= 0) return;
     constexpr int kWg = 128;
     auto& q = queue_for(stream);
@@ -754,7 +789,12 @@ void qsa_rmsnorm_heads_inplace(float* qraw, const float* q_norm, int n_rows, int
             const float inv =
                 sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / (float) d_idx + eps);
             sycl::group_barrier(it.get_group());
-            for (int d = tid; d < d_idx; d += kWg) p[d] = p[d] * inv * q_norm[d];
+            const float head_sc = (w_head != nullptr && h_idx > 0) ? (w_head[row % h_idx] * extra_scale) : extra_scale;
+            if (head_sc != 1.0f) {
+                for (int d = tid; d < d_idx; d += kWg) p[d] = p[d] * inv * q_norm[d] * head_sc;
+            } else {
+                for (int d = tid; d < d_idx; d += kWg) p[d] = p[d] * inv * q_norm[d];
+            }
         });
     finish(stream, ev, "qsa_rmsnorm_heads_inplace");
 }

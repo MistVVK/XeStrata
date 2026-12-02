@@ -62,22 +62,23 @@ struct NativeFmt {
     bool r1q2 = false;
     size_t sc_off = 0;
     float p2[3][4] = {};
-    /// Gate/up activation: expert_act.hpp's kActSwiglu (0) or kActSitu (1).
+    /// Gate/up activation: expert_act.hpp's kActSwiglu (0), kActSitu (1), or kActRelu2 (2).
     int act = 0;
+    bool has_gate = true;               ///< false for 2-projection experts (up + down only; up_off == 0)
     float situ_beta = 4.0f;
     float situ_linear_beta = 25.0f;
 };
 
 /// Whether the layer's gate and up rows are of different types (a NativeFmt filled by native_fmt; one built another
 /// way leaves up_type at -1: the gate's).
-inline bool native_mixed_gu(const NativeFmt& f) { return f.up_type >= 0 && f.up_type != f.gu_type; }
+inline bool native_mixed_gu(const NativeFmt& f) { return f.has_gate && f.up_type >= 0 && f.up_type != f.gu_type; }
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.  `up_type` (-1: the gate's)
 /// is the up rows' when they differ, which must quantize the activation the same way.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
-                int up_type = -1);
+                int up_type = -1, bool has_gate = true);
 
 /// Build a bih3 R1Q2 format from types 182..194 and the gate, up and down scale tables.
 bool native_r1q2_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, const float (&p2)[3][4],
@@ -102,6 +103,9 @@ void native_vec_quant(int type, const float* x, void* dst, int64_t n);
 /// y[r] = row r . act for the rows [r0, r1) of `rows` (row_bytes apart, n values each).
 void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n, int64_t r0, int64_t r1,
                      const void* act, float* y);
+/// ys[t][r] = row r . acts[t] for rows [r0, r1) and `nt` tokens, sharing weight decode across tokens (n_tok = 1..16+).
+void native_vec_rows_multi(int type, const uint8_t* rows, size_t row_bytes, int64_t n, int64_t r0, int64_t r1,
+                           const void* const* acts, int nt, float* const* ys);
 
 /// x (n_embd floats) -> the gate/up activation the layer's rows read (act_bytes), rotated first when the layer is
 /// Hadamard-folded: a Q2_0 layer's is Strata's ActQ, any other layer's its vec_dot_type.  Every caller gets the right one from here, so none chooses by type.  `dst` is

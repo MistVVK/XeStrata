@@ -11,8 +11,10 @@
 #include "strata/kernels/bf16_to_f16.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/gdn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/matrix_report.hpp"
+#include "strata/kernels/moe_route.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/rope.hpp"
@@ -29,6 +31,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -494,12 +497,14 @@ struct Gdn {
         const float* beta;
         float* y;
         int64_t T;
+        bool grouped;
         static constexpr int NJ = S / SG;   // the q and k values a work-item holds
         static constexpr int QR = S / 4;    // the D-2 kernel's rows per row group
         void operator()(sycl::nd_item<1> it) const {
             const sycl::sub_group sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id();
-            const int gcol = (int) it.get_global_id(0), head = gcol / S, col = gcol % S, qh = head % HK;
+            const int gcol = (int) it.get_global_id(0), head = gcol / S, col = gcol % S;
+            const int qh = grouped ? head / VPK : head % HK;
             const size_t rs = (size_t) HV * S;
             float* base = state + (size_t) head * S + col;
             float s[S];
@@ -572,6 +577,7 @@ struct Gdn {
         const float* beta;
         float* y;
         int64_t T;
+        bool grouped;
         sycl::local_accessor<float, 1> sq, sk, sv, sgb, rkv, ro;   // [2][TB][S] x2, [2][TB][VPK][CB], [2][2][TB][VPK], ...
 
         // the work-group as an attribute: without it an AMD GPU's compiler sizes a wave's registers for 1,024 work-items
@@ -579,11 +585,12 @@ struct Gdn {
         [[sycl::reqd_work_group_size(NT)]] void operator()(sycl::nd_item<1> it) const {
             const int qh = (int) it.get_group(0) / NCB, cb = (int) it.get_group(0) % NCB;
             const int tid = (int) it.get_local_id(0), c = tid % CB, rg = tid / CB, col = cb * CB + c;
+            auto vhead = [&](int j) { return grouped ? qh * VPK + j : qh + j * HK; };
             float s[VPK][RPG];
             const size_t rs = (size_t) HV * S;
     #pragma unroll
             for (int j = 0; j < VPK; ++j) {
-                const float* base = state + ((size_t) (rg * RPG) * HV + (size_t) (qh + j * HK)) * S + col;
+                const float* base = state + ((size_t) (rg * RPG) * HV + (size_t) vhead(j)) * S + col;
     #pragma unroll
                 for (int r = 0; r < RPG; ++r) s[j][r] = base[r * rs];
             }
@@ -606,12 +613,12 @@ struct Gdn {
                     if (p >= V4) break;
                     const int i = p / (VPK * (CB / 4)), w = p % (VPK * (CB / 4)), j = w / (CB / 4), jj = (w % (CB / 4)) * 4;
                     rv[n] = t0 + i < T ? *reinterpret_cast<const sycl::float4*>(h + (t0 + i) * C +
-                                                                                 (int64_t) (2 * HK * S + (qh + j * HK) * S + cb * CB + jj))
+                                                                                 (int64_t) (2 * HK * S + vhead(j) * S + cb * CB + jj))
                                        : sycl::float4(0.0f);
                 }
                 if (tid < GB) {
                     const int isb = tid / (GDN_TB * VPK), w = tid % (GDN_TB * VPK), i = w / VPK, j = w % VPK;
-                    rgb = t0 + i < T ? (isb ? beta : gate)[(t0 + i) * HV + (int64_t) (qh + j * HK)] : 0.0f;
+                    rgb = t0 + i < T ? (isb ? beta : gate)[(t0 + i) * HV + (int64_t) vhead(j)] : 0.0f;
                 }
             };
             auto store = [&](int bb) {     // the registers into buffer bb
@@ -680,7 +687,7 @@ struct Gdn {
                     for (int j = 0; j < VPK; ++j) ro[(j * RG + rg) * CB + c] = o[j];
                     sycl::group_barrier(it.get_group());
                     if (rg < VPK)   // row group j writes head j's output
-                        y[t * HV * S + (int64_t) (qh + rg * HK) * S + col] =
+                        y[t * HV * S + (int64_t) vhead(rg) * S + col] =
                             (ro[(rg * RG + 0) * CB + c] + ro[(rg * RG + 1) * CB + c] + ro[(rg * RG + 2) * CB + c] +
                              ro[(rg * RG + 3) * CB + c]) * sycl::rsqrt((float) S);
                 }
@@ -690,7 +697,7 @@ struct Gdn {
             }
     #pragma unroll
             for (int j = 0; j < VPK; ++j) {
-                float* base = state + ((size_t) (rg * RPG) * HV + (size_t) (qh + j * HK)) * S + col;
+                float* base = state + ((size_t) (rg * RPG) * HV + (size_t) vhead(j)) * S + col;
     #pragma unroll
                 for (int r = 0; r < RPG; ++r) base[r * rs] = s[j][r];
             }
@@ -744,11 +751,12 @@ struct Gdn {
             const char* v = strata::env_get("GDN_KEYHEAD");
             return v == nullptr || std::strtol(v, nullptr, 10) != 0;
         }();
+        const bool grouped = kernels::gdn_grouped_heads();
         auto launch_kh = [&](float* st, float* yy, const int64_t n) {
             q.submit([&](sycl::handler& hd) {
             using L = sycl::local_accessor<float, 1>;
             hd.parallel_for(sycl::nd_range<1>((size_t) HK * NCB * GdnRecKh::NT, GdnRecKh::NT),
-                            GdnRecKh{st, h, gate, beta, yy, n, L(sycl::range<1>((size_t) 2 * GDN_TB * S), hd),
+                            GdnRecKh{st, h, gate, beta, yy, n, grouped, L(sycl::range<1>((size_t) 2 * GDN_TB * S), hd),
                                      L(sycl::range<1>((size_t) 2 * GDN_TB * S), hd),
                                      L(sycl::range<1>((size_t) 2 * GDN_TB * VPK * CB), hd),
                                      L(sycl::range<1>((size_t) 2 * GdnRecKh::GB), hd),
@@ -763,7 +771,7 @@ struct Gdn {
             hd.parallel_for(sycl::nd_range<1>((size_t) HV * NCB * CB * RG, (size_t) CB * RG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
                 const int head = (int) it.get_group(0) / NCB, cb = (int) it.get_group(0) % NCB;
                 const int tid = (int) it.get_local_id(0), c = tid % CB, rg = tid / CB, col = cb * CB + c;
-                const int qh = head % HK;
+                const int qh = grouped ? head / VPK : head % HK;
                 float s[RPG];
                 float* base = st + ((size_t) (rg * RPG) * HV + head) * S + col;
                 const size_t rs = (size_t) HV * S;
@@ -823,9 +831,14 @@ struct Gdn {
         // Timed on the chunk's first 1024 tokens at most: the ratio does not move with the length (RTX 4070: 5.2x at
         // 1016 tokens, 5.3x at 16384), and the output copy of a 16384-token chunk (256 MiB) did not fit beside a full
         // expert cache, which left the 5x slower D-2 on unmeasured (32K serve prompt 1,943 -> 1,687 tok/s).
-        static int pick = -1;   // 1: the key-head form
+        struct GdnPick {
+            std::atomic<int> pick{-1};   // 1: the key-head form
+            std::atomic<bool> said{false};
+        };
+        static core::PerDevice<std::shared_ptr<GdnPick>> picks;
+        GdnPick& gp = *picks.get(q.get_device(), [] { return std::make_shared<GdnPick>(); });
         if (!gdn_lane_ok(q)) {
-            if (pick < 0 && kh_on && T >= 64) {
+            if (gp.pick.load(std::memory_order_relaxed) < 0 && kh_on && T >= 64) {
                 const int64_t tn = std::min<int64_t>(T, 1024);
                 const size_t ns = (size_t) S * HV * S, ny = (size_t) tn * HV * S;
                 float* st = sycl::malloc_device<float>(ns, q);
@@ -843,15 +856,14 @@ struct Gdn {
                         return us;
                     };
                     const double d2 = time(launch_d2), kh = time(launch_kh);
-                    pick = kh < d2 ? 1 : 0;
+                    const int chosen = kh < d2 ? 1 : 0;
+                    gp.pick.store(chosen, std::memory_order_relaxed);
                     std::fprintf(stderr, "xestrata: the DeltaNet recurrence, %lld tokens: D-2 %.0f us, the key-head form %.0f "
-                                 "us: %s\n", (long long) tn, d2, kh, pick ? "the key-head form" : "D-2");
+                                 "us: %s\n", (long long) tn, d2, kh, chosen ? "the key-head form" : "D-2");
                 } else {
-                    static bool said = false;   // D-2 meanwhile; the next call tries again
-                    if (!said)
+                    if (!gp.said.exchange(true, std::memory_order_relaxed))
                         std::fprintf(stderr, "xestrata: the DeltaNet recurrence: no VRAM to time the two forms on %lld "
                                              "tokens, D-2 until it can be timed\n", (long long) tn);
-                    said = true;
                 }
                 if (st != nullptr) sycl::free(st, q);
                 if (yy != nullptr) sycl::free(yy, q);
@@ -860,8 +872,8 @@ struct Gdn {
         // the token-by-token form this device takes, on `st` and `yy` over n tokens
         auto seq = [&](float* st, float* yy, const int64_t n) {
             if (gdn_lane_ok(q))
-                q.parallel_for(sycl::nd_range<1>((size_t) HV * S, 16), GdnRecLane<16>{st, h, gate, beta, yy, n});
-            else if (kh_on && pick == 1) launch_kh(st, yy, n);
+                q.parallel_for(sycl::nd_range<1>((size_t) HV * S, 16), GdnRecLane<16>{st, h, gate, beta, yy, n, grouped});
+            else if (kh_on && gp.pick.load(std::memory_order_relaxed) == 1) launch_kh(st, yy, n);
             else launch_d2(st, yy, n);
         };
         auto launch_norm = [&](const float* yy, uint16_t* yo, const int64_t n) {
@@ -1049,10 +1061,20 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 }
 
 // ---------------------------------------------------------------- MoE
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int k) {
     if (T <= 0) return;
     // the decode's router, each row as one token there
-    strata::kernels::router_top10(logits, (int) T, (int) n_expert, 10, ids, weights, stream);
+    strata::kernels::router_top10(logits, (int) T, (int) n_expert, k, ids, weights, stream);
+}
+void moe_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E, int32_t* bounds,
+                     int32_t* rows, float* w, int32_t* cursor, void* stream, int32_t* slot) {
+    strata::kernels::moe_route_lists(idx, wt, T, K, E, bounds, rows, w, cursor, stream, slot);
+}
+void moe_route_dispatch_lists(const float* logits, const float* bias, bool sigmoid, bool norm, float scale, int64_t T,
+                              int64_t E, int64_t K, int32_t* idx, float* wt, int32_t* bounds, int32_t* rows, float* w,
+                              int32_t* cursor, void* stream, int32_t* slot) {
+    strata::kernels::moe_route_dispatch_lists(logits, bias, sigmoid, norm, scale, T, E, K, idx, wt, bounds, rows, w,
+                                              cursor, stream, slot);
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
     blob_dequant_launch<false>(Q(stream), blob, gu16, down16);
@@ -1126,15 +1148,16 @@ void scatter_rows(const float* src, const int32_t* dst_row, float* dst, int64_t 
     });
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream) {
+                 int64_t T, void* stream, int k) {
     if (T <= 0) return;
-    kernels::native_moe_combine_multi(Dm, w, shared, bo, N, 10, (int) T, stream, sg, slot);
+    kernels::native_moe_combine_multi(Dm, w, shared, bo, N, k, (int) T, stream, sg, slot);
 }
-void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
+void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream, int64_t width) {
     if (T <= 0) return;
-    Q(stream).parallel_for(sycl::range<1>((size_t) (T * N)), [=](sycl::id<1> id) {
+    const int64_t W = width > 0 ? width : N;
+    Q(stream).parallel_for(sycl::range<1>((size_t) (T * W)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0];
-        acc[i] = shared[i] * sigm(sg[i / N]);
+        acc[i] = shared[i] * sigm(sg[i / W]);
     });
 }
 // one work-item per (token of the group, column): the token's rows summed in the group's row order

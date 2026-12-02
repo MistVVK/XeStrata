@@ -45,10 +45,22 @@ void f32_gemm_rows(const float* x, int64_t ldx, const float* w, float* y, int64_
 /// the weight read once, every output bit-identical to its own single-row call.
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
-/// Times bf16_gemv_fp32_mmvf_multi's two forms (a row a work-group, 4 rows a work-group: the same bits) on the stream's
-/// device for an n_in x n_out matrix and 2..8 rows, and keeps the faster for each; call it before any graph is
-/// recorded (once a device and shape).  Untuned shapes take a row a work-group.  STRATA_MMVF_ROWS=0|1 fixes the form.
-void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream);
+/// Times bf16_gemv_fp32_mmvf's single-row forms (when `n_in % 8 == 0`) and bf16_gemv_fp32_mmvf_multi's two forms
+/// (a row a work-group, 4 rows a work-group: the same bits) for 2..min(max_t, 8) rows on the stream's device for an
+/// n_in x n_out matrix, and keeps the faster for each; call it before any graph is recorded (once a device and shape).
+/// If `w_dev` is non-null, it is read in place without allocating a second copy of the weight matrix.
+/// XESTRATA_MMVF_ROWS=0|1 fixes the multi-row form; XESTRATA_MMVF_T1=0|1|2|3 fixes the single-row form.
+void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream,
+                                    const uint16_t* w_dev = nullptr, int max_t = 8);
+/// Single-token fused Q/K/V BF16 GEMV: computes y0 = w0 * x, y1 = w1 * x, y2 = w2 * x in one launch, sharing x across
+/// rows. Returns false (launching nothing) if geometry or 16-byte alignment does not match the vectorized path.
+bool bf16_gemv_fp32_triple(const float* x, const uint16_t* w0, float* y0, int64_t n_out0,
+                           const uint16_t* w1, float* y1, int64_t n_out1,
+                           const uint16_t* w2, float* y2, int64_t n_out2, int64_t n_in, void* stream);
+/// Single-token fused gate + up + SwiGLU BF16 GEMV: computes y[r] = silu(w_gate[r] . x) * (w_up[r] . x) in one launch
+/// without materializing gate/up intermediates. Returns false (launching nothing) if geometry/alignment does not match.
+bool bf16_gemv_fp32_swiglu(const float* x, const uint16_t* w_gate, const uint16_t* w_up, float* y,
+                           int64_t n_in, int64_t n_out, void* stream);
 /// bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok) and the 1-row
 /// bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok) in one launch, every output the two calls'
 /// bits (upstream b08cf3e1: the router and the shared expert's scalar gate).  2..8 rows.  Returns false, launching

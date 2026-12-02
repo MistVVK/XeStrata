@@ -69,6 +69,8 @@ public:
     /// rows over the subset are gathered once (core/draft_head, the MTP drafter's shared part).
     bool bind(const WeightTable& wt, const ModelGeometry& g, const NativeHead* head, const std::string& vocab_file,
               std::string& err);
+    /// XESTRATA_DF2_HEAD=native: skip gathering a pruned draft-vocabulary head copy and share the target's whole head.
+    static bool head_native();
     /// The MTP drafter's gathered draft-head rows and vocabulary (it keeps owning them) when they are the same bytes
     /// this drafter would gather (the same head and vocabulary file): bind then uses them instead of a second copy.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; int64_t n = 0; int type = -1; };
@@ -85,9 +87,13 @@ public:
     /// The plain engine's: its embedding is dequantized on the host a token at a time (the table stays in the model's
     /// mapping), so the drafter asks for two rows only - the mask token's once here, the anchor's as it stages a
     /// round - and the round's graph copies them into the block.  `head_rows` rows of the head, `vocab_dev` (null:
-    /// the whole head) the token of each row, the engine's (it keeps owning it).
+    /// the whole head) the token of each row, the engine's (it keeps owning it).  When `head_rows_dev` and `head_type`
+    /// are provided, may build an INT4-G16 draft head copy (`XESTRATA_DRAFT_INT4=auto|1|0`).
     using HostEmbedFn = std::function<bool(int32_t token, float* row)>;
-    bool bind_host(HostEmbedFn embed, HeadFn head, int64_t head_rows, const int32_t* vocab_dev, std::string& err);
+    bool bind_host(HostEmbedFn embed, HeadFn head, int64_t head_rows, const int32_t* vocab_dev, std::string& err,
+                   const void* head_rows_dev = nullptr, int head_type = -1, size_t head_row_bytes = 0);
+    /// Whether this drafter uses a quantized INT4-G16 draft head for logit computation.
+    bool head_int4_active() const { return head_int4_ != nullptr; }
     /// Everything this drafter holds on the GPU and in RAM given back (the pack, the work buffers and the rings, the
     /// draft head and logits it owns, the ring log and its stash, the stream and the graphs): the engine's startup
     /// measurement drops the drafter that lost.  It is unloaded after this (load again to use it).
@@ -174,6 +180,9 @@ private:
     /// The block's input rows into h_: the target's embedding of the anchor and the mask tokens
     bool embed_rows(std::string& err);
     bool alloc(std::string& err);
+    bool try_enable_head_int4(int type, const void* src_rows, size_t row_bytes, int64_t n_rows,
+                              const int32_t* subset_ids_dev, bool replaces_copy,
+                              const std::function<void(float*, void*)>& full_probe, int probe_m);
     /// Stage the context and block positions, rope tables, and anchor (and its host embedding) in one device copy.
     void stage(int n_ctx, int64_t pos0, int64_t block_s, int32_t anchor, bool block = true);
     int meta_ints() const { return capacity_rows_ == kRows ? 32 : 64; }
@@ -205,6 +214,7 @@ private:
     int64_t n_dvocab_ = 0;
     const int32_t* dvocab_ = nullptr;
     std::shared_ptr<DraftSubset> subset_;   ///< the gathered draft head (owned), or the shared one
+    std::unique_ptr<DraftHeadInt4> head_int4_;   ///< optional INT4-G16 draft head (graph-capture safe)
     SharedHead shared_;
     bool dhead_shared_ = false;
     bool bound_ = false;

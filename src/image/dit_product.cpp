@@ -91,7 +91,7 @@ float* DitI8Input::take(const uint16_t* x16, const float* rs, int64_t T, int64_t
     // the rows' (rs)
     if (same_input) return reinterpret_cast<float*>(q + rows * cols) + next * rows;
     float* sx = slot();
-    kernels::rows_i8(x16, false, T, K, q, sx, rs, stream);
+    kernels::rows_i8(x16, false, T, K, q, sx, rs, stream, regular);
     return sx;
 }
 
@@ -99,11 +99,18 @@ namespace {
 
 // A GLoRA's own path: the weight's rows [r0, r0 + n) product of v (nt tokens, the first of them t0), added to the
 // product's output y at those rows (y holds the weight's rows from row0 on, ldy apart), the weight's own path
-void glora_weight(const DitW& w, const uint8_t* d, const uint16_t* v, int64_t r0, int64_t n, int64_t nt, int64_t t0,
-                  float* y, int64_t ldy, int64_t row0, prefill::Gemm& gemm, const DitLoraScratch& ls, void* s) {
-    if (w.int8_rows()) {   // (Qwen-Image's w8t weights keep their blocks: the native path below)
+void glora_weight(const DitW& w, const uint8_t* d, const int8_t* w8_in, const float* sw_in, const uint16_t* v,
+                  int64_t r0, int64_t n, int64_t nt, int64_t t0, float* y, int64_t ldy, int64_t row0,
+                  prefill::Gemm& gemm, const DitLoraScratch& ls, void* s) {
+    if (w8_in != nullptr && sw_in != nullptr) {
+        kernels::rows_i8(v, false, nt, w.k, ls.glora_x8, ls.glora_sx, nullptr, s, w.regular);
+        const float* sw = sw_in + (r0 - row0);
+        prefill::Gemm::w8a8(ls.glora_x8, ls.glora_sx, w8_in + (r0 - row0) * w.k, sw, nullptr, ls.glora_y, nt, n, w.k, n,
+                            false, s);
+        kernels::i8_scale(ls.glora_y, nt, n, n, ls.glora_sx, sw, nullptr, nullptr, s);
+    } else if (w.int8_rows()) {   // (Qwen-Image's w8t weights keep their blocks: the native path below)
         // the input's own int8 quantization (its buffer, not the product's: that one's is the other products' input)
-        kernels::rows_i8(v, false, nt, w.k, ls.glora_x8, ls.glora_sx, nullptr, s);
+        kernels::rows_i8(v, false, nt, w.k, ls.glora_x8, ls.glora_sx, nullptr, s, w.regular);
         const auto* sw = reinterpret_cast<const float*>(d + w.n * w.k) + r0;
         prefill::Gemm::w8a8(ls.glora_x8, ls.glora_sx, reinterpret_cast<const int8_t*>(d) + r0 * w.k, sw, nullptr,
                             ls.glora_y, nt, n, w.k, n, false, s);
@@ -175,7 +182,7 @@ DitOut DitProducts::run(const DitProduct& p) {
         if (lora->has_glora())   // a GLoRA's own path: the weight's own product of its input, a band of tokens at a time
             lora->add_glora(p.x16, T, p.row0, rows, p.rs, gemm, ls.f32, ls.f16, s,
                             [&](const uint16_t* v, int64_t t0, int64_t nt, int64_t r0, int64_t n2) {
-                                glora_weight(w, p.d, v, r0, n2, nt, t0, y, ldy, p.row0, gemm, ls, s);
+                                glora_weight(w, p.d, p.w8, p.sw, v, r0, n2, nt, t0, y, ldy, p.row0, gemm, ls, s);
                             });
         if (oft && p.bias != nullptr) dit_rows::bias_add(y, p.bias, T, rows, s);
     }

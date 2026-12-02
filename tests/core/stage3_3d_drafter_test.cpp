@@ -330,6 +330,122 @@ void test_dspark_drafter_e2e() {
         strata::gpu::free(p);
 }
 
+void test_dspark_prefill_opt() {
+    std::mt19937 rng(20261130);  // NOLINT(bugprone-random-generator-seed): reproducible test
+    std::normal_distribution<float> nd(0.0f, 0.15f);
+    auto mk = [&](size_t n, float scale = 1.0f) {
+        std::vector<float> v(n);
+        for (float& x : v) x = nd(rng) * scale;
+        return v;
+    };
+    auto mk_ones = [&](size_t n) { return std::vector<float>(n, 1.0f); };
+
+    auto run_case = [&](const char* label, const std::vector<uint8_t>& is_swa, int swa_win) {
+        C::DsparkConfig cfg;
+        cfg.hidden = 128;
+        cfg.n_head = 4;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 64;
+        cfg.inter = 256;
+        cfg.n_layers = (int) is_swa.size();
+        cfg.rank = 32;
+        cfg.block_rows = 8;
+        cfg.n_taps = 4;
+        cfg.vocab_unpadded = 64;
+        cfg.swa_win = swa_win;
+        cfg.is_swa = is_swa;
+        const int D = cfg.hidden, Q = cfg.n_head * cfg.head_dim, KV = cfg.n_head_kv * cfg.head_dim;
+        const int I = cfg.inter, R = cfg.rank, V = cfg.vocab_unpadded;
+
+        std::unordered_map<std::string, std::vector<float>> w;
+        w["dspark.fuse_weight"] = mk((size_t) (cfg.n_layers + 1) * (size_t) cfg.n_taps);
+        w["dspark.mask_embed"] = mk((size_t) D);
+        w["dspark.norm.weight"] = mk_ones((size_t) D);
+        w["dspark.markov_head.dflare_norm.weight"] = mk_ones((size_t) D);
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const std::string p = "dspark.layers." + std::to_string(l);
+            w[p + ".dflare_norm.weight"] = mk_ones((size_t) D);
+            w[p + ".self_attn.k_proj_ctx.weight"] = mk((size_t) KV * (size_t) D);
+            w[p + ".self_attn.v_proj_ctx.weight"] = mk((size_t) KV * (size_t) D);
+            w[p + ".self_attn.k_norm_ctx.weight"] = mk_ones((size_t) cfg.head_dim);
+            w[p + ".input_layernorm.weight"] = mk_ones((size_t) D);
+            w[p + ".self_attn.q_proj.weight"] = mk((size_t) Q * (size_t) D);
+            w[p + ".self_attn.k_proj.weight"] = mk((size_t) KV * (size_t) D);
+            w[p + ".self_attn.v_proj.weight"] = mk((size_t) KV * (size_t) D);
+            w[p + ".self_attn.o_proj.weight"] = mk((size_t) D * (size_t) Q);
+            w[p + ".self_attn.q_norm.weight"] = mk_ones((size_t) cfg.head_dim);
+            w[p + ".self_attn.k_norm.weight"] = mk_ones((size_t) cfg.head_dim);
+            w[p + ".post_attention_layernorm.weight"] = mk_ones((size_t) D);
+            w[p + ".mlp.gate_proj.weight"] = mk((size_t) I * (size_t) D);
+            w[p + ".mlp.up_proj.weight"] = mk((size_t) I * (size_t) D);
+            w[p + ".mlp.down_proj.weight"] = mk((size_t) D * (size_t) I);
+        }
+        w["dspark.markov_head.markov_w1.weight"] = mk((size_t) V * (size_t) R);
+        w["dspark.markov_head.rnn_proj.weight"] = mk((size_t) 3 * (size_t) R * (size_t) (2 * R + 2 * D));
+        w["dspark.markov_head.rnn_proj.bias"] = mk((size_t) 3 * (size_t) R);
+        w["dspark.markov_head.hidden_out.weight"] = mk((size_t) D * (size_t) R);
+        w["dspark.markov_head.hidden_out.bias"] = mk((size_t) D);
+
+        void* st = strata::core::Runtime::get().create_stream();
+        C::DsparkDrafter dr_ref, dr_opt;
+        std::string err;
+        check(dr_ref.init_synthetic(cfg, w, 1, 64, 4, st, err), label);
+        check(dr_opt.init_synthetic(cfg, w, 1, 64, 4, st, err), label);
+
+        const std::vector<float> anchor_emb = mk((size_t) D, 2.0f);
+        const std::vector<float> unemb_w = mk((size_t) V * (size_t) D, 3.0f);
+        std::vector<uint16_t> unemb_h(unemb_w.size());
+        for (size_t i = 0; i < unemb_w.size(); ++i) unemb_h[i] = K::f16_from_f32(unemb_w[i]);
+        float* d_anchor = upload(anchor_emb);
+        uint16_t* d_unemb = upload(unemb_h);
+        uint16_t* d_x16 = nullptr;
+        strata::gpu::alloc_device(&d_x16, (size_t) D * sizeof(uint16_t));
+        strata::prefill::Gemm un_gemm;
+        check(un_gemm.init(st, 16, err), label);
+        auto bind = [&](C::DsparkDrafter& dr) {
+            dr.bind_target(
+                [&](int32_t, float* dst, void* s) { strata::gpu::copy_async(dst, d_anchor, (size_t) D * 4, s); },
+                [&](const float* x, float* logits, int v_un, void* s) {
+                    strata::image::qi_f32_to_f16(x, D, d_x16, s);
+                    un_gemm.f16(d_x16, d_unemb, logits, 1, v_un, D);
+                });
+        };
+        bind(dr_ref);
+        bind(dr_opt);
+
+        const int n_chunks = 3, M = 4, end_pos = n_chunks * M;
+        const bool all_swa = dr_opt.all_layers_swa();
+        const int keep_from = dr_opt.swa_keep_from(end_pos);
+        for (int c = 0; c < n_chunks; ++c) {
+            const int p0 = c * M;
+            const bool is_last = (c + 1 == n_chunks);
+            const std::vector<float> h_taps = mk((size_t) cfg.n_taps * (size_t) M * (size_t) D, 2.0f);
+            const std::vector<int32_t> h_slots(M, 0), h_pos = {p0, p0 + 1, p0 + 2, p0 + 3};
+            float* d_taps = upload(h_taps);
+            int32_t *d_slots = upload(h_slots), *d_pos = upload(h_pos);
+            dr_ref.record_context(d_taps, d_slots, d_pos, h_slots.data(), M);
+            if (!all_swa || is_last || p0 + M > keep_from)
+                dr_opt.record_context_prefill(d_taps, d_slots, d_pos, h_slots.data(), M, p0, end_pos, is_last);
+            strata::gpu::stream_sync(st);
+            strata::gpu::free(d_taps);
+            strata::gpu::free(d_slots);
+            strata::gpu::free(d_pos);
+        }
+
+        int32_t d_ref[7]{}, d_opt[7]{};
+        const int n_ref = dr_ref.draft_block(0, 7, end_pos, d_ref);
+        const int n_opt = dr_opt.draft_block(0, 7, end_pos, d_opt);
+        bool eq = (n_ref == 7 && n_opt == 7);
+        for (int i = 0; i < 7; ++i) eq = eq && (d_ref[i] == d_opt[i]);
+        check(eq, label);
+        strata::gpu::free(d_anchor);
+        strata::gpu::free(d_unemb);
+        strata::gpu::free(d_x16);
+    };
+    run_case("DSpark prefill opt (mixed SWA+full, straddling)", {1, 0}, 6);
+    run_case("DSpark prefill opt (all SWA, skip early chunks)", {1, 1}, 4);
+}
+
 void test_draft_probe_dspark() {
     const auto arms = S::DraftProbe::arms(false, true, true, 8, false, 8, false, 0, false, true, 8);
     check(arms.size() == 3 && arms[0].drafter == S::Drafter::Dspark && arms[1].drafter == S::Drafter::Df2 &&
@@ -370,6 +486,7 @@ int main() {
     test_dspark_ops("DSpark ops Inkling 2304/24:8/128/256", 2304, 24, 8, 128, 256, 8);
     test_dspark_ops("DSpark ops Generic 512/16:4/64/128", 512, 16, 4, 64, 128, 8);
     test_dspark_drafter_e2e();
+    test_dspark_prefill_opt();
     std::printf("stage3_3d_drafter_test: %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

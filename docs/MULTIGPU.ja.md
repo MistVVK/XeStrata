@@ -11,6 +11,7 @@ VRAM が増えた分だけ多くのエキスパートを GPU に置けるので�
 そのため、1 枚では窓が CPU のエキスパートの計算を待っている PC（RAM を読む速さの遅い CPU）ほど、分割で速くなります。
 どれだけ待っているかは、エンジンの環境に `XESTRATA_DECODE_TIMING=1` を置くと、要求ごとのログの `xestrata decode timing:` の行に出ます（ウィンドウあたりの GPU の待ち `GPU-reach wait` と、層・ウィンドウあたりの CPU のエキスパートの数 `CPU experts`）。
 メーカーの違う GPU（Intel・AMD・NVIDIA。NVIDIA を含むときは contrib-llvm のビルド）も組み合わせられます。
+GPU が 2 枚以上で収容可能な構成では、`xestrata --setup` の初回おすすめは **SC117 Swift**（`IQ3_S` / `IQ3_XXS`）を最優先します。また Windows の複数 GPU 構成では非ローカルメモリの予算分割・アトミック確保・CPU 内蔵 GPU（iGPU）のティア抑止を自動で行います。
 
 GPU の間の受け渡しは、検証のウィンドウごとに 1 回、CPU のメモリを通します（1 トークンあたり 12,804 個の float）。
 prefill は、GPU 1 枚のときと同じく、各 GPU のエキスパートのキャッシュから領域を借ります（塊の大きさは全 GPU で共通）。

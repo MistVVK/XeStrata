@@ -1770,7 +1770,8 @@ void MfVae::vconv(const Conv& c, const uint16_t* in16, int64_t T, int64_t H, int
 #if STRATA_CUDNN
     // the taps in one pass (cuDNN's 3D convolution): the m frames before the input, in the room before va16_, the
     // carried ones or the first frame repeated; the last m of them all then carried
-    if (!s2 && ts == 1 && m > 0 && in16 == va16_ && m * fin <= vhead_ && !(o16 && vbf_)) {
+    if (!s2 && ts == 1 && m > 0 && in16 == va16_ && m * fin <= vhead_ && !(o16 && vbf_) &&
+        core::Runtime::get().stream(s_).get_device().get_backend() == sycl::backend::ext_oneapi_cuda) {
         uint16_t* head = va16_ - m * fin;
         if (vc.n == m) gpu::copy_async(head, buf, (size_t) (m * fin) * 2, s_);
         else

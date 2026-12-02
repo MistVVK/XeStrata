@@ -220,6 +220,9 @@ cmake --build build/contrib-llvm -j 28
 ccache -s          # ヒットの数
 ```
 
+Linux（free・contrib-llvm・CUDA）・パッケージのコンテナ・Windows 向けのクロスビルドはすべて、開発機の単一の `CCACHE_DIR`（`~/.cache/ccache`）を共有します（ターゲット別や作業の木別にキャッシュを分けません）。
+worktree をいくつ作っても同じキャッシュに当たるように、`~/.config/ccache/ccache.conf`（および `CCACHE_DIR` を環境変数で明示するときはその中の `ccache.conf` か環境変数）に `base_dir`（作業の木を置くフォルダーの上、たとえば `$HOME`）・`hash_dir = false`・`compiler_check = content`・`max_size = 40G` を設定します。
+
 ## パッケージのビルド（Podman）
 
 deb と rpm のパッケージと Windows の 7z（`tools/package/build.sh`、[BUILD.ja.md](BUILD.ja.md#deb-と-rpm-のパッケージ)）は、rootless の Podman のコンテナの中でビルドします。
@@ -254,7 +257,7 @@ curl -L https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0
 .tools/xwin/xwin-0.10.0-x86_64-unknown-linux-musl/xwin --accept-license --cache-dir .tools/xwin/cache --arch x86_64 \
     splat --output .tools/xwin/sdk
 python3 tools/intel_llvm_build.py --contrib && python3 tools/intel_llvm_build.py --windows
-export CCACHE_DIR=$HOME/.cache/ccache-win CCACHE_COMPILERCHECK=content
+export CCACHE_DIR=$HOME/.cache/ccache CCACHE_BASEDIR=$HOME CCACHE_NOHASHDIR=1 CCACHE_COMPILERCHECK=content
 cmake -S . -B build/win -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_BUILD_TESTS=ON \
     -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-windows-msvc.cmake \
     -DCMAKE_CXX_COMPILER=.tools/intel-llvm/install/bin/clang++ -DSTRATA_LICENSE=free \
@@ -267,11 +270,11 @@ ninja -C build/win
 ninja はソースのパスに `^` を付けると、そのソースのオブジェクトを作ります（パスはフルパスで書きます）。
 
 ```sh
-export CCACHE_DIR=$HOME/.cache/ccache-win CCACHE_COMPILERCHECK=content
+export CCACHE_DIR=$HOME/.cache/ccache CCACHE_BASEDIR=$HOME CCACHE_NOHASHDIR=1 CCACHE_COMPILERCHECK=content
 ninja -C build/win $(git diff --name-only HEAD -- '*.cpp' | sed "s|^|$PWD/|; s|$|^|")
 ```
 
-- ccache は「ビルドを速くする」の節と同じものです。Windows 向けのオブジェクトは Linux 向けのものと設定が違って当たらないので、`CCACHE_DIR` を分けて Linux 向けのキャッシュを追い出さないようにします。この `CCACHE_DIR` は作業の木ごとでなく、開発機に 1 つ（`~/.cache/ccache-win`）にします。worktree をいくつ作っても同じキャッシュに当たるように、その中の `ccache.conf` に `base_dir`（作業の木を置くフォルダーの上、たとえば `$HOME`）と `max_size`（20G ほど）を書きます（`CCACHE_DIR` を決めると `~/.config/ccache/ccache.conf` は読まれないため）。`CCACHE_COMPILERCHECK=content` は、intel/llvm を作り直したときにコンパイラーを中身で見分けるためです。
+- ccache は「ビルドを速くする」の節と同じ単一のキャッシュ（`~/.cache/ccache`）を Linux・CUDA・Windows クロスビルドのすべてで共有します（ターゲット別や作業の木別に `CCACHE_DIR` を分けません）。ccache はターゲットやコンパイラー引数を含めてキーを作るため同一キャッシュ内で混ざらず、worktree をいくつ作っても同じキャッシュに当たるように `base_dir`（作業の木を置くフォルダーの上、たとえば `$HOME`）・`hash_dir = false`（`CCACHE_NOHASHDIR=1`）・`compiler_check = content`（`CCACHE_COMPILERCHECK=content`、intel/llvm を作り直したときにコンパイラーを中身で見分けるため）・十分な `max_size`（40G ほど）を設定します（`CCACHE_DIR` を環境変数で明示するときは `~/.config/ccache/ccache.conf` が読まれないため、キャッシュ内の `ccache.conf` または環境変数に同じ値を書きます）。
 - ヘッダーだけを変えたときは、`ninja -C build/win` で全体を作ります（ccache が変わっていないファイルを返します）。
 - xwin の `cache` は展開のあとは要らず、消してかまいません（`sdk` は 0.8 GB）。
 - lld-link は、`sycl9.lib` について `skipping imported DllMain symbol` と警告します。MSVC で作られたインポートライブラリを lld で読むときに出るもので、リンクの結果には関係しません。
@@ -345,6 +348,7 @@ Ubuntu 26.04・Debian・Arch は 2.28.4、Fedora 44 は 2.24.8 で、更新で 2
 - エンジン自身の時間の計測: prefill の経路は `XESTRATA_PREFILL_TIMING=1` で出ます。
   decode の `verify window` の行（ホストが GPU を待つ時間、CPU のプール）は、いつも出ます。
 - `XESTRATA_VERIFY_NODES=1` は、decode の窓のグラフに入るカーネルの数を出します。
+- `--spill-scan`（`--spill-budget N`、`XESTRATA_SPILL_SCAN=1` / `XESTRATA_SPILL_BUDGET=N`）は、Intel（Level Zero）・NVIDIA（CUDA）・AMD（HIP）の実行時ドライバーからコンパイル済みカーネルごとの実レジスタスピル量を検査して降順に出力します（free ビルドでも非自由 SDK 依存なし）。ハングマーカーを消して開くときは `--clear-hang` を使います。
 - SYCL のイベントのプロファイリングで単独のカーネルを測る使い捨てのプローブ。
 - `XESTRATA_VERIFY_PROFILE=1` は、decode の窓の層内の段ごとの時間（デバイスの時計の tick）を `--stats` の `verify profile` の行に出します。
   B70 は Level Zero がデバイスの時計の aspect を報告しませんが、SPIR-V の OpReadClockKHR はコンパイラが動かすので、エンジンは起動時にその stamp のカーネルを試しに組んで使います（NVIDIA は %globaltimer、AMD は出ません）。

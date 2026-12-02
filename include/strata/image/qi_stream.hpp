@@ -109,8 +109,11 @@ private:
         uint64_t bytes = 0;
         uint8_t* d = nullptr;      // resident copy
         bool loaded = false;
+        bool res_queued = false;   // resident prefetch queued in worker (under mu_)
+        bool res_issued = false;   // resident copy queued on copy_ (under mu_)
+        int res_relay = 0;         // relay index whose relay_free_ marks resident copy done
         uint8_t* home = nullptr;   // page-locked copy of a streamed layer (set under mu_ by homes_thread_)
-        bool homed = false;        // `home` filled from the file (the worker's)
+        bool homed = false;        // `home` filled from the file (under mu_)
         bool prepped = false;      // `home` holds the layer as prepare_ left it (under mu_)
     };
     struct Slot {
@@ -121,7 +124,14 @@ private:
         bool issued = false;                // `ready` recorded for `layer`
         bool prepared = false;              // prepare_ queued on `layer`'s copy
     };
+    struct Job {
+        int layer = -1;
+        bool resident = false;
+    };
+    void alloc_resident(Layer& l);
     void load_resident(int i);
+    void prefetch_resident(int i);
+    void fill_resident(int i);
     void fill(Slot& s, int i);              // the worker: host -> (home or relay ->) slot
     void worker();
     int slot_of(int i) const;
@@ -142,19 +152,19 @@ private:
     bool homes_full_ = false;               // a home was refused: the rest of this streaming go through the relay
     std::thread homes_thread_;
     bool homes_stop_ = false;               // under mu_
-    bool homes_pending_ = false;            // start_homes at the next streamed begin (the caller's thread)
+    bool homes_pending_ = false;            // start_homes at the first begin() (the caller's thread)
     gpu::Stream compute_ = nullptr, copy_ = nullptr;
     Slot slots_[2];
     int next_slot_ = 0;
     int in_use_ = -1;   // the streamed layer begun last: its slot is not the one a request takes
-    uint8_t* relay_[2] = {};                // slot k's (relay 0 also the resident loads')
+    uint8_t* relay_[2] = {};                // slot k's (both also ping-pong resident loads)
     gpu::Event* relay_free_[2] = {};
     std::mutex relay_mu_[2];                // a relay: the worker's fills and the resident loads
     // the worker thread and its queue of layers to fill
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<int> queue_;
+    std::deque<Job> queue_;
     bool stop_ = false;
     std::string error_;   // a fill's failure, thrown where its layer is begun
     std::function<void(int, uint8_t*)> prepare_;

@@ -24,10 +24,15 @@
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace strata::core {
+
+class TwindexEngine;
+struct TwindexFit;
+struct TwindexStartupDecision;
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
@@ -87,6 +92,11 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    /// Optional Twindex compressed index runtime shared by this session's QSA layers (null when disabled).
+    std::shared_ptr<TwindexEngine> twindex;
+    /// Looped adapter: one Twindex runtime per extra core pass (its QSA states hold that pass's own keys, so
+    /// each pass compresses and selects through its own engine, with the physical layer's fit).
+    std::vector<std::shared_ptr<TwindexEngine>> twindex_passes;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -99,6 +109,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1);
+/// Attaches a Twindex compressed index runtime to `s` for its owned QSA layers, binding each QsaState.
+bool session_init_twindex(SessionState& s, const ModelGeometry& g, const TwindexFit& fit, int64_t max_nq,
+                          std::string& err, bool log_summary = true,
+                          const TwindexStartupDecision* decision = nullptr);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 /// Unpublish this session's RoPE table before its arena is freed.

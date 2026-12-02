@@ -149,7 +149,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             std::exit(2);
         }
     };
-    // Q4_0 KV runs on Intel's kernel only (the portable one leaves it to the FP32 kernel; upstream 06a90a2)
+    // Q4_0 KV skips only if the device has no matrix engines or XESTRATA_PROMPT_ATTN_Q4=0
     if (fmt == 2 && !k::flash_attn_select(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, par::stream())) {
         std::printf("SKIP q4_0 ctx %lld: the prompt attention leaves Q4_0 KV to the FP32 kernel on this device\n",
                     (long long) ctx);

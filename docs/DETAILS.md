@@ -130,6 +130,12 @@ Set `XESTRATA_DF2_STATIC_TABLE` to a YD1S table for the target model to propose 
 table has no tokenizer identity: the same vocabulary size is not enough. Use a table made for this model's tokenizer.
 The target verifies these proposals too.
 
+For YASAKANI `.yskn` Qwen3.8-27B models, `--draft-model` also accepts `bdraft2_k8.yskn` (an 8-row block drafter used on
+the `original` and `qsa` branches; `loop` and `loop-qsa` use external `model-mtp.safetensors`). When `bdraft2_k8.shead`
+sits beside it, `XESTRATA_BDRAFT_SHEAD=auto|off|on` (default `auto`) controls the low-rank output head: `auto` loads it
+only when VRAM headroom permits and compares it against the target's full head at startup, keeping the faster form
+(falling back cleanly to the full head on tight 12 GB GPUs).
+
 With the route tail skip active (`XESTRATA_ROUTE_TAIL_SKIP`, upstream b4e3407b), in the server's decode a missed expert
 (not in VRAM) routed at a low rank contributes zero to that token, and one that every token of a verify window skips is
 neither read nor computed.
@@ -238,7 +244,7 @@ VRAM; a prompt chunk stages one layer's cells into a borrowed VRAM pool. `auto` 
 whole context's KV does not fit the VRAM beside the model's own weights (it would push layers off to the CPU), and
 the RAM holds the experts beside the KV host copy and headroom; N defaults to 32768. Where the resident form fits,
 streaming measured 45-76% slower decode (B70, RTX 4070, RX 9060 XT, 2026-11-15), so it is not the default there.
-A dense model without `--kv` first picks a KV format (int8, `tcq5`, `tcq4`) that keeps all its layers on the GPU,
+A model without `--kv` takes `i6r` where it can (`i4r` when VRAM is tight). On a model that cannot take them, it first picks a KV format (int8, `tcq5`, `tcq4`) that keeps all its layers on the GPU,
 and streams only where none does; the trellis codes have no host copy, so a streamed cache is FP16, or int8 where
 FP16's ring does not keep them all.
 The expert tier is elastic: its partial residency on a small card is normal, not a weight pushed out. Qwen3.8's
@@ -270,13 +276,30 @@ On the B70 the slow side is the cache in virtual memory: with the K/V alone in i
 Unless asked, the device's reported virtual-memory granularity decides: on at 2 MiB or more, off below (the B70 reports 64 KiB).
 `--kv-grow` and `--no-kv-grow` (`XESTRATA_KV_GROW=1` and `0`) take precedence over it.
 
+**Twindex (QSA indexer compression and two-stage coarse scan)** (`XESTRATA_TWINDEX=auto|1|0|<path>`, default `auto`):
+compresses the block-indexer keys across four QSA model families — Qwen3.8-Flash-Next, SenseNova-Loop-9B, Inkling-2-Mini and Qwen3.8-27B — from 128-dim FP32 to 64-dim NVFP4 codes (the default, roughly one-tenth the size; `bf16` and `fp16` are also supported) in VRAM using an offline calibration file (`.twx`, built with `twindex_fit.py` in [MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools)) keyed by the indexer weights' SHA-256, while keeping the original FP32 rows in pinned RAM.
+`setup.py` automatically fetches the `.twx` files for all four families from Hugging Face ([MistVVK/Qwen3.8-Flash-Next-Twindex](https://huggingface.co/MistVVK/Qwen3.8-Flash-Next-Twindex), [MistVVK/SenseNova-Loop-9B-QSA-GGUF](https://huggingface.co/MistVVK/SenseNova-Loop-9B-QSA-GGUF), [MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex) and [MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)) with pinned revisions and SHA-256 verification into `models/twindex/` under the data folder.
+Each scan runs a coarse search over the VRAM codes and rescores only the top candidates (default `M=1280`, or `M=2048` for NoPE indexers) and boundary band against the pinned-RAM rows (plus a 4-way VRAM hot cache, default 4,096 blocks) before handing the exact top-k=512 blocks to attention.
+In `auto` mode (startup auto-tuning, Plan 1, ON by default), the engine looks for a matching `<sha256>.twx` beside the model, in a parent `models/twindex/` folder, or in `XESTRATA_TWINDEX_DIR`; if none is found, it stays silently on native QSA.
+When found, startup times two points (32K and 128K equivalents) on the active GPU to determine per-window crossover thresholds `B_vram*` (where Twindex beats native VRAM scan) and `B_host*` (where it beats scanning pinned host rows).
+`auto` enables Twindex when `--max-context` reaches `B_vram*` or when holding the native indexer in VRAM would exhaust headroom (VRAM relief mode), and switches once into Twindex with a single graph recapture when context grows past `B_host*` (shorter contexts scan the native indexer directly).
+`XESTRATA_TWINDEX=0` (`off`) forces it off, `1` (`on`) or a `.twx` path forces it on; `XESTRATA_TWINDEX_DIR`, `XESTRATA_TWINDEX_FMT` (`nvfp4`, `bf16`, `fp16`), `XESTRATA_TWINDEX_M` (default 1280) and `XESTRATA_TWINDEX_HOT` (default 4096) override the rest.
+At a 262K context (`nvfp4`, `M=1280`), Twindex frees 330 MiB of VRAM on Qwen3.8-Flash-Next and 386 MiB on SenseNova-Loop-9B, with mean KL 0.003–0.009 at 128K (a single `.twx` is shared across variants and quantizations that keep the same indexer weights).
+Standalone 262K scan (`nq=1`) runs 1.96x faster on Arc Pro B70, 1.82–1.84x on RX 9060 XT and 1.49–1.57x on RTX 4070; live decode at 262K reached 38.64 → 39.39 tokens/s (+1.9%) on SenseNova-Loop-9B (Arc Pro B70), and on the VRAM-constrained RTX 4070 with Qwen3.8-Flash-Next (`--spec-window 4`) the freed VRAM went to expert cache (+197 slots), lifting decode from 39.91 → 43.24 tokens/s (+8.3%, prefill +19.6%; 2026-11-30).
+
 **KV precision**: above an 8K context setup asks for the KV cache's precision (`--kv`).
 
-- `int8` (the default): 8 bits
+- `i6r` (the default): a signed Hadamard rotation, then a 6-bit midrise code a value (16-candidate MSE-optimal clipping). 196 B a head at 256, less than int8 (264 B), while keeping precision close to FP16.
+- `i4r`: the same rotation, then a 4-bit code a value (132 B a head at 256). The choice when VRAM is tighter; a little less precise on long documents.
+- `int8`: 8 bits
 - `q4_0`: a Hadamard rotation before 4-bit rounding, half the memory.
   Measurably less precise on long documents (upstream measured perplexity 8–12% worse; needle tests still pass)
 - `k8v4`: 8-bit keys and 4-bit values, about three quarters of the memory.
   It streams its KV like the other formats (about 10.6 KB of RAM per context token)
+
+`i6r` and `i4r` are for the models with heads of 128 or 256 and no sliding-window layers; MLA/DSA (GLM-5.3-Flash, GigaChat 4), ERNIE-5.5 and Inkling-2-Mini do not take them.
+On a model that cannot take them, unless one is named, the engine falls back to int8 or its native format (FP16 and the like) without an error.
+When VRAM is tight the automatic pick prefers `i4r`.
 
 ## Which model
 
@@ -287,7 +310,9 @@ A level with one choice is not asked.
 On the command line, choose each level with `--base`, `--variant` and `--quantizer`, or all of them with `--family` (`--base qwen3.8-flash-next --variant sc117` is `--family sc117`).
 `--model` is the size.
 
-The model chosen first is the first of Qwen3.8-Flash-Next's Swift 1.5 in SC117's copy (where its IQ3_XXS fits), Gyro-Coder-L (where its experts all fit the RAM), Gyro-Coder (likewise), Ornith-1.5, Qwen3.6-35B-A3B, Qwen3.5-9B and Qwen3.5-2B that this PC runs (Qwen3.5-2B on a PC without a GPU).
+On multi-GPU systems (2 or more GPUs where it fits), **SC117 Swift** (`IQ3_S` / `IQ3_XXS`) is offered first. On standard setups, the model chosen first is the first of **Sync**, **Qwen3.8-27B YASAKANI Loop QSA** (`qwen38-yasakani-loop-qsa`), **SenseNova-Loop-9B (QSA)** and **Qwen3.5-2B** that this PC runs (Qwen3.5-2B on a PC without a GPU).
+Signal-2-Flash-Next, ERNIE-5.5, GigaChat 4 37B-A4B, Edge0 and Usuzumi-Inkling-2-Mini-A2.5B (v2) are manual-selection only and are not in the first-install ladder.
+The model list uses three unified badges (**`[Vision]`**, **`[Text only]`**, **`[Image only / No LLM]`**), and an **`image-only`** mode is available for image generation, tools and video with no text model. Where supported, optional add-ons (QSA, Loop, LLKV, refusal-direction removal `--refusal-removal` and Twindex `.twx` auto-tuning) are ON by default.
 The size is recommended by quality:
 
 - ISTA-DASLab's GSQ-RCO files (the original, Swift 1.5, the Coder, SC117's and huihui-ai's versions): IQ3_S where this PC holds it, else IQ3_XXS; where it holds neither, the best quality it holds (in the low-RAM mode too).
@@ -329,7 +354,7 @@ Its shard 2 and its image encoder are the original's files: with the original in
 XeStrata ships its expert profile (`data/expert-profile-coder.bin`):
 the shipped ranking mapped onto the kept experts through the release's `rco-allocation.txt`.
 Images work.
-The experimental speed projection loaded and ran on it upstream (it was made for the full model).
+Refusal-direction removal (`--refusal-removal`) is also ON by default.
 
 ```sh
 ./setup.sh --setup --family coder
@@ -478,7 +503,7 @@ They refuse far less, and their safety filtering is weaker, so check what they w
 - `--family huihui-unsloth`: Unsloth's UD-IQ4_XS (the three shards from before Dynamic v3.1), UD-Q4_K_XL and Q8_0, under the Qwen Community License 1.0.
 
 The files' names, shards and sizes are the originals'; the weights differ. The picture readers are the originals'.
-The experimental speed projection does not work with them.
+Because these weights are already uncensored, the 4-layer guard automatically suppresses `--refusal-removal` control vectors.
 
 ```sh
 ./setup.sh --setup --family huihui-swift --model IQ2_XS
@@ -493,7 +518,7 @@ They refuse far less, and their safety filtering is weaker, so check what they w
 The projections put in are Q8_0, so the first shard is 0.2 to 0.4 GB larger than the original's.
 The second shard (the n-gram table) is the original's file, shared with the original when that is installed.
 The picture reader and the MTP draft head are the original model's.
-The experimental speed projection does not work with them. The license is the Qwen Community License 1.0.
+Because these weights are already uncensored, the 4-layer guard automatically suppresses `--refusal-removal` control vectors. The license is the Qwen Community License 1.0.
 
 Swift 1.5's four sizes have the same done to them ([SC117's abliterated versions of Swift 1.5](https://huggingface.co/SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF), `--family sc117-swift`).
 The projections put in keep the abliterated version's types (IQ4_XS and the like), and the second shard is a file of its own for each size.
@@ -514,6 +539,55 @@ handled as for Qwen3.8-Flash-Next).
 Qwen3.5's 9B, 2B and 0.8B keep every weight in the GPU's VRAM; 2B and 0.8B also run on the CPU alone, on a PC without
 a GPU ([a PC without a GPU](#a-pc-without-a-gpu)).
 
+- **[Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)** (Qwen, Apache-2.0): a 27B dense thinking model
+  that reads images too, context up to 256K. Available in four branches sharing one base file per source across three
+  sources — **YASAKANI**, **Unsloth**, and **ConceptCountry** ([ConceptCountry](https://huggingface.co/ConceptCountry/qwen-concept-27b), Q4_K_M and Q8_0) — covering `original` (stock dense), `qsa` ([higa2515 external QSA indexers](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-indexer-mix64k)), `loop` ([sliderforthewin Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) 3-pass adapter and calibrated MTP), and `loop-qsa` (both combined). Old HauhauCS and huihui-ai GGUF families are retired with compatibility aliases preserved. Every branch enables MTP, Twindex `.twx` ([MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)) and refusal-direction removal ([MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal), `:1.3`) by default. Direct engine flags are
+  `--qsa-indexer <path>`, `--loop-ckpt <path>`, `--loop-passes <1|2|3>`, `--mtp-safetensors <path>`, and
+  `XESTRATA_QSA_MODE=all|pre_loop|off`.
+  In setup and the launcher these are controlled by the common options **`--qsa on|off`** (default `on`),
+  **`--loop on|off`** (default `on`) and **`--loop-passes auto|2|3|1`** (default `auto`).
+  `--qsa` is shown for Qwen3.8-27B, Inkling-2-Mini and Usuzumi; `--loop` and `--loop-passes` for the full
+  Qwen3.8-Flash-Next families (except Coder, Gyro-Coder and Edge0) and Qwen3.8-27B.
+  `--loop-passes auto` is the adapter's own pass count (Flash-Next 2, Qwen3.8-27B v3.1/ckpt_200 3, ckpt_final 2);
+  `1` is exact identity (no loop).
+  The menu's duplicate `qsa`, `loop` and `loop-qsa` entries are unified into these; the old family names
+  (`qwen38-yasakani-loop-qsa` and the like) are still accepted as compatibility aliases and resolve to the matching
+  base family plus `--qsa`/`--loop`. Usuzumi's old `--usuzumi-qsa` is a compatibility alias of `--qsa`.
+  The full Qwen3.8-Flash-Next families with `--loop on` (the default) fetch the
+  [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) adapter (MIT) into
+  `<data>/models/looped-flash-next/` and pass `--loop-ckpt` and `--loop-passes`.
+- **[Qwen3.8-27B (YASAKANI)](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)** (Qwen and
+  yasakani-dev, Apache-2.0): a 27B dense thinking model packed in `.yskn` v1 2- to 5-bit trellis codes with signed
+  Hadamard rotations, context up to 256K. Four sizes are offered: `max-quality` (15.7 GB, for 24-32 GB GPUs),
+  `quality` (12.4 GB, for 16 GB GPUs), `fastest` (10.3 GB, for 16 GB GPUs) and `lightweight` (8.4 GB, for 12 GB GPUs).
+  setup shares one `.yskn` file and the `bdraft2_k8` drafter across all four branches (`--family qwen38-yasakani`,
+  `qwen38-yasakani-qsa`, `qwen38-yasakani-loop` and `qwen38-yasakani-loop-qsa`, #2 in the standard first-install order)
+  with no duplicate downloads.
+  At runtime, `XESTRATA_YSKN_MMA=auto|0|1` (default `auto`, timed against DP4a at load) and `XESTRATA_YSKN_WORKERS=N`
+  control the kernel path and worker split.
+- **Inkling-2-Mini** (Thinking Machines): 1.8B active, 128-expert, 3-pass looped hybrid model with vision support. All
+  five base sources — [YASAKANI `.yskn` v2](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)
+  (Vision + `mtp_d4` + QSA), [Unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF),
+  [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF),
+  [official `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) and
+  [StillDeadcode IQ4R-V4 `.rad`](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4) (`iqr-v4`, embedded vision)
+  — enable QSA, Twindex `.twx`
+  ([MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)) and
+  refusal-direction removal ([MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal))
+  by default (old SC117 `.strata` and `FIT-GGUF` families are retired and aliased to base + `cvec`).
+- **[Usuzumi-Inkling-2-Mini-A2.5B (v2)](https://huggingface.co/shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B)** (shibadogcap,
+  Apache-2.0): an independent manual-selection model treated like Edge0 (`DenseQ8_0`, `DenseQ5_K`, `DenseQ4_K`; vision
+  supported). Defaults to Multi-Gear Non-Renormalized CED-MoE **`CED θ=0.22`** (`--moe-ced-theta 0.22
+  --moe-ced-native-k 8` + `MOE_TOPK=4/3/3`, switchable to `K=3` or `K=8`), Coda-Preserving **`24/48L`**
+  (`usuzumi_v2_llkv24_qsa.bin`, ON by default) and **`36/48L`** (`usuzumi_v2_llkv36_qsa.bin`) LLKV (`--llkv-path`) and
+  QSA v3 (ON by default). Uncensored weights are baked in, so refusal-removal `cvec` is suppressed automatically.
+- **ERNIE-5.5** (Baidu, manual-selection only): supports `Maya-XS` / `Maya-S` / `Maya-M` (Maya-GGUF), `IndrasMirror`
+  (10-part split GGUF auto-merged by setup, uncensored so `cvec` disabled) and official `MXFP4` safetensors directories,
+  running on shared compute kernels with Track H 3-tier NVMe `O_DIRECT` expert streaming and HCA/MLA long-context
+  acceleration.
+- **[GigaChat 4 37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF)** (SaluteDevices, non-commercial
+  license for individuals, manual-selection only): 37B (4B active) GDN + MLA/DSA hybrid thinking model with 1M context
+  and MTP (`Q4_K_M`, `Q6_K`, `Q8_0`, `BF16`).
 - **[Ornith-1.5-35B-A3B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)** (Ornith AI, MIT): a Qwen3.5-family
   MoE of 35B with 3B active per token, context up to 256K. The official Q4_K_M to BF16, and pfeifferj's GSQ-RCO 3 and
   3.5 bits (a [community reproduction](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF), not
@@ -625,7 +699,7 @@ The engine's options (added to the settings' `args`):
 | `--max-context N` | the KV cache's tokens (setup picks it from the GPU's VRAM) |
 | `--kv-ram on\|off` | GLM-5.3-Flash: the DSA layers' latent cells (1 KB a position) in RAM instead of VRAM, which goes to the experts (on by default); a decode window copies the positions each token selected into VRAM, a prompt chunk each layer's cells up to it. With 128K positions the B70's VRAM tier went from 2,150 to 2,322 experts, the RTX 4070 could start at 128K at all, and at 64K its prompt went from 3.3 to 7.1 tokens/s |
 | `--kv-resident N\|auto\|off` | stream the attention layers' KV to RAM (Qwen3.8's shape): the authoritative K/V in pinned RAM, VRAM a ring of the last N cells, the decode reading the older cells over PCIe. `auto` (the default) from 64K up only where the whole context's KV does not fit the VRAM beside the own weights and the RAM holds it (N defaults to 32768; where the resident form fits, streaming is 45-76% slower decode, so it stays off; a dense model without `--kv` streams where no KV format keeps all its layers on the GPU, and then in FP16, or int8 where FP16's ring does not keep them); `off` keeps every cell in VRAM. Works with int8, q4_0 and k8v4, the speculative window and conversation save; the answers are bitwise the same. Not GLM's DSA (`--kv-ram`), the sliding-window layers, `--batch` or an encoder; streaming turns `--kv-grow` off (`XESTRATA_KV_RESIDENT`); the trellis codes (`tcq4`, `tcq5`) have no host copy and keep streaming off |
-| `--kv fp16\|int8\|q4_0\|k8v4\|tcq4\|tcq5` | the attention layers' KV cache in FP16 (the default) or as int8 codes with an FP16 scale per 64 values: half the VRAM, the answers differ slightly. `q4_0` keeps K and V as Q4_0 after the Hadamard rotation (about 28% of FP16), `k8v4` K in int8 and V as rotated Q4_0 (about 40%). `tcq5` and `tcq4` keep K and V, after a signed rotation, in a trellis code of 5 and 4 bits a value (YASAKANI's KV5 scheme; about 32% and 26%). On the RX 9060 XT with Qwen3.5-9B and Qwen3.6-35B-A3B, their KL against the FP16 cache was as small as or smaller than `k8v4`'s (`tcq5`) and `q4_0`'s (`tcq4`). The trellis code keeps cells in int8 until 16 tokens are there and codes them together (`XESTRATA_KV_TCQ_DEFER=0`: one token at a time). These four are for the models with heads of 256 (Ornith, Qwen3.6, Qwen3.5-9B). A dense model (Qwen3.5-9B) without `--kv` takes, when the GPU would not hold all its layers with FP16, the first of int8, `tcq5` and `tcq4` with which it holds them all (262K on the RX 9060 XT limited to 12 GB: int8; to 10 GB: `tcq5`). Qwen3.5-9B's 32K prefill on the B70: FP16 20.6 s, `q4_0` 20.4 s, `k8v4` 19.8 s (none of them for GLM-5.3-Flash) |
+| `--kv i6r\|i4r\|fp16\|int8\|q4_0\|k8v4\|tcq4\|tcq5` | the attention layers' KV cache. The default is `i6r` (a signed Hadamard rotation, then a 6-bit midrise code a value with 16-candidate MSE-optimal clipping; 196 B a head at 256, 100 at 128). When VRAM is tight the automatic pick prefers `i4r` (4-bit, 132/68 B). `i6r` and `i4r` are for the models with heads of 128 or 256 and no sliding-window layers; MLA/DSA (GLM-5.3-Flash, GigaChat 4), ERNIE-5.5, Inkling-2-Mini and PLaMo 3 do not take them (unless one is named, the engine falls back to int8 or its native format). `fp16` is 16-bit; `int8` is 8-bit codes with an FP16 scale per 64 values: half the VRAM, the answers differ slightly. `q4_0` keeps K and V as Q4_0 after the Hadamard rotation (about 28% of FP16), `k8v4` K in int8 and V as rotated Q4_0 (about 40%). `tcq5` and `tcq4` keep K and V, after a signed rotation, in a trellis code of 5 and 4 bits a value (YASAKANI's KV5 scheme; about 32% and 26%). On the RX 9060 XT with Qwen3.5-9B and Qwen3.6-35B-A3B, their KL against the FP16 cache was as small as or smaller than `k8v4`'s (`tcq5`) and `q4_0`'s (`tcq4`). The trellis code keeps cells in int8 until 16 tokens are there and codes them together (`XESTRATA_KV_TCQ_DEFER=0`: one token at a time). `q4_0`, `k8v4`, `tcq4` and `tcq5` are for the models with heads of 256 (Ornith, Qwen3.6, Qwen3.5-9B). A model without `--kv` takes `i6r` where it can (`i4r` when VRAM is tight); otherwise, when the GPU would not hold all its layers with FP16, the first of int8, `tcq5` and `tcq4` with which it holds them all (262K on the RX 9060 XT limited to 12 GB: int8; to 10 GB: `tcq5`). Qwen3.5-9B's 32K prefill on the B70: FP16 20.6 s, `q4_0` 20.4 s, `k8v4` 19.8 s (none of them for GLM-5.3-Flash) |
 | `--kv-grow`, `--no-kv-grow` | with `--serve` on one GPU, the KV cache in virtual memory, taking VRAM only for the cells the requests reach: the VRAM tier of experts (in `--vram-elastic`'s segments) gives it up before a long request and takes it back after a short one. On by default, as Qwen3.8-Flash-Next's, where the GPU's virtual memory pages are 2 MiB or more (the RTX 4070, not the B70). On the RTX 4070, Qwen3.6-35B-A3B at a 128K context started with 4,182 slots instead of 2,870 and its 32K prefill went from 32.9 s to 29.0 s (not with the batch slots) |
 | `--control-vector-scaled FILE:SCALE[,...]`, `--control-vector FILE`, `--control-vector-layer-range A B`, `--cvec-mode`, `--cvec-dir` | a control vector in llama.cpp's format on the residual stream after each layer's FFN (Qwen3.8-Flash-Next's meanings). With `--serve` a request switches it (`experimental_speed_projection`), and a switch reads the conversations again (not for GLM-5.3-Flash yet) |
 | `--expert-profile PATH` | fill the experts in VRAM in this profile's order at start |
@@ -651,7 +725,7 @@ The engine's options (added to the settings' `args`):
 | `--spec N` | the most tokens of a window checking the MTP layer's drafts (default 3: two drafts; 0: off) |
 | `--spec-window all\|auto\|min-p` | how many of the drafts a window checks: `all` (the default) every draft made; `auto`, as Qwen3.8-Flash-Next does, while the drafts' probabilities and the measured window times say a draft raises the tokens per ms; `min-p` while a draft is at least `--spec-min-p P` likely |
 | `--draft-vocab PATH` | the MTP layer drafts only tokens of this subset (`data/draft_vocab*.bin`), reading less of the head (setup writes it into Qwen3.6's settings, after its `--draft-vocab` choice) |
-| `--coupled-draft`, `--no-coupled-draft` | under sampling, the MTP layer's drafts are drawn too, with the request's chain (temperature, top_k, top_p, min_p) and the random number of the window row that checks each (Qwen3.8-Flash-Next's; off by default) |
+| `--coupled-draft`, `--no-coupled-draft` | under sampling, the MTP layer's drafts are drawn too, with the request's chain (temperature, top_k, top_p, min_p) and the random number of the window row that checks each (Qwen3.8-Flash-Next's; on by default for temperature sampling, `XESTRATA_SPEC_COUPLED=0` or `--no-coupled-draft` turns it off; greedy at temperature 0 stays bitwise the same) |
 | `--suffix-draft N`, `--lookup-chain K`, `--lookup-chain-min M` | with `--serve`, drafts from an earlier repeat of the conversation's text (a match of its last N tokens or more), checked in a window where they go past the MTP layer's drafts (also on a model without that layer); `--lookup-chain` adds up to K such tokens after the MTP's drafts (off by default) |
 | `--layer-split K[,K2..]` / `auto` | split the layers across the GPUs: the first runs the layers before K, the next those from K on, ... (`auto`: by each GPU's share of the free memory; setup's `--gpus` writes it). With `auto` and `--expert-profile`, the second GPU's role is chosen too - a stage of the split, a helper expert cache, or none (the first GPU alone) - from the measured bandwidths and the profile's predicted decode window (as Qwen3.8-Flash-Next's; the margins `XESTRATA_SPLIT_GAIN_PCT` and `XESTRATA_SPLIT_HELPER_GAIN_PCT`, the role fixed by `XESTRATA_SPLIT_ROLE`; without a profile the split by memory stands) |
 | `--split-device D[,D2..]` | the later GPUs (engine numbers or PCI addresses; by default the other discrete GPUs) |
@@ -666,6 +740,9 @@ The engine's options (added to the settings' `args`):
 | `--tail-role-token ID`, `--prompt-cache-tail`, `--prompt-cache-spread`, `--conversation-cache-min-tokens N`, `--conversation-cache-park-gain N`, `--short-read N`, `--session-save-reclaim` | `--serve`'s policies of the conversation cache and the checkpoints (Qwen3.8-Flash-Next's meanings); `--short-read` defaults to `--max-t` |
 | `--rope-scaling none\|linear\|yarn`, `--rope-scale F`, `--yarn-orig-ctx N`, `--yarn-ext-factor F`, `--yarn-attn-factor F`, `--yarn-beta-fast F`, `--yarn-beta-slow F` | context extension (the YaRN knobs as llama.cpp's): a context past the trained length (262,144) shrinks the rotation's angles (linear) or extends them with YaRN. It reads the GGUF's `rope.scaling.*` and the rotation's dimensions (all or a part) and applies them per layer. Ornith, Qwen3.6 and Qwen3.5 take it; llm-jp-4.1 keeps its trained 64K, and GLM-5.3-Flash's MLA is nope (no rotation), so neither extends. An unscaled run answers bit for bit as it did before this feature. setup offers the 384K and 512K choices and the RoPE question for these models too ([above](#run-setupsh)) |
 | `--window-hashes PATH` | per verify window, a line with its index, position, size, a 64-bit hash of its final normed rows and its argmaxes (the same form as Qwen3.8-Flash-Next's engine, `strata/spec/window_hash.hpp`). A tool for answer drift: two builds that do the same arithmetic write the same file. Use it with `--spec-follow` and `--adapt-every 0` (the serial verify window; it does not write `--pipeline-windows 2`'s windows) |
+| `--moe-top-k K`, `--moe-top-k-prefill Kp`, `--moe-top-k-core Kc`, `--moe-ced-theta F`, `--moe-ced-native-k N` | shared MoE top-k and Multi-Gear Non-Renormalized CED-MoE controls across both engines (`XESTRATA_MOE_TOPK`, `XESTRATA_MOE_TOPK_PREFILL`, `XESTRATA_MOE_TOPK_CORE`, `XESTRATA_MOE_CED_THETA`, `XESTRATA_MOE_CED_NATIVE_K`). Sub-threshold experts are skipped with zero compute and transfer (Usuzumi-Inkling-2-Mini-A2.5B (v2) defaults to `CED θ=0.22`, `native_k=8`, `4/3/3`) |
+| `--llkv-path PATH`, `--llkv-min-tokens N` | Coda-Preserving LLKV (`LLK1` binary, `24/48L` or `36/48L`; `XESTRATA_LLKV_PATH`, `XESTRATA_LLKV_MIN_TOKENS` default 256): accelerates long-context prefill while preserving exact 48-layer execution on the final prompt chunk and all decode steps |
+| `--spill-scan`, `--spill-budget N`, `--clear-hang` | 3-vendor runtime driver register-spill inspection (Intel Level Zero, NVIDIA CUDA and AMD HIP; `XESTRATA_SPILL_SCAN=1`, `XESTRATA_SPILL_BUDGET=N`) and clearing saved GPU failsafe hang markers (`--clear-hang`) |
 
 #### A PC without a GPU
 
@@ -807,14 +884,14 @@ With the packages, run `xestrata` instead of `./setup.sh`: the same options, and
 
 **The first time** it asks a few questions and does the rest:
 
-1. **Which model?** Qwen3.8-Flash-Next (the original), Swift 1.5, the Coder, or Unsloth's (UD-Q2_0 to UD-IQ4_XS, the experimental UD-Q4_K_XL and others).
-1. **Which size?** It recommends one for your RAM.
+1. **Which model?** Multi-GPU setups recommend SC117 Swift first; standard setups recommend Sync → Qwen3.8-27B YASAKANI Loop QSA → SenseNova-Loop-9B (QSA) → Qwen3.5-2B in order. The list shows three unified badges (`[Vision]`, `[Text only]`, `[Image only / No LLM]`), and an **`image-only`** mode lets you run image generation, tools and video with no text model.
+1. **Which size?** It recommends one for your RAM and VRAM.
 1. **How much context?** 8K to 256K tokens; it recommends one for your GPU.
    384K and 512K are offered too, as experiments: past the trained length (262,144) setup adds RoPE scaling.
 1. **KV precision** (above 8K): see [above](#where-the-kv-cache-lives-and-its-precision).
 1. **Images?** (see [Images](#images)).
 1. **The translation model**: auto by default ([below](#translation-optional)).
-1. **The experimental speed projection**: off by default ([below](#experimental-speed-projection-experimental-off-by-default)).
+1. **Refusal-direction removal (`--refusal-removal`)**: ON by default for supported non-abliterated models ([below](#refusal-direction-removal---refusal-removal)).
 
 Then it chooses the SYCL compiler and builds the engine ([BUILD.md](BUILD.md#the-sycl-compiler)),
 downloads and prepares the model, runs it once to compile its GPU code, and **starts the model**.
@@ -1720,7 +1797,7 @@ Off by default.
 
 ### The web page (Chat, Images, Monitor, About)
 
-Open the server's address in a browser.
+Open the server's address in a browser. The app has seven tabs: Chat, Images, Tools (five tools: upscale, fix, mask, remove background and `Vectorize (SVG)`), Video, Translate, Monitor and About. In `image-only` mode it opens straight to the Images / Tools tabs.
 Everything in it runs from the server's own files: no CDN, no outside address.
 Chats, settings and the API key stay in the browser.
 
@@ -1827,6 +1904,7 @@ A refusal while the engine starts (and the like) is a 503 on OpenAI's routes and
 A PDF goes in as its text page by page and, when the model reads pictures (a setup with vision), each page as a picture, in page order.
 A text file (`text/*`, JSON, XML, YAML, ...; UTF-8) goes in as its text.
 A file is read up to 32 MiB and a PDF up to 100 pages; another format, an encrypted or broken PDF, and a `file_id` (the Files API) are a 400.
+When vision is enabled, PDF pages are rendered at a long side derived from the active reader's effective limit (GPU `low` 1,216 px, `high` 2,432 px, `xhigh` 3,424 px; CPU `low` 640 px, `high` 1,216 px). If a PDF exceeds the per-request cap on newly encoded image tokens (at most 32,768 or the model context's share: up to 32 pages at GPU `low`, 8 at `high`, 4 at `xhigh`), it is refused with a 400 before rendering.
 On Linux a PDF is read with poppler's `pdftotext` and `pdftoppm`, on Windows with pypdf and pypdfium2, which the 7z carries. On Linux without poppler a PDF is a 400; `xestrata --setup` says how to install it.
 
 **Chat Completions**:
@@ -1839,7 +1917,7 @@ On Linux a PDF is read with poppler's `pdftotext` and `pdftoppm`, on Windows wit
 - The usage has `completion_tokens_details.reasoning_tokens`, and responses carry a `system_fingerprint` (made from the engine's version and the model).
 - The old `role: function` and an assistant's `function_call` are read as a tool's result and call. A request with the old `functions` and `function_call` is read as `tools` and `tool_choice` (one call at a time), and answered in the old shape (`function_call`, finish reason `function_call`); they cannot be used with `tools` or `tool_choice`. A null field, and `function_call: "none"` without `functions`, are read as nothing asked.
 - A `user` or `system` message's `name` is written before what it says, followed by a colon. An assistant's `refusal` is read as its text when it has no content.
-- An image with `image_url` `detail: "low"` is read with its longer side brought down to 512.
+- Image `detail` (`image_url.detail`, and Responses' `input_image.detail`) takes `low`, `high` or `xhigh` (`xhigh` is a XeStrata extension); `auto` and unknown values use the model's configured default tier. Per-request `detail` can only lower below the model's configured default tier; the legacy 512 px shrinking is removed.
 - `top_logprobs` is 0 to 20 and only with `logprobs: true`. `input_audio` and audio output (`audio` in `modalities`, or `audio`) are a 400 (the model reads and writes no audio).
 - `max_tokens` and `max_completion_tokens` are whole numbers (2.9 is a 400).
 
@@ -2120,26 +2198,39 @@ The first picture's request makes the cache keep `"elastic_mib"` (default 2048) 
 If the cache cannot shrink (the resident low-RAM mode, an engine without `--vram-elastic`, a layer split) the encoder starts anyway and the log says why; on a layer split the server says at start that the encoder's VRAM has to be kept free with `--vram-reserve-mib`.
 An encoder that fails to start (out of VRAM) ends the request with a `503`; the next picture tries again.
 After `"elastic_idle_s"` (default 120) without a picture it stops between requests and the cache takes the VRAM back.
+With `"elastic_idle_s": 0`, no idle timer is scheduled: the encoder stops synchronously right after encoding finishes and returns its VRAM to the cache before that same request's prefill and decode (encoded embeddings stay cached on disk, so later turns resending the same picture do not restart the encoder).
+When `"elastic_idle_s"` is omitted or `"auto"`, startup autotuning (`serve/autotune.py`) chooses `0` automatically on tight-VRAM setups (where the encoder's share is large relative to the card's expert cache, or where keeping it loaded leaves little free VRAM headroom beside a dense model).
 A `POST /v1/vram` while the encoder runs stacks the reserve on top of the encoder's share; an unload stops the encoder too.
 With `"vram_elastic": false` the server says so and starts the encoder with the model, as before.
 When the engine says it cannot give pieces back (`vram_elastic` 0, above), the first picture starts the encoder first and loads the model again, and from then on the encoder starts with the model.
 
 The GPU encoder's (XeStrata's own vision encoder) build, its precision, and the order in which the server falls back to the CPU are in [XE.md](XE.md#images).
-On the GPU encoder a picture becomes about 1,024 tokens of the context; on the CPU encoder about 300.
-The same picture sent again, as chat apps do on every turn, is encoded only once.
+The same picture sent again, as chat apps do on every turn, is encoded only once for the same reader and budget.
 
-**More image tokens:** `--vision-tokens N` at setup (`./setup.sh --setup --vision cpu --vision-tokens 768`) sets the most tokens a picture becomes.
-It is `"max_tokens"` in the `"vision"` section of `xestrata-<model>.json`, which you can also edit by hand.
-More tokens keep more detail (small text, charts, screenshots) and take longer to encode, on the CPU most of all.
-A setup run again keeps the value for the same encoder place (GPU or CPU).
+**Image detail (`--vision-detail`):** `--vision-detail` at setup (the install page's Image detail field) picks the model's default tier from `low`, `high` and `xhigh`.
+
+| Tier | GPU reader (max / min) | CPU reader (max / min) | PDF long side (GPU / CPU) |
+| --- | --- | --- | --- |
+| `low` | 1,024 / 1,024 | 300 / 0 | 1,216 px / 640 px |
+| `high` | 4,096 / 1,024 | 1,024 / 1,024 | 2,432 px / 1,216 px |
+| `xhigh` | 8,192 / 1,024 | 1,024 / 1,024 (capped at `high`) | 3,424 px / 1,216 px |
+
+- With `--vision-detail` omitted, setup picks `high` from 128K context for both GPU and CPU readers, and `low` below 128K.
+- Re-installing an existing model keeps its saved `detail` (or hand-edited `max_tokens` / `min_tokens`); without either, it uses the context default above.
+- If the chosen GPU tier needs significant VRAM for the card, setup warns and keeps your choice. At run time, the elastic room and `READER_NEEDS_MIB` are derived from `max_tokens`, spilling expert cache to RAM while the GPU reader runs and falling back to the CPU reader only if GPU memory is still short.
+- The API (`detail`) and the Web UI selector (hidden when the default is `low`, omitting `xhigh` on CPU) can lower detail per image below the model's default. Images attached in the Web UI keep their concrete tier and send it on every turn, so changing the selector later does not re-encode earlier images. Older saved chats without a stored tier use the model's current default and are re-read if the default changes and the server restarts.
+- Newly encoded images in a single request are capped at `min(32,768, 75% of context)` tokens (cached images are excluded); requests over the cap return 400.
+
+**Exact token cap (`--vision-tokens`):** `--vision-tokens N` at setup (`./setup.sh --setup --vision cpu --vision-tokens 768`) sets the most tokens a picture becomes directly (cannot be combined with `--vision-detail`, and clears `detail`).
+You can also edit `"max_tokens"` and `"min_tokens"` by hand in the `"vision"` section of `xestrata-<model>.json`.
+More tokens keep more detail (small text, charts, screenshots) and take longer to encode and prefill, on the CPU most of all.
+A setup run again keeps hand-edited values for the same encoder place (GPU or CPU).
 
 **A minimum of image tokens** (upstream #767): the encoder scales a small picture up to at least `"min_tokens"` tokens (mtmd's `image_min_tokens`).
-The default is 1,024 on the GPU encoder and no minimum on the CPU encoder.
+The default is 1,024 on the GPU encoder, and on the CPU encoder no minimum at `low` and 1,024 at `high`.
 With few tokens small text such as a receipt's is misread (an 800x400 receipt at 325 tokens gave a wrong number and total, at 1,024 the right ones; llama.cpp's mtmd recommends at least 1,024 for Qwen-VL models too).
-On the GPU 1,024 takes no more VRAM and at most 1.5 s a picture on the B70.
-To read small text accurately on the CPU too, write `"min_tokens": 1024` and `"max_tokens": 1024` by hand in the `"vision"` section of `xestrata-<model>.json`.
-Encoding then takes 8.9–9.9 s a picture (a Ryzen 7 5700X, 8 threads; 2.4–2.7 s at the default of about 300 tokens).
-A setup run again keeps the values.
+On the GPU, `low` (1,024) takes at most 1.5 s a picture on the B70.
+On the CPU, `high` (1,024 / 1,024) reads small text accurately too; encoding takes 8.9–9.9 s a picture (a Ryzen 7 5700X, 8 threads; 2.4–2.7 s at `low`, about 300 tokens).
 
 **A Q8_0 encoder** (upstream #625): `"mmproj"` in the `"vision"` section can point to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0` makes one).
 The file is smaller (590 MiB against 865 MiB for the BF16 one), but the encoder converts the weights when it loads them, to FP16 on the GPU and to BF16 on the CPU, so it takes the same memory and time as with the BF16 file.
@@ -2221,6 +2312,8 @@ On the B70's w4a8 a step of the sampling takes 3.7 s at 256x256 (16x16 tokens) a
 Against Tencent's own modules run on the CPU in FP32, from the same initial latent and 8 steps, the B70's w4a8 comes to a PSNR of 35.67 dB (2.83/255 on average) and the RTX 4070's contrib-llvm build to 33.97 dB (3.29/255), XeStrata's bar for that comparison being 30 dB.
 HunyuanImage 3.0's weights are under the Tencent Hunyuan Community License Agreement, which does not apply in the European Union, the United Kingdom or South Korea ([Tencent's license](https://github.com/Tencent-Hunyuan/HunyuanImage-3.0/blob/main/LICENSE)).
 
+Also supported are **P-H3-Image** (PrunaAI/P-Image-OSS pruned 20.15B 50-layer DiT, 8-step Euler, dedicated Qwen3.5-9B Mode C prompt upsampler ON by default, up to 8 edit reference images, up to 8 MP / 2912x2912, tiled 36-layer ViT VAE, built-in skill `p-h3-image`), **Nemotron-Labs-Image-30B-A3B** (NVIDIA 30B-A3B autoregressive Mamba-2/MoE + L24SQ decoder, English prompts only, text-to-image only, NVIDIA non-commercial research license, built-in skill `nemotron-labs-image`), and raster-to-SVG vectorization with **Unlimited-SVG** (MIT, `POST /v1/images/vectorize`, 5th tool `Vectorize (SVG)` in the Tools tab, built-in skill `vectorize-image`, `0.00 MiB` VRAM release after each run plus optional resident session; see [IMAGE](IMAGE.md)). They can also run standalone in **`image-only`** mode with no text model.
+
 The server makes images on `POST /v1/images/generations` (OpenAI's images API, plus `seed` and `steps`), and the web page gets an Images tab.
 The image API is vLLM-Omni compatible (OpenAI compatible), vLLM-Omni's extra fields included: `num_inference_steps` is `steps` (Turbo keeps its 8 steps and ignores a number of steps asked for); `true_cfg_scale` above 1 with a `negative_prompt` puts classifier-free guidance on Qwen-Image-2.1 and Turbo (diffusers' Qwen-Image-2.1 formula; with the prompt's and the negative prompt's both computed, it takes about twice as long at 1024x1024 and 1.5 times at 512x512). Without either, there is no guidance, and `guidance_scale` has no use with Qwen-Image-2.1 and Turbo.
 `output_format` is `png` (the default), `jpeg`, `webp` or `jxl`, with `output_compression` (0 to 100, default 100) the quality jpeg, webp and jxl are written at (jxl's 100 is lossless). `jxl` (JPEG XL) is there only with libjxl's cjxl (BSD-3-Clause), and `/health`'s `image_defaults` lists it in `formats`. The deb and rpm packages recommend it (Ubuntu's libjxl-tools, Fedora's libjxl-utils), and the Podman image and the Windows 7z carry it; run from the source, install that package. Lossless images are written at cjxl's effort 3, the others at its default 7. A JPEG XL input (a reference image, img2img's, a tool's, or a picture a chat's tool made before) is read as PNG by djxl, of the same packages; without djxl, that input alone is refused with the reason.
@@ -2244,7 +2337,7 @@ The web page's Images tab shows each model's defaults (`/health`'s `image_models
 
 ### The image engine's LoRA adapters
 
-The image engine not only reads the LoRAs that are distributed but applies them to the DiT's products with each image (`include/strata/image/image_lora.hpp`, `src/image/image_lora.cpp`). Qwen-Image-2.1 (Turbo and the base model), MOSS-Image, Mage-Flow and MageTrail take them. HunyuanImage 3.0's DiT has no adapter path and refuses a `LORA:` word.
+The image engine not only reads the LoRAs that are distributed but applies them to the DiT's products with each image (`include/strata/image/image_lora.hpp`, `src/image/image_lora.cpp`). Qwen-Image-2.1 (Turbo and the base model), MOSS-Image, Mage-Flow, MageTrail, Anima and P-H3-Image take them. HunyuanImage 3.0 and Nemotron-Labs-Image-30B-A3B have no adapter path and refuse a `LORA:` word.
 
 - **Reading:** only a safetensors' header JSON and a GGUF's metadata and tensor infos are read. A key has its prefix (`model.diffusion_model.`, `diffusion_model.`, `transformer.`, `lora_unet_`, `lycoris_`) and its role's suffix (`.lora_A`, `.lora_B`, `.lora_down`, `.lora_up`, `.lokr_w1`, `.lokr_w1_a`, `.hada_w1_a`, `.oft_blocks`, `.a1`, `.diff`, `.set_weight`, `.w_norm`, `.diff_b`, `.alpha`, `.dora_scale` and the like) taken off, longest first, and is the model's weight's name. sd-scripts' `lora_unet_` and the LyCORIS form's `lycoris_` write that name with every dot an underscore, so neither side rewrites the file's underscores blindly: the listing matches the name against the model's own names (`serve/loras.py`'s `_KOHYA` and `kohya_name`, from the same TARGETS table) and the engine does the same against its target slots (`image_lora.cpp`'s `lora_key_names`). So a name holding underscores of its own - `attn.to_q`, `img_mlp.net.0.proj`, `proj.ffn_up_gate` - reads in both spellings.
 - **Forms:** `kind_of` tells lora, lokr, loha, glora, oft and diff apart from the roles. A file with two forms on one weight is refused when read (a loader that keeps one patch a key would drop one without a word). A file with a text encoder's key (`lora_te_`, `text_encoder.`, `te.`) is refused when bound.
@@ -2278,50 +2371,42 @@ Choosing a model, where it runs and the APIs' fields: [TRANSLATE.md](TRANSLATE.m
 
 ---
 
-## Experimental speed projection (EXPERIMENTAL, off by default)
+## Refusal-direction removal (`--refusal-removal`)
 
-**This is an experiment, not a finished feature.**
-It ships with XeStrata but stays off unless you turn it on.
+On supported non-abliterated models, a refusal-direction removal control vector (`--refusal-removal on|off|<GGUF>`) is
+**ON by default**.
+The engine projects out one unit direction from the block outputs across the configured layer range
+(`h -= (h . v) v`, `--cvec-mode block-project`).
+Removing refusals weakens safety filtering: you are responsible for checking and using what the model writes.
 
-A 480 KB control vector for Qwen3.8-Flash-Next (`third_party/nonfree/experimental-speed-projection/`, see its README).
-It is under the Qwen Community License, so it is kept apart from the rest, and XeStrata runs without it.
-After each of layers 4–44 the engine removes one direction from every hyper-connection stream of the residual:
-`h -= (h . v) v`, one unit vector `v` per layer, exactly as llama.cpp does with the package's `--cvec-mode project` patches.
+**Three automatically fetched Hugging Face repositories** (all fetched into `models/cvec/` under the data folder with
+pinned revisions, exact byte sizes and SHA-256 verification; never bundled into the repository or packages):
 
-**What it changes.** The vector's own package describes it as a **refusal-direction projection**:
-with it the model declines far fewer requests (it reports 1 of 50 vs 50 of 50 on its test set).
-Removing refusals removes a safety behaviour: you are responsible for what the model writes with it on.
-It also shifts ordinary answers a little (measured below).
-It is not an optimization in the engine: on the same text it costs 0.2–0.4% per token.
-What a chat's tokens/s does with it on depends on the text the model writes (length, repetition, how well the drafts land),
-so measure it on your own prompts; the Monitor marks every request ESP or stock.
+| Control vector | Target models | Default settings |
+| --- | --- | --- |
+| [MistVVK/Qwen3.8-Flash-Next-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-Flash-Next-Refusal-Removal) | Non-abliterated Qwen3.8-Flash-Next (Sync, Original, Swift 1.5, Coder, Signal-2, Unsloth, Gyro, AtomicChat) and **Edge0** | Layers 0..47, `--cvec-mode block-project`, `:1.0` |
+| [MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal) | All Qwen3.8-27B branches (YASAKANI, Unsloth, ConceptCountry × Normal / QSA / Loop / Loop+QSA) | Layers 17..51, `--cvec-mode block-project`, `:1.3` |
+| [MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal) | All base Inkling-2-Mini sources (YASAKANI `.yskn` v2, Unsloth, ISTA-DASLab, official `.strata`) | Layers 4..23, `--cvec-mode block-project --cvec-dir per-layer` |
 
-**Turning it on (at setup).** `./setup.sh --setup` asks "Turn on the experimental speed projection?" (default: no),
-or pass `--experimental-speed-projection on` (`off`, or a path to another vector GGUF).
-When it is chosen, setup recommends SC117's and huihui-ai's abliterated versions instead, which have the refusals removed in their weights ([above](#or-sc117s-abliterated-versions)), and asks whether to use the projection anyway (no by default); with `--experimental-speed-projection on --yes` it is turned on without asking.
-The deb and rpm packages do not carry the vector: with it turned on, setup downloads the vector and its license from the installed version's tag on GitHub into `experimental-speed-projection/` in the data folder.
-Only for the original Qwen3.8-Flash-Next (the Coder and Unsloth's files included), not Swift 1.5 or huihui-ai's and SC117's abliterated copies.
-It writes these engine flags (llama.cpp's) into `xestrata-<model>.json`:
+**4-layer double-application guard:** for models whose weights are already uncensored (Usuzumi-Inkling-2-Mini-A2.5B
+(v2), SC117*, huihui-ai*, HauhauCS*, ERNIE-5.5 IndrasMirror, `ornith-uncensored`, `qwen36-uncensored`,
+`qwen35-uncensored`, etc.), double application is automatically prevented at four layers:
 
-```text
---control-vector-scaled <XeStrata>/third_party/nonfree/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0
---control-vector-layer-range 4 44 --cvec-mode project --cvec-dir per-layer
-```
+1. `setup.py`: skips the interactive prompt and strips any explicit `--refusal-removal` CLI flag with a warning.
+1. `--describe` JSON: emits `refusal_cvec: false`.
+1. Launcher (`launcher/`): hides the refusal-removal field and passes no argument when `refusal_cvec == false`.
+1. C++ engine: detects uncensored weights and disables the control vector with a warning.
 
-The engine log then says `control vector mode = project, dir = per-layer, layers 4..44 (41 steered)`, and the web app's About tab lists it.
-(`--cvec-mode add` is llama.cpp's stock additive mode, for additive vectors.)
+**Migration from the old option:** `third_party/nonfree/experimental-speed-projection/` is retired.
+`--experimental-speed-projection` remains as a deprecated CLI alias that prints a warning and redirects to
+`--refusal-removal`. Running `--setup` automatically migrates existing `xestrata-*.json` configs pointing at the old
+ESP file to the new Hugging Face `cvec`.
 
-**Per request.** A loaded vector is on for every request unless it says otherwise.
+**Per request:** a loaded vector is on for every request unless overridden.
 The web app's Chat settings has a switch, and the API takes `"experimental_speed_projection": false` in the request body (OpenAI and Anthropic);
 a config default goes in `"sampling": {"experimental_speed_projection": false}`.
 Switching drops the conversation cache once, since the model state was computed the other way.
-Switched off, the output is token-for-token the stock model's.
-
-**Measured upstream** (CUDA; Q2_0, fixed experts, 2,557 teacher-forced tokens of code, a document and a chat):
-the top-1 token changes at 10% of positions, the mean KL from the stock model is 0.063 nats (max 4.1),
-and perplexity is +15% on code, +2.3% on the document and +0.4% on the chat.
-Details: upstream's `bench/results/2026-09-27-esp/`.
-On the B70, `cvec_parity` checks the control-vector kernel ([XE.md](XE.md#validation-inventory)).
+Switched off, the output is token-for-token the stock model's. On the B70, `cvec_parity` checks the control-vector kernel ([XE.md](XE.md#validation-inventory)).
 
 ---
 
@@ -2394,9 +2479,14 @@ When opening an issue, include the report and necessary log excerpts after remov
 - **SSD:** the 28.8 GB n-gram table, read a few rows per token through the OS cache.
 - **Speculation:** the model's own MTP layer drafts up to 3 tokens; one pass over all 48 layers checks them.
   On the B70 a check advances 2.1–3.4 tokens on average.
-  When the reply repeats the context (code edits, quoted text), **prompt lookup** drafts up to 5 tokens from the earlier copy,
-  but only where its measured acceptance and cost say it pays.
+  When the reply repeats the context (code edits, quoted text), **prompt lookup** and 64-row adaptive Copy+Hybrid
+  speculation combine prior context matches with draft chains,
+  only where their measured acceptance and cost say they pay.
   The drafts are checked like the MTP's, so the output is the same.
+- **Shared kernels and reliability:** both text engines and the image engine share XeFlash shared-KV decode,
+  register-only subgroup Walsh-Hadamard transforms and wave-occupancy-driven `native_mmvq`/`iq_gemv` row selection.
+  Across Intel, AMD and NVIDIA GPUs, `--spill-scan` (`--spill-budget`) inspects real driver register spill bytes and
+  GPU failsafe (Probe-and-Clear / `--clear-hang`) protects against repeated GPU hangs.
 - **Prefill** runs in chunks of up to 32,768 tokens, with the experts streamed to the GPU over PCIe.
   The matrix products run on XMX on Intel GPUs, on WMMA on AMD GPUs (RDNA3 or later) and on tensor cores on NVIDIA
   GPUs, and the dense ones go through oneMath: to oneMKL or cuBLAS in the contrib-llvm build, and to
@@ -2426,9 +2516,16 @@ The web app's About > Model terms shows the full terms of the models it runs now
   The abliterated versions: [huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF) by huihui-ai;
   the GSQ-RCO abliterated versions: [SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) by SC117 (the weights with the refusals removed are OrcaRouter's);
   Swift 1.5's GSQ-RCO abliterated versions: [SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) by SC117.
-  The other models: [Ornith-1.5](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) by Ornith AI (the GSQ-RCO ones pfeifferj's [reproduction](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF), the version with its refusals removed dealignai's [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)), [llm-jp-4.1](https://huggingface.co/llm-jp/llm-jp-4.1-32b-a3b-thinking-gguf) by LLM-jp, [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) by Qwen (the version with its refusals removed llmfan46's, as SC117's [APEX GGUFs](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF)) and [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) by Z.ai (both GGUFs by Unsloth), [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), [Qwen3.5-2B](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) and [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) by Qwen (GGUFs by Unsloth) and [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive) by HauhauCS.
-  The image models: Qwen's Qwen-Image-2.1 and Qwen-Image-2.1-Turbo (GGUFs by Unsloth), Microsoft's Mage-Flow (Comfy-Org's safetensors), RicemanT's MageTrail with Black Forest Labs' Flux2 VAE (FLUX.2-klein-4B's), Tencent's HunyuanImage 3.0 (quantized as single files by PedroMarinhoDev), OpenMOSS's MOSS-Image with its edit adapter (chinoll's Moss-Image-Edit, as a single file by PedroMarinhoDev), the text encoders, Qwen3-VL (Unsloth's, AtomicChat's, and huihui-ai's by noctrex), and the parts' fix's detectors, Bingsu's adetailer (`face_yolov8m`, `hand_yolov8s`, `person_yolov8m-seg`, trained with Ultralytics YOLOv8: Apache 2.0 by their publisher; Ultralytics holds models trained with YOLO to be under AGPL-3.0 by default), and the upscalers, Xintao Wang, Liangbin Xie, Chao Dong and Ying Shan's RealESRGAN x4plus (BSD-3-Clause; the official release's file, fetched from lllyasviel/Annotators) and ByteDance Seed's SeedVR2 7B, 7B sharp and 3B with its VAE (Apache-2.0; Comfy-Org's repackaging), the composition control's alibaba-pai Qwen-Image-2.1 Fun ControlNet Union (Qwen Research License) and darask0's MOSS-Image color and depth adapter (Comfy-Org's repackaging) and akhaliq's 4-step LoRA (Apache-2.0), and the networks that make the control maps, Depth Anything V2 Small (Apache-2.0), DWPose (Apache-2.0), Megvii's YOLOX-L (Apache-2.0), ControlNet 1.1's HED (Apache-2.0), Caroline Chan's line art (MIT) and NAVER's M-LSD (Apache-2.0) ([IMAGE](IMAGE.md#licenses)).
+  The other models: Thinking Machines' Inkling-2-Mini ([YASAKANI](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality), [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF), [official `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)), shibadogcap's [Usuzumi-Inkling-2-Mini-A2.5B](https://huggingface.co/shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B) (Apache-2.0), Edge0's latent-MoE packs, Baidu's ERNIE-5.5 (Maya-GGUF, IndrasMirror, official MXFP4), SaluteDevices' [GigaChat 4 37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF), Qwen's [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (YASAKANI, Unsloth, ConceptCountry), [Ornith-1.5](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) by Ornith AI (the GSQ-RCO ones pfeifferj's [reproduction](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF), the version with its refusals removed dealignai's [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)), [llm-jp-4.1](https://huggingface.co/llm-jp/llm-jp-4.1-32b-a3b-thinking-gguf) by LLM-jp, [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) by Qwen (the version with its refusals removed llmfan46's, as SC117's [APEX GGUFs](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF)) and [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) by Z.ai (both GGUFs by Unsloth), [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), [Qwen3.5-2B](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF) and [Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) by Qwen (GGUFs by Unsloth) and [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive) by HauhauCS. The generator scripts for refusal-removal `cvec` and Twindex `.twx` artifacts live in the separate 0BSD repository [MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools), and the published artifacts are fetched individually from Hugging Face.
+  The image models: Qwen's Qwen-Image-2.1 and Qwen-Image-2.1-Turbo (GGUFs by Unsloth), Microsoft's Mage-Flow (Comfy-Org's safetensors), RicemanT's MageTrail with Black Forest Labs' Flux2 VAE (FLUX.2-klein-4B's), Tencent's HunyuanImage 3.0 (quantized as single files by PedroMarinhoDev), OpenMOSS's MOSS-Image with its edit adapter (chinoll's Moss-Image-Edit, as a single file by PedroMarinhoDev), PrunaAI's P-H3-Image, NVIDIA's [Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B) (GGUFs by AtomicChat, non-commercial research license), Baidu's [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) (MIT, SVG vectorization), the text encoders, Qwen3-VL (Unsloth's, AtomicChat's, and huihui-ai's by noctrex), and the parts' fix's detectors, Bingsu's adetailer (`face_yolov8m`, `hand_yolov8s`, `person_yolov8m-seg`, trained with Ultralytics YOLOv8: Apache 2.0 by their publisher; Ultralytics holds models trained with YOLO to be under AGPL-3.0 by default), and the upscalers, Xintao Wang, Liangbin Xie, Chao Dong and Ying Shan's RealESRGAN x4plus (BSD-3-Clause; the official release's file, fetched from lllyasviel/Annotators) and ByteDance Seed's SeedVR2 7B, 7B sharp and 3B with its VAE (Apache-2.0; Comfy-Org's repackaging), the composition control's alibaba-pai Qwen-Image-2.1 Fun ControlNet Union (Qwen Research License) and darask0's MOSS-Image color and depth adapter (Comfy-Org's repackaging) and akhaliq's 4-step LoRA (Apache-2.0), and the networks that make the control maps, Depth Anything V2 Small (Apache-2.0), DWPose (Apache-2.0), Megvii's YOLOX-L (Apache-2.0), ControlNet 1.1's HED (Apache-2.0), Caroline Chan's line art (MIT) and NAVER's M-LSD (Apache-2.0) ([IMAGE](IMAGE.md#licenses)).
   Their licenses apply to the weights.
+- **Looped models and external sidecars**: the looped models' base idea is @jasontitus's
+  [loopedqwen](https://github.com/jasontitus/loopedqwen) (MIT). Looped-Qwen3.8-Flash-Next is alesha-pro's
+  [model](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (MIT,
+  [implementation](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp)); Qwen3.8-27B's looped adapter and
+  calibrated MTP are sliderforthewin's [Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B)
+  (Apache-2.0). The QSA indexers are higa2515's (Apache-2.0) for Qwen3.8-27B and tamanekokoro's (MIT) for Inkling-2-Mini.
+  Usuzumi-Inkling-2-Mini-A2.5B is shibadogcap's (Apache-2.0).
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)** (MIT): the i-quant formats, the GPU dot products and dequantizers transcribed in `src/kernels/xe/`,
   the CPU backend linked for the i-quant experts,
   and `gguf-py` used by the tools. See `third_party/main/ggml/LICENSE`.
@@ -2437,7 +2534,35 @@ The web app's About > Model terms shows the full terms of the models it runs now
 - **[intel/llvm](https://github.com/intel/llvm)**'s DPC++ (Apache-2.0 WITH LLVM-exception): the free and contrib-llvm modes' compiler and SYCL runtime.
   It is not in the repository: `tools/intel_llvm_build.py` fetches the release and builds it,
   with XeStrata's fixes from `third_party/main/intel-llvm/patches/`, under intel/llvm's license. See `third_party/main/intel-llvm/LICENSE.TXT`.
+- **[YASAKANI](https://github.com/yasakani-dev/yasakani)** (Apache-2.0, yasakani-dev): the sampled pick's Gumbel form
+  (`src/kernels/xe/sampler.cpp`, `src/kernels/sampler_host.cpp`), the trellis-coded K/V cache (`--kv tcq4`, `tcq5`),
+  the fixed-point sums of the experts' products (`canon_math.hpp`'s `fx_*`), the SHEAD output head, the YD1S static
+  draft table, the `.yskn` container reader with its reference and GPU products, and the block drafter's weights and
+  context update (`bdraft2`), written after YASAKANI's kernels and formats. The code stays under Apache-2.0; the files
+  as a whole are under the LGPL (`NOTICE`).
+- **[Sync-Strata](https://github.com/hiruhiru2005/sync-strata)** (MIT, hiruhiru2005): the bih3 trellis and the R1Q2
+  expert format. The files that contain this code are under the LGPL as a whole (`NOTICE`).
+- **[Edge0](https://github.com/Edge0-AI/Edge0)** (Apache-2.0): the latent MoE support (Edge0-145B, Edge0-120B,
+  Qwen3.8-Flash-Next's shell with experts at a latent width). The pack readers, the latent kernels and the layer parity
+  are written after the latent additions of Edge0's Strata fork. The weights are under the Edge0 Community Model
+  License 1.0 and the Qwen Community License 1.0 (non-free); XeStrata does not bundle them, setup fetches them (`NOTICE`).
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)** (Apache-2.0, Deadcode and the radiance contributors):
+  the rotated low-bit K/V cache (`--kv i4r`, `i6r`), the shared speculative helpers of Traversal Verification / RRS
+  (arXiv:2505.12398), the `.rad` v2 container reader, the IQR-V4 computed-trellis, rotated-int8, vhead and fused fwht128
+  activation-quantization shared kernels, and the grouped IQR MoE kernels (with their CPU offload and reference),
+  written after radiance. The self-measurement and reproducibility suite `diagnose` (`serve/diagnose.py`,
+  `tools/diagnose.py`) follows its approach too. The code stays under Apache-2.0; the files as a whole are under the
+  LGPL (`NOTICE`).
+- **[vllm-hf-int4-g16-xpu](https://github.com/SergiioB/vllm-hf-int4-g16-xpu)** (Apache-2.0, SergiioB and contributors):
+  the SWAR INT4-to-INT8 unpack, the 2D block I/O, L2 swizzle, small-M Split-K and 128-GRF 0-spill operation, the
+  GPU-side bucketing MoE, the reduced-vocabulary 4-bit draft head, and the Served vs Offline PPL parity check
+  (`tools/served_ppl_check.py`) approach.
+- **SageAttention** (Apache-2.0): the int8 attention's probabilities as unsigned bytes
+  (`src/kernels/xe/flash_attn_i8.cpp`), written after [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen)'s
+  SageAttention kernels (`NOTICE`).
 - **The image engine's parts**: for the attention, [oneDNN](https://github.com/uxlfoundation/oneDNN) (Apache-2.0, Intel GPUs), [AOTriton](https://github.com/ROCm/aotriton) (MIT, AMD GPUs; its kernels can carry parts of aiter (MIT), FlyDSL (Apache-2.0) and Triton (MIT)) and [cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend) (Apache-2.0, parts MIT, NVIDIA GPUs in the contrib-llvm mode); for the int8 products on NVIDIA GPUs in the contrib-llvm mode, [CUTLASS](https://github.com/NVIDIA/cutlass) (BSD-3-Clause), on AMD GPUs [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen) (Apache-2.0); for reading reference images, [stb_image](https://github.com/nothings/stb) (MIT or the Unlicense). On Windows AOTriton links [XZ Utils](https://tukaani.org/xz/)' liblzma (0BSD).
+- **[ai-toolkit](https://github.com/ostris/ai-toolkit)** (MIT, Ostris, LLC): the LoRA trainer's timestep weights
+  (`src/image/flow_weighting.cpp`'s 1,000 "weighted" timesteps), used as ai-toolkit has them (`NOTICE`).
 - **[quantscope](https://github.com/1872183316/quantscope)** (MIT or Apache-2.0): what `setup.py --inspect` reads a GGUF's contents with.
 - **[gguf-radar](https://github.com/Root0ne/gguf-radar)** (MIT): what `setup.py --inspect` and `--gguf` / `--gguf-dir` check GGUF structure and chat templates with without running them.
 - **[Project Maya](https://github.com/mw00/project-maya)** (MIT, by Peasant Smith and the Project Maya contributors): the server's loop guard (`serve/loop_guard.py`) is transcribed from it.
@@ -2523,4 +2648,4 @@ The web app's About > Model terms shows the full terms of the models it runs now
   `third_party/main/katex/LICENSE`). Its Monitor tab started from @code-martin's dashboard idea (PR #22).
   The chat page's wide-window layout, svg/html preview, math, Load/Unload, saved chats, edit and rewind came from upstream's PRs #3176 (@mnott), #1628 (@thoives), #2972 and #2974 (@CC-David-CC), #3550 (@sakuumomo), #1787 (@Scotty-Hudson) and #2615 (@uppet), and the rewind choice and sending while answering from issues #3823 and #4004 (@xvcezrqpbxtpzblrt).
 - **`third_party/nonfree/`**: Qwen Community License 1.0, not free; XeStrata runs without it.
-  It holds the experimental speed projection's vector, made from the model's activations, and the original model's chat template (see its README).
+  It holds the original model's chat template (see its README; the old `experimental-speed-projection/` folder is retired and replaced by refusal-removal vectors fetched from Hugging Face).

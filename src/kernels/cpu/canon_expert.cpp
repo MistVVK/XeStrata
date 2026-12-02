@@ -342,7 +342,7 @@ bool canon_layer(const NativeFmt& f) {
     const auto gu_ok = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 42; };
     const auto fits = [](int64_t n, int group, size_t cap) { return (size_t) n + qs_offset(n, group) <= cap; };
     const int up = f.up_type < 0 ? f.gu_type : f.up_type;
-    return on && gu_ok(f.gu_type) && gu_ok(up) && (f.gu_type == 42) == (up == 42) && (f.d_type == 20 || f.d_type == 42) &&
+    return on && f.has_gate && f.act == 0 && gu_ok(f.gu_type) && gu_ok(up) && (f.gu_type == 42) == (up == 42) && (f.d_type == 20 || f.d_type == 42) &&
            f.n_embd % (int64_t{2} * QK_K) == 0 && f.n_ff % 128 == 0 && fits(f.n_embd, QK_K, kNativeActBytes) &&
            fits(f.n_ff, 32, kNativeHBytes);
 }
@@ -441,25 +441,28 @@ void canon_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* a
     float gb[8][kChunk], ub[8][kChunk];
     for (int c0 = r0; c0 < r1; c0 += kChunk) {
         const int c1 = c0 + kChunk < r1 ? c0 + kChunk : r1;
+        const int nr = c1 - c0;
         float* g[8];
         float* u[8];
         for (int t = 0; t < nt; ++t) {
-            g[t] = gb[t] - c0;
-            u[t] = ub[t] - c0;
+            g[t] = gb[t];
+            u[t] = ub[t];
         }
         if (scalar && f.gu_type == 42) {
-            for (int r = c0; r < c1; ++r)
+            for (int r = 0; r < nr; ++r)
                 for (int t = 0; t < nt; ++t) {
-                    const auto* gw = reinterpret_cast<const block_q2_0*>(blob + (size_t) r * f.gu_row);
-                    const auto* uw = reinterpret_cast<const block_q2_0*>(blob + f.up_off + (size_t) r * up_row);
+                    const size_t row = (size_t) c0 + (size_t) r;
+                    const auto* gw = reinterpret_cast<const block_q2_0*>(blob + row * f.gu_row);
+                    const auto* uw = reinterpret_cast<const block_q2_0*>(blob + f.up_off + row * up_row);
                     g[t][r] = exact_sums() ? q20_gu_row(gw, n, act[t]) : q20_gu_row_f(gw, n, act[t]);
                     u[t][r] = exact_sums() ? q20_gu_row(uw, n, act[t]) : q20_gu_row_f(uw, n, act[t]);
                 }
         } else if (scalar) {
-            for (int r = c0; r < c1; ++r)
+            for (int r = 0; r < nr; ++r)
                 for (int t = 0; t < nt; ++t) {
-                    const auto* gw = reinterpret_cast<const block_iq2_xs*>(blob + (size_t) r * f.gu_row);
-                    const auto* uw = reinterpret_cast<const block_iq2_xs*>(blob + f.up_off + (size_t) r * up_row);
+                    const size_t row = (size_t) c0 + (size_t) r;
+                    const auto* gw = reinterpret_cast<const block_iq2_xs*>(blob + row * f.gu_row);
+                    const auto* uw = reinterpret_cast<const block_iq2_xs*>(blob + f.up_off + row * up_row);
                     g[t][r] = exact_sums() ? iq2xs_row(gw, n, act[t]) : iq2xs_row_f(gw, n, act[t]);
                     u[t][r] = exact_sums() ? iq2xs_row(uw, n, act[t]) : iq2xs_row_f(uw, n, act[t]);
                 }
@@ -471,24 +474,25 @@ void canon_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* a
                 const bool fx = exact_sums();
                 if (fx)
                     for (int t = 0; t < NT; ++t) fx_act(dx[t], n / QK_K, fa[t]);
-                for (int r = c0; r < c1; ++r) {
+                for (int r = 0; r < nr; ++r) {
+                    const size_t row = (size_t) c0 + (size_t) r;
 #if STRATA_AVXVNNI
                     if (vnni_on()) {
                         if (fx) {
-                            vnni::q20_gu_rows_nt<NT>(blob + (size_t) r * f.gu_row, n, x, fa, qs32, gr);
-                            vnni::q20_gu_rows_nt<NT>(blob + f.up_off + (size_t) r * up_row, n, x, fa, qs32, ur);
+                            vnni::q20_gu_rows_nt<NT>(blob + row * f.gu_row, n, x, fa, qs32, gr);
+                            vnni::q20_gu_rows_nt<NT>(blob + f.up_off + row * up_row, n, x, fa, qs32, ur);
                         } else {
-                            vnni::q20_gu_rows_nt_f<NT>(blob + (size_t) r * f.gu_row, n, x, dx, qs32, gr);
-                            vnni::q20_gu_rows_nt_f<NT>(blob + f.up_off + (size_t) r * up_row, n, x, dx, qs32, ur);
+                            vnni::q20_gu_rows_nt_f<NT>(blob + row * f.gu_row, n, x, dx, qs32, gr);
+                            vnni::q20_gu_rows_nt_f<NT>(blob + f.up_off + row * up_row, n, x, dx, qs32, ur);
                         }
                     } else
 #endif
                     if (fx) {
-                        plain::q20_gu_rows_nt<NT>(blob + (size_t) r * f.gu_row, n, x, fa, qs32, gr);
-                        plain::q20_gu_rows_nt<NT>(blob + f.up_off + (size_t) r * up_row, n, x, fa, qs32, ur);
+                        plain::q20_gu_rows_nt<NT>(blob + row * f.gu_row, n, x, fa, qs32, gr);
+                        plain::q20_gu_rows_nt<NT>(blob + f.up_off + row * up_row, n, x, fa, qs32, ur);
                     } else {
-                        plain::q20_gu_rows_nt_f<NT>(blob + (size_t) r * f.gu_row, n, x, dx, qs32, gr);
-                        plain::q20_gu_rows_nt_f<NT>(blob + f.up_off + (size_t) r * up_row, n, x, dx, qs32, ur);
+                        plain::q20_gu_rows_nt_f<NT>(blob + row * f.gu_row, n, x, dx, qs32, gr);
+                        plain::q20_gu_rows_nt_f<NT>(blob + f.up_off + row * up_row, n, x, dx, qs32, ur);
                     }
                     for (int t = 0; t < NT && t < nt; ++t) {
                         g[t][r] = gr[t];
@@ -497,14 +501,14 @@ void canon_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* a
                 }
             });
         } else {
-            iq256_canon_rows(f.gu_type, blob, f.gu_row, n, x, dx, nt, g, c0, c1);
-            iq256_canon_rows(up_type, blob + f.up_off, up_row, n, x, dx, nt, u, c0, c1);
+            iq256_canon_rows(f.gu_type, blob + (size_t) c0 * f.gu_row, f.gu_row, n, x, dx, nt, g, 0, nr);
+            iq256_canon_rows(up_type, blob + f.up_off + (size_t) c0 * up_row, up_row, n, x, dx, nt, u, 0, nr);
         }
         for (int t = 0; t < nt; ++t) {
-            int r = c0;
-            for (; r + 8 <= c1; r += 8)
-                _mm256_storeu_ps(ff[t] + r, silu_mul8(_mm256_loadu_ps(g[t] + r), _mm256_loadu_ps(u[t] + r)));
-            for (; r < c1; ++r) ff[t][r] = canon::silu_mul(g[t][r], u[t][r]);
+            int r = 0;
+            for (; r + 8 <= nr; r += 8)
+                _mm256_storeu_ps(ff[t] + c0 + r, silu_mul8(_mm256_loadu_ps(g[t] + r), _mm256_loadu_ps(u[t] + r)));
+            for (; r < nr; ++r) ff[t][c0 + r] = canon::silu_mul(g[t][r], u[t][r]);
         }
     }
 }

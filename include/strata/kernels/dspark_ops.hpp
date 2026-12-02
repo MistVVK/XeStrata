@@ -55,4 +55,11 @@ void dspark_add(const float* a, const float* b, float* out, int64_t n, void* str
 /// `part_val` and `part_idx` must hold at least 256 elements on device.
 void dspark_argmax_row(const float* logits, float* part_val, int32_t* part_idx, int32_t* out_tok, int V, void* stream);
 
+/// 2-stage deterministic tie-breaking argmax + softcapped softmax top-1 probability over `logits[V]`.
+/// Writes winning index into `*out_tok` and top-1 probability into `*out_prob` (after applying
+/// `softcap * tanh(v / softcap)` when `softcap > 0`).
+/// `part_val` must hold at least 512 floats and `part_idx` at least 256 int32s on device.
+void dspark_argmax_prob_row(const float* logits, float* part_val, int32_t* part_idx, int32_t* out_tok, float* out_prob,
+                            int V, float softcap, void* stream);
+
 }  // namespace strata::kernels

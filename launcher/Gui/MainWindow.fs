@@ -159,7 +159,19 @@ type MainWindow(setup: Setup.Access) as this =
         let details = Expander(Header = (tr "setup.details" "Details"), Content = log.Control, HorizontalAlignment = HorizontalAlignment.Stretch)
         let mutable run: Setup.IRun option = None
         let mutable failed = false
-        let cancel = button (tr "setup.cancel" "Cancel") (fun () -> run |> Option.iter (fun r -> r.Stop()))
+        let mutable stopped = false
+        let isUserStopped () =
+            stopped
+            || (match run with
+                | Some(:? Setup.Run as real) -> real.StoppedByUser
+                | _ -> false)
+        let stop () =
+            stopped <- true
+            run |> Option.iter (fun r -> r.Stop())
+        let cancel = button (tr "setup.cancel" "Cancel") ignore
+        cancel.Click.Add(fun _ ->
+            cancel.IsEnabled <- false
+            stop ())
         let mutable readySeen = false
         let line (s: string) =
             log.Add s
@@ -187,8 +199,9 @@ type MainWindow(setup: Setup.Access) as this =
                     warnings.Children.Add(coloured warnBrush ("⚠ " + s))
                     line ("[!] " + s)
                 | Fail(s, hint) ->
-                    failed <- true
-                    failure (tr "setup.stopped" "Setup stopped") (if String.IsNullOrEmpty hint then s else s + "\n\n" + hint) (fun () -> onDone 1)
+                    if not (isUserStopped ()) then
+                        failed <- true
+                        failure (tr "setup.stopped" "Setup stopped") (if String.IsNullOrEmpty hint then s else s + "\n\n" + hint) (fun () -> onDone 1)
                 | Progress(what, d, total) ->
                     if total > 0L then
                         bar.IsIndeterminate <- false
@@ -230,9 +243,10 @@ type MainWindow(setup: Setup.Access) as this =
         )
         // A child that ends with a code but no Fail message (a server that would not start, an uncaught exception)
         // must not disappear into the home page: show the code and let the person go back when they have read it.
+        // A deliberate Stop/Cancel from the user is not an error even if the child exits non-zero.
         let onExit code =
             ui (fun () ->
-                if not failed && code <> 0 then
+                if not failed && not (isUserStopped ()) && code <> 0 then
                     failed <- true
                     failure (tr "setup.stopped" "Setup stopped")
                         (trf "home.setupExited" "setup.py exited with {code}." [ "code", box code ])
@@ -241,7 +255,9 @@ type MainWindow(setup: Setup.Access) as this =
                     onDone code)
         let r = setup.Start script args onMessage onExit
         run <- Some r
-        r
+        { new Setup.IRun with
+            member _.Answer a = r.Answer a
+            member _.Stop() = stop () }
 
     let runPage = runScriptPage Places.setupPy
 
@@ -623,6 +639,8 @@ type MainWindow(setup: Setup.Access) as this =
                     muted (trf "install.sizeAbout" "{about}; download {download}, needs ~{ram} of RAM" [ "about", box m.About; "download", box (gbTenth m.DownloadGb); "ram", box (gb m.RamGb) ])
                 ])
         let contexts = ComboBox(MinWidth = 160.0)
+        let sizeField = field (tr "install.size" "Size") sizes
+        let contextField = field (tr "install.contextHowMuchText" "Context: how much text the model sees at once (longer takes more VRAM)") contexts
         let license = muted ""
         let install = accentButton (tr "install.install" "Install") ignore
         let problem = coloured failBrush ""
@@ -630,11 +648,17 @@ type MainWindow(setup: Setup.Access) as this =
             match sizes.SelectedItem with
             | :? Model as m -> Some m
             | _ -> None
-        let selectedContext (f: Family) = f.Contexts[max 0 contexts.SelectedIndex]
+        let selectedContext (f: Family) =
+            if isNull f.Contexts || f.Contexts.Length = 0 then 0
+            else f.Contexts[max 0 contexts.SelectedIndex]
         let mutable imagesChosen = false
         let mutable refreshFields = ignore
         let images, imagesValue, refreshImages = imagePicker d d.ImageDefault (fun () -> match selectedModel () with Some m -> max 0.0 (d.RamGb - m.RamGb) | None -> d.RamGb) (fun () -> refreshFields ())
         let imagesField = field (tr "install.imageGenerationModelsTo" "Image generation: models to make images with, besides the text model") images
+        let textOnlyOptions =
+            set [ "low-ram"; "parallel"; "replicas"; "drafting"; "draft-vocab"; "script-guard"; "context-compress"
+                  "ple-io"; "route-tail-skip"; "vram-reserve-mib"; "gpu"; "gpus"; "layer-split"; "no-warmup"
+                  "web-search"; "deepseek-api-key"; "tinyfish-api-key" ]
         // what setup's options are shown for: the family, size and context chosen (step 2's questions where setup
         // would ask them)
         let holds (w: string) =
@@ -642,14 +666,18 @@ type MainWindow(setup: Setup.Access) as this =
             | Some f, Some m ->
                 let ctx = selectedContext f
                 match w with
-                | "vision" -> m.Vision
-                | "kv" -> (f.Kv && ctx > 8192) || (not f.Kv && f.KvTakes.Length > 1)
-                | "long_context" -> ctx > 262144
-                | "speed_projection" -> f.SpeedProjection
-                | "budget" -> m.Budget
-                | "images" -> f.Images && d.Images.Length > 0 && imagesChosen
+                | "vision" -> not f.ImageOnly && m.Vision
+                | "kv" -> not f.ImageOnly && ((f.Kv && ctx > 8192) || (not f.Kv && f.KvTakes.Length > 1))
+                | "long_context" -> not f.ImageOnly && ctx > 262144
+                | "refusal_cvec" -> f.RefusalCvec && not f.Abliterated && not f.ImageOnly
+                | "usuzumi" -> f.Usuzumi && not f.ImageOnly
+                | "edge0" -> f.Edge0 && not f.ImageOnly
+                | "qsa_addon" -> f.QsaAddon && not f.ImageOnly
+                | "loop_addon" -> f.LoopAddon && not f.ImageOnly
+                | "budget" -> not f.ImageOnly && m.Budget
+                | "images" -> f.Images && d.Images.Length > 0 && (f.ImageOnly || imagesChosen)
                 | "multi_gpu" -> (d.Gpus |> Array.filter (fun g -> isNull g.Problem)).Length > 1
-                | "download" -> own.IsNone
+                | "download" -> not f.ImageOnly && own.IsNone
                 | "sam3" -> not (isNull (box d.Sam3)) && not d.Sam3.Agreed
                 | _ -> false
             | _ -> false
@@ -659,9 +687,15 @@ type MainWindow(setup: Setup.Access) as this =
         let refresh () =
             match current, selectedModel () with
             | Some f, Some _ ->
+                sizeField.IsVisible <- not f.ImageOnly
+                contextField.IsVisible <- not f.ImageOnly
                 imagesField.IsVisible <- f.Images && d.Images.Length > 0
                 imagesChosen <- imagesField.IsVisible && (imagesValue ()).IsSome
                 Fields.refresh all
+                if f.ImageOnly then
+                    for fld in all do
+                        if textOnlyOptions.Contains fld.Spec.Name then
+                            fld.Control.IsVisible <- false
             | _ -> ()
         refreshFields <- refresh
         Fields.watch all refresh
@@ -675,6 +709,12 @@ type MainWindow(setup: Setup.Access) as this =
                 familyInfo.Children.AddRange [
                     row 6.0 [
                         subheading f.Title
+                        if f.ImageOnly then
+                            badge okBrush (tr "install.badgeImageOnly" "Image generation only · No LLM")
+                        elif f.Vision then
+                            badge okBrush (tr "install.badgeImageInput" "Image input")
+                        else
+                            badge mutedBrush (tr "install.badgeTextOnly" "Text only")
                         if f.Experimental then badge warnBrush (tr "common.experimental" "experimental")
                     ] :> Control
                     muted (f.By + " - " + f.About) :> Control
@@ -723,7 +763,7 @@ type MainWindow(setup: Setup.Access) as this =
                 let ctx = selectedContext f
                 let chosen =
                     collectArgs [
-                        Result.Ok [ "--context"; string ctx ]
+                        Result.Ok(if f.ImageOnly then [] else [ "--context"; string ctx ])
                         Fields.args (at "install") id
                         Result.Ok(match imagesValue () with Some v when f.Images -> [ "--images"; v; "--image-auto-largest" ] | _ -> [])
                         Fields.args (at "advanced") id
@@ -739,8 +779,9 @@ type MainWindow(setup: Setup.Access) as this =
                     let which =
                         match own with
                         | Some(path, name) -> [ "--gguf"; path ] @ (if name = "" then [] else [ "--name"; name ])
+                        | None when f.ImageOnly -> [ "--family"; f.Id ]
                         | None -> [ "--family"; f.Id; "--model"; m.Id ]
-                    installPage (f.Title + " " + m.Id) ([ "--setup"; "--yes"; "--no-start" ] @ which @ more)
+                    installPage (if f.ImageOnly then f.Title else f.Title + " " + m.Id) ([ "--setup"; "--yes"; "--no-start" ] @ which @ more)
             | _ -> ())
         baseBox.SelectedIndex <- max 0 (Array.IndexOf(bases, baseOf recFamily))
         let controls place = [ for x in at place -> x.Control ]
@@ -757,9 +798,9 @@ type MainWindow(setup: Setup.Access) as this =
                 yield variantField :> Control
                 yield quantField :> Control
                 yield card familyInfo :> Control
-                yield field (tr "install.size" "Size") sizes :> Control
+                yield sizeField :> Control
                 yield license :> Control
-                yield field (tr "install.contextHowMuchText" "Context: how much text the model sees at once (longer takes more VRAM)") contexts :> Control
+                yield contextField :> Control
                 yield! controls "install"
                 yield imagesField :> Control
                 yield advanced :> Control
@@ -956,7 +997,9 @@ type MainWindow(setup: Setup.Access) as this =
                 running <- None
                 if attached.IsNone then home ())
         running <- Some r
-        stopButton.Click.Add(fun _ -> r.Stop())
+        stopButton.Click.Add(fun _ ->
+            stopButton.IsEnabled <- false
+            r.Stop())
 
     do
         let header =

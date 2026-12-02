@@ -21,6 +21,7 @@ from __future__ import annotations
 import bisect
 import json
 import pathlib
+import struct
 import sys
 import threading
 
@@ -28,6 +29,100 @@ import regex
 
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
+_RAD_MAGIC = 0x31444152  # "RAD1" little-endian
+_RAD_HEADER_FMT = "<IIQ5Q16Q8Q"
+_RAD_VOCAB_FMT = "<IIIIQQQQQiiiiiiIIQQ3Q"
+_RAD_STEP_FMT = "<IIQQq"
+
+
+def is_rad_file(path) -> bool:
+    """Return True if `path` is a readable .rad v2 container file."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return False
+    try:
+        with p.open("rb") as f:
+            head = f.read(8)
+        if len(head) < 8:
+            return False
+        magic, ver = struct.unpack("<II", head)
+        return magic == _RAD_MAGIC and ver == 2
+    except OSError:
+        return False
+
+
+def _read_rad_vocab(path, want_merges: bool = True):
+    p = pathlib.Path(path)
+    with p.open("rb") as f:
+        hdr_raw = f.read(248)
+        if len(hdr_raw) < 248:
+            raise ValueError(f"{p}: truncated .rad header")
+        hdr = struct.unpack(_RAD_HEADER_FMT, hdr_raw)
+        if hdr[0] != _RAD_MAGIC or hdr[1] != 2:
+            raise ValueError(f"{p}: not a .rad v2 container")
+        str_off, str_bytes = hdr[8], hdr[9]
+        vocab_off, vocab_bytes = hdr[18], hdr[19]
+        if vocab_off == 0 or vocab_bytes < 128:
+            raise ValueError(f"{p}: .rad container has no embedded vocabulary")
+        f.seek(str_off)
+        sblob = f.read(str_bytes)
+
+        def get_s(off: int) -> str:
+            if off == 0 or off >= len(sblob):
+                return ""
+            end = sblob.find(b"\x00", off)
+            if end < 0:
+                end = len(sblob)
+            return sblob[off:end].decode("utf-8", errors="surrogateescape")
+
+        f.seek(vocab_off)
+        vh_raw = f.read(128)
+        if len(vh_raw) < 128:
+            raise ValueError(f"{p}: truncated .rad vocab header")
+        vh = struct.unpack(_RAD_VOCAB_FMT, vh_raw)
+        kind, n_tok, n_mrg, n_stp = vh[:4]
+        tok_text_off, _tok_score_off, tok_type_off, merge_off, step_off = vh[4:9]
+        bos, eos, eot, pad_id, unk, sep = vh[9:15]
+        chat_tmpl = get_s(vh[17])
+        flags = vh[18]
+        if not want_merges:
+            return [], [], None, "qwen35", {}, chat_tmpl
+        if kind != 1:
+            raise ValueError(f"{p}: unsupported .rad tokenizer kind {kind} (expected BPE=1)")
+        f.seek(tok_text_off)
+        toffs = struct.unpack(f"<{n_tok}Q", f.read(n_tok * 8))
+        tokens = [get_s(o) for o in toffs]
+        types = None
+        if tok_type_off:
+            f.seek(tok_type_off)
+            types = list(f.read(n_tok))
+        merges: list[str] = []
+        if n_mrg and merge_off:
+            f.seek(merge_off)
+            mpairs = struct.unpack(f"<{n_mrg * 2}I", f.read(n_mrg * 8))
+            merges = [f"{tokens[mpairs[2 * i]]} {tokens[mpairs[2 * i + 1]]}" for i in range(n_mrg)]
+        regex_str = None
+        if n_stp and step_off:
+            f.seek(step_off)
+            for _ in range(n_stp):
+                sk, _sf, a0, _a1, _iarg = struct.unpack(_RAD_STEP_FMT, f.read(32))
+                if sk == 33:  # kRadPreSplit
+                    regex_str = get_s(a0)
+        ignore_merges = bool(flags & 1)
+        pre = Tokenizer._hf_pre(regex_str, ignore_merges) if regex_str else "qwen35"
+        special: dict[str, int] = {}
+        for name, val in (("bos", bos), ("eos", eos), ("eot", eot), ("pad", pad_id), ("unk", unk), ("sep", sep)):
+            if 0 <= val < n_tok:
+                special[f"tokenizer.ggml.{name}_token_id"] = val
+        return tokens, merges, types, pre, special, chat_tmpl
+
+
+def rad_chat_template(path) -> str:
+    """Return the embedded Jinja chat template from a .rad v2 container (empty string if absent)."""
+    _toks, _mrg, _ty, _pre, _sp, tmpl = _read_rad_vocab(path, want_merges=False)
+    return tmpl
+
+
 def bytes_to_unicode() -> dict[int, str]:
     """The GPT-2 byte encoder: 256 bytes -> 256 printable characters, reversibly.
 
@@ -117,6 +212,95 @@ INKLING2_PATTERN = (
     r"|\s+"
 )
 
+# `tekken` / `pixtral` (Nemotron-Labs-Image-30B-A3B): Tekken single-digit `\p{N}` split with `model.ignore_merges` set.
+# AtomicChat GGUFs tag `tokenizer.ggml.pre = "pixtral"` while HF `tokenizer.json` uses this exact Tekken regex.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+# `ernie5` (ERNIE 5.5 Flash Preview): not one regex but the chain of Hugging Face pre-tokenizers its `tokenizer.json`
+# carries, each applied to every piece the one before it left (`Sequence`): `Digits` (runs of numeric characters apart
+# from the rest: Rust's `char::is_numeric`, the categories Nd, Nl and No, so "１1" and "١1" stay one run), five `Split`s
+# with behavior `Isolated` (a match is a piece of its own, and so is the text between two), then `ByteLevel` without its
+# regex (the byte mapping alone, which _encode_plain does).  Numbers end up in groups of three counted from the right
+# ("1234567" -> "1", "234", "567"), and runs of kana and the common kanji are pieces of their own.  `\A`, `\z` and `\G`
+# are the piece's start, its end and where the search resumed (Oniguruma's, as the `regex` module reads them).
+# Transcribed from the file and compared with it whole (`from_hf`), never classified by probes: a step left out still
+# round-trips.
+#
+# ONE SPELLING DIFFERS BETWEEN THE TWO ENGINES.  In Oniguruma's Ruby syntax (Hugging Face's) `\p{Nd}{3}+` repeats the
+# group of three; in the `regex` module `{3}+` is possessive, exactly three.  Read as the module reads it, "1234567"
+# keeps "1" with "23" and splits 123 / 456 / 7 instead of 1 / 234 / 567 (the oracle check saw it).  _ONIG_SPELLING
+# rewrites it before compiling; the file's text stays what `from_hf` compares.
+ERNIE5_SEQUENCE = (
+    ("digits", ""),
+    ("split", r"\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510}"),
+    ("split", r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)"),
+    ("split", r"\A\p{Nd}{3}|\G\p{Nd}{3}"),
+    ("split", "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"),
+    ("split", "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+              "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"),
+)
+
+
+def _ernie5_hf_pre_tokenizer() -> dict:
+    """ERNIE5_SEQUENCE as a tokenizer.json writes it (what `from_hf` compares the file's `pre_tokenizer` with)."""
+    steps: list[dict] = []
+    for kind, pattern in ERNIE5_SEQUENCE:
+        if kind == "digits":
+            steps.append({"type": "Digits", "individual_digits": False})
+        else:
+            steps.append({"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False})
+    steps.append({"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False})
+    return {"type": "Sequence", "pretokenizers": steps}
+
+
+_ONIG_SPELLING = {r"\p{Nd}{3}+": r"(?:\p{Nd}{3})+"}
+
+
+class _PreSequence:
+    """A chain of pre-tokenizer steps with the one method the tokenizer asks of a compiled regex: `findall`."""
+
+    _DIGIT_RUNS = regex.compile(r"\p{N}+|\P{N}+")
+
+    def __init__(self, steps):
+        self.steps = [(kind, regex.compile(self._module_spelling(pattern)) if kind == "split" else None)
+                      for kind, pattern in steps]
+
+    @staticmethod
+    def _module_spelling(pattern: str) -> str:
+        for onig, module in _ONIG_SPELLING.items():
+            pattern = pattern.replace(onig, module)
+        return pattern
+
+    def findall(self, text: str) -> list[str]:
+        pieces = [text] if text else []
+        for kind, pat in self.steps:
+            out: list[str] = []
+            for p in pieces:
+                if kind == "digits":
+                    out.extend(self._DIGIT_RUNS.findall(p))
+                    continue
+                pos = 0
+                for m in pat.finditer(p):
+                    if m.end() == m.start():
+                        continue
+                    if m.start() > pos:
+                        out.append(p[pos:m.start()])
+                    out.append(m.group(0))
+                    pos = m.end()
+                if pos < len(p):
+                    out.append(p[pos:])
+            pieces = out
+        return pieces
+
+
 # The GGUF's `tokenizer.ggml.pre` -> (pattern, ignore_merges, where the pattern was transcribed from).  A `pre` not
 # listed is refused: tokenizing it with another type's pattern gives plausible tokens the model was not trained on.
 PRE_TYPES = {
@@ -127,6 +311,11 @@ PRE_TYPES = {
     HUNYUANIMAGE3_PRE: (QWEN2_PATTERN, True, "tencent/HunyuanImage-3.0*'s tokenizer.json, 2026-10-24"),
     "gpt2": (GPT2_PATTERN, False, "Hugging Face tokenizers' ByteLevel pre-tokenizer (byte_level.rs), GPT-2's"),
     "inkling2": (INKLING2_PATTERN, True, "strata-engine/Inkling-2-Mini-Strata's tokenizer.json (04996a1e), 2026-11-23"),
+    "gigachat4": (INKLING2_PATTERN, False,
+                  "ai-sage/GigaChat4-37B-A4B-bf16 tokenizer.json (c1b16435), llama.cpp PR #32767"),
+    "ernie5": (ERNIE5_SEQUENCE, False, "baidu/ERNIE-5.5-Flash-Preview's tokenizer.json (ace1100d), 2026-11-24"),
+    "tekken": (TEKKEN_PATTERN, True, "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"),
+    "pixtral": (TEKKEN_PATTERN, True, "Nemotron-Labs-Image-30B-A3B / Tekken GGUF (tokenizer.ggml.pre=pixtral)"),
 }
 
 # The strings a file's pre-tokenizer regex is compared against another shape's on: enough of the classes
@@ -166,7 +355,7 @@ class Tokenizer:
         if pre not in PRE_TYPES:
             raise ValueError("pre-tokenizer %r is not supported (%s)" % (pre, ", ".join(sorted(PRE_TYPES))))
         pattern, self.ignore_merges, _ = PRE_TYPES[pre]
-        self._re = regex.compile(pattern)
+        self._re = regex.compile(pattern) if isinstance(pattern, str) else _PreSequence(pattern)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -180,29 +369,53 @@ class Tokenizer:
         # token and mine emitted four, and the three disagreements were exactly the type-4 cases while every
         # type-3 case agreed.  Treating both classes alike costs 3 strings in 1229 and silently changes a chat
         # prompt, because `<|im_end|>` decomposed into ordinary pieces is not the token the model expects.
+        self._vis_base: int | None = None
+        self._vis_count = 0
+        self._vis_always = False
+        vis0 = self.ids.get("<|vis_0|>")
+        if vis0 is not None and token_types and vis0 < len(token_types) and token_types[vis0] in (3, 4):
+            vis_ty = token_types[vis0]
+            c = 0
+            n_tok = len(tokens)
+            while vis0 + c < n_tok and token_types[vis0 + c] == vis_ty and tokens[vis0 + c] == f"<|vis_{c}|>":
+                c += 1
+            if c > 0:
+                self._vis_base = vis0
+                self._vis_count = c
+                self._vis_always = vis_ty == 4
+
         self.special_tokens: dict[str, int] = {}
+        vis_lo = self._vis_base if self._vis_base is not None else -1
+        vis_hi = vis_lo + self._vis_count if vis_lo >= 0 else -1
         if token_types:
             for i, ty in enumerate(token_types):
                 if ty in (3, 4):
+                    if vis_lo <= i < vis_hi:
+                        continue
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
+        vis_extra = [r"<\|vis_\d+\|>"] if self._vis_count > 0 else []
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
-        self._always_re = self._alt(always)
-        self._special_re = self._alt(list(self.special_tokens))
+        self._always_re = self._alt(always, vis_extra if self._vis_always else ())
+        self._special_re = self._alt(list(self.special_tokens), vis_extra)
         # Initialize once, rather than allocating a default dict and looking it up
         # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        if self._vis_count > 0:
+            self.max_special_len = max(self.max_special_len, len(f"<|vis_{self._vis_count - 1}|>"))
 
     @staticmethod
-    def _alt(literals: list[str]):
-        if not literals:
+    def _alt(literals: list[str], extra=()):
+        parts = [regex.escape(s) for s in sorted(literals, key=len, reverse=True)]
+        parts.extend(extra)
+        if not parts:
             return None
-        return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
+        return regex.compile("|".join(parts))
 
     # -------------------------------------------------------------- constructors
     @classmethod
@@ -250,7 +463,7 @@ class Tokenizer:
             raise ValueError("tokenizer.json's pre-tokenizer regex does not compile: %s" % e)
         hits = []
         for name, (pattern, im, _where) in PRE_TYPES.items():
-            if im != ignore_merges:
+            if im != ignore_merges or not isinstance(pattern, str):
                 continue
             if all(theirs.findall(s) == regex.compile(pattern).findall(s) for s in _PRE_PROBES):
                 hits.append(name)
@@ -289,7 +502,15 @@ class Tokenizer:
         raw_merges = model.get("merges") or []
         merges = [m if isinstance(m, str) else " ".join(m) for m in raw_merges]
         pt = j.get("pre_tokenizer") or {}
-        if pt.get("type") == "ByteLevel":   # GPT-2's own regex inside the byte layer (Florence-2's, RoBERTa's)
+        if pt == _ernie5_hf_pre_tokenizer():
+            pre = "ernie5"
+            # ErnieChatTokenizer's rule (the model folder's tokenization_ernie.py): in the text its renderer marks
+            # trusted every added token is a literal, special or not (`<ernie:think>` and `<ernie:tool_call>` are not
+            # "special"), and in ordinary text none is.  That is parse_special exactly, so every added token is a
+            # CONTROL here.
+            added_ids = set(special_ids.values())
+            types = [3 if t in added_ids else 1 for t in range(n)]
+        elif pt.get("type") == "ByteLevel":   # GPT-2's own regex inside the byte layer (Florence-2's, RoBERTa's)
             if pt.get("add_prefix_space") or pt.get("use_regex") is False or model.get("ignore_merges"):
                 raise ValueError("%s: a ByteLevel pre-tokenizer with a prefix space or without its regex" % f)
             pre = "gpt2"
@@ -302,6 +523,12 @@ class Tokenizer:
         if j.get("normalizer") is not None:
             raise ValueError("%s: a normalizer (%s) is not applied here" % (f, j["normalizer"].get("type")))
         return cls(tokens, merges, types, pre, special_ids)
+
+    @classmethod
+    def from_rad(cls, path) -> "Tokenizer":
+        """Read the embedded byte-level BPE tokenizer from a .rad v2 container without external files."""
+        tokens, merges, types, pre, special, _tmpl = _read_rad_vocab(path, want_merges=True)
+        return cls(tokens, merges, types, pre, special)
 
     @classmethod
     def from_dir(cls, path):
@@ -461,7 +688,18 @@ class Tokenizer:
                 continue
             if start > pos:
                 out.extend(self._encode_plain(text[pos:start]))
-            out.append(self.special_tokens[m.group(0)])
+            tok_text = m.group(0)
+            tid = self.special_tokens.get(tok_text)
+            if tid is None and self._vis_base is not None and tok_text.startswith("<|vis_") and tok_text.endswith("|>"):
+                idx_s = tok_text[6:-2]
+                if idx_s == "0" or (idx_s and not idx_s.startswith("0")):
+                    idx = int(idx_s)
+                    if 0 <= idx < self._vis_count:
+                        tid = self._vis_base + idx
+            if tid is None:
+                out.extend(self._encode_plain(tok_text))
+            else:
+                out.append(tid)
             pos = m.end()
             if marks is not None:
                 marks.append((pos, len(out)))
@@ -484,6 +722,33 @@ class Tokenizer:
         """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match."""
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
+
+    def segments_prompt(self, segments) -> tuple[str, list[tuple[int, int]]]:
+        """A prompt a renderer gives as segments - (text, trusted) pairs, ERNIE 5.5's `EncodeSegment` - as the text and
+        the `plain` spans encode(text, parse_special=True, plain=...) takes: every untrusted segment's span.  That is
+        ErnieChatTokenizer.encode_segments' rule (the literals matched only inside a trusted segment, the ordinary text
+        between two literals encoded as one run across segments) wherever no literal crosses a segment boundary, which
+        the renderer never writes; one that does is refused, not encoded another way."""
+        text: list[str] = []
+        plain: list[tuple[int, int]] = []
+        bounds: list[int] = []
+        pos = 0
+        for seg_text, trusted in segments:
+            if not seg_text:
+                continue
+            if not trusted:
+                plain.append((pos, pos + len(seg_text)))
+            text.append(seg_text)
+            pos += len(seg_text)
+            bounds.append(pos)
+        joined = "".join(text)
+        if self._special_re is not None:
+            cuts = bounds[:-1]
+            for m in self._special_re.finditer(joined):
+                k = bisect.bisect_right(cuts, m.start())
+                if k < len(cuts) and cuts[k] < m.end():
+                    raise ValueError("the literal %r at %d crosses a segment boundary" % (m.group(0), m.start()))
+        return joined, plain
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""

@@ -156,6 +156,7 @@ async function loadHealth() {
       health = await (await fetch("health")).json();
       renderEmptyChat();
       paintCtxRing();                    // the model's context is known now
+      $("tab-btn-chat").hidden = !!(health.image_only || health.llm === false);
       $("tab-btn-images").hidden = !health.image_generation;
       $("img-note").hidden = !health.image_note;
       $("img-note").textContent = health.image_note || "";
@@ -168,6 +169,7 @@ async function loadHealth() {
       imgModels();
       thinkingButtons();
       if (["#images", "#tools"].includes(location.hash) && health.image_generation) showTab(location.hash.slice(1));
+      else if (health.image_only || health.llm === false) showTab(!$("tab-btn-images").hidden ? "images" : "tools");
       $("tab-btn-translate").hidden = !health.translation;
       if (location.hash === "#translate" && health.translation) showTab("translate");
       return;                            // the callers wait for the real health, e.g. to read kept replies
@@ -596,6 +598,7 @@ function render(m) {
   pillLive = {lanes, idle};
   renderPillPop();
   chatVideoNote(live.video);
+  chatVisionDetail(eng.vision);
   modelButton(live);
   // issue #10: an engine that stopped in a request says why once (the server starts it again for the next one)
   const fail = m.engine_failure;
@@ -1027,15 +1030,15 @@ function facts(el, rows) {
   el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
     `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
 }
-// INFO cvec=project:4-44[:singleL] | add:A-B | 0
+// INFO cvec=block-project:0-47[:singleL] | project:A-B[:singleL] | add:A-B | 0
 function projectionText(c) {
   if (!c || c === "0" || c === 0) return null;
   const [mode, range, single] = String(c).split(":");
   const [a, b] = (range || "").split("-");
   const vars = {a, b, single: single ? tr("about.projSingle", " (layer {n}'s direction)", {n: single.replace("single", "")}) : ""};
-  return mode === "project"
-    ? tr("about.projProject", "Projection control vector on layers {a}–{b}{single}. Per chat in Sampling. Its package describes the vector as a refusal-direction projection; measure the speed yourself", vars)
-    : tr("about.projAdd", "Additive control vector on layers {a}–{b}{single}. Per chat in Sampling. Its package describes the vector as a refusal-direction projection; measure the speed yourself", vars);
+  return mode === "project" || mode === "block-project"
+    ? tr("about.projProject", "Refusal-removal projection control vector on layers {a}–{b}{single}. Toggle per chat in Settings.", vars)
+    : tr("about.projAdd", "Additive refusal-removal control vector on layers {a}–{b}{single}. Toggle per chat in Settings.", vars);
 }
 // the picture reader that serves: where it runs and how many tokens a picture becomes (an older server: on or off)
 function visionText(eng) {
@@ -1113,7 +1116,7 @@ function renderAbout(eng, hw, st, xeKernel) {
     ...gpuPlanRows(eng, hw, st),
     [tr("about.vision", "Reading images"), visionText(eng)],
     ...imageModelRows(eng.image_models),
-    [tr("about.projection", "Experimental speed projection"), projectionText(eng.cvec)],
+    [tr("about.projection", "Refusal removal"), projectionText(eng.cvec)],
     [tr("igc.label", "Intel compiler"), eng.igc_workaround && eng.igc_workaround !== "none" ? tr("igc.about", "IGC {version} has a bug (2.27 to 2.30 miscompile some reads for Xe2 and later GPUs); XeStrata works around it, the decode of short prompts up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}) : null],
     [tr("xekernel.label", "Linux kernel"), xeKernel ? tr("xekernel.about", "Linux {version} lacks the fix of the xe driver's CVE-2026-68264 (a GPU memory bind that is retried can crash the driver). Update the kernel; a container (Podman, incus) runs on the host's kernel.", {version: xeKernel}) : null],
     [tr("svm.label", "xe driver's SVM"), eng.svm_workaround && eng.svm_workaround !== "none" ? tr("svm.about", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeStrata works around nothing here; switch to Ubuntu 26.04's HWE kernel (linux-hwe-7.3), use Fedora 44 or 45, or stay on a kernel without the error (Ubuntu's 7.0.0-38 or earlier).", {version: eng.svm_workaround}) : null],
@@ -1155,7 +1158,9 @@ function textBlock(t) {
 }
 const TERM_ROLES = {model: () => tr("terms.roleModel", "Text model"), mmproj: () => tr("terms.roleMmproj", "Picture reader of the text model"),
   image: () => tr("terms.roleImage", "Image model"), tool: () => tr("terms.roleTool", "Image tool"), lora: () => tr("terms.roleLora", "LoRA"),
-  translation: () => tr("terms.roleTranslation", "Translation model"), speed_projection: () => tr("about.projection", "Experimental speed projection")};
+  translation: () => tr("terms.roleTranslation", "Translation model"),
+  refusal_removal: () => tr("about.projection", "Refusal removal"),
+  speed_projection: () => tr("about.projection", "Refusal removal")};
 let termsTimer = null;
 async function loadTerms() {
   let got;
@@ -2049,7 +2054,7 @@ function apiMessages(partial, msgs = messages, live = busy && busy.msg) {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m) + (m.ctx ? `\n\n${m.ctx}` : "");
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
+        ...imgs.map((i) => ({type: "image_url", image_url: i.detail ? {url: i.url, detail: i.detail} : {url: i.url}}))] : text});
     } else if (m !== live) {                           // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     } else if (partial) {
@@ -2414,7 +2419,7 @@ async function generateReply(opts = {}) {
   if (settings.temperature > 0 && settings.min_p !== "" && settings.min_p != null) body.min_p = +settings.min_p;
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
-  if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
+  if (projectionLoaded()) body.refusal_removal = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
   if (settings.skills !== false && userSkillsOn()) body.xestrata_skills = true;   // the skills the user added (load_skill)
   if (health.translation) body.xestrata_translate = true;   // translations go to the translation model (its tool)
@@ -2563,7 +2568,7 @@ async function generateReply(opts = {}) {
     // a resumed answer was read in one go (resumeReplies): its speed is not known here
     const secs = opts.resume ? 0 : (performance.now() - firstAt - toolMs) / 1000;
     m.meta = tr("chat.tokens", "{n} tokens", {n: fmt(n)}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
+             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "refusal removal on")}` : ` · ${tr("chat.projectionOff", "refusal removal off")}`) : "");
   } else if (m.stopped) {
     m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
@@ -2680,8 +2685,9 @@ function addFiles(files) {
     if (f.type.startsWith("image/")) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model was set up for text only.")); continue; }
       if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
+      const detail = currentVisionDetail();
       const r = new FileReader();
-      r.onload = () => { attachments.push({kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result}); renderAttachments(); };
+      r.onload = () => { attachments.push({kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result, detail}); renderAttachments(); };
       r.readAsDataURL(f);
       continue;
     }
@@ -2713,7 +2719,7 @@ function userText(m) {
 function attachChip(a, kind) {
   const c = document.createElement("span"), name = a.name || tr("chat.image", "image");
   c.className = "chip";
-  c.title = name;
+  c.title = a.detail ? `${name} (${visionDetailLabel(a.detail)})` : name;
   c.innerHTML = icon(kind, "st-icon st-icon--sm");
   const can = a.url || typeof a.text === "string";
   const n = document.createElement(can ? "button" : "span");
@@ -3135,7 +3141,7 @@ function sharedDefaults(s) {
   if (+s.temperature > 0 && s.min_p !== "" && s.min_p != null) d.min_p = +s.min_p;
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
-  if (projectionLoaded()) d.experimental_speed_projection = s.esp !== false;
+  if (projectionLoaded()) d.refusal_removal = s.esp !== false;
   if (s.script) d.script_guard = scriptGuard(s);      // only a choice of the user's, as the values above
   if (s.compress) d.context_compress = s.compress;
   return d;
@@ -3433,6 +3439,9 @@ const INFO = {   // "\n" between lines, "- " before a list's items
   bgRefine: () => tr("info.bgRefine", "Estimates the subject's own colors at its edge, so that the old background's color does not stay on the edge on another background (on by default)."),
   bgGrow: () => tr("info.bgGrow", "Moves the cut's edge out by this many pixels; below 0, in."),
   bgBlur: () => tr("info.bgBlur", "Softens the cut's edge: the blur's radius in pixels."),
+  vecPreset: () => tr("info.vecPreset", "Quick temperature presets for Unlimited-SVG: 0.0 (greedy) for logos, icons and diagrams; 0.2 for balanced graphics; 0.6 for photos and rich illustrations."),
+  vecTemp: () => tr("info.vecTemp", "Sampling temperature (0 to 1). 0 is deterministic greedy decoding; 0.5 to 0.8 works better for photographs and complex illustrations."),
+  vecMaxTokens: () => tr("info.vecMaxTokens", "Maximum number of SVG tokens generated (64 to 30000). Keep 30000 for intricate illustrations."),
   steps: () => tr("info.steps", "The sampler's steps: more is slower and often finer, up to a point. Empty: the model's own (Turbo models take few)."),
   cfg: () => tr("info.cfg", "How strongly the picture follows the prompt over the negative prompt (classifier-free guidance). Higher follows the words more; too high oversaturates. 1 turns it off and is faster."),
   strength: () => tr("info.strength", "How much of the first image is changed (above 0, at most 1): the lower, the more of it is kept, and the fewer steps run. By default 1 for an edit, 0.87 for drawing from an image (img2img)."),
@@ -3585,6 +3594,59 @@ function fitChatImages() {
 }
 $("chat-images").onchange = () => { store.set("chat_images", $("chat-images").value); fitChatImages(); };
 window.addEventListener("resize", fitChatImages);   // its padding follows the width (app.css)
+// Image detail for newly attached pictures (from /metrics engine.vision.max_tokens):
+// shows the configured default tier and below (hidden when default is low; xhigh omitted on CPU).
+let visionDetailState = {tiers: ["low"], def: "low"};
+function visionDetailRange(v) {
+  if (!v || v.error || !health.images) return {tiers: [], def: "low"};
+  const isCpu = v.kind === "cpu" || /CPU/.test(v.encoder || "");
+  const mt = Number(v.max_tokens);
+  if (isCpu) {
+    return (mt === 0 || mt >= 1024) ? {tiers: ["low", "high"], def: "high"} : {tiers: ["low"], def: "low"};
+  }
+  if (mt === 0 || mt >= 8192) return {tiers: ["low", "high", "xhigh"], def: "xhigh"};
+  if (mt >= 4096) return {tiers: ["low", "high"], def: "high"};
+  return {tiers: ["low"], def: "low"};
+}
+function visionDetailLabel(tier) {
+  if (tier === "xhigh") return tr("chatDetail.xhigh", "Detail: xhigh");
+  if (tier === "high") return tr("chatDetail.high", "Detail: high");
+  return tr("chatDetail.low", "Detail: low");
+}
+function currentVisionDetail() {
+  const sel = $("chat-detail");
+  if (sel && !$("chat-detail-box").hidden && visionDetailState.tiers.includes(sel.value)) return sel.value;
+  return visionDetailState.def || "low";
+}
+function fitChatDetail() {
+  const sel = $("chat-detail"), o = sel && sel.options[sel.selectedIndex];
+  if (!o) return;
+  const cs = getComputedStyle(sel), g = (fitChatImages.c || (fitChatImages.c = document.createElement("canvas"))).getContext("2d");
+  g.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
+  sel.style.width = `${Math.ceil(g.measureText(o.text).width + pad + 24)}px`;
+}
+function chatVisionDetail(v) {
+  const sel = $("chat-detail"), box = $("chat-detail-box");
+  if (!sel || !box) return;
+  const info = visionDetailRange(v === undefined ? (lastMetrics && lastMetrics.engine && lastMetrics.engine.vision) : v);
+  visionDetailState = info;
+  const show = info.tiers.length > 1;
+  box.hidden = !show;
+  if (!show) { sel.replaceChildren(); sel.dataset.key = ""; return; }
+  const saved = store.get("chat_vision_detail", "");
+  const prev = sel.value || saved || info.def;
+  const want = info.tiers.includes(prev) ? prev : info.def;
+  const key = info.tiers.map((t) => `${t}:${visionDetailLabel(t)}`).join("|");
+  if (sel.dataset.key !== key) {
+    sel.replaceChildren(...info.tiers.map((t) => new Option(visionDetailLabel(t), t)));
+    sel.dataset.key = key;
+  }
+  sel.value = want;
+  fitChatDetail();
+}
+$("chat-detail").onchange = () => { store.set("chat_vision_detail", $("chat-detail").value); fitChatDetail(); };
+window.addEventListener("resize", fitChatDetail);
 // the chat's web search (the server's search_url): on or off, kept here; on sends web_search_options
 function chatSearch() {
   const sel = $("chat-search"), was = sel.value || store.get("chat_search", "on");
@@ -3630,6 +3692,7 @@ function gpuMoved(fig) {
 }
 function imgModels() {
   chatImages();
+  chatVisionDetail();
   chatSearch();
   gpuPicks();
   const ms = health.image_models || [], sel = $("img-model"), was = sel.value;
@@ -4793,8 +4856,8 @@ async function auxWait(err, signal, show) {
 // /v1/images/segmentations (prompt, task, model, score_threshold, mask_threshold), the background removed
 // /v1/images/remove-background (model, operating_resolution, refine_foreground, mask_only, background_color, mask_grow,
 // mask_blur, output_format).  The image is one of this browser's files or one the Images tab sends (toolOpen).
-const TOOL_NAMES = {upscale: "upscale_image", fix: "fix_image", segment: "find_region", rembg: "remove_background"};
-let toolKind = store.get("tool_kind", "upscale"), toolSrc = null, toolAbort = null, toolTimer = 0, toolLast = null;
+const TOOL_NAMES = {upscale: "upscale_image", fix: "fix_image", segment: "find_region", rembg: "remove_background", vectorize: "vectorize_image"};
+let toolKind = store.get("tool_kind", "upscale"), toolSrc = null, toolAbort = null, toolTimer = 0, toolLast = null, toolSvgUrl = null;
 // the tools some image model offers (/health's defaults.tools): the tab, and each tool's button
 function toolsSetup() {
   const ms = health.image_models || [];
@@ -4814,10 +4877,12 @@ function toolsSetup() {
 }
 // the tool's name (its button) and what it does
 const toolRunText = (k) => k === "fix" ? tr("tool.fix", "Fix parts") : k === "segment" ? tr("tool.segment", "Find parts")
-  : k === "rembg" ? tr("tool.rembg", "Remove background") : tr("tool.upscale", "Upscale");
+  : k === "rembg" ? tr("tool.rembg", "Remove background") : k === "vectorize" ? tr("tool.vectorize", "Vectorize (SVG)")
+  : tr("tool.upscale", "Upscale");
 const toolAboutText = (k) => k === "fix" ? tr("tool.aboutFix", "Finds faces, hands or people and draws each again, finer. The image keeps its size.")
   : k === "segment" ? tr("tool.aboutSegment", "Finds the parts the words name. A mask found here can be the mask of an edit in the Images tab.")
   : k === "rembg" ? tr("tool.aboutRembg", "Cuts the subject out (BiRefNet): a PNG with a transparent background, or its mask.")
+  : k === "vectorize" ? tr("tool.aboutVectorize", "Converts a raster image into an editable SVG vector (Unlimited-SVG). Transparent images are composited onto white.")
   : tr("tool.aboutUpscale", "Makes the image larger on the GPU; with the redraw, the image model draws the larger picture again for detail.");
 // The fields several tools show (the prompt, the image model, the seed) hold the chosen tool's values; the others'
 // are kept aside and come back with their tool, so that nothing one tool was given goes with another's request
@@ -4855,11 +4920,11 @@ function toolShow() {
   $("tool-about").textContent = toolAboutText(k);
   const redraw = $("tool-up-redraw").checked;
   $("tool-up-strength-f").hidden = !redraw;
-  $("tool-prompt-f").hidden = k === "rembg" || (k === "upscale" && !redraw);
+  $("tool-prompt-f").hidden = k === "rembg" || k === "vectorize" || (k === "upscale" && !redraw);
   $("tool-prompt-l").textContent = k === "segment" ? tr("tool.promptParts", "The parts to find (a few words: hair, the sky)")
     : k === "fix" ? tr("tool.promptFix", "Prompt (optional: each part's own words otherwise)")
     : tr("tool.promptRedraw", "What the picture shows (the redraw's prompt)");
-  $("tool-model-f").hidden = $("tool-model").options.length < 2 || (k === "upscale" && !redraw);
+  $("tool-model-f").hidden = k === "vectorize" || $("tool-model").options.length < 2 || (k === "upscale" && !redraw);
   $("tool-seed-f").hidden = k === "upscale" && !redraw;
   toolFormat();
   toolUpSize();
@@ -4937,6 +5002,12 @@ function toolRequest() {
             ...(num("tool-seg-score") != null && {score_threshold: num("tool-seg-score")}),
             ...(num("tool-seg-mask") != null && {mask_threshold: num("tool-seg-mask")})}];
   }
+  if (k === "vectorize") {
+    return ["v1/images/vectorize", {...body,
+            ...(num("tool-vec-temp") != null && {temperature: num("tool-vec-temp")}),
+            ...(num("tool-vec-max") != null && {max_tokens: num("tool-vec-max")}),
+            ...(seed != null && {seed}), response_format: "json"}];
+  }
   return ["v1/images/remove-background", {...body, model: $("tool-bg-model").value,
           ...($("tool-bg-res").value.trim() && {operating_resolution: $("tool-bg-res").value.trim()}),
           refine_foreground: $("tool-bg-refine").checked, mask_only: $("tool-bg-mask").checked,
@@ -4947,12 +5018,24 @@ function toolRequest() {
 // the result: the new picture over the image (a divider to compare them), or the parts found drawn over it
 function toolResult(r) {
   toolLast = r;
+  if (toolSvgUrl) { URL.revokeObjectURL(toolSvgUrl); toolSvgUrl = null; }
   const after = $("tool-after"), ov = $("tool-overlay");
   after.hidden = ov.hidden = $("tool-split").hidden = $("tool-divider").hidden = true;
-  $("tool-found").hidden = $("tool-to-mask").hidden = true;
+  $("tool-found").hidden = $("tool-to-mask").hidden = $("tool-copy-svg").hidden = $("tool-svg-box").hidden = true;
   $("tool-actions").hidden = $("tool-info-box").hidden = !r;
   if (!r) return;
   $("tool-info").textContent = r.info;
+  if (r.svg) {
+    toolSvgUrl = URL.createObjectURL(new Blob([r.svg], {type: "image/svg+xml"}));
+    after.src = toolSvgUrl;
+    after.hidden = $("tool-split").hidden = $("tool-divider").hidden = false;
+    toolSplit();
+    Object.assign($("tool-save"), {href: toolSvgUrl, download: r.name});
+    $("tool-save").hidden = $("tool-copy-svg").hidden = $("tool-svg-box").hidden = false;
+    $("tool-to-ref").hidden = true;
+    $("tool-svg-code").textContent = r.svg;
+    return;
+  }
   if (r.url) {
     after.src = r.url;
     after.hidden = $("tool-split").hidden = $("tool-divider").hidden = false;
@@ -5048,7 +5131,16 @@ $("tool-to-mask").onclick = async () => {
   if (img.complete && img.naturalWidth && c.width) paint(); else img.addEventListener("load", () => setTimeout(paint, 0), {once: true});
 };
 $("tool-to-ref").onclick = () => toolLast && imgUseAsRef(toolLast.url, toolLast.name);
+$("tool-copy-svg").onclick = () => toolLast && toolLast.svg && copyText(toolLast.svg, $("tool-copy-svg"));
 $("tool-copy").onclick = () => toolLast && copyText(JSON.stringify(toolLast.req, null, 2), $("tool-copy"));
+$("tool-vec-preset").onchange = () => {
+  const v = $("tool-vec-preset").value;
+  if (v !== "custom") { $("tool-vec-temp").value = v; $("tool-vec-temp").dispatchEvent(new Event("input", {bubbles: true})); }
+};
+$("tool-vec-temp").addEventListener("input", () => {
+  const v = String(Number($("tool-vec-temp").value));
+  $("tool-vec-preset").value = ["0", "0.2", "0.6"].includes(v) ? v : "custom";
+});
 $("tool-sam-license").onclick = (ev) => $("img-sam-license").onclick(ev);
 // The seconds left from how fast the bar has moved lately (its last 20 s), not since the button was pressed: the time
 // before the job moves it (the upload, the queue, a weights' download, the model's start) and a bar that starts again
@@ -5135,6 +5227,11 @@ $("tool-form").onsubmit = async (ev) => {
       toolResult({req: body, info: imgInfoText(url, body, [`model: ${j.model}`, `task: ${j.task}`, `found: ${items.length}`, `seconds: ${seconds}`]),
                   found: {items, width: j.width, height: j.height, prompt: body.prompt}});
       $("tool-sam-license").hidden = !(j.xestrata && /license/.test(j.xestrata.fallback || ""));
+    } else if (url.endsWith("vectorize")) {
+      const xs = j.xestrata || {};
+      const answer = [`model: ${j.model}`, j.width ? `size: ${j.width}x${j.height}` : "",
+                      xs.tokens != null ? `tokens: ${xs.tokens}` : "", `seconds: ${seconds}`].filter(Boolean);
+      toolResult({svg: j.svg, name: "xestrata-vectorize.svg", req: body, info: imgInfoText(url, body, answer)});
     } else {
       const fmt = j.output_format || "png", d = j.data[0];
       const fix = j.xestrata && j.xestrata.fix;   // the parts' fix's regions found and drawn again

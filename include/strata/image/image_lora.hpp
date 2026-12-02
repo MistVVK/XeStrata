@@ -363,7 +363,7 @@ public:
     /// int8 values then their n scales: the delta turned the same way, the rows quantized again), 8 Q8_0 (its blocks
     /// quantized again); the 8-bit ones rounded with a fixed dither, as a delta under half a step would round away.  `tmp` holds n * k floats, `at16` k * the largest rank values.  bakeable() layers only.
     void bake(int type, void* w, int64_t n, int64_t k, prefill::Gemm& gemm, float* tmp, uint16_t* at16,
-              void* stream) const;
+              void* stream, bool regular = false) const;
 
     /// The base product's factors over all of the weight's rows, 1 where no DoRA part changes the row: made from the
     /// parts (`rows`: the weight's rows), on the GPU once the DiT has bound them all.  null: no part is a DoRA's.

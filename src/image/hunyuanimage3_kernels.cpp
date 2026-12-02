@@ -7,6 +7,7 @@
 // `gpu` and `gpulayer`), and tile/local-memory versions come once the values agree.
 
 #include "strata/image/hunyuanimage3_kernels.hpp"
+#include "strata/image/comfy_quant_kernels.hpp"
 #include "strata/image/qi_kernels.hpp"
 
 #include "dit_rows.hpp"
@@ -16,6 +17,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qk_norm_rope.hpp"
 #include "strata/kernels/rows_cols.hpp"
+#include "strata/prefill/kernels.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -36,20 +38,8 @@ void finish(void* stream, const sycl::event& e, const char* what) {
     if (!stream) core::Runtime::get().wait(e, what);
 }
 
-// An FP8 e4m3 byte as a float: 4 exponent bits with a bias of 7, 3 mantissa bits, no inf and no NaN in the
-// files.  e=0 is a subnormal m/8 * 2^-6 (the dequantization was calibrated against the BF16 weights,
-// CALIB-2026-10-23.md).
-float e4m3(uint8_t b) {
-    const uint32_t s = (b >> 7) & 1, e = (b >> 3) & 0xF, m = b & 7;
-    // a normal one is the float with the same mantissa bits and the exponent rebiased (exact, no pow)
-    const float v = e == 0 ? (float) m * 0.001953125f                 // m / 8 * 2^-6
-                           : sycl::bit_cast<float>(((e + 120u) << 23) | (m << 20));
-    return s ? -v : v;
-}
-
 }  // namespace hunyuanimage3_detail
 
-using hunyuanimage3_detail::e4m3;
 using hunyuanimage3_detail::f16_from_f32;
 using hunyuanimage3_detail::f32_from_f16;
 using hunyuanimage3_detail::finish;
@@ -71,39 +61,12 @@ void hunyuanimage3_rotate16(const uint16_t* x16, int64_t rows, int64_t K, int64_
 void hunyuanimage3_w4a8_dequant16(const int8_t* codes, const uint8_t* s_rel, const float* s_channel, const float* codebook,
                         int64_t r0, int64_t r1, int64_t N, int64_t K, int64_t group, uint16_t* out16,
                         void* stream) {
-    if (r1 <= r0) return;
-    (void) N;
-    const int64_t rows = r1 - r0;
-    if (K % group != 0 || group % 2 != 0)
-        throw std::runtime_error("hunyuanimage3_w4a8_dequant16: " + std::to_string(K) + " columns in groups of " +
-                                 std::to_string(group));
-    // a work-item a group: its scale read and decoded once for the group's values
-    const int64_t groups = K / group;
-    const auto e = kernels::for_rows_cols(queue_for(stream), rows, groups, [=](int64_t r, int64_t g) {
-            const float sg = e4m3(s_rel[r * groups + g]);
-            const float sc = s_channel[r];
-            const uint8_t* const src = reinterpret_cast<const uint8_t*>(codes) + r * (K / 2) + g * (group / 2);
-            uint16_t* const dst = out16 + r * K + g * group;
-            for (int64_t c = 0; c < group / 2; ++c) {
-                // the even column (2c) in the low nibble, the odd (2c+1) in the high: measured against the BF16
-                // weights (the other order gives cos 0.02)
-                const uint8_t byte = src[c];
-                dst[2 * c] = f16_from_f32(codebook[byte & 0xF] * sg * sc);
-                dst[2 * c + 1] = f16_from_f32(codebook[byte >> 4] * sg * sc);
-            }
-        });
-    finish(stream, e, "hunyuanimage3_w4a8_dequant16");
+    comfy_w4a8_dequant16(codes, s_rel, s_channel, codebook, r0, r1, N, K, group, out16, stream);
 }
 
 void hunyuanimage3_int8_dequant16(const int8_t* w, const float* row_scale, int64_t r0, int64_t r1, int64_t N, int64_t K,
                         uint16_t* out16, void* stream) {
-    if (r1 <= r0) return;
-    (void) N;
-    const int64_t rows = r1 - r0;
-    const auto e = kernels::for_rows_cols(queue_for(stream), rows, K, [=](int64_t r, int64_t c) {
-            out16[r * K + c] = f16_from_f32((float) w[r * K + c] * row_scale[r]);
-        });
-    finish(stream, e, "hunyuanimage3_int8_dequant16");
+    comfy_int8_dequant16(w, row_scale, r0, r1, N, K, out16, stream);
 }
 
 void hunyuanimage3_rope_angles(const int32_t* pos_y, const int32_t* pos_x, int64_t T, int64_t head_dim, float theta,
@@ -181,27 +144,7 @@ void hunyuanimage3_copy16(const uint16_t* src16, uint16_t* dst16, int64_t n, voi
 
 void hunyuanimage3_route_lists(const int32_t* idx, const float* wt, int64_t T, int64_t K, int64_t E, int32_t* bounds,
                                int32_t* rows, float* w, int32_t* cursor, void* stream) {
-    if (T <= 0) return;
-    sycl::queue& q = queue_for(stream);
-    const int64_t n = T * K;
-    using ref = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device>;
-    // the counts (an entry a work-item), their prefix, then each entry into its expert's next place: the order
-    // within an expert is the atomics', which changes no row's product (each row is its own)
-    q.memset(bounds, 0, (size_t) (E + 1) * sizeof(int32_t));
-    q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) { ref(bounds[idx[id[0]] + 1]).fetch_add(1); });
-    q.single_task([=]() {
-        for (int64_t ex = 0; ex < E; ++ex) {
-            bounds[ex + 1] += bounds[ex];
-            cursor[ex] = bounds[ex];
-        }
-    });
-    const auto e = q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
-        const int64_t i = (int64_t) id[0];
-        const int32_t at = ref(cursor[idx[i]]).fetch_add(1);
-        rows[at] = (int32_t) (i / K);
-        w[at] = wt[i];
-    });
-    finish(stream, e, "hunyuanimage3_route_lists");
+    prefill::moe_route_lists(idx, wt, T, K, E, bounds, rows, w, cursor, stream);
 }
 
 void hunyuanimage3_grid_in16(const float* x, int64_t C, int64_t P, uint16_t* out16, void* stream, uint16_t* lo16) {

@@ -760,6 +760,29 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     return true;
 }
 
+bool ExpertCache::fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err) {
+    if (items.empty()) return true;
+    std::vector<strata::gpu::CopyOp> ops;
+    ops.reserve(items.size());
+    for (const BatchFill& it : items) {
+        size_t n = 0;
+        if (!slot_copy_size(it.slot, it.bytes, n, err)) return false;
+        uint8_t* dst = device_slot(it.slot);
+        if (dst == nullptr || it.host_blob == nullptr) {
+            err = dst == nullptr ? "ExpertCache::fill_slots_queued_batch: slot outside the arena"
+                                 : "ExpertCache::fill_slots_queued_batch: the host blob is null";
+            return false;
+        }
+        ops.push_back(strata::gpu::CopyOp{dst, it.host_blob, n});
+    }
+    if (!strata::gpu::copy_batch_async(ops.data(), ops.size(), nullptr, "ExpertCache batch fill")) {
+        err = std::string("ExpertCache::fill_slots_queued_batch: ") + strata::gpu::last_error();
+        return false;
+    }
+    fills_ += static_cast<int64_t>(ops.size());
+    return true;
+}
+
 bool ExpertCache::sync_queued(std::string& err) {
     const bool e = strata::gpu::stream_sync(0);
     if (!e) {

@@ -50,9 +50,16 @@ bool intel_sub_group_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int
 int f16_env();
 bool f16_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K,
                const std::function<sycl::event()>& f16, const std::function<sycl::event()>& i8);
+bool f16_ep_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K);
 bool wmma_tall_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K,
                      const std::function<sycl::event()>& tall, const std::function<sycl::event()>& mid);
 bool fx_split();
+int64_t core_spread_target(const sycl::device& d, int is);
+bool want_small_wg(sycl::queue& q, int is, int n, int64_t w_rows, int64_t max_rows);
+bool want_slm_splitk(sycl::queue& q, int is, int n, int64_t w_rows, int64_t w_cols, int64_t max_rows);
+bool s4_esimd_try(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
+                  int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
+                  int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, sycl::event& e);
 
 // iq_mmq_grouped's arguments
 struct Product {
@@ -103,8 +110,13 @@ using iq_mmq_xe::intel_shape_of;
 using iq_mmq_xe::intel_sub_group_first;
 using iq_mmq_xe::f16_env;
 using iq_mmq_xe::f16_first;
+using iq_mmq_xe::f16_ep_first;
 using iq_mmq_xe::wmma_tall_first;
 using iq_mmq_xe::fx_split;
+using iq_mmq_xe::core_spread_target;
+using iq_mmq_xe::want_small_wg;
+using iq_mmq_xe::want_slm_splitk;
+using iq_mmq_xe::s4_esimd_try;
 
 namespace mx = sycl::ext::oneapi::experimental::matrix;
 namespace ix = sycl::ext::intel::experimental::matrix;
@@ -163,6 +175,46 @@ struct Sub {
 };
 // the grid bytes (below 128) negated where m is 0xFF
 inline uint32_t signed_bytes(uint32_t g, uint32_t m) { return (g ^ m) + (m & 0x01010101u); }
+// 4-element SWAR unpack for NVFP4 E2M1 codes (avoids 8x software byte_perm on targets without hardware prmt).
+[[maybe_unused]] inline uint32_t nvfp4_swar4(uint32_t nib4) {
+    const uint32_t x = nib4 & 0x07070707u;
+    const uint32_t b2 = (x >> 2) & 0x01010101u;
+    const uint32_t b1 = (x >> 1) & 0x01010101u;
+    const uint32_t b0 = x & 0x01010101u;
+    const uint32_t b21 = b2 & b1;
+    const uint32_t mag = x + (b2 & b0) + ((b21 + (b21 & b0)) << 1);
+    const uint32_t neg = (nib4 >> 3) & (b2 | b1 | b0);
+    return (mag ^ (neg * 0xFFu)) + neg;
+}
+[[maybe_unused]] inline Int2 nvfp4_unpack(int q4) {
+#if defined(__NVPTX__) || defined(__AMDGCN__)
+    return get_int_from_table_16(q4, kvalues_fp4);
+#else
+    const uint32_t u = (uint32_t) q4;
+    return {(int) nvfp4_swar4(u), (int) nvfp4_swar4(u >> 4)};
+#endif
+}
+[[maybe_unused]] inline Int2 iq4nl_unpack(int q4) {
+#if defined(__NVPTX__) || defined(__AMDGCN__)
+    return get_int_from_table_16(q4, kvalues_iq4nl);
+#else
+    const uint32_t u = (uint32_t) q4;
+    const uint32_t lo = (uint32_t) (uint8_t) kvalues_iq4nl[u & 0xFu] |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 8) & 0xFu] << 8) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 16) & 0xFu] << 16) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 24) & 0xFu] << 24);
+    const uint32_t hi = (uint32_t) (uint8_t) kvalues_iq4nl[(u >> 4) & 0xFu] |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 12) & 0xFu] << 8) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 20) & 0xFu] << 16) |
+                        ((uint32_t) (uint8_t) kvalues_iq4nl[(u >> 28) & 0xFu] << 24);
+    return {(int) lo, (int) hi};
+#endif
+}
+// Scatter 4 high bits (b4 & 0xF) to bit 4 of each byte (0x10101010) using only full-rate shifts/masks (zero 32-bit mul).
+[[maybe_unused]] inline uint32_t q5_hi_bits(uint32_t b4) {
+    const uint32_t t = (b4 & 0x3u) | ((b4 & 0xCu) << 14);
+    return ((t & 0x00010001u) << 4) | ((t & 0x00020002u) << 11);
+}
 
 template<int TY> struct Dec;
 template<> struct Dec<16> {   // IQ2_XXS: d (0.5 + ls) / 4
@@ -306,7 +358,7 @@ template<> struct Dec<20> {   // IQ4_NL: d
         const block_iq4_nl* b = reinterpret_cast<const block_iq4_nl*>(row) + sb;
         Sub r;
         for (int j = 0; j < 4; ++j) {
-            const Int2 t = get_int_from_table_16(get_int_b2(b->qs, j), kvalues_iq4nl);
+            const Int2 t = iq4nl_unpack(get_int_b2(b->qs, j));
             r.v[j] = (uint32_t) t.x;
             r.v[4 + j] = (uint32_t) t.y;
         }
@@ -321,7 +373,7 @@ template<> struct Dec<23> {   // IQ4_XS: d (ls - 32)
         const int ib = sb % 8;
         Sub r;
         for (int j = 0; j < 4; ++j) {
-            const Int2 t = get_int_from_table_16(get_int_b4(b->qs, 4 * ib + j), kvalues_iq4nl);
+            const Int2 t = iq4nl_unpack(get_int_b4(b->qs, 4 * ib + j));
             r.v[j] = (uint32_t) t.x;
             r.v[4 + j] = (uint32_t) t.y;
         }
@@ -372,14 +424,14 @@ template<> struct Dec<19> {   // IQ1_S: d (2 ls + 1) (grid +- 1/8), one scale an
         const block_iq1_s* b = reinterpret_cast<const block_iq1_s*>(row) + sb / 8;
         const int ib = sb % 8;
         const int qh = b->qh[ib];
-        // as IQ1_M's: the grid's nibbles (the value + 1) as 8 (value +- 1/8), the delta's sign from bit 15
-        const uint32_t c = qh & 0x8000 ? 0x07070707u : 0x09090909u;
+        // as IQ1_M's: the grid's nibbles (the value + 1) as 8 (value +- 1/8), delta bias folded into carry-free SWAR add
+        const uint32_t c = qh & 0x8000 ? 0x77777777u : 0x79797979u;
         Sub r;
         for (int k = 0; k < 8; k += 2) {
             const int l = k / 2;
             const uint32_t g = iq1s_grid_gpu[b->qs[4 * ib + l] | (((qh >> 3 * l) & 0x07) << 8)];
-            r.v[k] = (((((g & 0x0F0F0F0Fu) << 3) + c) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
-            r.v[k + 1] = ((((((g >> 4) & 0x0F0F0F0Fu) << 3) + c) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+            r.v[k] = (((g & 0x0F0F0F0Fu) << 3) + c) ^ 0x80808080u;
+            r.v[k + 1] = ((((g >> 4) & 0x0F0F0F0Fu) << 3) + c) ^ 0x80808080u;
         }
         r.s0 = r.s1 = (float) b->d * 0.125f * (float) (2 * ((qh >> 12) & 0x07) + 1);
         return r;
@@ -396,11 +448,10 @@ template<> struct Dec<29> {   // IQ1_M: d (2 ls + 1) (grid +- 1/8), a scale per 
             const int l = k / 2;
             const int qh = b->qh[2 * ib + l / 2] >> (4 * (l % 2));
             const uint32_t g = iq1s_grid_gpu[b->qs[4 * ib + l] | ((qh & 0x07) << 8)];
-            // the grid's nibbles (0 .. 2, the value + 1) as 8 (value +- 1/8): 8 nibble + 9 or 7, then 16 off each
-            // byte without a borrow crossing bytes (as q2_0_bytes)
-            const uint32_t c = qh & 0x08 ? 0x07070707u : 0x09090909u;
-            r.v[k] = (((((g & 0x0F0F0F0Fu) << 3) + c) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
-            r.v[k + 1] = ((((((g >> 4) & 0x0F0F0F0Fu) << 3) + c) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+            // the grid's nibbles (0 .. 2, the value + 1) as 8 (value +- 1/8): carry-free SWAR (8 nibble + (128 + 7/9 - 16)) ^ 0x80
+            const uint32_t c = qh & 0x08 ? 0x77777777u : 0x79797979u;
+            r.v[k] = (((g & 0x0F0F0F0Fu) << 3) + c) ^ 0x80808080u;
+            r.v[k + 1] = ((((g >> 4) & 0x0F0F0F0Fu) << 3) + c) ^ 0x80808080u;
         }
         const uint16_t* sc = reinterpret_cast<const uint16_t*>(b->scales);
         const float d = iq1m_scale(sc) * 0.125f;
@@ -429,10 +480,9 @@ template<> struct Dec<2> {   // Q4_0: d (code - 8), element j in qs[j]'s low nib
         for (int j = 0; j < 4; ++j) {
             const uint32_t w = (uint32_t) get_int_b2(b->qs, j);
             const uint32_t lo = w & 0x0F0F0F0Fu, hi = (w >> 4) & 0x0F0F0F0Fu;
-            // each nibble 0..15 -> the signed byte (code - 8): flip the sign bit, then sign-extend it into the byte
-            const uint32_t cl = lo ^ 0x08080808u, ch = hi ^ 0x08080808u;
-            r.v[j] = cl | ((cl & 0x08080808u) * 0x1Eu);
-            r.v[4 + j] = ch | ((ch & 0x08080808u) * 0x1Eu);
+            // 4-element SWAR centering: nibble n in [0..15] -> (n + 0x78) ^ 0x80 == int8(n - 8), carry-free.
+            r.v[j] = (lo + 0x78787878u) ^ 0x80808080u;
+            r.v[4 + j] = (hi + 0x78787878u) ^ 0x80808080u;
         }
         r.s0 = r.s1 = (float) b->d;
         return r;
@@ -450,7 +500,7 @@ template<> struct Dec<14> {   // Q6_K: d scale (6-bit value - 32), a scale per 1
             const uint32_t ql = (uint32_t) get_int_b2(b->ql, 16 * n + 8 * (j & 1) + k);
             const uint32_t qh = (uint32_t) get_int_b2(b->qh, 8 * n + k);
             const uint32_t v = ((ql >> (4 * (j >> 1))) & 0x0F0F0F0Fu) | (((qh >> (2 * j)) & 0x03030303u) << 4);
-            r.v[k] = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;   // less 32 in each byte, no borrow across
+            r.v[k] = (v + 0x60606060u) ^ 0x80808080u;   // carry-free SWAR: v - 32 in each byte
         }
         const float d = (float) b->d;
         r.s0 = d * (float) b->scales[8 * n + 2 * j];
@@ -467,13 +517,10 @@ template<> struct Dec<6> {   // Q5_0: d ((5-bit value) - 16), the high bits in q
         Sub r;
         for (int k = 0; k < 4; ++k) {   // values 4k .. 4k + 3 in the low nibbles, 16 + 4k .. in the high ones
             const uint32_t ql = (uint32_t) get_int_b2(b->qs, k);
-            uint32_t h0 = 0, h1 = 0;
-            for (int t = 0; t < 4; ++t) {
-                h0 |= ((qh >> (4 * k + t)) & 1u) << (8 * t + 4);
-                h1 |= ((qh >> (4 * k + t + 16)) & 1u) << (8 * t + 4);
-            }
-            r.v[k] = ((((ql & 0x0F0F0F0Fu) | h0) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
-            r.v[4 + k] = (((((ql >> 4) & 0x0F0F0F0Fu) | h1) | 0x80808080u) - 0x10101010u) ^ 0x80808080u;
+            const uint32_t h0 = q5_hi_bits(qh >> (4 * k));
+            const uint32_t h1 = q5_hi_bits(qh >> (4 * k + 16));
+            r.v[k] = (((ql & 0x0F0F0F0Fu) | h0) + 0x70707070u) ^ 0x80808080u;
+            r.v[4 + k] = ((((ql >> 4) & 0x0F0F0F0Fu) | h1) + 0x70707070u) ^ 0x80808080u;
         }
         r.s0 = r.s1 = (float) b->d;
         return r;
@@ -487,13 +534,8 @@ template<> struct Dec<7> {   // Q5_1: d (5-bit value) + m: Q5_0's bits without i
         Sub r;
         for (int k = 0; k < 4; ++k) {   // values 4k .. 4k + 3 in the low nibbles, 16 + 4k .. in the high ones
             const uint32_t ql = (uint32_t) get_int_b2(b->qs, k);
-            uint32_t h0 = 0, h1 = 0;
-            for (int t = 0; t < 4; ++t) {
-                h0 |= ((qh >> (4 * k + t)) & 1u) << (8 * t + 4);
-                h1 |= ((qh >> (4 * k + t + 16)) & 1u) << (8 * t + 4);
-            }
-            r.v[k] = (ql & 0x0F0F0F0Fu) | h0;
-            r.v[4 + k] = ((ql >> 4) & 0x0F0F0F0Fu) | h1;
+            r.v[k] = (ql & 0x0F0F0F0Fu) | q5_hi_bits(qh >> (4 * k));
+            r.v[4 + k] = ((ql >> 4) & 0x0F0F0F0Fu) | q5_hi_bits(qh >> (4 * k + 16));
         }
         r.s0 = r.s1 = (float) b->dm[0];
         r.m = -(float) b->dm[1];   // the products take the block's values less m
@@ -560,7 +602,7 @@ template<> struct Dec<11> {   // Q3_K: d (6-bit scale - 32) ((2-bit value | high
             const int l = k < 4 ? 4 * k : 16 + 4 * (k - 4);
             const uint32_t q = ((uint32_t) get_int_b2(b->qs + (size_t) 32 * n, l / 4) >> (2 * j)) & 0x03030303u;
             const uint32_t h = ((uint32_t) get_int_b2(b->hmask, l / 4) >> (4 * n + j)) & 0x01010101u;
-            r.v[k] = (((q | (h << 2)) | 0x80808080u) - 0x04040404u) ^ 0x80808080u;
+            r.v[k] = ((q | (h << 2)) + 0x7C7C7C7Cu) ^ 0x80808080u;
         }
         const float d = (float) b->d;
         r.s0 = d * (float) scale(b->scales, 8 * n + 2 * j);
@@ -578,8 +620,8 @@ template<> struct Dec<40> {
         const int s0 = 2 * (sb % 2);   // the first of the two sub-blocks
         Sub r;
         for (int k = 0; k < 2; ++k) {
-            const Int2 a = get_int_from_table_16(get_int_b4(b->qs, 2 * (s0 + k)), kvalues_fp4);
-            const Int2 c = get_int_from_table_16(get_int_b4(b->qs, 2 * (s0 + k) + 1), kvalues_fp4);
+            const Int2 a = nvfp4_unpack(get_int_b4(b->qs, 2 * (s0 + k)));
+            const Int2 c = nvfp4_unpack(get_int_b4(b->qs, 2 * (s0 + k) + 1));
             r.v[4 * k + 0] = (uint32_t) a.x;
             r.v[4 * k + 1] = (uint32_t) c.x;
             r.v[4 * k + 2] = (uint32_t) a.y;
@@ -631,7 +673,7 @@ template<> struct Dec<kNativeQ6KRows> {   // Q6_K split by row (native_mmvq.hpp)
         for (int k = 0; k < 8; ++k) {
             const uint32_t l = (uint32_t) get_int_b2(ql + 32 * (ptrdiff_t) (j & 1), k), h = (uint32_t) get_int_b2(qh, k);
             const uint32_t v = ((l >> (4 * (j >> 1))) & 0x0F0F0F0Fu) | (((h >> (2 * j)) & 0x03030303u) << 4);
-            r.v[k] = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+            r.v[k] = (v + 0x60606060u) ^ 0x80808080u;
         }
         const float d = (float) *reinterpret_cast<const sycl::half*>(row + bpr * 208 + blk * 2);
         r.s0 = d * (float) sc[2 * (ptrdiff_t) j];
@@ -687,12 +729,18 @@ template<> struct Dec<kNativeQ8Rows> {   // Q8_0 split by row (native_mmvq.hpp):
 template<int C> struct DecSk {
     static constexpr int QK = 256;
     static constexpr int BSZ = C == 2 ? 70 : C == 3 ? 102 : C == 4 ? 134 : C == 5 ? 166 : C == 6 ? 198 : 262;
-    // the four bytes of value pairs' bits spread one to a byte: 2 bits of b (S2's) or 4 of x (S4's) at a time
-    static uint32_t spread2(uint32_t b) { return (b & 3u) | (b >> 2 & 3u) << 8 | (b >> 4 & 3u) << 16 | (b >> 6 & 3u) << 24; }
-    static uint32_t spread4(uint32_t x) { return (x & 15u) | (x >> 4 & 15u) << 8 | (x >> 8 & 15u) << 16 | (x >> 12 & 15u) << 24; }
-    static uint32_t spread1(uint32_t h) { return (h & 1u) | (h & 2u) << 7 | (h & 4u) << 14 | (h & 8u) << 21; }
+    // SWAR bit-spread helpers: 1, 2 or 4 bits per element packed into four bytes without branches.
+    static uint32_t spread2(uint32_t b) {
+        const uint32_t t = (b & 0x0Fu) | ((b & 0xF0u) << 12);
+        return (t & 0x00030003u) | ((t & 0x000C000Cu) << 6);
+    }
+    static uint32_t spread4(uint32_t x) {
+        const uint32_t t = (x & 0x00FFu) | ((x & 0xFF00u) << 8);
+        return (t & 0x000F000Fu) | ((t & 0x00F000F0u) << 4);
+    }
+    static uint32_t spread1(uint32_t h) { return (h * 0x00204081u) & 0x01010101u; }
     // word w (values 4w .. 4w + 3) of the block of 32 from value j0 of the payload pl: the codes q, then 2 q - (2^bits - 1)
-    // a byte each (no byte's 2 q reaches 128: the borrowless subtraction)
+    // a byte each (carry-free SWAR add+xor: 2 q + (128 - half) <= 191 < 256)
     static uint32_t word(const uint8_t* pl, int j0, int w) {
         const int j = j0 + 4 * w;
         if constexpr (C == 8) {
@@ -705,7 +753,7 @@ template<int C> struct DecSk {
             if constexpr (C == 5) v |= spread1(pl[128 + (j >> 3)] >> (j & 4) & 15u) << 4;
             if constexpr (C == 6) v |= spread2(pl[128 + (j >> 2)]) << 4;
             constexpr uint32_t half = C == 2 ? 3u : C == 3 ? 7u : C == 4 ? 15u : C == 5 ? 31u : 63u;
-            return (((v << 1) | 0x80808080u) - half * 0x01010101u) ^ 0x80808080u;
+            return ((v << 1) + (128u - half) * 0x01010101u) ^ 0x80808080u;
         }
     }
     // the 32 values from value v0 (a multiple of 32) of the stream at s
@@ -865,9 +913,10 @@ constexpr int up128(int b) { return (b + 127) / 128 * 128; }
 // outputs are 64 gate/up pairs, read side by side (the Strata pack) or, for split rows (GGUF), 64 gate rows and the
 // 64 up rows ff further (wrow); the tile goes to local memory over the step's tiles (a barrier before the bodies' last
 // step), its rows' h then rounded into the down product's activations.
-template<int TY, int SGM, int NSGM, bool DP4A = false, bool TAIL = false, int IS = 0, bool REG = false, bool EP = false>
+template<int TY, int SGM, int NSGM, bool DP4A = false, bool TAIL = false, int IS = 0, bool REG = false, bool EP = false,
+         int NSGN_ = 4>
 struct Kernel {
-    static constexpr int SGN = 2, NSGN = 4, NSG = NSGM * NSGN;
+    static constexpr int SGN = 2, NSGN = NSGN_, NSG = NSGM * NSGN;
     static constexpr int WM = NSGM * SGM * TM, WN = NSGN * SGN * TN;
     static constexpr bool HALF = half_scales<TY>();
     static constexpr bool MIN = has_min<TY>();
@@ -926,6 +975,13 @@ struct Kernel {
     int64_t total_rows = 0, n_out = 0;
     IqMmqSwiglu ep{};   // EP's
 
+    // Weight-stationary M-major tile order (keeps each WN-column weight tile hot in L2 across M-tiles; PANEL_N=8
+    // swizzling was measured 0.7-1.6% slower on B70 XMX for M <= 1024).
+    void tile_coords(int64_t r, int64_t& m0, int64_t& n0) const {
+        m0 = (r % tiles_m) * WM;
+        n0 = (r / tiles_m) * WN;
+    }
+
     void out(int64_t ks, int64_t row, int64_t col, float v) const {
         if (part == nullptr) dst[(int64_t) ids[row] * ld_dst + col] = v;
         else part[(ks * total_rows + row) * n_out + col] = v;
@@ -959,7 +1015,8 @@ struct Kernel {
     // bytes) at the down's row ids[row] - h_row0
     void swiglu_out(sycl::nd_item<1> it) const {
         const int64_t g = (int64_t) it.get_group(0), per = tiles_m * tiles_n, e = g / per, r = g % per;
-        const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+        int64_t m0, n0;
+        tile_coords(r, m0, n0);
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group, as the bodies
         constexpr int HN = WN / 2, NBH = HN / 32;
@@ -1018,7 +1075,10 @@ struct Kernel {
             ta[rr] = m0 + rr < rows ? canon::fx_row_top(canon::fx_exp(xs[(row0 + m0 + rr) * kb]), t) : t;
         }
         if (tw == nullptr) return;
-        for (int nn = lid; nn < WN; nn += lanes) tw[nn] = fx_wtop(wx + (size_t) (n0 + nn) * row_bytes);
+        for (int nn = lid; nn < WN; nn += lanes) {
+            const int64_t wr = wrow(n0, nn);
+            tw[nn] = wr < n_out ? fx_wtop(wx + (size_t) wr * row_bytes) : (Top) canon::kFxNone;
+        }
     }
     // FX: an output's top (of its blocks' d) over the whole of K, its weights' row at wr
     Top fx_wtop(const uint8_t* wr) const {
@@ -1044,7 +1104,9 @@ struct Kernel {
         constexpr int lanes = NSG * SG, RSTEP = lanes / WN, RPT = WM / RSTEP;
         const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
-        const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+        int64_t m0, n0;
+        tile_coords(r, m0, n0);
+        const bool ntail = n0 + WN > n_out;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const int lid = (int) it.get_local_id(0), n = lid % WN, rbase = lid / WN;
@@ -1056,9 +1118,10 @@ struct Kernel {
         [[maybe_unused]] float* xul = local_as<float>(base + XU_OFF).get();
         [[maybe_unused]] float* wml = local_as<float>(base + WM_OFF).get();
         float* wsl = local_as<float>(base + WS_OFF).get();
-        float acc[RPT];
-        for (int i = 0; i < RPT; ++i) acc[i] = 0.0f;
-        [[maybe_unused]] int32_t isum[FX ? RPT : 1];
+        [[maybe_unused]] float acc[FX ? 1 : RPT];
+        if constexpr (!FX)
+            for (int i = 0; i < RPT; ++i) acc[i] = 0.0f;
+        [[maybe_unused]] int32_t isum[FX && FXG > 1 ? RPT : 1];
         [[maybe_unused]] int64_t acc64[FX ? RPT : 1];
         [[maybe_unused]] Top* ta = local_as<Top>(base + FX_OFF).get();
         // FX: this work-item's output's top in a register, not through local memory: in the B70's DP4a kernel (IGC
@@ -1068,12 +1131,11 @@ struct Kernel {
         // Its own column's: K / QK d's
         [[maybe_unused]] Top twn = (Top) canon::kFxNone;
         if constexpr (FX) {
-            for (int i = 0; i < RPT; ++i) {
-                isum[i] = 0;
-                acc64[i] = 0;
-            }
+            if constexpr (FXG > 1)
+                for (int i = 0; i < RPT; ++i) isum[i] = 0;
+            for (int i = 0; i < RPT; ++i) acc64[i] = 0;
             fx_tops(lid, lanes, row0, rows, m0, n0, wx, ta, nullptr);
-            twn = fx_wtop(wx + (size_t) (n0 + n) * row_bytes);
+            if (!ntail || n0 + n < n_out) twn = fx_wtop(wx + (size_t) (n0 + n) * row_bytes);
         }
         const int64_t kb = K / 32;   // activation scales a row
         for (int64_t k0 = ks * kspan; k0 < sycl::min(K, (ks + 1) * kspan); k0 += KC) {
@@ -1094,8 +1156,11 @@ struct Kernel {
             }
             for (int v = lid; v < WN * NB; v += lanes) {
                 const int nn = v / NB, b = v % NB;
-                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                const int64_t wr = wrow(n0, nn);
+                const bool in_n = !ntail || wr < n_out;
+                const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                  ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                  : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                 u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<ptrdiff_t>(nn) * LDB + static_cast<ptrdiff_t>(b) * 32);
                 o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
                 o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
@@ -1110,7 +1175,9 @@ struct Kernel {
                 for (int i = 0; i < 8; ++i) wv[i] = wp[i];
                 const float ws0 = wsl[(2 * b) * WN + n], ws1 = wsl[(2 * b + 1) * WN + n];
                 if constexpr (FX && FXG == 1) {
-                    // FXG == 1 invokes fx_a on every block; prevent full RPT-way unrolling from exploding live temps.
+                    // FXG == 1 reduces every block directly with a scalar dot sum (no isum[] array); disable unrolling
+                    // so fx_a temporaries stay within 128 GRF.
+                    const float wd = fx_wd(wsl, wml, b, n);
 #pragma clang loop unroll(disable)
                     for (int i = 0; i < RPT; ++i) {
                         const int rr = rbase + i * RSTEP;
@@ -1118,9 +1185,8 @@ struct Kernel {
                         int s0 = 0, s1 = 0;
                         for (int j = 0; j < 4; ++j) s0 = xe::dp4a(ap[j], wv[j], s0);
                         for (int j = 4; j < 8; ++j) s1 = xe::dp4a(ap[j], wv[j], s1);
-                        isum[i] += FXH ? (int32_t) ws0 * s0 + (int32_t) ws1 * s1 : (int32_t) ws0 * (s0 + s1);
-                        acc64[i] += (int64_t) fx_a(xsl[b * WM + rr], fx_wd(wsl, wml, b, n), ta[rr] + twn) * isum[i];
-                        isum[i] = 0;
+                        const int32_t sum_i = FXH ? (int32_t) ws0 * s0 + (int32_t) ws1 * s1 : (int32_t) ws0 * (s0 + s1);
+                        acc64[i] += (int64_t) fx_a(xsl[b * WM + rr], wd, ta[rr] + twn) * sum_i;
                     }
                 } else {
                     for (int i = 0; i < RPT; ++i) {
@@ -1136,10 +1202,10 @@ struct Kernel {
                                                 isum[i];
                                 isum[i] = 0;
                             }
-                            continue;
+                        } else {
+                            acc[i] += xsl[b * WM + rr] * (ws0 * (float) s0 + ws1 * (float) s1);
+                            if constexpr (MIN) acc[i] -= wml[b * WN + n] * xul[b * WM + rr];
                         }
-                        acc[i] += xsl[b * WM + rr] * (ws0 * (float) s0 + ws1 * (float) s1);
-                        if constexpr (MIN) acc[i] -= wml[b * WN + n] * xul[b * WM + rr];
                     }
                 }
             }
@@ -1148,9 +1214,10 @@ struct Kernel {
         for (int i = 0; i < RPT; ++i) {
             const int rr = rbase + i * RSTEP;
             const int64_t row = m0 + rr;
-            float v = acc[i];
+            float v;
             if constexpr (FX) v = fx_out(acc64[i], ta[rr] + twn);
-            if (row < rows) emit(ks, row0, m0, rr, n0, n, v);
+            else v = acc[i];
+            if (row < rows && (!ntail || n0 + n < n_out)) emit(ks, row0, m0, rr, n0, n, v);
         }
     }
 
@@ -1168,7 +1235,9 @@ struct Kernel {
         constexpr int LDBV = WN * 4;   // a VNNI row: 4 K values of every output
         const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
-        const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+        int64_t m0, n0;
+        tile_coords(r, m0, n0);
+        const bool ntail = n0 + WN > n_out;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const auto sg = it.get_sub_group();
@@ -1187,9 +1256,10 @@ struct Kernel {
         [[maybe_unused]] float* wml = local_as<float>(base + WM_OFF).get();
         float* wsl = local_as<float>(base + WS_OFF).get();
 
-        float acc[TPS][IM];
-        for (int t = 0; t < TPS; ++t)
-            for (int i = 0; i < IM; ++i) acc[t][i] = 0.0f;
+        [[maybe_unused]] float acc[FX ? 1 : TPS][IM];
+        if constexpr (!FX)
+            for (int t = 0; t < TPS; ++t)
+                for (int i = 0; i < IM; ++i) acc[t][i] = 0.0f;
         mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci;
         [[maybe_unused]] int32_t isum[FX ? TPS : 1][IM];
         [[maybe_unused]] int64_t acc64[FX ? TPS : 1][IM];
@@ -1236,8 +1306,11 @@ struct Kernel {
                 // 8-lane 16-row tile 6-23% slower
                 constexpr bool by_block = IS == 1 && WN * NB >= 4 * lanes;
                 const int nn = by_block ? v / NB : v % WN, b = by_block ? v % NB : v / WN;
-                const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                const int64_t wr = wrow(n0, nn);
+                const bool in_n = !ntail || wr < n_out;
+                const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                  ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                  : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                 for (int j = 0; j < 8; ++j) bw[(b * 8 + j) * WN + nn] = d.v[j];
                 wsl[(2 * b) * WN + nn] = d.s0;
                 wsl[(2 * b + 1) * WN + nn] = d.s1;
@@ -1262,14 +1335,14 @@ struct Kernel {
                                 isum[t][i] += cw * c;
                                 ++i;
                             });
-                            continue;
+                        } else {
+                            // the int32 sum converted by one instruction (exact_float's two are for NVIDIA's slow
+                            // conversion) and added in one fma: B70, Ornith Q4_K_M at 256 rows an expert 988 -> 898 us
+                            mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                                acc[t][i] = sycl::fma(ws * xr[i], static_cast<float>(c), acc[t][i]);
+                                ++i;
+                            });
                         }
-                        // the int32 sum converted by one instruction (exact_float's two are for NVIDIA's slow
-                        // conversion) and added in one fma: B70, Ornith Q4_K_M at 256 rows an expert 988 -> 898 us
-                        mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                            acc[t][i] = sycl::fma(ws * xr[i], static_cast<float>(c), acc[t][i]);
-                            ++i;
-                        });
                     }
                 }
                 if constexpr (FX)
@@ -1294,9 +1367,11 @@ struct Kernel {
         for (int t = 0; t < TPS; ++t)
             for (int i = 0; i < IM; ++i) {
                 const int64_t row = m0 + rs + (int64_t) t * IM + i;
-                float v = acc[t][i];
+                float v;
                 if constexpr (FX) v = fx_out(acc64[t][i], ta[rs + t * IM + i] + tw[cs + lane]);
-                if (row < rows) emit(ks, row0, m0, rs + t * IM + i, n0, cs + lane, v);
+                else v = acc[t][i];
+                if (row < rows && (!ntail || n0 + cs + lane < n_out))
+                    emit(ks, row0, m0, rs + t * IM + i, n0, cs + lane, v);
             }
 #else
         (void) it;
@@ -1315,29 +1390,37 @@ struct Kernel {
         constexpr int IM = 8, IK = 32, IN = ISG, TPS = WM / IM, XR = (WM + IN - 1) / IN;
         const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
-        const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+        int64_t m0, n0;
+        tile_coords(r, m0, n0);
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const auto sg = it.get_sub_group();
         const int sgid = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-        const uint8_t* wx = dec_at<TY>(wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes,
-                                       wrow(n0, sgid * IN + lane), row_bytes);
+        const int col = sgid * IN + lane;
+        const int64_t wr = wrow(n0, col);
+        const bool n_live = wr < n_out;
+        if constexpr (!EP)
+            if (n0 + (int64_t) sgid * IN >= n_out) return;   // entire sub-group past n_out
+        const uint8_t* wx = n_live ? dec_at<TY>(wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes, wr,
+                                                row_bytes)
+                                   : nullptr;
         constexpr int NH = HALF ? 2 : 1;   // B tiles a block
         // the sub-group's local memory: its B tiles, then its rows' A tiles of the block (SG_LOCAL bytes)
         const auto mine = lm.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<int>(sgid * SG_LOCAL);
         const auto bp = local_as<int8_t>(mine);
         uint32_t* bw = local_as<uint32_t>(mine).get();
-        const auto ap = local_as<int8_t>(mine + NH * IK * IN);
-        [[maybe_unused]] u32x4* aw = local_as<u32x4>(mine + NH * IK * IN).get();
+        const auto ap = local_as<int8_t>(mine + static_cast<std::ptrdiff_t>(NH) * IK * IN);
+        [[maybe_unused]] u32x4* aw = local_as<u32x4>(mine + static_cast<std::ptrdiff_t>(NH) * IK * IN).get();
         [[maybe_unused]] const auto gx =
             sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
                 const_cast<int8_t*>(xq));
         const int64_t live = sycl::min<int64_t>(rows - m0, (int64_t) WM);   // the tile's rows of this expert
         const int tiles = (int) ((live + IM - 1) / IM);
 
-        float acc[TPS][IM];
-        for (int t = 0; t < TPS; ++t)
-            for (int i = 0; i < IM; ++i) acc[t][i] = 0.0f;
+        [[maybe_unused]] float acc[FX ? 1 : TPS][IM];
+        if constexpr (!FX)
+            for (int t = 0; t < TPS; ++t)
+                for (int i = 0; i < IM; ++i) acc[t][i] = 0.0f;
         mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, IN> ci;
 
         const int64_t kb = K / 32;
@@ -1352,9 +1435,11 @@ struct Kernel {
                     isum[t][i] = 0;
                     acc64[t][i] = 0;
                 }
-            for (int64_t b = 0; b < K / Dec<TY>::QK; ++b)
-                twl = sycl::max(twl, (Top) canon::fx_exp(Dec<TY>::block_d(wx, (int) b)));
-            twl = (Top) canon::fx_row_top(canon::fx_exp(Dec<TY>::block_d(wx, 0)), twl);
+            if (n_live) {
+                for (int64_t b = 0; b < K / Dec<TY>::QK; ++b)
+                    twl = sycl::max(twl, (Top) canon::fx_exp(Dec<TY>::block_d(wx, (int) b)));
+                twl = (Top) canon::fx_row_top(canon::fx_exp(Dec<TY>::block_d(wx, 0)), twl);
+            }
             for (int j = 0; j < XR; ++j) {
                 const int64_t rr = (int64_t) j * IN + lane;
                 ta_r[j] = (Top) canon::kFxNone;
@@ -1367,7 +1452,7 @@ struct Kernel {
         }
         const int64_t b0 = ks * kspan / 32, b1 = sycl::min(K, (ks + 1) * kspan) / 32;
         for (int64_t b = b0; b < b1; ++b) {
-            const Sub d = Dec<TY>::get(wx, (int) b, row_bytes);
+            const Sub d = n_live ? Dec<TY>::get(wx, (int) b, row_bytes) : Sub{{}, 0.0f, 0.0f, 0.0f};
             float xr[XR];
             [[maybe_unused]] float xu_r[XR];
             for (int j = 0; j < XR; ++j) {
@@ -1388,8 +1473,9 @@ struct Kernel {
             if constexpr (IS != 1)
                 for (int c = lane; c < tiles * IM * 2; c += IN) {
                     const int64_t row = row0 + m0 + c / 2;
-                    aw[c] = row < total_rows ? *reinterpret_cast<const u32x4*>(xq + row * K + b * IK + c % 2 * 16)
-                                             : u32x4{0u, 0u, 0u, 0u};
+                    aw[c] = row < total_rows
+                                ? *reinterpret_cast<const u32x4*>(xq + row * K + b * IK + static_cast<int64_t>(c % 2) * 16)
+                                : u32x4{0u, 0u, 0u, 0u};
                 }
             sycl::group_barrier(sg);
             for (int h = 0; h < NH; ++h)
@@ -1415,12 +1501,14 @@ struct Kernel {
                         });
                         continue;
                     }
-                    mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                        const int rr = t * IM + i;
-                        const float x = sycl::select_from_group(sg, xr[rr / IN], rr % IN);
-                        acc[t][i] = sycl::fma(ws * x, static_cast<float>(c), acc[t][i]);
-                        ++i;
-                    });
+                    if constexpr (!FX) {
+                        mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                            const int rr = t * IM + i;
+                            const float x = sycl::select_from_group(sg, xr[rr / IN], rr % IN);
+                            acc[t][i] = sycl::fma(ws * x, static_cast<float>(c), acc[t][i]);
+                            ++i;
+                        });
+                    }
                 }
             }
             if constexpr (MIN) {   // less the weights' min of the lane's column times each row's sum
@@ -1447,12 +1535,14 @@ struct Kernel {
         for (int t = 0; t < TPS; ++t)
             for (int i = 0; i < IM; ++i) {
                 const int64_t row = m0 + (int64_t) t * IM + i;
-                float v = acc[t][i];
+                float v;
                 if constexpr (FX) {
                     const int rr = t * IM + i;
                     v = fx_out(acc64[t][i], sycl::select_from_group(sg, ta_r[rr / IN], rr % IN) + twl);
+                } else {
+                    v = acc[t][i];
                 }
-                if (row < rows) emit(ks, row0, m0, t * IM + i, n0, sgid * IN + lane, v);
+                if (row < rows && n_live) emit(ks, row0, m0, t * IM + i, n0, col, v);
             }
 #else
         (void) it;
@@ -1497,7 +1587,9 @@ struct Kernel {
 #if STRATA_IQ_MMQ_MATRIX
             const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
-            const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+            int64_t m0, n0;
+        tile_coords(r, m0, n0);
+            const bool ntail = n0 + WN > n_out;
             const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
             if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
             const auto sg = it.get_sub_group();
@@ -1563,8 +1655,11 @@ struct Kernel {
                 }
                 for (int v = lid; v < WN * NB; v += lanes) {
                     const int nn = v / NB, b = v % NB;
-                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                    const int64_t wr = wrow(n0, nn);
+                    const bool in_n = !ntail || wr < n_out;
+                    const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                      ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                      : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<int>(nn * LDB + b * 32));
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
                     o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
@@ -1655,7 +1750,7 @@ struct Kernel {
                             const int q = lane + SG * k, rr = ms + i * TM + q / TN, nn = ns + j * TN + q % TN;
                             float v;
                             v = fx_out(acc64[i][j][k], ta[rr] + tw[nn]);
-                            if (m0 + rr < rows) emit(ks, row0, m0, rr, n0, nn, v);
+                            if (m0 + rr < rows && (!ntail || n0 + nn < n_out)) emit(ks, row0, m0, rr, n0, nn, v);
                         }
                 return;
             }
@@ -1668,7 +1763,9 @@ struct Kernel {
                     const int64_t rb = m0 + ms + (int64_t) i * TM;
                     for (int q = lane; q < TM * TN; q += SG) {
                         const int64_t row = rb + q / TN;
-                        if (row < rows) emit(ks, row0, m0, ms + i * TM + q / TN, n0, ns + j * TN + q % TN, stp[q]);
+                        const int cc = ns + j * TN + q % TN;
+                        if (row < rows && (!ntail || n0 + cc < n_out))
+                            emit(ks, row0, m0, ms + i * TM + q / TN, n0, cc, stp[q]);
                     }
                     sycl::group_barrier(sg);
                 }
@@ -1680,7 +1777,9 @@ struct Kernel {
             // positions those layouts give.
             const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
-            const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
+            int64_t m0, n0;
+        tile_coords(r, m0, n0);
+            const bool ntail = n0 + WN > n_out;
             const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
             if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
             const auto sg = it.get_sub_group();
@@ -1738,8 +1837,11 @@ struct Kernel {
                 }
                 for (int v = lid; v < WN * NB; v += lanes) {
                     const int nn = v / NB, b = v % NB;
-                    const Sub d = !last || k0 / 32 + b < kb ? Dec<TY>::get(dec_at<TY>(wx, wrow(n0, nn), row_bytes), (int) (k0 / 32) + b, row_bytes)
-                                                : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K: zeros
+                    const int64_t wr = wrow(n0, nn);
+                    const bool in_n = !ntail || wr < n_out;
+                    const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                      ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                      : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + nn * LDB + b * 32);
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
                     o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
@@ -1825,7 +1927,8 @@ struct Kernel {
                         float v = acc[i][j][el];
                         if constexpr (FX)
                             v = fx_out(acc64[i][j][el], ta[ms + i * TM + row_of(el)] + tw[ns + j * TN + lo]);
-                        if (row < rows) emit(ks, row0, m0, ms + i * TM + row_of(el), n0, ns + j * TN + lo, v);
+                        if (row < rows && (!ntail || n0 + ns + j * TN + lo < n_out))
+                            emit(ks, row0, m0, ms + i * TM + row_of(el), n0, ns + j * TN + lo, v);
                     }
                 }
 #endif
@@ -1851,15 +1954,169 @@ struct Kernel {
     }
 };
 
+// Predicated-guard deadlock-free Small-M (M <= 32) SLM Split-K kernel on SG16 XMX (KS=4, WG_N=2 -> WN=32, 128-GRF):
+// avoids global partial-buffer traffic and the extra combine pass, and never returns early per-subgroup before a
+// work-group barrier so arbitrary M, N, K shapes (including N % 32 != 0) stay deadlock-free.
+template<int TY, int WM>
+struct KernelSlmSplitK {
+    static constexpr int WG_N = 2, KS = 4, WN = WG_N * 16, NSUB = WG_N * KS, LANES = NSUB * 16;
+    static constexpr int TPS = WM / 8, XR = (WM + 15) / 16;
+    static constexpr bool HALF = half_scales<TY>(), MIN = has_min<TY>();
+    static constexpr int NH = HALF ? 2 : 1;
+    static constexpr int SG_LOCAL = NH * 32 * 16;
+    static constexpr int B_LOCAL = NSUB * SG_LOCAL;
+    static constexpr int RED_LOCAL = KS * WM * WN * 4;
+    static constexpr int LOCAL = B_LOCAL > RED_LOCAL ? B_LOCAL : RED_LOCAL;
+    static_assert(WM == 16 || WM == 32, "Small-M SLM Split-K supports WM=16 and WM=32");
+    static_assert(WM % KS == 0, "WM divisible by KS");
+
+    const uint8_t* w;
+    const uint8_t* const* wtab;
+    size_t woff, expert_bytes, row_bytes;
+    const int8_t* xq;
+    const float* xs;
+    const float* xu;
+    int64_t K;
+    const int32_t* bounds;
+    const int32_t* ids;
+    float* dst;
+    int64_t ld_dst, tiles_m, tiles_n, total_rows, n_out;
+    sycl::local_accessor<uint8_t, 1> lm;
+
+    void operator()(sycl::nd_item<1> it) const {
+#if STRATA_IQ_MMQ_INTEL
+        const int64_t g = (int64_t) it.get_group(0), per = tiles_m * tiles_n, e = g / per, r = g % per;
+        const int64_t m0 = (r % tiles_m) * WM, n0 = (r / tiles_m) * WN;
+        const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
+        if (m0 >= rows) return;   // uniform across all sub-groups of the work-group
+        const auto sg = it.get_sub_group();
+        const int sgid = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
+        const int sg_k = sgid % KS, sg_n = sgid / KS;
+        const int col = sg_n * 16 + lane;
+        const int64_t wr = n0 + col;
+        const bool n_live = wr < n_out;
+        const uint8_t* wx = n_live ? dec_at<TY>(wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes, wr,
+                                                row_bytes)
+                                   : nullptr;
+        const auto lbase = lm.template get_multi_ptr<sycl::access::decorated::no>();
+        const auto mine = lbase + static_cast<ptrdiff_t>(sgid) * SG_LOCAL;
+        const auto bp = local_as<int8_t>(mine);
+        uint32_t* bw = local_as<uint32_t>(mine).get();
+        const auto gx =
+            sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                const_cast<int8_t*>(xq));
+        const int64_t live = sycl::min<int64_t>(rows - m0, (int64_t) WM);
+        const int tiles = (int) ((live + 7) / 8);
+
+        float acc[TPS][8];
+        for (int t = 0; t < TPS; ++t)
+            for (int i = 0; i < 8; ++i) acc[t][i] = 0.0f;
+        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 8, 16> ci;
+
+        const int64_t kb = K / 32;
+        const int64_t b_per = kb >= int64_t{2} * KS ? (((kb + KS - 1) / KS + 1) & ~int64_t{1}) : ((kb + KS - 1) / KS);
+        const int64_t b0 = (int64_t) sg_k * b_per;
+        const int64_t b1 = sycl::min(kb, b0 + b_per);
+        // Predicated active guard: inactive columns skip loads/compute without returning before group_barrier.
+        if (sycl::any_of_group(sg, n_live)) {
+            for (int64_t b = b0; b < b1; ++b) {
+                const Sub d = n_live ? Dec<TY>::get(wx, (int) b, row_bytes) : Sub{{}, 0.0f, 0.0f, 0.0f};
+                float xr[XR];
+                [[maybe_unused]] float xu_r[XR];
+                for (int j = 0; j < XR; ++j) {
+                    const int64_t rr = (int64_t) j * 16 + lane;
+                    const bool in = rr < live;
+                    xr[j] = in ? xs[(row0 + m0 + rr) * kb + b] : 0.0f;
+                    if constexpr (MIN) xu_r[j] = in ? xu[(row0 + m0 + rr) * kb + b] : 0.0f;
+                }
+                mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, 32, 16, mx::layout::ext_intel_packed> bm[NH];
+                sycl::group_barrier(sg);
+                for (int h = 0; h < NH; ++h)
+                    for (int j = 0; j < 8; ++j) bw[(h * 8 + j) * 16 + lane] = !HALF || j / 4 == h ? d.v[j] : 0u;
+                sycl::group_barrier(sg);
+                for (int h = 0; h < NH; ++h)
+                    mx::joint_matrix_load(sg, bm[h], bp + static_cast<int>(h * 8 * 16 * 4), 16 * 4);
+                for (int t = 0; t < TPS; ++t) {
+                    if (t >= tiles) break;
+                    mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 8, 32, mx::layout::row_major> a;
+                    ix::joint_matrix_load_checked(sg, a, gx, (size_t) K, (size_t) total_rows, (size_t) K,
+                                                  (size_t) (row0 + m0 + (int64_t) t * 8), (size_t) (b * 32));
+                    for (int h = 0; h < NH; ++h) {
+                        const float ws = h == 1 ? d.s1 : d.s0;
+                        mx::joint_matrix_fill(sg, ci, 0);
+                        mx::joint_matrix_mad(sg, ci, a, bm[h], ci);
+                        int i = 0;
+                        mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                            const int rr = t * 8 + i;
+                            const float x = sycl::select_from_group(sg, xr[rr / 16], rr % 16);
+                            acc[t][i] = sycl::fma(ws * x, static_cast<float>(c), acc[t][i]);
+                            ++i;
+                        });
+                    }
+                }
+                if constexpr (MIN) {
+                    for (int t = 0; t < TPS; ++t)
+                        for (int i = 0; i < 8; ++i) {
+                            const int rr = t * 8 + i;
+                            acc[t][i] -= d.m * sycl::select_from_group(sg, xu_r[rr / 16], rr % 16);
+                        }
+                }
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        float* red = local_as<float>(lbase).get();
+        for (int t = 0; t < TPS; ++t)
+            for (int i = 0; i < 8; ++i) red[(sg_k * WM + t * 8 + i) * WN + col] = acc[t][i];
+        sycl::group_barrier(it.get_group());
+        constexpr int RPK = WM / KS;
+        for (int r0 = 0; r0 < RPK; ++r0) {
+            const int rr = sg_k * RPK + r0;
+            const int64_t row = m0 + rr;
+            if (row < rows && n_live) {
+                float v = red[(0 * WM + rr) * WN + col];
+                for (int k = 1; k < KS; ++k) v += red[(k * WM + rr) * WN + col];
+                dst[(int64_t) ids[row0 + row] * ld_dst + wr] = v;
+            }
+        }
+#else
+        (void) it;
+#endif
+    }
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(16)>,
+                                  sycl::ext::intel::experimental::grf_size<128>};
+    }
+};
+
+template<int TY, int WM>
+sycl::event launch_slm_splitk(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff,
+                              size_t expert_bytes, int64_t w_rows, int64_t w_cols, int n, const void* xq,
+                              int64_t total_rows, const int32_t* bounds, int64_t max_rows, const int32_t* ids,
+                              float* dst, int64_t ld_dst) {
+    using KT = KernelSlmSplitK<TY, WM>;
+    const int64_t tiles_m = (max_rows + WM - 1) / WM, tiles_n = (w_rows + KT::WN - 1) / KT::WN;
+    const size_t row_bytes = dec_row_bytes<TY>(w_cols);
+    const auto* x8 = static_cast<const int8_t*>(xq);
+    const auto* xs = reinterpret_cast<const float*>(x8 + total_rows * w_cols);
+    const auto* xu = xs + total_rows * (w_cols / 32);
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>((size_t) KT::LOCAL), h);
+        const size_t wg = (size_t) KT::LANES;
+        KT k{static_cast<const uint8_t*>(w), wtab, woff, expert_bytes, row_bytes, x8, xs, xu, w_cols, bounds, ids, dst,
+             ld_dst, tiles_m, tiles_n, total_rows, w_rows, lm};
+        h.parallel_for(sycl::nd_range<1>((size_t) n * (size_t) (tiles_m * tiles_n) * wg, wg), k);
+    });
+}
+
 // EP (ep set): the product with its SwiGLU and rounding (iq_mmq_grouped_swiglu), declined (*declined, nothing
 // launched) where the kernel would take K in parts or the GPU lacks the local memory for its tile.
-template<int TY, int SGM, int NSGM, bool DP4A, bool TAIL, int IS, bool REG = false, bool EP = false>
+template<int TY, int SGM, int NSGM, bool DP4A, bool TAIL, int IS, bool REG = false, bool EP = false, int NSGN_ = 4>
 sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
                    int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
                    int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, const float* xs_in = nullptr,
                    const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
-    using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG, EP>;
-    const int64_t tiles_m = (max_rows + KT::WM - 1) / KT::WM, tiles_n = w_rows / KT::WN;
+    using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG, EP, NSGN_>;
+    const int64_t tiles_m = (max_rows + KT::WM - 1) / KT::WM, tiles_n = (w_rows + KT::WN - 1) / KT::WN;
     const size_t row_bytes = dec_row_bytes<TY>(w_cols);
     const auto* x8 = static_cast<const int8_t*>(xq);
     const auto* xs = xs_in != nullptr ? xs_in : reinterpret_cast<const float*>(x8 + total_rows * w_cols);
@@ -1885,8 +2142,11 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
     // 4070 (Qwen3.5-9B's 52 tokens 1127 -> 1083 tok/s, PLaMo 3 Translate 2B's 64 3810 -> 3372, 2026-11-11).
     int64_t kspan = steps * KC, ksplit = 1;
     float* part = nullptr;
+    // When small work-group core-spreading (WN=64) already places >=2 WGs per compute core/CU/SM, skip Split-K to
+    // avoid global partial-buffer traffic and the extra combine pass while keeping full core occupancy.
+    const bool spread_full = KT::WN < 128 && (tiles_m * tiles_n >= 2 * core_spread_target(q.get_device(), IS));
     // (the fixed-point sums take K whole: a part's int64 sums would need a pass of their own)
-    if (!KT::FX && n == 1 && total_rows <= kIqMmqSplitRows && steps >= 4) {
+    if (!KT::FX && !spread_full && n == 1 && total_rows <= kIqMmqSplitRows && steps >= 4) {
         const int64_t want = std::min<int64_t>(kIqMmqSplitMax, steps / 2);
         const int64_t span = (steps + want - 1) / want * KC, parts = (steps * KC + span - 1) / span;
         part = part_buffer(q, (size_t) (parts * total_rows * w_rows));
@@ -1948,28 +2208,33 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
                     int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
                     int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, int64_t rows,
                     const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
-#define STRATA_MMQ_LAUNCH(SGM, NSGM, DP4A, TAIL, IS)                                                                 \
-    launch<TY, SGM, NSGM, DP4A, TAIL, IS, false, EP>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,         \
-                                                     total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, ep,   \
-                                                     declined)
-#define STRATA_MMQ_ROWS(DP4A, TAIL, IS)                                                        \
-    do {                                                                                        \
-        if (max_rows <= 16) return STRATA_MMQ_LAUNCH(1, 1, DP4A, TAIL, IS);                     \
-        if constexpr (fx_form<TY>())                                                            \
-            if (fx_split()) {                                                                   \
-                if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(1, 2, DP4A, TAIL, IS); \
-                if (takes_work_group<Kernel<TY, 1, 4, DP4A, TAIL, (IS), false, EP>>(q))                    \
-                    return STRATA_MMQ_LAUNCH(1, 4, DP4A, TAIL, IS);                             \
-            }                                                                                   \
-        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(2, 1, DP4A, TAIL, IS);  \
-        if constexpr (!(DP4A))                                                                  \
-            if (mean_rows > 64 && xe::amd_wmma(q.get_device()) &&                               \
-                takes_work_group<Kernel<TY, 2, 4, DP4A, TAIL, (IS), false, EP>>(q)) {          \
-                const auto big = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 4, DP4A, TAIL, IS); }; \
-                const auto mid = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS); }; \
-                return wmma_tall_first(q, TY, mean_rows, n, w_rows, w_cols, big, mid) ? big() : mid(); \
-            }                                                                                   \
-        return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS);                                         \
+#define STRATA_MMQ_LAUNCH_N(SGM, NSGM, DP4A, TAIL, IS, NSGN_)                                                         \
+    launch<TY, SGM, NSGM, DP4A, TAIL, IS, false, EP, NSGN_>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,   \
+                                                            total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, \
+                                                            ep, declined)
+#define STRATA_MMQ_LAUNCH(SGM, NSGM, DP4A, TAIL, IS) STRATA_MMQ_LAUNCH_N(SGM, NSGM, DP4A, TAIL, IS, 4)
+#define STRATA_MMQ_ROWS(DP4A, TAIL, IS)                                                                              \
+    do {                                                                                                             \
+        if (max_rows <= 16) {                                                                                        \
+            if constexpr (!EP && !fx_form<TY>())                                                                     \
+                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_N(1, 1, DP4A, TAIL, IS, 2);  \
+            return STRATA_MMQ_LAUNCH(1, 1, DP4A, TAIL, IS);                                                          \
+        }                                                                                                            \
+        if constexpr (fx_form<TY>())                                                                                 \
+            if (fx_split()) {                                                                                        \
+                if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(1, 2, DP4A, TAIL, IS);               \
+                if (takes_work_group<Kernel<TY, 1, 4, DP4A, TAIL, (IS), false, EP>>(q))                              \
+                    return STRATA_MMQ_LAUNCH(1, 4, DP4A, TAIL, IS);                                                  \
+            }                                                                                                        \
+        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(2, 1, DP4A, TAIL, IS);                       \
+        if constexpr (!(DP4A))                                                                                       \
+            if (mean_rows > 64 && xe::amd_wmma(q.get_device()) &&                                                    \
+                takes_work_group<Kernel<TY, 2, 4, DP4A, TAIL, (IS), false, EP>>(q)) {                                \
+                const auto big = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 4, DP4A, TAIL, IS); };           \
+                const auto mid = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS); };           \
+                return wmma_tall_first(q, TY, mean_rows, n, w_rows, w_cols, big, mid) ? big() : mid();               \
+            }                                                                                                        \
+        return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS);                                                              \
     } while (0)
     // EP: not on Intel's XMX forms, where the kernel's own last step was the slower (B70, 2026-11-26, 16 experts, us at
     // 256 / 512 / 1024 rows with the step against the three steps: the 1280 x 2560 IQ3_XXS gate/up 755 / 1512 / 3005
@@ -1999,28 +2264,60 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     // the kernel to take 512 work-items (the large register file halves the work-group's limit), asked of the GPU,
     // and 16-lane tiles (Xe2): on Xe-HPG's 8-lane ones its work-group is 64 sub-groups, and the A380 lost the device
     // on it, with the kernel's limits and local memory reported as enough.
-#define STRATA_MMQ_ROWS_INTEL(TAIL, IS)                                                     \
-    do {                                                                                    \
-        if (max_rows <= 16) return STRATA_MMQ_LAUNCH(1, 1, false, TAIL, IS);                \
-        if ((IS) == 1 && mean_rows > 64 && takes_work_group<Kernel<TY, 2, 4, false, (TAIL), (IS), false, EP>>(q)) \
-            return STRATA_MMQ_LAUNCH(2, 4, false, TAIL, IS);                                \
-        return STRATA_MMQ_LAUNCH(2, 2, false, TAIL, IS);                                    \
+#define STRATA_MMQ_ROWS_INTEL(TAIL, IS)                                                                             \
+    do {                                                                                                            \
+        if (max_rows <= 16) {                                                                                       \
+            if constexpr (!EP && !fx_form<TY>())                                                                    \
+                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_N(1, 1, false, TAIL, IS, 2); \
+            return STRATA_MMQ_LAUNCH(1, 1, false, TAIL, IS);                                                        \
+        }                                                                                                           \
+        if ((IS) == 1 && mean_rows > 64 && takes_work_group<Kernel<TY, 2, 4, false, (TAIL), (IS), false, EP>>(q))   \
+            return STRATA_MMQ_LAUNCH(2, 4, false, TAIL, IS);                                                        \
+        return STRATA_MMQ_LAUNCH(2, 2, false, TAIL, IS);                                                            \
     } while (0)
-#define STRATA_MMQ_ROWS_SG(IS)                                                                         \
-    do {                                                                                               \
-        if (max_rows <= 16) return STRATA_MMQ_LAUNCH_SG(1, 1, IS);                                     \
-        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                  \
-        return STRATA_MMQ_LAUNCH_SG(2, 2, IS);                                                         \
+#define STRATA_MMQ_ROWS_SG(IS)                                                                                      \
+    do {                                                                                                            \
+        if (max_rows <= 16) {                                                                                       \
+            if constexpr (!EP && !fx_form<TY>())                                                                    \
+                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_SG_N(1, 1, IS, 2);          \
+            return STRATA_MMQ_LAUNCH_SG(1, 1, IS);                                                                  \
+        }                                                                                                           \
+        /* FX + HALF (IQ2_XS/IQ2_S) at WM=64 holds 192 GRFs of isum+acc64 plus 2 B tiles and spills 1.7 KiB on Xe2; \
+           cap its sub-group path at WM=32 (0 spill) while intel_body keeps WM=64/128 (0 spill). */                 \
+        if constexpr (fx_form<TY>() && half_scales<TY>()) {                                                         \
+            return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                                                                  \
+        } else {                                                                                                    \
+            if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                           \
+            return STRATA_MMQ_LAUNCH_SG(2, 2, IS);                                                                  \
+        }                                                                                                           \
     } while (0)
-#define STRATA_MMQ_LAUNCH_SG(SGM, NSGM, IS)                                                                          \
-    launch<TY, SGM, NSGM, false, false, IS, true, EP>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,         \
-                                                      total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, ep,   \
-                                                      declined)
+#define STRATA_MMQ_LAUNCH_SG_N(SGM, NSGM, IS, NSGN_)                                                                \
+    launch<TY, SGM, NSGM, false, false, IS, true, EP, NSGN_>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, \
+                                                             total_rows, bounds, max_rows, ids, dst, ld_dst,        \
+                                                             nullptr, ep, declined)
+#define STRATA_MMQ_LAUNCH_SG(SGM, NSGM, IS) STRATA_MMQ_LAUNCH_SG_N(SGM, NSGM, IS, 4)
     // the sub-group form needs no K tail of its own (it walks the blocks of 32, not the steps), nor more local memory
     // than a few KiB
     // (EP declined on Intel's XMX above: none of its kernels built, the device image as it was)
-    if constexpr (!EP)
+    if constexpr (!EP) {
+    if constexpr (TY == 2) {
+        sycl::event ev;
+        if (s4_esimd_try(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids, dst,
+                         ld_dst, ev))
+            return ev;
+    }
     if (const int is = intel_shape_of(q); is != 0) {
+        if constexpr (!fx_form<TY>()) {
+            if (want_slm_splitk(q, is, n, w_rows, w_cols, max_rows)) {
+                const uint64_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
+                if (max_rows <= 16 && lmem >= (uint64_t) KernelSlmSplitK<TY, 16>::LOCAL)
+                    return launch_slm_splitk<TY, 16>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows,
+                                                     bounds, max_rows, ids, dst, ld_dst);
+                if (max_rows <= 32 && lmem >= (uint64_t) KernelSlmSplitK<TY, 32>::LOCAL)
+                    return launch_slm_splitk<TY, 32>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows,
+                                                     bounds, max_rows, ids, dst, ld_dst);
+            }
+        }
         const auto wg = [&]() -> sycl::event {
             if (is == 1) {
                 if (tail) STRATA_MMQ_ROWS_INTEL(true, 1);
@@ -2035,32 +2332,38 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
         };
         return intel_sub_group_first(q, TY, mean_rows, n, w_rows, w_cols, sg, wg) ? sg() : wg();
     }
+    }
 #undef STRATA_MMQ_ROWS_SG
 #undef STRATA_MMQ_LAUNCH_SG
+#undef STRATA_MMQ_LAUNCH_SG_N
 #undef STRATA_MMQ_ROWS_INTEL
-    // RDNA3 and RDNA4: an expert group's product in FP16 where it was timed faster for its class of rows (f16_first)
+    // RDNA3 and RDNA4: an expert group's product in FP16 where it was timed faster for its class of rows (f16_first);
+    // EP compares the full 3-step FP16 + SwiGLU + quantize path against the fused int8 kernel (f16_ep_first) instead
+    // of declining fusion whenever unfused FP16 alone edged out unfused int8.
     if (n > 1 && f16_env() != 0 && iq_mmq_f16_ok(q, TY, w_rows, w_cols)) {
-        const auto f16 = [&] {
-            return iq_mmq_f16_grouped(q, TY, w, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids,
-                                      dst, ld_dst, wtab, woff);
-        };
         const auto i8 = [&]() -> sycl::event {
             if (tail) STRATA_MMQ_ROWS(false, true, 0);
             STRATA_MMQ_ROWS(false, false, 0);
         };
-        if (f16_first(q, TY, mean_rows, n, w_rows, w_cols, f16, i8)) {
-            if constexpr (EP) {
+        if constexpr (EP) {
+            if (f16_ep_first(q, TY, mean_rows, n, w_rows, w_cols)) {
                 *declined = true;
                 return {};
             }
-            return f16();
+            return i8();
+        } else {
+            const auto f16 = [&] {
+                return iq_mmq_f16_grouped(q, TY, w, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows,
+                                          ids, dst, ld_dst, wtab, woff);
+            };
+            return f16_first(q, TY, mean_rows, n, w_rows, w_cols, f16, i8) ? f16() : i8();
         }
-        return i8();
     }
     if (tail) STRATA_MMQ_ROWS(false, true, 0);
     STRATA_MMQ_ROWS(false, false, 0);
 #undef STRATA_MMQ_ROWS
 #undef STRATA_MMQ_LAUNCH
+#undef STRATA_MMQ_LAUNCH_N
 }
 
 // one type's product (iq_mmq_grouped), or with ep its gate/up product's last step (iq_mmq_grouped_swiglu): not

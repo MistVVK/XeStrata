@@ -8,6 +8,7 @@
 #include "amd_wmma.hpp"
 #include "device_caps.hpp"
 #include "device_target.hpp"
+#include "kv_i4r_parts.hpp"
 #include "kv_tcq_parts.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -124,10 +125,11 @@ inline int path(const sycl::device& d) {
 
 // K8V4: INT8 K, Q4_0 V; TCQ: trellis-coded K and V (kv_tcq.hpp), which only the gathers below read (the matrix
 // engines' and the int8 kernels take the other formats)
-enum PoolFormat : int { kFmtF16 = 0, kFmtI8 = 1, kFmtQ4 = 2, kFmtK8V4 = 3, kFmtTcq = 4 };
-inline constexpr const char* kFmtNames[5] = {"FP16", "INT8", "Q4_0", "K8V4", "TCQ"};
+enum PoolFormat : int { kFmtF16 = 0, kFmtI8 = 1, kFmtQ4 = 2, kFmtK8V4 = 3, kFmtTcq = 4, kFmtI4r = 5 };
+inline constexpr const char* kFmtNames[6] = {"FP16", "INT8", "Q4_0", "K8V4", "TCQ", "I4R"};
 
 inline int pool_format(const QsaAttnPools& p) {
+    if (p.k_i4r != nullptr) return p.v_i4r != nullptr && kv_i4r_bits_ok(p.i4r_bits) ? kFmtI4r : -1;
     if (p.k_tc != nullptr) return p.v_tc != nullptr && (p.tc_bits == 4 || p.tc_bits == 5) ? kFmtTcq : -1;
     if (p.k_q4 != nullptr) return p.v_q4 != nullptr ? kFmtQ4 : -1;
     if (p.v_q4 != nullptr) return p.k_q != nullptr && p.k_scale != nullptr ? kFmtK8V4 : -1;
@@ -194,6 +196,17 @@ template<int HD>
 inline h8 tcq_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
     float v[8];
     tcq::values<8>(pool + row * (int64_t) tcq::row_bytes(HD, bits), HD, bits, dd, v);
+    h8 r;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) r[e] = sycl::bit_cast<uint16_t>(sycl::half(v[e]));
+    return r;
+}
+
+// 8 values of a rotated midrise 4/6-bit pool row (kv_i4r.hpp) from element dd on, as FP16 bits
+template<int HD>
+inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
+    float v[8];
+    i4r::values<8>(pool + row * (int64_t) i4r::row_bytes(HD, bits), HD, bits, dd, v);
     h8 r;
 #pragma unroll
     for (int e = 0; e < 8; ++e) r[e] = sycl::bit_cast<uint16_t>(sycl::half(v[e]));

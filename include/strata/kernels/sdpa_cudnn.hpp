@@ -16,4 +16,7 @@ namespace strata::kernels {
 bool cudnn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, int64_t rows, int64_t keys, int64_t heads,
                 int64_t kv_heads, int64_t hd, uint16_t* out16, void* stream, bool causal, int64_t window = 0);
 
+/// Drop the causal graphs kept for `stream`'s device (after prompt_attn_tune picks another kernel).
+void cudnn_sdpa_drop_causal(void* stream);
+
 }  // namespace strata::kernels

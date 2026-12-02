@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace strata {
@@ -38,9 +39,10 @@ public:
     Vision(const Vision&) = delete;
     Vision& operator=(const Vision&) = delete;
 
-    /// Reads the mmproj GGUF and puts its weights on the current GPU (`dry`: the sizes only).
+    /// Reads the mmproj GGUF (or Inkling-2-Mini's vision tower: a .strata shard, or a .yskn container whose header
+    /// says inkling2_vision) and puts its weights on the current GPU (`dry`: the sizes only).
     bool open(const std::string& path, void* stream, std::string& err, bool dry = false);
-    /// Reads the mmproj GGUF for the CPU: the products' weights packed as int8 (XESTRATA_VISION_CPU_I8=0: in BF16),
+    /// Reads the same files for the CPU: the products' weights packed as int8 (XESTRATA_VISION_CPU_I8=0: in BF16),
     /// `threads` threads (the caller included) to run on.  The CPU must have AVX2 (kernels/cpu/expert_layout.hpp's
     /// cpu_avx2_ok).
     bool open_cpu(const std::string& path, int threads, std::string& err);
@@ -83,8 +85,20 @@ private:
         Norm norm;
         W fc1, fc2;
     };
+    // A tensor of Inkling-2-Mini's ViT where its reader holds it: the GGUF type (F16, BF16 or F32), the shape and the
+    // bytes, valid while build_inkling_vit runs
+    struct VitTensor {
+        int type = 0;
+        std::vector<int64_t> shape;
+        const void* data = nullptr;
+    };
     bool read(const std::string& path, std::string& err);
     bool read_strata(const std::string& path, std::string& err);
+    bool read_yskn(const std::string& path, std::string& err);
+    bool read_rad(const std::string& path, std::string& err);
+    int64_t inkling_defaults();
+    void build_inkling_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
+                           const std::string& path);
     W linear(const std::string& name);
     W linear_concat3(const std::string& a, const std::string& b, const std::string& c);
     W linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32);

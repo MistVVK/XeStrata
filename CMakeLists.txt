@@ -168,7 +168,9 @@ endif()
 set(STRATA_SANITIZE "" CACHE STRING "sanitizers for the project's own host code, e.g. address,undefined (empty: none)")
 if(STRATA_SANITIZE)
   target_compile_options(strata_warnings INTERFACE
-    $<$<COMPILE_LANGUAGE:CXX>:-fsanitize=${STRATA_SANITIZE}> $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>)
+    $<$<COMPILE_LANGUAGE:CXX>:-fsanitize=${STRATA_SANITIZE}> $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
+    # the SYCL device pass ignores -fsanitize (host-only instrumentation); do not let -Werror fail on that notice
+    $<$<COMPILE_LANGUAGE:CXX>:-Wno-error=option-ignored>)
   target_link_options(strata_warnings INTERFACE -fsanitize=${STRATA_SANITIZE})
 endif()
 
@@ -216,7 +218,8 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- host-only platform and n-gram reader ----------------------------------
 # These never touched the GPU runtime; they sat inside the CUDA build only because their consumers did.
 add_library(strata_platform STATIC src/platform/memory.cpp src/platform/direct_file.cpp src/platform/process.cpp
-                                   src/platform/downgrade.cpp src/platform/io_priority.cpp)
+                                   src/platform/downgrade.cpp src/platform/io_priority.cpp src/platform/spin_wait.cpp
+                                   src/platform/thread_name.cpp)
 target_include_directories(strata_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 find_package(Threads REQUIRED)
 target_link_libraries(strata_platform PUBLIC strata_warnings Threads::Threads)
@@ -268,6 +271,22 @@ if(STRATA_BUILD_TESTS)
   add_executable(gpu_pause_time_test tests/core/gpu_pause_time_test.cpp)
   target_include_directories(gpu_pause_time_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME gpu_pause_time_test COMMAND gpu_pause_time_test)
+  # 3-tier NVMe streaming primitives (TwoPriorityExpertScheduler, MoeWavePlan, VramCopybackQueue, IdlePreloader,
+  # RouterLookahead v2; upstream 1f6bd2d34b): header-only, no GPU
+  add_executable(ssd_stream_test tests/core/ssd_stream_test.cpp)
+  target_include_directories(ssd_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ssd_stream_test PRIVATE strata_warnings Threads::Threads)
+  add_test(NAME ssd_stream_test COMMAND ssd_stream_test)
+  # #3702 (upstream): which captured window graph to free first under VRAM pressure; header-only, no GPU
+  add_executable(window_evict_test src/core/window_evict_test.cpp)
+  target_include_directories(window_evict_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(window_evict_test PRIVATE strata_warnings)
+  add_test(NAME window_evict_test COMMAND window_evict_test)
+  # upstream 8c2afbc2bf: releasing copied-out mmap ranges drops them from RSS while keeping neighbour pages
+  add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
+  target_include_directories(mapped_pages_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mapped_pages_test PRIVATE strata_warnings)
+  add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
 endif()
 
 add_executable(platform_memory_test src/platform/memory_test.cpp)
@@ -502,11 +521,18 @@ if(STRATA_ENABLE_XE)
   endif()
 
   add_library(strata_core STATIC src/core/device.cpp src/core/pinned.cpp src/core/gpu.cpp src/core/graph.cpp
+                                 src/core/hip_arena.cpp src/core/stream_memop.cpp src/core/batch_copy.cpp
                                  src/core/weights.cpp src/core/layout.cpp src/core/link_probe.cpp
                                  src/core/split_predict.cpp src/core/split_role.cpp src/core/stdin_lines.cpp
-                                 src/core/watchdog.cpp)
+                                 src/core/watchdog.cpp src/core/vram_profile.cpp src/core/kernel_spill.cpp)
   target_include_directories(strata_core PUBLIC include)
   target_link_libraries(strata_core PUBLIC strata_sycl strata_warnings strata_plan strata_platform)
+  if(NOT WIN32)
+    target_link_libraries(strata_core PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  if(STRATA_LICENSE STREQUAL "contrib" AND _strata_cuda_archs)
+    target_compile_definitions(strata_core PRIVATE STRATA_CUDA_MEMOP=1)
+  endif()
   if(STRATA_LICENSE STREQUAL "contrib" AND _strata_cuda_archs AND NOT WIN32)
     target_compile_definitions(strata_core PRIVATE STRATA_NVML=1)
   endif()
@@ -521,9 +547,10 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
                                     src/kernels/xe/native_mmvq_wide2.cpp
                                     src/kernels/xe/rope.cpp
-                                    src/kernels/xe/router.cpp src/kernels/xe/bf16_gemv.cpp
+                                    src/kernels/xe/router.cpp src/kernels/xe/moe_route.cpp src/kernels/xe/bf16_gemv.cpp
                                     src/kernels/xe/quantize_act.cpp src/kernels/xe/qsa.cpp
                                     src/kernels/xe/kv_q8.cpp src/kernels/xe/kv_q4.cpp src/kernels/xe/kv_tcq.cpp
+                                    src/kernels/xe/kv_i4r.cpp
                                     src/kernels/xe/qsa_decode_attn.cpp src/kernels/xe/kv_stream.cpp
                                     src/kernels/xe/qsa_decode_attn_part1.cpp src/kernels/xe/qsa_decode_attn_part2.cpp
                                     src/kernels/xe/qsa_decode_attn_part3.cpp
@@ -534,11 +561,15 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/sampler_host.cpp
                                     src/kernels/xe/native_gdn.cpp src/kernels/xe/native_moe.cpp
                                     src/kernels/xe/fused_gdn.cpp src/kernels/xe/native_gdn_preprocess.cpp
+                                    src/kernels/xe/yskn.cpp src/kernels/xe/yskn_mma.cpp
+                                    src/kernels/xe/iqr.cpp src/kernels/xe/iqr_mma.cpp src/kernels/xe/iqr_moe.cpp
                                     src/kernels/xe/native_ple_postops.cpp src/kernels/xe/native_qsa.cpp
                                     src/kernels/xe/native_qsa_score.cpp src/kernels/xe/native_qsa_indexer.cpp
                                     src/kernels/xe/native_flash_attn.cpp src/kernels/xe/qsa_select.cpp
+                                    src/kernels/xe/twindex.cpp
                                     src/kernels/xe/dspark_ops.cpp
                                     src/kernels/xe/loop_ops.cpp
+                                    src/kernels/xe/flash_loop_adapter.cpp
                                     src/kernels/xe/relpos_attn.cpp
                                     src/kernels/xe/strata_experts.cpp
                                     src/kernels/xe/latent.cpp
@@ -555,7 +586,10 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/i8_gemm.cpp src/kernels/xe/rows_i8.cpp
                                     src/kernels/xe/sdpa_aotriton.cpp
                                     src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
-                                    src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp)
+                                    src/kernels/xe/mamba2.cpp
+                                    src/kernels/xe/ernie5_5.cpp
+                                    src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp src/kernels/xe/shead.cpp
+                                    src/kernels/xe/rad_ops.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_ngram)
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/main/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/main/ggml)
@@ -674,29 +708,40 @@ if(STRATA_ENABLE_XE)
   # ---- strata_engine (P2.S5): the composed layer, the session loop, the expert sources and caches, the
   # verify window and the MTP drafter.  Host code over strata_core's GPU operations (strata/core/gpu.hpp).
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
+                                   src/core/gguf_expert_source.cpp src/core/elastic_kv_ssd.cpp
+                                   src/core/kv_split_decode.cpp src/core/conversation_arena.cpp
+                                   src/core/prefix_cache.cpp
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp src/core/native_head.cpp
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
                                    src/core/latent.cpp
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_loop.cpp
-                                   src/core/pcie_split.cpp
+                                   src/core/plain_model_ernie.cpp
+                                   src/core/pcie_split.cpp src/core/pcie_auto.cpp
+                                   src/artifact/yskn.cpp
                                    src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
+                                   src/core/shead.cpp src/core/bdraft2.cpp src/core/bdraft2_runner.cpp
+                                   src/core/rad_dflash2_runner.cpp
                                    src/core/conversation_snapshot.cpp
                                    src/core/conversation_state.cpp
+                                   src/core/twindex.cpp
+                                   src/core/twindex_capture.cpp
                                    src/core/draft_ring_log.cpp
                                    src/core/conversation_memory.cpp src/core/conversation_disk.cpp
                                    src/core/conversation_file.cpp src/core/control_vector.cpp
                                    src/core/vmm.cpp src/core/draft_head.cpp
                                    src/core/grammar.cpp src/core/script_guard.cpp src/core/plain_cpu.cpp
                                    src/core/auto_pick.cpp
-                                   src/artifact/strata_reader.cpp
-                                   src/quant/sk_codecs.cpp)
+                                   src/artifact/strata_reader.cpp)
   target_include_directories(strata_engine PUBLIC include)
-  # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free), and CPU experts read the AVX2 forms
-  # of the S_K codecs
+  # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free)
   find_library(STRATA_ZSTD_LIB zstd REQUIRED)
   target_link_libraries(strata_engine PRIVATE ${STRATA_ZSTD_LIB})
-  set_source_files_properties(src/quant/sk_codecs.cpp
-                              PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(WIN32 AND STRATA_ZSTD_LIB)
+    # the Windows cross build keeps libzstd beside the SYCL install (zstd/{include,lib}); its header is not on the
+    # toolchain's system paths, so derive the include from the library's own folder
+    get_filename_component(_strata_zstd_libdir "${STRATA_ZSTD_LIB}" DIRECTORY)
+    target_include_directories(strata_engine PRIVATE "${_strata_zstd_libdir}/../include")
+  endif()
   # the dense Qwen3.5 forward on the CPU (--device cpu): AVX2 throughout, run only after PlainModel's cpu_avx2_ok()
   set_source_files_properties(src/core/plain_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu strata_spec)
@@ -805,7 +850,8 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(cuda_cache_test PRIVATE strata_engine)
     add_test(NAME cuda_cache_test COMMAND cuda_cache_test)
     set_tests_properties(cuda_cache_test PROPERTIES TIMEOUT 60)
-    foreach(core_gpu_test expert_cache_per_layer_test expert_cache_pieces_test native_dense_ple_key_test vmm_test)
+    foreach(core_gpu_test expert_cache_per_layer_test expert_cache_pieces_test native_dense_ple_key_test
+                          stream_memop_test vmm_test)
       add_executable(${core_gpu_test} tests/core/${core_gpu_test}.cpp)
       target_link_libraries(${core_gpu_test} PRIVATE strata_engine)
       add_test(NAME ${core_gpu_test} COMMAND ${core_gpu_test})
@@ -1014,7 +1060,7 @@ if(STRATA_ENABLE_XE)
   # expert products on the decode kernels' DP4a dots ran at 0.34x and 0.25x of it on the B70 and were dropped.
   add_library(strata_prefill STATIC src/prefill/gemm.cpp src/prefill/kernels.cpp src/prefill/gdn_chunk.cpp
                                     src/prefill/prefill.cpp src/prefill/moe_mmq.cpp src/prefill/plain_prompt.cpp
-                                    src/prefill/plain_prompt_glm5.cpp)
+                                    src/prefill/plain_prompt_glm5.cpp src/prefill/plain_prompt_ernie.cpp)
   target_include_directories(strata_prefill PUBLIC include)
   target_link_libraries(strata_prefill PUBLIC strata_engine)
   # mmq::swiglu_quantize writes the bytes kernels::iq_mmq_quantize writes, and swiglu feeds both: the same
@@ -1073,6 +1119,10 @@ if(STRATA_ENABLE_XE)
                            src/image/mf_train_block.cpp src/image/qi_train_block.cpp
                            src/image/moss_train_block.cpp src/image/moss_trainer.cpp
                            src/image/anima_train_block.cpp src/image/anima_trainer.cpp src/image/flow_weighting.cpp
+                           src/image/p_h3_image_dit.cpp src/image/p_h3_image_vae.cpp
+                           src/image/p_h3_image_text.cpp src/image/p_h3_image_upsampler.cpp
+                           src/image/p_h3_image_pipeline.cpp
+                           src/image/p_h3_image_train_block.cpp src/image/p_h3_image_trainer.cpp
                            src/image/train_loop.cpp src/image/train_trainer.cpp src/image/train_control.cpp
                            src/image/qi_trainer.cpp
                            src/image/mf_pipeline.cpp src/image/text_encoder.cpp src/image/moss_dit.cpp
@@ -1080,12 +1130,18 @@ if(STRATA_ENABLE_XE)
                            src/image/anima_dit.cpp src/image/anima_pipeline.cpp src/image/flow_sampler.cpp
                            src/image/guidance.cpp
                            src/image/qi_stream.cpp src/image/qi_image_io.cpp
+                           src/image/comfy_quant_file.cpp src/image/comfy_quant_kernels.cpp
+                           src/image/image_preprocess.cpp src/image/image_vit.cpp
                            src/image/hunyuanimage3_file.cpp
                            src/image/hunyuanimage3_host.cpp src/image/hunyuanimage3_kernels.cpp
                            src/image/hunyuanimage3_gpu.cpp src/image/hunyuanimage3_dit.cpp
                            src/image/hunyuanimage3_vae.cpp src/image/hunyuanimage3_entry_exit.cpp
                            src/image/hunyuanimage3_pipeline.cpp src/image/hunyuanimage3_refs.cpp
                            src/image/hunyuanimage3_vision.cpp
+                           src/image/nemotron_labs_image_decoder.cpp
+                           src/image/nemotron_labs_image_pipeline.cpp
+                           src/image/unlimited_svg_encoder.cpp
+                           src/image/unlimited_svg_pipeline.cpp
                            src/image/qi_sdpa_ex.cpp src/image/aux_kernels.cpp src/image/image_depthwise.cpp
                            src/image/aux_attn.cpp src/image/aux_net.cpp
                            src/image/sam3.cpp src/image/sam3_track.cpp src/image/sam3_video.cpp
@@ -1315,7 +1371,7 @@ if(STRATA_ENABLE_XE)
   # link.
   set(_strata_kitchen_archs "")
   foreach(arch IN LISTS _strata_hip_archs)
-    if(arch MATCHES "^gfx1[12][0-9][0-9]$")
+    if(arch MATCHES "^gfx1[12][0-9a-f][0-9a-f]$")
       list(APPEND _strata_kitchen_archs ${arch})
     endif()
   endforeach()
@@ -1423,8 +1479,11 @@ if(STRATA_ENABLE_XE)
       # reporting their own fields (cudnn-frontend's uninitialized INode::tag) as findings in this source.
       target_include_directories(strata_kernels SYSTEM PRIVATE
                    ${strata_cudnn_fe_SOURCE_DIR}/include ${_strata_cudnn_inc})
-      set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
-                   ${_strata_cudnn_cuda_inc})
+      # -isystem (not -I): intel/llvm's -fsycl --cuda-path adds the toolkit's include as a late -internal-isystem
+      # after /usr/include, so a plain -I gets deduplicated there and picks up /usr/include/cuda_runtime_api.h
+      # (e.g. CUDA 12.4) on the host pass instead of the chosen toolkit's, compiling the wrong CUDART_VERSION.
+      set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_OPTIONS
+                   "-isystem${_strata_cudnn_cuda_inc}")
       set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                    CUDNN_FRONTEND_SKIP_JSON_LIB)
       if(WIN32)
@@ -1488,6 +1547,8 @@ if(STRATA_ENABLE_XE)
   # qi_sdpa_ex's shapes against FP64
   add_executable(strata-image-aux-probe src/image/aux_probe.cpp)
   target_link_libraries(strata-image-aux-probe PRIVATE strata_image)
+  add_executable(strata-image-svg-probe src/image/unlimited_svg_probe.cpp)
+  target_link_libraries(strata-image-svg-probe PRIVATE strata_image)
   add_executable(strata-image-text-probe src/image/qi_text_probe.cpp)
   target_link_libraries(strata-image-text-probe PRIVATE strata_image)
   # img_start's shared parts: a picture as each model's encoder reads its planar floats, the seed's noise as its DiT's
@@ -1575,6 +1636,10 @@ if(STRATA_ENABLE_XE)
   add_executable(strata-image-anima-train src/image/export_train_main.cpp src/image/train_sample.cpp)
   target_compile_definitions(strata-image-anima-train PRIVATE STRATA_TRAIN_MODEL="anima")
   target_link_libraries(strata-image-anima-train PRIVATE strata_image)
+  # a LoRA on P-H3-Image from tools/image/mf_pre.py's caches (--cache p_h3_image): the same loop
+  add_executable(strata-image-p-h3-image-train src/image/export_train_main.cpp src/image/train_sample.cpp)
+  target_compile_definitions(strata-image-p-h3-image-train PRIVATE STRATA_TRAIN_MODEL="p-h3-image")
+  target_link_libraries(strata-image-p-h3-image-train PRIVATE strata_image)
   # the learning preprocessing's own tool (docs/LORA_TRAIN.md "The latent and text-embedding disk caches"):
   # Mage-VAE's encoder and the text states on the inference's path, one image at a time, for tools/image/mf_pre.py
   add_executable(strata-image-mf-pre src/image/mf_pre.cpp)
@@ -1668,7 +1733,7 @@ if(STRATA_ENABLE_XE)
     add_test(NAME mmvq_parity COMMAND mmvq_parity)
     # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
     # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
-    add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp src/quant/sk_codecs.cpp)
+    add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
     target_include_directories(iq_mmq_parity PRIVATE third_party/main/ggml)
     target_link_libraries(iq_mmq_parity PRIVATE strata_kernels strata_kernels_cpu)
     add_test(NAME iq_mmq_parity COMMAND iq_mmq_parity --selftest)
@@ -1683,6 +1748,9 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(glm5_parity PRIVATE strata_kernels)
     target_include_directories(glm5_parity PRIVATE third_party/main/ggml)   # IQ1_S's block and grid (ggml-common.h)
     add_test(NAME glm5_parity COMMAND glm5_parity --selftest)
+    add_executable(ernie5_5_parity src/kernels/ernie5_5_parity.cpp)
+    target_link_libraries(ernie5_5_parity PRIVATE strata_kernels)
+    add_test(NAME ernie5_5_parity COMMAND ernie5_5_parity)
     # the reads IGC 2.27 to 2.30 miscompile for Xe2 GPUs, through the runtime's workaround (AGENTS.md)
     add_executable(igc_gep_probe src/kernels/igc_gep_probe.cpp)
     target_link_libraries(igc_gep_probe PRIVATE strata_kernels)
@@ -1697,6 +1765,9 @@ if(STRATA_ENABLE_XE)
     add_executable(qsa_parity src/kernels/qsa_parity.cpp)
     target_link_libraries(qsa_parity PRIVATE strata_kernels)
     add_test(NAME qsa_parity COMMAND qsa_parity --selftest)
+    add_executable(qsa_scan_bench src/kernels/qsa_scan_bench.cpp)
+    target_link_libraries(qsa_scan_bench PRIVATE strata_kernels)
+    add_test(NAME twindex_selftest COMMAND qsa_scan_bench --selftest)
     # QSA selection against the 14 recorded reference fixtures (64 sampled positions each = 896).  The five
     # accepted deviations are listed by visit, position and block size in qsa_parity; any other deviation fails.
     # The fixtures live outside the tree: XESTRATA_QSA_896_FIXTURES names their directory, and the test skips
@@ -1800,6 +1871,13 @@ if(STRATA_ENABLE_XE)
     add_executable(sampler_parity src/kernels/sampler_parity.cpp)
     target_link_libraries(sampler_parity PRIVATE strata_kernels)
     add_test(NAME sampler_parity COMMAND sampler_parity --selftest)
+    if(TARGET strata_xgrammar)
+      # the .yskn products on the GPU (decode, the prompt's FP16 rows and rotations) against the CPU reference, on a
+      # synthetic container; the reader compiles in (picojson through strata_xgrammar's include)
+      add_executable(yskn_parity src/kernels/yskn_parity.cpp src/artifact/yskn.cpp)
+      target_link_libraries(yskn_parity PRIVATE strata_kernels strata_kernels_cpu strata_xgrammar)
+      add_test(NAME yskn_parity COMMAND yskn_parity --selftest)
+    endif()
     add_test(NAME device_selftest COMMAND strata-device --selftest)
     set_tests_properties(elementwise_parity device_selftest PROPERTIES TIMEOUT 60)
   endif()
@@ -1818,9 +1896,11 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/ngram_chain.cpp src/spec/controller.cpp
+                             src/spec/draft_policy.cpp
                              src/spec/drafter_policy.cpp src/spec/draft_probe.cpp src/spec/static_drafter.cpp
-            src/spec/draft_source.cpp src/spec/guess_gate.cpp)
+            src/spec/draft_source.cpp src/spec/guess_gate.cpp
+            src/spec/copy_edit.cpp src/spec/wide_copy.cpp src/spec/spec_tree.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
@@ -1869,6 +1949,10 @@ if(STRATA_BUILD_TESTS)
   if(STRATA_ZSTD_LIB)
     add_executable(strata_reader_layout_test tests/quant/strata_reader_layout_test.cpp src/artifact/strata_reader.cpp)
     target_include_directories(strata_reader_layout_test PRIVATE include tests/quant)
+    if(WIN32)
+      get_filename_component(_strata_zstd_libdir "${STRATA_ZSTD_LIB}" DIRECTORY)
+      target_include_directories(strata_reader_layout_test PRIVATE "${_strata_zstd_libdir}/../include")
+    endif()
     target_link_libraries(strata_reader_layout_test PRIVATE ${STRATA_ZSTD_LIB})
     add_test(NAME strata_reader_layout_test COMMAND strata_reader_layout_test)
   endif()
@@ -1926,13 +2010,19 @@ add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu
             src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/i8_gemm_avx512.cpp
             src/kernels/cpu/cpu_ops.cpp src/kernels/cpu/vision_cpu.cpp src/kernels/cpu/vision_cpu_avx2.cpp
             src/kernels/cpu/vision_cpu_avx512.cpp src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp
-            src/kernels/cpu/latent_rows.cpp)
+            src/kernels/cpu/latent_rows.cpp src/quant/sk_codecs.cpp src/quant/sk_codecs_avx512.cpp
+            src/artifact/rad_reader.cpp src/kernels/cpu/iqr_cpu.cpp src/kernels/cpu/iqr_moe_cpu.cpp)
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 # `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
 set(STRATA_AVX512_FLAGS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "${STRATA_AVX512_FLAGS}")
+set_source_files_properties(src/kernels/cpu/expert.cpp
+                            PROPERTIES COMPILE_OPTIONS "${STRATA_AVX512_FLAGS}")
+# .strata S_K / SF4 / MX8 AVX-512 VNNI kernels use F+BW+VL+VNNI+F16C+FMA (no VBMI or DQ),
+# matching cpu_avx512_latent_ok() so Cascade Lake servers also take the AVX-512 VNNI path.
+set_source_files_properties(src/quant/sk_codecs_avx512.cpp
+                            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni;-mf16c;-mfma")
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                             PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 # The CPU forwards' matrix products (EmbeddingGemma 2, the plain dense model on the CPU): the BF16 x FP32 one
@@ -1982,7 +2072,7 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/canon_expert.cpp
 # the int8 product needs the same answer twice: the kernel file to know whether to define the VNNI copy, the
 # dispatch file to know whether the VNNI copy exists to be reached.
 set_property(SOURCE src/kernels/cpu/i8_gemm.cpp src/kernels/cpu/i8_gemm_vnni.cpp src/kernels/cpu/i8_gemm_avx512.cpp
-             src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp
+             src/kernels/cpu/resize_rows.cpp src/kernels/cpu/resize_rows_avx2.cpp src/quant/sk_codecs.cpp
              APPEND PROPERTY
              COMPILE_DEFINITIONS ${_strata_avxvnni})
 # AVX-VNNI-INT8 (Arrow Lake, Lunar Lake and later): the int8 product's vpdpbssd copy (i8_gemm_rows.inl), in functions
@@ -2003,7 +2093,7 @@ if(STRATA_HAVE_AVXVNNIINT8_INTRINSICS)
                COMPILE_DEFINITIONS STRATA_AVXVNNIINT8=1)
 endif()
 find_package(Threads REQUIRED)
-target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
+target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads strata_platform)
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
@@ -2207,6 +2297,21 @@ if(STRATA_BUILD_TESTS)
   # inside a group as alone.  `--bench` is the micro-benchmark and `--numpy DIR` adds the check against a foreign
   # float64 sum (EmbeddingGemma 2's record `s2/numpy`; without the files the case exits 77).  The second run caps the
   # engine's own choice to scalar (XESTRATA_BF16_GEMM_ISA=scalar), which is the path a CPU without AVX2 takes.
+  # ERNIE 5.5's checkpoint formats (kernels/mxfp4.hpp, kernels/fp8_block.hpp, artifact/safetensors_dir.hpp): every code
+  # against an independent decode, each MXFP4 nibble order against its packer, the BF16 rows exact, the folder reader
+  # on shards it writes.  `_model` reads the real checkpoint (XESTRATA_ERNIE_DIR, read when the test runs; unset, the
+  # case exits 77) and prints the nibble-order statistic.
+  add_executable(mx_formats_parity tests/kernels/mx_formats_parity.cpp)
+  target_link_libraries(mx_formats_parity PRIVATE strata_kernels_cpu)
+  add_test(NAME mx_formats_parity COMMAND mx_formats_parity)
+  add_test(NAME mx_formats_parity_model COMMAND mx_formats_parity --model)
+  set_tests_properties(mx_formats_parity_model PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  add_test(NAME mx_formats_parity_anchor COMMAND mx_formats_parity --model --anchor)
+  set_tests_properties(mx_formats_parity_anchor PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+  add_executable(ernie5_5_layout_check tests/kernels/ernie5_5_layout_check.cpp)
+  target_link_libraries(ernie5_5_layout_check PRIVATE strata_kernels_cpu)
+  add_test(NAME ernie5_5_layout_check COMMAND ernie5_5_layout_check)
+  set_tests_properties(ernie5_5_layout_check PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   add_executable(bf16_gemm_parity tests/kernels/bf16_gemm_parity.cpp)
   target_link_libraries(bf16_gemm_parity PRIVATE strata_kernels_cpu)
   add_test(NAME bf16_gemm_parity COMMAND bf16_gemm_parity)

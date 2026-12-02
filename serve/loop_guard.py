@@ -38,6 +38,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, NamedTuple
 
+from serve import envvars
+
 P_MIN = 8               # the shortest block: shorter loops (one token, "0, 0, 0") repeat a multiple of it in 8..15
 # the longest block: a loop of whole paragraphs or a plan written again (Maya saw a ~1,170-token plan thought 4 times)
 P_MAX = 2048
@@ -155,11 +157,26 @@ def penalty_window(period: int) -> int:
     return min(PENALTY_N_MAX, max(PENALTY_MIN_N, 2 * period))
 
 
-# the thinking's edges in the text: Qwen's and GLM's <think> ... </think>, Harmony's analysis channel (its final and
-# commentary channels are the answer and the calls)
-_THINK_OPEN = re.compile(r"<think>|<\|channel\|>analysis")
-_THINK_CLOSE = re.compile(r"</think>|<\|channel\|>(?:final|commentary)")
+# the thinking's edges in the text: Qwen's and GLM's <think> ... </think>, ERNIE 5.5's <ernie:think> ... </ernie:think>,
+# Inkling's <|content_thinking|> ... <|end_message|>|<|content_text|>, and Harmony's analysis channel
+_THINK_OPEN = re.compile(r"<think>|<ernie:think>|<\|content_thinking\|>|<\|channel\|>analysis")
+_THINK_CLOSE = re.compile(
+    r"</think>|</ernie:think>|<\|end_message\|>|<\|content_text\|>|<\|channel\|>(?:final|commentary)"
+)
 _TAIL = 48              # the text kept to find a marker split across tokens
+
+
+def think_penalties_setting(env=None) -> int:
+    """How many thinking loops get a repetition penalty before auto-closing thinking (0 = close on the 1st loop)."""
+    raw = (envvars.get("LOOP_GUARD_THINK_PENALTIES", env=env) or "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v >= 0:
+                return v
+        except ValueError:
+            pass
+    return THINK_PENALTIES
 
 
 class LoopGuard:
@@ -170,10 +187,12 @@ class LoopGuard:
     only through `in_think` as given.  `can_close`: the server can close this model's thinking (not Harmony's)."""
 
     def __init__(self, in_think: bool = False, detector: LoopDetector | None = None,
-                 pieces: Callable[[], Callable[[int], str]] | None = None, can_close: bool = True):
+                 pieces: Callable[[], Callable[[int], str]] | None = None, can_close: bool = True,
+                 think_penalties: int | None = None):
         self.det = detector or LoopDetector()
         self.pieces = pieces
         self.can_close = can_close
+        self.think_penalties = THINK_PENALTIES if think_penalties is None else max(0, int(think_penalties))
         self.hits = {"thinking": 0, "answer": 0}
         self.events: list[Action] = []
         self.until = 0                          # the tokens written up to which the temporary penalty applies
@@ -216,7 +235,7 @@ class LoopGuard:
         where = "thinking" if self.in_think else "answer"
         self.hits[where] += 1
         if where == "thinking":                 # (never STOP while it thinks: that ends with no answer at all)
-            kind = PENALTY if self.hits[where] <= THINK_PENALTIES or not self.can_close else CLOSE_THINKING
+            kind = PENALTY if self.hits[where] <= self.think_penalties or not self.can_close else CLOSE_THINKING
         else:
             kind = PENALTY if self.hits[where] == 1 and sum(self.hits.values()) < STOP_AFTER else STOP
         act = Action(kind, loop.period, loop.copies, loop.repeats, where, written if written is not None else 0)
@@ -265,8 +284,10 @@ class LoopGuard:
 # loop whose repeated tokens touch a tool call is never cut and never closes the thinking; a loop inside one call's
 # own text (a line written again and again) only gets the short repetition penalty, once a call.  Outside tool calls
 # nothing changes.
-_TOOL_OPEN = re.compile(r"<tool_call>|to=functions\.")
-_TOOL_CLOSE = re.compile(r"</tool_call>|<\|call\|>")
+_TOOL_OPEN = re.compile(
+    r"<tool_call>|<ernie:tool_call>|<\|content_invoke_tool_(?:json|text)\|>|to=functions\."
+)
+_TOOL_CLOSE = re.compile(r"</tool_call>|</ernie:tool_call>|<\|end_message\|>|<\|call\|>")
 
 
 class ToolSafeGuard(LoopGuard):

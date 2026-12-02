@@ -82,6 +82,17 @@ public:
     const uint8_t* data() const { return base_; }
     uint64_t size() const { return size_; }
 
+    /// Hints the OS to start reading bytes off .. off + n into the page cache asynchronously.
+    void prefetch(uint64_t off, uint64_t n) const {
+#ifndef _WIN32
+        const uint64_t e = std::min(size_, off + n);
+        if (e > off) posix_fadvise(fd_, (off_t) off, (off_t) (e - off), POSIX_FADV_WILLNEED);
+#else
+        (void) off;
+        (void) n;
+#endif
+    }
+
     /// Drops bytes off .. off + n of the file from the page cache, the mapping's pages first (a mapped page stays in
     /// the cache): Linux, madvise and posix_fadvise's DONTNEED; Windows nothing, its cache keeps the pages until the
     /// memory is wanted.  The range is read again from the file if touched after.

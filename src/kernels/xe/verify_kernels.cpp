@@ -10,6 +10,7 @@
 // the 2026-09-30-xe-doorbell record: a volatile read followed by a system-scope acquire fence.  gpu_stamp writes
 // device-clock ticks, not the nanoseconds of CUDA's %globaltimer.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/resident_plan_mirror.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/core/runtime.hpp"
 #include "device_caps.hpp"
@@ -198,57 +199,76 @@ namespace {
 template <int MAX_T, bool EXACT, typename WT>
 sycl::event gdn_ab_launch(sycl::queue& q, const float* x, const WT* w_alpha, const WT* w_beta,
                           const float* dt, const float* ssm_a, float* gate, float* beta, int n, int h_v, int T_arg) {
-    const size_t groups = (size_t) ((2 * h_v + 7) / 8);
-    return q.parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
-        const int T = EXACT ? MAX_T : T_arg;
-        const sycl::sub_group sg = it.get_sub_group();
-        const int row = (int) it.get_group(0) * 8 + (int) sg.get_group_linear_id();
-        const int lane = (int) sg.get_local_linear_id();
-        if (row >= 2 * h_v) return;   // uniform over the sub-group
-        const bool is_beta = row >= h_v;
-        const int r = is_beta ? row - h_v : row;
-        const WT* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * n;
-        auto lo = [](uint32_t u) { return sycl::bit_cast<float>(u << 16); };
-        auto hi = [](uint32_t u) { return sycl::bit_cast<float>(u & 0xffff0000u); };
-        float acc[MAX_T];
-        #pragma unroll
-        for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
-        for (int j = lane; j < n / 8; j += 32) {
-            float w0, w1, w2, w3, w4, w5, w6, w7;
-            if constexpr (std::is_same_v<WT, float>) {   // F32 weights (widened as the plain engine loads them)
-                const float* wj = wr + (size_t) j * 8;
-                w0 = wj[0]; w1 = wj[1]; w2 = wj[2]; w3 = wj[3]; w4 = wj[4]; w5 = wj[5]; w6 = wj[6]; w7 = wj[7];
-            } else {
-                const uint32_t* wj = reinterpret_cast<const uint32_t*>(wr) + (size_t) j * 4;
-                const uint32_t u0 = wj[0], u1 = wj[1], u2 = wj[2], u3 = wj[3];
-                w0 = lo(u0); w1 = hi(u0); w2 = lo(u1); w3 = hi(u1);
-                w4 = lo(u2); w5 = hi(u2); w6 = lo(u3); w7 = hi(u3);
+    // 4 sub-groups (128 lanes) per output row across 2 * h_v work-groups (384 warps for h_v=48 -> 6.6 warps/SM on
+    // 58-SM GPUs) saturate DRAM bandwidth with 128-bit vector loads and deterministic 4-warp SLM reduction (bit-exact
+    // between F32 and BF16 weights).
+    constexpr int kWarps = 4;
+    constexpr int kThreads = kWarps * WARP;
+    const size_t groups = (size_t) h_v * 2;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sh(sycl::range<1>((size_t) kWarps * MAX_T), h);
+        h.parallel_for(sycl::nd_range<1>(groups * kThreads, kThreads), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const int T = EXACT ? MAX_T : T_arg;
+            const sycl::sub_group sg = it.get_sub_group();
+            const int row = (int) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const int wid = lid / WARP;
+            const int lane = (int) sg.get_local_linear_id();
+            const bool is_beta = row >= h_v;
+            const int r = is_beta ? row - h_v : row;
+            const WT* wr = (is_beta ? w_beta : w_alpha) + (size_t) r * n;
+            auto lo = [](uint32_t u) { return sycl::bit_cast<float>(u << 16); };
+            auto hi = [](uint32_t u) { return sycl::bit_cast<float>(u & 0xffff0000u); };
+            float acc[MAX_T];
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+            for (int j = lid; j < n / 8; j += kThreads) {
+                float w0, w1, w2, w3, w4, w5, w6, w7;
+                if constexpr (std::is_same_v<WT, float>) {   // F32 weights (widened as the plain engine loads them)
+                    const auto* wp = reinterpret_cast<const sycl::float4*>(wr + (size_t) j * 8);
+                    const sycl::float4 a4 = wp[0], b4 = wp[1];
+                    w0 = a4.x(); w1 = a4.y(); w2 = a4.z(); w3 = a4.w();
+                    w4 = b4.x(); w5 = b4.y(); w6 = b4.z(); w7 = b4.w();
+                } else {
+                    const auto u = *reinterpret_cast<const sycl::uint4*>(reinterpret_cast<const uint32_t*>(wr) + (size_t) j * 4);
+                    w0 = lo(u.x()); w1 = hi(u.x()); w2 = lo(u.y()); w3 = hi(u.y());
+                    w4 = lo(u.z()); w5 = hi(u.z()); w6 = lo(u.w()); w7 = hi(u.w());
+                }
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT && t >= T) break;
+                    const auto* xp = reinterpret_cast<const sycl::float4*>(x + (size_t) t * n + (size_t) j * 8);
+                    const sycl::float4 xa0 = xp[0], xa1 = xp[1];
+                    float a = acc[t];
+                    a = sycl::fma(w0, xa0.x(), a); a = sycl::fma(w1, xa0.y(), a);
+                    a = sycl::fma(w2, xa0.z(), a); a = sycl::fma(w3, xa0.w(), a);
+                    a = sycl::fma(w4, xa1.x(), a); a = sycl::fma(w5, xa1.y(), a);
+                    a = sycl::fma(w6, xa1.z(), a); a = sycl::fma(w7, xa1.w(), a);
+                    acc[t] = a;
+                }
             }
-            #pragma unroll
+#pragma unroll
             for (int t = 0; t < MAX_T; ++t) {
                 if (!EXACT && t >= T) break;
-                const float* xa = x + (size_t) t * n + (size_t) j * 8;
-                float a = acc[t];
-                a = sycl::fma(w0, xa[0], a); a = sycl::fma(w1, xa[1], a);
-                a = sycl::fma(w2, xa[2], a); a = sycl::fma(w3, xa[3], a);
-                a = sycl::fma(w4, xa[4], a); a = sycl::fma(w5, xa[5], a);
-                a = sycl::fma(w6, xa[6], a); a = sycl::fma(w7, xa[7], a);
-                acc[t] = a;
+                const float s = warp_sum(sg, acc[t]);
+                if (lane == 0) sh[(size_t) wid * MAX_T + t] = s;
             }
-        }
-        #pragma unroll
-        for (int t = 0; t < MAX_T; ++t) {
-            if (!EXACT && t >= T) break;
-            const float a = warp_sum(sg, acc[t]);
-            if (lane != 0) continue;
-            if (is_beta) {
-                beta[(size_t) t * h_v + r] = 1.0f / (1.0f + sycl::exp(-a));
-            } else {
-                const float v = a + dt[r];
-                const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
-                gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+            sycl::group_barrier(it.get_group());
+            if (lid == 0) {
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT && t >= T) break;
+                    const float a = (sh[t] + sh[MAX_T + t]) + (sh[2 * MAX_T + t] + sh[3 * MAX_T + t]);
+                    if (is_beta) {
+                        beta[(size_t) t * h_v + r] = 1.0f / (1.0f + sycl::exp(-a));
+                    } else {
+                        const float v = a + dt[r];
+                        const float sp = v > 20.0f ? v : sycl::log1p(sycl::exp(v));
+                        gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+                    }
+                }
             }
-        }
+        });
     });
 }
 }  // namespace
@@ -310,13 +330,14 @@ sycl::event gdn_step_split(sycl::queue& q, float* state, const float* hbuf, int 
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1,
                            const CP sn) {
     q.submit([&](sycl::handler& hd) {
+        const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
             red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) h_v * (S / GS_COLS) * GS_COLS * RG, (size_t) GS_COLS * RG),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const int grp = (int) it.get_group(0), head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
             const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS, col = c0 + lc;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;
@@ -406,6 +427,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
                              const float* beta0, int h_k, int h_v, const int32_t* n_keep, int n_layers = 1, int64_t state_stride = 0,
                              int64_t h_stride = 0, int64_t gb_stride = 0) {
     return q.submit([&](sycl::handler& hd) {
+        const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), red(sycl::range<1>((size_t) RG * GS_COLS), hd);
         const int per_layer = h_v * (S / GS_COLS);
         hd.parallel_for(sycl::nd_range<1>((size_t) n_layers * per_layer * GS_COLS * RG, (size_t) GS_COLS * RG),
@@ -419,7 +441,7 @@ sycl::event gdn_state_commit(sycl::queue& q, float* state0, const float* hbuf0, 
             const float* beta = beta0 + (size_t) z * (size_t) gb_stride;
             const int grp = (int) it.get_group(0) % per_layer, head = grp / (S / GS_COLS), c0 = (grp % (S / GS_COLS)) * GS_COLS;
             const int tid = (int) it.get_local_id(0), lc = tid % GS_COLS, rg = tid / GS_COLS, col = c0 + lc;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;
             float s[RPG];
             float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
@@ -459,6 +481,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1) {
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
+        const bool grouped = gdn_grouped_heads();
         sycl::local_accessor<float, 1> sk(sycl::range<1>(S), hd), sq(sycl::range<1>(S), hd),
             red(sycl::range<1>((size_t) RG * S), hd), wsum(sycl::range<1>(S * RG / WARP), hd);
         // one work-group per head; work-item tid = rg * 128 + col, as CUDA's (col, rg) block linearises
@@ -467,7 +490,7 @@ sycl::event gdn_step_plain(sycl::queue& q, float* state, const float* hbuf, int 
         const auto body = [=](const sycl::nd_item<1>& it) {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0), tid = (int) it.get_local_id(0), col = tid % S, rg = tid / S;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;   // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;
@@ -539,6 +562,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
                            const int32_t* n_keep, int t_out_begin, uint8_t* y_q8_1) {
     return q.submit([&](sycl::handler& hd) {
         const bool silu = gdn_silu_gate();   // the closing norm's gate (gdn.hpp)
+        const bool grouped = gdn_grouped_heads();
         // sk/sq: two buffers, the next token's staged while the current one runs; red_kv and red_o apart, so a token
         // needs four barriers instead of six
         constexpr size_t two_s = 2 * (size_t) S, rg_s = (size_t) RG * S;
@@ -549,7 +573,7 @@ sycl::event gdn_step_prefetch(sycl::queue& q, float* state, const float* hbuf, i
         const auto body = [=](const sycl::nd_item<1>& it) {
             const sycl::sub_group sg = it.get_sub_group();
             const int head = (int) it.get_group(0), tid = (int) it.get_local_id(0), col = tid % S, rg = tid / S;
-            const int qh = head % h_k;
+            const int qh = grouped ? head / (h_v / h_k) : head % h_k;
             const int qk = S * h_k;   // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
             const int value_dim = S * h_v;
             const int n = n_keep ? *n_keep : T;
@@ -921,6 +945,16 @@ bool doorbell_visible(void* stream) {
 }
 
 namespace {
+const int32_t* g_mirror_res = nullptr;
+const unsigned long long* g_mirror_table = nullptr;
+int32_t* g_mirror_usage = nullptr;
+long long g_mirror_entries = 0;
+
+bool in_mirror_table(const int32_t* res_layer) {
+    if (g_mirror_res == nullptr || res_layer < g_mirror_res) return false;
+    return g_mirror_entries <= 0 || res_layer - g_mirror_res < g_mirror_entries;
+}
+
 // One work-item per entry (one work-item alone grouped them in ~70 us a layer, upstream 882764d).  The plan is the host
 // loop's exactly: groups in order of first occurrence, entries in a group in index order.  Entry i: L = its expert's
 // first index; its group = the first occurrences before L; the group starts at the number of entries whose leader is
@@ -929,7 +963,8 @@ namespace {
 template <int WG>
 sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
                                  const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
-                                 int32_t* pl, long long capx, uint32_t* skip, uint32_t ring) {
+                                 int32_t* pl, long long capx, uint32_t* skip, uint32_t ring,
+                                 const unsigned long long* mir, int32_t* usage) {
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int32_t, 1> s_ids(sycl::range<1>(WG), h);
         sycl::local_accessor<int32_t, 1> s_excl(sycl::range<1>(WG), h);
@@ -937,10 +972,22 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             const auto grp = it.get_group();
             const int t = (int) it.get_local_id(0);
             bool bad = false;
+            bool active = false;
             if (t < n) {
                 const int32_t ex = ids[t];
                 s_ids[t] = ex;
-                bad = ex < 0 || ex >= n_expert || res[ex] < 0;
+                if (ex == -1) {
+                    // CED-MoE deferred sentinel slot: skip cleanly (0 FLOPs, excluded from groups/entries).
+                } else {
+                    active = true;
+                    const int32_t slot = ex >= 0 && ex < n_expert ? res[ex] : -1;
+                    const unsigned long long maddr =
+                        slot < 0 && ex >= 0 && ex < n_expert && mir != nullptr ? mir[ex] : 0ull;
+                    if (usage != nullptr && ex >= 0 && ex < n_expert)
+                        sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                         sycl::access::address_space::global_space>(usage[ex]).fetch_add(1);
+                    bad = ex < 0 || ex >= n_expert || (slot < 0 && maddr == 0ull);
+                }
             }
             if (sycl::any_of_group(grp, bad)) {
                 if (t == 0) *skip = 0;
@@ -949,7 +996,7 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             // an entry's leader L (its expert's first index) and, for a leader, its entry count; then one scan of
             // (entries << 16 | 1) over the leaders numbers the groups and gives their starts (upstream fe4de5de)
             int L = t, cnt = 0, pos = 0;
-            if (t < n) {
+            if (active) {
                 for (int j = 0; j < t; ++j)
                     if (s_ids[j] == s_ids[t]) { L = j; break; }
                 for (int j = 0; j < n; ++j) {
@@ -958,7 +1005,7 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
                     if (j < t) ++pos;
                 }
             }
-            const int pack = L == t && t < n ? (cnt << 16) | 1 : 0;
+            const int pack = active && L == t ? (cnt << 16) | 1 : 0;
             const int excl = sycl::exclusive_scan_over_group(grp, pack, sycl::plus<int>());
             s_excl[t] = excl;
             const int total = sycl::reduce_over_group(grp, pack, sycl::plus<int>());
@@ -970,24 +1017,27 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
             const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
             unsigned long long* ptr = reinterpret_cast<unsigned long long*>(pl + ptr_off);
             int32_t* start2 = pl + ptr_off + 4 * capx;
-            if (t < n) {
+            if (active) {
                 const int le = s_excl[L];
                 const int g = le & 0xffff, gstart = le >> 16;
                 dst[gstart + pos] = t;
                 tok[gstart + pos] = t / k;
                 if (L == t) {
                     const int32_t slot = res[s_ids[t]];
-                    ptr[g] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+                    ptr[g] = slot >= 0
+                        ? (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob))
+                        : mir[s_ids[t]];
                     start[g] = gstart;
                 }
             }
             sycl::group_barrier(grp);
             if (t != 0) return;
             const int groups = total & 0xffff;
-            start[groups] = n;
-            start2[0] = n;
+            const int active_entries = total >> 16;
+            start[groups] = active_entries;
+            start2[0] = active_entries;
             counts[0] = groups;
-            counts[1] = n;
+            counts[1] = active_entries;
             counts[2] = 0;
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
             *skip = ring;
@@ -996,16 +1046,28 @@ sycl::event resident_plan_launch(sycl::queue& q, const int32_t* ids, int n, int 
 }
 }  // namespace
 
+void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mirror_table, int32_t* usage,
+                              long long entries) {
+    g_mirror_entries = entries;
+    g_mirror_usage = usage;
+    g_mirror_res = d_res;
+    g_mirror_table = mirror_table;
+}
+
 void resident_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert, const uint8_t* cache_base,
                    const unsigned long long* slot_off, long long blob, int32_t* pl, long long capx, uint32_t* skip,
                    uint32_t ring, void* stream) {
     constexpr int kNarrow = 128;   // a narrow window's 8 rows of 10 experts
     if (n > 2 * kNarrow) throw std::invalid_argument("resident_plan: more entries than a work-group");
+    const unsigned long long* mir =
+        g_mirror_table != nullptr && in_mirror_table(res) ? g_mirror_table + (res - g_mirror_res) : nullptr;
+    int32_t* use =
+        g_mirror_usage != nullptr && in_mirror_table(res) ? g_mirror_usage + (res - g_mirror_res) : nullptr;
     auto& q = Q(stream);
     const auto e = n <= kNarrow ? resident_plan_launch<kNarrow>(q, ids, n, k, res, n_expert, cache_base, slot_off, blob,
-                                                                pl, capx, skip, ring)
+                                                                pl, capx, skip, ring, mir, use)
                                 : resident_plan_launch<2 * kNarrow>(q, ids, n, k, res, n_expert, cache_base, slot_off,
-                                                                    blob, pl, capx, skip, ring);
+                                                                    blob, pl, capx, skip, ring, mir, use);
     done(stream, e, "resident_plan");
 }
 

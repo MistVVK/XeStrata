@@ -9,6 +9,7 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/platform/mapped_file.hpp"
+#include "strata/image/comfy_quant_file.hpp"
 #include "strata/image/qi_kernels.hpp"
 #include "strata/image/safetensors.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -247,8 +248,10 @@ bool Seedvr2Dit::open(const std::string& path, void* stream, std::string& err, b
         if (q8_) {   // Comfy-Org's int8_convrot weights, their groups of 256 (the rotation RowsI8Of's kRegular makes)
             const image::SafeTensor& cq = f.get("blocks.0.attn.proj_qkv.vid.comfy_quant");
             const std::string meta(reinterpret_cast<const char*>(f.raw(cq)), (size_t) cq.elements());
-            if (meta.find("int8_tensorwise") == std::string::npos || meta.find("\"convrot\": true") == std::string::npos ||
-                meta.find("\"convrot_groupsize\": 256") == std::string::npos)
+            image::ComfyQuantInfo info;
+            std::string cq_err;
+            if (!image::parse_comfy_quant_json(meta, info, cq_err) ||
+                info.format != image::ComfyQuantFormat::int8_rotated || info.rotate != kRotate)
                 throw std::runtime_error("image engine (SeedVR2 DiT): an 8-bit form it does not take: " + meta);
         }
         // W8A8 where it is not clearly the slower here, as every DiT chooses (dit_rows::w8_at_open): the int8 file's

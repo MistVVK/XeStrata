@@ -36,18 +36,17 @@ struct TierSwap {
     bool by_lru = false;   ///< Candidate 7 (LeCaR): true when recency ranked the victim colder than frequency
 };
 
-/// The adaptive tier's rule.  In each layer the missing experts routed at least twice since the last round (their
-/// decayed count; with free slots, any routed one for each free slot first) pair with the least routed experts in
-/// VRAM, the most routed with the least, while the one coming in leads by `min_gain` (--adapt-min-gain); then every
-/// layer's pairs by gain, the largest first.  `usage` and `res` are layer-major (`res` the slot of an expert in VRAM,
-/// -1 when it is not); `free_slots(layer)` the layer's free slots; `skip(layer, expert)` leaves an expert out of the
-/// candidates (STRATA_DISJOINT_ADAPT: one a helper GPU holds).
-template <class FreeSlots, class Skip>
-std::vector<TierSwap> choose_swaps(const float* usage, const int32_t* res, int64_t layers, int64_t n_expert,
-                                   float min_gain, FreeSlots free_slots, Skip skip) {
+/// The adaptive tier's rule, with optional per-pair capacity filtering (`fits(layer, in, out)` and `slot_cap(layer, out)`).
+/// When `mixed_size` is true, each hot candidate picks the coldest unused resident victim whose slot fits it (breaking
+/// equal-usage ties by smallest fitting capacity so large slots stay available for large candidates).
+template <class FreeSlots, class Skip, class Fits, class SlotCap>
+std::vector<TierSwap> choose_swaps_sized(const float* usage, const int32_t* res, int64_t layers, int64_t n_expert,
+                                         float min_gain, FreeSlots free_slots, Skip skip, bool mixed_size, Fits fits,
+                                         SlotCap slot_cap) {
     constexpr float kRouted = 2.0f;
     std::vector<TierSwap> swaps;
     std::vector<std::pair<float, int32_t>> cand, vict;
+    std::vector<uint8_t> used;
     for (int64_t l = 0; l < layers; ++l) {
         cand.clear();
         vict.clear();
@@ -66,16 +65,53 @@ std::vector<TierSwap> choose_swaps(const float* usage, const int32_t* res, int64
         size_t keep = 0;
         while (keep < cand.size() && (keep < n_free || cand[keep].first >= kRouted)) ++keep;
         cand.resize(keep);
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                          [](auto& a, auto& b) { return a.first < b.first; });
-        for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].first < vict[i].first + min_gain) break;
-            swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+        if (cand.empty()) continue;
+        if (!mixed_size) {
+            const size_t nc = std::min(cand.size(), vict.size());
+            std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                              [](auto& a, auto& b) { return a.first < b.first; });
+            for (size_t i = 0; i < nc; ++i) {
+                if (cand[i].first < vict[i].first + min_gain) break;
+                swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+            }
+            continue;
+        }
+        // Mixed-size packs: sort victims by ascending usage, then ascending slot capacity (best-fit among equally cold
+        // victims preserves larger VRAM slots for larger candidates).
+        std::sort(vict.begin(), vict.end(), [&](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            if (a.second < 0 || b.second < 0) return a.second < b.second;
+            return slot_cap(l, a.second) < slot_cap(l, b.second);
+        });
+        used.assign(vict.size(), 0);
+        for (const auto& c : cand) {
+            for (size_t j = 0; j < vict.size(); ++j) {
+                if (used[j]) continue;
+                if (c.first < vict[j].first + min_gain) break;
+                if (vict[j].second < 0 || fits(l, c.second, vict[j].second)) {
+                    used[j] = 1;
+                    swaps.push_back({c.first - vict[j].first, (int32_t) l, c.second, vict[j].second});
+                    break;
+                }
+            }
         }
     }
     std::sort(swaps.begin(), swaps.end(), [](const TierSwap& a, const TierSwap& b) { return a.gain > b.gain; });
     return swaps;
+}
+
+/// The adaptive tier's rule.  In each layer the missing experts routed at least twice since the last round (their
+/// decayed count; with free slots, any routed one for each free slot first) pair with the least routed experts in
+/// VRAM, the most routed with the least, while the one coming in leads by `min_gain` (--adapt-min-gain); then every
+/// layer's pairs by gain, the largest first.  `usage` and `res` are layer-major (`res` the slot of an expert in VRAM,
+/// -1 when it is not); `free_slots(layer)` the layer's free slots; `skip(layer, expert)` leaves an expert out of the
+/// candidates (STRATA_DISJOINT_ADAPT: one a helper GPU holds).
+template <class FreeSlots, class Skip>
+std::vector<TierSwap> choose_swaps(const float* usage, const int32_t* res, int64_t layers, int64_t n_expert,
+                                   float min_gain, FreeSlots free_slots, Skip skip) {
+    return choose_swaps_sized(usage, res, layers, n_expert, min_gain, free_slots, skip, false,
+                              [](int64_t, int32_t, int32_t) { return true; },
+                              [](int64_t, int32_t) -> uint64_t { return 0; });
 }
 
 /// choose_swaps for a tier without free slots and with every missing expert a candidate.
@@ -143,15 +179,124 @@ inline void ram_adapt_round(const float* usage, const int32_t* res, int64_t laye
     }
 }
 
+/// 149-prefetch async RAM promotions (XESTRATA_RAM_ADAPT2=1, shared by generate.cpp and PlainModel): installs landed
+/// promotions at window boundaries and stages the next ones on FileExpertSource's dedicated I/O thread, ranked by
+/// expected stall saved per byte.
+struct RamAdapt2State {
+    bool on = false;
+    float prompt_w = 0.25f;
+    float cached_w = 0.15f;
+    int per_layer = 2;
+    int skip_top = 2;
+    int64_t installed = 0;
+    std::vector<float> seed;
+
+    void init_from_env() {
+        const char* e = strata::env_get("RAM_ADAPT2");
+        on = e != nullptr && std::strtol(e, nullptr, 10) != 0;
+        if (const char* v = strata::env_get("RAM_ADAPT_PROMPT_W"))
+            prompt_w = (float) std::clamp(std::strtod(v, nullptr), 0.0, 4.0);
+        if (const char* v = strata::env_get("RAM_ADAPT_CACHED_W"))
+            cached_w = (float) std::clamp(std::strtod(v, nullptr), 0.0, 1.0);
+        if (const char* v = strata::env_get("RAM_ADAPT_PER_LAYER"))
+            per_layer = std::clamp((int) std::strtol(v, nullptr, 10), 1, 16);
+        if (const char* v = strata::env_get("RAM_ADAPT_SKIP_TOP"))
+            skip_top = std::clamp((int) std::strtol(v, nullptr, 10), 0, 16);
+    }
+
+    void reset_seed(int64_t layers, int64_t n_expert) {
+        if (on && prompt_w > 0.0f && layers > 0 && n_expert > 0)
+            seed.assign((size_t) (layers * n_expert), 0.0f);
+        else
+            seed.clear();
+    }
+
+    void note_prompt_routes(int64_t layer, const int32_t* ids, int64_t n, int64_t n_layers, int64_t n_expert,
+                            int64_t n_used) {
+        if (seed.empty() || layer < 0 || layer >= n_layers || n <= 0) return;
+        const float per = prompt_w * 20.0f * (float) n_used / (float) n;
+        float* sd = seed.data() + (size_t) layer * (size_t) n_expert;
+        for (int64_t i = 0; i < n; ++i)
+            if (ids[i] >= 0 && ids[i] < n_expert) sd[ids[i]] += per;
+    }
+};
+
+inline void ram_adapt2_round(RamAdapt2State& st, const float* usage, const int32_t* res, int64_t layers,
+                             int64_t n_expert, FileExpertSource& src, int max_stage) {
+    st.installed += src.ram_install(res, n_expert);
+    for (float& x : st.seed) x *= 0.95f;
+    struct Cand { float score; int32_t e; };
+    struct RamSwap2 { float gain; int32_t layer, in, out; };
+    std::vector<RamSwap2> swaps;
+    std::vector<Cand> ins, outs;
+    for (int64_t l = 0; l < layers; ++l) {
+        const float* u = usage + (size_t) l * (size_t) n_expert;
+        const float* sd = st.seed.empty() ? nullptr : st.seed.data() + (size_t) l * (size_t) n_expert;
+        const int32_t* r = res + (size_t) l * (size_t) n_expert;
+        ins.clear();
+        outs.clear();
+        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+            if (r[e] >= 0) continue;   // in VRAM
+            const float u_eff = u[e] + (sd != nullptr ? sd[e] : 0.0f);
+            if (src.has_resident(l, e)) outs.push_back({u_eff, e});
+            else if (u_eff >= 2.0f) ins.push_back({u_eff, e});
+        }
+        if (st.skip_top > 0 && !ins.empty()) {
+            std::vector<float> du;
+            du.reserve(ins.size());
+            for (const Cand& c : ins) du.push_back(u[c.e]);
+            const size_t k = std::min(du.size(), (size_t) st.skip_top);
+            std::nth_element(du.begin(), du.begin() + (std::ptrdiff_t) (k - 1), du.end(), std::greater<float>());
+            const float top = du[k - 1];
+            size_t dropped = 0;
+            ins.erase(std::remove_if(ins.begin(), ins.end(), [&](const Cand& c) {
+                          if (dropped < k && u[c.e] >= top) { ++dropped; return true; }
+                          return false;
+                      }), ins.end());
+        }
+        if (ins.empty() || outs.empty()) continue;
+        const size_t P = (size_t) st.per_layer;
+        const size_t ni = std::min(ins.size(), 2 * P), no = std::min(outs.size(), P);
+        std::partial_sort(ins.begin(), ins.begin() + (std::ptrdiff_t) ni, ins.end(),
+                          [](const Cand& a, const Cand& b) { return a.score > b.score; });
+        std::partial_sort(outs.begin(), outs.begin() + (std::ptrdiff_t) no, outs.end(),
+                          [](const Cand& a, const Cand& b) { return a.score < b.score; });
+        ins.resize(ni);
+        for (Cand& c : ins) {
+            if (src.ram_queued(l, c.e)) { c.score = -1.0f; continue; }
+            c.score *= src.tier_of(l, c.e) == 1 ? st.cached_w : 1.0f;
+        }
+        std::sort(ins.begin(), ins.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
+        const double bytes = (double) std::max<uint64_t>(1, src.blob_bytes(l));
+        size_t oi = 0;
+        for (size_t k = 0; k < ins.size() && oi < no; ++k) {
+            while (oi < no && src.ram_queued(l, outs[oi].e)) ++oi;
+            if (oi >= no) break;
+            const float gain = ins[k].score - outs[oi].score;
+            if (ins[k].score <= 0.0f || gain < 1.0f) break;
+            swaps.push_back({(float) (gain / bytes * 1048576.0), (int32_t) l, ins[k].e, outs[oi].e});
+            ++oi;
+        }
+    }
+    std::sort(swaps.begin(), swaps.end(), [](const RamSwap2& a, const RamSwap2& b) { return a.gain > b.gain; });
+    int staged_n = 0;
+    for (const RamSwap2& x : swaps) {
+        if (staged_n >= max_stage) break;
+        if (src.ram_stage(x.layer, x.in, x.out)) ++staged_n;
+    }
+}
+
 /// The plain engine's floor for the room no plan counts (core::vram_room): under STRATA_VRAM_LIMIT_MIB=4096 on
 /// the RX 9060 XT the peak stayed below the card with 128 MiB kept free - llm-jp Q4_K_M, Ornith Q4_K_M and
 /// GSQ-RCO 3bit, 2026-10-12 - where the 768 MiB of before left 700 MiB of the card unused.
 inline constexpr uint64_t kTierRoomLeast = 192ull << 20;
 
 /// What a verify window takes beside a VRAM tier, counted apart from it: its rows (`max_t` tokens of `k` routed
-/// experts, three FP32 rows of `n_embd` each), sixteen experts in staging and 64 MiB.
-inline uint64_t tier_window_bytes(int64_t max_t, int64_t k, int64_t n_embd, uint64_t max_blob) {
-    return (uint64_t) max_t * (uint64_t) k * (uint64_t) n_embd * 4 * 3 + 16 * max_blob + (64ull << 20);
+/// experts, three FP32 rows of `n_embd` each), `staging_blobs` experts in staging and `scratch_pad`.
+inline uint64_t tier_window_bytes(int64_t max_t, int64_t k, int64_t n_embd, uint64_t max_blob,
+                                  int64_t staging_blobs = 16, uint64_t scratch_pad = (64ull << 20)) {
+    return (uint64_t) max_t * (uint64_t) k * (uint64_t) n_embd * 4 * 3 +
+           (uint64_t) staging_blobs * max_blob + scratch_pad;
 }
 
 /// A VRAM tier's room, for every engine that fills one from the free memory (PlainModel's rule).  Of `free_b` (counted_free's) on a device of `total_b`: less `window_b` and less the reserve -
@@ -274,8 +419,20 @@ inline int adapt_lag(int windows = 2) {
 /// swap's blob is a file read too: there the period stays.  Measured 2026-10-24 on the RX 9060 XT in a 32 GiB cgroup
 /// (IQ3_XXS, the page cache emptied before each run, decode): every 4 tokens 23.6-24.2 tok/s at 1K and 14.7 at 32K,
 /// every 16 25.5 and 16.9, every 32 25.3-26.5 and 16.4, every 64 25.8 and 15.9 - the pool's share was 0.85.
-inline constexpr int64_t kAdaptDecideAt = 32;
+// Decide after 4 output tokens (2-4 verify windows, ~100-200 MoE layer evaluations, excluding graph capture) so
+// miss-heavy 12-16 GiB GPUs switch to every-window adaptation before short replies finish, while low-miss GPUs stay
+// at 16 tokens.
+inline constexpr int64_t kAdaptDecideAt = 4;
 inline constexpr double kAdaptPoolShare = 0.3;
+
+/// Effective miss-driven share of verify windows for `auto_adapt_period`: when PCIe split shifts a share of missed
+/// experts off the CPU pool into the GPU's `wait for rings` time (`pcie_misses > 0`), `pool_share` alone undercounts
+/// miss pressure even though promoting missed experts into VRAM saves both CPU pool and PCIe miss work.
+inline double adapt_miss_share(double pool_share, int64_t cpu_misses, int64_t pcie_misses) {
+    if (pool_share <= 0.0 || pcie_misses <= 0 || cpu_misses <= 0) return pool_share;
+    const double scaled = pool_share * (double) (cpu_misses + pcie_misses) / (double) cpu_misses;
+    return scaled < 1.0 ? scaled : 1.0;
+}
 
 inline int64_t auto_adapt_period(double share, int64_t period, bool from_files, const char* who) {
     const int64_t next = share >= kAdaptPoolShare && !from_files ? std::min<int64_t>(period, 4) : period;
@@ -436,6 +593,10 @@ bool resident_stage_swaps(FileExpertSource& src, const std::vector<int32_t>& hos
         }), swaps.end());
     }
     if (!src.complement_ready() || swaps.empty()) return true;
+    // On mixed-size packs without exchange rotation, the RAM complement is packed by each expert's own size: skip
+    // D2H copy-back and stream_sync stalls so hot promotions stay H2D-only while cold victims fall back to the file
+    // / OS page-cache tier.
+    if (layout.mixed() && !src.exchange_rotation()) return true;
     struct Staged { int32_t layer, in, out; int64_t q; };
     std::vector<Staged> staged;
     std::vector<SwapHome> used;   // the streams the copies back went on
@@ -560,13 +721,27 @@ struct LecarState {
         dst.push_back({expert, step});
         while (dst.size() > ghost_cap) dst.pop_front();
     }
+
+    /// Observe all experts routed since the previous adaptive round (`usage[l,e] > 0`) at logical round `step`.
+    void observe_usage(const float* usage, const int32_t* res, uint64_t step) {
+        if (n_layers <= 0 || n_expert <= 0 || usage == nullptr || res == nullptr) return;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const float* u = usage + l * n_expert;
+            const int32_t* r = res + l * n_expert;
+            for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+                if (u[e] > 0.0f) observe_route(l, e, step, r[e] >= 0);
+            }
+        }
+    }
 };
 
-/// Deterministic LeCaR swap selector: pairs the hottest missing experts with the coldest resident victims ranked by
-/// `w_lru * recency_rank + (1 - w_lru) * freq_rank`.  Sets `TierSwap::by_lru` so the caller can feed `record_eviction`.
-template <class FreeSlots, class Skip>
-std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res, const LecarState& st, int64_t layers,
-                                         int64_t n_expert, float min_gain, FreeSlots free_slots, Skip skip) {
+/// Deterministic LeCaR swap selector with optional per-pair capacity filtering for mixed-size packs.
+/// Pairs the hottest missing experts with the coldest resident victims ranked by `w_lru * recency_rank +
+/// (1 - w_lru) * freq_rank`.  Sets `TierSwap::by_lru` so the caller can feed `record_eviction`.
+template <class FreeSlots, class Skip, class Fits, class SlotCap>
+std::vector<TierSwap> choose_swaps_lecar_sized(const float* usage, const int32_t* res, const LecarState& st,
+                                               int64_t layers, int64_t n_expert, float min_gain, FreeSlots free_slots,
+                                               Skip skip, bool mixed_size, Fits fits, SlotCap slot_cap) {
     constexpr float kRouted = 2.0f;
     std::vector<TierSwap> swaps;
     std::vector<std::pair<float, int32_t>> cand;
@@ -578,6 +753,7 @@ std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res,
         bool by_lru = false;
     };
     std::vector<Vict> vict;
+    std::vector<uint8_t> used;
     for (int64_t l = 0; l < layers; ++l) {
         cand.clear();
         vict.clear();
@@ -627,22 +803,58 @@ std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res,
         size_t keep = 0;
         while (keep < cand.size() && (keep < n_free || cand[keep].first >= kRouted)) ++keep;
         cand.resize(keep);
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [](const Vict& a, const Vict& b) {
+        if (cand.empty()) continue;
+        if (!mixed_size) {
+            const size_t nc = std::min(cand.size(), vict.size());
+            std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [](const Vict& a, const Vict& b) {
+                if (a.score != b.score) return a.score < b.score;
+                if (a.usage != b.usage) return a.usage < b.usage;
+                if (a.last != b.last) return a.last < b.last;
+                return a.expert < b.expert;
+            });
+            for (size_t i = 0; i < nc; ++i) {
+                const bool recency_override = vict[i].expert >= 0 && w_lru >= 0.6f && ls[cand[i].second] > vict[i].last;
+                if (!recency_override && cand[i].first < vict[i].usage + min_gain) continue;
+                const float gain = std::max(cand[i].first - vict[i].usage, 0.01f);
+                swaps.push_back({gain, (int32_t) l, cand[i].second, vict[i].expert, vict[i].by_lru});
+            }
+            continue;
+        }
+        std::sort(vict.begin(), vict.end(), [&](const Vict& a, const Vict& b) {
             if (a.score != b.score) return a.score < b.score;
             if (a.usage != b.usage) return a.usage < b.usage;
+            if (a.expert < 0 || b.expert < 0) return a.expert < b.expert;
+            const uint64_t ca = slot_cap(l, a.expert), cb = slot_cap(l, b.expert);
+            if (ca != cb) return ca < cb;
             if (a.last != b.last) return a.last < b.last;
             return a.expert < b.expert;
         });
-        for (size_t i = 0; i < nc; ++i) {
-            const bool recency_override = vict[i].expert >= 0 && w_lru >= 0.6f && ls[cand[i].second] > vict[i].last;
-            if (!recency_override && cand[i].first < vict[i].usage + min_gain) continue;
-            const float gain = std::max(cand[i].first - vict[i].usage, 0.01f);
-            swaps.push_back({gain, (int32_t) l, cand[i].second, vict[i].expert, vict[i].by_lru});
+        used.assign(vict.size(), 0);
+        for (const auto& c : cand) {
+            for (size_t j = 0; j < vict.size(); ++j) {
+                if (used[j]) continue;
+                const bool recency_override = vict[j].expert >= 0 && w_lru >= 0.6f && ls[c.second] > vict[j].last;
+                if (!recency_override && c.first < vict[j].usage + min_gain) continue;
+                if (vict[j].expert < 0 || fits(l, c.second, vict[j].expert)) {
+                    used[j] = 1;
+                    const float gain = std::max(c.first - vict[j].usage, 0.01f);
+                    swaps.push_back({gain, (int32_t) l, c.second, vict[j].expert, vict[j].by_lru});
+                    break;
+                }
+            }
         }
     }
     std::sort(swaps.begin(), swaps.end(), [](const TierSwap& a, const TierSwap& b) { return a.gain > b.gain; });
     return swaps;
+}
+
+/// Deterministic LeCaR swap selector for uniform-size packs.
+template <class FreeSlots, class Skip>
+std::vector<TierSwap> choose_swaps_lecar(const float* usage, const int32_t* res, const LecarState& st, int64_t layers,
+                                         int64_t n_expert, float min_gain, FreeSlots free_slots, Skip skip) {
+    return choose_swaps_lecar_sized(usage, res, st, layers, n_expert, min_gain, free_slots, skip, false,
+                                    [](int64_t, int32_t, int32_t) { return true; },
+                                    [](int64_t, int32_t) -> uint64_t { return 0; });
 }
 
 }  // namespace strata::core

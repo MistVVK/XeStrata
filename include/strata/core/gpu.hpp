@@ -115,6 +115,20 @@ bool copy_async(void* dst, const void* src, size_t bytes, Stream s, const char* 
 /// submissions a copy filled the RTX 4070's stream when the prompt path queued its ring's 384 copies, and each copy
 /// held its issuer for about 160 us (the 2026-10-09-xe-event-record record).
 bool copy_async_after(void* dst, const void* src, size_t bytes, Stream s, const Event* after, Event* done);
+/// One independent copy in a batched async DMA submission (`copy_batch_async`).
+struct CopyOp {
+    void* dst = nullptr;
+    const void* src = nullptr;
+    size_t bytes = 0;
+};
+/// Whether the current device uses native batched DMA (CUDA 13+ cuMemcpyBatchAsync_v2 / 12.8+ cuMemcpyBatchAsync in
+/// contrib-llvm; controlled by XESTRATA_CUDA_BATCH_DMA=0/1/auto, default auto). Always false in free builds and on
+/// non-CUDA backends.
+bool copy_batch_native_usable();
+/// Submits `count` independent async copies on `s` in stream order relative to prior/later work on `s` (copies within
+/// the batch must not overlap). Uses CUDA cuMemcpyBatchAsync on non-capturing CUDA streams in contrib-llvm when
+/// available, otherwise submits individual `copy_async` calls.
+bool copy_batch_async(const CopyOp* ops, size_t count, Stream s, const char* what = "GPU batch copy", int layer = -1);
 /// `height` rows of `width` bytes between pitched buffers (cudaMemcpy2DAsync).
 bool copy2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, Stream s);
 bool memset(void* dst, int value, size_t bytes);
@@ -213,5 +227,23 @@ bool graph_branches_may_wait_for_host();
 size_t graph_nodes(const Graph* g);
 /// Destroys a graph after draining the runtime's queues (null is a no-op).
 void graph_destroy(Graph* g);
+
+/// Host-mapped 32-bit signal memory for stream_write_u32 / stream_wait_u32_ge (and their kernel fallbacks):
+/// allocates a 64-byte zeroed host-USM block (`h_ptr` on the host, `d_ptr` on the device; freed with free_signal_u32).
+/// The 64-byte block also satisfies 64-bit hardware write ops (Level Zero's zexCommandListAppendWriteToMemory).
+bool alloc_signal_u32(uint32_t** h_ptr, uint32_t** d_ptr);
+void free_signal_u32(uint32_t* h_ptr);
+/// Whether hardware stream memory operations (CUDA cuStreamWriteValue32/WaitValue32, HIP
+/// hipStreamWriteValue32/WaitValue32, Level Zero zexCommandListAppendWriteToMemory/WaitOnMemory) are usable on the
+/// current device (`in_graph`: inside a recorded SYCL command graph).  Probed once per device with a startup
+/// self-test; controlled by XESTRATA_STREAM_MEMOP (0: off, 1: force on where the driver passes the self-test,
+/// unset/auto: capability check and self-test).
+bool stream_memop_usable(bool in_graph);
+/// Stream-ordered 32-bit write (`*mapped_ptr = value`) through the backend's command-processor write op.  Returns
+/// false (nothing submitted) when unavailable on `s`'s device or recording state; callers fall back to a kernel.
+bool stream_write_u32(uint32_t* mapped_ptr, uint32_t value, Stream s = nullptr);
+/// Stream-ordered 32-bit wait (`*mapped_ptr >= value`) through the backend's command-processor wait op.  Returns
+/// false (nothing submitted) when unavailable on `s`'s device or recording state; callers fall back to a kernel.
+bool stream_wait_u32_ge(const uint32_t* mapped_ptr, uint32_t value, Stream s = nullptr);
 
 }  // namespace strata::gpu

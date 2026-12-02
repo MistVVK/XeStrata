@@ -68,7 +68,7 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, source: str | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -85,8 +85,8 @@ class ChatTemplate:
         env.globals["strftime_now"] = strftime_now
         # Hugging Face's {% generation %} ... {% endgeneration %} only mark the assistant's tokens for training
         # (Inkling-2-Mini's template has them): Jinja has no such tag, and rendering needs nothing of them
-        self.source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "",
-                             keep_thinking_switch(Path(path).read_text(encoding="utf-8")))
+        raw_src = source if source is not None else Path(path).read_text(encoding="utf-8") if path is not None else ""
+        self.source = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", keep_thinking_switch(raw_src))
         self.template = env.from_string(self.source)
         # the Harmony format's templates (llm-jp-4.1, GPT-OSS): its replies are channels, read by HarmonyParser
         self.harmony = "<|channel|>" in self.source
@@ -99,6 +99,8 @@ class ChatTemplate:
         # Inkling-2-Mini's template: its replies are channel tokens (serve/inkling_dialect.py reads them), its calls'
         # arguments parsed objects, and its thinking level a number in [0, 0.99] (#6612, upstream 39b8407c43)
         self.inkling = "<|content_invoke_tool_json|>" in self.source
+        # GigaChat 4's template switches reasoning with `reasoning` (default True) rather than `enable_thinking`
+        self.reasoning_switch = "if reasoning is not defined" in self.source
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
 
@@ -117,7 +119,7 @@ class ChatTemplate:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
         if "reasoning_effort" in self.source:
             return {"levels": ["none", "low", "medium", "high"], "default": "high"}
-        if "enable_thinking" in self.source:
+        if "enable_thinking" in self.source or self.reasoning_switch:
             return {"levels": ["none", "on"], "default": "on"}
         return {"levels": [], "default": None}
 
@@ -157,6 +159,8 @@ class ChatTemplate:
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
+        if self.reasoning_switch and "reasoning" not in kwargs and "enable_thinking" in kwargs:
+            kwargs = {**kwargs, "reasoning": kwargs["enable_thinking"] is not False}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **{**TEMPLATE_DEFAULTS, **kwargs})
         if self.inkling:
@@ -243,6 +247,7 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+IMAGE_DETAILS = frozenset({"low", "high", "xhigh"})
 
 # Thinking levels.  Qwen3.8-Flash-Next's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto none, low, medium, high and
@@ -350,8 +355,11 @@ def _parts_of(content):
         elif part.get("type") in IMAGE_PARTS:
             item = {"type": "image", "source": _image_source(part)}
             url = part.get("image_url")
-            if (url.get("detail") if isinstance(url, dict) else part.get("detail")) == "low":
-                item["detail"] = "low"               # OpenAI's low detail: read at a smaller size (Service.prepare)
+            raw_detail = url.get("detail") if isinstance(url, dict) else part.get("detail")
+            if isinstance(raw_detail, str):
+                d = raw_detail.strip().lower()
+                if d in IMAGE_DETAILS:
+                    item["detail"] = d               # low / high / xhigh; auto and unknown values stay unspecified
             items.append(item)
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
@@ -845,6 +853,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
+        elif k == "reasoning" and isinstance(v, bool):
+            kwargs = {"enable_thinking": v}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
     # the earlier turns' thinking, where the template takes the switch (TEMPLATE_DEFAULTS keeps it otherwise)

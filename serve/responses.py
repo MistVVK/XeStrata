@@ -86,7 +86,10 @@ def _content(content, param):
             if not part.get("image_url"):
                 raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
-            parts.append({"type": "input_image", "image_url": part["image_url"]})
+            img_part = {"type": "input_image", "image_url": part["image_url"]}
+            if part.get("detail") is not None:
+                img_part["detail"] = part["detail"]
+            parts.append(img_part)
         elif kind == "input_file":                   # read into text and page images by Service.expand_files
             try:
                 file_item(part, f"{param}[{j}]")

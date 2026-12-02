@@ -28,7 +28,9 @@
 #include "strata/core/gpu.hpp"
 #include "strata/core/latent.hpp"
 #include "strata/core/latent_share.hpp"
+#include "strata/core/vram_profile.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -67,6 +69,8 @@ struct MoeExpertsMode {
     /// The window's graph for every routed expert in VRAM: the plan `resident_plan` built in this graph, no PCIe share,
     /// the CPU's rows zeros.
     bool resident = false;
+    /// Caller will pass `resident = true` to `combine()`, which reads `hit_out()` directly so `parts()` need not be zeroed.
+    bool direct_combine = false;
     /// A ringing window where `resident_plan` ran too: a group it planned skips the host's plan and shares.
     bool device_plan = false;
     /// Only the CPU's rows cross PCIe (false: every row, as the old single-token path).
@@ -131,8 +135,10 @@ public:
     bool route_publish(int tb, int n, const float* logits, int32_t* ids, float* w, const float* x,
                        strata::gpu::Stream cs);
     /// The experts' input rows: the q8_1 image (a native layout; `q8_ready`: the caller wrote nat_xq() already), the
-    /// S2 kernels' q8_0 rows, the FP32 rows for BF16 experts.
-    void expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready = false);
+    /// S2 kernels' q8_0 rows, or the FP32 rows for BF16 experts (`direct_bf16`: `x` stays live until experts(), so no
+    /// copy into nat_xf_ is needed).
+    void expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready = false,
+                      bool direct_bf16 = false);
     /// doorbell and expert_input.
     void publish(int tb, int n, const float* x, const int32_t* ids, const float* w, strata::gpu::Stream cs);
     /// Token group `grp`'s plan for ring `ring` built on the device from `res_layer` (the MoE layer's slot or -1 per
@@ -146,8 +152,10 @@ public:
     void add_hits(int grp, int tb, int n, strata::gpu::Stream cs);
     /// out = the weighted sum of the n rows' experts (the VRAM hits added in the same launch where
     /// native_moe_fuse_hits), plus `shared` (scaled by the sigmoid of `shared_gate` where given), one launch.
+    /// `resident`: every route was computed on the device into hit_out(), so combine reads hit_out() directly.
+    /// `add_out`: when `resident` is true, accumulate into `out` (`out += sum`) instead of overwriting.
     void combine(int grp, int tb, int n, const float* w, const float* shared, float* out, const float* shared_gate,
-                 strata::gpu::Stream cs);
+                 strata::gpu::Stream cs, bool resident = false, bool add_out = false);
 
     /// Device (max_t * k, n_embd): the experts' outputs, row t * k + j for token t's j-th routed expert.
     float* parts(int tb = 0) const { return parts_ + (size_t) tb * (size_t) (sh_.k * sh_.n_embd); }
@@ -176,6 +184,21 @@ public:
                       int64_t layer, std::string& err);
     /// Every flag raised past any ring (a window that must finish after an error), and the window waited for.
     void release(strata::gpu::Stream cs);
+    /// Watchdog-safe soft release: raises all host flags without synchronizing on the calling thread, and marks
+    /// `was_released()` so the window loop exits cleanly and can attempt WINDOW_REDO recovery.
+    void release_async() noexcept;
+    bool was_released() const noexcept { return released_.load(std::memory_order_acquire); }
+    /// Drains both streams after a soft release, verifies no device error, zeroes handshake words, and clears
+    /// `was_released()` so the caller can retry the window.
+    bool recover_after_release(strata::gpu::Stream cs, std::string& err);
+    /// Ensures dynamic expert/MMVQ scratch holds at least `batch_t` tokens (1..max_t).  Must be called outside
+    /// graph capture; sets `*reallocated = true` if device pointers moved (callers invalidate cached graphs).
+    bool ensure_batch_scratch(int batch_t, std::string& err, bool* reallocated = nullptr);
+    /// Per-window timing from the most recent `serve()` call (ms waiting for GPU rings vs answering CPU pool).
+    double last_wait_ms() const noexcept { return last_wait_ms_; }
+    double last_answer_ms() const noexcept { return last_answer_ms_; }
+    /// Number of PCIe fetch staging blobs currently allocated (8 on tight VRAM, 16 otherwise).
+    int64_t staging_blobs() const noexcept { return staging_blobs_; }
     /// The expert copies of the window done: no host function of this window may raise flag B in the next one.
     bool sync_copies();
     strata::gpu::Status copies_status();
@@ -203,6 +226,10 @@ private:
 
     MoeWindowShape sh_;
     MoeWindowTier tier_;
+    int64_t staging_blobs_ = kStagingBlobs;
+    int64_t max_ff_ = 0;
+    bool mixed_ = false;
+    bool dyn_scratch_ = false;
     bool segmented_ = false;
     const std::vector<strata::gpu::Graph*>* segs_ = nullptr;
     // the PCIe share's copies (a DMA: --pcie-mode dma): XESTRATA_COPY_PRIO's stream (a high-priority one or not)
@@ -212,6 +239,11 @@ private:
     strata::gpu::Event* ev_wait_ = nullptr;  ///< the launched graph's tail, read by wait_ring (init)
     bool wait_marked_ = false;               ///< mark_done was called since reset
     uint32_t cur_ring_ = 0;
+    mutable std::atomic<bool> released_{false};
+    double last_wait_ms_ = 0.0;
+    double last_answer_ms_ = 0.0;
+    DynamicDeviceScratch hit_scratch_dyn_;
+    DynamicDeviceScratch bih3_scratch_dyn_;
 
     // mapped staging: the host's view (h_) and the device's (m_) of the same bytes
     float *h_x_ = nullptr, *m_x_ = nullptr;
@@ -234,6 +266,7 @@ private:
     uint8_t* staging_ = nullptr;
     uint8_t* nat_xq_ = nullptr;
     float* nat_xf_ = nullptr;      ///< the tokens' FP32 rows, for BF16 experts (bf16_)
+    const float* bf16_x_direct_ = nullptr;   ///< caller-owned FP32 rows when direct_bf16=true at tb==0
     bool bf16_ = false;            ///< a MoE layer's experts are BF16 (native_expert_grouped_bf16)
     uint8_t* hit_xq_ = nullptr;
     float* hit_xs_ = nullptr;

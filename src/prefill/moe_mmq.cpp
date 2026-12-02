@@ -191,6 +191,13 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, bool canon, int act,
             float situ_beta, float situ_linear_beta) {
     if (rows <= 0) return;
+    if (act == kernels::kActRelu2) {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0];
+            h[i] = kernels::relu2(gu[i]);
+        });
+        return;
+    }
     const float lim = kernels::expert_swiglu_limit();   // GLM-5.3-Flash's clamp (0: none)
     Q(stream).parallel_for(sycl::range<1>((size_t) (rows * n_ff)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0], r = i / n_ff, k = i % n_ff;
@@ -306,15 +313,16 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
     const int G8 = std::max(1, launches.int8_group), G16 = std::max(1, launches.f16_group);
     const int64_t n_expert = std::max<int64_t>(launches.n_expert, G16);
     // a layer whose gate and up differ in type (k::cpu::native_mixed_gu): gate and up a product each, as PlainModel's
-    // prompt takes them
+    // prompt takes them; 2-projection layers (!f.has_gate) run up alone (gu_rows = FF)
     const bool mixed = k::cpu::native_mixed_gu(f);
+    const int64_t gu_rows = f.has_gate ? 2 * FF : FF;
     // the int8 products' forms as the prompt finds them chosen (PlainModel's prompt_warm and Qwen3.8-Flash-Next's
     // mmq_plan choose them for every layer; timed before them, every product took the work-group form)
     if (mixed) {
         choose_forms(f.gu_type, FF, NE, 16, nullptr);
         choose_forms(f.up_type, FF, NE, 16, nullptr);
     } else {
-        choose_forms(f.gu_type, 2 * FF, NE, 16, nullptr);
+        choose_forms(f.gu_type, gu_rows, NE, 16, nullptr);
     }
     choose_forms(f.d_type, NE, FF, 16, nullptr);
     std::vector<void*> owned;
@@ -403,8 +411,8 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                     wt = gtab;
                 }
                 Product a;
-                a.type = f.gu_type; a.w_rows = 2 * FF; a.w_cols = NE; a.n = g; a.xq = xq; a.bounds = bounds + e0;
-                a.ids = ident; a.total_rows = R; a.max_rows = r; a.rows = nr; a.dst = gu; a.ld_dst = 2 * FF;
+                a.type = f.gu_type; a.w_rows = gu_rows; a.w_cols = NE; a.n = g; a.xq = xq; a.bounds = bounds + e0;
+                a.ids = ident; a.total_rows = R; a.max_rows = r; a.rows = nr; a.dst = gu; a.ld_dst = gu_rows;
                 a.wtab = wt; a.woff = 0;
                 if (mixed) {
                     a.w_rows = FF;
@@ -412,7 +420,7 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                     a.type = f.up_type; a.dst = gu + FF; a.woff = f.up_off;
                 }
                 ctx.run(a, s);
-                swiglu(gu + r0 * 2 * FF, hh + r0 * FF, nr, FF, false, s);
+                swiglu(gu + r0 * gu_rows, hh + r0 * FF, nr, FF, false, s, false, f.act, f.situ_beta, f.situ_linear_beta);
                 quantize(hh + r0 * FF, nullptr, hq, f.d_type, FF, FF, nr, s);
                 Product b;
                 b.type = f.d_type; b.w_rows = NE; b.w_cols = FF; b.n = g; b.xq = hq; b.bounds = rbounds;
@@ -431,9 +439,12 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                 const int64_t r0 = e0 * r, nr = g * r;
                 for (int q = 0; q < g; ++q) {
                     const uint8_t* t = tab[(size_t) (e0 + q)];
-                    uint16_t* gd = dq_gu + (size_t) q * 2 * FF * NE;
+                    uint16_t* gd = dq_gu + (size_t) q * gu_rows * NE;
                     uint16_t* dd = dq_d + (size_t) q * NE * FF;
-                    if (mixed) {
+                    if (!f.has_gate) {
+                        k::dequant_f16(f.gu_type, t, 0, FF, NE, gd, s);
+                        k::dequant_f16(f.d_type, t + f.down_off, 0, NE, FF, dd, s);
+                    } else if (mixed) {
                         k::dequant_f16(f.gu_type, t, 0, FF, NE, gd, s);
                         k::dequant_f16(f.up_type, t + f.up_off, 0, FF, NE, gd + FF * NE, s);
                         k::dequant_f16(f.d_type, t + f.down_off, 0, NE, FF, dd, s);
@@ -442,9 +453,10 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                                                  s);
                     }
                 }
-                if (!Gemm::f16_groups(x16, dq_gu, 2 * FF * NE, gu, hb.data() + e0, g, 2 * FF, NE, s))
-                    k::xmx_gemm_grouped(x16, dq_gu, 2 * FF * NE, gu, bounds + e0, g, r, 2 * FF, NE, s);
-                swiglu(gu + r0 * 2 * FF, hh + r0 * FF, nr, FF, !mixed, s);
+                if (!Gemm::f16_groups(x16, dq_gu, gu_rows * NE, gu, hb.data() + e0, g, gu_rows, NE, s))
+                    k::xmx_gemm_grouped(x16, dq_gu, gu_rows * NE, gu, bounds + e0, g, r, gu_rows, NE, s);
+                swiglu(gu + r0 * gu_rows, hh + r0 * FF, nr, FF, f.has_gate && !mixed, s, false, f.act, f.situ_beta,
+                       f.situ_linear_beta);
                 k::f32_to_f16_bulk(hh + r0 * FF, h16 + r0 * FF, nr * FF, s);
                 if (!Gemm::f16_groups(h16, dq_d, NE * FF, dn, hb.data() + e0, g, NE, FF, s))
                     k::xmx_gemm_grouped(h16, dq_d, NE * FF, dn, bounds + e0, g, r, NE, FF, s);
@@ -532,12 +544,15 @@ int64_t int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blob, int64_t f
     // each image) takes what the first open measured
     struct Kept {
         std::mutex m;
-        std::map<std::tuple<int, int, int, int64_t, int64_t, size_t, size_t, size_t, int64_t, int, int, bool>, int64_t> of;
+        std::map<std::tuple<int, int, int, int64_t, int64_t, size_t, size_t, size_t, int64_t, int, int, bool, bool, int>,
+                 int64_t>
+            of;
     };
     static core::PerDevice<std::shared_ptr<Kept>> per_device;
     Kept& kept = *per_device.get(core::Runtime::get().device(), [] { return std::make_shared<Kept>(); });
     const auto key = std::make_tuple(f.gu_type, f.up_type, f.d_type, f.n_ff, f.n_embd, f.up_off, f.down_off, blob,
-                                     launches.n_expert, launches.int8_group, launches.f16_group, launches.int8_gathers);
+                                     launches.n_expert, launches.int8_group, launches.f16_group, launches.int8_gathers,
+                                     f.has_gate, f.act);
     std::lock_guard<std::mutex> lock(kept.m);
     if (const auto it = kept.of.find(key); it != kept.of.end()) return it->second;
     const int64_t below = time_int8_rows_below(f, blob, fallback, launches);

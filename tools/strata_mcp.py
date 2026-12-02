@@ -178,35 +178,46 @@ FALLBACK_FAMILIES = {
     "sync": {"title": "Qwen3.8-Flash-Next (Sync)", "about": "Sync-XS, Sync-S and Sync-M pre-built packs",
              "tag": "sync-"},
     "edge0": {"title": "Edge0 (latent MoE)",
-              "about": "145B and 120B latent sparse MoE, Q3_K or NVFP4 experts; a pre-built pack, ~86 to ~105 GB "
+              "about": "120B and 145B latent sparse MoE, NVFP4 or Q3_K experts; a pre-built pack, ~86 to ~105 GB "
                        "on disk",
-              "tag": "edge0-", "vision": False},
-    "inkling": {"title": "Inkling-2-Mini",
-                "about": "1.8B active of 128 experts, a 3-pass loop and hybrid attention; text only",
-                "tag": "inkling-", "vision": False},
+              "tag": "edge0-"},
+    "image-only": {"title": "Image generation only (no LLM)",
+                   "about": "Run XeStrata's image generation and editing tools without downloading or loading "
+                            "a text model",
+                   "tag": "image-only", "vision": False},
+    "inkling-yasakani-qsa": {"title": "Inkling-2-Mini YASAKANI (QSA)",
+                             "about": "1.8B active of 128 experts, 3-pass loop, .yskn v2 + Vision + mtp_d4 + QSA",
+                             "tag": "inkling-yasakani-qsa-"},
+    "inkling-yasakani": {"title": "Inkling-2-Mini YASAKANI",
+                         "about": "1.8B active of 128 experts, 3-pass loop, .yskn v2 + Vision + mtp_d4 (without QSA)",
+                         "tag": "inkling-yasakani-"},
     "inkling-qsa": {"title": "Inkling-2-Mini (QSA)",
-                    "about": "Inkling-2-Mini with a block-sparse QSA indexer: faster on long chats, though it may miss "
-                             "details far back (many exact facts at once are better without it); text only",
-                    "tag": "inkling-qsa-", "vision": False},
-    "inkling-ablit": {"title": "Inkling-2-Mini (abliterated)",
-                      "about": "Inkling-2-Mini with its refusals removed (abliteration): far fewer refusals, and its "
-                               "safety filtering is reduced, so check what it writes; text only",
-                      "tag": "inkling-ablit-", "vision": False},
-    "inkling-ablit-qsa": {"title": "Inkling-2-Mini (abliterated, QSA)",
-                          "about": "SC117's abliterated Inkling-2-Mini with a block-sparse QSA indexer: faster on long "
-                                   "chats, though it may miss details far back; far fewer refusals, so check what it "
-                                   "writes; text only",
-                          "tag": "inkling-ablit-qsa-", "vision": False},
-    "inkling-ablit-gguf": {"title": "Inkling-2-Mini (abliterated, FIT GGUF)",
-                           "about": "SC117's abliterated Inkling-2-Mini as FIT GGUFs: the engine reads their i-quant "
-                                    "experts as Q8_0, so every tier needs a ~32 GiB card whatever its file size; far "
-                                    "fewer refusals, so check what it writes; text only",
-                           "tag": "inkling-ablit-gguf-", "vision": False},
-    "inkling-ablit-gguf-qsa": {"title": "Inkling-2-Mini (abliterated, FIT GGUF, QSA)",
-                               "about": "SC117's abliterated FIT GGUFs with a QSA indexer: the engine reads their "
-                                        "experts as Q8_0 (~32 GiB card whatever the file size); faster on long chats, "
-                                        "though it may miss details far back; far fewer refusals; text only",
-                               "tag": "inkling-ablit-gguf-qsa-", "vision": False},
+                    "about": "1.8B active of 128 experts, 3-pass loop, official .strata + Vision-v2 + QSA",
+                    "tag": "inkling-qsa-"},
+    "inkling": {"title": "Inkling-2-Mini",
+                "about": "1.8B active of 128 experts, 3-pass loop, official .strata + Vision-v2 (without QSA)",
+                "tag": "inkling-"},
+    "inkling-unsloth-qsa": {"title": "Inkling-2-Mini (Unsloth, QSA)",
+                            "about": "Unsloth Inkling-2-Mini GGUFs with DSpark drafter, vision and QSA indexer",
+                            "tag": "inkling-unsloth-qsa-"},
+    "inkling-unsloth": {"title": "Inkling-2-Mini (Unsloth)",
+                        "about": "Unsloth Inkling-2-Mini GGUFs with DSpark drafter and vision (without QSA)",
+                        "tag": "inkling-unsloth-"},
+    "inkling-gsq-rco-qsa": {"title": "Inkling-2-Mini (GSQ-RCO, QSA)",
+                            "about": "ISTA-DASLab GSQ-RCO Inkling-2-Mini GGUFs with DSpark, vision and QSA indexer",
+                            "tag": "inkling-gsq-rco-qsa-"},
+    "inkling-gsq-rco": {"title": "Inkling-2-Mini (GSQ-RCO)",
+                        "about": "ISTA-DASLab GSQ-RCO Inkling-2-Mini GGUFs with DSpark and vision (without QSA)",
+                        "tag": "inkling-gsq-rco-"},
+    "inkling-iqr-v4-qsa": {"title": "Inkling-2-Mini IQR-V4 (QSA)",
+                           "about": "1.8B active of 128 experts, 3-pass loop, .rad IQR-V4 (embedded vision) + QSA",
+                           "tag": "inkling-iqr-v4-qsa-"},
+    "inkling-iqr-v4": {"title": "Inkling-2-Mini IQR-V4",
+                       "about": "1.8B active of 128 experts, 3-pass loop, .rad IQR-V4 with embedded vision",
+                       "tag": "inkling-iqr-v4-"},
+    "usuzumi": {"title": "Usuzumi-Inkling-2-Mini-A2.5B (v2)",
+                "about": "Compact uncensored JP+EN multimodal agent: CED-MoE + QSA v3 + LLKV 24/48L + Vision",
+                "tag": "usuzumi-"},
     "ornith": {"title": "Ornith-1.5-35B-A3B", "about": "35B, 3B active; a Qwen3.5 MoE: Q4_K_M to BF16, and community "
                                                        "GSQ-RCO 3 and 3.5 bits", "tag": "ornith-"},
     "ornith-uncensored": {"title": "Ornith-1.5-35B-A3B (uncensored)",
@@ -242,6 +253,85 @@ FALLBACK_FAMILIES = {
     "glm53": {"title": "GLM-5.3-Flash",
               "about": "320B, 18B active; a large MoE for the PCs whose RAM and VRAM hold 95 GB or more",
               "tag": "glm53-"},
+    "gigachat4": {"title": "GigaChat 4 37B-A4B",
+                  "about": "37B, 4B active; GDN and MLA/DSA hybrid with 1M context and MTP (non-commercial license)",
+                  "tag": "gigachat4-"},
+    "ernie55-maya": {"title": "ERNIE-5.5-Flash-Preview (Maya)",
+                     "about": "HCA/MLA MoE with draft head: Maya-XS, Maya-S and Maya-M; text only",
+                     "tag": "ernie55-maya-", "vision": False},
+    "ernie55-uncensored": {"title": "ERNIE-5.5-Flash-Preview (IndrasMirror)",
+                           "about": "Uncensored ERNIE-5.5 (10 parts auto-joined); abliterated; text only",
+                           "tag": "ernie55-uncensored-", "vision": False},
+    "ernie55-mxfp4": {"title": "ERNIE-5.5-Flash-Preview (MXFP4)",
+                      "about": "Official MXFP4 safetensors checkpoint (128 shards); text only",
+                      "tag": "ernie55-mxfp4-", "vision": False},
+    "qwen38-27b": {"title": "Qwen3.8-27B",
+                   "about": "27B, dense, reads images: for a GPU of 16 GB or more, every weight in its VRAM",
+                   "tag": "qwen38-27b-"},
+    "qwen38-27b-qsa": {"title": "Qwen3.8-27B (QSA)",
+                       "about": "Qwen3.8-27B with block-sparse QSA attention for faster long-context chats",
+                       "tag": "qwen38-27b-qsa-"},
+    "qwen38-27b-loop": {"title": "Qwen3.8-27B (Looped)",
+                        "about": "Qwen3.8-27B with 3-pass looped core (layers 24..39) and calibrated MTP",
+                        "tag": "qwen38-27b-loop-"},
+    "qwen38-27b-loop-qsa": {"title": "Qwen3.8-27B (Looped + QSA)",
+                            "about": "Qwen3.8-27B with 3-pass looped core and block-sparse QSA attention",
+                            "tag": "qwen38-27b-loop-qsa-"},
+    "qwen38-27b-concept": {"title": "Qwen3.8-27B (ConceptCountry)",
+                           "about": "Qwen3.8-27B with weight-space programming for shorter thinking",
+                           "tag": "qwen38-27b-concept-"},
+    "qwen38-27b-qsa-concept": {"title": "Qwen3.8-27B (QSA) (ConceptCountry)",
+                               "about": "ConceptCountry Qwen3.8-27B with block-sparse QSA attention",
+                               "tag": "qwen38-27b-qsa-concept-"},
+    "qwen38-27b-loop-concept": {"title": "Qwen3.8-27B (Looped) (ConceptCountry)",
+                                "about": "ConceptCountry Qwen3.8-27B with 3-pass looped core and calibrated MTP",
+                                "tag": "qwen38-27b-loop-concept-"},
+    "qwen38-27b-loop-qsa-concept": {"title": "Qwen3.8-27B (Looped + QSA) (ConceptCountry)",
+                                    "about": "ConceptCountry Qwen3.8-27B with 3-pass looped core and block-sparse QSA",
+                                    "tag": "qwen38-27b-loop-qsa-concept-"},
+    "qwen38-yasakani": {
+        "title": "Qwen3.8-27B YASAKANI",
+        "about": "27B dense: YASAKANI's trellis-coded .yskn weights with DFlash 2 block drafting",
+        "tag": "qwen3.8-27b-yasakani-",
+    },
+    "qwen38-yasakani-qsa": {
+        "title": "Qwen3.8-27B YASAKANI (QSA)",
+        "about": "27B dense (.yskn) with external long-context QSA indexers and DFlash 2 drafting",
+        "tag": "qwen3.8-27b-yasakani-qsa-",
+    },
+    "qwen38-yasakani-loop": {
+        "title": "Qwen3.8-27B YASAKANI (Looped)",
+        "about": "27B dense (.yskn) with 2-pass Looped adapter and calibrated MTP drafting",
+        "tag": "qwen3.8-27b-yasakani-loop-",
+    },
+    "qwen38-yasakani-loop-qsa": {
+        "title": "Qwen3.8-27B YASAKANI (Looped + QSA)",
+        "about": "27B dense (.yskn) with 2-pass Looped adapter, external QSA indexers and calibrated MTP",
+        "tag": "qwen3.8-27b-yasakani-loop-qsa-",
+    },
+    "qwen38-iqr-v4": {
+        "title": "Qwen3.8-27B IQR-V4",
+        "about": "27B dense: single-file .rad IQR-V4 trellis weights with embedded vision and DFlash 2 drafting",
+        "tag": "qwen3.8-27b-iqr-v4-",
+    },
+    "qwen38-iqr-v4-qsa": {
+        "title": "Qwen3.8-27B IQR-V4 (QSA)",
+        "about": (
+            "27B dense (.rad IQR-V4) with external long-context QSA indexers, "
+            "embedded vision and DFlash 2 drafting"
+        ),
+        "tag": "qwen3.8-27b-iqr-v4-qsa-",
+    },
+    "qwen38-iqr-v4-loop": {
+        "title": "Qwen3.8-27B IQR-V4 (Looped)",
+        "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, embedded vision and calibrated MTP drafting",
+        "tag": "qwen3.8-27b-iqr-v4-loop-",
+    },
+    "qwen38-iqr-v4-loop-qsa": {
+        "title": "Qwen3.8-27B IQR-V4 (Looped + QSA)",
+        "about": "27B dense (.rad IQR-V4) with 2-pass Looped adapter, external QSA indexers, embedded vision and MTP",
+        "tag": "qwen3.8-27b-iqr-v4-loop-qsa-",
+    },
 }
 FALLBACK_CONTEXTS = [8192, 32768, 65536, 131072, 196608, 204800, 262144, 393216, 524288]
 BENCH_PROMPT = ("Write a short story (about 300 words) about a lighthouse keeper who finds a message in a bottle. "
@@ -1351,8 +1441,6 @@ class Tools:
                      "(e.g. /mnt/big/XeStrata-data)")
         args = ["--yes", "--no-start", "--family", family, "--model", model, "--context", str(context),
                 "--vision", vision or "no"]
-        if family in ("qwen", "coder"):
-            args += ["--experimental-speed-projection", "off"]
         for flag, v in (("--kv", kv), ("--gpu", gpu), ("--port", port),
                         ("--data-dir", str(target) if data_dir else None)):
             if v is not None:

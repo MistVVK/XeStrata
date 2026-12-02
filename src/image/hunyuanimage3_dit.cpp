@@ -9,7 +9,6 @@
 #include "strata/image/qi_kernels.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_qsa.hpp"
-#include "strata/kernels/router_top10.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include <algorithm>
@@ -200,9 +199,8 @@ bool hunyuanimage3_layer_run(const HunyuanImage3LayerWeights& w, HunyuanImage3Ex
         kernels::f32_gemm_rows(sc.xn232, d.hidden, w.wg, sc.logits, d.experts, d.hidden, d.experts, T, stream);
         // softmax, the top `topk`, renormalized over them (norm_topk_prob), and the rows grouped by expert, on the
         // device: only the experts' bounds come back, for the products' sizes
-        kernels::router_top10(sc.logits, (int) T, (int) d.experts, (int) d.topk, sc.d_idx, sc.d_tw, stream);
-        hunyuanimage3_route_lists(sc.d_idx, sc.d_tw, T, d.topk, d.experts, sc.d_bounds, sc.d_rows, sc.d_w, sc.d_cursor,
-                                  stream);
+        prefill::moe_route_dispatch_lists(sc.logits, nullptr, false, true, 1.0f, T, d.experts, d.topk, sc.d_idx,
+                                          sc.d_tw, sc.d_bounds, sc.d_rows, sc.d_w, sc.d_cursor, stream);
         gpu::device_sync();
         std::vector<int32_t> begin((size_t) d.experts + 1);
         down(begin.data(), sc.d_bounds, begin.size() * sizeof(int32_t));

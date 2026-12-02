@@ -124,6 +124,12 @@ MTP のまま）。plain エンジンの `--draft dflash2` は `--serve` だけ�
 表には tokenizer の識別子がないため、同じ語彙数だけでは足りません。対象モデルと同じ tokenizer の表を指定してください。
 表の候補も target が検証します。
 
+Qwen3.8-27B の YASAKANI `.yskn` モデルでは、`--draft-model` に `bdraft2_k8.yskn` を渡せます（8 行窓のブロック drafter。
+`original` と `qsa` の系統で使用し、`loop` と `loop-qsa` では外部の `model-mtp.safetensors` を使います）。
+同じフォルダに `bdraft2_k8.shead` がある場合、`XESTRATA_BDRAFT_SHEAD=auto|off|on`（既定 `auto`）で低ランク出力ヘッドの
+使用を選びます。`auto` は VRAM の余裕があるときだけ読み込み、起動時の測りで full head と比べて速い方を残します
+（12 GB 級の GPU など VRAM が厳しいときは自動的に full head へフォールバックします）。
+
 サーバーの decode で route tail skip（`XESTRATA_ROUTE_TAIL_SKIP`、upstream b4e3407b）が効くと、VRAM にないエキスパートを低い順位で選んだトークンではその寄与を 0 にし、検証の窓のどのトークンも飛ばすものは読まず計算もしません。
 既定は `auto`（未設定または `auto`）です。`auto` は順位 8 以下（上位 10 のうち重みの小さい 9〜10 番目）を対象に、1 トークンあたり切り捨てるルーター重みの合計を 0.15 以下に制限し、先頭 4 層と末尾 4 層は飛ばしません。ただし、全エキスパートが VRAM にあるとき、エキスパートの 90% 以上が VRAM にあるとき（upstream #1884: 外れがわずかで、読み飛ばしの得より推測の当たりの減りが大きい。V100 32 GB・Coder IQ1_M・94.8% で decode −1〜2%）、または `--batch` のときは入れません。`XESTRATA_TAIL_SKIP_MAX_CACHED=<割合>` で 90% の線を動かせます（101 で常に働く）。
 残りのエキスパートの重みは正規化し直しません。そのぶん答えが少し変わります。upstream は窓のほかのトークンがそのエキスパートを使わないときだけ 0 にするので、トークンの出力が窓のほかの行で変わりました。XeStrata はトークンごとに決めます。
@@ -209,7 +215,7 @@ decode は古いセルを RAM から PCIe で読み（共通の attention カー
 `auto` は 64K 以上で、全文脈の KV がモデル自身の重みと並んで VRAM に収まらない（層を CPU に追い出す）ときだけ流します。
 エキスパートと余裕と KV のホスト写しが RAM に収まることも条件で、N の既定は 32768 です。
 収まるのに流すと decode が 45〜76% 遅くなるので（B70・RTX 4070・RX 9060 XT の実測、2026-11-15）、既定にはしません。
-`--kv` を渡さない密なモデルは、まず KV の形（int8・`tcq5`・`tcq4`）を自動で選んで全部の層を載せ、どの形でも載らないときに流します。トレリス符号はホスト写しを持たないので、流すときの形は FP16、リングでも載らなければ int8 です。
+`--kv` を渡さないモデルは、対応すれば `i6r`（VRAM が少なければ `i4r`）を既定で選びます。対応しないモデルは、まず KV の形（int8・`tcq5`・`tcq4`）を自動で選んで全部の層を載せ、どの形でも載らないときに流します。トレリス符号はホスト写しを持たないので、流すときの形は FP16、リングでも載らなければ int8 です。
 エキスパートのキャッシュは弾力的で、小さい VRAM のカードで一部だけが常駐するのは通常のことです（追い出しではありません）。
 Qwen3.8 の auto に VRAM の条件はありません（QSA は選ぶセルだけ読むので、流しても遅くならない）。
 int8・q4_0・k8v4 の KV、推測デコードの窓、会話の保存と戻しとともに動きます。
@@ -239,13 +245,30 @@ B70 では、遅くなるのはキャッシュを仮想メモリに置いた側�
 指定しなければ、デバイスが報告する仮想メモリの粒度で決めます。2 MiB 以上なら有効、それより小さければ（B70 は 64 KiB）無効です。
 `--kv-grow` と `--no-kv-grow`（`XESTRATA_KV_GROW=1` と `0`）は、この判定より優先します。
 
+**Twindex（QSA インデクサの圧縮と 2 段粗探索）**（`XESTRATA_TWINDEX=auto|1|0|<path>`、既定 `auto`）:
+Qwen3.8-Flash-Next・SenseNova-Loop-9B・Inkling-2-Mini・Qwen3.8-27B の 4 系統の QSA 層が持つブロック・インデクサのキーを、インデクサ重みの SHA-256 で紐づいたオフライン適合ファイル（`.twx`、[MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools) の `twindex_fit.py` で生成）を用いて 128 次元 FP32 から 64 次元 NVFP4 符号（既定、約 10 分の 1 の大きさ。`bf16`・`fp16` も選択可）へ圧縮して VRAM に置き、元の FP32 行をページ固定 RAM へ退避します。
+`setup.py` は対象 4 系統の `.twx` を Hugging Face（[MistVVK/Qwen3.8-Flash-Next-Twindex](https://huggingface.co/MistVVK/Qwen3.8-Flash-Next-Twindex)・[MistVVK/SenseNova-Loop-9B-QSA-GGUF](https://huggingface.co/MistVVK/SenseNova-Loop-9B-QSA-GGUF)・[MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)・[MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)）からリビジョン固定・SHA-256 検証付きでデータフォルダの `models/twindex/` へ自動取得します。
+検索時は VRAM の圧縮符号で粗探索し、上位候補（既定 `M=1280`、NoPE インデクサでは `M=2048`）と境界帯域だけを RAM の原行（および VRAM 上の 4-way hot キャッシュ、既定 4,096 ブロック）で厳密再評価してから top-k=512 のアテンションに渡します。
+`auto`（起動時自動チューニング 案 1、既定 ON）では、モデルと同じフォルダや上位の `models/twindex/`、`XESTRATA_TWINDEX_DIR` から一致する `<sha256>.twx` を探し、無ければ何も出さず元の QSA のまま動きます。
+見つかった場合は起動時にその GPU で 2 点（32K・128K 相当）を実測し、ネイティブ VRAM 走査を上回るブロック数 `B_vram*` とホスト退避からの切替点 `B_host*` をウィンドウ幅ごとに決めます。
+`--max-context` が `B_vram*` を超えるとき、またはネイティブ・インデクサを置くと VRAM の余裕が不足するとき（VRAM 節約モード）に自動で有効化し、文脈が `B_host*` に達したタイミングで一度だけ Twindex へ切り替えてグラフを再捕捉します（それ未満の短い文脈は元のインデクサをそのまま走査します）。
+`XESTRATA_TWINDEX=0`（`off`）で常に無効、`1`（`on`）や `.twx` のパス指定で強制有効、ほかに `XESTRATA_TWINDEX_DIR`・`XESTRATA_TWINDEX_FMT`（`nvfp4`・`bf16`・`fp16`）・`XESTRATA_TWINDEX_M`（既定 1280）・`XESTRATA_TWINDEX_HOT`（既定 4096）を持ちます。
+262K 文脈（`nvfp4`、`M=1280`）では、ネイティブ・インデクサと比べ VRAM を Qwen3.8-Flash-Next で 330 MiB、SenseNova-Loop-9B で 386 MiB 減らし、128K での平均 KL は 0.003〜0.009（同一インデクサの別派生・別量子化で `.twx` を共有可）でした。
+単体走査は 262K（`nq=1`）で Arc Pro B70 1.96 倍・RX 9060 XT 1.82〜1.84 倍・RTX 4070 1.49〜1.57 倍速く、実測 decode は 262K の SenseNova-Loop-9B（Arc Pro B70）で 38.64 → 39.39 トークン/秒（+1.9%）、VRAM に余裕の少ない RTX 4070 の 262K Qwen3.8-Flash-Next（`--spec-window 4`）で空いた VRAM がエキスパート・キャッシュ（+197 スロット）に回り 39.91 → 43.24 トークン/秒（+8.3%、prefill +19.6%）でした（2026-11-30）。
+
 **KV キャッシュの精度**: 8K を超える文脈では、setup が KV キャッシュの精度を尋ねます（`--kv`）。
 
-- `int8`（既定）: 8 ビット
+- `i6r`（既定）: 符号つきアダマール回転の後に 1 値 6 ビットの_midrise_ 符号（16 候補の MSE 最小クリッピング）。ヘッド 256 で 196 B、int8（264 B）より少ないメモリで、FP16 との差を抑えます。
+- `i4r`: 同じ回転の後に 1 値 4 ビット（ヘッド 256 で 132 B）。VRAM がもっと少ないときの選択で、長い文書では精度がやや落ちます。
+- `int8`: 8 ビット
 - `q4_0`: 4 ビットに丸める前にアダマール回転をかけ、メモリは半分です。
   長い文書では精度がはっきり落ちます（upstream の測定でパープレキシティが 8〜12% 悪化。needle の試験は通る）
 - `k8v4`: キーを 8 ビット、値を 4 ビットにし、メモリは約 4 分の 3 です。
   ほかの精度と同じように KV をストリーミングします（RAM は文脈 1 トークンあたり約 10.6 KB）
+
+`i6r`・`i4r` はヘッドが 128 か 256 のモデルだけで、sliding-window の層・MLA/DSA（GLM-5.3-Flash、GigaChat 4）・ERNIE-5.5・Inkling-2-Mini は対象外です。
+対応しないモデルでは、明示指定がない限りエラーにせず自動で int8 かネイティブの形（FP16 など）へフォールバックします。
+VRAM が少ないときは自動選択が `i4r` を優先します。
 
 ## モデルの選び方
 
@@ -256,7 +279,9 @@ setup（`./setup.sh`、パッケージの `xestrata`、ランチャーの窓）�
 コマンドラインでは、段ごとに `--base`・`--variant`・`--quantizer` で選ぶか、`--family` でまとめて選びます（`--base qwen3.8-flash-next --variant sc117` は `--family sc117` と同じです）。
 `--model` は大きさです。
 
-最初に選ばれているモデルは、Qwen3.8-Flash-Next の Swift 1.5 の SC117 版（IQ3_XXS が入るとき）、Gyro-Coder-L（エキスパートが全部 RAM に入るとき）、Gyro-Coder（同じく）、Ornith-1.5、Qwen3.6-35B-A3B、Qwen3.5-9B、Qwen3.5-2B の順に見て、この PC で動く最初のものです（GPU のない PC では Qwen3.5-2B）。
+最初に選ばれているモデルは、複数 GPU 構成（GPU が 2 枚以上で収容可能なとき）では **SC117 Swift**（`IQ3_S` / `IQ3_XXS`）を最優先し、通常の構成では **Sync** → **Qwen3.8-27B YASAKANI Loop QSA**（`qwen38-yasakani-loop-qsa`） → **SenseNova-Loop-9B (QSA)** → **Qwen3.5-2B** の順に見て、この PC で動く最初のものです（GPU のない PC では Qwen3.5-2B）。
+Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2) は手動選択専用で初回の勧めには入りません。
+モデル一覧のバッジは **`[画像入力対応]`** / **`[テキスト専用]`** / **`[画像生成専用・LLMなし]`** の 3 種に統一されており、文章のモデルを入れずに画像生成・道具・動画だけを使う **`image-only`** モードも選べます。適用可能なモデルでは、QSA・Loop・LLKV・拒否の方向の除去（`--refusal-removal`）・Twindex `.twx` の自動調整がいずれも既定で有効になります。
 大きさは品質で勧めます。
 
 - ISTA-DASLab の GSQ-RCO のファイル（元のもの、Swift 1.5、Coder、SC117 と huihui-ai の版）は、入れば IQ3_S、次に IQ3_XXS です。どちらも入らなければ、入るうちで品質のいちばん高いものです（省 RAM モードで入るものも含みます）。
@@ -298,7 +323,7 @@ ISTA-DASLab がエキスパートを削った版です。
 XeStrata はこのモデル用のエキスパートの順位（`data/expert-profile-coder.bin`）を同梱しています。
 同梱の順位を、配布物の `rco-allocation.txt` で残したエキスパートに写したものです。
 画像も使えます。
-実験的な速度向上用の射影も、upstream では読み込んで動きました（元のモデル用に作られたものです）。
+拒否の方向の除去（`--refusal-removal`）も既定で有効になります。
 
 ```sh
 ./setup.sh --setup --family coder
@@ -447,7 +472,7 @@ RAM だけで動かすなら、Gyro-Coder-L は 35 GB、Gyro-Coder は 26 GB 要
 - `--family huihui-unsloth`: Unsloth の UD-IQ4_XS（Dynamic v3.1 より前の 3 シャードのもの）、UD-Q4_K_XL、Q8_0。ライセンスは Qwen Community License 1.0 です。
 
 ファイルの名前・シャード・大きさは元の版と同じで、重みが違います。画像の読み手は元の版のものです。
-実験的な速度向上用の射影は使えません。
+すでに非検閲済みのため、`--refusal-removal` の制御ベクトルは 4 層ガードで自動抑止されます。
 
 ```sh
 ./setup.sh --setup --family huihui-swift --model IQ2_XS
@@ -462,7 +487,7 @@ RAM だけで動かすなら、Gyro-Coder-L は 35 GB、Gyro-Coder は 26 GB 要
 移した射影は Q8_0 なので、1 つ目のシャードは元より 0.2〜0.4 GB 大きくなります。
 2 つ目のシャード（n-gram の表）は元と同じファイルで、元の版が入っていれば共有します。
 画像の読み手と MTP の推測のヘッドは元のモデルのものです。
-実験的な速度向上用の射影は使えません。ライセンスは Qwen Community License 1.0 です。
+すでに非検閲済みのため、`--refusal-removal` の制御ベクトルは 4 層ガードで自動抑止されます。ライセンスは Qwen Community License 1.0 です。
 
 Swift 1.5 の 4 つの大きさに同じように移した版もあります（[SC117 の Swift 1.5 の abliterated 版](https://huggingface.co/SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)、`--family sc117-swift`）。
 移した射影は元の abliterated 版の型（IQ4_XS など）のままで、2 つ目のシャードは大きさごとに別のファイルです。
@@ -480,6 +505,27 @@ setup の最初の質問では、Qwen3.8-Flash-Next とは作りの違う 4 つ�
 MoE のモデルは、よく使うエキスパートを GPU の VRAM に、残りを RAM に置きます（VRAM にないものの扱いは Qwen3.8-Flash-Next と同じです）。
 Qwen3.5 の 9B・2B・0.8B は、重みをすべて GPU の VRAM に置きます。2B と 0.8B は、GPU のない PC では CPU だけで動きます（[GPU のない PC](#gpu-のない-pc)）。
 
+- **[Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)**（Qwen、Apache-2.0）: 27B の密な思考するモデルで、画像も読めます。文脈は 256K まで。
+  `original`（通常）・`qsa`（[higa2515 の外部 QSA indexer](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-indexer-mix64k)）・`loop`（[sliderforthewin の Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) の 3 周アダプターと較正済み MTP）・`loop-qsa`（両方の併用）の 4 系統があり、**YASAKANI**・**Unsloth**・**ConceptCountry**（[ConceptCountry](https://huggingface.co/ConceptCountry/qwen-concept-27b)、Q4_K_M・Q8_0）の 3 配布元ごとにベースファイルを共有します（旧 HauhauCS・huihui-ai の GGUF ファミリーは廃止し互換エイリアスを維持）。全系統で MTP・Twindex `.twx`（[MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal)、`:1.3`）が既定で有効になります。
+  `xestrata-engine` を直接呼ぶ場合は `--qsa-indexer <path>`、`--loop-ckpt <path>`、`--loop-passes <1|2|3>`、`--mtp-safetensors <path>`、および `XESTRATA_QSA_MODE=all|pre_loop|off` を使えます。
+  setup とランチャーでは、これらを共通オプション **`--qsa on|off`**（既定 `on`）・**`--loop on|off`**（既定 `on`）・**`--loop-passes auto|2|3|1`**（既定 `auto`）で制御します。
+  `--qsa` は Qwen3.8-27B・Inkling-2-Mini・Usuzumi で、`--loop` と `--loop-passes` は Qwen3.8-Flash-Next のフル系統（Coder・Gyro-Coder・Edge0 を除く）と Qwen3.8-27B で表示されます。
+  `--loop-passes auto` はアダプター本来の周数（Flash-Next は 2、Qwen3.8-27B の v3.1/ckpt_200 は 3、ckpt_final は 2）で、`1` は完全恒等（ループなし）です。
+  メニューの `qsa`・`loop`・`loop-qsa` の重複系統はこれらに統一され、旧ファミリー名（`qwen38-yasakani-loop-qsa` など）は互換エイリアスとして引き続き受理され、対応するベース系統＋`--qsa`/`--loop` に解決されます。
+  Usuzumi の旧 `--usuzumi-qsa` は `--qsa` の互換エイリアスです。
+  Qwen3.8-Flash-Next のフル系統は `--loop on`（既定）で [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)（MIT）のアダプターを `<data>/models/looped-flash-next/` へ自動取得し、`--loop-ckpt` と `--loop-passes` を渡します。
+- **[Qwen3.8-27B（YASAKANI）](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)**（Qwen・yasakani-dev、Apache-2.0）:
+  27B の密な思考するモデルを `.yskn` v1 の 2〜5 ビット・トレリス量子化と符号付き Hadamard 回転で収めた版です（文脈は 256K まで）。
+  `max-quality`（15.7 GB、24〜32 GB GPU 向け）、`quality`（12.4 GB、16 GB GPU 向け）、`fastest`（10.3 GB、16 GB GPU 向け）、
+  `lightweight`（8.4 GB、12 GB GPU 向け）の 4 つの大きさがあり、setup は `original`（`--family qwen38-yasakani`）・
+  `qsa`（`--family qwen38-yasakani-qsa`）・`loop`（`--family qwen38-yasakani-loop`）・
+  `loop-qsa`（`--family qwen38-yasakani-loop-qsa`、通常の初回おすすめ 2 位）の 4 系統で同じ `.yskn` ファイルと `bdraft2_k8` を共有します（重複ダウンロードなし）。
+  実行時は `XESTRATA_YSKN_MMA=auto|0|1`（既定 `auto`、起動時に DP4a と行列積を比較して選択）と
+  `XESTRATA_YSKN_WORKERS=N` で並列数を調整できます。
+- **Inkling-2-Mini**（Thinking Machines）: 1.8B 稼働・128 エキスパート・3 周ループのハイブリッドモデルで、画像入力に対応します。ベース 5 配布元（[YASAKANI `.yskn` v2](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)（Vision + `mtp_d4` + QSA）・[Unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)・[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)・[公式 `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)・[StillDeadcode IQ4R-V4 `.rad`](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4)（`iqr-v4`、Vision 内蔵））すべてで QSA・Twindex `.twx`（[MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal)）が既定 ON です（旧 SC117 `.strata` / `FIT-GGUF` ファミリーは廃止し互換エイリアスでベース＋`cvec` へ誘導）。
+- **[Usuzumi-Inkling-2-Mini-A2.5B (v2)](https://huggingface.co/shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B)**（shibadogcap、Apache-2.0）: Edge0 と同じく独立した手動選択モデルです（`DenseQ8_0` / `DenseQ5_K` / `DenseQ4_K`、画像入力対応）。既定ギアは Multi-Gear Non-Renormalized CED-MoE の **`CED θ=0.22`**（`--moe-ced-theta 0.22 --moe-ced-native-k 8` + `MOE_TOPK=4/3/3`、`K=3` / `K=8` 切替可）、さらに Coda-Preserving **`24/48L`**（`usuzumi_v2_llkv24_qsa.bin`、既定 ON）・**`36/48L`**（`usuzumi_v2_llkv36_qsa.bin`）の LLKV（`--llkv-path`）と QSA v3（既定 ON）に対応します。非検閲焼き込み済みのため拒否除去 `cvec` は自動抑止されます。
+- **ERNIE-5.5**（Baidu、手動選択専用）: `Maya-XS` / `Maya-S` / `Maya-M`（Maya-GGUF）、`IndrasMirror`（10 分割 GGUF 自動結合、非検閲版のため `cvec` 非適用）、公式 `MXFP4`（safetensors ディレクトリ）に対応します。Track H の 3 階層 NVMe `O_DIRECT` エキスパートストリーミングと HCA/MLA 長文高速化を共有カーネル上で動かします。
+- **[GigaChat 4 37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF)**（SaluteDevices、個人非商用ライセンス、手動選択専用）: 37B（稼働 4B）の GDN + MLA/DSA 混在思考モデルで、1M 文脈と MTP に対応します（`Q4_K_M`・`Q6_K`・`Q8_0`・`BF16`）。
 - **[Ornith-1.5-35B-A3B](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)**（Ornith AI、MIT）: 35B、1 トークンで使うのは 3B の Qwen3.5 系の MoE です。文脈は 256K まで。
   公式の Q4_K_M〜BF16 と、pfeifferj による GSQ-RCO の 3 ビットと 3.5 ビット（[コミュニティの再現](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF)で、ISTA-DASLab のものではありません）があります。
   dealignai による拒否を外した版の [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)（MIT、Q4_K_M・Q5_K_M・Q6_K・Q8_0。テンソルの型は公式の同じ版と同じです）も選べます（`--family ornith-uncensored`）。拒否がずっと少なく、安全のための絞り込みも弱いので、書いたものを確かめてください。
@@ -568,7 +614,7 @@ RAM がエキスパートの全体に足りないとき、エンジンは VRAM �
 | `--max-context N` | KV キャッシュのトークン数（setup が GPU の VRAM から選びます） |
 | `--kv-ram on\|off` | GLM-5.3-Flash の DSA の層の潜在（1 位置 1 KB）を VRAM でなく RAM に持ち、空いた VRAM をエキスパートに回す（既定 on）。decode の窓は各トークンが選んだ位置だけを VRAM に写して読み、prompt の塊は層ごとにその時点までを写して読む。128K の文脈で B70 の VRAM のエキスパートが 2,150 から 2,322 枠に増え、RTX 4070 は 128K で起動できるようになり、64K で prompt が 3.3 から 7.1 トークン/秒になりました |
 | `--kv-resident N\|auto\|off` | 注意の層の KV を RAM に流す（Qwen3.8 と同じ形）。権威ある K/V はページ固定の RAM、VRAM は末尾 N セルのリングだけで、decode は古いセルを PCIe で読む。`auto`（既定）は 64K 以上で全文脈の KV が自身の重みと並んで VRAM に収まらず、かつ RAM に収まるときだけ流す（N の既定 32768。収まるのに流すと decode が 45〜76% 遅いので流さない。`--kv` を渡さない密なモデルは、どの KV の形でも全部の層が載らないときに流し、そのときの形は FP16、リングでも載らなければ int8）、`off` で全部 VRAM。int8・q4_0・k8v4、推測の窓、会話の保存とともに動き、答えはビット一致。GLM の DSA（`--kv-ram`）・sliding-window の層・`--batch`・encoder は対象外で、流すとき `--kv-grow` は無効（`XESTRATA_KV_RESIDENT`）。`tcq4`・`tcq5` はホスト写しを持たないので対象外（流す形は off） |
-| `--kv fp16\|int8\|q4_0\|k8v4\|tcq4\|tcq5` | 注意の層の KV キャッシュを FP16（既定）か、64 値ごとに FP16 の倍率を持つ int8 で持つ。int8 は VRAM が半分になり、答えが少し変わります。`q4_0` は K と V を Hadamard の回転の後に Q4_0 で（FP16 の約 28%）、`k8v4` は K を int8、V を回転した Q4_0 で持ちます（約 40%）。`tcq5`・`tcq4` は K と V を符号つきの回転の後に、1 値 5 ビット・4 ビットのトレリス符号（YASAKANI の KV5 の方式）で持ちます（約 32%・26%）。RX 9060 XT の Qwen3.5-9B と Qwen3.6-35B-A3B で、FP16 の KV に対する KL は `tcq5` が `k8v4` と、`tcq4` が `q4_0` と同じかそれより小さくなりました。トレリス符号は 16 トークンそろうまで int8 で持ち、そろったところでまとめて符号にします（`XESTRATA_KV_TCQ_DEFER=0` で 1 トークンずつ）。この 4 つはヘッドが 256 のモデル（Ornith、Qwen3.6、Qwen3.5-9B）だけです。`--kv` を渡さない密なモデル（Qwen3.5-9B）は、FP16 では全部の層が GPU に載らないとき、int8・`tcq5`・`tcq4` のうち全部の層が載る最初のものを選びます（RX 9060 XT を 12 GB に絞った 262K で int8、10 GB で `tcq5`）。B70 の Qwen3.5-9B の 32K の prefill は FP16 20.6 秒、`q4_0` 20.4 秒、`k8v4` 19.8 秒でした（GLM-5.3-Flash ではどれも使えません） |
+| `--kv i6r\|i4r\|fp16\|int8\|q4_0\|k8v4\|tcq4\|tcq5` | 注意の層の KV キャッシュ。既定は `i6r`（符号つき Hadamard 回転の後に 1 値 6 ビットの midrise 符号、16 候補の MSE 最小クリッピング。ヘッド 256 で 196 B、128 で 100 B）。VRAM が少ないときは自動選択が `i4r`（4 ビット、132/68 B）を優先します。`i6r`・`i4r` はヘッドが 128 か 256 で sliding-window の層がないモデルだけで、MLA/DSA（GLM-5.3-Flash、GigaChat 4）・ERNIE-5.5・Inkling-2-Mini・Plamo 3 は対象外（明示指定がなければ int8 かネイティブの形へ自動フォールバック）。`fp16` は 16 ビット、`int8` は 64 値ごとに FP16 の倍率を持つ 8 ビットで VRAM が半分になり、答えが少し変わります。`q4_0` は K と V を Hadamard の回転の後に Q4_0 で（FP16 の約 28%）、`k8v4` は K を int8、V を回転した Q4_0 で持ちます（約 40%）。`tcq5`・`tcq4` は K と V を符号つきの回転の後に、1 値 5 ビット・4 ビットのトレリス符号（YASAKANI の KV5 の方式）で持ちます（約 32%・26%）。RX 9060 XT の Qwen3.5-9B と Qwen3.6-35B-A3B で、FP16 の KV に対する KL は `tcq5` が `k8v4` と、`tcq4` が `q4_0` と同じかそれより小さくなりました。トレリス符号は 16 トークンそろうまで int8 で持ち、そろったところでまとめて符号にします（`XESTRATA_KV_TCQ_DEFER=0` で 1 トークンずつ）。`q4_0`・`k8v4`・`tcq4`・`tcq5` はヘッドが 256 のモデル（Ornith、Qwen3.6、Qwen3.5-9B）だけです。`--kv` を渡さないモデルは、対応すれば `i6r`（VRAM が少なければ `i4r`）、対応しなければ FP16 で全部の層が GPU に載らないとき int8・`tcq5`・`tcq4` のうち全部の層が載る最初のものを選びます（RX 9060 XT を 12 GB に絞った 262K で int8、10 GB で `tcq5`）。B70 の Qwen3.5-9B の 32K の prefill は FP16 20.6 秒、`q4_0` 20.4 秒、`k8v4` 19.8 秒でした（GLM-5.3-Flash ではどれも使えません） |
 | `--kv-grow`、`--no-kv-grow` | `--serve` で 1 GPU のとき、KV キャッシュを仮想メモリに置き、要求が届く位置の分だけ VRAM を使う。エキスパートの VRAM の段（`--vram-elastic` の区切り）が長い要求の前にその分を譲り、短い要求の後に取り戻します。既定は Qwen3.8-Flash-Next と同じく、GPU の仮想メモリのページが 2 MiB 以上のとき有効です（RTX 4070 は有効、B70 は無効）。RTX 4070 の Qwen3.6-35B-A3B（128K の文脈）では、起動時の段が 2,870 から 4,182 枠になり、32K の prefill が 32.9 秒から 29.0 秒になりました（並列スロットとは一緒に使えません） |
 | `--control-vector-scaled FILE:SCALE[,...]`、`--control-vector FILE`、`--control-vector-layer-range A B`、`--cvec-mode`、`--cvec-dir` | llama.cpp の形式の制御ベクトルを、各層の FFN の後の残差に足す（Qwen3.8-Flash-Next と同じ意味）。`--serve` では要求ごとに切り替えられ（`experimental_speed_projection`）、切り替えたときは、それまでの会話の状態を読み直します（GLM-5.3-Flash ではまだ使えません） |
 | `--expert-profile PATH` | 起動時に、このプロファイルの順で VRAM のエキスパートを埋める |
@@ -594,7 +640,7 @@ RAM がエキスパートの全体に足りないとき、エンジンは VRAM �
 | `--spec N` | MTP の層の推測デコードの窓の最大のトークン数（既定 3: 下書き 2 個。0 で使わない） |
 | `--spec-window all\|auto\|min-p` | 窓で確かめる下書きの数の決め方。`all`（既定）は作った下書きをすべて、`auto` は Qwen3.8-Flash-Next と同じく、下書きの確率と測った窓の時間から 1 ms あたりの出力が増える間だけ、`min-p` は下書きの確率が `--spec-min-p P` 以上の間だけ |
 | `--draft-vocab PATH` | MTP の層の下書きを、このトークンの部分集合（`data/draft_vocab*.bin`）の中だけで作る。ヘッドを読む量が減ります（setup が Qwen3.6 の設定に、`--draft-vocab` の選択に従って書きます） |
-| `--coupled-draft`、`--no-coupled-draft` | 温度つきの要求で、MTP の層の下書きも要求の引き方（温度、top_k、top_p、min_p）で、それを確かめる窓の行と同じ乱数で引く（Qwen3.8-Flash-Next と同じ。既定はオフ） |
+| `--coupled-draft`、`--no-coupled-draft` | 温度つきの要求で、MTP の層の下書きも要求の引き方（温度、top_k、top_p、min_p）で、それを確かめる窓の行と同じ乱数で引く（Qwen3.8-Flash-Next と同じ。温度サンプリングでは既定オン。`XESTRATA_SPEC_COUPLED=0` か `--no-coupled-draft` でオフ。貪欲（温度 0）はビット一致のまま影響なし） |
 | `--suffix-draft N`、`--lookup-chain K`、`--lookup-chain-min M` | `--serve` で、会話の文の前の繰り返し（直近の N トークン以上の一致）から下書きを作り、MTP の層の下書きより長いときはそれを窓で確かめる（MTP の層のないモデルでも）。`--lookup-chain` は MTP の下書きの後に K トークンまで続けます（既定は無効） |
 | `--layer-split K[,K2..]` / `auto` | 層を GPU に分ける。最初の GPU が層 K の前まで、次の GPU が K から、…（`auto`: 各 GPU の空いたメモリの割合で。setup の `--gpus` で書かれます）。`auto` で `--expert-profile` があるときは、2 枚目の GPU を分担の段・補助のエキスパートキャッシュ・使わない（1 枚目単独）のどれにするかも、測った帯域とプロファイルから decode の窓を見積もって選びます（Qwen3.8-Flash-Next と同じ。幅は `XESTRATA_SPLIT_GAIN_PCT`・`XESTRATA_SPLIT_HELPER_GAIN_PCT`、`XESTRATA_SPLIT_ROLE` で役目を固定。プロファイルが無ければメモリの割合の分担のまま） |
 | `--split-device D[,D2..]` | 2 枚目以降の GPU（エンジンの番号か PCI アドレス。既定はほかの単体の GPU） |
@@ -609,6 +655,9 @@ RAM がエキスパートの全体に足りないとき、エンジンは VRAM �
 | `--tail-role-token ID`、`--prompt-cache-tail`、`--prompt-cache-spread`、`--conversation-cache-min-tokens N`、`--conversation-cache-park-gain N`、`--short-read N`、`--session-save-reclaim` | `--serve` の会話のキャッシュとチェックポイントの方針（Qwen3.8-Flash-Next と同じ意味）。`--short-read` の既定は `--max-t` です |
 | `--rope-scaling none\|linear\|yarn`、`--rope-scale F`、`--yarn-orig-ctx N`、`--yarn-ext-factor F`、`--yarn-attn-factor F`、`--yarn-beta-fast F`、`--yarn-beta-slow F` | 文脈の延長（YaRN の値は llama.cpp と同じ意味）。学習した長さ（262,144）を超える文脈で、回転の角度を縮めて（linear）YaRN で伸ばします。GGUF の `rope.scaling.*` と回転の次元（全部か一部か）を読み、層ごとに効かせます。Ornith・Qwen3.6・Qwen3.5 が使えます。llm-jp-4.1 は学習した 64K のまま、GLM-5.3-Flash は MLA が nope（回転がない）ので伸ばしません。伸ばさない設定の答えは、この機能のない実行とビットで同じです。setup は 384K・512K の選択肢と RoPE の問いをこれらのモデルにも出します（[上](#setupsh-を実行する)） |
 | `--window-hashes PATH` | 検証の窓ごとに、index・位置・大きさ・その窓の最終の正規化された行の 64 ビットハッシュ・argmax を 1 行で書きます（Qwen3.8-Flash-Next のエンジンと同じ形、`strata/spec/window_hash.hpp`）。答えの揺れを調べる道具: 同じ計算をする 2 つの実行物は同じファイルを書きます。`--spec-follow` と `--adapt-every 0` と一緒に使います（直列の検証の窓。`--pipeline-windows 2` の窓は書きません） |
+| `--moe-top-k K`、`--moe-top-k-prefill Kp`、`--moe-top-k-core Kc`、`--moe-ced-theta F`、`--moe-ced-native-k N` | 両エンジン共通の MoE top-k と Multi-Gear Non-Renormalized CED-MoE 設定（環境変数 `XESTRATA_MOE_TOPK` / `XESTRATA_MOE_TOPK_PREFILL` / `XESTRATA_MOE_TOPK_CORE` / `XESTRATA_MOE_CED_THETA` / `XESTRATA_MOE_CED_NATIVE_K`）。しきい値未満のエキスパートは計算・転送をスキップします（Usuzumi-Inkling-2-Mini-A2.5B (v2) の既定ギアは `CED θ=0.22`・`native_k=8`・`4/3/3`） |
+| `--llkv-path PATH`、`--llkv-min-tokens N` | Coda-Preserving LLKV（`LLK1` バイナリ、`24/48L` または `36/48L`、環境変数 `XESTRATA_LLKV_PATH` / `XESTRATA_LLKV_MIN_TOKENS` 既定 256）。最終プロンプトチャンクと全 decode ステップを 48 層厳密維持しながら長文 prefill を高速化します |
+| `--spill-scan`、`--spill-budget N`、`--clear-hang` | 3 社 GPU 共通の実行時ドライバからのレジスタスピル検査（Intel Level Zero・NVIDIA CUDA・AMD HIP、`XESTRATA_SPILL_SCAN=1` / `XESTRATA_SPILL_BUDGET=N`）と、GPU フェイルセーフが記録したハングマーカーの消去（`--clear-hang`） |
 
 #### GPU のない PC
 
@@ -744,14 +793,14 @@ setup はそこでファイルを見つけ、設定を書き直します。
 
 **初回**は、いくつか質問をして、あとは自分で進めます。
 
-1. **どのモデルか**: Qwen3.8-Flash-Next（元のモデル）、Swift 1.5、Coder、Unsloth の版（UD-Q2_0〜UD-IQ4_XS、実験的な UD-Q4_K_XL など）。
-1. **どの大きさか**: RAM に合ったものを勧めます。
+1. **どのモデルか**: 複数 GPU では SC117 Swift、通常では Sync → Qwen3.8-27B YASAKANI Loop QSA → SenseNova-Loop-9B (QSA) → Qwen3.5-2B の順におすすめします。モデル一覧は `[画像入力対応]` / `[テキスト専用]` / `[画像生成専用・LLMなし]` の 3 バッジで示され、文章のモデルを入れない **`image-only`** モードも選べます。
+1. **どの大きさか**: RAM や VRAM に合ったものを勧めます。
 1. **文脈の長さ**: 8K〜256K トークン。GPU に合った長さを勧めます。
    384K と 512K も選べますが、学習した長さ（262,144）を超えるので、RoPE の拡張を足す実験的なものです。
 1. **KV キャッシュの精度**（8K を超えるとき）: [上](#kv-キャッシュの置き場所と精度)を参照。
 1. **画像**: 使うかどうか（[画像](#画像)）。
 1. **翻訳のモデル**: 既定は auto（[下](#翻訳任意)）。
-1. **実験的な速度向上用の射影**: 既定はオフです（[下](#実験的な速度向上用の射影実験的既定はオフ)）。
+1. **拒否の方向の除去（`--refusal-removal`）**: 適用可能な非検閲未済モデルでは既定 ON です（[下](#拒否の方向の除去--refusal-removal)）。
 
 そのあと、SYCL のコンパイラを選んでエンジンをビルドし（[BUILD.ja.md](BUILD.ja.md#sycl-のコンパイラ)）、
 モデルをダウンロードして用意し、GPU のコードのコンパイルを済ませるために一度動かしてから、**モデルを起動します**。
@@ -1642,7 +1691,7 @@ JSON の形式とツールや MCP の組み合わせは、はっきり断りま�
 
 ### ウェブの画面（Chat、Images、Monitor、About）
 
-ブラウザーでサーバーのアドレスを開きます。
+ブラウザーでサーバーのアドレスを開きます。画面には Chat、Images、Tools（拡大・修復・マスク・背景除去・SVG ベクター化 `Vectorize (SVG)` の 5 道具）、Video、Translate、Monitor、About の 7 つのタブがあります。`image-only` モードでは起動直後に Images / Tools タブを開きます。
 画面はサーバー自身のファイルだけで動き、CDN や外のアドレスは使いません。
 会話・設定・API キーはブラウザーに残ります。
 
@@ -1748,6 +1797,7 @@ server がネットワークから届くなら、API キーを設定してくだ
 PDF は、ページごとの文と、モデルが画像を読めるとき（vision を入れた設定）は各ページの画像を、ページの順に入れます。
 文のファイル（`text/*`、JSON、XML、YAML など。UTF-8）は、その文を入れます。
 1 つのファイルは 32 MiB まで、PDF は 100 ページまでで、ほかの形式、暗号化された PDF、壊れた PDF、`file_id`（Files API）は 400 です。
+画像を読む設定の PDF は、動いている読み手の実効上限から決まる長辺（GPU の `low` 1,216 px、`high` 2,432 px、`xhigh` 3,424 px。CPU の `low` 640 px、`high` 1,216 px）で描き、1 要求で新しく符号化する画像トークンの上限（最大 32,768、または文脈の割合。GPU の `low` で最大 32 ページ、`high` で 8 ページ、`xhigh` で 4 ページ）を超えるときは描画の前に 400 で断ります。
 PDF は、Linux では poppler の `pdftotext` と `pdftoppm` で、Windows では 7z に入っている pypdf と pypdfium2 で読みます。Linux で poppler がなければ PDF は 400 で、入れ方は `xestrata --setup` が示します。
 
 **Chat Completions**:
@@ -1760,7 +1810,7 @@ PDF は、Linux では poppler の `pdftotext` と `pdftoppm` で、Windows で�
 - usage には `completion_tokens_details.reasoning_tokens` が入り、応答には `system_fingerprint`（エンジンの版とモデルから作る値）が入ります。
 - 古い形の `role: function` と assistant の `function_call` は、道具の結果と呼び出しとして読みます。古い形の `functions` と `function_call` の要求は `tools` と `tool_choice` として読み（呼び出しは 1 つずつ）、答えも古い形（`function_call`、終わりの理由 `function_call`）で返します。`tools` や `tool_choice` と一緒には使えません。null の項目と、`functions` なしの `function_call: "none"` は、何も指定していないものとして読みます。
 - `user` と `system` の `name` は「名前: 」として発言の前に書きます。assistant の `refusal` は、本文がないときその発言の本文として読みます。
-- `image_url` の `detail: "low"` の画像は、長い辺を 512 に縮めて読みます。
+- 画像の `detail`（`image_url.detail`、Responses の `input_image.detail`）は `low`、`high`、`xhigh`（`xhigh` は XeStrata 独自の拡張）を受け、`auto` とほかの値は無指定（モデルの既定段）として扱います。実効の予算はモデルの既定段以下への引き下げだけが効き、従来の 512 px 縮小は廃止しました。
 - `top_logprobs` は 0〜20 で、`logprobs: true` のときだけです。`input_audio` と、音声の出力（`modalities` の `audio`、`audio`）は 400 です（モデルは音声を読み書きできません）。
 - `max_tokens` と `max_completion_tokens` は整数です（2.9 は 400）。
 
@@ -2030,26 +2080,39 @@ GPU のエンコーダーが VRAM を使うぶん、エキスパートのキャ�
 層の分担では、エンコーダーの VRAM を `--vram-reserve-mib` で空けておくよう server が起動時に伝えます。
 起動できなかったエンコーダー（VRAM の不足）は、その要求を `503` で終え、次の画像でまた試します。
 `"elastic_idle_s"`（既定 120）秒のあいだ画像がなければ、要求の合間にエンコーダーを止め、キャッシュが VRAM を取り戻します。
+`"elastic_idle_s": 0` を指定すると待機タイマーを動かさず、画像エンコード完了直後に同期してエンコーダーを止め、同じ要求の prefill と decode の前にキャッシュへ VRAM を戻します（符号化済みの埋め込みはディスクキャッシュに残るため、同じ画像を再送する後続ターンではエンコーダーを再起動しません）。
+`"elastic_idle_s"` を省略または `"auto"` にしている場合、VRAM に余裕がない構成（カードのエキスパートキャッシュに対してエンコーダーの確保枠が大きい構成、または密モデルでエンコーダー常駐時の空き VRAM 余白が少ない構成）では起動時の自動調整（`serve/autotune.py`）が自動で `0` を選びます。
 エンコーダーが動いている間の `POST /v1/vram` は、エンコーダーの分の上に予約を積みます。モデルを外すとエンコーダーも止まります。
 `"vram_elastic": false` なら、サーバーはそう言って、これまでどおりモデルと一緒にエンコーダーを起動します。
 エンジンがかたまりを返せないと報告したとき（上の `vram_elastic` が 0）は、最初の画像でエンコーダーを先に起動してモデルを読み直し、それからはモデルと一緒に起動します。
 
 GPU のエンコーダー（XeStrata の視覚エンコーダー）のビルド、精度、GPU で動かないときに CPU へ切り替わる順は [XE.ja.md](XE.ja.md#画像) にあります。
-GPU のエンコーダーでは、画像 1 枚は文脈の 1,024 トークン前後になります。CPU のエンコーダーでは約 300 です。
-チャットのアプリが毎回送り直す同じ画像は、一度だけエンコードします。
+チャットのアプリが毎回送り直す同じ画像は、同じ読み手と予算なら一度だけエンコードします。
 
-**画像のトークンを増やす**: setup の `--vision-tokens N`（`./setup.sh --setup --vision cpu --vision-tokens 768`）で、画像 1 枚がなる最大のトークン数を決めます。
-`xestrata-<model>.json` の `"vision"` の `"max_tokens"` で、手で書き換えることもできます。
-トークンが多いほど細かいところ（小さな文字、グラフ、画面の写し）が残り、エンコードに時間がかかります（特に CPU）。
-setup をやり直しても、同じエンコーダーの場所（GPU か CPU）なら値を残します。
+**画像の精細さ（`--vision-detail`）**: setup の `--vision-detail`（導入画面の「画像の精細さ」）で、モデルの既定段を `low`、`high`、`xhigh` から選べます。
+
+| 段 | GPU 読み（max / min） | CPU 読み（max / min） | PDF 描画の長辺（GPU / CPU） |
+| --- | --- | --- | --- |
+| `low` | 1,024 / 1,024 | 300 / 0 | 1,216 px / 640 px |
+| `high` | 4,096 / 1,024 | 1,024 / 1,024 | 2,432 px / 1,216 px |
+| `xhigh` | 8,192 / 1,024 | 1,024 / 1,024（`high` で頭打ち） | 3,424 px / 1,216 px |
+
+- `--vision-detail` を省いたときの既定は、文脈が 128K 以上なら GPU・CPU どちらの読み手でも `high`、128K 未満なら `low` です。
+- すでに設定のあるモデルを入れ直すときは保存済みの `detail`（または手編集の `max_tokens` / `min_tokens`）を残し、どちらもなければ上の文脈に応じた既定を適用します。
+- GPU の読み手が選ぶ段の VRAM がカードに対して大きいときは警告だけを出して設定を残します。実行時は elastic の枠と `READER_NEEDS_MIB` を `max_tokens` から導き、エキスパートキャッシュを RAM へ逃がして VRAM を空け、それでも足りないときだけ CPU の読み手へ切り替えます。
+- API（`detail`）と Web UI のセレクタ（既定段が `low` のときは非表示、CPU 読みでは `xhigh` を出さない）では、モデルの既定段以下へ画像ごとに下げられます。Web UI で添付した画像はそのときの段を記憶して毎ターン送るため、あとからセレクタを変えても過去の画像は再エンコードしません。精細さの記録がない古い履歴の画像は現在の既定段で読まれるため、モデルの既定段を変えてサーバーを再起動すると読み直しになります。
+- 1 つの要求で新しく符号化する画像の合計は `min(32,768, 文脈の 75%)` トークンまでに制限し（キャッシュ済みの画像は数えません）、超えるときは 400 で断ります。
+
+**画像のトークンを数で決める**: setup の `--vision-tokens N`（`./setup.sh --setup --vision cpu --vision-tokens 768`）で、画像 1 枚がなる最大のトークン数を直接決められます（`--vision-detail` と同時には渡せず、渡すと `detail` を消します）。
+`xestrata-<model>.json` の `"vision"` の `"max_tokens"` と `"min_tokens"` で、手で書き換えることもできます。
+トークンが多いほど細かいところ（小さな文字、グラフ、画面の写し）が残り、エンコードと prefill に時間がかかります（特に CPU）。
+setup をやり直しても、同じエンコーダーの場所（GPU か CPU）なら手編集の値を残します。
 
 **画像のトークンの最小**（upstream #767）: エンコーダーは小さな画像を少なくとも `"min_tokens"` のトークンまで拡大します（mtmd の `image_min_tokens`）。
-既定は GPU のエンコーダーで 1,024、CPU のエンコーダーで最小なしです。
+既定は GPU のエンコーダーで 1,024、CPU のエンコーダーは `low` で最小なし、`high` で 1,024 です。
 少ないトークンでは、レシートのような小さな文字を読み違えます（800x400 のレシートが 325 トークンでは番号と合計を誤り、1,024 では正しく読めました。llama.cpp の mtmd も Qwen-VL 系に 1,024 以上を勧めます）。
-GPU では 1,024 にしても VRAM は増えず、B70 で 1 枚 1.5 秒以内です。
-CPU でも細かい文字を正確に読みたいときは、`xestrata-<model>.json` の `"vision"` に `"min_tokens": 1024` と `"max_tokens": 1024` を手で書きます。
-そのときエンコードは 1 枚 8.9〜9.9 秒かかります（Ryzen 7 5700X、8 スレッド。既定の約 300 トークンでは 2.4〜2.7 秒）。
-setup をやり直しても、この値は残ります。
+GPU では `low` の 1,024 でも B70 で 1 枚 1.5 秒以内です。
+CPU で `high`（1,024 / 1,024）にすると細かい文字を正確に読めますが、エンコードは 1 枚 8.9〜9.9 秒かかります（Ryzen 7 5700X、8 スレッド。`low` の約 300 トークンでは 2.4〜2.7 秒）。
 
 **Q8_0 のエンコーダー**（upstream #625）: `"vision"` の `"mmproj"` は、このモデルの別の mmproj のファイル、たとえば Q8_0 のものを指せます（`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0` で作れます）。
 ファイルは小さくなります（BF16 の 865 MiB に対して 590 MiB）が、エンコーダーは読み込むときに重みを GPU では FP16 に、CPU では BF16 にするので、メモリと速さは BF16 のファイルと変わりません。
@@ -2131,6 +2194,8 @@ B70 の w4a8 で、サンプリングは 256×256（16×16 トークン）が 3.
 Tencent 公式のモジュールを CPU の FP32 で回したものと、同じ初期の潜在からの 8 ステップの画像で比べて、B70 の w4a8 が PSNR 35.67 dB（平均 2.83/255）、RTX 4070 の contrib-llvm が 33.97 dB（3.29/255）です（XeStrata がこの比較を受け入れる水準は 30 dB です）。
 HunyuanImage 3.0 の重みは Tencent Hunyuan Community License Agreement で、欧州連合・英国・韓国には適用されません（[Tencent のライセンス](https://github.com/Tencent-Hunyuan/HunyuanImage-3.0/blob/main/LICENSE)）。
 
+ほかに **P-H3-Image**（PrunaAI/P-Image-OSS pruned 20.15B・50 層 DiT・8 ステップ Euler、専用の Qwen3.5-9B プロンプト拡張 Mode C 既定 ON、編集は参照画像 8 枚まで・最大 8 MP 2912×2912、タイル化 36 層 ViT VAE、内蔵スキル `p-h3-image`）、**Nemotron-Labs-Image-30B-A3B**（NVIDIA 30B-A3B 自己回帰型 Mamba-2/MoE + L24SQ デコーダ、英語プロンプト特化・生成専用・NVIDIA 非商用研究ライセンス、内蔵スキル `nemotron-labs-image`）、および画像→SVG ベクター化ツール **Unlimited-SVG**（MIT、`POST /v1/images/vectorize`、Tools タブ 5 番目の `Vectorize (SVG)`、内蔵スキル `vectorize-image`、都度 `0.00 MiB` 解放および常駐セッション対応）も使えます（[IMAGE](IMAGE.ja.md)）。文章のモデルを入れない **`image-only`** モードでも単独で動きます。
+
 サーバーは `POST /v1/images/generations`（OpenAI の images API の形。`seed` と `steps` も受けます）で画像を作り、Web のページには「Images」のタブが出ます。
 画像の API は vLLM-Omni 互換（OpenAI 互換）で、vLLM-Omni の拡張の項目も受けます。`num_inference_steps` は `steps` と同じです（Turbo は 8 ステップのままで、ステップ数の指定は無視します）。`true_cfg_scale` を 1 より大きくして `negative_prompt` を付けると、Qwen-Image-2.1 と Turbo に CFG を掛けます（diffusers の Qwen-Image-2.1 と同じ式です。条件ありとネガティブの 2 つ分を計算するので、時間は 1024×1024 で約 2 倍、512×512 では約 1.5 倍です）。どちらかが欠けていればガイダンスなしで、`guidance_scale` は Qwen-Image-2.1 と Turbo では使いません。
 `output_format` は `png`（既定）、`jpeg`、`webp`、`jxl` で、`output_compression`（0〜100、既定 100）が jpeg、webp、jxl の画質になります（jxl の 100 は可逆）。`jxl`（JPEG XL）は libjxl の cjxl（BSD-3-Clause）があるときだけ使え、`/health` の `image_defaults` の `formats` に出ます。deb と rpm は推奨のパッケージ（Ubuntu の libjxl-tools、Fedora の libjxl-utils）で入り、Podman のイメージと Windows の 7z には入っています。ソースから動かすときは、そのパッケージを入れます。可逆は cjxl の effort 3、ほかは既定の 7 で書きます。入力（参照画像、img2img、道具、チャットのツールが前に作った画像）の JPEG XL は、同じパッケージの djxl で PNG にしてから読みます。djxl が無いときは、その入力だけを理由を添えて断ります。
@@ -2154,7 +2219,7 @@ Web のページの Images のタブは、モデルごとの既定値（`/health
 
 ### 画像の LoRA（アダプター）
 
-画像のエンジンは、配布されている LoRA を読むだけでなく、画像を作るたびに DiT の積に当てます（`include/strata/image/image_lora.hpp`・`src/image/image_lora.cpp`）。当てられるのは Qwen-Image-2.1（Turbo と元のモデル）、MOSS-Image、Mage-Flow、MageTrail です。HunyuanImage 3.0 の DiT にはアダプターの道がなく、`LORA:` が来たら断ります。
+画像のエンジンは、配布されている LoRA を読むだけでなく、画像を作るたびに DiT の積に当てます（`include/strata/image/image_lora.hpp`・`src/image/image_lora.cpp`）。当てられるのは Qwen-Image-2.1（Turbo と元のモデル）、MOSS-Image、Mage-Flow、MageTrail、Anima、P-H3-Image です。HunyuanImage 3.0 と Nemotron-Labs-Image-30B-A3B にはアダプターの道がなく、`LORA:` が来たら断ります。
 
 - **読み方**: safetensors のヘッダーの JSON、GGUF のメタデータとテンソルの情報だけを読みます。キーは接頭辞（`model.diffusion_model.`・`diffusion_model.`・`transformer.`・`lora_unet_`・`lycoris_`）と役割の接尾辞（`.lora_A`・`.lora_B`・`.lora_down`・`.lora_up`・`.lokr_w1`・`.lokr_w1_a`・`.hada_w1_a`・`.oft_blocks`・`.a1`・`.diff`・`.set_weight`・`.w_norm`・`.diff_b`・`.alpha`・`.dora_scale` など）を長いものから外して、このモデルの重みの名前にします。sd-scripts の `lora_unet_` と LyCORIS 形の `lycoris_` は、その名前を点をすべて下線に書いてくるため、下線を片っぱしから点に直す方法は使いません。一覧は模型自身の名前の表（`serve/loras.py` の `_KOHYA` と `kohya_name`、同じ TARGETS から作る）で写し、エンジンも自分の対象表で同じことをします（`image_lora.cpp` の `lora_key_names`）。だから自分の名前に下線を含む名前（`attn.to_q`・`img_mlp.net.0.proj`・`proj.ffn_up_gate`）が両方の書き方で読めます。
 - **形式**: `kind_of` が役割から lora・lokr・loha・glora・oft・diff のどれかを決めます。1 つの重みに 2 つの形式が並ぶファイルは読み込みで断ります（1 キーに 1 つのパッチしか持たない読み手では、片方が黙って落ちるため）。テキストエンコーダー向けのキー（`lora_te_`・`text_encoder.`・`te.`）を含むファイルは結び付けで断ります。
@@ -2188,52 +2253,34 @@ Web のページの Images のタブは、モデルごとの既定値（`/health
 
 ---
 
-## 実験的な速度向上用の射影（実験的、既定はオフ）
+## 拒否の方向の除去（`--refusal-removal`）
 
-**これは実験で、完成した機能ではありません。**
-XeStrata と一緒に配っていますが、有効にしない限りオフのままです。
+適用可能な非検閲未済モデルでは、残差から拒否の方向を取り除く制御ベクトル（`--refusal-removal on|off|<GGUF>`）が**既定で有効**になります。
+エンジンは指定された層範囲のブロック出力から 1 つの単位方向を取り除きます（`h -= (h . v) v`、`--cvec-mode block-project`）。
+拒否を取り除くことは安全のための絞り込みを弱めることでもあるため、生成された内容の確認と責任は利用者にあります。
 
-Qwen3.8-Flash-Next 用の 480 KB の制御ベクトルです（`third_party/nonfree/experimental-speed-projection/`、その README を参照）。
-Qwen Community License のものなので、ほかとは分けて置いてあり、XeStrata はこれなしでも動きます。
-エンジンは、層 4〜44 のそれぞれのあとで、残差のハイパーコネクションのどのストリームからも 1 つの方向を取り除きます。
-`h -= (h . v) v` で、`v` は層ごとに 1 つの単位ベクトルです。
-llama.cpp でこのパッケージの `--cvec-mode project` のパッチがするのと同じです。
+**自動取得される 3 つの Hugging Face リポジトリ**（いずれもリビジョン固定・正確バイト数・SHA-256 検証付きでデータフォルダの `models/cvec/` へ取得し、リポジトリやパッケージへは同梱しません）:
 
-**何が変わるか**: ベクトル自身のパッケージは、これを**拒否の方向の射影**と説明しています。
-有効にすると、モデルが要求を断ることがずっと少なくなります（パッケージのテストでは 50 件中 1 件、無効では 50 件中 50 件）。
-拒否を取り除くことは、安全のための振る舞いを取り除くことです。
-有効にしてモデルが書いたものの責任は、使う人にあります。
-普通の答えも少し変わります（下の測定）。
-エンジンの最適化ではなく、同じ文章ではトークンあたり 0.2〜0.4% 遅くなります。
-有効にしたときの会話のトークン/秒は、モデルが書く文章（長さ、繰り返し、推測の当たり方）によって変わるので、自分のプロンプトで測ってください。
-Monitor は、要求ごとに ESP か stock かを示します。
+| 制御ベクトル | 適用対象モデル | 既定設定 |
+| --- | --- | --- |
+| [MistVVK/Qwen3.8-Flash-Next-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-Flash-Next-Refusal-Removal) | 非検閲未済の Qwen3.8-Flash-Next（Sync・Original・Swift 1.5・Coder・Signal-2・Unsloth・Gyro・AtomicChat）および **Edge0** | 層 0..47、`--cvec-mode block-project`、`:1.0` |
+| [MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal) | Qwen3.8-27B 全系統（YASAKANI・Unsloth・ConceptCountry × Normal / QSA / Loop / Loop+QSA） | 層 17..51、`--cvec-mode block-project`、`:1.3` |
+| [MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal) | ベース Inkling-2-Mini 全系統（YASAKANI `.yskn` v2・Unsloth・ISTA-DASLab・公式 `.strata`） | 層 4..23、`--cvec-mode block-project --cvec-dir per-layer` |
 
-**有効にする（setup で）**: `./setup.sh --setup` が「Turn on the experimental speed projection?」と尋ねます（既定は no）。
-または `--experimental-speed-projection on`（`off`、または別のベクトルの GGUF のパス）を渡します。
-有効にしようとすると、setup は代わりに、重みから拒否を取り除いた SC117 と huihui-ai の abliterated 版（[上](#sc117-の-abliterated-版)）を勧め、それでも使うかを尋ねます（既定は no）。`--experimental-speed-projection on --yes` なら、尋ねずに有効にします。
-deb と rpm のパッケージにはベクトルが入っていないので、有効にすると、setup が入れた版のタグから GitHub にあるベクトルとそのライセンスをデータフォルダの `experimental-speed-projection/` にダウンロードします。
-元の Qwen3.8-Flash-Next（Coder と Unsloth の版を含む）だけで使え、Swift 1.5 と、huihui-ai と SC117 の abliterated 版では使えません。
-setup は、次のエンジンの設定（llama.cpp のもの）を `xestrata-<model>.json` に書きます。
+**4 層の二重適用自動防止**: すでに非検閲済みのモデル（Usuzumi-Inkling-2-Mini-A2.5B (v2)、SC117 系、huihui-ai 系、HauhauCS 系、ERNIE-5.5 IndrasMirror、`ornith-uncensored`、`qwen36-uncensored`、`qwen35-uncensored` 等）に対しては、次の 4 層で二重適用を自動で防ぎます。
 
-```text
---control-vector-scaled <XeStrata>/third_party/nonfree/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0
---control-vector-layer-range 4 44 --cvec-mode project --cvec-dir per-layer
-```
+1. `setup.py`: 対話の質問を飛ばし、CLI で `--refusal-removal` が明示されても警告を出して除外します。
+1. `--describe` JSON: `refusal_cvec: false` を返します。
+1. ランチャー（`launcher/`）: `refusal_cvec == false` のモデルでは該当欄を自動で非表示にし、引数も渡しません。
+1. C++ エンジン: 非検閲済みの重みを検出すると警告を出して制御ベクトルを無効化します。
 
-エンジンのログには `control vector mode = project, dir = per-layer, layers 4..44 (41 steered)` と出て、ウェブの画面の About のタブにも出ます。
-（`--cvec-mode add` は llama.cpp の普通の加算の方式で、加算用のベクトルのためのものです。）
+**旧オプションからの移行**: 旧 `third_party/nonfree/experimental-speed-projection/` は廃止されました。旧 `--experimental-speed-projection` は非推奨の CLI エイリアスとして残っており、指定時は警告を出して `--refusal-removal` へ自動誘導します。また `--setup` 実行時、既存の `xestrata-*.json` が旧 ESP ファイルを指していれば新しい Hugging Face の `cvec` へ自動移行します。
 
 **要求ごとに切り替える**: 読み込んだベクトルは、要求が指定しない限りどの要求にも効きます。
 ウェブの画面の Chat settings の引き出しに切り替えがあり、API では要求の本文に `"experimental_speed_projection": false` を書きます（OpenAI でも Anthropic でも）。
 設定の既定にするなら `"sampling": {"experimental_speed_projection": false}` です。
 切り替えると、モデルの状態が別のやり方で計算されたものになるので、会話のキャッシュを一度捨てます。
-オフにすると、出力は普通のモデルとトークン単位で同じです。
-
-**upstream での測定**（CUDA、Q2_0、エキスパートを固定、コード、文書、会話の 2,557 トークンを教師強制）:
-上位 1 のトークンが 10% の位置で変わり、普通のモデルからの KL は平均 0.063 nats（最大 4.1）、
-パープレキシティはコードで +15%、文書で +2.3%、会話で +0.4% でした。
-詳しくは upstream の `bench/results/2026-09-27-esp/` にあります。
-B70 では、`cvec_parity` が制御ベクトルのカーネルを確かめています（[XE.ja.md](XE.ja.md#検証の一覧)）。
+オフにすると、出力は元のモデルとトークン単位で同じです。B70 では `cvec_parity` が制御ベクトルのカーネルを確かめています（[XE.ja.md](XE.ja.md#検証の一覧)）。
 
 ---
 
@@ -2304,9 +2351,10 @@ issue を立てるときは、秘密や個人情報を除いた報告と必要�
 - **SSD**: 28.8 GB の n-gram の表を置き、1 トークンごとに数行だけを OS のキャッシュ経由で読みます。
 - **推測**: モデル自身の MTP の層が最大 3 トークンを推測し、48 層すべてを 1 回通して確かめます。
   B70 では、1 回の確認で平均 2.1〜3.4 トークンを進めます。
-  答えが文脈を繰り返すとき（コードの編集、引用）は、**プロンプト照合**が、前に出てきた部分から最大 5 トークンを推測します。
+  答えが文脈を繰り返すとき（コードの編集、引用）は、**プロンプト照合**や 64 行適応 Copy+Hybrid 推測が前の文脈や下書き連鎖を組み合わせて確かめます。
   ただし、測った当たり方と費用から、得になるところでだけ使います。
   推測は MTP のものと同じに確かめるので、出力は変わりません。
+- **共有カーネルと信頼性**: 両文章エンジンと画像エンジンは、XeFlash 共有 KV 復号・レジスタ完結のサブグループ Walsh-Hadamard 変換・ウェーブ占有率に応じた `native_mmvq`/`iq_gemv` 行数選択を共有します。また Intel・AMD・NVIDIA の 3 社 GPU 共通で、実行時ドライバからレジスタスピル量を検査する `--spill-scan`（`--spill-budget`）と、ハング後の再発を防ぐ GPU フェイルセーフ（Probe-and-Clear / `--clear-hang`）を備えています。
 - **prefill** は、最大 32,768 トークンの塊で処理し、エキスパートは PCIe で GPU に流します。
   行列積は、Intel の GPU では XMX、AMD の GPU では WMMA（RDNA3 以降）、NVIDIA の GPU では Tensor Core で計算し、
   密な行列積は oneMath 経由で、contrib-llvm のビルドでは oneMKL か cuBLAS に、AMD の GPU では rocBLAS と hipBLASLt に任せます。
@@ -2335,9 +2383,16 @@ Web の「情報」の「モデルの規約」のタブには、今動かして�
   abliterated 版は huihui-ai の [huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF)、
   GSQ-RCO の abliterated 版は SC117 の [SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)（拒否を取り除いた重みは OrcaRouter のもの）、
   Swift 1.5 の GSQ-RCO の abliterated 版は SC117 の [SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)。
-  ほかのモデルは、Ornith AI の [Ornith-1.5](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)（GSQ-RCO は pfeifferj の[再現](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF)、拒否を外した版は dealignai の [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)）、LLM-jp の [llm-jp-4.1](https://huggingface.co/llm-jp/llm-jp-4.1-32b-a3b-thinking-gguf)、Qwen の [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)（拒否を外した版は llmfan46 の重みを SC117 が量子化した [APEX の GGUF](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF)）と Z.ai の [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)（どちらも GGUF は Unsloth）、Qwen の [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF)・[Qwen3.5-2B](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF)・[Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF)（GGUF は Unsloth）と HauhauCS の [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive)。
-  画像のモデルは、Qwen の Qwen-Image-2.1 と Qwen-Image-2.1-Turbo（GGUF は Unsloth）、Microsoft の Mage-Flow（Comfy-Org の safetensors）、RicemanT の MageTrail と Black Forest Labs の Flux2 VAE（FLUX.2-klein-4B のもの）、Tencent の HunyuanImage 3.0（量子化は PedroMarinhoDev の単一ファイル）、OpenMOSS の MOSS-Image と編集の LoRA（chinoll の Moss-Image-Edit、単一ファイルの形は PedroMarinhoDev）、文の読み手の Qwen3-VL（Unsloth、AtomicChat、huihui-ai と noctrex の版）、部分を直す道具の検出器の Bingsu の adetailer（`face_yolov8m`・`hand_yolov8s`・`person_yolov8m-seg`、Ultralytics YOLOv8 で学習。公開元は Apache 2.0、Ultralytics は YOLO で学習したモデルを既定で AGPL-3.0 とする）、拡大の Xintao Wang・Liangbin Xie・Chao Dong・Ying Shan の RealESRGAN x4plus（BSD-3-Clause、公式のリリースと同じファイルを lllyasviel/Annotators から取る）と ByteDance Seed の SeedVR2 の 7B・7B sharp・3B と VAE（Apache-2.0、Comfy-Org の再配布）、構図の制御の alibaba-pai の Qwen-Image-2.1 Fun ControlNet Union（Qwen Research License）と darask0 の MOSS-Image の色と深度のアダプター（Comfy-Org の再配布）と akhaliq の 4 ステップ LoRA（Apache-2.0）、制御の図を作る Depth Anything V2 Small（Apache-2.0）・DWPose（Apache-2.0）・Megvii の YOLOX-L（Apache-2.0）・ControlNet 1.1 の HED（Apache-2.0）・Caroline Chan の線画（MIT）・NAVER の M-LSD（Apache-2.0）（[IMAGE](IMAGE.ja.md#ライセンス)）。
+  ほかのモデルは、Thinking Machines の Inkling-2-Mini（[YASAKANI](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)・[Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)・[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)・[公式 `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)）、shibadogcap の [Usuzumi-Inkling-2-Mini-A2.5B](https://huggingface.co/shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B)（Apache-2.0）、Edge0 の latent-MoE 版、Baidu の ERNIE-5.5（Maya-GGUF・IndrasMirror・公式 MXFP4）、SaluteDevices の [GigaChat 4 37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF)、Qwen の [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)（YASAKANI・Unsloth・ConceptCountry）、Ornith AI の [Ornith-1.5](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF)（GSQ-RCO は pfeifferj の[再現](https://huggingface.co/pfeifferj/Ornith-1.5-35B-A3B-GSQ-RCO-GGUF)、拒否を外した版は dealignai の [Ornith-1.5-35B-A3B-UNCENSORED](https://huggingface.co/dealignai/Ornith-1.5-35B-A3B-UNCENSORED-GGUF)）、LLM-jp の [llm-jp-4.1](https://huggingface.co/llm-jp/llm-jp-4.1-32b-a3b-thinking-gguf)、Qwen の [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF)（拒否を外した版は llmfan46 の重みを SC117 が量子化した [APEX の GGUF](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF)）と Z.ai の [GLM-5.3-Flash](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF)（どちらも GGUF は Unsloth）、Qwen の [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF)・[Qwen3.5-2B](https://huggingface.co/unsloth/Qwen3.5-2B-GGUF)・[Qwen3.5-0.8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF)（GGUF は Unsloth）と HauhauCS の [Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive)。拒否除去 `cvec` と Twindex `.twx` の生成スクリプトは独立した 0BSD リポジトリ [MistVVK/llm-weight-tools](https://github.com/MistVVK/llm-weight-tools) にあり、生成物は Hugging Face から個別取得します。
+  画像のモデルは、Qwen の Qwen-Image-2.1 と Qwen-Image-2.1-Turbo（GGUF は Unsloth）、Microsoft の Mage-Flow（Comfy-Org の safetensors）、RicemanT の MageTrail と Black Forest Labs の Flux2 VAE（FLUX.2-klein-4B のもの）、Tencent の HunyuanImage 3.0（量子化は PedroMarinhoDev の単一ファイル）、OpenMOSS の MOSS-Image と編集の LoRA（chinoll の Moss-Image-Edit、単一ファイルの形は PedroMarinhoDev）、PrunaAI の P-H3-Image、NVIDIA の [Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B)（GGUF は AtomicChat、非商用研究ライセンス）、Baidu の [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)（MIT、SVG ベクター化）、文の読み手の Qwen3-VL（Unsloth、AtomicChat、huihui-ai と noctrex の版）、部分を直す道具の検出器の Bingsu の adetailer（`face_yolov8m`・`hand_yolov8s`・`person_yolov8m-seg`、Ultralytics YOLOv8 で学習。公開元は Apache 2.0、Ultralytics は YOLO で学習したモデルを既定で AGPL-3.0 とする）、拡大の Xintao Wang・Liangbin Xie・Chao Dong・Ying Shan の RealESRGAN x4plus（BSD-3-Clause、公式のリリースと同じファイルを lllyasviel/Annotators から取る）と ByteDance Seed の SeedVR2 の 7B・7B sharp・3B と VAE（Apache-2.0、Comfy-Org の再配布）、構図の制御の alibaba-pai の Qwen-Image-2.1 Fun ControlNet Union（Qwen Research License）と darask0 の MOSS-Image の色と深度のアダプター（Comfy-Org の再配布）と akhaliq の 4 ステップ LoRA（Apache-2.0）、制御の図を作る Depth Anything V2 Small（Apache-2.0）・DWPose（Apache-2.0）・Megvii の YOLOX-L（Apache-2.0）・ControlNet 1.1 の HED（Apache-2.0）・Caroline Chan の線画（MIT）・NAVER の M-LSD（Apache-2.0）（[IMAGE](IMAGE.ja.md#ライセンス)）。
   重みにはそれぞれのライセンスが適用されます。
+- **ループモデルと外部サイドカー**: ループモデルの基盤アイデアは @jasontitus の
+  [loopedqwen](https://github.com/jasontitus/loopedqwen)（MIT）です。Looped-Qwen3.8-Flash-Next は alesha-pro の
+  [モデル](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)（MIT、
+  [実装](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp)）、Qwen3.8-27B のループアダプタと較正済み MTP は
+  sliderforthewin の [Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B)（Apache-2.0）です。
+  QSA indexer は Qwen3.8-27B が higa2515（Apache-2.0）、Inkling-2-Mini が tamanekokoro（MIT）によるものです。
+  Usuzumi-Inkling-2-Mini-A2.5B は shibadogcap（Apache-2.0）です。
 - **[llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)**（MIT）: i-quant の形式、`src/kernels/xe/` に書き写した GPU の内積と展開、
   i-quant のエキスパートのためにリンクする CPU のバックエンド、
   道具が使う `gguf-py`。`third_party/main/ggml/LICENSE` を参照。
@@ -2346,7 +2401,32 @@ Web の「情報」の「モデルの規約」のタブには、今動かして�
 - **[intel/llvm](https://github.com/intel/llvm)** の DPC++（Apache-2.0 WITH LLVM-exception）: free と contrib-llvm のコンパイラと SYCL のランタイム。
   リポジトリには含めず、`tools/intel_llvm_build.py` がリリースを取ってきてビルドします。
   そのとき当てる XeStrata の修正は `third_party/main/intel-llvm/patches/` にあり、intel/llvm と同じライセンスです。`third_party/main/intel-llvm/LICENSE.TXT` を参照。
+- **[YASAKANI](https://github.com/yasakani-dev/yasakani)**（Apache-2.0、yasakani-dev）: サンプリングの Gumbel 形
+  （`src/kernels/xe/sampler.cpp`・`src/kernels/sampler_host.cpp`）、トレリス符号化 K/V キャッシュ（`--kv tcq4`・`tcq5`）、
+  エキスパートの積の固定小数点の和（`canon_math.hpp` の `fx_*`）、SHEAD 出力ヘッド、YD1S 静的ドラフト表、
+  `.yskn` コンテナの読み手と参照積・GPU 積、ブロックドラフタの重みと文脈更新（`bdraft2`）を YASAKANI のカーネルと形式に
+  ならって書きました。コードは Apache-2.0 のまま、ファイル全体は LGPL です（`NOTICE`）。
+- **[Sync-Strata](https://github.com/hiruhiru2005/sync-strata)**（MIT、hiruhiru2005）: bih3 トレリスと R1Q2 エキスパート
+  形式。このコードを含むファイルは全体として LGPL です（`NOTICE`）。
+- **[Edge0](https://github.com/Edge0-AI/Edge0)**（Apache-2.0）: latent MoE 対応（Edge0-145B・Edge0-120B、
+  Qwen3.8-Flash-Next の殻に latent 幅のエキスパート）。パックの読み手・latent カーネル・層パリティを Edge0 の Strata fork の
+  latent 追加にならって書きました。重みは Edge0 Community Model License 1.0 と Qwen Community License 1.0（非自由）で、
+  XeStrata は同梱せず setup が取得します（`NOTICE`）。
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)**（Apache-2.0、Deadcode and the radiance contributors）:
+  回転低ビット K/V キャッシュ（`--kv i4r`・`i6r`）、Traversal Verification / RRS（arXiv:2505.12398）の投機の共有基盤、
+  `.rad` v2 コンテナの読み手、IQR-V4 の計算トレリス・回転 int8・vhead・融合 fwht128 活性化量子化の共有カーネルと
+  グループ化 IQR MoE カーネル（CPU オフロード・参照を含む）を radiance にならって書きました。
+  自己計測・再現性検証の `diagnose`（`serve/diagnose.py`・`tools/diagnose.py`）の考え方にも倣っています。
+  コードは Apache-2.0 のまま、ファイル全体は LGPL です（`NOTICE`）。
+- **[vllm-hf-int4-g16-xpu](https://github.com/SergiioB/vllm-hf-int4-g16-xpu)**（Apache-2.0、SergiioB and contributors）:
+  SWAR による INT4→INT8 アンパック、2D ブロック I/O・L2 Swizzle・小 M の Split-K・128-GRF 0-spill の運用、
+  GPU 側バケッティングの MoE、縮小語彙の 4-bit ドラフトヘッド、Served vs Offline の PPL 一致検証
+  （`tools/served_ppl_check.py`）の考え方を取り込みました。
+- **SageAttention**（Apache-2.0）: int8 注意の確率を符号なしバイトで扱う形（`src/kernels/xe/flash_attn_i8.cpp`）を
+  [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen) の SageAttention カーネルにならって書きました（`NOTICE`）。
 - **画像のエンジンの部品**: 注意の計算に [oneDNN](https://github.com/uxlfoundation/oneDNN)（Apache-2.0、Intel の GPU）、[AOTriton](https://github.com/ROCm/aotriton)（MIT、AMD の GPU。中のカーネルは aiter（MIT）、FlyDSL（Apache-2.0）、Triton（MIT）の一部を含むことがあります）、[cuDNN Frontend](https://github.com/NVIDIA/cudnn-frontend)（Apache-2.0、一部 MIT、contrib-llvm の NVIDIA の GPU）、contrib-llvm の NVIDIA の GPU の int8 の積に [CUTLASS](https://github.com/NVIDIA/cutlass)（BSD-3-Clause）、AMD の GPU の int8 の積に [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen)（Apache-2.0）、参照画像の読み込みに [stb_image](https://github.com/nothings/stb)（MIT か Unlicense）。Windows では AOTriton に [XZ Utils](https://tukaani.org/xz/) の liblzma（0BSD）をリンクします。
+- **[ai-toolkit](https://github.com/ostris/ai-toolkit)**（MIT、Ostris, LLC）: LoRA トレーナのタイムステップ重み
+  （`src/image/flow_weighting.cpp` の "weighted" タイムステップの 1,000 個の重み）を ai-toolkit のまま使っています（`NOTICE`）。
 - **[quantscope](https://github.com/1872183316/quantscope)**（MIT か Apache-2.0）: `setup.py --inspect` が GGUF の中身を確かめるのに使います。
 - **[gguf-radar](https://github.com/Root0ne/gguf-radar)**（MIT）: `setup.py --inspect` と `--gguf` / `--gguf-dir` が GGUF の構造とチャットテンプレートを実行せずに検査するのに使います。
 - **[Project Maya](https://github.com/mw00/project-maya)**（MIT、Peasant Smith と Project Maya の貢献者）: server のループ対策（`serve/loop_guard.py`）を写しました。
@@ -2375,4 +2455,4 @@ Web の「情報」の「モデルの規約」のタブには、今動かして�
   チャットの画面の広い窓の使い方・svg と html のプレビュー・数式・Load と Unload・保存した会話・編集と巻き戻しは upstream の PR #3176（@mnott）・#1628（@thoives）・#2972 と #2974（@CC-David-CC）・#3550（@sakuumomo）・#1787（@Scotty-Hudson）・#2615（@uppet）から、巻き戻しの選び方と答えている間の送信は issue #3823 と #4004（@xvcezrqpbxtpzblrt）から来ました。
   Monitor のタブは @code-martin のダッシュボードの案（PR #22）から始まりました。
 - **`third_party/nonfree/`**: Qwen Community License 1.0 で、自由ソフトウェアではありません。XeStrata はこれなしでも動きます。
-  実験的な速度向上用の射影のベクトル（モデルの活性化から作ったもの）と、元のモデルのチャットテンプレートが入っています（その README を参照）。
+  元のモデルのチャットテンプレートが入っています（その README を参照。旧 `experimental-speed-projection/` は廃止され、拒否の方向の除去ベクトルは Hugging Face から自動取得する方式へ移行しました）。

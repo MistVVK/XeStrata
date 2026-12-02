@@ -11,6 +11,7 @@ The extra VRAM keeps more experts on GPUs, so fewer are computed on the CPU.
 So the split pays most on a PC where one GPU's window waits on the CPU's experts (a CPU that reads RAM slowly).
 How long it waits is in the `xestrata decode timing:` line the log gets for each request with `XESTRATA_DECODE_TIMING=1` in the engine's environment (the GPU's wait per window, `GPU-reach wait`, and the CPU's experts per layer and window, `CPU experts`).
 GPUs of different makers can be combined (Intel, AMD and NVIDIA; with NVIDIA, in the contrib-llvm build).
+On systems with two or more GPUs where it fits, `xestrata --setup` recommends **SC117 Swift** (`IQ3_S` / `IQ3_XXS`) first. On Windows multi-GPU systems, non-local memory budget splitting, atomic allocation and integrated GPU (iGPU) tier suppression are applied automatically.
 
 The GPUs hand off once per verify window, through the CPU's memory (12,804 floats a token).
 The prefill path borrows its buffers from each GPU's expert cache, as on one GPU (with one chunk size on every GPU).

@@ -22,23 +22,31 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/strata_manifest.hpp"
+#include "strata/artifact/rad_reader.hpp"
+#include "strata/artifact/yskn.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/kv_grow_hold.hpp"
 #include "strata/core/conversation_disk.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/prefix_cache.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/grammar.hpp"
 #include "strata/core/script_guard.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/bdraft2_runner.hpp"
+#include "strata/core/rad_dflash2_runner.hpp"
 #include "strata/core/window_rows.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/kernel_spill.hpp"
 #include "strata/core/control_vector.hpp"
 #include "strata/core/stdin_lines.hpp"
+#include "strata/spec/ngram_chain.hpp"
 #include "strata/core/watchdog.hpp"
 #include "strata/core/window_rows.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -51,11 +59,14 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/spec/copy_edit.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_probe.hpp"
 #include "strata/spec/drafter_policy.hpp"
+#include "strata/spec/spec_tree.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/static_drafter.hpp"
+#include "strata/spec/wide_copy.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/platform/downgrade.hpp"
 #include "strata/platform/env.hpp"
@@ -111,6 +122,7 @@ bool parse_ids(const std::string& text, std::vector<int32_t>& out) {
 // Throws when the file cannot be opened (missing, unreadable, or refused by the reader, as a GGUF or .strata with
 // bytes after its data).
 std::string architecture(const std::string& path) {
+    if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return "ernie5_5_moe";
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -120,17 +132,34 @@ std::string architecture(const std::string& path) {
         if (man.arch.empty() || man.arch == "inkling2") return "inkling2_loop";
         return man.arch;
     }
+    if (strata::artifact::is_yskn_text_file(path)) return "inkling2_loop";   // a .yskn v2 Inkling-2-Mini text model
+    if (strata::rad::RadReader::probe(path)) {
+        strata::rad::RadReader rd;
+        std::string err;
+        if (!rd.open(path, err)) throw std::runtime_error(err);
+        std::string a(rd.arch_id());
+        if (a.empty()) {
+            if (const char* s = rd.get_s("general.architecture")) a = s;
+        }
+        return a == "inkling2" ? std::string("inkling2_loop") : a;
+    }
     const GgufModel m = GgufModel::open(path);
     const MetaValue* a = m.meta().get("general.architecture");
     if (a == nullptr || a->type != MetaType::STRING) return std::string();
     return a->s == "inkling2" ? std::string("inkling2_loop") : a->s;
 }
 
+bool is_ernie_arch(const std::string& arch) {
+    return arch == "ernie55" || arch == "ernie5_5" || arch == "ernie5_5_moe";
+}
+
 // Whether the model has no experts (a dense model): its structure, read from the GGUF's expert_count before the
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
-    if (arch.empty() || strata::artifact::is_strata_file(path)) return false;
+    if (arch.empty() || is_ernie_arch(arch) || strata::artifact::is_strata_file(path) ||
+        strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path))
+        return false;
     try {
         const GgufModel m = GgufModel::open(path);
         const MetaValue* e = m.meta().get(arch + ".expert_count");
@@ -144,6 +173,7 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
 // The tokens that end a generation: the GGUF's end-of-sequence, end-of-turn and end-of-message tokens it names
 std::vector<int32_t> eos_tokens(const std::string& path) {
     std::vector<int32_t> ids;
+    if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
     if (strata::artifact::is_strata_file(path)) {
         strata::artifact::StrataFileReader rd;
         strata::artifact::StrataManifest man;
@@ -151,6 +181,38 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
         if (rd.open(path, err) && strata::artifact::parse_strata_manifest(rd.manifest_json(), man, err)) {
             if (man.eos_token_id >= 0) ids.push_back(man.eos_token_id);
             if (man.eot_token_id >= 0 && man.eot_token_id != man.eos_token_id) ids.push_back(man.eot_token_id);
+        }
+        return ids;
+    }
+    if (strata::artifact::is_yskn_text_file(path)) {
+        // the config.json beside a .yskn model (the converter copies the model's), its eos_token_id: one id or a list
+        std::ifstream f(std::filesystem::path(path).parent_path() / "config.json", std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        try {
+            strata::artifact::manifest_detail::JsonParser p{text.data(), text.size(), 0};
+            const auto root = p.parse_val();
+            if (const auto* v = root.get("eos_token_id")) {
+                if (v->kind == strata::artifact::manifest_detail::JsonVal::Arr) {
+                    for (const auto& x : v->av) ids.push_back((int32_t) x.as_i64(-1));
+                } else {
+                    ids.push_back((int32_t) v->as_i64(-1));
+                }
+            }
+        } catch (const std::exception&) {
+            ids.clear();   // no config.json (or one the parser does not take): no stop ids to add
+        }
+        ids.erase(std::remove(ids.begin(), ids.end(), -1), ids.end());
+        return ids;
+    }
+    if (strata::rad::RadReader::probe(path)) {
+        strata::rad::RadReader rd;
+        std::string err;
+        if (rd.open(path, err) && rd.vocab()) {
+            const auto& vh = *rd.vocab().hdr;
+            if (vh.eos >= 0 && static_cast<uint32_t>(vh.eos) < vh.n_tokens) ids.push_back(vh.eos);
+            if (vh.eot >= 0 && static_cast<uint32_t>(vh.eot) < vh.n_tokens &&
+                std::find(ids.begin(), ids.end(), vh.eot) == ids.end())
+                ids.push_back(vh.eot);
         }
         return ids;
     }
@@ -171,7 +233,18 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
 
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
-    if (strata::artifact::is_strata_file(path)) return -1;
+    if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
+    if (strata::rad::RadReader::probe(path)) {
+        strata::rad::RadReader rd;
+        std::string err;
+        if (!rd.open(path, err) || !rd.vocab() || text == nullptr) return -1;
+        const auto& v = rd.vocab();
+        const std::string_view needle(text);
+        for (uint32_t i = 0; i < v.hdr->n_tokens; ++i) {
+            if (std::string_view(rd.str(v.tok_text[i])) == needle) return static_cast<int32_t>(i);
+        }
+        return -1;
+    }
     try {
         return (int32_t) GgufModel::open(path).meta().string_index("tokenizer.ggml.tokens", text);
     } catch (const std::exception&) {
@@ -234,7 +307,10 @@ namespace {
 bool wants_wide_window(const strata::core::PlainOptions& opt, bool serve) {
     if (!serve || (opt.draft != "auto" && opt.draft != "dflash2") || opt.draft_model.empty() ||
         !opt.split_at.empty() || opt.split_auto || opt.batch_slots != 0 || opt.cpu || opt.pipeline_windows >= 2 ||
-        !strata::spec::probe_enabled()) return false;
+        !strata::spec::probe_enabled() ||
+        std::filesystem::path(opt.draft_model).extension() == ".yskn" ||
+        strata::rad::RadReader::probe(opt.draft_model))
+        return false;
     strata::core::Dflash2Drafter::PackShape shape;
     std::string err;
     return strata::core::Dflash2Drafter::read_shape(opt.draft_model, shape, err);
@@ -242,8 +318,9 @@ bool wants_wide_window(const strata::core::PlainOptions& opt, bool serve) {
 
 // The K/V cache's format, as --kv names it
 const char* kv_name(const strata::core::PlainOptions& o) {
-    return o.kv_tcq == 4 ? "tcq4" : o.kv_tcq == 5 ? "tcq5" : o.kv_q4 == 1 ? "q4_0" : o.kv_q4 == 2 ? "k8v4"
-                                                                         : o.kv_int8 ? "int8" : "fp16";
+    return o.kv_i4r == 4 ? "i4r" : o.kv_i4r == 6 ? "i6r"
+         : o.kv_tcq == 4 ? "tcq4" : o.kv_tcq == 5 ? "tcq5" : o.kv_q4 == 1 ? "q4_0" : o.kv_q4 == 2 ? "k8v4"
+         : o.kv_int8 ? "int8" : "fp16";
 }
 
 // The conversation cache (--conversation-cache-mib, sized from the free RAM by default as Qwen3.8-Flash-Next's, #3493):
@@ -290,18 +367,40 @@ struct ConversationCache {
         std::vector<Checkpoint> checks;
     };
     std::list<Entry> parked;      // most recent first
+    std::optional<Entry> head;    // Candidate 8: protected system-prompt/tools snapshot outside LRU slots
+    static int64_t entry_bytes(const Entry& e) {
+        int64_t n = (int64_t) e.snap.bytes();
+        for (const Checkpoint& c : e.checks) n += (int64_t) c.snap->bytes();
+        return n;
+    }
     int64_t longest() const {     // --kv-grow's hold: the longest parked conversation, in tokens
         int64_t n = 0;
         for (const Entry& e : parked) n = std::max(n, (int64_t) e.ids.size());
+        if (head) n = std::max(n, (int64_t) head->ids.size());
         return n;
     }
     int64_t used() const {
         int64_t n = 0;
-        for (const Entry& e : parked) {
-            n += (int64_t) e.snap.bytes();
-            for (const Checkpoint& c : e.checks) n += (int64_t) c.snap->bytes();
-        }
+        for (const Entry& e : parked) n += entry_bytes(e);
+        if (head) n += entry_bytes(*head);
         return n;
+    }
+    bool put_head(Entry&& e, const std::function<void(const Entry&)>& on_evict = {}) {
+        if (budget <= 0) return false;
+        const int64_t need = entry_bytes(e);
+        if (need > budget) return false;
+        int64_t cur = used() - (head ? entry_bytes(*head) : 0);
+        bool dropped = false;
+        while (!parked.empty() && cur + need > budget) {
+            if (on_evict) on_evict(parked.back());
+            cur -= entry_bytes(parked.back());
+            parked.pop_back();
+            dropped = true;
+        }
+        if (dropped) strata::core::release_free_heap();
+        if (cur + need > budget) return false;
+        head = std::move(e);
+        return true;
     }
 };
 
@@ -312,23 +411,21 @@ struct ConversationCache {
 // parts go through c-blosc2 (conversation_compress, as Qwen3.8-Flash-Next's files), then their stored size.
 constexpr char kSessionMagic1[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '1'};
 constexpr char kSessionMagic2[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '2'};
-constexpr char kSessionMagic[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '3'};
+constexpr char kSessionMagic3[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '3'};
+constexpr char kSessionMagic[8] = {'X', 'S', 'P', 'L', 'A', 'I', 'N', '4'};
 constexpr uint8_t kPartRaw = 0, kPartBlosc2 = 1;
 
 bool session_write(const std::string& path, const std::string& model_id, const std::vector<int32_t>& ids,
                    const strata::core::PlainModel::Snapshot& snap, const std::vector<Checkpoint>& checks,
-                   size_t& bytes, std::string& err, bool compress = false) {
-    const std::string tmp = path + ".part";
-#if defined(_WIN32)
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
-#else
-    // what was computed from a conversation: its owner's only, as Qwen3.8-Flash-Next's files
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    std::FILE* f = fd < 0 ? nullptr : ::fdopen(fd, "wb");
-    if (f == nullptr && fd >= 0) ::close(fd);
-#endif
-    if (f == nullptr) { err = "cannot write " + tmp; return false; }
-    auto put = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+                   size_t& bytes, std::string& err, bool compress = false, bool* used_direct = nullptr) {
+    strata::core::DirectStreamWriter dw;
+    if (!dw.open(path, err)) return false;
+    uint64_t digest = 1469598103934665603ull;
+    auto put = [&](const void* p, size_t n) {
+        if (!dw.write(p, n, err)) return false;
+        digest = fnv1a(p, n, digest);
+        return true;
+    };
     bytes = 0;
     std::vector<uint8_t> packed;
     auto put_parts = [&](const strata::core::PlainModel::Snapshot& sn) {
@@ -367,13 +464,16 @@ bool session_write(const std::string& path, const std::string& model_id, const s
     }
     ok = ok && put_parts(snap);
     for (const Checkpoint& c : checks) ok = ok && put_parts(*c.snap);
-    ok = std::fflush(f) == 0 && ok;
-    ok = std::fclose(f) == 0 && ok;
-    if (!ok || !strata::platform::replace_file(tmp, path)) {
-        std::remove(tmp.c_str());
-        err = "writing " + path + " failed";
+    if (ok) {
+        ok = dw.write(&digest, 8, err);
+        bytes += 8;
+    }
+    if (!ok || !dw.finish_and_publish(err)) {
+        dw.abort();
+        if (err.empty()) err = "writing " + path + " failed";
         return false;
     }
+    if (used_direct != nullptr) *used_direct = dw.used_direct();
     return true;
 }
 
@@ -381,20 +481,26 @@ bool session_write(const std::string& path, const std::string& model_id, const s
 // lengths and kinds (their states with `snap`)
 bool session_read(const std::string& path, const std::string& model_id, std::vector<int32_t>& ids,
                   strata::core::PlainModel::Snapshot* snap, std::vector<Checkpoint>& checks, size_t& bytes,
-                  std::string& err) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) { err = "cannot read " + path; return false; }
-    auto get = [&](void* p, size_t n) { return std::fread(p, 1, n, f) == n; };
+                  std::string& err, bool* used_direct = nullptr) {
+    strata::core::DirectStreamReader dr;
+    if (!dr.open(path, err, /*header_only=*/snap == nullptr)) return false;
+    uint64_t digest = 1469598103934665603ull;
+    std::string io_err;
+    auto get = [&](void* p, size_t n) {
+        if (!dr.read_exact(p, n, io_err)) return false;
+        digest = fnv1a(p, n, digest);
+        return true;
+    };
     char magic[8];
     uint64_t idn = 0, tok = 0, nt = 0, nc = 0;
     std::string id;
     bool ok = get(magic, 8) &&
-              (std::memcmp(magic, kSessionMagic, 8) == 0 || std::memcmp(magic, kSessionMagic2, 8) == 0 ||
-               std::memcmp(magic, kSessionMagic1, 8) == 0) &&
+              (std::memcmp(magic, kSessionMagic, 8) == 0 || std::memcmp(magic, kSessionMagic3, 8) == 0 ||
+               std::memcmp(magic, kSessionMagic2, 8) == 0 || std::memcmp(magic, kSessionMagic1, 8) == 0) &&
               get(&idn, 8) && idn < 4096;
-    const bool v2 = ok && magic[7] >= '2', v3 = ok && magic[7] == '3';
+    const bool v2 = ok && magic[7] >= '2', v3 = ok && magic[7] >= '3', v4 = ok && magic[7] >= '4';
     if (ok) { id.resize(idn); ok = get(id.data(), idn) && id == model_id; }
-    if (!ok) { std::fclose(f); err = "not a session file of this model and context"; return false; }
+    if (!ok) { err = "not a session file of this model and context"; return false; }
     ok = get(&tok, 8) && get(&nt, 8) && nt == tok && nt < (1ull << 31);
     if (ok) { ids.resize(nt); ok = get(ids.data(), nt * 4); }
     if (ok && v2) ok = get(&nc, 8) && nc < 4096;
@@ -409,7 +515,7 @@ bool session_read(const std::string& path, const std::string& model_id, std::vec
         bytes += 16;
     }
     if (snap == nullptr) {
-        std::fclose(f);
+        if (used_direct != nullptr) *used_direct = dr.used_direct();
         if (!ok) err = "a short or damaged session file";
         return ok;
     }
@@ -454,7 +560,15 @@ bool session_read(const std::string& path, const std::string& model_id, std::vec
         ok = ok && get_parts(*cs, c.len);
         c.snap = std::move(cs);
     }
-    std::fclose(f);
+    if (ok && v4) {
+        uint64_t stored_digest = 0;
+        if (!dr.read_exact(&stored_digest, 8, io_err) || stored_digest != digest || !dr.at_eof()) {
+            why = "session file checksum mismatch";
+            ok = false;
+        }
+        bytes += 8;
+    }
+    if (used_direct != nullptr) *used_direct = dr.used_direct();
     if (!ok) err = why.empty() ? "a short or damaged session file" : why;
     return ok;
 }
@@ -472,6 +586,7 @@ struct ConversationFolder {
     int64_t min_free_mib = 4096;          // --session-min-free-mib: the disk space a file must leave free
     int checkpoints = 2;                  // --conversation-save-checkpoints: a file's (the root, the longest)
     bool compress = false;                // --conversation-save-compress: the floating-point parts through c-blosc2
+    bool last_io_direct = false;
     struct Entry {
         std::filesystem::path path;
         std::vector<int32_t> ids;
@@ -494,20 +609,17 @@ struct ConversationFolder {
     // Makes the folder (its owner's only), drops the writes a crash cut short, expires and indexes the usable files.
     bool open(std::string& err) {
         namespace fs = std::filesystem;
+        if (!strata::core::ensure_secure_cache_dir(dir, err)) return false;
         std::error_code ec;
-        if (!fs::exists(dir, ec)) {
-            if (!fs::create_directories(dir, ec) || ec) {
-                err = "cannot create " + dir.string() + ": " + ec.message();
-                return false;
-            }
-            fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-        }
-        if (!fs::is_directory(dir, ec)) { err = dir.string() + " is not a folder"; return false; }
         std::vector<fs::path> files;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             const fs::path p = it->path();
+            const std::string name = p.filename().string();
             std::error_code e;
-            if (p.extension() == ".part" && p.stem().extension() == strata::core::kConversationPlainExtension)
+            const bool old_part = p.extension() == ".part" && p.stem().extension() == strata::core::kConversationPlainExtension;
+            const bool new_tmp = !name.empty() && name[0] == '.' && name.size() > 4 &&
+                                 name.compare(name.size() - 4, 4, ".tmp") == 0;
+            if (old_part || new_tmp)
                 fs::remove(p, e);
             else if (p.extension() == strata::core::kConversationPlainExtension) files.push_back(p);
         }
@@ -551,7 +663,7 @@ struct ConversationFolder {
         char name[32];
         std::snprintf(name, sizeof name, "%016llx", (unsigned long long) h);
         const fs::path path = dir / (std::string(name) + strata::core::kConversationPlainExtension);
-        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress)) return false;
+        if (!session_write(path.string(), id, ids, snap, checks, bytes, err, compress, &last_io_direct)) return false;
         for (size_t i = 0; i < entries.size();) {
             const Entry& e = entries[i];
             if (e.path != path && e.ids.size() < ids.size() && std::equal(e.ids.begin(), e.ids.end(), ids.begin())) {
@@ -574,7 +686,7 @@ struct ConversationFolder {
         const Entry e = entries.at(i);
         size_t bytes = 0;
         std::error_code ec;
-        if (!session_read(e.path.string(), id, ids, &snap, checks, bytes, err)) {
+        if (!session_read(e.path.string(), id, ids, &snap, checks, bytes, err, &last_io_direct)) {
             std::filesystem::remove(e.path, ec);
             forget(e.path);
             return false;
@@ -605,8 +717,9 @@ bool load_control_vectors(ControlVectors& cv, int64_t L, int64_t N, const std::s
     cv.digest = fnv1a(t.dir.data(), t.dir.size() * sizeof(float),
                       fnv1a(t.scale.data(), t.scale.size() * sizeof(float))) | (uint64_t) cv.mode;
     cv.summary = t.summary;
+    const char* mname = cv.mode == 0 ? "project" : cv.mode == 2 ? "block-project" : "add";
     std::fprintf(stderr, "xestrata (%s): control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n", arch.c_str(),
-                 cv.mode == 0 ? "project" : "add", t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered);
+                 mname, t.single >= 0 ? "single" : "per-layer", t.first, t.last, t.steered);
     return true;
 }
 
@@ -619,12 +732,17 @@ constexpr int64_t kProbeFreeMib = 160;
 // pack's shape (read before the load, which takes its taps), the drafter and its widest window
 struct PlainDrafters {
     strata::core::Dflash2Drafter df2;
+    strata::core::Bdraft2Runner bdraft;
+    strata::core::RadDflash2Runner rad_df2;
+    bool is_bdraft = false;
+    bool is_rad_df2 = false;
     strata::core::Dflash2Drafter::PackShape shape;
     std::string pack;
     bool deferred = false;   ///< auto: loaded at the end of the --serve start, to be measured
     bool loaded = false;
     bool borrowed = false;   ///< the expert tier gave up room for the 16-row windows' copies (give_back)
     int window = strata::core::Dflash2Drafter::kRows;   ///< the anchor and its drafts, as far as the model's copies allow
+    bool is_block_drafter() const { return is_bdraft || is_rad_df2; }
 
     /// The pack must be the model's (its hidden size, its vocabulary, its taps inside the layers); then loaded on
     /// the model's GPU, bound to its embedding (a row at a time on the host) and its head (the drafts' subset, or the
@@ -642,6 +760,30 @@ struct PlainDrafters {
                   std::to_string(shape.taps.size()) + ")";
             return false;
         }
+        if (is_rad_df2) {
+            if (!rad_df2.load(pack, model, 0, err, keep_free)) return false;
+            if (!model.set_window_drafts(rad_df2.block_size() - 1, err)) { rad_df2.release(); return false; }
+            window = std::min(rad_df2.block_size(), model.window_drafts() + 1);
+            if (window < 2) { err = "rad dflash2: no verification window"; release(model); return false; }
+            loaded = true;
+            std::fprintf(stderr, "xestrata (%s): embedded DFlash2 drafter %s: window %d, %.0f MiB of VRAM%s\n",
+                         arch.c_str(), pack.c_str(), window, (double) rad_df2.bytes() / 1048576.0,
+                         rad_df2.uses_u2_head() ? " (u2 + rescore)" : " (full head)");
+            return true;
+        }
+        if (is_bdraft) {
+            const auto head = std::filesystem::path(pack).parent_path() / "bdraft2_k8.shead";
+            const std::string head_path = std::filesystem::is_regular_file(head) ? head.string() : std::string();
+            if (!bdraft.load(pack, head_path, model, 0, err, keep_free)) return false;
+            if (!model.set_window_drafts(7, err)) { bdraft.release(); return false; }
+            window = std::min(8, model.window_drafts() + 1);
+            if (window < 2) { err = "bdraft2: no verification window"; release(model); return false; }
+            loaded = true;
+            std::fprintf(stderr, "xestrata (%s): block drafter %s: window %d, %.0f MiB of VRAM%s\n", arch.c_str(),
+                         pack.c_str(), window, (double) bdraft.bytes() / 1048576.0,
+                         bdraft.has_shead() ? " (+ SHEAD)" : " (full head)");
+            return true;
+        }
         if (!df2.loaded() && !df2.load(pack, 0, err)) return false;   // (--draft dflash2: before the model's tier)
         const strata::core::PlainModel::HeadView h = model.draft_head_view();
         const strata::core::PlainModel* m = &model;
@@ -650,10 +792,13 @@ struct PlainDrafters {
             if (h.type == 30)   // a bf16 head reads the fp32 rows, as the model's own drafts do
                 strata::kernels::bf16_gemv_fp32_mmvf_multi(xf, h.n_in, static_cast<const uint16_t*>(h.rows), y, h.n_rows,
                                                            h.n_in, h.n_rows, n, st);
+            else if (h.type == 0)
+                strata::kernels::f32_gemv_fp32_mmvf_multi(xf, h.n_in, static_cast<const float*>(h.rows), y, h.n_rows,
+                                                          h.n_in, h.n_rows, n, st);
             else
                 strata::kernels::native_mmvq(h.type, h.rows, xq, y, (int) h.n_in, (int) h.n_rows, n, st);
         };
-        if (!df2.bind_host(embed, head, h.n_rows, h.vocab_dev, err)) {
+        if (!df2.bind_host(embed, head, h.n_rows, h.vocab_dev, err, h.rows, h.type)) {
             df2.release();
             return false;
         }
@@ -704,21 +849,33 @@ struct PlainDrafters {
                      pack.c_str(), window, (double) df2.vram_bytes() / 1048576.0);
         return true;
     }
-    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold, std::string&) {
-        return df2.begin_request(ids, n, resume, cold);
+    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold, std::string& err) {
+        if (is_rad_df2) return rad_df2.begin_request(ids, n, resume, cold, err);
+        return is_bdraft ? bdraft.begin_request(ids, n, resume, cold, err) : df2.begin_request(ids, n, resume, cold);
     }
     bool context(const float* taps, int64_t rows, int64_t pos, std::string& err) {
-        return df2.context(taps, rows, pos, err);
+        if (is_rad_df2) return rad_df2.context(taps, rows, pos, err);
+        return is_bdraft ? bdraft.context(taps, rows, pos, err) : df2.context(taps, rows, pos, err);
     }
     bool draft(const float* taps, int rows, int64_t pos, int32_t anchor, int32_t* out, float* prob, std::string& err) {
-        return df2.draft(taps, rows, pos, anchor, out, prob, err);
+        if (is_rad_df2) return rad_df2.draft(taps, rows, pos, anchor, out, prob, err);
+        return is_bdraft ? bdraft.draft(taps, rows, pos, anchor, out, prob, err)
+                         : df2.draft(taps, rows, pos, anchor, out, prob, err);
+    }
+    bool draft_after_prompt(int32_t anchor, int64_t pos, int32_t* out, float* prob, std::string& err) {
+        if (is_rad_df2) return rad_df2.draft(anchor, pos, out, prob, err);
+        return bdraft.draft(anchor, pos, out, prob, err);
     }
     void note_rows(const int32_t* ids, int64_t n, int64_t pos) {
-        df2.note_rows(ids, n, pos);
+        if (is_rad_df2) rad_df2.note_rows(ids, n, pos);
+        else if (is_bdraft) bdraft.note_rows(ids, n, pos);
+        else df2.note_rows(ids, n, pos);
     }
     /// Released from VRAM and RAM, the model's taps off and its windows' extra copies freed (as without the pack)
     void release(strata::core::PlainModel& model) {
         df2.release();
+        bdraft.release();
+        rad_df2.release();
         loaded = deferred = false;
         model.taps_off();
         std::string e;
@@ -738,7 +895,7 @@ struct PlainDrafters {
 static int plain_serve(strata::core::PlainModel& model, const strata::core::PlainOptions& opt, const std::string& arch,
                        const std::vector<int32_t>& eos, const std::string& profile_save, double save_min,
                        ConversationCache& cache, ConversationFolder& folder, const ControlVectors& cvecs,
-                       PlainDrafters& dr) {
+                       PlainDrafters& dr, const strata::spec::WideCalibResult& wide_calib) {
     // the reader thread outlives this function (it is detached and ends with the process), so what it shares is
     // owned by both (strata/core/stdin_lines.hpp, the three engines' one reader)
     strata::core::StdinLines in;
@@ -756,6 +913,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (image_pad < 0) image_pad = 200054;
         } else {
             image_pad = token_id(opt.gguf, "<|image_pad|>");
+            if (image_pad < 0 && arch == "qwen35") image_pad = 248056;
         }
     }
     // --prompt-cache: the live conversation's checkpoints, each a prefix of `live` (Checkpoint)
@@ -1004,7 +1162,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         folder.id = "engine=" STRATA_VERSION "\n" + model_id + "\nmodel=" +
                     strata::core::conversation_file_identity(opt.gguf) + "\nkv_int8=" +
                     std::to_string((int) model.options().kv_int8) + " kv_q4=" + std::to_string(model.options().kv_q4) +
-                    " kv_tcq=" + std::to_string(model.options().kv_tcq) + " kv_ram=" +
+                    " kv_tcq=" + std::to_string(model.options().kv_tcq) +
+                    " kv_i4r=" + std::to_string(model.options().kv_i4r) + " kv_ram=" +
                     std::to_string((int) opt.kv_ram) + " kv_page=" + std::to_string((long long) model.attn_shapes().page_size) +
                     " cvec=" + std::to_string((unsigned long long) cvecs.digest) +
                     " split=";
@@ -1046,7 +1205,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         else std::fprintf(stderr, "xestrata (%s): conversation save: %s\n", arch.c_str(), serr.c_str());
     };
     auto folder_expired_at = Clock::now();
-    std::vector<int32_t> out((size_t) opt.max_t);
+    std::vector<int32_t> out((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
     std::string err;
     // the start's measurement of the drafters (below, before READY)
     std::deque<std::string> probe_lines;
@@ -1061,6 +1220,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     size_t probe_free0 = 0;
     Clock::time_point probe_t0;
     strata::spec::DrafterPolicy drafter_policy;   // both drafters kept: MTP or DFlash2 per request
+    strata::spec::DrafterPolicy copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
+    strata::spec::HybridDraftController hybrid_ctrl;
     std::string draft_rule = opt.draft_rule;      // a request without a draft= key (both kept: learn)
     strata::spec::DraftCosts dcosts;              // --draft-costs: the MTP windows' table, opened at the first request
     bool dc_tried = opt.draft_costs.empty();
@@ -1105,8 +1266,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("cvec", cvecs.summary);
             if (model.has_qsa()) info.add("qsa", 1);
             if (model.is_loop()) {
-                const char* dr_name = model.has_dspark() ? "dspark" : dr.loaded ? "dflash2" : "none";
-                const char* dr_state = drafting_off ? "off" : model.has_dspark() ? "dspark" : dr.loaded ? "dflash2" : "off";
+                const char* dr_name = model.has_dspark() ? "dspark"
+                                    : dr.loaded          ? (dr.is_bdraft ? "bdraft2" : "dflash2")
+                                                         : "none";
+                const char* dr_state = drafting_off       ? "off"
+                                     : model.has_dspark() ? "dspark"
+                                     : dr.loaded          ? (dr.is_bdraft ? "bdraft2" : "dflash2")
+                                                          : "off";
                 info.add("drafter", dr_name).add("drafting", dr_state);
             }
             info.print();
@@ -1132,20 +1298,21 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                      std::chrono::duration<double>(Clock::now() - probe_t0).count());
         if (v.measured && static_mode < 0) static_selected = v.df2_static;
         if (v.measured && strata::core::wide_window() == strata::core::WideWindow::Auto) block_selected = v.df2_block;
-        strata::spec::Drafter keep = v.measured ? v.keep : model.drafts() > 0 ? strata::spec::Drafter::Mtp
-                                                                             : strata::spec::Drafter::Df2;
+        const strata::spec::Drafter df2_kind =
+            dr.is_block_drafter() ? strata::spec::Drafter::Bdraft2 : strata::spec::Drafter::Df2;
+        strata::spec::Drafter keep = v.measured ? v.keep : model.drafts() > 0 ? strata::spec::Drafter::Mtp : df2_kind;
         // DFlash2 kept only where the VRAM it took from the reserve leaves the reserve the start had (a long prompt's
         // buffers come out of it).  Not --draft dflash2's: it was loaded before the tier, which was sized around it, so
         // it took nothing from the reserve; dropped, the run had no drafter at all (RX 9060 XT, 1K and 32K, 2026-11-15)
         size_t fb = 0, tb = 0;
         strata::gpu::mem_info(&fb, &tb);
         const long long reserve = opt.reserve_mib >= 0 ? (long long) opt.reserve_mib : (long long) (tb >> 20) / 32;
-        if (keep == strata::spec::Drafter::Df2 && dr.deferred && free_during < reserve) {
+        if (keep == df2_kind && dr.deferred && free_during < reserve) {
             std::fprintf(stderr, "xestrata (%s): the drafter is not kept: with it %lld MiB of VRAM stay free, less than the "
                                  "%lld MiB reserve\n", arch.c_str(), free_during, reserve);
             keep = model.drafts() > 0 ? strata::spec::Drafter::Mtp : strata::spec::Drafter::None;
         }
-        if (dr.loaded && keep != strata::spec::Drafter::Df2)
+        if (dr.loaded && keep != df2_kind)
             dr.release(model);   // one drafter is kept
         // the MTP layer that lost: its own weights, graphs and 2-bit head back (its K/V pool and its experts' places
         // in the tier stay: a saved state carries the one, the tier's layout holds the other)
@@ -1154,6 +1321,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::fprintf(stderr, "xestrata (%s): the MTP layer's weights released (%llu MiB of VRAM back; its K/V and "
                                  "its experts' places stay)\n", arch.c_str(), (unsigned long long) (back >> 20));
         }
+        if (dr.loaded && dr.is_bdraft && dr.bdraft.head_auto()) {
+            std::string he;
+            if (!dr.bdraft.finish_head_choice(v.measured && v.bdraft_shead, he))
+                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), he.c_str());
+        }
         if (dr.loaded) {
             dr.deferred = false;
             draft_rule = "df2";
@@ -1161,7 +1333,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // the 8-row window measured faster: the 16-row window's recurrent copies go back, and the expert tier that
         // gave up their room grows back into it; no VRAM is kept for windows that are not taken (RX 9060 XT,
         // Qwen3.6-35B-A3B, 32K: 8 rows 66.6 tok/s, 16 rows 63.8, 2026-11-15)
-        if (dr.loaded && v.measured && block_selected == 0 && dr.window > strata::core::Dflash2Drafter::kRows) {
+        if (dr.loaded && !dr.is_block_drafter() && v.measured && block_selected == 0 &&
+            dr.window > strata::core::Dflash2Drafter::kRows) {
             const long long f0 = free_mib();
             const int64_t slots0 = model.slots();
             std::string e;
@@ -1179,9 +1352,17 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         drafting_off = keep == strata::spec::Drafter::None;
         if (keep == strata::spec::Drafter::Mtp && v.spec > 0) model.set_mtp_drafts(v.spec - 1);
         drafter_policy = strata::spec::DrafterPolicy();
+        copy_hybrid_policy = strata::spec::DrafterPolicy::make_copy_hybrid_policy();
+        hybrid_ctrl.reset_request();
         std::fprintf(stderr, "xestrata (%s): drafting: %s; VRAM free %lld MiB before the measurement, %lld with every "
                              "drafter loaded, %lld now\n", arch.c_str(),
-                     dr.loaded      ? "DFlash2"
+                     dr.loaded
+                         ? (dr.is_bdraft
+                                ? (dr.bdraft.uses_shead() ? "bdraft2 (SHEAD 512)" : "bdraft2 (full head)")
+                                : dr.is_rad_df2
+                                      ? (dr.rad_df2.uses_u2_head() ? "dflash2 (.rad u2+rescore)"
+                                                                   : "dflash2 (.rad full head)")
+                                      : "DFlash2")
                      : drafting_off    ? "no drafter"
                                        : ("the MTP layer, window " + std::to_string(model.drafts() + 1)).c_str(),
                      (long long) (probe_free0 >> 20), free_during, free_mib());
@@ -1196,15 +1377,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         const bool probe_ok = strata::spec::probe_enabled() && model.stages() == 1 && bs.empty() && !model.on_cpu();
         const bool want_arms = probe_ok && (((opt.draft == "auto" || opt.spec_auto) &&
                                               (model.drafts() > 0 || dr.deferred)) ||
-                                             (dr.loaded && static_mode < 0 && static_drafter.loaded()) ||
-                                             (dr.loaded && dr.window >= strata::kernels::kWindowMaxT &&
+                                             (dr.loaded && dr.is_bdraft && dr.bdraft.head_auto()) ||
+                                             (dr.loaded && !dr.is_block_drafter() && static_mode < 0 && static_drafter.loaded()) ||
+                                             (dr.loaded && !dr.is_block_drafter() && dr.window >= strata::kernels::kWindowMaxT &&
                                               strata::core::wide_window() == strata::core::WideWindow::Auto));
         size_t fb = 0, tb = 0;
         strata::gpu::mem_info(&fb, &tb);
         probe_free0 = fb;
         if (dr.deferred && want_arms) {
+            if (model.tight_vram() && model.has_cpu_tail()) {
+                std::fprintf(stderr,
+                             "xestrata (%s): tight VRAM profile: omitting optional auxiliary draft head because "
+                             "trunk blocks spilled to CPU (XESTRATA_TIGHT_VRAM=0 overrides)\n",
+                             arch.c_str());
+                dr.release(model);
+            } else {
             // the pack, its buffers and logits (about), and the 8-row window's recurrent copies
-            const int64_t need = (int64_t) dr.shape.bytes + (256ll << 20) +
+            const int64_t need = (int64_t) dr.shape.bytes + (dr.is_block_drafter() ? (128ll << 20) : (256ll << 20)) +
                                  (int64_t) model.window_drafts_bytes(strata::core::Dflash2Drafter::kDrafts);
             // measured only where it could stay: the reserve still free beside it (probe_finish's rule); GLM-5.3-Flash on
             // the B70 left 230 MiB beside it, was measured for 128 s and could not stay
@@ -1220,27 +1409,51 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 std::fprintf(stderr, "xestrata (%s): DFlash2 not loaded (%s): the MTP layer drafts\n", arch.c_str(),
                              e.c_str());
                 dr.release(model);
-            } else if (free_mib() < (long long) keep_free) {
-                std::fprintf(stderr, "xestrata (%s): DFlash2 released: less VRAM than the reserve is left free beside "
-                                     "it: it could not stay\n", arch.c_str());
-                dr.release(model);
+            } else {
+                if (free_mib() < (long long) keep_free && dr.is_bdraft && dr.bdraft.has_shead() && dr.bdraft.head_auto()) {
+                    std::string se;
+                    if (dr.bdraft.finish_head_choice(false, se))
+                        std::fprintf(stderr, "xestrata (%s): bdraft2 SHEAD released to keep the VRAM reserve (%lld MiB "
+                                             "free): using the target's output head\n", arch.c_str(), free_mib());
+                }
+                if (free_mib() < (long long) keep_free) {
+                    std::fprintf(stderr, "xestrata (%s): DFlash2 released: less VRAM than the reserve is left free "
+                                         "beside it: it could not stay\n", arch.c_str());
+                    dr.release(model);
+                }
+            }
             }
         } else if (dr.deferred) {
             dr.release(model);
         }
         if (want_arms) {
-            probe_arms = strata::spec::DraftProbe::arms(model.drafts() > 0, dr.loaded,
+            probe_arms = strata::spec::DraftProbe::arms(model.drafts() > 0, dr.loaded && !dr.is_block_drafter(),
                 opt.draft == "auto", model.drafts() + 1, opt.spec_auto, dr.window,
                 static_mode < 0 && static_drafter.loaded(),
                 dr.window < strata::kernels::kWindowMaxT ? 0 : strata::core::wide_window() == strata::core::WideWindow::On ? 1
                     : strata::core::wide_window() == strata::core::WideWindow::Auto ? 2 : 0,
-                static_mode == 1);
+                static_mode == 1, /*dspark=*/false, /*dspark_spec=*/8,
+                dr.loaded && dr.is_block_drafter(), dr.window,
+                dr.loaded && dr.is_bdraft && dr.bdraft.head_auto());
         }
         std::vector<int32_t> prompt;
-        if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf)) {
+        if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf) &&
+            !strata::artifact::is_yskn_text_file(opt.gguf)) {
             try {
-                const strata::GgufFile vf(opt.gguf);
-                prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                if (strata::rad::RadReader::probe(opt.gguf)) {
+                    strata::rad::RadReader rd;
+                    std::string rerr;
+                    if (rd.open(opt.gguf, rerr) && rd.vocab()) {
+                        const auto& v = rd.vocab();
+                        std::vector<std::string> toks;
+                        toks.reserve(v.hdr->n_tokens);
+                        for (uint32_t i = 0; i < v.hdr->n_tokens; ++i) toks.emplace_back(rd.str(v.tok_text[i]));
+                        prompt = strata::spec::probe_prompt(toks);
+                    }
+                } else {
+                    const strata::GgufFile vf(opt.gguf);
+                    prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                }
             } catch (const std::exception& ex) {
                 std::fprintf(stderr, "xestrata (%s): the drafters are not measured (the vocabulary: %s)\n", arch.c_str(),
                              ex.what());
@@ -1293,8 +1506,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 }
                 continue;
             }
-        } else if (!in.next(line)) {
-            break;
+        } else {
+            if (!in.has_pending()) (void) model.idle_arena_swap([&] { return in.has_pending(); });
+            if (!in.next(line)) break;
         }
         // --batch-groups: the groups in the stages finish before the line is read (it may use the live session)
         if (line.rfind("BSTOP ", 0) != 0 && line.rfind("BYIELD", 0) != 0) {
@@ -1507,6 +1721,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::vector<uint64_t> img_keys;   // #2228: the server's key of each picture, in prompt order
         bool req_ckpt = true;             // ckpt=0: a one-shot request, no checkpoint at its turn nor every N tokens
         int64_t req_pin = 0;              // pin=N: a checkpoint at N kept for good (one at a time)
+        int64_t req_head = 0;             // head=N: Candidate 8 system-prompt/tools boundary protected outside LRU slots
         // Qwen3.8-Flash-Next's request keys (generate.cpp): logprobs=K (an LP line after each T: the token's
         // log-probability and the K likeliest, from the logits before the sampler), allowed= (those ids instead of
         // the K), grammar=<base64 JSON> (the reply follows it, src/core/grammar.cpp), logit_bias=, the penalties,
@@ -1531,6 +1746,20 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         int64_t req_pen_from = -1;   // pen_from=N: the request continues one whose reply began at token N
         std::string emb_path;   // GENI: the embeddings file, the first word after the keys (the shared reader)
         {   // the sampling keys between max_new and the ids (strata/program/gen_keys.hpp, the two engines' one)
+            if (endp != nullptr) {
+                const char* q = endp;
+                for (;;) {
+                    while (*q == ' ') ++q;
+                    const char* s = q;
+                    while (*q != '\0' && *q != ' ') ++q;
+                    if (q == s) break;
+                    const std::string tok(s, (size_t) (q - s));
+                    const size_t eq = tok.find('=');
+                    if (eq == std::string::npos) break;
+                    if (tok.compare(0, eq, "head") == 0)
+                        req_head = std::max<int64_t>(0, std::strtoll(tok.c_str() + eq + 1, nullptr, 10));
+                }
+            }
             strata::program::GenKeyFields kf;
             kf.temperature = &sp.temperature; kf.top_p = &sp.top_p; kf.top_k = &sp.top_k; kf.min_p = &sp.min_p;
             kf.seed = &sp.seed;
@@ -1575,16 +1804,34 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         const bool req_off = req_draft == "off" || drafting_off;
         bool req_df2 = false;
         uint64_t req_kind = 0;
-        if (dr.loaded && !req_off) {
+        {
             std::vector<int64_t> head(ids.begin(), ids.begin() + (std::ptrdiff_t) std::min<size_t>(ids.size(), 64));
             req_kind = strata::spec::DrafterPolicy::kind_of(head.data(), (int64_t) head.size());
+        }
+        if (dr.loaded && !req_off) {
             const std::string& d = !req_draft.empty() ? req_draft : draft_rule;
-            if (d != "mtp" && (d == "dflash2" || d == "df2" || model.drafts() == 0)) req_df2 = true;
+            if (d != "mtp" && (d == "dflash2" || d == "df2" || d == "bdraft2" || model.drafts() == 0)) req_df2 = true;
             else if (d == "learn")
                 req_df2 = drafter_policy.choose(req_kind, (int64_t) ids.size(), true) == strata::spec::DrafterPolicy::Df2;
         }
+        const bool req_copy_hybrid =
+            strata::spec::HybridDraftController::enabled() && !req_off && !probe_running && model.window_drafts() > 0 &&
+            copy_hybrid_policy.choose(req_kind, (int64_t) ids.size(), true) == strata::spec::DrafterPolicy::Second;
+        hybrid_ctrl.reset_request();
+        const bool intra_hybrid_on =
+            strata::spec::IntraRequestHybridSwitch::enabled() && dr.loaded && model.drafts() > 0 && !req_off &&
+            !probe_running && (req_draft.empty() || req_draft == "auto") &&
+            (draft_rule.empty() || draft_rule == "auto" || draft_rule == "learn");
+        strata::spec::IntraRequestHybridSwitch intra_switch;
+        if (intra_hybrid_on) intra_switch.reset(req_df2, model.spec().n_expert > 0);
+        bool cur_df2 = req_df2;
+        double last_d2_ms = 0.0;
+        if (dr.loaded && dr.is_bdraft && probe_running && req_probe >= -1) {
+            const auto& arm = probe_arms[(size_t) std::max(req_probe, 0)];
+            if (arm.drafter == strata::spec::Drafter::Bdraft2) dr.bdraft.set_probe_shead(arm.shead);
+        }
         const int64_t df2_short0 = dr.df2.rounds_short, df2_wide0 = dr.df2.rounds_wide;
-        const bool req_static = req_df2 && (probe_running && req_probe >= -1
+        const bool req_static = req_df2 && !dr.is_block_drafter() && (probe_running && req_probe >= -1
             ? probe_arms[(size_t) std::max(req_probe, 0)].static_table : static_selected);
         const int req_block = probe_running && req_probe >= -1
             ? probe_arms[(size_t) std::max(req_probe, 0)].block : block_selected;
@@ -1633,6 +1880,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             live.clear();
             checks.clear();
             cache.parked.clear();
+            cache.head.reset();
             for (BSlot& b : bs) b.held = false;
         }
         // the picks' constraints of this request (constrain, below): its bias, its grammar, its penalties' history
@@ -1964,6 +2212,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             // (one that extends it whole, or one of its checkpoints: then it stays parked, and the request reads
             // on from a copy of it)
             auto best = cache.parked.end();
+            bool from_head = false;
             int64_t best_r = resume;
             int best_ck = -1;
             for (auto it = cache.parked.begin(); it != cache.parked.end(); ++it) {
@@ -1971,6 +2220,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const int64_t r = takes_at(it->ids, it->checks, ck);
                 if (r > best_r && (r == (int64_t) it->ids.size() || ck >= 0)) {
                     best = it;
+                    best_r = r;
+                    best_ck = ck;
+                }
+            }
+            if (cache.head) {
+                int ck = -1;
+                const int64_t r = takes_at(cache.head->ids, cache.head->checks, ck);
+                if (r > best_r && (r == (int64_t) cache.head->ids.size() || ck >= 0)) {
+                    from_head = true;
+                    best = cache.parked.end();
                     best_r = r;
                     best_ck = ck;
                 }
@@ -1991,6 +2250,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     file_ck = ck;
                     best_r = r;
                     best = cache.parked.end();
+                    from_head = false;
                     best_ck = -1;
                 }
             }
@@ -2022,6 +2282,20 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     std::fprintf(stderr, "xestrata (%s): conversation save: %s; reading the prompt\n", arch.c_str(),
                                  ferr.c_str());
                 }
+            } else if (from_head && cache.head) {
+                park_live(cache.parked.end());
+                if (!model.restore_state(cache.head->snap, err) ||
+                    (best_ck >= 0 && !model.restore_recurrent(*cache.head->checks[(size_t) best_ck].snap, err))) {
+                    std::printf("FATAL %s\n", err.c_str());
+                    std::fflush(stdout);
+                    return 1;
+                }
+                from_check.reset();
+                live = cache.head->ids;
+                checks = cache.head->checks;
+                resume = best_r;
+                std::fprintf(stderr, "xestrata (%s): borrowed protected head snapshot (%lld tokens)\n", arch.c_str(),
+                             (long long) best_r);
             } else if (best != cache.parked.end()) {
                 park_live(best);   // the live conversation first
                 if (!model.restore_state(best->snap, err) ||
@@ -2078,11 +2352,22 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::fflush(stdout);
             return 1;
         }
+        model.flush_pcie_auto();
+        if (!model.vram_pressure_tick(true, err)) {
+            std::printf("FATAL %s\n", err.c_str());
+            std::fflush(stdout);
+            return 1;
+        }
         live_prompt = n;
         std::printf("RESUME %lld\n", (long long) resume);
         std::fflush(stdout);
         model.set_sampler(sp);
-        if (model.has_qsa()) model.set_qsa_enabled(req_qsa >= 0 ? (req_qsa != 0) : opt.qsa_default);
+        if (model.has_qsa()) {
+            const bool qsa_def = opt.qsa_default_set ? opt.qsa_default : (arch != "inkling2_loop");
+            // multimodal_policy: dense for Qwen3.8-27B QSA when image embeddings are active
+            const bool qsa_on = (geni && arch == "qwen35") ? false : (req_qsa >= 0 ? (req_qsa != 0) : qsa_def);
+            model.set_qsa_enabled(qsa_on);
+        }
         const Clock::time_point t0 = Clock::now();
         const int64_t hits0 = model.hits(), look0 = model.hits() + model.misses();
         const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted();
@@ -2103,8 +2388,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             strata::core::progress_beat();
         };
         // --prompt-cache: where the prompt is cut for a checkpoint (Checkpoint), in order; n ends the last part
-        struct Cut { int64_t to; bool root, pin, tail = false; };
+        struct Cut { int64_t to; bool root, pin, tail = false, head = false; };
         std::vector<Cut> cuts;
+        const bool want_head = req_head > 0 && req_head < n - 1 && cache.budget > 0 && req_ckpt && !geni &&
+            !(cache.head && (int64_t) cache.head->ids.size() == req_head &&
+              std::equal(cache.head->ids.begin(), cache.head->ids.end(), keys.begin()));
         if (cache.checkpoints > 0) {
             int64_t turn_at = strata::program::last_turn_boundary(ids, resume, cache.turn, cache.tail_role);
             const int64_t root_at = resume == 0
@@ -2142,16 +2430,37 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const int64_t p = resume + (n - 1 - resume) / chunk * chunk;
                 if (p > resume && p != turn_at) cuts.push_back({p, false, false, true});
             }
+        }
+        if (want_head && req_head > resume) cuts.push_back({req_head, false, false, false, true});
+        if (!cuts.empty()) {
             std::sort(cuts.begin(), cuts.end(), [](const Cut& a, const Cut& b) { return a.to < b.to; });
             for (size_t i = 1; i < cuts.size(); ++i)   // one place, one checkpoint
                 if (cuts[i].to == cuts[i - 1].to) {
                     cuts[i].root = cuts[i].root || cuts[i - 1].root;
                     cuts[i].pin = cuts[i].pin || cuts[i - 1].pin;
                     cuts[i].tail = cuts[i].tail && cuts[i - 1].tail;
+                    cuts[i].head = cuts[i].head || cuts[i - 1].head;
                     cuts[i - 1].to = -1;
                 }
             cuts.erase(std::remove_if(cuts.begin(), cuts.end(), [](const Cut& c) { return c.to < 0; }), cuts.end());
         }
+        auto save_head_at = [&](int64_t L) {
+            if (L <= 0 || L >= n - 1 || cache.budget <= 0) return;
+            const int64_t need = (int64_t) model.state_bytes(L);
+            const auto avail = strata::core::available_host_bytes();
+            if (need <= 0 || need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) return;
+            ConversationCache::Entry he;
+            std::string herr;
+            if (!model.save_state(L, he.snap, herr)) return;
+            he.ids.assign(keys.begin(), keys.begin() + (std::ptrdiff_t) L);
+            if (cache.put_head(std::move(he), [&](const ConversationCache::Entry& ev) {
+                    to_folder(ev.ids, ev.snap, ev.checks, "evicted");
+                })) {
+                std::fprintf(stderr, "xestrata (%s): protected head snapshot at %lld tokens (%zu MiB)\n", arch.c_str(),
+                             (long long) L, cache.head ? cache.head->snap.bytes() >> 20 : 0u);
+            }
+        };
+        if (want_head && req_head == resume) save_head_at(req_head);
         const int64_t n_end = req_prefill ? n - 1 : n;   // where the read stops
         cuts.push_back({n_end, false, false});
         // the recurrent states after the first L tokens, kept in RAM while it leaves the floor free; the least
@@ -2274,7 +2583,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             }
             if (!ok) break;
             read_to = c.to;
-            if (c.to < n_end) checkpoint_at(c.to, c.root, c.pin, c.tail);
+            if (c.to < n_end && (cache.checkpoints > 0 && (c.root || c.pin || c.tail || !c.head)))
+                checkpoint_at(c.to, c.root, c.pin, c.tail);
+            if (c.head) save_head_at(c.to);
         }
         model.set_embeddings(nullptr);
         if (!ok) {   // the state is the device's, half written: the next request starts over
@@ -2292,25 +2603,60 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // every one of them but the last, as `live` does.  Under sampling too: a window's row t draws with the counter
         // of its position, as a token a window would, and keeps a draft only where it equals that pick, so the text
         // is the seed's whatever the drafts (as Qwen3.8-Flash-Next's)
-        // --suffix-draft / --lookup-chain: drafts from earlier repeats of the conversation's text (spec_step's `ext`)
+        // --suffix-draft / --lookup-chain / --ngram-chain: drafts from earlier repeats of the conversation's text
         const bool lookup = opt.suffix_draft > 0 || opt.lookup_chain > 0;
+        const bool sfx_active = lookup || req_copy_hybrid;
+        const bool ngram_on = opt.ngram_chain > 0;
+        const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                                  strata::spec::CopyEditDrafter::edit_copy_enabled();
         static strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : opt.lookup_chain_min, 64,
                                                (size_t) ctx + 4096);
-        std::vector<int32_t> ext((size_t) opt.max_t + 1);
-        const bool spec = ((model.drafts() > 0 && !req_off) || lookup || req_df2) && !constrained;
-        // DFlash2's drafts for the next window (none before the first: its first window is the pending token alone)
+        static strata::spec::NgramChain ngram_chain;
+        static strata::spec::CopyEditDrafter copy_edit;
+        static strata::spec::OmegaTreeBuilder omega;
+        strata::spec::WideCopyController wide_ctrl(wide_calib, std::min(opt.max_t, model.window_drafts() + 1));
+        std::vector<int32_t> ext((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
+        std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
+        const bool spec = ((model.drafts() > 0 && !req_off) || lookup || ngram_on || req_df2 || req_copy_hybrid ||
+                           (copy_edit_on && !req_off && model.window_drafts() > 0)) && !constrained;
+        // DFlash2's drafts for the next window (bdraft2 can draft right after prompt taps fill its ring)
         constexpr int kD2 = strata::core::Dflash2Drafter::kMaxDrafts;
         int32_t d2[kD2] = {};
         float d2p[kD2] = {};
         bool d2_have = false;
         int d2_width = strata::kernels::kVerifyNarrowT;
-        const double d2_conf = opt.draft_conf > 0.0 ? opt.draft_conf : strata::spec::df2_default_conf(model.slots());
-        if (spec && lookup) {
+        int d2_copy_full_streak = 0;
+        double d2_acc_ema = 0.0;
+        // Dense models (n_expert == 0) keep every weight resident and share weight reads across the verify window's
+        // rows, so checking all cap - 1 drafts pays; df2_default_conf(slots=0) is the all-CPU MoE floor (0.8).
+        const double d2_conf = opt.draft_conf > 0.0
+                                   ? opt.draft_conf
+                                   : (model.spec().n_expert == 0 ? 0.0 : strata::spec::df2_default_conf(model.slots()));
+        if (spec && sfx_active) {
             sfx.reset();
             sfx.append(ids.data(), ids.size());
             sfx.append(next);
         }
-        if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2)) ok = false;
+        if (spec && ngram_on) {
+            ngram_chain.reset();
+            ngram_chain.ingest(ids.data(), (int64_t) ids.size());
+            ngram_chain.append(next);
+        }
+        if (spec && copy_edit_on) {
+            copy_edit.reset(ids.data(), ids.size(), (int) std::min<int64_t>(max_new + 64, ctx));
+            copy_edit.append(next);
+        }
+        if (spec && strata::spec::OmegaTreeBuilder::enabled()) {
+            omega.reset(ids.data(), ids.size());
+            omega.observe_committed(next);
+        }
+        if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
+        if (ok && spec && req_df2 && !req_prefill && dr.is_block_drafter() && dr.loaded && max_new > 1 &&
+            (int64_t) live.size() + 1 < opt.max_cells && std::find(eos.begin(), eos.end(), next) == eos.end()) {
+            d2_started = Clock::now();
+            if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) ok = false;
+            else d2_have = true;
+        }
         std::vector<int32_t> pend;
         size_t at = 0;
         std::vector<uint32_t> script_rows;   // the script guard's masks for a spec window's rows
@@ -2350,23 +2696,162 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 checkpoint_at((int64_t) live.size(), false, false, true, true);
                 reply_ck = (int64_t) live.size();
             }
-            if (spec && req_df2) {   // DFlash2: its window (its own rule over its selector's probabilities), then its next
+            if (spec && cur_df2) {   // DFlash2 / Bdraft2: its window (+ 64-row Copy D0 Hybrid / EditCopy / omega tree), then its next
+                const auto round_t0 = Clock::now();
                 int n_emit = 0;
-                int n_ext = d2_have ? strata::spec::df2_window(d2p, std::min(d2_width, dr.window), d2_conf) - 1 : 0;
+                const int df2_cap = std::min(d2_width, dr.window);
+                int valid_d2 = 0;
+                if (d2_have) {
+                    while (valid_d2 < df2_cap - 1 && d2[valid_d2] >= 0) ++valid_d2;
+                }
+                int n_ext = d2_have ? strata::spec::df2_window(d2p, valid_d2 + 1, d2_conf) - 1 : 0;
                 const int32_t* candidate = d2;
                 bool static_window = false;
-                if (req_static && d2_have) {
+                strata::spec::CopyEditDrafter::Proposal ce;
+                bool used_ce = false;
+                strata::spec::SuffixDrafter::CopyProposal copy_prop;
+                strata::spec::HybridDraftController::Decision hdec;
+                hdec.window_rows = n_ext + 1;
+                bool used_hybrid_copy = false;
+                const int room_rows = (int) std::min<int64_t>(max_new - produced,
+                                                              opt.max_cells - (int64_t) live.size());
+                if (copy_edit_on && df2_cap > 1) {
+                    ce = copy_edit.propose(df2_cap - 1, df2_cap - 1);
+                    if (ce.is_edit && !ce.tokens.empty()) {
+                        candidate = ce.tokens.data();
+                        n_ext = std::min((int) ce.tokens.size(), df2_cap - 1);
+                        used_ce = true;
+                        static_window = true;
+                    }
+                }
+                if (!used_ce && req_copy_hybrid && df2_cap > 1 && room_rows > 1) {
+                    copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                    const bool ce_stronger =
+                        !ce.tokens.empty() && (ce.is_edit || ce.match_len > copy_prop.match_len);
+                    if (copy_prop.n > 0 && !ce_stronger) {
+                        strata::spec::HybridDraftController::Request hreq;
+                        hreq.neural_kind = dr.is_block_drafter() ? strata::spec::DrafterKind::BDraft2
+                                                                 : strata::spec::DrafterKind::DFlash2;
+                        hreq.neural_t = n_ext + 1;
+                        hreq.neural_draft_ms = last_d2_ms;
+                        hreq.copy_k = copy_prop.n;
+                        hreq.copy_match = copy_prop.match_len;
+                        hreq.copy_contiguous = copy_prop.contiguous;
+                        hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
+                        hreq.neural_already_ran = d2_have;
+                        if (d2_have && n_ext > 0) {
+                            double en = 1.0, pc = 1.0;
+                            for (int i = 0; i < n_ext; ++i) {
+                                pc *= std::clamp((double) d2p[i], 0.0, 1.0);
+                                en += pc;
+                            }
+                            hreq.neural_expected_toks = en;
+                        }
+                        hdec = hybrid_ctrl.decide(model.draft_policy(), hreq);
+                        // When neural block drafting already ran, require first-token agreement so plain copy
+                        // never overwrites an edit token predicted by BDraft2/DFlash2. When neural drafting was
+                        // preempted (`!d2_have`), always commit the copy continuation instead of dropping to T=1.
+                        const bool agree_ok = !d2_have || (n_ext > 0 && copy64_buf[0] == d2[0]);
+                        if ((hdec.use_copy && agree_ok) || !d2_have) {
+                            candidate = copy64_buf.data();
+                            n_ext = std::min(copy_prop.n, df2_cap - 1);
+                            hdec.use_copy = true;
+                            used_hybrid_copy = true;
+                            static_window = true;
+                        } else {
+                            hdec.use_copy = false;
+                            hdec.skip_neural = false;
+                            hdec.window_rows = n_ext + 1;
+                        }
+                    }
+                }
+                if (!used_ce && !used_hybrid_copy && req_static && d2_have) {
                     const int32_t prev = live.empty() ? -1 : live.back();
-                    const int count = static_drafter.propose(prev, next, std::min(d2_width, dr.window) - 1, ext.data());
+                    const int count = static_drafter.propose(prev, next, df2_cap - 1, ext.data());
                     if (count > 0) { candidate = ext.data(); n_ext = count; static_window = true; }
                 }
                 const int64_t p0 = model.pending_pos();
                 const int32_t pending = next;
-                if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate, n_ext, 0,
-                                     true)) {
+                bool ran_tree = false;
+                if (sp.greedy && !script.active() && !used_hybrid_copy && strata::spec::OmegaTreeBuilder::enabled() &&
+                    model.tree_verify_supported() && room_rows > 1) {
+                    const int32_t* alt = (!used_ce && !ce.tokens.empty()) ? ce.tokens.data() : nullptr;
+                    const int n_alt = alt != nullptr ? std::min((int) ce.tokens.size(), df2_cap - 1) : 0;
+                    strata::spec::SpecTree tree;
+                    omega.build(tree, next, candidate, n_ext, used_ce ? nullptr : d2p, alt, n_alt,
+                                df2_cap, room_rows - 1);
+                    if (tree.has_branches()) {
+                        strata::spec::SpecTree::WalkResult walk;
+                        if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err, true)) {
+                            ok = false;
+                            break;
+                        }
+                        omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                        ran_tree = true;
+                    }
+                }
+                if (!ran_tree &&
+                    !model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr, candidate,
+                                     n_ext, used_ce ? ce.match_len : (used_hybrid_copy ? copy_prop.match_len : 0), true)) {
                     ok = false;
                     break;
                 }
+                // Wide 64-row Copy (D0) burst beside DFlash2 / BDraft2: keep the drafter ring synced per sub-window
+                // via the fast context-only path while skipping block+head drafting across the entire burst.
+                int64_t last_sub_p0 = p0;
+                int last_sub_emit = n_emit;
+                int32_t last_sub_rows[strata::core::Dflash2Drafter::kMaxRows + 1];
+                last_sub_rows[0] = pending;
+                for (int i = 1; i < n_emit && i <= strata::core::Dflash2Drafter::kMaxRows; ++i)
+                    last_sub_rows[i] = out[(size_t) i - 1];
+                int hybrid_total_rows = n_ext + 1;
+                if (used_hybrid_copy && wide_ctrl.active() && !script.active() && hdec.window_rows > df2_cap &&
+                    n_emit == n_ext + 1 && copy_prop.n > n_ext &&
+                    produced + n_emit < max_new &&
+                    std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) == eos.end() &&
+                    out[(size_t) n_emit - 1] == copy64_buf[(size_t) n_ext]) {
+                    int woff = n_ext + 1;
+                    const int wlim = std::min(copy_prop.n, hdec.window_rows - 1);
+                    while (woff < wlim && produced + n_emit < max_new) {
+                        if (!dr.context(model.tap_dev(), last_sub_emit, last_sub_p0, err)) { ok = false; break; }
+                        dr.note_rows(last_sub_rows, last_sub_emit, last_sub_p0);
+                        const int64_t sub_p0 = model.pending_pos();
+                        const int32_t sub_pending = out[(size_t) n_emit - 1];
+                        const int64_t rem_lim = max_new - produced - n_emit;
+                        const int64_t rem_ctx = opt.max_cells - sub_p0 - 1;
+                        const int sub_take = (int) std::min<int64_t>({(int64_t) (wlim - woff), (int64_t) (df2_cap - 1),
+                                                                      rem_lim - 1, rem_ctx});
+                        if (sub_take <= 0) break;
+                        int sub_emit = 0;
+                        if (!model.spec_step(eos, rem_lim, out.data() + n_emit, sub_emit, nullptr, err, nullptr,
+                                             copy64_buf.data() + woff, sub_take, copy_prop.match_len, true)) {
+                            ok = false;
+                            break;
+                        }
+                        last_sub_p0 = sub_p0;
+                        last_sub_emit = sub_emit;
+                        last_sub_rows[0] = sub_pending;
+                        for (int i = 1; i < sub_emit && i <= strata::core::Dflash2Drafter::kMaxRows; ++i)
+                            last_sub_rows[i] = out[(size_t) (n_emit + i - 1)];
+                        n_emit += sub_emit;
+                        hybrid_total_rows += sub_take + 1;
+                        const bool hit_eos = std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) != eos.end();
+                        const bool bonus_ok = !hit_eos && sub_emit == sub_take + 1 && (woff + sub_take < wlim) &&
+                                              out[(size_t) n_emit - 1] == copy64_buf[(size_t) woff + (size_t) sub_take];
+                        woff += sub_take + 1;
+                        if (!bonus_ok) break;
+                    }
+                    if (!ok) break;
+                }
+                if (sfx_active) {
+                    sfx.append(out.data(), (size_t) n_emit);
+                    sfx.note_accepted(used_hybrid_copy ? std::max(0, n_emit - 1) : 0);
+                }
+                if (copy_edit_on) {
+                    copy_edit.append(out.data(), (size_t) n_emit);
+                    if (used_ce) copy_edit.observe(std::max(0, n_emit - 1), n_ext, ce);
+                }
+                if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(out.data(), (size_t) n_emit);
                 if (req_block == 2 && d2_have && !static_window && produced + n_emit < max_new &&
                     std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) == eos.end()) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - d2_started).count();
@@ -2374,27 +2859,70 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                                 ? strata::spec::DrafterPolicy::Df2 : strata::spec::DrafterPolicy::Mtp,
                                          n_emit, ms);
                 }
-                // the window's committed rows: the pending token and the accepted drafts; the token after them anchors
-                // the next block
-                int32_t rows[strata::core::Dflash2Drafter::kMaxRows + 1];
-                rows[0] = pending;
-                for (int i = 1; i < n_emit && i <= strata::core::Dflash2Drafter::kMaxRows; ++i) rows[i] = out[(size_t) i - 1];
-                d2_have = false;
+                if (d2_have && !static_window) {
+                    d2_acc_ema = d2_acc_ema > 0.0 ? (0.75 * d2_acc_ema + 0.25 * (double) n_emit) : (double) n_emit;
+                }
+                if (used_hybrid_copy && n_emit == n_ext + 1) ++d2_copy_full_streak;
+                else d2_copy_full_streak = 0;
+                if (intra_hybrid_on && d2_have && !static_window) {
+                    intra_switch.observe_df2(std::max(0, n_emit - 1));
+                }
                 const bool ends = produced + n_emit >= max_new ||
                                   std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) != eos.end();
-                if (!ends) {
+                bool skip_neural_next = false;
+                if (!ends && req_copy_hybrid && !script.active() && d2_copy_full_streak >= 3) {
+                    const auto next_cp =
+                        sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                    if (next_cp.n >= df2_cap - 1 && next_cp.contiguous && next_cp.match_len >= 24) {
+                        strata::spec::HybridDraftController::Request nreq;
+                        nreq.neural_kind = dr.is_block_drafter() ? strata::spec::DrafterKind::BDraft2
+                                                                 : strata::spec::DrafterKind::DFlash2;
+                        nreq.neural_t = df2_cap;
+                        nreq.neural_expected_toks = d2_acc_ema;
+                        nreq.neural_draft_ms = last_d2_ms;
+                        nreq.copy_k = next_cp.n;
+                        nreq.copy_match = next_cp.match_len;
+                        nreq.copy_contiguous = next_cp.contiguous;
+                        nreq.max_verify_rows = (int) std::min<int64_t>({
+                            (int64_t) strata::spec::SuffixDrafter::kMaxCopyRows,
+                            max_new - produced - n_emit,
+                            opt.max_cells - model.pending_pos(),
+                        });
+                        nreq.neural_already_ran = false;
+                        const auto ndec = hybrid_ctrl.decide(model.draft_policy(), nreq);
+                        if (ndec.use_copy && ndec.skip_neural) skip_neural_next = true;
+                    }
+                }
+                d2_have = false;
+                if (!ends && intra_hybrid_on && !skip_neural_next && !intra_switch.pick_df2()) {
+                    // T1-7: DFlash2 acceptance EMA fell below threshold -> switch mid-request to MTP.
+                    if (!dr.context(model.tap_dev(), last_sub_emit, last_sub_p0, err)) { ok = false; break; }
+                    cur_df2 = false;
+                } else if (!ends && skip_neural_next) {
+                    // Copy (D0) preempts neural block drafting: fast context-only ring update.
+                    if (!dr.context(model.tap_dev(), last_sub_emit, last_sub_p0, err)) { ok = false; break; }
+                } else if (!ends) {
                     const bool wide = dr.window >= strata::kernels::kWindowMaxT &&
                         (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                     d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
-                    dr.df2.set_block_rows(d2_width);
+                    if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
                     d2_started = Clock::now();
-                    if (!dr.draft(model.tap_dev(), n_emit, p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
+                    if (!dr.draft(model.tap_dev(), last_sub_emit, last_sub_p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                         ok = false;
                         break;
                     }
+                    last_d2_ms = std::chrono::duration<double, std::milli>(Clock::now() - d2_started).count();
                     d2_have = true;
                 }
-                dr.note_rows(rows, n_emit, p0);
+                dr.note_rows(last_sub_rows, last_sub_emit, last_sub_p0);
+                if (req_copy_hybrid && !ends) {
+                    const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
+                    hdec.use_copy = used_hybrid_copy;
+                    hdec.window_rows = hybrid_total_rows;
+                    hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
+                                        used_hybrid_copy ? copy_prop.match_len : 0, round_ms,
+                                        d2_have ? last_d2_ms : 0.0);
+                }
                 script.commit(out.data(), n_emit);
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
@@ -2403,24 +2931,201 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 continue;
             }
             if (spec) {
-                int n_emit = 0, n_ext = 0;
-                if (lookup) {
-                    const int wd = model.window_drafts();
-                    if (opt.suffix_draft > 0) n_ext = sfx.propose(wd, ext.data());
-                    if (n_ext == 0 && opt.lookup_chain > 0) {   // after the MTP's drafts, what followed them before
+                const auto round_t0 = Clock::now();
+                const int64_t p0 = model.pending_pos();
+                const int32_t pending = next;
+                int n_emit = 0, n_ext = 0, match_len = 0;
+                const int wd = std::min(model.window_drafts(), std::max(0, opt.max_t - 1));
+                const int room_rows = (int) std::min<int64_t>(max_new - produced,
+                                                              opt.max_cells - (int64_t) live.size());
+                strata::spec::CopyEditDrafter::Proposal ce;
+                if (copy_edit_on && wd > 0 && room_rows > 1) {
+                    ce = copy_edit.propose(wd, strata::spec::kWideCopyMaxTokens - 1);
+                }
+                strata::spec::SuffixDrafter::CopyProposal copy_prop;
+                strata::spec::HybridDraftController::Decision hdec;
+                bool used_hybrid_copy = false;
+                if (sfx_active) {
+                    if (req_copy_hybrid && wd > 0 && room_rows > 1) {
+                        copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                        const bool ce_stronger =
+                            !ce.tokens.empty() && (ce.is_edit || ce.match_len > copy_prop.match_len);
+                        if (copy_prop.n > 0 && !ce_stronger) {
+                            const std::vector<int32_t>& mtp_d = model.pending_drafts();
+                            strata::spec::HybridDraftController::Request hreq;
+                            hreq.neural_kind = model.drafts() > 0 ? strata::spec::DrafterKind::Mtp
+                                                                  : strata::spec::DrafterKind::None;
+                            hreq.neural_t = std::min(opt.max_t, (int) mtp_d.size() + 1);
+                            hreq.copy_k = copy_prop.n;
+                            hreq.copy_match = copy_prop.match_len;
+                            hreq.copy_contiguous = copy_prop.contiguous;
+                            hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
+                            hreq.neural_already_ran = !mtp_d.empty();
+                            hdec = hybrid_ctrl.decide(model.draft_policy(), hreq);
+                            const bool agree_ok = mtp_d.empty() || copy64_buf[0] == mtp_d[0];
+                            if (hdec.use_copy && agree_ok) {
+                                used_hybrid_copy = true;
+                                match_len = copy_prop.match_len;
+                            } else {
+                                hdec.use_copy = false;
+                                hdec.skip_neural = false;
+                            }
+                        }
+                    }
+                    if (!used_hybrid_copy && opt.suffix_draft > 0) {
+                        n_ext = sfx.propose(wd, ext.data());
+                        match_len = sfx.last_match();
+                    }
+                    if (!used_hybrid_copy && n_ext == 0 && opt.lookup_chain > 0) {   // after the MTP's drafts, what followed them before
                         const std::vector<int32_t>& d = model.pending_drafts();
                         const int nd = std::min((int) d.size(), wd);
                         std::copy(d.begin(), d.begin() + nd, ext.begin());
                         const int k = sfx.propose_after(d.data(), nd, std::min(opt.lookup_chain, wd - nd), ext.data() + nd);
-                        if (k > 0) n_ext = nd + k;
+                        if (k > 0) {
+                            n_ext = nd + k;
+                            match_len = sfx.last_match();
+                        }
                     }
                 }
-                if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr,
-                                     n_ext > 0 ? ext.data() : nullptr, n_ext, sfx.last_match())) {
-                    ok = false;
-                    break;
+                if (!used_hybrid_copy && n_ext == 0 && ngram_on && wd > 0) {
+                    const std::vector<int32_t>& d = model.pending_drafts();
+                    const int nd = std::min((int) d.size(), wd);
+                    const int room_ext = std::min(opt.ngram_chain, wd - nd);
+                    if (room_ext > 0) {
+                        if (nd > 0) std::copy(d.begin(), d.begin() + nd, ext.begin());
+                        int nm = 0;
+                        const int k = ngram_chain.propose_after(d.data(), nd, room_ext, ext.data() + nd, &nm);
+                        if (k > 0) {
+                            n_ext = nd + k;
+                            match_len = nm;
+                        }
+                    }
                 }
-                if (lookup) sfx.append(out.data(), (size_t) n_emit);
+                bool used_ce = false;
+                if (!used_hybrid_copy && !ce.tokens.empty() && (ce.is_edit || ce.match_len > match_len || n_ext == 0)) {
+                    used_ce = true;
+                    match_len = ce.match_len;
+                }
+                int wide_W = 0;
+                if (used_hybrid_copy && !script.active() && hdec.window_rows > opt.max_t && room_rows > opt.max_t) {
+                    wide_W = hdec.window_rows;
+                } else if (used_ce && !script.active() && room_rows > opt.max_t) {
+                    wide_W = ce.is_edit
+                        ? wide_ctrl.choose_edit_width((int) ce.tokens.size(), ce.first_edit, copy_edit.edit_hit_rate(),
+                                                      copy_edit.edit_last_hit(), room_rows)
+                        : wide_ctrl.choose_copy_width((int) ce.tokens.size(), room_rows);
+                }
+                bool ran_wide = false;
+                bool ran_tree = false;
+                int drafted_rows = 0;
+                if (wide_W > opt.max_t) {
+                    const int32_t* wptr = used_hybrid_copy ? copy64_buf.data() : ce.tokens.data();
+                    const int wlen = used_hybrid_copy ? copy_prop.n : (int) ce.tokens.size();
+                    const int n_wide = std::min(wlen, wide_W - 1);
+                    if (!model.spec_step_wide(wptr, n_wide, eos, max_new - produced, out.data(), n_emit,
+                                              err, (used_hybrid_copy && hdec.skip_neural) || model.drafts() == 0)) {
+                        ok = false;
+                        break;
+                    }
+                    ran_wide = true;
+                    drafted_rows = n_wide;
+                } else {
+                    const int32_t* ext_ptr = nullptr;
+                    int ext_cnt = 0;
+                    if (used_hybrid_copy) {
+                        ext_cnt = std::min(copy_prop.n, std::min(wd, hdec.window_rows - 1));
+                        ext_ptr = copy64_buf.data();
+                    } else if (used_ce) {
+                        ext_cnt = std::min((int) ce.tokens.size(), wd);
+                        ext_ptr = ce.tokens.data();
+                    } else if (n_ext > 0) {
+                        ext_cnt = n_ext;
+                        ext_ptr = ext.data();
+                    }
+                    if (sp.greedy && !script.active() && !used_hybrid_copy && strata::spec::OmegaTreeBuilder::enabled() &&
+                        model.tree_verify_supported() && room_rows > 1) {
+                        const std::vector<int32_t>& mtp_d = model.pending_drafts();
+                        const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
+                        const int n_prim = !mtp_d.empty() ? std::min((int) mtp_d.size(), wd) : ext_cnt;
+                        const int32_t* alt = (!mtp_d.empty() && ext_cnt > 0) ? ext_ptr : nullptr;
+                        const int n_alt = alt != nullptr ? ext_cnt : 0;
+                        strata::spec::SpecTree tree;
+                        omega.build(tree, next, prim, n_prim, nullptr, alt, n_alt,
+                                    std::min(opt.max_t, wd + 1), room_rows - 1);
+                        if (tree.has_branches()) {
+                            strata::spec::SpecTree::WalkResult walk;
+                            if (!model.spec_step_tree(tree, eos, max_new - produced, out.data(), n_emit, walk, err,
+                                                      model.drafts() == 0)) {
+                                ok = false;
+                                break;
+                            }
+                            omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                            ran_tree = true;
+                            drafted_rows = tree.n_nodes - 1;
+                        }
+                    }
+                    if (!ran_tree) {
+                        const bool ext_only_step =
+                            (used_hybrid_copy && hdec.skip_neural) || (model.drafts() == 0 && ext_cnt > 0);
+                        if (!model.spec_step(eos, max_new - produced, out.data(), n_emit, nullptr, err, nullptr,
+                                             ext_ptr, ext_cnt, match_len, ext_only_step)) {
+                            ok = false;
+                            break;
+                        }
+                        drafted_rows = ext_cnt;
+                    }
+                }
+                const double pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
+                if (sfx_active) {
+                    sfx.append(out.data(), (size_t) n_emit);
+                    sfx.note_accepted(used_hybrid_copy ? std::max(0, n_emit - 1) : 0);
+                }
+                if (req_copy_hybrid) {
+                    hdec.use_copy = used_hybrid_copy;
+                    hdec.window_rows = ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1);
+                    hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
+                                        used_hybrid_copy ? copy_prop.match_len : 0, pass_ms);
+                }
+                if (ngram_on) ngram_chain.ingest(out.data(), n_emit);
+                if (copy_edit_on) {
+                    copy_edit.append(out.data(), (size_t) n_emit);
+                    if (used_ce) {
+                        copy_edit.observe(std::max(0, n_emit - 1), drafted_rows, ce);
+                        wide_ctrl.observe(ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1),
+                                          std::max(0, n_emit - 1), drafted_rows, ce.is_edit, pass_ms);
+                    } else {
+                        wide_ctrl.note_non_copy();
+                    }
+                }
+                if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(out.data(), (size_t) n_emit);
+                // T1-7: keep idle DFlash2/BDraft2 ring current during MTP rounds and re-probe on schedule.
+                if (intra_hybrid_on && !ran_wide && n_emit <= dr.window) {
+                    int32_t rows[strata::core::Dflash2Drafter::kMaxRows + 1];
+                    rows[0] = pending;
+                    for (int i = 1; i < n_emit && i <= strata::core::Dflash2Drafter::kMaxRows; ++i)
+                        rows[i] = out[(size_t) i - 1];
+                    const bool ends_mtp = produced + n_emit >= max_new ||
+                                          std::find(eos.begin(), eos.end(), out[(size_t) n_emit - 1]) != eos.end();
+                    if (!used_hybrid_copy && !used_ce) intra_switch.observe_mtp();
+                    if (!ends_mtp && intra_switch.pick_df2()) {
+                        const bool wide = dr.window >= strata::kernels::kWindowMaxT &&
+                            (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
+                        d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
+                        if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
+                        d2_started = Clock::now();
+                        if (!dr.draft(model.tap_dev(), n_emit, p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
+                            ok = false;
+                            break;
+                        }
+                        last_d2_ms = std::chrono::duration<double, std::milli>(Clock::now() - d2_started).count();
+                        d2_have = true;
+                        cur_df2 = true;
+                    } else if (!dr.context(model.tap_dev(), n_emit, p0, err)) {
+                        ok = false;
+                        break;
+                    }
+                    dr.note_rows(rows, n_emit, p0);
+                }
                 script.commit(out.data(), n_emit);
                 live.push_back(next);
                 pend.assign(out.begin(), out.begin() + n_emit);
@@ -2466,7 +3171,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                      (double) (model.file_read_bytes() - file_bytes0) / 1e6, (int64_t) (n_end - resume),
                                      (int64_t) (model.offloaded() - offload0), ""});
         std::fflush(stdout);
-        if (req_df2 && strata::env_auto("DF2_BLOCK_LOG") == 1)
+        if (req_df2 && !dr.is_block_drafter() && strata::env_auto("DF2_BLOCK_LOG") == 1)
             std::fprintf(stderr, "xestrata dflash2: block rounds 8=%lld 16=%lld static=%d\n",
                          (long long) (dr.df2.rounds_short - df2_short0), (long long) (dr.df2.rounds_wide - df2_wide0),
                          (int) req_static);
@@ -2485,6 +3190,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             drafter_policy.observe(req_kind, (int64_t) ids.size(), req_df2 ? strata::spec::DrafterPolicy::Df2
                                                                            : strata::spec::DrafterPolicy::Mtp,
                                    (int64_t) produced, decode_ms);
+        if (strata::spec::HybridDraftController::enabled() && req_kind != 0 && req_probe == -2 && !req_off &&
+            model.window_drafts() > 0 && decode_ms > 0.0)
+            copy_hybrid_policy.observe(req_kind, (int64_t) ids.size(),
+                                       req_copy_hybrid ? strata::spec::DrafterPolicy::Second
+                                                       : strata::spec::DrafterPolicy::First,
+                                       (int64_t) produced, decode_ms);
         if (const std::string m = dcosts.request_end(); !m.empty()) std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), m.c_str());
         if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = it goes on in the batch windows | 0 = done>
             bool cont = produced == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
@@ -2550,6 +3261,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         live_to_folder("at the end");
     }
+    if (const std::string ca = model.idle_arena_report(); !ca.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
     if (!profile_save.empty() && !model.save_profile(profile_save, err)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;
@@ -2601,12 +3314,15 @@ static void plain_usage(const std::string& arch) {
                  "                       --resident-cpu-experts: the copy in ordinary RAM, not page-locked\n"
                  "  --no-pcie-split      the CPU computes every expert the VRAM tier misses\n"
                  "  --pcie-frac F        that share of the missed experts over PCIe, not the measured split (0 .. 1)\n"
-                 "  --kv fp16|int8       the attention layers' K/V cache: FP16 (the default) or int8 codes with a scale\n"
-                 "                       per 64 values (half the VRAM; the answers differ slightly; not GLM-5.3-Flash)\n"
-                 "  --kv q4_0|k8v4|tcq4|tcq5  heads of 256: K and V rotated, Q4_0 (144 B a head's row), INT8 K with\n"
-                 "                       Q4_0 V, or trellis-coded at 4 or 5 bits a value (132 or 164 B: less error\n"
-                 "                       than Q4_0's).  Not given: a dense model whose blocks the GPU would not hold\n"
-                 "                       with FP16 takes the first of int8, tcq5 and tcq4 with which it holds them\n"
+                 "  --kv i6r|i4r         the attention layers' K/V cache: rotated midrise 6/4-bit with signed Hadamard\n"
+                 "                       rotation and 16-candidate MSE clipping (196/132 B/head at 256, 100/68 at 128).\n"
+                 "                       Not given: i6r where the model takes it (head_dim 128/256, no sliding window,\n"
+                 "                       not MLA/ERNIE/Inkling), i4r on tight VRAM; else FP16, or the first of int8,\n"
+                 "                       tcq5, tcq4 whose blocks the GPU holds\n"
+                 "  --kv fp16|int8       FP16, or int8 codes with a scale per 64 values (half the VRAM; the answers\n"
+                 "                       differ slightly; not GLM-5.3-Flash)\n"
+                 "  --kv q4_0|k8v4|tcq4|tcq5  rotated low-bit K/V: Q4_0 (144 B/head at 256), INT8 K + Q4_0 V,\n"
+                 "                       trellis-coded 4/5-bit (132/164 B at 256).  Heads of 256 only\n"
                  "  --prefill-cpu-share S  the CPU pool's share of the prompt's experts the VRAM tier misses (0-1;\n"
                  "                       auto = from the times measured at load, the default; 0: all on the GPU)\n"
                  "  --prompt-chunk N     the prompt's most tokens a chunk through the batched products (default:\n"
@@ -2617,7 +3333,8 @@ static void plain_usage(const std::string& arch) {
                  "  --spec N             speculative decoding with the model's MTP layer: windows of up to N tokens,\n"
                  "                       the last one and N - 1 drafts (default 3; 0: off; --serve's sampled requests\n"
                  "                       too, the CLI's greedy runs)\n"
-                 "  --coupled-draft, --no-coupled-draft  sample the MTP drafts with the request's chain (default: off)\n"
+                 "  --coupled-draft, --no-coupled-draft  sample the MTP drafts with the request's chain (default: on for\n"
+                 "                       temperature sampling; XESTRATA_SPEC_COUPLED=0 or --no-coupled-draft turns off)\n"
                  "  --kv-ram on|off      GLM-5.3-Flash: the DSA layers' latent cells in RAM, their VRAM to the experts (on)\n"
                  "  --kv-resident N|auto|off  stream the attention layers' K/V: the last N cells a layer in VRAM, the\n"
                  "                       rest in RAM (the decode reads it over PCIe). auto (default): from 64K up when\n"
@@ -2631,11 +3348,18 @@ static void plain_usage(const std::string& arch) {
                  "                       the model's DFlash2 pack (--draft-model; GLM-5.3-Flash, Qwen3.6-35B-A3B);\n"
                  "                       auto: --serve measures the MTP, DFlash2 and none at its start and keeps the\n"
                  "                       fastest; without --serve the MTP\n"
-                 "  --draft-model FILE   the model's DFlash2 pack\n"
+                 "  --draft-model FILE   the model's DFlash2 pack, or its YASAKANI block drafter .yskn\n"
+                 "                       XESTRATA_BDRAFT_SHEAD=auto|off|on selects its output head (default auto)\n"
+                 "  --qsa-indexer PATH   external QSA indexer weights (QSAW v1 or qsa-indexers.safetensors)\n"
+                 "  --qsa on|off         initial runtime QSA sparse attention state (default on for qwen35/sensenova_loop)\n"
+                 "  --loop-ckpt PATH     Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it)\n"
+                 "  --loop-passes N      Looped-Qwen3.8-27B pass count (1 = exact identity, 2 or 3; default 3 with --loop-ckpt)\n"
+                 "  --mtp-safetensors PATH  external BF16 1-layer MTP weights (model-mtp.safetensors)\n"
                  "  --suffix-draft N     --serve: drafts from an earlier repeat of the context's last N+ tokens, a window\n"
                  "                       of them where they go past the MTP's (also without an MTP layer; default 0 = off)\n"
                  "  --lookup-chain K     --serve: after the MTP's drafts, up to K lookup drafts that continue them\n"
                  "  --lookup-chain-min M  the shortest match --lookup-chain extends on (default 3)\n"
+                 "  --ngram-chain N      after MTP/drafter proposals, chain up to N prompt/output n-gram tokens (0 = off)\n"
                  "  --window-hashes PATH per verify window, a line with its index, position, size, a 64-bit hash of\n"
                  "                       its final normed rows and its argmaxes: two builds that do the same\n"
                  "                       arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
@@ -2650,16 +3374,37 @@ static void plain_usage(const std::string& arch) {
                  "  --spec-follow PATH   benchmarks: emit this continuation (token ids) instead of the picks and\n"
                  "                       accept the drafts that match it, so settings compare on the same text\n"
                  "  --serve              stay resident and take requests on stdin (server.py's protocol)\n"
+                 "  --spill-scan         inspect compiled GPU kernels through the installed driver and report register\n"
+                 "                       spill bytes in descending order (also XESTRATA_SPILL_SCAN=1)\n"
+                 "  --spill-budget N     fail --spill-scan if any kernel exceeds N spill bytes (also XESTRATA_SPILL_BUDGET)\n"
+                 "  --clear-hang         clear saved GPU hang marker file(s) before opening the GPU\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
-                 "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
-                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --cvec-mode add|project|block-project  h += s v (default), h -= s (h.v) v on the residual, or\n"
+                 "                       b -= s (b.v) v on each block output (attn/GDN and FFN/MoE) before residual add\n"
+                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project/block-project)\n"
+                 "  --moe-top-k K        routed experts a token takes in the windows (decode, verify, MTP; 0: the model's\n"
+                 "                       own, at most that; also XESTRATA_MOE_TOPK)\n"
+                 "  --moe-top-k-prefill K  in the prompt's chunks (default --moe-top-k's; a prompt read through the\n"
+                 "                       windows takes theirs; also XESTRATA_MOE_TOPK_PREFILL)\n"
+                 "  --moe-top-k-core K   a looped model's core layers in the prompt (default --moe-top-k-prefill's;\n"
+                 "                       also XESTRATA_MOE_TOPK_CORE)\n"
+                 "  --moe-ced-theta T    CED-MoE prefix-relative threshold in [0, 0.99) for dynamic decode deferral\n"
+                 "                       (0: off; also XESTRATA_MOE_CED_THETA)\n"
+                 "  --moe-ced-native-k N  CED-MoE native top-N normalization count before non-renormalized truncation\n"
+                 "                       (0: off or model's own when --moe-ced-theta > 0; also XESTRATA_MOE_CED_NATIVE_K)\n"
+                 "  --llkv-path PATH     Coda-preserving 24/48L or 36/48L LLKV+QSA projector (`LLK1` binary; looped models;\n"
+                 "                       also XESTRATA_LLKV_PATH)\n"
+                 "  --llkv-min-tokens N  minimum intermediate prefill chunk tokens for LLKV (default 256, >= 64;\n"
+                 "                       also XESTRATA_LLKV_MIN_TOKENS)\n"
                  "  --kv-grow, --no-kv-grow  --serve, one GPU: the K/V takes VRAM only for the cells the requests reach,\n"
                  "                       the expert tier giving it up and taking it back (default: on where the GPU's\n"
                  "                       virtual memory pages are 2 MiB or more)\n"
                  "  --batch N, --slots N --serve: decode up to N conversations together, a row each in a window\n"
                  "                       (docs/BATCHING.md; at most --max-t, as many as half the free VRAM holds)\n"
+                 "  --remote-device D[,D2..]|auto  helper GPU(s) (engine numbers, PCI addresses, or auto) dedicated to a\n"
+                 "                       secondary expert tier (auto-fits free VRAM unless --expert-cache-deviceN sets N)\n"
                  "  --expert-cache-device1 N (2, 3)  N more experts on a helper GPU (the first ones no stage runs on),\n"
                  "                       which computes the rows routed to them instead of the CPU\n"
                  "  --expert-cache-remote-placement stripe|layer  the helpers' experts dealt out in turn (default), or\n"
@@ -2735,10 +3480,12 @@ int plain_main(int argc, char** argv) {
     linkless_gpu_adapter();
 
     strata::core::PlainOptions opt;
+    opt.kv_prefer_rot = true;   // LLM CLI/server default: i6r (i4r on tight VRAM) where supported; --kv overrides
     // The official Q4_K_M MTP accepted 52.8% of 123 drafts on the B70; keep it available with --spec.
     if (arch == "sensenova_loop") opt.spec = 0;
     if (arch == "inkling2_loop") { opt.spec = 0; opt.draft = "off"; }
-    opt.coupled_draft = strata::core::coupled_draft_env();   // STRATA_SPEC_COUPLED=1, as Qwen3.8-Flash-Next's
+    if (arch == "nemotron_h_moe" || arch == "nemotron_h") { opt.spec = 0; opt.draft = "off"; opt.max_t = 1; }
+    opt.coupled_draft = strata::core::coupled_draft_default();   // ON for temperature sampling; SPEC_COUPLED=0 off
     // XESTRATA_BATCH_MTP: auto (the default) keeps the option (on by default where the slots allow it); 0 and 1 turn
     // it off and on, as --no-batch-mtp / --batch-mtp do.
     switch (strata::core::pick_from_env("BATCH_MTP")) {
@@ -2753,6 +3500,8 @@ int plain_main(int argc, char** argv) {
     sp.greedy = true;
     bool stop_eos = false, serve = false, device_given = false, max_t_given = false;
     bool print_info = false, verify_hash = false, selfcheck = false;
+    bool spill_scan = false, spill_all = false;
+    int64_t spill_budget = -1;
     std::vector<int32_t> eos;
     std::string dump_path, profile_save;
     std::vector<int32_t> follow;   // --spec-follow: the continuation emitted instead of the picks (benchmarks)
@@ -2791,6 +3540,7 @@ int plain_main(int argc, char** argv) {
     shared.draft_costs = &opt.draft_costs;
     shared.draft_costs_key = &opt.draft_costs_key;
     shared.mmap_experts = &opt.mmap_experts;
+    shared.stream_experts = &opt.stream_experts;
     shared.vram_free_mib = &opt.vram_free_mib;
     shared.vram_elastic = &opt.vram_elastic;
     shared.vram_segment_mib = &opt.vram_segment_mib;
@@ -2819,6 +3569,9 @@ int plain_main(int argc, char** argv) {
     shared.adapt_async_bool = &opt.adapt_async;
     shared.coupled_draft = &opt.coupled_draft;
     shared.kv_grow = &opt.kv_grow;
+    shared.kv_vram = &opt.kv_vram;
+    std::string prefix_cache_dir;
+    shared.prefix_cache = &prefix_cache_dir;
     std::string conversation_save_dir;   // folder.dir is a filesystem::path: assigned after the parse
     shared.conversation_save = &conversation_save_dir;
     shared.dump_logits = &dump_path;
@@ -2826,18 +3579,28 @@ int plain_main(int argc, char** argv) {
     shared.pool_cores = &pool_cores;
     shared.shared_expert_arena = &opt.shared_arena;
     shared.expert_cache_remote_placement = &opt.expert_cache_remote_placement;
+    shared.remote_device = &opt.remote_device;
     shared.gpu_consume = true;
     shared.cvec_files = &cvecs.files;
     shared.cvec_first = &cvecs.first;
     shared.cvec_last = &cvecs.last;
     shared.cvec_mode = &cvecs.mode;
     shared.cvec_single = &cvecs.single;
+    shared.moe_top_k = &opt.moe_top_k;
+    shared.moe_top_k_prefill = &opt.moe_top_k_prefill;
+    shared.moe_top_k_core = &opt.moe_top_k_core;
+    shared.moe_ced_theta = &opt.moe_ced_theta;
+    shared.moe_ced_native_k = &opt.moe_ced_native_k;
+    shared.llkv_path = &opt.llkv_path;
+    shared.llkv_min_tokens = &opt.llkv_min_tokens;
     shared.prompt_cache = &cache.checkpoints;
     shared.suffix_draft = &opt.suffix_draft;
     shared.lookup_chain = &opt.lookup_chain;
     shared.lookup_chain_lo = 0; shared.lookup_chain_hi = -1;
     shared.lookup_chain_min = &opt.lookup_chain_min;
     shared.lookup_chain_min_lo = 1;
+    shared.ngram_chain = &opt.ngram_chain;
+    shared.ngram_chain_lo = 0; shared.ngram_chain_hi = 16;
     shared.pipeline_windows = &opt.pipeline_windows;
     shared.pipeline_windows_hi = -1;
     shared.wide_window = true;
@@ -2892,6 +3655,7 @@ int plain_main(int argc, char** argv) {
                               arch.c_str(), v);
         }
     }
+    if (!strata::program::moe_top_k_from_env(shared)) return 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
@@ -2932,6 +3696,7 @@ int plain_main(int argc, char** argv) {
             opt.expert_slots = want < 0 ? -1 : want;   // one meaning of --expert-cache in both engines
             continue;
         }
+        if (a == "--clear-hang") continue;   // already applied in main before opening GPUs
         if (a == "--native") (void) next("--native");
         else if (a == "--tokens") {
             if (!parse_ids(next("--tokens"), prompt)) { std::fprintf(stderr, "--tokens: a list of token ids\n"); return 2; }
@@ -2979,10 +3744,26 @@ int plain_main(int argc, char** argv) {
         else if (a == "--draft-model") opt.draft_model = next("--draft-model");
         else if (a == "--draft-conf") opt.draft_conf = std::strtod(next("--draft-conf"), nullptr);
         else if (a == "--draft-rule") opt.draft_rule = next("--draft-rule");
-        else if (a == "--prompt-chunk" || a == "--chunk") {
+        else if (a == "--prompt-chunk" || a == "--chunk" || a == "--window") {
             opt.prompt_chunk = std::strtoll(next(a.c_str()), nullptr, 10);
             opt.prompt_chunk_given = true;
         }
+        else if (a == "--fp8" || a == "--quant") opt.ernie_fp8_quant = true;
+        else if (a == "--fp-base") opt.ernie_fp8_quant = false;
+        else if (a == "--act-fp8") opt.ernie_act_fp8 = true;
+        else if (a == "--kv-format") opt.ernie_kv_format = next("--kv-format");
+        else if (a == "--expert-vram-mib") opt.ernie_expert_vram_mib = std::strtoll(next("--expert-vram-mib"), nullptr, 10);
+        else if (a == "--expert-ram-mib") opt.ernie_expert_ram_mib = std::strtoll(next("--expert-ram-mib"), nullptr, 10);
+        else if (a == "--profile") opt.ernie_profile = true;
+        else if (a == "--layers") opt.ernie_layers = std::strtoll(next("--layers"), nullptr, 10);
+        else if (a == "--dump") opt.ernie_dump = next("--dump");
+        else if (a == "--logits-out") dump_path = next("--logits-out");
+        else if (a == "--do-sample") sp.greedy = false;
+        else if (a == "--min-p") sp.min_p = std::strtof(next("--min-p"), nullptr);
+        else if (a == "--penalty-repeat") sp.penalty_repeat = std::strtof(next("--penalty-repeat"), nullptr);
+        else if (a == "--penalty-freq") sp.penalty_freq = std::strtof(next("--penalty-freq"), nullptr);
+        else if (a == "--penalty-present") sp.penalty_present = std::strtof(next("--penalty-present"), nullptr);
+        else if (a == "--penalty-last-n") sp.penalty_last_n = std::max(0, (int) std::strtol(next("--penalty-last-n"), nullptr, 10));
         else if (a == "--vram-experts-gb") opt.vram_experts_gb = std::strtod(next("--vram-experts-gb"), nullptr);
         else if (a == "--ram-experts-gb") opt.ram_experts_gb = std::strtod(next("--ram-experts-gb"), nullptr);
         else if (a == "--threads") opt.pool_workers = std::max(0, (int) std::strtol(next("--threads"), nullptr, 10));
@@ -2992,10 +3773,14 @@ int plain_main(int argc, char** argv) {
         else if (a == "--qsa") {
             const std::string v = next("--qsa");
             opt.qsa_default = (v == "on" || v == "1" || v == "true");
+            opt.qsa_default_set = true;
         }
         else if (a == "--qsa-budget") opt.qsa_budget = std::max(1, (int) std::strtol(next("--qsa-budget"), nullptr, 10));
         else if (a == "--qsa-local") opt.qsa_local = std::max(0, (int) std::strtol(next("--qsa-local"), nullptr, 10));
         else if (a == "--qsa-sink") opt.qsa_sink = std::max(0, (int) std::strtol(next("--qsa-sink"), nullptr, 10));
+        else if (a == "--loop-ckpt" || a == "--loop-adapter") opt.loop_ckpt = next(a.c_str());
+        else if (a == "--loop-passes") opt.loop_passes = std::max(1, (int) std::strtol(next("--loop-passes"), nullptr, 10));
+        else if (a == "--mtp-safetensors") opt.mtp_safetensors = next("--mtp-safetensors");
         else if (a == "--draft-beam") (void) next("--draft-beam");
         else if (a == "--draft-adapt") {}
         else if (a == "--vision-reader") (void) next("--vision-reader");
@@ -3051,19 +3836,34 @@ int plain_main(int argc, char** argv) {
                 return 2;
             }
             opt.kv_ram = v == "on";
+            opt.kv_ram_explicit = true;
         }
-        else if (a == "--kv") {   // as Qwen3.8-Flash-Next's (q4 is q4_0); the rotated ones for heads of 256
+        else if (a == "--kv") {   // as Qwen3.8-Flash-Next's (q4 is q4_0); i4r/i6r for heads of 128 or 256
             std::string v = next("--kv");
             if (v == "q4") v = "q4_0";
-            if (v != "fp16" && v != "int8" && v != "q4_0" && v != "k8v4" && v != "tcq4" && v != "tcq5") {
-                std::fprintf(stderr, "xestrata (%s): --kv takes fp16, int8, q4_0, k8v4, tcq4 or tcq5, not \"%s\"\n",
+            if (v != "fp16" && v != "int8" && v != "q4_0" && v != "k8v4" && v != "tcq4" && v != "tcq5" &&
+                v != "i4r" && v != "i6r") {
+                std::fprintf(stderr, "xestrata (%s): --kv takes fp16, int8, q4_0, k8v4, tcq4, tcq5, i4r or i6r, not \"%s\"\n",
                              arch.c_str(), v.c_str());
                 return 2;
             }
             opt.kv_int8 = v == "int8";
             opt.kv_q4 = v == "q4_0" ? 1 : v == "k8v4" ? 2 : 0;
             opt.kv_tcq = v == "tcq4" ? 4 : v == "tcq5" ? 5 : 0;
+            opt.kv_i4r = v == "i4r" ? 4 : v == "i6r" ? 6 : 0;
             opt.kv_auto = false;
+        }
+        else if (a == "--spill-scan") spill_scan = true;
+        else if (a == "--spill-all") spill_all = true;
+        else if (a == "--spill-budget") {
+            const char* v = next("--spill-budget");
+            char* end = nullptr;
+            const long long b = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || b < 0) {
+                std::fprintf(stderr, "xestrata (%s): --spill-budget requires a nonnegative byte count\n", arch.c_str());
+                return 2;
+            }
+            spill_budget = static_cast<int64_t>(b);
         }
         else {
             switch (option_scope(a)) {
@@ -3081,12 +3881,39 @@ int plain_main(int argc, char** argv) {
     if (!follow.empty()) n_new = std::min<int64_t>(n_new, (int64_t) follow.size());   // the run ends with it
     // the parked conversations leave the RAM reserve free, as the experts' RAM copy does (plain_model.cpp)
     cache.min_free = std::max<int64_t>(cache.min_free, (int64_t) strata::core::detail::ram_reserve_bytes());
+    prefix_cache_dir = strata::core::resolve_prefix_cache_dir(prefix_cache_dir);
+    if (serve && folder.dir.empty() && !prefix_cache_dir.empty()) folder.dir = prefix_cache_dir;
     if (folder.compress && !strata::core::conversation_disk_can_compress()) {
         std::fprintf(stderr, "xestrata (%s): --conversation-save-compress: this build has no c-blosc2 (install "
                              "libblosc2-dev and build again)\n", arch.c_str());
         return 2;
     }
     if (print_info || verify_hash) {
+        if (strata::artifact::is_yskn_text_file(gguf)) {
+            try {
+                const strata::artifact::YsknFile yf(gguf);
+                if (verify_hash) {
+                    std::string bad_t, bad_p;
+                    if (!yf.verify_all_crc32(&bad_t, &bad_p)) {
+                        std::fprintf(stderr, "xestrata (%s): CRC-32 mismatch in %s (%s)\n", arch.c_str(), bad_t.c_str(),
+                                     bad_p.c_str());
+                        return 1;
+                    }
+                    std::printf("OK %s: all part CRC-32 checksums verified\n", gguf.c_str());
+                }
+                if (print_info) {
+                    const auto& md = yf.v2_model();
+                    std::printf("format: yskn v%u\nscheme: %s\narch: %s\nlayers: %d\nd_model: %d\nexperts: %d (top-%d)\n",
+                                yf.version(), md.scheme_name.c_str(), arch.c_str(), md.text_config.num_hidden_layers,
+                                md.text_config.hidden_size, md.text_config.n_routed_experts,
+                                md.text_config.num_experts_per_tok);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), e.what());
+                return 1;
+            }
+            return 0;
+        }
         if (!strata::artifact::is_strata_file(gguf)) {
             std::fprintf(stderr, "xestrata (%s): %s is a GGUF file (arch=%s)\n", arch.c_str(), gguf.c_str(), arch.c_str());
             return 0;
@@ -3114,7 +3941,7 @@ int plain_main(int argc, char** argv) {
         }
         return 0;
     }
-    if (!serve && !selfcheck && (prompt.empty() || n_new < 1)) {
+    if (!serve && !selfcheck && !spill_scan && (prompt.empty() || n_new < 1)) {
         std::fprintf(stderr, "xestrata (%s): needs --tokens and --max-new >= 1\n", arch.c_str());
         return 2;
     }
@@ -3129,7 +3956,10 @@ int plain_main(int argc, char** argv) {
         opt.max_cells = (int64_t) prompt.size() + n_new + opt.max_t;
 
     if (sp.greedy) sp.temperature = 0.0f;
-    if (stop_eos && eos.empty()) eos = eos_tokens(gguf);
+    if (stop_eos && eos.empty()) {
+        eos = eos_tokens(gguf);
+        if (eos.empty() && is_ernie_arch(arch)) eos = {2, 8};
+    }
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" && arch != "inkling2_loop") {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop and inkling2_loop\n", arch.c_str());
         opt.vision = false;
@@ -3158,11 +3988,12 @@ int plain_main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata (%s): --vision is off: the CPU's forward reads text only\n", arch.c_str());
             opt.vision = false;
         }
-        if (opt.kv_int8 || opt.kv_q4 != 0 || opt.kv_tcq != 0) {
+        if (opt.kv_int8 || opt.kv_q4 != 0 || opt.kv_tcq != 0 || opt.kv_i4r != 0) {
             std::fprintf(stderr, "xestrata (%s): --kv is FP32 on the CPU\n", arch.c_str());
             opt.kv_int8 = false;
             opt.kv_q4 = 0;
             opt.kv_tcq = 0;
+            opt.kv_i4r = 0;
         }
         opt.kv_auto = false;
         opt.kv_grow = 0;
@@ -3175,9 +4006,14 @@ int plain_main(int argc, char** argv) {
     model.set_sampler(sp);
     model.set_serve(serve);
     std::string err;
-    if (!opt.shared_arena.empty() && (opt.mmap_experts || opt.resident_gib != 0)) {
-        std::fprintf(stderr, "xestrata (%s): --shared-expert-arena shares the experts' RAM copy: not with --mmap-experts or "
-                             "the resident RAM mode\n", arch.c_str());
+    if (!opt.shared_arena.empty() && (opt.mmap_experts || opt.stream_experts || opt.resident_gib != 0)) {
+        std::fprintf(stderr, "xestrata (%s): --shared-expert-arena shares the experts' RAM copy: not with --mmap-experts, "
+                             "--stream-experts or the resident RAM mode\n", arch.c_str());
+        return 2;
+    }
+    if (opt.stream_experts && (opt.mmap_experts || opt.resident_gib != 0)) {
+        std::fprintf(stderr, "xestrata (%s): --stream-experts cannot be combined with --mmap-experts or the resident RAM "
+                             "mode\n", arch.c_str());
         return 2;
     }
     if (!serve) opt.kv_grow = 0;   // it grows between requests
@@ -3187,6 +4023,26 @@ int plain_main(int argc, char** argv) {
     }
     const Clock::time_point t0 = Clock::now();
     // the products' library loads beside the model (not on the CPU: no GPU is opened there)
+    if (!opt.cpu) {
+        (void) strata::core::Runtime::get();
+        strata::core::maybe_inject_gpu_fault_test(0);
+        if (spill_scan || strata::core::spill_scan_env_enabled() || strata::core::spill_warn_env_enabled()) {
+            const int64_t budget = spill_budget >= 0 ? spill_budget : strata::core::spill_budget_from_env();
+            if (spill_scan || strata::core::spill_scan_env_enabled()) {
+                const int rc = strata::core::run_spill_scan(0, budget, {}, spill_all);
+                if (spill_scan || rc != 0) return rc;
+            } else {
+                const auto summary = strata::core::scan_all_kernels_spill(0, budget);
+                for (const auto& e : summary.entries) {
+                    if (e.spill_bytes > 0)
+                        std::fprintf(stderr, "xestrata spill-warn: kernel=%s spill=%lld B priv=%lld B regs=%d\n",
+                                     e.name.c_str(), static_cast<long long>(e.spill_bytes),
+                                     static_cast<long long>(e.private_bytes), e.num_regs);
+                }
+                if (budget >= 0 && summary.over_budget > 0) return 1;
+            }
+        }
+    }
     if (opt.prompt_chunk > 0 && !opt.cpu) {
         strata::prefill::Gemm::prepare();
         // a dense model's W8A8 choice timed here, before the weights take the room (as generate.cpp's): the int8
@@ -3229,16 +4085,58 @@ int plain_main(int argc, char** argv) {
     // alone and stays so when the MTP wins.  auto without --serve: the MTP.
     PlainDrafters dr;
     {
-        const bool want = (opt.draft == "dflash2" || opt.draft == "auto") && !opt.draft_model.empty() &&
-                          opt.split_at.empty() && !opt.split_auto && opt.batch_slots == 0 && !opt.cpu;
+        const std::string draft_path =
+            !opt.draft_model.empty()
+                ? opt.draft_model
+                : (strata::core::RadDflash2Runner::has_drafter(opt.gguf) ? opt.gguf : std::string());
+        const bool is_ink2_drafter =
+            !draft_path.empty() && strata::yskn::probe_kind(draft_path) == strata::yskn::ModelKind::Inkling2Drafter;
+        const bool want = !is_ernie_arch(arch) && !is_ink2_drafter && (opt.draft == "dflash2" || opt.draft == "auto") &&
+                          !draft_path.empty() && opt.split_at.empty() && !opt.split_auto &&
+                          opt.batch_slots == 0 && !opt.cpu;
         if (opt.draft == "dflash2" && (!want || !serve)) {
-            std::fprintf(stderr, "xestrata (%s): --draft dflash2 needs --serve, --draft-model PACK, one GPU and no "
-                                 "--batch\n", arch.c_str());
+            std::fprintf(stderr, "xestrata (%s): --draft dflash2 needs --serve, --draft-model PACK (or a .rad model "
+                                 "with an embedded drafter), one GPU and no --batch\n", arch.c_str());
             return 2;
         }
+        dr.is_bdraft = want && std::filesystem::path(draft_path).extension() == ".yskn";
+        dr.is_rad_df2 = want && !dr.is_bdraft && strata::rad::RadReader::probe(draft_path) &&
+                        strata::core::RadDflash2Runner::has_drafter(draft_path);
         bool shape_ok = true;
-        if (want) {
-            shape_ok = strata::core::Dflash2Drafter::read_shape(opt.draft_model, dr.shape, err);
+        if (want && dr.is_rad_df2) {
+            try {
+                strata::rad::RadReader r;
+                if (!r.open(draft_path, err)) throw std::runtime_error(err);
+                if (!strata::core::RadDflash2Runner::taps(draft_path, dr.shape.taps, err))
+                    throw std::runtime_error(err);
+                int64_t h = 0, v = 0;
+                if (!r.get_i("draft.hidden_size", h) || h <= 0)
+                    throw std::runtime_error("rad dflash2: missing draft.hidden_size");
+                if (!r.get_i("vocab_size", v) || v <= 0) {
+                    if (const auto* e = r.find("dflash.sel_pred")) v = e->shape[0];
+                }
+                dr.shape.hidden = static_cast<int>(h);
+                dr.shape.vocab = static_cast<int>(v);
+                dr.shape.bytes = strata::core::RadDflash2Runner::estimate_bytes(draft_path);
+            } catch (const std::exception& e) { err = e.what(); shape_ok = false; }
+        } else if (want && dr.is_bdraft) {
+            try {
+                const strata::yskn::Container c(draft_path);
+                const auto& d = c.model();
+                if (d.arch != "bdraft2" || d.target_layers.size() != 5)
+                    throw std::runtime_error("bdraft2: invalid draft model");
+                dr.shape.taps = d.target_layers;
+                dr.shape.hidden = d.hidden;
+                dr.shape.vocab = d.vocab;
+                dr.shape.bytes = c.size();
+                const char* sh_env = strata::env_get("BDRAFT_SHEAD");
+                if (sh_env != nullptr && (std::strcmp(sh_env, "on") == 0 || std::strcmp(sh_env, "1") == 0)) {
+                    const auto head = std::filesystem::path(draft_path).parent_path() / "bdraft2_k8.shead";
+                    if (std::filesystem::is_regular_file(head)) dr.shape.bytes += std::filesystem::file_size(head);
+                }
+            } catch (const std::exception& e) { err = e.what(); shape_ok = false; }
+        } else if (want) {
+            shape_ok = strata::core::Dflash2Drafter::read_shape(draft_path, dr.shape, err);
         }
         if (want && !shape_ok) {
             std::fprintf(stderr, "xestrata (%s): %s%s\n", arch.c_str(), err.c_str(),
@@ -3248,15 +4146,16 @@ int plain_main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata (%s): --draft auto without --serve: the MTP layer drafts (--serve measures "
                                  "the drafters at its start)\n", arch.c_str());
         } else if (want) {
-            dr.pack = opt.draft_model;
-            dr.df2.set_capacity_rows(opt.max_t > strata::kernels::kVerifyNarrowT &&
-                                      strata::core::window_rows_cap() >= strata::kernels::kWindowMaxT
-                                          ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT);
+            dr.pack = draft_path;
+            if (!dr.is_block_drafter())
+                dr.df2.set_capacity_rows(opt.max_t > strata::kernels::kVerifyNarrowT &&
+                                         strata::core::window_rows_cap() >= strata::kernels::kWindowMaxT
+                                             ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT);
             dr.deferred = opt.draft == "auto";
             model.set_taps(dr.shape.taps);   // the windows' tap staging (small) is the load's
         }
     }
-    if (opt.draft == "off") opt.spec = 0;   // no drafter (the suffix lookup may still propose)
+    if (opt.draft == "off") { opt.spec = 0; opt.mtp_safetensors.clear(); }   // no drafter (the suffix lookup may still propose)
     // a start that cannot go on: said where the server waits for READY, and ended at once: the clean-up of a model half
     // loaded can wait on a GPU for good (two engines on one pair of GPUs, 2026-11-01); the process's end frees its memory
     auto start_failed = [&](const std::string& what) {
@@ -3274,21 +4173,33 @@ int plain_main(int argc, char** argv) {
         // is left (loaded after it, a 12 GB RTX 4070 had no room for its buffers, the B70 was left 17 MiB free and a
         // 16 GB RX 9060 XT ended before READY at 32K)
         opt.spec = 0;
+        opt.mtp_safetensors.clear();
         // the 8-row window's copies before the tier; the 16-row window's where it is asked for (--wide-window on) or,
         // under auto, where the tier cannot give up their room while they are measured (not elastic); an elastic tier
         // gives it up then and keeps it only where they are faster
-        opt.draft_windows = strata::core::wide_window() == strata::core::WideWindow::On
+        opt.draft_windows = !dr.is_block_drafter() && strata::core::wide_window() == strata::core::WideWindow::On
                                 ? dr.df2.capacity_rows() - 1 : strata::core::Dflash2Drafter::kDrafts;
-        // (a tier that cannot give their room up later leaves it in the load: PlainOptions::draft_windows_wide)
-        if (strata::core::wide_window() == strata::core::WideWindow::Auto &&
-            dr.df2.capacity_rows() > strata::core::Dflash2Drafter::kRows)
-            opt.draft_windows_wide = dr.df2.capacity_rows() - 1;
-        if (!dr.df2.load(dr.pack, 0, err)) {
-            size_t fb = 0, tb = 0;
-            strata::gpu::mem_info(&fb, &tb);
-            return start_failed(err + " (" + std::to_string(fb >> 20) + " MiB of VRAM free before the model): --draft "
-                                "mtp or auto drafts with the model's MTP layer");
+        if (dr.is_block_drafter()) {
+            opt.draft_reserve_bytes = dr.shape.bytes + (128ull << 20);
+        } else {
+            // (a tier that cannot give their room up later leaves it in the load: PlainOptions::draft_windows_wide)
+            if (strata::core::wide_window() == strata::core::WideWindow::Auto &&
+                dr.df2.capacity_rows() > strata::core::Dflash2Drafter::kRows)
+                opt.draft_windows_wide = dr.df2.capacity_rows() - 1;
+            if (!dr.df2.load(dr.pack, 0, err)) {
+                size_t fb = 0, tb = 0;
+                strata::gpu::mem_info(&fb, &tb);
+                return start_failed(err + " (" + std::to_string(fb >> 20) + " MiB of VRAM free before the model): --draft "
+                                    "mtp or auto drafts with the model's MTP layer");
+            }
         }
+    }
+    if (opt.draft == "auto" && dr.is_block_drafter() && !dr.pack.empty() && opt.draft_reserve_bytes == 0)
+        opt.draft_reserve_bytes = dr.shape.bytes + (192ull << 20);
+    if (opt.ngram_chain > 0) {
+        const int want_win = std::min(strata::kernels::kVerifyNarrowT, std::max(2, opt.spec) + opt.ngram_chain);
+        if (opt.max_t < want_win) opt.max_t = want_win;
+        opt.draft_windows = std::max(opt.draft_windows, std::min(opt.max_t - 1, std::max(0, opt.spec - 1) + opt.ngram_chain));
     }
     if (!model.load(opt, err) || !model.prompt_warm(err)) return start_failed(err);
     if (selfcheck) {
@@ -3313,14 +4224,32 @@ int plain_main(int argc, char** argv) {
         }
     }
     if (!cvecs.files.empty()) {   // before the first window records the blocks
-        if (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop) {
-            std::fprintf(stderr, "xestrata (%s): --control-vector is not available for this model yet\n", arch.c_str());
-            return 2;
-        }
-        if (!load_control_vectors(cvecs, model.spec().n_layer, model.spec().n_embd, arch, err) ||
-            !model.replicate_cvec(err)) {
-            std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
-            return 2;
+        std::string skip_reason;
+        if (strata::core::should_skip_cvec_for_uncensored_model({opt.gguf}, opt.gguf, skip_reason)) {
+            std::fprintf(stderr,
+                         "xestrata (%s): warning: skipping control vector(s) to prevent double application on "
+                         "already-uncensored weights (%s); cvec disabled (cvec=0). Set XESTRATA_CVEC_ALLOW_DOUBLE=1 to "
+                         "override\n",
+                         arch.c_str(), skip_reason.c_str());
+            cvecs.files.clear();
+            cvecs.summary = "0";
+            cvecs.digest = 0;
+        } else {
+            if (model.spec().arch == ModelArch::Ernie55) {
+                std::fprintf(stderr, "xestrata (%s): --control-vector is not available for this model yet\n", arch.c_str());
+                return 2;
+            }
+            if (cvecs.mode != 2 &&
+                (model.spec().arch == ModelArch::Glm5Next || model.spec().arch == ModelArch::SenseNovaLoop)) {
+                std::fprintf(stderr, "xestrata (%s): --control-vector requires --cvec-mode block-project on mHC models\n",
+                             arch.c_str());
+                return 2;
+            }
+            if (!load_control_vectors(cvecs, model.cvec_layers(), model.spec().n_embd, arch, err) ||
+                !model.replicate_cvec(err)) {
+                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                return 2;
+            }
         }
     }
     opt.prompt_chunk = model.prompt_chunk();   // the model may take the prompt in windows (short of pinned memory)
@@ -3364,9 +4293,20 @@ int plain_main(int argc, char** argv) {
     }
     if (serve && !opt.draft_costs.empty())
         opt.draft_costs_key = strata::spec::draft_costs_key(argc, argv, strata::core::devices_key_text(), opt.draft_costs_key);
-    if (serve)
-        return plain_serve(model, opt, arch, eos.empty() ? eos_tokens(gguf) : eos, profile_save, save_min, cache,
-                           folder, cvecs, dr);
+    strata::spec::WideCalibResult wide_calib;
+    if (strata::spec::wide_copy_enabled() && opt.max_t >= 4 && !selfcheck &&
+        (serve || opt.suffix_draft > 0 || opt.lookup_chain > 0 || model.drafts() > 0 || dr.loaded ||
+         strata::spec::CopyEditDrafter::copy_index_enabled())) {
+        std::string cerr;
+        wide_calib = model.calibrate_wide_copy(cerr);
+        if (!cerr.empty())
+            std::fprintf(stderr, "xestrata (%s): wide-copy calibration skipped: %s\n", arch.c_str(), cerr.c_str());
+    }
+    if (serve) {
+        std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf) : eos;
+        if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
+        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib);
+    }
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump_file(nullptr, &std::fclose);
     if (!dump_path.empty()) {
@@ -3379,7 +4319,7 @@ int plain_main(int argc, char** argv) {
     std::FILE* const dump = dump_file.get();
     const int T = opt.max_t;
     const int64_t V = model.vocab();
-    std::vector<int32_t> out((size_t) T);
+    std::vector<int32_t> out((size_t) std::max(T, strata::spec::kWideCopyMaxTokens) + 2);
     std::vector<float> logits((size_t) T * (size_t) V);
     std::vector<int32_t> produced;
     auto emit = [&](int row) -> bool {
@@ -3394,50 +4334,292 @@ int plain_main(int argc, char** argv) {
         return true;
     };
     float* lg = dump != nullptr ? logits.data() : nullptr;
-    if (model.has_qsa()) model.set_qsa_enabled(opt.qsa_default);
+    if (model.has_qsa() && (opt.qsa_default_set || arch == "inkling2_loop"))
+        model.set_qsa_enabled(opt.qsa_default);
     const Clock::time_point t1 = Clock::now();
     int64_t pos = 0;
+    // Persistent Exact Prefix Cache (--prefix-cache DIR / XESTRATA_PREFIX_CACHE_DIR) across restarts:
+    // restores longest exact prefix < prompt.size() via direct/page-cache-bypass I/O and persists prompt[0..N-1).
+    ConversationFolder pc_folder;
+    bool pc_on = false;
+    if (!prefix_cache_dir.empty() && !model.on_cpu() && prompt.size() >= 2) {
+        pc_folder.dir = prefix_cache_dir;
+        pc_folder.id = strata::core::conversation_file_identity(opt.gguf) + "|" + kv_name(opt) + "|" +
+                       std::to_string(opt.max_cells) + "|" + std::to_string(cvecs.digest);
+        pc_folder.compress = folder.compress;
+        std::string pc_err;
+        if (pc_folder.open(pc_err)) {
+            pc_on = true;
+            size_t best_idx = SIZE_MAX;
+            int64_t best_len = 0;
+            for (size_t i = pc_folder.entries.size(); i-- > 0;) {
+                const auto& en = pc_folder.entries[i];
+                const int64_t n = (int64_t) en.ids.size();
+                if (n > best_len && n < (int64_t) prompt.size() &&
+                    std::equal(en.ids.begin(), en.ids.end(), prompt.begin())) {
+                    best_idx = i;
+                    best_len = n;
+                }
+            }
+            if (best_idx != SIZE_MAX) {
+                std::vector<int32_t> loaded_ids;
+                strata::core::PlainModel::Snapshot snap;
+                std::vector<Checkpoint> loaded_checks;
+                if (pc_folder.load(best_idx, loaded_ids, snap, loaded_checks, pc_err) &&
+                    model.restore_state(snap, pc_err)) {
+                    pos = best_len;
+                    std::fprintf(stderr, "xestrata (%s): prefix cache hit: %lld/%zu tokens (direct=%d)\n",
+                                 arch.c_str(), (long long) pos, prompt.size(), pc_folder.last_io_direct ? 1 : 0);
+                } else if (!pc_err.empty()) {
+                    std::fprintf(stderr, "xestrata (%s): prefix cache restore skipped: %s\n", arch.c_str(),
+                                 pc_err.c_str());
+                }
+            }
+        } else {
+            std::fprintf(stderr, "xestrata (%s): prefix cache unavailable: %s\n", arch.c_str(), pc_err.c_str());
+        }
+    }
+    const int64_t prefill_end = pc_on ? (int64_t) prompt.size() - 1 : (int64_t) prompt.size();
     // the prompt through the batched products (all but nothing left for the windows), else in windows
-    if (opt.prompt_chunk > 0) {
-        if (model.prompt(prompt.data(), (int64_t) prompt.size(), 0, out.data(), lg, err)) {
-            pos = (int64_t) prompt.size();
-            if (!emit(0)) return 1;
+    if (opt.prompt_chunk > 0 && pos < prefill_end) {
+        const int64_t span = prefill_end - pos;
+        if (model.prompt(prompt.data() + pos, span, pos, out.data(), pc_on ? nullptr : lg, err)) {
+            pos = prefill_end;
+            if (!pc_on && !emit(0)) return 1;
         } else if (!err.empty()) {   // (empty: no room for the chunks, the windows below read it)
             std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
             return 1;
         }
     }
-    while (pos < (int64_t) prompt.size()) {
-        const int n = (int) std::min<int64_t>(T, (int64_t) prompt.size() - pos);
-        if (!model.forward(prompt.data() + pos, n, pos, out.data(), lg, err)) {
+    while (pos < prefill_end) {
+        const int n = (int) std::min<int64_t>(T, prefill_end - pos);
+        if (!model.forward(prompt.data() + pos, n, pos, out.data(), pc_on ? nullptr : lg, err)) {
             std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
             return 1;
         }
         pos += n;
-        if (pos == (int64_t) prompt.size() && !emit(n - 1)) return 1;
+        if (!pc_on && pos == (int64_t) prompt.size() && !emit(n - 1)) return 1;
+    }
+    if (pc_on) {
+        // Persist prompt[0 .. N-1) exact prefix state if not already cached at exact length N-1.
+        bool already_cached = false;
+        for (const auto& en : pc_folder.entries) {
+            if ((int64_t) en.ids.size() == prefill_end &&
+                std::equal(en.ids.begin(), en.ids.end(), prompt.begin())) {
+                already_cached = true;
+                break;
+            }
+        }
+        if (!already_cached) {
+            strata::core::PlainModel::Snapshot snap;
+            std::string pc_err;
+            size_t written = 0;
+            std::vector<int32_t> prefix_ids(prompt.begin(), prompt.begin() + (std::ptrdiff_t) prefill_end);
+            if (model.save_state(prefill_end, snap, pc_err) &&
+                pc_folder.save(prefix_ids, snap, {}, written, pc_err)) {
+                std::fprintf(stderr, "xestrata (%s): prefix cache saved: %lld tokens (%.1f MiB, direct=%d)\n",
+                             arch.c_str(), (long long) prefill_end, (double) written / 1048576.0,
+                             pc_folder.last_io_direct ? 1 : 0);
+            } else if (!pc_err.empty()) {
+                std::fprintf(stderr, "xestrata (%s): prefix cache save skipped: %s\n", arch.c_str(), pc_err.c_str());
+            }
+        }
+        // Evaluate the final prompt token to produce logits for token 0.
+        if (!model.forward(prompt.data() + pos, 1, pos, out.data(), lg, err)) {
+            std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+            return 1;
+        }
+        ++pos;
+        if (!emit(0)) return 1;
     }
     const Clock::time_point t2 = Clock::now();
     // with drafts: a window checks them and emits the accepted ones and the token after them
-    const bool spec = model.drafts() > 0 && sp.greedy;
+    const bool spec_disabled = opt.spec <= 0 && opt.draft == "off";
+    const bool ngram_on = opt.ngram_chain > 0 && dump == nullptr && follow.empty() && model.window_drafts() > 0;
+    const bool copy_edit_on = !spec_disabled && dump == nullptr && follow.empty() && model.window_drafts() > 0 &&
+                              (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                               strata::spec::CopyEditDrafter::edit_copy_enabled());
+    const bool copy_hybrid_on = !spec_disabled && dump == nullptr && follow.empty() && model.window_drafts() > 0 &&
+                                strata::spec::HybridDraftController::enabled();
+    const bool omega_on = !spec_disabled && dump == nullptr && follow.empty() &&
+                          strata::spec::OmegaTreeBuilder::enabled() && model.tree_verify_supported();
+    const bool spec = sp.greedy &&
+                      (model.drafts() > 0 || ngram_on || (copy_edit_on && opt.max_t >= 2) ||
+                       (copy_hybrid_on && opt.max_t >= 2) || omega_on);
+    strata::spec::SuffixDrafter sfx(opt.suffix_draft > 0 ? opt.suffix_draft : 3, 64,
+                                    (size_t) opt.max_cells + 4096);
+    strata::spec::HybridDraftController hybrid_ctrl;
+    strata::spec::NgramChain ngram_chain;
+    strata::spec::CopyEditDrafter copy_edit;
+    strata::spec::WideCopyController wide_ctrl(wide_calib, std::min(opt.max_t, model.window_drafts() + 1));
+    strata::spec::OmegaTreeBuilder omega;
+    std::vector<int32_t> ng_ext((size_t) std::max(opt.max_t, strata::spec::kWideCopyMaxTokens) + 2);
+    std::vector<int32_t> copy64_buf((size_t) strata::spec::SuffixDrafter::kMaxCopyDrafts + 1, 0);
+    if (spec && copy_hybrid_on) {
+        sfx.reset();
+        sfx.append(prompt.data(), prompt.size());
+        sfx.append(produced.back());
+    }
+    if (spec && ngram_on) {
+        ngram_chain.reset();
+        ngram_chain.ingest(prompt.data(), (int64_t) prompt.size());
+        ngram_chain.append(produced.back());
+    }
+    if (spec && copy_edit_on) {
+        copy_edit.reset(prompt.data(), prompt.size(), (int) n_new + 64);
+        copy_edit.append(produced.back());
+    }
+    if (spec && omega_on) {
+        omega.reset(prompt.data(), prompt.size());
+        omega.observe_committed(produced.back());
+    }
     if (spec && (int64_t) produced.size() < n_new && !at_eos(produced.back()) &&
-        !model.spec_start(produced.back(), pos, err)) {
+        !model.spec_start(produced.back(), pos, err, model.drafts() == 0)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;
     }
     const std::vector<int32_t> stop = stop_eos ? eos : std::vector<int32_t>();
     while ((int64_t) produced.size() < n_new && !at_eos(produced.back())) {
         if (spec) {
+            const auto round_t0 = Clock::now();
             int n_emit = 0;
             const size_t at = produced.size();   // the continuation's tokens after the pending one
             const bool forced = !follow.empty() && at + (size_t) model.drafts() + 1 <= follow.size();
-            if (!model.spec_step(stop, n_new - (int64_t) produced.size(), out.data(), n_emit, lg, err,
-                                 forced ? follow.data() + at : nullptr)) {
-                std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
-                return 1;
+            const int64_t rem = n_new - (int64_t) produced.size();
+            const int room_rows = (int) std::min<int64_t>(rem, opt.max_cells - pos);
+            const int wd = std::min(model.window_drafts(), std::max(0, opt.max_t - 1));
+            strata::spec::CopyEditDrafter::Proposal ce;
+            if (copy_edit_on && !forced && wd > 0 && room_rows > 1) {
+                ce = copy_edit.propose(wd, strata::spec::kWideCopyMaxTokens - 1);
             }
+            strata::spec::SuffixDrafter::CopyProposal copy_prop;
+            strata::spec::HybridDraftController::Decision hdec;
+            bool used_hybrid_copy = false;
+            if (copy_hybrid_on && !forced && wd > 0 && room_rows > 1) {
+                copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
+                if (copy_prop.n > 0 && !(ce.is_edit && !ce.tokens.empty())) {
+                    const std::vector<int32_t>& mtp_d = model.pending_drafts();
+                    strata::spec::HybridDraftController::Request hreq;
+                    hreq.neural_kind = model.drafts() > 0 ? strata::spec::DrafterKind::Mtp
+                                                          : strata::spec::DrafterKind::None;
+                    hreq.neural_t = std::min(opt.max_t, (int) mtp_d.size() + 1);
+                    hreq.copy_k = copy_prop.n;
+                    hreq.copy_match = copy_prop.match_len;
+                    hreq.copy_contiguous = copy_prop.contiguous;
+                    hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
+                    hreq.neural_already_ran = !mtp_d.empty();
+                    hdec = hybrid_ctrl.decide(model.draft_policy(), hreq);
+                    const bool agree_ok = mtp_d.empty() || copy64_buf[0] == mtp_d[0];
+                    if (hdec.use_copy && agree_ok) {
+                        used_hybrid_copy = true;
+                    } else {
+                        hdec.use_copy = false;
+                        hdec.skip_neural = false;
+                    }
+                }
+            }
+            const bool used_ce = !used_hybrid_copy && !ce.tokens.empty();
+            int ng_cnt = 0, ng_match = 0;
+            if (ngram_on && !used_hybrid_copy && !used_ce && !forced && wd > 0 && room_rows > 1) {
+                const std::vector<int32_t>& d = model.pending_drafts();
+                const int nd = std::min((int) d.size(), wd);
+                const int room_ext = std::min(opt.ngram_chain, wd - nd);
+                if (room_ext > 0) {
+                    if (nd > 0) std::copy(d.begin(), d.begin() + nd, ng_ext.begin());
+                    const int k = ngram_chain.propose_after(d.data(), nd, room_ext, ng_ext.data() + nd, &ng_match);
+                    if (k > 0) ng_cnt = nd + k;
+                }
+            }
+            int wide_W = 0;
+            if (used_hybrid_copy && hdec.window_rows > opt.max_t && room_rows > opt.max_t) {
+                wide_W = hdec.window_rows;
+            } else if (used_ce && room_rows > opt.max_t) {
+                wide_W = ce.is_edit
+                    ? wide_ctrl.choose_edit_width((int) ce.tokens.size(), ce.first_edit, copy_edit.edit_hit_rate(),
+                                                  copy_edit.edit_last_hit(), room_rows)
+                    : wide_ctrl.choose_copy_width((int) ce.tokens.size(), room_rows);
+            }
+            bool ran_wide = false;
+            bool ran_tree = false;
+            int drafted_rows = 0;
+            if (wide_W > opt.max_t) {
+                const int32_t* wptr = used_hybrid_copy ? copy64_buf.data() : ce.tokens.data();
+                const int wlen = used_hybrid_copy ? copy_prop.n : (int) ce.tokens.size();
+                const int n_wide = std::min(wlen, wide_W - 1);
+                if (!model.spec_step_wide(wptr, n_wide, stop, rem, out.data(), n_emit, err,
+                                          (used_hybrid_copy && hdec.skip_neural) || model.drafts() == 0)) {
+                    std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                    return 1;
+                }
+                ran_wide = true;
+                drafted_rows = n_wide;
+            } else {
+                const int ext_cnt = used_hybrid_copy ? std::min(copy_prop.n, std::min(wd, hdec.window_rows - 1))
+                                  : used_ce          ? std::min((int) ce.tokens.size(), wd)
+                                                     : ng_cnt;
+                const int32_t* ext_ptr = used_hybrid_copy ? copy64_buf.data()
+                                       : used_ce          ? ce.tokens.data()
+                                                          : (ng_cnt > 0 ? ng_ext.data() : nullptr);
+                const int ext_match = used_hybrid_copy ? copy_prop.match_len
+                                    : used_ce          ? ce.match_len
+                                                       : ng_match;
+                if (omega_on && !forced && !used_hybrid_copy && room_rows > 1) {
+                    const std::vector<int32_t>& mtp_d = model.pending_drafts();
+                    const int32_t* prim = !mtp_d.empty() ? mtp_d.data() : ext_ptr;
+                    const int n_prim = !mtp_d.empty() ? std::min((int) mtp_d.size(), wd) : ext_cnt;
+                    const int32_t* alt = (!mtp_d.empty() && ext_cnt > 0) ? ext_ptr : nullptr;
+                    const int n_alt = alt != nullptr ? ext_cnt : 0;
+                    strata::spec::SpecTree tree;
+                    omega.build(tree, produced.back(), prim, n_prim, nullptr, alt, n_alt,
+                                std::min(opt.max_t, wd + 1), room_rows - 1);
+                    if (tree.has_branches()) {
+                        strata::spec::SpecTree::WalkResult walk;
+                        if (!model.spec_step_tree(tree, stop, rem, out.data(), n_emit, walk, err,
+                                                  model.drafts() == 0)) {
+                            std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                            return 1;
+                        }
+                        omega.observe_walk(walk, tree.n_nodes - tree.trunk_len);
+                        ran_tree = true;
+                        drafted_rows = tree.n_nodes - 1;
+                    }
+                }
+                if (!ran_tree) {
+                    const bool ext_only_step =
+                        (used_hybrid_copy && hdec.skip_neural) || (model.drafts() == 0 && ext_cnt > 0);
+                    if (!model.spec_step(stop, rem, out.data(), n_emit, lg, err,
+                                         forced ? follow.data() + at : nullptr, ext_ptr, ext_cnt, ext_match,
+                                         ext_only_step)) {
+                        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
+                        return 1;
+                    }
+                    drafted_rows = ext_cnt;
+                }
+            }
+            const double pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - round_t0).count();
+            if (copy_hybrid_on) {
+                sfx.append(out.data(), (size_t) n_emit);
+                sfx.note_accepted(used_hybrid_copy ? std::max(0, n_emit - 1) : 0);
+                hdec.use_copy = used_hybrid_copy;
+                hdec.window_rows = ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1);
+                hybrid_ctrl.observe(model.draft_policy(), hdec, std::max(0, n_emit - 1),
+                                    used_hybrid_copy ? copy_prop.match_len : 0, pass_ms);
+            }
+            if (ngram_on) ngram_chain.ingest(out.data(), n_emit);
+            if (copy_edit_on) {
+                copy_edit.append(out.data(), (size_t) n_emit);
+                if (used_ce) {
+                    copy_edit.observe(std::max(0, n_emit - 1), drafted_rows, ce);
+                    wide_ctrl.observe(ran_wide ? (drafted_rows + 1) : std::min(opt.max_t, drafted_rows + 1),
+                                      std::max(0, n_emit - 1), drafted_rows, ce.is_edit, pass_ms);
+                } else {
+                    wide_ctrl.note_non_copy();
+                }
+            }
+            if (omega_on) omega.observe_committed(out.data(), (size_t) n_emit);
             for (int j = 0; j < n_emit; ++j)
                 if (!emit(j)) return 1;
-            pos += n_emit;
+            pos = strata::core::coupled_window_next_pos(pos, std::max(0, n_emit - 1));
             continue;
         }
         const int32_t x = produced.back();
@@ -3449,6 +4631,9 @@ int plain_main(int argc, char** argv) {
         if (!emit(0)) return 1;
     }
     const Clock::time_point t3 = Clock::now();
+    model.flush_pcie_auto();
+    if (const std::string ca = model.idle_arena_report(); !ca.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), ca.c_str());
     if (!profile_save.empty() && !model.save_profile(profile_save, err)) {
         std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;
@@ -3485,6 +4670,9 @@ int plain_main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata (%s): --pipeline-windows 2: %lld guessed windows, %lld held; a guess starts at an "
                              "estimate of %.2f\n", arch.c_str(), (long long) model.pl_gate().started(),
                      (long long) model.pl_gate().held(), model.pl_gate().threshold(false));
+    if (const std::string qp = model.qsa_scan_profile_report(); !qp.empty())
+        std::fprintf(stderr, "xestrata (%s): %s\n", arch.c_str(), qp.c_str());
+    if (model.is_ernie() && opt.ernie_profile) model.ernie_print_profile();
     return 0;
 }
 

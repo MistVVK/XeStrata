@@ -5,6 +5,8 @@
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_elastic.hpp"
+#include "strata/core/kv_split_decode.hpp"
+#include "strata/core/twindex.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
@@ -13,6 +15,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -171,7 +174,7 @@ if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form
 if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}}
 // namespace
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; int g_kv_i4r = 0; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
@@ -179,6 +182,8 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
+void qsa_set_kv_i4r(int bits) { g_kv_i4r = (bits == 4 || bits == 6) ? bits : 0; }
+int qsa_kv_i4r() { return g_kv_i4r; }
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
 // x_q8k
 (uint64_t) (g.n_embd / 32) * 34,
@@ -436,6 +441,7 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
+int64_t g_kv_vram = 0;
 uint64_t g_kv_host_bytes = 0;
 
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
@@ -549,7 +555,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
-    if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+    if ((g_kv_resident <= 0 && g_kv_vram <= 0) || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = strata::env_get("KV_RING_OFF") != nullptr;
     static const bool main_off = strata::env_get("KV_MAIN_OFF") != nullptr;
@@ -557,6 +563,11 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 2; p.slots = r; p.pooled_rows = 2; }   // the drafter has no indexer
+    } else if (g_kv_vram > 0) {
+        // Simultaneous GPU+CPU split KV decode (--kv-vram): keep a static VRAM ring of `g_kv_vram` + window headroom
+        // pages with full indexer and authoritative pinned host copy (st.host).
+        const int64_t r = (std::max(g_kv_vram, s.page_size) + 64 + s.page_size - 1) / s.page_size;
+        if (r < p.pages) { p.mode = 2; p.slots = r; }
     } else {
         const int64_t r = (std::max(g_kv_resident, qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
         if (r < p.pages) { p.mode = 1; p.slots = r; }
@@ -564,6 +575,8 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     return p;
 }
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8) {
+    if (g_kv_i4r != 0)
+        return (uint64_t) pages * s.page_size * strata::kernels::kv_i4r_bytes_per_cell(s, g_kv_i4r) + 64;
     if (hybrid) {   // K8V4: the INT8 K half (codes + scales) plus the Q4_0 V half (kv_q4.hpp's rotation)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
         return rows * (uint64_t) s.head_dim + rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2 +
@@ -575,7 +588,12 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 }
 }  // namespace
 
+namespace { bool g_idx_host = false; }
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
+void qsa_set_kv_vram(int64_t cells) { g_kv_vram = cells > 0 ? cells : 0; }
+int64_t qsa_kv_vram() { return g_kv_vram; }
+void qsa_set_idx_host(bool enabled) { g_idx_host = enabled; }
+bool qsa_idx_host() { return g_idx_host; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
@@ -591,7 +609,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(p.slots) + (uint64_t) 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                             // pooled
+    if (!(g_idx_host && ring_cells == 0 && p.pooled_rows > 2))
+        n += (uint64_t) p.pooled_rows * s.idx_dim * 4;                         // pooled
     n += 16;                                                                   // block_pos
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
@@ -605,27 +624,30 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
-    st.kv_int8 = g_kv_int8 && !g_kv_q4;
-    st.kv_q4 = g_kv_q4;
+    st.kv_i4r = g_kv_i4r;
+    st.kv_int8 = g_kv_int8 && !g_kv_q4 && g_kv_i4r == 0;
+    st.kv_q4 = g_kv_q4 && g_kv_i4r == 0;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
     // mtp.cpp). A streamed one keeps its host copy in the same three runs (kv_stream.cu, kKvHybrid).
-    if (g_kv_hybrid && ring_cells <= 0) {
+    if (g_kv_hybrid && ring_cells <= 0 && g_kv_i4r == 0) {
         st.kv_hybrid = true;
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V
+    st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V; i4r/i6r use signed fwht_i4r
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const uint64_t i4_row = st.kv_i4r != 0 ? strata::kernels::kv_i4r_bytes_per_head((int) s.head_dim, st.kv_i4r) : 0;
     st.kv_elastic = -1;
     if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
         std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
-        if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
+        if (st.kv_i4r != 0) per = {slot_rows * i4_row, slot_rows * i4_row};
+        else if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
         else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
         else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
         else per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
@@ -645,7 +667,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         uint8_t* b = pool->range.base();
         const uint64_t* o = pool->off.data();
-        if (st.kv_hybrid) {
+        if (st.kv_i4r != 0) {
+            st.k_i4r = b + o[0];
+            st.v_i4r = b + o[1];
+        } else if (st.kv_hybrid) {
             st.k_q = reinterpret_cast<int8_t*>(b + o[0]);
             st.k_scale = reinterpret_cast<uint16_t*>(b + o[1]);
             st.v_q4 = b + o[2];
@@ -663,6 +688,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         st.kv_elastic = (int32_t) pools().size();
         pools().push_back(std::move(pool));
+    } else if (st.kv_i4r != 0) {
+        st.k_i4r = c.take<uint8_t>(rows * i4_row);
+        st.v_i4r = c.take<uint8_t>(rows * i4_row);
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -697,7 +725,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    st.idx_pooled_host = g_idx_host && ring_cells == 0 && p.pooled_rows > 2;
+    if (st.idx_pooled_host) {
+        const size_t bytes = (size_t) p.pooled_rows * (size_t) s.idx_dim * 4;
+        void* h = nullptr;
+        void* d = nullptr;
+        if (!strata::gpu::alloc_host(&h, bytes) || !strata::gpu::device_pointer(&d, h)) {
+            std::fprintf(stderr, "xestrata: twindex: cannot pin %.1f MiB of host RAM for indexer keys\n",
+                         (double) bytes / 1048576.0);
+            return 0;
+        }
+        st.idx_pooled = static_cast<float*>(d);
+    } else {
+        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    }
     st.idx_block_pos = c.take<int32_t>(1);
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
@@ -732,7 +773,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
         g_kv_host_bytes += bytes;
         Cursor hc{d};
-        if (st.kv_hybrid) {
+        if (st.kv_i4r != 0) {
+            st.host.k_i4r = hc.take<uint8_t>(hrows * i4_row);
+            st.host.v_i4r = hc.take<uint8_t>(hrows * i4_row);
+            st.host.i4r_bits = st.kv_i4r;
+        } else if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
@@ -783,7 +828,11 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*pools()[(size_t) st.kv_elastic]) : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
-    if (st.kv_hybrid) {
+    if (st.kv_i4r != 0) {
+        const size_t i4b = (size_t) strata::kernels::kv_i4r_bytes_per_head((int) s.head_dim, st.kv_i4r);
+        strata::gpu::memset_async(st.k_i4r, 0, rows * i4b, cs);
+        strata::gpu::memset_async(st.v_i4r, 0, rows * i4b, cs);
+    } else if (st.kv_hybrid) {
         strata::gpu::memset_async(st.k_q, 0, rows * s.head_dim, cs);
         strata::gpu::memset_async(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
         strata::gpu::memset_async(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
@@ -806,15 +855,22 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     strata::gpu::memset_async(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     strata::gpu::memset_async(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     strata::gpu::memset_async(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    if (st.twindex != nullptr && st.twindex_layer >= 0) st.twindex->reset_layer(st.twindex_layer, stream);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
-    if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
+    if (st.kv_i4r != 0) { pools.k_i4r = st.k_i4r; pools.v_i4r = st.v_i4r; pools.i4r_bits = st.kv_i4r; }
+    else if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
     else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
+    if (st.kv_mode == 2 && st.host.present() && g_kv_vram > 0) {
+        pools.host = st.host;
+        pools.resident = static_cast<int32_t>(g_kv_vram);
+        pools.sparse_host = true;
+    }
     return pools;
 }
 
@@ -988,7 +1044,12 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
-if (st.kv_hybrid) {
+if (st.kv_i4r != 0) {
+    strata::kernels::fwht_i4r(b.kcur, g.n_head_kv, (int) g.head_dim, false, stream);
+    strata::kernels::fwht_i4r(b.vcur, g.n_head_kv, (int) g.head_dim, false, stream);
+    strata::kernels::kv_append_i4r_step(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, st.step, b.kcur, b.vcur, s,
+                                        stream, &st.host);
+} else if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the output (a
     // mix of rotated values) is rotated back after attention.  Each append passes the used pool for both halves (a
     // duplicate write of the same bits), so no kernel variants are needed; mode 0 has no host mirror.
@@ -1014,6 +1075,11 @@ if (st.kv_hybrid) {
 }    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        try {
     native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
         (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);
+    if (st.twindex != nullptr && st.twindex_layer >= 0) {
+        TwindexRopeArgs rp = st.twindex->rope();
+        rp.pos_base = pos_base;
+        st.twindex->compress_steps(st.twindex_layer, st.step + kStepPos, 0, 1, st.max_cells, stream, &rp);
+    }
 } catch (const std::exception& error) { err = v.name("native_indexer") + ": " + error.what(); return false; }    }
 // ---- 6. the query projection, and the HALF-SPLIT into q and gate.
 //
@@ -1034,16 +1100,36 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 // graph, and the kernels guard for the surplus.    const
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     // Plan v0.3 P7: block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
-    qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
-    qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
+    if (st.twindex != nullptr && st.twindex_layer >= 0) {
+        TwindexRopeArgs rp = st.twindex->rope();
+        rp.pos_base = pos_base;
+        st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, b.q_idx, st.step, 1, cap, s, b.ids, stream, 0,
+                                       &rp);
+    } else {
+        qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
+        qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
+    }
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
-    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
+    if (st.kv_i4r != 0) strata::kernels::fwht_i4r(b.qcur, g.n_head, (int) g.head_dim, false, stream);
+    else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
     if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
-        strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
+        if (st.kv_mode == 2 && st.host.present() && g_kv_vram > 0 && st.host_step != nullptr &&
+            st.host_step[kStepNKv] > g_kv_vram) {
+            thread_local KvSplitDecode tl_split;
+            if (!tl_split.attend_sparse(b.qcur, pools, b.ids, st.step, st.host_step, cap, s, b.attn_scratch, b.attn, 1,
+                                        stream, err))
+                return false;
+        } else {
+            strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn,
+                                                  stream);
+        }
     } else {
-    if (st.kv_hybrid) {
+    if (st.kv_i4r != 0)
+        strata::kernels::kv_gather_i4r_step(st.k_i4r, st.v_i4r, st.kv_i4r, st.page_table, b.ids, st.step, cap, s,
+                                            b.k_scratch, b.v_scratch, stream);
+    else if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,
                           b.k_scratch, b.k_scratch, stream);
         strata::kernels::kv_gather_q4_step(st.v_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s, b.v_scratch,
@@ -1063,7 +1149,8 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     }
 } else qsa_attend_step(b.qcur, b.k_scratch, b.v_scratch, st.step, cap, s, b.attn, nullptr, stream);
     }
-    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(b.attn, g.n_head, stream);   // the output back: H is self-inverse
+    if (st.kv_i4r != 0) strata::kernels::fwht_i4r(b.attn, g.n_head, (int) g.head_dim, true, stream);
+    else if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(b.attn, g.n_head, stream);   // the output back: H is self-inverse
     dump_slot(dump, g, layer, b.attn, (uint64_t) 2 * g.n_embd + 2 * g.hc,                            (uint64_t) g.n_head * g.head_dim, stream);    {        const uint64_t vs = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim +                            (uint64_t) 2 * g.n_head_kv * g.head_dim;        dump_slot(dump, g, layer, (const float*) b.v_scratch, vs,                            (uint64_t) g.n_head_kv * g.head_dim / 2, stream);        dump_slot(dump, g, layer, (const float*) b.ids, vs + (uint64_t) g.n_head_kv * g.head_dim / 2, 4, stream);        dump_slot(dump, g, layer, (const float*) st.step,                            vs + (uint64_t) g.n_head_kv * g.head_dim / 2 + 4, 4, stream);    }
 // ---- 9. Gate the attention output before its projection: F32 sigmoid/multiply as ggml's.  A native projection
 // reads it in Q8_1, a canonical one in Q8_K.
@@ -1320,7 +1407,16 @@ st_begin(layer, 0, stream);
     }
     st_end(layer, 0, stream);    dump_half(bb, g, layer, bb.inject, 2 * g.n_embd, g.hc, stream);        }
     if (run1) {
-    st_begin(layer, 1, stream);    if (qsa) {        if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }    st_end(layer, 1, stream);    dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);        }
+    st_begin(layer, 1, stream);    if (qsa) {        if (!qsa_layer(tables, g, layer, pos, pos_base, qst, qb, bb.mixed, bb.block_out, stream, err,                            bb.dump))            return false;    } else {        if (!gdn_layer(tables, g, layer, gb, bb.mixed, bb.block_out, stream, err)) return false;    }
+    if (strata::kernels::cvec().covers_block_out(layer)) {
+        try {
+            strata::kernels::cvec_apply_block_out(bb.block_out, layer, 1, g.n_embd, stream);
+        } catch (const std::exception& e) {
+            err = std::string("block_layer_pre: ") + e.what();
+            return false;
+        }
+    }
+    st_end(layer, 1, stream);    dump_half(bb, g, layer, bb.block_out, 0, g.n_embd, stream);        }
     if (run2) {
     st_begin(layer, 2, stream);    if (!fused) gr_write(R, bb.block_out, bb.inject, gs, R, stream);    st_end(layer, 2, stream);
 // ---- half 2, UP TO AND INCLUDING THE ROUTER.  `gr_read` leaves the normed activation in `bb.mixed` and
@@ -1385,6 +1481,14 @@ bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t
 st_begin(layer, 5, stream);
     if (g_shared_early ? !moe_combine_parts(g, layer, k, mb, parts, bb.block_out, stream, err)
                        : !moe_finish(tables, g, layer, k, mb, bb.mixed, parts, bb.block_out, stream, err)) return false;
+    if (strata::kernels::cvec().covers_block_out(layer)) {
+        try {
+            strata::kernels::cvec_apply_block_out(bb.block_out, layer, 1, g.n_embd, stream);
+        } catch (const std::exception& e) {
+            err = std::string("block_layer_post: ") + e.what();
+            return false;
+        }
+    }
     st_end(layer, 5, stream);    dump_half(bb, g, layer, bb.block_out, (uint64_t) g.n_embd, g.n_embd, stream);    dump_half(bb, g, layer, bb.inject, (uint64_t) 2 * g.n_embd + g.hc, g.hc, stream);    st_begin(layer, 6, stream);
     const bool steer = strata::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
     try {

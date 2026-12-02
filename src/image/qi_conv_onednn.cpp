@@ -48,6 +48,9 @@ bool onednn(sycl::queue& q, const uint16_t* x, int64_t H, int64_t W, int64_t C, 
     using tag = dnnl::memory::format_tag;
     if ((add || f.gelu) && f.leaky >= 0.0f) return false;
     if (add && f.gelu) return false;
+    // oneDNN's GPU kernels are Intel's: its Level Zero and OpenCL devices
+    const sycl::backend be = q.get_device().get_backend();
+    if (be != sycl::backend::ext_oneapi_level_zero && be != sycl::backend::opencl) return false;
     strata::kernels::onednn_quiet();
     std::lock_guard<std::mutex> lock(g_mu);
     Conv& d = g_conv[q.get_device()];

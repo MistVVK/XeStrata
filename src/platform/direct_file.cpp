@@ -102,6 +102,7 @@ struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE port = nullptr;
     uint64_t size = 0;
+    uint32_t sector_align = 4096;
     std::mutex mu;                      // everything below
     std::deque<Req*> free_reqs;
     std::vector<Req*> all_reqs;
@@ -196,6 +197,13 @@ bool DirectFile::open(const std::string& path, std::string& err) {
         return false;
     }
     impl_->size = (uint64_t) sz.QuadPart;
+    FILE_STORAGE_INFO fsi{};
+    if (GetFileInformationByHandleEx(impl_->file, FileStorageInfo, &fsi, sizeof(fsi))) {
+        impl_->sector_align = round_up_sector_alignment(fsi.LogicalBytesPerSector,
+                                                        fsi.PhysicalBytesPerSectorForAtomicity);
+    } else {
+        impl_->sector_align = alignment();
+    }
     impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
     if (impl_->port == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
@@ -205,7 +213,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     // Completions of reads that finish synchronously are still queued to the port, so every issued read
     // produces exactly one packet; `wait` is the only completion path.
     const int n = io_threads(4);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
+    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_io_thread(); impl_->worker(); });
     return true;
 }
 
@@ -216,16 +224,19 @@ void DirectFile::close() {
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
+    impl_->sector_align = alignment();
     impl_->immediate.clear();
     impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 uint64_t DirectFile::size() const { return impl_->size; }
+uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
     }
@@ -287,6 +298,7 @@ void DirectFile::wake() {
 struct DirectFile::Impl {
     int fd = -1;
     uint64_t size = 0;
+    uint32_t sector_align = 4096;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
     std::deque<Pending> queue;
@@ -331,6 +343,13 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
+    impl_->sector_align = alignment();
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+    struct statx sx{};
+    if (statx(impl_->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &sx) == 0 && (sx.stx_mask & STATX_DIOALIGN) != 0) {
+        impl_->sector_align = round_up_sector_alignment(sx.stx_dio_mem_align, sx.stx_dio_offset_align);
+    }
+#endif
     const int n = io_threads_linux();
     for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_io_thread(); impl_->worker(); });
     return true;
@@ -341,15 +360,19 @@ void DirectFile::close() {
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->size = 0;
+    impl_->sector_align = alignment();
     impl_->done.clear();
     impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
+uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
     }

@@ -110,10 +110,10 @@ Every copyright holder whose work is in this repository, its license and where t
   Apache-2.0 - the sampled pick's Gumbel form (src/kernels/xe/sampler.cpp, src/kernels/sampler_host.cpp: the Gumbel
   noise hashed from (seed, position, token id) and the cut to the 20 most likely tokens before the draws), written
   after YASAKANI's smp_hash.cuh (kh_mix, kh_gumbel) and q35_sample.cu (its version-3 pick)
-  (https://github.com/yasakani-dev/yasakani, 0.1.0 at 0205f06); that code stays under Apache-2.0, the files as a
-  whole are under the LGPL (LGPL-3.0-or-later AND MIT AND Apache-2.0) - LICENSES/Apache-2.0.txt.  The trellis-coded
-  K/V cache (--kv tcq4, tcq5: include/strata/kernels/kv_tcq.hpp, include/strata/kernels/kv_tcq_tables.hpp,
-  include/strata/kernels/trellis.hpp, src/kernels/kv_tcq_parity.cpp, src/kernels/xe/kv_tcq.cpp,
+  (https://github.com/yasakani-dev/yasakani, 0.1.0 at 0205f06, updated to 0.4.2 at d0ee0aa); that code stays under
+  Apache-2.0, the files as a whole are under the LGPL (LGPL-3.0-or-later AND MIT AND Apache-2.0) -
+  LICENSES/Apache-2.0.txt.  The trellis-coded K/V cache (--kv tcq4, tcq5: include/strata/kernels/kv_tcq.hpp,
+  include/strata/kernels/kv_tcq_tables.hpp, src/kernels/kv_tcq_parity.cpp, src/kernels/xe/kv_tcq.cpp,
   src/kernels/xe/kv_tcq_parts.hpp, tools/kv_tcq_table.py), written after YASAKANI's KV5
   (kvx_codec.cuh, kvq_fast.cuh, kvq_vit2.cuh, kvq_attn.cuh; tools/kv_tcq_table.py reads its kvq_u5.bin to compare
   the codebooks); those files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0)
@@ -121,9 +121,51 @@ Every copyright holder whose work is in this repository, its license and where t
   rounded to a fixed-point integer, the int8 sums times it added in int64, so the CPU's rows and every GPU's products
   give the same bits in any order), written after YASAKANI's XSUM rows (lnord.cu, gemm_compressed.cu); that code stays
   under Apache-2.0, the file as a whole is under the LGPL (LGPL-3.0-or-later AND Apache-2.0)
+  The SHEAD output head (include/strata/kernels/shead.hpp, src/kernels/xe/shead.cpp,
+  include/strata/core/shead.hpp, src/core/shead.cpp) is written after YASAKANI's q35_bdraft.cu and engine35.cpp.
+  It stays under Apache-2.0; these files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) -
+  LICENSES/Apache-2.0.txt.
   The YD1S static draft table (include/strata/spec/static_drafter.hpp, src/spec/static_drafter.cpp) is written after
   YASAKANI's specx.cpp. It stays under Apache-2.0; these files as a whole are under the LGPL
   (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
+  The .yskn models' container reader and reference products (include/strata/artifact/yskn.hpp,
+  src/artifact/yskn.cpp), integer sums (include/strata/kernels/yskn_sum.hpp), the trellis state window the readers
+  share (include/strata/kernels/trellis.hpp) and GPU products (include/strata/kernels/yskn.hpp,
+  src/kernels/xe/yskn.cpp, src/kernels/xe/yskn_mma.hpp, src/kernels/xe/yskn_mma.cpp), and GGUF skeleton writer
+  (tools/yskn_skeleton.py) are written after YASAKANI's format.hpp, signs.hpp, loader.cpp, repack.cu, lnord.cu,
+  a8_prologue.cuh and q35_kernels.cu. The block drafter weights and context update (include/strata/core/bdraft2.hpp,
+  src/core/bdraft2.cpp) are written after YASAKANI's engine35.cpp. These files stay under Apache-2.0; as a whole
+  they are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
+- Copyright (c) 2026 Deadcode and the radiance contributors
+  Apache-2.0 - the rotated low-bit K/V cache (--kv i4r, i6r: include/strata/kernels/kv_i4r.hpp,
+  src/kernels/xe/kv_i4r_parts.hpp, src/kernels/xe/kv_i4r.cpp), the Traversal Verification / RRS speculative helpers
+  (include/strata/spec/traversal_verify.hpp), the .rad v2 container reader (include/strata/artifact/rad_reader.hpp,
+  src/artifact/rad_reader.cpp), the IQR-V4 computed-trellis, rotated-int8, vhead, and fused fwht128
+  activation-quantization shared kernels (include/strata/kernels/iqr.hpp, src/kernels/xe/iqr_parts.hpp,
+  src/kernels/xe/iqr.cpp, src/kernels/xe/iqr_mma.cpp, src/kernels/cpu/iqr_cpu.cpp), the grouped IQR MoE kernels
+  and CPU offload/reference (include/strata/kernels/iqr_moe.hpp, src/kernels/xe/iqr_moe.cpp,
+  src/kernels/cpu/iqr_moe_cpu.cpp), and the .rad FP16 prefill / embedded DFlash2 helpers
+  (include/strata/kernels/rad_ops.hpp, src/kernels/xe/rad_ops.cpp, include/strata/core/rad_dflash2_runner.hpp,
+  src/core/rad_dflash2_runner.cpp), written after radiance's
+  abi/rad_*.h, core/format/radfile.{h,cpp}, libr4d/r4d_{iqr,iqr_dec,iqr_layout,gemm_iqr,moe_iqr,logits_vocab,fwht,had_quant_act_i8}.*,
+  and libref/ref_{quant,gemm,moe}.cpp (https://codeberg.org/StillDeadcode/radiance); that code stays under Apache-2.0,
+  the files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
+- Copyright (c) 2026 SergiioB and the vllm-hf-int4-g16-xpu contributors
+  Apache-2.0 - design techniques adapted in XeStrata's SYCL/ESIMD quantized matrix, decode, and draft-head kernels
+  (src/kernels/xe/iq_mmq.cpp, src/kernels/xe/iq_mmq_kernels.hpp, src/kernels/xe/qsa_prompt_attn_esimd.cpp,
+  src/kernels/xe/iq_kernels.cpp, src/core/draft_head.cpp, src/kernels/xe/draft_head.cpp,
+  src/kernels/xe/iqr_mma.cpp, src/kernels/xe/iqr_moe.cpp): branchless 32-bit SWAR 4-element low-bit-to-int8 unpacking,
+  tall-M streaming-A with L2 PANEL_N work-group swizzling and PF=2 prefetch, predicated-guard deadlock-free small-M
+  SLM Split-K (128-GRF), 128-GRF decode spill elimination, Had128NoPerm/Had64 + INT4-G16 draft LM head quantization,
+  direct global-A small-M XMX tiling, and adaptive grouped MoE row-tiling, written after
+  https://github.com/SergiioB/vllm-hf-int4-g16-xpu (hf_int4_g16_xpu/native/hf_int4_kernels.cl,
+  docs/TECHNICAL-REPORT.md) - LICENSES/Apache-2.0.txt.
+- Copyright (c) 2026 alesha-pro; Copyright (c) 2026 Jason Titus (@jasontitus/loopedqwen)
+  MIT - Looped-Qwen3.8-Flash-Next recurrent core adapter loading and per-pass LoRA/gate/state hooks
+  (include/strata/kernels/flash_loop_adapter.hpp, src/kernels/xe/flash_loop_adapter.cpp), written after
+  https://github.com/alesha-pro/Strata (branch feat/looped-qwen4exp) and
+  https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next; that code stays under MIT, the files as a whole are
+  under the LGPL (LGPL-3.0-or-later AND MIT) - LICENSES/MIT.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after

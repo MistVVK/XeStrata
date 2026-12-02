@@ -719,6 +719,46 @@ sycl::event launch_row(sycl::queue& q, const void* weights, const void* x_q8_1, 
     });
 }
 
+// Multi-row sub-group layout (kept distinct from launch_row so the 1-row/SG hot loop retains zero extra live state):
+// each sub-group processes `rows_per_sg` consecutive output rows with identical per-row arithmetic (bitwise equal to
+// launch_row), reducing tail-wave underutilization on large GPUs when selected by the out-of-cache autotuner.
+template<typename F, int NCOLS, int RPG>
+sycl::event launch_row_multi(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                             int rows_per_sg) {
+    static_assert(WARP % F::T == 0, "a block's lanes must divide the sub-group");
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int sg_total = (n_out + rows_per_sg - 1) / rows_per_sg;
+    const std::size_t groups = (std::size_t(sg_total) + RPG - 1) / RPG;
+    return q.parallel_for(sycl::nd_range<1>(groups * RPG * WARP, std::size_t(RPG) * WARP),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) sg.get_local_linear_id();
+        const int row_base = ((int) it.get_group(0) * RPG + (int) sg.get_group_linear_id()) * rows_per_sg;
+        if (row_base >= n_out) return;
+        const int row_end = row_base + rows_per_sg < n_out ? row_base + rows_per_sg : n_out;
+        const int blocks_per_row = n_in / F::DIV;
+        const int x_stride = n_in / Q8K;
+        const int kqs = F::kqs(lane);
+        for (int row = row_base; row < row_end; ++row) {
+            float tmp[NCOLS] = {};
+            for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += WARP / F::T) {
+                typename F::W wv;
+                if constexpr (requires { F::load_row; })
+                    wv = F::load_row(static_cast<const uint8_t*>(weights), row, kbx, blocks_per_row, kqs);
+                else
+                    wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+                for (int j = 0; j < NCOLS; ++j)
+                    tmp[j] += F::apply(wv, x + std::size_t(j) * x_stride + std::size_t(kbx) * F::KBY, kqs);
+            }
+            for (int j = 0; j < NCOLS; ++j) {
+                const float s = warp_sum(sg, tmp[j]);
+                if (lane == 0) y[std::size_t(j) * n_out + row] = s;
+            }
+        }
+    });
+}
+
 // the work-group layout: four sub-groups a row (or a row each, for rows of fewer blocks than an iteration takes)
 template<typename F, int NCOLS>
 sycl::event launch_group(sycl::queue& q, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out) {

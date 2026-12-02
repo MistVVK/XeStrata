@@ -20,8 +20,8 @@
   "about.keyPageOnly": "API 密钥只在此页面使用",
   "about.keyPageOnlyText": "浏览器存储不可用。重新加载后请再次输入。",
   "about.projSingle": "（第 {n} 层的方向）",
-  "about.projProject": "第 {a}–{b} 层的投影控制向量{single}。在 Sampling 中按对话切换。其软件包把该向量描述为拒绝方向的投影；速度请自行测量",
-  "about.projAdd": "第 {a}–{b} 层的加法控制向量{single}。在 Sampling 中按对话切换。其软件包把该向量描述为拒绝方向的投影；速度请自行测量",
+  "about.projProject": "第 {a}–{b} 层{single}的拒绝移除投影控制向量。可在设置中按对话开关。",
+  "about.projAdd": "第 {a}–{b} 层{single}的加性拒绝移除控制向量。可在设置中按对话开关。",
   "about.on": "开启",
   "about.visionOff": "关闭：{error}",
   "about.visionFallback": "（配置的读取器未能启动：{why}）",
@@ -44,7 +44,7 @@
   "about.specLookup": "MTP 草稿最多 {n} 个 token，提示词查找已开启",
   "about.specMtp": "MTP 草稿最多 {n} 个 token",
   "about.vision": "读取图片",
-  "about.projection": "实验性速度投影",
+  "about.projection": "拒绝移除",
   "about.cpuThreads": "{name}，{threads} 线程",
   "about.openaiUrl": "OpenAI 基础 URL",
   "about.anthropicUrl": "Anthropic 基础 URL",
@@ -217,19 +217,22 @@
   "chat.new": "新聊天",
   "chat.newToast": "新聊天",
   "chat.newToastText": "之前的聊天在左侧列表中。",
-  "chat.projectionOff": "投影关闭",
-  "chat.projectionOn": "投影开启",
+  "chat.projectionOff": "拒绝移除关",
+  "chat.projectionOn": "拒绝移除开",
   "chat.replyLost": "服务器上已没有这个回答（服务器已重启，或回答等待超过 12 小时）。",
   "chat.segment": "第 {k} 段：模型在需要时会回读前面的段",
   "chat.stopped": "已停止",
   "chat.stoppedLower": "已停止",
   "chat.tokens": "{n} 个 token",
-  "chat.toolCalls": {
-    "other": "{n} 次工具调用"
-  },
+  "chat.toolCalls": {"other": "{n} 次工具调用"},
   "chat.toolLimit": "已达到 {n} 轮工具调用的上限 (mcp.max_rounds)",
   "chat.untitled": "新聊天",
   "chat.you": "你",
+  "chatDetail.high": "精细度：高",
+  "chatDetail.label": "图像精细度",
+  "chatDetail.low": "精细度：低",
+  "chatDetail.title": "新附加图片的精细度",
+  "chatDetail.xhigh": "精细度：超高",
   "chatImages.auto": "图片：自动",
   "chatImages.label": "聊天中的图片",
   "chatImages.model": "图片：{model}",
@@ -323,6 +326,7 @@
   "drawer.segLimitNote": "令牌；留空 = 上下文减去回答的空间",
   "drawer.segLimit": "段的大小",
   "drawer.share": "也用于其他应用",
+  "drawer.refusalNote": "应用拒绝移除控制向量；关闭 = 基础模型。切换时会重新读取一次对话",
   "drawer.shareNote": "omp 等 API 客户端未自行设置的项目会使用这些设置",
   "drawer.short": "设置",
   "drawer.showThinking": "显示思考过程",
@@ -377,21 +381,15 @@
   "hist.editAnswerTitle": "修改回答的文字。不会发送请求。",
   "hist.editLabel": "编辑回答",
   "hist.editNote": "该回答之前的思考过程和工具调用会被移除。不会发送请求。",
-  "hist.editRemoves": {
-    "other": "保存会隐藏其后的 {n} 条消息。"
-  },
+  "hist.editRemoves": {"other": "保存会隐藏其后的 {n} 条消息。"},
   "hist.edited": "已编辑",
-  "hist.editedHidden": {
-    "other": "回答已编辑，隐藏了 {n} 条消息"
-  },
+  "hist.editedHidden": {"other": "回答已编辑，隐藏了 {n} 条消息"},
   "hist.editedOnly": "回答已编辑",
   "hist.empty": "回答是空的",
   "hist.emptyText": "保存前请先写点内容。",
   "hist.finishFirst": "请先完成打开着的内容",
   "hist.finishFirstText": "保存它，或点击取消。",
-  "hist.hidden": {
-    "other": "已隐藏 {n} 条消息"
-  },
+  "hist.hidden": {"other": "已隐藏 {n} 条消息"},
   "hist.lostText": "此浏览器只保留了名称，没有保留内容。请开始新聊天并重新附加。",
   "hist.lostText2": "此浏览器只保留了名称，没有保留内容。请重新附加。",
   "hist.lostTitle": "需要重新添加附件",
@@ -637,12 +635,8 @@
   "img.promptLabel": "提示词",
   "img.quality": "质量",
   "img.qualityLabel": "质量，0 到 100",
-  "img.refs": {
-    "other": "{n} 张参考图"
-  },
-  "img.rowCount": {
-    "other": "{n} 张"
-  },
+  "img.refs": {"other": "{n} 张参考图"},
+  "img.rowCount": {"other": "{n} 张"},
   "img.rowEdit": "编辑 {size}",
   "img.rowImage": "图片 {size}",
   "img.sampler": "采样器",
@@ -677,9 +671,7 @@
   "img.enhanceOff": "关闭",
   "img.enhanceTitle": "生成图片前，由聊天模型扩写简短的提示词",
   "img.enhancedCaption": "聊天模型写的提示词：{prompt}",
-  "img.enhancedLayout": {
-    "other": "聊天模型用 {n} 个框排布了图片。"
-  },
+  "img.enhancedLayout": {"other": "聊天模型用 {n} 个框排布了图片。"},
   "img.layoutClear": "删除所有框",
   "img.layoutEdit": "编辑此布局",
   "img.layoutHint": "在画布上拖动即可画框；拖动框可移动它，拖动它的角可改变大小。选中一个框，填写框里要放的内容。",
@@ -888,9 +880,7 @@
   "sidebar.delete": "删除此聊天",
   "sidebar.deleteShort": "删除",
   "sidebar.expand": "展开聊天列表",
-  "sidebar.foot": {
-    "other": "{n} 个聊天 · 保存在此浏览器中"
-  },
+  "sidebar.foot": {"other": "{n} 个聊天 · 保存在此浏览器中"},
   "sidebar.nameFor": "此聊天的名称",
   "sidebar.noMatch": "没有匹配的聊天",
   "sidebar.none": "还没有聊天",
@@ -1242,5 +1232,19 @@
   "monitor.title": "API 监控",
   "monitor.truncated": "监控捕获已于 256K 字符处截断。API 响应未被截断。",
   "monitor.unload": "卸载文本模型",
-  "monitor.updated": "实时 · 更新于 {time}"
+  "monitor.updated": "实时 · 更新于 {time}",
+  "tool.vectorize": "矢量化 (SVG)",
+  "tool.aboutVectorize": "将位图转换为可编辑的 SVG 矢量图（Unlimited-SVG）。透明图像会自动合成到白色背景上。",
+  "tool.vecPreset": "预设",
+  "tool.vecExact": "精确 / 徽标与图表 (0.0)",
+  "tool.vecBalanced": "均衡 (0.2)",
+  "tool.vecPhoto": "照片 / 插画 (0.6)",
+  "tool.vecCustom": "自定义",
+  "tool.vecTemp": "温度 (Temperature)",
+  "tool.vecMaxTokens": "最大 Token 数",
+  "tool.vecCopySvg": "复制 SVG",
+  "tool.vecSource": "SVG 源码",
+  "info.vecPreset": "Unlimited-SVG 温度预设：徽标、图标与图表推荐 0.0（贪心解码）；一般图形推荐 0.2；照片与复杂插画推荐 0.6。",
+  "info.vecTemp": "采样温度（0 至 1）。0 为确定性贪心解码；0.5 至 0.8 更适合照片与复杂插画。",
+  "info.vecMaxTokens": "生成的最大 SVG Token 数（64 至 30000）。复杂插画请保持 30000。"
 }

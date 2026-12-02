@@ -32,4 +32,20 @@ bool i8_gemm_s32(const int8_t* X, const int8_t* W, int32_t* Y, int64_t T, int64_
 /// Whether i8_gemm_s32 takes `stream`'s GPU.
 bool i8_gemm_s32_ok(void* stream);
 
+/// Y [T][N] (FP32, row stride ldy, 0: N) = X [T][K] . W [N][K]^T (`accumulate`: added to Y), X and W FP16 or BF16
+/// (`bf16`) row-major, through oneDNN's matmul on the int8 products' engine: one of the dense products' candidates
+/// (prefill::Gemm, own_first).  False (nothing written) where oneDNN does not take the GPU or the shape.
+bool onednn_dense(bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                  int64_t ldy, bool accumulate, void* stream);
+/// Whether onednn_dense takes `stream`'s GPU (an Intel GPU, in a build with oneDNN).
+bool onednn_dense_ok(void* stream);
+
+/// Batched / transposed form of onednn_dense (prefill::Gemm::f16_batch and f16_batch_ex):
+/// Y [batch][T][N] (FP32, stride sy, row stride ldy) = op(X) . op(W) + beta * Y, where X is [T][K] (!x_t, row stride
+/// ldx) or [K][T] (x_t, row stride ldx) with batch stride sx, and W is [N][K] (w_nk, row stride ldw) or [K][N] (!w_nk,
+/// row stride ldw) with batch stride sw.  False (nothing written) where oneDNN does not take the GPU or the shape.
+bool onednn_dense_ex(bool bf16, bool x_t, bool w_nk, const uint16_t* X, const uint16_t* W, float* Y, int64_t T,
+                     int64_t N, int64_t K, int64_t batch, int64_t sx, int64_t sw, int64_t sy, int64_t ldx, int64_t ldw,
+                     int64_t ldy, float beta, void* stream);
+
 }  // namespace strata::kernels

@@ -84,7 +84,7 @@ EXTS = (".safetensors", ".gguf")
 MAX_HEADER = 64 << 20              # the longest header read (a safetensors' JSON is a file's tensors; a GGUF's too)
 TAG = re.compile(r"<lora:([^<>:]+)(?::([^<>:]+))?(?::([^<>:]+))?>", re.IGNORECASE)
 FAMILY_NAMES = {"qwen-image": "Qwen-Image-2.1", "moss-image": "MOSS-Image", "mage-flow": "Mage-Flow",
-                "hunyuan-image-3": "HunyuanImage 3.0", "anima": "Anima"}
+                "hunyuan-image-3": "HunyuanImage 3.0", "anima": "Anima", "p-h3-image": "P-H3-Image"}
 
 # The weights adapters may take, by the name a file's key is left with after split_key: the DiTs' target tables
 # (src/image/qi_dit.cpp's, moss_dit.cpp's and mf_dit.cpp's build_lora_targets write these names).  "{b}" is a block's
@@ -121,6 +121,13 @@ _ANIMA_OUTSIDE = ("x_embedder.proj.1", "t_embedder.1.linear_1", "t_embedder.1.li
 _ANIMA = (_ANIMA_OUTSIDE + tuple("blocks.{b}." + n for n in _ANIMA_BLOCKS) +
           tuple("llm_adapter.blocks.{b}." + n for n in _ANIMA_ADAPTER))
 _ANIMA_BIASED = ("llm_adapter.out_proj", "llm_adapter.blocks.{b}.mlp.0", "llm_adapter.blocks.{b}.mlp.2")
+_PH3_BLOCKS = ("attn.qkv_proj", "attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2",
+               "attn.to_qkv", "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "attn.proj",
+               "mlp.gate_up_proj", "mlp.down_proj")
+_PH3_OUTSIDE = ("video_patch_embed", "audio_patch_embed", "condition_proj", "final_layer.video_out",
+                "final_layer.audio_out")
+_PH3 = (_PH3_OUTSIDE + tuple("blocks.{b}." + n for n in _PH3_BLOCKS) +
+        tuple("token_refiner.blocks.{b}." + n for n in _PH3_BLOCKS))
 TARGETS: dict[str, tuple[str, ...]] = {
     "qwen-image": ("img_in", "time_text_embed.timestep_embedder.linear_1",
                    "time_text_embed.timestep_embedder.linear_2", "modulation.1", "norm_out.linear", "proj_out",
@@ -129,6 +136,7 @@ TARGETS: dict[str, tuple[str, ...]] = {
                    tuple("layers.{b}." + n for n in _MOSS_BLOCKS)),
     "mage-flow": (_MAGE_OUTSIDE + tuple("transformer_blocks.{b}." + n for n in _MAGE_BLOCKS)),
     "anima": _ANIMA,
+    "p-h3-image": _PH3,
 }
 
 # The weights that add a bias of their own, where a bias's delta (diff_b, or b_norm beside w_norm) goes: Mage-Flow's
@@ -141,6 +149,7 @@ _BIASED_NAMES: dict[str, tuple[str, ...]] = {
                        "text_embedder.blocks.{b}." + n for n in _MOSS_TEXT_BLOCKS),
     "mage-flow": TARGETS["mage-flow"],
     "anima": _ANIMA_BIASED,
+    "p-h3-image": _PH3_OUTSIDE,
 }
 
 

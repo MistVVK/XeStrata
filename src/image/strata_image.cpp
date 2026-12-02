@@ -221,9 +221,13 @@
 #include "strata/image/qi_image_io.hpp"
 #include "strata/image/mf_pipeline.hpp"
 #include "strata/image/moss_pipeline.hpp"
+#include "strata/image/nemotron_labs_image_decoder.hpp"
+#include "strata/image/nemotron_labs_image_pipeline.hpp"
+#include "strata/image/p_h3_image_pipeline.hpp"
 #include "strata/image/qi_pipeline.hpp"
 #include "strata/image/sam3.hpp"
 #include "strata/image/sam3_video.hpp"
+#include "strata/image/unlimited_svg_pipeline.hpp"
 #include "strata/image/w8_choice.hpp"
 #include "strata/image/yolo_detect.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -550,6 +554,7 @@ bool read_word(const std::string& w, WordRead& t) {
     else if (w.rfind("STRENGTH:", 0) == 0) r.strength = std::stod(w.substr(9));
     else if (w.rfind("CFG:", 0) == 0) r.cfg = std::stof(w.substr(4));
     else if (w.rfind("GUID:", 0) == 0) r.guidance = std::stof(w.substr(5));
+    else if (w.rfind("TEMP:", 0) == 0) r.temperature = std::stof(w.substr(5));
     else if (w.rfind("STEPS:", 0) == 0) r.steps = std::stoll(w.substr(6));
     else if (w.rfind("PREVIEW:", 0) == 0)
         for (const int64_t k : parse_ids(w.substr(8))) r.preview.push_back((int) k);
@@ -637,7 +642,8 @@ bool cli_word(const std::string& a, std::string& word) {
     static const std::pair<const char*, const char*> same[] = {
         {"--mask", "MASK:"},           {"--init", "INIT:"},          {"--strength", "STRENGTH:"},
         {"--neg-ids", "NEG:"},         {"--cfg", "CFG:"},            {"--sigmas", "SIGMAS:"},
-        {"--steps", "STEPS:"},         {"--guidance", "GUID:"},      {"--shift", "SHIFT:"},
+        {"--steps", "STEPS:"},         {"--guidance", "GUID:"},      {"--temp", "TEMP:"},
+        {"--shift", "SHIFT:"},
         {"--uncond-skip", "USKIP:"},   {"--slg-layers", "SLG:"},     {"--slg-scale", "SLGSCALE:"},
         {"--slg-start", "SLGSTART:"},  {"--slg-stop", "SLGSTOP:"},   {"--sched", "SCHED:"},   {"--t5", "T5:"},
         {"--t5-weights", "T5W:"},      {"--neg-t5", "NEGT5:"},       {"--neg-t5-weights", "NEGT5W:"},
@@ -1420,6 +1426,7 @@ int serve(si::ImagePipeline& p) {
     Upscalers ups;
     AuxNets aux;
     si::ControlPrep control;
+    si::UnlimitedSvgSession svg_session;
     {
         // the warm-up: a 256 x 256 image of one step from token ids the vocabulary has; where the GPU has no room
         // for it now (another program holds it), the first request builds the kernels instead.  A model whose
@@ -1451,11 +1458,14 @@ int serve(si::ImagePipeline& p) {
         std::string op;
         ls >> op;
         try {
-            if (op == "IMG" || op == "UPSV" || op == "SEGV") in.stop() = false;
+            if (op == "IMG" || op == "UPSV" || op == "SEGV" || op == "VECTORIZE") in.stop() = false;
             if (op == "IMG" || op == "NEED" || op == "RATIO" || op == "UPS" || op == "UPSNEED" || op == "UPSV" ||
                 op == "UPSVNEED")
                 aux_yield(aux);
+            if (op != "VECTORIZE" && op != "AUXNEED" && op != "QUIT" && svg_session.is_open())
+                svg_session.release();
             if (op == "QUIT") {
+                svg_session.release();
                 break;
             } else if (op == "IMG") {
                 si::QiRequest r;
@@ -1850,6 +1860,26 @@ int serve(si::ImagePipeline& p) {
                 for (size_t i = 0; i < got.size(); ++i) out += (i ? "," : "") + std::to_string(got[i]);
                 std::printf("FLORENCE florence_s=%.4f vision_s=%.4f encoder_s=%.4f decoder_s=%.4f steps=%d ids=%s\n",
                             seconds_since(t0), t.vision, t.encoder, t.decoder, t.steps, out.c_str());
+            } else if (op == "UPSAMPLE") {   // UPSAMPLE <max new> <ids> [REF:<path>]...
+                auto* ph3 = dynamic_cast<si::PH3ImagePipeline*>(&p);
+                if (ph3 == nullptr) throw std::invalid_argument("UPSAMPLE is only supported for P-H3-Image");
+                int max_new = 1024;
+                std::string ids_s;
+                ls >> max_new >> ids_s;
+                if (!ls || max_new < 1) throw std::invalid_argument("UPSAMPLE <max new> <ids> [REF:<path>]...");
+                std::vector<si::QiRef> urefs;
+                for (std::string word; ls >> word;) {
+                    if (word.rfind("REF:", 0) == 0) urefs.push_back(read_image(word.substr(4)));
+                    else throw std::invalid_argument("UPSAMPLE: unknown word " + word);
+                }
+                std::vector<int32_t> got;
+                std::string uerr;
+                double us = 0.0;
+                if (!ph3->upsample(parse_ids(ids_s), urefs, max_new, got, uerr, &us))
+                    throw std::runtime_error(uerr);
+                std::string out_s;
+                for (size_t i = 0; i < got.size(); ++i) out_s += (i ? "," : "") + std::to_string(got[i]);
+                std::printf("UPSAMPLED upsample_s=%.4f tokens=%zu ids=%s\n", us, got.size(), out_s.c_str());
             } else if (op == "POLYMASK") {   // POLYMASK <width> <height> <out> <x,y,...>...
                 int64_t w = 0, h = 0;
                 std::string out;
@@ -1896,11 +1926,99 @@ int serve(si::ImagePipeline& p) {
                 aux_done(p, m);
                 std::printf("MATTE matte_s=%.4f backbone_s=%.4f decoder_s=%.4f mask_s=%.4f refine_s=%.4f\n",
                             seconds_since(t0), t.backbone, t.decoder, t.mask, refine_s);
+            } else if (op == "VECTORIZE") {   // VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>] [KEEP]
+                std::string model_dir, pic, out_ids;
+                ls >> model_dir >> pic >> out_ids;
+                if (!ls)
+                    throw std::invalid_argument(
+                        "VECTORIZE <model_dir> <picture> <out_ids_file> [TEMP:<f>] [TOP_P:<f>] [TOP_K:<n>] [MAX_TOKENS:<n>] [SEED:<n>] [KEEP]");
+                model_dir = decoded_path(model_dir);
+                pic = decoded_path(pic);
+                out_ids = decoded_path(out_ids);
+                si::UnlimitedSvgRequest req;
+                bool keep_resident = false;
+                for (std::string w; ls >> w;) {
+                    if (w.rfind("TEMP:", 0) == 0) req.temperature = std::stof(w.substr(5));
+                    else if (w.rfind("TOP_P:", 0) == 0) req.top_p = std::stof(w.substr(6));
+                    else if (w.rfind("TOP_K:", 0) == 0) req.top_k = std::stoi(w.substr(6));
+                    else if (w.rfind("MAX_TOKENS:", 0) == 0) req.max_tokens = std::stoi(w.substr(11));
+                    else if (w.rfind("SEED:", 0) == 0) req.seed = std::stoull(w.substr(5));
+                    else if (w == "KEEP") keep_resident = true;
+                    else throw std::invalid_argument("VECTORIZE: unknown option " + w);
+                }
+                const si::QiRef img = read_image(pic);
+                // Release all resident pipeline/auxiliary weights so Stage 1 & Stage 2 run with full GPU headroom.
+                // Default (without KEEP) leaves 0 MiB held afterward; KEEP reuses UnlimitedSvgSession until RELEASE.
+                aux_yield(aux);
+                detectors.release(true);
+                ups.release(true);
+                control.release();
+                p.release(true);
+                req.budget_bytes = p.budget();
+                std::vector<int32_t> ids;
+                si::UnlimitedSvgTimes times{};
+                std::string verr;
+                bool stopped = false;
+                const auto stage_cb = [](const char* st) {
+                    std::printf("STAGE %s\n", st);
+                    std::fflush(stdout);
+                };
+                const auto step_cb = [&](int done, int total) -> bool {
+                    std::printf("STEP %d %d\n", done, total);
+                    std::fflush(stdout);
+                    return !in.stop().load();
+                };
+                if (keep_resident) {
+                    double open_s = 0.0;
+                    if (!svg_session.open(model_dir, req.max_tokens, req.budget_bytes, open_s, verr))
+                        throw std::runtime_error(verr);
+                    if (!svg_session.run(img, req, ids, times, verr, stage_cb, step_cb, &in.stop(), &stopped)) {
+                        if (stopped) throw si::QiStopped();
+                        throw std::runtime_error(verr);
+                    }
+                    times.load_s += open_s;
+                } else {
+                    svg_session.release();
+                    if (!si::UnlimitedSvgPipeline::run(model_dir, img, req, ids, times, verr, stage_cb, step_cb,
+                                                       &in.stop(), &stopped)) {
+                        if (stopped) throw si::QiStopped();
+                        throw std::runtime_error(verr);
+                    }
+                }
+                {
+                    std::ofstream out_f(out_ids, std::ios::binary | std::ios::trunc);
+                    if (!out_f) throw std::runtime_error("cannot write " + out_ids);
+                    for (size_t i = 0; i < ids.size(); ++i) out_f << (i ? "," : "") << ids[i];
+                    out_f << "\n";
+                    if (!out_f) throw std::runtime_error("short write " + out_ids);
+                }
+                std::printf("VECTORIZED tokens=%zu encode_s=%.4f load_s=%.4f prefill_s=%.4f decode_s=%.4f eos=%d\n",
+                            ids.size(), times.encode_s, times.load_s, times.prefill_s, times.decode_s,
+                            times.ended_with_eos ? 1 : 0);
             } else if (op == "AUXNEED") {   // AUXNEED <kind> <weights> <width> <height> [...]
                 std::string kind, weights;
+                ls >> kind >> weights;
+                if (!ls) throw std::invalid_argument("AUXNEED <sam3|sam3video|florence|birefnet|control|vectorize> <weights> ...");
+                if (kind == "vectorize") {
+                    int64_t a1 = 0, a2 = 0, a3 = 0;
+                    int max_tok = 30000;
+                    if (ls >> a1) {
+                        if (ls >> a2 >> a3) max_tok = static_cast<int>(a3);
+                        else max_tok = static_cast<int>(a1);
+                    }
+                    const si::UnlimitedSvgNeed vn = si::UnlimitedSvgPipeline::need_bytes(max_tok);
+                    size_t free = 0, total = 0;
+                    strata::gpu::mem_info(&free, &total);
+                    std::printf("NEED least_mib=%llu full_mib=%llu held_mib=%llu free_mib=%llu cap_mib=%llu host_mib=0\n",
+                                (unsigned long long) (vn.least >> 20), (unsigned long long) (vn.full >> 20),
+                                (unsigned long long) (p.held() >> 20), (unsigned long long) (free >> 20),
+                                (unsigned long long) (total >> 20));
+                    std::fflush(stdout);
+                    continue;
+                }
                 int64_t w = 0, h = 0;
-                ls >> kind >> weights >> w >> h;
-                if (!ls) throw std::invalid_argument("AUXNEED <sam3|sam3video|florence|birefnet|control> <weights> <width> <height> ...");
+                ls >> w >> h;
+                if (!ls) throw std::invalid_argument("AUXNEED <sam3|sam3video|florence|birefnet|control|vectorize> <weights> <width> <height> ...");
                 uint64_t need = 0, held = 0;
                 if (kind == "sam3") {
                     si::Sam3& m = aux.get<si::Sam3>(weights);
@@ -2039,6 +2157,7 @@ int serve(si::ImagePipeline& p) {
                 ups.release(what == "ALL");
                 aux.release(what == "ALL");
                 control.release();
+                svg_session.release();
                 std::printf("RELEASE ok\n");
             } else if (!op.empty()) {
                 throw std::invalid_argument("unknown request " + op);
@@ -2055,7 +2174,7 @@ int serve(si::ImagePipeline& p) {
             }
             std::string m = e.what();
             const bool auxiliary = op == "MATTE" || op == "SEGMENT" || op == "SEGV" || op == "FLORENCE" ||
-                                   op == "CONTROL" || op == "DETECT" || op == "COLORMAP";
+                                   op == "CONTROL" || op == "DETECT" || op == "COLORMAP" || op == "VECTORIZE";
             const bool refused = m.find("alloc_device:") != std::string::npos && m.find("refused") != std::string::npos;
             // a video's upscale too: refused past its plan (another program took the VRAM meanwhile), it starts again
             // once with every weight let go, its file written anew
@@ -2202,6 +2321,42 @@ int main(int argc, char** argv) {
     } trials_done;
     try {
         if (argc >= 2 && std::string(argv[1]) == "--upscale") return upscale_main(argc, argv);
+        // --vectorize <model_dir> <picture> <out_ids> [--temp F] [--top-p F] [--top-k N] [--max-tokens N] [--seed S]
+        if (argc >= 5 && std::string(argv[1]) == "--vectorize") {
+            const std::string model_dir = argv[2];
+            const std::string pic = argv[3];
+            const std::string out_ids = argv[4];
+            si::UnlimitedSvgRequest req;
+            for (int i = 5; i < argc; ++i) {
+                const std::string a = argv[i];
+                auto val = [&]() -> std::string {
+                    if (i + 1 >= argc) throw std::invalid_argument(a + " needs a value");
+                    return argv[++i];
+                };
+                if (a == "--temp") req.temperature = std::stof(val());
+                else if (a == "--top-p") req.top_p = std::stof(val());
+                else if (a == "--top-k") req.top_k = std::stoi(val());
+                else if (a == "--max-tokens") req.max_tokens = std::stoi(val());
+                else if (a == "--seed") req.seed = std::stoull(val());
+                else if (a == "--budget-mib") req.budget_bytes = std::stoull(val()) << 20;
+                else throw std::invalid_argument("unknown --vectorize option: " + a);
+            }
+            const si::QiRef img = read_image(pic);
+            std::vector<int32_t> ids;
+            si::UnlimitedSvgTimes times{};
+            std::string verr;
+            if (!si::UnlimitedSvgPipeline::run(model_dir, img, req, ids, times, verr))
+                throw std::runtime_error(verr);
+            std::ofstream out_f(out_ids, std::ios::binary | std::ios::trunc);
+            if (!out_f) throw std::runtime_error("cannot write " + out_ids);
+            for (size_t i = 0; i < ids.size(); ++i) out_f << (i ? "," : "") << ids[i];
+            out_f << "\n";
+            if (!out_f) throw std::runtime_error("short write " + out_ids);
+            std::printf("VECTORIZED tokens=%zu encode_s=%.4f load_s=%.4f prefill_s=%.4f decode_s=%.4f eos=%d\n",
+                        ids.size(), times.encode_s, times.load_s, times.prefill_s, times.decode_s,
+                        times.ended_with_eos ? 1 : 0);
+            return 0;
+        }
         // --detect <weights> <picture> [<threshold> [<masks>]]: the detector alone, no image model (tools and checks)
         if (argc >= 4 && std::string(argv[1]) == "--detect") {
             Detectors d;
@@ -2238,7 +2393,8 @@ int main(int argc, char** argv) {
         WordRead words(r, cli_loras); // the options that are the IMG line's words read through it (one reading)
         uint64_t budget = 0;
         int repeat = 1;
-        std::string edit_dit;
+        std::string edit_dit, decode_codes, upsampler, upsampler_vision, upsample_ids;
+        int upsample_max = 1024;
         int dit_q8 = -1;   // Mage-Flow: by the budget
         bool serving = false, dit_keep = true, ratio = false;
         for (int i = 1; i < argc; ++i) {
@@ -2249,8 +2405,13 @@ int main(int argc, char** argv) {
             };
             if (a == "--dit") dit = val();
             else if (a == "--vae") vae = val();
+            else if (a == "--decode-codes") decode_codes = val();
             else if (a == "--text") text = val();
             else if (a == "--vision") vision = val();
+            else if (a == "--upsampler") upsampler = val();
+            else if (a == "--upsampler-vision") upsampler_vision = val();
+            else if (a == "--upsample-ids") upsample_ids = val();
+            else if (a == "--upsample-max") upsample_max = std::stoi(val());
             else if (a == "--ratio-head") ratio_head = val();
             else if (a == "--ratio") ratio = true;
             else if (a == "--ref") ref_paths.push_back(val());
@@ -2278,15 +2439,63 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("unknown option " + a);
             }
         }
+        if (!decode_codes.empty()) {
+            if (vae.empty() || out.empty() || r.width <= 0 || r.height <= 0 || r.width % 16 != 0 || r.height % 16 != 0)
+                throw std::invalid_argument("--decode-codes requires --vae, --out, and positive 16-multiple --width/--height");
+            const int64_t gh = r.height / 16, gw = r.width / 16, n = gh * gw;
+            std::ifstream cf(decode_codes, std::ios::binary);
+            if (!cf) throw std::runtime_error("cannot open " + decode_codes);
+            std::vector<int32_t> codes(static_cast<size_t>(n));
+            if (!cf.read(reinterpret_cast<char*>(codes.data()), static_cast<std::streamsize>(n * 4)))
+                throw std::runtime_error(decode_codes + ": expected " + std::to_string(n * 4) + " bytes of int32 codes");
+            strata::prefill::Gemm::prepare();
+            void* s = strata::core::Runtime::get().create_stream();
+            si::NemotronLabsImageDecoder dec;
+            std::string derr;
+            if (!dec.open(vae, s, derr, false)) throw std::runtime_error(derr);
+            std::vector<uint8_t> rgba;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!dec.decode_codes(codes.data(), gh, gw, rgba, derr)) throw std::runtime_error(derr);
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            write_file(out, rgba);
+            std::printf("DECODE width=%lld height=%lld decode_s=%.4f weight_mib=%.2f scratch_mib=%.2f\n",
+                        static_cast<long long>(r.width), static_cast<long long>(r.height), dt,
+                        static_cast<double>(dec.weight_bytes()) / (1024.0 * 1024.0),
+                        static_cast<double>(dec.scratch_bytes(gh, gw)) / (1024.0 * 1024.0));
+            return 0;
+        }
+        // Standalone Stage 1 prompt upsampler CLI mode (--upsampler FILE --upsample-ids ...)
+        if (!upsample_ids.empty() && dit.empty()) {
+            if (upsampler.empty()) throw std::invalid_argument("--upsample-ids requires --upsampler");
+            std::vector<si::QiRef> urefs;
+            std::string uerr;
+            for (const std::string& path : ref_paths) {
+                si::QiRef f;
+                f.rgba = si::load_rgba8(path, f.width, f.height, uerr);
+                if (f.rgba.empty()) throw std::runtime_error(uerr);
+                urefs.push_back(std::move(f));
+            }
+            std::vector<int32_t> got;
+            double us = 0.0;
+            if (!si::PH3ImageUpsampler::generate(upsampler, upsampler_vision, parse_ids(upsample_ids), urefs,
+                                                 upsample_max, got, uerr, "", 4096, &us))
+                throw std::runtime_error(uerr);
+            std::string out_s;
+            for (size_t i = 0; i < got.size(); ++i) out_s += (i ? "," : "") + std::to_string(got[i]);
+            std::printf("UPSAMPLED upsample_s=%.4f tokens=%zu ids=%s\n", us, got.size(), out_s.c_str());
+            return 0;
+        }
         // the model is in the DiT's file, not in its extension: both Mage-Flow and HunyuanImage 3.0 are
         // safetensors, and HunyuanImage 3.0's says so in its header (hunyuanimage3_is_dit_file reads the header
         // alone, no weights)
         const bool safetensors = dit.size() > 12 && dit.compare(dit.size() - 12, 12, ".safetensors") == 0;
         const bool hunyuanimage3 = safetensors && si::hunyuanimage3_is_dit_file(dit);
-        const bool moss = !hunyuanimage3 && si::moss_is_dit(dit);
+        const bool nemotron = !safetensors && si::nemotron_labs_image_is_dit(dit);
+        const bool moss = !hunyuanimage3 && !nemotron && si::moss_is_dit(dit);
         const bool anima = safetensors && !hunyuanimage3 && !moss && si::anima_is_dit(dit);
-        const bool mage = safetensors && !hunyuanimage3 && !moss && !anima;
-        const bool need_text = !hunyuanimage3;
+        const bool p_h3_image = safetensors && !hunyuanimage3 && !moss && !anima && si::is_p_h3_image_dit(dit);
+        const bool mage = safetensors && !hunyuanimage3 && !moss && !anima && !p_h3_image;
+        const bool need_text = !hunyuanimage3 && !nemotron;
         if (dit.empty() || vae.empty() || (need_text && text.empty()) ||
             (!serving && ((out.empty() && !ratio) || (ids.empty() && r.te_rows == 0)))) {
             std::fprintf(stderr, "usage: %s --dit F --vae F --text F [--vision F] [--budget-mib M] (--ids 1,2,3 "
@@ -2322,6 +2531,10 @@ int main(int argc, char** argv) {
             auto h = std::make_unique<si::HunyuanImage3Pipeline>();
             if (!h->open(dit, vae, err, 0, vision, ratio_head)) throw std::runtime_error(err);
             pipe = std::move(h);
+        } else if (nemotron) {
+            auto n = std::make_unique<si::NemotronLabsImagePipeline>();
+            if (!n->open(dit, vae, err)) throw std::runtime_error(err);
+            pipe = std::move(n);
         } else if (moss) {
             auto m = std::make_unique<si::MossPipeline>();
             if (!m->open(dit, vae, text, err, dit_q8, vision)) throw std::runtime_error(err);
@@ -2331,6 +2544,10 @@ int main(int argc, char** argv) {
             if (!a->open(dit, vae, text, err, dit_q8)) throw std::runtime_error(err);
             a->set_lora_block_map(block_map);
             pipe = std::move(a);
+        } else if (p_h3_image) {
+            auto ph = std::make_unique<si::PH3ImagePipeline>();
+            if (!ph->open(dit, vae, text, err, upsampler, upsampler_vision)) throw std::runtime_error(err);
+            pipe = std::move(ph);
         } else if (mage) {
             auto m = std::make_unique<si::MfPipeline>();
             if (!m->open(dit, vae, text, err, dit_q8, edit_dit, vision, dit_keep)) throw std::runtime_error(err);

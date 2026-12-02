@@ -50,4 +50,9 @@ struct GdnShapes {
 void gdn_set_silu_gate(bool silu);
 bool gdn_silu_gate();
 
+/// How value heads pair with key/query heads when h_v > h_k: false (the default) modulo `h % h_k` (qwen4exp,
+/// qwen35moe); true grouped `h / (h_v / h_k)` (repeat_interleave, gigachat4).  Set before graphs are captured.
+void gdn_set_grouped_heads(bool grouped);
+bool gdn_grouped_heads();
+
 }  // namespace strata::kernels

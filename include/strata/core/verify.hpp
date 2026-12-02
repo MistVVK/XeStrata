@@ -27,11 +27,13 @@
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/kv_split_decode.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/moe_window.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/spec/spec_tree.hpp"
 
 #include "strata/core/gpu.hpp"
 
@@ -81,6 +83,7 @@ public:
     virtual bool commit_slot_prefixes(const int* keep, std::string& err) = 0;
     virtual bool wait_commit(std::string& err) = 0;
     virtual void set_sampling(const strata::kernels::SamplerParams& sp) = 0;
+    virtual void set_draft_dists(const strata::spec::DraftDist* dists, int n) { (void) dists; (void) n; }
     virtual void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) = 0;
     /// A slot's reply tail for its penalty window and its own logit bias (same process: the pointer is copied).
     virtual void set_slot_history(int slot, const int32_t* tail, int64_t n) = 0;
@@ -106,6 +109,11 @@ public:
                                  std::string& err) = 0;
     /// Same process: the last stage's final rows on its device (the drafter's input).
     virtual const float* final_R_all() const = 0;
+    /// Soft-releases GPU spin waits on this stage and downstream stages (watchdog / WINDOW_REDO).
+    virtual void release_gpu_waits() {}
+    /// Recovers stream and in-place window state after a soft release so the window can be retried.
+    virtual bool recover_after_release(std::string& err) { (void) err; return true; }
+    virtual bool was_released() const { return false; }
 };
 
 /// The next stage in this process: the calls go to its Verifier, and the rows are copied into its hand-off when it
@@ -121,6 +129,7 @@ public:
     bool commit_slot_prefixes(const int* keep, std::string& err) override;
     bool wait_commit(std::string& err) override;
     void set_sampling(const strata::kernels::SamplerParams& sp) override;
+    void set_draft_dists(const strata::spec::DraftDist* dists, int n) override;
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) override;
     void set_slot_history(int slot, const int32_t* tail, int64_t n) override;
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) override;
@@ -137,6 +146,9 @@ public:
     bool window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                          std::string& err) override;
     const float* final_R_all() const override;
+    void release_gpu_waits() override;
+    bool recover_after_release(std::string& err) override;
+    bool was_released() const override;
 
 private:
     Verifier* next_ = nullptr;
@@ -165,6 +177,14 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Whether this verifier can run parallel ancestor-mask speculative tree verification (omega mode).
+    bool tree_verify_supported() const;
+    /// Parallel verify of a multi-branch / multi-level speculative tree with ancestor masks; writes argmax per node.
+    bool run_tree(const strata::spec::SpecTree& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                  std::string& err);
+    /// Commit the winning greedy path of the last run_tree(), keeping KV, QSA indexer, PLE, and GDN bit-exact.
+    bool commit_tree(const strata::spec::SpecTree& tree, const strata::spec::SpecTree::WalkResult& walk,
+                     PoolMultiFn pool, void* user, std::string& err);
     /// Whether the last run() captured its window's graph: that round's time is mostly the capture's, not the window's
     bool captured_last() const { return captured_last_; }
     size_t captured_graph_bytes() const { return graph_bytes_max_; }
@@ -172,6 +192,23 @@ public:
     /// Whether a window of T tokens can run without running the card out of memory: its graph is captured already,
     /// or the VRAM free leaves room to capture it (half as much again as the most a capture has taken, and 64 MiB)
     bool window_fits(int T) const;
+    /// Free other single-request window graphs (largest first, keeping `keep_t` and any in-flight size) until
+    /// `window_fits(keep_t)` holds or nothing remains to free (#3702).
+    bool evict_windows_for(int keep_t, int& evicted_count, std::string& err);
+    /// Drop every captured single-request window graph; each size captures again on its next use (#5188).
+    bool drop_window_graphs(int& dropped, std::string& err);
+    void set_no_window_eviction(bool on) { no_window_eviction_ = on; }
+    /// Watchdog-safe soft release of this stage's and downstream stages' GPU waits (WINDOW_REDO).
+    void release_gpu_waits();
+    /// Whether this stage (or a downstream stage) was soft-released since the last recovery.
+    bool was_released() const;
+    /// Whether a T-token window can be safely retried after a soft release (not a 1-token self-committing window).
+    bool redo_safe(int T) const;
+    /// Drains streams, resets handshake flags, restores in-place QSA idx_tail and PLE history, and clears release state.
+    bool recover_after_release(std::string& err);
+    /// Per-window timing from the most recent `run()` call (for PcieAutoTuner).
+    double last_window_wait_ms() const noexcept { return last_win_wait_ms_; }
+    double last_window_pool_ms() const noexcept { return last_win_pool_ms_; }
     /// The head's raw logits for the first `rows` tokens of the last window (the last stage's head):
     /// `rows` x n_vocab floats into `host`.  For --dump-logits; call after `run`, before the next window.
     bool read_logits(int rows, float* host, std::string& err) const;
@@ -182,7 +219,19 @@ public:
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         sampling_.allowed = allowed_on_ ? allowed_device_ : nullptr;
+        draft_dists_n_ = 0;
         if (next_) next_->set_sampling(sp);
+    }
+    /// Bind top-K draft distributions for the next sampled verify window (Traversal Verification / RRS).
+    /// Consumed by the next sampled `run()` / `run_tree()` / `pl_finish()`; pass `(nullptr, 0)` to clear.
+    void set_draft_dists(const strata::spec::DraftDist* dists, int n) {
+        if (dists != nullptr && n > 0) {
+            draft_dists_n_ = n < strata::kernels::kWindowMaxT ? n : strata::kernels::kWindowMaxT;
+            for (int i = 0; i < draft_dists_n_; ++i) draft_dists_[i] = dists[i];
+        } else {
+            draft_dists_n_ = 0;
+        }
+        if (next_) next_->set_draft_dists(dists, n);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
@@ -452,6 +501,8 @@ public:
 
 private:
     bool capture(int T, std::string& err);
+    bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    bool no_window_eviction_ = false;
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -485,11 +536,17 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph; N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};   ///< the slots of the last batch window's rows
+    bool last_batch_below_bound_ = false;                 ///< whether the last batch window used the below-bound graph
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
         std::vector<int> k;
         k.reserve((size_t) S + 1);
         k.push_back(hbase);
         for (int t = 0; t < S; ++t) k.push_back(rows[t]);
+        return k;
+    }
+    static std::vector<int> exec_batch_key(const int* rows, int S, int hbase, bool below_bound) {
+        std::vector<int> k = batch_key(rows, S, hbase);
+        k.push_back(below_bound ? 1 : 0);
         return k;
     }
     int row_base_ = 0;                     ///< a batch window's first hand-off row (its slot group's base)
@@ -516,7 +573,7 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[strata::kernels::kWindowMaxT] = {};
-    bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_batch(const int* rows, int S, int hbase, bool below_bound, std::string& err);
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     // STRATA_PIPED_MTP (init_deferred_commit): the saved rows, laid out as the window scratch (global layer index) with
     // dc_rows_ rows per layer instead of max_t_; the slots' accepted prefixes (mapped and device, 2 + max_t_ per slot)
@@ -531,9 +588,16 @@ private:
     bool sample_rows(int S, std::string& err);
     bool res_graph_ = false;
     bool recording_res_ = false;
+    bool use_tw_ = false;
+    bool qsa_below_bound_ = false;
     strata::gpu::Graph* exec_res_[strata::kernels::kWindowMaxT + 1] = {};
+    int8_t exec_tw_[strata::kernels::kWindowMaxT + 1] = {};       ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound
+    int8_t exec_res_tw_[strata::kernels::kWindowMaxT + 1] = {};   ///< -1 none, 0 full QSA, 1 twindex, 2 below exact bound
     bool all_resident() const;
+    bool stage_qsa_below_bound(int64_t max_n_kv, bool want_tw) const;
+    bool batch_qsa_below_bound(const int* rows, int S, const int64_t* pos) const;
     bool capture_res(int T, std::string& err);
+    bool prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err);
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     std::vector<int> tap_req_, tap_layers_;   ///< set_taps: the DFlash2 drafter's tap layers (this stage's share)
     std::vector<int> tap_slot_;          ///< layer -> its tap index (-1: not tapped)
@@ -546,6 +610,9 @@ private:
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
     bool record_window(int T, strata::gpu::Stream cs, std::string& err);
+    KvSplitDecode kv_split_;
+    PoolMultiFn eager_pool_ = nullptr;
+    void* eager_user_ = nullptr;
     static constexpr int kProfPer = 33;              // stamps per layer (32 left the hc-read second half's up-stamp
                                                      // at slot 32 = the next layer's slot 0: upstream e5b47dd)
     bool prof_on_ = false;
@@ -596,6 +663,12 @@ private:
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
+    strata::kernels::SampleCandidates* h_cand_ = nullptr;       // mapped: T filtered candidate rows (traversal)
+    strata::kernels::SampleCandidates* m_cand_ = nullptr;
+    strata::spec::DraftDist draft_dists_[strata::kernels::kWindowMaxT] = {};
+    int draft_dists_n_ = 0;
+    bool ensure_cand_buf(std::string& err);
+    bool try_traversal_verify(int T, const int32_t* tokens, int64_t pos0, int32_t* out, std::string& err);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyNarrowT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
@@ -611,6 +684,14 @@ private:
     bool rt_dump_ = false, rt_replay_ = false;
     int rt_req_ = -1;
     int64_t rt_pos0_ = INT64_MAX;
+    // Speculative tree verify (omega mode): ancestor mask + single-layer reusable GDN parent scratch.
+    const strata::spec::SpecTree* tree_cur_ = nullptr;
+    int32_t tree_pos0_ = 0;
+    uint32_t* tree_mask_dev_ = nullptr;
+    float* tree_save_R_ = nullptr;
+    std::vector<float*> tree_gdn_tmp_;
+    std::vector<float*> tree_conv_tmp_;
+    bool ensure_tree_bufs(std::string& err);
     strata::gpu::Event* commit_done_ = nullptr;   // recorded after an async commit (set_commit_async)
     bool commit_pending_ = false;
     // the routed experts' protocol with the host: the mapped doorbell, ids, weights, CPU rows, flags and plans, the
@@ -632,6 +713,12 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
+    // Looped Flash-Next adapter: the core's residual checkpoints and the GDN alpha/beta LoRA staging
+    float* R_anchor_ = nullptr;                               // T * hc * n_embd: the core's pass-0 input
+    float* R_mprev_ = nullptr;                                // T * hc * n_embd: the previous pass's core output
+    float* R_m0_ = nullptr;                                   // T * hc * n_embd: pass-0 core output (LoopCD reference)
+    float* ab_alpha_ = nullptr;                               // T * ssm_v_heads: alpha projection + LoRA, pre-gate
+    float* ab_beta_ = nullptr;                                // T * ssm_v_heads: beta projection + LoRA, pre-gate
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr;
     int32_t* ids_ = nullptr;
@@ -645,7 +732,14 @@ private:
     float* ple_val_ = nullptr;   ///< device 1: a one-token window's n_keep (it commits itself)
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    float* redo_hist_ = nullptr;                              // WINDOW_REDO: PLE history snapshot before launch
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    int max_in_ = 0;
+    bool dyn_scratch_ = false;
+    DynamicDeviceScratch xq_dyn_;
+    double last_win_wait_ms_ = 0.0;
+    double last_win_pool_ms_ = 0.0;
+    bool ensure_batch_scratch(int batch_t, std::string& err);
 };
 
 }  // namespace strata::core

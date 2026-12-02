@@ -57,9 +57,12 @@ sycl::queue& queue_for(void* stream, bool required) {
 // values (the doorbell's mapped copies, written here instead of copied after)
 template <int NPL>
 inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t* ids, float* weights, int32_t* ids2,
-                        float* weights2, int n_expert = NPL * 32, int k = 10) {
+                        float* weights2, int n_expert = NPL * 32, int k = 10, bool norm = true, float scale = 1.0f,
+                        int ced_native_k = 0, float ced_theta = 0.0f) {
         const int lane = (int) sg.get_local_linear_id();
         const bool full = n_expert == NPL * 32;
+        const int k_sel = (ced_native_k > k) ? ced_native_k : k;
+        const bool ced_dyn = (ced_theta > 0.0f && ced_theta < 0.99f);
         float values[NPL];
         for (int i = 0; i < NPL; ++i) values[i] = full || lane + i * 32 < n_expert ? logits[lane + i * 32] : -INFINITY;
         float maximum = -INFINITY;
@@ -82,7 +85,8 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
         // Pro B70: the routing table kept its old contents).  The picks, their order and the ties are the same.
         uint32_t picked = 0;
         float selected = 0.0f, selected_sum = 0.0f;
-        for (int rank = 0; rank < k; ++rank) {
+        int32_t my_id = -1;
+        for (int rank = 0; rank < k_sel; ++rank) {
             float best = -INFINITY;
             int expert = lane;
             for (int i = 0; i < NPL; ++i) {
@@ -92,20 +96,37 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
                 better(best, expert, sycl::permute_group_by_xor(sg, best, mask), sycl::permute_group_by_xor(sg, expert, mask));
             if ((expert & 31) == lane) {
                 picked |= 1u << (expert / 32);
-                ids[rank] = expert;
-                if (ids2 != nullptr) ids2[rank] = expert;
                 // Deliberately accumulate by WINNING EXPERT lane, not output rank.
                 // Multiple selected experts in one lane add in selection order.
                 selected_sum += best;
             }
-            if (rank == lane) selected = best;
+            if (rank == lane) {
+                selected = best;
+                my_id = expert;
+            }
         }
         for (int mask = 16; mask; mask >>= 1) selected_sum += sycl::permute_group_by_xor(sg, selected_sum, mask);
         selected_sum = sycl::max(selected_sum, 6.103515625e-5f);
-        const float inverse_selected_sum = 1.0f / selected_sum;
-        if (lane < k) {
-            weights[lane] = selected * inverse_selected_sum;
-            if (weights2 != nullptr) weights2[lane] = selected * inverse_selected_sum;
+        const float mult = norm ? (scale / selected_sum) : scale;
+        if (ced_dyn) {
+            const float p_cum = sycl::inclusive_scan_over_group(sg, lane < k_sel ? selected : 0.0f, sycl::plus<float>());
+            const float s_score = selected / (p_cum + 1e-9f);
+            const int fail = (lane > 0 && lane < k && s_score < ced_theta) ? 1 : 0;
+            const int cum_fail = sycl::inclusive_scan_over_group(sg, fail, sycl::plus<int>());
+            const bool keep = (cum_fail == 0);
+            if (lane < k) {
+                const int32_t out_id = keep ? my_id : -1;
+                const float out_w = keep ? (selected * mult) : 0.0f;
+                ids[lane] = out_id;
+                weights[lane] = out_w;
+                if (ids2 != nullptr) ids2[lane] = out_id;
+                if (weights2 != nullptr) weights2[lane] = out_w;
+            }
+        } else if (lane < k) {
+            ids[lane] = my_id;
+            weights[lane] = selected * mult;
+            if (ids2 != nullptr) ids2[lane] = my_id;
+            if (weights2 != nullptr) weights2[lane] = selected * mult;
         }
 }
 
@@ -114,7 +135,8 @@ inline void top10_token(const sycl::sub_group& sg, const float* logits, int32_t*
 // the prompt's former kernel's 0.0128)
 template <int NPL>
 sycl::event launch_native_router(sycl::queue& q, const float* logits_all, int32_t* ids_all, float* weights_all, int n_tok,
-                                 int n_expert, int k) {
+                                 int n_expert, int k, bool norm = true, float scale = 1.0f, int ced_native_k = 0,
+                                 float ced_theta = 0.0f) {
     const int per = n_tok >= 8 ? 8 : 1;
     return q.parallel_for(sycl::nd_range<1>((size_t) ((n_tok + per - 1) / per) * per * WARP, (size_t) per * WARP),
                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
@@ -122,19 +144,25 @@ sycl::event launch_native_router(sycl::queue& q, const float* logits_all, int32_
         const size_t tok = it.get_group(0) * per + sg.get_group_linear_id();
         if (tok >= (size_t) n_tok) return;   // uniform over the sub-group
         top10_token<NPL>(sg, logits_all + tok * n_expert, ids_all + tok * k, weights_all + tok * k, nullptr, nullptr,
-                         n_expert, k);
+                         n_expert, k, norm, scale, ced_native_k, ced_theta);
     });
 }
 
 // NPL: the fewest values a lane that hold n_expert (<= 1,024)
 sycl::event router_top_k_launch(sycl::queue& q, const float* logits, int32_t* ids, float* weights, int n_tok,
-                                int n_expert, int k) {
-    if (n_expert <= 32) return launch_native_router<1>(q, logits, ids, weights, n_tok, n_expert, k);
-    if (n_expert <= 64) return launch_native_router<2>(q, logits, ids, weights, n_tok, n_expert, k);
-    if (n_expert <= 128) return launch_native_router<4>(q, logits, ids, weights, n_tok, n_expert, k);
-    if (n_expert <= 256) return launch_native_router<8>(q, logits, ids, weights, n_tok, n_expert, k);
-    if (n_expert <= 512) return launch_native_router<16>(q, logits, ids, weights, n_tok, n_expert, k);
-    return launch_native_router<32>(q, logits, ids, weights, n_tok, n_expert, k);
+                                int n_expert, int k, bool norm = true, float scale = 1.0f, int ced_native_k = 0,
+                                float ced_theta = 0.0f) {
+    if (n_expert <= 32)
+        return launch_native_router<1>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k, ced_theta);
+    if (n_expert <= 64)
+        return launch_native_router<2>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k, ced_theta);
+    if (n_expert <= 128)
+        return launch_native_router<4>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k, ced_theta);
+    if (n_expert <= 256)
+        return launch_native_router<8>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k, ced_theta);
+    if (n_expert <= 512)
+        return launch_native_router<16>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k, ced_theta);
+    return launch_native_router<32>(q, logits, ids, weights, n_tok, n_expert, k, norm, scale, ced_native_k, ced_theta);
 }
 
 void launch_native_router_n(sycl::queue& q, const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert) {
@@ -158,13 +186,14 @@ inline void bump_host(uint32_t* p) {
 // The one router, the native one at any width (router_top_k_launch below).  Its reading is ggml's (FP32, the sum a
 // butterfly), not ref/moe.py's double one this replaced: the ids and weights may differ by rounding.
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream) {
+                  void* stream, bool norm, float scale, int ced_native_k, float ced_theta) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
-    if (k > 32 || k >= n_expert || n_expert > 1024)
-        throw core::DeviceError("router_top10: top " + std::to_string(k) + " of " + std::to_string(n_expert) +
+    const int k_sel = (ced_native_k > k) ? ced_native_k : k;
+    if (k_sel > 32 || k_sel >= n_expert || n_expert > 1024)
+        throw core::DeviceError("router_top10: top " + std::to_string(k_sel) + " of " + std::to_string(n_expert) +
                                 " experts is past the kernel's top 32 of 1,024");
     auto& q = queue_for(stream, false);
-    const auto e = router_top_k_launch(q, logits, ids, weights, n_tokens, n_expert, k);
+    const auto e = router_top_k_launch(q, logits, ids, weights, n_tokens, n_expert, k, norm, scale, ced_native_k, ced_theta);
     if (!stream) core::Runtime::get().wait(e, "router_top10");
 }
 

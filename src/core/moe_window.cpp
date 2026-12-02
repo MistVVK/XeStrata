@@ -20,6 +20,7 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -64,10 +65,13 @@ MoeWindow::~MoeWindow() {
         strata::gpu::stream_sync(c);
         strata::gpu::stream_destroy(c);
     }
-    for (void* p : {(void*) h_x_, (void*) h_ids_, (void*) h_w_, (void*) h_ymiss_, (void*) h_seq_, (void*) h_flag_,
-                    (void*) h_flagA_, (void*) h_flagB_, (void*) h_plan_, arena_, (void*) skip_, (void*) slot_off_d_,
+    for (void* p : {(void*) h_x_, (void*) h_ids_, (void*) h_w_, (void*) h_ymiss_, (void*) h_seq_,
+                    (void*) h_plan_, arena_, (void*) skip_, (void*) slot_off_d_,
                     (void*) h_latxl_, (void*) h_latact0_, (void*) h_xlseq_, (void*) lat_labels_dev_})
         if (p != nullptr) strata::gpu::free(p);
+    strata::gpu::free_signal_u32(h_flag_);
+    strata::gpu::free_signal_u32(h_flagA_);
+    strata::gpu::free_signal_u32(h_flagB_);
     if (lat_du_owned_) {
         if (lat_d_ != nullptr) strata::gpu::free(lat_d_);
         if (lat_u_ != nullptr) strata::gpu::free(lat_u_);
@@ -87,7 +91,8 @@ bool MoeWindow::resident_graph_on() {
 
 bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (shape.n_embd <= 0 || shape.n_embd % 256 || shape.n_expert <= 0 || shape.k < 1 || shape.k > 64 ||
+    const int64_t embd_align = lay.native ? 32 : 256;
+    if (shape.n_embd <= 0 || shape.n_embd % embd_align || shape.n_expert <= 0 || shape.k < 1 || shape.k > 64 ||
         shape.max_t < 1 || shape.max_t > strata::kernels::kVerifyMaxT) {   // (the CPU's jobs take it in parts)
         err = "moe window: the shape is out of range";
         return false;
@@ -103,6 +108,15 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
     for (int64_t l = 0; l < lay.n_layers; ++l) {
         max_ff = std::max<int64_t>(max_ff, lay.native ? lay.fmt[(size_t) l].n_ff : strata::kernels::cpu::FF);
         bf16_ = bf16_ || (lay.native && lay.fmt[(size_t) l].gu_type == 30);
+    }
+    max_ff_ = max_ff;
+    mixed_ = lay.mixed();
+    dyn_scratch_ = dynamic_mmvq_scratch_on();
+    {
+        size_t fb = 0, tb = 0;
+        strata::gpu::mem_info(&fb, &tb);
+        const VramTierProfile vp = detect_vram_tier_profile(tb, fb);
+        staging_blobs_ = std::clamp<int64_t>(vp.moe_staging_blobs, 2, kStagingBlobs);
     }
 
     // ---- the latent MoE (Edge0): the experts' width differs from the shell's.  D/U are one pair a layer,
@@ -215,9 +229,9 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+              strata::gpu::alloc_signal_u32(&h_flag_, &m_flag_) &&
+              strata::gpu::alloc_signal_u32(&h_flagA_, &m_flagA_) &&
+              strata::gpu::alloc_signal_u32(&h_flagB_, &m_flagB_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (ok && latent_) {
         const uint64_t ELL = (uint64_t) lat_ELL_, G = (uint64_t) lat_G_;
@@ -242,18 +256,22 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         parts_ = b.take<float>(T * K * N);
         hit_out_ = b.take<float>(T * K * N);
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * lay.max_blob);
+        staging_ = b.take<uint8_t>((uint64_t) staging_blobs_ * lay.max_blob);
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xf_ = b.take<float>(bf16_ ? T * N : 0);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34);
         hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
-            strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), shape.n_embd, max_ff),
-            strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), max_ff)));
+        if (!dyn_scratch_) {
+            hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
+                strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), shape.n_embd, max_ff),
+                strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), max_ff)));
+        }
         if (lay.mixed()) {
             bih3_types_ = b.take<uint8_t>((uint64_t) lay.n_layers * (uint64_t) lay.n_expert * 2);
-            bih3_scratch_ = b.take<uint8_t>(strata::kernels::bih3_r1q2_grouped_scratch_bytes(
-                (int64_t) (T * K), shape.n_embd, max_ff));
+            if (!dyn_scratch_) {
+                bih3_scratch_ = b.take<uint8_t>(strata::kernels::bih3_r1q2_grouped_scratch_bytes(
+                    (int64_t) (T * K), shape.n_embd, max_ff));
+            }
         }
         if (latent_) {
             const uint64_t ELL = (uint64_t) lat_ELL_, G = (uint64_t) lat_G_;
@@ -276,6 +294,9 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
     Bump real;
     real.base = (uint8_t*) arena_;
     carve(real);
+    if (dyn_scratch_) {
+        if (!ensure_batch_scratch(std::min(shape.max_t, 4), err)) return false;
+    }
     if (lay.mixed()) {
         std::vector<uint8_t> types((size_t) lay.n_layers * (size_t) lay.n_expert * 2);
         for (int64_t l = 0; l < lay.n_layers; ++l) for (int64_t e = 0; e < lay.n_expert; ++e) {
@@ -435,7 +456,7 @@ void MoeWindow::set_plan_slot(int grp, int groups) {
     sink_.ptr = reinterpret_cast<unsigned long long*>(base + ptr_off);
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
-    const int64_t per = groups == 2 ? kStagingBlobs / 2 : kStagingBlobs;   // a split window's groups halve staging
+    const int64_t per = groups == 2 ? staging_blobs_ / 2 : staging_blobs_;   // a split window's groups halve staging
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.staging_cap = per;
 }
@@ -457,7 +478,8 @@ void MoeWindow::raise_flag_b_ordered(uint32_t want) {
     // in stream order behind the copies, as fetch_dma raises it: once the stream holds copies every raise goes
     // through it, so the stores land in ring order and flag B only rises
     try {
-        strata::kernels::mapped_flag_store(m_flagB_, want, copy_);
+        if (!strata::gpu::stream_write_u32(m_flagB_, want, copy_))
+            strata::kernels::mapped_flag_store(m_flagB_, want, copy_);
     } catch (const std::exception& e) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
         std::fprintf(stderr, "xestrata DMA: ordered flag B completion failed: %s\n", e.what());
@@ -475,9 +497,10 @@ void MoeWindow::fetch_dma(void* ctx, const uint8_t* const* src, int n, const siz
     uint8_t* stage = (uint8_t*) w->sink_.staging;   // this group's half in a split window
     for (int i = 0; i < n; ++i) strata::gpu::copy_async(stage + (size_t) i * stride, src[i], bytes[i], w->copy_);
     w->copy_used_ = true;
-    // flag B by a kernel behind the copies on the same in-order stream: a host function there cost the RTX 4070's
-    // SYCL ~0.2 ms of the pool's time a layer (Edge0-120B-q3k, 32K: 0.23 of 0.73 ms a layer's call, 2026-11-15)
-    strata::kernels::mapped_flag_store(w->m_flagB_, want, w->copy_);
+    // flag B in stream order behind the copies: hardware stream write op where usable, else a 1-thread store kernel
+    // (a host function there cost the RTX 4070's SYCL ~0.2 ms of the pool's time a layer, 2026-11-15)
+    if (!strata::gpu::stream_write_u32(w->m_flagB_, want, w->copy_))
+        strata::kernels::mapped_flag_store(w->m_flagB_, want, w->copy_);
 }
 
 void MoeWindow::publish_plan(void* ctx) {
@@ -507,16 +530,25 @@ bool MoeWindow::route_publish(int tb, int n, const float* logits, int32_t* ids, 
                                            m_seq_, cs);
 }
 
-void MoeWindow::expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready) {
+void MoeWindow::expert_input(int tb, int n, const float* x, strata::gpu::Stream cs, bool q8_ready, bool direct_bf16) {
     using namespace strata::kernels;
     const int64_t N = sh_.n_embd;
+    if (bf16_) {
+        // BF16 experts read FP32 rows directly in native_expert_grouped_bf16; never quantize to Q8_1/Q8_0.
+        if (direct_bf16 && tb == 0) {
+            bf16_x_direct_ = x;
+            return;
+        }
+        bf16_x_direct_ = nullptr;
+        copy_from_mapped(nat_xf_ + (size_t) tb * N, x, (int64_t) n * N, cs);
+        return;
+    }
     if (cpu::expert_layout().native) {
         if (!q8_ready) quantize_q8_1(x, nat_xq(tb), N, n, Q81Rule::Canon, cs);
     } else {
         quantize_q8_0_scaled(x, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N,
                              cs);
     }
-    if (bf16_) copy_from_mapped(nat_xf_ + (size_t) tb * N, x, (int64_t) n * N, cs);   // the BF16 experts' FP32 rows
 }
 
 void MoeWindow::publish(int tb, int n, const float* x, const int32_t* ids, const float* w, strata::gpu::Stream cs) {
@@ -662,6 +694,10 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
     const int64_t N = sh_.n_embd, K = sh_.k;
     const int64_t cap = (int64_t) n * K, capx = (int64_t) sh_.max_t * K;
     const auto stamp = [&](int i) { if (mode.stamp) mode.stamp(i); };
+    const auto wait_flag = [](const uint32_t* flag, uint32_t want, strata::gpu::Stream on) {
+        if (!strata::gpu::stream_wait_u32_ge(flag, want, on))
+            wait_flag_ge(flag, want, on);
+    };
     int32_t* pl = plan_dev(grp);
     uint32_t* skip = skip_ != nullptr ? skip_ + grp : nullptr;
     const bool dp = mode.device_plan && skip != nullptr;
@@ -674,7 +710,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
         wait_flag_ge_or(m_flagA_, ring, skip, cs);
         copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip, ring, cs);
     } else {
-        wait_flag_ge(m_flagA_, ring, cs);   // the pool published this group's GPU plan
+        wait_flag(m_flagA_, ring, cs);   // the pool published this group's GPU plan
         copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
     }
     stamp(19);
@@ -710,12 +746,13 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                 bih3_r1q2_grouped(L, gp, gs, gn, p_dst, p_tok, grid_groups, cap, nat_xq(tb), bih3_scratch_, hit_out, cs);
                 return;
             }
-            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type);
+            NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, f.has_gate);
             L.act = f.act;
             L.situ_beta = f.situ_beta;
             L.situ_linear_beta = f.situ_linear_beta;
             if (f.gu_type == 30) {
-                native_expert_grouped_bf16(L, gp, gs, gn, p_dst, p_tok, cap, cap, nat_xf_ + (size_t) tb * N,
+                const float* xf = (tb == 0 && bf16_x_direct_ != nullptr) ? bf16_x_direct_ : (nat_xf_ + (size_t) tb * N);
+                native_expert_grouped_bf16(L, gp, gs, gn, p_dst, p_tok, cap, cap, xf,
                                            hit_scratch_, hit_out, cs, grid_groups);
                 return;
             }
@@ -731,9 +768,9 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
     auto pcie_share = [&](strata::gpu::Stream on) {
         if (segmented_) {}                                  // landed before the host launched this segment
         else if (dp) wait_flag_ge_or(m_flagB_, ring, skip, on);
-        else wait_flag_ge(m_flagB_, ring, on);              // the PCIe share is in staging (DMA) or mapped
+        else wait_flag(m_flagB_, ring, on);                 // the PCIe share is in staging (DMA) or mapped
         if (sink_.pcie_mode == 2) {                         // stage it with a copy kernel, then point at staging
-            const int64_t per = groups == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+            const int64_t per = groups == 2 ? staging_blobs_ / 2 : staging_blobs_;
             uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
             const int64_t stride = (int64_t) (lay.mixed() ? lay.max_blob : lay.blob_bytes(layer));
             if (lay.mixed()) {
@@ -823,14 +860,14 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             } else if (lat_u_gpu_) {
                 // the pool's q8_1 rows of h are in the mapped buffer (its U on the GPU, into parts; the GPU's own
                 // rows zeroed there, the hit path adds their U product)
-                if (!segmented_) wait_flag_ge(m_flag_, ring, cs);
+                if (!segmented_) wait_flag(m_flag_, ring, cs);
                 stamp(23);
                 // ylq (this group's rows) holds the pool's rows on the device: the GPU's U above read it before,
                 // in stream order
                 latent_u_matvec(lat_u_at(layer, u_bytes), reinterpret_cast<const uint8_t*>(ymiss), ylq,
                                 ids, labels, p_dst, p_counts + 1, lay.n_expert, cap, (int) ELL, (int) N, parts, cs, lat_fmt_);
             } else {
-                if (!segmented_) wait_flag_ge(m_flag_, ring, cs);   // the CPU's H-wide contributions
+                if (!segmented_) wait_flag(m_flag_, ring, cs);   // the CPU's H-wide contributions
                 stamp(23);
                 if (mode.rows_only)
                     copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
@@ -856,8 +893,8 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
         }
         grouped(p_ptr, p_start, p_counts, cap);
         stamp(20);
-        if (mode.resident) {   // no PCIe share and no CPU share: the CPU's rows are zeros
-            copy_or_zero_from_mapped(parts, ymiss, (long long) n * K * N, skip, ring, cs);
+        if (mode.resident) {   // no PCIe share and no CPU share: the CPU's rows are zeros (skipped when combine reads hit_out directly)
+            if (!mode.direct_combine) copy_or_zero_from_mapped(parts, ymiss, (long long) n * K * N, skip, ring, cs);
             return true;
         }
         if (fb) {
@@ -875,7 +912,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
             if (!segmented_) wait_flag_ge_or(m_flag_, ring, skip, cs);
             copy_or_zero_from_mapped(parts, ymiss, (long long) n * K * N, skip, ring, cs);
         } else {
-            if (!segmented_) wait_flag_ge(m_flag_, ring, cs);   // the CPU's share is in the mapped rows
+            if (!segmented_) wait_flag(m_flag_, ring, cs);   // the CPU's share is in the mapped rows
             stamp(23);
             if (mode.rows_only)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                 copy_rows_from_mapped(parts, ymiss, (int64_t) n * K, N, p_dst, p_counts + 1, cs);
@@ -897,9 +934,13 @@ void MoeWindow::add_hits(int grp, int tb, int n, strata::gpu::Stream cs) {
 }
 
 void MoeWindow::combine(int grp, int tb, int n, const float* w, const float* shared, float* out,
-                        const float* shared_gate, strata::gpu::Stream cs) {
+                        const float* shared_gate, strata::gpu::Stream cs, bool resident, bool add_out) {
     using namespace strata::kernels;
     const int64_t N = sh_.n_embd, K = sh_.k, capx = (int64_t) sh_.max_t * K;
+    if (resident && !latent_) {
+        native_moe_combine_multi(hit_out(tb), w, shared, out, N, K, n, cs, shared_gate, nullptr, add_out);
+        return;
+    }
     const int32_t* pl = plan_dev(grp);
     const int32_t* p_dst = pl + 4 + capx + 1;
     if (native_moe_fuse_hits()) {   // the hit rows added inside the combine (the same bits, a launch fewer)
@@ -918,7 +959,39 @@ void MoeWindow::reset() {
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
     wait_marked_ = false;
+    released_.store(false, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+bool MoeWindow::ensure_batch_scratch(int batch_t, std::string& err, bool* reallocated) {
+    if (reallocated != nullptr) *reallocated = false;
+    if (!dyn_scratch_) return true;
+    const int want_t = std::clamp(batch_t, 1, sh_.max_t);
+    if (hit_scratch_dyn_.batch_cap() >= want_t && (!mixed_ || bih3_scratch_dyn_.batch_cap() >= want_t)) return true;
+    const int64_t entries = static_cast<int64_t>(want_t) * sh_.k;
+    const size_t hit_bytes = std::max<size_t>(
+        static_cast<size_t>(strata::kernels::moe_hit_grouped_scratch_bytes(entries, sh_.n_embd, max_ff_)),
+        strata::kernels::native_expert_scratch_bytes(entries, max_ff_));
+    bool moved_hit = false;
+    if (!hit_scratch_dyn_.ensure(hit_bytes, err, &moved_hit)) {
+        err = "moe window hit scratch: " + err;
+        return false;
+    }
+    hit_scratch_ = hit_scratch_dyn_.data();
+    hit_scratch_dyn_.set_batch_cap(want_t);
+    bool moved_bih = false;
+    if (mixed_) {
+        const size_t bih_bytes =
+            static_cast<size_t>(strata::kernels::bih3_r1q2_grouped_scratch_bytes(entries, sh_.n_embd, max_ff_));
+        if (!bih3_scratch_dyn_.ensure(bih_bytes, err, &moved_bih)) {
+            err = "moe window R1Q2 scratch: " + err;
+            return false;
+        }
+        bih3_scratch_ = bih3_scratch_dyn_.data();
+        bih3_scratch_dyn_.set_batch_cap(want_t);
+    }
+    if (reallocated != nullptr) *reallocated = moved_hit || moved_bih;
+    return true;
 }
 
 bool MoeWindow::mark_done(strata::gpu::Stream cs, std::string& err) {
@@ -940,9 +1013,14 @@ bool MoeWindow::wait_ring(uint32_t want, strata::gpu::Stream cs, const char* who
     const Clock::time_point a = Clock::now();
     auto last_flush = a;
     uint32_t spins = 0;
+    const uint32_t check_mask = strata::platform::spin_check_mask();
     while (*seq < want) {
-        _mm_pause();
-        if ((++spins & 1023u) != 0) continue;
+        if (released_.load(std::memory_order_acquire)) {
+            err = std::string(who) + ": window GPU waits were released at layer " + std::to_string(layer);
+            return false;
+        }
+        strata::platform::spin_wait_u32_lt(seq, want);
+        if ((++spins & check_mask) != 0) continue;
         const auto now = Clock::now();
         if (now - last_flush > std::chrono::microseconds(2000)) {
             last_flush = now;
@@ -960,6 +1038,7 @@ bool MoeWindow::wait_ring(uint32_t want, strata::gpu::Stream cs, const char* who
             }
         }
         if (now - a > std::chrono::seconds(20)) {
+            if (window_redo_on()) const_cast<MoeWindow*>(this)->release_async();
             err = std::string(who) + ": timed out at layer " + std::to_string(layer);
             return false;
         }
@@ -1007,16 +1086,44 @@ bool MoeWindow::next_segment(uint32_t want, strata::gpu::Graph* next, strata::gp
     return true;
 }
 
-void MoeWindow::release(strata::gpu::Stream cs) {
-    sink_.counts[0] = sink_.counts[1] = sink_.counts[2] = 0;
-    sink_.start[0] = sink_.start2[0] = 0;
+void MoeWindow::release_async() noexcept {
+    released_.store(true, std::memory_order_release);
+    if (h_plan_ != nullptr) {
+        // Zero both groups' plans so released GPU kernels skip all expert groups safely.
+        for (int grp = 0; grp < 2; ++grp) {
+            int32_t* base = h_plan_ + static_cast<size_t>(grp) * static_cast<size_t>(plan_i32_);
+            base[0] = 0;
+            base[1] = 0;
+            base[2] = 0;
+        }
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    *(volatile uint32_t*) h_flagA_ = UINT32_MAX;
-    raise_flag(h_flagB_, UINT32_MAX);
-    *(volatile uint32_t*) h_flag_ = UINT32_MAX;
+    if (h_flagA_ != nullptr) *(volatile uint32_t*) h_flagA_ = UINT32_MAX;
+    if (h_flagB_ != nullptr) raise_flag(h_flagB_, UINT32_MAX);
+    if (h_flag_ != nullptr) *(volatile uint32_t*) h_flag_ = UINT32_MAX;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void MoeWindow::release(strata::gpu::Stream cs) {
+    release_async();
     strata::gpu::stream_sync(cs);
     strata::gpu::stream_sync(copy_);
     copy_used_ = false;
+}
+
+bool MoeWindow::recover_after_release(strata::gpu::Stream cs, std::string& err) {
+    release_async();
+    if (!strata::gpu::stream_sync(cs)) {
+        err = std::string("moe window: after release, compute stream failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    if (copy_ != nullptr && !strata::gpu::stream_sync(copy_)) {
+        err = std::string("moe window: after release, copy stream failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    copy_used_ = false;
+    reset();
+    return true;
 }
 
 bool MoeWindow::sync_copies() {
@@ -1045,6 +1152,7 @@ bool MoeWindow::serve(int64_t rings, const int64_t* layers, const int* grps, int
     static double t_wait = 0.0, t_answer = 0.0, t_tail = 0.0;
     static int64_t n_rings = 0, n_windows = 0;
     if (!mark_done(cs, err)) return false;
+    double win_wait = 0.0, win_answer = 0.0;
     Clock::time_point last_answer = Clock::now();
     for (int64_t r = 0; r < rings; ++r) {
         const uint32_t want = (uint32_t) (r + 1);
@@ -1052,10 +1160,14 @@ bool MoeWindow::serve(int64_t rings, const int64_t* layers, const int* grps, int
         if (!wait_ring(want, cs, "moe window", layers[r], err)) return false;
         const Clock::time_point rung_at = Clock::now();
         answer(want, grps[r], groups, tbs[r], ns[r], layers[r], pool, user);
+        last_answer = Clock::now();
+        const double dw = std::chrono::duration<double, std::milli>(rung_at - a).count();
+        const double da = std::chrono::duration<double, std::milli>(last_answer - rung_at).count();
+        win_wait += dw;
+        win_answer += da;
         if (times) {
-            last_answer = Clock::now();
-            t_wait += std::chrono::duration<double, std::milli>(rung_at - a).count();
-            t_answer += std::chrono::duration<double, std::milli>(last_answer - rung_at).count();
+            t_wait += dw;
+            t_answer += da;
             ++n_rings;
         }
         if (segmented_ && !next_segment(want, segs_ != nullptr && (size_t) r + 1 < segs_->size() ? (*segs_)[(size_t) r + 1]
@@ -1067,6 +1179,8 @@ bool MoeWindow::serve(int64_t rings, const int64_t* layers, const int* grps, int
         err = std::string("moe window: the expert copies: ") + strata::gpu::last_error();
         return false;
     }
+    last_wait_ms_ = win_wait;
+    last_answer_ms_ = win_answer;
     if (times) {
         t_tail += std::chrono::duration<double, std::milli>(Clock::now() - last_answer).count();
         if (++n_windows % 64 == 0)

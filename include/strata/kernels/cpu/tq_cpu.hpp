@@ -117,6 +117,9 @@ void unpack_act(const void* q8_0, int n, TqAct& a);
 #if defined(__x86_64__) || defined(_M_X64)
 void bih3_rows_x86(Bih3Isa isa, int type, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a,
                     int nt, float* const* out, int r0, int r1, const TqR1q2Scales& scales);
+void bih3_gu_rows_x86(Bih3Isa isa, int type, const uint8_t* blob, size_t row_bytes, size_t up_off, int n,
+                       const TqAct* const* a, int nt, float* const* ff, int r0, int r1,
+                       const TqR1q2Scales& gate, const TqR1q2Scales& up);
 #endif
 // the per-ISA row kernels (dot products only; `out[t][r]` for rows [r0, r1)); `ty` the ggml type
 void tq_rows_scalar(int ty, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,

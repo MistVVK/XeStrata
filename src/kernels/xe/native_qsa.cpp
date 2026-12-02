@@ -29,6 +29,8 @@ namespace strata::kernels {
 
 template <int BlockSize> class NormKernel;   // asked for its work-group (work_group_upto_1024)
 template <int BlockSize, int Threads> class NormKernelV;
+template <int BlockSize> class AddNormKernel;
+template <int BlockSize, int Threads> class AddNormKernelV;
 
 namespace {
 
@@ -51,12 +53,16 @@ static_assert(sizeof(Q81) == 36, "a q8_1 block is 36 bytes");
 // work-item BlockSize / Threads of the block's lanes, their sums kept apart and reduced as the block's own sub-groups
 // would reduce them (work-item t holds lanes t + j Threads, of sub-group t / 32 + j Threads / 32), so the result is
 // the same to the bit; many rows run faster so (below)
-template <int BlockSize, int Threads = BlockSize>
+template <int BlockSize, int Threads = BlockSize, bool Add = false>
 void norm(sycl::queue& q, const float* input, const float* gamma_all, float* output, int n_cols, int n_rows,
-          float epsilon, int groups = 1, void* q8 = nullptr, uint16_t* out16 = nullptr) {
+          float epsilon, int groups = 1, void* q8 = nullptr, uint16_t* out16 = nullptr,
+          float* res_io = nullptr, const float* add_in = nullptr) {
     constexpr int V = BlockSize / Threads;
     static_assert(V * Threads == BlockSize && Threads % 32 == 0, "the block's lanes split evenly");
-    using Name = std::conditional_t<V == 1, NormKernel<BlockSize>, NormKernelV<BlockSize, Threads>>;
+    using Name = std::conditional_t<
+        Add,
+        std::conditional_t<V == 1, AddNormKernel<BlockSize>, AddNormKernelV<BlockSize, Threads>>,
+        std::conditional_t<V == 1, NormKernel<BlockSize>, NormKernelV<BlockSize, Threads>>>;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sums(sycl::range<1>(32), h);
         h.parallel_for<Name>(sycl::nd_range<1>(std::size_t(n_rows) * Threads, Threads),
@@ -67,11 +73,19 @@ void norm(sycl::queue& q, const float* input, const float* gamma_all, float* out
             const float* gamma =
                 gamma_all ? gamma_all + (it.get_group(0) % std::size_t(groups)) * std::size_t(n_cols) : nullptr;
             const float* in = input + row_offset;
+            float* res = Add ? res_io + row_offset : nullptr;
+            const float* add = Add ? add_in + row_offset : nullptr;
             const int lane = tid % 32;
             for (int j = 0; j < V; ++j) {
                 float partial = 0.0f;
                 for (std::size_t col = tid + j * Threads; col < std::size_t(n_cols); col += BlockSize) {
-                    const float x = in[col];
+                    float x;
+                    if constexpr (Add) {
+                        x = res[col] + add[col];
+                        res[col] = x;
+                    } else {
+                        x = in[col];
+                    }
                     partial += x * x;
                 }
                 partial = warp_sum(sg, partial);
@@ -85,7 +99,8 @@ void norm(sycl::queue& q, const float* input, const float* gamma_all, float* out
             const float scale = sycl::rsqrt(mean + epsilon);
             Q81* blocks = static_cast<Q81*>(q8);
             for (std::size_t col = tid; col < std::size_t(n_cols); col += Threads) {
-                const float v = gamma ? scale * in[col] * gamma[col] : scale * in[col];
+                const float x = Add ? res[col] : in[col];
+                const float v = gamma ? scale * x * gamma[col] : scale * x;
                 if (out16 != nullptr) {
                     out16[row_offset + col] = f16_gpu::f16_from_f32(v);
                     continue;
@@ -205,6 +220,31 @@ void native_qsa_rms_norm_weighted_q8_1(const float* input, const float* gamma, f
     if (n_cols % 32 != 0 || x_q8_1 == nullptr) throw std::invalid_argument("the q8_1 output needs 32 | n_cols");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
     launch_norm(queue_for(stream), input, gamma, output, n_cols, n_rows, epsilon, 1, x_q8_1, nullptr);
+}
+
+void native_qsa_add_rms_norm_weighted(float* residual, const float* add, const float* gamma, float* output,
+                                      int n_cols, int n_rows, float epsilon, void* stream, void* x_q8_1) {
+    const auto count = elements(n_cols, n_rows);
+    if (!std::isfinite(epsilon) || epsilon < 0.0f)
+        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
+    if (x_q8_1 != nullptr && n_cols % 32 != 0) throw std::invalid_argument("the q8_1 output needs 32 | n_cols");
+    buffers(residual, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
+    if (!valid(add, count * 4) || overlap(add, count * 4, gamma, std::size_t(n_cols) * 4) ||
+        overlap(add, count * 4, output, count * 4))
+        throw std::invalid_argument("native QSA requires aligned spans and disjoint add buffer");
+    sycl::queue& q = queue_for(stream);
+    const int wg = n_cols < 1024 ? 256 : xe::work_group_upto_1024<AddNormKernel>(q);
+    const bool many = n_rows >= (int) q.get_device().get_info<sycl::info::device::max_compute_units>();
+    if (wg == 1024 && many)
+        norm<1024, 256, true>(q, residual, gamma, output, n_cols, n_rows, epsilon, 1, x_q8_1, nullptr, residual, add);
+    else if (wg == 1024)
+        norm<1024, 1024, true>(q, residual, gamma, output, n_cols, n_rows, epsilon, 1, x_q8_1, nullptr, residual, add);
+    else if (wg == 512 && many)
+        norm<512, 256, true>(q, residual, gamma, output, n_cols, n_rows, epsilon, 1, x_q8_1, nullptr, residual, add);
+    else if (wg == 512)
+        norm<512, 512, true>(q, residual, gamma, output, n_cols, n_rows, epsilon, 1, x_q8_1, nullptr, residual, add);
+    else
+        norm<256, 256, true>(q, residual, gamma, output, n_cols, n_rows, epsilon, 1, x_q8_1, nullptr, residual, add);
 }
 
 void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,

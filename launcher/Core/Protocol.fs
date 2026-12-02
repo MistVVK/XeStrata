@@ -100,8 +100,22 @@ type Family =
       Images: bool
       /// whether setup asks the KV cache's precision above 8K of context (--kv)
       Kv: bool
-      /// whether setup asks for the experimental speed projection (--experimental-speed-projection)
-      SpeedProjection: bool
+      /// whether setup asks for the refusal-removal control vector (--refusal-removal; false for abliterated models)
+      RefusalCvec: bool
+      /// whether the model weights are already abliterated (never applies --refusal-removal)
+      Abliterated: bool
+      /// whether any size of the family reads images (unified 3-badge model list)
+      Vision: bool
+      /// whether this family is image-generation-only (no LLM downloaded or started)
+      ImageOnly: bool
+      /// whether this family is Usuzumi-Inkling-2-Mini-A2.5B (v2)
+      Usuzumi: bool
+      /// whether this family is Edge0 (latent MoE)
+      Edge0: bool
+      /// whether the unified --qsa option is shown for this family (Qwen3.8-27B, Inkling-2-Mini, Usuzumi)
+      QsaAddon: bool
+      /// whether the unified --loop / --loop-passes options are shown for this family (Flash-Next, Qwen3.8-27B)
+      LoopAddon: bool
       /// the precisions --kv takes (where setup does not ask: 16-bit unless one is given)
       KvTakes: string[]
       /// the options whose choices are the family's own (setup's --kv of a plain family)

@@ -58,6 +58,19 @@ public:
     /// Where the data section starts in the file (a tensor's bytes are at data_base() + begin .. + end).
     uint64_t data_base() const { return base_; }
 
+    /// The tensor's raw bytes on disk (bounds-checked against the file).
+    std::vector<uint8_t> raw_bytes(const std::string& name) {
+        const SafeTensor* t = find(name);
+        if (t == nullptr) throw std::runtime_error(path_ + ": no tensor " + name);
+        if (t->end < t->begin || base_ > size_ || t->end > size_ - base_)
+            throw std::runtime_error(path_ + ": " + name + ": data_offsets outside the file");
+        std::vector<uint8_t> raw((size_t) (t->end - t->begin));
+        f_.seekg((std::streamoff) (base_ + t->begin));
+        f_.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) raw.size());
+        if (!f_) throw std::runtime_error(path_ + ": cannot read " + name);
+        return raw;
+    }
+
     /// The tensor's values as FP32 (BF16, F16 and F32 files).
     std::vector<float> f32(const std::string& name) {
         const SafeTensor* t = find(name);
@@ -173,17 +186,22 @@ private:
             const std::string name = str(h, i);
             expect(h, i, ':');
             if (name == "__metadata__") {
-                expect(h, i, '{');
-                for (;;) {
-                    ws(h, i);
-                    if (at(h, i) == '}') { ++i; break; }
-                    const std::string key = str(h, i);
-                    expect(h, i, ':');
-                    ws(h, i);
-                    if (at(h, i) == '"') meta_[key] = str(h, i);
-                    else skip(h, i);
-                    ws(h, i);
-                    if (at(h, i) == ',') ++i;
+                ws(h, i);
+                if (at(h, i) != '{') {
+                    skip(h, i);   // e.g. "__metadata__": null when saved with metadata=None
+                } else {
+                    expect(h, i, '{');
+                    for (;;) {
+                        ws(h, i);
+                        if (at(h, i) == '}') { ++i; break; }
+                        const std::string key = str(h, i);
+                        expect(h, i, ':');
+                        ws(h, i);
+                        if (at(h, i) == '"') meta_[key] = str(h, i);
+                        else skip(h, i);
+                        ws(h, i);
+                        if (at(h, i) == ',') ++i;
+                    }
                 }
             } else {
                 SafeTensor t;

@@ -2139,9 +2139,14 @@ int gpu_cmd(const std::string& path, const std::string& tensor, int64_t rows) {
     for (int j = 0; j < 8; ++j) std::printf(" %+.5f", (double) g[(size_t) j]);
     std::printf("\n                host");
     for (int j = 0; j < 8; ++j) std::printf(" %+.5f", (double) host[(size_t) j]);
-    std::printf("\n   s_channel[0..3] %+.6f %+.6f %+.6f %+.6f; codebook", (double) m.s_channel[0],
-                (double) m.s_channel[1], (double) m.s_channel[2], (double) m.s_channel[3]);
-    for (int j = 0; j < 16; ++j) std::printf(" %+.4f", (double) m.codebook[j]);
+    if (m.quant == si::HunyuanImage3Quant::w4a8) {
+        std::printf("\n   s_channel[0..3] %+.6f %+.6f %+.6f %+.6f; codebook", (double) m.s_channel[0],
+                    (double) m.s_channel[1], (double) m.s_channel[2], (double) m.s_channel[3]);
+        for (int j = 0; j < 16; ++j) std::printf(" %+.4f", (double) m.codebook[j]);
+    } else if (m.row_scale != nullptr) {
+        std::printf("\n   row_scale[0..3] %+.6f %+.6f %+.6f %+.6f", (double) m.row_scale[0],
+                    (double) m.row_scale[1], (double) m.row_scale[2], (double) m.row_scale[3]);
+    }
     std::printf("\n");
     std::fflush(stdout);   // a fault below must not take the numbers printed above with it
     // The device buffers go after the last read of them (the copies above are the last).

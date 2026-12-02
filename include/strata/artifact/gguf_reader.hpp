@@ -512,6 +512,32 @@ public:
         }
         return {};
     }
+    /// The whole numeric array `key` (per-layer metadata when a model has > 64 layers), read from the header again;
+    /// empty when absent or of a non-numeric element type.
+    std::vector<double> number_array(const std::string& key) const {
+        Cursor c(base_, size_);
+        c.read<uint32_t>();
+        c.read<uint32_t>();
+        c.read<uint64_t>();
+        const uint64_t n_kv = c.read<uint64_t>();
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            const std::string k = c.str();
+            const MetaType t = (MetaType)c.read<uint32_t>();
+            if (k != key || t != MetaType::ARRAY) {
+                read_value(c, t);
+                continue;
+            }
+            const MetaType e = (MetaType)c.read<uint32_t>();
+            const uint64_t n = c.read<uint64_t>();
+            if (e == MetaType::STRING || e == MetaType::ARRAY) return {};
+            if (n > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+            std::vector<double> out;
+            out.reserve((size_t)n);
+            for (uint64_t j = 0; j < n; ++j) out.push_back(read_value(c, e, 1).num());
+            return out;
+        }
+        return {};
+    }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:

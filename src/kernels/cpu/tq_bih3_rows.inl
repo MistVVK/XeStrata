@@ -3,6 +3,54 @@
 // Included in tq_avx2.cpp for AVX2, AVX-VNNI and AVX-512 VNNI.  All three keep the scalar kernel's four
 // independent Q8_0 sums and the same ordered float operations.
 
+// Inline copy of 4*k bytes (k in 2..14, bytes in 8..56) + 2 wrap bytes into 64-byte aligned stack buffer.
+// Written without a loop so the compiler's loop-idiom pass never replaces it with a memcpy@PLT call that spills YMM/ZMM.
+BIH3_FN inline void copy_padded(uint8_t* dst, const uint8_t* src, int k) {
+    const size_t bytes = (size_t) 4 * (size_t) k;
+    size_t off = 0;
+    if (bytes >= 32) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
+        off = 32;
+    }
+    if (bytes - off >= 16) {
+        _mm_store_si128(reinterpret_cast<__m128i*>(dst + off),
+                        _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off)));
+        off += 16;
+    }
+    if (bytes - off >= 8) {
+        uint64_t v = 0;
+        std::memcpy(&v, src + off, 8);
+        std::memcpy(dst + off, &v, 8);
+        off += 8;
+    }
+    if (bytes - off >= 4) {
+        uint32_t v = 0;
+        std::memcpy(&v, src + off, 4);
+        std::memcpy(dst + off, &v, 4);
+    }
+    dst[bytes] = src[0];
+    dst[bytes + 1] = src[1];
+}
+
+// 16 states (half c = 0 or 1) as 16 unsigned 15-bit words for k != 8 via vpshufb + vpsrlvd.
+BIH3_FN inline __m256i states16_vec(const uint8_t* padded, const Bih3Plan& p, int c) {
+    const __m256i mask15 = _mm256_set1_epi32(0x7fff);
+    const int g0 = 2 * c, g1 = 2 * c + 1;
+    const __m256i v0 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(padded + p.base[g0])));
+    const __m256i s0 = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_shuffle_epi8(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(p.shuf[g0]))),
+                          _mm256_load_si256(reinterpret_cast<const __m256i*>(p.shift[g0]))),
+        mask15);
+    const __m256i v1 = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(padded + p.base[g1])));
+    const __m256i s1 = _mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_shuffle_epi8(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(p.shuf[g1]))),
+                          _mm256_load_si256(reinterpret_cast<const __m256i*>(p.shift[g1]))),
+        mask15);
+    return _mm256_permute4x64_epi64(_mm256_packus_epi32(s0, s1), 0xD8);
+}
+
 #if BIH3_MODE != 2
 // The AVX2 / AVX-VNNI copies spend their width on 16 states at once and keep the weights weight-major: the
 // four 32-bit products become pairs of 16-bit halves (VPMULLW / VPMULHUW, three 16-bit products per constant:
@@ -40,19 +88,18 @@ BIH3_FN inline void qtrans(const int16_t* q, __m256i* qT) {
     }
 }
 
-// 16 states as 16 unsigned 15-bit words.
-BIH3_FN inline __m256i states16(const uint8_t* padded, int k, int step) {
+// 16 states as 16 unsigned 15-bit words. For k == 8, reads `code[0..31]` directly with no copy.
+BIH3_FN inline __m256i states16(const uint8_t* src, int k, int c, const Bih3Plan& plan) {
     if (k == 8) {
-        const __m128i cur = _mm_loadu_si128(reinterpret_cast<const __m128i*>(padded + step));
-        const __m128i prev = step == 0 ? _mm_or_si128(_mm_slli_si128(cur, 1), _mm_cvtsi32_si128(padded[31]))
-                                      : _mm_loadu_si128(reinterpret_cast<const __m128i*>(padded + step - 1));
+        const int step = c * 16;
+        const __m128i cur = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + step));
+        const __m128i prev = step == 0 ? _mm_or_si128(_mm_slli_si128(cur, 1), _mm_cvtsi32_si128(src[31]))
+                                      : _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + step - 1));
         const __m256i pairs = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(cur, prev)),
                                                       _mm_unpackhi_epi8(cur, prev), 1);
         return _mm256_and_si256(pairs, _mm256_set1_epi16(0x7fff));
     }
-    alignas(32) uint16_t st[16];
-    for (int j = 0; j < 16; ++j) st[j] = (uint16_t) bih3_state_padded(padded, k, step + j);
-    return _mm256_load_si256(reinterpret_cast<const __m256i*>(st));
+    return states16_vec(src, plan, c);
 }
 
 // 16 states yield w0..w3: weight g of the 16 states, signed 16-bit, activation value (sum - 384).
@@ -113,12 +160,14 @@ BIH3_FN inline void qtrans512(const int16_t* q, __m512i* qT) {
     }
 }
 
-// 32 states as 32 unsigned 15-bit words.  `padded` carries the block's last byte before its first.
-BIH3_FN inline __m512i states32(const uint8_t* padded, int k) {
+// 32 states as 32 unsigned 15-bit words. For k == 8, reads `code[0..31]` directly; for k != 8, uses `states16_vec`.
+BIH3_FN inline __m512i states32(const uint8_t* src, int k, const Bih3Plan& plan) {
     if (k == 8) {
-        const __m512i cur = _mm512_loadu_si512(padded + 1);
-        const __m512i prev = _mm512_loadu_si512(padded);
-        const __m256i c = _mm512_castsi512_si256(cur), p = _mm512_castsi512_si256(prev);
+        const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+        const __m128i c0 = _mm256_castsi256_si128(c);
+        const __m128i p0 = _mm_or_si128(_mm_slli_si128(c0, 1), _mm_cvtsi32_si128(src[31]));
+        const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 15));
+        const __m256i p = _mm256_inserti128_si256(_mm256_castsi128_si256(p0), p1, 1);
         const __m256i lo = _mm256_unpacklo_epi8(c, p), hi = _mm256_unpackhi_epi8(c, p);
         // the 256-bit unpacks interleave within lanes: [s0-7 | s16-23] and [s8-15 | s24-31]; the two
         // vperm2i128 put the four 8-state groups back in order
@@ -127,9 +176,9 @@ BIH3_FN inline __m512i states32(const uint8_t* padded, int k) {
         const __m512i pairs = _mm512_inserti64x4(_mm512_castsi256_si512(l01), l23, 1);
         return _mm512_and_si512(pairs, _mm512_set1_epi16(0x7fff));
     }
-    alignas(64) uint16_t st[32];
-    for (int j = 0; j < 32; ++j) st[j] = (uint16_t) bih3_state_padded(padded + 1, k, j);
-    return _mm512_load_si512(st);
+    const __m256i lo16 = states16_vec(src, plan, 0);
+    const __m256i hi16 = states16_vec(src, plan, 1);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo16), hi16, 1);
 }
 
 // 32 states yield w0..w3: weight g of the 32 states, signed 16-bit, activation value (sum - 384).
@@ -158,109 +207,149 @@ BIH3_FN inline void weights32(__m512i s, __m512i& w0, __m512i& w1, __m512i& w2, 
 }
 #endif
 
+// Evaluate one weight row against all NT tokens using pre-transposed activations `qT` (block-major layout,
+// avoiding 16 KiB power-of-2 L1 set-aliasing across tokens).
+template <int NT> BIH3_FN inline
+void eval_row(const uint8_t* row, int k, int nb, const Bih3Plan& plan, const TqAct* const* a,
+#if BIH3_MODE == 2
+              const __m512i (*qT)[NT][4],
+#else
+              const __m256i (*qT)[2][NT][4],
+#endif
+              const uint8_t* qr, const TqR1q2Scales& scales, float rowbase, float* dst) {
+    constexpr int nt = NT;
+    __m128 acc[NT];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
+    alignas(32) uint8_t padded[64];
+    if (k != 8) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(padded), _mm256_setzero_si256());
+        _mm256_store_si256(reinterpret_cast<__m256i*>(padded + 32), _mm256_setzero_si256());
+    }
+    const size_t blk_bytes = (size_t) 4 * (size_t) k;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* code = row + (size_t) b * blk_bytes;
+        const uint8_t* src = code;
+        if (k != 8) {
+            copy_padded(padded, code, k);
+            src = padded;
+        }
+        const float scale = tq_half_to_float(tq_ld16(scales.colscale + 2 * (size_t) b)) *
+                            scales.p2[(qr[b / 4] >> (2 * (b % 4))) & 3];
+#if BIH3_MODE == 2
+        const __m512i s = states32(src, k, plan);
+        __m512i w0, w1, w2, w3;
+        weights32(s, w0, w1, w2, w3);
+        const __m512i adj = _mm512_setr_epi32(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+        const __m512i pair = _mm512_setr_epi32(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+        const __m512i fold = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        for (int t = 0; t < nt; ++t) {
+            const __m512i* qt = qT[b][t];
+            __m512i lo, hi;
+            __asm__("vpmaddwd %3, %1, %0\n\tvpdpwssd %4, %2, %0"
+                    : "=&x"(lo) : "x"(w0), "x"(w1), "m"(qt[0]), "m"(qt[1]));
+            __asm__("vpmaddwd %3, %1, %0\n\tvpdpwssd %4, %2, %0"
+                    : "=&x"(hi) : "x"(w2), "x"(w3), "m"(qt[2]), "m"(qt[3]));
+            const __m512i sums = _mm512_add_epi32(lo, hi);
+            const __m512i pairs = _mm512_add_epi32(sums, _mm512_permutexvar_epi32(adj, sums));
+            const __m512i quad = _mm512_add_epi32(pairs, _mm512_permutexvar_epi32(pair, pairs));
+            const __m128i dot = _mm_slli_epi32(_mm512_castsi512_si128(_mm512_permutexvar_epi32(fold, quad)), 6);
+            const __m128 sc = _mm_mul_ps(_mm_set1_ps(scale), _mm_loadu_ps(a[t]->d + (size_t) b * 4));
+            acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(dot), sc, acc[t]);
+        }
+#else
+        __m256i sums[NT][2];
+        for (int c = 0; c < 2; ++c) {
+            const __m256i s = states16(src, k, c, plan);
+            __m256i w0, w1, w2, w3;
+            weights16(s, w0, w1, w2, w3);
+            for (int t = 0; t < nt; ++t) {
+                const __m256i* qt = qT[b][c][t];
+#if BIH3_MODE == 1
+                __m256i lo, hi;
+                __asm__("vpmaddwd %3, %1, %0\n\t%{vex%} vpdpwssd %4, %2, %0"
+                        : "=&x"(lo) : "x"(w0), "x"(w1), "m"(qt[0]), "m"(qt[1]));
+                __asm__("vpmaddwd %3, %1, %0\n\t%{vex%} vpdpwssd %4, %2, %0"
+                        : "=&x"(hi) : "x"(w2), "x"(w3), "m"(qt[2]), "m"(qt[3]));
+                sums[t][c] = _mm256_add_epi32(lo, hi);
+#else
+                sums[t][c] = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_madd_epi16(w0, qt[0]), _mm256_madd_epi16(w1, qt[1])),
+                    _mm256_add_epi32(_mm256_madd_epi16(w2, qt[2]), _mm256_madd_epi16(w3, qt[3])));
+#endif
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            const __m256i pairs = _mm256_hadd_epi32(sums[t][0], sums[t][1]);
+            const __m256i quad = _mm256_hadd_epi32(pairs, pairs);
+            const __m256i ordered = _mm256_unpacklo_epi32(quad, _mm256_permute2x128_si256(quad, quad, 0x01));
+            const __m128i dot = _mm_slli_epi32(_mm256_castsi256_si128(ordered), 6);
+            const __m128 sc = _mm_mul_ps(_mm_set1_ps(scale), _mm_loadu_ps(a[t]->d + (size_t) b * 4));
+            acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(dot), sc, acc[t]);
+        }
+#endif
+    }
+    for (int t = 0; t < nt; ++t) {
+        alignas(16) float v[4];
+        _mm_store_ps(v, acc[t]);
+        dst[t] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.f / 8192.f) * rowbase;
+    }
+}
+
 template <int NT> BIH3_FN
 void rows_t(int type, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a,
             float* const* out, int r0, int r1, const TqR1q2Scales& scales) {
     constexpr int nt = NT;
     const int k = type - 180, nb = n / 128;
     if (r0 >= r1) return;
+    const Bih3Plan& plan = kBih3Plans[(size_t) (k - 2)];
 #if BIH3_MODE == 2
-    alignas(64) __m512i qT[NT][kTqMaxN / 128][4];
-    for (int t = 0; t < nt; ++t) for (int b = 0; b < nb; ++b)
-        qtrans512(a[t]->q + (size_t) b * 128, qT[t][b]);
+    alignas(64) __m512i qT[kTqMaxN / 128][NT][4];
+    for (int b = 0; b < nb; ++b)
+        for (int t = 0; t < nt; ++t) qtrans512(a[t]->q + (size_t) b * 128, qT[b][t]);
 #else
-    alignas(32) __m256i qT[NT][kTqMaxN / 128][2][4];
-    for (int t = 0; t < nt; ++t) for (int b = 0; b < nb; ++b) for (int c = 0; c < 2; ++c)
-        qtrans(a[t]->q + (size_t) b * 128 + c * 64, qT[t][b][c]);
+    alignas(32) __m256i qT[kTqMaxN / 128][2][NT][4];
+    for (int b = 0; b < nb; ++b)
+        for (int c = 0; c < 2; ++c)
+            for (int t = 0; t < nt; ++t) qtrans(a[t]->q + (size_t) b * 128 + c * 64, qT[b][c][t]);
 #endif
     for (int r = r0; r < r1; ++r) {
-        __m128 acc[kTqMaxTokens];
-        for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
-        const uint8_t* qr = scales.q + (size_t) r * scales.qbytes;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* code = w + (size_t) r * row_bytes + (size_t) b * 4 * (size_t) k;
-            const size_t bytes = (size_t) 4 * (size_t) k;
-#if BIH3_MODE == 2
-            uint8_t padded[72];
-            padded[0] = code[bytes - 1];
-            std::memcpy(padded + 1, code, bytes);
-            padded[bytes + 1] = code[0]; padded[bytes + 2] = code[1];
-#else
-            uint8_t padded[58];
-            std::memcpy(padded, code, bytes);
-            padded[bytes] = code[0]; padded[bytes + 1] = code[1];
-#endif
-            const float scale = tq_half_to_float(tq_ld16(scales.colscale + 2 * (size_t) b)) *
-                                scales.p2[(qr[b / 4] >> (2 * (b % 4))) & 3];
-#if BIH3_MODE == 2
-            const __m512i s = states32(padded, k);
-            __m512i w0, w1, w2, w3;
-            weights32(s, w0, w1, w2, w3);
-            // lane k of the 16 dword sums is Q8_0 sub-block k (states 8k..8k+7).  AVX-512 has no vphaddd:
-            // two in-lane permute+add folds sum each lane's four dwords, one vpermd takes lane k's dword 0
-            // into lane k of the xmm.
-            const __m512i adj = _mm512_setr_epi32(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-            const __m512i pair = _mm512_setr_epi32(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
-            const __m512i fold = _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            for (int t = 0; t < nt; ++t) {
-                const __m512i* qt = qT[t][b];
-                // Two fused EVEX chains (VEX AVX-VNNI is not valid on an AVX-512 VNNI chip without it, SDE -icx).
-                __m512i lo, hi;
-                __asm__("vpmaddwd %3, %1, %0\n\tvpdpwssd %4, %2, %0"
-                        : "=&x"(lo) : "x"(w0), "x"(w1), "m"(qt[0]), "m"(qt[1]));
-                __asm__("vpmaddwd %3, %1, %0\n\tvpdpwssd %4, %2, %0"
-                        : "=&x"(hi) : "x"(w2), "x"(w3), "m"(qt[2]), "m"(qt[3]));
-                const __m512i sums = _mm512_add_epi32(lo, hi);
-                const __m512i pairs = _mm512_add_epi32(sums, _mm512_permutexvar_epi32(adj, sums));
-                const __m512i quad = _mm512_add_epi32(pairs, _mm512_permutexvar_epi32(pair, pairs));
-                const __m128i dot = _mm_slli_epi32(_mm512_castsi512_si128(_mm512_permutexvar_epi32(fold, quad)), 6);
-                const __m128 sc = _mm_mul_ps(_mm_set1_ps(scale), _mm_loadu_ps(a[t]->d + (size_t) b * 4));
-                acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(dot), sc, acc[t]);
-            }
-#else
-            __m256i sums[NT][2];
-            for (int c = 0; c < 2; ++c) {
-                const __m256i s = states16(padded, k, c * 16);
-                __m256i w0, w1, w2, w3;
-                weights16(s, w0, w1, w2, w3);
-                for (int t = 0; t < nt; ++t) {
-                    const __m256i* qt = qT[t][b][c];
-#if BIH3_MODE == 1
-                    // Two fused chains instead of one serial madd + 3 dpwssd: at NT <= 4 the chain's latency,
-                    // not the ports, sets the time on the dev machine (i7-14700: the serial form measured
-                    // 0.3289/0.3463/0.4031 us/row at NT 1/2/4 against the AVX2 tree's 0.2936/0.3345/0.3904).
-                    // Keep the VEX encoding (the target has no AVX-512VL).
-                    __m256i lo, hi;
-                    __asm__("vpmaddwd %3, %1, %0\n\t%{vex%} vpdpwssd %4, %2, %0"
-                            : "=&x"(lo) : "x"(w0), "x"(w1), "m"(qt[0]), "m"(qt[1]));
-                    __asm__("vpmaddwd %3, %1, %0\n\t%{vex%} vpdpwssd %4, %2, %0"
-                            : "=&x"(hi) : "x"(w2), "x"(w3), "m"(qt[2]), "m"(qt[3]));
-                    sums[t][c] = _mm256_add_epi32(lo, hi);
-#else
-                    sums[t][c] = _mm256_add_epi32(
-                        _mm256_add_epi32(_mm256_madd_epi16(w0, qt[0]), _mm256_madd_epi16(w1, qt[1])),
-                        _mm256_add_epi32(_mm256_madd_epi16(w2, qt[2]), _mm256_madd_epi16(w3, qt[3])));
-#endif
-                }
-            }
-            for (int t = 0; t < nt; ++t) {
-                // Q8_0 sub-block k in lane k: the first hadd pairs the dwords of each 16-state half, the second
-                // sums the pairs (lane 0: sub-blocks 0,2; lane 1: 1,3), and the interleave puts them in order.
-                const __m256i pairs = _mm256_hadd_epi32(sums[t][0], sums[t][1]);
-                const __m256i quad = _mm256_hadd_epi32(pairs, pairs);
-                const __m256i ordered = _mm256_unpacklo_epi32(quad, _mm256_permute2x128_si256(quad, quad, 0x01));
-                const __m128i dot = _mm_slli_epi32(_mm256_castsi256_si128(ordered), 6);
-                const __m128 sc = _mm_mul_ps(_mm_set1_ps(scale), _mm_loadu_ps(a[t]->d + (size_t) b * 4));
-                acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(dot), sc, acc[t]);
-            }
-#endif
-        }
+        float vals[NT];
         const float rowbase = tq_half_to_float(tq_ld16(scales.rowbase + 2 * (size_t) r));
-        for (int t = 0; t < nt; ++t) {
-            alignas(16) float v[4];
-            _mm_store_ps(v, acc[t]);
-            out[t][r] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.f / 8192.f) * rowbase;
-        }
+        eval_row<NT>(w + (size_t) r * row_bytes, k, nb, plan, a, qT, scales.q + (size_t) r * scales.qbytes,
+                     scales, rowbase, vals);
+        for (int t = 0; t < nt; ++t) out[t][r] = vals[t];
+    }
+}
+
+// Fused gate + up + SiLU rows: shares one qtrans across both matrices and computes SwiGLU per row in registers
+// with zero heap allocations.
+template <int NT> BIH3_FN
+void gu_rows_t(int type, const uint8_t* blob, size_t row_bytes, size_t up_off, int n, const TqAct* const* a,
+               float* const* ff, int r0, int r1, const TqR1q2Scales& gate, const TqR1q2Scales& up) {
+    constexpr int nt = NT;
+    const int k = type - 180, nb = n / 128;
+    if (r0 >= r1) return;
+    const Bih3Plan& plan = kBih3Plans[(size_t) (k - 2)];
+#if BIH3_MODE == 2
+    alignas(64) __m512i qT[kTqMaxN / 128][NT][4];
+    for (int b = 0; b < nb; ++b)
+        for (int t = 0; t < nt; ++t) qtrans512(a[t]->q + (size_t) b * 128, qT[b][t]);
+#else
+    alignas(32) __m256i qT[kTqMaxN / 128][2][NT][4];
+    for (int b = 0; b < nb; ++b)
+        for (int c = 0; c < 2; ++c)
+            for (int t = 0; t < nt; ++t) qtrans(a[t]->q + (size_t) b * 128 + c * 64, qT[b][c][t]);
+#endif
+    const uint8_t* wup = blob + up_off;
+    for (int r = r0; r < r1; ++r) {
+        float gv[NT], uv[NT];
+        const float gb = tq_half_to_float(tq_ld16(gate.rowbase + 2 * (size_t) r));
+        const float ub = tq_half_to_float(tq_ld16(up.rowbase + 2 * (size_t) r));
+        eval_row<NT>(blob + (size_t) r * row_bytes, k, nb, plan, a, qT, gate.q + (size_t) r * gate.qbytes,
+                     gate, gb, gv);
+        eval_row<NT>(wup + (size_t) r * row_bytes, k, nb, plan, a, qT, up.q + (size_t) r * up.qbytes,
+                     up, ub, uv);
+        for (int t = 0; t < nt; ++t) ff[t][r] = (gv[t] / (1.f + std::exp(-gv[t]))) * uv[t];
     }
 }
 
@@ -275,6 +364,21 @@ BIH3_FN void rows(int type, const uint8_t* w, size_t row_bytes, int n, const TqA
     case 6: rows_t<6>(type, w, row_bytes, n, a, out, r0, r1, scales); break;
     case 7: rows_t<7>(type, w, row_bytes, n, a, out, r0, r1, scales); break;
     case 8: rows_t<8>(type, w, row_bytes, n, a, out, r0, r1, scales); break;
+    default: std::abort();
+    }
+}
+
+BIH3_FN void gu_rows(int type, const uint8_t* blob, size_t row_bytes, size_t up_off, int n, const TqAct* const* a,
+                     int nt, float* const* ff, int r0, int r1, const TqR1q2Scales& gate, const TqR1q2Scales& up) {
+    switch (nt) {
+    case 1: gu_rows_t<1>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
+    case 2: gu_rows_t<2>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
+    case 3: gu_rows_t<3>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
+    case 4: gu_rows_t<4>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
+    case 5: gu_rows_t<5>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
+    case 6: gu_rows_t<6>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
+    case 7: gu_rows_t<7>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
+    case 8: gu_rows_t<8>(type, blob, row_bytes, up_off, n, a, ff, r0, r1, gate, up); break;
     default: std::abort();
     }
 }
