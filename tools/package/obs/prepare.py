@@ -17,7 +17,6 @@ OBS package directories under --out (default: build/obs/):
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import io
 import json
@@ -28,6 +27,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -70,24 +70,13 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def sha512_b64_file(path: Path) -> str:
-    h = hashlib.sha512()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return base64.b64encode(h.digest()).decode("ascii")
-
-
-def download(url: str, dest: Path, expected_sha256: str | None = None,
-             expected_sha512_b64: str | None = None) -> Path:
+def download(url: str, dest: Path, expected_sha256: str | None = None) -> Path:
     """Download `url` to `dest` (reusing cached file if digest matches)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file():
         if expected_sha256 and sha256_file(dest) == expected_sha256:
             return dest
-        if expected_sha512_b64 and sha512_b64_file(dest) == expected_sha512_b64:
-            return dest
-        if not expected_sha256 and not expected_sha512_b64 and dest.stat().st_size > 0:
+        if not expected_sha256 and dest.stat().st_size > 0:
             return dest
         dest.unlink()
     print(f"  fetch {url} -> {dest.name}", flush=True)
@@ -100,11 +89,6 @@ def download(url: str, dest: Path, expected_sha256: str | None = None,
         if got != expected_sha256:
             tmp.unlink(missing_ok=True)
             raise SystemExit(f"SHA-256 mismatch for {url}: got {got}, expected {expected_sha256}")
-    if expected_sha512_b64:
-        got512 = sha512_b64_file(tmp)
-        if got512 != expected_sha512_b64:
-            tmp.unlink(missing_ok=True)
-            raise SystemExit(f"SHA-512 mismatch for {url}: got {got512}, expected {expected_sha512_b64}")
     tmp.replace(dest)
     return dest
 
@@ -588,8 +572,22 @@ def prepare_gui(out_root: Path, cache: Path, project: str, commit: str, pins: di
         for (pid, ver), chash in sorted(nuget_pkgs.items()):
             ver_l = ver.lower()
             fname = f"{pid}.{ver_l}.nupkg"
+            # NuGet's contentHash in packages.lock.json is computed over the signature-stripped package
+            # (verified strictly by `dotnet restore -p:RestoreLockedMode=true` during the offline build).
+            # Reuse launcher/.nuget/packages when its .nupkg.metadata matches contentHash, else fetch nuget.org.
+            local_dir = ROOT / "launcher" / ".nuget" / "packages" / pid / ver_l
+            local_pkg = local_dir / fname
+            local_meta = local_dir / ".nupkg.metadata"
+            if local_pkg.is_file() and local_meta.is_file():
+                meta = json.loads(local_meta.read_text(encoding="utf-8"))
+                if meta.get("contentHash") == chash:
+                    shutil.copy2(local_pkg, pdir / fname)
+                    continue
             url = f"https://api.nuget.org/v3-flatcontainer/{pid}/{ver_l}/{fname}"
-            p = download(url, cache / "nuget" / fname, expected_sha512_b64=chash)
+            p = download(url, cache / "nuget" / fname)
+            if not zipfile.is_zipfile(p):
+                p.unlink(missing_ok=True)
+                raise SystemExit(f"prepare: downloaded {fname} is not a valid nupkg zip")
             shutil.copy2(p, pdir / fname)
         # Pre-fetch every HTTP license text that launcher_notices.py needs for linux-x64
         for name, _ver_key, _lic, _src, texts, _globs in launcher_notices.components("linux-x64"):
