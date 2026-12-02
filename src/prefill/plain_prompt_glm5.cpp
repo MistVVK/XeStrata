@@ -188,7 +188,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         t_mark = now;
     };
     auto stage_inputs = [&](const int32_t* ids, int64_t rows, int64_t p0, int64_t available, bool mtp,
-                            float* hand) {
+                            const float* hand) {
         if (first() || mtp) {
             if (opt) {
                 if (!prompt_embed(ids, rows, p0, P, err, available, mtp)) return false;
@@ -227,12 +227,16 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         const int64_t L = n_moe_;
         std::vector<int32_t> routes(disp_.usage.empty() ? 0 : (size_t) (L * P.T * K));
         const int64_t c_last = std::min(n, c_end);
-        if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
+        // the rows handed on, into this stage's own pinned memory (and its rows out from there); XESTRATA_TP2_PEER
+        // (prompt_split): read where they are and written on into the next stage's, both pinned on the two GPUs
+        if (!first() && !hand_in_peer_)
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
-            if (!stage_inputs(tokens + c0, T, p0, T, false, hand)) return false;
+            float* hand_wr = hand_out_ != nullptr ? hand_out_ + (c0 - c_begin) * hand_w_ : hand;
+            if (!stage_inputs(tokens + c0, T, p0, T, false, hand_in_peer_ ? hand_in + (c0 - c_begin) * hand_w_ : hand))
+                return false;
             if (first() && HC > 1) k::glm5_hc_init(P.x, P.g_hs, N, T, cs);
             mark(9);
             // pre-block read: mHC 4-stream mix or single-stream GatedNorm / RMSNorm into hn
@@ -467,7 +471,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
             // the MTP layer after the trunk, its caches a cell ahead: row t pairs the trunk's normed row t with the
             // token after it (the prompt's last row with a stand-in, rewritten by spec_start once the token is picked).
             // Only its caches are wanted here, so of its block only the latent and the indexer's keys are made.
-            if (!last() && !strata::gpu::copy_async(hand, HC > 1 ? P.g_hs : P.x, (size_t) (T * hand_w_) * 4, cs)) {
+            if (!last() && !strata::gpu::copy_async(hand_wr, HC > 1 ? P.g_hs : P.x, (size_t) (T * hand_w_) * 4, cs)) {
                 err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
                 return false;
             }

@@ -43,6 +43,7 @@
 #include "strata/core/kv_split_decode.hpp"
 #include "strata/core/moe_window.hpp"
 #include "strata/core/pcie_auto.hpp"
+#include "strata/core/peer_link.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/core/vram_profile.hpp"
@@ -996,6 +997,11 @@ private:
     /// pinned: a layer split's prompt rows in and out, up to prompt_chunk of them (each stage reads them in chunks of
     /// its own, as long as its tier lends the buffers for)
     float* hand_host_ = nullptr;
+    /// XESTRATA_TP2_PEER, a stage before the last (prompt_split): the rows to the next stage in host memory pinned
+    /// on both GPUs, two buffers used in turn (chunk j in j % 2), which the next stage copies in where they are
+    SharedPinned hand_peer_[2];
+    float* hand_out_ = nullptr;   ///< prompt_split: where prompt_chunks writes the rows on (null: hand_host_)
+    bool hand_in_peer_ = false;   ///< prompt_split: the rows handed in are pinned on this GPU too (read in place)
     float* enc_out_ = nullptr;   ///< encode's rows (host): prompt_chunks writes every row there, normed, no logits
     bool enc_norm_ = true;       ///< encode's rows through the final norm (else the last block's output)
     BlockHook* block_hook_ = nullptr;   ///< an encoder's additions after a block (set_block_hook)

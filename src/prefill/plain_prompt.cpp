@@ -14,6 +14,7 @@
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/peer_link.hpp"
 #include "kv_stage_prefetch.hpp"
 #include "strata/core/probe_cache.hpp"
 #include "strata/core/stream_watch.hpp"
@@ -1669,14 +1670,44 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
         }
         longest = std::max(longest, c[i]->pb_.T);
     }
+    // XESTRATA_TP2_PEER: each stage's rows on in host memory pinned on its GPU and the next one's, the next stage
+    // reading them in place: no host copy between the stages (two with --pipeline-windows), and both copies DMA.
+    // A stage whose pair refuses it hands on through its own pinned memory, said once
+    for (size_t i = 0; i + 1 < c.size(); ++i) {
+        PlainModel* st = c[i];
+        const size_t need = (size_t) (longest * st->hand_w_) * 4;
+        bool peer = strata::core::tp2_peer_on() && c[i + 1]->dev_ != st->dev_;
+        for (int b = 0; peer && b < 2; ++b) {
+            if (st->hand_peer_[b].bytes() >= need) continue;
+            std::string why;
+            peer = st->hand_peer_[b].alloc(need, {st->dev_, c[i + 1]->dev_}, why);
+            if (!peer) {
+                st->hand_peer_[0].release();
+                st->hand_peer_[1].release();
+                static bool said = false;
+                if (!said)
+                    std::fprintf(stderr, "xestrata plain: the layer split's rows through each GPU's own pinned memory: %s\n",
+                                 why.c_str());
+                said = true;
+            }
+        }
+        c[i + 1]->hand_in_peer_ = peer;
+    }
+    // stage s's rows of chunk j: its pair's buffer j % 2 (or its own pinned memory)
+    auto hand_of = [&](size_t s, size_t j) {
+        PlainModel* st = c[s];
+        return s + 1 < c.size() && c[s + 1]->hand_in_peer_ ? st->hand_peer_[j % 2].data() : st->hand_host_;
+    };
     bool ok = true;
     if (opt_.pipeline_windows == 0) {
-        for (int64_t c0 = 0; ok && c0 < n; c0 += longest) {
+        for (int64_t c0 = 0, j = 0; ok && c0 < n; c0 += longest, ++j) {
             const float* hand = nullptr;
-            for (PlainModel* st : c) {
+            for (size_t s = 0; s < c.size(); ++s) {
+                PlainModel* st = c[s];
                 const OnDevice on(st->dev_);
+                st->hand_out_ = hand_of(s, (size_t) j);
                 if (!st->prompt_chunks(tokens, n, pos, out, logits, err, c0, c0 + longest, hand)) { ok = false; break; }
-                hand = st->hand_host_;
+                hand = st->hand_out_;
             }
             if (ok && prompt_progress_) prompt_progress_(std::min(n, c0 + longest), n);
         }
@@ -1693,12 +1724,15 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
         auto run = [&](size_t s, size_t j) {
             PlainModel* st = c[s];
             const OnDevice on(st->dev_);
-            if (!st->prompt_chunks(tokens, n, pos, out, logits, errs[s], starts[j], starts[j] + longest,
-                                   s == 0 ? nullptr : hands[j].data())) {
+            st->hand_out_ = hand_of(s, j);
+            const float* hand = s == 0 ? nullptr
+                                : st->hand_in_peer_ ? c[s - 1]->hand_peer_[j % 2].data()
+                                                    : hands[j].data();
+            if (!st->prompt_chunks(tokens, n, pos, out, logits, errs[s], starts[j], starts[j] + longest, hand)) {
                 failed[s] = 1;
                 return;
             }
-            if (s + 1 < S) {
+            if (s + 1 < S && !c[s + 1]->hand_in_peer_) {
                 const int64_t rows = std::min(n, starts[j] + longest) - starts[j];
                 hands[j].assign(st->hand_host_, st->hand_host_ + (size_t) rows * (size_t) st->hand_w_);
             }
@@ -1727,6 +1761,8 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
     }
     std::string err2;
     for (PlainModel* st : c) {
+        st->hand_out_ = nullptr;
+        st->hand_in_peer_ = false;
         const OnDevice on(st->dev_);
         if (!st->prompt_return(err2) && ok) { err = err2; ok = false; }
     }
@@ -1962,7 +1998,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 tw_stage.s = cs;
             }
         }
-        if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
+        // the rows handed on, into this stage's own pinned memory (and its rows out from there).  XESTRATA_TP2_PEER
+        // (prompt_split): read where they are and written on into the next stage's, both pinned on the two GPUs
+        if (!first() && !hand_in_peer_)
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
         // Stay inside the caller's cut (checkpoint / batch yield). Hand-offs and special layer-major paths
         // retain their own shape and scratch layout; encoders must keep the full attention span.
@@ -1976,6 +2014,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             enc_row0_ = c0;   // the chunk's first row (block_hook_)
             const int64_t T_real = chunks.rows_at(c0 - c_begin), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
+            const float* hand_rd = hand_in_peer_ ? hand_in + (c0 - c_begin) * hand_w_ : hand;
+            float* hand_wr = hand_out_ != nullptr ? hand_out_ + (c0 - c_begin) * hand_w_ : hand;
             // the staging buffers are pinned host memory the last chunk's copies read: written again only once those
             // copies ran (a dense model's chunk has nothing else that waits on the host, and its next inputs went
             // over the last chunk's before the GPU read them: PLaMo 3 Translate and Qwen3.5 through the FP16 and the
@@ -1986,7 +2026,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             }
             if (first()) {
                 if (!prompt_embed(tokens + c0, T_real, p0, P, err)) return false;
-            } else if (!strata::gpu::copy_async(loop ? P.g_hs : P.x, hand, (size_t) (T_real * (loop ? 2 * N : N)) * 4, cs)) {
+            } else if (!strata::gpu::copy_async(loop ? P.g_hs : P.x, hand_rd, (size_t) (T_real * (loop ? 2 * N : N)) * 4, cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
             }
@@ -3404,7 +3444,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 }
             } else if (!last()) {   // the rows to the next stage
                 if (loop && !s.mhc_active_before(le_)) k::glm5_hc_init(P.x, P.g_hs, N, T_real, cs, 2);
-                if (!strata::gpu::copy_async(hand, loop ? P.g_hs : P.x, (size_t) (T_real * hand_w_) * 4, cs)) {
+                if (!strata::gpu::copy_async(hand_wr, loop ? P.g_hs : P.x, (size_t) (T_real * hand_w_) * 4, cs)) {
                     err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
                     return false;
                 }
