@@ -11,6 +11,7 @@
 
 #include "strata/artifact/rad_reader.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/prefill/act_contract.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -279,6 +280,30 @@ void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, in
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream,
           bool add = false);
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy, void* stream);
+void gemm_f16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y_f16, int64_t ldy, void* stream);
+
+/// Typed W0-2 wrapper over ActView: enforces I8 + RadFwht128UnnormI8 input and dispatches FP32 / BF16 / FP16 output.
+inline void gemm_view(const WeightDev& w, const strata::prefill::ActView& xq_view,
+                      const strata::prefill::ActView& y_view, void* stream, bool add = false) {
+    xq_view.require(strata::prefill::ActDtype::I8);
+    xq_view.require_rot(strata::prefill::RotState::RadFwht128UnnormI8, kBlockK);
+    if (xq_view.scale == nullptr) throw std::logic_error("iqr::gemm_view: missing activation scale");
+    const int M = static_cast<int>(xq_view.rows);
+    if (y_view.rows != xq_view.rows || y_view.cols < w.rows) {
+        throw std::logic_error("iqr::gemm_view: output ActView shape mismatch");
+    }
+    if (y_view.dtype == strata::prefill::ActDtype::FP32) {
+        gemm(w, xq_view.as_i8(), xq_view.scale, M, y_view.as_f32(), y_view.ld_elems, stream, add);
+    } else if (y_view.dtype == strata::prefill::ActDtype::BF16) {
+        if (add) throw std::logic_error("iqr::gemm_view: add=true requires FP32 output");
+        gemm_bf16(w, xq_view.as_i8(), xq_view.scale, M, y_view.as_bf16(), y_view.ld_elems, stream);
+    } else if (y_view.dtype == strata::prefill::ActDtype::FP16) {
+        if (add) throw std::logic_error("iqr::gemm_view: add=true requires FP32 output");
+        gemm_f16(w, xq_view.as_i8(), xq_view.scale, M, y_view.as_f16(), y_view.ld_elems, stream);
+    } else {
+        throw std::logic_error("iqr::gemm_view: unsupported output ActDtype");
+    }
+}
 
 /// Scratch byte requirement for `logits_vocab` (16-bit split int8 activation planes XH, XL, XS).
 size_t logits_vocab_scratch_bytes(int M, int K) noexcept;
