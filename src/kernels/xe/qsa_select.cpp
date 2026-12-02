@@ -26,7 +26,7 @@
 
 namespace strata::kernels {
 
-template <int BlockSize>
+template <int BlockSize, bool Cached = false>
 class TopkWideKernel;   // the wide top-k's kernel, asked for its work-group size (topk_wide_fits)
 
 namespace {
@@ -34,7 +34,7 @@ namespace {
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
 constexpr int SCORE_WARPS = 8;
 constexpr int TOPK_T = 256;
-constexpr int TK_T = 1024;
+constexpr int TK_T = 1024, TK_CACHED_T = 512, TK_CACHED_ROUNDS = 17;
 constexpr int WARP = 32;
 
 inline uint32_t order_key(float s) {
@@ -156,15 +156,16 @@ sycl::event launch_topk_ref(sycl::queue& q, const float* scores, const int32_t* 
 // faster at every context and batch measured, 4K-135K cells and 1-2,048 queries (B70 1.1-2.3x, RTX 4070 1.05-1.25x).  The cells are emitted ascending in the order (sub-group, row, lane):
 // sub-group w holds the `per` rows of WARP consecutive blocks from block w * WARP * per.  launch_topk_ref's selection
 // rule (radix threshold, ties to the lowest index): identical ids.
-template <int BlockSize>
+template <int BlockSize, bool Cached = false>
 sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
                              int64_t cap, int32_t* ids) {
+    constexpr int Threads = Cached ? TK_CACHED_T : TK_T;
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<int, 2> hist(sycl::range<2>(TK_T / WARP, 256), h);
-        sycl::local_accessor<int, 1> s_gt(sycl::range<1>(TK_T / WARP), h);
-        sycl::local_accessor<int, 1> s_eq(sycl::range<1>(TK_T / WARP), h);
+        sycl::local_accessor<int, 2> hist(sycl::range<2>(Threads / WARP, 256), h);
+        sycl::local_accessor<int, 1> s_gt(sycl::range<1>(Threads / WARP), h);
+        sycl::local_accessor<int, 1> s_eq(sycl::range<1>(Threads / WARP), h);
         sycl::local_accessor<int, 1> s_digit_above(sycl::range<1>(2), h);
-        h.parallel_for<TopkWideKernel<BlockSize>>(sycl::nd_range<1>(size_t(nq) * TK_T, TK_T), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+        h.parallel_for<TopkWideKernel<BlockSize, Cached>>(sycl::nd_range<1>(size_t(nq) * Threads, Threads), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const auto grp = it.get_group();
             const sycl::sub_group sg = it.get_sub_group();
             const int64_t qi = int64_t(it.get_group(0));
@@ -173,29 +174,52 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
             int32_t* out = ids + qi * cap;
             const int t = int(it.get_local_id(0)), lane = int(sg.get_local_linear_id()), warp = int(sg.get_group_linear_id());
             if (n_kv <= width) {
-                for (int64_t j = t; j < n_kv; j += TK_T) out[j] = int32_t(j);
+                for (int64_t j = t; j < n_kv; j += Threads) out[j] = int32_t(j);
                 return;
             }
             const float* sc = scores + qi * max_blocks;
             const int64_t nb = n_bid + 1;
-            const int64_t per = (nb + TK_T - 1) / TK_T;   // rows of WARP blocks per sub-group
+            const int64_t per = (nb + Threads - 1) / Threads;   // rows of WARP blocks per sub-group
             auto weight = [&](int64_t b) -> int { return b < n_bid ? BlockSize : int(n_kv - n_bid * BlockSize); };
+            // Use the same coalesced (sub-group, row, lane) order for scoring and emission, so each
+            // bounded fast-path thread loads its order keys once instead of rereading every radix pass.
+            const int64_t w0 = int64_t(warp) * WARP * per;
+            uint32_t keys[Cached ? TK_CACHED_ROUNDS : 1];
+            auto block_at = [&](int64_t row) { return w0 + row * WARP + lane; };
+            auto valid_weight = [&](int64_t b) { return b < nb ? weight(b) : 0; };
+            if constexpr (Cached) {
+#pragma unroll
+                for (int i = 0; i < TK_CACHED_ROUNDS; ++i) {
+                    const int64_t b = block_at(i);
+                    keys[i] = i < per && valid_weight(b) ? order_key(sc[b]) : 0u;
+                }
+            }
             uint32_t prefix = 0;
             int above = 0;
             for (int shift = 24; shift >= 0; shift -= 8) {
                 for (int i = lane; i < 256; i += WARP) hist[warp][i] = 0;
                 sycl::group_barrier(sg);
                 const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-                for (int64_t b = t; b < nb; b += TK_T) {
-                    const int w = weight(b);
-                    if (w == 0) continue;
-                    const uint32_t k = order_key(sc[b]);
-                    if ((k & hi_mask) == (prefix & hi_mask)) local_atomic(hist[warp][(k >> shift) & 255]).fetch_add(w);
+                if constexpr (Cached) {
+#pragma unroll
+                    for (int i = 0; i < TK_CACHED_ROUNDS; ++i) {
+                        const int w = i < per ? valid_weight(block_at(i)) : 0;
+                        const uint32_t k = keys[i];
+                        if (w && (k & hi_mask) == (prefix & hi_mask))
+                            local_atomic(hist[warp][(k >> shift) & 255]).fetch_add(w);
+                    }
+                } else {
+                    for (int64_t b = t; b < nb; b += Threads) {
+                        const int w = weight(b);
+                        if (w == 0) continue;
+                        const uint32_t k = order_key(sc[b]);
+                        if ((k & hi_mask) == (prefix & hi_mask)) local_atomic(hist[warp][(k >> shift) & 255]).fetch_add(w);
+                    }
                 }
                 sycl::group_barrier(grp);
                 if (t < 256) {   // fold the sub-groups' histograms into sub-group 0's
                     int sum = 0;
-                    for (int w2 = 0; w2 < TK_T / WARP; ++w2) sum += hist[w2][t];
+                    for (int w2 = 0; w2 < Threads / WARP; ++w2) sum += hist[w2][t];
                     hist[0][t] = sum;
                 }
                 sycl::group_barrier(grp);
@@ -206,14 +230,21 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
             }
             const uint32_t thr = prefix;
             const int eq_budget = int(width - above);   // cells equal to thr that fit, lowest index first
-            const int64_t w0 = int64_t(warp) * WARP * per;
             int gt = 0, eq = 0;
-            for (int64_t b = w0 + lane; b < nb && b < w0 + WARP * per; b += WARP) {
-                const int w = weight(b);
-                if (w == 0) continue;
-                const uint32_t k = order_key(sc[b]);
+            auto count_key = [&](int w, uint32_t k) {
                 if (k > thr) gt += w;
                 else if (k == thr) eq += w;
+            };
+            if constexpr (Cached) {
+#pragma unroll
+                for (int i = 0; i < TK_CACHED_ROUNDS; ++i)
+                    count_key(i < per ? valid_weight(block_at(i)) : 0, keys[i]);
+            } else {
+                for (int64_t i = 0; i < per && block_at(i) < nb; ++i) {
+                    const int64_t b = block_at(i);
+                    const int w = weight(b);
+                    if (w) count_key(w, order_key(sc[b]));
+                }
             }
             gt = sycl::reduce_over_group(sg, gt, sycl::plus<int>());
             eq = sycl::reduce_over_group(sg, eq, sycl::plus<int>());
@@ -221,7 +252,7 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
             sycl::group_barrier(grp);
             if (t == 0) {   // per sub-group: the selected cells and the tied cells before it
                 int eb = 0, sb = 0;
-                for (int w2 = 0; w2 < TK_T / WARP; ++w2) {
+                for (int w2 = 0; w2 < Threads / WARP; ++w2) {
                     const int g2 = s_gt[w2], e2 = s_eq[w2];
                     const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
                     s_gt[w2] = sb;
@@ -232,12 +263,9 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
             }
             sycl::group_barrier(grp);
             int run_sel = s_gt[warp], run_eq = s_eq[warp];
-            for (int64_t r0 = w0; r0 < nb && r0 < w0 + WARP * per; r0 += WARP) {
-                const int64_t b = r0 + lane;
-                const int w = b < nb ? weight(b) : 0;
-                const uint32_t k = w ? order_key(sc[b]) : 0u;
+            auto emit_row = [&](int64_t b, int w, uint32_t k) {
                 const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-                if (!sycl::any_of_group(sg, (my_gt | my_eq) != 0)) continue;   // a row without a selected block
+                if (!sycl::any_of_group(sg, (my_gt | my_eq) != 0)) return;   // a row without a selected block
                 const int pe = sycl::inclusive_scan_over_group(sg, my_eq, sycl::plus<int>());   // tied cells up to this lane
                 const int left = eq_budget - (run_eq + pe - my_eq);
                 const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
@@ -247,6 +275,19 @@ sycl::event launch_topk_wide(sycl::queue& q, const float* scores, const int32_t*
                 for (int c = 0; c < my_sel; ++c) dst[c] = int32_t(b * BlockSize + c);
                 run_eq += sycl::group_broadcast(sg, pe, WARP - 1);
                 run_sel += sycl::group_broadcast(sg, ps, WARP - 1);
+            };
+            if constexpr (Cached) {
+#pragma unroll
+                for (int i = 0; i < TK_CACHED_ROUNDS; ++i) {
+                    if (i < per && w0 + i * WARP < nb)
+                        emit_row(block_at(i), valid_weight(block_at(i)), keys[i]);
+                }
+            } else {
+                for (int64_t i = 0; i < per && w0 + i * WARP < nb; ++i) {
+                    const int64_t b = block_at(i);
+                    const int w = valid_weight(b);
+                    emit_row(b, w, w ? order_key(sc[b]) : 0u);
+                }
             }
         });
     });
@@ -506,6 +547,7 @@ namespace {
 // another summation order, so not the warp kernel's bits (upstream keeps it opt-in; here the default, faster on both
 // cards measured).
 constexpr int SM_QT = 32, SM_NB = 64, SM_KC = 32, SM_QS = SM_QT * IDX_HEADS + 4, SM_KS = SM_NB + 4;
+template<bool Fast>
 sycl::event block_scores_simt(sycl::queue& q, const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq,
                               int64_t max_blocks, int64_t reach, float* out) {
     const size_t gb = (size_t) ((reach + SM_NB - 1) / SM_NB), gq = (size_t) ((nq + SM_QT - 1) / SM_QT);
@@ -515,8 +557,13 @@ sycl::event block_scores_simt(sycl::queue& q, const float* pooled, const float* 
         h.parallel_for(sycl::nd_range<2>({gq, gb * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
             const int64_t q0 = (int64_t) it.get_group(0) * SM_QT, b0 = (int64_t) it.get_group(1) * SM_NB;
             const int64_t qlast = (q0 + SM_QT < nq ? q0 + SM_QT : nq) - 1;
-            if (b0 >= steps[qlast * kStepCount + kStepNBid]) return;   // n_bid rises with the position: the whole group
+            const int64_t last_block = steps[qlast * kStepCount + kStepNBid];
+            if (b0 >= last_block) return;   // n_bid rises with the position: the whole group
             const int tid = (int) it.get_local_id(1), tx = tid & 15, ty = tid >> 4;
+            // Spread simultaneous reads from each lane's 8 query rows and 4 key columns over the banks.
+            // Only local-memory addresses change: each accumulator still takes the same ordered FP32 FMAs.
+            auto q_col = [](int r) { return Fast ? ((r & 7) * 16 + (r >> 3)) : r; };
+            auto k_col = [](int c) { return Fast ? ((c & 3) * 16 + (c >> 2)) : c; };
             float acc[8][4] = {};
             for (int kc = 0; kc < IDX_DIM; kc += SM_KC) {
                 for (int i = 0; i < 4; ++i) {   // the query rows: 128 x 8 float4
@@ -524,26 +571,26 @@ sycl::event block_scores_simt(sycl::queue& q, const float* pooled, const float* 
                     sycl::float4 v(0.0f);
                     if (q0 + (r >> 2) < nq)
                         v = *reinterpret_cast<const sycl::float4*>(q_idx + (q0 * IDX_HEADS + r) * IDX_DIM + (int64_t) (kc + k4 * 4));
-                    qs[(k4 * 4 + 0) * SM_QS + r] = v.x(); qs[(k4 * 4 + 1) * SM_QS + r] = v.y();
-                    qs[(k4 * 4 + 2) * SM_QS + r] = v.z(); qs[(k4 * 4 + 3) * SM_QS + r] = v.w();
+                    qs[(k4 * 4 + 0) * SM_QS + q_col(r)] = v.x(); qs[(k4 * 4 + 1) * SM_QS + q_col(r)] = v.y();
+                    qs[(k4 * 4 + 2) * SM_QS + q_col(r)] = v.z(); qs[(k4 * 4 + 3) * SM_QS + q_col(r)] = v.w();
                 }
                 for (int i = 0; i < 2; ++i) {   // the pooled keys: 64 x 8 float4
                     const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
                     sycl::float4 v(0.0f);
-                    if (b0 + c < reach) v = *reinterpret_cast<const sycl::float4*>(pooled + (b0 + c) * IDX_DIM + (int64_t) (kc + k4 * 4));
-                    ks[(k4 * 4 + 0) * SM_KS + c] = v.x(); ks[(k4 * 4 + 1) * SM_KS + c] = v.y();
-                    ks[(k4 * 4 + 2) * SM_KS + c] = v.z(); ks[(k4 * 4 + 3) * SM_KS + c] = v.w();
+                    if (b0 + c < (Fast ? sycl::min(reach, last_block) : reach)) v = *reinterpret_cast<const sycl::float4*>(pooled + (b0 + c) * IDX_DIM + (int64_t) (kc + k4 * 4));
+                    ks[(k4 * 4 + 0) * SM_KS + k_col(c)] = v.x(); ks[(k4 * 4 + 1) * SM_KS + k_col(c)] = v.y();
+                    ks[(k4 * 4 + 2) * SM_KS + k_col(c)] = v.z(); ks[(k4 * 4 + 3) * SM_KS + k_col(c)] = v.w();
                 }
                 sycl::group_barrier(it.get_group());
 #pragma unroll 8
                 for (int k = 0; k < SM_KC; ++k) {
                     float qr[8], kr[4];
-                    for (int i = 0; i < 8; ++i) qr[i] = qs[k * SM_QS + ty * 8 + i];
-                    for (int j = 0; j < 4; ++j) kr[j] = ks[k * SM_KS + tx * 4 + j];
+                    for (int i = 0; i < 8; ++i) qr[i] = qs[k * SM_QS + q_col(ty * 8 + i)];
+                    for (int j = 0; j < 4; ++j) kr[j] = ks[k * SM_KS + k_col(tx * 4 + j)];
                     for (int i = 0; i < 8; ++i)
                         for (int j = 0; j < 4; ++j) acc[i][j] = sycl::fma(qr[i], kr[j], acc[i][j]);
                 }
-                sycl::group_barrier(it.get_group());
+                if (!Fast || kc + SM_KC < IDX_DIM) sycl::group_barrier(it.get_group());
             }
             for (int i = 0; i < 2; ++i) {
                 const int64_t qq = q0 + (int64_t) (ty * 2 + i);
@@ -590,8 +637,8 @@ sycl::event block_scores_tail(sycl::queue& q, const float* dead, const float* q_
 }
 }  // namespace
 
-bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+static bool scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks, bool fast) {
     if (nq <= 0) return true;
     // no TF32 matrix scorer here (CUDA's mma.sync): the FP32 tiled one (a 38,738-token prompt on the B70 1,451 -> 1,536
     // tok/s, the RTX 4070 1,013 -> 1,057); STRATA_SELECT_SIMT=0: refused, and the caller runs qsa_block_scores
@@ -602,9 +649,15 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     if (!simt || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     auto& q = queue_for(stream);
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-    block_scores_simt(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
+    if (fast) block_scores_simt<true>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
+    else block_scores_simt<false>(q, pooled, q_idx, steps, nq, max_blocks, reach, scores);
     finish(stream, block_scores_tail(q, dead, q_idx, steps, nq, max_blocks, scores), "qsa_block_scores (simt)");
     return true;
+}
+
+bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+    return scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, false);
 }
 
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -623,20 +676,26 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 // the 65,536 of a block, and a GPU newer than the package's newest code (an RTX 5090 running sm_90's PTX) gets what its
 // driver compiles - so its launch failed with "Exceeded the number of registers available on the hardware".  Asked
 // of the kernel itself (kernel_device_specific::work_group_size), once a device.
-template <int BlockSize>
+template <int BlockSize, bool Cached = false>
 static bool topk_wide_fits(sycl::queue& q) {
     static std::mutex mu;
     static std::unordered_map<sycl::device, bool> fits;
     const sycl::device dev = q.get_device();
     std::lock_guard<std::mutex> lock(mu);
     if (auto it = fits.find(dev); it != fits.end()) return it->second;
-    bool ok = xe::max_work_group(q) >= (size_t) TK_T;
+    constexpr size_t threads = Cached ? TK_CACHED_T : TK_T;
+    bool ok = xe::max_work_group(q) >= threads;
+    if constexpr (Cached) {
+        ok = ok && xe::has_sub_group(dev, WARP) &&
+             dev.get_info<sycl::info::device::local_mem_size>() >=
+                 ((threads / WARP) * (256 + 2) + 2) * sizeof(int);
+    }
     if (ok) {
         try {
-            const auto id = sycl::get_kernel_id<TopkWideKernel<BlockSize>>();
+            const auto id = sycl::get_kernel_id<TopkWideKernel<BlockSize, Cached>>();
             const auto bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {dev}, {id});
             ok = bundle.get_kernel(id).template get_info<sycl::info::kernel_device_specific::work_group_size>(dev) >=
-                 (size_t) TK_T;
+                 threads;
         } catch (const sycl::exception&) {
             ok = false;                                // not built for this device: the other kernel
         }
@@ -661,6 +720,26 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const auto e = s.idx_block == 1 ? launch_topk_wide<1>(q, scores, steps, nq, max_blocks, cap, ids)
                                     : launch_topk_wide<R>(q, scores, steps, nq, max_blocks, cap, ids);
     finish(stream, e, "qsa_block_topk");
+}
+
+void qsa_select_prefill(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                        int64_t max_blocks, int64_t active_blocks, int64_t cap, const QsaShapes& s,
+                        float* scores, int32_t* ids, void* stream) {
+    if (nq <= 0) return;
+    static const bool enabled = strata::env_auto("QSA_SELECT_FAST") != 0;
+    static const bool old = strata::env_get("TOPK_OLD") != nullptr;
+    auto& q = queue_for(stream);
+    const bool fast = enabled && nq >= 16 && active_blocks >= 256 && xe::max_work_group(q) >= TOPK_T &&
+                      q.get_device().get_info<sycl::info::device::local_mem_size>() >=
+                          (SM_QS + SM_KS) * SM_KC * sizeof(float);
+    if (!scores_tc(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, fast))
+        qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
+    if (fast && !old && s.idx_block == R && cap >= qsa_selection_width(kTopkMaxCells, s) &&
+        active_blocks <= TK_CACHED_T * TK_CACHED_ROUNDS && topk_wide_fits<R, true>(q)) {
+        finish(stream, launch_topk_wide<R, true>(q, scores, steps, nq, max_blocks, cap, ids), "qsa_block_topk cached");
+    } else {
+        qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream);
+    }
 }
 
 void qsa_block_topk_with_current(const float* scores, int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

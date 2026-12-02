@@ -3536,19 +3536,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); the warp kernel where that form
-                        // cannot run
                         if (use_tw && score_pooled == nullptr) {
                             st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                            m.cap, s, m.sel_ids + t0 * m.cap, m.cs, active);
                         } else {
-                            if (!strata::kernels::qsa_block_scores_tc(score_pooled, st.idx_dead, m.q_idx + t0 * 512,
-                                                                      steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                      m.cs, active))
-                                strata::kernels::qsa_block_scores(score_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
-                                                                  m.max_blocks, s, m.sel_scores, m.cs, active);
-                            strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                            m.sel_ids + t0 * m.cap, m.cs);
+                            strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                                                                m.max_blocks, active, m.cap, s, m.sel_scores,
+                                                                m.sel_ids + t0 * m.cap, m.cs);
                         }
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
@@ -6418,13 +6412,9 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                 st.twindex->select_const_steps(st.twindex_layer, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                m.cap, s, m.sel_ids + q0 * m.cap, cs, active);
                             } else {
-                                if (!strata::kernels::qsa_block_scores_tc(score_pooled, st.idx_dead, m.q_idx + q0 * 512,
-                                                                          steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                          cs, active))
-                                    strata::kernels::qsa_block_scores(score_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                      m.max_blocks, s, m.sel_scores, cs, active);
-                                strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                                                m.sel_ids + q0 * m.cap, cs);
+                                strata::kernels::qsa_select_prefill(score_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                                                    m.max_blocks, active, m.cap, s, m.sel_scores,
+                                                                    m.sel_ids + q0 * m.cap, cs);
                             }
                         }
                         const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
