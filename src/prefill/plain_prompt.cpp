@@ -1500,7 +1500,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         const ActView w16{P.gemm_scratch, 2 * HV, N, N, ActDtype::FP16};
         prefill::gdn_pack_ab(hn, static_cast<const float*>(alpha.data), static_cast<const float*>(beta.data), x16,
                              w16, cs);
-        gm.f16(x16.as_f16(), w16.as_f16(), P.ab, rows, 2 * HV, N, 2 * HV, /*half=*/false);
+        gm.f16(x16.as_f16(), w16.as_f16(), P.ab, rows, 2 * HV, N, 2 * HV, /*half_sums=*/false);
         return true;
     };
     // a dense product from float rows x (ldx a row) in int8 below dense_native_rows_ rows where the weight is the int8
@@ -2926,7 +2926,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
         const ActView w16{P.gemm_scratch, 2 * HV, N, N, ActDtype::FP16};
         prefill::gdn_pack_ab(hn, static_cast<const float*>(alpha.data), static_cast<const float*>(beta.data), x16,
                              w16, cs);
-        gm.f16(x16.as_f16(), w16.as_f16(), P.ab, rows, 2 * HV, N, 2 * HV, /*half=*/false);
+        gm.f16(x16.as_f16(), w16.as_f16(), P.ab, rows, 2 * HV, N, 2 * HV, /*half_sums=*/false);
         return true;
     };
     auto dense = [&](const W& w, const float* x, int64_t ldx, float* y, int64_t T, int64_t ldy = 0) {
