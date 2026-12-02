@@ -696,6 +696,11 @@
     "src/prefill/prefill.cpp:167"
    ]
   },
+  "EXPERT_TINYLFU": {
+   "reads": [
+    "src/core/expert_cache.cpp:244"
+   ]
+  },
   "EXP_MODE": {
    "reads": [
     "src/kernels/xe/iq_kernels.cpp:1913"

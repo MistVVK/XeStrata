@@ -4619,6 +4619,7 @@ bool PlainModel::open_experts(std::string& err) {
     disp_.pcie_num = 0;
     if (opt_.adapt_every > 0 && opt_.adapt_swaps > 0) {
         disp_.usage.assign((size_t) (L * E), 0.0f);
+        disp_.tiny_lfu.init(disp_.usage.size());
         // the counts from the rows a window keeps (after_rows), as Qwen3.8-Flash-Next's: the trunk's routing kept
         // here; the MTP layer's, run once a draft, counted as it runs
         disp_.usage_by_window = true;
@@ -9757,7 +9758,7 @@ bool PlainModel::after_rows(int rows, int64_t pos0, std::string& err) {
     if (root_->frozen_) return true;   // the start's measurement (set_frozen)
     tokens_since_adapt_ += rows;
     if (disp_.usage.empty()) return true;
-    add_route_rows(disp_.usage, disp_.route_rec, trunk_layers_, spec_.n_expert, opt_.max_t, moe_k(), rows);
+    add_route_rows(disp_.usage, disp_.route_rec, trunk_layers_, spec_.n_expert, opt_.max_t, moe_k(), rows, disp_.tiny_lfu, res_.data());
     // --batch-groups: the routing is counted, and no round starts beside the other stages' windows (as
     // Qwen3.8-Flash-Next's pipelined groups); the tier moves again once the slots are back to the serial windows
     if (root_->piping_) return true;
@@ -10961,7 +10962,7 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
     if (!settle_swaps(max_swaps > 0, err)) return false;
     if (!pending_.empty()) return true;   // the last round's copies are still landing: no new round yet
     using Swap = TierSwap;   // out < 0: a free slot
-    const bool use_lecar = expert_evict_lecar();
+    const bool use_lecar = expert_evict_lecar() && !disp_.tiny_lfu.ready();
     if (use_lecar) {
         if (lecar_.n_layers != L || lecar_.n_expert != E) lecar_.init(L, E);
         ++lecar_step_;
@@ -10974,7 +10975,8 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
                   [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; })
             : choose_swaps(
                   disp_.usage.data(), res_.data(), L, E, opt_.adapt_min_gain,
-                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; });
+                  [&](int64_t l) { return (int64_t) free_[(size_t) l].size(); }, [](int64_t, int32_t) { return false; },
+                  &disp_.tiny_lfu);
     // with the RAM copy of what VRAM does not hold (complement_), an expert evicted for one the RAM has goes back into
     // the RAM in its place through an exchange buffer; past the buffers it would be read from the files from then on
     // while the one that came in is held twice, so such a swap waits for a round with room.  The round after a prompt

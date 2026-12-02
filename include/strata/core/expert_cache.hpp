@@ -88,6 +88,22 @@ bool profile_cov_quota_enabled();
 void equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
                                const std::vector<uint32_t>& frequency);
 
+/// Decayed TinyLFU for an adaptive L1. Routing updates the sketch on hits and misses, and touches only hits.
+class ExpertTinyLfu {
+public:
+    void init(size_t pairs);
+    bool active() const { return !sketch_.empty(); }
+    bool ready() const { return clock_ != 0; }
+    void record(size_t key, bool hit);
+    int estimate(size_t key) const;
+    uint64_t touched(size_t key) const { return touched_[key]; }
+
+private:
+    std::vector<uint8_t> sketch_;  ///< four independent rows of packed, saturating 4-bit counters
+    std::vector<uint64_t> touched_;
+    size_t width_ = 0, samples_ = 0;
+    uint64_t clock_ = 0;
+};
 
 bool lend_prompt_refill_enabled();
 
