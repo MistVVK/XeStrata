@@ -112,6 +112,10 @@ type Family =
       Usuzumi: bool
       /// whether this family is Edge0 (latent MoE)
       Edge0: bool
+      /// whether the unified --qsa option is shown for this family (Qwen3.8-27B, Inkling-2-Mini, Usuzumi)
+      QsaAddon: bool
+      /// whether the unified --loop / --loop-passes options are shown for this family (Flash-Next, Qwen3.8-27B)
+      LoopAddon: bool
       /// the precisions --kv takes (where setup does not ask: 16-bit unless one is given)
       KvTakes: string[]
       /// the options whose choices are the family's own (setup's --kv of a plain family)

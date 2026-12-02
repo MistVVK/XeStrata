@@ -544,6 +544,18 @@ a GPU ([a PC without a GPU](#a-pc-without-a-gpu)).
   sources — **YASAKANI**, **Unsloth**, and **ConceptCountry** ([ConceptCountry](https://huggingface.co/ConceptCountry/qwen-concept-27b), Q4_K_M and Q8_0) — covering `original` (stock dense), `qsa` ([higa2515 external QSA indexers](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-indexer-mix64k)), `loop` ([sliderforthewin Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) 3-pass adapter and calibrated MTP), and `loop-qsa` (both combined). Old HauhauCS and huihui-ai GGUF families are retired with compatibility aliases preserved. Every branch enables MTP, Twindex `.twx` ([MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)) and refusal-direction removal ([MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal), `:1.3`) by default. Direct engine flags are
   `--qsa-indexer <path>`, `--loop-ckpt <path>`, `--loop-passes <1|2|3>`, `--mtp-safetensors <path>`, and
   `XESTRATA_QSA_MODE=all|pre_loop|off`.
+  In setup and the launcher these are controlled by the common options **`--qsa on|off`** (default `on`),
+  **`--loop on|off`** (default `on`) and **`--loop-passes auto|2|3|1`** (default `auto`).
+  `--qsa` is shown for Qwen3.8-27B, Inkling-2-Mini and Usuzumi; `--loop` and `--loop-passes` for the full
+  Qwen3.8-Flash-Next families (except Coder, Gyro-Coder and Edge0) and Qwen3.8-27B.
+  `--loop-passes auto` is the adapter's own pass count (Flash-Next 2, Qwen3.8-27B v3.1/ckpt_200 3, ckpt_final 2);
+  `1` is exact identity (no loop).
+  The menu's duplicate `qsa`, `loop` and `loop-qsa` entries are unified into these; the old family names
+  (`qwen38-yasakani-loop-qsa` and the like) are still accepted as compatibility aliases and resolve to the matching
+  base family plus `--qsa`/`--loop`. Usuzumi's old `--usuzumi-qsa` is a compatibility alias of `--qsa`.
+  The full Qwen3.8-Flash-Next families with `--loop on` (the default) fetch the
+  [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) adapter (MIT) into
+  `<data>/models/looped-flash-next/` and pass `--loop-ckpt` and `--loop-passes`.
 - **[Qwen3.8-27B (YASAKANI)](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)** (Qwen and
   yasakani-dev, Apache-2.0): a 27B dense thinking model packed in `.yskn` v1 2- to 5-bit trellis codes with signed
   Hadamard rotations, context up to 256K. Four sizes are offered: `max-quality` (15.7 GB, for 24-32 GB GPUs),
@@ -554,10 +566,12 @@ a GPU ([a PC without a GPU](#a-pc-without-a-gpu)).
   At runtime, `XESTRATA_YSKN_MMA=auto|0|1` (default `auto`, timed against DP4a at load) and `XESTRATA_YSKN_WORKERS=N`
   control the kernel path and worker split.
 - **Inkling-2-Mini** (Thinking Machines): 1.8B active, 128-expert, 3-pass looped hybrid model with vision support. All
-  four base sources — [YASAKANI `.yskn` v2](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)
+  five base sources — [YASAKANI `.yskn` v2](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)
   (Vision + `mtp_d4` + QSA), [Unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF),
-  [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) and
-  [official `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) — enable QSA, Twindex `.twx`
+  [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF),
+  [official `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) and
+  [StillDeadcode IQ4R-V4 `.rad`](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4) (`iqr-v4`, embedded vision)
+  — enable QSA, Twindex `.twx`
   ([MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)) and
   refusal-direction removal ([MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal))
   by default (old SC117 `.strata` and `FIT-GGUF` families are retired and aliased to base + `cvec`).
