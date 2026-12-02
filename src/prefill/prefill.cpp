@@ -1206,6 +1206,51 @@ struct TwIdxStage {
         return p;
     }
 };
+
+// One thread that runs the jobs in turn, started once (a thread a job costs its start: std::async took ~1 ms from a
+// layer split's hand-off to the next stage's first call, upstream's nsys on CUDA)
+struct JobThread {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::packaged_task<bool()>> jobs;
+    bool stop = false;
+    std::thread th;
+    JobThread() {
+        th = std::thread([this] {
+            strata::aux_cpus::pin_current_thread();
+            for (;;) {
+                std::packaged_task<bool()> job;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [this] { return stop || !jobs.empty(); });
+                    if (jobs.empty()) return;   // stopped, and every job taken has run (no broken promise)
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
+                }
+                job();
+            }
+        });
+    }
+    JobThread(const JobThread&) = delete;
+    JobThread& operator=(const JobThread&) = delete;
+    std::future<bool> submit(std::packaged_task<bool()> job) {
+        std::future<bool> f = job.get_future();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            jobs.push_back(std::move(job));
+        }
+        cv.notify_one();
+        return f;
+    }
+    ~JobThread() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_one();
+        if (th.joinable()) th.join();
+    }
+};
 }  // namespace
 
 // set_helper: a helper GPU's share of a small chunk's experts.  Per MoE layer this GPU gathers the rows of the tokens
@@ -7291,47 +7336,8 @@ bool PrefillLink::chunk_pieces(const float* rows, gpu::Event* const* landed, int
     return chunk(rows, tokens, T, p0, err);
 }
 
-// STRATA_HANDOFF_PIPE: one thread that runs the jobs in turn
-struct InProcessPrefill::Worker {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::packaged_task<bool()>> jobs;
-    bool stop = false;
-    std::thread th;
-    Worker() {
-        th = std::thread([this] {
-            strata::aux_cpus::pin_current_thread();
-            for (;;) {
-                std::packaged_task<bool()> job;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [this] { return stop || !jobs.empty(); });
-                    if (jobs.empty()) return;   // stopped, and every job taken has run (no broken promise)
-                    job = std::move(jobs.front());
-                    jobs.pop_front();
-                }
-                job();
-            }
-        });
-    }
-    std::future<bool> submit(std::packaged_task<bool()> job) {
-        std::future<bool> f = job.get_future();
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            jobs.push_back(std::move(job));
-        }
-        cv.notify_one();
-        return f;
-    }
-    ~Worker() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv.notify_one();
-        if (th.joinable()) th.join();
-    }
-};
+// STRATA_HANDOFF_PIPE: the next stage's chunks' thread
+struct InProcessPrefill::Worker : JobThread {};
 
 InProcessPrefill::InProcessPrefill() = default;
 
