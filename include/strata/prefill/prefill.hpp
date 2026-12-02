@@ -20,6 +20,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/platform/env.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -96,6 +97,30 @@ int64_t auto_chunk(int64_t max_context, Take&& take, int64_t cap = auto_max()) {
     }
     return 0;
 }
+/// The arena remains an upper bound. The dynamic plan divides a request (or a caller's cut) without padding.
+struct PromptChunkPlan {
+    int64_t count;
+    int64_t cap;
+    int64_t even_rows = 0;
+    int64_t larger_prefix = 0;
+
+    int64_t rows_at(int64_t offset) const {
+        return even_rows > 0 ? even_rows + (offset < larger_prefix) : std::min(cap, count - offset);
+    }
+    int64_t last_rows() const {
+        return even_rows > 0 ? even_rows : 1 + (count - 1) % cap;
+    }
+    int64_t chunk_count() const {
+        return count > 0 && cap > 0 ? 1 + (count - 1) / cap : 0;
+    }
+};
+
+/// Soft row ceiling for long, resident prompts, based on effective VRAM, max allocation and compute units.
+int64_t dynamic_chunk_cap(int ordinal);
+/// `stream_floor` preserves the minimum row count of an arena's streaming route; 0 has no such constraint.
+PromptChunkPlan plan_prompt_chunks(int64_t n, int64_t pos, int64_t capacity, int64_t soft_cap,
+                                   int64_t stream_floor = 0);
+
 /// The percent of the expert tier's slots a prompt chunk's buffers may borrow (a lent slot's expert is streamed during
 /// the prompt and refilled after it): STRATA_PREFILL_LEND_PCT, else `fallback` (the engine's own, measured).
 inline int64_t lend_pct(int64_t fallback) {

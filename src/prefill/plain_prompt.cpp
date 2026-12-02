@@ -1830,9 +1830,16 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         }
         if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
-        for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
+        // Stay inside the caller's cut (checkpoint / batch yield). Hand-offs and special layer-major paths
+        // retain their own shape and scratch layout; encoders must keep the full attention span.
+        const int64_t count = c_last - c_begin;
+        const auto chunks = first() && last() && c_begin == 0 && c_end == n && !opt_.encoder && !ernie_ &&
+                                    strata::env_auto("DYNAMIC_CHUNK") != 0
+            ? prefill::plan_prompt_chunks(count, pos, P.T, dynamic_chunk_cap_)
+            : prefill::PromptChunkPlan{count, P.T};
+        for (int64_t c0 = c_begin; c0 < c_last; c0 += chunks.rows_at(c0 - c_begin)) {
             enc_row0_ = c0;   // the chunk's first row (block_hook_)
-            const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
+            const int64_t T = chunks.rows_at(c0 - c_begin), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
             // the staging buffers are pinned host memory the last chunk's copies read: written again only once those
             // copies ran (a dense model's chunk has nothing else that waits on the host, and its next inputs went
@@ -2069,6 +2076,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 const int64_t cvec_l = phys_layer_of(l);
                 const bool blk_16 = (half_rows || lowp_16_rows) && lr == nullptr && !k::cvec().covers_block_out(cvec_l);
                 const bool rad_blk_16 = rad_16_rows && lr == nullptr && !k::cvec().covers_block_out(cvec_l);
+                auto can_combine = [&](const W& w) {
+                    // If the fused weight would still need strips, keep the original launch shapes.
+                    return prompt_pack_limit_ != 0 && (uint64_t) P.T * 2 * FS * 4 <= prompt_pack_limit_ &&
+                           !fp32_ref && hook_ == nullptr && block_hook_ == nullptr && lr == nullptr && w.data != nullptr &&
+                           w.iq == nullptr && T >= std::max<int64_t>(16, dense_native_rows_) &&
+                           (int64_t) w.n_out * w.n_in <= P.gemm_elems;
+                };
                 prefill::ActDtype mix_dt = prefill::ActDtype::FP32;
                 bool mix_fused_add = false;
                 auto add_lora = [&](const LoopLoraPair& p, const float* x, int64_t ldx, float* y, int64_t ldy,
@@ -2436,9 +2450,25 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         proj_iqr_f16(b.k, x16, P.kraw);
                         proj_iqr_f16(b.v, x16, P.vcur);
                     } else {
-                        proj_hn(b.q, P.qfull);
-                        proj_hn(b.k, P.kraw);
-                        proj_hn(b.v, P.vcur);
+                        const W& qkv = plamo_ ? b.qkv_all : b.prompt_qkv;
+                        if (can_combine(qkv) && qkv.n_out == qw + 2 * NKV * HD && qkv.n_out <= 2 * FS) {
+                            proj_hn(qkv, P.sh_gate);
+                            const int64_t kvw = NKV * HD, qkvw = qkv.n_out;
+                            const float* src = P.sh_gate;
+                            float* q = P.qfull;
+                            float* kraw = P.kraw;
+                            float* v = P.vcur;
+                            Runtime::get().stream(cs).parallel_for(sycl::range<1>((size_t) (T * qkvw)), [=](sycl::id<1> i) {
+                                const int64_t j = (int64_t) i[0], r = j / qkvw, col = j % qkvw;
+                                if (col < qw) q[r * qw + col] = src[j];
+                                else if (col < qw + kvw) kraw[r * kvw + col - qw] = src[j];
+                                else v[r * kvw + col - qw - kvw] = src[j];
+                            });
+                        } else {
+                            proj_hn(b.q, P.qfull);
+                            proj_hn(b.k, P.kraw);
+                            proj_hn(b.v, P.vcur);
+                        }
                     }
                     if (lr) {
                         add_lora(lr->attn_q, P.hn, N, P.qfull, qw, N, qw);
@@ -2874,23 +2904,22 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     }
                     k::native_qsa_rms_norm_weighted(mhc ? P.g_y : P.x, b.post_norm, P.hn, (int) N, (int) T, eps, cs);
                     f16(P.hn, T, N);
+                    const W& gu = plamo_ ? b.gu_all : b.prompt_gu;
+                    const bool packed_gu = can_combine(gu) && gu.n_out == 2 * df && df <= FS;
                     if (blk_16) {
                         // C2/C3/C4: W8A8 BF16 (`i8_gemm_bf16`) / FP8 BF16 takes priority over FP16 `native_half`,
                         // keeping downstream SwiGLU and residual add strictly typed via W0-2 `ActView`.
-                        prep_x16(b.sh_gate, P.hn, T);
-                        const prefill::ActDtype g_dt =
-                            gm.native_llm_16(P.x16, b.sh_gate.type, b.sh_gate.data,
-                                             reinterpret_cast<uint16_t*>(P.sh_gate), T, b.sh_gate.n_out,
-                                             b.sh_gate.n_in, dense_, 0, half_rows);
-                        prep_x16(b.sh_up, P.hn, T);
-                        const prefill::ActDtype u_dt =
-                            gm.native_llm_16(P.x16, b.sh_up.type, b.sh_up.data, reinterpret_cast<uint16_t*>(P.sh_up),
-                                             T, b.sh_up.n_out, b.sh_up.n_in, dense_, 0, half_rows);
-                        if ((g_dt == prefill::ActDtype::FP16 || g_dt == prefill::ActDtype::BF16) && g_dt == u_dt) {
-                            prefill::swiglu_pair_16(prefill::ActSlot{P.sh_gate, 0}.bind(g_dt, T, df),
-                                                    prefill::ActSlot{P.sh_up, 0}.bind(u_dt, T, df),
-                                                    prefill::ActSlot{P.x16, 0}.bind(prefill::ActDtype::FP16, T, df),
-                                                    cs);
+                        auto proj_16 = [&](const W& w, float* dst) {
+                            prep_x16(w, P.hn, T);
+                            return gm.native_llm_16(P.x16, w.type, w.data, reinterpret_cast<uint16_t*>(dst),
+                                                    T, w.n_out, w.n_in, dense_, 0, half_rows);
+                        };
+                        const ActDtype g_dt = proj_16(packed_gu ? gu : b.sh_gate, P.sh_gate);
+                        const ActDtype u_dt = packed_gu ? g_dt : proj_16(b.sh_up, P.sh_up);
+                        if ((g_dt == ActDtype::FP16 || g_dt == ActDtype::BF16) && g_dt == u_dt) {
+                            const auto gate = prefill::ActSlot{P.sh_gate, 0}.bind(g_dt, T, packed_gu ? 2 * df : df);
+                            const auto up = packed_gu ? ActView{} : prefill::ActSlot{P.sh_up, 0}.bind(u_dt, T, df);
+                            prefill::swiglu_pair_16(gate, up, prefill::ActSlot{P.x16, 0}.bind(ActDtype::FP16, T, df), cs);
                             x16 = {P.x16, T, df, df, ActDtype::FP16};
                             if (b.sh_down.hdmd_block > 0) {
                                 k::hadamard_rows_f16(P.x16, T, df, b.sh_down.hdmd_block, b.sh_down.hdmd_signs, cs);
@@ -2917,8 +2946,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             continue;
                         }
                     }
-                    proj_hn(b.sh_gate, P.sh_gate);
-                    proj_hn(b.sh_up, P.sh_up);
+                    if (packed_gu) {
+                        proj_hn(gu, P.sh_gate);
+                    } else {
+                        proj_hn(b.sh_gate, P.sh_gate);
+                        proj_hn(b.sh_up, P.sh_up);
+                    }
                     if (lr) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
                     hook(ProductHook::kGate, b.sh_gate, P.x16, P.sh_gate);
                     hook(ProductHook::kUp, b.sh_up, P.x16, P.sh_up);
@@ -2931,7 +2964,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         dense(b.sh_down, P.sh_gate, df, P.moe_out, T);
                         if (lr) add_lora(lr->mlp_down, P.sh_gate, df, P.moe_out, N, df, N);
                     } else {   // into FP16 (x16 is free again) for Gemm::native
-                        prefill::swiglu_pair(P.sh_gate, P.sh_up, P.x16, T, cs, df);
+                        prefill::swiglu_pair(P.sh_gate, packed_gu ? P.sh_gate + df : P.sh_up, P.x16, T, cs, df,
+                                             packed_gu ? 2 * df : df);
                         if (lr && lr->mlp_down.a)
                             k::native_swiglu_f32(P.sh_gate, P.sh_up, P.sh_gate, (int) (df * T), 1, cs);
                         x16 = {P.x16, T, df, df, ActDtype::FP16};

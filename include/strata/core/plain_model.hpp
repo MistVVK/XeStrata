@@ -62,6 +62,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1042,6 +1043,7 @@ private:
         /// layer is a sliding-window one
         const float *attn_post = nullptr, *ffn_post = nullptr;
         W qkv_all, gu_all, beta_alpha_all;
+        W prompt_qkv, prompt_gu;                             // load-time GGUF packs; decode uses the row views
         W hc_attn_fn, hc_ffn_fn;
         const float *hc_attn_bias = nullptr, *hc_ffn_bias = nullptr;
         bool swa = false;
@@ -1154,6 +1156,8 @@ private:
     /// all of them: the model's weights, read as the decode reads them, rather than a span allocated for the timing.
     bool tune_uploaded(std::string& err);
     /// Block `l`'s weights (blk.<l>.*): its mixer, norms, router and shared expert.
+    uint64_t prompt_pack_limit_ = 0;                         // zero: no C9 packs or packed output layout
+    bool upload_prompt_pack(const GgufModel& m, W& pack, std::initializer_list<std::pair<std::string, W*>> parts);
     bool load_block(const GgufModel& m, int64_t l, Block& b, std::string& err);
     /// An F32 vector or matrix, or a BF16 one widened to F32 at load (exact: Qwen3.6's MTP layer keeps its two routers
     /// in BF16).
@@ -1423,6 +1427,7 @@ private:
     /// The pieces for chunks of `T` tokens (prompt_dev_, not yet in allocs_) when they take at most `room` bytes;
     /// false, nothing held, when they do not or an allocation fails.
     bool alloc_prompt_dev(int64_t T, uint64_t room);
+    int64_t dynamic_chunk_cap_ = 0;       ///< C10 soft ceiling; prompt arenas keep their original hard bound
     int64_t gemm_scratch_cap_elems_ = 0;   ///< C1 dynamic cap from PrefillVramBudget (0: plan on demand)
     PromptBufs pb_;
     void* prompt_host_ = nullptr;
