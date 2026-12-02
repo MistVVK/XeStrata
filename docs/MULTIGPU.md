@@ -55,6 +55,14 @@ A saved file is read only by an engine with the same split points; `--layer-spli
 
 A prefill chunk's rows go on to the next GPU in eight pieces (upstream 1d9758f8, opt-in there): the next GPU starts copying a piece in once it is in RAM, so the two GPUs' PCIe copies overlap, and it reads its chunks on one thread started once. `XESTRATA_HANDOFF_PIPE=P` (2 to 16) sets the pieces; `XESTRATA_HANDOFF_PIPE=0` goes back to one copy.
 
+The rows one GPU hands another (a split prefill's chunk rows, the rows and results of the experts a helper GPU computes) are in host memory registered on both GPUs.
+Each GPU's copy is its own DMA, with no host copy between them.
+One runtime's pinned memory is ordinary memory to another backend's GPU (an RTX 4070 after a B70 copies it through its driver's bounce buffers).
+The plain engine's split loses the host copy each chunk had (two with `--pipeline-windows`).
+In a helper GPU's share, the rows go down on the first GPU's copy stream, and another thread queues the helper's products once they have landed, while the first GPU goes on to its own experts.
+A pair that refuses the registration keeps each GPU's own pinned memory as before, said in the log.
+`XESTRATA_TP2_PEER=0` goes back to the former hand-offs.
+
 ## GPU numbers
 
 The engine numbers the GPUs it can drive from 0.
