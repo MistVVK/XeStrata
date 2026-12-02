@@ -3975,7 +3975,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
                     }
                     // STRATA_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
-                    // STRATA_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, T, cap} + T*cap cells,
+                    // STRATA_QSA_DUMP_LAST (4096) positions - records of int32 {qsa slot, pos0, T, cap} + T*cap cells,
                     // for tools/qsa_locality.py (how local the sparse attention's reads are: the KV-streaming question)
                     if (static const char* dump = strata::env_get("QSA_DUMP"); dump != nullptr) {
                         static const long long last = strata::env_get("QSA_DUMP_LAST")
@@ -3985,7 +3985,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::gpu::copy_async(h.data(), m.sel_ids, h.size() * 4, m.cs);
                             strata::gpu::stream_sync(m.cs);
                             if (std::FILE* f = std::fopen(dump, "ab")) {
-                                const int32_t hdr[4] = {(int32_t) qsa_index, (int32_t) p0, (int32_t) T, (int32_t) m.cap};
+                                const int32_t hdr[4] = {(int32_t) qi, (int32_t) p0, (int32_t) T, (int32_t) m.cap};
                                 std::fwrite(hdr, 4, 4, f);
                                 std::fwrite(h.data(), 4, h.size(), f);
                                 std::fclose(f);
@@ -3995,7 +3995,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const strata::kernels::QsaAttnPools pools = staged ? pools_of(*kv_plane, m.ident_table)
                                                                        : core::qsa_attn_pools(st);
                     if (core::twindex_capture_enabled()) {
-                        core::twindex_capture_queries(qsa_index, p0, T, m.q_idx, m.q, m.sel_ids, m.steps_dev, m.cap,
+                        core::twindex_capture_queries(qi, p0, T, m.q_idx, m.q, m.sel_ids, m.steps_dev, m.cap,
                                                       pools, s, m.cs);
                     }
                     pt.mark(kPfQsaAttn, cs);
