@@ -30,7 +30,7 @@ def main() -> None:
     ap.add_argument("--offline-licenses", type=Path, required=True,
                     help="directory of pre-fetched license texts for launcher_notices.py")
     ap.add_argument("--work", type=Path, required=True, help="working directory for NuGet packages cache")
-    ap.add_argument("--destdir", type=Path, required=True, help="staging root (%{buildroot} / debian/xestrata-gui)")
+    ap.add_argument("--destdir", type=Path, required=True, help="staging root (buildroot / debian/xestrata-gui)")
     ap.add_argument("--version", required=True, help="XeStrata package version (e.g. 0.2.23-1)")
     a = ap.parse_args()
 

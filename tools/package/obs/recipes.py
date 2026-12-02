@@ -6,7 +6,6 @@ xestrata-gui.
 """
 from __future__ import annotations
 
-import email.utils
 import hashlib
 import time
 from pathlib import Path
@@ -144,7 +143,7 @@ def render_dsc(
 
 
 def render_deb_changelog(pkg: str, version: str, message: str) -> str:
-    now = email.utils.formatdate(time.time(), usegmt=True)
+    now = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime())
     return (
         f"{pkg} ({version}) unstable; urgency=medium\n\n"
         f"  * {message}\n\n"

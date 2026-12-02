@@ -42,8 +42,8 @@ import recipes  # noqa: E402
 ROCM7_STUBS_TAG = "rocm-7.2.0"
 # (local folder name, GitHub repo, subpaths to extract under that folder)
 ROCM7_STUBS_REPOS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("hip", "ROCm/HIP", ("include/hip", "LICENSE.txt")),
-    ("clr", "ROCm/clr", ("hipamd/include/hip", "hipamd/src/hip_hcc.map.in", "LICENSE.txt")),
+    ("hip", "ROCm/HIP", ("include/hip", "LICENSE.md")),
+    ("clr", "ROCm/clr", ("hipamd/include/hip", "hipamd/src/hip_hcc.map.in", "LICENSE.md")),
     ("rocr", "ROCm/ROCR-Runtime", ("runtime/hsa-runtime/inc", "LICENSE.txt")),
     ("rocblas", "ROCm/rocBLAS", ("library/include", "LICENSE.md")),
     ("hipblaslt", "ROCm/hipBLASLt", ("library/include/hipblaslt", "LICENSE.md")),

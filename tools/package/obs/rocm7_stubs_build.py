@@ -36,31 +36,47 @@ def parse_hip_map(map_in: Path) -> tuple[str, list[str]]:
     """Convert ROCm/clr hipamd/src/hip_hcc.map.in into a concrete linker version script and
     return (script_text, sorted_c_symbol_names)."""
     raw = map_in.read_text(encoding="utf-8")
-    # hip_hcc.map.in uses only simple blocks like:
-    #   hip_4.2 { global: sym1; sym2; local: *; };
-    # Strip C/C++ comments and any @...@ CMake placeholders if present.
+    # hip_hcc.map.in uses version blocks like:
+    #   hip_4.2 { global: sym1; extern "C++" { ... }; local: *; };
+    # Strip C++ blocks and comments; keep exact version node names and inheritance (`} hip_4.2;`).
     cleaned_lines: list[str] = []
     symbols: set[str] = set()
     in_global = False
+    in_local = False
+    in_extern_cpp = False
     for line in raw.splitlines():
         s = re.sub(r"#.*$", "", line).strip()
         if not s:
             continue
+        if in_extern_cpp:
+            if "}" in s:
+                in_extern_cpp = False
+            continue
+        if s.startswith('extern "C++"'):
+            if "}" not in s:
+                in_extern_cpp = True
+            continue
         if s.startswith("global:"):
             in_global = True
+            in_local = False
             cleaned_lines.append(s)
             continue
         if s.startswith("local:"):
             in_global = False
+            in_local = True
             cleaned_lines.append(s)
             continue
         if "{" in s or "}" in s:
             if "}" in s:
                 in_global = False
+                in_local = False
             cleaned_lines.append(s)
             continue
+        if in_local:
+            cleaned_lines.append(f"    {s}")
+            continue
         if in_global:
-            # Skip extern "C++" / wildcard lines; keep plain C identifier symbols.
+            # Keep plain C identifier symbols (skip wildcards/C++ patterns).
             m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*;", s)
             if m:
                 symbols.add(m.group(1))
@@ -75,16 +91,15 @@ def parse_exported_c_funcs(headers: list[Path], export_macro: str, prefixes: tup
     #   ROCBLAS_EXPORT rocblas_status rocblas_create_handle(
     #   HIPBLASLT_EXPORT hipblasStatus_t hipblasLtCreate(
     pat = re.compile(
-        rf"\b{re.escape(export_macro)}\b[^;{{}}]*?\b("
+        rf"\b{re.escape(export_macro)}\b[^;{{}}]*?\b((?:"
         + "|".join(re.escape(p) for p in prefixes)
-        + r"[A-Za-z0-9_]*)\s*\(",
+        + r")[A-Za-z0-9_]*)\s*\(",
         re.S,
     )
     for h in headers:
         text = h.read_text(encoding="utf-8", errors="replace")
-        # Strip /* ... */ and // ... comments
-        text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
-        text = re.sub(r"//[^\n]*", "", text)
+        # Strip // ... and /* ... */ comments in one pass
+        text = re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
         for m in pat.finditer(text):
             syms.add(m.group(1))
     return sorted(syms)
