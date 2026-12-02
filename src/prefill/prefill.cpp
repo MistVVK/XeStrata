@@ -5333,9 +5333,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const int64_t nl_e = next_exists_e ? loop_plan[sidx + 1].layer : LE;
                         const bool loop_mat_e = loop_on && stp.materialize_after;
                         const bool steered_e = strata::kernels::cvec().covers(l);
-                        if (expert_stream_overlap_enabled() && hc_fuse && !dbg_nan_env && !steered_e && !loop_mat_e &&
-                            !strata::kernels::cvec().covers_block_out(l) && next_exists_e && !(nl_e == 1 && ple_on) &&
-                            K >= 1 && K <= 15) {
+                        // Do not fuse moe_combine with gr_write_norm_rs_inj when hc_in_region() aliases m.xn16 onto the
+                        // MoE scratch region (m.w, m.slot_dev, m.Dm, m.shared, m.sg): concurrent work-groups would
+                        // overwrite m.slot_dev/m.Dm with m.xn16 while other work-groups are still reading them.
+                        if (expert_stream_overlap_enabled() && hc_fuse && !hc_in_region() && !dbg_nan_env && !steered_e &&
+                            !loop_mat_e && !strata::kernels::cvec().covers_block_out(l) && next_exists_e &&
+                            !(nl_e == 1 && ple_on) && K >= 1 && K <= 15) {
                             combine_deferred = true;
                         } else {
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K);
