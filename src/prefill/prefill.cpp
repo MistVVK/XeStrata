@@ -91,9 +91,10 @@ namespace strata::prefill {
 
 int64_t dynamic_chunk_cap(int ordinal) {
     if (strata::env_auto("DYNAMIC_CHUNK") == 0) return 0;
-    const auto b = core::PrefillVramBudget::for_device(ordinal).snapshot();
+    const int dev = ordinal >= 0 ? ordinal : core::current_device();
+    const auto b = core::PrefillVramBudget::for_device(dev).snapshot();
     if (b.total_eff == 0 || b.max_alloc_eff == 0) return 0;
-    const auto cu = core::Runtime::at(ordinal).device().get_info<sycl::info::device::max_compute_units>();
+    const auto cu = core::Runtime::at(dev).device().get_info<sycl::info::device::max_compute_units>();
     if (cu == 0) return 0;
     // Heuristic, not a timing probe: keep enough rows to fill the GPU, but limit the scratch working set on
     // low-memory devices. The arena's model-specific actual byte sizing remains the hard bound.
