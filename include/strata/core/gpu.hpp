@@ -150,6 +150,8 @@ bool mem_info(size_t* free_bytes, size_t* total_bytes, size_t* short_bytes = nul
 /// asks it first.
 struct VmemSegment;
 bool vmem_supported();
+/// Whether the current device uses the HIP adapter.
+bool vmem_hip_backend();
 bool vmem_usable();
 size_t vmem_granularity();
 void* vmem_reserve(size_t bytes);

@@ -34,7 +34,10 @@ public:
     VmmRange& operator=(const VmmRange&) = delete;
 
     /// Reserves `bytes` (rounded up to whole chunks) of addresses, nothing mapped.
-    bool reserve(uint64_t bytes);
+    bool reserve(uint64_t bytes, bool expert_home = false);
+    bool home_pinned() const { return home_pinned_; }
+    /// Drop an evicted chunk. Its physical allocation is not lent to another range.
+    bool discard(int64_t i);
     /// Unmaps and frees every chunk, then the addresses.
     void release();
     uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
@@ -44,16 +47,18 @@ public:
     /// Maps chunks [lo, hi) that are not mapped yet, each to `take()` or, when that returns 0, to a new chunk.
     /// Readable and writable when it returns; false: out of memory (what was mapped stays mapped).
     template <class Take> bool map_range(int64_t lo, int64_t hi, const Take& take);
-    /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
+    /// Unmaps chunk i for lending (0 when unmapped or home-pinned).
     VmmChunk unmap(int64_t i);
 
 private:
+    VmmChunk detach(int64_t i);
     bool map_one(int64_t i, VmmChunk h);
     bool set_access(int64_t lo, int64_t hi);
     /// Readable and writable [lo, hi) (all newly mapped); when that fails they are unmapped and freed again, so no
     /// chunk counts as mapped without access.
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
+    bool home_pinned_ = false;
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 

@@ -3185,6 +3185,11 @@
     "src/core/vision.cpp:337"
    ]
   },
+  "VMM_HOME_PIN": {
+   "reads": [
+    "src/core/vmm.cpp:70"
+   ]
+  },
   "VRAM_LIMIT_MIB": {
    "reads": [
     "serve/server.py:4363",
