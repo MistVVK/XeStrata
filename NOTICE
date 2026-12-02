@@ -148,6 +148,13 @@ Every copyright holder whose work is in this repository, its license and where t
   abi/rad_*.h, core/format/radfile.{h,cpp}, libr4d/r4d_{iqr,iqr_dec,iqr_layout,gemm_iqr,moe_iqr,logits_vocab,fwht,had_quant_act_i8}.*,
   and libref/ref_{quant,gemm,moe}.cpp (https://codeberg.org/StillDeadcode/radiance); that code stays under Apache-2.0,
   the files as a whole are under the LGPL (LGPL-3.0-or-later AND Apache-2.0) - LICENSES/Apache-2.0.txt.
+- Copyright (c) 2026 SergiioB and the vllm-hf-int4-g16-xpu contributors
+  Apache-2.0 - design techniques adapted in XeStrata's SYCL/ESIMD quantized matrix and decode kernels
+  (src/kernels/xe/iq_mmq.cpp, src/kernels/xe/iq_mmq_kernels.hpp, src/kernels/xe/qsa_prompt_attn_esimd.cpp,
+  src/kernels/xe/iq_kernels.cpp): branchless 32-bit SWAR 4-element low-bit-to-int8 unpacking, tall-M streaming-A with
+  L2 PANEL_N work-group swizzling and PF=2 prefetch, predicated-guard deadlock-free small-M SLM Split-K (128-GRF), and
+  128-GRF decode spill elimination, written after https://github.com/SergiioB/vllm-hf-int4-g16-xpu
+  (hf_int4_g16_xpu/native/hf_int4_kernels.cl, docs/TECHNICAL-REPORT.md) - LICENSES/Apache-2.0.txt.
 - Copyright (c) 2024 Sahand Ahmadian; Copyright (c) 2024 Jonseed
   MIT - the image engine's Detail Daemon (src/image/guidance.cpp, include/strata/image/guidance.hpp: its schedule, the
   sigma the model is asked at, their constants and the settings' defaults), written after
