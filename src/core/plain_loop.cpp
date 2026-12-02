@@ -23,6 +23,8 @@
 #include "strata/core/runtime.hpp"
 #include "strata/core/twindex.hpp"
 #include "strata/core/visit_schedule.hpp"
+#include "strata/core/vram_budget.hpp"
+#include "strata/core/vram_profile.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -2025,15 +2027,36 @@ bool PlainModel::load_loop(std::string& err) {
     L.sconv_mlp_off = (2u * (size_t) kv_dim + (size_t) L.D) * (size_t) L.sconv_k;
     L.sconv_layer_floats = (2u * (size_t) kv_dim + 2u * (size_t) L.D) * (size_t) L.sconv_k;
 
-    // Shared GEMM scratch: large enough for dense projection tiles and expert dequantization.
+    // Shared GEMM scratch (C1): sized dynamically via W0-3 PrefillVramBudget instead of a fixed 64 MiB cap.
     const int64_t max_dense_elems = std::max<int64_t>({(int64_t) q_dim * L.D, (int64_t) L.D * q_dim,
                                                        (int64_t) 2 * L.FF * L.D, (int64_t) L.D * L.FF,
                                                        (int64_t) 4096 * L.D});
-    L.gemm_scratch_elems = std::min<int64_t>(max_dense_elems, 1LL << 25);
+    const int64_t max_dense_k = std::max<int64_t>({(int64_t) L.D, (int64_t) q_dim, (int64_t) L.FF});
+    const int64_t min_strip_elems = std::min<int64_t>(max_dense_elems, 16LL * std::max<int64_t>(max_dense_k, 1));
+    {
+        size_t vf = 0, vt = 0;
+        if (strata::gpu::mem_info(&vf, &vt)) {
+            const uint64_t reserve = core::vram_room(vt, 1, kTierRoomLeast);
+            const uint64_t pool = vf > reserve ? (vf - reserve) : 0;
+            const bool is_uma = integrated_gpu(Runtime::get().device());
+            const bool tight = detect_vram_tier_profile(vt, vf, 0).tight;
+            PrefillVramBudget::for_device(dev_).configure(pool, reserve, tight, is_uma);
+        }
+    }
+    const uint64_t planned_b = PrefillVramBudget::for_device(dev_).plan_gemm_scratch_bytes(
+        static_cast<uint64_t>(max_dense_elems) * 2, static_cast<uint64_t>(min_strip_elems) * 2);
+    L.gemm_scratch_elems = std::min<int64_t>(
+        max_dense_elems, std::max<int64_t>(static_cast<int64_t>(planned_b / 2), min_strip_elems));
     L.gemm_scratch = L.dalloc<uint16_t>((size_t) L.gemm_scratch_elems);
+    if (!L.gemm_scratch && L.gemm_scratch_elems > min_strip_elems) {
+        L.gemm_scratch_elems = min_strip_elems;
+        L.gemm_scratch = L.dalloc<uint16_t>((size_t) L.gemm_scratch_elems);
+    }
     const int64_t max_x_in = std::max<int64_t>({L.D, q_dim, (int64_t) 2 * L.D, L.FF});
     L.x16_dev = L.dalloc<uint16_t>((size_t) L.max_batch * (size_t) max_x_in);
     if (!L.gemm_scratch || !L.x16_dev) { err = "plain loop: no VRAM for GEMM scratch"; return false; }
+    PrefillVramBudget::for_device(dev_).reserve_external(
+        BudgetSlot::GemmScratch, static_cast<uint64_t>(L.gemm_scratch_elems) * 2);
     L.gemm.init_external(cs_, L.gemm_scratch, L.gemm_scratch_elems);
 
     // ---- 1. Load dense trunk weights ----

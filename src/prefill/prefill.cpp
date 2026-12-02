@@ -17,6 +17,8 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/vram_budget.hpp"
+#include "strata/core/vram_profile.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/platform/direct_file.hpp"
 
@@ -697,6 +699,7 @@ struct Prefill::Impl {
     uint8_t* borrow_base = nullptr;
     strata::gpu::Stream cs = nullptr, copy = nullptr;
     Gemm gemm;
+    int64_t gemm_scratch_elems = 32ll << 20;
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
@@ -1214,6 +1217,9 @@ void Prefill::release() {
     if (impl_->ple_copy) strata::gpu::stream_destroy(impl_->ple_copy);
     if (impl_->ple_raw_free) strata::gpu::event_destroy(impl_->ple_raw_free);
     if (impl_->copy) strata::gpu::stream_destroy(impl_->copy);
+    if (impl_->cs) {
+        core::PrefillVramBudget::for_stream(impl_->cs).release(core::BudgetSlot::GemmScratch, impl_->cs);
+    }
     for (void* p : impl_->owned) strata::gpu::free(p);
     Impl::LmBufs& lb = impl_->lm;
     for (const void* p : {(const void*) lb.R_host, (const void*) lb.R_out, (const void*) lb.tab_host, (const void*) lb.idsw_host})
@@ -1224,7 +1230,20 @@ void Prefill::release() {
 }
 
 namespace {
-constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
+constexpr int64_t kDefaultGemmScratchElems = 32ll << 20;   // baseline FP16 elements for Qwen3.8 dense weights
+
+int64_t dynamic_gemm_scratch_elems(const core::ModelGeometry& g, int device,
+                                   uint64_t avail_bytes = core::PrefillVramBudget::kAutoAvail) {
+    // Largest dense projection in Qwen3.8 family: attn_qkv (10240 x 2560 = 26.2M) or q_proj (12288 x 2560 = 31.5M).
+    const int64_t q_dim = g.n_head * g.head_dim;
+    const int64_t max_elems = std::max<int64_t>({kDefaultGemmScratchElems, q_dim * 2 * g.n_embd,
+                                                 (int64_t) g.n_embd * g.n_embd * 4});
+    const int64_t max_k = std::max<int64_t>({g.n_embd, q_dim, (int64_t) g.hc * g.n_embd});
+    const int64_t min_strip = std::min<int64_t>(max_elems, 16ll * std::max<int64_t>(max_k, 1));
+    const uint64_t planned_b = core::PrefillVramBudget::for_device(device).plan_gemm_scratch_bytes(
+        static_cast<uint64_t>(max_elems) * 2, static_cast<uint64_t>(min_strip) * 2, avail_bytes);
+    return std::min<int64_t>(max_elems, std::max<int64_t>(static_cast<int64_t>(planned_b / 2), min_strip));
+}
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
 // into the residual, and only then its MoE, so the three sets of scratch are never live at once: one region the size
@@ -2026,9 +2045,23 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     o.cap = borrow_bytes;
     o.owned = &m.owned;
     {
-        uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+        const int dev = core::Runtime::of_queue(core::Runtime::get().stream(stream)).ordinal();
+        size_t fb = 0, tb = 0;
+        if (strata::gpu::mem_info(&fb, &tb)) {
+            const uint64_t reserve = core::vram_room(tb, 1, 700ull << 20);
+            const uint64_t pool = fb > reserve ? (fb - reserve) : 0;
+            const bool is_uma = core::integrated_gpu(core::Runtime::at(dev).device());
+            const bool tight = core::detect_vram_tier_profile(tb, fb, 0).tight;
+            core::PrefillVramBudget::for_device(dev).configure(
+                borrow != nullptr ? std::max<uint64_t>(pool, borrow_bytes) : pool, reserve, tight, is_uma);
+        }
+        m.gemm_scratch_elems = dynamic_gemm_scratch_elems(
+            g, dev, borrow != nullptr ? borrow_bytes : core::PrefillVramBudget::kAutoAvail);
+        uint16_t* gs = o.take<uint16_t>((size_t) m.gemm_scratch_elems, ok);
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
-        m.gemm.init_external(stream, gs, GEMM_SCRATCH);
+        core::PrefillVramBudget::for_device(dev).reserve_external(
+            core::BudgetSlot::GemmScratch, static_cast<uint64_t>(m.gemm_scratch_elems) * 2);
+        m.gemm.init_external(stream, gs, m.gemm_scratch_elems);
         pf_mark("init: GEMM scratch + workspace (Alloc takes so far)", tr_last, o.tr_asked);
     }
     if (!carve(T, &o)) {
@@ -2315,8 +2348,14 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     m.borrow_base = static_cast<uint8_t*>(borrow);
     o.cap = borrow_bytes;
     o.owned = &m.owned;
-    uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-    if (ok) m.gemm.rebind(gs, GEMM_SCRATCH);
+    const int dev = core::Runtime::of_queue(core::Runtime::get().stream(m.cs)).ordinal();
+    m.gemm_scratch_elems = dynamic_gemm_scratch_elems(*m.g, dev, borrow_bytes);
+    uint16_t* gs = o.take<uint16_t>((size_t) m.gemm_scratch_elems, ok);
+    if (ok) {
+        core::PrefillVramBudget::for_device(dev).reserve_external(
+            core::BudgetSlot::GemmScratch, static_cast<uint64_t>(m.gemm_scratch_elems) * 2);
+        m.gemm.rebind(gs, m.gemm_scratch_elems);
+    }
     if (!ok || !carve((size_t) chunk, &o)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit" +
               fit_failure(o);
@@ -2496,7 +2535,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     bool ok = true;
     Alloc o;
     o.count_only = true;
-    o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+    o.take<uint16_t>((size_t) dynamic_gemm_scratch_elems(g, core::current_device()), ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     f(T * N); f(T * D); f(T * HC);
     if (strata::kernels::flash_loop::adapter().loaded()) { f(T * D); f(T * D); f(T * D); }   // R_anchor / R_mprev / R_m0

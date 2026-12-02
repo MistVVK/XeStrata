@@ -1408,9 +1408,12 @@ private:
     /// T they were sized for fits: every buffer grows with T).
     void prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* host, uint64_t& dev_bytes,
                       uint64_t& host_bytes, PromptPieces* pieces = nullptr) const;
+    /// Largest dense weight element count and K dimension across all blocks (for C1 dynamic gemm_scratch sizing).
+    void dense_weight_bounds(int64_t& max_elems, int64_t& max_k) const;
     /// The pieces for chunks of `T` tokens (prompt_dev_, not yet in allocs_) when they take at most `room` bytes;
     /// false, nothing held, when they do not or an allocation fails.
     bool alloc_prompt_dev(int64_t T, uint64_t room);
+    int64_t gemm_scratch_cap_elems_ = 0;   ///< C1 dynamic cap from PrefillVramBudget (0: plan on demand)
     PromptBufs pb_;
     void* prompt_host_ = nullptr;
     /// The prompt's device buffers of their own, for chunks of up to prompt_dev_T_ tokens, when every expert has a
