@@ -1786,9 +1786,10 @@ bool gdn_chunk_tc_enabled() {
 bool gdn_chunk_fast_available(const sycl::device& d) {
     if (kernels::has_form(d, kernels::MatrixForm::wmma)) return true;
     if (!gdn_chunk_tc_enabled()) return false;
-    const int p = attn::path(d);
-    if (p == 0 || p == 1) return true;
-    return p == 2 && kernels::has_form(d, kernels::MatrixForm::mma_s8);
+    // Only devices with a fast matrix-core chunk scan (AMD WMMA REG_B or NVIDIA CK=32 PTX MMA) justify first-call
+    // timing; Intel GPUs keep the generic CK=16 scan which is ~2x slower than GdnRecLane<16> on B70 (2,517 vs 1,253 us
+    // at 1024 tokens), so skipping mode-2 timing avoids ~350 ms cold TTFT overhead.
+    return attn::path(d) == 2 && kernels::has_form(d, kernels::MatrixForm::mma_s8);
 }
 
 bool gdn_chunk_prepare(sycl::queue& q, int64_t h_k, int64_t h_v, int64_t T) {
