@@ -16527,9 +16527,11 @@ int main(int argc, char** argv) {
         }
         if (strata::core::twindex_capture_enabled()) {
             strata::core::TwindexCaptureMeta meta;
+            // The fit hash identifies physical indexer weights, not the number of runtime QSA slots.
             meta.indexer_sha256 = strata::core::twindex_indexer_sha256_weights(wt, g);
             meta.model_arch = "qwen4exp";
-            meta.n_qsa_layers = g.n_qsa_layers();
+            const int64_t qsa_end = ss.qsa_ord0 + ss.qsa_alloc;
+            meta.n_qsa_layers = std::max(g.n_qsa_layers(), qsa_end);
             meta.shapes = strata::kernels::qsa_real_shapes();
             meta.shapes.n_head = g.n_head;
             meta.shapes.n_head_kv = g.n_head_kv;
@@ -16540,8 +16542,9 @@ int main(int argc, char** argv) {
             meta.rope = strata::kernels::rope_scaling();
             meta.rope_bf16_table = false;
             std::vector<const float*> ptrs((size_t) meta.n_qsa_layers, nullptr);
-            for (int64_t qi = 0; qi < meta.n_qsa_layers; ++qi)
-                ptrs[(size_t) qi] = ss.qsa_states[(size_t) qi].idx_pooled;
+            // Keep the same slot indices as the query capture; finish skips null pools without renumbering.
+            for (int64_t qi = ss.qsa_ord0; qi < qsa_end; ++qi)
+                ptrs[(size_t) qi] = ss.qsa_states[qi].idx_pooled;
             strata::core::twindex_capture_finish(meta, ptrs);
         }
         // refill the lent slots from the arena and give them back to the decode tier
