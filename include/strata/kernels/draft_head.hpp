@@ -102,4 +102,40 @@ void mtp_write_verify_anchor(const int32_t* tok_buf, const int32_t* row_dev, int
 /// Device-side MTP draft chain helper: writes drafted token *tok_dev directly into verify_ids[slot].
 void mtp_write_verify_draft(const int32_t* tok_dev, int32_t* verify_ids, int slot, void* stream);
 
+// ---- Had128NoPerm/Had64 + INT4-G16 draft lm_head (group-16 micro-scales u_pack + per-row FP32 d_row, ~4.26 bpw)
+
+/// Group size for INT4-G16 hierarchical micro-scales (16 rotated weights share one 4-bit scale u in 1..16).
+constexpr int kInt4Group = 16;
+/// Hadamard rotation block sizes: 128 when n_in % 128 == 0, else 64 when n_in % 64 == 0.
+constexpr int kInt4HadBlock = 128;
+constexpr int kInt4HadBlockSmall = 64;
+/// Maximum rows (M) fused in one kernel launch (covers MTP M=1 and DFlash2 blocks M=7..16).
+constexpr int kInt4MaxBatch = 16;
+/// Column-stride alignment for q_pack [n_in/8, stride_n] and u_pack [n_in/64, stride_n] (128 B / 64 B coalescing).
+constexpr int kInt4ColAlign = 32;
+
+/// Hadamard block size for input width `n_in`: 128 when divisible by 128, 64 when divisible by 64, else 0.
+int int4_had_block(int n_in) noexcept;
+
+/// Padded column stride (>= n_out, multiple of kInt4ColAlign) for packed column-major q_pack and u_pack tensors.
+int64_t int4_col_stride(int64_t n_out) noexcept;
+
+/// Host: deterministic +/-1 sign vector of length `n_in` shared by the CPU quantizer and the fused GPU kernel.
+void int4_make_signs(int n_in, int8_t* signs);
+
+/// Host: apply `signs[0..n_in)` and orthonormal Sylvester FWHT (block 128 or 64) in place on `row[0..n_in)`.
+void int4_hadamard_row(float* row, int n_in, const int8_t* signs);
+
+/// Host: rotate, quantize, and pack `n_rows` FP32 rows (output columns [col0, col0 + n_rows) inside matrices of
+/// padded column stride `stride_n`) into canonical interleaved-nibble `q_pack` [n_in/8, stride_n],
+/// `u_pack` [n_in/64, stride_n], and `d_row` [n_out].
+void int4_pack_rows(const float* rows, int64_t col0, int64_t n_rows, int n_in, int64_t stride_n, const int8_t* signs,
+                    uint32_t* q_pack, uint16_t* u_pack, float* d_row);
+
+/// Device: fused in-register FWHT-128/64 + INT4-G16 unpack + FP32 dot product.
+/// Computes out[m * n_out + n] = dot(W_hat[n], x[m]) for m in [0, n_batch) and n in [0, n_out).
+/// All pointers are device pointers; `n_batch >= 1` is chunked by kInt4MaxBatch internally when wider.
+void int4_gemm(const uint32_t* q_pack, const uint16_t* u_pack, const float* d_row, const int8_t* signs,
+               const float* x, float* out, int n_in, int64_t n_out, int64_t stride_n, int n_batch, void* stream);
+
 }  // namespace strata::kernels
