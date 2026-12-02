@@ -3764,13 +3764,14 @@ struct PromptAttnPtx3 {
                 for (int j = 0; j < 4; ++j) {
                     const int idx = lane + 32 * j, cell = idx >> 2, pc = idx & 3;
                     const long long rr = sycl::select_from_group(sg, r, cell);
-                    u32x4 packed = {0, 0, 0, 0};
+                    uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
                     if (rr >= 0) {
                         const uint8_t* rp = pool + (size_t) rr * (size_t) RB;
                         const int dd = dim0 + pc * 16;
-                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd, packed[0], packed[1]);
-                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd + 8, packed[2], packed[3]);
+                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd, w0, w1);
+                        i4r::unpack_s8_8<HD, I4R_BITS>(rp, dd + 8, w2, w3);
                     }
+                    const u32x4 packed = {w0, w1, w2, w3};
                     *reinterpret_cast<__attribute__((opencl_local)) u32x4*>(
                         &S.kv[warp][kv][0][0] + swz(cell, pc * 16)) = packed;
                 }
