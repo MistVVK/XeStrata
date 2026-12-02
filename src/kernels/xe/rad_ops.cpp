@@ -481,7 +481,7 @@ struct GatedFwhtF16Kernel {
             const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) + sg.get_group_linear_id();
             if (gid >= static_cast<int64_t>(M) * (K / kBlockK)) return;
             const size_t m = static_cast<size_t>(gid / (K / kBlockK));
-            const size_t i = static_cast<size_t>(gid % (K / kBlockK)) * kBlockK + lane * V;
+            const size_t i = static_cast<size_t>(gid % (K / kBlockK)) * kBlockK + static_cast<size_t>(lane) * V;
             const float* gr = gate + m * (up == nullptr ? 2 * K : K);
             const float* ur = up == nullptr ? gr + K : up + m * K;
             auto g = load_vec<float, V>(gr + i);
@@ -511,7 +511,7 @@ struct FwhtToF16Kernel {
             const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) + sg.get_group_linear_id();
             if (gid >= static_cast<int64_t>(M) * (K / kBlockK)) return;
             const size_t m = static_cast<size_t>(gid / (K / kBlockK));
-            const size_t i = static_cast<size_t>(gid % (K / kBlockK)) * kBlockK + lane * V;
+            const size_t i = static_cast<size_t>(gid % (K / kBlockK)) * kBlockK + static_cast<size_t>(lane) * V;
             sycl::vec<float, V> v;
             if constexpr (SRC_F16) {
                 const auto h = load_vec<uint16_t, V>(static_cast<const uint16_t*>(x) + m * ldx + i);
