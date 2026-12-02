@@ -29,6 +29,7 @@
 #include "strata/core/mapped_pages.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/plain_model.hpp"
+#include "strata/core/vram_budget.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/constraint_upload.hpp"
 #include "strata/kernels/resident_plan_mirror.hpp"
@@ -41,6 +42,7 @@
 #include "strata/artifact/strata_manifest.hpp"
 #include "strata/image/safetensors.hpp"
 #include "strata/kernels/iqr.hpp"
+#include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/rad_ops.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/link_probe.hpp"
@@ -446,6 +448,8 @@ PlainModel::~PlainModel() {
     strata::gpu::free(prompt_host_);
     if (opt_.encoder)   // an encoder's prompt buffers are its own (encoder_buffers)
         for (uint8_t* p : prompt_dev_.at) strata::gpu::free(p);
+    if (gemm_scratch_cap_elems_ > 0 || !prompt_dev_.at.empty())
+        PrefillVramBudget::for_device(dev_).release(BudgetSlot::GemmScratch, cs_);
     for (auto* m : {&exec_, &sexec_})
         for (auto* g : *m) strata::gpu::graph_destroy(g);
     for (auto* m : {&segs_, &ssegs_})
@@ -3650,6 +3654,34 @@ int64_t PlainModel::prompt_int8_below() const {
     return prefill::mmq::int8_rows_below(lay.fmt.front(), (size_t) lay.blob_bytes(0), INT64_MAX, launches);
 }
 
+void PlainModel::dense_weight_bounds(int64_t& max_elems, int64_t& max_k) const {
+    max_elems = (int64_t) mtp_eh_.n_in * mtp_eh_.n_out;
+    max_k = mtp_eh_.n_in;
+    auto scan = [&](const W* w) {
+        if (w->n_in <= 0 || w->n_out <= 0) return;
+        max_elems = std::max<int64_t>(max_elems, (int64_t) w->n_in * w->n_out);
+        max_k = std::max<int64_t>(max_k, (int64_t) w->n_in);
+    };
+    std::vector<const Block*> all;
+    all.reserve(blocks_.size() + 1);
+    for (const Block& bl : blocks_) all.push_back(&bl);
+    if (has_mtp_) all.push_back(&mtp_);
+    for (const Block* bl : all)
+        for (const W* w : {&bl->qkv, &bl->z, &bl->qkv_all, &bl->alpha, &bl->beta, &bl->beta_alpha_all,
+                           &bl->ssm_in, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o,
+                           &bl->gu_all, &bl->sh_gate, &bl->sh_up, &bl->sh_down})
+            scan(w);
+    auto scan_gblock = [&](const GBlock& g) {
+        for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b,
+                           &g.gdn_qkv, &g.gdn_z, &g.gdn_alpha, &g.gdn_beta, &g.q_a, &g.q_b, &g.kv_a, &g.attn_gate,
+                           &g.idx_q_b, &g.idx_k, &g.idx_gate, &g.idx_proj_w, &g.o, &g.ffn_gate, &g.ffn_up,
+                           &g.ffn_down})
+            scan(w);
+    };
+    for (const GBlock& g : gblocks_) scan_gblock(g);
+    if (glm_ && has_mtp_) scan_gblock(gmtp_);
+}
+
 void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* host, uint64_t& dev_bytes,
                               uint64_t& host_bytes, PromptPieces* pieces) const {
     const ModelSpec& s = spec_;
@@ -3680,26 +3712,19 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         b.int8 = false;
         b.int8_below = INT64_MAX;
     }
-    // the largest dense weight, dequantized at once (Gemm::native slices past 2^25 values)
-    b.gemm_elems = (int64_t) mtp_eh_.n_in * mtp_eh_.n_out;   // 0 without the MTP layer
-    std::vector<const Block*> all;
-    all.reserve(blocks_.size() + 1);
-    for (const Block& bl : blocks_) all.push_back(&bl);
-    if (has_mtp_) all.push_back(&mtp_);
-    for (const Block* bl : all)
-        for (const W* w : {&bl->qkv, &bl->z, &bl->alpha, &bl->beta, &bl->ssm_in, &bl->ssm_out, &bl->q, &bl->k, &bl->v,
-                           &bl->o, &bl->sh_gate, &bl->sh_up, &bl->sh_down})
-            b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
-    auto scan_gblock = [&](const GBlock& g) {
-        for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b,
-                           &g.gdn_qkv, &g.gdn_z, &g.gdn_alpha, &g.gdn_beta, &g.q_a, &g.q_b, &g.kv_a, &g.attn_gate,
-                           &g.idx_q_b, &g.idx_k, &g.idx_gate, &g.idx_proj_w, &g.o, &g.ffn_gate, &g.ffn_up,
-                           &g.ffn_down})
-            b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
-    };
-    for (const GBlock& g : gblocks_) scan_gblock(g);
-    if (glm_ && has_mtp_) scan_gblock(gmtp_);
-    b.gemm_elems = std::min<int64_t>(b.gemm_elems, (int64_t) 1 << 25);
+    // Largest dense weight (C1): dynamically sized from W0-3 PrefillVramBudget (Tier 1) rather than a fixed 64 MiB cap.
+    int64_t max_w_elems = 0, max_w_k = 0;
+    dense_weight_bounds(max_w_elems, max_w_k);
+    const int64_t min_strip_elems = std::min<int64_t>(max_w_elems, 16LL * std::max<int64_t>(max_w_k, 1));
+    if (max_w_elems <= 0) {
+        b.gemm_elems = 0;
+    } else if (gemm_scratch_cap_elems_ > 0) {
+        b.gemm_elems = std::min<int64_t>(max_w_elems, std::max<int64_t>(gemm_scratch_cap_elems_, min_strip_elems));
+    } else {
+        const uint64_t planned_b = PrefillVramBudget::for_device(dev_).plan_gemm_scratch_bytes(
+            static_cast<uint64_t>(max_w_elems) * 2, static_cast<uint64_t>(min_strip_elems) * 2);
+        b.gemm_elems = std::min<int64_t>(max_w_elems, std::max<int64_t>(static_cast<int64_t>(planned_b / 2), min_strip_elems));
+    }
     uint64_t at = 0, in = 0;   // in: the bytes taken in piece pi
     size_t pi = 0;
     const bool sizing = pieces != nullptr && pieces->at.empty();
@@ -3830,8 +3855,11 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         dup = dup || k::iq_mmq_type_dup(f.gu_type) || k::iq_mmq_type_dup(up) || k::iq_mmq_type_dup(f.d_type);
         dup_mixed = dup_mixed || k::iq_mmq_type_dup(f.gu_type) != k::iq_mmq_type_dup(up);
     }
-    for (const Block* bl : all)
-        for (const W* w : {&bl->qkv, &bl->z, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o})
+    for (const Block& bl : blocks_)
+        for (const W* w : {&bl.qkv, &bl.z, &bl.ssm_out, &bl.q, &bl.k, &bl.v, &bl.o})
+            dup = dup || k::iq_mmq_type_dup(w->type);
+    if (has_mtp_)
+        for (const W* w : {&mtp_.qkv, &mtp_.z, &mtp_.ssm_out, &mtp_.q, &mtp_.k, &mtp_.v, &mtp_.o})
             dup = dup || k::iq_mmq_type_dup(w->type);
     auto scan_dup = [&](const GBlock& g) {
         for (const W* w : {&g.q, &g.k, &g.v, &g.gdn_qkv, &g.gdn_z, &g.o, &g.q_a, &g.q_b, &g.kv_a, &g.k_b, &g.v_b,
@@ -4336,14 +4364,49 @@ bool PlainModel::open_experts(std::string& err) {
         auto_prompt_chunk(tier_whole_ ? room - per_layer_b * (uint64_t) q : 0);
     // every expert has its slot and VRAM is left beside the tier: the prompt's buffers there, for the longest chunk
     // they fit (prompt_borrow then lends no slot, so the prompt reads no expert from RAM)
-    if (tier_whole_ && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
-        const uint64_t left = room - per_layer_b * (uint64_t) q;
-        for (int64_t T = opt_.prompt_chunk; T >= 16; T /= 2)
-            if (alloc_prompt_dev(T, left)) {
-                for (uint8_t* p : prompt_dev_.at) allocs_.push_back(p);
-                upload_prompt_embedding(left, T);
-                break;
+    {
+        const uint64_t left = room > per_layer_b * (uint64_t) q ? room - per_layer_b * (uint64_t) q : 0;
+        const bool is_uma = integrated_gpu(Runtime::get().device());
+        PrefillVramBudget& budget = PrefillVramBudget::for_device(dev_);
+        budget.configure(left, reserve, tight_vram_, is_uma);
+        const bool cuda_blas = Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_cuda &&
+                               strata::env_auto("NO_BLAS") != 1;
+        const uint32_t max_cu = Runtime::get().device().get_info<sycl::info::device::max_compute_units>();
+        const uint64_t ws_plan = budget.plan_cublaslt_workspace_bytes(cuda_blas, left) +
+                                 budget.plan_splitk_workspace_bytes(!k::no_xmx(), max_cu, left);
+        if (tier_whole_ && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
+            const uint64_t prompt_room = left > ws_plan ? (left - ws_plan) : left;
+            int64_t max_w_elems = 0, max_w_k = 0;
+            dense_weight_bounds(max_w_elems, max_w_k);
+            const int64_t min_strip = std::min<int64_t>(max_w_elems, 16LL * std::max<int64_t>(max_w_k, 1));
+            for (int64_t T = opt_.prompt_chunk; T >= 16; T /= 2) {
+                gemm_scratch_cap_elems_ = std::max<int64_t>(min_strip, 1);
+                PromptBufs probe = pb_;
+                PromptPieces pp;
+                uint64_t core_db = 0, core_hb = 0;
+                prompt_carve(T, probe, nullptr, nullptr, core_db, core_hb, &pp);
+                if (core_db > prompt_room) continue;
+                const uint64_t base_gemm_b = static_cast<uint64_t>(probe.gemm_elems) * 2;
+                const uint64_t core_no_gemm = core_db > base_gemm_b ? (core_db - base_gemm_b) : 0;
+                const uint64_t rem_for_gemm = prompt_room > core_no_gemm ? (prompt_room - core_no_gemm) : 0;
+                const uint64_t planned_b = budget.plan_gemm_scratch_bytes(
+                    static_cast<uint64_t>(max_w_elems) * 2, static_cast<uint64_t>(min_strip) * 2, rem_for_gemm);
+                int64_t cap_elems = std::max<int64_t>(min_strip, static_cast<int64_t>(planned_b / 2));
+                bool got = false;
+                while (cap_elems >= min_strip) {
+                    gemm_scratch_cap_elems_ = std::max<int64_t>(cap_elems, 1);
+                    if (alloc_prompt_dev(T, prompt_room)) { got = true; break; }
+                    if (cap_elems <= min_strip) break;
+                    cap_elems = std::max<int64_t>(min_strip, cap_elems / 2);
+                }
+                if (got) {
+                    for (uint8_t* p : prompt_dev_.at) allocs_.push_back(p);
+                    budget.reserve_external(BudgetSlot::GemmScratch, static_cast<uint64_t>(pb_.gemm_elems) * 2);
+                    upload_prompt_embedding(prompt_room, T);
+                    break;
+                }
             }
+        }
     }
     res_.assign((size_t) (L * E), -1);
     heat_.assign((size_t) (L * E), 0.0);
@@ -4458,6 +4521,10 @@ bool PlainModel::open_experts(std::string& err) {
         const int64_t lowest = n_slots_ > 1 ? lend_lowest(n_slots_) : n_slots_;
         const uint64_t lendable =
             (off != nullptr && n_slots_ > 1 && lowest < n_slots_) ? (off[n_slots_] - off[lowest]) : 0;
+        int64_t max_w_elems = 0, max_w_k = 0;
+        dense_weight_bounds(max_w_elems, max_w_k);
+        const int64_t min_strip = std::min<int64_t>(max_w_elems, 16LL * std::max<int64_t>(max_w_k, 1));
+        gemm_scratch_cap_elems_ = std::max<int64_t>(min_strip, 1);
         uint64_t min_db = 0, min_hb = 0;
         prompt_carve(16, pb_, nullptr, nullptr, min_db, min_hb);
         if (lendable < min_db) {
@@ -4468,6 +4535,19 @@ bool PlainModel::open_experts(std::string& err) {
             if (hand_host_ != nullptr) { strata::gpu::free(hand_host_); hand_host_ = nullptr; }
             opt_.prompt_chunk = 0;
         } else {
+            uint64_t base_db = 0, base_hb = 0;
+            int64_t fit_T = 16;
+            for (int64_t t = opt_.prompt_chunk; t >= 16; t /= 2) {
+                prompt_carve(t, pb_, nullptr, nullptr, base_db, base_hb);
+                if (base_db <= lendable) { fit_T = t; break; }
+            }
+            prompt_carve(fit_T, pb_, nullptr, nullptr, base_db, base_hb);
+            const uint64_t base_gemm_b = static_cast<uint64_t>(pb_.gemm_elems) * 2;
+            const uint64_t core_no_gemm = base_db > base_gemm_b ? (base_db - base_gemm_b) : 0;
+            const uint64_t rem_for_gemm = lendable > core_no_gemm ? (lendable - core_no_gemm) : 0;
+            const uint64_t planned_b = PrefillVramBudget::for_device(dev_).plan_gemm_scratch_bytes(
+                static_cast<uint64_t>(max_w_elems) * 2, static_cast<uint64_t>(min_strip) * 2, rem_for_gemm);
+            gemm_scratch_cap_elems_ = std::max<int64_t>(min_strip, static_cast<int64_t>(planned_b / 2));
             uint64_t db = 0, hb = 0;
             prompt_carve(opt_.prompt_chunk, pb_, nullptr, nullptr, db, hb);
             lend_from_ = n_slots_;
@@ -4523,10 +4603,42 @@ bool PlainModel::open_dense(std::string& err) {
                                                     : core::vram_room(total_b_, /*parts*/ 1, kTierRoomLeast)) +
                              opt_.draft_reserve_bytes;
     const uint64_t room = free_b > reserve ? free_b - reserve : 0;
+    const bool is_uma = integrated_gpu(Runtime::get().device());
+    tight_vram_ = tight_vram_ || detect_vram_tier_profile(total_b_, free_b, 0).tight;
+    PrefillVramBudget& budget = PrefillVramBudget::for_device(dev_);
+    budget.configure(room, reserve, tight_vram_, is_uma);
+    const bool cuda_blas = Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_cuda &&
+                           strata::env_auto("NO_BLAS") != 1;
+    const uint32_t max_cu = Runtime::get().device().get_info<sycl::info::device::max_compute_units>();
+    const uint64_t ws_plan = budget.plan_cublaslt_workspace_bytes(cuda_blas, room) +
+                             budget.plan_splitk_workspace_bytes(!k::no_xmx(), max_cu, room);
+    const uint64_t prompt_room = room > ws_plan ? (room - ws_plan) : room;
+    int64_t max_w_elems = 0, max_w_k = 0;
+    dense_weight_bounds(max_w_elems, max_w_k);
+    const int64_t min_strip = std::min<int64_t>(max_w_elems, 16LL * std::max<int64_t>(max_w_k, 1));
     if (opt_.prompt_chunk > 0) {
         const int64_t asked = opt_.prompt_chunk;
         for (int64_t T = asked; T >= 16; T /= 2) {
-            if (!alloc_prompt_dev(T, room)) continue;
+            gemm_scratch_cap_elems_ = std::max<int64_t>(min_strip, 1);
+            PromptBufs probe = pb_;
+            PromptPieces pp;
+            uint64_t core_db = 0, core_hb = 0;
+            prompt_carve(T, probe, nullptr, nullptr, core_db, core_hb, &pp);
+            if (core_db > prompt_room) continue;
+            const uint64_t base_gemm_b = static_cast<uint64_t>(probe.gemm_elems) * 2;
+            const uint64_t core_no_gemm = core_db > base_gemm_b ? (core_db - base_gemm_b) : 0;
+            const uint64_t rem_for_gemm = prompt_room > core_no_gemm ? (prompt_room - core_no_gemm) : 0;
+            const uint64_t planned_b = budget.plan_gemm_scratch_bytes(
+                static_cast<uint64_t>(max_w_elems) * 2, static_cast<uint64_t>(min_strip) * 2, rem_for_gemm);
+            int64_t cap_elems = std::max<int64_t>(min_strip, static_cast<int64_t>(planned_b / 2));
+            bool got = false;
+            while (cap_elems >= min_strip) {
+                gemm_scratch_cap_elems_ = std::max<int64_t>(cap_elems, 1);
+                if (alloc_prompt_dev(T, prompt_room)) { got = true; break; }
+                if (cap_elems <= min_strip) break;
+                cap_elems = std::max<int64_t>(min_strip, cap_elems / 2);
+            }
+            if (!got) continue;
             uint64_t db = 0, hb = 0;
             prompt_carve(T, pb_, nullptr, nullptr, db, hb);
             if (strata::gpu::alloc_host(&prompt_host_, hb)) {
@@ -4537,6 +4649,7 @@ bool PlainModel::open_dense(std::string& err) {
                 opt_.prompt_chunk = T;
                 enc_host_T_ = T;
                 prompt_carve(T, pb_, nullptr, (uint8_t*) prompt_host_, db, hb);
+                budget.reserve_external(BudgetSlot::GemmScratch, static_cast<uint64_t>(pb_.gemm_elems) * 2);
                 break;
             }
             for (uint8_t* p : prompt_dev_.at) strata::gpu::free(p);
@@ -8617,6 +8730,8 @@ bool PlainModel::vram_pressure_tick(bool at_start, std::string& err) {
     std::string answer;
     if (act == VramPressureMonitor::Action::Shrink) {
         if (freeze_pool_) freeze_pool_->release_idle_vram();
+        (void) PrefillVramBudget::for_device(dev_).reclaim_optional(
+            static_cast<uint64_t>(vpr_.step_mib()) << 20, cs_);
         const int64_t target_free = static_cast<int64_t>(fb >> 20) + vpr_.step_mib();
         if (!vram(std::max(base_reserve, target_free), answer, err)) return false;
         vpr_.note_shrink();

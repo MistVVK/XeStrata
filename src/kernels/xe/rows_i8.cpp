@@ -138,5 +138,16 @@ void i8_scale(float* y, int64_t T, int64_t N, int64_t ldy, const float* sx, cons
     if (!stream) core::Runtime::get().wait(e, "i8_scale");
 }
 
+void i8_scale_to_bf16(const int32_t* y_s32, uint16_t* y_bf16, int64_t T, int64_t N, int64_t ldy_in, int64_t ldy_out,
+                      const float* sx, const float* sw, const float* bias, void* stream) {
+    if (T <= 0 || N <= 0) return;
+    const auto e = core::Runtime::get().stream(stream).parallel_for(sycl::range<2>((size_t) T, (size_t) N), [=](sycl::id<2> i) {
+        const int64_t t = (int64_t) i[0], n = (int64_t) i[1];
+        const float v = (float) y_s32[t * ldy_in + n] * sx[t] * sw[n] + (bias != nullptr ? bias[n] : 0.f);
+        y_bf16[t * ldy_out + n] = bf16_from_f32(v);
+    });
+    if (!stream) core::Runtime::get().wait(e, "i8_scale_to_bf16");
+}
+
 
 }  // namespace strata::kernels

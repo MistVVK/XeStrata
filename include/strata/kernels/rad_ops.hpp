@@ -43,6 +43,9 @@ void add_rmsnorm_fwht_f16(prefill::ActView residual, prefill::ActView delta, con
                           prefill::ActView out, float* norm_out, void* stream);
 
 void gated_fwht_f16(const float* gate, const float* up, int M, int K, uint16_t* out_f16, float* act_out, void* stream);
+/// Same as `gated_fwht_f16` reading FP16 (`bf16 == false`) or BF16 (`bf16 == true`) gate/up inputs, saturating output to FP16.
+void gated_fwht_f16_from_16(const uint16_t* gate, const uint16_t* up, bool bf16, int M, int K, uint16_t* out_f16,
+                            float* act_out, void* stream);
 
 /// Orthonormal `(1/sqrt(128)) * fwht128` from FP32 or FP16 rows -> FP16 `[M, K]`.
 void fwht_f16_from_f32(const float* x, int64_t ldx, int M, int K, uint16_t* out_f16, void* stream);

@@ -8,6 +8,7 @@
 #include "strata/prefill/kernels.hpp"
 #include "gdn_chunk.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_to_f16.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
@@ -1167,9 +1168,59 @@ void swiglu_pair_h(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int6
         h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * kernels::f32_from_f16(u16[i]));
     });
 }
+void swiglu_pair_bf16(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int64_t n, void* stream, int64_t width) {
+    if (n <= 0) return;
+    Q(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> i) {
+        const float a = kernels::f32_from_bf16(g16[i]);
+        h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * kernels::f32_from_bf16(u16[i]));
+    });
+}
+void swiglu_pair_16(const ActView& g, const ActView& u, const ActView& out, void* stream) {
+    if (g.rows <= 0 || g.cols <= 0) return;
+    if (g.dtype != u.dtype || g.rows != u.rows || g.cols != u.cols || g.rows != out.rows || g.cols != out.cols)
+        throw std::logic_error("swiglu_pair_16: mismatched ActView shape or dtype");
+    uint16_t* h16 = out.as_f16();
+    if (g.dtype == ActDtype::FP16) {
+        if (g.ld_elems != g.cols || u.ld_elems != u.cols || out.ld_elems != out.cols)
+            throw std::logic_error("swiglu_pair_16: strided FP16 views unsupported");
+        swiglu_pair_h(g.as_f16(), u.as_f16(), h16, g.rows, stream, g.cols);
+    } else if (g.dtype == ActDtype::BF16) {
+        if (g.ld_elems != g.cols || u.ld_elems != u.cols || out.ld_elems != out.cols)
+            throw std::logic_error("swiglu_pair_16: strided BF16 views unsupported");
+        swiglu_pair_bf16(g.as_bf16(), u.as_bf16(), h16, g.rows, stream, g.cols);
+    } else if (g.dtype == ActDtype::FP32) {
+        if (g.ld_elems != u.ld_elems || out.ld_elems != out.cols)
+            throw std::logic_error("swiglu_pair_16: mismatched FP32 stride");
+        swiglu_pair(g.as_f32(), u.as_f32(), h16, g.rows, stream, g.cols, g.ld_elems);
+    } else {
+        throw std::logic_error(std::string("swiglu_pair_16: unsupported input dtype ") + act_dtype_name(g.dtype));
+    }
+}
 void add_h(float* x, const uint16_t* y16, int64_t n, void* stream) {
     if (n <= 0) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { x[i] += kernels::f32_from_f16(y16[i]); });
+}
+void add_bf16(float* x, const uint16_t* y16, int64_t n, void* stream) {
+    if (n <= 0) return;
+    Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { x[i] += kernels::f32_from_bf16(y16[i]); });
+}
+void add_16(const ActView& residual_f32, const ActView& delta, void* stream) {
+    float* x = residual_f32.as_f32();
+    const int64_t n = residual_f32.rows * residual_f32.cols;
+    if (n <= 0) return;
+    if (residual_f32.rows != delta.rows || residual_f32.cols != delta.cols ||
+        residual_f32.ld_elems != residual_f32.cols || delta.ld_elems != delta.cols)
+        throw std::logic_error("add_16: mismatched ActView shape or non-contiguous stride");
+    if (delta.dtype == ActDtype::FP16) {
+        add_h(x, delta.as_f16(), n, stream);
+    } else if (delta.dtype == ActDtype::BF16) {
+        add_bf16(x, delta.as_bf16(), n, stream);
+    } else if (delta.dtype == ActDtype::FP32) {
+        const float* y = delta.as_f32();
+        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { x[i] += y[i]; });
+    } else {
+        throw std::logic_error(std::string("add_16: unsupported delta dtype ") + act_dtype_name(delta.dtype));
+    }
 }
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
