@@ -22,6 +22,8 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/timed_choice.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -377,7 +379,7 @@ bool PlainModel::prompt_warm(std::string& err) {
         if (!st->prompt_warm(err)) return false;
     }
     if (opt_.prompt_chunk <= 0 || prompt_host_ == nullptr) return true;
-    if (!prompt_borrow(std::min<int64_t>(opt_.prompt_chunk, 512), err)) return false;
+    if (!prompt_borrow(std::min<int64_t>(opt_.prompt_chunk, rad_ || dense_ ? 4096 : 512), err)) return false;
     const bool ok = prompt_warm_products(err);
     // the W8A8 choice of the dense products (Gemm::llm_w8a8): measured at startup where the program called it; an
     // encoder opened in another process measures here, once a GPU.  A MoE model (dense_ false) takes neither the
@@ -405,6 +407,114 @@ bool PlainModel::prompt_warm(std::string& err) {
     return ok;
 }
 
+namespace {
+int64_t rad_f16_override() {
+    static const int64_t rows = [] {
+        if (const char* v = strata::env_get("RAD_F16_MIN_T"); v && *v)
+            return std::max(1ll, std::strtoll(v, nullptr, 10));
+        return 0ll;
+    }();
+    return rows;
+}
+}
+
+PlainModel::RadTuneShape PlainModel::rad_tune_shape(const W& w) {
+    const auto& f = w.iq->form;
+    const int64_t kind = (int64_t) f.kind | ((int64_t) f.scale << 8) | ((int64_t) f.bits << 16) |
+                         ((int64_t) f.state_bits << 24) | ((int64_t) f.rotated << 32);
+    return {kind, w.n_in, w.n_out};
+}
+
+bool PlainModel::rad_f16_eligible(const W& w) const {
+    return w.iq && w.iq->form.rotated &&
+           (w.iq->form.kind == k::iqr::Kind::TrellisMad || w.iq->form.kind == k::iqr::Kind::SignedI8) &&
+           w.n_out > 0 && w.n_out % 16 == 0 && w.n_in > 0 && w.n_in % k::iqr::kBlockK == 0 &&
+           pb_.gemm_scratch && pb_.gemm_elems / w.n_in >= 16;
+}
+
+void PlainModel::prompt_rad_f16(const W& w, const uint16_t* x16, float* y, int64_t T, int64_t ldy, bool add) {
+    auto& P = pb_;
+    auto& gm = prompt_gemm().gemm;
+    const int64_t n_out = w.n_out, k_in = w.n_in;
+    const int64_t ld = ldy > 0 ? ldy : n_out;
+    const int64_t strip = std::min(n_out, (P.gemm_elems / k_in / 16) * 16);
+    for (int64_t r0 = 0; r0 < n_out; r0 += strip) {
+        const int64_t nr = std::min(strip, n_out - r0);
+        k::rad_ops::iqr_dequant_f16(*w.iq, r0, nr, P.gemm_scratch, cs_);
+        gm.f16(x16, P.gemm_scratch, y + r0, T, nr, k_in, ld, false, add);
+    }
+}
+
+void PlainModel::prompt_rad_warm(const W& w, float* x, float* y, int64_t ldy) {
+    auto& P = pb_;
+    if (!w.iq || !x || !y || !P.iqr_xq || !P.iqr_xs || !w.iq->form.rotated) return;
+    const auto shape = rad_tune_shape(w);
+    if (rad_f16_rows_.contains(shape)) return;
+    const int64_t hi = std::min<int64_t>(P.T, 4096);
+    const int64_t ld = ldy > 0 ? ldy : w.n_out;
+    const auto mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+    auto& q = Runtime::get().stream(cs_);
+    const auto [kind, n_in, n_out] = shape;
+    int64_t threshold = INT64_MAX;
+    const bool eligible = rad_f16_eligible(w);
+    const auto run = [&](int64_t rows, bool f16) {
+        if (f16) {
+            k::rad_ops::fwht_f16_from_f32(x, w.n_in, (int) rows, w.n_in, P.x16, cs_);
+            prompt_rad_f16(w, P.x16, y, rows, ld);
+        } else {
+            k::iqr::had_quant_act_i8(x, w.n_in, (int) rows, w.n_in, P.iqr_xq, P.iqr_xs, mode, cs_);
+            k::iqr::gemm(*w.iq, P.iqr_xq, P.iqr_xs, (int) rows, y, ld, cs_);
+        }
+        return true;
+    };
+    q.fill(x, 0.03125f, (size_t) (hi * w.n_in));
+    if (const int64_t fixed = rad_f16_override(); fixed != 0) {
+        threshold = fixed;
+    } else if (eligible && hi > 0 && k::f16_matrix_engines()) {
+        // W0-5's same-T, RESUME=0 A/B on RX 9060 XT crossed between 1024 and 2048, not at 64.
+        // Compare both paths with the same rows and weights, including activation conversion and every weight strip.
+        // A projection microbenchmark does not predict full-prompt latency exactly; require a margin and a win at
+        // every sampled point above the chosen crossover. No calibration changes KV or recurrent state.
+        const int64_t scratch_mib = (P.gemm_elems * 2 + (1 << 20) - 1) >> 20;
+        const auto key = tune_fields({kind, n_in, n_out, hi, ld, P.gemm_elems, iqr_act_mode_});
+        const TuneCache cache(q, scratch_mib);
+        int64_t saved[1];
+        if (const auto v = cache.get("probe.rad_f16", key); v && parse_tune_fields(*v, saved) &&
+            ((saved[0] >= 1 && saved[0] <= hi) || saved[0] == INT64_MAX)) {
+            threshold = saved[0];
+        } else {
+            try {
+                int64_t previous = 0;
+                for (int64_t sample : {hi, int64_t{2048}, int64_t{1024}, int64_t{512}, int64_t{256}, int64_t{128},
+                                       int64_t{64}, int64_t{32}, int64_t{16}, int64_t{1}}) {
+                    const int64_t rows = std::min(sample, hi);
+                    if (rows == previous) continue;
+                    previous = rows;
+                    run(rows, true);   // load the same GEMM route that execution will use, before nested timing
+                    const auto choice = timed_choice({{[&] { return run(rows, false); }}, {[&] { return run(rows, true); }}},
+                                                     [&] { q.wait_and_throw(); }, 3, 1.05);
+                    if (choice.pick != 1) break;
+                    threshold = rows;
+                }
+                const TuneCache settled(q, scratch_mib);
+                settled.put("probe.rad_f16", key, tune_fields({threshold}));
+                settled.flush();
+                std::fprintf(stderr, "xestrata: .rad FP16 calibration %d x %d (up to %lld rows): %lld\n",
+                             w.n_out, w.n_in, (long long) hi, (long long) (threshold == INT64_MAX ? 0 : threshold));
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "xestrata: .rad FP16 calibration: %s; keeping the int8 route\n", e.what());
+                threshold = INT64_MAX;
+            }
+        }
+    }
+    // Warm the small native product and, when eligible, the selected chunk route. On a cache hit this submits
+    // products, not an A/B trial, so the first prompt need not pay for their device images.
+    const int64_t short_rows = std::min<int64_t>(hi, 16);
+    if (short_rows > 0) run(short_rows, eligible && short_rows >= threshold);
+    if (hi > short_rows && eligible && hi >= threshold) run(hi, true);
+    rad_f16_rows_.emplace(shape, threshold);
+}
+
 bool PlainModel::prompt_warm_products(std::string& err) {
     // A library's first product of a kind loads its kernels for it, inside whichever prompt comes first (rocBLAS on
     // the RX 9060 XT: 0.5 s for the first product, 0.9 s more for the first of 32 rows): each dense shape the prompt
@@ -417,19 +527,28 @@ bool PlainModel::prompt_warm_products(std::string& err) {
     PromptBufs& P = pb_;
     prefill::Gemm& gm = prompt_gemm().gemm;
     const int64_t T = P.T, HV = spec_.ssm_dt_rank;
-    // (a .yskn matrix's FP16 product is warmed by its first prompt: its rows exist only while it runs)
+    std::set<std::tuple<int64_t, int64_t, int64_t>> yskn_warmed;
     auto cold = [&](const W& w, int64_t ldy = 0) {
-        return w.yk == nullptr && gm.native_cold(w.type, w.n_out, w.n_in, ldy);
+        if (w.iq) return !rad_f16_rows_.contains(rad_tune_shape(w));
+        if (w.yk) return !yskn_warmed.contains({w.n_in, w.n_out, ldy});
+        return gm.native_cold(w.type, w.n_out, w.n_in, ldy, T);
     };
-    auto warm = [&](const W& w, float* y, int64_t ldy = 0) {
-        if (w.yk == nullptr && w.iq == nullptr && w.data != nullptr)
+    auto warm = [&](const W& w, float* y, int64_t ldy = 0, float* x = nullptr) {
+        if (w.iq) {
+            prompt_rad_warm(w, x ? x : (w.n_in == spec_.n_embd ? P.x : nullptr), y, ldy);
+        } else if (w.yk) {
+            if (!y || w.yk == head_.yk || !yskn_scratch_ || !yskn_warmed.emplace(w.n_in, w.n_out, ldy).second) return;
+            auto& q = Runtime::get().stream(cs_);
+            for (const int64_t rows : {std::min<int64_t>(T, 16), std::min<int64_t>(T, 256), T}) {
+                if (rows >= yskn_dequant_rows_ && (!yskn_w16_ || !yskn_x16_ || !yskn_yrot_ || yskn_prompt_rows_ < 1)) continue;
+                q.memset(P.x16, 0, (size_t) (rows * w.n_in) * 2);
+                prompt_yskn(w, P.x16, w.n_in, y, rows, ldy);
+            }
+        } else if (w.data != nullptr) {
             gm.native_warm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, ldy);
+        }
     };
     try {
-        if (!strata::gpu::memset_async(P.x16, 0, (size_t) (T * spec_.n_embd) * 2, cs_)) {
-            err = std::string("plain prompt: warming: ") + strata::gpu::last_error();
-            return false;
-        }
         std::vector<const Block*> all;
         all.reserve(blocks_.size() + 1);
         for (const Block& b : blocks_) all.push_back(&b);
@@ -463,29 +582,35 @@ bool PlainModel::prompt_warm_products(std::string& err) {
                 continue;
             }
             const bool shared = has_shared_ || dense_ || b.dense_ffn;
-            if (!(b.recurrent ? cold(b.qkv) || cold(b.z) || cold(b.alpha, 2 * HV) || cold(b.beta, 2 * HV) ||
+            if (!(b.recurrent ? (cold(b.qkv_all) || cold(b.qkv) || cold(b.z)) || cold(b.alpha, 2 * HV) || cold(b.beta, 2 * HV) ||
                                     cold(b.ssm_out)
                               : cold(b.q) || cold(b.k) || cold(b.v) || cold(b.o)) &&
-                !(shared && (cold(b.sh_gate) || cold(b.sh_up) || cold(b.sh_down))))
+                !(shared && (cold(b.gu_all) || cold(b.sh_gate) || cold(b.sh_up) || cold(b.sh_down))))
                 continue;
             const int64_t l = bp == &mtp_ ? -1 : bp - blocks_.data();   // the MTP layer: nothing to bind
             bind_block(l);
             if (b.recurrent) {
-                warm(b.qkv, P.qkv);
-                warm(b.z, P.z);
+                if (b.qkv_all.iq) warm(b.qkv_all, P.sh_gate);
+                else {
+                    warm(b.qkv, P.qkv);
+                    warm(b.z, P.z);
+                }
                 warm(b.alpha, P.ab, 2 * HV);
                 warm(b.beta, P.ab + HV, 2 * HV);
-                warm(b.ssm_out, P.mix);
+                warm(b.ssm_out, P.mix, 0, P.y);
             } else {
                 warm(b.q, P.qfull);
                 warm(b.k, P.kraw);
                 warm(b.v, P.vcur);
-                warm(b.o, P.mix);
+                warm(b.o, P.mix, 0, P.attn);
             }
             if (shared) {   // the shared expert, or the dense FFN in its fields
-                warm(b.sh_gate, P.sh_gate);
-                warm(b.sh_up, P.sh_up);
-                warm(b.sh_down, P.shared);
+                if (b.gu_all.iq) warm(b.gu_all, P.sh_gate);
+                else {
+                    warm(b.sh_gate, P.sh_gate);
+                    warm(b.sh_up, P.sh_up);
+                }
+                warm(b.sh_down, P.shared, 0, P.sh_gate);
             }
             unbind_block(l);
         }
@@ -1639,24 +1764,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 pg.identity = true;
             }
             const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
-            // Shared FP16 prefill fast path for .rad IQR-V4 weights: for T >= 64, dequantize row strips directly to
-            // FP16 into the already-allocated `P.gemm_scratch` and multiply through `prefill::Gemm::f16` (oneDNN on
-            // Arc, rocBLAS on AMD, cuBLAS on NVIDIA, xmx_gemm fallback), paired with orthonormal FWHT128 in `P.x16`.
             auto can_rad_f16 = [&](const W& w) {
-                return T >= 64 && w.iq != nullptr &&
-                       (w.iq->form.kind == k::iqr::Kind::TrellisMad || w.iq->form.kind == k::iqr::Kind::SignedI8) &&
-                       (w.n_out % 16) == 0 && (w.n_in % k::iqr::kBlockK) == 0 && P.gemm_scratch != nullptr &&
-                       (P.gemm_elems / w.n_in) >= 16;
+                if (!rad_f16_eligible(w)) return false;
+                if (const int64_t rows = rad_f16_override(); rows != 0) return T >= rows;
+                const auto it = rad_f16_rows_.find(rad_tune_shape(w));
+                return it != rad_f16_rows_.end() && T >= it->second;
             };
             auto proj_iqr_f16 = [&](const W& w, const uint16_t* x16_rot, float* y, int64_t ldy = 0, bool add = false) {
-                const int64_t n_out = w.n_out, k_in = w.n_in;
-                const int64_t ld = ldy > 0 ? ldy : n_out;
-                const int64_t strip = std::min<int64_t>(n_out, (P.gemm_elems / k_in / 16) * 16);
-                for (int64_t r0 = 0; r0 < n_out; r0 += strip) {
-                    const int64_t nr = std::min<int64_t>(strip, n_out - r0);
-                    k::rad_ops::iqr_dequant_f16(*w.iq, r0, nr, P.gemm_scratch, cs);
-                    gm.f16(x16_rot, P.gemm_scratch, y + r0, T, nr, k_in, ld, false, add);
-                }
+                prompt_rad_f16(w, x16_rot, y, T, ldy, add);
             };
             // from the normed rows: int8 where it can, else FP16 (x16, written once a layer if any product needs it),
             // its sums in FP16 where that was measured faster (a norm's rows keep them in FP16's range)
