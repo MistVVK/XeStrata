@@ -94,6 +94,9 @@ struct SessionState {
     PleRun ple;
     /// Optional Twindex compressed index runtime shared by this session's QSA layers (null when disabled).
     std::shared_ptr<TwindexEngine> twindex;
+    /// Looped adapter: one Twindex runtime per extra core pass (its QSA states hold that pass's own keys, so
+    /// each pass compresses and selects through its own engine, with the physical layer's fit).
+    std::vector<std::shared_ptr<TwindexEngine>> twindex_passes;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10

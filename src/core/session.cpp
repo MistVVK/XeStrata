@@ -5,6 +5,7 @@
 #include "strata/core/session.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/twindex.hpp"
+#include "strata/kernels/flash_loop_adapter.hpp"
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
@@ -60,8 +62,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    const int64_t extra_q = strata::kernels::flash_loop::extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::flash_loop::extra_gdn_slots(layer_lo, layer_hi, I);
+    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
+    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + extra_g;
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
@@ -93,10 +97,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.layer_hi = layer_hi;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t extra_q = strata::kernels::flash_loop::extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::flash_loop::extra_gdn_slots(layer_lo, layer_hi, I);
     s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
@@ -107,7 +113,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // nulls.  The first allocated one (the primary, ordinal qsa_ord0) owns the RoPE table the others borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
+    s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -171,6 +178,40 @@ bool session_init_twindex(SessionState& s, const ModelGeometry& g, const Twindex
             s.qsa_states[qi].twindex_layer = qi;
         }
     }
+    // Looped adapter: each extra core pass holds its own indexer keys, so it compresses and selects through
+    // its own engine (the physical layer's fit), bound to the pass's states by the schedule's slot ordinals.
+    const auto& la = strata::kernels::flash_loop::adapter();
+    if (la.loaded()) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        const int64_t hi = s.layer_hi > 0 ? s.layer_hi : g.n_layers;
+        const auto plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, s.layer_lo, hi);
+        std::map<int, std::vector<std::pair<int64_t, int64_t>>> by_pass;   // pass -> (slot ordinal, physical QSA ordinal)
+        for (const auto& stp : plan)
+            if (stp.pass >= 1 && stp.qsa_slot >= 0)
+                by_pass[stp.pass].emplace_back(stp.qsa_slot, stp.layer / I);
+        for (const auto& [pass, slots] : by_pass) {
+            std::vector<const float*> pptrs((size_t) n_qsa, nullptr);
+            int64_t pblocks = 0;
+            for (const auto& [slot, qi] : slots) {
+                const QsaState& st = s.qsa_states[slot];
+                if (!st.idx_pooled || st.idx_pooled_rows <= 2) continue;
+                pptrs[(size_t) qi] = st.idx_pooled;
+                if (pblocks == 0 || st.idx_pooled_rows < pblocks) pblocks = st.idx_pooled_rows;
+            }
+            if (pblocks <= 0) continue;
+            auto ptw = std::make_shared<TwindexEngine>();
+            if (!ptw->init(fit, pptrs, pblocks, max_nq, strata::kernels::rope_scaling(), false, err, 0, false,
+                           use_dec))
+                return false;
+            for (const auto& [slot, qi] : slots) {
+                if (ptw->has_layer(qi)) {
+                    s.qsa_states[slot].twindex = ptw.get();
+                    s.qsa_states[slot].twindex_layer = qi;
+                }
+            }
+            s.twindex_passes.push_back(std::move(ptw));
+        }
+    }
     return true;
 }
 
@@ -190,6 +231,7 @@ void session_release(SessionState& s) {
         }
     }
     s.twindex.reset();
+    s.twindex_passes.clear();
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {

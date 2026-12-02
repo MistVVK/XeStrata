@@ -73,10 +73,12 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// `gate_later`: `out` is left unscaled and `g` holds the raw gates, for
 /// native_moe_combine_multi's `shared_gate` (returns whether it did so).
 /// `g_ready`: `g` already holds the raw gates (bf16_gemv_fp32_mmvf_multi_aux).
+/// `loop_pass`/`loop_layer`: the Looped Flash-Next adapter's per-pass shared-expert LoRA (gate/up/down) applied to
+/// this step; `-1` (the default) applies none.  The down LoRA reads the SwiGLU output before its q8_1 image.
 bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, bool gate_later = false, bool g_ready = false,
-                         const void* x_q8_1 = nullptr);
+                         const void* x_q8_1 = nullptr, int loop_pass = -1, int64_t loop_layer = -1);
 /// (`x_q8_1`: `x`'s q8_1 image as quantize_q8_1 (Decode) writes it, made by the caller; gate and up read it.)
 
 }  // namespace strata::kernels
