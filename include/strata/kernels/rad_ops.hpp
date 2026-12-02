@@ -28,7 +28,9 @@ void had_quant_act_i8_f16(const uint16_t* x_f16, int64_t ldx, int M, int K, int8
 /// Dequantize a row slice `[row0 .. row0 + n_rows)` of an IQR-V4 `TrellisMad` or `SignedI8` weight matrix directly to
 /// FP16 (`out_f16 [n_rows, K]`) scaled by `sqrt(128)` so it pairs with orthonormal `(1/sqrt(128)) * fwht128(x)` in
 /// shared `prefill::Gemm::f16` (`oneDNN` / `rocBLAS` / `cuBLAS` / `xmx_gemm`).
-void iqr_dequant_f16(const iqr::WeightDev& w, int64_t row0, int64_t n_rows, uint16_t* out_f16, void* stream);
+/// Pass `unrotated` for a SignedI8 matrix paired with unrotated inputs (no sqrt(128) factor).
+void iqr_dequant_f16(const iqr::WeightDev& w, int64_t row0, int64_t n_rows, uint16_t* out_f16, void* stream,
+                     bool unrotated = false);
 
 /// Fused RMSNorm + orthonormal `(1/sqrt(128)) * fwht128` -> FP16 `[M, K]` (optionally also writing unrotated FP32
 /// `norm_out [M, K]` when non-null).

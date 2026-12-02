@@ -332,6 +332,7 @@ struct IqrDequantI8ToF16Kernel {
     uint32_t row0;
     uint32_t n_rows;
     sycl::half* out;
+    float rotation_scale;
 
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t k4 = c.K >> 2;
@@ -342,16 +343,17 @@ struct IqrDequantI8ToF16Kernel {
         const uint32_t c4 = static_cast<uint32_t>(idx - static_cast<size_t>(local_r) * k4);
         const uint32_t r = row0 + local_r;
         const uint32_t kb = c4 >> 5;
-        const float sc = kSqrt128 * eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
+        const float sc = rotation_scale * eval_fold_scale_dyn(c, r, kb) * eval_row_scale_dyn(c, r);
         const uint32_t packed = c.w_u32[static_cast<size_t>(r) * static_cast<size_t>(k4) + static_cast<size_t>(c4)];
         const int8_t b0 = static_cast<int8_t>(packed & 0xFFu);
         const int8_t b1 = static_cast<int8_t>((packed >> 8) & 0xFFu);
         const int8_t b2 = static_cast<int8_t>((packed >> 16) & 0xFFu);
         const int8_t b3 = static_cast<int8_t>((packed >> 24) & 0xFFu);
-        const sycl::half4 h4{static_cast<sycl::half>(static_cast<float>(b0) * sc),
-                             static_cast<sycl::half>(static_cast<float>(b1) * sc),
-                             static_cast<sycl::half>(static_cast<float>(b2) * sc),
-                             static_cast<sycl::half>(static_cast<float>(b3) * sc)};
+        auto narrow = [&](int8_t code) {
+            const float v = static_cast<float>(code) * sc;
+            return rotation_scale == 1.0f ? f16_gpu::hf_sat(v) : static_cast<sycl::half>(v);
+        };
+        const sycl::half4 h4{narrow(b0), narrow(b1), narrow(b2), narrow(b3)};
         *reinterpret_cast<sycl::half4*>(out + idx * 4u) = h4;
     }
 };
@@ -1662,8 +1664,9 @@ void had_quant_act_i8_f16(const uint16_t* x_f16, int64_t ldx, int M, int K, int8
     finish_launch(stream, ev, "rad_had_quant_act_i8_f16");
 }
 
-void iqr_dequant_f16(const iqr::WeightDev& w, int64_t row0, int64_t n_rows, uint16_t* out_f16, void* stream) {
-    if (row0 < 0 || n_rows <= 0 || row0 + n_rows > w.rows || w.cols <= 0 || (w.cols % kBlockK) != 0 || !w.codes ||
+void iqr_dequant_f16(const iqr::WeightDev& w, int64_t row0, int64_t n_rows, uint16_t* out_f16, void* stream,
+                     bool unrotated) {
+    if ((unrotated && (w.form.kind != Kind::SignedI8 || w.form.rotated)) || row0 < 0 || n_rows <= 0 || row0 + n_rows > w.rows || w.cols <= 0 || (w.cols % kBlockK) != 0 || !w.codes ||
         !out_f16) {
         throw core::DeviceError("rad_ops::iqr_dequant_f16: invalid arguments");
     }
@@ -1675,7 +1678,8 @@ void iqr_dequant_f16(const iqr::WeightDev& w, int64_t row0, int64_t n_rows, uint
         const size_t total = static_cast<size_t>(n_rows) * static_cast<size_t>(w.cols >> 2);
         const size_t groups = (total + IqrDequantI8ToF16Kernel::kWg - 1u) / IqrDequantI8ToF16Kernel::kWg;
         ev = q.parallel_for(sycl::nd_range<1>(groups * IqrDequantI8ToF16Kernel::kWg, IqrDequantI8ToF16Kernel::kWg),
-                            IqrDequantI8ToF16Kernel{c, static_cast<uint32_t>(row0), static_cast<uint32_t>(n_rows), oh});
+                            IqrDequantI8ToF16Kernel{c, static_cast<uint32_t>(row0), static_cast<uint32_t>(n_rows),
+                                                 oh, unrotated ? 1.0f : kSqrt128});
         finish_launch(stream, ev, "rad_iqr_dequant_f16");
         return;
     }

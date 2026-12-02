@@ -1507,8 +1507,21 @@ void loop_run_llkv(PlainModel::LoopState& L, const ModelSpec& spec, const int32_
 }
 
 // Defined below; load_loop's warm-up calls them.
+// A cache scoped to one projection group. The backing slot is overwritten on the next distinct input;
+// it must never be reused across a writer to the source (even if the address is the same).
+struct LoopIqrInput {
+    const float* source = nullptr;
+    int cols = 0;
+};
+
+bool loop_linear_gemm_enabled() {
+    static const bool on = strata::env_auto("LOOP_LINEAR_GEMM") != 0;
+    return on && !prefill::prefill_fp32_ref_enabled();
+}
+
 void loop_linear_strata(PlainModel::LoopState& L, const art::StrataTensorMeta& ti, const float* X, float* Y, int M,
-                        int N_override, strata::gpu::Stream cs, bool q8_ready = false, bool x16_ready = false);
+                        int N_override, strata::gpu::Stream cs, bool q8_ready = false, bool x16_ready = false,
+                        LoopIqrInput* prepared = nullptr);
 void loop_run_moe_rad(PlainModel::LoopState& L, int ip, int M, int k_used, k::cpu::ExpertPool* pool,
                       strata::gpu::Stream cs, double* cpu_ms_acc = nullptr);
 
@@ -3795,19 +3808,26 @@ bool is_sk_fmt(int32_t fmt) noexcept {
 }
 
 void loop_linear_strata(PlainModel::LoopState& L, const art::StrataTensorMeta& ti, const float* X, float* Y, int M,
-                        int N_override, strata::gpu::Stream cs, bool q8_ready, bool x16_ready) {
+                        int N_override, strata::gpu::Stream cs, bool q8_ready, bool x16_ready, LoopIqrInput* prepared) {
     const int N = N_override > 0 ? N_override : (int) ti.rows();
     const int N_tot = (int) ti.rows();
     const int K = (int) ti.cols();
-    // A .rad IQR matrix: dev_ptr is the WeightDev descriptor.  An unrotated int8 head runs logits_i8 (its own input
-    // quantization); a rotated matrix quantizes the input to fwht128 int8 and runs the shared iqr::gemm.
+    // A .rad IQR matrix: dev_ptr is the WeightDev descriptor. An unrotated int8 head uses FP32 dot products
+    // or shared Gemm; a rotated matrix uses fwht128 int8 inputs and the shared iqr::gemm.
     if (ti.fmt == kRadFmtIqr) {
         const auto* w = reinterpret_cast<const iqr::WeightDev*>(ti.dev_ptr);
         if (w->form.kind == iqr::Kind::SignedI8 && !w->form.rotated) {
+            if (loop_linear_gemm_enabled() && M >= 32 && N == w->rows &&
+                L.gemm.iqr_signed_i8(*w, {const_cast<float*>(X), M, K, K, prefill::ActDtype::FP32},
+                                     {Y, M, N, N, prefill::ActDtype::FP32},
+                                     {L.x16_dev, M, K, K, prefill::ActDtype::FP16})) return;
             iqr::logits_i8(*w, X, K, M, Y, N, cs);
             return;
         }
-        iqr::had_quant_act_i8(X, K, M, K, L.rad_lin_xq, L.rad_lin_xs, iqr::ActScaleMode::Group128, cs);
+        if (!prepared || prepared->source != X || prepared->cols != K || !loop_linear_gemm_enabled()) {
+            iqr::had_quant_act_i8(X, K, M, K, L.rad_lin_xq, L.rad_lin_xs, iqr::ActScaleMode::Group128, cs);
+            if (prepared) *prepared = {X, K};
+        }
         iqr::gemm(*w, L.rad_lin_xq, L.rad_lin_xs, M, Y, N, cs);
         return;
     }
@@ -4935,25 +4955,32 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
 
             if (L.is_strata) {
                 const auto& sl = L.slayers[(size_t) ip];
-                const bool x16_on = (M >= 32 && k::f16_matrix_engines());
-                const bool q_is_x16 = x16_on;
-                if (q_is_x16) k::f32_to_f16_bulk(in_q, L.x16_dev, (int64_t) M * D, cs);
+                const bool q_is_x16 = M >= 32 && k::f16_matrix_engines();
+                const bool linear_opt = L.is_rad && loop_linear_gemm_enabled();
+                LoopIqrInput iqr_input;
+                auto* prepared = linear_opt ? &iqr_input : nullptr;
+                // SignedI8 via Gemm also uses x16_dev. Do not keep a preconverted row live across it.
+                const bool share_x16 = q_is_x16 && !linear_opt;
+                if (share_x16) k::f32_to_f16_bulk(in_q, L.x16_dev, (int64_t) M * D, cs);
                 const bool decode_q8 = (M < 32 || !k::f16_matrix_engines());
                 const bool q_is_q8 = decode_q8 && sl.wq->fmt == k::kStrataFmtQ8Row;
                 if (q_is_q8) k::strata_quantize_x_q8(in_q, M, D, L.xq_s8_dev, L.xsc_dev, cs);
-                loop_linear_strata(L, *sl.wq, in_q, L.b_q, M, -1, cs, q_is_q8, q_is_x16);
-                loop_linear_strata(L, *sl.wr, in_q, L.b_r, M, -1, cs, q_is_q8 && sl.wr->fmt == k::kStrataFmtQ8Row, q_is_x16);
+                loop_linear_strata(L, *sl.wq, in_q, L.b_q, M, -1, cs, q_is_q8, share_x16, prepared);
+                loop_linear_strata(L, *sl.wr, in_q, L.b_r, M, -1, cs,
+                                   q_is_q8 && sl.wr->fmt == k::kStrataFmtQ8Row, share_x16, prepared);
                 loop_linear_strata(L, *sl.wgate_attn, in_q, L.b_gate_attn, M, -1, cs,
-                                   q_is_q8 && sl.wgate_attn->fmt == k::kStrataFmtQ8Row, q_is_x16);
+                                   q_is_q8 && sl.wgate_attn->fmt == k::kStrataFmtQ8Row, share_x16, prepared);
                 loop_linear_strata(L, *sl.wsink, in_q, L.b_sinks, M, -1, cs,
-                                   q_is_q8 && sl.wsink->fmt == k::kStrataFmtQ8Row, q_is_x16);
+                                   q_is_q8 && sl.wsink->fmt == k::kStrataFmtQ8Row, share_x16, prepared);
                 loop_linear_strata(L, *sl.wk, in_k, L.b_k_raw, M, -1, cs,
-                                   shared_qkv && q_is_q8 && sl.wk->fmt == k::kStrataFmtQ8Row, shared_qkv && q_is_x16);
+                                   shared_qkv && q_is_q8 && sl.wk->fmt == k::kStrataFmtQ8Row, shared_qkv && share_x16, prepared);
+                if (!is_swa && linear_opt)
+                    loop_linear_strata(L, *sl.wk_dyn, in_k, L.b_kd_taps, M, -1, cs, false, false, prepared);
                 loop_linear_strata(L, *sl.wv, in_v, L.b_v_raw, M, -1, cs,
-                                   shared_qkv && q_is_q8 && sl.wv->fmt == k::kStrataFmtQ8Row, shared_qkv && q_is_x16);
+                                   shared_qkv && q_is_q8 && sl.wv->fmt == k::kStrataFmtQ8Row, shared_qkv && share_x16, prepared);
                 if (!is_swa) {
-                    loop_linear_strata(L, *sl.wk_dyn, in_k, L.b_kd_taps, M, -1, cs);
-                    loop_linear_strata(L, *sl.wv_dyn, in_v, L.b_vd_taps, M, -1, cs);
+                    if (!linear_opt) loop_linear_strata(L, *sl.wk_dyn, in_k, L.b_kd_taps, M, -1, cs);
+                    loop_linear_strata(L, *sl.wv_dyn, in_v, L.b_vd_taps, M, -1, cs, false, false, prepared);
                 }
             } else {
                 const auto& gl = L.glayers[(size_t) ip];
@@ -5965,13 +5992,24 @@ bool PlainModel::loop_prompt_warm(std::string& err) {
     try {
         auto& q = Runtime::get().stream(cs_);
         const int cap = (int) std::min<int64_t>(L.max_batch, opt_.prompt_chunk);
-        for (const int rows : {std::min(cap, 32), std::min(cap, 256), cap}) {
+        // Run the real dispatch so FP16 products use Gemm's in-process choices and Wave 1 tune_cache keys.
+        // A cache hit restores the choice, not the device code/library residency; still submit the product.
+        std::set<int> bands{std::min(cap, 32), std::min(cap, 256), cap};
+        if (L.is_rad && loop_linear_gemm_enabled()) {
+            bands.insert(std::min(cap, 16));
+            bands.insert(std::min(cap, 1024));
+        }
+        for (const int rows : bands) {
             q.memset(L.b_in3, 0, (size_t) rows * L.D * sizeof(float));
             q.memset(L.b_cat, 0, (size_t) rows * L.D * 2 * sizeof(float));
             q.memset(L.b_attn_out, 0, (size_t) rows * L.NH * L.HD * sizeof(float));
-            std::set<std::tuple<int, int64_t, int64_t>> seen;
+            std::set<std::tuple<int, int64_t, int64_t, int, int, int, bool>> seen;
             auto warm = [&](const art::StrataTensorMeta* w, const float* x, float* y) {
-                if (!w || !w->dev_ptr || !seen.emplace(w->fmt, w->rows(), w->cols()).second) return;
+                if (!w || !w->dev_ptr) return;
+                const auto* iw = w->fmt == kRadFmtIqr ? reinterpret_cast<const iqr::WeightDev*>(w->dev_ptr) : nullptr;
+                if (!seen.emplace(w->fmt, w->rows(), w->cols(), iw ? (int) iw->form.kind : 0,
+                                  iw ? (int) iw->form.scale : 0, iw ? iw->form.bits : 0,
+                                  iw && iw->form.rotated).second) return;
                 loop_linear_strata(L, *w, x, y, rows, -1, cs_);
             };
             for (const auto& sl : L.slayers) {
