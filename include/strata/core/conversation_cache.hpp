@@ -7,6 +7,7 @@
 
 #include "strata/core/conversation_buffer.hpp"
 #include "strata/core/state_freeze.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +43,11 @@ struct ConversationImageKey {
     uint64_t hash = 0;
     bool operator==(const ConversationImageKey&) const = default;
 };
+
+inline bool orphan_image_splice_enabled() {
+    const char* value = strata::env_get("ORPHAN_IMG_SPLICE");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
 
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
@@ -98,14 +104,29 @@ struct ConversationKvReuse {
     // The conversation the image was captured from: a park reuses it only for the prefix it shares with the
     // conversation then in the main session (a batch slot may have replaced that session's K/V since; upstream #1503).
     std::vector<int32_t> ids;
+    std::vector<ConversationImageKey> imgs{};
     size_t bytes() const {
-        size_t n = kv.capacity() * sizeof(ConversationKv) + ids.capacity() * sizeof(int32_t);
+        size_t n = kv.capacity() * sizeof(ConversationKv) + ids.capacity() * sizeof(int32_t) +
+                   imgs.capacity() * sizeof(ConversationImageKey);
         for (const auto& layer : kv) n += layer.bytes();
         return n;
     }
 };
 
+// A branch that rewrites the prefix through a picture cannot supersede that picture's original KV.
+inline bool conversation_keeps_images(const ConversationCheckpoint& old, const std::vector<int32_t>& ids,
+                                      const std::vector<ConversationImageKey>& images) {
+    if (!orphan_image_splice_enabled() || old.imgs.empty()) return true;
+    const size_t through = (size_t) old.imgs.back().start + 1;
+    return old.imgs.size() <= images.size() && std::equal(old.imgs.begin(), old.imgs.end(), images.begin()) &&
+           through <= old.ids.size() && through <= ids.size() &&
+           std::equal(old.ids.data(), old.ids.data() + through, ids.data());
+}
+
+struct ConversationDiskOrigin;
+
 struct SavedConversation {
+    std::shared_ptr<const ConversationDiskOrigin> disk_origin; // runtime provenance only
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
     // The session's layer carve the image was captured from (a session file records it; restore requires the same).
@@ -213,9 +234,10 @@ public:
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
-    void retain(std::vector<ConversationKv>&& kv, int64_t tokens, std::vector<int32_t> ids = {}) {
+    void retain(std::vector<ConversationKv>&& kv, int64_t tokens, std::vector<int32_t> ids = {},
+                std::vector<ConversationImageKey> imgs = {}) {
         reuse_ = {};
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, std::move(ids)};
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, std::move(ids), std::move(imgs)};
         const size_t used = bytes_ + head_bytes();
         if (enabled() && used <= budget_ && candidate.bytes() <= budget_ - used) reuse_ = std::move(candidate);
     }
@@ -227,11 +249,16 @@ public:
     // The retained K/V for parking `live`: limited to the prefix `live` shares with the conversation it was captured
     // from, and nothing when they share none.  Without it a park after a batch slot gave its conversation back to the
     // main session wrote the restored conversation's K/V into the new one's image (upstream f8ff3420d, #1503).
-    ConversationKvReuse take_reuse_for(const std::vector<int32_t>& live) {
+    ConversationKvReuse take_reuse_for(const std::vector<int32_t>& live,
+                                       const std::vector<ConversationImageKey>& imgs = {}) {
         ConversationKvReuse r = std::exchange(reuse_, {});
         const size_t n = std::min(r.ids.size(), live.size());
         size_t same = 0;
         while (same < n && r.ids[same] == live[same]) ++same;
+        size_t im = 0;
+        while (im < imgs.size() && im < r.imgs.size() && imgs[im] == r.imgs[im]) ++im;
+        if (im < imgs.size()) same = std::min(same, (size_t) imgs[im].start);
+        if (im < r.imgs.size()) same = std::min(same, (size_t) r.imgs[im].start);
         r.unchanged_tokens = std::min(r.unchanged_tokens, (int64_t) same);
         if (r.unchanged_tokens <= 0) return {};
         return r;
@@ -303,6 +330,8 @@ public:
         if (m.tokens <= 0 || m.live) return false;
         if (m.index == kHeadIndex) return head_entry_ && m.serial == head_serial_;
         if (m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        if (orphan_image_splice_enabled() && !entries_[m.index].live.imgs.empty() &&
+            entries_[m.index].live.imgs.back().start >= m.tokens) return true;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
@@ -438,7 +467,7 @@ public:
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!c.reply && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+            if (e.cvec == cvec && conversation_keeps_images(e.live, ids, images) && !(guarded_ != 0 && serials_[i] == guarded_) &&
                 ((deepest && !deepest->ids.empty() &&
                   conversation_chain_holds(*deepest, ids, images, checkpoints)) ||
                  live_extended_by(e, ids, images))) {
@@ -465,7 +494,7 @@ public:
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!c.reply && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
-            if (e.cvec != cvec || !deepest || deepest->ids.empty() ||
+            if (e.cvec != cvec || !conversation_keeps_images(e.live, ids, images) || !deepest || deepest->ids.empty() ||
                 !conversation_chain_holds(*deepest, ids, images, checkpoints) || (guarded_ != 0 && serials_[i] == guarded_))
                 continue;
             for (const auto& c : e.checkpoints)
@@ -483,7 +512,7 @@ public:
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
         size_t longest = 0;
         for (const auto& e : entries_) {
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || !conversation_keeps_images(e.live, ids, images)) continue;
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!c.reply && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;

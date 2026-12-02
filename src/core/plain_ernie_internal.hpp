@@ -317,6 +317,7 @@ struct ErnieStageProfile {
 };
 
 struct PlainModel::ErnieState {
+    PlainModel* owner = nullptr;
     static constexpr int HC = 4;
     static constexpr int MIX = (2 + HC) * HC;
     static constexpr int TOPK = 2048;

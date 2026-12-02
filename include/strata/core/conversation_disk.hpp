@@ -58,6 +58,11 @@ struct ConversationDiskOptions {
                                    // names the split, so a file is read only by an engine split the same way)
 };
 
+struct ConversationDiskOrigin {
+    std::filesystem::path path;
+    std::filesystem::file_time_type modified;
+};
+
 class ConversationDisk {
 public:
     struct Match {
@@ -96,6 +101,9 @@ public:
     bool load(size_t index, SavedConversation& image, std::string& error);
     // The file was used: its age starts again, and it becomes the most recent.
     void touch(size_t index);
+    // Only remove the managed file that supplied the failed session, not unrelated cached conversations.
+    std::shared_ptr<const ConversationDiskOrigin> origin(size_t index) const;
+    void discard_bad(const std::shared_ptr<const ConversationDiskOrigin>& origin);
     // Writes `image` (its checkpoints cut to the configured count), then deletes the files it supersedes and the
     // oldest ones over the budget.  A conversation whose uncompressed size exceeds the budget, or that would leave
     // the disk less than min_free, is not written.

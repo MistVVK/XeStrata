@@ -363,6 +363,7 @@ struct ConversationCache {
         std::vector<int32_t> ids;
         strata::core::PlainModel::Snapshot snap;
         std::vector<Checkpoint> checks;
+        std::shared_ptr<const strata::core::ConversationDiskOrigin> disk_origin{};
     };
     std::list<Entry> parked;      // most recent first
     std::optional<Entry> head;    // Candidate 8: protected system-prompt/tools snapshot outside LRU slots
@@ -906,6 +907,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     const int64_t ctx = model.max_cells(), V = model.vocab(), N = model.spec().n_embd;
     // the tokens the state holds, positions 0 .. live.size() - 1; a picture's cells as keys of their own (below)
     std::vector<int32_t> live;
+    std::shared_ptr<const strata::core::ConversationDiskOrigin> live_origin;
     int64_t live_prompt = 0;     // how many of them the last request sent (its prompt)
     // --vision: the pictures' rows (img_rows, row_ptr by position), the cells' M-RoPE positions (pos3, the identity
     // while no request has pictures)
@@ -944,8 +946,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         int pen_n = 0;                 // its penalty window (0: none), so its rows get their own history
         int64_t reply0 = 0;            // where its reply began in `ids` (the penalty window's start)
         Clock::time_point t0;
+        std::shared_ptr<const strata::core::ConversationDiskOrigin> disk_origin;
     };
     std::vector<BSlot> bs((size_t) model.batch_slot_count());
+    bool nonfinite_batch = false;
     auto batch_on = [&] { return std::any_of(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }); };
     auto slot_done = [&](size_t b, const char* why) {
         BSlot& s = bs[b];
@@ -1049,6 +1053,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         outs.resize(toks.size());
         if (!model.forward_slots(toks.data(), rows.data(), at.data(), sps.data(), (int) toks.size(), outs.data(), berr))
             return false;
+        if (model.nonfinite_logits()) { nonfinite_batch = true; return true; }
         std::vector<int> mslot, mrow;
         std::vector<int32_t> mtok;
         std::vector<int64_t> mpos;
@@ -1137,12 +1142,48 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             strata::core::PlainModel::GroupWindow* done = nullptr;
             if (!model.pipe_tick(enter, done, berr)) return false;
             if (done != nullptr) {
-                for (size_t i = 0; i < done->slot.size(); ++i) take((size_t) done->slot[i], done->out[i]);
+                if (model.nonfinite_logits()) nonfinite_batch = true;
+                else for (size_t i = 0; i < done->slot.size(); ++i) take((size_t) done->slot[i], done->out[i]);
                 in_flight[(size_t) done->group] = 0;
             }
         }
         std::fflush(stdout);
         return true;
+    };
+    auto invalidate_failure = [&](const auto& origin) {
+        if (!origin) return;
+        std::error_code ec;
+        if (std::filesystem::last_write_time(origin->path, ec) != origin->modified || ec) return;
+        const bool removed = std::filesystem::remove(origin->path, ec);
+        folder.forget(origin->path);
+        std::fprintf(stderr, "xestrata (%s): non-finite logits: %s conversation checkpoint %s\n",
+                     arch.c_str(), removed ? "deleted" : "dropped from the index but could not delete",
+                     origin->path.filename().string().c_str());
+    };
+    auto recover_nonfinite = [&](bool solo, std::string& err) {
+        if (solo && !nonfinite_batch) invalidate_failure(live_origin);
+        // A batched head shares one sticky flag: only a single running slot has unambiguous provenance.
+        const auto active = std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
+        for (size_t b = 0; b < bs.size(); ++b) {
+            if (bs[b].active) {
+                if (nonfinite_batch && active == 1) invalidate_failure(bs[b].disk_origin);
+                slot_done(b, "nonfinite");
+            }
+            bs[b] = BSlot{};
+        }
+        while (!model.pipe_empty())
+            if (!pipe_step(err, true)) return false;
+        nonfinite_batch = false;
+        live_origin.reset();
+        live.clear();
+        live_prompt = 0;
+        checks.clear();
+        cache.parked.clear();
+        cache.head.reset();
+        std::fprintf(stderr, "xestrata (%s): non-finite logits: repairing L1 and clearing conversation state\n",
+                     arch.c_str());
+        std::fflush(stdout);
+        return model.repair_nonfinite(err);
     };
     // the checkpoints of `live` past its first `upto` tokens no longer hold its cells
     auto drop_checks_past = [&](int64_t upto) {
@@ -1495,6 +1536,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     // Qwen3.8-Flash-Next's serve does (#477)
     auto saved_at = std::chrono::steady_clock::now();
     for (;;) {
+        if (model.nonfinite_logits() && !recover_nonfinite(false, err)) {
+            std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
+            std::fflush(stdout);
+            return 1;
+        }
         if (probe_running && probe_lines.empty()) probe_finish();   // the measurement's last request has run
         strata::platform::downgrades_say();   // a request's fallbacks, between whole lines
         if (!probe_lines.empty()) {   // the start's measurement's requests, before any line is read
@@ -1523,6 +1569,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     std::fflush(stdout);
                     return 1;
                 }
+        }
+        if (model.nonfinite_logits() && !recover_nonfinite(false, err)) {
+            std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
+            std::fflush(stdout);
+            return 1;
         }
         if (line == "QUIT") break;
         if (line.rfind("BSTOP ", 0) == 0) {
@@ -1629,6 +1680,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 if (!session_read(path, model_id, ids, &snap, file_checks, bytes, err)) { refuse("invalid", err); continue; }
                 if (!model.kv_grow_to((int64_t) ids.size() + opt.max_t, err)) { refuse("memory", err); continue; }
                 if (!model.restore_state(snap, err)) { refuse("invalid", err); continue; }
+                live_origin.reset();  // explicit SAVE files are not managed cache files
                 live = std::move(ids);
                 checks = std::move(file_checks);
                 for (Checkpoint& c : checks) c.used = ++check_clock;
@@ -2161,6 +2213,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             ConversationCache::Entry e;
             if (!model.freeze_state((int64_t) live.size(), false, e.snap, err)) return;
             e.ids = live;
+            e.disk_origin = live_origin;
             e.checks = checks;
             e.checks.insert(e.checks.end(), carried.begin(), carried.end());
             cache.parked.push_front(std::move(e));
@@ -2188,6 +2241,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::string perr;
             if (!model.freeze_state((int64_t) sl.ids.size(), false, e.snap, perr, b)) return;
             e.ids = sl.ids;
+            e.disk_origin = sl.disk_origin;
             e.checks = sl.checks;
             cache.parked.push_front(std::move(e));
         };
@@ -2231,6 +2285,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                  arch.c_str(), from_slot, (long long) slot_r, sl.ids.size());
                     resumed_from0 = slot_ck < 0 && sl.partial_from0;
                     live = sl.ids;
+                    live_origin = sl.disk_origin;
                     checks = sl.checks;
                     from_check.reset();
                     resume = slot_r;
@@ -2291,6 +2346,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 std::string ferr;
                 if (folder.load(from_file, fids, snap, fchecks, ferr) &&
                     (file_ck < 0 || (size_t) file_ck < fchecks.size())) {
+                    const auto& source = folder.entries.back().path;
+                    std::error_code ec;
+                    const auto modified = std::filesystem::last_write_time(source, ec);
+                    const auto origin = ec ? nullptr : std::make_shared<strata::core::ConversationDiskOrigin>(
+                        strata::core::ConversationDiskOrigin{source, modified});
                     park_live(cache.parked.end());   // the live conversation first
                     if (!model.restore_state(snap, err) ||
                         (file_ck >= 0 && !model.restore_recurrent(*fchecks[(size_t) file_ck].snap, err))) {
@@ -2302,6 +2362,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                  arch.c_str(), fids.size(), snap.bytes() >> 20,
                                  std::chrono::duration<double, std::milli>(Clock::now() - f0).count(),
                                  file_ck >= 0 ? ", from its checkpoint" : "");
+                    live_origin = origin;
                     live = std::move(fids);
                     checks = std::move(fchecks);
                     for (Checkpoint& c : checks) c.used = ++check_clock;
@@ -2320,6 +2381,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 } else {
                     from_check.reset();
                     live = cache.head->ids;
+                    live_origin = cache.head->disk_origin;
                     checks = cache.head->checks;
                     resume = best_r;
                     std::fprintf(stderr, "xestrata (%s): borrowed protected head snapshot (%lld tokens)\n", arch.c_str(),
@@ -2336,11 +2398,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     if (best_ck >= 0) {   // a branch of it: the parked one stays as it is
                         best->checks[(size_t) best_ck].used = ++check_clock;
                         live = best->ids;
+                        live_origin = best->disk_origin;
                         checks = best->checks;
                         std::fprintf(stderr, "xestrata (%s): a parked conversation's checkpoint at %lld of its %zu tokens\n",
                                      arch.c_str(), (long long) best_r, best->ids.size());
                     } else {
                         live = std::move(best->ids);
+                        live_origin = best->disk_origin;
                         checks = std::move(best->checks);
                         cache.parked.erase(best);
                     }
@@ -2371,6 +2435,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::fflush(stdout);
             return 1;
         }
+        if (resume == 0) live_origin.reset();
         live.resize((size_t) resume);
         drop_checks_past(resume);
         // ... and what lies far past this request's need back to the expert tier (the conversation set aside first),
@@ -2481,6 +2546,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             ConversationCache::Entry he;
             std::string herr;
             if (!model.freeze_state(L, false, he.snap, herr)) return;
+            he.disk_origin = live_origin;
             he.ids.assign(keys.begin(), keys.begin() + (std::ptrdiff_t) L);
             if (cache.put_head(std::move(he), [&](const ConversationCache::Entry& ev) {
                     to_folder(ev.ids, ev.snap, ev.checks, "evicted");
@@ -2617,7 +2683,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         std::copy(wlog.begin() + (std::ptrdiff_t) ((size_t) (w - 1) * (size_t) V),
                                   wlog.begin() + (std::ptrdiff_t) ((size_t) w * (size_t) V), lrow.begin());
                 }
-                if (!ok) break;
+                if (!ok || model.nonfinite_logits()) break;
                 read_to = to;
                 if (to == c.to) {
                     if (to < n_end && cache.checkpoints > 0 && (c.root || c.pin || c.tail || !c.head))
@@ -2639,6 +2705,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         slot = BSlot{};
                         slot.held = slot.partial = true;
                         slot.partial_from0 = resume == 0 || resumed_from0;
+                        slot.disk_origin = live_origin;
                         slot.ids.assign(keys.begin(), keys.begin() + to);
                         slot.checks = checks;   // share the checkpoints, not their snapshot bytes
                         yielded_slot = ys;
@@ -2648,7 +2715,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     std::fprintf(stderr, "xestrata (%s): batch yield to slot %d failed: %s\n", arch.c_str(), ys, ye.c_str());
                 }
                 if (!strata::program::batch_prefill_decode(Clock::now() - start, [&] {
-                        return !stop_req.load() && batch_on();
+                        return !stop_req.load() && !nonfinite_batch && batch_on();
                     }, [&] { return groups > 1 ? pipe_step(err, false) : batch_step(err); })) {
                     ok = false;
                     batch_error = true;
@@ -2660,9 +2727,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     batch_error = true;
                     break;
                 }
-                if (!ok) break;
+                if (!ok || model.nonfinite_logits()) break;
             }
-            if (!ok || yielded_slot >= 0 || stop_req.load()) break;
+            if (!ok || model.nonfinite_logits() || yielded_slot >= 0 || stop_req.load()) break;
         }
         model.set_embeddings(nullptr);
         if (batch_error) {
@@ -2670,7 +2737,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::fflush(stdout);
             return 1;
         }
-        if (ok && (yielded_slot >= 0 || stop_req.load())) {
+        if (ok && !model.nonfinite_logits() && (yielded_slot >= 0 || stop_req.load())) {
             live.clear();   // only the yielded slot and completed checkpoints describe this partial prefill
             live_prompt = 0;
             if (yielded_slot >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) read_to);
@@ -2681,6 +2748,18 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             done.reused = resume;
             done.read = read_to - resume;
             strata::program::print_done(done);
+            if (admit_slot >= 0) std::printf("BADM %d 0\n", admit_slot);
+            std::fflush(stdout);
+            continue;
+        }
+        if (model.nonfinite_logits()) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            if (!recover_nonfinite(true, err)) {
+                std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
+                std::fflush(stdout);
+                return 1;
+            }
+            strata::program::print_done({0, n, ms, 0, "nonfinite", 0, 0, resume, 0, 0, 0, 0, 0.0, 0, 0, {}});
             if (admit_slot >= 0) std::printf("BADM %d 0\n", admit_slot);
             std::fflush(stdout);
             continue;
@@ -2777,7 +2856,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             err = cerr;
             ok = false;
         }
-        while (ok && !req_prefill) {
+        while (ok && !req_prefill && !model.nonfinite_logits()) {
             std::printf("T %d\n", next);
             lp_line(next);
             std::fflush(stdout);
@@ -3266,6 +3345,15 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         model.set_window_masks({});   // (it holds this request's locals)
         // --pipeline-windows 2: a guessed window ahead of the reply is given back before the state is used again
         if (ok && spec && !model.spec_end(err)) ok = false;
+        if (model.nonfinite_logits()) {
+            if (!recover_nonfinite(true, err)) {
+                std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
+                std::fflush(stdout);
+                return 1;
+            }
+            finish = "nonfinite";
+            ok = true;
+        }
         if (!ok) {
             model.cancel_frozen_states();
             live.clear();
@@ -3334,6 +3422,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (cont) {
                 BSlot& sl = bs[(size_t) admit_slot];
                 sl = BSlot{};
+                sl.disk_origin = live_origin;
                 sl.active = true;
                 sl.x = next;
                 sl.d = first_draft ? model.pending_drafts()[0] : -1;
@@ -4315,7 +4404,8 @@ int plain_main(int argc, char** argv) {
         if (opt.max_t < want_win) opt.max_t = want_win;
         opt.draft_windows = std::max(opt.draft_windows, std::min(opt.max_t - 1, std::max(0, opt.spec - 1) + opt.ngram_chain));
     }
-    if (!model.load(opt, err) || !model.prompt_warm(err)) return start_failed(err);
+    if (!model.load(opt, err) || (serve && !model.enable_logit_guard(err)) || !model.prompt_warm(err))
+        return start_failed(err);
     if (selfcheck) {
         if (!model.loop_selfcheck(err)) {
             std::fprintf(stderr, "xestrata (%s): selfcheck failed: %s\n", arch.c_str(), err.c_str());

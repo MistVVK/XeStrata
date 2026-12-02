@@ -513,7 +513,7 @@ PlainModel::~PlainModel() {
     twindex_.reset();
     for (void* p : allocs_) strata::gpu::free(p);
     for (void* p : {(void*) h_emb_, (void*) h_step_, (void*) h_pos_, (void*) h_out_, (void*) h_cand_, (void*) h_prob_,
-                    (void*) fill_tmp_, (void*) hand_host_, (void*) h_rroute_})
+                    (void*) h_nonfinite_, (void*) fill_tmp_, (void*) hand_host_, (void*) h_rroute_})
         strata::gpu::free(p);
     if (swap_ev_ != nullptr) strata::gpu::event_destroy(swap_ev_);
     for (auto* e : qsa_prof_win_ev_) if (e != nullptr) strata::gpu::event_destroy(e);
@@ -6362,6 +6362,8 @@ bool PlainModel::cpu_run(const int32_t* tokens, int64_t n, int64_t pos, int rows
                          std::string& err) {
     cpu_logits_.resize((size_t) rows * (size_t) n_vocab_);
     if (!cpu_->run(tokens, n, pos, rows, cpu_logits_.data(), err)) return false;
+    if (serve_ && std::any_of(cpu_logits_.begin(), cpu_logits_.end(), [](float v) { return !std::isfinite(v); }))
+        cpu_nonfinite_ = true;
     k::SamplerParams sp = sampler_;
     sp.counter = (uint64_t) (pos + n - rows);
     sp.logit_bias = cpu_bias_.empty() ? nullptr : cpu_bias_.data();
@@ -8502,7 +8504,64 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
     return true;
 }
 
+bool PlainModel::enable_logit_guard(std::string& err) {
+    PlainModel& st = tail();
+    if (st.cpu_ || st.h_nonfinite_) return true;
+    const OnDevice on(st.dev_);
+    if (!mapped(sizeof(uint32_t), (void**) &st.h_nonfinite_, (void**) &st.d_nonfinite_)) {
+        err = "cannot allocate the non-finite logit guard";
+        return false;
+    }
+    *st.h_nonfinite_ = 0;
+    return true;
+}
+
+void PlainModel::guard_logits(const float* logits, int rows, int vocab, strata::gpu::Stream stream) const {
+    if (d_nonfinite_) k::logits_nonfinite_rows(logits, rows, vocab, d_nonfinite_, stream, true);
+}
+
+bool PlainModel::nonfinite_logits() const {
+    const PlainModel& st = tail();
+    return st.cpu_nonfinite_ || (st.h_nonfinite_ && *st.h_nonfinite_ != 0);
+}
+
+bool PlainModel::repair_nonfinite(std::string& err) {
+    if (!spec_end(err)) return false;
+    cancel_frozen_states();
+    for (PlainModel* st : chain()) {
+        const OnDevice on(st->dev_);
+        if (st->cpu_) { st->cpu_nonfinite_ = false; continue; }
+        if (!strata::gpu::device_sync()) { err = strata::gpu::last_error(); return false; }
+        if (!st->settle_swaps(true, err)) return false;
+        if (st->h_nonfinite_) *st->h_nonfinite_ = 0;
+        if (!st->cache_.valid() || !st->src_ || !st->fill_tmp_) continue;
+        for (size_t i = 0; i < st->res_.size(); ++i) {
+            const int32_t slot = st->res_[i];
+            if (slot < 0) continue;
+            const int64_t l = (int64_t) i / st->spec_.n_expert, e = (int64_t) i % st->spec_.n_expert;
+            if (!st->src_->copy_blob(l, e, st->fill_tmp_)) {
+                err = "could not reload a resident expert";
+                return false;
+            }
+            if (!st->cache_.fill_slot_blocking(slot, st->fill_tmp_, err,
+                    (int64_t) k::cpu::expert_layout().blob_bytes(l, e))) return false;
+        }
+        if (st->res_d_ && !strata::gpu::copy(st->res_d_, st->res_.data(), st->res_.size() * sizeof(int32_t))) {
+            err = strata::gpu::last_error();
+            return false;
+        }
+    }
+    return reset(err);
+}
+
 void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
+    project_head(x, T, cs);
+    guard_logits(logits_, T, (int) head_.n_out, cs);
+    if (rad_vhead_ == nullptr && head_.iq == nullptr && head_.yk == nullptr && spec_.final_logit_softcap > 0.0)
+        k::logit_softcap(logits_, (int64_t) T * head_.n_out, (float) spec_.final_logit_softcap, cs);
+}
+
+void PlainModel::project_head(const float* x, int T, strata::gpu::Stream cs) {
     if (rad_vhead_ != nullptr) {
         k::iqr::logits_vocab(*rad_vhead_, x, head_.n_in, T, logits_, head_.n_out, rad_vhead_scratch_, cs);
         return;
@@ -8535,8 +8594,6 @@ void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
         k::quantize_q8_1(x, xq_, head_.n_in, T, k::Q81Rule::Decode, cs);
         k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, T, cs);
     }
-    if (spec_.final_logit_softcap > 0.0)
-        k::logit_softcap(logits_, (int64_t) T * head_.n_out, (float) spec_.final_logit_softcap, cs);
 }
 
 bool PlainModel::record_mtp(int T, strata::gpu::Stream cs, std::string& err) {

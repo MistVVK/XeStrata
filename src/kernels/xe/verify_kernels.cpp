@@ -1516,7 +1516,7 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
     done(stream, e, "row_top_prob");
 }
 
-void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream) {
+void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream, bool sticky) {
     if (n_rows <= 0 || n <= 0) return;
     constexpr int WG = 256;
     const int per_block = (n + kNonfiniteBlocks - 1) / kNonfiniteBlocks;
@@ -1532,7 +1532,13 @@ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* fla
             for (int v = lo + (int) it.get_local_id(1); v < hi; v += WG)
                 bad |= (sycl::bit_cast<uint32_t>(l[v]) & 0x7f800000u) == 0x7f800000u;
             bad = sycl::any_of_group(it.get_group(), bad);
-            if (it.get_local_id(1) == 0) flags[row * kNonfiniteBlocks + b] = bad ? 1u : 0u;
+            if (it.get_local_id(1) != 0) return;
+            if (sticky) {
+                if (bad) sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                          sycl::access::address_space::global_space>(*flags).store(1);
+            } else {
+                flags[row * kNonfiniteBlocks + b] = bad ? 1u : 0u;
+            }
         });
     done(stream, e, "logits_nonfinite_rows");
 }

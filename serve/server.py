@@ -103,7 +103,7 @@ from serve.structured import (StructuredOutputError, answer_grammar, checked_cal
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
-from serve import image_aux  # noqa: E402
+from serve import image_aux, vision_splice  # noqa: E402
 from serve import image_controls as controls_api  # noqa: E402
 from serve import image_regions as regions_api  # noqa: E402
 from serve import image_vectorize as vectorize_api  # noqa: E402
@@ -1522,7 +1522,7 @@ class StrataEngine:
         self.slot_used = [0.0] * self.batch
         # the prompt_cache_key of the request each slot last took (OpenAI's field: an agent harness such as Mainplane
         # sends one per session), so a session whose prompt no slot starts overwrites its own slot first (pick_slot)
-        self.slot_key: list[str | None] = [None] * self.batch
+        self.slot_key: list[str | tuple | None] = [None] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
@@ -2462,6 +2462,9 @@ class StrataEngine:
         keys = self.sampling_keys(sampling or {})
         cache_key = (sampling or {}).get("prompt_cache_key")
         cache_key = cache_key if isinstance(cache_key, str) and cache_key else None
+        first_user = (sampling or {}).get("xestrata_first_user")
+        if first_user is not None:
+            cache_key = (cache_key, first_user, ids)
         # logprobs: only a request the server let through (max_tokens 1, see the handler) asks for them here; its LP
         # lines go to its own LPLines, made the engine's while it has the control lines (below)
         own_lp = self.own_lp_lines(sampling, cancel, make_current=False)
@@ -2502,7 +2505,12 @@ class StrataEngine:
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
                 if getattr(self, "inkling_engine", False) and self.batch > 1:
-                    solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                    if alone and isinstance(cache_key, tuple):
+                        with self.slot_cv:
+                            route = self.pick_slot(prompt, cache_key)
+                    else:
+                        route = self._inkling_route(prompt) if alone else None
+                    solo = alone and left > 1 and not embeddings and route == 0
                 else:
                     solo = alone and left > 1
                 if solo:
@@ -2519,6 +2527,7 @@ class StrataEngine:
                                 and self.slot_prompt[0]
                                 and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)
+                            self.slot_key[0] = cache_key
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = f" pen_from={orig_len - 1}" if len(prompt) > orig_len else ""
                     head = (f"GENI {left}{keys}{pf} {embeddings}" if embeddings
@@ -2979,7 +2988,8 @@ class StrataEngine:
             )
         return m.reuse
 
-    def pick_slot(self, prompt: list[int], key: str | None = None, patience_until: float | None = None) -> int | None:
+    def pick_slot(self, prompt: list[int], key: str | tuple | None = None,
+                  patience_until: float | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else one the same session (`key`, the request's
         prompt_cache_key) took last - what it holds is that session's own, which this prompt supersedes - else an
@@ -2993,6 +3003,21 @@ class StrataEngine:
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
+        if isinstance(key, tuple):
+            # Ownership is distinct from the engine's exact KV match. A shared system prefix alone
+            # must not let a title request or another chat take a slot away from its owner.
+            def same_chat(b):
+                old = self.slot_key[b]
+                if not self.slot_held[b] or not isinstance(old, tuple) or old[:2] != key[:2]:
+                    return False
+                half = (min(len(old[2]), len(key[2])) + 1) // 2
+                return half > 0 and all(old[2][i] == key[2][i] for i in range(half))
+
+            own = [b for b in free if same_chat(b)]
+            empty = [b for b in free if not self.slot_held[b]]
+            if not own and not empty:
+                return min(free, key=lambda b: self.slot_used[b])
+            free = own or empty
         # #52: where the prompt's last message starts (its second-to-last <|im_start|>, before the reply's header).
         turns = [i for i, t in enumerate(prompt) if t == self.TURN_ID]
         last_msg = turns[-2] if len(turns) >= 4 else 0
@@ -3008,7 +3033,7 @@ class StrataEngine:
         # without --batch-groups a held prefix of any length is taken, as before
         if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
-        own = [b for b in free if key is not None and self.slot_key[b] == key]
+        own = [b for b in free if isinstance(key, str) and self.slot_key[b] == key]
         if own:
             return min(own, key=lambda b: self.slot_used[b])
         # pipelined groups: a group's window spans its slots up to its last busy one, so a free slot below a busy one
@@ -3546,6 +3571,31 @@ class Vision:
         self.cache_batches = 0
         self.cache: dict[str, tuple[Path, int]] = {}
         self.cache_max_bytes = int(cfg.get("cache_max_bytes") or VISION_CACHE_MAX_BYTES)
+        cache_path = Path(cfg["splice_cache"]).absolute() if cfg.get("splice_cache") else self.dir / "conversation"
+        if not cache_path.name:
+            cache_path = self.dir / "conversation"
+        self.splice = (vision_splice.SpliceStore(cache_path, self.cache_max_bytes)
+                       if envvars.get("ORPHAN_IMG_SPLICE", env=env) != "0" else None)
+        self.splice_scopes = {}
+        if self.splice is not None:
+            # Separate projector revisions, backend and reader builds. A replaced binary or model must miss.
+            for kind, attempt in zip(("gpu" if self.configured_gpu else "cpu", "cpu"), attempts):
+                try:
+                    args = self.reader_args(attempt)
+                    files = []
+                    for name in ("exe", "mmproj", "model"):
+                        if attempt.get(name):
+                            value = str(attempt[name])
+                            if name == "exe" and not os.path.dirname(value):
+                                value = shutil.which(value, path=(env or os.environ).get("PATH")) or value
+                            path = Path(value).resolve(strict=True)
+                            st = path.stat()
+                            files.append((str(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                    outputs = (args, files, envvars.get("VISION_CPU_I8", env=env))
+                    self.splice_scopes[kind] = hashlib.sha256(repr(outputs).encode()).hexdigest()[:32]
+                except OSError:
+                    continue
+
         # the vision section's "elastic" (vision_elastic_on: by default with a GPU encoder and an elastic expert cache):
         # the encoder starts with the first picture and stops after elastic_idle_s without one (0 stops it right after
         # encoding); while it runs, the engine's expert cache keeps elastic_mib of VRAM free for it
@@ -3709,7 +3759,7 @@ class Vision:
             # errors="replace": a byte that is not UTF-8 must not end the reader either (upstream b3c633868)
             self.proc = popen("the image encoder", args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                              bufsize=1, env=env, cwd=self.dir)
+                              bufsize=1, env=env, cwd=self.dir, close_fds=True)
         except OSError as e:
             # the reason later pictures get too (they got "the picture reader is not running"): a reader that is not
             # there (a config written for another install, a package that lost it) with its path and the cure
@@ -3967,6 +4017,32 @@ class Vision:
         h = hashlib.sha256(data).hexdigest()[:32]
         return f"{h}:{eff_max}:{eff_min}:{kind}", f"{h}-{eff_max}-{eff_min}-{kind}"
 
+    def _splice_hit(self, key: str, stem: str, kind: str) -> bool:
+        if key in self.cache:
+            return True
+        splice = getattr(self, "splice", None)
+        scope = getattr(self, "splice_scopes", {}).get(kind)
+        if splice is None or scope is None:
+            return False
+        path = self.dir / f"{stem}.sve"
+        n = splice.restore(scope, stem, path)
+        if not n:
+            return False
+        self.cache[key] = (path, n)
+        return True
+
+    def remember_splices(self, encoded) -> list[str]:
+        keys = []
+        with self.lock:
+            for path, n in encoded:
+                scope = self.splice_scopes.get(path.stem.rsplit("-", 1)[-1])
+                if scope is not None and self.splice is not None:
+                    self.splice.remember(scope, path, n)
+                    keys.append(hashlib.sha256((scope + path.stem).encode()).hexdigest()[:16])
+                else:
+                    keys.append(path.stem[:16])
+        return keys
+
     def _evict_cache(self, held: set[str] | None = None) -> None:
         """Evict oldest cached .sve files (skipping `held`) until count <= 64 and total bytes <= cache_max_bytes."""
         max_bytes = getattr(self, "cache_max_bytes", VISION_CACHE_MAX_BYTES)
@@ -4064,10 +4140,11 @@ class Vision:
                     raise ClientGone()
                 data = self.normalize(src if isinstance(src, bytes) else self.load(src))
                 eff_max, eff_min = self.effective_budget(det)
-                key, _ = self._cache_key(data, eff_max, eff_min, self.reader_kind())
+                kind = self.reader_kind()
+                key, stem = self._cache_key(data, eff_max, eff_min, kind)
                 with self.lock:
                     self._ensure_dir()
-                    was_cached = key in self.cache
+                    was_cached = self._splice_hit(key, stem, kind)
                 path, n = self._encode_normalized(data, keep=[p for p, _ in out], detail=det)
                 if not was_cached:
                     added_keys.append(key)
@@ -4112,8 +4189,8 @@ class Vision:
                 for src, det in zip(sources, det_list):
                     data = self.normalize(src if isinstance(src, bytes) else self.load(src))
                     eff_max, eff_min = self.effective_budget(det)
-                    key, _ = self._cache_key(data, eff_max, eff_min, kind)
-                    if key not in self.cache:
+                    key, stem = self._cache_key(data, eff_max, eff_min, kind)
+                    if not self._splice_hit(key, stem, kind):
                         return False
                 return True
         except (ValueError, OSError):
@@ -4131,7 +4208,7 @@ class Vision:
         key, stem = self._cache_key(data, eff_max, eff_min, kind)
         with self.lock:
             self._ensure_dir()
-            if key in self.cache:
+            if self._splice_hit(key, stem, kind):
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
                 return self.cache[key]
             if self.dead:
@@ -6978,6 +7055,13 @@ class Service:
         self.draining = True
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+        # Keep all of this request's SVE files alive through the copy to its private GENI file.
+        hold = (self.vision.batch() if getattr(self.vision, "splice", None) is not None and images_of(messages)
+                else contextlib.nullcontext())
+        with hold:
+            return self._prepare(messages, tools, kwargs, max_new, force, req, cancel)
+
+    def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -6986,6 +7070,13 @@ class Service:
         self.embeddings.path = None
         self.embeddings.keys = None
         self.embeddings.head_tokens = 0
+        self.embeddings.first_user = None
+        if getattr(self.engine, "batch", 0) > 1 and envvars.get("ORPHAN_IMG_SPLICE") != "0":
+            for message in messages:
+                if message.get("role") == "user":
+                    content = json.dumps(message.get("content"), ensure_ascii=True, sort_keys=True)
+                    self.embeddings.first_user = hashlib.sha256(content.encode()).digest()
+                    break
         messages, ids, encoded_ids, encoded = self.prompt_ids(messages, tools, kwargs, force, cancel, req=req)
         images = encoded
         ctx = self.engine.max_context
@@ -7039,6 +7130,8 @@ class Service:
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
+            if getattr(self.vision, "splice", None) is not None:
+                self.embeddings.keys = self.vision.remember_splices(encoded)
         self.debug_prompt(ids, getattr(self.embeddings, "keys", None))
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
@@ -7465,6 +7558,10 @@ class Service:
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         head_tokens, self.embeddings.head_tokens = getattr(self.embeddings, "head_tokens", 0), 0
+        first_user = getattr(self.embeddings, "first_user", None)
+        self.embeddings.first_user = None
+        if first_user is not None:
+            sampling = {**(sampling or {}), "xestrata_first_user": first_user}
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
         if isinstance(head_tokens, int) and head_tokens > 0 and "xestrata_head_tokens" not in (sampling or {}):
@@ -14791,6 +14888,12 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
                       '(the engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:                                        # the GPU reader, or the processor's when it does not start
+                if envvars.get("ORPHAN_IMG_SPLICE", env=env) != "0":
+                    args = engine_args(cfg)
+                    if "--conversation-save" in args:
+                        i = args.index("--conversation-save") + 1
+                        if i < len(args) and args[i]:
+                            vcfg["splice_cache"] = str(Path(cfg.get("cwd") or ".") / args[i])
                 v_env = vcfg.get("env")
                 venv = ({**env, **{str(k): str(v) for k, v in v_env.items()}}
                         if isinstance(v_env, dict) else env)

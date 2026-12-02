@@ -9456,6 +9456,8 @@ int main(int argc, char** argv) {
         bool live_ok = false;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
+        bool repair_l1 = false;
+        std::shared_ptr<const strata::core::ConversationDiskOrigin> live_origin;
         // upstream #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read
         // through the verify windows after the batched part).  The retry reads that tail batched (--short-read 0 for one
         // request): a reporter's prompts failed there every time and passed with --short-read 0.
@@ -9575,7 +9577,7 @@ int main(int argc, char** argv) {
         Clock::time_point disk_expired_at = Clock::now();
         // a failed write loses only the saved copy: the conversation is read again when it comes back
         auto save_one = [&](const strata::core::SavedConversation& image, const char* why) {
-            if (!disk.enabled()) return;
+            if (!disk.enabled() || nan_flush) return;
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: its running states have landed
             strata::core::conversation_park_join();                // STRATA_PARK_ASYNC: and its K/V
             const auto t0 = Clock::now();
@@ -9682,6 +9684,7 @@ int main(int argc, char** argv) {
             const strata::core::QsaState& draft;   ///< the draft layer's K/V saved with the image
             bool main;                               ///< the main session (its retained K/V, a layer split's stages)
             const char* what;                        ///< the log's words after the token count
+            const std::shared_ptr<const strata::core::ConversationDiskOrigin>& disk_origin;
         };
         // STRATA_PARK_ASYNC (upstream f73b3c86a): set by the request around its park - which of the main session's
         // checkpoints it drops right after (they move into the parked image instead of being copied)
@@ -9701,7 +9704,7 @@ int main(int argc, char** argv) {
             // a batch slot's image carries no retained K/V (that describes the main session's conversation), and the
             // main session's stays retained for its own park
             const int64_t retained_n = src.main ? conversations.retained_tokens() : 0;
-            auto reuse = src.main ? conversations.take_reuse_for(src.ids)   // never another conversation's K/V
+            auto reuse = src.main ? conversations.take_reuse_for(src.ids, src.imgs)   // never another conversation's K/V
                                   : strata::core::ConversationKvReuse{};
             if (retained_n > 0 && reuse.unchanged_tokens < retained_n)
                 std::fprintf(stderr, "xestrata serve: conversation cache: retained K/V reused for %lld of its %lld tokens "
@@ -9817,6 +9820,7 @@ int main(int argc, char** argv) {
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
                 }
+                image.disk_origin = src.disk_origin;
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held, disk.enabled() ? &evicted : nullptr);
                 std::fprintf(stderr, "xestrata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu "
@@ -9835,7 +9839,7 @@ int main(int argc, char** argv) {
         };
         auto park_current = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
-            return park_source(ParkSource{live, live_imgs, checks, cvec_cached, ss, mtp.kv_state(), true, ""}, held);
+            return park_source(ParkSource{live, live_imgs, checks, cvec_cached, ss, mtp.kv_state(), true, "", live_origin}, held);
         };
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         bool pp_tail_saved = false;
@@ -9885,7 +9889,8 @@ int main(int argc, char** argv) {
                                  "its prompt from token 0\n", what, (long long) v.nonfinite_pos(), row);
             std::fflush(stderr);
             nf_hit = true;
-            nan_flush = true;
+            nan_flush = repair_l1 = true;
+            disk.discard_bad(live_origin);
             cancel_checkpoints();
             if (std::strcmp(what, "prompt") == 0) nf_prompt_windows = true;
             return true;
@@ -11453,6 +11458,7 @@ int main(int argc, char** argv) {
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
+            std::shared_ptr<const strata::core::ConversationDiskOrigin> disk_origin;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         // #60: each slot's grammar (the one its request's prompt read started: BADM moves it here), and the masks of a
@@ -11580,7 +11586,7 @@ int main(int argc, char** argv) {
             try {
                 if (park_source(ParkSource{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[(size_t) b],
                                            batch_mtp ? slot_mtp[(size_t) b]->kv_state() : mtp.kv_state(), false,
-                                           what.c_str()}, 0))
+                                           what.c_str(), sl.disk_origin}, 0))
                     return;
                 std::fprintf(stderr, "xestrata serve: conversation cache: slot %d not parked before its overwrite (%s)\n",
                              b, err.empty() ? "the snapshot failed" : err.c_str());
@@ -11747,7 +11753,8 @@ int main(int argc, char** argv) {
                     sl.cached = false;
                     sl.checks.clear();
                     bgram[(size_t) b].stop();
-                    nan_flush = true;
+                    nan_flush = repair_l1 = true;
+                    disk.discard_bad(sl.disk_origin);
                     cancel_checkpoints();
                     continue;
                 }
@@ -12054,7 +12061,8 @@ int main(int argc, char** argv) {
                     sl.cached = false;
                     sl.draft_ready = false;
                     sl.checks.clear();
-                    nan_flush = true;
+                    nan_flush = repair_l1 = true;
+                    disk.discard_bad(sl.disk_origin);
                     cancel_checkpoints();
                 }
             for (int i = 0; i < nb; ++i) {
@@ -12336,7 +12344,44 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+        // No graph or prefill loan may be in flight while the resident slots are repaired. Refill from
+        // the authoritative host/file source, leaving addresses unchanged for the captured graphs.
+        auto repair_experts = [&](std::string& e) {
+            adapt_quiesce();
+            size_t repaired = 0;
+            for (int st = -1; st < (int) stages.size(); ++st) {
+                GpuStage* stage = st < 0 ? nullptr : stages[(size_t) st].get();
+                const int64_t lo = stage ? stage->lb : 0;
+                const size_t next_stage = (size_t) ((int64_t) st + 1);
+                const int64_t hi = next_stage < stages.size() ? stages[next_stage]->lb : g.n_layers;
+                const strata::core::OnDevice on(stage ? stage->dev : -1);
+                strata::core::ExpertCache& cache = stage ? stage->cache : xcache;
+                std::vector<StagedFillItem> items;
+                for (int64_t l = lo; l < hi; ++l)
+                    for (int64_t x = 0; x < g.n_expert; ++x) {
+                        const size_t i = (size_t) (l * g.n_expert + x);
+                        if (i < host_res.size() && host_res[i] >= 0) items.push_back({l, x, host_res[i]});
+                    }
+                if (!items.empty() && !fill_slots_staged(cache, items, srcp, fill_tmp, e)) return false;
+                if (int32_t* table = stage ? stage->d_res : d_res;
+                    table && !strata::gpu::copy(table, host_res.data(), host_res.size() * sizeof(int32_t))) {
+                    e = strata::gpu::last_error();
+                    return false;
+                }
+                repaired += items.size();
+            }
+            std::fprintf(stderr, "xestrata serve: non-finite logits: reloaded %zu expert L1 slots\n", repaired);
+            return true;
+        };
         for (;;) {
+            if (repair_l1) {
+                if ((piped && !pipe_drain()) || !repair_experts(err)) {
+                    std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    return 1;
+                }
+                repair_l1 = false;
+            }
             // the start's measurement: its last request has run (its runs are in probe_runs): the choice, then READY
             if (probe_running && probe_lines.empty() && !probe_finish()) return 1;
             strata::core::manifest::instance().flush_if_dirty("request");   // XESTRATA_MANIFEST: what the last request added (a no-op when off)
@@ -12546,7 +12591,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (save) {
-                    if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
+                    if (nan_flush || !live_ok || live.empty()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
                     try {
@@ -12696,6 +12741,7 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         return 1;
                     }
+                    live_origin.reset();   // explicit SAVE/RESTORE files are not disposable cache files
                     live = std::move(image.live.ids);
                     session_draft_ring = (int64_t) live.size();
                     live_imgs = std::move(image.live.imgs);
@@ -13135,7 +13181,9 @@ int main(int argc, char** argv) {
             // the next turn of the live conversation itself: it resumes at that conversation's last checkpoint, past
             // which the session holds only the last reply as the client no longer sends it (its thinking dropped from
             // the history) or a reply it asks again
-            const bool next_turn = !from_live && resume > 0 && resume == newest_ckpt;
+            const bool orphaned_image = strata::core::orphan_image_splice_enabled() && !live_imgs.empty() &&
+                                        live_imgs.back().start >= resume;
+            const bool next_turn = !from_live && !orphaned_image && resume > 0 && resume == newest_ckpt;
             // --batch: an idle slot that holds the start of this prompt (the conversation it served last) is a source
             // too - its session is copied back below, so only the new part is read (#465)
             int slot_source = -1;
@@ -13214,6 +13262,7 @@ int main(int argc, char** argv) {
                         strata::core::SavedConversation image;
                         if (disk.load(saved.index, image, de)) {
                             disk.touch(saved.index);
+                            image.disk_origin = disk.origin(disk.size() - 1);
                             incoming.emplace(std::move(image));
                             in_tokens = saved.tokens;
                             in_live = saved.live;
@@ -13267,7 +13316,7 @@ int main(int argc, char** argv) {
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             if (incoming || borrow) slot_source = -1;
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
+            if (!orphaned_image && req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
                 resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
@@ -13302,7 +13351,10 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (blocked) {
+                const auto* donor = conversations.find(parked.serial);
+                const bool orphaned_donor = strata::core::orphan_image_splice_enabled() && donor != nullptr &&
+                                            !donor->live.imgs.empty() && donor->live.imgs.back().start >= parked.tokens;
+                if (blocked && !orphaned_donor) {
                     // the outgoing conversation fits only in the donor's room: it keeps its place, the donor is
                     // taken whole as before (it was validated above)
                     std::fprintf(stderr, "xestrata serve: conversation cache: no room beside the parked conversation "
@@ -13336,6 +13388,7 @@ int main(int argc, char** argv) {
                     resume = 0;
                     from_live = false;
                 } else {
+                    live_origin = bs[(size_t) slot_source].disk_origin;
                     checks.clear();   // the main session's checkpoints were of the conversation it held before
                     // a read that gave way, the same request again (into its own slot): on with it - its parts and
                     // checkpoints as if it had not stopped
@@ -13413,6 +13466,7 @@ int main(int argc, char** argv) {
                     live_imgs = donor->live.imgs;
                 }
                 cvec_cached = donor->cvec;
+                live_origin = donor->disk_origin;
                 resume = parked.tokens;
                 restored_draft_ring = parked.tokens;
                 from_live = false;
@@ -13446,6 +13500,7 @@ int main(int argc, char** argv) {
                                  mtp.kv_state().kv_mode, in_source,
                                  (long long) mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size);
                 }
+                live_origin = incoming->disk_origin;
                 live = std::move(incoming->live.ids);
                 live_imgs = std::move(incoming->live.imgs);
                 checks = std::move(incoming->checkpoints);
@@ -13455,7 +13510,7 @@ int main(int argc, char** argv) {
                 from_live = in_live;
                 // (a layer split captures in full: its K/V is copied from several devices)
                 if (strata::env_get("SNAPSHOT_FULL_CAPTURE") == nullptr && conv_stages.empty())
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), live);
+                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), live, live_imgs);
                 incoming.reset();   // the running state and checkpoint copies are not needed any more
                 std::fprintf(stderr, "xestrata serve: conversation cache: restored %lld tokens (%s, from %s) in %.1f ms; "
                                      "parked=%zu bytes=%zu\n",
@@ -13463,6 +13518,7 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
+            if (resume == 0) live_origin.reset();
             if (want_cvec != cvec_cached) {
                 live_ok = false;
                 checks.clear();
@@ -14041,6 +14097,7 @@ int main(int argc, char** argv) {
                         if (can && copy_to_slot(ys, pre, ye)) {
                             BSlot& sl = bs[(size_t) ys];
                             sl = BSlot{};
+                            sl.disk_origin = live_origin;
                             sl.ids = std::move(pre);
                             sl.cached = true;
                             sl.partial = true;
@@ -16166,6 +16223,7 @@ int main(int argc, char** argv) {
                     bgram[(size_t) admit_slot] = std::move(grammar);
                     BSlot& sl = bs[(size_t) admit_slot];
                     sl = BSlot{};
+                    sl.disk_origin = live_origin;
                     sl.active = true;
                     sl.x = x;
                     sl.p = p;
