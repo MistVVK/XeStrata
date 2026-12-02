@@ -8,18 +8,24 @@
 // rsqrtf become the precise exp and SYCL's rsqrt; explicit fmaf calls stay fused.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_gpu.hpp"
+#include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/tune_cache.hpp"
+#include "amd_wmma.hpp"
+#include "device_caps.hpp"
 #include "device_target.hpp"
 #include "cuda_intrinsics.hpp"
 #include "strata/kernels/q8_act.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_fused_gr
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
+
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1074,6 +1080,311 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         });
     });
     if (!stream) core::Runtime::get().wait(e, "fused_gr_read");
+}
+
+namespace {
+
+namespace mx = sycl::ext::oneapi::experimental::matrix;
+namespace syclex = sycl::ext::oneapi::experimental;
+using bf16_t = sycl::ext::oneapi::bfloat16;
+
+// BF16 matrix-engine ops for fused_gr_up_mix_bf16 (E4):
+// P=0 Xe2 8x16x16/16 (256 GRFs), P=1 Alchemist 8x8x16/8, P=2 NVIDIA sm_80+ 16x16x16/32, P=3 RDNA3/4 WMMA 16x16x16/32.
+template <int TM_, int TN_, int TK_, int SG_>
+struct Bf16JmOps {
+    static constexpr int TM = TM_, TN = TN_, TK = TK_, SG = SG_;
+    using A = mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::a, TM, TK, mx::layout::row_major>;
+    using Bc = mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::b, TK, TN, mx::layout::col_major>;
+    using C = mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN>;
+    static void zero(sycl::sub_group sg, C& c) { mx::joint_matrix_fill(sg, c, 0.0f); }
+    static void load_a(sycl::sub_group sg, A& a, uint16_t* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            reinterpret_cast<bf16_t*>(local_p));
+        mx::joint_matrix_load(sg, a, mp, ld);
+    }
+    static void load_b(sycl::sub_group sg, Bc& b, uint16_t* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            reinterpret_cast<bf16_t*>(local_p));
+        mx::joint_matrix_load(sg, b, mp, ld);
+    }
+    static void mad(sycl::sub_group sg, C& c, A& a, Bc& b) { mx::joint_matrix_mad(sg, c, a, b, c); }
+    static void store(sycl::sub_group sg, C& c, float* local_p, size_t ld) {
+        auto mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+            local_p);
+        mx::joint_matrix_store(sg, c, mp, ld, mx::layout::row_major);
+    }
+};
+
+#if STRATA_AMD_WMMA
+struct Bf16WmOps {
+    static constexpr int TM = 16, TN = 16, TK = 16, SG = 32;
+    using A = xe::wmma::A<uint16_t>;
+    using Bc = xe::wmma::Bc<uint16_t>;
+    using C = xe::wmma::C;
+    static void zero(sycl::sub_group sg, C& c) { xe::wmma::fill(sg, c, 0.0f); }
+    static void load_a(sycl::sub_group sg, A& a, uint16_t* local_p, size_t ld) {
+        xe::wmma::load<uint16_t>(sg, a, local_p, ld);
+    }
+    static void load_b(sycl::sub_group sg, Bc& b, uint16_t* local_p, size_t ld) {
+        xe::wmma::load<uint16_t>(sg, b, local_p, ld);
+    }
+    static void mad(sycl::sub_group sg, C& c, A& a, Bc& b) { xe::wmma::mad(sg, c, a, b, c); }
+    static void store(sycl::sub_group sg, C& c, float* local_p, size_t ld) { xe::wmma::store(sg, c, local_p, ld); }
+};
+#else
+using Bf16WmOps = Bf16JmOps<16, 16, 16, 32>;
+#endif
+
+template <int P> struct Bf16Path;
+template <> struct Bf16Path<0> { using Ops = Bf16JmOps<8, 16, 16, 16>; static constexpr int WGM = 4, WGN = 2, SGM = 2; };
+template <> struct Bf16Path<1> { using Ops = Bf16JmOps<8, 8, 16, 8>;   static constexpr int WGM = 4, WGN = 2, SGM = 1; };
+template <> struct Bf16Path<2> { using Ops = Bf16JmOps<16, 16, 16, 32>; static constexpr int WGM = 2, WGN = 2, SGM = 2; };
+template <> struct Bf16Path<3> { using Ops = Bf16WmOps;                 static constexpr int WGM = 2, WGN = 2, SGM = 2; };
+
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__)
+[[maybe_unused]] constexpr bool built_bf16_path(int p) { return p == 2 && (STRATA_NV_ARCH == 0 || STRATA_NV_ARCH >= 800); }
+#elif defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
+[[maybe_unused]] constexpr bool built_bf16_path(int p) { return p == 3 && STRATA_AMD_WMMA; }
+#else
+[[maybe_unused]] constexpr bool built_bf16_path(int p) { return p == 0 || p == 1; }
+#endif
+
+inline int detect_bf16_path(const sycl::device& d) {
+    if (no_xmx() || no_bf16_mma()) return -1;
+    if (has_form(d, MatrixForm::wmma)) return 3;
+    struct S { int m, n, k, sg; };
+    const S shapes[] = {{8, 16, 16, 16}, {8, 8, 16, 8}, {16, 16, 16, 32}};
+    for (int i = 0; i < 3; ++i) {
+        const S& s = shapes[i];
+        if (!xe::has_sub_group(d, (size_t) s.sg)) continue;
+        for (const auto& c : matrix_combinations(d)) {
+            const bool m = c.msize == (size_t) s.m || (c.msize == 0 && c.max_msize >= (size_t) s.m);
+            const bool n = c.nsize == (size_t) s.n || (c.nsize == 0 && c.max_nsize >= (size_t) s.n);
+            const bool k = c.ksize == (size_t) s.k || (c.ksize == 0 && c.max_ksize >= (size_t) s.k);
+            if (c.atype == mx::matrix_type::bf16 && c.btype == mx::matrix_type::bf16 &&
+                c.ctype == mx::matrix_type::fp32 && c.dtype == mx::matrix_type::fp32 && m && n && k)
+                return i;
+        }
+    }
+    return -1;
+}
+
+template <int P>
+struct FusedGrUpMixKernel {
+    using Path = Bf16Path<P>;
+    using Ops = typename Path::Ops;
+    static constexpr int TM = Ops::TM, TN = Ops::TN, TK = Ops::TK, SG = Ops::SG;
+    static constexpr int WGM = Path::WGM, WGN = Path::WGN, SGM = Path::SGM;
+    static constexpr int NSG = WGM * WGN;
+    static constexpr int WG = NSG * SG;
+    static constexpr int BM = WGM * SGM * TM;   // 64 (32 on P=1)
+    static constexpr int BN = WGN * TN;         // 32 (16 on P=1)
+    static constexpr int BK = 32;               // LR=320 is 10 * BK
+    static constexpr int LD = BK + 8;           // 40 (16-byte aligned, bank-conflict padded)
+    static constexpr size_t kABBytes = (size_t) (BM + HC * BN) * (size_t) LD * 2u;
+    static constexpr size_t kOutBytes = (size_t) NSG * (size_t) (SGM * TM * TN) * 4u;
+    static constexpr size_t kSmemBytes = kABBytes > kOutBytes ? kABBytes : kOutBytes;
+    static constexpr size_t kSmemV4 = (kSmemBytes + 15u) / 16u;
+
+    static_assert(LR % BK == 0 && N % BN == 0 && (SGM * TM * TN) % SG == 0);
+
+    const uint16_t* lo16;
+    const uint16_t* w_up;
+    const uint16_t* xn16;
+    float* mixed;
+    uint16_t* mixed16;
+    uint16_t* mixed_h;
+    uint16_t* mixed16_lo;
+    int64_t T;
+    sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
+
+    auto get(syclex::properties_tag) const {
+        if constexpr (P == 0)
+            return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
+                                      syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
+        else
+            return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+#if defined(__SYCL_DEVICE_ONLY__)
+        if constexpr (!built_bf16_path(P)) {
+            (void) it;
+            return;
+        } else {
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int64_t t0 = (int64_t) it.get_group(0) * BM;
+        const int64_t d0 = (int64_t) it.get_group(1) * BN;
+        const int tid = (int) it.get_local_id(1);
+        const int sg_id = (int) sg.get_group_linear_id();
+        const int lane = (int) sg.get_local_linear_id();
+        const int sg_m = sg_id / WGN;
+        const int sg_n = sg_id - sg_m * WGN;
+
+        auto* sm_bytes = reinterpret_cast<uint8_t*>(
+            smem.template get_multi_ptr<sycl::access::decorated::no>().get());
+        auto* s_a = reinterpret_cast<uint16_t*>(sm_bytes);
+        auto* s_b = s_a + (size_t) BM * LD;
+
+        typename Ops::C acc[HC][SGM];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+#pragma unroll
+            for (int mt = 0; mt < SGM; ++mt) Ops::zero(sg, acc[c][mt]);
+        }
+
+        constexpr int kBk8 = BK / 8;   // 4 vec<uint16_t, 8> per row
+        for (int k0 = 0; k0 < LR; k0 += BK) {
+            // 1. Load lo16 [BM, BK] once, shared across all 4 streams.
+            for (int idx = tid; idx < BM * kBk8; idx += WG) {
+                const int r = idx / kBk8;
+                const int c8 = idx - r * kBk8;
+                auto* dst = reinterpret_cast<sycl::vec<uint16_t, 8>*>(s_a + (size_t) r * LD + (size_t) c8 * 8u);
+                const int64_t t = t0 + r;
+                if (t < T) {
+                    *dst = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(
+                        lo16 + t * LR + (int64_t) (k0 + c8 * 8));
+                } else {
+                    *dst = sycl::vec<uint16_t, 8>((uint16_t) 0u);
+                }
+            }
+            // 2. Load w_up [4, BN, BK] for all 4 streams at column tile d0..d0+BN-1.
+            for (int idx = tid; idx < HC * BN * kBk8; idx += WG) {
+                const int row = idx / kBk8;
+                const int c8 = idx - row * kBk8;
+                const int c = row / BN;
+                const int dd = row - c * BN;
+                auto* dst = reinterpret_cast<sycl::vec<uint16_t, 8>*>(
+                    s_b + (size_t) row * LD + (size_t) c8 * 8u);
+                *dst = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(
+                    w_up + ((int64_t) c * N + d0 + dd) * LR + (int64_t) (k0 + c8 * 8));
+            }
+            sycl::group_barrier(grp);
+
+#pragma unroll
+            for (int kk = 0; kk < BK / TK; ++kk) {
+                typename Ops::A af[SGM];
+#pragma unroll
+                for (int mt = 0; mt < SGM; ++mt) {
+                    const int row_off = (sg_m * SGM + mt) * TM;
+                    Ops::load_a(sg, af[mt], s_a + (size_t) row_off * LD + (size_t) (kk * TK), LD);
+                }
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    typename Ops::Bc bf;
+                    const int b_row = c * BN + sg_n * TN;
+                    Ops::load_b(sg, bf, s_b + (size_t) b_row * LD + (size_t) (kk * TK), LD);
+#pragma unroll
+                    for (int mt = 0; mt < SGM; ++mt) Ops::mad(sg, acc[c][mt], af[mt], bf);
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+
+        // Epilogue: reuse SLM to reduce all 4 streams in FP32 with xn16 * sigmoid(gated) -> mixed / mixed16 / mixed_h.
+        constexpr int kSgElems = SGM * TM * TN;
+        constexpr int kPerLane = kSgElems / SG;
+        float* s_out = reinterpret_cast<float*>(sm_bytes) + (size_t) sg_id * kSgElems;
+        float mix_acc[kPerLane];
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) mix_acc[i] = 0.0f;
+
+        const int64_t t_sg = t0 + (int64_t) (sg_m * SGM * TM);
+        const int64_t d_sg = d0 + (int64_t) (sg_n * TN);
+
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+#pragma unroll
+            for (int mt = 0; mt < SGM; ++mt) {
+                Ops::store(sg, acc[c][mt], s_out + (size_t) mt * (TM * TN), TN);
+            }
+            sycl::group_barrier(sg);
+#pragma unroll
+            for (int i = 0; i < kPerLane; ++i) {
+                const int idx = lane + i * SG;
+                const int rr = idx / TN;
+                const int cc = idx - rr * TN;
+                const int64_t t = t_sg + rr;
+                if (t < T) {
+                    const int64_t d = d_sg + cc;
+                    const uint16_t xh = xn16[t * D + (int64_t) c * N + d];
+                    const float xf = sycl::bit_cast<float>((uint32_t) xh << 16);
+                    mix_acc[i] = sycl::fma(xf, sigmoidf_(s_out[idx]), mix_acc[i]);
+                }
+            }
+            sycl::group_barrier(sg);
+        }
+
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int idx = lane + i * SG;
+            const int rr = idx / TN;
+            const int cc = idx - rr * TN;
+            const int64_t t = t_sg + rr;
+            if (t < T) {
+                const int64_t out_i = t * N + (d_sg + cc);
+                const float val = mix_acc[i] * (1.0f / (float) HC);
+                mixed[out_i] = val;
+                if (mixed16 != nullptr) {
+                    const uint16_t hb = bf16_from_f32(val);
+                    mixed16[out_i] = hb;
+                    if (mixed16_lo != nullptr) {
+                        mixed16_lo[out_i] = bf16_from_f32(val - sycl::bit_cast<float>((uint32_t) hb << 16));
+                    }
+                }
+                if (mixed_h != nullptr) {
+                    mixed_h[out_i] = f16_gpu::f16_from_f32(val);
+                }
+            }
+        }
+        }
+#else
+        (void) it;
+#endif
+    }
+};
+
+template <int P>
+void launch_fused_gr_up_mix(sycl::queue& q, const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16,
+                            float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h,
+                            uint16_t* mixed16_lo) {
+    using K = FusedGrUpMixKernel<P>;
+    const size_t t_tiles = (size_t) ((T + K::BM - 1) / K::BM);
+    const size_t d_tiles = (size_t) (N / K::BN);
+    const auto ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem(sycl::range<1>(K::kSmemV4), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(t_tiles, d_tiles * (size_t) K::WG),
+                                         sycl::range<2>(1, (size_t) K::WG)),
+                       K{lo16, w_up, xn16, mixed, mixed16, mixed_h, mixed16_lo, T, smem});
+    });
+    if (!stream) core::Runtime::get().wait(ev, "fused_gr_up_mix_bf16");
+}
+
+}  // namespace
+
+bool fused_gr_up_mix_bf16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, float* mixed,
+                          uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    if (T <= 0) return true;
+    auto& q = queue_for(stream);
+    const int p = detect_bf16_path(q.get_device());
+    if (p == 0) {
+        launch_fused_gr_up_mix<0>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    if (p == 1) {
+        launch_fused_gr_up_mix<1>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    if (p == 2) {
+        launch_fused_gr_up_mix<2>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    if (p == 3) {
+        launch_fused_gr_up_mix<3>(q, lo16, w_up, xn16, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        return true;
+    }
+    return false;
 }
 
 }  // namespace strata::kernels
