@@ -750,16 +750,30 @@ if(STRATA_ENABLE_XE)
   # alone: its own CMakeLists builds Python bindings and compiles with -flto.  OFF: the engine builds without it and
   # serve checks a structured reply after it is written, as before.
   option(STRATA_GRAMMAR "grammar-constrained decoding (xgrammar)" ON)
+  set(STRATA_XGRAMMAR_SOURCE "" CACHE STRING
+      "XGrammar's source archive (a local file or URL) to build from (empty: fetch the pinned release)")
+  set(STRATA_DLPACK_SOURCE "" CACHE STRING
+      "DLPack's source archive (a local file or URL) to build from (empty: fetch the pinned commit)")
   if(STRATA_GRAMMAR)
     include(FetchContent)
-    FetchContent_Populate(strata_xgrammar QUIET
-      URL https://github.com/mlc-ai/xgrammar/archive/refs/tags/v0.2.9.tar.gz
-      URL_HASH SHA256=a653eb2b372d4efe1ed6677b0f2be61b7606196052cc88f4c77ae0ca48f307fb
+    if(STRATA_XGRAMMAR_SOURCE)
+      set(_strata_xgrammar_url URL ${STRATA_XGRAMMAR_SOURCE})
+    else()
+      set(_strata_xgrammar_url
+        URL https://github.com/mlc-ai/xgrammar/archive/refs/tags/v0.2.9.tar.gz
+        URL_HASH SHA256=a653eb2b372d4efe1ed6677b0f2be61b7606196052cc88f4c77ae0ca48f307fb)
+    endif()
+    if(STRATA_DLPACK_SOURCE)
+      set(_strata_dlpack_url URL ${STRATA_DLPACK_SOURCE})
+    else()
+      set(_strata_dlpack_url
+        URL https://github.com/dmlc/dlpack/archive/bbd2f4d32427e548797929af08cfe2a9cbb3cf12.tar.gz
+        URL_HASH SHA256=f5dcb30f8a3d1a41d48b5d5b3fe1631dfce11de76f9e7e5bd22c6dc75a758885)
+    endif()
+    FetchContent_Populate(strata_xgrammar QUIET ${_strata_xgrammar_url}
       DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_xgrammar-src
       SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_xgrammar-subbuild)
-    FetchContent_Populate(strata_dlpack QUIET
-      URL https://github.com/dmlc/dlpack/archive/bbd2f4d32427e548797929af08cfe2a9cbb3cf12.tar.gz
-      URL_HASH SHA256=f5dcb30f8a3d1a41d48b5d5b3fe1631dfce11de76f9e7e5bd22c6dc75a758885
+    FetchContent_Populate(strata_dlpack QUIET ${_strata_dlpack_url}
       DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_dlpack-src
       SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_dlpack-subbuild)
     file(GLOB_RECURSE _strata_xg_src ${strata_xgrammar_SOURCE_DIR}/cpp/*.cc)
@@ -1379,14 +1393,21 @@ if(STRATA_ENABLE_XE)
     strata_hip_prefixes(_strata_kitchen_prefixes)
     find_package(hip QUIET PATHS ${_strata_kitchen_prefixes})
   endif()
+  set(STRATA_KITCHEN_SOURCE "" CACHE STRING
+      "comfy-kitchen's source archive (a local file or URL) to build from (empty: fetch the pinned tag)")
   if(_strata_kitchen_archs AND NOT WIN32 AND TARGET hip::amdhip64)
     include(FetchContent)
     # the patch by git apply (a build container may lack patch), kept from the build folder's own repository (a build
     # inside a checkout), in which git apply would skip the paths outside its folder without a word
     find_package(Git REQUIRED)
-    FetchContent_Populate(strata_kitchen QUIET
-      URL https://github.com/Comfy-Org/comfy-kitchen/archive/refs/tags/v0.2.42.tar.gz
-      URL_HASH SHA256=9e68c366691d62fe4ac6a381d7d5c7f092bb1b8124cf61c0e974f54e3fab21e3
+    if(STRATA_KITCHEN_SOURCE)
+      set(_strata_kitchen_url URL ${STRATA_KITCHEN_SOURCE})
+    else()
+      set(_strata_kitchen_url
+        URL https://github.com/Comfy-Org/comfy-kitchen/archive/refs/tags/v0.2.42.tar.gz
+        URL_HASH SHA256=9e68c366691d62fe4ac6a381d7d5c7f092bb1b8124cf61c0e974f54e3fab21e3)
+    endif()
+    FetchContent_Populate(strata_kitchen QUIET ${_strata_kitchen_url}
       PATCH_COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}/_deps ${GIT_EXECUTABLE} apply
                     ${CMAKE_SOURCE_DIR}/third_party/main/comfy-kitchen/patches/0001-wmma-bf16-operands.patch
                     ${CMAKE_SOURCE_DIR}/third_party/main/comfy-kitchen/patches/0002-big-tiled-long-k.patch

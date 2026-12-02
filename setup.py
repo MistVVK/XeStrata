@@ -4140,6 +4140,15 @@ PACKAGES = {
         "amd": "hip-runtime-amd rocm-device-libs rocm-llvm rocm-llvm rocblas hipblaslt hipblas-common",
         "nvidia": "cuda",
     },
+    "opensuse": {
+        "base": "python3 git cmake ninja gcc-c++ lld hwloc-devel libzstd-devel libzstd-devel-static "
+                "opencl-headers blosc2-devel",
+        "intel": "level-zero level-zero-devel libze_intel_gpu1",
+        "intel-contrib": f"intel-oneapi-mkl-sycl-devel-{ONEMKL_SERIES}",
+        "amd": "rocm-hip-devel rocm-device-libs rocm-clang rocm-clang-runtime-devel rocblas-devel hipblaslt-devel "
+               "hipblas-common-devel",
+        "nvidia": "",
+    },
 }
 
 # The packages of the tools setup does not install itself, for its messages, by distro_family()
@@ -4148,6 +4157,7 @@ TOOL_PACKAGES = {
                "ffmpeg": "ffmpeg"},
     "fedora": {"g++": "gcc-c++", "pdf": "poppler-utils", "jsonschema": "python3-jsonschema", "ffmpeg": "ffmpeg-free"},
     "arch": {"g++": "base-devel", "pdf": "poppler", "jsonschema": "python-jsonschema", "ffmpeg": "ffmpeg"},
+    "opensuse": {"g++": "gcc-c++", "pdf": "poppler-tools", "jsonschema": "python3-jsonschema", "ffmpeg": "ffmpeg"},
 }
 
 # NVIDIA's CUDA toolkit on Fedora, by the Fedora version (its repository, setup's NVIDIA_REPO and
@@ -4157,7 +4167,8 @@ TOOL_PACKAGES = {
 FEDORA_CUDA = {"44": "cuda-toolkit-13-4", "45": "cuda-toolkit-13-5"}
 
 # The command that installs distribution packages on this PC, by distro_family()
-INSTALLERS = {"ubuntu": "sudo apt install ", "fedora": "sudo dnf install ", "arch": "sudo pacman -S --needed "}
+INSTALLERS = {"ubuntu": "sudo apt install ", "fedora": "sudo dnf install ", "arch": "sudo pacman -S --needed ",
+              "opensuse": "sudo zypper install "}
 
 
 def install_cmd(packages) -> str:
@@ -4202,6 +4213,9 @@ def print_packages(spec: str, mode: str) -> int:
     if PACKAGED and not spec:                          # the package's engine: what this PC's GPUs need
         makers = {g["vendor"] for g in gpus() if gpu_problem(g) is None}
         lines = runtime_commands(*runtime_missing(makers))
+        if amd_external_rocm_missing(makers):
+            lines.append("  Install AMD ROCm 7.x or 10.1 (libamdhip64.so.7, librocblas.so.5, libhipblaslt.so.1) "
+                         "under /opt/rocm (repo.radeon.com)")
         say("Packages for your GPUs:" if lines else "Your GPUs have the packages they need.")
         for line in lines:
             say(line)
@@ -4268,22 +4282,22 @@ NVIDIA_REPO = {
 
 
 def pkg_installed(name: str) -> bool:
-    """Whether the distribution package (or, on Fedora and Arch, what provides the capability) is installed."""
+    """Whether the distribution package (or, on Fedora, openSUSE and Arch, what provides it) is installed."""
     family = distro_family()
-    cmd = (["rpm", "-q", "--whatprovides", name] if family == "fedora" else
+    cmd = (["rpm", "-q", "--whatprovides", name] if family in ("fedora", "opensuse") else
            ["pacman", "-T", name] if family == "arch" else
            ["dpkg-query", "-W", "-f", "${db:Status-Abbrev}", name])
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     except OSError:
         return True                                    # no package manager to ask: nothing is said
-    return r.returncode == 0 and (family in ("fedora", "arch") or r.stdout.startswith("ii"))
+    return r.returncode == 0 and (family in ("fedora", "opensuse", "arch") or r.stdout.startswith("ii"))
 
 
 def repo_added(url: str) -> bool:
-    """Whether apt's or dnf's sources name the repository at `url`."""
+    """Whether apt's, dnf's or zypper's sources name the repository at `url`."""
     files = [Path("/etc/apt/sources.list"), *Path("/etc/apt/sources.list.d").glob("*"),
-             *Path("/etc/yum.repos.d").glob("*.repo")]
+             *Path("/etc/yum.repos.d").glob("*.repo"), *Path("/etc/zypp/repos.d").glob("*.repo")]
     for f in files:
         try:
             if url in f.read_text(errors="replace"):
@@ -4324,8 +4338,8 @@ def runtime_missing(makers: set, gfx: set | None = None) -> tuple:
     which oneDNN's attention runs on; oneMKL, cuBLAS: contrib; pip's are linux_nvidia_libs'), and the commands that
     add the repositories those come from.  Empty for an engine without the record."""
     rt = packaged_engine().get("runtime") or {}
-    amd = "amd" in makers and not amd_runtime_ok(gfx if gfx is not None else amd_archs())
-    need = [n for m in ("intel", "amd") if m in makers and not (m == "amd" and amd)
+    amd_ok = "amd" in makers and amd_runtime_ok(gfx if gfx is not None else amd_archs())
+    need = [n for m in ("intel", "amd") if m in makers and not (m == "amd" and amd_ok)
             for n in rt.get(m, []) if not pkg_installed(n)]
     fast = [n for m, k in (("intel", "onednn"), ("intel", "onemkl"), ("nvidia", "cublas")) if m in makers
             for n in rt.get(k, []) if not pkg_installed(n)]
@@ -4335,6 +4349,15 @@ def runtime_missing(makers: set, gfx: set | None = None) -> tuple:
             not repo_added("repos.intel.com/oneapi"):
         repos.append(INTEL_REPO[d])
     return need, fast, repos
+
+
+def amd_external_rocm_missing(makers: set, gfx: set | None = None) -> bool:
+    """True when an AMD GPU needs ROCm 7.x / 10.1 in /opt/rocm because the distribution package's BUILD.json has no
+    distribution ROCm 7 package names (stub-built packages on Ubuntu 24.04 and Debian 13)."""
+    rt = packaged_engine().get("runtime") or {}
+    if "amd" not in makers or not packaged_engine() or rt.get("amd"):
+        return False
+    return not amd_runtime_ok(gfx if gfx is not None else amd_archs())
 
 
 def runtime_commands(need: list, fast: list, repos: list) -> list:
@@ -4523,6 +4546,7 @@ IOMMU_PT = {   # the kernel option iommu=pt, set the way each distribution's boo
     "ubuntu": ["echo 'GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT iommu=pt\"' | "
                "sudo tee /etc/default/grub.d/90-iommu-pt.cfg", "sudo update-grub"],
     "fedora": ["sudo grubby --update-kernel=ALL --args=iommu=pt"],
+    "opensuse": ["sudo update-bootloader --add-option iommu=pt", "sudo update-bootloader --config"],
     "arch": ["add iommu=pt to the kernel's command line in the boot loader's configuration"],
 }
 
@@ -4864,11 +4888,16 @@ def check_runtime(makers: set, gfx: set, data: Path, yes: bool = False, explicit
     check_jsonschema()
     check_ffmpeg()
     need, fast, repos = runtime_missing(makers, gfx)
-    if not need and not fast:
+    amd_ext = amd_external_rocm_missing(makers, gfx)
+    if not need and not fast and not amd_ext:
         return
     lines = runtime_commands(need, fast, repos)
-    if need:
-        fail("the GPU's libraries are missing: " + ", ".join(need),
+    if amd_ext:
+        lines.append("  Install AMD ROCm 7.x or 10.1 (libamdhip64.so.7, librocblas.so.5, libhipblaslt.so.1) "
+                     "under /opt/rocm (repo.radeon.com)")
+    if need or amd_ext:
+        missing_names = ", ".join([*need, *(["ROCm 7.x / 10.1 (/opt/rocm)"] if amd_ext else [])])
+        fail("the GPU's libraries are missing: " + missing_names,
              "install them, then run it again:\n" + "\n".join(lines))
     warn("faster with " + ", ".join(fast) + " (without them XeStrata's own kernels do the work):")
     for line in lines:

@@ -62,6 +62,31 @@ DEVICE_LIBS_REPO = "https://github.com/ROCm/llvm-project.git"
 DEVICE_LIBS_TAG = "f30ae3e6b680ad23dcf522e668c6d4c5c90838d0"   # ROCm 7.14.1 (TheRock's therock-7.14.1)
 DEVICE_LIBS_SRC = BASE / "rocm-device-libs"
 
+# Offline FetchContent / external dependencies that intel/llvm's configure.py downloads when building the Linux free
+# toolchain (each entry: folder name under --offline-sources, CMake variable, GitHub repo URL, pinned tag/commit,
+# optional sparse subdirectory).  Used by --offline-sources and by tools/package/obs/prepare.py so the pinned commits
+# live in one place.
+OFFLINE_DEPS: tuple[tuple[str, str, str, str, str | None], ...] = (
+    ("unified-memory-framework", "FETCHCONTENT_SOURCE_DIR_UNIFIED-MEMORY-FRAMEWORK",
+     "https://github.com/oneapi-src/unified-memory-framework", "v1.2.0", None),
+    ("level-zero", "FETCHCONTENT_SOURCE_DIR_LEVEL-ZERO-LOADER",
+     "https://github.com/oneapi-src/level-zero", "v1.32.0", None),
+    ("compute-runtime-level-zero-include", "L0_COMPUTE_RUNTIME_HEADERS",
+     "https://github.com/intel/compute-runtime", "26.18.38308.1", "level_zero/include"),
+    ("OpenCL-Headers", "FETCHCONTENT_SOURCE_DIR_OCL-HEADERS",
+     "https://github.com/KhronosGroup/OpenCL-Headers", "v2025.07.22", None),
+    ("OpenCL-ICD-Loader", "FETCHCONTENT_SOURCE_DIR_OCL-ICD",
+     "https://github.com/KhronosGroup/OpenCL-ICD-Loader", "v2025.07.22", None),
+    ("emhash", "FETCHCONTENT_SOURCE_DIR_EMHASH",
+     "https://github.com/ktprime/emhash", "5e131ba09a5290823fe71099d9c35eb5df5345b6", None),
+    ("parallel-hashmap", "FETCHCONTENT_SOURCE_DIR_PARALLEL-HASHMAP",
+     "https://github.com/greg7mdp/parallel-hashmap", "8a889d3699b3c09ade435641fb034427f3fd12b6", None),
+    ("SPIRV-Headers", "LLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR",
+     "https://github.com/KhronosGroup/SPIRV-Headers", "5c50cbd25a40f8b60e44a2ccc2f1ba3c9e0d0299", None),
+    ("vc-intrinsics", "FETCHCONTENT_SOURCE_DIR_VC-INTRINSICS",
+     "https://github.com/intel/vc-intrinsics", "4fc83e12979096db72c129bd432238d5ca397e4d", None),
+)
+
 # Fixes the release lacks (its sycl branch too, on 2026-10-05): third_party/main/intel-llvm/patches/NN-<id>.patch,
 # applied in order to the clone before the configuration (under intel/llvm's license, Apache-2.0 with LLVM
 # exceptions).  A finished install records the ids and full-file hashes it was built with.
@@ -103,6 +128,15 @@ def set_out(out: Path) -> None:
     global OUT, BUILD, INSTALL, RECORD
     OUT, BUILD, INSTALL = out, out / "build", out / "install"
     RECORD = INSTALL / "XESTRATA.json"
+
+
+def set_paths(build_dir: Path | None, install_prefix: Path | None) -> None:
+    global BUILD, INSTALL, RECORD
+    if build_dir is not None:
+        BUILD = build_dir.resolve()
+    if install_prefix is not None:
+        INSTALL = install_prefix.resolve()
+        RECORD = INSTALL / "XESTRATA.json"
 
 
 def say(msg=""):
@@ -169,6 +203,9 @@ PREREQUISITES = {
     "arch": {"git": "git", "cmake": "cmake", "ninja": "ninja", "g++": "base-devel", "ld.lld": "lld",
              "hwloc": "hwloc",
              "zstd": "zstd", "opencl": "opencl-headers", "cuda": "cuda", "how": "sudo pacman -S --needed "},
+    "opensuse": {"git": "git", "cmake": "cmake", "ninja": "ninja", "g++": "gcc-c++", "ld.lld": "lld",
+                 "hwloc": "hwloc-devel",
+                 "zstd": "libzstd-devel", "opencl": "opencl-headers", "cuda": "", "how": "sudo zypper install "},
 }
 # where CMake's find_library looks, per distribution
 LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/lib")
@@ -248,7 +285,8 @@ def rocm_dirs() -> tuple | None:
     return None
 
 
-def target_options(contrib: bool) -> list:
+def target_options(contrib: bool, offline_sources: Path | None = None,
+                   rocm_override: tuple[Path, Path] | None = None) -> list:
     """configure.py's options for the GPU targets besides Intel's: HIP where ROCm is installed (free software, in both
     modes), and CUDA for the contrib toolchain."""
     opts: list = []
@@ -260,7 +298,7 @@ def target_options(contrib: bool) -> list:
                  "  " + p["how"] + p["cuda"] +
                  (" (Ubuntu: multiverse; Debian: non-free)" if distro_family() == "ubuntu" else ""))
         opts.append("--cuda")
-    rocm = rocm_dirs()
+    rocm = rocm_override if rocm_override is not None else rocm_dirs()
     if rocm is None:
         say("note: no ROCm HIP (hipcc's headers, libamdhip64): building without the HIP target (AMD GPUs)")
     else:
@@ -274,7 +312,13 @@ def target_options(contrib: bool) -> list:
         link = SRC / "device-libs"
         if link.is_symlink() or link.exists():
             link.unlink()
-        link.symlink_to(fetch_device_libs())
+        if offline_sources is not None:
+            dl_src = offline_sources / "rocm-device-libs"
+            if not dl_src.is_dir():
+                fail(f"missing offline ROCm device-libs folder: {dl_src}")
+            link.symlink_to(dl_src.resolve())
+        else:
+            link.symlink_to(fetch_device_libs())
         features = ";".join(f"-Xclang;-target-feature;-Xclang;+{f}"
                             for f in ("lerp-inst", "cube-insts", "qsad-insts", "sad-insts", "msad-insts",
                                       "mqsad-pk-insts"))
@@ -323,19 +367,48 @@ def build_device_libs(jobs: int) -> bool:
     return True
 
 
-def fix_sources() -> None:
-    # the patched files back to the release, then every patch in order
-    restore_release()
+def fix_sources(git_repo: bool = True) -> None:
+    # the patched files back to the release (when in a git clone), then every patch in order
+    if git_repo:
+        restore_release()
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(SRC.parent))
     for patch in PATCHES:
-        r = subprocess.run(["git", "-C", str(SRC), "apply", str(patch)], capture_output=True, text=True)
+        # When applying to an unpacked offline tarball (no .git), skip patches already applied (resumed build)
+        if not git_repo:
+            chk = subprocess.run(["git", "-C", str(SRC), "apply", "--reverse", "--check", str(patch)],
+                                 capture_output=True, text=True, env=env)
+            if chk.returncode == 0:
+                continue
+        r = subprocess.run(["git", "-C", str(SRC), "apply", str(patch)], capture_output=True, text=True, env=env)
         if r.returncode != 0:
             fail(f"{patch.name} does not apply: {r.stderr.strip()}",
                  "a newer intel/llvm may have it fixed: check third_party/main/intel-llvm/patches")
         say(f"applied {patch.name}")
 
 
-def prepare_source(tag: str) -> None:
-    """The clone at `tag` (an untagged release at its commit, UNTAGGED), with the patches."""
+def offline_cmake_options(offline_sources: Path) -> list[str]:
+    """CMake options pointing every intel/llvm FetchContent / external dependency to a local folder."""
+    opts = ["--cmake-opt=-DFETCHCONTENT_FULLY_DISCONNECTED=ON"]
+    for folder, var, _, _, _ in OFFLINE_DEPS:
+        path = (offline_sources / folder).resolve()
+        if not path.is_dir():
+            fail(f"missing offline intel/llvm dependency folder: {path}")
+        opts.append(f"--cmake-opt=-D{var}={path}")
+    return opts
+
+
+def prepare_source(tag: str, offline_sources: Path | None = None) -> None:
+    """The clone at `tag` (an untagged release at its commit, UNTAGGED), or a pre-unpacked offline source tree, with
+    the patches."""
+    global SRC
+    if offline_sources is not None:
+        src = (offline_sources / "intel-llvm").resolve()
+        if not (src / "buildbot" / "configure.py").is_file():
+            fail(f"missing offline intel/llvm source tree: {src}")
+        SRC = src
+        OUT.mkdir(parents=True, exist_ok=True)
+        fix_sources(git_repo=(SRC / ".git").exists())
+        return
     BASE.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
     ref = UNTAGGED.get(tag, tag)
@@ -369,12 +442,14 @@ def clang_has_x86_64_target(clang: Path) -> bool:
     return any(line.split()[:1] == ["x86-64"] for line in (r.stdout + "\n" + r.stderr).splitlines())
 
 
-def build(tag: str, keep_build: bool, contrib: bool, jobs: int | None = None) -> None:
+def build(tag: str, keep_build: bool, contrib: bool, jobs: int | None = None,
+          offline_sources: Path | None = None, rocm_override: tuple[Path, Path] | None = None,
+          no_probe: bool = False, ram_per_link_job: int = 10000) -> None:
     need = missing_prerequisites()
     if need:
         fail("intel/llvm's build needs: " + ", ".join(need),
              "install them: " + PREREQUISITES[distro_family()]["how"] + " ".join(need))
-    prepare_source(tag)
+    prepare_source(tag, offline_sources=offline_sources)
     # The configuration downloads what its release pins (Level Zero's headers and loader: the runtime adapter needs
     # newer ones than Ubuntu 26.04's 1.28; emhash), all free software; giving it the distribution's failed.  Forced:
     # without pkg-config the adapter takes an installed loader without checking its version (Debian 13's 1.20 failed).
@@ -393,11 +468,13 @@ def build(tag: str, keep_build: bool, contrib: bool, jobs: int | None = None) ->
     # (such as aarch64), configure.py's default --host-target=host omits X86, so include it here while preserving
     # NVPTX and AMDGPU that configure.py adds for --cuda and --hip.
     host_target = [] if is_x86_64_host() else ["--host-target", "host;X86"]
+    offline_opts = offline_cmake_options(offline_sources) if offline_sources is not None else []
     options = [f"--cmake-opt=-DCMAKE_INSTALL_PREFIX={INSTALL}", "--cmake-opt=-DSYCL_UR_FORCE_FETCH_LEVEL_ZERO=ON",
-               "--cmake-opt=-DLLVM_ENABLE_ZSTD=FORCE_ON", "--cmake-opt=-DLLVM_RAM_PER_LINK_JOB=10000",
+               "--cmake-opt=-DLLVM_ENABLE_ZSTD=FORCE_ON", f"--cmake-opt=-DLLVM_RAM_PER_LINK_JOB={ram_per_link_job}",
                "--cmake-opt=-DLLVM_ENABLE_ASSERTIONS=OFF", "--cmake-opt=-DLLVM_USE_LINKER=lld",
                "--disable-jit", "--cmake-opt=-DSYCL_ENABLE_EXTENSION_JIT=OFF"] + \
-        host_target + zstd + target_options(contrib)
+        host_target + zstd + offline_opts + target_options(contrib, offline_sources=offline_sources,
+                                                           rocm_override=rocm_override)
     # configured again when the tree was configured with other values of these options
     cache = BUILD / "CMakeCache.txt"
     text = cache.read_text(errors="replace") if cache.exists() else ""
@@ -422,9 +499,11 @@ def build(tag: str, keep_build: bool, contrib: bool, jobs: int | None = None) ->
     for tool in HOST_TOOLS_EXTRA:
         if (BUILD / "bin" / tool).exists():
             shutil.copy2(BUILD / "bin" / tool, INSTALL / "bin" / tool)
-    device_libs = {"tag": DEVICE_LIBS_TAG, "built": build_device_libs(jobs)} if rocm_dirs() is not None else None
-    commit = subprocess.run(["git", "-C", str(SRC), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    gpus = probe(INSTALL)
+    have_rocm = (rocm_override is not None) or (rocm_dirs() is not None)
+    device_libs = {"tag": DEVICE_LIBS_TAG, "built": build_device_libs(jobs)} if have_rocm else None
+    r_rev = subprocess.run(["git", "-C", str(SRC), "rev-parse", "HEAD"], capture_output=True, text=True)
+    commit = r_rev.stdout.strip() if r_rev.returncode == 0 else UNTAGGED.get(tag, tag)
+    gpus = [] if no_probe else probe(INSTALL)
     backends = sorted(p.name.split("_adapter_")[1].split(".")[0] for p in (INSTALL / "lib").glob("libur_adapter_*.so"))
     RECORD.write_text(json.dumps({"tag": tag, "commit": commit, "fixes": [patch_id(p) for p in PATCHES],
                                   "patches": patch_fingerprints(), "zstd": True,
@@ -789,6 +868,20 @@ def main() -> None:
     ap.add_argument("--yes", action="store_true", help="answer the questions with their defaults")
     ap.add_argument("--jobs", type=int, metavar="N",
                     help="compile N files at once (default: the threads; the links as many as the free RAM allows)")
+    ap.add_argument("--offline-sources", type=Path, metavar="DIR",
+                    help="pre-unpacked offline sources (intel-llvm, rocm-device-libs and OFFLINE_DEPS; no network)")
+    ap.add_argument("--rocm-dir", type=Path, metavar="DIR",
+                    help="explicit ROCm prefix (include/hip/hip_runtime_api.h) for the HIP target")
+    ap.add_argument("--rocm-lib-dir", type=Path, metavar="DIR",
+                    help="explicit ROCm library folder (libamdhip64.so); default <rocm-dir>/lib")
+    ap.add_argument("--build-dir", type=Path, metavar="DIR",
+                    help="override the build tree path (default .tools/intel-llvm/build)")
+    ap.add_argument("--install-prefix", type=Path, metavar="DIR",
+                    help="override the install prefix (default .tools/intel-llvm/install)")
+    ap.add_argument("--ram-per-link-job", type=int, default=10000, metavar="MB",
+                    help="LLVM_RAM_PER_LINK_JOB in MB (default 10000)")
+    ap.add_argument("--no-probe", action="store_true",
+                    help="skip running xmx_probe after installing (for headless build workers)")
     a = ap.parse_args()
     if a.windows:
         set_out(WIN_OUT)
@@ -812,17 +905,25 @@ def main() -> None:
         return
     if a.contrib:
         set_out(ROOT / ".tools" / "intel-llvm-contrib")
+    if a.build_dir is not None or a.install_prefix is not None:
+        set_paths(a.build_dir, a.install_prefix)
+    rocm_override: tuple[Path, Path] | None = None
+    if a.rocm_dir is not None:
+        rdir = a.rocm_dir.resolve()
+        rocm_override = (rdir, (a.rocm_lib_dir or (rdir / "lib")).resolve())
+    bkw = {"offline_sources": a.offline_sources.resolve() if a.offline_sources else None,
+           "rocm_override": rocm_override, "no_probe": a.no_probe, "ram_per_link_job": a.ram_per_link_job}
     have = finished()
     if have and not a.rebuild:
         if have.get("tag") == a.tag:
             # A changed name, order or byte of any patch, including its description, changes the build input.
             # Old records have no hashes, so they ask for one rebuild too.
-            hip = "hip" in have.get("backends", []) or rocm_dirs() is not None
+            hip = "hip" in have.get("backends", []) or (rocm_override is not None or rocm_dirs() is not None)
             missing = [] if have.get("patches") == patch_fingerprints() else ["the current patches"]
             # an AMD GPU's code needs the HIP target, which the build gets only when ROCm's HIP is there while it is
             # built: a record whose backends have none was built before ROCm was installed (and its deploy may be
             # incomplete, as an interrupted one leaves the record of the build before it)
-            if rocm_dirs() is not None and "hip" not in have.get("backends", []):
+            if (rocm_override is not None or rocm_dirs() is not None) and "hip" not in have.get("backends", []):
                 missing.append("the HIP target")
             if not have.get("zstd"):
                 missing.append("zstd")
@@ -835,19 +936,19 @@ def main() -> None:
             elif ask(f"intel/llvm {a.tag} is built without: {', '.join(missing)}; build it again with them? "
                      "build = with them (with --keep-build's tree, minutes), keep = as it is", ["build", "keep"],
                      "build", a.yes) == "build":
-                build(a.tag, a.keep_build, a.contrib, a.jobs)
+                build(a.tag, a.keep_build, a.contrib, a.jobs, **bkw)
         elif version_key(have.get("tag", "")) < version_key(a.tag):
             choice = ask(f"intel/llvm {have.get('tag')} is built; build {a.tag} over it? "
                          "keep = use the one built, build = build the new one", ["keep", "build"], "keep", a.yes)
             if choice == "build":
-                build(a.tag, a.keep_build, a.contrib, a.jobs)
+                build(a.tag, a.keep_build, a.contrib, a.jobs, **bkw)
         else:
             say(f"intel/llvm {have.get('tag')} is built (newer than {a.tag}): using it")
     else:
         if (BUILD / "build.ninja").exists() and not a.rebuild:
             say("an interrupted build is there: continuing it")
         say(f"building intel/llvm {a.tag} in {OUT} (13 minutes on 28 threads; with --contrib longer) ...")
-        build(a.tag, a.keep_build, a.contrib, a.jobs)
+        build(a.tag, a.keep_build, a.contrib, a.jobs, **bkw)
     have = finished()
     if have is None:
         fail(f"no finished build in {INSTALL}")
