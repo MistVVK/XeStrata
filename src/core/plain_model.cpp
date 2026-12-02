@@ -2059,7 +2059,7 @@ void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
         s.arch != ModelArch::Glm5Next && s.arch != ModelArch::GigaChat4 && s.arch != ModelArch::DeepseekV2 &&
         s.arch != ModelArch::Ernie55 && s.arch != ModelArch::Inkling2Loop && s.arch != ModelArch::Plamo3 &&
         s.arch != ModelArch::NemotronH;
-    if (rot_ok) {
+    if (opt_.kv_prefer_rot && rot_ok) {
         // tight VRAM prefers the smaller i4r to keep expert headroom; otherwise i6r (the default) first
         const int order[2] = {tight_vram_ ? 4 : 6, tight_vram_ ? 6 : 4};
         for (int bits : order) {
