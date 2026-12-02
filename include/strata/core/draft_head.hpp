@@ -261,4 +261,63 @@ private:
     bool active_ = false;
 };
 
+/// Had128NoPerm/Had64 + INT4-G16 quantized draft LM head (group-16 4-bit micro-scales u_pack + per-row FP32 d_row,
+/// ~4.26 bpw).  Built at load time in parallel on the CPU from any supported host or device LM head slice (including
+/// split-row kNativeQ8Rows and kNativeQ6KRows) without touching the target verification head, so verified output
+/// distributions remain 100% lossless.  Controlled by XESTRATA_DRAFT_INT4=auto|1|0.
+class DraftHeadInt4 {
+public:
+    DraftHeadInt4() = default;
+    ~DraftHeadInt4();
+    DraftHeadInt4(const DraftHeadInt4&) = delete;
+    DraftHeadInt4& operator=(const DraftHeadInt4&) = delete;
+
+    /// Parsed XESTRATA_DRAFT_INT4: -1 = auto (default), 0 = disabled, 1 = forced on.
+    static int env_mode();
+    /// Whether `type` is supported by the host dequantizer (including kNativeQ8Rows and kNativeQ6KRows) for `n_in`.
+    static bool type_supported(int type, int n_in);
+    /// Whether `type` is wide enough (e.g. F32/F16/BF16/Q8_0/Q6_K/Q5_K/Q5_0/Q5_1) that INT4-G16 (~4.26 bpw)
+    /// meaningfully reduces bandwidth and VRAM in auto mode.
+    static bool auto_beneficial(int type, int n_in);
+    /// Device VRAM bytes required for `n_rows` rows of width `n_in` (0 when `n_in` is not divisible by 64).
+    static uint64_t estimate_bytes(int64_t n_rows, int n_in);
+
+    /// Build from host rows: row `i` in [0, n_rows) of `type` and width `n_in` (multiple of 128 or 64) at `row(i)`.
+    bool build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row, std::string& err);
+
+    /// Build directly from a device head table `head_rows_dev` (`type`, `row_bytes` bytes/row; 0 infers from `type`)
+    /// in bounded chunks through pinned host memory.  When `subset_ids_dev` is non-null, gathers and quantizes those
+    /// `n_rows` subset rows on the fly without allocating a full-precision subset copy in VRAM.
+    bool build_from_device(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
+                           const int32_t* subset_ids_dev, void* stream, std::string& err);
+
+    bool built() const { return q_pack_ != nullptr; }
+    uint64_t bytes() const { return bytes_; }
+    int64_t num_rows() const { return n_rows_; }
+    int n_in() const { return n_in_; }
+    int had_block() const { return had_block_; }
+
+    /// Fused in-register FWHT-128/64 + INT4-G16 logits for `n_batch` input rows (`x`: device float[n_batch * n_in])
+    /// into `out` (device float[n_batch * n_rows]).  Graph-capture safe.
+    void logits(const float* x, int n_batch, float* out, void* stream) const;
+
+    /// Benchmarks INT4-G16 `logits(x, n_batch, out, stream)` vs `full(out, stream)` on `stream` after warm-up.
+    /// Respects XESTRATA_DRAFT_INT4=0|1|auto.  When `replaces_copy` is true, accounts for VRAM saved over `orig_bytes`.
+    bool choose(const float* x, int n_batch, const std::function<void(float*, void*)>& full, float* out, void* stream,
+                const char* who, bool replaces_copy = false, uint64_t orig_bytes = 0);
+
+private:
+    void release_device();
+
+    uint32_t* q_pack_ = nullptr;
+    uint16_t* u_pack_ = nullptr;
+    float* d_row_ = nullptr;
+    int8_t* signs_ = nullptr;
+    uint64_t bytes_ = 0;
+    int64_t n_rows_ = 0;
+    int64_t stride_n_ = 0;
+    int n_in_ = 0;
+    int had_block_ = 0;
+};
+
 }  // namespace strata::core

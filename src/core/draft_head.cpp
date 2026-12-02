@@ -6,11 +6,13 @@
 #include "strata/core/gpu.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/draft_head.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1057,6 +1059,407 @@ void DraftShortlist::observe_tokens(const int32_t* tokens, int64_t n, const void
     const int64_t first_len = std::min(changed, dyn_cap_ - start);
     sync_range(base_cap_ + start, first_len, head_rows, stream);
     if (first_len < changed) sync_range(base_cap_, changed - first_len, head_rows, stream);
+}
+
+namespace {
+
+size_t head_row_bytes_for_type(int type, int n_in) {
+    if (n_in <= 0) return 0;
+    if (type == k::kNativeQ8Rows) return (n_in % 64) == 0 ? static_cast<size_t>(n_in / 32) * 34 : 0;
+    if (type == k::kNativeQ6KRows) return (n_in % 512) == 0 ? static_cast<size_t>(n_in / 256) * 210 : 0;
+    return k::cpu::native_row_bytes(type, n_in);
+}
+
+// Host dequantizer covering both standard GGUF types (via native_row_to_float) and XeStrata's split-row head layouts
+// (kNativeQ8Rows and kNativeQ6KRows from native_mmvq.hpp / dequant_bf16.cpp).
+bool head_row_to_float(int type, const uint8_t* src, float* dst, int n_in) {
+    if (src == nullptr || dst == nullptr || n_in <= 0) return false;
+    if (type == k::kNativeQ8Rows) {
+        if ((n_in % 64) != 0) return false;
+        const int nb = n_in / 32;
+        const auto* qs = reinterpret_cast<const int8_t*>(src);
+        const uint8_t* dp = src + static_cast<size_t>(n_in);
+        for (int b = 0; b < nb; ++b) {
+            const uint16_t dh =
+                static_cast<uint16_t>(static_cast<uint32_t>(dp[static_cast<size_t>(b) * 2]) |
+                                      (static_cast<uint32_t>(dp[static_cast<size_t>(b) * 2 + 1]) << 8));
+            const float d = fp16_to_float(dh);
+            const int8_t* qb = qs + static_cast<size_t>(b) * 32;
+            float* ob = dst + static_cast<size_t>(b) * 32;
+            for (int j = 0; j < 32; ++j) ob[j] = d * static_cast<float>(qb[j]);
+        }
+        return true;
+    }
+    if (type == k::kNativeQ6KRows) {
+        if ((n_in % 512) != 0) return false;
+        const size_t bpr = static_cast<size_t>(n_in) / 256;
+        for (size_t blk = 0; blk < bpr; ++blk) {
+            const uint8_t* dp = src + bpr * 208 + blk * 2;
+            const uint16_t dh = static_cast<uint16_t>(static_cast<uint32_t>(dp[0]) | (static_cast<uint32_t>(dp[1]) << 8));
+            const float d = fp16_to_float(dh);
+            for (int n = 0; n < 2; ++n) {
+                const uint8_t* ql = src + blk * 128 + static_cast<size_t>(n) * 64;
+                const uint8_t* qh = src + bpr * 128 + blk * 64 + static_cast<size_t>(n) * 32;
+                const auto* sc = reinterpret_cast<const int8_t*>(src + bpr * 192 + blk * 16) + static_cast<size_t>(n) * 8;
+                for (int qu = 0; qu < 4; ++qu) {
+                    float* ob = dst + blk * 256 + static_cast<size_t>(n * 128 + qu * 32);
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        int q = 0;
+                        if (qu == 0) q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
+                        else if (qu == 1) q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
+                        else if (qu == 2) q = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+                        else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+                        ob[l] = d * static_cast<float>(sc[is + 2 * qu]) * static_cast<float>(q - 32);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return k::cpu::native_row_to_float(type, src, dst, n_in);
+}
+
+}  // namespace
+
+DraftHeadInt4::~DraftHeadInt4() { release_device(); }
+
+void DraftHeadInt4::release_device() {
+    for (const void* p : {static_cast<const void*>(q_pack_), static_cast<const void*>(u_pack_),
+                          static_cast<const void*>(d_row_), static_cast<const void*>(signs_)}) {
+        if (p != nullptr) gpu::free(p);
+    }
+    q_pack_ = nullptr;
+    u_pack_ = nullptr;
+    d_row_ = nullptr;
+    signs_ = nullptr;
+    bytes_ = 0;
+    n_rows_ = 0;
+    stride_n_ = 0;
+    n_in_ = 0;
+    had_block_ = 0;
+}
+
+int DraftHeadInt4::env_mode() {
+    const char* v = strata::env_get("DRAFT_INT4");
+    if (v == nullptr || v[0] == '\0') return -1;
+    std::string s(v);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "auto") return -1;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return 0;
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return 1;
+    return -1;
+}
+
+bool DraftHeadInt4::type_supported(int type, int n_in) {
+    return k::int4_had_block(n_in) > 0 && head_row_bytes_for_type(type, n_in) > 0;
+}
+
+bool DraftHeadInt4::auto_beneficial(int type, int n_in) {
+    if (!type_supported(type, n_in)) return false;
+    const size_t orig_rb = head_row_bytes_for_type(type, n_in);
+    const size_t int4_rb =
+        static_cast<size_t>(n_in / 2) + static_cast<size_t>(n_in / 32) + sizeof(float);
+    // Only auto-select when the source head row is at least 1.2x larger than INT4-G16 (~4.26 bpw):
+    // covers F32/F16/BF16/Q8_0/Q6_K/Q5_1/Q5_K/Q5_0 while leaving already-compact <=4.5 bpw heads untouched.
+    return orig_rb * 10 >= int4_rb * 12;
+}
+
+uint64_t DraftHeadInt4::estimate_bytes(int64_t n_rows, int n_in) {
+    if (n_rows <= 0 || k::int4_had_block(n_in) == 0) return 0;
+    const uint64_t stride = static_cast<uint64_t>(k::int4_col_stride(n_rows));
+    const uint64_t q_b = static_cast<uint64_t>(n_in / 8) * stride * sizeof(uint32_t);
+    const uint64_t u_b = static_cast<uint64_t>(n_in / 64) * stride * sizeof(uint16_t);
+    const uint64_t d_b = static_cast<uint64_t>(n_rows) * sizeof(float);
+    const uint64_t s_b = static_cast<uint64_t>(n_in) * sizeof(int8_t);
+    return q_b + u_b + d_b + s_b;
+}
+
+bool DraftHeadInt4::build(int type, int64_t n_rows, int n_in, const std::function<const uint8_t*(int64_t)>& row,
+                          std::string& err) {
+    release_device();
+    const int had_blk = k::int4_had_block(n_in);
+    if (n_rows <= 0 || had_blk == 0) {
+        err = "the INT4-G16 draft head requires n_rows > 0 and n_in divisible by 128 or 64";
+        return false;
+    }
+    if (!type_supported(type, n_in)) {
+        err = "the INT4-G16 draft head's source type has no host dequantizer";
+        return false;
+    }
+    const uint64_t need_bytes = estimate_bytes(n_rows, n_in);
+    if (env_mode() != 1) {
+        size_t free_b = 0, total_b = 0;
+        if (gpu::mem_info(&free_b, &total_b) && free_b > 0) {
+            constexpr size_t kMinLeave = size_t(128) << 20;
+            if (free_b <= kMinLeave || need_bytes > free_b - kMinLeave) {
+                err = "no VRAM headroom for the INT4-G16 draft head";
+                return false;
+            }
+        }
+    }
+
+    const int64_t stride_n = k::int4_col_stride(n_rows);
+    std::vector<int8_t> h_signs(static_cast<size_t>(n_in));
+    k::int4_make_signs(n_in, h_signs.data());
+    std::vector<uint32_t> h_q(static_cast<size_t>(n_in / 8) * static_cast<size_t>(stride_n), 0u);
+    std::vector<uint16_t> h_u(static_cast<size_t>(n_in / 64) * static_cast<size_t>(stride_n), 0u);
+    std::vector<float> h_d(static_cast<size_t>(n_rows), 0.0f);
+
+    std::atomic<int64_t> next{0};
+    std::atomic<bool> bad{false};
+    const int threads = static_cast<int>(std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 1u, 16u));
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(threads));
+    for (int t = 0; t < threads; ++t) {
+        pool.emplace_back([&] {
+            constexpr int64_t kStep = 64;  // multiple of 64 columns -> cache-line disjoint slices in h_q / h_u
+            std::vector<float> buf(static_cast<size_t>(kStep) * static_cast<size_t>(n_in));
+            for (int64_t r0 = next.fetch_add(kStep); r0 < n_rows && !bad; r0 = next.fetch_add(kStep)) {
+                const int64_t cnt = std::min(kStep, n_rows - r0);
+                for (int64_t i = 0; i < cnt; ++i) {
+                    if (!head_row_to_float(type, row(r0 + i),
+                                           buf.data() + static_cast<size_t>(i) * static_cast<size_t>(n_in), n_in)) {
+                        bad = true;
+                        break;
+                    }
+                }
+                if (bad) break;
+                k::int4_pack_rows(buf.data(), r0, cnt, n_in, stride_n, h_signs.data(), h_q.data(), h_u.data(),
+                                  h_d.data());
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+    if (bad) {
+        err = "the INT4-G16 draft head's rows could not be dequantized";
+        return false;
+    }
+
+    const size_t q_bytes = h_q.size() * sizeof(uint32_t);
+    const size_t u_bytes = h_u.size() * sizeof(uint16_t);
+    const size_t d_bytes = h_d.size() * sizeof(float);
+    const size_t s_bytes = h_signs.size() * sizeof(int8_t);
+    if (!gpu::alloc_device(&q_pack_, q_bytes) || !gpu::alloc_device(&u_pack_, u_bytes) ||
+        !gpu::alloc_device(&d_row_, d_bytes) || !gpu::alloc_device(&signs_, s_bytes) ||
+        !gpu::copy(q_pack_, h_q.data(), q_bytes) || !gpu::copy(u_pack_, h_u.data(), u_bytes) ||
+        !gpu::copy(d_row_, h_d.data(), d_bytes) || !gpu::copy(signs_, h_signs.data(), s_bytes)) {
+        release_device();
+        err = "no VRAM for the INT4-G16 draft head";
+        return false;
+    }
+    bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes);
+    n_rows_ = n_rows;
+    stride_n_ = stride_n;
+    n_in_ = n_in;
+    had_block_ = had_blk;
+    return true;
+}
+
+bool DraftHeadInt4::build_from_device(int type, const void* head_rows_dev, size_t row_bytes, int64_t n_rows, int n_in,
+                                      const int32_t* subset_ids_dev, void* stream, std::string& err) {
+    release_device();
+    const int had_blk = k::int4_had_block(n_in);
+    if (head_rows_dev == nullptr || n_rows <= 0 || had_blk == 0) {
+        err = "the INT4-G16 draft head requires valid device rows and n_in divisible by 128 or 64";
+        return false;
+    }
+    if (!type_supported(type, n_in)) {
+        err = "the INT4-G16 draft head's source type has no host dequantizer";
+        return false;
+    }
+    const size_t expected_rb = head_row_bytes_for_type(type, n_in);
+    if (row_bytes == 0) row_bytes = expected_rb;
+    if (row_bytes < expected_rb) {
+        err = "the INT4-G16 draft head's row stride is smaller than its type's row size";
+        return false;
+    }
+    const uint64_t need_bytes = estimate_bytes(n_rows, n_in);
+    if (env_mode() != 1) {
+        size_t free_b = 0, total_b = 0;
+        if (gpu::mem_info(&free_b, &total_b) && free_b > 0) {
+            constexpr size_t kMinLeave = size_t(128) << 20;
+            if (free_b <= kMinLeave || need_bytes > free_b - kMinLeave) {
+                err = "no VRAM headroom for the INT4-G16 draft head";
+                return false;
+            }
+        }
+    }
+
+    // Stream rows off the GPU in bounded chunks through pinned host USM so Level Zero D2H stays fast without
+    // allocating a full-precision copy of the head in RAM or VRAM.
+    constexpr int64_t kChunkRows = 4096;
+    const int64_t chunk_cap = std::min(kChunkRows, n_rows);
+    const size_t chunk_bytes = static_cast<size_t>(chunk_cap) * row_bytes;
+    uint8_t* h_chunk = nullptr;
+    uint8_t* d_chunk = nullptr;
+    struct StagingGuard {
+        uint8_t*& h;
+        uint8_t*& d;
+        ~StagingGuard() {
+            if (d != nullptr) { gpu::free(d); d = nullptr; }
+            if (h != nullptr) { gpu::free(h); h = nullptr; }
+        }
+    } guard{h_chunk, d_chunk};
+
+    if (!gpu::alloc_host(&h_chunk, chunk_bytes)) {
+        err = "no pinned host memory for INT4-G16 draft head staging";
+        return false;
+    }
+    if (subset_ids_dev != nullptr && !gpu::alloc_device(&d_chunk, chunk_bytes)) {
+        err = "no VRAM for INT4-G16 draft head gather staging";
+        return false;
+    }
+
+    const int64_t stride_n = k::int4_col_stride(n_rows);
+    std::vector<int8_t> h_signs(static_cast<size_t>(n_in));
+    k::int4_make_signs(n_in, h_signs.data());
+    std::vector<uint32_t> h_q(static_cast<size_t>(n_in / 8) * static_cast<size_t>(stride_n), 0u);
+    std::vector<uint16_t> h_u(static_cast<size_t>(n_in / 64) * static_cast<size_t>(stride_n), 0u);
+    std::vector<float> h_d(static_cast<size_t>(n_rows), 0.0f);
+
+    const auto* dev_base = static_cast<const uint8_t*>(head_rows_dev);
+    const int threads = static_cast<int>(std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 1u, 16u));
+
+    if (subset_ids_dev == nullptr && stream != nullptr && !gpu::stream_sync(stream)) {
+        err = "failed to synchronize stream before INT4-G16 draft head copy";
+        return false;
+    }
+
+    for (int64_t c0 = 0; c0 < n_rows; c0 += chunk_cap) {
+        const int64_t cnt = std::min(chunk_cap, n_rows - c0);
+        const size_t copy_bytes = static_cast<size_t>(cnt) * row_bytes;
+        if (subset_ids_dev != nullptr) {
+            k::gather_rows(dev_base, static_cast<int64_t>(row_bytes), subset_ids_dev + c0, cnt, d_chunk, stream);
+            if (!(stream != nullptr ? gpu::stream_sync(stream) : gpu::device_sync()) ||
+                !gpu::copy(h_chunk, d_chunk, copy_bytes)) {
+                err = "failed to gather draft head rows for INT4-G16 quantization";
+                return false;
+            }
+        } else {
+            if (!gpu::copy(h_chunk, dev_base + static_cast<size_t>(c0) * row_bytes, copy_bytes)) {
+                err = "failed to copy draft head rows for INT4-G16 quantization";
+                return false;
+            }
+        }
+
+        std::atomic<int64_t> next{0};
+        std::atomic<bool> bad{false};
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(threads));
+        for (int t = 0; t < threads; ++t) {
+            pool.emplace_back([&] {
+                constexpr int64_t kStep = 64;
+                std::vector<float> buf(static_cast<size_t>(kStep) * static_cast<size_t>(n_in));
+                for (int64_t l0 = next.fetch_add(kStep); l0 < cnt && !bad; l0 = next.fetch_add(kStep)) {
+                    const int64_t n_sub = std::min(kStep, cnt - l0);
+                    for (int64_t i = 0; i < n_sub; ++i) {
+                        const uint8_t* src = h_chunk + static_cast<size_t>(l0 + i) * row_bytes;
+                        if (!head_row_to_float(type, src,
+                                               buf.data() + static_cast<size_t>(i) * static_cast<size_t>(n_in), n_in)) {
+                            bad = true;
+                            break;
+                        }
+                    }
+                    if (bad) break;
+                    k::int4_pack_rows(buf.data(), c0 + l0, n_sub, n_in, stride_n, h_signs.data(), h_q.data(),
+                                      h_u.data(), h_d.data());
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+        if (bad) {
+            err = "the INT4-G16 draft head's rows could not be dequantized";
+            return false;
+        }
+    }
+
+    // Free staging buffers before final device allocation so peak VRAM stays bounded.
+    if (d_chunk != nullptr) { gpu::free(d_chunk); d_chunk = nullptr; }
+    if (h_chunk != nullptr) { gpu::free(h_chunk); h_chunk = nullptr; }
+
+    const size_t q_bytes = h_q.size() * sizeof(uint32_t);
+    const size_t u_bytes = h_u.size() * sizeof(uint16_t);
+    const size_t d_bytes = h_d.size() * sizeof(float);
+    const size_t s_bytes = h_signs.size() * sizeof(int8_t);
+    if (!gpu::alloc_device(&q_pack_, q_bytes) || !gpu::alloc_device(&u_pack_, u_bytes) ||
+        !gpu::alloc_device(&d_row_, d_bytes) || !gpu::alloc_device(&signs_, s_bytes) ||
+        !gpu::copy(q_pack_, h_q.data(), q_bytes) || !gpu::copy(u_pack_, h_u.data(), u_bytes) ||
+        !gpu::copy(d_row_, h_d.data(), d_bytes) || !gpu::copy(signs_, h_signs.data(), s_bytes)) {
+        release_device();
+        err = "no VRAM for the INT4-G16 draft head";
+        return false;
+    }
+    bytes_ = static_cast<uint64_t>(q_bytes + u_bytes + d_bytes + s_bytes);
+    n_rows_ = n_rows;
+    stride_n_ = stride_n;
+    n_in_ = n_in;
+    had_block_ = had_blk;
+    return true;
+}
+
+void DraftHeadInt4::logits(const float* x, int n_batch, float* out, void* stream) const {
+    if (!built() || n_batch <= 0) return;
+    k::int4_gemm(q_pack_, u_pack_, d_row_, signs_, x, out, n_in_, n_rows_, stride_n_, n_batch, stream);
+}
+
+bool DraftHeadInt4::choose(const float* x, int n_batch, const std::function<void(float*, void*)>& full, float* out,
+                           void* stream, const char* who, bool replaces_copy, uint64_t orig_bytes) {
+    if (!built() || n_batch <= 0) return false;
+    const int mode = env_mode();
+    if (mode == 0) return false;
+    if (mode == 1) {
+        std::fprintf(stderr, "%s: INT4-G16 (Had%d) draft head over %lld tokens (%.1f MiB): forced on\n", who,
+                     had_block_, (long long) n_rows_, static_cast<double>(bytes_) / 1048576.0);
+        return true;
+    }
+    auto sync = [&] {
+        if (stream != nullptr) gpu::stream_sync(stream);
+        else gpu::device_sync();
+    };
+    // Warm both paths interleaved before timing so GPU frequency ramps identically for both candidates
+    // (LOCAL.md: B70 ramps from 400 -> 2800 MHz under load).
+    for (int i = 0; i < 20; ++i) {
+        full(out, stream);
+        logits(x, n_batch, out, stream);
+    }
+    sync();
+    auto time_us = [&](const std::function<void()>& f) {
+        constexpr int kReps = 40;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kReps; ++i) f();
+        sync();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kReps;
+    };
+    const double full_a = time_us([&] { full(out, stream); });
+    const double int4_a = time_us([&] { logits(x, n_batch, out, stream); });
+    const double int4_b = time_us([&] { logits(x, n_batch, out, stream); });
+    const double full_b = time_us([&] { full(out, stream); });
+    const double full_us = std::min(full_a, full_b);
+    const double int4_us = std::min(int4_a, int4_b);
+    bool on = false;
+    if (replaces_copy) {
+        // When replacing a dedicated full-precision subset copy, keep INT4-G16 if faster or if it cuts VRAM >= 2x
+        // without slowing down by more than 5%.
+        const bool big_vram_win = orig_bytes >= bytes_ * 2;
+        on = big_vram_win ? (int4_us <= full_us * 1.05) : (int4_us < full_us);
+    } else {
+        on = int4_us < full_us * 0.95;
+    }
+    if (replaces_copy && orig_bytes > 0) {
+        std::fprintf(stderr,
+                     "%s: INT4-G16 (Had%d) draft head over %lld tokens x %d rows (%.1f vs %.1f MiB): %.0f us vs %.0f us "
+                     "native: %s\n",
+                     who, had_block_, (long long) n_rows_, n_batch, static_cast<double>(bytes_) / 1048576.0,
+                     static_cast<double>(orig_bytes) / 1048576.0, int4_us, full_us, on ? "INT4-G16" : "as it is");
+    } else {
+        std::fprintf(stderr,
+                     "%s: INT4-G16 (Had%d) draft head over %lld tokens x %d rows (%.1f MiB): %.0f us vs %.0f us "
+                     "native: %s\n",
+                     who, had_block_, (long long) n_rows_, n_batch, static_cast<double>(bytes_) / 1048576.0, int4_us,
+                     full_us, on ? "INT4-G16" : "as it is");
+    }
+    return on;
 }
 
 }  // namespace strata::core
