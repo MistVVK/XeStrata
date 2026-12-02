@@ -2651,12 +2651,6 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             omega.observe_committed(next);
         }
         if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
-        if (ok && spec && req_df2 && !req_prefill && dr.is_block_drafter() && dr.loaded && max_new > 1 &&
-            (int64_t) live.size() + 1 < opt.max_cells && std::find(eos.begin(), eos.end(), next) == eos.end()) {
-            d2_started = Clock::now();
-            if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) ok = false;
-            else d2_have = true;
-        }
         std::vector<int32_t> pend;
         size_t at = 0;
         std::vector<uint32_t> script_rows;   // the script guard's masks for a spec window's rows
@@ -2686,6 +2680,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 continue;
             }
             if (stop_req.load()) { finish = "cancel"; break; }
+            // Bdraft2's first proposal is part of the first verification window, not the first token.
+            if (produced == 1 && spec && req_df2 && dr.is_block_drafter() && dr.loaded &&
+                (int64_t) live.size() + 1 < opt.max_cells) {
+                d2_started = Clock::now();
+                if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) { ok = false; break; }
+                d2_have = true;
+            }
             // --reply-checkpoint-every: the state of a long reply now and then (here, between windows, it is that of
             // `live`), so that a request that leaves the reply near its end reads at most that many tokens again.
             // The server does after a thinking budget's wrap-up: the next pass and the next turn send the reply's text

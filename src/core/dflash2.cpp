@@ -992,7 +992,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     // Batched prompt context (WS4): process chunks of up to 256 rows with one H2D staging copy, batched quant/rms/kv
     // ring kernels, and one stream_sync per chunk instead of synchronizing every 8 rows.
     if (n > kRows) {
-        const int64_t chunk = std::min<int64_t>(n, 256);
+        const int64_t chunk = std::min<int64_t>(n, strata::kernels::kDf2ContextRows);
         const int kv_dim = NKV_ * HD_;
         std::vector<void*> tmp_dev;
         auto free_tmp = [&] {
@@ -1040,15 +1040,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                                                  "dflash2 brope"))
                         throw std::runtime_error("dflash2: batch staging");
                     df2_quant_rows(taps + (size_t) r0 * (size_t) tap_n, tap_n, m, d_xqc, d_xdc, cs_);
-                    for (int s = 0; s < m; s += kRows) {
-                        const int sm = std::min(kRows, m - s);
-                        if (!gemm({"fc.weight"}, {d_fcy + (size_t) s * (size_t) N_}, sm,
-                                  d_xqc + (size_t) s * (size_t) tap_n, d_xdc + (size_t) s * (size_t) (tap_n / 32), err)) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (!ok) break;
+                    if (!gemm({"fc.weight"}, {d_fcy}, m, d_xqc, d_xdc, err)) { ok = false; break; }
                     df2_rms_quant(d_fcy, f32("hidden_norm.weight"), nullptr, m, N_, eps_, d_xqc, d_xdc, cs_);
                     if (log_on_) {
                         history_.mark_slots(pos0 + r0, m);
@@ -1061,16 +1053,10 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                     for (int l = 0; l < L_; ++l) {
                         const std::string p = "layers." + std::to_string(l) + ".";
                         const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
-                        for (int s = 0; s < m; s += kRows) {
-                            const int sm = std::min(kRows, m - s);
-                            if (!gemm({kp.c_str(), vp.c_str()},
-                                      {d_kc + (size_t) s * (size_t) kv_dim, d_vc + (size_t) s * (size_t) kv_dim}, sm,
-                                      d_xqc + (size_t) s * (size_t) N_, d_xdc + (size_t) s * (size_t) (N_ / 32), err)) {
-                                ok = false;
-                                break;
-                            }
+                        if (!gemm({kp.c_str(), vp.c_str()}, {d_kc, d_vc}, m, d_xqc, d_xdc, err)) {
+                            ok = false;
+                            break;
                         }
-                        if (!ok) break;
                         df2_kv_ring(d_kc, d_vc, f32(p + "self_attn.k_norm.weight"), d_pos, d_rope, kring_[l], vring_[l],
                                     kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
                     }
