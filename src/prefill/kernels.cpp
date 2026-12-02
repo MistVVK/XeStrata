@@ -23,8 +23,12 @@
 #include "strata/kernels/rows_cols.hpp"
 #include "strata/kernels/rows16.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/core/device.hpp"
+#include "strata/core/gpu.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/per_device.hpp"
+#include "strata/prefill/act_contract.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU prefill_kernels
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
@@ -945,14 +949,14 @@ struct Gdn {
     static bool chunked(sycl::queue& q, int64_t T, bool with_out, Seq&& seq, Norm&& launch_norm, const float* state,
                         const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
                         float eps, bool silu, int64_t z_ld_elems) {
-        // Timed on RDNA's WMMA (2026-11-26): the state's products on FP16 hi/lo pairs keep it within the contract's
-        // 1e-4 floor (gdn_chunk_parity), so the faster of the two runs: the first call of 512 tokens or more times both
-        // and keeps the scan from the length where it wins by 3%.  The RX 9060 XT's scan (accumulators into B tiles in
-        // registers) ran a 32K prompt's recurrence in 866 ms against the token-by-token kernel's 1,464.  The other
-        // GPUs keep token by token untimed: their scans ran slower (B70 3,010 against 1,402 ms, RTX 4070 1,441 against
-        // 976: QSAGDN-STAGEA; timed, 5,418 against 2,477 us and 2,551 against 1,750 for 2,048 tokens), and on the B70
-        // the timing itself (the scan's first build) cost a 4K prompt 110 ms, 5% of it.
-        // STRATA_GDN_CHUNKED=0: token by token; =1: the scan from 64 tokens, untimed, on any GPU it builds on
+        // Timed on RDNA's WMMA, Intel XMX (CK=32 packed B), and NVIDIA sm_80+ Tensor Cores (CK=32 PTX register-A):
+        // the state's products on FP16 hi/lo pairs keep it within the contract's 1e-4 floor (gdn_chunk_parity), so the
+        // faster of the two runs: the first call of 512 tokens or more times both and keeps the scan from the length
+        // where it wins by 3%.  GPUs without a fast path (or when XESTRATA_GDN_CHUNK_TC=0 disables the XMX / PTX TC
+        // paths) keep token by token untimed in mode 2 so they pay no first-build overhead.
+        // XESTRATA_GDN_CHUNKED=0: token by token; =1: the scan from 64 tokens, untimed, on any GPU it builds on;
+        // XESTRATA_GDN_CHUNK_TC=0 or XESTRATA_PREFILL_FP32_REF=1: bypass XMX/PTX TC paths (FP32_REF forces token-by-token)
+        if (prefill_fp32_ref_enabled()) return false;
         static const int mode = [] { const int m = strata::env_auto("GDN_CHUNKED"); return m < 0 ? 2 : m; }();
         if (mode == 0 || T < 64) return false;
         ChunkPick& cp = chunk_pick(q);
@@ -964,7 +968,7 @@ struct Gdn {
                 cp.min_t = 64;
             }
         }
-        if (!cp.decided && mode == 2 && !kernels::has_form(q.get_device(), kernels::MatrixForm::wmma)) cp.decided = true;
+        if (!cp.decided && mode == 2 && !gdn_chunk_fast_available(q.get_device())) cp.decided = true;
         if (!cp.decided && T >= kChunkTimeMin) {
             const auto& forms = gdn_chunk_forms(q, HK, HV);
             if (forms.empty()) {
@@ -973,9 +977,21 @@ struct Gdn {
             }
             const int64_t n1 = 256, n2 = std::min<int64_t>(T, 2048);
             const size_t ns = (size_t) S * HV * S, ny = (size_t) n2 * HV * S;
-            float* st = sycl::malloc_device<float>(ns, q);
-            float* yy = sycl::malloc_device<float>(ny, q);
-            uint16_t* yo = with_out ? sycl::malloc_device<uint16_t>(ny, q) : nullptr;
+            const size_t st_b = ns * sizeof(float), yy_b = ny * sizeof(float), yo_b = ny * sizeof(uint16_t);
+            const int ord = core::Runtime::of_queue(q).ordinal();
+            float* st = nullptr;
+            float* yy = nullptr;
+            uint16_t* yo = nullptr;
+            {
+                const core::OnDevice on(ord);
+                const uint64_t max_b = core::max_alloc_bytes();
+                if (st_b <= max_b && yy_b <= max_b && (!with_out || yo_b <= max_b) &&
+                    gdn_chunk_prepare(q, HK, HV, n2)) {
+                    st = static_cast<float*>(gpu::alloc_device(st_b));
+                    yy = st != nullptr ? static_cast<float*>(gpu::alloc_device(yy_b)) : nullptr;
+                    yo = (with_out && yy != nullptr) ? static_cast<uint16_t*>(gpu::alloc_device(yo_b)) : nullptr;
+                }
+            }
             if (st != nullptr && yy != nullptr && (yo != nullptr || !with_out)) {
                 // the fastest of three runs after one that may compile the kernels: inside a prompt the engine's other
                 // streams (the experts' and PLE's copies) still run, and one run each moved the RX 9060 XT's choice
@@ -1036,11 +1052,14 @@ struct Gdn {
                                          "tokens, token by token until it can be timed\n", (long long) n2);
                 said = true;
             }
-            if (st != nullptr) sycl::free(st, q);
-            if (yy != nullptr) sycl::free(yy, q);
-            if (yo != nullptr) sycl::free(yo, q);
+            {
+                const core::OnDevice on(ord);
+                if (st != nullptr) gpu::free(st);
+                if (yy != nullptr) gpu::free(yy);
+                if (yo != nullptr) gpu::free(yo);
+            }
         }
-        return cp.decided && cp.form >= 0 && T >= cp.min_t;
+        return cp.decided && cp.form >= 0 && T >= cp.min_t && gdn_chunk_prepare(q, HK, HV, T);
     }
 };
 
