@@ -609,21 +609,31 @@ inline void k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2])
 // -16 offset taken from the sum of the QUANTIZED activations as for Q5_1 (ggml-cpu's exact sum of (q - 16) * u), not
 // from the q8_1 block's `ds.y`.
 constexpr int VDR_Q5_0 = 2;
-inline float vec_dot_q5_0_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs) {
-    const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
-    int sumi = 0, sumu = 0;
-    for (int i = 0; i < VDR_Q5_0; ++i) {
-        const uint32_t vl = (uint32_t) get_int_b2(bq5_0->qs, iqs + i);
-        const uint32_t vh = (uint32_t) get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
-        const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
-        const int vi0 = (int) ((vl & 0x0F0F0F0Fu) | q5_hi_bits(vh));
-        sumi = dp4a(vi0, u0, sumi);
-        const int vi1 = (int) (((vl >> 4) & 0x0F0F0F0Fu) | q5_hi_bits(vh >> 16));
-        sumi = dp4a(vi1, u1, sumi);
-        sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
+template<> struct Split<6> {   // Q5_0
+    struct W { int lo[VDR_Q5_0], hi[VDR_Q5_0]; float d; };
+    static W load(const void* vbq, int kbx, int iqs) {
+        const auto* b = static_cast<const block_q5_0*>(vbq) + kbx;
+        W w{};
+        for (int i = 0; i < VDR_Q5_0; ++i) {
+            const uint32_t vl = (uint32_t) get_int_b2(b->qs, iqs + i);
+            const uint32_t vh = (uint32_t) get_int_b2(b->qh, 0) >> (4 * (iqs + i));
+            w.lo[i] = (int) ((vl & 0x0F0F0F0Fu) | q5_hi_bits(vh));
+            w.hi[i] = (int) (((vl >> 4) & 0x0F0F0F0Fu) | q5_hi_bits(vh >> 16));
+        }
+        w.d = (float) b->d;
+        return w;
     }
-    return (float) bq5_0->d * low_half(bq8_1->ds) * (float) (sumi - 16 * sumu);
-}
+    static float apply(const W& w, const block_q8_1* x, int iqs) {
+        int sumi = 0, sumu = 0;
+        for (int i = 0; i < VDR_Q5_0; ++i) {
+            const int u0 = get_int_b4(x->qs, iqs + i), u1 = get_int_b4(x->qs, iqs + i + QI5_0);
+            sumi = dp4a(w.lo[i], u0, sumi);
+            sumi = dp4a(w.hi[i], u1, sumi);
+            sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
+        }
+        return w.d * low_half(x->ds) * (float) (sumi - 16 * sumu);
+    }
+};
 // Q4_0 (plain llama-quantize Q4_0 files: gate/up and most down projections; upstream 16bdc707): the codes are centred
 // (q - 8 as signed bytes) before the dot, the exact integer form ggml-cpu's q4_0 x q8_0 dot uses, rather than llama.cpp's
 // CUDA chain (uncentred codes minus 8 x the q8_1 block's float sum `ds.y`: 1.4e-2 against the float product on a real
@@ -634,31 +644,55 @@ inline int q4_0_centred(int v) {
     // 4-element SWAR centering: nibble n in [0..15] -> (n + 0x78) ^ 0x80 == int8(n - 8), carry-free (max 0x87).
     return (int) (((uint32_t) v + 0x78787878u) ^ 0x80808080u);
 }
-inline float vec_dot_q4_0_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs) {
-    const block_q4_0* bq4 = (const block_q4_0*) vbq + kbx;
-    int sumi = 0;
-    for (int i = 0; i < VDR_Q4_0; ++i) {
-        const int v = get_int_b2(bq4->qs, iqs + i);
-        sumi = dp4a(q4_0_centred((v >> 0) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i), sumi);
-        sumi = dp4a(q4_0_centred((v >> 4) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i + QI4_0), sumi);
+template<> struct Split<2> {   // Q4_0
+    struct W { int lo[VDR_Q4_0], hi[VDR_Q4_0]; float d; };
+    static W load(const void* vbq, int kbx, int iqs) {
+        const auto* b = static_cast<const block_q4_0*>(vbq) + kbx;
+        W w{};
+        for (int i = 0; i < VDR_Q4_0; ++i) {
+            const int v = get_int_b2(b->qs, iqs + i);
+            w.lo[i] = q4_0_centred(v & 0x0F0F0F0F);
+            w.hi[i] = q4_0_centred((v >> 4) & 0x0F0F0F0F);
+        }
+        w.d = (float) b->d;
+        return w;
     }
-    return (float) bq4->d * low_half(bq8_1->ds) * (float) sumi;
-}
-// Q4_1 (llama-quantize puts it on a few down projections of its Q4_0 files): the Q5_1 chain (Split<7> below) without
-// the fifth bit, the same min-term choice (the activations' own int8 codes)
-inline float vec_dot_q4_1_q8_1(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs) {
-    const block_q4_1* bq4_1 = (const block_q4_1*) vbq + kbx;
-    int sumi = 0, sumu = 0;
-    for (int i = 0; i < VDR_Q4_1; ++i) {
-        const int v = get_int_b4(bq4_1->qs, iqs + i);
-        const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI4_1);
-        sumi = dp4a((v >> 0) & 0x0F0F0F0F, u0, sumi);
-        sumi = dp4a((v >> 4) & 0x0F0F0F0F, u1, sumi);
-        sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
+    static float apply(const W& w, const block_q8_1* x, int iqs) {
+        int sumi = 0;
+        for (int i = 0; i < VDR_Q4_0; ++i) {
+            sumi = dp4a(w.lo[i], get_int_b4(x->qs, iqs + i), sumi);
+            sumi = dp4a(w.hi[i], get_int_b4(x->qs, iqs + i + QI4_0), sumi);
+        }
+        return w.d * low_half(x->ds) * (float) sumi;
     }
-    const float d8 = low_half(bq8_1->ds);
-    return (float) sumi * ((float) bq4_1->dm[0] * d8) + (float) sumu * ((float) bq4_1->dm[1] * d8);
-}
+};
+// Q4_1 takes the min term from the activations' own int8 codes, as Q5_1 below.
+template<> struct Split<3> {   // Q4_1
+    struct W { int lo[VDR_Q4_1], hi[VDR_Q4_1]; float d, m; };
+    static W load(const void* vbq, int kbx, int iqs) {
+        const auto* b = static_cast<const block_q4_1*>(vbq) + kbx;
+        W w{};
+        for (int i = 0; i < VDR_Q4_1; ++i) {
+            const int v = get_int_b4(b->qs, iqs + i);
+            w.lo[i] = v & 0x0F0F0F0F;
+            w.hi[i] = (v >> 4) & 0x0F0F0F0F;
+        }
+        w.d = (float) b->dm[0];
+        w.m = (float) b->dm[1];
+        return w;
+    }
+    static float apply(const W& w, const block_q8_1* x, int iqs) {
+        int sumi = 0, sumu = 0;
+        for (int i = 0; i < VDR_Q4_1; ++i) {
+            const int u0 = get_int_b4(x->qs, iqs + i), u1 = get_int_b4(x->qs, iqs + i + QI4_1);
+            sumi = dp4a(w.lo[i], u0, sumi);
+            sumi = dp4a(w.hi[i], u1, sumi);
+            sumu = dp4a(0x01010101, u1, dp4a(0x01010101, u0, sumu));
+        }
+        const float d8 = low_half(x->ds);
+        return (float) sumi * (w.d * d8) + (float) sumu * (w.m * d8);
+    }
+};
 // Q6_K gate/up (Unsloth's UD-Q6_K_XL experts; upstream 87659162): llama.cpp's integer chain verbatim
 // (vecdotq.cuh vec_dot_q6_K_q8_1_impl_mmvq / vec_dot_q6_K_q8_1) - signed per-16-element scales, the -32 offset folded
 // into the per-byte value, the q8_1 block's ds.low for the scales (Q6_K has no learned min); its split is below
@@ -667,12 +701,6 @@ constexpr int VDR_Q6_K = 1;
 // _impl_mmvq, VDR 1 - QI 16 calls a block, each one 32-bit word of the quants against four q8_1 blocks (Split<11> below)
 constexpr int VDR_Q3_K = 1;
 
-template<float (*DOT)(const void*, const block_q8_1*, int, int)>
-struct WholeDot {
-    struct W { const void* v; int kbx; };
-    static W load(const void* vbq, int kbx, int iqs) { (void) iqs; return {vbq, kbx}; }
-    static float apply(const W& r, const block_q8_1* bq8_1, int iqs) { return DOT(r.v, bq8_1, r.kbx, iqs); }
-};
 // Unsloth's expert formats decode each weight word once for a group's entries and a window's columns (upstream
 // e65858f8, its KqSplit): `load` takes the weight words, the unpacked scales and the block scale, `apply` the
 // activations and the same integer chain and float expression as the whole dot above, so every entry's sum is the
@@ -780,9 +808,6 @@ template<> struct Split<8> {   // Q8_0
         return r.d * low_half(bq8_1->ds) * (float) sumi;
     }
 };
-template<> struct Split<6> : WholeDot<vec_dot_q5_0_q8_1> {};    // Q5_0
-template<> struct Split<2> : WholeDot<vec_dot_q4_0_q8_1> {};    // Q4_0
-template<> struct Split<3> : WholeDot<vec_dot_q4_1_q8_1> {};    // Q4_1
 template<> struct Split<14> {   // Q6_K: the whole dot's chain, the weight words and scales loaded once
     struct W { int vl, vh; int8_t sc[QR6_K]; float d; int bq8_offset; };
     static W load(const void* vbq, int kbx, int iqs) {
@@ -1550,6 +1575,31 @@ constexpr int GU_ROWS = 8;     // rows per work-group (one sub-group each)
 // entries (a window's tokens routed to one expert) a pass over the row; the verify window of --spec 4 fits in one
 constexpr int kEntriesPass = 4;
 
+// A captured graph cannot size its launch from the live plan. Keep a bounded pool of work-groups and stride
+// across the packed (expert, output tile) pairs; only the prefix published by the plan is addressable.
+struct ExpertTileGrid {
+    int tiles;
+    size_t groups;
+    size_t workers;
+
+    sycl::nd_range<2> range(size_t wg) const {
+        if (workers != 0) return {{1, std::min(workers, groups * (size_t) tiles) * wg}, {1, wg}};
+        return {{groups, (size_t) tiles * wg}, {1, wg}};
+    }
+    struct Cursor {
+        int work, end, step, tiles, col;
+        bool active() const { return work < end; }
+        bool has_next() const { return work + step < end; }
+        void advance() { work += step; }
+        int group() const { return tiles != 0 ? work / tiles : work; }
+        int column() const { return tiles != 0 ? work % tiles : col; }
+    };
+    Cursor begin(sycl::nd_item<2> it, int live) const {
+        if (workers != 0) return {(int) it.get_group(1), live * tiles, (int) it.get_group_range(1), tiles, 0};
+        return {(int) it.get_group(0), live, (int) it.get_group_range(0), 0, (int) it.get_group(1)};
+    }
+};
+
 // The experts' projections: LPR lanes a row (seg_dot), GU_ROWS sub-groups a work-group, so a work-group covers
 // GU_ROWS * kWarp / LPR rows.  A row in range for some lanes of a sub-group and not others is masked per segment,
 // with no early return, so the segment shuffles see the whole sub-group.
@@ -1558,23 +1608,24 @@ constexpr int kEntriesPass = 4;
 template<int TG, int LPR, int NE, bool FX>
 sycl::event launch_native_gu_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
-                                  const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part) {
+                                  const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part, size_t workers) {
     constexpr int RPW = kWarp / LPR;
     const int row_lo = part == 1 ? (int) L.n_ff : 0, row_hi = part == 0 ? (int) L.n_ff : (int) (2 * L.n_ff);
-    const size_t xgroups = (size_t) ((row_hi - row_lo + (int64_t) GU_ROWS * RPW - 1) / ((int64_t) GU_ROWS * RPW));
-    return q.parallel_for(sycl::nd_range<2>({cap_groups, xgroups * GU_ROWS * kWarp}, {1, (size_t) GU_ROWS * kWarp}),
+    const ExpertTileGrid grid{(row_hi - row_lo + GU_ROWS * RPW - 1) / (GU_ROWS * RPW), cap_groups, workers};
+    return q.parallel_for(grid.range(size_t{GU_ROWS} * kWarp),
                           [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-        const int row0 = row_lo + ((int) it.get_group(1) * GU_ROWS + warp) * RPW;
-        if (row0 >= row_hi) return;                                          // the whole sub-group
-        const int row = row0 + lane / LPR, seg_lane = lane % LPR;
-        const bool valid = row < row_hi;
-        const bool is_up = row >= L.n_ff;
-        const int r = valid ? (is_up ? row - (int) L.n_ff : row) : 0;
-        const int nb = valid ? (int) (L.n_embd / Fmt<TG>::qk) : 0, xb = (int) (L.n_embd / 32);
-        // the groups g, g + grid rows, ...: a group's rows are the same code in the same order whatever the grid
-        for (int g = (int) it.get_group(0); g < *n_groups; g += (int) it.get_group_range(0)) {
+        const int seg_lane = lane % LPR;
+        const int xb = (int) (L.n_embd / 32), nb_all = (int) (L.n_embd / Fmt<TG>::qk);
+        for (auto tile = grid.begin(it, *n_groups); tile.active(); tile.advance()) {
+            const int g = tile.group();
+            const int row0 = row_lo + (tile.column() * GU_ROWS + warp) * RPW;
+            if (row0 >= row_hi) continue;   // the whole sub-group
+            const int row = row0 + lane / LPR;
+            const bool valid = row < row_hi, is_up = row >= L.n_ff;
+            const int r = valid ? (is_up ? row - (int) L.n_ff : row) : 0;
+            const int nb = valid ? nb_all : 0;
             const uint8_t* blob = (const uint8_t*) grp_ptr[g];
             const uint8_t* wr = blob + (is_up && valid ? L.up_off + (size_t) r * L.up_row : (size_t) r * L.gu_row);
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -1583,7 +1634,7 @@ sycl::event launch_native_gu_impl(sycl::queue& q, size_t cap_groups, const unsig
                 IndexedAct<NE> xs{xq, {}, xb};
                 for (int j = 0; j < NE; ++j) xs.row[j] = ent_tok[j < n ? e + j : e];
                 float s[NE];
-                seg_dot_multi<TG, LPR, NE, FX>(sg, wr, xs, n, nb, (int) (L.n_embd / Fmt<TG>::qk), seg_lane, s);
+                seg_dot_multi<TG, LPR, NE, FX>(sg, wr, xs, n, nb, nb_all, seg_lane, s);
                 if (valid && seg_lane == 0) {
                     const float ts = nvfp4::tail_scale(blob, L.tail_off, is_up ? 1 : 0);   // NVFP4's s_gate / s_up
                     for (int j = 0; j < n; ++j)
@@ -1596,13 +1647,13 @@ sycl::event launch_native_gu_impl(sycl::queue& q, size_t cap_groups, const unsig
 template<int TG, int LPR, int NE = kEntriesPass>
 sycl::event launch_native_gu(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                              const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
-                             const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part = -1) {
+                             const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part = -1, size_t workers = 0) {
     if constexpr (has_fx_mode<TG, true>())
         if (exact_sums())
             return launch_native_gu_impl<TG, LPR, NE, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L,
-                                                            gate, up, part);
+                                                            gate, up, part, workers);
     return launch_native_gu_impl<TG, LPR, NE, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate,
-                                                     up, part);
+                                                     up, part, workers);
 }
 
 // The latent A's gate/up LPR / entries-a-pass, chosen per device by timing at the window's init (the current
@@ -1618,14 +1669,16 @@ template<int TG>
 sycl::event launch_native_gu_tuned(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
                                    const block_q8_1* xq, NativeExpertLayout L, float* gate, float* up, int part,
-                                   int lpr, int ne) {
-#define EDGE_GU_CASE(LP, N) if (lpr == (LP) && ne == (N)) return launch_native_gu<TG, LP, N>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up, part)
+                                   int lpr, int ne, size_t workers) {
+    if (workers != 0 && ne == 8)
+        return launch_native_gu<TG, GU_LPR, 8>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up, part, workers);
+#define EDGE_GU_CASE(LP, N) if (lpr == (LP) && ne == (N)) return launch_native_gu<TG, LP, N>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up, part, workers)
     EDGE_GU_CASE(16, 2); EDGE_GU_CASE(16, 4);
     if constexpr (latent_a_tuned<TG>()) {
         EDGE_GU_CASE(8, 4); EDGE_GU_CASE(8, 8); EDGE_GU_CASE(16, 8); EDGE_GU_CASE(32, 4); EDGE_GU_CASE(32, 8);
     }
 #undef EDGE_GU_CASE
-    return launch_native_gu<TG, GU_LPR, kEntriesPass>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up, part);
+    return launch_native_gu<TG, GU_LPR, kEntriesPass>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up, part, workers);
 }
 
 // The latent A's gate/up form: LPR lanes a row and NE entries a pass, timed per device at the window's init.
@@ -1657,8 +1710,8 @@ std::pair<int, int> latent_a_choice(sycl::queue& q, const NativeExpertLayout& L)
 // dispatch, so the timing runs the kernel the decode runs.
 void launch_gu_rows(sycl::queue& q, int ty, size_t cg, const unsigned long long* ptr, const int32_t* starts,
                     const int32_t* count, const int32_t* toks, const block_q8_1* x, const NativeExpertLayout& L,
-                    float* gate, float* up, int part, int lpr, int ne) {
-#define EDGE_GU_TYPE(T) case T: launch_native_gu_tuned<T>(q, cg, ptr, starts, count, toks, x, L, gate, up, part, lpr, ne); return
+                    float* gate, float* up, int part, int lpr, int ne, size_t workers = 0) {
+#define EDGE_GU_TYPE(T) case T: launch_native_gu_tuned<T>(q, cg, ptr, starts, count, toks, x, L, gate, up, part, lpr, ne, workers); return
     switch (ty) {
         EDGE_GU_TYPE(16); EDGE_GU_TYPE(17); EDGE_GU_TYPE(18); EDGE_GU_TYPE(21); EDGE_GU_TYPE(22); EDGE_GU_TYPE(23);
         EDGE_GU_TYPE(29); EDGE_GU_TYPE(19); EDGE_GU_TYPE(42); EDGE_GU_TYPE(12); EDGE_GU_TYPE(13); EDGE_GU_TYPE(8);
@@ -1669,31 +1722,33 @@ void launch_gu_rows(sycl::queue& q, int ty, size_t cg, const unsigned long long*
     }
 #undef EDGE_GU_TYPE
 }
-template<int TD, int LPR, bool FX>
+template<int TD, int LPR, int NE, bool FX>
 sycl::event launch_native_down_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                     const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
-                                    const block_q8_1* hq, NativeExpertLayout L, float* out) {
+                                    const block_q8_1* hq, NativeExpertLayout L, float* out, size_t workers) {
     constexpr int RPW = kWarp / LPR;
-    const size_t xgroups = (size_t) ((L.n_embd + (int64_t) 8 * RPW - 1) / ((int64_t) 8 * RPW));
-    return q.parallel_for(sycl::nd_range<2>({cap_groups, xgroups * 8 * kWarp}, {1, (size_t) 8 * kWarp}),
+    const ExpertTileGrid grid{(int) ((L.n_embd + int64_t{8} * RPW - 1) / (int64_t{8} * RPW)), cap_groups, workers};
+    return q.parallel_for(grid.range(size_t{8} * kWarp),
                           [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-        const int r0 = ((int) it.get_group(1) * 8 + warp) * RPW;
-        if (r0 >= L.n_embd) return;                                          // the whole sub-group
-        const int r = r0 + lane / LPR, seg_lane = lane % LPR;
-        const bool valid = r < L.n_embd;
-        const int nb = valid ? (int) (L.n_ff / Fmt<TD>::qk) : 0, hb = (int) (L.n_ff / 32);
-        for (int g = (int) it.get_group(0); g < *n_groups; g += (int) it.get_group_range(0)) {   // as gate/up
+        const int seg_lane = lane % LPR, hb = (int) (L.n_ff / 32), nb_all = (int) (L.n_ff / Fmt<TD>::qk);
+        for (auto tile = grid.begin(it, *n_groups); tile.active(); tile.advance()) {
+            const int g = tile.group();
+            const int r0 = (tile.column() * 8 + warp) * RPW;
+            if (r0 >= L.n_embd) continue;   // the whole sub-group
+            const int r = r0 + lane / LPR;
+            const bool valid = r < L.n_embd;
+            const int nb = valid ? nb_all : 0;
             const uint8_t* blob = (const uint8_t*) grp_ptr[g];
             const uint8_t* wr = blob + L.down_off + (size_t) (valid ? r : 0) * L.d_row;
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
-            for (int e = e0; e < e1; e += kEntriesPass) {
-                const int n = sycl::min(kEntriesPass, e1 - e);
+            for (int e = e0; e < e1; e += NE) {
+                const int n = sycl::min(NE, e1 - e);
                 const ContigAct xs{hq + (size_t) e * hb, hb};
-                float s[kEntriesPass];
-                seg_dot_multi<TD, LPR, kEntriesPass, FX, ContigAct, void, false>(
-                    sg, wr, xs, n, nb, (int) (L.n_ff / Fmt<TD>::qk), seg_lane, s);
+                float s[NE];
+                seg_dot_multi<TD, LPR, NE, FX, ContigAct, void, false>(
+                    sg, wr, xs, n, nb, nb_all, seg_lane, s);
                 if (valid && seg_lane == 0) {
                     const float ts = nvfp4::tail_scale(blob, L.tail_off, 2);   // NVFP4's s_down
                     for (int j = 0; j < n; ++j)
@@ -1703,15 +1758,15 @@ sycl::event launch_native_down_impl(sycl::queue& q, size_t cap_groups, const uns
         }
     });
 }
-template<int TD, int LPR>
+template<int TD, int LPR, int NE = kEntriesPass>
 sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
-                               const block_q8_1* hq, NativeExpertLayout L, float* out) {
+                               const block_q8_1* hq, NativeExpertLayout L, float* out, size_t workers = 0) {
     if constexpr (has_fx_mode<TD, false>())
         if (exact_sums())
-            return launch_native_down_impl<TD, LPR, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
-                                                          out);
-    return launch_native_down_impl<TD, LPR, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return launch_native_down_impl<TD, LPR, NE, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
+                                                          out, workers);
+    return launch_native_down_impl<TD, LPR, NE, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers);
 }
 
 // ---------------------------------------------------------------- the Volta experts (upstream f6330507)
@@ -1724,24 +1779,25 @@ sycl::event launch_native_down(sycl::queue& q, size_t cap_groups, const unsigned
 // its CUDA default's 32 lanes a row), so the output is bitwise the default kernels'.
 constexpr int kM8Rows = 64;   // weight rows a work-group
 
-template<int TG, int LPR, bool FX, bool COMPACT = false>
+template<int TG, int LPR, int NE, bool FX, bool COMPACT = false>
 sycl::event launch_native_gu_fused_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
-                                        const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
+                                        const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, size_t workers = 0) {
     static_assert(!COMPACT || TG == 22);
     using GT = std::conditional_t<COMPACT, uint32_t, typename GridOf<TG>::T>;
     constexpr int NG = COMPACT ? 16 : GridOf<TG>::N, RPW = kWarp / LPR, WG = GU_ROWS * kWarp;
     static_assert(kM8Rows % (GU_ROWS * RPW) == 0, "whole passes");
     const int xb = (int) (L.n_embd / 32);
     const float lim = expert_swiglu_limit();
+    const ExpertTileGrid tiles{(int) (L.n_ff / 32), cap_groups, workers};
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<GT, 1> sgrid(sycl::range<1>(NG > 0 ? NG : 1), h);
-        sycl::local_accessor<float, 1> res(sycl::range<1>((size_t) kEntriesPass * kM8Rows), h);
-        sycl::local_accessor<int, 1> sx(sycl::range<1>((size_t) kEntriesPass * xb * 9), h);   // 36-byte blocks
-        h.parallel_for(sycl::nd_range<2>({cap_groups, (size_t) (L.n_ff / 32) * WG}, {1, WG}),
+        sycl::local_accessor<float, 1> res(sycl::range<1>((size_t) NE * kM8Rows), h);
+        sycl::local_accessor<int, 1> sx(sycl::range<1>((size_t) NE * xb * 9), h);   // 36-byte blocks
+        h.parallel_for(tiles.range(WG),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
-            const int g = (int) it.get_group(0);
-            if (g >= *n_groups) return;   // the whole work-group
+            auto tile = tiles.begin(it, *n_groups);
+            if (!tile.active()) return;   // the whole work-group
             const sycl::sub_group sg = it.get_sub_group();
             const int tid = (int) it.get_local_id(1);
             const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
@@ -1755,153 +1811,161 @@ sycl::event launch_native_gu_fused_impl(sycl::queue& q, size_t cap_groups, const
                 grid = sgrid.template get_multi_ptr<sycl::access::decorated::no>().get();
             }
             const auto* sxb = reinterpret_cast<const block_q8_1*>(sx.template get_multi_ptr<sycl::access::decorated::no>().get());
-            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
-            const int nb = (int) (L.n_embd / Fmt<TG>::qk), hb = (int) (L.n_ff / 32);
-            const int e0 = grp_start[g], e1 = grp_start[g + 1];
-            const int r0 = (int) it.get_group(1) * 32;
-            const ContigAct xs{sxb, xb};
-            for (int c0 = e0; c0 < e1; c0 += kEntriesPass) {
-                const int cn = sycl::min(kEntriesPass, e1 - c0);
-                sycl::group_barrier(it.get_group());
-                for (int j = 0; j < cn; ++j) {
-                    const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
-                    for (int i = tid; i < xb * 9; i += WG) sx[j * xb * 9 + i] = src[i];
-                }
-                sycl::group_barrier(it.get_group());
-                for (int p = 0; p < kM8Rows / (GU_ROWS * RPW); ++p) {
-                    const int i = (p * GU_ROWS + warp) * RPW + lane / LPR;   // gate row r0 + i, or up row r0 + i - 32
-                    const uint8_t* wr = blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
-                    float s[kEntriesPass];
-                    if constexpr (NG > 0)
-                        seg_dot_multi<TG, LPR, kEntriesPass, FX>(sg, wr, xs, cn, nb, nb, seg_lane, s, grid);
-                    else seg_dot_multi<TG, LPR, kEntriesPass, FX>(sg, wr, xs, cn, nb, nb, seg_lane, s);
-                    if (seg_lane == 0) {
-                        const float ts = nvfp4::tail_scale(blob, L.tail_off, i < 32 ? 0 : 1);   // NVFP4's s_gate / s_up
-                        for (int j = 0; j < cn; ++j) res[j * kM8Rows + i] = L.tail_off ? s[j] * ts : s[j];
+            for (; tile.active(); tile.advance()) {
+                const int g = tile.group(), col = tile.column();
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const int nb = (int) (L.n_embd / Fmt<TG>::qk), hb = (int) (L.n_ff / 32);
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                const int r0 = col * 32;
+                const ContigAct xs{sxb, xb};
+                for (int c0 = e0; c0 < e1; c0 += NE) {
+                    const int cn = sycl::min(NE, e1 - c0);
+                    sycl::group_barrier(it.get_group());
+                    for (int j = 0; j < cn; ++j) {
+                        const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+                        for (int i = tid; i < xb * 9; i += WG) sx[j * xb * 9 + i] = src[i];
                     }
-                }
-                sycl::group_barrier(it.get_group());
-                if (warp < cn) {   // native_expert_grouped's one-pass SwiGLU + q8_1 on entry c0 + warp's block
-                    // the SwiGLU (after GLM-5.3-Flash's clamp; none elsewhere) and the int8 scale of canon_math.hpp,
-                    // as native_expert_grouped's pass
-                    float gv = res[warp * kM8Rows + lane], uv = res[warp * kM8Rows + 32 + lane];
-                    float hv;
-                    if (L.act == kActSitu) {
-                        hv = situ(gv, uv, L.situ_beta, L.situ_linear_beta);
-                    } else {
-                        swiglu_clamp(gv, uv, lim);
-                        hv = canon::silu_mul(gv, uv);
+                    sycl::group_barrier(it.get_group());
+                    for (int p = 0; p < kM8Rows / (GU_ROWS * RPW); ++p) {
+                        const int i = (p * GU_ROWS + warp) * RPW + lane / LPR;   // gate row r0 + i, or up row r0 + i - 32
+                        const uint8_t* wr = blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
+                        float s[NE];
+                        if constexpr (NG > 0)
+                            seg_dot_multi<TG, LPR, NE, FX>(sg, wr, xs, cn, nb, nb, seg_lane, s, grid);
+                        else seg_dot_multi<TG, LPR, NE, FX>(sg, wr, xs, cn, nb, nb, seg_lane, s);
+                        if (seg_lane == 0) {
+                            const float ts = nvfp4::tail_scale(blob, L.tail_off, i < 32 ? 0 : 1);   // NVFP4's s_gate / s_up
+                            for (int j = 0; j < cn; ++j) res[j * kM8Rows + i] = L.tail_off ? s[j] * ts : s[j];
+                        }
                     }
-                    auto* y = reinterpret_cast<uint8_t*>(hq + (size_t) (c0 + warp) * hb + it.get_group(1));
-                    q8act::q8_1_block<q8act::Canon<32>>(sg, hv, y, lane);
+                    sycl::group_barrier(it.get_group());
+                    if (warp < cn) {   // native_expert_grouped's one-pass SwiGLU + q8_1 on entry c0 + warp's block
+                        // the SwiGLU (after GLM-5.3-Flash's clamp; none elsewhere) and the int8 scale of canon_math.hpp,
+                        // as native_expert_grouped's pass
+                        float gv = res[warp * kM8Rows + lane], uv = res[warp * kM8Rows + 32 + lane];
+                        float hv;
+                        if (L.act == kActSitu) {
+                            hv = situ(gv, uv, L.situ_beta, L.situ_linear_beta);
+                        } else {
+                            swiglu_clamp(gv, uv, lim);
+                            hv = canon::silu_mul(gv, uv);
+                        }
+                        auto* y = reinterpret_cast<uint8_t*>(hq + (size_t) (c0 + warp) * hb + col);
+                        q8act::q8_1_block<q8act::Canon<32>>(sg, hv, y, lane);
+                    }
                 }
             }
         });
     });
 }
-template<int TG, int LPR>
+template<int TG, int LPR, int NE = kEntriesPass>
 sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
-                                   const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
+                                   const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq, size_t workers = 0) {
     if constexpr (TG == 22) {
         static const bool on = strata::env_auto("IQ2S_SLM_OPT") != 0;
         const auto local_bytes = q.get_device().get_info<sycl::info::device::local_mem_size>();
-        const size_t needed = 16 * sizeof(uint32_t) + kEntriesPass * (kM8Rows * sizeof(float) +
+        const size_t needed = 16 * sizeof(uint32_t) + NE * (kM8Rows * sizeof(float) +
                               (size_t) (L.n_embd / 32) * sizeof(block_q8_1));
         if (on && local_bytes >= needed) {
             if (exact_sums())
-                return launch_native_gu_fused_impl<22, LPR, true, true>(q, cap_groups, grp_ptr, grp_start, n_groups,
-                                                                      ent_tok, xq, L, hq);
-            return launch_native_gu_fused_impl<22, LPR, false, true>(q, cap_groups, grp_ptr, grp_start, n_groups,
-                                                                   ent_tok, xq, L, hq);
+                return launch_native_gu_fused_impl<22, LPR, NE, true, true>(q, cap_groups, grp_ptr, grp_start, n_groups,
+                                                                      ent_tok, xq, L, hq, workers);
+            return launch_native_gu_fused_impl<22, LPR, NE, false, true>(q, cap_groups, grp_ptr, grp_start, n_groups,
+                                                                   ent_tok, xq, L, hq, workers);
         }
     }
     if constexpr (has_fx_mode<TG, true>())
         if (exact_sums())
-            return launch_native_gu_fused_impl<TG, LPR, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq,
-                                                              L, hq);
-    return launch_native_gu_fused_impl<TG, LPR, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq);
+            return launch_native_gu_fused_impl<TG, LPR, NE, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq,
+                                                              L, hq, workers);
+    return launch_native_gu_fused_impl<TG, LPR, NE, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_tok, xq, L, hq, workers);
 }
 
 // WS (STRATA_DOWN_WS, upstream 6a6d58ad0: down_ws_on): the work-group's kM8Rows weight rows are first copied into
 // local memory, 16 bytes a load where the rows' start allows, and the row dots read that copy.  The copy keeps the
 // rows' start address modulo 16, so every load inside a row sees the alignment it has in device memory, and the sums
 // are the same code on the same bytes: the output is bitwise the kernel's without WS.
-template<int TD, int LPR, bool WS, bool FX>
+template<int TD, int LPR, bool WS, int NE, bool FX>
 sycl::event launch_native_down_lds_impl(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                         const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
-                                        const block_q8_1* hq, NativeExpertLayout L, float* out) {
+                                        const block_q8_1* hq, NativeExpertLayout L, float* out, size_t workers = 0) {
     constexpr int RPW = kWarp / LPR, WG = 8 * kWarp;
     static_assert(kM8Rows % (8 * RPW) == 0, "whole passes");
     const int hb = (int) (L.n_ff / 32);
     const size_t wvecs = WS ? ((size_t) kM8Rows * L.d_row + 15) / 16 + 1 : 1;   // + 1: room to keep the alignment
+    const ExpertTileGrid tiles{(int) ((L.n_embd + kM8Rows - 1) / kM8Rows), cap_groups, workers};
     return q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<int, 1> sh(sycl::range<1>((size_t) kEntriesPass * hb * 9), h);
+        sycl::local_accessor<int, 1> sh(sycl::range<1>((size_t) NE * hb * 9), h);
         sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> sw(sycl::range<1>(wvecs), h);
-        h.parallel_for(sycl::nd_range<2>({cap_groups, (size_t) ((L.n_embd + kM8Rows - 1) / kM8Rows) * WG}, {1, WG}),
+        h.parallel_for(tiles.range(WG),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
-            const int g = (int) it.get_group(0);
-            if (g >= *n_groups) return;
             const sycl::sub_group sg = it.get_sub_group();
             const int tid = (int) it.get_local_id(1);
             const int warp = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
             const int seg_lane = lane % LPR;
             const auto* shb = reinterpret_cast<const block_q8_1*>(sh.template get_multi_ptr<sycl::access::decorated::no>().get());
-            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
-            const int e0 = grp_start[g], e1 = grp_start[g + 1];
-            const int rb = (int) it.get_group(1) * kM8Rows;   // the work-group's first row
-            [[maybe_unused]] const uint8_t* lw = nullptr;     // its rows in local memory (WS)
-            if constexpr (WS) {
-                const uint8_t* wbase = blob + L.down_off + (size_t) rb * L.d_row;
-                const size_t nbytes = (size_t) sycl::min(kM8Rows, (int) L.n_embd - rb) * L.d_row;
-                const size_t off = (size_t) ((uintptr_t) wbase & 15);
-                uint8_t* lb = reinterpret_cast<uint8_t*>(sw.template get_multi_ptr<sycl::access::decorated::no>().get());
-                if (off == 0 && nbytes % 16 == 0) {
-                    const auto* src = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wbase);
-                    for (size_t i = (size_t) tid; i < nbytes / 16; i += WG) sw[i] = src[i];
-                } else {
-                    for (size_t i = (size_t) tid; i < nbytes; i += WG) lb[off + i] = wbase[i];
+            for (auto tile = tiles.begin(it, *n_groups); tile.active(); tile.advance()) {
+                const int g = tile.group();
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                const int rb = tile.column() * kM8Rows;   // the work-group's first row
+                [[maybe_unused]] const uint8_t* lw = nullptr;     // its rows in local memory (WS)
+                if constexpr (WS) {
+                    const uint8_t* wbase = blob + L.down_off + (size_t) rb * L.d_row;
+                    const size_t nbytes = (size_t) sycl::min(kM8Rows, (int) L.n_embd - rb) * L.d_row;
+                    const size_t off = (size_t) ((uintptr_t) wbase & 15);
+                    uint8_t* lb = reinterpret_cast<uint8_t*>(sw.template get_multi_ptr<sycl::access::decorated::no>().get());
+                    if (off == 0 && nbytes % 16 == 0) {
+                        const auto* src = reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wbase);
+                        for (size_t i = (size_t) tid; i < nbytes / 16; i += WG) sw[i] = src[i];
+                    } else {
+                        for (size_t i = (size_t) tid; i < nbytes; i += WG) lb[off + i] = wbase[i];
+                    }
+                    lw = lb + off;   // made visible by the barrier before the entries' activations are read
                 }
-                lw = lb + off;   // made visible by the barrier before the entries' activations are read
-            }
-            const ContigAct xs{shb, hb};
-            for (int c0 = e0; c0 < e1; c0 += kEntriesPass) {
-                const int cn = sycl::min(kEntriesPass, e1 - c0);
-                sycl::group_barrier(it.get_group());
-                const int* src = (const int*) (hq + (size_t) c0 * hb);   // a group's entries are contiguous
-                for (int i = tid; i < cn * hb * 9; i += WG) sh[i] = src[i];
-                sycl::group_barrier(it.get_group());
-                for (int p = 0; p < kM8Rows / (8 * RPW); ++p) {
-                    const int r0 = (int) it.get_group(1) * kM8Rows + (p * 8 + warp) * RPW;
-                    if (r0 >= L.n_embd) break;                                       // the whole sub-group
-                    const int r = r0 + lane / LPR;
-                    const bool valid = r < L.n_embd;
-                    const int nb = valid ? (int) (L.n_ff / Fmt<TD>::qk) : 0;
-                    float s[kEntriesPass];
-                    const uint8_t* wr = WS ? lw + (size_t) (valid ? r - rb : 0) * L.d_row
-                                           : blob + L.down_off + (size_t) (valid ? r : 0) * L.d_row;
-                    seg_dot_multi<TD, LPR, kEntriesPass, FX, ContigAct, void, false>(
-                        sg, wr, xs, cn, nb, (int) (L.n_ff / Fmt<TD>::qk), seg_lane, s);
-                    if (valid && seg_lane == 0) {
-                        const float ts = nvfp4::tail_scale(blob, L.tail_off, 2);   // NVFP4's s_down
-                        for (int j = 0; j < cn; ++j)
-                            out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = L.tail_off ? s[j] * ts : s[j];
+                const ContigAct xs{shb, hb};
+                for (int c0 = e0; c0 < e1; c0 += NE) {
+                    const int cn = sycl::min(NE, e1 - c0);
+                    sycl::group_barrier(it.get_group());
+                    const int* src = (const int*) (hq + (size_t) c0 * hb);   // a group's entries are contiguous
+                    for (int i = tid; i < cn * hb * 9; i += WG) sh[i] = src[i];
+                    sycl::group_barrier(it.get_group());
+                    for (int p = 0; p < kM8Rows / (8 * RPW); ++p) {
+                        const int r0 = rb + (p * 8 + warp) * RPW;
+                        if (r0 >= L.n_embd) break;                                       // the whole sub-group
+                        const int r = r0 + lane / LPR;
+                        const bool valid = r < L.n_embd;
+                        const int nb = valid ? (int) (L.n_ff / Fmt<TD>::qk) : 0;
+                        float s[NE];
+                        const uint8_t* wr = WS ? lw + (size_t) (valid ? r - rb : 0) * L.d_row
+                                               : blob + L.down_off + (size_t) (valid ? r : 0) * L.d_row;
+                        seg_dot_multi<TD, LPR, NE, FX, ContigAct, void, false>(
+                            sg, wr, xs, cn, nb, (int) (L.n_ff / Fmt<TD>::qk), seg_lane, s);
+                        if (valid && seg_lane == 0) {
+                            const float ts = nvfp4::tail_scale(blob, L.tail_off, 2);   // NVFP4's s_down
+                            for (int j = 0; j < cn; ++j)
+                                out[(size_t) ent_dst[c0 + j] * L.n_embd + r] = L.tail_off ? s[j] * ts : s[j];
+                        }
                     }
                 }
+                // The next expert's weight tile cannot overwrite SLM while this one is still being read.
+                if constexpr (WS)
+                    if (tile.has_next()) sycl::group_barrier(it.get_group());
             }
         });
     });
 }
-template<int TD, int LPR, bool WS = false>
+template<int TD, int LPR, bool WS = false, int NE = kEntriesPass>
 sycl::event launch_native_down_lds(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
-                                   const block_q8_1* hq, NativeExpertLayout L, float* out) {
+                                   const block_q8_1* hq, NativeExpertLayout L, float* out, size_t workers = 0) {
     if constexpr (has_fx_mode<TD, false>())
         if (exact_sums())
-            return launch_native_down_lds_impl<TD, LPR, WS, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst,
-                                                                  hq, L, out);
-    return launch_native_down_lds_impl<TD, LPR, WS, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
-                                                           out);
+            return launch_native_down_lds_impl<TD, LPR, WS, NE, true>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst,
+                                                                  hq, L, out, workers);
+    return launch_native_down_lds_impl<TD, LPR, WS, NE, false>(q, cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
+                                                              out, workers);
 }
 
 // Mode 8 on the queue's device: the default, where its local memory fits (the callers check it; the same bits as the
@@ -4169,7 +4233,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups, int mode8_override) {
+                           int64_t grid_groups, int mode8_override, int verify_rows) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     auto& q = queue_for(stream);   // in order: the launches below follow one another
     const float lim = expert_swiglu_limit();
@@ -4190,33 +4254,44 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool had = L.had_block > 0;
     const bool m8 = !(grid_groups > 0 && grid_groups < cap_groups) && !had &&
                     (mode8_override < 0 ? exp_mode8(q) : mode8_override != 0);
-    const size_t xbytes = (size_t) kEntriesPass * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+    const size_t workers = verify_rows > 0 ? 4 * (size_t) q.get_device().get_info<sycl::info::device::max_compute_units>() : 0;
+    // The 4- and 8-entry forms call the same per-row dot, with the same lanes, reduction and FP contraction
+    // policy. A wider batch only adds independent accumulators; it must not change a row already in the batch.
+    constexpr int kVerifyEntries = 8;
+    const int entries = verify_rows > kEntriesPass ? kVerifyEntries : kEntriesPass;
+    // Pick the same SLM or global-memory form at every verify width, including on devices with little SLM.
+    const size_t slm_entries = (size_t) (workers != 0 ? kVerifyEntries : kEntriesPass);
+    const size_t xbytes = slm_entries * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
     const size_t grid_bytes = L.gu_type == 22 ? sizeof(iq2s_grid) : L.gu_type == 16 ? sizeof(iq2xxs_grid)
                               : L.gu_type == 18 ? sizeof(iq3xxs_grid) : L.gu_type == 21 ? sizeof(iq3s_grid) : 0;
     const bool fused_gu = m8 && L.has_gate && L.act != kActRelu2 && (L.up_type < 0 || L.up_type == L.gu_type) &&
                           (L.gu_type == 16 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
                            L.gu_type == 23 || L.gu_type == nvfp4::kType) &&
-                          grid_bytes + xbytes + (size_t) kEntriesPass * kM8Rows * sizeof(float) <= local_mem_bytes(q);
-    const size_t hbytes = (size_t) kEntriesPass * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+                          grid_bytes + xbytes + slm_entries * kM8Rows * sizeof(float) <= local_mem_bytes(q);
+    const size_t hbytes = slm_entries * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
     const bool lds_down = m8 && (L.d_type == 20 || L.d_type == 42 || L.d_type == nvfp4::kType) &&
                           hbytes <= local_mem_bytes(q);
     const bool ws_down = lds_down && down_ws_on(q) && hbytes + (size_t) kM8Rows * L.d_row + 32 <= local_mem_bytes(q);
     if (fused_gu) {
-        const size_t cgs = (size_t) cap_groups;
-        switch (L.gu_type) {
-            case 16: launch_native_gu_fused<16, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 18: launch_native_gu_fused<18, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 21: launch_native_gu_fused<21, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 22: launch_native_gu_fused<22, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 40: launch_native_gu_fused<40, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default: launch_native_gu_fused<23, GU_LPR>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-        }
+        auto launch = [&]<int NE>() {
+            const size_t cgs = (size_t) cap_groups;
+            switch (L.gu_type) {
+                case 16: launch_native_gu_fused<16, GU_LPR, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, workers); break;
+                case 18: launch_native_gu_fused<18, GU_LPR, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, workers); break;
+                case 21: launch_native_gu_fused<21, GU_LPR, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, workers); break;
+                case 22: launch_native_gu_fused<22, GU_LPR, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, workers); break;
+                case 40: launch_native_gu_fused<40, GU_LPR, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, workers); break;
+                default: launch_native_gu_fused<23, GU_LPR, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, workers); break;
+            }
+        };
+        if (entries == kVerifyEntries) launch.template operator()<kVerifyEntries>();
+        else launch.template operator()<kEntriesPass>();
     } else {
     // the gate and up rows in one launch, or one a type where they differ (native_mixed_gu's layers),
     // or up only when !L.has_gate (2-projection ReLU^2 experts)
     auto gu_rows = [&](int ty, int part) {
-        const auto a_form = latent_a_choice(q, L); const int a_lpr = a_form.first, a_ne = a_form.second;
-        launch_gu_rows(q, ty, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part, a_lpr, a_ne);
+        const auto [a_lpr, a_ne] = workers != 0 ? std::pair{GU_LPR, entries} : latent_a_choice(q, L);
+        launch_gu_rows(q, ty, cg, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, part, a_lpr, a_ne, workers);
     };
     if (!L.has_gate) {
         gu_rows(L.up_type >= 0 ? L.up_type : L.gu_type, 1);
@@ -4271,48 +4346,52 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     }
     sycl::event e;
-    if (lds_down) {
-        const size_t cgs = (size_t) cap_groups;
-        if (ws_down) {
-            if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else e = launch_native_down_lds<42, down_lpr<42>(), true>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        } else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else e = launch_native_down_lds<42, down_lpr<42>()>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    } else
-    switch (L.d_type) {
-        case 20: e = launch_native_down<20, down_lpr<20>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 23: e = launch_native_down<23, down_lpr<23>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 42: e = launch_native_down<42, down_lpr<42>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 7: e = launch_native_down<7, down_lpr<7>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 8: e = launch_native_down<8, down_lpr<8>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 6: e = launch_native_down<6, down_lpr<6>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 2: e = launch_native_down<2, down_lpr<2>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 3: e = launch_native_down<3, down_lpr<3>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 14: e = launch_native_down<14, down_lpr<14>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 10: e = launch_native_down<10, down_lpr<10>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 11: e = launch_native_down<11, down_lpr<11>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 12: e = launch_native_down<12, down_lpr<12>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 13: e = launch_native_down<13, down_lpr<13>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        // the grid formats as down rows (GLM-5.3-Flash's unsloth files: IQ3_S, IQ3_XXS; Maya-XS: IQ1_S), seg_dot_multi as gate/up's
-        case 16: e = launch_native_down<16, down_lpr<16>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 17: e = launch_native_down<17, down_lpr<17>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 18: e = launch_native_down<18, down_lpr<18>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 19: e = launch_native_down<19, down_lpr<19>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 21: e = launch_native_down<21, down_lpr<21>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 22: e = launch_native_down<22, down_lpr<22>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 29: e = launch_native_down<29, down_lpr<29>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        // the trellis types (Gyro)
-        case 144: e = launch_native_down<144, down_lpr<144>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 145: e = launch_native_down<145, down_lpr<145>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 146: e = launch_native_down<146, down_lpr<146>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 147: e = launch_native_down<147, down_lpr<147>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 148: e = launch_native_down<148, down_lpr<148>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 149: e = launch_native_down<149, down_lpr<149>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 40: e = launch_native_down<40, down_lpr<40>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;   // NVFP4
-        default: throw core::DeviceError("native_expert_grouped: down type " + std::to_string(L.d_type));
-    }
+    auto down = [&]<int NE>() {
+        if (lds_down) {
+            const size_t cgs = (size_t) cap_groups;
+            if (ws_down) {
+                if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), true, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers);
+                else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>(), true, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers);
+                else e = launch_native_down_lds<42, down_lpr<42>(), true, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers);
+            } else if (L.d_type == 20) e = launch_native_down_lds<20, down_lpr<20>(), false, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers);
+            else if (L.d_type == 40) e = launch_native_down_lds<40, down_lpr<40>(), false, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers);
+            else e = launch_native_down_lds<42, down_lpr<42>(), false, NE>(q, cgs, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers);
+        } else
+        switch (L.d_type) {
+            case 20: e = launch_native_down<20, down_lpr<20>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 23: e = launch_native_down<23, down_lpr<23>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 42: e = launch_native_down<42, down_lpr<42>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 7: e = launch_native_down<7, down_lpr<7>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 8: e = launch_native_down<8, down_lpr<8>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 6: e = launch_native_down<6, down_lpr<6>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 2: e = launch_native_down<2, down_lpr<2>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 3: e = launch_native_down<3, down_lpr<3>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 14: e = launch_native_down<14, down_lpr<14>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 10: e = launch_native_down<10, down_lpr<10>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 11: e = launch_native_down<11, down_lpr<11>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 12: e = launch_native_down<12, down_lpr<12>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 13: e = launch_native_down<13, down_lpr<13>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            // the grid formats as down rows (GLM-5.3-Flash's unsloth files: IQ3_S, IQ3_XXS; Maya-XS: IQ1_S), seg_dot_multi as gate/up's
+            case 16: e = launch_native_down<16, down_lpr<16>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 17: e = launch_native_down<17, down_lpr<17>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 18: e = launch_native_down<18, down_lpr<18>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 19: e = launch_native_down<19, down_lpr<19>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 21: e = launch_native_down<21, down_lpr<21>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 22: e = launch_native_down<22, down_lpr<22>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 29: e = launch_native_down<29, down_lpr<29>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            // the trellis types (Gyro)
+            case 144: e = launch_native_down<144, down_lpr<144>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 145: e = launch_native_down<145, down_lpr<145>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 146: e = launch_native_down<146, down_lpr<146>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 147: e = launch_native_down<147, down_lpr<147>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 148: e = launch_native_down<148, down_lpr<148>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 149: e = launch_native_down<149, down_lpr<149>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;
+            case 40: e = launch_native_down<40, down_lpr<40>(), NE>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, workers); break;   // NVFP4
+            default: throw core::DeviceError("native_expert_grouped: down type " + std::to_string(L.d_type));
+        }
+    };
+    if (entries == kVerifyEntries) down.template operator()<kVerifyEntries>();
+    else down.template operator()<kEntriesPass>();
     sync_if_needed(stream, e, "native_expert_grouped");
 }
 

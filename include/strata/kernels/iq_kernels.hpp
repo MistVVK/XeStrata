@@ -194,11 +194,12 @@ size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s q8_1 activation (n_embd/32 blocks per token in x_q8_1)
 /// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.  `grid_groups` rows of groups
 /// are launched, each striding over the groups (0: cap_groups, a row per possible group); the results do not depend
-/// on it.
+/// on it. `verify_rows` (1..8) enables a persistent grid over live tiles and reuses each weight decode across
+/// up to 8 entries without changing a row's arithmetic; 0 uses the existing grid and layout selection.
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups = 0, int mode8_override = -1);
+                           int64_t grid_groups = 0, int mode8_override = -1, int verify_rows = 0);
 /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`
 /// (x and y may be the same rows); `signs` a DEVICE vector of `width` signs or nullptr, the float values those of
 /// hadamard_rotate.  The f16 form rotates FP16 rows in place, computing in float.
