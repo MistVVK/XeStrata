@@ -85,6 +85,7 @@
 #include "strata/kernels/yskn.hpp"
 #include "strata/artifact/yskn.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/prompt_attn.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/spec/copy_edit.hpp"
@@ -95,6 +96,7 @@
 #include "strata/kernels/sampler_host.hpp"
 #include "strata/kernels/draft_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/prefill/act_contract.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -3923,7 +3925,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         ptr = host ? (std::remove_reference_t<decltype(ptr)>) (host + at) : nullptr;
         at += (std::max<uint64_t>(bytes, 1) + 255) & ~255ull;
     };
-    hold(b.emb, U * N * 4); hold(b.h_steps, U * k::kStepCount * 4); hold(b.h_pos, U * (NH + NKV) * 4);
+    hold(b.emb, U * N * 4); hold(b.h_embed_ids, U * sizeof(int32_t));
     hold(b.h_ids, TK * 4); hold(b.h_src, TK * 4); hold(b.h_slot, TK * 4); hold(b.h_bounds, (E + 1) * 4);
     hold(b.h_entry, TK * 4);
     hold(b.h_wtab, E * sizeof(void*)); hold(b.h_rbounds, (2 * E + 2) * 4);
@@ -4321,6 +4323,7 @@ bool PlainModel::open_experts(std::string& err) {
         for (int64_t T = opt_.prompt_chunk; T >= 16; T /= 2)
             if (alloc_prompt_dev(T, left)) {
                 for (uint8_t* p : prompt_dev_.at) allocs_.push_back(p);
+                upload_prompt_embedding(left, T);
                 break;
             }
     }
@@ -4512,6 +4515,7 @@ bool PlainModel::open_dense(std::string& err) {
                 // an encoder's are its own, freed between prompts (encoder_release) and made again for the next
                 if (!opt_.encoder)
                     for (uint8_t* p : prompt_dev_.at) allocs_.push_back(p);
+                if (!opt_.encoder) upload_prompt_embedding(room, T);
                 opt_.prompt_chunk = T;
                 enc_host_T_ = T;
                 prompt_carve(T, pb_, nullptr, (uint8_t*) prompt_host_, db, hb);
@@ -5896,6 +5900,112 @@ bool PlainModel::embed(int32_t tok, int64_t pos, float* dst, bool mtp) const {
             for (int64_t i = 0; i < spec_.n_embd; ++i) dst[i] *= emb_inv_signs_[i];
     }
     return true;
+}
+
+// The canonical table is optional and uses what is left of the same room as the chunk, never an independent budget.
+void PlainModel::upload_prompt_embedding(uint64_t room, int64_t chunk) {
+    if (!first() || rad_emb_ == nullptr || prefill::prefill_fp32_ref_enabled()) return;
+    size_t free = 0, total = 0;
+    if (!strata::gpu::mem_info(&free, &total) || core::integrated_gpu(Runtime::get().device())) return;
+    uint64_t db = 0, hb = 0;
+    PromptBufs sized = pb_;
+    prompt_carve(chunk, sized, nullptr, nullptr, db, hb);
+    if (db >= room) return;
+
+    namespace iq = k::iqr;
+    iq::CanonicalPlanes src{};
+    iq::Form form{};
+    int nr = 0, nc = 0;
+    const auto* entry = rad_->find("token_embd.weight");
+    if (entry == nullptr || !iq::extract_canonical_planes(*rad_, *entry, form, nr, nc, src)) return;
+    const void* data[] = {src.codes, src.scale, rad_emb_->scale2, src.table, src.zero};
+    const size_t bytes[] = {src.codes_bytes, src.scale_bytes,
+                            form.scale == iq::ScaleKind::RowF32 ? src.col_factor_count * sizeof(float)
+                                                                : src.scale2_bytes,
+                            src.table_entries, src.zero_bytes};
+    size_t offset[5]{}, need = 0;
+    for (size_t i = 0; i < 5; ++i) {
+        offset[i] = need;
+        need = (need + bytes[i] + 63) & ~size_t{63};
+    }
+    // Keep the remaining headroom for shared prefill workspaces as well as this read-only table.
+    if (need > max_alloc_bytes() || need > std::min<uint64_t>(free, room - db) / 2) return;
+    auto dev = std::make_unique<iq::WeightDev>(*rad_emb_);
+    auto* base = static_cast<uint8_t*>(strata::gpu::alloc_device(need));
+    if (base == nullptr) return;
+    const uint8_t* plane[5]{};
+    for (size_t i = 0; i < 5; ++i) {
+        if (bytes[i] == 0) continue;
+        if (!strata::gpu::copy(base + offset[i], data[i], bytes[i])) {
+            strata::gpu::free(base);
+            return;
+        }
+        plane[i] = base + offset[i];
+    }
+    dev->codes = plane[0];
+    dev->scale = plane[1];
+    dev->scale2 = plane[2];
+    dev->lut = reinterpret_cast<const int8_t*>(plane[3]);
+    dev->zeros = plane[4];
+    allocs_.push_back(base);
+    prompt_rad_emb_ = std::move(dev);
+}
+
+bool PlainModel::prompt_embed(const int32_t* tokens, int64_t rows, int64_t pos, PromptBufs& p, std::string& err,
+                              int64_t available, bool mtp) {
+    const int64_t N = spec_.n_embd;
+    if (available == 0) available = rows;
+    for (int64_t i = 0; i < available; ++i)
+        if (tokens[i] < 0 || tokens[i] >= n_vocab_) {
+            err = "plain prompt: a token is out of the vocabulary";
+            return false;
+        }
+    const auto token = [=](int64_t i) { return tokens[std::min(i, available - 1)]; };
+    const bool fp32 = prefill::prefill_fp32_ref_enabled() || emb_rows_ != nullptr;
+    if (!fp32 && prompt_rad_emb_ != nullptr && !(mtp && mtp_emb_ != nullptr)) {
+        for (int64_t i = 0; i < rows; ++i) p.h_embed_ids[i] = token(i);
+        auto* ids = reinterpret_cast<int32_t*>(p.x16);   // the FP16 arena is idle until the first norm
+        if (strata::gpu::copy_async(ids, p.h_embed_ids, (size_t) rows * sizeof(int32_t), cs_)) {
+            k::iqr::embed_lookup(*prompt_rad_emb_, ids, (int) rows, p.x, N, cs_);
+            return true;
+        }
+    } else {
+        embed_ahead(tokens, available);
+        std::atomic<bool> ok{true};
+        auto* h16 = reinterpret_cast<uint16_t*>(p.emb);
+        auto fill = [&](int i) {
+            if (fp32) {
+                if (!embed(token(i), pos + i, p.emb + i * N, mtp)) ok.store(false, std::memory_order_relaxed);
+            } else {
+                thread_local std::vector<float> row;
+                row.resize((size_t) N);
+                if (!embed(token(i), pos + i, row.data(), mtp)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                for (int64_t c = 0; c < N; ++c)
+                    h16[i * N + c] = k::f16_from_f32(std::clamp(row[(size_t) c], -65504.0f, 65504.0f));
+            }
+        };
+        {
+            std::unique_lock<std::mutex> turn(root_->pool_mu_, std::defer_lock);
+            if (root_->piping_) turn.lock();
+            if (pool_ != nullptr) pool_->run_items((int) rows, 16, 32, fill);
+            else for (int i = 0; i < rows; ++i) fill(i);
+        }
+        if (!ok.load(std::memory_order_relaxed)) {
+            err = "plain prompt: embedding decode failed";
+            return false;
+        }
+        if (fp32) {
+            if (strata::gpu::copy_async(p.x, p.emb, (size_t) (rows * N) * sizeof(float), cs_)) return true;
+        } else if (strata::gpu::copy_async(p.x16, h16, (size_t) (rows * N) * sizeof(uint16_t), cs_)) {
+            k::loop_f16_to_f32(p.x16, p.x, rows * N, cs_);
+            return true;
+        }
+    }
+    err = std::string("plain prompt: embedding upload: ") + strata::gpu::last_error();
+    return false;
 }
 
 // The rows' pages read ahead (platform::advise_willneed: the system's read-ahead, every row's asked at once, read in

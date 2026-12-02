@@ -1602,34 +1602,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
             }
-            // the chunk's inputs: embedding rows (a later stage: the rows handed on), per-token step counts and rotary
-            // positions
-            if (first()) embed_ahead(tokens + c0, T);
-            for (int64_t t = 0; t < T; ++t) {
-                const int32_t tok = tokens[c0 + t];
-                if (tok < 0 || tok >= n_vocab_ || (first() && !embed(tok, p0 + t, P.emb + t * N))) {
-                    err = "plain prompt: a token is out of the vocabulary";
-                    return false;
-                }
-                k::qsa_step_fill(P.h_steps + t * k::kStepCount, p0 + t, qs);
-                for (int64_t hd = 0; hd < NH; ++hd) P.h_pos[t * NH + hd] = (int32_t) (p0 + t);
-                for (int64_t hd = 0; hd < NKV; ++hd) P.h_pos[T * NH + t * NKV + hd] = (int32_t) (p0 + t);
-            }
-            if (!strata::gpu::copy_async(loop && !first() ? P.g_hs : P.x, first() ? P.emb : hand,
-                                         (size_t) (T * (loop && !first() ? 2 * N : N)) * 4, cs) ||
-                !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (T * k::kStepCount) * 4, cs) ||
-                !strata::gpu::copy_async(P.pos_q, P.h_pos, (size_t) (T * NH) * 4, cs) ||
-                !strata::gpu::copy_async(P.pos_k, P.h_pos + T * NH, (size_t) (T * NKV) * 4, cs)) {
+            if (first()) {
+                if (!prompt_embed(tokens + c0, T, p0, P, err)) return false;
+            } else if (!strata::gpu::copy_async(loop ? P.g_hs : P.x, hand, (size_t) (T * (loop ? 2 * N : N)) * 4, cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
             }
+            k::qsa_prompt_steps(P.steps, P.pos_q, P.pos_k, P.dense_bounds, p0, T, qs, cs);
             if (loop && !first() && !s.mhc_active_before(lb_)) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
-            P.h_dense_bounds[0] = 0;
-            P.h_dense_bounds[1] = (int32_t) T;
-            if (!strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
-                err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
-                return false;
-            }
             if (!staged.mark(cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
@@ -1714,28 +1694,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                         return false;
                     }
-                    for (int64_t t = 0; t < mT; ++t) {
-                        const int64_t ci = c0 + t0 + t;
-                        const int64_t pi = p0 + t0 + 1 + t;
-                        const int32_t tok = ci + 1 < n ? tokens[ci + 1] : tokens[n - 1];
-                        if (!embed(tok, pi, P.emb + t * N)) {
-                            err = "plain prompt: a token is out of the vocabulary";
-                            return false;
-                        }
-                        k::qsa_step_fill(P.h_steps + t * k::kStepCount, pi, qs);
-                        for (int64_t hd = 0; hd < NKV; ++hd) P.h_pos[t * NKV + hd] = (int32_t) pi;
-                    }
-                    if (mT != T) {
-                        P.h_dense_bounds[1] = (int32_t) mT;
-                        if (!strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
-                            err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
-                            return false;
-                        }
-                    }
-                    if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (mT * N) * 4, cs) ||
-                        !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (mT * k::kStepCount) * 4, cs) ||
-                        !strata::gpu::copy_async(P.pos_k, P.h_pos, (size_t) (mT * NKV) * 4, cs) ||
-                        !staged.mark(cs)) {
+                    const int64_t ci = std::min(c0 + t0 + 1, n - 1);
+                    const int64_t pi = p0 + t0 + 1;
+                    if (!prompt_embed(tokens + ci, mT, pi, P, err, std::min(mT, n - ci)))
+                        return false;
+                    k::qsa_prompt_steps(P.steps, nullptr, P.pos_k, P.dense_bounds, pi, mT, qs, cs);
+                    if (!staged.mark(cs)) {
                         err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                         return false;
                     }
@@ -2925,16 +2889,8 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             err = std::string("plain prompt (layer-major): staging: ") + strata::gpu::last_error();
                             return false;
                         }
-                        embed_ahead(tokens + c0, T);
-                        for (int64_t t = 0; t < T; ++t) {
-                            const int32_t tok = tokens[c0 + t];
-                            if (tok < 0 || tok >= n_vocab_ || !embed(tok, p0 + t, P.emb + t * N)) {
-                                err = "plain prompt (layer-major): a token is out of the vocabulary";
-                                return false;
-                            }
-                        }
-                        if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (T * N) * sizeof(float), cs) ||
-                            !staged.mark(cs)) {
+                        if (!prompt_embed(tokens + c0, T, p0, P, err)) return false;
+                        if (!staged.mark(cs)) {
                             err = std::string("plain prompt (layer-major): embedding upload: ") +
                                   strata::gpu::last_error();
                             return false;
@@ -2977,24 +2933,12 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                 err = std::string("plain prompt (layer-major): staging: ") + strata::gpu::last_error();
                                 return false;
                             }
-                            for (int64_t t = 0; t < mT; ++t) {
-                                const int64_t ci = c0 + r0 + t;
-                                const int64_t pi = p0 + r0 + 1 + t;
-                                const int32_t tok = ci + 1 < n ? tokens[ci + 1] : tokens[n - 1];
-                                if (!embed(tok, pi, P.emb + t * N)) {
-                                    err = "plain prompt (layer-major): a token is out of the vocabulary";
-                                    return false;
-                                }
-                                k::qsa_step_fill(P.h_steps + t * k::kStepCount, pi, qs);
-                                for (int64_t hd = 0; hd < NKV; ++hd) P.h_pos[t * NKV + hd] = (int32_t) pi;
-                            }
-                            P.h_dense_bounds[0] = 0;
-                            P.h_dense_bounds[1] = (int32_t) mT;
-                            if (!strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs) ||
-                                !strata::gpu::copy_async(P.x, P.emb, (size_t) (mT * N) * 4, cs) ||
-                                !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (mT * k::kStepCount) * 4, cs) ||
-                                !strata::gpu::copy_async(P.pos_k, P.h_pos, (size_t) (mT * NKV) * 4, cs) ||
-                                !staged.mark(cs)) {
+                            const int64_t ci = std::min(c0 + r0 + 1, n - 1);
+                            const int64_t pi = p0 + r0 + 1;
+                            if (!prompt_embed(tokens + ci, mT, pi, P, err, std::min(mT, n - ci)))
+                                return false;
+                            k::qsa_prompt_steps(P.steps, nullptr, P.pos_k, P.dense_bounds, pi, mT, qs, cs);
+                            if (!staged.mark(cs)) {
                                 err = std::string("plain prompt (layer-major): MTP staging: ") +
                                       strata::gpu::last_error();
                                 return false;
@@ -3053,26 +2997,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                         continue;
                     }
 
-                    // Upload per-sub-chunk step counts, rotary positions, and dense bounds.
-                    if (!staged.wait()) {
-                        err = std::string("plain prompt (layer-major): staging: ") + strata::gpu::last_error();
-                        return false;
-                    }
-                    for (int64_t t = 0; t < T; ++t) {
-                        k::qsa_step_fill(P.h_steps + t * k::kStepCount, p0 + t, qs);
-                        for (int64_t hd = 0; hd < NH; ++hd) P.h_pos[t * NH + hd] = (int32_t) (p0 + t);
-                        for (int64_t hd = 0; hd < NKV; ++hd) P.h_pos[T * NH + t * NKV + hd] = (int32_t) (p0 + t);
-                    }
-                    P.h_dense_bounds[0] = 0;
-                    P.h_dense_bounds[1] = (int32_t) T;
-                    if (!strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (T * k::kStepCount) * 4, cs) ||
-                        !strata::gpu::copy_async(P.pos_q, P.h_pos, (size_t) (T * NH) * 4, cs) ||
-                        !strata::gpu::copy_async(P.pos_k, P.h_pos + T * NH, (size_t) (T * NKV) * 4, cs) ||
-                        !strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs) ||
-                        !staged.mark(cs)) {
-                        err = std::string("plain prompt (layer-major): step staging: ") + strata::gpu::last_error();
-                        return false;
-                    }
+                    k::qsa_prompt_steps(P.steps, P.pos_q, P.pos_k, P.dense_bounds, p0, T, qs, cs);
 
                     const Block& b = blocks_[(size_t) l];
                     const int64_t cvec_l = phys_layer_of(l);

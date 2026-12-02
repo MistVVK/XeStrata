@@ -259,6 +259,30 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     host_step[kStepWidth] = (int32_t) qsa_selection_width(n_kv, s);
 }
 
+void qsa_prompt_steps(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* dense_bounds, int64_t pos0,
+                      int64_t rows, const QsaShapes& s, void* stream) {
+    if (rows <= 0) return;
+    const auto e = queue_for(stream).parallel_for(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> i) {
+        const int64_t row = static_cast<int64_t>(i[0]), pos = pos0 + row, n_kv = pos + 1;
+        if (steps != nullptr) {
+            auto* dst = steps + row * kStepCount;
+            dst[kStepPos] = static_cast<int32_t>(pos);
+            dst[kStepNKv] = static_cast<int32_t>(n_kv);
+            dst[kStepNBid] = static_cast<int32_t>(n_kv / s.idx_block);
+            dst[kStepWidth] = static_cast<int32_t>(qsa_selection_width(n_kv, s));
+        }
+        if (pos_q != nullptr)
+            for (int64_t h = 0; h < s.n_head; ++h) pos_q[row * s.n_head + h] = static_cast<int32_t>(pos);
+        if (pos_k != nullptr)
+            for (int64_t h = 0; h < s.n_head_kv; ++h) pos_k[row * s.n_head_kv + h] = static_cast<int32_t>(pos);
+        if (row == 0 && dense_bounds != nullptr) {
+            dense_bounds[0] = 0;
+            dense_bounds[1] = static_cast<int32_t>(rows);
+        }
+    });
+    finish(stream, e, "qsa_prompt_steps");
+}
+
 void kv_append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos,
                const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
     if (pos < 0) { validate(s, "kv_append"); fail("kv_append: pos < 0"); }

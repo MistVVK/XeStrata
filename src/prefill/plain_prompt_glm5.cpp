@@ -183,26 +183,14 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
-            if (first()) embed_ahead(tokens + c0, T);
-            for (int64_t t = 0; t < T; ++t) {
-                const int32_t tok = tokens[c0 + t];
-                if (tok < 0 || tok >= n_vocab_ ||
-                    (first() && !embed(tok, p0 + t, P.emb + t * N))) {
-                    err = "plain prompt: a token is out of the vocabulary";
-                    return false;
-                }
-                k::qsa_step_fill(P.h_steps + t * k::kStepCount, p0 + t, qs);
-            }
-            P.h_dense_bounds[0] = 0;
-            P.h_dense_bounds[1] = (int32_t) T;
-            // the streams from the embeddings, or as the stage before left them
-            if (!(first() ? strata::gpu::copy_async(P.x, P.emb, (size_t) (T * N) * 4, cs)
-                          : strata::gpu::copy_async(HC > 1 ? P.g_hs : P.x, hand, (size_t) (T * hand_w_) * 4, cs)) ||
-                !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (T * k::kStepCount) * 4, cs) ||
-                !strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
+            // The streams from the embeddings, or as the stage before left them.
+            if (first()) {
+                if (!prompt_embed(tokens + c0, T, p0, P, err)) return false;
+            } else if (!strata::gpu::copy_async(HC > 1 ? P.g_hs : P.x, hand, (size_t) (T * hand_w_) * 4, cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
             }
+            k::qsa_prompt_steps(P.steps, nullptr, nullptr, P.dense_bounds, p0, T, qs, cs);
             k::glm5_idx_steps(P.steps, T, kpool, topk, P.g_steps, cs);
             if (first() && HC > 1) k::glm5_hc_init(P.x, P.g_hs, N, T, cs);
             mark(9);
@@ -468,28 +456,10 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
                     err = std::string("plain prompt: ") + strata::gpu::last_error();
                     return false;
                 }
-                for (int64_t t = 0; t < mT; ++t) {
-                    const int64_t ci = c0 + t0 + t;
-                    const int64_t pi = p0 + t0 + 1 + t;
-                    const int32_t tok = ci + 1 < n ? tokens[ci + 1] : tokens[n - 1];
-                    if (!embed(tok, pi, P.emb + t * N, /*mtp=*/true)) {
-                        err = "plain prompt: a token is out of the vocabulary";
-                        return false;
-                    }
-                    k::qsa_step_fill(P.h_steps + t * k::kStepCount, pi, qs);
-                }
-                if (mT != T) {
-                    P.h_dense_bounds[1] = (int32_t) mT;
-                    if (!strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
-                        err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
-                        return false;
-                    }
-                }
-                if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (mT * N) * 4, cs) ||
-                    !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (mT * k::kStepCount) * 4, cs)) {
-                    err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
-                    return false;
-                }
+                const int64_t ci = std::min(c0 + t0 + 1, n - 1);
+                const int64_t pi = p0 + t0 + 1;
+                if (!prompt_embed(tokens + ci, mT, pi, P, err, std::min(mT, n - ci), /*mtp=*/true)) return false;
+                k::qsa_prompt_steps(P.steps, nullptr, nullptr, P.dense_bounds, pi, mT, qs, cs);
                 k::glm5_idx_steps(P.steps, mT, kpool, topk, P.g_steps, cs);
                 gnorm_p(mtp_enorm_g_, mtp_enorm_, P.x, P.hn, N, 0, mT, gscale, false);
                 k::concat_rows(P.g_qbT, P.hn, P.mix, N, mT, cs);

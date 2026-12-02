@@ -181,6 +181,10 @@ inline uint64_t qsa_step_bytes() { return sizeof(int32_t) * (uint64_t) kStepCoun
 /// and a caller computing them by hand is a caller who can compute them differently.
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
 
+/// Generate contiguous prefill positions and counts on the compute stream. Optional outputs may be null.
+void qsa_prompt_steps(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* dense_bounds, int64_t pos0,
+                      int64_t rows, const QsaShapes& s, void* stream);
+
 
 /// One token's K and V into the paged FP16 cache, at logical cell `pos`.
 ///

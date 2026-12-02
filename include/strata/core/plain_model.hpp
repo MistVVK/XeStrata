@@ -1368,7 +1368,7 @@ private:
         uint16_t* gemm_scratch = nullptr;  ///< Gemm::native's dequantized weight
         // pinned host
         float* emb = nullptr;              ///< T rows of n_embd
-        int32_t *h_steps = nullptr, *h_pos = nullptr, *h_ids = nullptr, *h_src = nullptr, *h_slot = nullptr,
+        int32_t *h_embed_ids = nullptr, *h_ids = nullptr, *h_src = nullptr, *h_slot = nullptr,
                 *h_bounds = nullptr, *h_entry = nullptr;
         const uint8_t** h_wtab = nullptr;
         float *h_hn = nullptr, *h_cpu = nullptr;   ///< the layer's normed rows, the CPU's output rows
@@ -1643,6 +1643,9 @@ private:
     bool embed(int32_t tok, int64_t pos, float* dst, bool mtp = false) const;
     /// The embedding rows of `n` tokens asked of the system ahead, all at once, before embed reads them one at a time
     void embed_ahead(const int32_t* tokens, int64_t n) const;
+    bool prompt_embed(const int32_t* tokens, int64_t rows, int64_t pos, PromptBufs& p, std::string& err,
+                      int64_t available = 0, bool mtp = false);
+    void upload_prompt_embedding(uint64_t room, int64_t chunk);
     /// token_embd.weight's place in the mapping and its row format, for `embed` (every model's load)
     bool load_embedding(std::string& err);
     int32_t* mrope_ = nullptr;       ///< --vision: the cells' (t, h, w), device [max_cells][3]
@@ -1666,7 +1669,7 @@ private:
     std::unique_ptr<strata::kernels::iqr::VheadDev> rad_vhead_;
     const int32_t* rad_vrow_ = nullptr;
     void* rad_vhead_scratch_ = nullptr;
-    std::unique_ptr<strata::kernels::iqr::WeightDev> rad_emb_;
+    std::unique_ptr<strata::kernels::iqr::WeightDev> rad_emb_, prompt_rad_emb_;
     int8_t* iqr_xq_ = nullptr;
     float* iqr_xs_ = nullptr;
     float* rad_inz_ = nullptr;
