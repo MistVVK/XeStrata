@@ -114,6 +114,9 @@ public:
     };
     // `what` names the wait in the watchdog's report; it must outlive the call.
     void wait(sycl::event event, const char* what = "event");
+    // The event is an in-order barrier on queue. Try a coherent completion marker; retain the
+    // ordinary event wait (including the watchdog and error reporting) on a refusal or timeout.
+    void wait_short(sycl::queue& queue, const sycl::event& barrier, const char* what);
     void finish(sycl::queue& queue);
     // Drains compute, transfer and every engine stream.
     void finish();
@@ -156,6 +159,7 @@ private:
     };
     Runtime(int ordinal, const sycl::device& device);
     void check_async();
+    bool try_coherent_wait(sycl::queue& queue);
     static bool drain_pass(bool& failed, bool quiet) noexcept;
     sycl::async_handler handler();
     bool owns(const sycl::queue* queue);

@@ -204,8 +204,11 @@ void stream_destroy(Stream s) {
 }
 
 bool stream_sync(Stream s) {
-    try { rt_of(s).finish(q(s)); return true; }
-    catch (const std::exception& e) { return fail("stream_sync", e); }
+    try {
+        auto& queue = q(s);
+        rt_of(s).wait_short(queue, queue.ext_oneapi_submit_barrier(), "engine stream drain");
+        return true;
+    } catch (const std::exception& e) { return fail("stream_sync", e); }
 }
 
 Status stream_status(Stream s) {

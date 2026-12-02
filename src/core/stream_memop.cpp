@@ -28,6 +28,7 @@
 #define STRATA_DEVICE_ARCH_TAG_TU core_stream_memop
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/spin_wait.hpp"
 
 #include <sycl/detail/backend_traits_cuda.hpp>
 #include <sycl/detail/backend_traits_hip.hpp>
@@ -35,12 +36,14 @@
 #include <sycl/ext/oneapi/backend/hip.hpp>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -285,6 +288,7 @@ const ZeDriverExt& ze_driver_ext() {
 struct DeviceCaps {
     sycl::backend backend = sycl::backend::opencl;
     bool plain_write = false;
+    uint64_t coherent_spin_ns = 0;
     bool plain_wait = false;
     bool graph_write = false;
     bool graph_wait = false;
@@ -296,6 +300,22 @@ struct DeviceCaps {
     ZexWriteFn zex_write = nullptr;
     ZexWaitFn zex_wait = nullptr;
 };
+
+bool coherent_spin_enabled() {
+    static const bool on = strata::env_auto("COHERENT_SPIN") != 0;
+    return on;
+}
+
+bool raw_write64(sycl::queue& q, const DeviceCaps& caps, uint64_t* addr, uint64_t value) {
+    // This native command has a host-scope flush and an actual 64-bit store on an immediate list.
+    // Do not infer the same guarantees from the general 32-bit stream-memop capability.
+    if (caps.zex_write == nullptr) return false;
+    const auto native = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q);
+    const auto* cl = std::get_if<ze_command_list_handle_t>(&native);
+    if (cl == nullptr || *cl == nullptr) return false;
+    ZexWriteToMemDesc desc{kZexScopeDeviceHost};
+    return caps.zex_write(*cl, &desc, addr, value) == 0;
+}
 
 // Low-level backend submit (no capability gating; used by both the startup self-test and the public API).
 bool raw_submit(sycl::queue& q, const DeviceCaps& caps, bool is_wait, void* mapped_ptr, uint32_t value) {
@@ -496,6 +516,8 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
     uint32_t* h_done = nullptr;
     uint32_t* h_pay = nullptr;
     uint32_t* h_out = nullptr;
+    uint64_t* h_seq = nullptr;
+    uint32_t* d_payload = nullptr;
     try {
         sycl::queue q(ctx, dev, {sycl::property::queue::in_order{}});
         h_wait = static_cast<uint32_t*>(sycl::malloc_host(64, ctx));
@@ -523,6 +545,39 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
             }
         } catch (const std::exception&) {
             caps.plain_write = false;
+        }
+
+        // Exercise the host read BEFORE blocking on the queue. Check both sequence halves and
+        // visibility of a preceding device-to-host copy, using the same barrier as the hot path.
+        if (coherent_spin_enabled() && caps.plain_write && caps.zex_write != nullptr &&
+            dev.has(sycl::aspect::usm_host_allocations)) {
+            try {
+                h_seq = static_cast<uint64_t*>(sycl::aligned_alloc_host(64, 64, ctx));
+                d_payload = sycl::malloc_device<uint32_t>(1, q);
+                if (h_seq != nullptr && d_payload != nullptr) {
+                    *h_seq = 0;
+                    bool ok = true;
+                    uint64_t fastest = 2'000'000;
+                    for (uint32_t i = 1; i <= 4 && ok; ++i) {
+                        const uint64_t seq = (static_cast<uint64_t>(i) << 32) | i;
+                        q.fill(d_payload, i, 1);
+                        q.memcpy(h_out, d_payload, sizeof(*h_out));
+                        q.ext_oneapi_submit_barrier();
+                        if (!raw_write64(q, caps, h_seq, seq)) { ok = false; break; }
+                        using Clock = std::chrono::steady_clock;
+                        const auto start = Clock::now();
+                        ok = platform::spin_until_u64(h_seq, seq, 2'000'000) && *h_out == i;
+                        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+                        fastest = (std::min)(fastest, static_cast<uint64_t>(ns));
+                    }
+                    q.wait_and_throw();
+                    // Allow for jitter in the short-wait case, but cap busy-waiting: longer GPU work belongs
+                    // to the event/driver watchdog. The probe's 2 ms deadline is only for capability detection.
+                    if (ok) caps.coherent_spin_ns = (std::clamp)(2 * fastest, uint64_t{1'000}, uint64_t{8'000});
+                }
+            } catch (const std::exception&) {
+                caps.coherent_spin_ns = 0;
+            }
         }
 
         // 2. Plain wait (>= comparison, blocks until host raises signal) + reused host-payload coherency check
@@ -642,6 +697,7 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
 
         q.wait();
     } catch (const std::exception&) {
+        caps.coherent_spin_ns = 0;
         caps.plain_write = caps.plain_wait = caps.graph_write = caps.graph_wait = false;
     }
     if (h_wait != nullptr) sycl::free(h_wait, ctx);
@@ -649,10 +705,13 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
     if (h_pay != nullptr) sycl::free(h_pay, ctx);
     if (h_out != nullptr) sycl::free(h_out, ctx);
 
-    std::fprintf(stderr, "xestrata: stream memop (%s): plain write=%d wait=%d, graph write=%d wait=%d\n",
+    if (h_seq != nullptr) sycl::free(h_seq, ctx);
+    if (d_payload != nullptr) sycl::free(d_payload, ctx);
+
+    std::fprintf(stderr, "xestrata: stream memop (%s): plain write=%d wait=%d, graph write=%d wait=%d, coherent write64 spin=%llu ns\n",
                  dev.get_info<sycl::info::device::name>().c_str(),
                  caps.plain_write ? 1 : 0, caps.plain_wait ? 1 : 0,
-                 caps.graph_write ? 1 : 0, caps.graph_wait ? 1 : 0);
+                 caps.graph_write ? 1 : 0, caps.graph_wait ? 1 : 0, (unsigned long long) caps.coherent_spin_ns);
     return caps;
 }
 
@@ -660,6 +719,26 @@ const DeviceCaps& caps_of(const sycl::device& dev, const sycl::context& ctx) {
     static core::PerDevice<DeviceCaps> cache;
     return cache.get(dev, [&] { return probe_device(dev, ctx); });
 }
+
+// Queue-owned so even a timed-out native store cannot target freed memory. Runtime drains the
+// queue before destroying its items. Reuse an outstanding slot only after observing its store.
+struct CoherentSlot {
+    explicit CoherentSlot(sycl::queue& q) : ctx(q.get_context()), caps(caps_of(q.get_device(), ctx)) {
+        if (caps.coherent_spin_ns != 0) {
+            word = static_cast<uint64_t*>(sycl::aligned_alloc_host(64, 64, ctx));
+            if (word != nullptr) *word = 0;
+        }
+    }
+    ~CoherentSlot() {
+        if (word != nullptr) sycl::free(word, ctx);
+    }
+    const sycl::context ctx;
+    const DeviceCaps& caps;
+    std::mutex mutex;
+    uint64_t* word = nullptr;
+    uint64_t seq = 0;
+    bool refused = false;
+};
 
 sycl::queue* queue_of(Stream s) {
     if (s == nullptr) return &core::Runtime::get().compute();
@@ -731,3 +810,28 @@ bool stream_wait_u32_ge(const uint32_t* mapped_ptr, uint32_t value, Stream s) {
 }
 
 }  // namespace strata::gpu
+
+namespace strata::core {
+
+bool Runtime::try_coherent_wait(sycl::queue& queue) {
+    if (!gpu::coherent_spin_enabled() || gpu::env_mode() == gpu::EnvMode::Off) return false;
+    try {
+        if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero || !queue.is_in_order() ||
+            queue.ext_oneapi_get_state() !=
+            sycl::ext::oneapi::experimental::queue_state::executing) return false;
+        auto& slot = queue_item<gpu::CoherentSlot>(queue);
+        std::unique_lock lock(slot.mutex, std::try_to_lock);
+        if (!lock || slot.word == nullptr || slot.refused || __atomic_load_n(slot.word, __ATOMIC_ACQUIRE) != slot.seq)
+            return false;
+        ++slot.seq;
+        if (!gpu::raw_write64(queue, slot.caps, slot.word, slot.seq)) {
+            slot.refused = true;
+            return false;
+        }
+        return platform::spin_until_u64(slot.word, slot.seq, slot.caps.coherent_spin_ns);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+}  // namespace strata::core

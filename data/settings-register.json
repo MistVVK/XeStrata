@@ -289,6 +289,11 @@
     "src/core/conversation_state.cpp:320"
    ]
   },
+  "COHERENT_SPIN": {
+   "reads": [
+    "src/core/stream_memop.cpp:304"
+   ]
+  },
   "COLD_OVERLAP": {
    "reads": [
     "src/core/expert_source.cpp:4812",
@@ -1528,7 +1533,7 @@
   },
   "MAX_ALLOC_MIB": {
    "reads": [
-    "src/core/device.cpp:1341"
+    "src/core/device.cpp:1350"
    ]
   },
   "MAX_BODY_MIB": {
@@ -1961,7 +1966,7 @@
   },
   "PIN_RESERVE_MIB": {
    "reads": [
-    "src/core/gpu.cpp:424"
+    "src/core/gpu.cpp:427"
    ]
   },
   "PIPED_MTP": {
@@ -2756,12 +2761,12 @@
   },
   "SPIN_UMWAIT": {
    "reads": [
-    "src/platform/spin_wait.cpp:65"
+    "src/platform/spin_wait.cpp:66"
    ]
   },
   "SPIN_UMWAIT_C02": {
    "reads": [
-    "src/platform/spin_wait.cpp:84"
+    "src/platform/spin_wait.cpp:85"
    ]
   },
   "SPLIT_CPU_GBPS": {
@@ -2934,7 +2939,7 @@
   },
   "STREAM_MEMOP": {
    "reads": [
-    "src/core/stream_memop.cpp:67"
+    "src/core/stream_memop.cpp:69"
    ]
   },
   "SUB_GROUP_32": {
@@ -3119,7 +3124,7 @@
   },
   "UMA_HEADROOM_GIB": {
    "reads": [
-    "src/core/device.cpp:1502"
+    "src/core/device.cpp:1511"
    ]
   },
   "UNBUFFERED_LOAD": {
@@ -3188,7 +3193,7 @@
   "VRAM_LIMIT_MIB": {
    "reads": [
     "serve/server.py:4363",
-    "src/core/device.cpp:1337"
+    "src/core/device.cpp:1346"
    ]
   },
   "VRAM_LOG": {

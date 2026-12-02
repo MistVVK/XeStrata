@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <string>
 
@@ -159,6 +160,26 @@ void spin_pause(uint64_t cycles, int fallback_pauses) noexcept {
     (void) cycles;
     (void) fallback_pauses;
 #endif
+}
+
+bool spin_until_u64(const uint64_t* addr, uint64_t want, uint64_t budget_ns) noexcept {
+#if STRATA_X86_SPIN && (defined(__x86_64__) || defined(_M_X64))
+    // Use monotonic elapsed time, not a cycle count or a truncated GPU clock. Sample it in batches
+    // so the common case does not make a clock call for every load.
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    do {
+        for (int i = 0; i < 16; ++i) {
+            if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == want) return true;
+            _mm_pause();
+        }
+    } while (static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()) < budget_ns);
+#else
+    (void) addr;
+    (void) want;
+    (void) budget_ns;
+#endif
+    return false;
 }
 
 void spin_wait_u32_lt(const volatile uint32_t* addr, uint32_t want, uint64_t max_cycles) noexcept {

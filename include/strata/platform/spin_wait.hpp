@@ -28,6 +28,9 @@ uint64_t spin_umwait_cycles() noexcept;
 /// `cycles == 0` uses a short default (4096 TSC cycles) suited for status polling.
 void spin_pause(uint64_t cycles = 0, int fallback_pauses = 1) noexcept;
 
+/// Poll a naturally aligned coherent completion word with acquire loads and PAUSE. False on timeout.
+bool spin_until_u64(const uint64_t* addr, uint64_t want, uint64_t budget_ns) noexcept;
+
 /// Low-power address-monitored wait while `*addr < want`:
 /// arms UMONITOR on `addr`, re-checks `*addr < want`, and enters bounded UMWAIT when WAITPKG is enabled;
 /// falls back to `_mm_pause()` otherwise.
