@@ -53,6 +53,13 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
                                       const QsaState& draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error);
 
+/// Batch handoff of two resident, identity-layout K/V pools. The caller has synchronized the queues.
+bool conversation_kv_copy_resident(const QsaState& from, const QsaState& to, const ModelGeometry& g,
+                                   int64_t upto, bool index, std::string& error);
+/// Copy running state without a host snapshot. The caller has synchronized the queues.
+bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const ModelGeometry& g,
+                                  size_t tokens, std::string& error);
+
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
 };

@@ -569,6 +569,25 @@ bool conversation_checkpoint_unstage(ConversationCheckpoint& c, const void* stag
     return true;
 }
 
+bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const ModelGeometry& g,
+                                  size_t tokens, std::string& error) {
+    ConversationStateSizes a, b;
+    if (!checkpoint_targets(from, g, tokens, a, error) || !checkpoint_targets(to, g, tokens, b, error)) return false;
+    if (a.gdn != b.gdn || from.qsa_ord0 != to.qsa_ord0 || owned_qsa(from, g) != owned_qsa(to, g) ||
+        bool(from.ple_hist) != bool(to.ple_hist)) return fail(error, "incompatible running-state layouts");
+    if (!copy(to.gdn_state, from.gdn_state, a.gdn, error) ||
+        !copy(to.ple_hist, from.ple_hist, from.ple_hist ? a.ple : 0, error)) return false;
+    for (size_t j = 0; j < owned_qsa(from, g); ++j) {
+        const auto& src = owned(from, j);
+        const auto& dst = owned(to, j);
+        if (!copy(dst.idx_tail, src.idx_tail, a.tail, error) || !copy(dst.idx_dead, src.idx_dead, a.dead, error) ||
+            !copy(dst.idx_block_pos, src.idx_block_pos, a.block_pos, error)) return false;
+    }
+    to.ple_prev[0] = from.ple_prev[0];
+    to.ple_prev[1] = from.ple_prev[1];
+    return true;
+}
+
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
                                      const ModelGeometry& g, std::string& error) {
     // STRATA_CKPT_VRAM_SLOTS: a slot still tagged with this checkpoint's GDN bytes holds them on this device

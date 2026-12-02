@@ -423,6 +423,22 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     return true;
 }
 
+bool conversation_kv_copy_resident(const QsaState& from, const QsaState& to, const ModelGeometry& g,
+                                   int64_t upto, bool index, std::string& error) {
+    Layout a{}, b{};
+    if (!layout(from, g, upto, index, a, error) || !valid(from, a, upto, error) ||
+        !layout(to, g, upto, index, b, error) || !valid(to, b, upto, error)) return false;
+    if (from.kv_mode != 0 || to.kv_mode != 0 || a.format != b.format || (index && to.twindex != nullptr)) {
+        error = "batch handoff: incompatible resident K/V layouts";
+        return false;
+    }
+    const auto src = pools(from), dst = pools(to);
+    const std::array<size_t, 5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
+    for (size_t i = 0; i < sizes.size(); ++i)
+        if (!transfer(dst[i], src[i], sizes[i], error)) return false;
+    return true;
+}
+
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     return conversation_kv_restore_prefix(image, st, g, upto, upto, index, error);

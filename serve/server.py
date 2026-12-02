@@ -2468,6 +2468,9 @@ class StrataEngine:
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
+        # Keep the wire form across BYIELD retries and append only the generated tail on promotion.
+        ids_wire = ",".join(map(str, prompt))
+        prompt_wire = ids_wire
         orig_len = len(prompt)   # a leg that continues an earlier one (prompt + what it generated) names where its
         # reply began: pen_from, the penalty window's start (solo -> slot, slot -> solo)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
@@ -2523,7 +2526,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     if own_lp is not None:
                         self.lp_lines = own_lp
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {prompt_wire}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -2535,13 +2538,15 @@ class StrataEngine:
                     # at a PP line, and between two far apart (the engine takes it at its next boundary)
                     def give_way():
                         nonlocal reserved, reserved_lease
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (self.batch > 1 and reserved is None and not out and not embeddings and
+                                yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
-                            with self.slot_cv:          # the slot the part read will wait in
+                            with self.slot_cv:          # claim the slot before another waiter can take it
                                 picked = self.pick_slot(prompt, cache_key)
-                            if picked is not None:
-                                reserved_lease = conversation_cache.SlotLease(self, picked, born, cache_key)
-                                reserved = picked
+                                if picked is not None:
+                                    reserved_lease = conversation_cache.SlotLease(self, picked, born, cache_key)
+                                    reserved = picked
+                            if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
                         while pending:
@@ -2581,6 +2586,7 @@ class StrataEngine:
                         # prompt_read 1) and BDONE replace them
                         carry_leg(carry, self.last)
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
+                        prompt_wire = ids_wire + ("," + ",".join(map(str, out)) if out else "")
                         keys = self.leg_keys(sampling or {}, len(out))
                 while True:
                     if slot is None:
@@ -2679,7 +2685,7 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if own_lp is not None:
                         self.lp_lines = own_lp
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{head} {prompt_wire}")
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     if hasattr(self, "conv_checkpoints"):
                         self.conv_checkpoints.clear_slot(slot)
@@ -2691,16 +2697,22 @@ class StrataEngine:
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
-                    asked = False
+                    asked, first_token = False, False
+
+                    def on_admit_token(token):
+                        nonlocal first_token
+                        first_token = True
+                        pending.append(token)
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                        if (self.batch > 1 and not asked and not first_token and
+                                not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             self._send(f"BYIELD {slot}")
                             asked = True
                     try:
-                        for x in self._control(cancel, pending.append, on_quiet=ask):
+                        for x in self._control(cancel, on_admit_token, on_quiet=ask):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -2806,6 +2818,7 @@ class StrataEngine:
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
                             prompt, left = list(ids) + out, int(max_new) - len(out)
+                            prompt_wire = ids_wire + "," + ",".join(map(str, out))
                             keys = self.leg_keys(sampling or {}, len(out))
                             solo_again += 1
                             btrace("back to the solo path")
@@ -3050,7 +3063,7 @@ class StrataEngine:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            self.proc.stdin.write(f"{head} {','.join(map(str, ids))}\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly ({exit_text(self.exit_code())})") from None
