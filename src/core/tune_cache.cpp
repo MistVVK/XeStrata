@@ -10,7 +10,6 @@
 #include "strata/platform/replace.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -124,7 +123,7 @@ std::vector<Module> modules() {
 
 std::string binary_version(const Module& m, std::string_view group) {
 #if defined(_WIN32)
-    auto symbol = [&](const char* name) { return GetProcAddress(m.handle, name); };
+    auto symbol = [&](const char* name) { return reinterpret_cast<void*>(GetProcAddress(m.handle, name)); };
 #else
     void* lib = dlopen(m.path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
     const std::unique_ptr<void, decltype(&dlclose)> lease(lib, dlclose);
@@ -132,20 +131,20 @@ std::string binary_version(const Module& m, std::string_view group) {
 #endif
     std::string out;
     if (group == "cuda" || group == "hip") {
-        auto version = std::bit_cast<int(*)(int*)>(symbol(group == "cuda" ? "cudaRuntimeGetVersion" : "hipRuntimeGetVersion"));
+        auto version = reinterpret_cast<int(*)(int*)>(symbol(group == "cuda" ? "cudaRuntimeGetVersion" : "hipRuntimeGetVersion"));
         int value = 0;
         if (version && version(&value) == 0) out = std::to_string(value);
     } else if (group == "cublas") {
         // The property API reports the loaded cuBLAS version without creating a handle or allocating workspace.
-        auto property = std::bit_cast<int(*)(int, int*)>(symbol("cublasGetProperty"));
+        auto property = reinterpret_cast<int(*)(int, int*)>(symbol("cublasGetProperty"));
         int a = 0, b = 0, c = 0;
         if (property && !property(0, &a) && !property(1, &b) && !property(2, &c)) out = tune_fields({a, b, c});
     } else if (group == "rocblas") {
-        auto version = std::bit_cast<int(*)(char*, size_t)>(symbol("rocblas_get_version_string"));
+        auto version = reinterpret_cast<int(*)(char*, size_t)>(symbol("rocblas_get_version_string"));
         char buf[128]{};
         if (version && version(buf, sizeof buf - 1) == 0) out = buf;
     } else if (group == "cudnn") {
-        if (auto version = std::bit_cast<size_t(*)()>(symbol("cudnnGetVersion"))) out = std::to_string(version());
+        if (auto version = reinterpret_cast<size_t(*)()>(symbol("cudnnGetVersion"))) out = std::to_string(version());
     }
     return out;
 }
@@ -374,7 +373,7 @@ bool write_entries(const fs::path& tmp, const fs::path& dst, std::string_view en
     bytes += env;
     bytes += '\n';
     for (const auto& [key, value] : entries) {
-        bytes += "E " + key + " = " + value + '\n';
+        bytes.append("E ").append(key).append(" = ").append(value).push_back('\n');
         if (bytes.size() > kMaxFile - 26) return false;
     }
     bytes += "CHECKSUM " + hex64(fnv(bytes)) + '\n';
@@ -424,12 +423,13 @@ std::string tune_fields(std::initializer_list<int64_t> values) {
 bool parse_tune_fields(std::string_view text, std::span<int64_t> values) noexcept {
     for (size_t i = 0; i < values.size(); ++i) {
         if (text.empty()) return false;
-        const char* end = text.data() + text.size();
-        const auto [p, ec] = std::from_chars(text.data(), end, values[i]);
+        const char* first = text.data();
+        const char* end = first + text.size();
+        const auto [p, ec] = std::from_chars(first, end, values[i]);
         if (ec != std::errc{}) return false;
         if (i + 1 == values.size()) return p == end;
         if (p == end || *p != ',') return false;
-        text.remove_prefix((size_t) (p - text.data()) + 1);
+        text.remove_prefix((size_t) (p - first) + 1);
     }
     return text.empty();
 }
