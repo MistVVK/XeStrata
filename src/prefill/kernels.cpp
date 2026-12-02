@@ -1523,15 +1523,15 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
     auto* dst = reinterpret_cast<sycl::uint4*>(dst16);
     static const bool row_wg = strata::env_auto("EXPERT_STREAM_OVERLAP") != 0;
     if (row_wg && per >= 64) {
-        // E5: 1 work-group per output row reads src[r] once (avoiding `per` redundant loads and 64-bit divisions/row).
+        // One work-group per row. Keep rows in grid.x: n = T * K can exceed grid.y on CUDA/HIP.
         constexpr int kWg = 128;
-        Q(stream).parallel_for(sycl::nd_range<2>({(size_t) n, (size_t) kWg}, {1, (size_t) kWg}),
-                               [=](sycl::nd_item<2> it) {
+        Q(stream).parallel_for(sycl::nd_range<1>((size_t) n * kWg, kWg),
+                               [=](sycl::nd_item<1> it) {
                                    const int64_t r = (int64_t) it.get_group(0);
                                    const int64_t s = (int64_t) src[r];
                                    const sycl::uint4* sp = x + s * per;
                                    sycl::uint4* dp = dst + r * per;
-                                   for (int64_t j = (int64_t) it.get_local_id(1); j < per; j += kWg) dp[j] = sp[j];
+                                   for (int64_t j = (int64_t) it.get_local_id(0); j < per; j += kWg) dp[j] = sp[j];
                                });
         return;
     }
@@ -1549,13 +1549,13 @@ void gather_rows(const float* x, const int32_t* src, float* dst, int64_t n, int6
         const int64_t per = width >> 2;
         const auto* x4 = reinterpret_cast<const sycl::float4*>(x);
         auto* d4 = reinterpret_cast<sycl::float4*>(dst);
-        Q(stream).parallel_for(sycl::nd_range<2>({(size_t) n, (size_t) kWg}, {1, (size_t) kWg}),
-                               [=](sycl::nd_item<2> it) {
+        Q(stream).parallel_for(sycl::nd_range<1>((size_t) n * kWg, kWg),
+                               [=](sycl::nd_item<1> it) {
                                    const int64_t r = (int64_t) it.get_group(0);
                                    const int64_t s = (int64_t) src[r];
                                    const sycl::float4* sp = x4 + s * per;
                                    sycl::float4* dp = d4 + r * per;
-                                   for (int64_t j = (int64_t) it.get_local_id(1); j < per; j += kWg) dp[j] = sp[j];
+                                   for (int64_t j = (int64_t) it.get_local_id(0); j < per; j += kWg) dp[j] = sp[j];
                                });
         return;
     }

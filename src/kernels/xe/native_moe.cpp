@@ -64,16 +64,17 @@ sycl::event launch(sycl::queue& queue, const float* parts, const float* weights,
         (!shared || a16(shared))) {
         // E5: 1 work-group per token, caching per-token slot/weights/gate in SLM once (instead of n_embd times) and
         // streaming parts/shared/output with 16-byte float4 loads/stores in bit-exact ggml multiply-then-add order.
+        // Use grid.x for the token dimension, which can exceed 65,535 (grid.y on CUDA/HIP).
         constexpr int kWg = 128;
         const int64_t n4 = n_embd >> 2;
         return queue.submit([&](sycl::handler& h) {
             sycl::local_accessor<int64_t, 1> sh_row(sycl::range<1>(16), h);
             sycl::local_accessor<float, 1> sh_w(sycl::range<1>(16), h);
             sycl::local_accessor<float, 1> sh_sg(sycl::range<1>(1), h);
-            h.parallel_for(sycl::nd_range<2>({(size_t) n_tok, (size_t) kWg}, {1, (size_t) kWg}),
-                           [=](sycl::nd_item<2> it) {
+            h.parallel_for(sycl::nd_range<1>((size_t) n_tok * kWg, kWg),
+                           [=](sycl::nd_item<1> it) {
                                const int64_t tk = (int64_t) it.get_group(0);
-                               const int tid = (int) it.get_local_id(1);
+                               const int tid = (int) it.get_local_id(0);
                                if (tid < k) {
                                    const float we = weights[tk * k + tid];
                                    sh_w[tid] = we;
