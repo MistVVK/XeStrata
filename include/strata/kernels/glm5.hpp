@@ -103,6 +103,8 @@ void glm5_kda_scan(float* state, const float* q, const float* k, const float* v,
 /// complete pools, kStepNKv = kpool times that (so the unfinished pool weighs no cell in qsa_block_topk), and
 /// kStepWidth = min(kStepNKv, top_k).  steps_in, steps_out [T][kStepCount].
 void glm5_idx_steps(const int32_t* steps_in, int64_t n_tokens, int kpool, int top_k, int32_t* steps_out, void* stream);
+void glm5_prompt_steps(int32_t* steps, int32_t* bounds, int64_t pos0, int64_t rows, int kpool, int top_k,
+                        void* stream);
 
 /// The indexer's key and pool gate of each token into the cache rows of its cell: key = LayerNorm(k_raw) w + b (eps
 /// `ln_eps`), gate = g_raw.  k_raw, g_raw [T][D]; cache [cells][2 D] = key | gate, row steps[t][kStepPos].  D = 128.
