@@ -44,6 +44,8 @@
 #include "strata/core/progress.hpp"
 #include "strata/platform/spin_wait.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/flash_loop_adapter.hpp"
+#include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
 
@@ -645,7 +647,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() +
+                                    strata::kernels::flash_loop::extra_gdn_slots(lb_, le_ < 0 ? g.n_layers : le_, g.qsa_interval));
+    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() +
+                                    strata::kernels::flash_loop::extra_qsa_slots(lb_, le_ < 0 ? g.n_layers : le_, g.qsa_interval));
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
@@ -703,6 +708,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
+        if (strata::kernels::flash_loop::adapter().loaded()) {
+            R_anchor_ = b.take<float>(T * HC * N);
+            R_mprev_ = b.take<float>(T * HC * N);
+            R_m0_ = b.take<float>(T * HC * N);
+            ab_alpha_ = b.take<float>(T * HV);
+            ab_beta_ = b.take<float>(T * HV);
+        }
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
@@ -863,13 +875,15 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
+    const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
+    const auto& la = strata::kernels::flash_loop::adapter();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const bool eager_kv = eager_pool_ != nullptr;
     const int G = (split_ && T >= 2 && !batch_rec_ && !eager_kv) ? 2 : 1;   // a batch window is one group
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
     // before its fork or after its join.  Not in a split or batch window, nor under the profiler (its stamps are on cs).
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !eager_kv;
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !eager_kv && !loop_on;
     auto fork = [&](int i) { return strata::gpu::stream_fork(cs, df_side_[i]); };
     auto join = [&](int i) { return strata::gpu::stream_join(cs, df_side_[i]); };
     // see Verifier::commit; not in a pipelined window (always_publish_), which a misprediction rolls back
@@ -929,10 +943,25 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }
     }
 
-    // ---------------------------------------------------------------- pre(l, group): up to the ring
-    auto pre = [&](int64_t l, int grp) -> bool {
+    // execution schedule (0..n_layers-1 when the loop adapter is off; expands the core passes when on)
+    const auto loop_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_);
+
+    // ---------------------------------------------------------------- pre(sidx, group): up to the ring
+    auto pre = [&](size_t sidx, int grp) -> bool {
+        const strata::kernels::flash_loop::Step& stp = loop_plan[sidx];
+        const int64_t l = stp.layer;
+        const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
+        // the core's anchor / previous-pass checkpoints and the pass's entry & mixer, before this step's read
+        if (stp.save_anchor_before)
+            strata::gpu::copy_async(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * 4, cs);
+        if (stp.run_workspace_entry)
+            strata::kernels::flash_loop::workspace_entry(R_anchor_ + (size_t) tb * HC * N,
+                                                         R_mprev_ + (size_t) tb * HC * N, Rt(tb), pass - 1, n, cs);
+        if (stp.run_cross_pass_mixer)
+            strata::kernels::flash_loop::cross_pass_mixer(Rt(tb), R_mprev_ + (size_t) tb * HC * N, Rt(tb), pass - 1,
+                                                          stp.core_step, n, cs);
         const LayerView v(wt, l);
         const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
         const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -945,8 +974,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
-        if (l == 1 && ple_on) {
+        bool pending = loop_on ? (stp.pending_before && sidx > 0 && !cvec().covers(loop_plan[sidx - 1].layer))
+                               : (l > 0 && !cvec().covers(l - 1));
+        if (l == 1 && pass == 0 && ple_on) {
             if (ple_late && grp == 0) {
                 if (!strata::gpu::stream_wait_u32_ge(win_.served_flag(), 1, cs))
                     wait_flag_ge(win_.served_flag(), 1, cs);   // the host answered ring 1 after the late PLE rows
@@ -1062,7 +1092,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
-                const int64_t gi = gdn_idx[(size_t) l];
+                const int64_t gi = loop_on ? stp.gdn_slot : gdn_idx[(size_t) l];
+                const bool has_gdn_l = loop_on && la.has_gdn_lora(pass, l);
+                const bool has_ab_l = loop_on && (la.has_lora(pass, l, strata::kernels::flash_loop::Target::GdnA) ||
+                                                  la.has_lora(pass, l, strata::kernels::flash_loop::Target::GdnB));
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
@@ -1080,6 +1113,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                 df_side_[1]);
                 }
                 native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
+                if (has_gdn_l)
+                    strata::kernels::flash_loop::lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l,
+                                                          strata::kernels::flash_loop::Target::GdnQkv, n, cs);
                 stamp(l, 2, grp);
                 if (tree_cur_ != nullptr) {
                     // Tree GDN conv runs in the topological parent loop below once gate/beta/z are ready.
@@ -1101,11 +1137,28 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (br) {   // gate, beta and z, before the recurrence reads them
                     if (!join(0) || !join(1)) { err = std::string("verify branch: ") + strata::gpu::last_error(); return false; }
                 } else {
-                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                                 (int) HV, n, cs);
+                    if (has_ab_l) {   // alpha/beta LoRA before the gates' nonlinearities
+                        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV,
+                                                  HV, N, HV, n, cs);
+                        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV,
+                                                  HV, N, HV, n, cs);
+                        strata::kernels::flash_loop::lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV,
+                                                              pass, l, strata::kernels::flash_loop::Target::GdnA, n, cs);
+                        strata::kernels::flash_loop::lora_add(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV,
+                                                              pass, l, strata::kernels::flash_loop::Target::GdnB, n, cs);
+                        strata::kernels::loop_gdn_ab_gates(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
+                                                           (const float*) wdt->data, (const float*) wsa->data,
+                                                           gate + (size_t) tb * HV, beta + (size_t) tb * HV, n,
+                                                           (int) HV, cs);
+                    } else
+                        gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                     (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+                                     (int) HV, n, cs);
                     stamp(l, 4, grp);
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                    if (has_gdn_l)
+                        strata::kernels::flash_loop::lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l,
+                                                              strata::kernels::flash_loop::Target::GdnZ, n, cs);
                     stamp(l, 5, grp);
                 }
                 // the output norm also writes ssm_out's q8_1 input (the same bytes, a launch fewer; upstream
@@ -1163,9 +1216,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 stamp(l, 6, grp);
                 if (!qfuse) quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, Q81Rule::Decode, cs);
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
+                if (has_gdn_l)
+                    strata::kernels::flash_loop::lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + tb * N, (int) N, pass,
+                                                          l, strata::kernels::flash_loop::Target::GdnOut, n, cs);
             } else {
                 // ======================= QSA =======================
-                const int64_t qi = qsa_idx[(size_t) l];
+                const int64_t qi = loop_on ? stp.qsa_slot : qsa_idx[(size_t) l];
+                const bool has_qsa_l = loop_on && (la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaQ) ||
+                                                   la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaK) ||
+                                                   la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaV) ||
+                                                   la.has_lora(pass, l, strata::kernels::flash_loop::Target::QsaO));
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -1247,6 +1307,12 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                       vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs)) {
                     native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
                     native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+                }
+                if (has_qsa_l) {
+                    strata::kernels::flash_loop::lora_add(xm, (int) N, kcur_ + tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                                          strata::kernels::flash_loop::Target::QsaK, n, cs);
+                    strata::kernels::flash_loop::lora_add(xm, (int) N, vcur_ + tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                                          strata::kernels::flash_loop::Target::QsaV, n, cs);
                 }
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
@@ -1341,6 +1407,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 if (!qbr)
                 native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
                             n, cs);
+                if (has_qsa_l)
+                    strata::kernels::flash_loop::lora_add(xm, (int) N, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD),
+                                                          pass, l, strata::kernels::flash_loop::Target::QsaQ, n, cs);
                 if (qbr) {
                     // the query side runs on the branches
                 } else if (qb) {
@@ -1492,6 +1561,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 stamp(l, 14, grp);
                 quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, Q81Rule::Decode, cs);
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
+                if (has_qsa_l)
+                    strata::kernels::flash_loop::lora_add(attn32_ + tb * NH * HD, (int) (NH * HD), bo_ + tb * N, (int) N,
+                                                          pass, l, strata::kernels::flash_loop::Target::QsaO, n, cs);
             }
             if (cvec().covers_block_out(l))
                 cvec_apply_block_out(bo_ + tb * N, l, n, N, cs);
@@ -1525,17 +1597,20 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         bool published = false;
         const bool batch_router_ok =
             native_router_takes((int) NE, (int) K) || (K >= 1 && K <= 32 && K < NE && NE <= 1024);
-        if (dec_batch && n > 1 && w_router != nullptr && batch_router_ok) {
+        if ((loop_on || (dec_batch && n > 1)) && w_router != nullptr && batch_router_ok) {
             try {
                 // the shared expert's scalar gate as one more work-group of the router's launch (upstream b08cf3e1)
                 const WeightRef* w_sg = v.get("ffn_gate_inp_shexp.weight");
-                if (lfuse_gate && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32)
+                if (lfuse_gate && n > 1 && w_sg != nullptr && w_sg->kind == WeightKind::Bf16InF32)
                     g_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                             logits_ + tb * NE, NE, N, NE, n, (const uint16_t*) w_sg->data,
                                                             sh_g_ + tb, 1, cs);
                 if (!g_ready)
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE,
                                               N, NE, n, cs);
+                if (loop_on && la.has_lora(pass, l, strata::kernels::flash_loop::Target::MoeGate))
+                    strata::kernels::flash_loop::lora_add(mixed_ + tb * N, (int) N, logits_ + tb * NE, (int) NE, pass, l,
+                                                          strata::kernels::flash_loop::Target::MoeGate, n, cs);
                 if (!recording_res_ && route_prior <= 0.0f && route_resident_cfg().margin <= 0.0f && !rt_replay_)
                     published = win_.route_publish(tb, n, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, xm, cs);
                 if (!published) {
@@ -1618,7 +1693,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                        sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
                                                        sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs,
                                                        lfuse_gate && dec_batch && n > 1,
-                                                       g_ready, qdedup ? (const void*) win_.nat_xq(tb) : nullptr);
+                                                       g_ready, qdedup ? (const void*) win_.nat_xq(tb) : nullptr,
+                                                       loop_on ? pass : -1, loop_on ? l : -1);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
@@ -1638,10 +1714,13 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         return true;
     };
 
-    // ---------------------------------------------------------------- post(l, group): experts, combine
-    auto post = [&](int64_t l, int grp) -> bool {
+    // ---------------------------------------------------------------- post(sidx, group): experts, combine
+    auto post = [&](size_t sidx, int grp) -> bool {
+        const strata::kernels::flash_loop::Step& stp = loop_plan[sidx];
+        const int64_t l = stp.layer;
+        const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
+        const uint32_t ring = (uint32_t) (sidx * G + grp + 1);
         MoeExpertsMode mode;
         mode.resident = recording_res_;
         mode.device_plan = device_plan_;
@@ -1683,19 +1762,43 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         }
         stamp(l, 24, grp);
-        if (l == g.n_layers - 1) {
+        // the core's materialized checkpoints after this step's write (and LoopCD on the last pass)
+        const bool last_step = sidx + 1 == loop_plan.size();
+        const bool loop_mat = loop_on && stp.materialize_after;
+        const bool cd_here = loop_on && stp.save_mprev_after && pass == la.num_passes - 1 && la.cd_omega != 0.0f;
+        auto loop_after = [&] {
+            if (stp.save_anchor_after)
+                strata::gpu::copy_async(R_anchor_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * 4, cs);
+            if (stp.save_mprev_after) {
+                if (pass == 0 && la.cd_omega != 0.0f)
+                    strata::gpu::copy_async(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * 4, cs);
+                if (cd_here)
+                    strata::kernels::flash_loop::cd_hidden(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), la.cd_omega,
+                                                           n, cs);
+                strata::gpu::copy_async(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * 4, cs);
+            }
+        };
+        auto write_materialized = [&] {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
             if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+        };
+        if (l == g.n_layers - 1 && last_step) {
+            write_materialized();
+            if (loop_mat) loop_after();
+        } else if (loop_mat) {
+            write_materialized();
+            loop_after();
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
-        if (!tap_layers_.empty() && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
-            // the layer's completed output, the mean of the hc streams: with a control vector the write has landed
-            // in R; without one it is still pending (the next layer's read folds it), so the tap applies it itself
+        // the DFlash2 tap: a looped core taps only its final pass; the write has landed in R when a control vector
+        // applied it or the step materialized (LoopCD included), else it is pending and the tap applies it itself
+        if (!tap_layers_.empty() && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+            strata::kernels::flash_loop::tap_pass(stp, la)) {
             const int64_t nt = (int64_t) tap_layers_.size();
             float* dst = tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N;
-            if (cvec().covers(l))
+            if (cvec().covers(l) || loop_mat)
                 strata::kernels::df2_tap_rows(Rt(tb), dst, nt * N, N, (int) HC, n, cs);
             else
                 strata::kernels::df2_tap_gr(Rt(tb), HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, dst, nt * N, n, N,
@@ -1717,11 +1820,11 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         return true;
     };
     for (int grp = 0; grp < G; ++grp)
-        if (!pre(lb_, grp)) return false;
-    for (int64_t l = lb_; l < le_; ++l)
+        if (!pre(0, grp)) return false;
+    for (size_t sidx = 0; sidx < loop_plan.size(); ++sidx)
         for (int grp = 0; grp < G; ++grp) {
-            if (!cut() || !post(l, grp)) return false;
-            if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+            if (!cut() || !post(sidx, grp)) return false;
+            if (sidx + 1 < loop_plan.size() && !pre(sidx + 1, grp)) return false;
         }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         for (int t = 0; t < T; ++t) {
@@ -2218,8 +2321,10 @@ bool Verifier::capture_commit(std::string& err) {
             const char* e = strata::env_get("COMMIT_BATCH");
             return e == nullptr || std::strtol(e, nullptr, 10) != 0;
         }();
+        const bool loop_on = strata::kernels::flash_loop::adapter().loaded();
+        const bool commit_batch_eff = commit_batch && !loop_on;   // the batched commit walks layers, not the schedule
         bool gdn_batched = false, qsa_batched = false;
-        if (commit_batch) {
+        if (commit_batch_eff) {
             int64_t n_gdn = 0;
             for (int64_t l = lb_; l < le_ && ok; ++l)   // the per-layer loop's check of each layer's ssm_norm.weight
                 if (!is_qsa_layer(g, l)) {
@@ -2234,7 +2339,7 @@ bool Verifier::capture_commit(std::string& err) {
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, cs_);
         }
-        if (commit_batch && ok) {
+        if (commit_batch_eff && ok) {
             QsaIndexerLayers il;
             int nq = 0;
             int64_t mc = -1;
@@ -2266,29 +2371,34 @@ bool Verifier::capture_commit(std::string& err) {
                 qsa_batched = true;
             }
         }
-        for (int64_t l = lb_; l < le_ && ok; ++l) {
+        const auto commit_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
+            const strata::kernels::flash_loop::Step& stp = commit_plan[sidx];
+            const int64_t l = stp.layer;
             const LayerView v(*wt_, l);
             if (is_qsa_layer(g, l) ? qsa_batched : gdn_batched) {
                 ++(is_qsa_layer(g, l) ? qsa_index : gdn_index);
             } else if (!is_qsa_layer(g, l)) {
+                const int64_t gi = loop_on ? stp.gdn_slot : gdn_index;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+                float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
+                const float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
-                gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C, (int) C, gate_L_ + (size_t) gdn_index * MT * HV,
-                                    beta_L_ + (size_t) gdn_index * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
+                gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C, (int) C, gate_L_ + (size_t) gi * MT * HV,
+                                    beta_L_ + (size_t) gi * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
                                     (int) MT);   // the state only: no token's output is read (upstream 22abb92d)
                 ++gdn_index;
             } else {
-                const QsaState& st = ss.qsa_states[qsa_index];
+                const int64_t qi = loop_on ? stp.qsa_slot : qsa_index;
+                const QsaState& st = ss.qsa_states[qi];
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
-                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
+                copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_);
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qsa_index * MT * ID, commit_ + 2, 1, (int) MT, 0,
+                native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qi * MT * ID, commit_ + 2, 1, (int) MT, 0,
                                                 (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                 rope_scaling(), cs_);
                 if (st.twindex != nullptr && st.twindex_layer >= 0)
@@ -2408,9 +2518,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    for (int64_t k = 0; !res && k < (le_ - lb_) * G; ++k) {   // the resident graph rings nothing
-        const int64_t l = lb_ + k / G;
-        const int grp = (int) (k % G);
+    const auto run_plan = strata::kernels::flash_loop::schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    for (size_t k = 0; !res && k < run_plan.size() * (size_t) G; ++k) {   // the resident graph rings nothing
+        const int64_t l = run_plan[k / (size_t) G].layer;
+        const int grp = (int) (k % (size_t) G);
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
         progress_at("verify window: waiting for the GPU to reach layer", l);
@@ -2514,7 +2625,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 
 bool Verifier::tree_verify_supported() const {
     return g_ != nullptr && ss_ != nullptr && next_ == nullptr && lb_ == 0 && le_ == g_->n_layers &&
-           res_graph_ && all_resident() && max_t_ >= 2 && !rt_dump_ && !rt_replay_;
+           res_graph_ && all_resident() && max_t_ >= 2 && !rt_dump_ && !rt_replay_ &&
+           !strata::kernels::flash_loop::adapter().loaded();   // the tree's GDN parent copies walk layers, not passes
 }
 
 bool Verifier::ensure_tree_bufs(std::string& err) {
@@ -2808,6 +2920,10 @@ bool Verifier::wait_commit(std::string& err) {
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
+    if (strata::kernels::flash_loop::adapter().loaded()) {
+        err = "verify: batch windows do not support the looped adapter yet";
+        return false;
+    }
     if (win_.segmented()) { err = "verify: batch windows need a GPU whose running kernels see the host's writes"; return false; }
     if (slots.empty()) {
         err = "verify: init_slots needs at least one session";

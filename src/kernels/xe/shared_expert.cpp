@@ -9,6 +9,7 @@
 // precise division and exp.  The scalar gate's warp sums are xor butterflies whose lane 0 adds in the order of
 // CUDA's shuffle-down tree and is then broadcast, as CUDA broadcast lane 0.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/flash_loop_adapter.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -68,9 +69,13 @@ void sigmoid_scale_rows(sycl::queue& q, float* out, const float* g, int n, int n
 
 bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1) {
+                         int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1, int loop_pass,
+                         int64_t loop_layer) {
     if (n_tok < 1 || n_tok > kWindowMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native weights, scratch and a stream");
+    namespace fl = strata::kernels::flash_loop;
+    const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && fl::adapter().has_sh_lora(loop_pass, loop_layer);
+    const bool has_down_lora = has_sh_lora && fl::adapter().has_lora(loop_pass, loop_layer, fl::Target::ShDown);
     auto& q = queue_for(stream);
     const void* xq = x_q8_1;
     if (xq == nullptr) {
@@ -88,18 +93,25 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two
+    if (has_sh_lora) {
+        fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
+        fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
+    }
+    // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two.
+    // The down LoRA reads the SwiGLU output in FP32, so its presence keeps the two-launch form.
     static const bool fused_q8 = [] {
         const char* v = strata::env_get("VERIFY_QDEDUP");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    if (fused_q8) {
+    if (fused_q8 && !has_down_lora) {
         native_swiglu_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
         quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, Q81Rule::Decode, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (has_down_lora)   // gate holds the SwiGLU output (h) in FP32; the delta is scaled by the scalar gate below
+        fl::lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, fl::Target::ShDown, n_tok, stream);
     static const bool batch = [] { const char* v = strata::env_get("DEC_BATCH"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }();
     if (g_ready) {
         // the router's launch computed the raw gates

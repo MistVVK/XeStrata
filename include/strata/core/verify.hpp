@@ -713,6 +713,12 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
+    // Looped Flash-Next adapter: the core's residual checkpoints and the GDN alpha/beta LoRA staging
+    float* R_anchor_ = nullptr;                               // T * hc * n_embd: the core's pass-0 input
+    float* R_mprev_ = nullptr;                                // T * hc * n_embd: the previous pass's core output
+    float* R_m0_ = nullptr;                                   // T * hc * n_embd: pass-0 core output (LoopCD reference)
+    float* ab_alpha_ = nullptr;                               // T * ssm_v_heads: alpha projection + LoRA, pre-gate
+    float* ab_beta_ = nullptr;                                // T * ssm_v_heads: beta projection + LoRA, pre-gate
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr;
     int32_t* ids_ = nullptr;
