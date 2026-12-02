@@ -333,7 +333,7 @@ template<> struct Dec<17> {   // IQ2_XS: d (0.5 + ls) / 4, a scale per 16
 };
 template<> struct Dec<22> {   // IQ2_S: d (0.5 + ls) / 4, a scale per 16
     static constexpr int QK = 256, BSZ = (int) sizeof(block_iq2_s);
-    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+    static Sub get(const uint8_t* row, int sb, size_t /*row_bytes*/, bool compact = false) {
         const block_iq2_s* b = reinterpret_cast<const block_iq2_s*>(row) + sb / 8;
         const int ib = sb % 8;
         const uint32_t qs = (uint32_t) get_int_b2(b->qs, ib);
@@ -343,8 +343,8 @@ template<> struct Dec<22> {   // IQ2_S: d (0.5 + ls) / 4, a scale per 16
         for (int l = 0; l < 8; l += 2) {
             const Int2 gp = grid_pair(iq2s_grid, byte_of(qs, l / 2) | ((qh << (8 - l)) & 0x300));
             const uint32_t s8 = byte_of(signs, l / 2);
-            r.v[l] = signed_bytes((uint32_t) gp.x, sign_mask(s8));
-            r.v[l + 1] = signed_bytes((uint32_t) gp.y, sign_mask(s8 >> 4));
+            r.v[l] = signed_bytes((uint32_t) gp.x, compact ? iq2s_sign_masks[s8 & 15] : sign_mask(s8));
+            r.v[l + 1] = signed_bytes((uint32_t) gp.y, compact ? iq2s_sign_masks[s8 >> 4] : sign_mask(s8 >> 4));
         }
         const float d = (float) b->d;
         r.s0 = d * (float) (2 * (b->scales[ib] & 0x0F) + 1) * 0.125f;
@@ -822,8 +822,10 @@ template<int T, class B> struct DecFxHalf {
     static constexpr int QK = 256, BSZ = (int) sizeof(B);
     static constexpr int group32() { return 8; }   // the blocks of 32 a group (FXG)
     static constexpr int fx_log2() { return -3; }
-    static Sub get(const uint8_t* row, int sb, size_t row_bytes) {
-        Sub r = Dec<T>::get(row, sb, row_bytes);
+    static Sub get(const uint8_t* row, int sb, size_t row_bytes, [[maybe_unused]] bool compact = false) {
+        Sub r;
+        if constexpr (T == 22) r = Dec<T>::get(row, sb, row_bytes, compact);
+        else r = Dec<T>::get(row, sb, row_bytes);
         const B* b = reinterpret_cast<const B*>(row) + sb / 8;
         r.s0 = (float) (2 * (b->scales[sb % 8] & 0x0F) + 1);
         r.s1 = (float) (2 * (b->scales[sb % 8] >> 4) + 1);
@@ -973,6 +975,12 @@ struct Kernel {
     int64_t ksplit = 1, kspan = 0;
     float* part = nullptr;
     int64_t total_rows = 0, n_out = 0;
+    static constexpr bool IQ2S = TY == 22 || TY == kIqMmqFx + 22;
+    bool iq2s_opt = false;
+    Sub decode(const uint8_t* row, int sb) const {
+        if constexpr (IQ2S) return Dec<TY>::get(row, sb, row_bytes, iq2s_opt);
+        else return Dec<TY>::get(row, sb, row_bytes);
+    }
     IqMmqSwiglu ep{};   // EP's
 
     // Weight-stationary M-major tile order (keeps each WN-column weight tile hot in L2 across M-tiles; PANEL_N=8
@@ -1159,7 +1167,7 @@ struct Kernel {
                 const int64_t wr = wrow(n0, nn);
                 const bool in_n = !ntail || wr < n_out;
                 const Sub d = in_n && (!last || k0 / 32 + b < kb)
-                                  ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                  ? decode(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b)
                                   : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                 u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<ptrdiff_t>(nn) * LDB + static_cast<ptrdiff_t>(b) * 32);
                 o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
@@ -1232,7 +1240,11 @@ struct Kernel {
         constexpr int IM = 8, IK = 32, IN = ISG;
         constexpr int NT = WN / IN, NSUB = NSG * SG / ISG, RG = NSUB / NT, TPS = WM / IM / RG;
         static_assert(NSUB % NT == 0 && (WM / IM) % RG == 0, "the tiles split evenly over the sub-groups");
-        constexpr int LDBV = WN * 4;   // a VNNI row: 4 K values of every output
+        // Eight words of bank padding per VNNI row: 64 -> 72 (128 -> 136).
+        // Fits in the existing WN * LDB bytes; the row-major bodies already have 16-byte padding.
+        static_assert(!IQ2S || KC * (WN + 8) <= WN * LDB);
+        const int wld_nw = IQ2S && iq2s_opt ? WN + 8 : WN;
+        const int ldbv = wld_nw * 4;
         const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
                       r = g % per;
         int64_t m0, n0;
@@ -1309,9 +1321,9 @@ struct Kernel {
                 const int64_t wr = wrow(n0, nn);
                 const bool in_n = !ntail || wr < n_out;
                 const Sub d = in_n && (!last || k0 / 32 + b < kb)
-                                  ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                  ? decode(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b)
                                   : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
-                for (int j = 0; j < 8; ++j) bw[(b * 8 + j) * WN + nn] = d.v[j];
+                for (int j = 0; j < 8; ++j) bw[(b * 8 + j) * wld_nw + nn] = d.v[j];
                 wsl[(2 * b) * WN + nn] = d.s0;
                 wsl[(2 * b + 1) * WN + nn] = d.s1;
                 if constexpr (MIN || FXH) wml[b * WN + nn] = d.m;
@@ -1319,7 +1331,7 @@ struct Kernel {
             sycl::group_barrier(it.get_group());
             for (int b = 0; b < NB; ++b) {
                 mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, IN, mx::layout::ext_intel_packed> bm;
-                mx::joint_matrix_load(sg, bm, bp + static_cast<int>(b * 8 * LDBV + cs * 4), LDBV);
+                mx::joint_matrix_load(sg, bm, bp + static_cast<int>(b * 8 * ldbv + cs * 4), ldbv);
                 for (int h = 0; h < (HALF ? 2 : 1); ++h) {
                     const float ws = wsl[(2 * b + h) * WN + cs + lane];   // this lane's column's
                     for (int t = 0; t < TPS; ++t) {
@@ -1452,7 +1464,7 @@ struct Kernel {
         }
         const int64_t b0 = ks * kspan / 32, b1 = sycl::min(K, (ks + 1) * kspan) / 32;
         for (int64_t b = b0; b < b1; ++b) {
-            const Sub d = n_live ? Dec<TY>::get(wx, (int) b, row_bytes) : Sub{{}, 0.0f, 0.0f, 0.0f};
+            const Sub d = n_live ? decode(wx, (int) b) : Sub{{}, 0.0f, 0.0f, 0.0f};
             float xr[XR];
             [[maybe_unused]] float xu_r[XR];
             for (int j = 0; j < XR; ++j) {
@@ -1658,7 +1670,7 @@ struct Kernel {
                     const int64_t wr = wrow(n0, nn);
                     const bool in_n = !ntail || wr < n_out;
                     const Sub d = in_n && (!last || k0 / 32 + b < kb)
-                                      ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                      ? decode(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b)
                                       : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + static_cast<int>(nn * LDB + b * 32));
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
@@ -1840,7 +1852,7 @@ struct Kernel {
                     const int64_t wr = wrow(n0, nn);
                     const bool in_n = !ntail || wr < n_out;
                     const Sub d = in_n && (!last || k0 / 32 + b < kb)
-                                      ? Dec<TY>::get(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b, row_bytes)
+                                      ? decode(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b)
                                       : Sub{{}, 0.0f, 0.0f, 0.0f};   // past K or N: zeros
                     u32x4* o = reinterpret_cast<u32x4*>(bl + nn * LDB + b * 32);
                     o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
@@ -2165,6 +2177,10 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
         const size_t wg = (size_t) KT::LANES;
         KT k{static_cast<const uint8_t*>(w), wtab, woff, expert_bytes, row_bytes, x8, xs, xu, w_cols, bounds, ids, dst,
              ld_dst, tiles_m, tiles_n, lm};
+        if constexpr (KT::IQ2S) {
+            static const bool on = strata::env_auto("IQ2S_SLM_OPT") != 0;
+            k.iq2s_opt = on;
+        }
         k.ksplit = ksplit;
         k.kspan = kspan;
         k.part = part;
