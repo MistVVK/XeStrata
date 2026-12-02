@@ -681,7 +681,16 @@ sycl::event run(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_
                 const int32_t* bounds, int G, int64_t T, int64_t N, int64_t K, bool accumulate) {
     const auto* x = reinterpret_cast<const E*>(X);
     const auto* w = reinterpret_cast<const E*>(W);
-    if (bounds) return launch<S, E, false, true>(q, x, w, w_stride, Y, ldy, bounds, G, T, N, K, K);
+    if (bounds) {
+        // E2 large-M grouped tile: when the dense layout has a larger M tile (e.g., RDNA3/4 128x128 vs grouped 64x64)
+        // and fits device SLM/WG limits, use it for large-M expert groups (XESTRATA_MOE_LARGE_M=0 reverts to grouped).
+        static const bool large_m_on = strata::env_auto("MOE_LARGE_M") != 0;
+        if (large_m_on && Kernel<S, E, false, false>::WM > Kernel<S, E, false, true>::WM &&
+            T >= Kernel<S, E, false, false>::WM && layout_fits<S, false>(q)) {
+            return launch<S, E, false, false>(q, x, w, w_stride, Y, ldy, bounds, G, T, N, K, K);
+        }
+        return launch<S, E, false, true>(q, x, w, w_stride, Y, ldy, bounds, G, T, N, K, K);
+    }
     int64_t slices = 1;
     // a product's layout until it fails to launch (the large register file not built: the launch throws before anything
     // is queued), then the groups' layout — tracked per device so mixed-GPU runs do not contaminate each other

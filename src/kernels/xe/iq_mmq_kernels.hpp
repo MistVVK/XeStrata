@@ -54,6 +54,13 @@ bool f16_ep_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, i
 bool wmma_tall_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, int64_t K,
                      const std::function<sycl::event()>& tall, const std::function<sycl::event()>& mid);
 bool fx_split();
+bool moe_large_m_enabled_impl() noexcept;
+struct RunMap {
+    const uint64_t* entries = nullptr;
+    const uint32_t* count = nullptr;
+    int64_t cap = 0;
+};
+RunMap build_run_map(sycl::queue& q, const int32_t* bounds, int n, int64_t rows, int wm);
 int64_t core_spread_target(const sycl::device& d, int is);
 bool want_small_wg(sycl::queue& q, int is, int n, int64_t w_rows, int64_t max_rows);
 bool want_slm_splitk(sycl::queue& q, int is, int n, int64_t w_rows, int64_t w_cols, int64_t max_rows);
@@ -113,6 +120,9 @@ using iq_mmq_xe::f16_first;
 using iq_mmq_xe::f16_ep_first;
 using iq_mmq_xe::wmma_tall_first;
 using iq_mmq_xe::fx_split;
+using iq_mmq_xe::moe_large_m_enabled_impl;
+using iq_mmq_xe::RunMap;
+using iq_mmq_xe::build_run_map;
 using iq_mmq_xe::core_spread_target;
 using iq_mmq_xe::want_small_wg;
 using iq_mmq_xe::want_slm_splitk;
@@ -940,19 +950,29 @@ struct Kernel {
     static constexpr int ISG = IS == 1 ? 16 : IS == 2 ? 8 : SG;   // the sub-group size, and Intel's tile width
     static constexpr int LANES = REG ? WN : NSG * SG;              // the work-group: REG, WN / ISG sub-groups
     static constexpr int A_N = IS != 0 && HALF ? 2 : 1;           // copies of the activations' tile
+    // ST_OFF is only touched by the joint_matrix body (IS == 0 && !DP4A).  When !FX && !EP it is used strictly after
+    // the K-loop ends, so overlay it at offset 0 (after a work-group barrier) to save 8-16 KiB of SLM and fit WM=128
+    // (NSGM=4) within 48 KiB on CUDA for all quant types; Intel XMX and DP4a never touch ST_OFF at all.
+    static constexpr bool ST_SEP = (IS == 0 && !DP4A && (FX || EP));
+    static constexpr bool ST_ALIAS = (IS == 0 && !DP4A && !FX && !EP);
     // MIN: the activations' block sums as [block][row] and the weights' min terms as [block][output] after the rest
     static constexpr int A_OFF = 0, B_OFF = up128(A_OFF + A_N * WM * LDA), XS_OFF = up128(B_OFF + WN * LDB),
-                         WS_OFF = up128(XS_OFF + NB * WM * 4), ST_OFF = up128(WS_OFF + 2 * NB * WN * 4),
-                         XU_OFF = up128(ST_OFF + NSG * TM * TN * 4), WM_OFF = up128(XU_OFF + NB * WM * 4),
+                         WS_OFF = up128(XS_OFF + NB * WM * 4),
+                         ST_OFF = ST_SEP ? up128(WS_OFF + 2 * NB * WN * 4) : 0,
+                         XU_OFF = up128(ST_SEP ? (ST_OFF + NSG * TM * TN * 4) : (WS_OFF + 2 * NB * WN * 4)),
+                         WM_OFF = up128(XU_OFF + NB * WM * 4),
                          // REG: a sub-group's B tiles, and on 8 lanes its A tiles
                          SG_LOCAL = (HALF ? 2 : 1) * 32 * ISG + (IS == 1 ? 0 : WM * 32),
                          // FX: the rows' and the outputs' tops (fx_tops) past what the body uses (FXH: the d's
                          // in the min's slot)
                          FX_OFF = FXH ? up128(WM_OFF + NB * WN * 4) : XU_OFF,
-                         BODY_LOCAL = REG ? WN / ISG * SG_LOCAL : MIN ? up128(WM_OFF + NB * WN * 4)
-                                      : FX ? up128(FX_OFF + (WM + WN) * 4) : XU_OFF,
+                         RAW_BODY_LOCAL = REG ? WN / ISG * SG_LOCAL : MIN ? up128(WM_OFF + NB * WN * 4)
+                                          : FX ? up128(FX_OFF + (WM + WN) * 4) : XU_OFF,
+                         BODY_LOCAL = ST_ALIAS ? (RAW_BODY_LOCAL > NSG * TM * TN * 4 ? RAW_BODY_LOCAL
+                                                                                     : NSG * TM * TN * 4)
+                                               : RAW_BODY_LOCAL,
                          // EP: the tile's FP32 outputs over the start of local memory
-                         LOCAL = EP ? std::max(BODY_LOCAL, WM * WN * 4) : BODY_LOCAL;
+                         LOCAL = EP ? (BODY_LOCAL > WM * WN * 4 ? BODY_LOCAL : WM * WN * 4) : BODY_LOCAL;
     static_assert(!EP || !FX, "the fixed-point sums take no last step in the kernel");
     static_assert(!EP || WN == 128, "EP: 64 gate/up pairs a tile (wrow, split_up)");
     // the joint_matrix body stages its tiles out at ST_OFF, past the EP tile (the 128-row tile, NSGM 4, is WMMA's alone:
@@ -981,6 +1001,9 @@ struct Kernel {
         if constexpr (IQ2S) return Dec<TY>::get(row, sb, row_bytes, iq2s_opt);
         else return Dec<TY>::get(row, sb, row_bytes);
     }
+    const uint64_t* run_map = nullptr;   // optional GPU-built compact (expert, m0) tile list
+    const uint32_t* run_count = nullptr;
+    int64_t run_cap = 0;
     IqMmqSwiglu ep{};   // EP's
 
     // Weight-stationary M-major tile order (keeps each WN-column weight tile hot in L2 across M-tiles; PANEL_N=8
@@ -988,6 +1011,24 @@ struct Kernel {
     void tile_coords(int64_t r, int64_t& m0, int64_t& n0) const {
         m0 = (r % tiles_m) * WM;
         n0 = (r / tiles_m) * WN;
+    }
+
+    // Map work-group index to (expert e, row tile m0, output tile n0); returns false past the compact run-map end.
+    bool work_coords(int64_t gk, int64_t& e, int64_t& m0, int64_t& n0) const {
+        const int64_t g = gk / ksplit;
+        if (run_map != nullptr) {
+            const int64_t run_id = g % run_cap;
+            if (run_id >= (int64_t) run_count[0]) return false;
+            const uint64_t packed = run_map[run_id];
+            e = (int64_t) (uint32_t) (packed & 0xffffffffu);
+            m0 = (int64_t) (uint32_t) (packed >> 32);
+            n0 = (g / run_cap) * WN;
+            return true;
+        }
+        const int64_t per = tiles_m * tiles_n;
+        e = g / per;
+        tile_coords(g % per, m0, n0);
+        return true;
     }
 
     void out(int64_t ks, int64_t row, int64_t col, float v) const {
@@ -1022,9 +1063,8 @@ struct Kernel {
     // rr at t[rr WN + hs k]), then each block of 32 rounded by q8act's Mul and stored as its Rows (iq_mmq_quantize's
     // bytes) at the down's row ids[row] - h_row0
     void swiglu_out(sycl::nd_item<1> it) const {
-        const int64_t g = (int64_t) it.get_group(0), per = tiles_m * tiles_n, e = g / per, r = g % per;
-        int64_t m0, n0;
-        tile_coords(r, m0, n0);
+        int64_t e, m0, n0;
+        if (!work_coords((int64_t) it.get_group(0), e, m0, n0)) return;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group, as the bodies
         constexpr int HN = WN / 2, NBH = HN / 32;
@@ -1110,10 +1150,8 @@ struct Kernel {
 
     void dp4a_body(sycl::nd_item<1> it, int64_t ks) const {
         constexpr int lanes = NSG * SG, RSTEP = lanes / WN, RPT = WM / RSTEP;
-        const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
-                      r = g % per;
-        int64_t m0, n0;
-        tile_coords(r, m0, n0);
+        int64_t e, m0, n0;
+        if (!work_coords((int64_t) it.get_group(0), e, m0, n0)) return;
         const bool ntail = n0 + WN > n_out;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
@@ -1245,10 +1283,8 @@ struct Kernel {
         static_assert(!IQ2S || KC * (WN + 8) <= WN * LDB);
         const int wld_nw = IQ2S && iq2s_opt ? WN + 8 : WN;
         const int ldbv = wld_nw * 4;
-        const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
-                      r = g % per;
-        int64_t m0, n0;
-        tile_coords(r, m0, n0);
+        int64_t e, m0, n0;
+        if (!work_coords((int64_t) it.get_group(0), e, m0, n0)) return;
         const bool ntail = n0 + WN > n_out;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
@@ -1400,10 +1436,8 @@ struct Kernel {
     void intel_reg_body(sycl::nd_item<1> it, int64_t ks) const {
 #if STRATA_IQ_MMQ_INTEL
         constexpr int IM = 8, IK = 32, IN = ISG, TPS = WM / IM, XR = (WM + IN - 1) / IN;
-        const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
-                      r = g % per;
-        int64_t m0, n0;
-        tile_coords(r, m0, n0);
+        int64_t e, m0, n0;
+        if (!work_coords((int64_t) it.get_group(0), e, m0, n0)) return;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
         if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
         const auto sg = it.get_sub_group();
@@ -1597,10 +1631,8 @@ struct Kernel {
             (void) ks;
         } else {
 #if STRATA_IQ_MMQ_MATRIX
-            const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
-                      r = g % per;
-            int64_t m0, n0;
-        tile_coords(r, m0, n0);
+            int64_t e, m0, n0;
+            if (!work_coords((int64_t) it.get_group(0), e, m0, n0)) return;
             const bool ntail = n0 + WN > n_out;
             const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
             if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
@@ -1767,7 +1799,7 @@ struct Kernel {
                 return;
             }
             // out through local memory, the rows past the expert's last not written
-            ep_barrier(it);
+            if constexpr (EP || ST_ALIAS) sycl::group_barrier(it.get_group());
             for (int i = 0; i < SGM; ++i)
                 for (int j = 0; j < SGN; ++j) {
                     mx::joint_matrix_store(sg, acc[i][j], stp, TN, mx::layout::row_major);
@@ -1787,10 +1819,8 @@ struct Kernel {
             // the accumulator's rows 8 (l / 16) + e.  GFX11: each lane all 16 K values (lanes 16-31 repeat 0-15), the
             // accumulator's rows 2 e + l / 16.  The same products and scales as the joint_matrix body above, in the
             // positions those layouts give.
-            const int64_t gk = (int64_t) it.get_group(0), g = gk / ksplit, per = tiles_m * tiles_n, e = g / per,
-                      r = g % per;
-            int64_t m0, n0;
-        tile_coords(r, m0, n0);
+            int64_t e, m0, n0;
+            if (!work_coords((int64_t) it.get_group(0), e, m0, n0)) return;
             const bool ntail = n0 + WN > n_out;
             const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
             if (m0 >= rows) return;   // the whole work-group: this expert has fewer rows than the launch
@@ -2126,9 +2156,11 @@ template<int TY, int SGM, int NSGM, bool DP4A, bool TAIL, int IS, bool REG = fal
 sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
                    int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
                    int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, const float* xs_in = nullptr,
-                   const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr) {
+                   const IqMmqSwiglu* ep = nullptr, bool* declined = nullptr, int64_t group_rows = 0) {
     using KT = Kernel<TY, SGM, NSGM, DP4A, TAIL, IS, REG, EP, NSGN_>;
-    const int64_t tiles_m = (max_rows + KT::WM - 1) / KT::WM, tiles_n = (w_rows + KT::WN - 1) / KT::WN;
+    const int64_t eff_group_rows = group_rows > 0 ? group_rows : total_rows;
+    const int64_t tiles_m = max_rows > 0 ? (max_rows + KT::WM - 1) / KT::WM : 1;
+    const int64_t tiles_n = (w_rows + KT::WN - 1) / KT::WN;
     const size_t row_bytes = dec_row_bytes<TY>(w_cols);
     const auto* x8 = static_cast<const int8_t*>(xq);
     const auto* xs = xs_in != nullptr ? xs_in : reinterpret_cast<const float*>(x8 + total_rows * w_cols);
@@ -2172,6 +2204,24 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
             *declined = true;
             return {};
         }
+    // Compact GPU tile-run map: eliminates empty padded work-groups for imbalanced MoE (E2) and enables zero-sync
+    // all-resident GPU launches where max_rows is unknown on the host (max_rows <= 0, E1).
+    RunMap rm{};
+    if (part == nullptr && ksplit == 1 && eff_group_rows > 0 && n > 0) {
+        const int64_t max_runs = std::min<int64_t>(eff_group_rows, (int64_t) n) + eff_group_rows / KT::WM + 1;
+        const bool need_rm = (max_rows <= 0) ||
+                             (n > 1 && moe_large_m_enabled_impl() && (int64_t) n * tiles_m > max_runs + (int64_t) n / 4);
+        if (need_rm) {
+            rm = build_run_map(q, bounds, n, eff_group_rows, KT::WM);
+            if (max_rows <= 0 && rm.entries == nullptr) {
+                if constexpr (EP) {
+                    *declined = true;
+                    return {};
+                }
+                throw std::runtime_error("iq_mmq_grouped: unable to allocate compact GPU run-map");
+            }
+        }
+    }
     sycl::event e = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>((size_t) KT::LOCAL), h);
         const size_t wg = (size_t) KT::LANES;
@@ -2186,8 +2236,13 @@ sycl::event launch(sycl::queue& q, const void* w, const uint8_t* const* wtab, si
         k.part = part;
         k.total_rows = total_rows;
         k.n_out = w_rows;
+        k.run_map = rm.entries;
+        k.run_count = rm.count;
+        k.run_cap = rm.cap;
         if constexpr (EP) k.ep = *ep;
-        h.parallel_for(sycl::nd_range<1>((size_t) n * (size_t) (tiles_m * tiles_n * ksplit) * wg, wg), k);
+        const size_t n_groups = rm.entries != nullptr ? (size_t) (rm.cap * tiles_n)
+                                                      : (size_t) n * (size_t) (tiles_m * tiles_n * ksplit);
+        h.parallel_for(sycl::nd_range<1>(n_groups * wg, wg), k);
     });
     if (part == nullptr) return e;
     // the parts added in order into dst (one expert: its rows are the ids' first total_rows)
@@ -2227,29 +2282,36 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
 #define STRATA_MMQ_LAUNCH_N(SGM, NSGM, DP4A, TAIL, IS, NSGN_)                                                         \
     launch<TY, SGM, NSGM, DP4A, TAIL, IS, false, EP, NSGN_>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq,   \
                                                             total_rows, bounds, max_rows, ids, dst, ld_dst, nullptr, \
-                                                            ep, declined)
+                                                            ep, declined, rows)
 #define STRATA_MMQ_LAUNCH(SGM, NSGM, DP4A, TAIL, IS) STRATA_MMQ_LAUNCH_N(SGM, NSGM, DP4A, TAIL, IS, 4)
 #define STRATA_MMQ_ROWS(DP4A, TAIL, IS)                                                                              \
     do {                                                                                                             \
-        if (max_rows <= 16) {                                                                                        \
+        if (eff_max <= 16) {                                                                                         \
             if constexpr (!EP && !fx_form<TY>())                                                                     \
-                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_N(1, 1, DP4A, TAIL, IS, 2);  \
+                if (want_small_wg(q, IS, n, w_rows, eff_max)) return STRATA_MMQ_LAUNCH_N(1, 1, DP4A, TAIL, IS, 2);   \
             return STRATA_MMQ_LAUNCH(1, 1, DP4A, TAIL, IS);                                                          \
         }                                                                                                            \
         if constexpr (fx_form<TY>())                                                                                 \
             if (fx_split()) {                                                                                        \
-                if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(1, 2, DP4A, TAIL, IS);               \
+                if (eff_max <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(1, 2, DP4A, TAIL, IS);                \
                 if (takes_work_group<Kernel<TY, 1, 4, DP4A, TAIL, (IS), false, EP>>(q))                              \
                     return STRATA_MMQ_LAUNCH(1, 4, DP4A, TAIL, IS);                                                  \
             }                                                                                                        \
-        if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(2, 1, DP4A, TAIL, IS);                       \
-        if constexpr (!(DP4A))                                                                                       \
+        if (eff_max <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH(2, 1, DP4A, TAIL, IS);                        \
+        if constexpr (!(DP4A)) {                                                                                     \
             if (mean_rows > 64 && xe::amd_wmma(q.get_device()) &&                                                    \
                 takes_work_group<Kernel<TY, 2, 4, DP4A, TAIL, (IS), false, EP>>(q)) {                                \
                 const auto big = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 4, DP4A, TAIL, IS); };           \
                 const auto mid = [&]() -> sycl::event { return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS); };           \
                 return wmma_tall_first(q, TY, mean_rows, n, w_rows, w_cols, big, mid) ? big() : mid();               \
             }                                                                                                        \
+            if constexpr (!EP && !fx_form<TY>() && (IS) == 0) {                                                      \
+                if (moe_large_m_enabled_impl() && mean_rows > 64 && !xe::amd_wmma(q.get_device()) &&                 \
+                    takes_work_group<Kernel<TY, 2, 4, false, TAIL, 0, false, false>>(q)) {                           \
+                    return STRATA_MMQ_LAUNCH(2, 4, false, TAIL, 0);                                                  \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
         return STRATA_MMQ_LAUNCH(2, 2, DP4A, TAIL, IS);                                                              \
     } while (0)
     // EP: not on Intel's XMX forms, where the kernel's own last step was the slower (B70, 2026-11-26, 16 experts, us at
@@ -2265,6 +2327,8 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     // then multiply mostly empty rows, and the extra tiles of the few larger experts cost less (Ornith GSQ-RCO 3bit's
     // 515-token prompt, 16 rows an expert: RX 9060 XT +8%; its 4K prompt, 111 rows, keeps the 64-row tile)
     const int64_t mean_rows = rows / std::max(n, 1);
+    const int64_t eff_max = max_rows > 0 ? max_rows
+                                         : (rows <= 32 ? rows : std::min<int64_t>(rows, std::max<int64_t>(mean_rows * 2, 1)));
     // dp4a where the matrix form does not run (iq_mmq_grouped is called where one of the two does); the K-tail form
     // only for a K that is no multiple of the step, so that the others keep their loads unguarded
     const bool tail = w_cols % KC != 0;
@@ -2282,9 +2346,9 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     // on it, with the kernel's limits and local memory reported as enough.
 #define STRATA_MMQ_ROWS_INTEL(TAIL, IS)                                                                             \
     do {                                                                                                            \
-        if (max_rows <= 16) {                                                                                       \
+        if (eff_max <= 16) {                                                                                        \
             if constexpr (!EP && !fx_form<TY>())                                                                    \
-                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_N(1, 1, false, TAIL, IS, 2); \
+                if (want_small_wg(q, IS, n, w_rows, eff_max)) return STRATA_MMQ_LAUNCH_N(1, 1, false, TAIL, IS, 2); \
             return STRATA_MMQ_LAUNCH(1, 1, false, TAIL, IS);                                                        \
         }                                                                                                           \
         if ((IS) == 1 && mean_rows > 64 && takes_work_group<Kernel<TY, 2, 4, false, (TAIL), (IS), false, EP>>(q))   \
@@ -2293,9 +2357,9 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     } while (0)
 #define STRATA_MMQ_ROWS_SG(IS)                                                                                      \
     do {                                                                                                            \
-        if (max_rows <= 16) {                                                                                       \
+        if (eff_max <= 16) {                                                                                        \
             if constexpr (!EP && !fx_form<TY>())                                                                    \
-                if (want_small_wg(q, IS, n, w_rows, max_rows)) return STRATA_MMQ_LAUNCH_SG_N(1, 1, IS, 2);          \
+                if (want_small_wg(q, IS, n, w_rows, eff_max)) return STRATA_MMQ_LAUNCH_SG_N(1, 1, IS, 2);           \
             return STRATA_MMQ_LAUNCH_SG(1, 1, IS);                                                                  \
         }                                                                                                           \
         /* FX + HALF (IQ2_XS/IQ2_S) at WM=64 holds 192 GRFs of isum+acc64 plus 2 B tiles and spills 1.7 KiB on Xe2; \
@@ -2303,14 +2367,14 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
         if constexpr (fx_form<TY>() && half_scales<TY>()) {                                                         \
             return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                                                                  \
         } else {                                                                                                    \
-            if (max_rows <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                           \
+            if (eff_max <= 32 || mean_rows <= 32) return STRATA_MMQ_LAUNCH_SG(2, 1, IS);                            \
             return STRATA_MMQ_LAUNCH_SG(2, 2, IS);                                                                  \
         }                                                                                                           \
     } while (0)
 #define STRATA_MMQ_LAUNCH_SG_N(SGM, NSGM, IS, NSGN_)                                                                \
     launch<TY, SGM, NSGM, false, false, IS, true, EP, NSGN_>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, \
                                                              total_rows, bounds, max_rows, ids, dst, ld_dst,        \
-                                                             nullptr, ep, declined)
+                                                             nullptr, ep, declined, rows)
 #define STRATA_MMQ_LAUNCH_SG(SGM, NSGM, IS) STRATA_MMQ_LAUNCH_SG_N(SGM, NSGM, IS, 4)
     // the sub-group form needs no K tail of its own (it walks the blocks of 32, not the steps), nor more local memory
     // than a few KiB
@@ -2318,13 +2382,13 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     if constexpr (!EP) {
     if constexpr (TY == 2) {
         sycl::event ev;
-        if (s4_esimd_try(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds, max_rows, ids, dst,
-                         ld_dst, ev))
+        if (max_rows > 0 && s4_esimd_try(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows, bounds,
+                                         max_rows, ids, dst, ld_dst, ev))
             return ev;
     }
     if (const int is = intel_shape_of(q); is != 0) {
         if constexpr (!fx_form<TY>()) {
-            if (want_slm_splitk(q, is, n, w_rows, w_cols, max_rows)) {
+            if (max_rows > 0 && want_slm_splitk(q, is, n, w_rows, w_cols, max_rows)) {
                 const uint64_t lmem = q.get_device().get_info<sycl::info::device::local_mem_size>();
                 if (max_rows <= 16 && lmem >= (uint64_t) KernelSlmSplitK<TY, 16>::LOCAL)
                     return launch_slm_splitk<TY, 16>(q, w, wtab, woff, expert_bytes, w_rows, w_cols, n, xq, total_rows,
@@ -2356,7 +2420,7 @@ sycl::event by_rows(sycl::queue& q, const void* w, const uint8_t* const* wtab, s
     // RDNA3 and RDNA4: an expert group's product in FP16 where it was timed faster for its class of rows (f16_first);
     // EP compares the full 3-step FP16 + SwiGLU + quantize path against the fused int8 kernel (f16_ep_first) instead
     // of declining fusion whenever unfused FP16 alone edged out unfused int8.
-    if (n > 1 && f16_env() != 0 && iq_mmq_f16_ok(q, TY, w_rows, w_cols)) {
+    if (max_rows > 0 && n > 1 && f16_env() != 0 && iq_mmq_f16_ok(q, TY, w_rows, w_cols)) {
         const auto i8 = [&]() -> sycl::event {
             if (tail) STRATA_MMQ_ROWS(false, true, 0);
             STRATA_MMQ_ROWS(false, false, 0);

@@ -59,7 +59,9 @@
 #include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include "strata/prefill/gemm.hpp"
+#include "strata/core/graph.hpp"
 #include "strata/kernels/iq_mmq.hpp"
+#include "strata/kernels/moe_route.hpp"
 #include "strata/kernels/exact.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/kernels.hpp"
@@ -790,6 +792,98 @@ struct Prefill::Impl {
     std::unique_ptr<mmq::Context> mmq_ctx;
     HostVec<int32_t> ids_host, slot_host, src_host;
     std::vector<int32_t> cnt, off;
+    // E1 GPU router-grouping scratch & cached per-layer resident pointer table (XESTRATA_GPU_ROUTER_GROUP=0 bypasses).
+    int32_t *gpu_grp_cnt_dev = nullptr, *gpu_grp_off_dev = nullptr, *gpu_grp_cur_dev = nullptr;
+    int64_t gpu_grp_e_cap = 0;
+    HostVec<int32_t> gpu_grp_cnt_host, gpu_grp_off_host;
+    const uint8_t** gpu_res_wtab_dev = nullptr;
+    int64_t gpu_res_wtab_cap = 0;
+    const uint8_t* gpu_res_cache_base = nullptr;
+    std::vector<int32_t> gpu_res_shadow;
+    int32_t* gpu_routed_acc_dev = nullptr;
+    int64_t gpu_routed_acc_cap = 0;
+    bool gpu_routed_acc_dirty = false;
+
+    bool ensure_gpu_grp_bufs(int64_t E) {
+        if (E <= 0) return false;
+        if (gpu_grp_e_cap >= E && gpu_grp_cnt_dev && gpu_grp_off_dev && gpu_grp_cur_dev) return true;
+        if (cs) strata::gpu::stream_sync(cs);
+        bool freed = false;
+        for (int32_t** p : {&gpu_grp_cnt_dev, &gpu_grp_off_dev, &gpu_grp_cur_dev}) {
+            if (*p != nullptr) {
+                strata::gpu::free(*p);
+                *p = nullptr;
+                freed = true;
+            }
+        }
+        if (freed) strata::core::graph_epoch_bump();
+        gpu_grp_e_cap = 0;
+        if (!strata::gpu::alloc_device(&gpu_grp_cnt_dev, static_cast<size_t>(E + 1) * sizeof(int32_t)) ||
+            !strata::gpu::alloc_device(&gpu_grp_off_dev, static_cast<size_t>(E) * sizeof(int32_t)) ||
+            !strata::gpu::alloc_device(&gpu_grp_cur_dev, static_cast<size_t>(E) * sizeof(int32_t))) {
+            for (int32_t** p : {&gpu_grp_cnt_dev, &gpu_grp_off_dev, &gpu_grp_cur_dev}) {
+                if (*p != nullptr) {
+                    strata::gpu::free(*p);
+                    *p = nullptr;
+                }
+            }
+            return false;
+        }
+        gpu_grp_e_cap = E;
+        return true;
+    }
+
+    bool ensure_gpu_res_wtab(int64_t n_layers, int64_t E) {
+        const int64_t total = n_layers * E;
+        if (total <= 0 || host_res == nullptr || cache == nullptr) return false;
+        const uint8_t* base0 = cache->slots() > 0 ? cache->device_slot(0) : nullptr;
+        bool same = (gpu_res_wtab_dev != nullptr && gpu_res_wtab_cap >= total && gpu_res_cache_base == base0 &&
+                     static_cast<int64_t>(gpu_res_shadow.size()) == total &&
+                     std::memcmp(gpu_res_shadow.data(), host_res, static_cast<size_t>(total) * sizeof(int32_t)) == 0);
+        if (!same) {
+            if (cs) strata::gpu::stream_sync(cs);
+            if (gpu_res_wtab_cap < total || gpu_res_wtab_dev == nullptr) {
+                if (gpu_res_wtab_dev != nullptr) {
+                    strata::gpu::free(gpu_res_wtab_dev);
+                    gpu_res_wtab_dev = nullptr;
+                    gpu_res_wtab_cap = 0;
+                    strata::core::graph_epoch_bump();
+                }
+                if (!strata::gpu::alloc_device(&gpu_res_wtab_dev, static_cast<size_t>(total) * sizeof(void*))) {
+                    gpu_res_wtab_dev = nullptr;
+                    return false;
+                }
+                gpu_res_wtab_cap = total;
+            }
+            std::vector<const uint8_t*> h(static_cast<size_t>(total), nullptr);
+            for (int64_t i = 0; i < total; ++i) {
+                const int32_t sl = host_res[i];
+                if (sl >= 0) h[static_cast<size_t>(i)] = cache->device_slot(sl);
+            }
+            if (!strata::gpu::copy(static_cast<void*>(gpu_res_wtab_dev), static_cast<const void*>(h.data()),
+                                   h.size() * sizeof(void*)))
+                return false;
+            gpu_res_cache_base = base0;
+            gpu_res_shadow.assign(host_res, host_res + total);
+        }
+        if (gpu_routed_acc_dev == nullptr || gpu_routed_acc_cap < total) {
+            if (cs) strata::gpu::stream_sync(cs);
+            if (gpu_routed_acc_dev != nullptr) {
+                strata::gpu::free(gpu_routed_acc_dev);
+                gpu_routed_acc_dev = nullptr;
+                gpu_routed_acc_cap = 0;
+                strata::core::graph_epoch_bump();
+            }
+            if (!strata::gpu::alloc_device(&gpu_routed_acc_dev, static_cast<size_t>(total) * sizeof(int32_t))) {
+                gpu_routed_acc_dev = nullptr;
+                return false;
+            }
+            gpu_routed_acc_cap = total;
+            if (!strata::gpu::memset_async(gpu_routed_acc_dev, 0, static_cast<size_t>(total) * sizeof(int32_t), cs))
+                return false;
+        }
+        return true;
+    }
     uint16_t* dq_gu = nullptr;               // G experts' gate/up, GU_ELEMS apart, and down, D_ELEMS apart
     uint16_t* dq_d = nullptr;
     int32_t* xb_dev = nullptr;               // the experts' first rows in `order`, and the total (grouped products)
@@ -1251,6 +1345,19 @@ void Prefill::release() {
         core::PrefillVramBudget::for_stream(impl_->cs).release(core::BudgetSlot::GemmScratch, impl_->cs);
     }
     for (void* p : impl_->owned) strata::gpu::free(p);
+    for (int32_t** p : {&impl_->gpu_grp_cnt_dev, &impl_->gpu_grp_off_dev, &impl_->gpu_grp_cur_dev,
+                        &impl_->gpu_routed_acc_dev}) {
+        if (*p != nullptr) {
+            strata::gpu::free(*p);
+            *p = nullptr;
+        }
+    }
+    if (impl_->gpu_res_wtab_dev != nullptr) {
+        strata::gpu::free(impl_->gpu_res_wtab_dev);
+        impl_->gpu_res_wtab_dev = nullptr;
+    }
+    impl_->gpu_grp_e_cap = impl_->gpu_res_wtab_cap = impl_->gpu_routed_acc_cap = 0;
+    impl_->gpu_routed_acc_dirty = false;
     Impl::LmBufs& lb = impl_->lm;
     for (const void* p : {(const void*) lb.R_host, (const void*) lb.R_out, (const void*) lb.tab_host, (const void*) lb.idsw_host})
         if (p) strata::gpu::free(p);
@@ -3721,12 +3828,78 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                     if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, true);
-                    // group the (token, k) pairs by expert on the host
+                    // group the (token, k) pairs by expert (E1 GPU grouping when enabled, else host grouping)
                     pt.mark(kPfHostGroup, cs);
                     const auto t_route = Clock::now();
-                    m.ids_host.resize((size_t) T * K);
-                    m.ids_host.from_device(m.ids, m.cs);
                     const strata::kernels::cpu::ExpertLayout& lay_c = strata::kernels::cpu::expert_layout();
+                    const int64_t n_exp = m.g->n_expert;
+                    const bool gpu_group_on = strata::kernels::moe_route_gpu_enabled();
+                    bool layer_all_res = !stream_all && !m.latent_ && !helper_ && m.host_res != nullptr && m.cache != nullptr;
+                    if (layer_all_res) {
+                        for (int64_t e = 0; e < n_exp; ++e) {
+                            if (m.host_res[(size_t) l * (size_t) n_exp + (size_t) e] < 0) {
+                                layer_all_res = false;
+                                break;
+                            }
+                        }
+                    }
+                    const bool all_res_mmq_ok =
+                        gpu_group_on && layer_all_res && lay_c.native && !lay_c.mixed() && !lay_c.fmt.empty() &&
+                        mmq_plan().any && mmq_plan().layer[(size_t) l] && mmq_tab_on() && m.tab_dev != nullptr &&
+                        mmq_group_rows_cap((size_t) T) >= T * K && !m.cpu_pend && !m.pend_wall &&
+                        lay_c.fmt[(size_t) l].tail_off == 0 && !lay_c.fmt[(size_t) l].had_gu &&
+                        !lay_c.fmt[(size_t) l].had_d && !strata::kernels::cpu::native_mixed_gu(lay_c.fmt[(size_t) l]) &&
+                        strata::env_get("DBG_NAN") == nullptr &&
+                        (mmq_plan().int8_below == INT64_MAX ||
+                         T * K < mmq_plan().int8_below * std::min<int64_t>(n_exp, std::max<int64_t>(T * K, 1)));
+                    // E1 Fast Path 1: All experts of layer l are resident -> pure GPU grouping + compact run-map MMQ
+                    // with ZERO per-layer host sync / D2H / H2D.
+                    if (all_res_mmq_ok && m.ensure_gpu_grp_bufs(n_exp) && m.ensure_gpu_res_wtab(m.g->n_layers, n_exp) &&
+                        mmq::run_map_reserve(std::min<int64_t>(T * K, n_exp) + (T * K) / 16 + 1, m.cs)) {
+                        const auto& f = lay_c.fmt[(size_t) l];
+                        const int64_t nr = T * K;
+                        const int64_t ew = f.n_embd;
+                        const int mmq_gt = f.gu_type, mmq_dt = f.d_type;
+                        strata::kernels::moe_route_lists(m.ids, nullptr, T, K, n_exp, m.bounds_dev, m.src_dev, nullptr,
+                                                         m.gpu_grp_cur_dev, m.cs, m.slot_dev, nullptr,
+                                                         m.gpu_routed_acc_dev + l * n_exp);
+                        m.gpu_routed_acc_dirty = true;
+                        pt.mark(kPfGather, cs);
+                        mmq::quantize_scatter(m.mixed, m.slot_dev, m.src_dev, m.Xq, mmq_gt, N, N, T, (int) K, m.cs, 0);
+                        pt.mark(kPfGemmGU, cs);
+                        const uint8_t* const* layer_wtab = m.gpu_res_wtab_dev + l * n_exp;
+                        mmq::Product gu;
+                        gu.type = mmq_gt; gu.w_rows = 1280; gu.w_cols = ew; gu.n = (int) n_exp; gu.xq = m.Xq;
+                        gu.bounds = m.bounds_dev; gu.ids = m.ids_identity; gu.total_rows = nr; gu.max_rows = 0;
+                        gu.rows = nr; gu.dst = m.GU; gu.ld_dst = 1280; gu.wtab = layer_wtab; gu.woff = 0;
+                        const bool fused = m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, nr, 0, false, m.cs);
+                        if (!fused) {
+                            m.mmq_ctx->run(gu, m.cs);
+                            mmq::swiglu(m.GU, m.H, nr, 640, false, m.cs, false);
+                            mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, 640, 640, nr, m.cs, 0);
+                        }
+                        pt.mark(kPfGemmD, cs);
+                        mmq::Product dn;
+                        dn.type = mmq_dt; dn.w_rows = ew; dn.w_cols = 640; dn.n = (int) n_exp; dn.xq = m.Hq;
+                        dn.bounds = m.bounds_dev; dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = 0;
+                        dn.rows = nr; dn.dst = m.Dm; dn.ld_dst = ew; dn.wtab = layer_wtab; dn.woff = f.down_off;
+                        m.mmq_ctx->run(dn, m.cs);
+                        stats_.experts_resident += n_exp;
+                        pt.mark(kPfCombine, cs);
+                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K);
+                    } else {
+                    // E1 Fast Path 2 (mixed resident/offloaded): GPU histogram transfers only (E+1) ints D2H instead
+                    // of T*K, and GPU scatter writes src_dev/slot_dev from E offsets H2D instead of 2*T*K.
+                    const bool use_gpu_hist = gpu_group_on && !m.latent_ && m.ensure_gpu_grp_bufs(n_exp);
+                    if (use_gpu_hist) {
+                        strata::kernels::moe_route_histogram(m.ids, T * K, n_exp, m.gpu_grp_cnt_dev, m.cs,
+                                                             /*allow_neg1=*/false);
+                        m.gpu_grp_cnt_host.resize((size_t) (n_exp + 1));
+                        m.gpu_grp_cnt_host.from_device(m.gpu_grp_cnt_dev, m.cs);
+                    } else {
+                        m.ids_host.resize((size_t) T * K);
+                        m.ids_host.from_device(m.ids, m.cs);
+                    }
                     bool cpu_maybe = cpu_pool_ != nullptr && cpu_share_on() && !stream_all && m.src != nullptr && !m.cpu_dead &&
                                      !m.latent_ &&
                                      !g_share_blocked.load(std::memory_order_acquire) &&
@@ -3808,11 +3981,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         m.pend_wall = 0;
                     }
-                    std::fill(m.cnt.begin(), m.cnt.end(), 0);
-                    for (int64_t i = 0; i < T * K; ++i) {
-                        const int32_t e = m.ids_host[(size_t) i];
-                        if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
-                        ++m.cnt[(size_t) e];
+                    if (use_gpu_hist) {
+                        if (m.gpu_grp_cnt_host[(size_t) n_exp] != 0) {
+                            err = "prefill: routed id out of range";
+                            return false;
+                        }
+                        for (int32_t e = 0; e < m.g->n_expert; ++e) m.cnt[(size_t) e] = m.gpu_grp_cnt_host[(size_t) e];
+                    } else {
+                        std::fill(m.cnt.begin(), m.cnt.end(), 0);
+                        for (int64_t i = 0; i < T * K; ++i) {
+                            const int32_t e = m.ids_host[(size_t) i];
+                            if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+                            ++m.cnt[(size_t) e];
+                        }
                     }
                     if (stats_.routed.empty()) stats_.routed.assign((size_t) (m.g->n_layers * m.g->n_expert), 0);
                     stats_.routed_k = K;
@@ -4013,22 +4194,41 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.off[(size_t) m.g->n_expert] = at;
                         }
                         const int64_t rows_gpu = T * K - rows_cpu - rows_help;
-                        m.slot_host.resize((size_t) (T * K));
-                        m.src_host.resize((size_t) (T * K));
-                        std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
-                        for (int64_t i = 0; i < T * K; ++i) {
-                            const int32_t e = m.ids_host[(size_t) i];
-                            const int32_t p = fill[(size_t) e]++;
-                            m.slot_host[(size_t) i] = p;
-                            m.src_host[(size_t) p] = m.latent_ ? (int32_t) (i / K) * m.lat_G_ + m.lat_labels_[(size_t) (l * m.g->n_expert + e)]
-                                                               : (int32_t) (i / K);
-                        }
-                        m.src_host.to_device(m.src_dev, m.cs);
-                        // latent: D, and U's tables (the combine's slots are U's rows, latent_mmq_d uploads them)
-                        if (m.latent_) {
-                            if (!latent_mmq_d(l, T, K, m, err)) return false;
+                        if (use_gpu_hist) {
+                            m.gpu_grp_off_host.resize((size_t) n_exp);
+                            std::copy(m.off.begin(), m.off.begin() + (ptrdiff_t) n_exp, m.gpu_grp_off_host.data());
+                            m.gpu_grp_off_host.to_device(m.gpu_grp_off_dev, m.cs);
+                            strata::kernels::moe_route_scatter_from_offsets(m.ids, nullptr, T, K, n_exp,
+                                                                            m.gpu_grp_off_dev, m.src_dev, nullptr,
+                                                                            m.gpu_grp_cur_dev, m.cs, m.slot_dev, nullptr);
+                            if (rows_cpu + rows_help > 0) {
+                                m.src_host.resize((size_t) (T * K));
+                                if (!strata::gpu::copy_async(m.src_host.data() + rows_gpu, m.src_dev + rows_gpu,
+                                                             (size_t) (rows_cpu + rows_help) * sizeof(int32_t), m.cs) ||
+                                    !strata::gpu::stream_sync(m.cs)) {
+                                    err = std::string("prefill: the CPU/helper scatter tail: ") + strata::gpu::last_error();
+                                    return false;
+                                }
+                            }
                         } else {
-                            m.slot_host.to_device(m.slot_dev, m.cs);
+                            m.slot_host.resize((size_t) (T * K));
+                            m.src_host.resize((size_t) (T * K));
+                            std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
+                            for (int64_t i = 0; i < T * K; ++i) {
+                                const int32_t e = m.ids_host[(size_t) i];
+                                const int32_t p = fill[(size_t) e]++;
+                                m.slot_host[(size_t) i] = p;
+                                m.src_host[(size_t) p] =
+                                    m.latent_ ? (int32_t) (i / K) * m.lat_G_ + m.lat_labels_[(size_t) (l * m.g->n_expert + e)]
+                                              : (int32_t) (i / K);
+                            }
+                            m.src_host.to_device(m.src_dev, m.cs);
+                            // latent: D, and U's tables (the combine's slots are U's rows, latent_mmq_d uploads them)
+                            if (m.latent_) {
+                                if (!latent_mmq_d(l, T, K, m, err)) return false;
+                            } else {
+                                m.slot_host.to_device(m.slot_dev, m.cs);
+                            }
                         }
                         // set_helper: its rows' tokens gathered here and copied to the shared host rows (the host waits
                         // for them: the helper's stream cannot wait on this GPU's), then its products, queued on its own
@@ -4905,6 +5105,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
+                    }   // end else (!all_res_mmq_ok)
                 }
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
@@ -5092,6 +5293,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (!strata::gpu::stream_sync(m.cs)) {
         err = std::string("prefill: ") + strata::gpu::last_error();
         return false;
+    }
+    if (m.gpu_routed_acc_dirty && m.gpu_routed_acc_dev != nullptr) {
+        const size_t total = static_cast<size_t>(m.g->n_layers * m.g->n_expert);
+        std::vector<int32_t> acc(total, 0);
+        if (strata::gpu::copy(acc.data(), m.gpu_routed_acc_dev, total * sizeof(int32_t))) {
+            if (stats_.routed.empty()) stats_.routed.assign(total, 0);
+            stats_.routed_k = K;
+            for (size_t i = 0; i < total; ++i) stats_.routed[i] += acc[i];
+        }
+        strata::gpu::memset_async(m.gpu_routed_acc_dev, 0, total * sizeof(int32_t), m.cs);
+        m.gpu_routed_acc_dirty = false;
     }
     stats_.ms_total += ms_since(t_start);
     if (pt.on) {

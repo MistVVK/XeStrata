@@ -78,12 +78,15 @@ void choose_forms(int t, int64_t w_rows, int64_t w_cols, int n, void* stream) {
 bool split_reserve(int64_t rows, int64_t n_out, void* stream) {
     return kernels::iq_mmq_split_reserve(Q(stream), kernels::iq_mmq_split_floats(rows, n_out));
 }
+bool run_map_reserve(int64_t max_runs, void* stream) {
+    return kernels::iq_mmq_run_map_reserve(Q(stream), max_runs);
+}
 
 
 Context::Context() {}
 Context::~Context() {}
 void Context::run(const Product& p, void* stream) {
-    if (p.n <= 0 || p.max_rows <= 0) return;
+    if (p.n <= 0 || (p.max_rows <= 0 && p.rows <= 0 && p.total_rows <= 0)) return;
     // a type that reads every activation block twice (Q2_K) reads rows of twice the columns
     const int64_t cols = kernels::iq_mmq_type_dup(p.type) ? 2 * p.w_cols : p.w_cols;
     kernels::iq_mmq_grouped(Q(stream), p.type, p.w, p.expert_bytes, p.w_rows, cols, p.n, p.xq, p.total_rows,
@@ -93,7 +96,7 @@ void Context::run(const Product& p, void* stream) {
 
 bool Context::run_swiglu(const Product& gu, void* hq, int d_type, int64_t h_rows, int64_t h_row0, bool interleaved,
                          void* stream, int act) {
-    if (gu.n <= 0 || gu.max_rows <= 0) return false;
+    if (gu.n <= 0 || (gu.max_rows <= 0 && gu.rows <= 0 && gu.total_rows <= 0)) return false;
     const int64_t ff = gu.w_rows / 2, cols = kernels::iq_mmq_type_dup(gu.type) ? 2 * gu.w_cols : gu.w_cols;
     const bool dup = kernels::iq_mmq_type_dup(d_type);
     kernels::IqMmqSwiglu e;

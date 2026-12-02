@@ -23,6 +23,7 @@
 #define STRATA_DEVICE_ARCH_TAG_TU xe_xmx_gemm
 #include "strata/kernels/device_arch_tag.hpp"
 #include "device_caps.hpp"
+#include "strata/platform/env.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -425,6 +426,37 @@ void xmx_gemm(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t
     finish(stream, e, "xmx_gemm");
 }
 
+namespace {
+template<int WM, int WN>
+sycl::event launch_grouped(sycl::queue& q, const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y,
+                           const int32_t* bounds, int G, int64_t max_rows, int64_t N, int64_t K) {
+    constexpr int NSG = (WM / MS) * (WN / NS);
+    const int64_t tiles_m = (max_rows + WM - 1) / WM, nN = (N + WN - 1) / WN;
+    return q.parallel_for(
+        sycl::nd_range<1>((size_t) (G * tiles_m * nN * NSG * 16), (size_t) NSG * 16),
+        GroupedKernel<WM, WN>{reinterpret_cast<const sycl::half*>(X), reinterpret_cast<const sycl::half*>(W), Y,
+                              bounds, w_stride, tiles_m, nN, N, K});
+}
+
+template<int WM, int WN>
+bool grouped_wg_fits(sycl::queue& q) {
+    static core::PerDevice<bool> per_device;
+    return per_device.get(q.get_device(), [&q] {
+        constexpr size_t want = (size_t) ((WM / MS) * (WN / NS)) * 16;
+        try {
+            const sycl::kernel_id id = sycl::get_kernel_id<GroupedKernel<WM, WN>>();
+            const auto kb =
+                sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {q.get_device()}, {id});
+            const size_t most = kb.get_kernel(id).template get_info<sycl::info::kernel_device_specific::work_group_size>(
+                q.get_device());
+            return most >= want;
+        } catch (const std::exception&) {
+            return false;
+        }
+    });
+}
+}  // namespace
+
 void xmx_gemm_grouped(const uint16_t* X, const uint16_t* W, int64_t w_stride, float* Y, const int32_t* bounds, int G,
                       int64_t max_rows, int64_t N, int64_t K, void* stream) {
     if (G <= 0 || max_rows <= 0) return;
@@ -452,12 +484,24 @@ void xmx_gemm_grouped(const uint16_t* X, const uint16_t* W, int64_t w_stride, fl
                                              max_rows, N, K), "xmx_gemm_grouped");
         return;
     }
-    constexpr int WM = 128, WN = 256, NSG = (WM / MS) * (WN / NS);
-    const int64_t tiles_m = (max_rows + WM - 1) / WM, nN = (N + WN - 1) / WN;
-    const sycl::event e = core::Runtime::get().stream(stream).parallel_for(
-        sycl::nd_range<1>((size_t) (G * tiles_m * nN * NSG * 16), (size_t) NSG * 16),
-        GroupedKernel<WM, WN>{reinterpret_cast<const sycl::half*>(X), reinterpret_cast<const sycl::half*>(W), Y,
-                              bounds, w_stride, tiles_m, nN, N, K});
+    auto& q = core::Runtime::get().stream(stream);
+    static const bool large_m_on = strata::env_auto("MOE_LARGE_M") != 0;
+    sycl::event e;
+    if (large_m_on) {
+        if (max_rows <= 32) {
+            e = (N >= 128) ? launch_grouped<32, 128>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K)
+                           : launch_grouped<32, 64>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K);
+        } else if (max_rows <= 64) {
+            e = (N >= 128) ? launch_grouped<64, 128>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K)
+                           : launch_grouped<64, 64>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K);
+        } else if (max_rows >= 256 && N >= 512 && grouped_wg_fits<256, 256>(q)) {
+            e = launch_grouped<256, 256>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K);
+        } else {
+            e = launch_grouped<128, 256>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K);
+        }
+    } else {
+        e = launch_grouped<128, 256>(q, X, W, w_stride, Y, bounds, G, max_rows, N, K);
+    }
     finish(stream, e, "xmx_gemm_grouped");
 }
 

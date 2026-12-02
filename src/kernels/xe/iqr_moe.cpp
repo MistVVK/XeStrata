@@ -23,6 +23,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/matrix_report.hpp"
+#include "strata/platform/env.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iqr_moe
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -1229,19 +1230,22 @@ inline void load_run_tokens(const MoeMmaArgs& a, const RunEntry& re, int lid, in
 
 // ---- 4a. Intel XMX16 (Xe2) and XMX8 (Xe-HPG) Grouped MoE Kernel ----
 
-template<int JN, int B, int BM = 32>
+template<int JN, int B, int BM_SG = 32, int NSGM = 1>
 struct IqrMoeXmxKernel {
     static constexpr int IM = 8;
     static constexpr int IK = 32;
     static constexpr int BN = 64;
-    static constexpr int MT = BM / IM;
-    static constexpr int kSgs = BN / JN;
-    static constexpr int kLanes = BN;
+    static constexpr int BM = BM_SG * NSGM;
+    static constexpr int MT = BM_SG / IM;
+    static constexpr int kSgsN = BN / JN;
+    static constexpr int kSgs = NSGM * kSgsN;
+    static constexpr int kLanes = kSgs * JN;
     static constexpr int kBwLd = kVnniLd<JN>;
     static constexpr int kTokBytes = BM * 4;
     static constexpr int kSaBytes = BM * kBlockK;
     static constexpr int kBwSgBytes = 32 * kBwLd * 4;
-    static constexpr int kLocal = kTokBytes + kSaBytes + kSgs * kBwSgBytes;
+    // All NSGM M-subgroups share the kSgsN decoded B panels in SLM (NSGM x reuse per weight decode).
+    static constexpr int kLocal = kTokBytes + kSaBytes + kSgsN * kBwSgBytes;
     MoeMmaArgs a;
     sycl::local_accessor<uint8_t, 1> lm;
 
@@ -1259,6 +1263,9 @@ struct IqrMoeXmxKernel {
         const int lid = static_cast<int>(it.get_local_id(0));
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int m_sg = sgid / kSgsN;
+        const int n_sg = sgid % kSgsN;
+        const int row_base = m_sg * BM_SG;
 
         const RunEntry re = a.mma_map[run_idx];
         if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
@@ -1272,19 +1279,21 @@ struct IqrMoeXmxKernel {
         const auto base = lm.template get_multi_ptr<sycl::access::decorated::no>();
         auto* s_tok = reinterpret_cast<int32_t*>(base.get());
         auto sA = local_as<int8_t>(base + kTokBytes);
-        auto bl = local_as<int8_t>(base + kTokBytes + kSaBytes + static_cast<ptrdiff_t>(sgid) * kBwSgBytes);
+        auto bl = local_as<int8_t>(base + kTokBytes + kSaBytes + static_cast<ptrdiff_t>(n_sg) * kBwSgBytes);
         auto* bw_sg = reinterpret_cast<uint32_t*>(bl.get());
 
         load_run_tokens<BM, kLanes>(a, re, lid, s_tok);
         sycl::group_barrier(grp);
 
         const uint32_t rt =
-            (JN == 16) ? static_cast<uint32_t>(tn * 4u + static_cast<uint32_t>(sgid))
-                       : static_cast<uint32_t>(tn * 4u + static_cast<uint32_t>(sgid >> 1));
-        const int r_half = (JN == 16) ? 0 : (sgid & 1);
+            (JN == 16) ? static_cast<uint32_t>(tn * 4u + static_cast<uint32_t>(n_sg))
+                       : static_cast<uint32_t>(tn * 4u + static_cast<uint32_t>(n_sg >> 1));
+        const int r_half = (JN == 16) ? 0 : (n_sg & 1);
         const uint32_t row0 = rt * 16u;
         const uint32_t r_out = row0 + static_cast<uint32_t>(r_half * 8 + lane);
         const bool sg_live = (row0 < c.N);
+        const bool decode_sg = (m_sg == 0) && sg_live;
+        const bool m_live = static_cast<uint32_t>(row_base) < re.nrows;
 
         float acc[MT][IM] = {};
 
@@ -1292,7 +1301,7 @@ struct IqrMoeXmxKernel {
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> cur_r[kVPerLane];
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r[kVPerLane];
         if constexpr (B < 8) {
-            if (sg_live && c.nkb > 0u) {
+            if (decode_sg && c.nkb > 0u) {
 #pragma unroll
                 for (int vi = 0; vi < kVPerLane; ++vi) {
                     cur_r[vi] = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, 0u,
@@ -1301,21 +1310,23 @@ struct IqrMoeXmxKernel {
             }
         }
 
+        constexpr uint32_t kChunks = static_cast<uint32_t>((BM * kBlockK) / 16);
+        const uint32_t live_rows_pad = ((re.nrows + static_cast<uint32_t>(IM) - 1u) / static_cast<uint32_t>(IM)) *
+                                       static_cast<uint32_t>(IM);
+        const uint32_t live_chunks = (live_rows_pad * 8u < kChunks) ? (live_rows_pad * 8u) : kChunks;
         for (uint32_t kb = 0u; kb < c.nkb; ++kb) {
-            constexpr int kChunks = (BM * kBlockK) / 16;
             const size_t k0 = static_cast<size_t>(kb) * kBlockK;
-#pragma unroll
-            for (int ch = lid; ch < kChunks; ch += kLanes) {
-                const int rr = ch >> 3;
-                const int c16 = ch & 7;
+            for (uint32_t ch = static_cast<uint32_t>(lid); ch < live_chunks; ch += static_cast<uint32_t>(kLanes)) {
+                const uint32_t rr = ch >> 3;
+                const uint32_t c16 = ch & 7u;
                 const int32_t tok = s_tok[rr];
                 const u32x4 v =
                     (tok >= 0) ? *reinterpret_cast<const u32x4*>(a.xq + static_cast<size_t>(tok) * static_cast<size_t>(c.K) +
                                                                  k0 + static_cast<size_t>(c16) * 16u)
                                : u32x4{0u, 0u, 0u, 0u};
-                *reinterpret_cast<u32x4*>(sA.get() + static_cast<size_t>(rr * kBlockK + c16 * 16)) = v;
+                *reinterpret_cast<u32x4*>(sA.get() + static_cast<size_t>(rr * kBlockK + c16 * 16u)) = v;
             }
-            if (sg_live) {
+            if (decode_sg) {
                 if constexpr (B < 8) {
                     if (kb + 1u < c.nkb) {
 #pragma unroll
@@ -1333,7 +1344,7 @@ struct IqrMoeXmxKernel {
             }
             sycl::group_barrier(grp);
 
-            if (sg_live) {
+            if (sg_live && m_live) {
                 mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, JN> ci[MT];
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) mx::joint_matrix_fill(sg, ci[mt], 0);
@@ -1344,10 +1355,11 @@ struct IqrMoeXmxKernel {
                     mx::joint_matrix_load(sg, bm, bl + static_cast<ptrdiff_t>(p) * 8 * kBwLd * 4, size_t{kBwLd} * 4u);
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
-                        if (static_cast<uint32_t>(mt * IM) < re.nrows) {
+                        const int r_local = row_base + mt * IM;
+                        if (static_cast<uint32_t>(r_local) < re.nrows) {
                             mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> am;
                             mx::joint_matrix_load(
-                                sg, am, sA + static_cast<ptrdiff_t>(mt * IM) * kBlockK + static_cast<ptrdiff_t>(p) * IK,
+                                sg, am, sA + static_cast<ptrdiff_t>(r_local) * kBlockK + static_cast<ptrdiff_t>(p) * IK,
                                 kBlockK);
                             mx::joint_matrix_mad(sg, ci[mt], am, bm, ci[mt]);
                         }
@@ -1357,10 +1369,11 @@ struct IqrMoeXmxKernel {
                 const float ws = (r_out < c.N) ? eval_fold_scale_dyn(c, r_out, kb) : 0.0f;
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
-                    if (static_cast<uint32_t>(mt * IM) < re.nrows) {
+                    const int r_local = row_base + mt * IM;
+                    if (static_cast<uint32_t>(r_local) < re.nrows) {
                         int idx = 0;
                         mx::joint_matrix_apply(sg, ci[mt], [&](int32_t& v) {
-                            const int rr = mt * IM + idx;
+                            const int rr = r_local + idx;
                             const int32_t tok = s_tok[rr];
                             if (tok >= 0) {
                                 const float as = eval_act_scale(c, a.xs, tok, kb);
@@ -1374,13 +1387,13 @@ struct IqrMoeXmxKernel {
             sycl::group_barrier(grp);
         }
 
-        if (sg_live && r_out < c.N) {
+        if (sg_live && m_live && r_out < c.N) {
             const float rsc = eval_row_scale_dyn(c, r_out);
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
                 for (int i = 0; i < IM; ++i) {
-                    const uint32_t rr = static_cast<uint32_t>(mt * IM + i);
+                    const uint32_t rr = static_cast<uint32_t>(row_base + mt * IM + i);
                     if (rr < re.nrows) {
                         const float out_v = (s_tok[rr] >= 0) ? (acc[mt][i] * rsc) : 0.0f;
                         store_val(a.y_f32, a.y_bf16, a.ldy, re.rs + rr, r_out, out_v);
@@ -1398,13 +1411,14 @@ struct IqrMoeXmxKernel {
     }
 };
 
-// ---- 4b. AMD RDNA3 / RDNA4 WMMA (16x16x16 int8, BM = 64, BN = 64) ----
+// ---- 4b. AMD RDNA3 / RDNA4 WMMA (16x16x16 int8, BM = 16 * NT * NSGM, BN = 64) ----
 
-template<int B, int NT = 4>
+template<int B, int NT = 4, int NSGM = 1>
 struct IqrMoeWmKernel {
-    static constexpr int kLanes = 128;  // 4 waves of 32 lanes
+    static constexpr int kLanes = NSGM * 128;  // 4 * NSGM waves of 32 lanes
     static constexpr int BN = 64;
-    static constexpr int BM = NT * 16;  // 16 * NT rows decoded once
+    static constexpr int BM_SG = NT * 16;
+    static constexpr int BM = BM_SG * NSGM;  // 16 * NT * NSGM rows sharing decoded B
 #if defined(__GFX12__)
     static constexpr int kTrLd = 34;
 #else
@@ -1413,7 +1427,7 @@ struct IqrMoeWmKernel {
     static constexpr int kTokBytes = BM * 4;
     static constexpr int kSaBytes = BM * kBlockK;
     static constexpr int kTrDwords = 16 * kTrLd;
-    static constexpr int kTrBytes = 4 * 16 * 36 * 4;  // 9216 B upper bound
+    static constexpr int kTrBytes = 4 * 16 * 36 * 4;  // 9216 B upper bound (shared across NSGM)
     static constexpr int kLocal = kTokBytes + kSaBytes + kTrBytes;
     MoeMmaArgs a;
     sycl::local_accessor<uint8_t, 1> lm;
@@ -1433,6 +1447,9 @@ struct IqrMoeWmKernel {
         const int lid = static_cast<int>(it.get_local_id(0));
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int m_sg = sgid >> 2;
+        const int n_sg = sgid & 3;
+        const int row_base = m_sg * BM_SG;
         const int lo = lane & 15;
         const int hi = lane >> 4;
 
@@ -1448,15 +1465,17 @@ struct IqrMoeWmKernel {
         auto* base_u8 = lm.template get_multi_ptr<sycl::access::decorated::no>().get();
         auto* s_tok = reinterpret_cast<int32_t*>(base_u8);
         auto* sA = reinterpret_cast<int8_t*>(base_u8 + kTokBytes);
-        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8 + kTokBytes + kSaBytes) + static_cast<size_t>(sgid) * kTrDwords;
+        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8 + kTokBytes + kSaBytes) + static_cast<size_t>(n_sg) * kTrDwords;
 
         load_run_tokens<BM, kLanes>(a, re, lid, s_tok);
         sycl::group_barrier(grp);
 
-        const uint32_t rt = tn * 4u + static_cast<uint32_t>(sgid);
+        const uint32_t rt = tn * 4u + static_cast<uint32_t>(n_sg);
         const uint32_t row0 = rt * 16u;
         const uint32_t r_out = row0 + static_cast<uint32_t>(lo);
         const bool sg_live = (row0 < c.N);
+        const bool decode_sg = (m_sg == 0) && sg_live;
+        const bool m_live = static_cast<uint32_t>(row_base) < re.nrows;
 
         float acc[NT][8] = {};
         using s8f = xe::wmma::s8f;
@@ -1464,12 +1483,14 @@ struct IqrMoeWmKernel {
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> cur_r{};
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> nxt_r{};
         if constexpr (B < 8) {
-            if (sg_live && c.nkb > 0u) {
+            if (decode_sg && c.nkb > 0u) {
                 cur_r = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, 0u, static_cast<uint32_t>(lane), true);
             }
         }
 
-        const uint32_t live_chunks = ((re.nrows + 15u) / 16u) * 16u * 8u;  // 8 u32x4 chunks per row
+        constexpr uint32_t kMaxChunks = static_cast<uint32_t>((BM * kBlockK) / 16);
+        const uint32_t raw_chunks = ((re.nrows + 15u) / 16u) * 16u * 8u;  // 8 u32x4 chunks per row
+        const uint32_t live_chunks = (raw_chunks < kMaxChunks) ? raw_chunks : kMaxChunks;
         for (uint32_t kb = 0u; kb < c.nkb; ++kb) {
             const size_t k0 = static_cast<size_t>(kb) * kBlockK;
             for (uint32_t ch = static_cast<uint32_t>(lid); ch < live_chunks; ch += static_cast<uint32_t>(kLanes)) {
@@ -1482,7 +1503,7 @@ struct IqrMoeWmKernel {
                                : u32x4{0u, 0u, 0u, 0u};
                 *reinterpret_cast<u32x4*>(sA + static_cast<size_t>(rr * kBlockK + c16 * 16u)) = v;
             }
-            if (sg_live) {
+            if (decode_sg) {
                 if constexpr (B < 8) {
                     if (kb + 1u < c.nkb) {
                         nxt_r = fetch_unit<B, true>(c.w_u32, c.nkb, c.run_tiles, rt, kb + 1u,
@@ -1496,7 +1517,7 @@ struct IqrMoeWmKernel {
             }
             sycl::group_barrier(grp);
 
-            if (sg_live) {
+            if (sg_live && m_live) {
                 xe::wmma::iv8 ch_acc[NT];
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) ch_acc[nt] = xe::wmma::iv8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -1508,8 +1529,9 @@ struct IqrMoeWmKernel {
                                                                  static_cast<size_t>(4 * p + 2 * hi));
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        if (static_cast<uint32_t>(nt * 16) < re.nrows) {
-                            const int rr = nt * 16 + lo;
+                        const int r_local = row_base + nt * 16;
+                        if (static_cast<uint32_t>(r_local) < re.nrows) {
+                            const int rr = r_local + lo;
                             const s8f af =
                                 *reinterpret_cast<const s8f*>(sA + static_cast<size_t>(rr * kBlockK + 16 * p + 8 * hi));
                             ch_acc[nt] = xe::wmma::mad_s8(af, bf, ch_acc[nt]);
@@ -1520,8 +1542,9 @@ struct IqrMoeWmKernel {
                         *reinterpret_cast<const s8f*>(s_tr + static_cast<size_t>(lo) * kTrLd + static_cast<size_t>(4 * p));
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
-                        if (static_cast<uint32_t>(nt * 16) < re.nrows) {
-                            const int rr = nt * 16 + lo;
+                        const int r_local = row_base + nt * 16;
+                        if (static_cast<uint32_t>(r_local) < re.nrows) {
+                            const int rr = r_local + lo;
                             const s8f af =
                                 *reinterpret_cast<const s8f*>(sA + static_cast<size_t>(rr * kBlockK + 16 * p));
                             ch_acc[nt] = xe::wmma::mad_s8(af, bf, ch_acc[nt]);
@@ -1533,10 +1556,11 @@ struct IqrMoeWmKernel {
                 const float ws = (r_out < c.N) ? eval_fold_scale_dyn(c, r_out, kb) : 0.0f;
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    if (static_cast<uint32_t>(nt * 16) < re.nrows) {
+                    const int r_local = row_base + nt * 16;
+                    if (static_cast<uint32_t>(r_local) < re.nrows) {
 #pragma unroll
                         for (int e8 = 0; e8 < 8; ++e8) {
-                            const int rr = nt * 16 + xe::wmma::row_of(hi, e8);
+                            const int rr = r_local + xe::wmma::row_of(hi, e8);
                             const int32_t tok = s_tok[rr];
                             if (tok >= 0) {
                                 const float as = eval_act_scale(c, a.xs, tok, kb);
@@ -1549,13 +1573,13 @@ struct IqrMoeWmKernel {
             sycl::group_barrier(grp);
         }
 
-        if (sg_live && r_out < c.N) {
+        if (sg_live && m_live && r_out < c.N) {
             const float rsc = eval_row_scale_dyn(c, r_out);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
 #pragma unroll
                 for (int e8 = 0; e8 < 8; ++e8) {
-                    const uint32_t rr = static_cast<uint32_t>(nt * 16 + xe::wmma::row_of(hi, e8));
+                    const uint32_t rr = static_cast<uint32_t>(row_base + nt * 16 + xe::wmma::row_of(hi, e8));
                     if (rr < re.nrows) {
                         const float out_v = (s_tok[rr] >= 0) ? (acc[nt][e8] * rsc) : 0.0f;
                         store_val(a.y_f32, a.y_bf16, a.ldy, re.rs + rr, r_out, out_v);
@@ -1569,18 +1593,19 @@ struct IqrMoeWmKernel {
     }
 };
 
-// ---- 4c. NVIDIA sm_80+ mma.sync.m16n8k32 (BM = 32, BN = 64, 2-stage cp.async) ----
+// ---- 4c. NVIDIA sm_80+ mma.sync.m16n8k32 (BM = 8 * NB * NSGM, BN = 64, 2-stage cp.async) ----
 
-template<int B, int NB = 4>
+template<int B, int NB = 4, int NSGM = 1>
 struct IqrMoeNvKernel {
-    static constexpr int kLanes = 128;  // 4 warps
+    static constexpr int kLanes = NSGM * 128;  // 4 * NSGM warps
     static constexpr int BN = 64;
-    static constexpr int BM = NB * 8;   // 8 * NB rows
+    static constexpr int BM_SG = NB * 8;
+    static constexpr int BM = BM_SG * NSGM;
     static constexpr int kTokBytes = BM * 4;
     static constexpr int kTrLd = 36;
-    static constexpr int kTrBytes = 4 * 16 * kTrLd * 4;  // 9216 B
-    static constexpr int kStageBytes = BM * kBlockK;     // 4096 B
-    static constexpr int kLocal = kTokBytes + kTrBytes + 2 * kStageBytes;  // 17536 B
+    static constexpr int kTrBytes = 4 * 16 * kTrLd * 4;  // 9216 B (shared across NSGM)
+    static constexpr int kStageBytes = BM * kBlockK;
+    static constexpr int kLocal = kTokBytes + kTrBytes + 2 * kStageBytes;
     MoeMmaArgs a;
     sycl::local_accessor<uint8_t, 1> lm;
 
@@ -1599,6 +1624,9 @@ struct IqrMoeNvKernel {
         const int lid = static_cast<int>(it.get_local_id(0));
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int m_sg = sgid >> 2;
+        const int n_sg = sgid & 3;
+        const int row_base = m_sg * BM_SG;
         const int gi = lane >> 2;
         const int tig = lane & 3;
         const int l_row = lane & 15;
@@ -1615,24 +1643,27 @@ struct IqrMoeNvKernel {
 
         auto* base_u8 = lm.template get_multi_ptr<sycl::access::decorated::no>().get();
         auto* s_tok = reinterpret_cast<int32_t*>(base_u8);
-        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8 + kTokBytes) + static_cast<size_t>(sgid) * (16u * kTrLd);
+        auto* s_tr = reinterpret_cast<uint32_t*>(base_u8 + kTokBytes) + static_cast<size_t>(n_sg) * (16u * kTrLd);
         auto* s_xq_base = reinterpret_cast<int8_t*>(base_u8 + kTokBytes + kTrBytes);
 
         load_run_tokens<BM, kLanes>(a, re, lid, s_tok);
         sycl::group_barrier(grp);
 
-        const uint32_t rt = tn * 4u + static_cast<uint32_t>(sgid);
+        const uint32_t rt = tn * 4u + static_cast<uint32_t>(n_sg);
         const uint32_t row0 = rt * 16u;
         const uint32_t r0 = row0 + static_cast<uint32_t>(gi);
         const uint32_t r1 = r0 + 8u;
         const bool sg_live = (row0 < c.N);
+        const bool decode_sg = (m_sg == 0) && sg_live;
+        const bool m_live = static_cast<uint32_t>(row_base) < re.nrows;
 
         constexpr int kChunks = (BM * kBlockK) / 16;
+        const int raw_chunks = static_cast<int>(((re.nrows + 15u) / 16u) * 16u * 8u);
+        const int live_chunks = (raw_chunks < kChunks) ? raw_chunks : kChunks;
         auto issue_xq = [&](uint32_t kb, int stage) {
             const size_t k0 = static_cast<size_t>(kb) * kBlockK;
             int8_t* dst = s_xq_base + static_cast<size_t>(stage) * kStageBytes;
-#pragma unroll
-            for (int ch = lid; ch < kChunks; ch += kLanes) {
+            for (int ch = lid; ch < live_chunks; ch += kLanes) {
                 const int rr = ch >> 3;
                 const int c16 = ch & 7;
                 const int swz = c16 ^ (rr & 7);
@@ -1657,10 +1688,14 @@ struct IqrMoeNvKernel {
             const int stage = static_cast<int>(kb & 1u);
             if (kb + 1u < c.nkb) issue_xq(kb + 1u, stage ^ 1);
 
-            if (sg_live) {
-                decode_unit_to_str32<B, kTrLd>(c, rt, kb, lane, s_tr);
+            if (decode_sg) decode_unit_to_str32<B, kTrLd>(c, rt, kb, lane, s_tr);
+            if constexpr (NSGM > 1) {
+                sycl::group_barrier(grp);
+            } else if (sg_live) {
                 sycl::group_barrier(sg);
+            }
 
+            if (sg_live && m_live) {
                 const int8_t* s_cur = s_xq_base + static_cast<size_t>(stage) * kStageBytes;
                 int dh[NB][4] = {};
 #pragma unroll
@@ -1671,8 +1706,9 @@ struct IqrMoeNvKernel {
                     const int col_c = 2 * p + l_hi;
 #pragma unroll
                     for (int np = 0; np < NB / 2; ++np) {
-                        if (static_cast<uint32_t>(np * 16) < re.nrows) {
-                            const int rr = np * 16 + l_row;
+                        const int r_local = row_base + np * 16;
+                        if (static_cast<uint32_t>(r_local) < re.nrows) {
+                            const int rr = r_local + l_row;
                             const int swz = col_c ^ (rr & 7);
                             uint32_t bf[4];
                             xe::nv::ldsm4(bf, xe::nv::smem_addr(s_cur + static_cast<size_t>(rr * kBlockK + swz * 16)));
@@ -1686,7 +1722,7 @@ struct IqrMoeNvKernel {
                 const float ws1 = (r1 < c.N) ? eval_fold_scale_dyn(c, r1, kb) : 0.0f;
 #pragma unroll
                 for (int nb = 0; nb < NB; ++nb) {
-                    const int rr0 = 8 * nb + 2 * tig;
+                    const int rr0 = row_base + 8 * nb + 2 * tig;
                     const int rr1 = rr0 + 1;
                     const int32_t tok0 = s_tok[rr0];
                     const int32_t tok1 = s_tok[rr1];
@@ -1708,12 +1744,12 @@ struct IqrMoeNvKernel {
             }
         }
 
-        if (sg_live) {
+        if (sg_live && m_live) {
             const float rsc0 = (r0 < c.N) ? eval_row_scale_dyn(c, r0) : 0.0f;
             const float rsc1 = (r1 < c.N) ? eval_row_scale_dyn(c, r1) : 0.0f;
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
-                const uint32_t rr0 = static_cast<uint32_t>(8 * nb + 2 * tig);
+                const uint32_t rr0 = static_cast<uint32_t>(row_base + 8 * nb + 2 * tig);
                 const uint32_t rr1 = rr0 + 1u;
                 if (rr0 < re.nrows) {
                     const bool ok0 = s_tok[rr0] >= 0;
@@ -1735,16 +1771,18 @@ struct IqrMoeNvKernel {
 
 // ---- 4d. Portable joint_matrix 16x16x16 Grouped MoE Kernel ----
 
-template<int B, int NT = 2>
+template<int B, int NT = 2, int NSGM = 1>
 struct IqrMoeJmKernel {
-    static constexpr int kLanes = 128;
+    static constexpr int kLanes = NSGM * 128;
     static constexpr int BN = 64;
-    static constexpr int BM = NT * 16;  // 16 * NT rows
+    static constexpr int BM_SG = NT * 16;
+    static constexpr int BM = BM_SG * NSGM;
     static constexpr int kTokBytes = BM * 4;
     static constexpr int kTrLd = 36;
     static constexpr int kTrDwords = 16 * kTrLd;
     static constexpr int kSaBytes = BM * kBlockK;
-    static constexpr int kLocal = kTokBytes + kSaBytes + 4 * kTrDwords * 4;
+    static constexpr int kOutBytes = (NSGM > 1) ? (NSGM * 4 * 16 * 16 * 4) : 0;
+    static constexpr int kLocal = kTokBytes + kSaBytes + 4 * kTrDwords * 4 + kOutBytes;
     MoeMmaArgs a;
     sycl::local_accessor<uint8_t, 1> lm;
 
@@ -1763,6 +1801,9 @@ struct IqrMoeJmKernel {
         const int lid = static_cast<int>(it.get_local_id(0));
         const int sgid = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int m_sg = sgid >> 2;
+        const int n_sg = sgid & 3;
+        const int row_base = m_sg * BM_SG;
 
         const RunEntry re = a.mma_map[run_idx];
         if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
@@ -1776,25 +1817,32 @@ struct IqrMoeJmKernel {
         const auto base = lm.template get_multi_ptr<sycl::access::decorated::no>();
         auto* s_tok = reinterpret_cast<int32_t*>(base.get());
         auto sA = local_as<int8_t>(base + kTokBytes);
-        auto* s_tr = reinterpret_cast<uint32_t*>(base.get() + kTokBytes + kSaBytes) + static_cast<size_t>(sgid) * kTrDwords;
-        auto s_out = local_as<int32_t>(base + kTokBytes + kSaBytes +
-                                       static_cast<ptrdiff_t>(sgid) * static_cast<ptrdiff_t>(kTrDwords) * 4);
+        auto* s_tr = reinterpret_cast<uint32_t*>(base.get() + kTokBytes + kSaBytes) + static_cast<size_t>(n_sg) * kTrDwords;
+        auto s_out = (NSGM > 1)
+                         ? local_as<int32_t>(base + kTokBytes + kSaBytes + 4 * kTrDwords * 4 +
+                                             static_cast<ptrdiff_t>(sgid) * 256 * 4)
+                         : local_as<int32_t>(base + kTokBytes + kSaBytes +
+                                             static_cast<ptrdiff_t>(n_sg) * static_cast<ptrdiff_t>(kTrDwords) * 4);
 
         load_run_tokens<BM, kLanes>(a, re, lid, s_tok);
         sycl::group_barrier(grp);
 
-        const uint32_t rt = tn * 4u + static_cast<uint32_t>(sgid);
+        const uint32_t rt = tn * 4u + static_cast<uint32_t>(n_sg);
         const uint32_t row0 = rt * 16u;
         const bool sg_live = (row0 < c.N);
+        const bool decode_sg = (m_sg == 0) && sg_live;
+        const bool m_live = static_cast<uint32_t>(row_base) < re.nrows;
 
-        float acc[BM / 2][16] = {};
+        float acc[BM_SG / 2][16] = {};
         const int r_lo = lane & 15;
         const int r_hi = lane >> 4;
 
+        constexpr int kChunks = (BM * kBlockK) / 16;
+        const int raw_chunks = static_cast<int>(((re.nrows + 15u) / 16u) * 16u * 8u);
+        const int live_chunks = (raw_chunks < kChunks) ? raw_chunks : kChunks;
         for (uint32_t kb = 0u; kb < c.nkb; ++kb) {
-            constexpr int kChunks = (BM * kBlockK) / 16;
             const size_t k0 = static_cast<size_t>(kb) * kBlockK;
-            for (int ch = lid; ch < kChunks; ch += kLanes) {
+            for (int ch = lid; ch < live_chunks; ch += kLanes) {
                 const int rr = ch >> 3;
                 const int c16 = ch & 7;
                 const int32_t tok = s_tok[rr];
@@ -1804,12 +1852,12 @@ struct IqrMoeJmKernel {
                                : u32x4{0u, 0u, 0u, 0u};
                 *reinterpret_cast<u32x4*>(sA.get() + static_cast<size_t>(rr * kBlockK + c16 * 16)) = v;
             }
-            if (sg_live) decode_unit_to_str32<B, kTrLd>(c, rt, kb, lane, s_tr);
+            if (decode_sg) decode_unit_to_str32<B, kTrLd>(c, rt, kb, lane, s_tr);
             sycl::group_barrier(grp);
 
-            if (sg_live) {
+            if (sg_live && m_live) {
                 auto s_tr_i8 = local_as<int8_t>(base + kTokBytes + kSaBytes +
-                                                static_cast<ptrdiff_t>(sgid) * static_cast<ptrdiff_t>(kTrDwords) * 4);
+                                                static_cast<ptrdiff_t>(n_sg) * static_cast<ptrdiff_t>(kTrDwords) * 4);
                 mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 16, 16> ci[NT];
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) mx::joint_matrix_fill(sg, ci[nt], 0);
@@ -1820,9 +1868,10 @@ struct IqrMoeJmKernel {
 #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
                         mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 16, 16, mx::layout::row_major> am;
-                        mx::joint_matrix_load(sg, am,
-                                              sA + static_cast<ptrdiff_t>(nt * 16) * kBlockK + static_cast<ptrdiff_t>(p) * 16,
-                                              kBlockK);
+                        mx::joint_matrix_load(
+                            sg, am,
+                            sA + static_cast<ptrdiff_t>(row_base + nt * 16) * kBlockK + static_cast<ptrdiff_t>(p) * 16,
+                            kBlockK);
                         mx::joint_matrix_mad(sg, ci[nt], am, bm, ci[nt]);
                     }
                 }
@@ -1831,7 +1880,7 @@ struct IqrMoeJmKernel {
                 for (int nt = 0; nt < NT; ++nt) {
                     mx::joint_matrix_store(sg, ci[nt], s_out, 16, mx::layout::row_major);
                     sycl::group_barrier(sg);
-                    const int rr = nt * 16 + r_lo;
+                    const int rr = row_base + nt * 16 + r_lo;
                     const int32_t tok = s_tok[rr];
                     if (tok >= 0) {
                         const float as = eval_act_scale(c, a.xs, tok, kb);
@@ -1840,7 +1889,7 @@ struct IqrMoeJmKernel {
                             const int cc = r_hi * 8 + j;
                             const uint32_t r = row0 + static_cast<uint32_t>(cc);
                             const float ws = (r < c.N) ? eval_fold_scale_dyn(c, r, kb) : 0.0f;
-                            const int32_t dv = s_out.get()[rr % 16 * 16 + cc];
+                            const int32_t dv = s_out.get()[r_lo * 16 + cc];
                             acc[nt * 8 + j][r_lo] = sycl::fma(static_cast<float>(dv), ws * as, acc[nt * 8 + j][r_lo]);
                         }
                     }
@@ -1850,10 +1899,10 @@ struct IqrMoeJmKernel {
             sycl::group_barrier(grp);
         }
 
-        if (sg_live) {
+        if (sg_live && m_live) {
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
-                const uint32_t rr = static_cast<uint32_t>(nt * 16 + r_lo);
+                const uint32_t rr = static_cast<uint32_t>(row_base + nt * 16 + r_lo);
                 if (rr < re.nrows) {
                     const bool ok = s_tok[rr] >= 0;
 #pragma unroll
@@ -2851,6 +2900,27 @@ template<int B> using MoeWm = IqrMoeWmKernel<B>;
 template<int B> using MoeNv = IqrMoeNvKernel<B>;
 template<int B> using MoeJm = IqrMoeJmKernel<B>;
 
+// Large-M tiles (E2): NSGM M-subgroups share one decoded B weight panel in SLM with zero extra per-lane
+// accumulator registers (2x-4x fewer weight fetches and TrellisMad decodes per token on large prefill batches).
+template<int B> using MoeXmx16Lg64 = IqrMoeXmxKernel<16, B, 32, 2>;
+template<int B> using MoeXmx16Lg128 = IqrMoeXmxKernel<16, B, 32, 4>;
+template<int B> using MoeXmx8Lg64 = IqrMoeXmxKernel<8, B, 32, 2>;
+template<int B> using MoeWmLg128 = IqrMoeWmKernel<B, 4, 2>;
+template<int B> using MoeNvLg64 = IqrMoeNvKernel<B, 4, 2>;
+template<int B> using MoeNvLg128 = IqrMoeNvKernel<B, 4, 4>;
+template<int B> using MoeJmLg64 = IqrMoeJmKernel<B, 2, 2>;
+
+template<class KT>
+bool moe_mma_fits(const sycl::device& d) noexcept {
+    return d.get_info<sycl::info::device::local_mem_size>() >= static_cast<size_t>(KT::kLocal) &&
+           d.get_info<sycl::info::device::max_work_group_size>() >= static_cast<size_t>(KT::kLanes);
+}
+
+bool iqr_moe_large_m_enabled() noexcept {
+    static const bool on = strata::env_auto("MOE_LARGE_M") != 0;
+    return on;
+}
+
 // M_VAL=16 row class: the same kernels with a 16-row M tile (fewer accumulator registers, token rows and SLM).
 template<int B> using MoeXmx16Mid = IqrMoeXmxKernel<16, B, 16>;
 template<int B> using MoeXmx8Mid = IqrMoeXmxKernel<8, B, 16>;
@@ -2943,7 +3013,46 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     const bool is_mad = (w.mat.form.kind == Kind::TrellisMad && w.mat.form.bits >= 2 && w.mat.form.bits <= 7);
     const bool is_i8 = (w.mat.form.kind == Kind::SignedI8);
     const int backend = (is_mad || is_i8) ? detect_moe_mma_backend(q) : 0;
-    const uint32_t bm = (backend == 3) ? 64u : 32u;
+    const uint32_t mean_rows = n_slots / static_cast<uint32_t>(std::max(1, w.n_expert));
+    const sycl::device dev = q.get_device();
+    // E2 capability- and row-count-gated large-M tile selection (XESTRATA_MOE_LARGE_M=0 reverts to legacy BM=32/64).
+    // Small batches (mean_rows < 48) keep BM=32/64 so short-prompt latency does not regress.
+    int lg_tier = 0;   // 0 = legacy BM=32/64, 1 = BM=64, 2 = BM=128
+    uint32_t bm = (backend == 3) ? 64u : 32u;
+    if (iqr_moe_large_m_enabled() && backend >= 1) {
+        if (backend == 1) {
+            if (mean_rows >= 96u && moe_mma_fits<MoeXmx16Lg128<4>>(dev)) {
+                lg_tier = 2;
+                bm = 128u;
+            } else if (mean_rows >= 48u && moe_mma_fits<MoeXmx16Lg64<4>>(dev)) {
+                lg_tier = 1;
+                bm = 64u;
+            }
+        } else if (backend == 2) {
+            if (mean_rows >= 48u && moe_mma_fits<MoeXmx8Lg64<4>>(dev)) {
+                lg_tier = 1;
+                bm = 64u;
+            }
+        } else if (backend == 3) {
+            if (mean_rows >= 96u && moe_mma_fits<MoeWmLg128<4>>(dev)) {
+                lg_tier = 2;
+                bm = 128u;
+            }
+        } else if (backend == 4) {
+            if (mean_rows >= 96u && moe_mma_fits<MoeNvLg128<4>>(dev)) {
+                lg_tier = 2;
+                bm = 128u;
+            } else if (mean_rows >= 48u && moe_mma_fits<MoeNvLg64<4>>(dev)) {
+                lg_tier = 1;
+                bm = 64u;
+            }
+        } else if (backend == 5) {
+            if (mean_rows >= 48u && moe_mma_fits<MoeJmLg64<4>>(dev)) {
+                lg_tier = 1;
+                bm = 64u;
+            }
+        }
+    }
     // TrellisMad routes tiny runs (<= 2 rows) to the zero-SLM DP4a dot_run bucket so decode/medium batches avoid
     // SLM transpose overhead, while larger runs go to 3-GPU int8 MMA (or grouped DP4a when backend == 0).
     const uint32_t small_max = is_mad ? 2u : 0u;
@@ -3040,17 +3149,24 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
             ev = dispatch_moe_mma_b<MoeJmMid>(q, mid, b_code, cap_small);
         }
     }
-    // Step 3b: remaining runs and tail zeroing through the full BM=32/64 tile.
+    // Step 3b: remaining runs and tail zeroing through the selected BM=32/64/128 tile.
     if (backend == 1) {
-        ev = dispatch_moe_mma_b<MoeXmx16>(q, mma, b_code, cap_mma);
+        if (lg_tier == 2) ev = dispatch_moe_mma_b<MoeXmx16Lg128>(q, mma, b_code, cap_mma);
+        else if (lg_tier == 1) ev = dispatch_moe_mma_b<MoeXmx16Lg64>(q, mma, b_code, cap_mma);
+        else ev = dispatch_moe_mma_b<MoeXmx16>(q, mma, b_code, cap_mma);
     } else if (backend == 2) {
-        ev = dispatch_moe_mma_b<MoeXmx8>(q, mma, b_code, cap_mma);
+        if (lg_tier == 1) ev = dispatch_moe_mma_b<MoeXmx8Lg64>(q, mma, b_code, cap_mma);
+        else ev = dispatch_moe_mma_b<MoeXmx8>(q, mma, b_code, cap_mma);
     } else if (backend == 3) {
-        ev = dispatch_moe_mma_b<MoeWm>(q, mma, b_code, cap_mma);
+        if (lg_tier == 2) ev = dispatch_moe_mma_b<MoeWmLg128>(q, mma, b_code, cap_mma);
+        else ev = dispatch_moe_mma_b<MoeWm>(q, mma, b_code, cap_mma);
     } else if (backend == 4) {
-        ev = dispatch_moe_mma_b<MoeNv>(q, mma, b_code, cap_mma);
+        if (lg_tier == 2) ev = dispatch_moe_mma_b<MoeNvLg128>(q, mma, b_code, cap_mma);
+        else if (lg_tier == 1) ev = dispatch_moe_mma_b<MoeNvLg64>(q, mma, b_code, cap_mma);
+        else ev = dispatch_moe_mma_b<MoeNv>(q, mma, b_code, cap_mma);
     } else if (backend == 5) {
-        ev = dispatch_moe_mma_b<MoeJm>(q, mma, b_code, cap_mma);
+        if (lg_tier == 1) ev = dispatch_moe_mma_b<MoeJmLg64>(q, mma, b_code, cap_mma);
+        else ev = dispatch_moe_mma_b<MoeJm>(q, mma, b_code, cap_mma);
     } else if (is_mad) {
         switch (w.mat.form.bits) {
             case 2: ev = dispatch_dp4a_grouped_mad<2>(q, mma, cap_mma); break;

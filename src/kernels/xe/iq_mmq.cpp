@@ -26,6 +26,8 @@
 // (STRATA_IQ_MMQ_TYPES_<n>).  The state they share (the parts' buffer, the forms chosen for the GPU, Intel's XMX
 // shape) is this source's alone.
 #include "iq_mmq_kernels.hpp"
+#include "strata/core/gpu.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/tune_cache.hpp"
 #include "qsa_prompt_attn_esimd.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_iq_mmq
@@ -49,6 +51,27 @@ struct SplitBuf {
     std::mutex mu;
     float* p = nullptr;
     size_t n = 0;
+};
+
+// Per-queue compact tile-run map buffer for iq_mmq_grouped (E1 zero-sync & E2 imbalanced-MoE padding elimination).
+// Tracked via gpu::alloc_device/gpu::free with graph_epoch_bump() on reallocation/destruction (W0-3/W0-4).
+struct RunMapBuf {
+    explicit RunMapBuf(sycl::queue& q) : q(q) {}
+    ~RunMapBuf() {
+        if (entries != nullptr) {
+            gpu::free(entries);
+            core::graph_epoch_bump();
+        }
+        if (count != nullptr) {
+            gpu::free(count);
+            core::graph_epoch_bump();
+        }
+    }
+    sycl::queue q;
+    std::mutex mu;
+    uint64_t* entries = nullptr;
+    uint32_t* count = nullptr;
+    int64_t cap = 0;
 };
 
 // Whether an int32 accumulator of Intel's 8 x N shape holds, in lane l, column l with element i in row i (the order
@@ -322,6 +345,87 @@ bool fx_split() {
         return v == nullptr || v[0] != '0';
     }();
     return on;
+}
+
+bool moe_large_m_enabled_impl() noexcept {
+    static const bool on = strata::env_auto("MOE_LARGE_M") != 0;
+    return on;
+}
+
+static bool ensure_run_map_buf(RunMapBuf& b, sycl::queue& q, int64_t need) {
+    if (need <= 0) return false;
+    if (b.entries != nullptr && b.count != nullptr && b.cap >= need) return true;
+    q.wait();
+    const core::OnDevice on(core::Runtime::of_queue(q).ordinal());
+    if (b.count == nullptr) {
+        b.count = static_cast<uint32_t*>(gpu::alloc_device(sizeof(uint32_t)));
+        if (b.count == nullptr) return false;
+    }
+    if (b.cap < need) {
+        const int64_t alloc_cap = std::max<int64_t>(need, b.cap > 0 ? b.cap * 2 : 512);
+        auto* next = static_cast<uint64_t*>(gpu::alloc_device(static_cast<size_t>(alloc_cap) * sizeof(uint64_t)));
+        if (next == nullptr) {
+            next = static_cast<uint64_t*>(gpu::alloc_device(static_cast<size_t>(need) * sizeof(uint64_t)));
+            if (next == nullptr) return false;
+            if (b.entries != nullptr) {
+                gpu::free(b.entries);
+                core::graph_epoch_bump();
+            }
+            b.entries = next;
+            b.cap = need;
+            return true;
+        }
+        if (b.entries != nullptr) {
+            gpu::free(b.entries);
+            core::graph_epoch_bump();
+        }
+        b.entries = next;
+        b.cap = alloc_cap;
+    }
+    return true;
+}
+
+RunMap build_run_map(sycl::queue& q, const int32_t* bounds, int n, int64_t rows, int wm) {
+    if (bounds == nullptr || n <= 0 || rows <= 0 || wm <= 0) return {};
+    const int64_t cap = std::min<int64_t>(rows, static_cast<int64_t>(n)) + rows / wm + 1;
+    RunMapBuf& b = core::Runtime::of_queue(q).queue_item<RunMapBuf>(q);
+    uint64_t* entries = nullptr;
+    uint32_t* count = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(b.mu);
+        if (!ensure_run_map_buf(b, q, cap)) return {};
+        entries = b.entries;
+        count = b.count;
+    }
+    const size_t scan_wg = std::min<size_t>(256, q.get_device().get_info<sycl::info::device::max_work_group_size>());
+    q.parallel_for(sycl::nd_range<1>(scan_wg, scan_wg), [=](sycl::nd_item<1> it) {
+        const auto grp = it.get_group();
+        const int64_t lid = static_cast<int64_t>(it.get_local_id(0));
+        const int64_t wgsz = static_cast<int64_t>(it.get_local_range(0));
+        uint32_t carry = 0u;
+        for (int64_t base = 0; base < n; base += wgsz) {
+            const int64_t ex = base + lid;
+            uint32_t nt = 0u;
+            if (ex < n) {
+                const int32_t cnt = bounds[ex + 1] - bounds[ex];
+                if (cnt > 0) nt = static_cast<uint32_t>((cnt + wm - 1) / wm);
+            }
+            const uint32_t exc = sycl::exclusive_scan_over_group(grp, nt, 0u, sycl::plus<uint32_t>());
+            const uint32_t sum = sycl::reduce_over_group(grp, nt, sycl::plus<uint32_t>());
+            const uint32_t out0 = carry + exc;
+            for (uint32_t t = 0u; t < nt; ++t) {
+                const uint32_t dst_i = out0 + t;
+                if (static_cast<int64_t>(dst_i) < cap) {
+                    entries[dst_i] = static_cast<uint64_t>(static_cast<uint32_t>(ex)) |
+                                     (static_cast<uint64_t>(t * static_cast<uint32_t>(wm)) << 32);
+                }
+            }
+            carry += sum;
+            sycl::group_barrier(grp);
+        }
+        if (lid == 0) count[0] = carry < static_cast<uint32_t>(cap) ? carry : static_cast<uint32_t>(cap);
+    });
+    return {entries, count, cap};
 }
 
 // Compute-core count estimate derived solely from device capability queries (max_compute_units and the selected
@@ -607,7 +711,7 @@ bool iq_mmq_grouped_swiglu(sycl::queue& q, int t, const void* w, size_t expert_b
         return v == nullptr || v[0] != '0';
     }();
     // a tile's 64 pairs: ff a multiple of 64 (the split rows' halves), whole blocks of 32 of h
-    if (!on || epi.ff % 64 != 0 || w_rows != 2 * epi.ff || n <= 0 || max_rows <= 0 ||
+    if (!on || epi.ff % 64 != 0 || w_rows != 2 * epi.ff || n <= 0 || (max_rows <= 0 && rows <= 0 && total_rows <= 0) ||
         !(iq_mmq_usable(q) || iq_mmq_dp4a_usable(q)))
         return false;
     bool declined = false;
@@ -767,6 +871,15 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
         cache.put("moe.mmq_form", disk_key, core::tune_fields({bits}));
         cache.flush();
     }
+}
+
+bool moe_large_m_enabled() noexcept { return iq_mmq_xe::moe_large_m_enabled_impl(); }
+
+bool iq_mmq_run_map_reserve(sycl::queue& q, int64_t max_runs) {
+    if (max_runs <= 0) return true;
+    RunMapBuf& b = core::Runtime::of_queue(q).queue_item<RunMapBuf>(q);
+    std::lock_guard<std::mutex> lock(b.mu);
+    return iq_mmq_xe::ensure_run_map_buf(b, q, max_runs);
 }
 
 bool iq_mmq_split_reserve(sycl::queue& q, size_t floats) {
