@@ -167,7 +167,8 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
 /// NaN or an infinity, else 0, for n_rows rows.  Every word is written on every launch (nothing to clear between
 /// windows), so `flags` can be mapped host memory read after the window's own sync.  Graph-capturable.
 inline constexpr int kNonfiniteBlocks = 16;
-void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+// With sticky=true, flags is one word, only set on a failure and cleared by the caller after draining the stream.
+void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream, bool sticky = false);
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the

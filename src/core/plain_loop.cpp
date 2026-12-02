@@ -5633,6 +5633,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                 loop_linear_gguf(L, L.gguf_head.data, L.gguf_head.type, L.gguf_head.n_in, L.gguf_head.n_out,
                                  x_src, L.b_logits, rc, V_un, cs);
             }
+            self.guard_logits(L.b_logits, rc, V_un, cs);
             k::logit_softcap(L.b_logits, (int64_t) rc * V_un, (float) spec.final_logit_softcap, cs);
         };
 

@@ -3180,6 +3180,7 @@ bool PlainModel::ErnieState::forward_window(const int32_t* tokens, int T, int64_
                     k::ernie5_5_multimax(logits, d.vocab, mm_ranges, mm_ts, cs);
                 }
 
+                if (owner) owner->guard_logits(logits, 1, (int) d.vocab, cs);
                 if (out_logits != nullptr) {
                     const size_t dst_off = want_all_logits ? static_cast<size_t>(ri) * static_cast<size_t>(d.vocab) : 0;
                     download(out_logits + dst_off, logits, static_cast<size_t>(d.vocab) * 4);
@@ -4421,6 +4422,7 @@ bool PlainModel::load_ernie(std::string& err) {
     try {
         ernie_.reset(new ErnieState());
         ErnieState& E = *ernie_;
+        E.owner = this;
 
         // Detect source kind: official safetensors dir vs Maya-GGUF (`ernie55`) vs XQ-Uncensored (`ernie5_5`)
         const bool is_dir = std::filesystem::is_directory(opt_.gguf) && ernie5_5::is_ernie5_5_dir(opt_.gguf);

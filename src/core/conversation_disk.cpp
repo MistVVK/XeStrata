@@ -702,6 +702,23 @@ void ConversationDisk::touch(size_t index) {
     entries_.push_back(std::move(e));
 }
 
+std::shared_ptr<const ConversationDiskOrigin> ConversationDisk::origin(size_t index) const {
+    const auto& path = entries_.at(index).path;
+    std::error_code ec;
+    const auto modified = fs::last_write_time(path, ec);
+    return ec ? nullptr : std::make_shared<ConversationDiskOrigin>(ConversationDiskOrigin{path, modified});
+}
+
+void ConversationDisk::discard_bad(const std::shared_ptr<const ConversationDiskOrigin>& origin) {
+    if (!origin) return;
+    std::error_code ec;
+    if (fs::last_write_time(origin->path, ec) != origin->modified || ec) return;
+    const auto name = origin->path.filename().string();
+    const bool removed = remove_file(origin->path);
+    std::fprintf(stderr, "xestrata: non-finite logits: %s conversation checkpoint %s\n",
+                 removed ? "deleted" : "dropped from the index but could not delete", name.c_str());
+}
+
 bool ConversationDisk::load(size_t index, SavedConversation& image, std::string& error) {
     const fs::path path = entries_.at(index).path;
     auto reject = [&](const char* why) {
@@ -882,6 +899,7 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
         for (const auto& c : e.checkpoints)
             if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
         if (e.path != path && e.cvec == image.cvec && deepest &&
+            conversation_keeps_images(e.live, image.live.ids, image.live.imgs) &&
             conversation_chain_holds(*deepest, image.live.ids, image.live.imgs, image.checkpoints)) {
             remove_file(e.path);
             continue;
@@ -899,7 +917,6 @@ bool ConversationDisk::save(const SavedConversation& image, size_t& written, std
     e.payload = payload;
     entries_.push_back(std::move(e));
     expire();
-            conversation_keeps_images(e.live, image.live.ids, image.live.imgs) &&
     return true;
 }
 

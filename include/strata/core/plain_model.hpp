@@ -413,6 +413,10 @@ public:
 
     /// Zeroes the recurrent states and the K/V cache: the next window starts a sequence at position 0.
     bool reset(std::string& err);
+    bool enable_logit_guard(std::string& err);
+    bool nonfinite_logits() const;
+    bool repair_nonfinite(std::string& err);
+    void guard_logits(const float* logits, int rows, int vocab, strata::gpu::Stream stream) const;
     /// The state of the first `tokens` tokens on the host (a conversation set aside: plain_serve's conversation
     /// cache and session files): every attention layer's K/V pages that hold them, every recurrent layer's state and
     /// convolution history, GLM's DSA caches.  The device is synchronized first; restore puts it back as it was, the
@@ -1271,6 +1275,7 @@ private:
     int64_t batch_rows_ = 0;   ///< the batch windows' rows so far (the adaptive rounds' clock in them)
     /// The head over T normed rows `x` into logits_.
     void head_logits(const float* x, int T, strata::gpu::Stream cs);
+    void project_head(const float* x, int T, strata::gpu::Stream cs);
     /// The MTP layer's head for its last row (hn_ into logits_): the drafts' token subset, dynamic shortlist, or the
     /// whole head, at 2 bits where that measured faster on this device (int2_); `pos` is that row's position (device).
     void draft_logits(const int32_t* pos, strata::gpu::Stream cs);
@@ -1801,6 +1806,8 @@ private:
     int64_t adapt_rows_ = 0;
     LecarState lecar_;
     uint64_t lecar_step_ = 0;
+    uint32_t *h_nonfinite_ = nullptr, *d_nonfinite_ = nullptr;
+    bool cpu_nonfinite_ = false;
     bool serve_ = false;   ///< --serve: the window probes that change when a swap is applied stay off (set_serve)
     double pool_ms_ = 0, win_ms_ = 0;   ///< this stage's windows: the CPU pool's host time and the whole
     /// The root's period and the stages' phases from it: the rounds in turn, a share of the period apart.

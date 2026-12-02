@@ -123,7 +123,10 @@ inline bool conversation_keeps_images(const ConversationCheckpoint& old, const s
            std::equal(old.ids.data(), old.ids.data() + through, ids.data());
 }
 
+struct ConversationDiskOrigin;
+
 struct SavedConversation {
+    std::shared_ptr<const ConversationDiskOrigin> disk_origin; // runtime provenance only
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
     // The session's layer carve the image was captured from (a session file records it; restore requires the same).
