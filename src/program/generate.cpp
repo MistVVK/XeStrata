@@ -285,7 +285,7 @@ struct Options {
     int ple_inflight = 256;   // slots for the reads queued to DirectFile's threads: more than they are (io_threads)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
-    std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+    std::string kv = "i6r";            ///< KV storage: rotated midrise 6-bit (default), i4r on tight VRAM, fp16/int8/…
     bool kv_given = false;             ///< --kv was passed explicitly on CLI
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     int kv_grow = -1;                  ///< the elastic K/V (--kv-grow 1, --no-kv-grow 0, STRATA_KV_GROW; -1: by the device)
@@ -339,7 +339,7 @@ struct Options {
     /// STRATA_RESIDENT_PIN=0 keeps it pageable, 1 locks it whatever the RAM
     bool resident_pin = false;
     std::string shared_expert_arena;
-    bool coupled_draft = strata::core::coupled_draft_env();
+    bool coupled_draft = strata::core::coupled_draft_default();   // ON for temperature sampling; SPEC_COUPLED=0 off
     /// R4: slots of VRAM-resident experts.  **-1 = auto, 0 = an explicit off.**  Auto sizes the tier from what
     /// the device reports after the weights, session and K/V, and the adaptive tier fills it from the routing
     /// the run sees; a profile is an optional head start, not a precondition (core/expert_tier.hpp).  The same
@@ -676,13 +676,13 @@ void usage() {
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
-                 "  --kv fp16|int8       KV storage (plan v0.3 P7): int8 codes + fp16 scale per 64 values, half the\n"
-                 "                       VRAM; default fp16 until gate G-C accepts int8\n"
+                 "  --kv i6r|i4r         KV storage: rotated midrise 6/4-bit K/V with 16-candidate MSE clipping\n"
+                 "                       (196/132 B/head vs int8's 264); default i6r, tight VRAM picks i4r\n"
+                 "  --kv fp16|int8       16-bit, or int8 codes + fp16 scale per 64 values (264 B/head)\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision (see Strata's bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
-                 "  --kv i4r|i6r         rotated midrise 4/6-bit K/V with 16-candidate MSE clipping (132/196 B/head)\n"
-                 "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "                       i4r/i6r stream with --kv-resident too\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -946,7 +946,8 @@ void usage() {
                  "  --resident-experts   the same with as much RAM as is free (less 8 GiB or --ram-reserve-mib)\n"
                  "  --resident-cpu-experts  cache the static GPU cache's misses in ordinary RAM (with --mmap-experts)\n"
                  "  --shared-expert-arena FILE  share completed expert weights between Linux processes\n"
-                 "  --coupled-draft / --no-coupled-draft  sample MTP drafts with the target's chain (default: off)\n"
+                 "  --coupled-draft / --no-coupled-draft  sample MTP drafts with the target's chain (default: on for\n"
+                 "                       temperature sampling; XESTRATA_SPEC_COUPLED=0 or --no-coupled-draft turns off)\n"
                  "  --adapt-mib-per-token N  a round copies at most N MiB of experts for each window since the last\n"
                  "                       round (the copies share the RAM's bandwidth with the missed experts; 0 = off)\n"
                  "  --adapt-min-gain F   the adaptive tier swaps an expert in only when its decayed routing count\n"
@@ -3742,15 +3743,15 @@ int main(int argc, char** argv) {
             // Tight VRAM profile (#18): when VRAM is tight (<= 13 GiB class) and --kv was not explicitly chosen at
             // long context (>= 32K, no KV streaming), switch to rotated 4-bit K/V so the expert cache keeps headroom.
             if (!o.kv_given && vram_profile.prefer_compressed_kv && o.max_context >= 32768 && o.kv_resident <= 0 &&
-                o.kv == "fp16") {
-                o.kv = "q4_0";
+                o.kv == "i6r") {
+                o.kv = "i4r";
                 strata::core::qsa_set_kv_int8(false);
-                strata::core::qsa_set_kv_q4(true);
+                strata::core::qsa_set_kv_q4(false);
                 strata::core::qsa_set_kv_hybrid(false);
-                strata::core::qsa_set_kv_i4r(0);
+                strata::core::qsa_set_kv_i4r(4);
                 std::fprintf(stderr,
-                             "xestrata generate: tight VRAM profile (%.1f GiB): selecting --kv q4_0 at --max-context "
-                             "%lld to preserve expert cache headroom (--kv fp16 or XESTRATA_TIGHT_VRAM=0 overrides)\n",
+                             "xestrata generate: tight VRAM profile (%.1f GiB): selecting --kv i4r at --max-context "
+                             "%lld to preserve expert cache headroom (--kv i6r or XESTRATA_TIGHT_VRAM=0 overrides)\n",
                              static_cast<double>(total_b) / 1073741824.0, static_cast<long long>(o.max_context));
             }
             std::fprintf(stderr, "xestrata generate: %llu MiB of VRAM free at the start%s\n",

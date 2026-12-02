@@ -215,7 +215,7 @@ decode は古いセルを RAM から PCIe で読み（共通の attention カー
 `auto` は 64K 以上で、全文脈の KV がモデル自身の重みと並んで VRAM に収まらない（層を CPU に追い出す）ときだけ流します。
 エキスパートと余裕と KV のホスト写しが RAM に収まることも条件で、N の既定は 32768 です。
 収まるのに流すと decode が 45〜76% 遅くなるので（B70・RTX 4070・RX 9060 XT の実測、2026-11-15）、既定にはしません。
-`--kv` を渡さない密なモデルは、まず KV の形（int8・`tcq5`・`tcq4`）を自動で選んで全部の層を載せ、どの形でも載らないときに流します。トレリス符号はホスト写しを持たないので、流すときの形は FP16、リングでも載らなければ int8 です。
+`--kv` を渡さないモデルは、対応すれば `i6r`（VRAM が少なければ `i4r`）を既定で選びます。対応しないモデルは、まず KV の形（int8・`tcq5`・`tcq4`）を自動で選んで全部の層を載せ、どの形でも載らないときに流します。トレリス符号はホスト写しを持たないので、流すときの形は FP16、リングでも載らなければ int8 です。
 エキスパートのキャッシュは弾力的で、小さい VRAM のカードで一部だけが常駐するのは通常のことです（追い出しではありません）。
 Qwen3.8 の auto に VRAM の条件はありません（QSA は選ぶセルだけ読むので、流しても遅くならない）。
 int8・q4_0・k8v4 の KV、推測デコードの窓、会話の保存と戻しとともに動きます。
@@ -258,11 +258,17 @@ Qwen3.8-Flash-Next・SenseNova-Loop-9B・Inkling-2-Mini・Qwen3.8-27B の 4 系�
 
 **KV キャッシュの精度**: 8K を超える文脈では、setup が KV キャッシュの精度を尋ねます（`--kv`）。
 
-- `int8`（既定）: 8 ビット
+- `i6r`（既定）: 符号つきアダマール回転の後に 1 値 6 ビットの_midrise_ 符号（16 候補の MSE 最小クリッピング）。ヘッド 256 で 196 B、int8（264 B）より少ないメモリで、FP16 との差を抑えます。
+- `i4r`: 同じ回転の後に 1 値 4 ビット（ヘッド 256 で 132 B）。VRAM がもっと少ないときの選択で、長い文書では精度がやや落ちます。
+- `int8`: 8 ビット
 - `q4_0`: 4 ビットに丸める前にアダマール回転をかけ、メモリは半分です。
   長い文書では精度がはっきり落ちます（upstream の測定でパープレキシティが 8〜12% 悪化。needle の試験は通る）
 - `k8v4`: キーを 8 ビット、値を 4 ビットにし、メモリは約 4 分の 3 です。
   ほかの精度と同じように KV をストリーミングします（RAM は文脈 1 トークンあたり約 10.6 KB）
+
+`i6r`・`i4r` はヘッドが 128 か 256 のモデルだけで、sliding-window の層・MLA/DSA（GLM-5.3-Flash、GigaChat 4）・ERNIE-5.5・Inkling-2-Mini は対象外です。
+対応しないモデルでは、明示指定がない限りエラーにせず自動で int8 かネイティブの形（FP16 など）へフォールバックします。
+VRAM が少ないときは自動選択が `i4r` を優先します。
 
 ## モデルの選び方
 
@@ -502,6 +508,12 @@ Qwen3.5 の 9B・2B・0.8B は、重みをすべて GPU の VRAM に置きます
 - **[Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)**（Qwen、Apache-2.0）: 27B の密な思考するモデルで、画像も読めます。文脈は 256K まで。
   `original`（通常）・`qsa`（[higa2515 の外部 QSA indexer](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-indexer-mix64k)）・`loop`（[sliderforthewin の Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) の 3 周アダプターと較正済み MTP）・`loop-qsa`（両方の併用）の 4 系統があり、**YASAKANI**・**Unsloth**・**ConceptCountry**（[ConceptCountry](https://huggingface.co/ConceptCountry/qwen-concept-27b)、Q4_K_M・Q8_0）の 3 配布元ごとにベースファイルを共有します（旧 HauhauCS・huihui-ai の GGUF ファミリーは廃止し互換エイリアスを維持）。全系統で MTP・Twindex `.twx`（[MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal)、`:1.3`）が既定で有効になります。
   `xestrata-engine` を直接呼ぶ場合は `--qsa-indexer <path>`、`--loop-ckpt <path>`、`--loop-passes <1|2|3>`、`--mtp-safetensors <path>`、および `XESTRATA_QSA_MODE=all|pre_loop|off` を使えます。
+  setup とランチャーでは、これらを共通オプション **`--qsa on|off`**（既定 `on`）・**`--loop on|off`**（既定 `on`）・**`--loop-passes auto|2|3|1`**（既定 `auto`）で制御します。
+  `--qsa` は Qwen3.8-27B・Inkling-2-Mini・Usuzumi で、`--loop` と `--loop-passes` は Qwen3.8-Flash-Next のフル系統（Coder・Gyro-Coder・Edge0 を除く）と Qwen3.8-27B で表示されます。
+  `--loop-passes auto` はアダプター本来の周数（Flash-Next は 2、Qwen3.8-27B の v3.1/ckpt_200 は 3、ckpt_final は 2）で、`1` は完全恒等（ループなし）です。
+  メニューの `qsa`・`loop`・`loop-qsa` の重複系統はこれらに統一され、旧ファミリー名（`qwen38-yasakani-loop-qsa` など）は互換エイリアスとして引き続き受理され、対応するベース系統＋`--qsa`/`--loop` に解決されます。
+  Usuzumi の旧 `--usuzumi-qsa` は `--qsa` の互換エイリアスです。
+  Qwen3.8-Flash-Next のフル系統は `--loop on`（既定）で [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next)（MIT）のアダプターを `<data>/models/looped-flash-next/` へ自動取得し、`--loop-ckpt` と `--loop-passes` を渡します。
 - **[Qwen3.8-27B（YASAKANI）](https://huggingface.co/yasakani-dev/Qwen3.8-27B-YASAKANI-quality)**（Qwen・yasakani-dev、Apache-2.0）:
   27B の密な思考するモデルを `.yskn` v1 の 2〜5 ビット・トレリス量子化と符号付き Hadamard 回転で収めた版です（文脈は 256K まで）。
   `max-quality`（15.7 GB、24〜32 GB GPU 向け）、`quality`（12.4 GB、16 GB GPU 向け）、`fastest`（10.3 GB、16 GB GPU 向け）、
@@ -510,7 +522,7 @@ Qwen3.5 の 9B・2B・0.8B は、重みをすべて GPU の VRAM に置きます
   `loop-qsa`（`--family qwen38-yasakani-loop-qsa`、通常の初回おすすめ 2 位）の 4 系統で同じ `.yskn` ファイルと `bdraft2_k8` を共有します（重複ダウンロードなし）。
   実行時は `XESTRATA_YSKN_MMA=auto|0|1`（既定 `auto`、起動時に DP4a と行列積を比較して選択）と
   `XESTRATA_YSKN_WORKERS=N` で並列数を調整できます。
-- **Inkling-2-Mini**（Thinking Machines）: 1.8B 稼働・128 エキスパート・3 周ループのハイブリッドモデルで、画像入力に対応します。ベース 4 配布元（[YASAKANI `.yskn` v2](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)（Vision + `mtp_d4` + QSA）・[Unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)・[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)・[公式 `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)）すべてで QSA・Twindex `.twx`（[MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal)）が既定 ON です（旧 SC117 `.strata` / `FIT-GGUF` ファミリーは廃止し互換エイリアスでベース＋`cvec` へ誘導）。
+- **Inkling-2-Mini**（Thinking Machines）: 1.8B 稼働・128 エキスパート・3 周ループのハイブリッドモデルで、画像入力に対応します。ベース 5 配布元（[YASAKANI `.yskn` v2](https://huggingface.co/yasakani-dev/Inkling-2-Mini-YASAKANI-quality)（Vision + `mtp_d4` + QSA）・[Unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)・[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)・[公式 `.strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)・[StillDeadcode IQ4R-V4 `.rad`](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4)（`iqr-v4`、Vision 内蔵））すべてで QSA・Twindex `.twx`（[MistVVK/Inkling-2-Mini-QSA-Twindex](https://huggingface.co/MistVVK/Inkling-2-Mini-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Inkling-2-Mini-Refusal-Removal](https://huggingface.co/MistVVK/Inkling-2-Mini-Refusal-Removal)）が既定 ON です（旧 SC117 `.strata` / `FIT-GGUF` ファミリーは廃止し互換エイリアスでベース＋`cvec` へ誘導）。
 - **[Usuzumi-Inkling-2-Mini-A2.5B (v2)](https://huggingface.co/shibadogcap/Usuzumi-Inkling-2-Mini-A2.5B)**（shibadogcap、Apache-2.0）: Edge0 と同じく独立した手動選択モデルです（`DenseQ8_0` / `DenseQ5_K` / `DenseQ4_K`、画像入力対応）。既定ギアは Multi-Gear Non-Renormalized CED-MoE の **`CED θ=0.22`**（`--moe-ced-theta 0.22 --moe-ced-native-k 8` + `MOE_TOPK=4/3/3`、`K=3` / `K=8` 切替可）、さらに Coda-Preserving **`24/48L`**（`usuzumi_v2_llkv24_qsa.bin`、既定 ON）・**`36/48L`**（`usuzumi_v2_llkv36_qsa.bin`）の LLKV（`--llkv-path`）と QSA v3（既定 ON）に対応します。非検閲焼き込み済みのため拒否除去 `cvec` は自動抑止されます。
 - **ERNIE-5.5**（Baidu、手動選択専用）: `Maya-XS` / `Maya-S` / `Maya-M`（Maya-GGUF）、`IndrasMirror`（10 分割 GGUF 自動結合、非検閲版のため `cvec` 非適用）、公式 `MXFP4`（safetensors ディレクトリ）に対応します。Track H の 3 階層 NVMe `O_DIRECT` エキスパートストリーミングと HCA/MLA 長文高速化を共有カーネル上で動かします。
 - **[GigaChat 4 37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF)**（SaluteDevices、個人非商用ライセンス、手動選択専用）: 37B（稼働 4B）の GDN + MLA/DSA 混在思考モデルで、1M 文脈と MTP に対応します（`Q4_K_M`・`Q6_K`・`Q8_0`・`BF16`）。
@@ -602,7 +614,7 @@ RAM がエキスパートの全体に足りないとき、エンジンは VRAM �
 | `--max-context N` | KV キャッシュのトークン数（setup が GPU の VRAM から選びます） |
 | `--kv-ram on\|off` | GLM-5.3-Flash の DSA の層の潜在（1 位置 1 KB）を VRAM でなく RAM に持ち、空いた VRAM をエキスパートに回す（既定 on）。decode の窓は各トークンが選んだ位置だけを VRAM に写して読み、prompt の塊は層ごとにその時点までを写して読む。128K の文脈で B70 の VRAM のエキスパートが 2,150 から 2,322 枠に増え、RTX 4070 は 128K で起動できるようになり、64K で prompt が 3.3 から 7.1 トークン/秒になりました |
 | `--kv-resident N\|auto\|off` | 注意の層の KV を RAM に流す（Qwen3.8 と同じ形）。権威ある K/V はページ固定の RAM、VRAM は末尾 N セルのリングだけで、decode は古いセルを PCIe で読む。`auto`（既定）は 64K 以上で全文脈の KV が自身の重みと並んで VRAM に収まらず、かつ RAM に収まるときだけ流す（N の既定 32768。収まるのに流すと decode が 45〜76% 遅いので流さない。`--kv` を渡さない密なモデルは、どの KV の形でも全部の層が載らないときに流し、そのときの形は FP16、リングでも載らなければ int8）、`off` で全部 VRAM。int8・q4_0・k8v4、推測の窓、会話の保存とともに動き、答えはビット一致。GLM の DSA（`--kv-ram`）・sliding-window の層・`--batch`・encoder は対象外で、流すとき `--kv-grow` は無効（`XESTRATA_KV_RESIDENT`）。`tcq4`・`tcq5` はホスト写しを持たないので対象外（流す形は off） |
-| `--kv fp16\|int8\|q4_0\|k8v4\|tcq4\|tcq5` | 注意の層の KV キャッシュを FP16（既定）か、64 値ごとに FP16 の倍率を持つ int8 で持つ。int8 は VRAM が半分になり、答えが少し変わります。`q4_0` は K と V を Hadamard の回転の後に Q4_0 で（FP16 の約 28%）、`k8v4` は K を int8、V を回転した Q4_0 で持ちます（約 40%）。`tcq5`・`tcq4` は K と V を符号つきの回転の後に、1 値 5 ビット・4 ビットのトレリス符号（YASAKANI の KV5 の方式）で持ちます（約 32%・26%）。RX 9060 XT の Qwen3.5-9B と Qwen3.6-35B-A3B で、FP16 の KV に対する KL は `tcq5` が `k8v4` と、`tcq4` が `q4_0` と同じかそれより小さくなりました。トレリス符号は 16 トークンそろうまで int8 で持ち、そろったところでまとめて符号にします（`XESTRATA_KV_TCQ_DEFER=0` で 1 トークンずつ）。この 4 つはヘッドが 256 のモデル（Ornith、Qwen3.6、Qwen3.5-9B）だけです。`--kv` を渡さない密なモデル（Qwen3.5-9B）は、FP16 では全部の層が GPU に載らないとき、int8・`tcq5`・`tcq4` のうち全部の層が載る最初のものを選びます（RX 9060 XT を 12 GB に絞った 262K で int8、10 GB で `tcq5`）。B70 の Qwen3.5-9B の 32K の prefill は FP16 20.6 秒、`q4_0` 20.4 秒、`k8v4` 19.8 秒でした（GLM-5.3-Flash ではどれも使えません） |
+| `--kv i6r\|i4r\|fp16\|int8\|q4_0\|k8v4\|tcq4\|tcq5` | 注意の層の KV キャッシュ。既定は `i6r`（符号つき Hadamard 回転の後に 1 値 6 ビットの midrise 符号、16 候補の MSE 最小クリッピング。ヘッド 256 で 196 B、128 で 100 B）。VRAM が少ないときは自動選択が `i4r`（4 ビット、132/68 B）を優先します。`i6r`・`i4r` はヘッドが 128 か 256 で sliding-window の層がないモデルだけで、MLA/DSA（GLM-5.3-Flash、GigaChat 4）・ERNIE-5.5・Inkling-2-Mini・Plamo 3 は対象外（明示指定がなければ int8 かネイティブの形へ自動フォールバック）。`fp16` は 16 ビット、`int8` は 64 値ごとに FP16 の倍率を持つ 8 ビットで VRAM が半分になり、答えが少し変わります。`q4_0` は K と V を Hadamard の回転の後に Q4_0 で（FP16 の約 28%）、`k8v4` は K を int8、V を回転した Q4_0 で持ちます（約 40%）。`tcq5`・`tcq4` は K と V を符号つきの回転の後に、1 値 5 ビット・4 ビットのトレリス符号（YASAKANI の KV5 の方式）で持ちます（約 32%・26%）。RX 9060 XT の Qwen3.5-9B と Qwen3.6-35B-A3B で、FP16 の KV に対する KL は `tcq5` が `k8v4` と、`tcq4` が `q4_0` と同じかそれより小さくなりました。トレリス符号は 16 トークンそろうまで int8 で持ち、そろったところでまとめて符号にします（`XESTRATA_KV_TCQ_DEFER=0` で 1 トークンずつ）。`q4_0`・`k8v4`・`tcq4`・`tcq5` はヘッドが 256 のモデル（Ornith、Qwen3.6、Qwen3.5-9B）だけです。`--kv` を渡さないモデルは、対応すれば `i6r`（VRAM が少なければ `i4r`）、対応しなければ FP16 で全部の層が GPU に載らないとき int8・`tcq5`・`tcq4` のうち全部の層が載る最初のものを選びます（RX 9060 XT を 12 GB に絞った 262K で int8、10 GB で `tcq5`）。B70 の Qwen3.5-9B の 32K の prefill は FP16 20.6 秒、`q4_0` 20.4 秒、`k8v4` 19.8 秒でした（GLM-5.3-Flash ではどれも使えません） |
 | `--kv-grow`、`--no-kv-grow` | `--serve` で 1 GPU のとき、KV キャッシュを仮想メモリに置き、要求が届く位置の分だけ VRAM を使う。エキスパートの VRAM の段（`--vram-elastic` の区切り）が長い要求の前にその分を譲り、短い要求の後に取り戻します。既定は Qwen3.8-Flash-Next と同じく、GPU の仮想メモリのページが 2 MiB 以上のとき有効です（RTX 4070 は有効、B70 は無効）。RTX 4070 の Qwen3.6-35B-A3B（128K の文脈）では、起動時の段が 2,870 から 4,182 枠になり、32K の prefill が 32.9 秒から 29.0 秒になりました（並列スロットとは一緒に使えません） |
 | `--control-vector-scaled FILE:SCALE[,...]`、`--control-vector FILE`、`--control-vector-layer-range A B`、`--cvec-mode`、`--cvec-dir` | llama.cpp の形式の制御ベクトルを、各層の FFN の後の残差に足す（Qwen3.8-Flash-Next と同じ意味）。`--serve` では要求ごとに切り替えられ（`experimental_speed_projection`）、切り替えたときは、それまでの会話の状態を読み直します（GLM-5.3-Flash ではまだ使えません） |
 | `--expert-profile PATH` | 起動時に、このプロファイルの順で VRAM のエキスパートを埋める |
@@ -628,7 +640,7 @@ RAM がエキスパートの全体に足りないとき、エンジンは VRAM �
 | `--spec N` | MTP の層の推測デコードの窓の最大のトークン数（既定 3: 下書き 2 個。0 で使わない） |
 | `--spec-window all\|auto\|min-p` | 窓で確かめる下書きの数の決め方。`all`（既定）は作った下書きをすべて、`auto` は Qwen3.8-Flash-Next と同じく、下書きの確率と測った窓の時間から 1 ms あたりの出力が増える間だけ、`min-p` は下書きの確率が `--spec-min-p P` 以上の間だけ |
 | `--draft-vocab PATH` | MTP の層の下書きを、このトークンの部分集合（`data/draft_vocab*.bin`）の中だけで作る。ヘッドを読む量が減ります（setup が Qwen3.6 の設定に、`--draft-vocab` の選択に従って書きます） |
-| `--coupled-draft`、`--no-coupled-draft` | 温度つきの要求で、MTP の層の下書きも要求の引き方（温度、top_k、top_p、min_p）で、それを確かめる窓の行と同じ乱数で引く（Qwen3.8-Flash-Next と同じ。既定はオフ） |
+| `--coupled-draft`、`--no-coupled-draft` | 温度つきの要求で、MTP の層の下書きも要求の引き方（温度、top_k、top_p、min_p）で、それを確かめる窓の行と同じ乱数で引く（Qwen3.8-Flash-Next と同じ。温度サンプリングでは既定オン。`XESTRATA_SPEC_COUPLED=0` か `--no-coupled-draft` でオフ。貪欲（温度 0）はビット一致のまま影響なし） |
 | `--suffix-draft N`、`--lookup-chain K`、`--lookup-chain-min M` | `--serve` で、会話の文の前の繰り返し（直近の N トークン以上の一致）から下書きを作り、MTP の層の下書きより長いときはそれを窓で確かめる（MTP の層のないモデルでも）。`--lookup-chain` は MTP の下書きの後に K トークンまで続けます（既定は無効） |
 | `--layer-split K[,K2..]` / `auto` | 層を GPU に分ける。最初の GPU が層 K の前まで、次の GPU が K から、…（`auto`: 各 GPU の空いたメモリの割合で。setup の `--gpus` で書かれます）。`auto` で `--expert-profile` があるときは、2 枚目の GPU を分担の段・補助のエキスパートキャッシュ・使わない（1 枚目単独）のどれにするかも、測った帯域とプロファイルから decode の窓を見積もって選びます（Qwen3.8-Flash-Next と同じ。幅は `XESTRATA_SPLIT_GAIN_PCT`・`XESTRATA_SPLIT_HELPER_GAIN_PCT`、`XESTRATA_SPLIT_ROLE` で役目を固定。プロファイルが無ければメモリの割合の分担のまま） |
 | `--split-device D[,D2..]` | 2 枚目以降の GPU（エンジンの番号か PCI アドレス。既定はほかの単体の GPU） |

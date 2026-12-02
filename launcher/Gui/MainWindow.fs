@@ -672,6 +672,8 @@ type MainWindow(setup: Setup.Access) as this =
                 | "refusal_cvec" -> f.RefusalCvec && not f.Abliterated && not f.ImageOnly
                 | "usuzumi" -> f.Usuzumi && not f.ImageOnly
                 | "edge0" -> f.Edge0 && not f.ImageOnly
+                | "qsa_addon" -> f.QsaAddon && not f.ImageOnly
+                | "loop_addon" -> f.LoopAddon && not f.ImageOnly
                 | "budget" -> not f.ImageOnly && m.Budget
                 | "images" -> f.Images && d.Images.Length > 0 && (f.ImageOnly || imagesChosen)
                 | "multi_gpu" -> (d.Gpus |> Array.filter (fun g -> isNull g.Problem)).Length > 1

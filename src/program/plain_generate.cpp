@@ -3314,13 +3314,15 @@ static void plain_usage(const std::string& arch) {
                  "                       --resident-cpu-experts: the copy in ordinary RAM, not page-locked\n"
                  "  --no-pcie-split      the CPU computes every expert the VRAM tier misses\n"
                  "  --pcie-frac F        that share of the missed experts over PCIe, not the measured split (0 .. 1)\n"
-                 "  --kv fp16|int8       the attention layers' K/V cache: FP16 (the default) or int8 codes with a scale\n"
-                 "                       per 64 values (half the VRAM; the answers differ slightly; not GLM-5.3-Flash)\n"
-                 "  --kv q4_0|k8v4|tcq4|tcq5|i4r|i6r  rotated low-bit K/V: Q4_0 (144 B/head at 256), INT8 K + Q4_0 V,\n"
-                 "                       trellis-coded 4/5-bit (132/164 B at 256), or midrise 4/6-bit with signed\n"
-                 "                       Hadamard rotation and 16-candidate MSE clipping (132/196 B at 256, 68/100 B at\n"
-                 "                       128).  Not given: a dense model whose blocks the GPU would not hold with FP16\n"
-                 "                       takes the first of int8, tcq5 and tcq4 with which it holds them\n"
+                 "  --kv i6r|i4r         the attention layers' K/V cache: rotated midrise 6/4-bit with signed Hadamard\n"
+                 "                       rotation and 16-candidate MSE clipping (196/132 B/head at 256, 100/68 at 128).\n"
+                 "                       Not given: i6r where the model takes it (head_dim 128/256, no sliding window,\n"
+                 "                       not MLA/ERNIE/Inkling), i4r on tight VRAM; else FP16, or the first of int8,\n"
+                 "                       tcq5, tcq4 whose blocks the GPU holds\n"
+                 "  --kv fp16|int8       FP16, or int8 codes with a scale per 64 values (half the VRAM; the answers\n"
+                 "                       differ slightly; not GLM-5.3-Flash)\n"
+                 "  --kv q4_0|k8v4|tcq4|tcq5  rotated low-bit K/V: Q4_0 (144 B/head at 256), INT8 K + Q4_0 V,\n"
+                 "                       trellis-coded 4/5-bit (132/164 B at 256).  Heads of 256 only\n"
                  "  --prefill-cpu-share S  the CPU pool's share of the prompt's experts the VRAM tier misses (0-1;\n"
                  "                       auto = from the times measured at load, the default; 0: all on the GPU)\n"
                  "  --prompt-chunk N     the prompt's most tokens a chunk through the batched products (default:\n"
@@ -3331,7 +3333,8 @@ static void plain_usage(const std::string& arch) {
                  "  --spec N             speculative decoding with the model's MTP layer: windows of up to N tokens,\n"
                  "                       the last one and N - 1 drafts (default 3; 0: off; --serve's sampled requests\n"
                  "                       too, the CLI's greedy runs)\n"
-                 "  --coupled-draft, --no-coupled-draft  sample the MTP drafts with the request's chain (default: off)\n"
+                 "  --coupled-draft, --no-coupled-draft  sample the MTP drafts with the request's chain (default: on for\n"
+                 "                       temperature sampling; XESTRATA_SPEC_COUPLED=0 or --no-coupled-draft turns off)\n"
                  "  --kv-ram on|off      GLM-5.3-Flash: the DSA layers' latent cells in RAM, their VRAM to the experts (on)\n"
                  "  --kv-resident N|auto|off  stream the attention layers' K/V: the last N cells a layer in VRAM, the\n"
                  "                       rest in RAM (the decode reads it over PCIe). auto (default): from 64K up when\n"
@@ -3481,7 +3484,7 @@ int plain_main(int argc, char** argv) {
     if (arch == "sensenova_loop") opt.spec = 0;
     if (arch == "inkling2_loop") { opt.spec = 0; opt.draft = "off"; }
     if (arch == "nemotron_h_moe" || arch == "nemotron_h") { opt.spec = 0; opt.draft = "off"; opt.max_t = 1; }
-    opt.coupled_draft = strata::core::coupled_draft_env();   // STRATA_SPEC_COUPLED=1, as Qwen3.8-Flash-Next's
+    opt.coupled_draft = strata::core::coupled_draft_default();   // ON for temperature sampling; SPEC_COUPLED=0 off
     // XESTRATA_BATCH_MTP: auto (the default) keeps the option (on by default where the slots allow it); 0 and 1 turn
     // it off and on, as --no-batch-mtp / --batch-mtp do.
     switch (strata::core::pick_from_env("BATCH_MTP")) {
