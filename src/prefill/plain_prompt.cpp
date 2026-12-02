@@ -2111,9 +2111,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     if (b.ssm_out.iq != nullptr) {
                         if (can_rad_f16(b.ssm_out)) {
                             rad_view(s.ssm_d_inner);
-                            k::rad_ops::fwht_f16_from_f16(P.y16, s.ssm_d_inner, (int) T, (int) s.ssm_d_inner, P.x16, cs);
+                            k::rad_ops::fwht_f16_from_f16(P.y16, s.ssm_d_inner, (int) T, (int) s.ssm_d_inner,
+                                                            x16.as_f16(), cs);
                             proj_iqr_f16(b.ssm_out, x16, P.mix, N);
-
                         } else {
                             k::rad_ops::had_quant_act_i8_f16(P.y16, s.ssm_d_inner, (int) T, (int) s.ssm_d_inner, P.iqr_xq,
                                                              P.iqr_xs, iqr_mode, cs);
@@ -2338,9 +2338,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     if (b.o.iq != nullptr) {
                         if (can_rad_f16(b.o)) {
                             rad_view(NH * HD);
-                            k::rad_ops::fwht_f16_from_f32(ao, NH * HD, (int) T, (int) (NH * HD), P.x16, cs);
+                            k::rad_ops::fwht_f16_from_f32(ao, NH * HD, (int) T, (int) (NH * HD), x16.as_f16(), cs);
                             proj_iqr_f16(b.o, x16, P.mix, N);
-
                         } else {
                             k::iqr::had_quant_act_i8(ao, NH * HD, (int) T, (int) (NH * HD), P.iqr_xq, P.iqr_xs, iqr_mode, cs);
                             k::iqr::gemm(*b.o.iq, P.iqr_xq, P.iqr_xs, (int) T, P.mix, N, cs);
@@ -2416,14 +2415,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                 proj_iqr_f16(b.gu_all, x16, P.sh_gate, 2 * df);
                                 if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_gate + df, 2 * df, N, df);
                                 rad_view(df);
-                                k::rad_ops::gated_fwht_f16(P.sh_gate, nullptr, (int) T, (int) df, P.x16,
+                                k::rad_ops::gated_fwht_f16(P.sh_gate, nullptr, (int) T, (int) df, x16.as_f16(),
                                                            has_down_lora ? P.gu : nullptr, cs);
                             } else {
                                 proj_iqr_f16(b.sh_gate, x16, P.sh_gate, df);
                                 proj_iqr_f16(b.sh_up, x16, P.sh_up, df);
                                 if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, P.hn, N, P.sh_up, df, N, df);
                                 rad_view(df);
-                                k::rad_ops::gated_fwht_f16(P.sh_gate, P.sh_up, (int) T, (int) df, P.x16,
+                                k::rad_ops::gated_fwht_f16(P.sh_gate, P.sh_up, (int) T, (int) df, x16.as_f16(),
                                                            has_down_lora ? P.gu : nullptr, cs);
                             }
                             proj_iqr_f16(b.sh_down, x16, P.moe_out, N, false);

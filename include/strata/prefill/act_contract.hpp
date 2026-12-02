@@ -3,9 +3,10 @@
 #pragma once
 #include "strata/platform/env.hpp"
 
-#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -131,11 +132,12 @@ struct ActSlot {
     }
 };
 
-
 inline bool prefill_fp32_ref_enabled() noexcept {
     static const bool on = [] {
         const char* v = strata::env_get("PREFILL_FP32_REF");
-        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+        if (v == nullptr || std::strtol(v, nullptr, 10) == 0) return false;
+        std::fputs("xestrata prefill: FP32 reference path enabled (XESTRATA_PREFILL_FP32_REF=1)\n", stderr);
+        return true;
     }();
     return on;
 }
