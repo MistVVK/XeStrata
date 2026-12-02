@@ -10,6 +10,7 @@
 #include "strata/platform/replace.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -131,20 +132,20 @@ std::string binary_version(const Module& m, std::string_view group) {
 #endif
     std::string out;
     if (group == "cuda" || group == "hip") {
-        auto version = reinterpret_cast<int(*)(int*)>(symbol(group == "cuda" ? "cudaRuntimeGetVersion" : "hipRuntimeGetVersion"));
+        auto version = std::bit_cast<int(*)(int*)>(symbol(group == "cuda" ? "cudaRuntimeGetVersion" : "hipRuntimeGetVersion"));
         int value = 0;
         if (version && version(&value) == 0) out = std::to_string(value);
     } else if (group == "cublas") {
         // The property API reports the loaded cuBLAS version without creating a handle or allocating workspace.
-        auto property = reinterpret_cast<int(*)(int, int*)>(symbol("cublasGetProperty"));
+        auto property = std::bit_cast<int(*)(int, int*)>(symbol("cublasGetProperty"));
         int a = 0, b = 0, c = 0;
         if (property && !property(0, &a) && !property(1, &b) && !property(2, &c)) out = tune_fields({a, b, c});
     } else if (group == "rocblas") {
-        auto version = reinterpret_cast<int(*)(char*, size_t)>(symbol("rocblas_get_version_string"));
+        auto version = std::bit_cast<int(*)(char*, size_t)>(symbol("rocblas_get_version_string"));
         char buf[128]{};
         if (version && version(buf, sizeof buf - 1) == 0) out = buf;
     } else if (group == "cudnn") {
-        if (auto version = reinterpret_cast<size_t(*)()>(symbol("cudnnGetVersion"))) out = std::to_string(version());
+        if (auto version = std::bit_cast<size_t(*)()>(symbol("cudnnGetVersion"))) out = std::to_string(version());
     }
     return out;
 }
