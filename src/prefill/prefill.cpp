@@ -642,7 +642,8 @@ struct Stager {
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
-        head.store((uint64_t) gen << 32, std::memory_order_release);   // n = 0: nothing more to claim
+        // Acquire the last claim, including the worker's active increment before that claim.
+        head.exchange((uint64_t) gen << 32, std::memory_order_acq_rel);   // n = 0: nothing more to claim
         issued.store(1 << 30, std::memory_order_release);
         issued.notify_all();
         while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
@@ -2481,6 +2482,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
     }
     m.xb_dev = o.take<int32_t>((size_t) m.g->n_expert + 1, ok);
+    m.mring = nullptr;  // relayout may move from a short (MMQ_RING) chunk back to the streamed layout
     if (mmq_plan().any) {
         m.ids_identity = o.take<int32_t>(T * kModelK, ok);
         m.ids_rel = o.take<int32_t>(T * kModelK, ok);
@@ -3088,6 +3090,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     int ple_buf = 0;
 
     KvStagePrefetch kv_prefetch(cs, s, ss.qsa_states[ss.qsa_primary()].n_pages, m.stage, m.ident_table);
+    size_t stream_ring_head = 0;
     for (int64_t c0 = 0; c0 < n; c0 += chunks.rows_at(c0)) {
         kv_prefetch.begin_sweep();
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -3301,6 +3304,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // chunks take no stream (one did not finish: the stream waited for slots the arm never released)
         const bool lat_arm = m.latent_ && !latent_on_standard_path();
         const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr && !lat_arm;
+        // A group shares one used event. Keep slot order continuous across chunks so that recording that event
+        // again means the issuer has already taken the old dependency for *all* slots of the previous group.
+        const auto ring_slot = [&](size_t k) { return (int) ((stream_ring_head + k) % (size_t) m.ring); };
         struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
@@ -3342,27 +3348,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
         } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+        auto issue_one = [&](size_t idx, double& ms, int64_t& n_streamed, int64_t& n_dma) {
+            const StreamEntry& en = seq[idx];
+            const int sl = ring_slot(idx);
+            const auto th = Clock::now();
+            const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
+            const strata::gpu::Event* after = m.stage_live[sl] ? m.used[m.used_of[sl]] : nullptr;
+            const uint8_t* hb = en.job < 0 ? en.blob : m.stager->wait(en.job);
+            if (!strata::gpu::copy_async_after(m.stage_dev[sl], hb, bytes, m.copy, after, m.copied[sl])) return false;
+            if (en.job < 0) ++n_dma;
+            else m.stager->issued_one(en.job, m.copy);
+            m.stage_live[sl] = true;
+            ms += ms_since(th);
+            ++n_streamed;
+            return true;
+        };
+        bool issue_failed_inline = false;
         auto issue_until = [&](size_t limit) {
             limit = std::min(limit, seq.size());
-            while (issued < limit) {
-                const StreamEntry& en = seq[issued];
-                const int sl = (int) (issued % (size_t) m.ring);
-                const auto th = Clock::now();
-                const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
-                // the slot's last reader, the copy and its mark in one submission (copy_async_after)
-                const strata::gpu::Event* after = m.stage_live[sl] ? m.used[m.used_of[sl]] : nullptr;
-                if (en.job < 0) {
-                    strata::gpu::copy_async_after(m.stage_dev[sl], en.blob, bytes, m.copy, after, m.copied[sl]);
-                    ++stats_.experts_dma;
-                } else {
-                    const uint8_t* hb = m.stager->wait(en.job);
-                    strata::gpu::copy_async_after(m.stage_dev[sl], hb, bytes, m.copy, after, m.copied[sl]);
-                    m.stager->issued_one(en.job, m.copy);
-                }
-                m.stage_live[sl] = true;
-                stats_.ms_experts_host += ms_since(th);
-                ++stats_.experts_streamed;
-                ++issued;
+            while (issued < limit && !issue_failed_inline) {
+                if (issue_one(issued, stats_.ms_experts_host, stats_.experts_streamed, stats_.experts_dma)) ++issued;
+                else issue_failed_inline = true;
             }
         };
         // D-5: the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
@@ -3374,52 +3380,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return v == nullptr || std::strtol(v, nullptr, 10) != 0;
         }();
         std::atomic<size_t> a_issued{0}, a_consumed{0};
-        std::atomic<bool> a_stop{false};
+        std::string issuer_error;
         double iss_ms = 0;
         int64_t iss_streamed = 0, iss_dma = 0;
         std::thread issuer;
         struct IssuerJoin {
-            std::atomic<bool>* stop;
             std::atomic<size_t>* consumed;
             std::thread* t;
             ~IssuerJoin() {
                 if (t->joinable()) {
-                    stop->store(true, std::memory_order_release);
-                    consumed->store(SIZE_MAX / 2, std::memory_order_release);
+                    // Notify alone cannot wake atomic::wait with the same value.
+                    consumed->store(SIZE_MAX, std::memory_order_release);
                     consumed->notify_all();
                     t->join();
                 }
             }
-        } issuer_join{&a_stop, &a_consumed, &issuer};
+        } issuer_join{&a_consumed, &issuer};
         const bool threaded_issue = stream_all && issuer_on;
         if (threaded_issue) {
             issuer = std::thread([&] {
                 const core::OnDevice od(m.device);
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
                     for (;;) {
-                        if (a_stop.load(std::memory_order_acquire)) return;
                         const size_t c = a_consumed.load(std::memory_order_acquire);
+                        if (c == SIZE_MAX) return;
                         if (idx < c + (size_t) m.ring) break;
                         if (expert_stream_overlap_enabled()) a_consumed.wait(c, std::memory_order_acquire);
                         else std::this_thread::yield();
                     }
-                    const StreamEntry& en = seq[idx];
-                    const int sl = (int) (idx % (size_t) m.ring);
-                    const auto th = Clock::now();
-                    const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
-                    // the slot's last reader, the copy and its mark in one submission (copy_async_after)
-                    const strata::gpu::Event* after = m.stage_live[sl] ? m.used[m.used_of[sl]] : nullptr;
-                    if (en.job < 0) {
-                        strata::gpu::copy_async_after(m.stage_dev[sl], en.blob, bytes, m.copy, after, m.copied[sl]);
-                        ++iss_dma;
-                    } else {
-                        const uint8_t* hb = m.stager->wait(en.job);
-                        strata::gpu::copy_async_after(m.stage_dev[sl], hb, bytes, m.copy, after, m.copied[sl]);
-                        m.stager->issued_one(en.job, m.copy);
+                    if (!issue_one(idx, iss_ms, iss_streamed, iss_dma)) {
+                        issuer_error = strata::gpu::last_error();
+                        a_issued.store(SIZE_MAX, std::memory_order_release);
+                        a_issued.notify_all();
+                        return;
                     }
-                    m.stage_live[sl] = true;
-                    iss_ms += ms_since(th);
-                    ++iss_streamed;
                     a_issued.store(idx + 1, std::memory_order_release);
                     if (expert_stream_overlap_enabled()) a_issued.notify_all();
                 }
@@ -3429,10 +3423,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
-            if (!threaded_issue) return;
+            if (!threaded_issue) {
+                if (!issue_failed_inline && issued > k) return true;
+                err = issue_failed_inline ? std::string("prefill: expert copy: ") + strata::gpu::last_error()
+                                          : "prefill: expert copy was not issued";
+                return false;
+            }
             for (;;) {
                 const size_t cur = a_issued.load(std::memory_order_acquire);
-                if (cur > k) break;
+                if (cur == SIZE_MAX) {
+                    err = "prefill: expert copy: " + issuer_error;
+                    return false;
+                }
+                if (cur > k) return true;
                 if (expert_stream_overlap_enabled()) a_issued.wait(cur, std::memory_order_acquire);
                 else std::this_thread::yield();
             }
@@ -4328,9 +4331,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (j > jw && jw > 0) grp_cut[jw] = 1;
                                 // its last copy issued (the copy queue is in order) and done
                                 const size_t klast = std::min(k1, w0 + win_entries) - 1;
-                                const bool landed = (threaded_issue ? a_issued.load(std::memory_order_acquire) > klast
-                                                                    : klast < issued) &&
-                                                    strata::gpu::event_query(m.copied[klast % (size_t) m.ring]);
+                                const size_t ready = threaded_issue ? a_issued.load(std::memory_order_acquire) : issued;
+                                const bool landed = ready != SIZE_MAX && ready > klast &&
+                                                    strata::gpu::event_query(m.copied[ring_slot(klast)]);
                                 win_landed.push_back((char) landed);
                                 if (!landed) continue;
                                 // (order and stream_k together: the pairs sorted by the rows, the stream's order kept)
@@ -4584,11 +4587,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // E5: in-place ring-group MMQ streaming when !window_walk (large-T 32K prompts) - reads
                         // streamed expert blobs directly from m.stage_dev[sl] via m.tab_dev, eliminating the
                         // gather_native_group D2D copy and waiting once per group instead of once per expert.
-                        // E5: direct ring-group walk disabled due to a ring-slot release race (release_srd_to advancing
-                        // consumed/used_of ahead of wait_issued on sparse expert skips, causing HIP GPU faults at 16K/32K
-                        // on RX 9060 XT). Safe E5 overlap (Stager::kRing=48, atomic wait/notify, async PLE pre-upload,
-                        // and combine_deferred fusion) remains active via group_gather.
-                        bool stream_ring_direct = false;
+                        bool stream_ring_direct = expert_stream_overlap_enabled() && stream_all && use_mmq &&
+                                                  m.mring == nullptr && !window_walk && mmq_tab_on() &&
+                                                  m.tab_dev != nullptr && m.host_res && m.cache && !bih3_own &&
+                                                  consumed == seq_start[sidx] && nf == 0 && m.ring >= 4 * MMQ_GROUP &&
+                                                  (lay.fmt[(size_t) l].down_off % 16) == 0;
                         if (stream_ring_direct) {
                             for (int sl = 0; sl < m.ring; ++sl) {
                                 if (m.stage_dev[sl] == nullptr || ((uintptr_t) m.stage_dev[sl] % 16) != 0) {
@@ -4638,20 +4641,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.grp_start.clear();
                             m.grp_of.assign(n, 0);
                             m.grp_pos.assign(n, 0);
-                            int64_t grp_k_first = -1;
-                            const int64_t max_k_span = std::max<int64_t>(1, (int64_t) m.ring / 2);
+                            // Simulate the walk's release watermark: a closed group returns through its last
+                            // streamed entry, then the next group's unrouted prefix is drained before it waits.
+                            size_t srd_cursor = consumed;
+                            int64_t group_last_k = -1;
+                            const size_t max_k_span = (size_t) std::max(1, m.ring / 2);
                             for (size_t j = 0, rows = 0; j < n; ++j) {
                                 const int64_t c = m.cnt[(size_t) order[j]];
-                                const bool span_cut = stream_ring_direct && direct_k[j] >= 0 && grp_k_first >= 0 &&
-                                                      (direct_k[j] - grp_k_first + 1) > max_k_span;
+                                const int64_t dk = stream_ring_direct ? direct_k[j] : -1;
+                                const bool span_cut = dk >= 0 && group_last_k >= 0 &&
+                                                      (size_t) dk - srd_cursor >= max_k_span;
                                 if (m.grp_start.empty() || j - (size_t) m.grp_start.back() >= (size_t) MMQ_GROUP ||
                                     (int64_t) rows + c > cap || (window_walk && grp_cut[j]) || span_cut) {
                                     m.grp_start.push_back((int32_t) j);
                                     rows = 0;
-                                    grp_k_first = -1;
+                                    if (group_last_k >= 0) srd_cursor = (size_t) group_last_k + 1;
+                                    group_last_k = -1;
                                 }
-                                if (stream_ring_direct && direct_k[j] >= 0 && grp_k_first < 0)
-                                    grp_k_first = direct_k[j];
+                                if (dk >= 0) {
+                                    if (group_last_k < 0) srd_cursor = (size_t) dk;   // skip_to(dk) before this group
+                                    group_last_k = dk;
+                                }
                                 m.grp_of[j] = (int32_t) (m.grp_start.size() - 1);
                                 m.grp_pos[j] = (int32_t) (j - (size_t) m.grp_start.back());
                                 rows += (size_t) c;
@@ -4787,9 +4797,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const uint8_t* dn = nullptr;
                                 if (gu == nullptr && window_walk &&
                                     win_landed[((size_t) stream_k[j] - seq_start[sidx]) / win_entries])
-                                    gu = m.stage_dev[(size_t) stream_k[j] % (size_t) m.ring];
+                                    gu = m.stage_dev[ring_slot((size_t) stream_k[j])];
                                 else if (gu == nullptr && stream_ring_direct && direct_k[j] >= 0)
-                                    gu = m.stage_dev[(size_t) direct_k[j] % (size_t) m.ring];
+                                    gu = m.stage_dev[ring_slot((size_t) direct_k[j])];
                                 direct[j] = (char) (gu != nullptr && ((uintptr_t) gu | f.down_off) % 16 == 0);
                                 if (direct[j]) {
                                     dn = gu + f.down_off;
@@ -4858,7 +4868,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }();
                         const bool group_gather = group_env && stream_all && use_mmq && !mmq_direct && !stream_ring_direct;
                         int64_t srd_last_k = -1;
-                        size_t srd_k_begin = stream_ring_direct ? seq_start[sidx] : 0;
+                        // Wait for this generation before returning [consumed, k]: acquire pairs with the issuer's
+                        // publication, and the in-order copy queue makes its last event cover the whole interval.
+                        auto wait_stream_copy = [&](size_t k) {
+                            if (k < consumed || k - consumed >= (size_t) m.ring) {
+                                err = "prefill: expert copy is outside the live stream ring";
+                                return false;
+                            }
+                            if (!wait_issued(k)) return false;
+                            if (strata::gpu::stream_wait_event(m.cs, m.copied[ring_slot(k)])) return true;
+                            err = std::string("prefill: waiting for expert copy: ") + strata::gpu::last_error();
+                            return false;
+                        };
+                        auto release_stream_to = [&](size_t end) {
+                            const int rel = ring_slot(end - 1);
+                            // The copy wait and all readers are already queued; the issuer may reuse the slots
+                            // only after this record and the publication of the new watermark.
+                            if (!strata::gpu::event_record(m.used[rel], m.cs)) {
+                                err = std::string("prefill: releasing expert slots: ") + strata::gpu::last_error();
+                                return false;
+                            }
+                            for (size_t k = consumed; k < end; ++k) m.used_of[ring_slot(k)] = rel;
+                            consumed = end;
+                            give_back(consumed);
+                            return true;
+                        };
+                        auto skip_stream_to = [&](size_t end) {
+                            // Skipped entries still have an issuer. Drain long gaps one ring at a time, even
+                            // though the compute stream doesn't read their bytes.
+                            while (consumed < end) {
+                                const size_t next = std::min(end, consumed + (size_t) m.ring);
+                                if (!wait_stream_copy(next - 1) || !release_stream_to(next)) return false;
+                            }
+                            return true;
+                        };
                         mmq::GatherGroup gg;
                         bool ring_in_place = false;   // a landed window's (stream_window_on): its slots are the walk's
                         int gg_slots[MMQ_GROUP];
@@ -4869,7 +4912,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const auto& f = lay.fmt[(size_t) l];
                                 if (gg_nslots > 0) {
                                     pt.mark(kPfWaitCopy, cs);
-                                    strata::gpu::stream_wait_event(m.cs, m.copied[gg_slots[gg_nslots - 1]]);
+                                    if (!strata::gpu::stream_wait_event(m.cs, m.copied[gg_slots[gg_nslots - 1]])) {
+                                        err = std::string("prefill: waiting for gathered expert copy: ") + strata::gpu::last_error();
+                                        return false;
+                                    }
                                     pt.mark(kPfDequant, cs);
                                 }
                                 if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
@@ -4883,7 +4929,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 if (gg_nslots > 0) {
                                     const int rel = gg_slots[gg_nslots - 1];
-                                    strata::gpu::event_record(m.used[rel], m.cs);
+                                    if (!strata::gpu::event_record(m.used[rel], m.cs)) {
+                                        err = std::string("prefill: releasing gathered expert slots: ") + strata::gpu::last_error();
+                                        return false;
+                                    }
                                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
                                 }
                                 gg_nslots = 0;
@@ -4893,6 +4942,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 consumed = gg_consumed;
                                 give_back(consumed);
                             }
+                            return true;
                         };
                         // the MMQ group's last streamed copy into its ring slot (the copy queue is in order): the products
                         // wait for it once, not each copy for its own (upstream 653f0113's grouped staged walk); -1: none yet
@@ -4934,7 +4984,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     gg.n = (int) q + 1;
                                     if (slot >= 0 && !ring_in_place) gg_slots[gg_nslots++] = slot;
                                     if (!last_of_group) return true;
-                                    flush();
+                                    if (!flush()) return false;
                                     gg = mmq::GatherGroup{};
                                 } else if (!in_place) {
                                     // gather the expert into its group slot (its GGUF blocks; mmq_plan takes native packs)
@@ -4956,8 +5006,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 if (stream_ring_direct && srd_last_k >= 0) {
                                     pt.mark(kPfWaitCopy, cs);
-                                    wait_issued((size_t) srd_last_k);
-                                    strata::gpu::stream_wait_event(m.cs, m.copied[(size_t) srd_last_k % (size_t) m.ring]);
+                                    if (!wait_stream_copy((size_t) srd_last_k)) return false;
                                 }
                                 pt.mark(kPfGemmGU, cs);
                                 const uint8_t* ring0 = mmq_direct ? slot_ptr((int) (j0 % MMQ_RING)) : nullptr;
@@ -4991,13 +5040,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 m.mmq_ctx->run(dn, m.cs);
                                 if (nv_tail) mmq::scale_rows_tails(dn.dst, ew, ew, nr, dn.bounds, ngx, tails, m.cs);
                                 if (stream_ring_direct && srd_last_k >= 0) {
-                                    const int rel = (int) ((size_t) srd_last_k % (size_t) m.ring);
-                                    strata::gpu::event_record(m.used[rel], m.cs);
-                                    for (size_t kk = srd_k_begin; kk <= (size_t) srd_last_k; ++kk)
-                                        m.used_of[kk % (size_t) m.ring] = rel;
-                                    srd_k_begin = (size_t) srd_last_k + 1;
-                                    consumed = srd_k_begin;
-                                    give_back(consumed);
+                                    if (!release_stream_to((size_t) srd_last_k + 1)) return false;
                                     srd_last_k = -1;
                                 }
                                 if (mmq_direct) {
@@ -5094,67 +5137,48 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     // still on its way: an entry at a time in id order, gathered, as before
                                     size_t k = w0;
                                     auto skip_to = [&](size_t kstop) {   // unrouted entries only give their slots back
-                                        if (k < kstop) flush();
-                                        while (k < kstop) {
-                                            strata::gpu::event_record(m.used[k % (size_t) m.ring], m.cs);
-                                            m.used_of[k % (size_t) m.ring] = (int) (k % (size_t) m.ring);
-                                            consumed = ++k;
-                                            give_back(consumed);
-                                        }
+                                        if (k == kstop) return true;
+                                        if (!flush()) return false;
+                                        k = kstop;
+                                        return skip_stream_to(kstop);
                                     };
                                     for (; j < order.size() && (size_t) stream_k[j] < w1; ++j) {
                                         const size_t kk = (size_t) stream_k[j];
-                                        skip_to(kk);
+                                        if (!skip_to(kk)) return false;
                                         pt.mark(kPfWaitCopy, cs);
-                                        wait_issued(kk);
-                                        gg_consumed = kk + 1;   // given back by the flush that gathers it
-                                        const int sl = (int) (kk % (size_t) m.ring);
+                                        if (group_gather) {
+                                            if (!wait_issued(kk)) return false;
+                                            gg_consumed = kk + 1;   // given back by the flush that gathers it
+                                        } else {
+                                            if (!wait_stream_copy(kk)) return false;
+                                        }
+                                        const int sl = ring_slot(kk);
                                         if (!compute(j, m.stage_dev[sl], sl)) return false;
                                         k = kk + 1;
+                                        if (!group_gather && !release_stream_to(k)) return false;
                                     }
-                                    skip_to(w1);
+                                    if (!skip_to(w1)) return false;
                                     continue;
                                 }
+                                // The window's last copy covers both routed and unrouted entries.
+                                pt.mark(kPfWaitCopy, cs);
+                                if (!wait_stream_copy(w1 - 1)) return false;
                                 ring_in_place = true;
-                                if (j < order.size() && (size_t) stream_k[j] < w1) {
-                                    // the window's last copy (the copy queue is in order), once for its groups
-                                    pt.mark(kPfWaitCopy, cs);
-                                    wait_issued(w1 - 1);
-                                    strata::gpu::stream_wait_event(m.cs, m.copied[(w1 - 1) % (size_t) m.ring]);
-                                    for (; j < order.size() && (size_t) stream_k[j] < w1; ++j) {
-                                        const int sl = (int) ((size_t) stream_k[j] % (size_t) m.ring);
-                                        if (!compute(j, m.stage_dev[sl], sl)) return false;
-                                    }
+                                for (; j < order.size() && (size_t) stream_k[j] < w1; ++j) {
+                                    const int sl = ring_slot((size_t) stream_k[j]);
+                                    if (!compute(j, m.stage_dev[sl], sl)) return false;
                                 }
                                 ring_in_place = false;
-                                // its groups are launched (a group ends with its window): every slot of it goes back,
-                                // on its last entry's event (recorded again only once the entry a ring later is issued)
-                                const int rel = (int) ((w1 - 1) % (size_t) m.ring);
-                                strata::gpu::event_record(m.used[rel], m.cs);
-                                for (size_t kk = w0; kk < w1; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
-                                consumed = w1;
-                                give_back(consumed);
+                                if (!release_stream_to(w1)) return false;
                             }
                         } else if (stream_ring_direct) {
-                            // E5: in-place ring-group walk — weights stay in m.stage_dev[sl] until the group's down
-                            // projection completes, avoiding gather_native_group D2D copies and per-expert CPU stalls.
-                            const size_t kend = seq_start[sidx + 1];
-                            auto release_srd_to = [&](size_t kstop) {
-                                if (srd_k_begin < kstop) {
-                                    const int rel = (int) ((kstop - 1) % (size_t) m.ring);
-                                    strata::gpu::event_record(m.used[rel], m.cs);
-                                    for (size_t kk = srd_k_begin; kk < kstop; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
-                                    srd_k_begin = kstop;
-                                    consumed = srd_k_begin;
-                                    give_back(consumed);
-                                }
-                            };
+                            // Weights stay in the ring through the group's last down/tail kernel.
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int64_t dk = direct_k[j];
                                 if (dk >= 0) {
-                                    if (srd_last_k < 0) release_srd_to((size_t) dk);
+                                    if (srd_last_k < 0 && !skip_stream_to((size_t) dk)) return false;
                                     srd_last_k = dk;
-                                    const int sl = (int) ((size_t) dk % (size_t) m.ring);
+                                    const int sl = ring_slot((size_t) dk);
                                     if (!compute(j, m.stage_dev[sl], -1)) return false;
                                 } else {
                                     ++stats_.experts_resident;
@@ -5162,29 +5186,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         return false;
                                 }
                             }
-                            release_srd_to(kend);
+                            if (!skip_stream_to(seq_start[sidx + 1])) return false;
                         } else {
                             // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
                             // pick only gives its slot back
                             size_t k = seq_start[sidx];
                             const size_t kend = seq_start[sidx + 1];
                             auto release_to = [&](int32_t e_stop) {
-                                if (group_gather && k < kend && seq[k].e < e_stop) flush();
-                                while (k < kend && seq[k].e < e_stop) {
-                                    strata::gpu::event_record(m.used[k % (size_t) m.ring], m.cs);
-                                    m.used_of[k % (size_t) m.ring] = (int) (k % (size_t) m.ring);
-                                    consumed = ++k;
-                                    give_back(consumed);
-                                }
+                                const size_t begin = k;
+                                while (k < kend && seq[k].e < e_stop) ++k;
+                                if (k == begin) return true;
+                                if (group_gather && !flush()) return false;
+                                return skip_stream_to(k);
                             };
                             for (size_t j = nf; j < order.size(); ++j) {   // from nf on: the streamed ones in id order
                                 const int32_t e = order[j];
                                 const bool streamed = !(m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0);
-                                if (streamed) release_to(e);
+                                if (streamed && !release_to(e)) return false;
                                 if (streamed && k < kend && seq[k].e == e) {
-                                    const int sl = (int) (k % (size_t) m.ring);
+                                    const int sl = ring_slot(k);
                                     pt.mark(kPfWaitCopy, cs);
-                                    wait_issued(k);
+                                    if (!wait_issued(k)) return false;
                                     if (group_gather) {
                                         gg_consumed = k + 1;   // given back by the flush that gathers it
                                     } else {
@@ -5201,7 +5223,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1)) return false;
                                 }
                             }
-                            release_to((int32_t) m.g->n_expert);
+                            if (!release_to((int32_t) m.g->n_expert)) return false;
                         }
                         if (bih3_own && std::any_of(bih3_res.begin(), bih3_res.end(), [](const uint8_t* b) { return b; })) {
                             pt.mark(kPfDequant, cs);
@@ -5464,12 +5486,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+        if (stream_all && seq.size() != consumed) {
+            err = "prefill: expert stream did not release every entry";
+            return false;
+        }
         if (issuer.joinable()) {
             issuer.join();
             stats_.ms_experts_host += iss_ms;
             stats_.experts_streamed += iss_streamed;
             stats_.experts_dma += iss_dma;
         }
+        if (stream_all) stream_ring_head = (size_t) ring_slot(seq.size());
         if (m.stager && m.stager->failed.exchange(false)) {   // a transient source's copy_blob failed
             err = "prefill: the expert source could not copy a blob";
             return false;
@@ -5586,6 +5613,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         err = std::string("prefill: ") + strata::gpu::last_error();
         return false;
     }
+    // All ring reads are complete. The next request can start a new stream at slot zero.
+    std::fill_n(m.stage_live, m.ring, false);
     if (m.gpu_routed_acc_dirty && m.gpu_routed_acc_dev != nullptr) {
         const size_t total = static_cast<size_t>(m.g->n_layers * m.g->n_expert);
         std::vector<int32_t> acc(total, 0);
