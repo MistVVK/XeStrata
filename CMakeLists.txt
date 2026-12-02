@@ -585,6 +585,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/qsa_prompt_attn_esimd.cpp
                                     src/kernels/xe/flash_attn_i8.cpp
                                     src/kernels/xe/i8_gemm.cpp src/kernels/xe/rows_i8.cpp
+                                    src/kernels/xe/cublaslt_gemm.cpp src/kernels/xe/fp8_gemm.cpp
                                     src/kernels/xe/sdpa_aotriton.cpp
                                     src/kernels/xe/matrix_report.cpp src/kernels/xe/glm5.cpp
                                     src/kernels/xe/mamba2.cpp
@@ -1088,6 +1089,25 @@ if(STRATA_ENABLE_XE)
     target_include_directories(strata_prefill SYSTEM PRIVATE $<TARGET_PROPERTY:onemath,INTERFACE_INCLUDE_DIRECTORIES>)
     target_link_libraries(strata_prefill PRIVATE $<TARGET_LINKER_FILE:onemath>)   # Windows: its import library
     target_compile_definitions(strata_prefill PRIVATE STRATA_ONEMATH=1)
+    # C4b: cuBLASLt heuristic + workspace + FP16/FP8 compute mode (contrib-llvm + CUDA only; never in free builds)
+    if(STRATA_LICENSE STREQUAL "contrib" AND _strata_math_cuda AND _strata_cuda_cublas)
+      set(_strata_cublaslt_inc "")
+      if(WIN32 AND EXISTS "${STRATA_CUDA_WINDOWS_LIBS}/include/cublasLt.h")
+        set(_strata_cublaslt_inc "${STRATA_CUDA_WINDOWS_LIBS}/include")
+      elseif(NOT WIN32 AND EXISTS "${_strata_cuda_root}/include/cublasLt.h")
+        set(_strata_cublaslt_inc "${_strata_cuda_root}/include")
+      elseif(NOT WIN32 AND EXISTS "/usr/include/cublasLt.h")
+        set(_strata_cublaslt_inc "/usr/include")
+      endif()
+      if(_strata_cublaslt_inc)
+        set_property(SOURCE src/kernels/xe/cublaslt_gemm.cpp src/core/vram_budget.cpp src/prefill/gemm.cpp
+                     APPEND PROPERTY COMPILE_DEFINITIONS STRATA_CUDA_CUBLASLT=1)
+        target_include_directories(strata_kernels SYSTEM PRIVATE "${_strata_cublaslt_inc}")
+        if(NOT WIN32)
+          target_link_libraries(strata_kernels PRIVATE ${CMAKE_DL_LIBS})
+        endif()
+      endif()
+    endif()
     # the series of the oneMKL the build links ("2026.2", from its mkl_version.h): the Windows engine looks for that
     # series's DLLs first (src/prefill/gemm.cpp), as another's SYCL library may not load on the engine's runtime
     if(_strata_onemkl AND MKL_ROOT AND EXISTS "${MKL_ROOT}/include/mkl_version.h")
@@ -1236,7 +1256,8 @@ if(STRATA_ENABLE_XE)
     add_dependencies(strata_kernels strata_onednn)
     target_sources(strata_kernels PRIVATE src/kernels/xe/sdpa_onednn.cpp)
     target_link_libraries(strata_kernels PRIVATE strata_dnnl)
-    set_property(SOURCE src/kernels/xe/i8_gemm.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_ONEDNN_I8=1)
+    set_property(SOURCE src/kernels/xe/i8_gemm.cpp src/kernels/xe/fp8_gemm.cpp
+                 APPEND PROPERTY COMPILE_DEFINITIONS STRATA_ONEDNN_I8=1)
     set_property(SOURCE src/kernels/xe/image_sdpa.cpp src/kernels/xe/prompt_attn.cpp src/image/qi_vae.cpp
                  src/image/mf_vae.cpp src/image/yolo_detect.cpp src/image/hunyuanimage3_vae.cpp
                  src/upscale/esrgan.cpp src/image/aux_net.cpp
