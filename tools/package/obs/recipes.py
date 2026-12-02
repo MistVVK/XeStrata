@@ -151,6 +151,11 @@ def render_deb_changelog(pkg: str, version: str, message: str) -> str:
     )
 
 
+def render_rpm_changelog(version: str, message: str) -> str:
+    now = time.strftime("%a %b %d %Y", time.gmtime())
+    return f"%changelog\n* {now} {MAINTAINER} - {version}\n- {message}\n"
+
+
 # ---- 1. xestrata-rocm7-stubs (Ubuntu 24.04 & Debian 13 build-only DEB) ----
 
 def rocm7_stubs_deb_files(version: str) -> dict[str, str]:
@@ -235,6 +240,7 @@ libraries for compiling xestrata-free.
 %setup -q -c -n xestrata-intel-llvm-{ver} -a 1
 
 %build
+unset CFLAGS CXXFLAGS FFLAGS FCFLAGS LDFLAGS
 export NO_BRP_CHECK_RPATH=true
 mkdir -p "%{{_builddir}}/llvm-build" "%{{_builddir}}/llvm-install"
 python3 tools/intel_llvm_build.py --free --yes --no-probe \\
@@ -250,7 +256,8 @@ cp -a "%{{_builddir}}/llvm-install/." "%{{buildroot}}%{{_libdir}}/xestrata-llvm/
 
 %files
 %{{_libdir}}/xestrata-llvm
-"""
+
+{render_rpm_changelog(f"{ver}-{rev}", "Build-only intel/llvm DPC++ toolchain for XeStrata.")}"""
 
 
 def intel_llvm_deb_files(ver: str, rev: str) -> tuple[dict[str, str], str]:
@@ -325,6 +332,7 @@ source=(
 sha256sums=('SKIP' 'SKIP')
 
 build() {{
+  unset CFLAGS CXXFLAGS LDFLAGS
   cd "${{srcdir}}"
   python3 tools/intel_llvm_build.py --free --yes --no-probe \\
     --offline-sources "${{srcdir}}/src" \\
@@ -451,6 +459,7 @@ CPUs, built exclusively from free software.
 %setup -q -c -n xestrata-free-{upstream} -a 1
 
 %build
+unset CFLAGS CXXFLAGS FFLAGS FCFLAGS LDFLAGS
 export NO_BRP_CHECK_RPATH=true
 pkg_of() {{
   f=$(readlink -f "$(find /usr/lib /usr/lib64 -name "$1" 2>/dev/null | head -n 1)")
@@ -490,7 +499,8 @@ cp -a "%{{_builddir}}/xestrata-stage/." "%{{buildroot}}/"
 %{{_datadir}}/xestrata
 %{{_libdir}}/xestrata
 %{{_datadir}}/doc/xestrata-free
-"""
+
+{render_rpm_changelog(f"{upstream}-{rev}", f"XeStrata {upstream}-{rev} free package.")}"""
 
 
 def free_deb_files(upstream: str, rev: str, commit: str) -> tuple[dict[str, str], str]:
@@ -669,6 +679,7 @@ source=(
 sha256sums=('SKIP' 'SKIP')
 
 build() {{
+  unset CFLAGS CXXFLAGS LDFLAGS
   cd "${{srcdir}}"
   RUNTIME='{arch_rt}'
   python3 tools/package/obs/build_free.py \\
@@ -748,7 +759,8 @@ cp -a "%{{_builddir}}/gui-stage/." "%{{buildroot}}/"
 /usr/share/doc/xestrata-gui
 /usr/share/applications/xestrata.desktop
 /usr/share/icons/hicolor/scalable/apps/xestrata.svg
-"""
+
+{render_rpm_changelog(f"{upstream}-{rev}", f"XeStrata {upstream}-{rev} GUI package.")}"""
 
 
 def gui_deb_files(upstream: str, rev: str) -> tuple[dict[str, str], str]:
