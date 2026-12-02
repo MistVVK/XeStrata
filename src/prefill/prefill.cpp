@@ -2665,6 +2665,14 @@ bool Prefill::carve(size_t T, void* alloc) {
     return ok;
 }
 
+bool Prefill::finish_loan(std::string& err) {
+    const bool compute = strata::gpu::stream_sync(impl_->cs);
+    const bool copies = strata::gpu::stream_sync(impl_->copy);
+    if (compute && copies) return true;
+    err = std::string("prefill: loan streams did not drain: ") + strata::gpu::last_error();
+    return false;
+}
+
 bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
     Impl& m = *impl_;
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {

@@ -4621,7 +4621,11 @@ void expert_pool_count(ExpertDispatch& d, const int32_t* ids, int64_t n_tok, int
         std::copy(ids, ids + n_tok * k, rec);
     } else if (!d.usage.empty() && (!d.usage_by_window || !d.route_rec.empty())) {
         for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+            if (ids[i] >= 0 && ids[i] < d.n_expert) {
+                const size_t key = (size_t) (d.layers * d.n_expert + ids[i]);
+                d.usage[key] += 1.0f;
+                if (d.tiny_lfu.active()) d.tiny_lfu.record(key, d.host_res != nullptr && d.host_res[key] >= 0);
+            }
     }
 }
 

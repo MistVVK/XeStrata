@@ -1815,6 +1815,7 @@ private:
     /// After a prompt: the counts from its routing (seed_usage) and the free slots filled (prompt_return's caller).
     bool prompt_settle(std::string& err);
     std::vector<int64_t> trunk_layers_;            ///< moe_local_ less the MTP layer
+    std::vector<int64_t> prompt_refill_seen_;  ///< histogram at the start of the current loan
     std::vector<int64_t> prompt_routed_, prompt_seen_;   ///< the prompts' routings so far, for seed_usage
     uint8_t* fill_tmp_ = nullptr;                 ///< pinned staging for a slot fill
 

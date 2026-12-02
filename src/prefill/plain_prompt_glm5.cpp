@@ -225,7 +225,7 @@ bool PlainModel::prompt_chunks_glm5(const int32_t* tokens, int64_t n, int64_t po
     }
     try {
         const int64_t L = n_moe_;
-        std::vector<int32_t> routes(disp_.usage.empty() ? 0 : (size_t) (L * P.T * K));
+        std::vector<int32_t> routes(prompt_routed_.empty() ? 0 : (size_t) (L * P.T * K));
         const int64_t c_last = std::min(n, c_end);
         // the rows handed on, into this stage's own pinned memory (and its rows out from there); XESTRATA_TP2_PEER
         // (prompt_split): read where they are and written on into the next stage's, both pinned on the two GPUs

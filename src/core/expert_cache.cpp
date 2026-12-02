@@ -4,16 +4,21 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/expert_source.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <numeric>
+#include <queue>
 #include <thread>
 #include <utility>
 #include <cstring>
@@ -21,7 +26,8 @@
 namespace strata::core {
 
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
+                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err, std::vector<uint32_t>* frequency) {
+    if (frequency != nullptr) frequency->clear();
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         err = "read_expert_profile: cannot open " + path;
@@ -73,6 +79,16 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         err = "read_expert_profile: the ranked list is truncated";
         return false;
     }
+    if (frequency != nullptr) {
+        const size_t n = (size_t) nl * ne;
+        // The rank table is retained in the format for old readers; skip it to reach the optional trailer.
+        char tag[4];
+        if (n <= (size_t) LONG_MAX / sizeof(int32_t) && std::fseek(f, (long) (n * sizeof(int32_t)), SEEK_CUR) == 0 &&
+            std::fread(tag, 1, sizeof tag, f) == sizeof tag && std::memcmp(tag, "FREQ", sizeof tag) == 0) {
+            frequency->resize(n);
+            if (std::fread(frequency->data(), sizeof(uint32_t), n, f) != n) frequency->clear();
+        }
+    }
     std::fclose(f);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
@@ -119,7 +135,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 }
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err, const std::vector<double>* heat) {
     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
         err = "write_expert_profile: the model's layout does not fit the format";
         return false;
@@ -149,6 +165,13 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     bool ok = std::fwrite("STRP", 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5 &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
               std::fwrite(table.data(), 4, table.size(), f) == table.size();
+    if (ok && heat != nullptr && heat->size() == table.size()) {
+        std::vector<uint32_t> counts(heat->size());
+        for (size_t i = 0; i < counts.size(); ++i)
+            counts[i] = (uint32_t) std::clamp((*heat)[i], 0.0, (double) UINT32_MAX);
+        ok = std::fwrite("FREQ", 1, 4, f) == 4 &&
+             std::fwrite(counts.data(), sizeof(uint32_t), counts.size(), f) == counts.size();
+    }
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
@@ -158,6 +181,159 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+bool profile_cov_quota_enabled() {
+    static const bool enabled = [] {
+        const char* v = strata::env_get("PROFILE_COV_QUOTA");
+        // Equal coverage and maximum total hits are different objectives. On the B70 (32768-token prefill,
+        // 96-token decode), the rank proxy fell from 93.42% to 89.68% L1 hits and 74.76 to 70.18 tok/s.
+        // Keep the measured ranking by default; equalization is opt-in and requires measured frequencies.
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+bool equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
+                               const std::vector<uint32_t>& frequency) {
+    if (ranked.empty() || !profile_cov_quota_enabled() || frequency.size() < (size_t) (layers * experts)) return false;
+    using Pair = std::pair<int32_t, int32_t>;
+    std::vector<std::vector<size_t>> by_layer((size_t) layers);
+    std::vector<double> total((size_t) layers, 0.0), weight(ranked.size());
+    for (int64_t l = 0; l < layers; ++l)
+        total[(size_t) l] = std::accumulate(frequency.data() + l * experts,
+                                          frequency.data() + (l + 1) * experts, 0.0);
+    std::vector<size_t> observed;
+    for (size_t r = 0; r < ranked.size(); ++r) {
+        const auto [l, e] = ranked[r];
+        if (total[(size_t) l] == 0.0) continue;
+        by_layer[(size_t) l].push_back(r);
+        observed.push_back(r);
+        weight[r] = frequency[(size_t) (l * experts + e)] / total[(size_t) l];
+    }
+    if (observed.empty()) return false;
+    // Incomplete traces can omit some layers (e.g. the drafter's). Leave their ranking positions unchanged.
+    for (auto& row : by_layer)
+        std::stable_sort(row.begin(), row.end(), [&](size_t a, size_t b) { return weight[a] > weight[b]; });
+    struct Head { double covered; size_t rank, next; };
+    auto lower = [](const Head& a, const Head& b) {
+        return a.covered != b.covered ? a.covered > b.covered : a.rank > b.rank;
+    };
+    std::priority_queue<Head, std::vector<Head>, decltype(lower)> heads(lower);
+    for (const auto& row : by_layer)
+        if (!row.empty() && weight[row[0]] > 0.0) heads.push({0.0, row[0], 1});
+    if (heads.empty()) return false;
+    std::vector<Pair> order;
+    order.reserve(observed.size());
+    while (!heads.empty()) {
+        const Head head = heads.top();
+        heads.pop();
+        const Pair pair = ranked[head.rank];
+        order.push_back(pair);
+        const auto& row = by_layer[(size_t) pair.first];
+        if (head.next < row.size() && weight[row[head.next]] > 0.0)
+            heads.push({head.covered + weight[head.rank], row[head.next], head.next + 1});
+    }
+    for (size_t r : observed)
+        if (weight[r] == 0.0) order.push_back(ranked[r]);
+    for (size_t i = 0; i < observed.size(); ++i) ranked[observed[i]] = order[i];
+    return true;
+}
+
+void ExpertTinyLfu::init(size_t pairs) {
+    static const bool enabled = [] {
+        const char* v = strata::env_get("EXPERT_TINYLFU");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    if (pairs == 0 || !enabled) return;
+    width_ = std::bit_ceil(std::max<size_t>(2, 2 * pairs));
+    sketch_.assign(width_ * 2, 0);
+    touched_.assign(pairs, 0);
+    samples_ = 0;
+    clock_ = 0;
+}
+
+static size_t sketch_counter(size_t key, size_t row, size_t width) {
+    uint64_t k = (uint64_t) key + (row + 1) * 0x9e3779b97f4a7c15ull;
+    k = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9ull;
+    k = (k ^ (k >> 27)) * 0x94d049bb133111ebull;
+    return row * width + ((k ^ (k >> 31)) & (width - 1));
+}
+
+void ExpertTinyLfu::record(size_t key, bool hit) {
+    if (!active()) return;
+    ++clock_;
+    if (hit) touched_[key] = clock_;
+    if (++samples_ == touched_.size()) {
+        for (auto& b : sketch_) b = (uint8_t) ((b >> 1) & 0x77);
+        samples_ = 0;
+    }
+    for (size_t row = 0; row < 4; ++row) {
+        const size_t i = sketch_counter(key, row, width_);
+        const unsigned shift = (i & 1) * 4;
+        auto& b = sketch_[i / 2];
+        if (((b >> shift) & 15) < 15) b = (uint8_t) (b + (1 << shift));
+    }
+}
+
+int ExpertTinyLfu::estimate(size_t key) const {
+    int n = 15;
+    for (size_t row = 0; row < 4; ++row) {
+        const size_t i = sketch_counter(key, row, width_);
+        n = std::min(n, (sketch_[i / 2] >> ((i & 1) * 4)) & 15);
+    }
+    return n;
+}
+
+bool lend_prompt_refill_enabled() {
+    static const bool enabled = [] {
+        const char* v = strata::env_get("LEND_PROMPT_REFILL");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool expert_ram_backed(const ExpertSource& source, int64_t layer, int64_t expert) {
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(&source))
+        return file->resident_blob(layer, expert) != nullptr;
+    return !source.transient(layer, expert);
+}
+
+void plan_lend_refill(std::vector<LendSlot>& lent, const std::vector<int64_t>& routed,
+                      const std::vector<int64_t>& seen, const std::vector<int32_t>& resident, int64_t experts,
+                      const ExpertCache& cache, const ExpertSource& source) {
+    if (!lend_prompt_refill_enabled() || lent.empty() || routed.size() != resident.size()) return;
+    auto count = [&](size_t i) { return routed[i] - (seen.size() == routed.size() ? seen[i] : 0); };
+    const auto& layout = kernels::cpu::expert_layout();
+    std::vector<uint8_t> occupied(resident.size(), 0);
+    for (const auto& item : lent) occupied[(size_t) item.first] = 1;
+    // Coldest displaced experts first. Keep their slots as-is on ties or without new routing observations.
+    std::vector<size_t> order(lent.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return count((size_t) lent[a].first) < count((size_t) lent[b].first);
+    });
+    std::vector<std::vector<int32_t>> candidates(resident.size() / (size_t) experts);
+    for (size_t i = 0; i < resident.size(); ++i) {
+        if (resident[i] >= 0 || occupied[i] || count(i) <= 0) continue;
+        candidates[i / (size_t) experts].push_back((int32_t) i);
+    }
+    for (auto& row : candidates)
+        std::stable_sort(row.begin(), row.end(), [&](int32_t a, int32_t b) { return count(a) > count(b); });
+    for (size_t j : order) {
+        auto& [i, slot] = lent[j];
+        const int64_t l = i / experts;
+        if (!expert_ram_backed(source, l, i % experts)) continue;
+        for (int32_t in : candidates[(size_t) l]) {
+            if (count(in) <= count(i)) break;
+            // Do not turn either a refill or the displaced expert into an SSD read.
+            if (occupied[(size_t) in] || layout.blob_bytes(l, in % experts) > cache.slot_capacity(slot) ||
+                !expert_ram_backed(source, l, in % experts)) continue;
+            occupied[(size_t) in] = 1;
+            i = in;
+            break;
+        }
+    }
 }
 
 ExpertCache::~ExpertCache() { close(); }
@@ -671,6 +847,13 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (next_free_ >= live_slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
+}
+
+void ExpertCache::replace_resident(int32_t out, int32_t in, int32_t slot) {
+    if (out != in && residency_[(size_t) out] == slot && residency_[(size_t) in] == kNotResident) {
+        residency_[(size_t) out] = kNotResident;
+        residency_[(size_t) in] = slot;
+    }
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
