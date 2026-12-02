@@ -33,6 +33,12 @@ namespace mx = sycl::ext::oneapi::experimental::matrix;
 namespace syclex = sycl::ext::oneapi::experimental;
 using namespace xe_detail;
 
+template<typename E>
+inline auto iqr_global(const E* p) {
+    return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+        const_cast<E*>(p));
+}
+
 #if defined(__SYCL_DEVICE_ONLY__) && defined(__AMDGCN__)
 #define IQR_MMA_JOINT 0
 #define IQR_MMA_WMMA STRATA_AMD_WMMA
@@ -327,7 +333,7 @@ struct IqrDequantToI8Kernel {
 // 1. Intel XMX (8x16x32 Xe2 and 8x8x32 Xe-HPG)
 // ============================================================================
 
-template<int B, bool TWO_RT, bool VHEAD>
+template<int B, bool TWO_RT, bool VHEAD, bool GLOBAL_A = false>
 struct IqrXmx16SmallKernel {
     static constexpr int KW = 4;
     static constexpr int JN = 16;
@@ -337,7 +343,10 @@ struct IqrXmx16SmallKernel {
     static constexpr int kBwLd = kVnniLd<JN>;
     static constexpr int kBwBytes = 32 * kBwLd * 4;
     static constexpr int kAlRows = TWO_RT ? 16 : 8;
-    static constexpr int kAlBytes = kAlRows * kBlockK * (VHEAD ? 2 : 1);
+    static constexpr int kGrf = GLOBAL_A && !TWO_RT ? 128 : 256;
+    // GLOBAL_A: the A operand is read straight from global (2D block loads), so no activation SLM is staged; the smaller
+    // work-group footprint lets more work-groups reside per Xe core, reducing the narrow-N wave tail.
+    static constexpr int kAlBytes = GLOBAL_A ? 0 : kAlRows * kBlockK * (VHEAD ? 2 : 1);
     static constexpr int kSgBytes = kBwBytes + kAlBytes;
     static constexpr int kLocal = KW * kSgBytes;
     MmaArgs a;
@@ -356,13 +365,21 @@ struct IqrXmx16SmallKernel {
         const auto sg_mem = base + static_cast<ptrdiff_t>(sgid) * kSgBytes;
         auto bl = local_as<int8_t>(sg_mem);
         auto* bw_sg = reinterpret_cast<uint32_t*>(sg_mem.get());
-        auto al_hi = local_as<int8_t>(sg_mem + kBwBytes);
-        auto al_lo = local_as<int8_t>(sg_mem + kBwBytes + (VHEAD ? (kAlRows * kBlockK) : 0));
+        // Compute SLM pointers only in the staged path; GLOBAL_A has no activation allocation.
+        [[maybe_unused]] auto slm_a = [&](bool lo) {
+            return local_as<int8_t>(sg_mem + kBwBytes + (lo ? kAlRows * kBlockK : 0));
+        };
 
         float acc0[IM] = {};
         float acc1[IM] = {};
 
-        auto load_a_block = [&](auto dst, const int8_t* src_x, int t0, uint32_t kb) {
+        // The host dispatches global A only for full row tiles. K is already a multiple of kBlockK.
+        [[maybe_unused]] auto load_am_global = [&](auto& am, const int8_t* xsrc, int m0, size_t kx) {
+            const auto offset = static_cast<ptrdiff_t>(static_cast<size_t>(m0) * a.c.K + kx);
+            mx::joint_matrix_load(sg, am, iqr_global(xsrc) + offset, a.c.K);
+        };
+
+        [[maybe_unused]] auto load_a_block = [&](auto dst, const int8_t* src_x, int t0, uint32_t kb) {
             const int rr = lane >> 1;
             const int c_half = (lane & 1) * 16;
             const int tr = t0 + rr;
@@ -408,11 +425,13 @@ struct IqrXmx16SmallKernel {
             } else {
                 decode_unit_to_vnni<JN, B>(a.c, rt, kb, lane, 0, bw_sg);
             }
-            load_a_block(al_hi, a.xq, 0, kb);
-            if constexpr (TWO_RT) load_a_block(al_hi + ptrdiff_t{IM} * kBlockK, a.xq, IM, kb);
-            if constexpr (VHEAD) {
-                load_a_block(al_lo, a.xq_lo, 0, kb);
-                if constexpr (TWO_RT) load_a_block(al_lo + ptrdiff_t{IM} * kBlockK, a.xq_lo, IM, kb);
+            if constexpr (!GLOBAL_A) {
+                load_a_block(slm_a(false), a.xq, 0, kb);
+                if constexpr (TWO_RT) load_a_block(slm_a(false) + ptrdiff_t{IM} * kBlockK, a.xq, IM, kb);
+                if constexpr (VHEAD) {
+                    load_a_block(slm_a(true), a.xq_lo, 0, kb);
+                    if constexpr (TWO_RT) load_a_block(slm_a(true) + ptrdiff_t{IM} * kBlockK, a.xq_lo, IM, kb);
+                }
             }
             sycl::group_barrier(sg);
 
@@ -428,20 +447,25 @@ struct IqrXmx16SmallKernel {
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const ptrdiff_t p_ik = static_cast<ptrdiff_t>(p) * IK;
+                const size_t kx = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(p_ik);
                 mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, JN, mx::layout::ext_intel_packed> bm;
                 mx::joint_matrix_load(sg, bm, bl + static_cast<ptrdiff_t>(p) * 8 * kBwLd * 4, size_t{kBwLd} * 4u);
                 mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> am;
-                mx::joint_matrix_load(sg, am, al_hi + p_ik, kBlockK);
+                if constexpr (GLOBAL_A) load_am_global(am, a.xq, 0, kx);
+                else mx::joint_matrix_load(sg, am, slm_a(false) + p_ik, kBlockK);
                 mx::joint_matrix_mad(sg, ci0, am, bm, ci0);
                 if constexpr (TWO_RT) {
-                    mx::joint_matrix_load(sg, am, al_hi + ptrdiff_t{IM} * kBlockK + p_ik, kBlockK);
+                    if constexpr (GLOBAL_A) load_am_global(am, a.xq, IM, kx);
+                    else mx::joint_matrix_load(sg, am, slm_a(false) + ptrdiff_t{IM} * kBlockK + p_ik, kBlockK);
                     mx::joint_matrix_mad(sg, ci1, am, bm, ci1);
                 }
                 if constexpr (VHEAD) {
-                    mx::joint_matrix_load(sg, am, al_lo + p_ik, kBlockK);
+                    if constexpr (GLOBAL_A) load_am_global(am, a.xq_lo, 0, kx);
+                    else mx::joint_matrix_load(sg, am, slm_a(true) + p_ik, kBlockK);
                     mx::joint_matrix_mad(sg, cil0, am, bm, cil0);
                     if constexpr (TWO_RT) {
-                        mx::joint_matrix_load(sg, am, al_lo + ptrdiff_t{IM} * kBlockK + p_ik, kBlockK);
+                        if constexpr (GLOBAL_A) load_am_global(am, a.xq_lo, IM, kx);
+                        else mx::joint_matrix_load(sg, am, slm_a(true) + ptrdiff_t{IM} * kBlockK + p_ik, kBlockK);
                         mx::joint_matrix_mad(sg, cil1, am, bm, cil1);
                     }
                 }
@@ -523,7 +547,7 @@ struct IqrXmx16SmallKernel {
     }
 
     auto get(syclex::properties_tag) const {
-        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
+        return syclex::properties{sycl::ext::intel::experimental::grf_size<kGrf>,
                                   syclex::sub_group_size<STRATA_SUB_GROUP(JN)>};
     }
 };
@@ -912,6 +936,10 @@ template<int B> using Xmx16Small8 = IqrXmx16SmallKernel<B, false, false>;
 template<int B> using Xmx16Small16 = IqrXmx16SmallKernel<B, true, false>;
 template<int B> using Xmx16Small8Vh = IqrXmx16SmallKernel<B, false, true>;
 template<int B> using Xmx16Small16Vh = IqrXmx16SmallKernel<B, true, true>;
+template<int B> using Xmx16Small8Global = IqrXmx16SmallKernel<B, false, false, true>;
+template<int B> using Xmx16Small16Global = IqrXmx16SmallKernel<B, true, false, true>;
+template<int B> using Xmx16Small8VhGlobal = IqrXmx16SmallKernel<B, false, true, true>;
+template<int B> using Xmx16Small16VhGlobal = IqrXmx16SmallKernel<B, true, true, true>;
 template<int B> using Xmx16Pref32 = IqrXmxPrefillKernel<16, B, 32, false>;
 template<int B> using Xmx16Pref16Vh = IqrXmxPrefillKernel<16, B, 16, true>;
 template<int B> using Xmx8Pref32 = IqrXmxPrefillKernel<8, B, 32, false>;
@@ -2317,6 +2345,26 @@ bool try_two_stage_i8_prefill(sycl::queue& q, int backend, const MmaArgs& a, int
     return true;
 }
 
+// Probe the direct-load kernel once per device and retain the staged path when the driver cannot build it.
+template<template<int> class Kernel>
+bool small_global_a_ok(sycl::queue& q) {
+    static core::PerDevice<bool> per_device;
+    return per_device.get(q.get_device(), [&q] { return builds<Kernel<3>>(q); });
+}
+
+template<int M, template<int> class Global, template<int> class Staged, bool VHEAD>
+sycl::event dispatch_xmx16_small(sycl::queue& q, const MmaArgs& a, int b) {
+    // Arc Pro B70: at M=8, 128 GRFs and global A cut down-projection time by 36%; the two-row-tile path
+    // needs 256 GRFs to avoid the wide-N slowdown at M=16. B still decodes to SLM before the matrix multiply.
+    // Partial row tiles still use the predicated SLM loads; global A must never read a missing row.
+    const bool direct = a.M == M && small_global_a_ok<Global>(q);
+    if constexpr (VHEAD) {
+        return direct ? dispatch_b_mad<Global, true>(q, a, b) : dispatch_b_mad<Staged, true>(q, a, b);
+    } else {
+        return direct ? dispatch_b_all<Global, true>(q, a, b) : dispatch_b_all<Staged, true>(q, a, b);
+    }
+}
+
 bool run_mma_one(sycl::queue& q, int backend, const MmaArgs& a, int b, bool vhead, sycl::event& ev) {
     const bool small = (a.M <= 16);
     if (!vhead) {
@@ -2326,8 +2374,8 @@ bool run_mma_one(sycl::queue& q, int backend, const MmaArgs& a, int b, bool vhea
         switch (backend) {
             case 1:
                 if (small) {
-                    ev = (a.M <= 8) ? dispatch_b_all<Xmx16Small8, true>(q, a, b)
-                                    : dispatch_b_all<Xmx16Small16, true>(q, a, b);
+                    ev = (a.M <= 8) ? dispatch_xmx16_small<8, Xmx16Small8Global, Xmx16Small8, false>(q, a, b)
+                                    : dispatch_xmx16_small<16, Xmx16Small16Global, Xmx16Small16, false>(q, a, b);
                 } else {
                     ev = dispatch_b_all<Xmx16Pref32, false>(q, a, b);
                 }
@@ -2362,8 +2410,8 @@ bool run_mma_one(sycl::queue& q, int backend, const MmaArgs& a, int b, bool vhea
         switch (backend) {
             case 1:
                 if (small) {
-                    ev = (a.M <= 8) ? dispatch_b_mad<Xmx16Small8Vh, true>(q, a, b)
-                                    : dispatch_b_mad<Xmx16Small16Vh, true>(q, a, b);
+                    ev = (a.M <= 8) ? dispatch_xmx16_small<8, Xmx16Small8VhGlobal, Xmx16Small8Vh, true>(q, a, b)
+                                    : dispatch_xmx16_small<16, Xmx16Small16VhGlobal, Xmx16Small16Vh, true>(q, a, b);
                 } else {
                     ev = dispatch_b_mad<Xmx16Pref16Vh, false>(q, a, b);
                 }
