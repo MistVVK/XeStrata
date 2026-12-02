@@ -567,6 +567,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/twindex.cpp
                                     src/kernels/xe/dspark_ops.cpp
                                     src/kernels/xe/loop_ops.cpp
+                                    src/kernels/xe/flash_loop_adapter.cpp
                                     src/kernels/xe/relpos_attn.cpp
                                     src/kernels/xe/strata_experts.cpp
                                     src/kernels/xe/latent.cpp
