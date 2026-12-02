@@ -8,8 +8,8 @@
 #include "strata/prefill/kernels.hpp"
 #include "gdn_chunk.hpp"
 #include "strata/kernels/cvec.hpp"
-#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_to_f16.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/gdn.hpp"
@@ -65,7 +65,10 @@ inline uint16_t bf(float f) {
 inline uint16_t bf_lo(float f, uint16_t hi) { return bf(f - sycl::bit_cast<float>((uint32_t) hi << 16)); }
 inline float sigm(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 inline uint16_t hf(float f) { return kernels::f16_gpu::f16_from_f32(f); }   // the GPU's conversion (f16_gpu.hpp)
-using kernels::f16_gpu::hf_sat;
+// A SwiGLU product for an FP16 GEMM: saturated, so a token with a massive activation cannot turn into inf and then
+// NaN in the down projection (decode's q8_1 has room to ~8e6; FP16 ends at 65504).  A NaN stays NaN; finite values
+// below 65504 round exactly as before (upstream 7bc505d, f8fe938).
+inline uint16_t hf_sat(float f) { return hf(sycl::isnan(f) ? f : sycl::fmin(sycl::fmax(f, -65504.0f), 65504.0f)); }
 
 // work-group sum for up to 1024 work-items, the result broadcast (CUDA's block_sum)
 inline float block_sum(const sycl::nd_item<1>& it, float v, float* sh) {
@@ -361,51 +364,17 @@ struct Gdn {
         return (red[c] + red[COLS + c] + red[2 * COLS + c] + red[3 * COLS + c]) * sycl::rsqrt((float) S);
     }
 
-    struct Gates {
-        const float* ab = nullptr;
-        int64_t ld_elems = 2ll * HV;
-        const float* dt = nullptr;
-        const float* ssm_a = nullptr;
-        float* gate = nullptr;
-        float* beta = nullptr;
-
-        void write(int64_t i) const {
-            const int64_t t = i / HV, head = i % HV;
-            const float v = ab[t * ld_elems + head] + dt[head];
-            gate[i] = (v > 20.0f ? v : sycl::log1p(sycl::exp(v))) * ssm_a[head];
-            beta[i] = sigm(ab[t * ld_elems + HV + head]);
-        }
-    };
-
-    static void gates(const Gates& g, int64_t T, void* stream) {
-        auto ev = Q(stream).parallel_for(sycl::range<1>((size_t) (T * HV)), [=](sycl::id<1> id) {
-            g.write((int64_t) id[0]);
+    static void gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (T * HV)), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], t = i / HV, h = i % HV;
+            const float v = ab[t * 2 * HV + h] + dt[h];
+            gate[i] = (v > 20.0f ? v : sycl::log1p(sycl::exp(v))) * ssm_a[h];
+            beta[i] = sigm(ab[t * 2 * HV + HV + h]);
         });
-        if (stream == nullptr) core::Runtime::get().wait(ev, "gdn_gates");
     }
 
-    static void conv(float* hist, const float* qkv, const float* w, float* h, int64_t T, float eps, void* stream,
-                     int64_t ld_elems = C, Gates gates_in = {}) {
-        if (T <= 0) return;
+    static void conv(float* hist, const float* qkv, const float* w, float* h, int64_t T, float eps, void* stream) {
         auto& q = Q(stream);
-        const bool do_gates = gates_in.ab != nullptr;
-        const int64_t ng = do_gates ? T * HV : 0;
-        // The convolution's readers of history must finish before this kernel overwrites it. The gate epilogue
-        // needs no history and shares the launch, without serializing the gate work per convolution channel.
-        auto save_history = [&] {
-            q.parallel_for(sycl::range<1>((size_t) std::max<int64_t>(C, ng)), [=](sycl::id<1> id) {
-                const int64_t i = (int64_t) id[0];
-                if (i < ng) gates_in.write(i);
-                if (i < C) {
-                    float v[3];
-                    for (int k = 0; k < 3; ++k) {
-                        const int64_t t = T - 3 + k;
-                        v[k] = t >= 0 ? qkv[t * ld_elems + i] : hist[i * 3 + t + 3];
-                    }
-                    for (int k = 0; k < 3; ++k) hist[i * 3 + k] = v[k];
-                }
-            });
-        };
         if (T <= CONV_TILE) {
             // one work-item per channel walks the chunk
             q.parallel_for(sycl::range<1>(C), [=](sycl::id<1> id) {
@@ -413,14 +382,12 @@ struct Gdn {
                 float v0 = hist[(ptrdiff_t) c * 3], v1 = hist[(ptrdiff_t) c * 3 + 1], v2 = hist[(ptrdiff_t) c * 3 + 2];
                 const float w0 = w[(ptrdiff_t) c * 4], w1 = w[(ptrdiff_t) c * 4 + 1], w2 = w[(ptrdiff_t) c * 4 + 2], w3 = w[(ptrdiff_t) c * 4 + 3];
                 for (int64_t t = 0; t < T; ++t) {
-                    const float x = qkv[t * ld_elems + c];
+                    const float x = qkv[t * C + c];
                     const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
                     h[t * C + c] = s / (1.0f + sycl::exp(-s));
                     v0 = v1; v1 = v2; v2 = x;
                 }
                 hist[(ptrdiff_t) c * 3] = v0; hist[(ptrdiff_t) c * 3 + 1] = v1; hist[(ptrdiff_t) c * 3 + 2] = v2;
-                if (do_gates && c < HV)
-                    for (int64_t t = 0; t < T; ++t) gates_in.write(t * HV + c);
             });
         } else {
             // C-3: tiled over tokens, each tile reading its 3 predecessors from the chunk (or the history before it);
@@ -441,12 +408,12 @@ struct Gdn {
                         const int c = (int) it.get_global_id(1), tid = (int) it.get_local_id(1);
                         const int64_t t0 = (int64_t) it.get_group(0) * CONV_TILE;
                         const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
-                        auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * ld_elems + c] : hist[c * 3 + (int) (t + 3)]; };
+                        auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
                         float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
                         const float* wc = w + (size_t) c * 4;
                         const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
                         for (int64_t t = t0; t < t1; ++t) {
-                            const float x = qkv[t * ld_elems + c];
+                            const float x = qkv[t * C + c];
                             const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
                             h[t * C + c] = s / (1.0f + sycl::exp(-s));
                             v0 = v1; v1 = v2; v2 = x;
@@ -465,25 +432,41 @@ struct Gdn {
                         }
                     });
                 });
-                save_history();
-                if (stream == nullptr) q.wait_and_throw();
+                q.parallel_for(sycl::range<1>(C), [=](sycl::id<1> id) {
+                    const int c = (int) id[0];
+                    float v[3];
+                    for (int k = 0; k < 3; ++k) {
+                        const int64_t t = T - 3 + k;
+                        v[k] = t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)];
+                    }
+                    float* hc = hist + (size_t) c * 3;
+                    hc[0] = v[0]; hc[1] = v[1]; hc[2] = v[2];
+                });
                 return;
             }
             q.parallel_for(sycl::range<2>(tiles, C), [=](sycl::id<2> id) {
                 const int c = (int) id[1];
                 const int64_t t0 = (int64_t) id[0] * CONV_TILE;
                 const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
-                auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * ld_elems + c] : hist[c * 3 + (int) (t + 3)]; };
+                auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
                 float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
                 const float w0 = w[(ptrdiff_t) c * 4], w1 = w[(ptrdiff_t) c * 4 + 1], w2 = w[(ptrdiff_t) c * 4 + 2], w3 = w[(ptrdiff_t) c * 4 + 3];
                 for (int64_t t = t0; t < t1; ++t) {
-                    const float x = qkv[t * ld_elems + c];
+                    const float x = qkv[t * C + c];
                     const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
                     h[t * C + c] = s / (1.0f + sycl::exp(-s));
                     v0 = v1; v1 = v2; v2 = x;
                 }
             });
-            save_history();
+            q.parallel_for(sycl::range<1>(C), [=](sycl::id<1> id) {
+                const int c = (int) id[0];
+                float v[3];
+                for (int k = 0; k < 3; ++k) {
+                    const int64_t t = T - 3 + k;
+                    v[k] = t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)];
+                }
+                hist[(ptrdiff_t) c * 3] = v[0]; hist[(ptrdiff_t) c * 3 + 1] = v[1]; hist[(ptrdiff_t) c * 3 + 2] = v[2];
+            });
         }
         // the L2 norm of the 32 q/k heads per token, 128 work-items each
         q.submit([&](sycl::handler& hd) {
@@ -501,7 +484,6 @@ struct Gdn {
                 x[tid] = v * sycl::rsqrt(ss + eps);
             });
         });
-        if (stream == nullptr) q.wait_and_throw();
     }
 
     // The recurrence with one value column a work-item and all S rows of its state in registers (the large register
@@ -752,7 +734,7 @@ struct Gdn {
     // gamma and y16 are not read
     static void recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                            const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, bool silu, void* stream,
-                           bool with_out = true, int64_t z_ld_elems = (int64_t) HV * S) {
+                           bool with_out = true) {
         auto& q = Q(stream);
         if (T <= 0) return;
         // D-2: the value columns split over 4 work-groups per head, then the output norm in its own kernel.  The next
@@ -910,12 +892,12 @@ struct Gdn {
                     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
                     // FP16 only: the out projection reads y16, nothing reads the normalized value in FP32 (upstream
                     // a7ce31b)
-                    yo[at] = hf(oc * sycl::rsqrt(ss / (float) S + eps) * gamma[col] * zgate(z[(size_t) t * z_ld_elems + (size_t) head * S + col], silu));
+                    yo[at] = hf(oc * sycl::rsqrt(ss / (float) S + eps) * gamma[col] * zgate(z[at], silu));
                 });
             });
         };
-        const GdnChunkNorm nm{z, gamma, eps, silu, y16, z_ld_elems};
-        if (chunked(q, T, with_out, seq, launch_norm, state, h, gate, beta, z, gamma, eps, silu, z_ld_elems)) {
+        const GdnChunkNorm nm{z, gamma, eps, silu, y16};
+        if (chunked(q, T, with_out, seq, launch_norm, state, h, gate, beta, z, gamma, eps, silu)) {
             if (gdn_chunk_run(q, chunk_pick(q).form, HK, HV, state, h, gate, beta, y, with_out ? &nm : nullptr, T))
                 return;   // the scan normalized the outputs itself
         } else {
@@ -944,7 +926,7 @@ struct Gdn {
     template <class Seq, class Norm>
     static bool chunked(sycl::queue& q, int64_t T, bool with_out, Seq&& seq, Norm&& launch_norm, const float* state,
                         const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
-                        float eps, bool silu, int64_t z_ld_elems) {
+                        float eps, bool silu) {
         // Timed on RDNA's WMMA (2026-11-26): the state's products on FP16 hi/lo pairs keep it within the contract's
         // 1e-4 floor (gdn_chunk_parity), so the faster of the two runs: the first call of 512 tokens or more times both
         // and keeps the scan from the length where it wins by 3%.  The RX 9060 XT's scan (accumulators into B tiles in
@@ -998,7 +980,7 @@ struct Gdn {
                     seq(st, yy, n);
                     if (with_out) launch_norm(yy, yo, n);
                 };
-                const GdnChunkNorm nt{z, gamma, eps, silu, yo, z_ld_elems};
+                const GdnChunkNorm nt{z, gamma, eps, silu, yo};
                 const double s1 = time(tok, n1), s2 = time(tok, n2);
                 double c1 = 0, c2 = 0;
                 int best = -1;
@@ -1056,7 +1038,7 @@ template <class F> void gdn_dispatch(int64_t h_k, int64_t h_v, const char* what,
 
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream,
                int64_t h_k, int64_t h_v) {
-    gdn_dispatch(h_k, h_v, "gdn_gates", [&](auto g) { decltype(g)::gates({ab, 2 * h_v, dt, ssm_a, gate, beta}, T, stream); });
+    gdn_dispatch(h_k, h_v, "gdn_gates", [&](auto g) { decltype(g)::gates(ab, dt, ssm_a, gate, beta, T, stream); });
 }
 
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream,
@@ -1064,41 +1046,11 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     gdn_dispatch(h_k, h_v, "gdn_conv", [&](auto g) { decltype(g)::conv(history, qkv, conv_w, h, T, eps, stream); });
 }
 
-void gdn_pack_ab(ActView x, const float* alpha, const float* beta, ActView x16, ActView w16, void* stream) {
-    if (!x.valid() || !x16.valid() || !w16.valid() || x.cols != x16.cols || x.cols != w16.cols ||
-        x.rows != x16.rows || w16.rows % 2 != 0 || !alpha || !beta)
-        throw core::DeviceError("gdn_pack_ab: incompatible views");
-    x.require_rot(RotState::None);
-    const float* in = x.as_f32();
-    auto* out = x16.as_f16();
-    auto* w = w16.as_f16();
-    const int64_t k = x.cols, rows = x.rows, hv = w16.rows / 2;
-    const int64_t ldx = x.ld_elems, ld_out = x16.ld_elems, ldw = w16.ld_elems;
-    const auto e = Q(stream).parallel_for(sycl::range<1>((size_t) ((rows + 2 * hv) * k)), [=](sycl::id<1> id) {
-        const int64_t r = (int64_t) id[0] / k, c = (int64_t) id[0] % k;
-        if (r < rows) out[r * ld_out + c] = hf_sat(in[r * ldx + c]);
-        else if (r < rows + hv) w[(r - rows) * ldw + c] = hf_sat(alpha[(r - rows) * k + c]);
-        else w[(r - rows) * ldw + c] = hf_sat(beta[(r - rows - hv) * k + c]);
-    });
-    if (!stream) core::Runtime::get().wait(e, "gdn_pack_ab");
-}
-
-void gdn_prepare(float* history, ActView qkv, const float* conv_w, float* h, ActView ab, const float* dt,
-                 const float* ssm_a, float* gate, float* beta, float eps, void* stream, int64_t h_k, int64_t h_v) {
-    if (!qkv.valid() || !ab.valid() || qkv.rows != ab.rows || qkv.cols != (2 * h_k + h_v) * 128 ||
-        ab.cols != 2 * h_v) throw core::DeviceError("gdn_prepare: incompatible views");
-    gdn_dispatch(h_k, h_v, "gdn_prepare", [&](auto g) {
-        decltype(g)::conv(history, qkv.as_f32(), conv_w, h, qkv.rows, eps, stream, qkv.ld_elems,
-                          {ab.as_f32(), ab.ld_elems, dt, ssm_a, gate, beta});
-    });
-}
-
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t h_k,
-                    int64_t h_v, bool silu, int64_t z_ld_elems) {
-    if (z_ld_elems == 0) z_ld_elems = h_v * 128;
+                    int64_t h_v, bool silu) {
     gdn_dispatch(h_k, h_v, "gdn_recurrence", [&](auto g) {
-        decltype(g)::recurrence(state, h, gate, beta, z, gamma, eps, y, y16, T, silu, stream, true, z_ld_elems);
+        decltype(g)::recurrence(state, h, gate, beta, z, gamma, eps, y, y16, T, silu, stream);
     });
 }
 
@@ -1168,58 +1120,144 @@ void swiglu_pair_h(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int6
         h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * kernels::f32_from_f16(u16[i]));
     });
 }
-void swiglu_pair_bf16(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int64_t n, void* stream, int64_t width) {
+void swiglu_pair_bf16(const uint16_t* g_bf16, const uint16_t* u_bf16, uint16_t* h16, bool out_bf16, int64_t n,
+                      void* stream, int64_t width) {
     if (n <= 0) return;
-    Q(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> i) {
-        const float a = kernels::f32_from_bf16(g16[i]);
-        h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * kernels::f32_from_bf16(u16[i]));
-    });
+    if (out_bf16) {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> i) {
+            const float a = sycl::bit_cast<float>(static_cast<uint32_t>(g_bf16[i]) << 16);
+            const float b = sycl::bit_cast<float>(static_cast<uint32_t>(u_bf16[i]) << 16);
+            h16[i] = bf(a / (1.0f + sycl::exp(-a)) * b);
+        });
+    } else {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (n * width)), [=](sycl::id<1> i) {
+            const float a = sycl::bit_cast<float>(static_cast<uint32_t>(g_bf16[i]) << 16);
+            const float b = sycl::bit_cast<float>(static_cast<uint32_t>(u_bf16[i]) << 16);
+            h16[i] = hf_sat(a / (1.0f + sycl::exp(-a)) * b);
+        });
+    }
 }
 void swiglu_pair_16(const ActView& g, const ActView& u, const ActView& out, void* stream) {
-    if (g.rows <= 0 || g.cols <= 0) return;
-    if (g.dtype != u.dtype || g.rows != u.rows || g.cols != u.cols || g.rows != out.rows || g.cols != out.cols)
-        throw std::logic_error("swiglu_pair_16: mismatched ActView shape or dtype");
-    uint16_t* h16 = out.as_f16();
+    if (out.rows <= 0 || out.cols <= 0) return;
+    if (!g.valid() || !out.valid()) throw std::logic_error("swiglu_pair_16: invalid ActView");
+    if (out.dtype != ActDtype::FP16 && out.dtype != ActDtype::BF16) {
+        throw std::logic_error("swiglu_pair_16: output ActView must be FP16 or BF16");
+    }
+    const bool packed = (u.data == nullptr);
+    const int64_t n = out.rows;
+    const int64_t w = out.cols;
+    const bool out_bf16 = (out.dtype == ActDtype::BF16);
+    if (!packed) {
+        if (!u.valid() || u.dtype != g.dtype || u.rows != n || u.cols != w || g.rows != n || g.cols != w) {
+            throw std::logic_error("swiglu_pair_16: mismatched gate/up ActView");
+        }
+        if (g.ld_elems == w && u.ld_elems == w && out.ld_elems == w) {
+            if (g.dtype == ActDtype::FP16 && !out_bf16) {
+                swiglu_pair_h(g.as_f16(), u.as_f16(), out.as_f16(), n, stream, w);
+                return;
+            }
+            if (g.dtype == ActDtype::BF16) {
+                swiglu_pair_bf16(g.as_bf16(), u.as_bf16(), out_bf16 ? out.as_bf16() : out.as_f16(), out_bf16, n, stream,
+                                 w);
+                return;
+            }
+            if (g.dtype == ActDtype::FP32 && !out_bf16) {
+                swiglu_pair(g.as_f32(), u.as_f32(), out.as_f16(), n, stream, w, w);
+                return;
+            }
+        }
+    } else if (g.rows != n || g.cols < 2 * w) {
+        throw std::logic_error("swiglu_pair_16: packed gate_up view too narrow");
+    }
+    const int64_t ld_g = g.ld_elems;
+    const int64_t ld_u = packed ? ld_g : u.ld_elems;
+    const int64_t ld_o = out.ld_elems;
+    uint16_t* dst = out_bf16 ? out.as_bf16() : out.as_f16();
+    auto run = [&](auto load_g, auto load_u) {
+        Q(stream).parallel_for(sycl::range<1>((size_t) (n * w)), [=](sycl::id<1> id) {
+            const int64_t idx = (int64_t) id[0], r = idx / w, c = idx - r * w;
+            const float gv = load_g(r * ld_g + c);
+            const float uv = load_u(r * ld_u + (packed ? (c + w) : c));
+            const float y = gv / (1.0f + sycl::exp(-gv)) * uv;
+            dst[r * ld_o + c] = out_bf16 ? bf(y) : hf_sat(y);
+        });
+    };
     if (g.dtype == ActDtype::FP16) {
-        if (g.ld_elems != g.cols || u.ld_elems != u.cols || out.ld_elems != out.cols)
-            throw std::logic_error("swiglu_pair_16: strided FP16 views unsupported");
-        swiglu_pair_h(g.as_f16(), u.as_f16(), h16, g.rows, stream, g.cols);
+        const uint16_t* gp = g.as_f16();
+        const uint16_t* up = packed ? gp : u.as_f16();
+        run([=](int64_t i) { return kernels::f32_from_f16(gp[i]); },
+            [=](int64_t i) { return kernels::f32_from_f16(up[i]); });
     } else if (g.dtype == ActDtype::BF16) {
-        if (g.ld_elems != g.cols || u.ld_elems != u.cols || out.ld_elems != out.cols)
-            throw std::logic_error("swiglu_pair_16: strided BF16 views unsupported");
-        swiglu_pair_bf16(g.as_bf16(), u.as_bf16(), h16, g.rows, stream, g.cols);
+        const uint16_t* gp = g.as_bf16();
+        const uint16_t* up = packed ? gp : u.as_bf16();
+        run([=](int64_t i) { return sycl::bit_cast<float>(static_cast<uint32_t>(gp[i]) << 16); },
+            [=](int64_t i) { return sycl::bit_cast<float>(static_cast<uint32_t>(up[i]) << 16); });
     } else if (g.dtype == ActDtype::FP32) {
-        if (g.ld_elems != u.ld_elems || out.ld_elems != out.cols)
-            throw std::logic_error("swiglu_pair_16: mismatched FP32 stride");
-        swiglu_pair(g.as_f32(), u.as_f32(), h16, g.rows, stream, g.cols, g.ld_elems);
+        const float* gp = g.as_f32();
+        const float* up = packed ? gp : u.as_f32();
+        run([=](int64_t i) { return gp[i]; }, [=](int64_t i) { return up[i]; });
     } else {
-        throw std::logic_error(std::string("swiglu_pair_16: unsupported input dtype ") + act_dtype_name(g.dtype));
+        throw std::logic_error("swiglu_pair_16: unsupported input ActDtype");
     }
 }
 void add_h(float* x, const uint16_t* y16, int64_t n, void* stream) {
     if (n <= 0) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { x[i] += kernels::f32_from_f16(y16[i]); });
 }
-void add_bf16(float* x, const uint16_t* y16, int64_t n, void* stream) {
+void add_bf16(float* x, const uint16_t* y_bf16, int64_t n, void* stream) {
     if (n <= 0) return;
-    Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { x[i] += kernels::f32_from_bf16(y16[i]); });
+    Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
+        x[i] += sycl::bit_cast<float>(static_cast<uint32_t>(y_bf16[i]) << 16);
+    });
 }
 void add_16(const ActView& residual_f32, const ActView& delta, void* stream) {
-    float* x = residual_f32.as_f32();
+    if (residual_f32.rows <= 0 || residual_f32.cols <= 0) return;
+    if (!residual_f32.valid() || !delta.valid()) throw std::logic_error("add_16: invalid ActView");
+    residual_f32.require(ActDtype::FP32);
+    if (residual_f32.rows != delta.rows || residual_f32.cols != delta.cols) {
+        throw std::logic_error("add_16: shape mismatch");
+    }
     const int64_t n = residual_f32.rows * residual_f32.cols;
-    if (n <= 0) return;
-    if (residual_f32.rows != delta.rows || residual_f32.cols != delta.cols ||
-        residual_f32.ld_elems != residual_f32.cols || delta.ld_elems != delta.cols)
-        throw std::logic_error("add_16: mismatched ActView shape or non-contiguous stride");
+    float* dst = residual_f32.as_f32();
+    if (residual_f32.ld_elems == residual_f32.cols && delta.ld_elems == delta.cols) {
+        if (delta.dtype == ActDtype::FP16) {
+            add_h(dst, delta.as_f16(), n, stream);
+            return;
+        }
+        if (delta.dtype == ActDtype::BF16) {
+            add_bf16(dst, delta.as_bf16(), n, stream);
+            return;
+        }
+        if (delta.dtype == ActDtype::FP32) {
+            const float* src = delta.as_f32();
+            Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { dst[i] += src[i]; });
+            return;
+        }
+        throw std::logic_error("add_16: unsupported delta ActDtype");
+    }
+    const int64_t cols = residual_f32.cols;
+    const int64_t ldx = residual_f32.ld_elems;
+    const int64_t ldy = delta.ld_elems;
     if (delta.dtype == ActDtype::FP16) {
-        add_h(x, delta.as_f16(), n, stream);
+        const uint16_t* src = delta.as_f16();
+        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], r = i / cols, c = i - r * cols;
+            dst[r * ldx + c] += kernels::f32_from_f16(src[r * ldy + c]);
+        });
     } else if (delta.dtype == ActDtype::BF16) {
-        add_bf16(x, delta.as_bf16(), n, stream);
+        const uint16_t* src = delta.as_bf16();
+        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], r = i / cols, c = i - r * cols;
+            dst[r * ldx + c] += sycl::bit_cast<float>(static_cast<uint32_t>(src[r * ldy + c]) << 16);
+        });
     } else if (delta.dtype == ActDtype::FP32) {
-        const float* y = delta.as_f32();
-        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { x[i] += y[i]; });
+        const float* src = delta.as_f32();
+        Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+            const int64_t i = (int64_t) id[0], r = i / cols, c = i - r * cols;
+            dst[r * ldx + c] += src[r * ldy + c];
+        });
     } else {
-        throw std::logic_error(std::string("add_16: unsupported delta dtype ") + act_dtype_name(delta.dtype));
+        throw std::logic_error("add_16: unsupported delta ActDtype");
     }
 }
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream) {

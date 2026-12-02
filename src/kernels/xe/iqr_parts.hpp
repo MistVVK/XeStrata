@@ -132,6 +132,12 @@ inline uint16_t dev_bf16_from_f32(float f) noexcept {
     return static_cast<uint16_t>((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16);
 }
 
+/// W0-2 saturated FP16 conversion (finite values clamped to +-65504, NaN preserved).
+inline uint16_t dev_hf_sat_bits(float f) noexcept {
+    const float s = sycl::isnan(f) ? f : sycl::fmin(sycl::fmax(f, -65504.0f), 65504.0f);
+    return sycl::bit_cast<uint16_t>(static_cast<sycl::half>(s));
+}
+
 inline float dev_f32_from_e4m3(uint8_t u) noexcept {
     const uint32_t sign = static_cast<uint32_t>(u & 0x80u) << 24;
     const uint32_t exp = (u >> 3) & 0x0Fu;
@@ -392,7 +398,7 @@ inline void decode_scalar_unit_i8(const RawUnit<B, false>& r, const DevCtx& c, c
 /// Internal bridge to 3-GPU int8 matrix engine kernels (src/kernels/xe/iqr_mma.cpp).
 /// Returns true and fills `ev` if a matrix-engine kernel handled the call, false to fall back to DP4a.
 bool iqr_mma_gemm(sycl::queue& q, const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y,
-                  uint16_t* y_bf16, int64_t ldy, bool add, sycl::event& ev);
+                  uint16_t* y_bf16, uint16_t* y_f16, int64_t ldy, bool add, void* stream, sycl::event& ev);
 
 bool iqr_mma_logits_vocab(sycl::queue& q, const VheadDev& head, const int8_t* xh, const int8_t* xl, const float* xs,
                           int M, float* logits, int64_t ld_logits, sycl::event& ev);

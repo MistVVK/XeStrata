@@ -873,7 +873,7 @@ struct IqrGemvMadKernel {
                     const size_t yoff = static_cast<size_t>(m0 + m) * static_cast<size_t>(ldy) +
                                         static_cast<size_t>(row0 + static_cast<uint32_t>(r_loc));
                     if constexpr (BF16_OUT) {
-                        y_bf16[yoff] = dev_bf16_from_f32(sum);
+                        y_bf16[yoff] = add ? dev_hf_sat_bits(sum) : dev_bf16_from_f32(sum);
                     } else {
                         y_f32[yoff] = add ? (y_f32[yoff] + sum) : sum;
                     }
@@ -957,7 +957,7 @@ struct IqrGemvLutKernel {
                 const size_t yoff =
                     static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(row0 + static_cast<uint32_t>(tid));
                 if constexpr (BF16_OUT) {
-                    y_bf16[yoff] = dev_bf16_from_f32(sum);
+                    y_bf16[yoff] = add ? dev_hf_sat_bits(sum) : dev_bf16_from_f32(sum);
                 } else {
                     y_f32[yoff] = add ? (y_f32[yoff] + sum) : sum;
                 }
@@ -1026,7 +1026,7 @@ struct IqrGemvI8Kernel {
             if (lane == 0) {
                 const size_t yoff = static_cast<size_t>(m) * static_cast<size_t>(ldy) + static_cast<size_t>(r);
                 if constexpr (BF16_OUT) {
-                    y_bf16[yoff] = dev_bf16_from_f32(sum);
+                    y_bf16[yoff] = add ? dev_hf_sat_bits(sum) : dev_bf16_from_f32(sum);
                 } else {
                     y_f32[yoff] = add ? (y_f32[yoff] + sum) : sum;
                 }
@@ -1620,10 +1620,10 @@ sycl::event dispatch_gemv_lut(sycl::queue& q, const DevCtx& c, const int8_t* xq,
         q, c, xq, xs, M, y_f32, y_bf16, ldy, add);
 }
 
-template<bool BF16_OUT>
-void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y_f32, uint16_t* y_bf16,
-                      int64_t ldy, void* stream, bool add) {
-    if (!w.codes || !w.scale || !xq || !xs || (BF16_OUT ? !y_bf16 : !y_f32) || M <= 0 || w.rows <= 0 || w.cols <= 0 ||
+template<bool OUT16>
+void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y_f32, uint16_t* y_16,
+                      bool out_f16, int64_t ldy, void* stream, bool add) {
+    if (!w.codes || !w.scale || !xq || !xs || (OUT16 ? !y_16 : !y_f32) || M <= 0 || w.rows <= 0 || w.cols <= 0 ||
         (w.cols % kBlockK) != 0) {
         throw core::DeviceError("iqr::gemm: invalid arguments");
     }
@@ -1635,43 +1635,47 @@ void launch_gemm_impl(const WeightDev& w, const int8_t* xq, const float* xs, int
     // Prefer 3-GPU matrix engine path for M >= 2 (or M >= 1 if MMA reports faster) when usable.
     if (M >= 2) {
         sycl::event ev;
-        if (iqr_mma_gemm(q, w, xq, xs, M, y_f32, y_bf16, ldy, add, ev)) {
+        uint16_t* y_bf16 = (OUT16 && !out_f16) ? y_16 : nullptr;
+        uint16_t* y_f16 = (OUT16 && out_f16) ? y_16 : nullptr;
+        if (iqr_mma_gemm(q, w, xq, xs, M, y_f32, y_bf16, y_f16, ldy, add, stream, ev)) {
             finish_launch(stream, ev, "iqr_mma_gemm");
             return;
         }
     }
 
+    // For OUT16 DP4a fallback kernels, `flag` selects FP16 (hf_sat) vs BF16; for FP32 it selects residual add.
+    const bool flag = OUT16 ? out_f16 : add;
     const DevCtx c = make_dev_ctx(w);
     sycl::event ev;
     if (w.form.kind == Kind::SignedI8) {
         const size_t groups = static_cast<size_t>((w.rows + 3) / 4);
         if (w.form.scale == ScaleKind::U8Group256RowBf16) {
-            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::U8Group256RowBf16), BF16_OUT>;
+            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::U8Group256RowBf16), OUT16>;
             ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                                K_t{c, xq, xs, y_f32, y_bf16, ldy, M, add});
+                                K_t{c, xq, xs, y_f32, y_16, ldy, M, flag});
         } else {
-            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::Bf16Group128), BF16_OUT>;
+            using K_t = IqrGemvI8Kernel<static_cast<int>(ScaleKind::Bf16Group128), OUT16>;
             ev = q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg),
-                                K_t{c, xq, xs, y_f32, y_bf16, ldy, M, add});
+                                K_t{c, xq, xs, y_f32, y_16, ldy, M, flag});
         }
     } else if (w.form.kind == Kind::TrellisMad) {
         switch (w.form.bits) {
-            case 2: ev = dispatch_gemv_mad_sc<2, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 3: ev = dispatch_gemv_mad_sc<3, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 4: ev = dispatch_gemv_mad_sc<4, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 5: ev = dispatch_gemv_mad_sc<5, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 6: ev = dispatch_gemv_mad_sc<6, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 7: ev = dispatch_gemv_mad_sc<7, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 2: ev = dispatch_gemv_mad_sc<2, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 3: ev = dispatch_gemv_mad_sc<3, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 4: ev = dispatch_gemv_mad_sc<4, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 5: ev = dispatch_gemv_mad_sc<5, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 6: ev = dispatch_gemv_mad_sc<6, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 7: ev = dispatch_gemv_mad_sc<7, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
             default: throw core::DeviceError("iqr::gemm: unsupported TrellisMad bit width");
         }
     } else {
         switch (w.form.bits) {
-            case 2: ev = dispatch_gemv_lut<2, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 3: ev = dispatch_gemv_lut<3, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 4: ev = dispatch_gemv_lut<4, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 5: ev = dispatch_gemv_lut<5, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 6: ev = dispatch_gemv_lut<6, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
-            case 7: ev = dispatch_gemv_lut<7, BF16_OUT>(q, c, xq, xs, M, y_f32, y_bf16, ldy, add); break;
+            case 2: ev = dispatch_gemv_lut<2, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 3: ev = dispatch_gemv_lut<3, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 4: ev = dispatch_gemv_lut<4, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 5: ev = dispatch_gemv_lut<5, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 6: ev = dispatch_gemv_lut<6, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
+            case 7: ev = dispatch_gemv_lut<7, OUT16>(q, c, xq, xs, M, y_f32, y_16, ldy, flag); break;
             default: throw core::DeviceError("iqr::gemm: unsupported bit width");
         }
     }
@@ -1818,11 +1822,15 @@ void gated_had_quant_i8_bf16(const uint16_t* gate_up, const uint16_t* up_opt, in
 }
 
 void gemm(const WeightDev& w, const int8_t* xq, const float* xs, int M, float* y, int64_t ldy, void* stream, bool add) {
-    launch_gemm_impl<false>(w, xq, xs, M, y, nullptr, ldy, stream, add);
+    launch_gemm_impl<false>(w, xq, xs, M, y, nullptr, false, ldy, stream, add);
 }
 
 void gemm_bf16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y, int64_t ldy, void* stream) {
-    launch_gemm_impl<true>(w, xq, xs, M, nullptr, y, ldy, stream, false);
+    launch_gemm_impl<true>(w, xq, xs, M, nullptr, y, false, ldy, stream, false);
+}
+
+void gemm_f16(const WeightDev& w, const int8_t* xq, const float* xs, int M, uint16_t* y_f16, int64_t ldy, void* stream) {
+    launch_gemm_impl<true>(w, xq, xs, M, nullptr, y_f16, true, ldy, stream, false);
 }
 
 void logits_vocab(const VheadDev& head, const float* x, int64_t ldx, int M, float* logits, int64_t ld_logits,
