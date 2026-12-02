@@ -1614,7 +1614,9 @@ void moe_combine_gr_write_norm_rs_inj(const float* Dm, const int32_t* slot, cons
             sycl::float4 bo4[kV4PerThr];
 #pragma unroll
             for (int j = 0; j < kV4PerThr; ++j) {
-                const int64_t c4 = (int64_t) (tid + j * kWg);
+                // Match native_moe's separately rounded multiply and add. The HC update uses explicit fma below.
+#pragma clang fp contract(off)
+                const int c4 = tid + j * kWg;
                 const float w0 = sh_w[0];
                 sycl::float4 sum(0.0f);
                 if (w0 != 0.0f) {
