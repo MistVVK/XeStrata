@@ -1115,8 +1115,8 @@ sycl::event Runtime::compute_after(const std::vector<sycl::event>& dependencies)
 }
 
 void Runtime::wait(sycl::event event, const char* what) {
-    // Blocking in the driver rather than polling keeps the wake-up latency off decode's per-token waits.  A timeout
-    // cannot safely throw and free USM that an unfinished command owns, so a stuck wait ends the process instead.
+    // A timeout cannot safely throw and free USM that an unfinished command owns, so a stuck wait
+    // ends the process instead.
     std::list<Waiter>::iterator self;
     {
         std::lock_guard<std::mutex> lock(watch_mutex_);
@@ -1129,6 +1129,15 @@ void Runtime::wait(sycl::event event, const char* what) {
     } done{*this, self};
     event.wait_and_throw();
     check_async();
+}
+
+void Runtime::wait_short(sycl::queue& queue, const sycl::event& barrier, const char* what) {
+    if (try_coherent_wait(queue)) {
+        queue.throw_asynchronous();
+        check_async();
+    } else {
+        wait(barrier, what);
+    }
 }
 
 void Runtime::finish(sycl::queue& queue) {

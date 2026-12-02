@@ -140,6 +140,11 @@
     "src/prefill/prefill.cpp:521"
    ]
   },
+  "AVX512_CODETABLE": {
+   "reads": [
+    "src/kernels/cpu/iq_avx512.cpp:67"
+   ]
+  },
   "BATCH_ATTN_ROWS": {
    "reads": [
     "src/core/verify.cpp:1454",
@@ -282,6 +287,11 @@
   "CKPT_VRAM_SLOTS": {
    "reads": [
     "src/core/conversation_state.cpp:320"
+   ]
+  },
+  "COHERENT_SPIN": {
+   "reads": [
+    "src/core/stream_memop.cpp:304"
    ]
   },
   "COLD_OVERLAP": {
@@ -759,7 +769,7 @@
   },
   "FORCE_AVX2": {
    "reads": [
-    "src/kernels/cpu/expert_layout.cpp:153",
+    "src/kernels/cpu/expert_layout.cpp:156",
     "src/kernels/cpu/expert_layout.cpp:39",
     "src/quant/sk_codecs.cpp:1869"
    ]
@@ -1152,7 +1162,7 @@
   },
   "IQ256_GATHER": {
    "reads": [
-    "src/kernels/cpu/expert_layout.cpp:219"
+    "src/kernels/cpu/expert_layout.cpp:222"
    ]
   },
   "IQ2S_SLM_OPT": {
@@ -1168,7 +1178,7 @@
   },
   "IQ_GATHER": {
    "reads": [
-    "src/kernels/cpu/iq_avx512.cpp:312"
+    "src/kernels/cpu/iq_avx512.cpp:428"
    ]
   },
   "IQ_MMQ_F16": {
@@ -1534,7 +1544,7 @@
   },
   "MAX_ALLOC_MIB": {
    "reads": [
-    "src/core/device.cpp:1341"
+    "src/core/device.cpp:1350"
    ]
   },
   "MAX_BODY_MIB": {
@@ -1745,8 +1755,8 @@
   },
   "NO_AVXVNNI": {
    "reads": [
-    "src/kernels/cpu/expert_layout.cpp:104",
-    "src/kernels/cpu/expert_layout.cpp:175"
+    "src/kernels/cpu/expert_layout.cpp:107",
+    "src/kernels/cpu/expert_layout.cpp:178"
    ]
   },
   "NO_BF16_MMA": {
@@ -1967,7 +1977,7 @@
   },
   "PIN_RESERVE_MIB": {
    "reads": [
-    "src/core/gpu.cpp:424"
+    "src/core/gpu.cpp:427"
    ]
   },
   "PIPED_MTP": {
@@ -2093,12 +2103,12 @@
   },
   "POOL_DEP": {
    "reads": [
-    "src/kernels/cpu/pool.cpp:478"
+    "src/kernels/cpu/pool.cpp:476"
    ]
   },
   "POOL_ITEMS": {
    "reads": [
-    "src/kernels/cpu/pool.cpp:813"
+    "src/kernels/cpu/pool.cpp:845"
    ]
   },
   "POOL_SPIN_US": {
@@ -2767,12 +2777,12 @@
   },
   "SPIN_UMWAIT": {
    "reads": [
-    "src/platform/spin_wait.cpp:65"
+    "src/platform/spin_wait.cpp:66"
    ]
   },
   "SPIN_UMWAIT_C02": {
    "reads": [
-    "src/platform/spin_wait.cpp:84"
+    "src/platform/spin_wait.cpp:85"
    ]
   },
   "SPLIT_CPU_GBPS": {
@@ -2945,7 +2955,7 @@
   },
   "STREAM_MEMOP": {
    "reads": [
-    "src/core/stream_memop.cpp:67"
+    "src/core/stream_memop.cpp:69"
    ]
   },
   "SUB_GROUP_32": {
@@ -3131,7 +3141,7 @@
   },
   "UMA_HEADROOM_GIB": {
    "reads": [
-    "src/core/device.cpp:1502"
+    "src/core/device.cpp:1511"
    ]
   },
   "UNBUFFERED_LOAD": {
@@ -3200,7 +3210,7 @@
   "VRAM_LIMIT_MIB": {
    "reads": [
     "serve/server.py:4363",
-    "src/core/device.cpp:1337"
+    "src/core/device.cpp:1346"
    ]
   },
   "VRAM_LOG": {

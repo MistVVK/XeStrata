@@ -50,7 +50,8 @@ bool cpu_avx512_ok() {
         cpuid(0, 0);
         if (r[0] < 7) return false;
         cpuid(1, 0);
-        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
+        constexpr unsigned avx = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29);  // FMA, OSXSAVE, AVX, F16C
+        if ((r[2] & avx) != avx) return false;
 #if defined(_MSC_VER)
         const unsigned long long xcr0 = _xgetbv(0);
 #else
@@ -61,7 +62,9 @@ bool cpu_avx512_ok() {
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
+        constexpr unsigned zmm = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);  // F, DQ, BW, VL
+        constexpr unsigned code = (1u << 1) | (1u << 11);                          // VBMI, VNNI
+        return (ebx & zmm) == zmm && (ecx & code) == code;
     }();
     return ok;
 }

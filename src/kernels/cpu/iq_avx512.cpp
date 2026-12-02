@@ -23,6 +23,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -61,6 +62,90 @@ inline __m512i scales4(int s0, int s1, int s2, int s3) {
     return _mm512_permutexvar_epi16(idx, _mm512_set1_epi64((long long) packed));
 }
 
+bool use_code_table() {
+    // Both entry points are reached only after cpu_avx512_ok() (including VBMI and OS ZMM state).
+    static const bool on = strata::env_auto("AVX512_CODETABLE") != 0;
+    return on;
+}
+
+// Store an IQ2 grid word in 16 bits, or an IQ3 word in 12 bits. Derive the alphabet from GGML's
+// tables rather than maintaining a second copy. If the alphabet grows, leave that format on the old decode.
+template <int Bits, class Word, size_t N>
+struct CodeTable {
+    alignas(64) std::array<uint16_t, N> codes{};
+    std::array<int32_t, N / 2> pairs{};
+    std::array<uint8_t, 16> alphabet{};
+    bool valid = false;
+
+    explicit CodeTable(const Word (&grid)[N]) {
+        size_t used = 0;
+        for (size_t i = 0; i < N; ++i) {
+            uint32_t code = 0;
+            for (size_t j = 0; j < sizeof(Word); ++j) {
+                const auto value = static_cast<uint8_t>(grid[i] >> (8 * j));
+                size_t k = 0;
+                while (k < used && alphabet[k] != value) ++k;
+                if (k == used) {
+                    if (used == (1u << Bits)) return;
+                    alphabet[used++] = value;
+                }
+                code |= static_cast<uint32_t>(k) << (Bits * j);
+            }
+            codes[i] = static_cast<uint16_t>(code);
+            if constexpr (Bits == 2) {
+                if (i % 2 == 0) pairs[i / 2] = static_cast<int32_t>(code);
+                else pairs[i / 2] |= static_cast<int32_t>(code << 16);
+            }
+        }
+        valid = true;
+    }
+};
+
+// Each word permute addresses a bank of 64 entries. Select the bank with the upper index bits.
+template <size_t N>
+inline __m512i code_lookup(const uint16_t* table, __m512i idx) {
+    if constexpr (N == 64) {
+        return _mm512_permutex2var_epi16(_mm512_load_si512(table), idx, _mm512_load_si512(table + 32));
+    } else {
+        const __mmask32 hi = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(static_cast<short>(N / 2)));
+        return _mm512_mask_blend_epi16(hi, code_lookup<N / 2>(table, idx), code_lookup<N / 2>(table + N / 2, idx));
+    }
+}
+
+inline __m512i expand_codes(__m512i codes, uint64_t shifts, int mask, const void* alphabet) {
+    const __m512i fields = _mm512_multishift_epi64_epi8(_mm512_set1_epi64(static_cast<long long>(shifts)), codes);
+    return _mm512_shuffle_epi8(_mm512_broadcast_i32x4(_mm_loadu_si128(static_cast<const __m128i*>(alphabet))),
+                              _mm512_and_si512(fields, _mm512_set1_epi8(static_cast<char>(mask))));
+}
+
+template <size_t N>
+inline bool iq2_codes(const CodeTable<2, uint64_t, N>& tab, __m128i words, __m512i& g) {
+    if (!tab.valid) return false;
+    // Only eight indices per chunk; a masked gather from the compact table avoids permuting 8–16 banks.
+    const __m512i idx = _mm512_castsi256_si512(_mm256_cvtepu16_epi32(words));
+    const __m512i pair = _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), 0xff, _mm512_srli_epi32(idx, 1),
+                                                    tab.pairs.data(), 4);
+    const __m512i odd = _mm512_slli_epi32(_mm512_and_si512(idx, _mm512_set1_epi32(1)), 4);
+    const __m512i code = _mm512_srlv_epi32(pair, odd);
+    const __m512i lanes = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(code));
+    g = expand_codes(lanes, 0x0e0c0a0806040200ull, 3, tab.alphabet.data());
+    return true;
+}
+
+template <size_t N>
+inline bool iq3_codes(const CodeTable<3, uint32_t, N>& tab, const uint8_t* qs, __mmask32 upper, __m512i* g) {
+    if (!tab.valid) return false;
+    __m512i idx = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs)));
+    if constexpr (N > 256) idx = _mm512_mask_add_epi16(idx, upper, idx, _mm512_set1_epi16(256));
+    const __m512i codes = code_lookup<N>(tab.codes.data(), idx);
+    // Amortize the bank lookups across two dot chunks. Place two 12-bit codes in each qword.
+    const __m512i lo = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(codes));
+    const __m512i hi = _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(codes, 1));
+    g[0] = expand_codes(lo, 0x1916131009060300ull, 7, tab.alphabet.data());
+    g[1] = expand_codes(hi, 0x1916131009060300ull, 7, tab.alphabet.data());
+    return true;
+}
+
 // ---- per format: 64 values (chunk j of a 256-value block) -> grid magnitudes, sign mask, scales
 template <int TY> struct Fmt;
 
@@ -91,7 +176,13 @@ template <> struct Fmt<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bi
         const uint8_t* q = b + 2 + 16 * (ptrdiff_t) j;
         uint16_t v[8];
         std::memcpy(v, q, 16);
-        g = _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
+        bool decoded = false;
+        if (use_code_table()) {
+            static const CodeTable<2, uint64_t, 512> tab(iq2xs_grid);
+            const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+            decoded = iq2_codes(tab, _mm_and_si128(words, _mm_set1_epi16(511)), g);
+        }
+        if (!decoded) g = _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
                              (long long) iq2xs_grid[v[5] & 511], (long long) iq2xs_grid[v[4] & 511],
                              (long long) iq2xs_grid[v[3] & 511], (long long) iq2xs_grid[v[2] & 511],
                              (long long) iq2xs_grid[v[1] & 511], (long long) iq2xs_grid[v[0] & 511]);
@@ -110,7 +201,15 @@ template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes
         const int o = 8 * j;   // int, not ptrdiff_t: the wider product changed this decode's AVX-512 code
         const uint8_t* qs = b + 2 + o;
         const uint8_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        g = _mm512_set_epi64((long long) iq2s_grid[qs[7] | ((h1 << 2) & 0x300)], (long long) iq2s_grid[qs[6] | ((h1 << 4) & 0x300)],
+        bool decoded = false;
+        if (use_code_table()) {
+            static const CodeTable<2, uint64_t, 1024> tab(iq2s_grid);
+            const __m128i lo = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs)));
+            const __m128i hi = _mm_set_epi16((short) (h1 << 2), (short) (h1 << 4), (short) (h1 << 6), (short) (h1 << 8),
+                                             (short) (h0 << 2), (short) (h0 << 4), (short) (h0 << 6), (short) (h0 << 8));
+            decoded = iq2_codes(tab, _mm_or_si128(lo, _mm_and_si128(hi, _mm_set1_epi16(0x300))), g);
+        }
+        if (!decoded) g = _mm512_set_epi64((long long) iq2s_grid[qs[7] | ((h1 << 2) & 0x300)], (long long) iq2s_grid[qs[6] | ((h1 << 4) & 0x300)],
                              (long long) iq2s_grid[qs[5] | ((h1 << 6) & 0x300)], (long long) iq2s_grid[qs[4] | ((h1 << 8) & 0x300)],
                              (long long) iq2s_grid[qs[3] | ((h0 << 2) & 0x300)], (long long) iq2s_grid[qs[2] | ((h0 << 4) & 0x300)],
                              (long long) iq2s_grid[qs[1] | ((h0 << 6) & 0x300)], (long long) iq2s_grid[qs[0] | ((h0 << 8) & 0x300)]);
@@ -123,10 +222,14 @@ template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes
 template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static bool grids(const uint8_t* b, int j, __m512i* g) {
+        static const CodeTable<3, uint32_t, 256> tab(iq3xxs_grid);
+        return iq3_codes(tab, b + 2 + 16 * static_cast<ptrdiff_t>(j), 0, g);
+    }
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool decoded = false) {
         const uint8_t* q = b + 2 + 16 * (ptrdiff_t) j;
         // E-2: one gather of the 16 grid words (the scalar lookups assembled with set_epi32 cost ~30 uops)
-        g = gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q))), iq3xxs_grid, 4)
+        if (!decoded) g = gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q))), iq3xxs_grid, 4)
                    : _mm512_set_epi32((int) iq3xxs_grid[q[15]], (int) iq3xxs_grid[q[14]], (int) iq3xxs_grid[q[13]], (int) iq3xxs_grid[q[12]],
                              (int) iq3xxs_grid[q[11]], (int) iq3xxs_grid[q[10]], (int) iq3xxs_grid[q[9]], (int) iq3xxs_grid[q[8]],
                              (int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
@@ -145,14 +248,18 @@ template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-
 template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    static bool grids(const uint8_t* b, int j, __m512i* g) {
+        static const CodeTable<3, uint32_t, 512> tab(iq3s_grid);
+        return iq3_codes(tab, b + 2 + 16 * static_cast<ptrdiff_t>(j), u32(b + 66 + 2 * static_cast<ptrdiff_t>(j)), g);
+    }
+    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc, bool decoded = false) {
         const uint8_t* q = b + 2 + 16 * (ptrdiff_t) j;
         const uint32_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        if (gather) {   // E-2: the 9-bit indices (the high bit from qh under a mask), one gather
+        if (!decoded && gather) {   // E-2: the 9-bit indices (the high bit from qh under a mask), one gather
             __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q)));
             idx = _mm512_mask_add_epi32(idx, (__mmask16) (h0 | (h1 << 8)), idx, _mm512_set1_epi32(256));
             g = _mm512_i32gather_epi32(idx, iq3s_grid, 4);
-        } else {
+        } else if (!decoded) {
 #define G3(k, h, kk) (int) iq3s_grid[q[(k)] | ((((h) >> (kk)) & 1) << 8)]
         g = _mm512_set_epi32(G3(15, h1, 7), G3(14, h1, 6), G3(13, h1, 5), G3(12, h1, 4),
                              G3(11, h1, 3), G3(10, h1, 2), G3(9, h1, 1), G3(8, h1, 0),
@@ -178,13 +285,22 @@ template <> struct Fmt<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 13
         const __m512i tab = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_iq4nl)));
         // int, not ptrdiff_t: the wider products changed this decode's AVX-512 code
         const int o0 = 16 * (2 * j), o1 = 16 * (2 * j + 1);
-        const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 8 + o0));
-        const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 8 + o1));
-        const __m128i m4 = _mm_set1_epi8(0x0f);
-        const __m256i h0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q0, 4), m4), _mm_and_si128(q0, m4));
-        const __m256i h1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q1, 4), m4), _mm_and_si128(q1, m4));
-        const __m512i idx = _mm512_inserti64x4(_mm512_castsi256_si512(h0), h1, 1);
-        const __m512i q = _mm512_permutexvar_epi8(idx, tab);
+        __m512i q;
+        if (use_code_table()) {
+            const __m512i packed = _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 8 + o0)));
+            const __m512i lanes = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 1, 0, 1, 2, 3, 2, 3), packed);
+            constexpr long long low = 0x3830282018100800ll, high = 0x3c342c241c140c04ll;
+            const __m512i ctl = _mm512_setr_epi64(low, low, high, high, low, low, high, high);
+            q = _mm512_shuffle_epi8(tab, _mm512_and_si512(_mm512_multishift_epi64_epi8(ctl, lanes), _mm512_set1_epi8(15)));
+        } else {
+            const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 8 + o0));
+            const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 8 + o1));
+            const __m128i m4 = _mm_set1_epi8(0x0f);
+            const __m256i h0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q0, 4), m4), _mm_and_si128(q0, m4));
+            const __m256i h1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q1, 4), m4), _mm_and_si128(q1, m4));
+            const __m512i idx = _mm512_inserti64x4(_mm512_castsi256_si512(h0), h1, 1);
+            q = _mm512_permutexvar_epi8(idx, tab);
+        }
         g = _mm512_abs_epi8(q);
         m = _mm512_movepi8_mask(q);
         const int H0 = 2 * j, H1 = H0 + 1;
@@ -335,14 +451,30 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         }
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
-        for (int j = 0; j < 4; ++j) {
-            __m512i g, sc;
-            __mmask64 m;
-            Fmt<TY>::decode(blk, j, g, m, sc);
+        auto dot_chunk = [&](int j, __m512i g, __mmask64 m, __m512i sc) {
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * (ptrdiff_t) j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
                 acci[t] = _mm512_add_epi32(acci[t], _mm512_madd_epi16(_mm512_maddubs_epi16(g, ys), sc));
+            }
+        };
+        if constexpr (TY == 18 || TY == 21) {
+            for (int j = 0; j < 4; j += 2) {
+                __m512i g[2]{};
+                const bool decoded = use_code_table() && Fmt<TY>::grids(blk, j, g);
+                for (int k = 0; k < 2; ++k) {
+                    __m512i sc;
+                    __mmask64 m;
+                    Fmt<TY>::decode(blk, j + k, g[k], m, sc, decoded);
+                    dot_chunk(j + k, g[k], m, sc);
+                }
+            }
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                __m512i g, sc;
+                __mmask64 m;
+                Fmt<TY>::decode(blk, j, g, m, sc);
+                dot_chunk(j, g, m, sc);
             }
         }
         const float dx = block_d<TY>(blk) * Fmt<TY>::K;
@@ -418,7 +550,7 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    iq3_gather_decide();
+    if (!use_code_table() && (type == 18 || type == 21)) iq3_gather_decide();
     switch (type) {
         case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -434,7 +566,7 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    iq3_gather_decide();
+    if (!use_code_table() && (type == 18 || type == 21)) iq3_gather_decide();
     switch (type) {
         case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;

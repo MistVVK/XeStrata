@@ -270,21 +270,21 @@ private:
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
-    std::atomic<int32_t> hstate_{kIdle};
+    struct alignas(64) WorkerState {
+        std::atomic<int32_t> job{kParked};
+        std::atomic<uint8_t> parked{0};
+    };
+    std::unique_ptr<WorkerState[]> workers_;
+    alignas(64) std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
     alignas(64) std::atomic<uint32_t> done_{0};
-    struct alignas(64) WorkerPark {
-        std::atomic<uint8_t> parked{0};
-    };
-    std::unique_ptr<WorkerPark[]> wparked_;       // per-worker cache-line-isolated park flag (zero RMW contention)
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
     // The sleep after `kSpinBeforeSleep`.  `sleepers_` is how `publish` knows whether anyone needs waking, so the
     // token path pays one uncontended load per publish and never takes the mutex while the workers spin.
     alignas(64) std::atomic<uint32_t> sleepers_{0};
-    std::mutex sleep_mu_;
+    alignas(64) std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
@@ -298,8 +298,8 @@ private:
     const std::function<void(int)>* fn_ = nullptr;
     int fn_offset_ = 0;
     int parts_a_ = 1, parts_b_ = 1;
-    struct SplitBuf {
-        alignas(64) float ff[FF];
+    struct alignas(64) SplitBuf {
+        float ff[FF];
         ActQ a2;
     };
     std::vector<SplitBuf> split_;
@@ -308,8 +308,8 @@ private:
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H;
                             // a native layer's n_ff and n_embd)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
-    struct SplitBufMulti {
-        alignas(64) float ff[MAXT][FF > kNativeMaxFF ? FF : kNativeMaxFF];
+    struct alignas(64) SplitBufMulti {
+        float ff[MAXT][FF > kNativeMaxFF ? FF : kNativeMaxFF];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
     };
     struct SplitBufQ2 {
