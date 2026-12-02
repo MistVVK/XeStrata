@@ -716,7 +716,7 @@ public:
     bool spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
                         int32_t* emitted, int& n_emit, std::string& err, bool ext_only = false);
     /// Startup GPU bitwise width-invariance and latency auto-calibration (no GPU/model name branching).
-    strata::spec::WideCalibResult calibrate_wide_copy(std::string& err);
+    strata::spec::WideCalibResult calibrate_wide_copy(std::string& err, uint64_t cvec_digest = 0);
     /// --window-hashes: this window's fingerprint line (strata/spec/window_hash.hpp), from the last stage's final
     /// normed rows.  Opens the file on the first call; a no-op when --window-hashes was not given.
     bool write_window_hash(int64_t index, int64_t pos, int T, const int32_t* argmax, std::string& err);

@@ -49,6 +49,7 @@
 #include "strata/core/vram_profile.hpp"
 #include "strata/core/twindex_capture.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/wide_probe_cache.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/grammar.hpp"
 #include "strata/core/script_guard.hpp"
@@ -10941,7 +10942,19 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
-            wide_calib = strata::spec::calibrate_wide_copy(S, o.max_context, (int32_t) n_vocab, run_chunk, do_reset, wc_err);
+            std::string key;
+            if (strata::spec::wide_calib_enabled() && strata::env_auto("TUNE_CACHE") != 0) {
+                strata::core::SessionFileIdentity identity;
+                std::string fp_err;
+                if (session_identity(identity, fp_err, {}))
+                    key = strata::core::wide_probe_key(identity.model, S, o.kv + ',' + std::to_string(identity.config),
+                                                       strata::kernels::cvec_enabled() ? cvec_digest : 0);
+            }
+            auto& queue = strata::core::Runtime::get().stream(main_cs);
+            if (!strata::core::load_wide_probe(queue, key, S, wide_calib)) {
+                wide_calib = strata::spec::calibrate_wide_copy(S, o.max_context, (int32_t) n_vocab, run_chunk, do_reset, wc_err);
+                if (wc_err.empty()) strata::core::save_wide_probe(queue, key, wide_calib);
+            }
             if (!wc_err.empty())
                 std::fprintf(stderr, "xestrata serve: wide-copy calibration skipped: %s\n", wc_err.c_str());
         }

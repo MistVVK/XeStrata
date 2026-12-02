@@ -54,6 +54,8 @@
 #include "strata/core/pinned.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/conversation_file.hpp"
+#include "strata/core/wide_probe_cache.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -398,6 +400,21 @@ uint64_t file_size_or_zero(const std::string& path) {
 }
 
 }  // namespace
+
+void StepForm::init_probe(void* stream, const char* engine, bool dense, int64_t layers, int64_t width, int64_t kv_format) {
+    if (probe_initialized_ || form_ != -1) return;
+    probe_initialized_ = true;
+    auto& queue = Runtime::get().stream(stream);
+    const std::string key = std::string(engine) + ',' + tune_fields({dense, layers, width, kv_format});
+    const TuneCache cache(queue);
+    int64_t val[1]{};
+    if (const auto found = cache.get("probe.step_form", key);
+        found && parse_tune_fields(*found, val) && (val[0] == 0 || val[0] == 1)) form_ = (int) val[0];
+    store_probe_ = [cache, key](int form) {
+        cache.put("probe.step_form", key, std::to_string(form));
+        cache.flush();
+    };
+}
 
 PlainModel::PlainModel() = default;
 
@@ -8809,8 +8826,11 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     const double pool0 = disp_.ms_plan + disp_.ms_actq + disp_.ms_jobs + disp_.ms_run;
     // while the form is timed, the one-row windows take the two in turns (the same tokens either way)
     const bool kv_cpu_split = kv_split_active(pos, T);
+    const int kv_format = opt_.kv_int8 | (opt_.kv_q4 << 1) | (opt_.kv_tcq << 3) | (opt_.kv_i4r << 6);
+    if (T == 1 && !kv_cpu_split)
+        step_form_.init_probe(cs_, "plain", dense_, le_ - lb_, spec_.n_embd, kv_format);
     const bool timing = !kv_cpu_split && step_form_.form() == -1 && T == 1;
-    const bool eager = kv_cpu_split || step_form_.form() == 1 || (timing && step_form_.straight());
+    bool eager = kv_cpu_split || step_form_.form() == 1 || (timing && step_form_.straight());
     const bool res = !eager && res_window(moe_trunk_, moe_local_.data(), err);
     const k::QsaShapes qs = attn_shapes();
     // Runtime QSA disabled (!qsa_runtime_on_, e.g. multimodal dense policy): keep indexer keys current and attend
@@ -8885,7 +8905,14 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
     }
     auto& ex = use_short_slot ? sexec_ : exec_;
     auto& sg = use_short_slot ? ssegs_ : segs_;
-    if (!err.empty() || (!eager && !res && !record(T, false, err))) return false;
+    if (!err.empty()) return false;
+    if (!eager && !res && !record(T, false, err)) {
+        if (!dense_ || !strata::gpu::device_sync()) return false;
+        std::fprintf(stderr, "xestrata plain: decode graph recording failed (%s); using direct submission\n", err.c_str());
+        step_form_.select(1);
+        eager = true;
+        err.clear();
+    }
     if (!eager && !res) {
         if (use_short_slot) sexec_qsa_mode_[(size_t) T] = target;
         else exec_tw_[(size_t) T] = target;
@@ -10107,7 +10134,7 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
     return true;
 }
 
-strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err) {
+strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err, uint64_t cvec_digest) {
     if (ernie_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
         return {};
     }
@@ -10115,7 +10142,25 @@ strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err) 
         return forward(toks, n, pos0, out, nullptr, e, false);
     };
     auto do_reset = [&](std::string& e) -> bool { return reset(e); };
-    return strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err);
+    std::string key;
+    if (next_.empty() && !cpu_tail_ && strata::spec::wide_calib_enabled() && strata::env_auto("TUNE_CACHE") != 0) {
+        std::vector<SessionModelFile> files;
+        for (auto& path : strata::gguf_split_paths(opt_.gguf)) files.push_back({"weights", std::move(path)});
+        uint64_t fp = 0;
+        std::string fp_err;
+        if (session_model_fingerprint(files, fp, fp_err)) {
+            const std::string kv = tune_fields({opt_.kv_int8, opt_.kv_q4, opt_.kv_tcq, opt_.kv_i4r,
+                                                attn_shapes().page_size, opt_.kv_ram});
+            key = wide_probe_key(fp, opt_.max_t, kv, strata::kernels::cvec_enabled() ? cvec_digest : 0);
+        }
+    }
+    const OnDevice on(dev_);
+    auto& queue = Runtime::get().stream(cs_);
+    strata::spec::WideCalibResult result;
+    if (load_wide_probe(queue, key, opt_.max_t, result)) return result;
+    result = strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err);
+    if (err.empty()) save_wide_probe(queue, key, result);
+    return result;
 }
 
 bool PlainModel::pipelined_spec() const {

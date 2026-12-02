@@ -13,11 +13,13 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/per_device.hpp"
+#include "strata/core/probe_cache.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_bf16_gemv
 #include "strata/kernels/device_arch_tag.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -534,6 +536,28 @@ void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream,
         need_multi = mt >= 2 && table.rows_mask.count({n_in, n_out}) == 0;
     }
     if (!need_t1 && !need_multi) return;
+    const auto shape = std::make_pair(n_in, n_out);
+    const auto key = core::tune_fields({n_in, n_out, mt});
+    if (need_t1) {
+        int64_t val[1]{};
+        if (core::probe_load(q, "probe.bf16_gemv_t1", key, val) && val[0] >= 0 && val[0] <= 3) {
+            std::lock_guard<std::mutex> lock(table.mutex);
+            table.t1_form[shape] = (int) val[0];
+            need_t1 = false;
+        }
+    }
+    if (need_multi) {
+        if (const auto val = core::TuneCache(q).get("probe.bf16_gemv", key)) {
+            uint32_t mask = 0;
+            const auto [end, ec] = std::from_chars(val->data(), val->data() + val->size(), mask, 16);
+            if (ec == std::errc{} && end == val->data() + val->size() && (mask & ~((2u << mt) - 4u)) == 0) {
+                std::lock_guard<std::mutex> lock(table.mutex);
+                table.rows_mask[shape] = mask;
+                need_multi = false;
+            }
+        }
+    }
+    if (!need_t1 && !need_multi) return;
     const size_t x_rows = (size_t) (need_multi ? mt : 1);
     float* x = sycl::malloc_device<float>(x_rows * (size_t) n_in, q);
     uint16_t* w_own = w_dev == nullptr ? sycl::malloc_device<uint16_t>((size_t) n_out * (size_t) n_in, q) : nullptr;
@@ -587,7 +611,8 @@ void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream,
                      (long long) n_in, (long long) n_out, kNames[best],
                      t_min[0] / reps, t_min[1] / reps, t_min[2] / reps, t_min[3] / reps);
         std::lock_guard<std::mutex> lock(table.mutex);
-        table.t1_form[{n_in, n_out}] = best;
+        table.t1_form[shape] = best;
+        core::probe_save(q, "probe.bf16_gemv_t1", key, std::to_string(best));
     }
     if (need_multi) {
         // timed as the engine runs them: launches of each form in a graph, the two graphs replayed in turns (the first
@@ -621,7 +646,10 @@ void bf16_gemv_fp32_mmvf_multi_tune(int64_t n_in, int64_t n_out, void* stream,
                          (long long) n_in, (long long) n_out, counts.c_str());
         }
         std::lock_guard<std::mutex> lock(table.mutex);
-        table.rows_mask[{n_in, n_out}] = mask;
+        table.rows_mask[shape] = mask;
+        char hex[8];
+        const auto result = std::to_chars(hex, hex + sizeof(hex), mask, 16);
+        if (result.ec == std::errc{}) core::probe_save(q, "probe.bf16_gemv", key, std::string(hex, result.ptr));
     }
     sycl::free(x, q); sycl::free(w_own, q); sycl::free(y, q);
 }

@@ -17,6 +17,7 @@
 #include "strata/core/per_device.hpp"
 #include "strata/core/timed_choice.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/probe_cache.hpp"
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
@@ -2160,6 +2161,10 @@ bool merge_prefetch(sycl::queue& queue, int n_slots, size_t n_head) {
     n_slots = std::max(n_slots, 64);
     if (const auto cached = choices.get(queue.get_device(), key)) return *cached;
     if (core::timing_depth != 0) return false;
+    const auto disk_key = core::tune_fields({HD, G, (int64_t) n_head});
+    int64_t val[1]{};
+    if (core::probe_load(queue, "probe.attn_merge", disk_key, val) && (val[0] == 0 || val[0] == 1))
+        return choices.put(queue.get_device(), key, val[0] != 0);
     sycl::queue probe(queue.get_context(), queue.get_device(), sycl::property::queue::in_order{});
     const size_t n_ml = (size_t) n_slots * n_head, n_acc = n_ml * HD;
     float* acc = sycl::malloc_device<float>(n_acc, probe);
@@ -2181,6 +2186,7 @@ bool merge_prefetch(sycl::queue& queue, int n_slots, size_t n_head) {
         const auto measured = core::timed_choice({{[&] { return run(false); }}, {[&] { return run(true); }}},
                                                  [&] { probe.wait_and_throw(); }, 5, 1.05, 0.005);
         pick = measured.pick == 1;
+        core::probe_save(queue, "probe.attn_merge", disk_key, pick ? "1" : "0");
         std::fprintf(stderr, "xestrata: attention merge %s (%d slots, %zu heads of %d; %.1f / %.1f us)\n",
                      pick ? "prefetch" : "plain", n_slots, n_head, HD, measured.seconds[0] * 1e6 / 8,
                      measured.seconds[1] * 1e6 / 8);
@@ -2208,6 +2214,10 @@ bool percell_pick(sycl::queue& queue, int kv_mode, int64_t cap, const QsaShapes&
     const Key key{i8 ? 1 : 0, core::timed_key_class(cap), (int) s.n_head, split};
     if (const auto cached = choices.get(queue.get_device(), key)) return *cached;
     if (core::timing_depth != 0 || s.page_size <= 0) return false;
+    const auto disk_key = core::tune_fields({HD, G, i8, core::timed_key_class(cap), s.n_head, split});
+    int64_t val[1]{};
+    if (core::probe_load(queue, "probe.attn_percell", disk_key, val) && (val[0] == 0 || val[0] == 1))
+        return choices.put(queue.get_device(), key, val[0] != 0);
     sycl::queue probe(queue.get_context(), queue.get_device(), sycl::property::queue::in_order{});
     const int64_t ps = s.page_size, pages = (std::min<int64_t>(cap, 32768) + ps - 1) / ps, cells = pages * ps;
     const int nkv = (int) s.n_head_kv * split;
@@ -2296,6 +2306,7 @@ bool percell_pick(sycl::queue& queue, int kv_mode, int64_t cap, const QsaShapes&
     }
     for (void* x : owned)
         if (x) sycl::free(x, probe);
+    if (ok) core::probe_save(queue, "probe.attn_percell", disk_key, pick ? "1" : "0");
     return choices.put(queue.get_device(), key, pick);
 }
 

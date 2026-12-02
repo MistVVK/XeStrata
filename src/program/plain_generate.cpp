@@ -4343,7 +4343,7 @@ int plain_main(int argc, char** argv) {
         (serve || opt.suffix_draft > 0 || opt.lookup_chain > 0 || model.drafts() > 0 || dr.loaded ||
          strata::spec::CopyEditDrafter::copy_index_enabled())) {
         std::string cerr;
-        wide_calib = model.calibrate_wide_copy(cerr);
+        wide_calib = model.calibrate_wide_copy(cerr, cvecs.digest);
         if (!cerr.empty())
             std::fprintf(stderr, "xestrata (%s): wide-copy calibration skipped: %s\n", arch.c_str(), cerr.c_str());
     }

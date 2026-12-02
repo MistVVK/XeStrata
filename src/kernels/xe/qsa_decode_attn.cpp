@@ -173,7 +173,7 @@ int split_for(int g, int64_t n_kv, int hd) {
 }
 
 template <int HD, int G>
-Form time_forms(void* stream, const QsaShapes& s, int64_t cells) {
+Form time_forms(void* stream, const QsaShapes& s, int64_t cells, bool& measured) {
     Form f;
     const int ncs[3] = {2, 4, 8};
     double t[3];
@@ -182,7 +182,8 @@ Form time_forms(void* stream, const QsaShapes& s, int64_t cells) {
         t[i] = time_form<HD, G>(stream, s, cells, ncs[i], 1);
         if (t[i] >= 0.0 && (t[pick] < 0.0 || t[i] < t[pick])) pick = i;
     }
-    f.nc = ncs[pick];
+    measured = t[pick] >= 0.0;
+    f.nc = measured ? ncs[pick] : 2;
     f.split = split_for(G, s.n_head_kv, HD);
     std::fprintf(stderr, "xestrata: the decode attention (%lld/%lld heads of %d) takes %d cells a step (timed at %lld "
                          "cells: 2: %.0f us, 4: %.0f, 8: %.0f) and splits a KV head's heads %d ways\n",
@@ -255,7 +256,19 @@ void qsa_dense_attn_tune(const QsaShapes& s, int64_t max_cells, void* stream) {
     auto& q = queue_for(stream);
     const int64_t cells = std::min<int64_t>(max_cells, 16384);
     with_shape(s, [&]<int HD, int G>() {
-        form_store<HD, G>().get(q.get_device(), [&] { return time_forms<HD, G>(stream, s, cells); });
+        form_store<HD, G>().get(q.get_device(), [&] {
+            const auto key = core::tune_fields({s.head_dim, s.n_head, s.n_head_kv, s.page_size, cells});
+            int64_t values[2]{};
+            if (core::probe_load(q, "probe.qsa_decode", key, values) &&
+                (values[0] == 2 || values[0] == 4 || values[0] == 8) &&
+                values[1] >= 1 && values[1] <= G && G % values[1] == 0 &&
+                with_split<HD>(G / (int) values[1], []<int>() {}))
+                return Form{(int) values[0], (int) values[1]};
+            bool measured = false;
+            const Form f = time_forms<HD, G>(stream, s, cells, measured);
+            if (measured) core::probe_save(q, "probe.qsa_decode", key, core::tune_fields({f.nc, f.split}));
+            return f;
+        });
     });
 }
 

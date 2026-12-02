@@ -146,6 +146,11 @@ StepForm::StepForm(const char* env) {
     if (e != nullptr && (e[0] == '0' || e[0] == '1')) form_ = e[0] - '0';
 }
 
+void StepForm::select(int form) {
+    form_ = form;
+    if (store_probe_) store_probe_(form);
+}
+
 void StepForm::timed(double ms, const char* who, const char* what) {
     if (form_ != -1) return;
     if (setup_) {   // a step that set up or recorded: not counted
@@ -154,7 +159,7 @@ void StepForm::timed(double ms, const char* who, const char* what) {
     }
     if (trial_ >= 2) ms_[(trial_ & 1) == 0 ? 1 : 0] += ms;
     if (++trial_ == 10) {
-        form_ = ms_[1] < ms_[0] ? 1 : 0;
+        select(ms_[1] < ms_[0] ? 1 : 0);
         std::fprintf(stderr, "%s: %s %s (timed: %.2f ms with a graph, %.2f ms without)\n", who, what,
                      form_ == 1 ? "without a graph" : "with a graph", ms_[0] / 4, ms_[1] / 4);
     }
@@ -184,21 +189,26 @@ bool StepForm::run(uint64_t key, void* stream, const std::function<void()>& body
             body();
             want = outputs();
         }
-        if (!gpu::begin_capture(stream)) return fail(err, "begin_capture");
+        if (!gpu::begin_capture(stream)) {
+            if (!gpu::stream_sync(stream)) return fail(err, "begin_capture");
+            select(1);
+            body();
+            return true;
+        }
         gpu::Graph* g = nullptr;
         try {
             body();
         } catch (const std::exception& e) {
             gpu::abandon_capture(stream);
             std::fprintf(stderr, "xestrata: a step could not be recorded (%s); its steps go straight\n", e.what());
-            form_ = 1;
+            select(1);
             body();
             return true;
         }
         if (!gpu::end_capture(stream, &g)) {
             std::fprintf(stderr, "xestrata: a step could not be recorded (%s); its steps go straight\n",
                          gpu::last_error());
-            form_ = 1;
+            select(1);
             body();
             return true;
         }
@@ -213,7 +223,7 @@ bool StepForm::run(uint64_t key, void* stream, const std::function<void()>& body
                 for (size_t i = 0; i < std::min(got.size(), want.size()); ++i) differ += got[i] != want[i];
                 std::fprintf(stderr, "xestrata: a recorded step gave other results than the step itself (%zu of %zu "
                                      "bytes); its steps go straight\n", differ, want.size());
-                form_ = 1;
+                select(1);
                 body();
             }
             return true;

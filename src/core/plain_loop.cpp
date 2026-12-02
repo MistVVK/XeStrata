@@ -5228,6 +5228,8 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
     const PlainModel::LoopState::GraphKey gkey{M, n_active_slots, save_ring, rec_ds, qsa_sparse, moe_needs_host,
                                                is_prefill};
     const bool qsa_step_even = !L.qsa.loaded || L.qsa.n_new == 0;
+    if (allow_timing && graph_eligible && qsa_step_even)
+        step_form.init_probe(cs, "loop", false, L.n_visits, L.D, 0);   // FP16 KV
     const bool timing_this = allow_timing && graph_eligible && step_form.form() == -1 && qsa_step_even;
     if (timing_this && (!L.has_timing_key || !(L.timing_key == gkey))) {
         // Key changed before 10 homogeneous trials finished (e.g., short BGEN M=2->1, QSA threshold
@@ -5315,7 +5317,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
                         for (auto* cg : cap_segs) strata::gpu::graph_destroy(cg);
                         cap_segs.clear();
                         capturing_ok = false;
-                        step_form.fix(1);
+                        step_form.select(1);
                         emit_range(seg_ranges[si].first, seg_ranges[si].second);
                     }
                 } else {
@@ -5422,7 +5424,7 @@ static bool run_loop_forward(PlainModel& self, PlainModel::LoopState& L, const M
         if (L.timing_trial >= 2) L.timing_ms[(L.timing_trial & 1) == 0 ? 1 : 0] += gpu_ms;
         if (++L.timing_trial == 10) {
             const int chosen = L.timing_ms[1] < L.timing_ms[0] ? 1 : 0;
-            step_form.fix(chosen);
+            step_form.select(chosen);
             std::fprintf(stderr, "xestrata (inkling2_loop): the decode loop %s (timed: %.2f ms with a graph, "
                                  "%.2f ms without)\n",
                          chosen == 1 ? "without a graph" : "with a graph", L.timing_ms[0] / 4.0,
