@@ -4623,8 +4623,8 @@ bool PlainModel::open_experts(std::string& err) {
         disp_.route_rec_layers = s.n_moe_layers();
         disp_.route_rec_t = opt_.max_t;
         disp_.route_rec.assign((size_t) (s.n_moe_layers() * opt_.max_t * s.n_expert_used), -1);
-        prompt_routed_.assign((size_t) (L * E), 0);
     }
+    if (!disp_.usage.empty() || lend_prompt_refill_enabled()) prompt_routed_.assign((size_t) (L * E), 0);
     trunk_layers_.assign(moe_local_.begin(), moe_local_.begin() + moe_trunk_);
     // (also after the RAM copy of what no VRAM tier holds is pinned, and on a later stage once the root's RAM is
     // registered on its GPU: finish_experts)

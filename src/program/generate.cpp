@@ -13775,6 +13775,7 @@ int main(int argc, char** argv) {
                 while (st + 1 < (int) stages.size() && i / g.n_expert >= stages[(size_t) st + 1]->lb) ++st;
                 return st;
             };
+            std::vector<std::vector<int64_t>> lend_seen(stages.size() + 1);
             auto refill = [&](std::string& e) -> bool {
                 if (lent_now.empty()) return true;
                 tr("refill start", (long long) lent_now.size());
@@ -13782,14 +13783,19 @@ int main(int argc, char** argv) {
                 for (int st = -1; st < (int) stages.size(); ++st) {
                     strata::core::ExpertCache& c = st < 0 ? xcache : stages[(size_t) st]->cache;
                     const strata::core::OnDevice on(st < 0 ? -1 : stages[(size_t) st]->dev);
+                    auto& pf = st < 0 ? sp : stages[(size_t) st]->sp;
+                    std::vector<strata::core::LendSlot> loan;
+                    for (const auto& item : lent_now)
+                        if (stage_at(item.first) == st) loan.push_back(item);
+                    if (loan.empty()) continue;
+                    if (!pf.finish_loan(e)) return false;
+                    strata::core::plan_lend_refill(loan, pf.stats().routed, lend_seen[st < 0 ? 0 : (size_t) st + 1], host_res,
+                                                  g.n_expert, c, *srcp);
                     std::vector<StagedFillItem> stage_items;
-                    stage_items.reserve(lent_now.size());
-                    for (const auto& [i, slot] : lent_now) {
-                        if (stage_at(i) != st) continue;
-                        stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
-                        host_res[(size_t) i] = slot;
-                    }
+                    stage_items.reserve(loan.size());
+                    for (const auto& [i, slot] : loan) stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
                     if (!fill_slots_staged(c, stage_items, srcp, fill_tmp, e)) return false;
+                    for (const auto& [i, slot] : loan) host_res[(size_t) i] = slot;
                 }
                 res_upload();
                 lent_now.clear();
@@ -13810,6 +13816,10 @@ int main(int argc, char** argv) {
                 if (want != sp.chunk() || first != lend_first_now) {
                     if (!sp.relayout(want, xcache.device_slot(first), lend_bytes(first), e)) return false;
                     lend_first_now = first;
+                }
+                if (strata::core::lend_prompt_refill_enabled()) {
+                    lend_seen[0] = sp.stats().routed;
+                    for (size_t j = 0; j < stages.size(); ++j) lend_seen[j + 1] = stages[j]->sp.stats().routed;
                 }
                 // CUDA0's layers, then each later stage's from its own cache (a slot number names a slot of the cache
                 // of the GPU that runs the layer)
@@ -16550,19 +16560,29 @@ int main(int argc, char** argv) {
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
+            if (!prefill.finish_loan(err)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
+            const auto original_lent = lent;
+            strata::core::plan_lend_refill(lent, prefill.stats().routed, {}, host_res, g.n_expert, xcache, *srcp);
             std::vector<StagedFillItem> stage_items;
             stage_items.reserve(lent.size());
-            for (const auto& [i, slot] : lent) {
-                stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
-                host_res[(size_t) i] = slot;
-            }
+            for (const auto& [i, slot] : lent) stage_items.push_back({i / g.n_expert, i % g.n_expert, slot});
             if (!fill_slots_staged(xcache, stage_items, srcp, fill_tmp, err)) {
                 std::fprintf(stderr, "xestrata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
+            size_t replaced = 0;
+            for (size_t j = 0; j < lent.size(); ++j) {
+                const auto [i, slot] = lent[j];
+                replaced += original_lent[j].first != i;
+                xcache.replace_resident(original_lent[j].first, i, slot);
+                host_res[(size_t) i] = slot;
+            }
             strata::gpu::copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t));
-            std::fprintf(stderr, "xestrata generate: %zu lent slots refilled in %.1f ms\n", lent.size(),
-                         std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
+            std::fprintf(stderr, "xestrata generate: %zu lent slots refilled in %.1f ms (%zu prompt replacements)\n", lent.size(),
+                         std::chrono::duration<double, std::milli>(Clock::now() - tr).count(), replaced);
         }
         prefill_batched_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
         prefill_ms += prefill_batched_ms;
@@ -17307,6 +17327,9 @@ int main(int argc, char** argv) {
 #endif
         const long long majflt0 = major_faults();
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
+        const int64_t hits0 = drive.d.cache_hits;
+        const int64_t refused0 = drive.d.cache_refused;
+        const int64_t offload0 = drive.d.offload_entries;
         // the low-RAM mode's tiers during the decode only (the startup fill and the prompt read files too)
         const int64_t file_reads0 = src.file_reads(), ram_reads0 = src.ram_reads();
         const uint64_t file_bytes0 = src.file_read_bytes();
@@ -17961,6 +17984,11 @@ int main(int argc, char** argv) {
                         ver.ms_commit / (double) rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        const int64_t hits = drive.d.cache_hits - hits0;
+        const int64_t routed = hits + (drive.d.cache_refused - refused0) + (drive.d.offload_entries - offload0);
+        if (routed > 0)
+            std::printf("%-24s %.2f%% (%lld hits / %lld routed entries)\n", "decode L1 hit rate",
+                        100.0 * (double) hits / (double) routed, (long long) hits, (long long) routed);
         if (rounds > 0 && src.resident_count() > 0)
             std::printf("%-24s %lld blobs from the resident copy in RAM while decoding (%lld experts, %.2f GiB)\n",
                         "resident tier", (long long) (src.ram_reads() - ram_reads0), (long long) src.resident_count(),

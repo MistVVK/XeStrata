@@ -223,6 +223,7 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
         g.identity = false;
         return true;
     }
+    if (lend_prompt_refill_enabled()) prompt_refill_seen_ = prompt_routed_;
     const int64_t L = n_moe_, E = spec_.n_expert, n = cache_.slots();   // the live slots (--vram-elastic's shrinks)
     const uint64_t* off = cache_.slot_offsets();
     if (borrow_first_ >= 0 || off == nullptr || L <= 0 || n < 2) { err = "plain prompt: no tier to borrow from"; return false; }
@@ -283,11 +284,27 @@ bool PlainModel::prompt_return(std::string& err) {
     const int64_t LS = (int64_t) moe_local_.size(), n = cache_.slots();
     if (dense_) borrow_first_ = -1;   // its own buffers: nothing to give back
     if (borrow_first_ < 0 || LS <= 0) return true;   // a borrow needs slots, and slots need MoE layers
-    if (borrow_first_ < n) short_prefill_graphs_.clear(cs_);   // W0-4 §2.3 B.2: borrowed tier slots released
+    const bool lent = borrow_first_ < n;
+    if (lent) short_prefill_graphs_.clear(cs_);   // W0-4 §2.3 B.2: borrowed tier slots released
     const auto& lay = k::cpu::expert_layout();
-    if (!strata::gpu::stream_sync(cs_)) { err = std::string("plain prompt: ") + strata::gpu::last_error(); return false; }
+    const bool compute = strata::gpu::stream_sync(cs_);
+    const bool copies = !lent || !prompt_gemm_ || !prompt_gemm_->xs || strata::gpu::stream_sync(prompt_gemm_->xs);
+    if (!compute || !copies) { err = std::string("plain prompt: ") + strata::gpu::last_error(); return false; }
     for (int64_t s = borrow_first_; s < n; ++s) free_[(size_t) slot_layer_[(size_t) s]].push_back((int32_t) s);
     borrow_first_ = -1;
+    if (lent && prompt_gemm_) prompt_gemm_->gemm.rebind(nullptr, 0);
+    if (!borrowed_res_.empty() && lend_prompt_refill_enabled()) {
+        const int64_t E = spec_.n_expert;
+        std::vector<size_t> used(free_.size(), 0);
+        std::vector<LendSlot> loan;
+        loan.reserve(borrowed_res_.size());
+        for (const auto& [l, e] : borrowed_res_) {
+            const auto& f = free_[(size_t) l];
+            loan.emplace_back((int32_t) (l * E + e), f[f.size() - 1 - used[(size_t) l]++]);
+        }
+        plan_lend_refill(loan, prompt_routed_, prompt_refill_seen_, res_, E, cache_, *src_);
+        for (size_t i = 0; i < loan.size(); ++i) borrowed_res_[i].second = (int32_t) (loan[i].first % E);
+    }
     // the experts the prompt displaced, back into the slots: straight from pinned RAM, else through fill_slot
     for (const auto& [l, e] : borrowed_res_) {
         auto& f = free_[(size_t) l];
@@ -716,7 +733,7 @@ void PlainModel::prompt_dense_calibrate() {
         // C2 (.rad): calibrate FP16-compute vs FP32-compute on `sh_gate` (or `gu_all`) so GPUs where FP16 sums are
         // >= 1.2x faster (e.g. NVIDIA Ada/Ampere cublasLt FP16) enable the 16-bit downstream path automatically.
         const W& rw = blocks_.front().gu_all.iq != nullptr ? blocks_.front().gu_all : w;
-        if (rw.iq == nullptr || !prompt_gemm().gemm.half_ok(cs_) || P.gemm_scratch == nullptr || P.gemm_elems < rw.n_in * 16)
+        if (rw.iq == nullptr || !prompt_gemm().gemm.half_ok(cs_) || P.gemm_scratch == nullptr || P.gemm_elems < (int64_t) rw.n_in * 16)
             return;
         const int64_t hi = P.T;
         const int64_t nr = std::min<int64_t>(rw.n_out, (P.gemm_elems / rw.n_in / 16) * 16);
@@ -1961,7 +1978,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     try {
         // the chunk's routes, every MoE layer's, for the adaptive tier's counts (below, after the chunk)
         const int64_t L = n_moe_;
-        std::vector<int32_t> routes(disp_.usage.empty() ? 0 : (size_t) (L * P.T * K));
+        std::vector<int32_t> routes(prompt_routed_.empty() ? 0 : (size_t) (L * P.T * K));
         const int64_t c_last = std::min(n, c_end);
         if (c_last > c_begin) ring_advance(pos + c_begin, c_last - c_begin);
         // the position after the last staging copies (an event of this call's)
@@ -4305,7 +4322,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                     ++cnt[(size_t) e];
                 }
                 for (int32_t e = 0; e < E; ++e) off_e[(size_t) e + 1] = off_e[(size_t) e] + cnt[(size_t) e];
-                if (!disp_.usage.empty() && ml >= 0 && ml < n_moe_ && is_trunk_moe[(size_t) ml]) {
+                if (!prompt_routed_.empty() && ml >= 0 && ml < n_moe_ && is_trunk_moe[(size_t) ml]) {
                     for (int32_t e = 0; e < E; ++e) prompt_routed_[(size_t) (ml * E + e)] += cnt[(size_t) e];
                 }
 

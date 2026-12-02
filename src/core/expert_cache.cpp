@@ -4,6 +4,8 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/expert_source.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/platform/env.hpp"
 
@@ -158,6 +160,57 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+bool lend_prompt_refill_enabled() {
+    static const bool enabled = [] {
+        const char* v = strata::env_get("LEND_PROMPT_REFILL");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool expert_ram_backed(const ExpertSource& source, int64_t layer, int64_t expert) {
+    if (const auto* file = dynamic_cast<const FileExpertSource*>(&source))
+        return file->resident_blob(layer, expert) != nullptr;
+    return !source.transient(layer, expert);
+}
+
+void plan_lend_refill(std::vector<LendSlot>& lent, const std::vector<int64_t>& routed,
+                      const std::vector<int64_t>& seen, const std::vector<int32_t>& resident, int64_t experts,
+                      const ExpertCache& cache, const ExpertSource& source) {
+    if (!lend_prompt_refill_enabled() || lent.empty() || routed.size() != resident.size()) return;
+    auto count = [&](size_t i) { return routed[i] - (seen.size() == routed.size() ? seen[i] : 0); };
+    const auto& layout = kernels::cpu::expert_layout();
+    std::vector<uint8_t> occupied(resident.size(), 0);
+    for (const auto& item : lent) occupied[(size_t) item.first] = 1;
+    // Coldest displaced experts first. Keep their slots as-is on ties or without new routing observations.
+    std::vector<size_t> order(lent.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return count((size_t) lent[a].first) < count((size_t) lent[b].first);
+    });
+    std::vector<std::vector<int32_t>> candidates(resident.size() / (size_t) experts);
+    for (size_t i = 0; i < resident.size(); ++i) {
+        if (resident[i] >= 0 || occupied[i] || count(i) <= 0) continue;
+        candidates[i / (size_t) experts].push_back((int32_t) i);
+    }
+    for (auto& row : candidates)
+        std::stable_sort(row.begin(), row.end(), [&](int32_t a, int32_t b) { return count(a) > count(b); });
+    for (size_t j : order) {
+        auto& [i, slot] = lent[j];
+        const int64_t l = i / experts;
+        if (!expert_ram_backed(source, l, i % experts)) continue;
+        for (int32_t in : candidates[(size_t) l]) {
+            if (count(in) <= count(i)) break;
+            // Do not turn either a refill or the displaced expert into an SSD read.
+            if (occupied[(size_t) in] || layout.blob_bytes(l, in % experts) > cache.slot_capacity(slot) ||
+                !expert_ram_backed(source, l, in % experts)) continue;
+            occupied[(size_t) in] = 1;
+            i = in;
+            break;
+        }
+    }
 }
 
 ExpertCache::~ExpertCache() { close(); }
@@ -671,6 +724,13 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (next_free_ >= live_slots_) return kNotResident;   // full: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
+}
+
+void ExpertCache::replace_resident(int32_t out, int32_t in, int32_t slot) {
+    if (out != in && residency_[(size_t) out] == slot && residency_[(size_t) in] == kNotResident) {
+        residency_[(size_t) out] = kNotResident;
+        residency_[(size_t) in] = slot;
+    }
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {

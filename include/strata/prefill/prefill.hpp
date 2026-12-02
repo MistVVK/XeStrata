@@ -271,6 +271,8 @@ public:
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
 
+    /// Drain all writers before the expert tier writes over borrowed rows and GEMM scratch.
+    bool finish_loan(std::string& err);
     const PrefillStats& stats() const { return stats_; }
     void set_stats(const PrefillStats& stats) { stats_ = stats; }
 

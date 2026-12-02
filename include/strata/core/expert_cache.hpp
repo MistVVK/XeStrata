@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "strata/core/vmm.hpp"
@@ -80,6 +81,15 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 /// so a reader (the next start) never sees half a file.  False with `err` when it could not be written.
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
+
+bool lend_prompt_refill_enabled();
+
+/// One reserved slot and the index (layer * experts + expert) of the expert it displaced.
+using LendSlot = std::pair<int32_t, int32_t>;
+/// Keep the original per-layer slot budget. Replace only when a hotter, nonresident expert fits and has RAM backing.
+void plan_lend_refill(std::vector<LendSlot>& lent, const std::vector<int64_t>& routed,
+                      const std::vector<int64_t>& seen, const std::vector<int32_t>& resident, int64_t experts,
+                      const class ExpertCache& cache, const class ExpertSource& source);
 
 class ExpertCache {
 public:
@@ -161,6 +171,8 @@ public:
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+    /// Update the bootstrap table used by single-token decode after a synchronous refill.
+    void replace_resident(int32_t out, int32_t in, int32_t slot);
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///

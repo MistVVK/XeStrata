@@ -1426,6 +1426,11 @@
     "src/core/conversation_arena.cpp:19"
    ]
   },
+  "LEND_PROMPT_REFILL": {
+   "reads": [
+    "src/core/expert_cache.cpp:289"
+   ]
+  },
   "LFUSE_GATE": {
    "reads": [
     "src/core/verify.cpp:1587"
