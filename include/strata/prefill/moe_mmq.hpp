@@ -154,6 +154,15 @@ struct ExpertLaunches {
 int64_t int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blob, int64_t fallback,
                         const ExpertLaunches& launches);
 
+/// The most rows an expert of format `f` (`blob` bytes) whose FP16 products take its weights straight from their GGUF
+/// blocks where they lie (the expert cache's slot or a staging buffer: kernels::iq_gemm_grouped_f16, dequantized in
+/// local memory to the bits dequant_f16 writes) rather than dequantized into the group's FP16 buffers (dq_gu, dq_d)
+/// and multiplied there; 0: none.  Timed the first time a GPU and format are asked (both ways at each row count, up
+/// to where the straight products lose) and kept; XESTRATA_DIRECT_L1_EXPERT_GEMM=0 takes the untimed bound from before
+/// (kernels::kIqGemmTileRows for the i-quants, none for the K-quant and legacy formats).  int8_rows_below times the
+/// FP16 path with it.
+int64_t direct_rows_most(const kernels::cpu::NativeFmt& f, size_t blob);
+
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
 

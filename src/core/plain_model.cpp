@@ -3859,6 +3859,11 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         b.int8 = false;
         b.int8_below = INT64_MAX;
     }
+    // the FP16 path's straight products timed for each layer's format here (prefill::mmq::direct_rows_most, kept), not
+    // in the first prompt
+    if (const auto& lay = k::cpu::expert_layout(); !dense_ && lay.native && !lay.mixed())
+        for (size_t l = 0; l < lay.fmt.size(); ++l)
+            (void) prefill::mmq::direct_rows_most(lay.fmt[l], (size_t) lay.blob_bytes((int64_t) l));
     // Largest dense weight (C1): dynamically sized from W0-3 PrefillVramBudget (Tier 1) rather than a fixed 64 MiB cap.
     int64_t max_w_elems = 0, max_w_k = 0;
     dense_weight_bounds(max_w_elems, max_w_k);

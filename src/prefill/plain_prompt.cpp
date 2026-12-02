@@ -1185,12 +1185,12 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                            cpu_experts.push_back(e);
                        });
     }
-    // The FP16 path's resident experts of at most kIqGemmTileRows rows: their products iq_gemm_grouped_f16 takes straight
-    // from their GGUF blocks in the cache (dequantized in local memory to the same FP16 values: the same bits as
-    // dequantizing and multiplying, without writing the dequantized weights), as Qwen3.8-Flash-Next's prompt does
-    // (prefill.cpp); more rows than one work-group's would decode the weights again per group.  Gate and up of one type,
-    // the rows of up right after gate's; the f16_from_blocks form.  STRATA_PREFILL_FUSED=0: every expert
-    // dequantized.
+    // The FP16 path's resident experts of at most direct_rows_most rows: their products iq_gemm_grouped_f16 takes
+    // straight from their GGUF blocks in the cache (dequantized in local memory to the same FP16 values: the same bits
+    // as dequantizing and multiplying, without writing the dequantized weights), as Qwen3.8-Flash-Next's prompt does
+    // (prefill.cpp); past that bound (this GPU's timing) the weights decoded again for each tile of rows cost more than
+    // dequantizing them once.  Gate and up of one type, the rows of up right after gate's; the f16_from_blocks form.
+    // STRATA_PREFILL_FUSED=0: every expert dequantized.
     static const bool fused_on = [] {
         const char* v = strata::env_get("PREFILL_FUSED");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
@@ -1198,8 +1198,9 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     const bool fuse_res = fused_on && !use_mmq && f.has_gate && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
                           f.up_off == (size_t) FF * f.gu_row && k::has_form(k::MatrixForm::f16_from_blocks) &&
                           k::iq_gemm_grouped_ok(f.gu_type, 2 * FF, N) && k::iq_gemm_grouped_ok(f.d_type, N, FF);
+    const int64_t direct_most = fuse_res ? prefill::mmq::direct_rows_most(f, (size_t) lay.blob_bytes(ml)) : 0;
     auto fusable = [&](int64_t e) {
-        return fuse_res && count[(size_t) e] <= k::kIqGemmTileRows && res_[(size_t) (ml * E + e)] >= 0;
+        return fuse_res && count[(size_t) e] <= direct_most && res_[(size_t) (ml * E + e)] >= 0;
     };
     // rows in expert order, the GPU's experts first (their bounds one run; the fusable ones before the others), the
     // CPU's after them
@@ -1471,6 +1472,13 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         }
         if (fetch.valid()) fetch.wait();
         fetch_group(gi + 1);
+        // the launch for the group's own largest expert (Qwen3.8-Flash-Next's): the layer's largest padded every group
+        int64_t maxr = 0;
+        for (int q = 0; q < G; ++q) maxr = std::max<int64_t>(maxr, count[(size_t) experts[g0 + (size_t) q]]);
+        // a group of at most direct_most rows an expert: its products straight from the blobs (cache slots, staging)
+        const bool grp_direct = maxr <= direct_most;
+        fgu.clear();
+        fd.clear();
         for (int q = 0; q < G; ++q) {   // each expert's weights, then FP16
             const int32_t e = experts[g0 + (size_t) q];
             const int32_t sl = res_[(size_t) (ml * E + e)];
@@ -1486,6 +1494,11 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 blob = dst;
             }
             if (f.tail_off != 0) P.h_wtab[g0 + (size_t) q] = blob;
+            if (grp_direct) {
+                fgu.push_back(blob);
+                fd.push_back(blob + f.down_off);
+                continue;
+            }
             uint16_t* dq = P.dq_gu + (size_t) q * P.gu_elems;
             uint16_t* dqd = P.dq_d + (size_t) q * P.d_elems;
             if (il) {
@@ -1506,9 +1519,6 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         const int32_t* hbnd = P.h_bounds + g0;
         const int32_t* dbnd = P.bounds + g0;
         const int64_t r0 = hbnd[0], r1 = hbnd[G];
-        // the launch for the group's own largest expert (Qwen3.8-Flash-Next's): the layer's largest padded every group
-        int64_t maxr = 0;
-        for (int q = 0; q < G; ++q) maxr = std::max<int64_t>(maxr, count[(size_t) experts[g0 + (size_t) q]]);
         if (f.tail_off != 0 &&
             !tables_up({{static_cast<void*>(P.wtab + g0), static_cast<const void*>(P.h_wtab + g0), 2 * (int64_t) G}},
                        cs)) {
@@ -1516,7 +1526,10 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             return false;
         }
         const int64_t gu_rows = f.has_gate ? 2 * FF : FF;
-        if (!prefill::Gemm::f16_groups(P.xs16, P.dq_gu, P.gu_elems, P.gu, hbnd, G, gu_rows, N, cs))
+        if (grp_direct)
+            k::iq_gemm_grouped_f16(f.gu_type, P.xs16, fgu.data(), il ? FF : 0, P.gu, 2 * FF, dbnd, G, maxr, 2 * FF, N,
+                                   cs);
+        else if (!prefill::Gemm::f16_groups(P.xs16, P.dq_gu, P.gu_elems, P.gu, hbnd, G, gu_rows, N, cs))
             k::xmx_gemm_grouped(P.xs16, P.dq_gu, P.gu_elems, P.gu, dbnd, G, maxr, gu_rows, N, cs);
         // h = silu(gate) * up (or SiTU or ReLU^2), then FP16 for the down product
         prefill::mmq::TailAt ta{};
@@ -1531,7 +1544,9 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                                  f.situ_linear_beta);
         }
         kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
-        if (!prefill::Gemm::f16_groups(P.h16, P.dq_d, P.d_elems, P.dm, hbnd, G, N, FF, cs))
+        if (grp_direct)
+            k::iq_gemm_grouped_f16(f.d_type, P.h16, fd.data(), 0, P.dm, N, dbnd, G, maxr, N, FF, cs);
+        else if (!prefill::Gemm::f16_groups(P.h16, P.dq_d, P.d_elems, P.dm, hbnd, G, N, FF, cs))
             k::xmx_gemm_grouped(P.h16, P.dq_d, P.d_elems, P.dm, dbnd, G, maxr, N, FF, cs);
         if (f.tail_off != 0) {
             prefill::mmq::scale_rows_tails(P.dm + r0 * N, N, N, r1 - r0, P.bounds + g0, G, ta, cs);
@@ -4434,6 +4449,10 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                 const bool il = !lay.mixed() && P.int8 && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) && N % 256 == 0;
                 const bool transient = !src_->pinned(ml, 0);
                 const bool bounce = transient && P.h_stage != nullptr && pg.overlap();
+                // the FP16 groups of at most this many rows an expert: straight from the staged blobs
+                const int64_t direct_lm =
+                    use_mmq_l || lay.mixed() ? 0 : prefill::mmq::direct_rows_most(f, (size_t) lay.blob_bytes(ml));
+                std::vector<const void*> dgu, ddn;
 
                 for (size_t gi = 0; gi < grps.size(); ++gi) {
                     const Grp& gp = grps[gi];
@@ -4540,6 +4559,24 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             }
                             pg.mmq.run(dn, cs);
                         }
+                    } else if (gp.maxr <= direct_lm) {
+                        dgu.clear();
+                        ddn.clear();
+                        for (int q = 0; q < ngx; ++q) {
+                            const uint8_t* blob = guard.h_wtab[gp.j0 + (size_t) q];
+                            dgu.push_back(blob);
+                            ddn.push_back(blob + f.down_off);
+                        }
+                        prefill::gather_rows16(lm_hn16, d_row_tok + gp.r0, P.xs16, gp.nr, N, cs);
+                        if (had_gu) k::hadamard_rows_f16(P.xs16, gp.nr, N, had_block, had_sx, cs);
+                        k::iq_gemm_grouped_f16(f.gu_type, P.xs16, dgu.data(), il ? FF : 0, P.gu, 2 * FF,
+                                               d_bounds + gp.b_at, ngx, gp.maxr, 2 * FF, N, cs);
+                        prefill::mmq::swiglu(P.gu, P.hh, gp.nr, FF, il, cs, false, f.act, f.situ_beta,
+                                             f.situ_linear_beta);
+                        kernels::f32_to_f16_bulk(P.hh, P.h16, gp.nr * FF, cs);
+                        if (had_d) k::hadamard_rows_f16(P.h16, gp.nr, FF, had_block, had_sh, cs);
+                        k::iq_gemm_grouped_f16(f.d_type, P.h16, ddn.data(), 0, out_buf, N, d_bounds + gp.b_at, ngx,
+                                               gp.maxr, N, FF, cs);
                     } else {
                         for (int q = 0; q < ngx; ++q) {
                             const size_t j = gp.j0 + (size_t) q;
