@@ -257,6 +257,7 @@ sycl::event launch_append(sycl::queue& q, const KvAppend& p, int kv_heads, int p
             const int64_t j = jp / planes;
             const long long pos = p.step ? (long long) p.step[j * p.step_stride + kStepPos]
                                          : (long long) (p.pos0 + j);
+            if (pos < 0) return;   // uniform across sub-group: skip pad rows in bucketed short-prefill graphs
             const long long page = (long long) p.page_table[pos / page_size];
             const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
             const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
@@ -345,6 +346,7 @@ sycl::event launch_fused_qk_kv(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int
 
             const long long pos = a.step ? (long long) a.step[j * a.step_stride + kStepPos]
                                          : (long long) (a.pos0 + j);
+            if (!is_q && pos < 0) return;   // uniform across sub-group: never write KV for pad rows
 
             // 2. Head RMSNorm (FP32) + NeoX RoPE (FP32) for Q and K.
             if (!is_v) {
@@ -358,7 +360,7 @@ sycl::event launch_fused_qk_kv(sycl::queue& q, const QkNormRopeFwhtKvI4r& a, int
                     for (int k = 0; k < VPL; ++k) y[k] = y[k] * inv_rms * gamma[lane * VPL + k];
                 }
                 if constexpr (N_ROT > 0) {
-                    const int pt = (int) pos;
+                    const int pt = pos >= 0 ? (int) pos : 0;
                     auto rot = [=](int p, float& c, float& s) {
                         const int mp = mrope_pos(mtab, pt, p);
                         if (!rope_tab_cs(tab, mp, p, c, s))

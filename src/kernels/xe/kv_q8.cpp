@@ -95,6 +95,7 @@ void kv_append_cells(const KvAppend& a, const QsaShapes& s, void* stream) {
             const int h = rem / per4, q4_i = rem - h * per4;
             const int d4 = q4_i * 4;
             const long long pos = p.step ? (long long) p.step[j * p.step_stride + kStepPos] : (long long) (p.pos0 + j);
+            if (pos < 0) return;
             const long long page = (long long) p.page_table[pos / page_size];
             const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
             const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
@@ -132,6 +133,7 @@ void kv_append_cells(const KvAppend& a, const QsaShapes& s, void* stream) {
             const int64_t wg = (int64_t) it.get_group(0), jp = wg / ((int64_t) groups * kv_heads);
             const int64_t j = jp / planes;
             const long long pos = p.step ? (long long) p.step[j * p.step_stride + kStepPos] : (long long) (p.pos0 + j);
+            if (pos < 0) return;   // uniform across work-group: skip pad rows in bucketed short-prefill graphs
             const int h = (int) (wg % kv_heads), g = (int) ((wg / kv_heads) % groups), t = (int) it.get_local_id(0);
             const bool is_v = jp % planes == 1;
             const sycl::sub_group sg = it.get_sub_group();

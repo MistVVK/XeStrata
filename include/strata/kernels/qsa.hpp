@@ -94,6 +94,10 @@
 
 #include <cstdint>
 
+namespace strata::core {
+struct ShortPrefillMeta;
+}  // namespace strata::core
+
 namespace strata::kernels {
 
 /// Geometry of one QSA layer.  The real artifact: n_head 24, n_head_kv 2, head_dim 256, n_rot 64,
@@ -184,6 +188,12 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
 /// Generate contiguous prefill positions and counts on the compute stream. Optional outputs may be null.
 void qsa_prompt_steps(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* dense_bounds, int64_t pos0,
                       int64_t rows, const QsaShapes& s, void* stream);
+
+/// Graph-capturable variant of qsa_prompt_steps that reads real_T, pos0 and valid_keys from device memory `meta`
+/// (W0-4 §2.3). Pad rows [real_T, bucket_rows) get step.pos = -1 and n_kv = 0 (skipping KV writes and attention),
+/// while pos_q / pos_k receive finite 0 so RoPE stays in bounds.
+void qsa_prompt_steps_meta(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* dense_bounds,
+                           const core::ShortPrefillMeta* meta, int64_t bucket_rows, const QsaShapes& s, void* stream);
 
 
 /// One token's K and V into the paged FP16 cache, at logical cell `pos`.

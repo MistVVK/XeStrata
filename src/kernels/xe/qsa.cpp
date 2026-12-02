@@ -12,6 +12,7 @@
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/core/graph.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 
@@ -281,6 +282,39 @@ void qsa_prompt_steps(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* d
         }
     });
     finish(stream, e, "qsa_prompt_steps");
+}
+
+void qsa_prompt_steps_meta(int32_t* steps, int32_t* pos_q, int32_t* pos_k, int32_t* dense_bounds,
+                           const core::ShortPrefillMeta* meta, int64_t bucket_rows, const QsaShapes& s, void* stream) {
+    if (bucket_rows <= 0 || meta == nullptr) return;
+    const auto e = queue_for(stream).parallel_for(
+        sycl::range<1>(static_cast<size_t>(bucket_rows)), [=](sycl::id<1> i) {
+            const int64_t row = static_cast<int64_t>(i[0]);
+            const int64_t real_t = static_cast<int64_t>(meta->real_T);
+            const int64_t pos0 = static_cast<int64_t>(meta->pos0);
+            const int64_t valid_keys = static_cast<int64_t>(meta->valid_keys);
+            const bool active = row < real_t;
+            const int64_t pos = active ? (pos0 + row) : -1;
+            const int64_t raw_nkv = pos + 1;
+            const int64_t n_kv = active ? (raw_nkv < valid_keys ? raw_nkv : valid_keys) : 0;
+            if (steps != nullptr) {
+                auto* dst = steps + row * kStepCount;
+                dst[kStepPos] = static_cast<int32_t>(pos);
+                dst[kStepNKv] = static_cast<int32_t>(n_kv);
+                dst[kStepNBid] = static_cast<int32_t>(active ? (n_kv / s.idx_block) : 0);
+                dst[kStepWidth] = static_cast<int32_t>(active ? qsa_selection_width(n_kv, s) : 0);
+            }
+            const int32_t rope_pos = active ? static_cast<int32_t>(pos) : 0;
+            if (pos_q != nullptr)
+                for (int64_t h = 0; h < s.n_head; ++h) pos_q[row * s.n_head + h] = rope_pos;
+            if (pos_k != nullptr)
+                for (int64_t h = 0; h < s.n_head_kv; ++h) pos_k[row * s.n_head_kv + h] = rope_pos;
+            if (row == 0 && dense_bounds != nullptr) {
+                dense_bounds[0] = 0;
+                dense_bounds[1] = static_cast<int32_t>(bucket_rows);
+            }
+        });
+    finish(stream, e, "qsa_prompt_steps_meta");
 }
 
 void kv_append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos,
