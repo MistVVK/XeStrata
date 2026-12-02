@@ -8,6 +8,8 @@
 // the kernel walks the chunk's tokens in order inside one launch.
 #pragma once
 
+#include "strata/prefill/act_contract.hpp"
+
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/prefill/act_contract.hpp"
@@ -53,11 +55,16 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream,
               int64_t h_k = 16, int64_t h_v = 48);
+/// Narrow normalized activations and the two GDN weight slabs in one launch for the FP32-accumulating GEMM.
+void gdn_pack_ab(ActView x, const float* alpha, const float* beta, ActView x16, ActView w16, void* stream);
+/// Read QKV directly from a view of the projection; compute its conv, L2 norm and alpha/beta gates together.
+void gdn_prepare(float* history, ActView qkv, const float* conv_w, float* h, ActView ab, const float* dt,
+                 const float* ssm_a, float* gate, float* beta, float eps, void* stream, int64_t h_k, int64_t h_v);
 /// The recurrence over the chunk, state in registers; y16[t] = rmsnorm(o) * gamma * sigmoid(z) in FP16 (what the
 /// out projection reads; `silu`: * silu(z), qwen35moe's gate); y is FP32 scratch.
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t h_k = 16,
-                    int64_t h_v = 48, bool silu = false);
+                    int64_t h_v = 48, bool silu = false, int64_t z_ld_elems = 0);
 /// KVA (kva.hpp): the same recurrence kernels as gdn_recurrence, the same state bits, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  A state-only late layer has no reader for the output
 /// projection or the gated residual write, nor for their input (z, the gate projection).
