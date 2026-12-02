@@ -14,6 +14,7 @@
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/plain_model.hpp"
+#include "kv_stage_prefetch.hpp"
 #include "strata/core/probe_cache.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/plain_cpu.hpp"
@@ -1675,6 +1676,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
     const k::QsaShapes qs = attn_shapes();
     strata::gpu::Stream cs = cs_;
+    prefill::KvStagePrefetch kv_prefetch(cs, qs, n_pages_, P.kv_stage, page_table_);
+    const auto next_kv_host = [&](int64_t l) -> const k::KvHostPools* {
+        for (++l; l < le_; ++l) {
+            const auto a = blocks_[(size_t) l].attn;
+            if (a >= 0 && kv_streamed((size_t) a)) return &kv_host_[(size_t) a];
+        }
+        return nullptr;
+    };
     prefill::Gemm& gm = prompt_gemm().gemm;
     using prefill::ActDtype;
     using prefill::ActView;
@@ -1831,6 +1840,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
+            kv_prefetch.begin_sweep();
             enc_row0_ = c0;   // the chunk's first row (block_hook_)
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
@@ -2178,19 +2188,13 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
                                           : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                           : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
-                            k::QsaAttnPools stage;
-                            stage.k_pool = P.kv_stage.k_pool; stage.v_pool = P.kv_stage.v_pool;
-                            stage.k_q = P.kv_stage.k_q; stage.v_q = P.kv_stage.v_q;
-                            stage.k_scale = P.kv_stage.k_scale; stage.v_scale = P.kv_stage.v_scale;
-                            stage.k_q4 = P.kv_stage.k_q4; stage.v_q4 = P.kv_stage.v_q4;
-                            stage.k_i4r = P.kv_stage.k_i4r; stage.v_i4r = P.kv_stage.v_i4r;
-                            stage.i4r_bits = P.kv_stage.i4r_bits;
-                            stage.page_table = page_table_;
-                            k::kv_stage_from_host(stage, kv_host_[(size_t) a], fmt,
-                                                  (pa + qs.page_size - 1) / qs.page_size, qs, cs);
+                            const int64_t old_pages = (pa + qs.page_size - 1) / qs.page_size;
+                            const auto& kv_plane = kv_prefetch.stage(kv_host_[(size_t) a], fmt, old_pages,
+                                                                     loop_ad_.active ? nullptr : next_kv_host(l), old_pages);
+                            const auto stage = prefill::pools_of(kv_plane, page_table_);
                             const bool host_by_dma =
                                 opt_.kv_tcq == 0 &&
-                                strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true, P.kv_stage.present());
+                                strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true, kv_plane.present());
                             if (fused_i4r) {
                                 const KvPtrs kp = kv_ptrs((size_t) a, -1);
                                 k::QkNormRopeFwhtKvI4r f3;
@@ -2200,10 +2204,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                 f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
                                 f3.page_table = table_of((size_t) a);
                                 f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
-                                f3.stage = &P.kv_stage;
+                                f3.stage = &kv_plane;
                                 k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                             } else {
-                                kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
+                                kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &kv_plane,
                                                 host_by_dma);
                             }
                             if (host_by_dma)
@@ -2498,20 +2502,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
                                       : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                       : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
-                        k::QsaAttnPools stage;
-                        stage.k_pool = P.kv_stage.k_pool; stage.v_pool = P.kv_stage.v_pool;
-                        stage.k_q = P.kv_stage.k_q; stage.v_q = P.kv_stage.v_q;
-                        stage.k_scale = P.kv_stage.k_scale; stage.v_scale = P.kv_stage.v_scale;
-                        stage.k_q4 = P.kv_stage.k_q4; stage.v_q4 = P.kv_stage.v_q4;
-                        stage.k_i4r = P.kv_stage.k_i4r; stage.v_i4r = P.kv_stage.v_i4r;
-                        stage.i4r_bits = P.kv_stage.i4r_bits;
-                        stage.page_table = page_table_;   // the identity: the staging pool is a fully resident layout
-                        k::kv_stage_from_host(stage, kv_host_[(size_t) a], fmt, (pa + qs.page_size - 1) / qs.page_size,
-                                              qs, cs);
+                        const int64_t old_pages = (pa + qs.page_size - 1) / qs.page_size;
+                        const auto& kv_plane = kv_prefetch.stage(kv_host_[(size_t) a], fmt, old_pages,
+                                                                 loop_ad_.active ? nullptr : next_kv_host(l), old_pages);
+                        const auto stage = prefill::pools_of(kv_plane, page_table_);
                         // the chunk's cells reach the host copy by DMA from the staging pool, not by the append
                         // kernel's stores over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                         const bool host_by_dma = opt_.kv_tcq == 0 &&
-                                                 strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true, P.kv_stage.present());
+                                                 strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true, kv_plane.present());
                         if (fused_i4r) {
                             const KvPtrs kp = kv_ptrs((size_t) a, -1);
                             k::QkNormRopeFwhtKvI4r f3;
@@ -2523,10 +2521,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
                             f3.page_table = table_of((size_t) a);
                             f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
-                            f3.stage = &P.kv_stage;
+                            f3.stage = &kv_plane;
                             k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                         } else {
-                            kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
+                            kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &kv_plane,
                                             host_by_dma);
                         }
                         if (host_by_dma)
@@ -3291,6 +3289,14 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     const auto t_start = std::chrono::steady_clock::now();
     const k::QsaShapes qs = attn_shapes();
     strata::gpu::Stream cs = cs_;
+    prefill::KvStagePrefetch kv_prefetch(cs, qs, n_pages_, P.kv_stage, page_table_);
+    const auto next_kv_host = [&](int64_t l) -> const k::KvHostPools* {
+        for (++l; l < le_; ++l) {
+            const auto a = blocks_[(size_t) l].attn;
+            if (a >= 0 && kv_streamed((size_t) a)) return &kv_host_[(size_t) a];
+        }
+        return nullptr;
+    };
     PromptGemm& pg = prompt_gemm();
     guard.xs = pg.xs;
     prefill::Gemm& gm = pg.gemm;
@@ -3416,6 +3422,7 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
     try {
         ring_advance(pos, n);
         for (int64_t sc0 = 0; sc0 < n; sc0 += S) {
+            kv_prefetch.begin_sweep();
             const int64_t Sn = std::min<int64_t>(S, n - sc0);
             const int64_t nc = (Sn + T_sub - 1) / T_sub;
             ++lm_supers;
@@ -3663,19 +3670,14 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             const int fmt = opt_.kv_i4r == 4 ? k::kKvI4r : opt_.kv_i4r == 6 ? k::kKvI6r
                                           : opt_.kv_q4 == 1 ? k::kKvQ4 : opt_.kv_q4 == 2 ? k::kKvHybrid
                                           : opt_.kv_int8 ? k::kKvInt8 : k::kKvF16;
-                            k::QsaAttnPools stage;
-                            stage.k_pool = P.kv_stage.k_pool; stage.v_pool = P.kv_stage.v_pool;
-                            stage.k_q = P.kv_stage.k_q; stage.v_q = P.kv_stage.v_q;
-                            stage.k_scale = P.kv_stage.k_scale; stage.v_scale = P.kv_stage.v_scale;
-                            stage.k_q4 = P.kv_stage.k_q4; stage.v_q4 = P.kv_stage.v_q4;
-                            stage.k_i4r = P.kv_stage.k_i4r; stage.v_i4r = P.kv_stage.v_i4r;
-                            stage.i4r_bits = P.kv_stage.i4r_bits;
-                            stage.page_table = page_table_;
-                            k::kv_stage_from_host(stage, kv_host_[(size_t) a], fmt,
-                                                  (pa + qs.page_size - 1) / qs.page_size, qs, cs);
+                            const int64_t old_pages = (pa + qs.page_size - 1) / qs.page_size;
+                            const auto& kv_plane = kv_prefetch.stage(kv_host_[(size_t) a], fmt, old_pages,
+                                                                     c + 1 == nc ? next_kv_host(l) : nullptr,
+                                                 (pos + sc0 + qs.page_size - 1) / qs.page_size);
+                            const auto stage = prefill::pools_of(kv_plane, page_table_);
                             const bool host_by_dma = opt_.kv_tcq == 0 &&
                                                      strata::core::kv_host_dma_use(strata::core::kv_host_dma(), true,
-                                                                                   P.kv_stage.present());
+                                                                                   kv_plane.present());
                             if (fused_i4r) {
                                 const KvPtrs kp = kv_ptrs((size_t) a, -1);
                                 k::QkNormRopeFwhtKvI4r f3;
@@ -3687,10 +3689,10 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                                 f3.k_i4r = kp.k_i4r; f3.v_i4r = kp.v_i4r; f3.i4r_bits = opt_.kv_i4r;
                                 f3.page_table = table_of((size_t) a);
                                 f3.host = host_by_dma ? nullptr : &kv_host_[(size_t) a];
-                                f3.stage = &P.kv_stage;
+                                f3.stage = &kv_plane;
                                 k::qk_norm_rope_fwht_kv_i4r(f3, qs, cs);
                             } else {
-                                kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &P.kv_stage,
+                                kv_append_cells((size_t) a, -1, P.steps, (int) T, P.kcur, P.vcur, cs, &kv_plane,
                                                 host_by_dma);
                             }
                             if (host_by_dma)
