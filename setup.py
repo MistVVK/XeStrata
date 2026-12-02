@@ -823,9 +823,9 @@ LLAMA_CPP_ZIP = f"https://github.com/ggml-org/llama.cpp/archive/{LLAMA_CPP_COMMI
 # promise the same compression; the files in it are the commit's.  A new LLAMA_CPP_COMMIT takes its own value:
 # tree_sha256() of the zip unpacked with zipfile.
 LLAMA_CPP_TREE_SHA256 = "87b1443f593e9b9159a61fa933e0fd4a2bc29e95f5ad6da422789d1c7cc515ae"
-# KV bytes per context token and attention layer: 8-bit 1056 (the default), rotated 4-bit 576, hybrid K8V4 (8-bit K,
-# 4-bit V) 816, 16-bit 2112 (8K and less, and --kv fp16)
-KV_CELL_BYTES = {"q4_0": 576, "k8v4": 816, "fp16": 2112}
+# KV bytes per context token and attention layer: rotated 6-bit 784 (the default), rotated 4-bit 528, 8-bit 1056,
+# rotated Q4_0 576, hybrid K8V4 (8-bit K, 4-bit V) 816, 16-bit 2112 (8K and less, and --kv fp16)
+KV_CELL_BYTES = {"i6r": 784, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}
 PY_PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "pillow", "psutil"]
 REQUIREMENTS = ROOT / "requirements.txt"   # the same packages and their dependencies, pinned (upstream #214)
 # the build helpers, installed into .venv only when an engine or image-encoder build finds none (upstream a24253783)
@@ -9169,7 +9169,8 @@ def choices_from_config(cfg_path: Path) -> dict:
     return {"family": family, "model": model if family == CUSTOM or model in FAMILIES[family].get("models", MODELS)
             else None,
             "context": int(ctx) if (ctx := val("--max-context")) else None,
-            "kv": val("--kv") if val("--kv") in ("int8", "q4_0", "k8v4", "tcq4", "tcq5") else None,
+            "kv": (val("--kv") if val("--kv") in ("i6r", "i4r", "fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
+                   else None),
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
             "vision_detail": (vis.get("detail") if isinstance(vis, dict) and vis.get("detail") in VISION_DETAIL_TIERS
                               else None),
@@ -10878,7 +10879,7 @@ def plain_kv_host_gb(fam: dict, ctx: int, kv: str) -> float:
     """The RAM a plain model's streamed KV host copy takes at a context of `ctx`: its K/V bytes a token (kv_bytes,
     FP16 across the attention layers), scaled by the --kv format.  An estimate (the engine's figure is per layer and
     head, and counts the MTP layer's)."""
-    factor = {"fp16": 1.0, "int8": 0.52, "q4_0": 0.28, "k8v4": 0.40}.get(kv, 1.0)
+    factor = {"fp16": 1.0, "int8": 0.52, "q4_0": 0.28, "k8v4": 0.40, "i6r": 0.38, "i4r": 0.26}.get(kv, 1.0)
     return ctx * fam.get("kv_bytes", 0) * factor / 1e9
 
 
@@ -10982,9 +10983,16 @@ def plain_kv_takes(family: str) -> tuple:
     and trellis-coded forms for heads of 256; MLA/DSA caches in FP16 only.  A model of the user's own
     files: by its architecture, as the family of that architecture."""
     arch = FAMILIES.get(family, {}).get("arch") if family == CUSTOM else None
-    return ("fp16",) if family in ("glm53", "gigachat4") or arch in ("glm5-next", "glm5next", "gigachat4") else \
-        ("fp16", "int8") if family == "llmjp" or arch == "qwen3moe" else \
-        ("fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
+    fam = FAMILIES.get(family, {})
+    if family in ("glm53", "gigachat4") or arch in ("glm5-next", "glm5next", "gigachat4"):
+        return ("fp16",)
+    # Inkling-2-Mini / Usuzumi / ERNIE-5.5: the engine takes no rotated midrise i6r/i4r for them (native formats only)
+    native = (family.startswith("inkling") or fam.get("usuzumi") or fam.get("ernie55")
+              or arch in ("inkling2_loop", "ernie5_5_moe"))
+    if family == "llmjp" or arch == "qwen3moe":
+        return ("fp16", "int8") if native else ("i6r", "i4r", "fp16", "int8")
+    base = ("fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
+    return base if native else ("i6r", "i4r") + base
 
 
 def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, found: list, gpu_chosen: bool,
@@ -11111,7 +11119,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
         vis_budget = resolve_vision_budget(a.vision_detail, a.vision_tokens, vision, ctx,
                                            CONF / f"xestrata-{tag.lower()}.json")
         warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
-    kv_fmt = a.kv if (a.kv and a.kv in plain_kv_takes(family)) else "fp16"
+    kv_takes = plain_kv_takes(family)
+    kv_fmt = a.kv if (a.kv and a.kv in kv_takes) else ("i6r" if "i6r" in kv_takes else "fp16")
     streaming = not on_cpu and plain_kv_streaming_wanted(fam, d, ctx, ram, kv_fmt, gpu_gb)
     if streaming:
         ok(f"KV streaming (auto): the last {PLAIN_KV_RESIDENT // 1024}K cells a layer stay in VRAM, the rest in RAM "
@@ -11420,7 +11429,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
     elif a.kv:
         takes = plain_kv_takes(family)
         if a.kv not in takes:
-            warn(f"--kv {a.kv} is not available for {fam['title']} ({', '.join(takes)}): the KV cache stays FP16")
+            warn(f"--kv {a.kv} is not available for {fam['title']} ({', '.join(takes)}): the engine picks a format "
+                 "it takes")
         elif a.kv != "fp16":
             args += ["--kv", a.kv]
             ok(f"KV cache: {a.kv}")
@@ -11634,14 +11644,16 @@ OPTIONS = [
                      ["xhigh", "Extra high: very dense text and large diagrams (up to 8,192 on GPU, 1,024 on CPU)"]],
             default="", when=["vision", "vision!=no"]),
     _option("kv", "KV cache precision (the model's memory of the conversation)",
-            "KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less precise), "
-            "k8v4 (8-bit keys and 4-bit values: about three quarters of the memory) or fp16 (16-bit, twice the "
-            "memory of int8)",
-            choices=[["int8", "8-bit (recommended)"],
+            "KV cache precision: i6r (default, rotated 6-bit), i4r (rotated 4-bit, less VRAM), int8, q4_0 (half the "
+            "memory, a little less precise), k8v4 (8-bit keys and 4-bit values) or fp16 (16-bit). A model that cannot "
+            "take i6r/i4r falls back to int8 or its native format unless one is named",
+            choices=[["i6r", "Rotated 6-bit (recommended, the default)"],
+                     ["i4r", "Rotated 4-bit: less VRAM, a little less precise on long documents"],
+                     ["int8", "8-bit"],
                      ["q4_0", "4-bit: half the memory, a little less precise on long documents"],
                      ["k8v4", "8-bit keys and 4-bit values: about three quarters of the memory"],
                      ["fp16", "16-bit: twice the memory of 8-bit"]],
-            default="int8", when=["kv"], question="KV cache?"),
+            default="i6r", when=["kv"], question="KV cache?"),
     _option("rope-scaling", "RoPE extension: a context past the model's trained 262,144 positions rescales its rotary "
             "angles",
             "the RoPE extension for a context past the model's trained 262144: linear (position interpolation) or "
@@ -12180,9 +12192,10 @@ def describe() -> dict:
                          # the precisions --kv takes; a plain family's are not asked, FP16 unless one is given
                          "kv_takes": ([] if fam.get("image_only")
                                       else list(plain_kv_takes(f)) if fam.get("plain")
-                                      else ["int8", "q4_0", "k8v4", "fp16"]),
+                                      else ["i6r", "i4r", "int8", "q4_0", "k8v4", "fp16"]),
                          # the options whose choices are the family's own: NAME -> its choices and its default
-                         "options": ({"kv": {"choices": list(plain_kv_takes(f)), "default": "fp16"}}
+                         "options": ({"kv": {"choices": list(plain_kv_takes(f)),
+                                             "default": "i6r" if "i6r" in plain_kv_takes(f) else "fp16"}}
                                      if fam.get("plain") else {}),
                          "contexts": [c for c in CONTEXTS if c <= max_ctx], "models": models})
     QI = _qimage()
@@ -12291,8 +12304,8 @@ def sync_mtp(shared: Path, choice: str) -> Path:
 
 
 def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gpu_chosen: bool, ram: float,
-               roots: list, port: int, adopted: Path | None, ctx: int, kv: str, vision: str, low_ram: bool,
-               resident: bool, scaling: str | None, rope_scale: float | None,
+               roots: list, port: int, adopted: Path | None, ctx: int, kv_choice: str | None, vision: str,
+               low_ram: bool, resident: bool, scaling: str | None, rope_scale: float | None,
                vis_budget: dict[str, Any] | None = None,
                cvec_path: Path | None = None, cvec_key: str | None = None) -> int:
     """Install a pinned Sync pack without converting its already packed experts or MTP layer."""
@@ -12320,8 +12333,8 @@ def setup_sync(a, family: str, model: str, gpu: dict, sel: list, found: list, gp
     if scaling is not None:
         assert rope_scale is not None
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
-    if ctx > 8192 or kv != "fp16":
-        args += ["--kv", kv]
+    if kv_choice is not None:
+        args += ["--kv", kv_choice]
     if low_ram:
         args += ["--resident-experts" if resident else "--mmap-experts"]
     if a.resident_budget_gib is not None:
@@ -13330,15 +13343,19 @@ def main() -> int:
                   else "as requested")
         ok(f"rope scaling: {scaling}, factor {rope_scale:g} ({origin})")
     ok(f"context: {ctx} tokens")
-    # the KV cache (the model's memory of the conversation): 8-bit, or 4-bit after a Hadamard rotation (PR #21).
-    # Up to 8K the engine's 16-bit unless --kv names another (upstream #6354 made 8-bit the default there on small
-    # cards; here it is a choice only, as it changes the answers: OUT, 2026-11-23)
-    kv = (a.kv or "fp16") if ctx <= 8192 else (a.kv or "int8")
-    if ctx > 8192 and not a.kv and not a.yes:
-        kv = ask_option("kv", a.yes)
-    if ctx > 8192 or kv != "fp16":
-        ok("KV cache: " + {"int8": "8-bit", "q4_0": "4-bit (Hadamard-rotated)",
-                           "k8v4": "8-bit keys, 4-bit values", "fp16": "16-bit"}[kv])
+    # the KV cache (the model's memory of the conversation): rotated 6-bit (i6r) by default, rotated 4-bit (i4r) on
+    # tight VRAM (the engine picks it), or int8 / q4_0 / k8v4 / fp16 as named.  A model that cannot take i6r/i4r falls
+    # back to int8 or its native format in the engine unless one is named here.
+    kv_choice = a.kv
+    if ctx > 8192 and kv_choice is None and not a.yes:
+        kv_choice = ask_option("kv", a.yes)
+    kv = kv_choice or "i6r"   # estimate with i6r; without --kv the engine can still pick i4r on tight VRAM
+    if kv_choice is None:
+        ok("KV cache: automatic (normally rotated 6-bit)")
+    else:
+        ok("KV cache: " + {"i6r": "rotated 6-bit", "i4r": "rotated 4-bit", "int8": "8-bit",
+                           "q4_0": "4-bit (Hadamard-rotated)", "k8v4": "8-bit keys, 4-bit values",
+                           "fp16": "16-bit"}.get(kv, kv))
     if MODELS[model].get("vision", fam.get("vision")) is False:     # a size without images
         vision = "none"
         if a.vision not in (None, "no", "none"):
@@ -13399,8 +13416,8 @@ def main() -> int:
     # Layer-1 double-abliteration prevention skips already-abliterated models).
     cvec_path, cvec_key = resolve_refusal_removal(a, family, fam, data)
     if family == "sync":
-        return setup_sync(a, family, model, gpu, sel, found, gpu_chosen, ram, roots, port, adopted, ctx, kv, vision,
-                          low_ram, resident, scaling, rope_scale, vis_budget=vis_budget,
+        return setup_sync(a, family, model, gpu, sel, found, gpu_chosen, ram, roots, port, adopted, ctx, kv_choice,
+                          vision, low_ram, resident, scaling, rope_scale, vis_budget=vis_budget,
                           cvec_path=cvec_path, cvec_key=cvec_key)
     own = bool(a.gguf_dir or a.custom)                 # the person's own files: never downloaded, deleted or marked
     models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
@@ -13628,8 +13645,8 @@ def main() -> int:
         args += ["--draft", "mtp"]
     if scaling is not None:     # the resolved configuration: the explicit flags, or yarn and the derived factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
-    if ctx > 8192 or kv != "fp16":
-        args += ["--kv", kv]
+    if kv_choice is not None:
+        args += ["--kv", kv_choice]
     if low_ram:   # the experts from the model files: the ones the GPU does not hold copied into RAM, or mapped
         args += ["--resident-experts" if resident else "--mmap-experts"]
     # a setup run again without --ple-io keeps the choice this model's config was given before
@@ -13656,10 +13673,10 @@ def main() -> int:
         # neither RAM nor VRAM holds that KV cache with the experts: the engine stops at start (no expert cache)
         if low_ram_gpu_gb(model, small, ctx, kv) < MIN_CACHE_GB:
             smaller = [c for c in CONTEXTS if c < ctx and low_ram_gpu_gb(model, small, c, kv) >= MIN_CACHE_GB]
-            q4 = kv != "q4_0" and low_ram_gpu_gb(model, small, ctx, "q4_0") >= MIN_CACHE_GB
+            i4 = kv != "i4r" and low_ram_gpu_gb(model, small, ctx, "i4r") >= MIN_CACHE_GB
             warn(f"a {ctx // 1024}K context's KV cache leaves the GPU ({small:.0f} GB) no room for the expert cache, "
                  "and the RAM has none for it either: the engine will not start. " +
-                 " or ".join(([f"--context {smaller[-1]}"] if smaller else []) + (["--kv q4_0"] if q4 else [])) +
+                 " or ".join(([f"--context {smaller[-1]}"] if smaller else []) + (["--kv i4r"] if i4 else [])) +
                  " makes room")
     if budget is not None:     # UD-Q4_K_XL: the experts read from the GGUF in place, the most-used N GiB kept in RAM
         args += ["--resident-budget-gib", f"{budget:g}"]

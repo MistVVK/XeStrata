@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-// include/strata/core/coupled_draft.hpp - COUPLED DRAFT SAMPLING (STRATA_SPEC_COUPLED=1, off by default).
+// include/strata/core/coupled_draft.hpp - COUPLED DRAFT SAMPLING (on by default for temperature sampling;
+// XESTRATA_SPEC_COUPLED=0 or --no-coupled-draft turns it off).
 //
 // Under sampling the verify window samples row t of a window at position pos0 as Philox(seed, pos0 + t) over the
 // sampler chain (penalties -> top_k -> top_p -> min_p -> temperature -> inverse-CDF pick; verify.cpp run(),
@@ -53,15 +54,20 @@ namespace strata::core {
 /// The longest penalty window the coupled drafter mirrors (serve's kPenaltyWindowCap).
 inline constexpr int kCoupledHistCap = 4096;
 
+/// The default for coupled draft sampling: ON for temperature sampling, off only when XESTRATA_SPEC_COUPLED=0.
+/// Greedy decoding (temperature == 0) is bit-exact regardless (SpecTree::walk_greedy), so the ON default only changes
+/// sampled requests.  --coupled-draft / --no-coupled-draft override it per run.
+inline bool coupled_draft_default() {
+    const char* e = strata::env_get("SPEC_COUPLED");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+}
+
 inline bool& coupled_draft_state() {
-    static bool on = [] {
-        const char* e = strata::env_get("SPEC_COUPLED");
-        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
-    }();
+    static bool on = coupled_draft_default();
     return on;
 }
 
-/// Whether coupled draft sampling is enabled (via STRATA_SPEC_COUPLED=1 or --coupled-draft CLI flag).
+/// Whether coupled draft sampling is enabled (the ON default, XESTRATA_SPEC_COUPLED=0, or the --coupled-draft flag).
 inline bool coupled_draft_env() {
     return coupled_draft_state();
 }

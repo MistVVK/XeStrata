@@ -33,7 +33,7 @@ PARALLEL_OFFER = 4            # the slots a machine is offered by the rule
 PARALLEL_SHARE = 0.2          # the slots' sessions may take this share of the VRAM the expert cache would hold
 PARALLEL_HELD = 0.5           # ... and the cache keeps this share of the experts beside them
 CACHE_RESERVE_GB = 5.0        # a card's VRAM beside the expert cache: the runtime, the reserve and the prompt's buffers
-KV_CELL_BYTES = {"q4_0": 576, "k8v4": 816, "fp16": 2112}   # a context token's K/V: 13 layers (12 + the drafter)
+KV_CELL_BYTES = {"i6r": 784, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}   # a token's K/V (13 layers)
 SLOT_STATE_GB = 0.17          # one slot's GDN recurrence and its own caches
 MODEL_MARGIN_GB = 1.5         # a model's buffers, its libraries and the driver's reserve, beside its weights and K/V
 REPLICA_CACHE_GB = 2.0        # the expert cache a replica wants on its card too, however large the card is
@@ -93,7 +93,7 @@ class Machine:
     model: float = 0.0        # the model's files
     experts: float = 0.0      # of them, the part the expert cache holds (a dense model: 0)
     ctx: int = 4096
-    kv: str = "fp16"
+    kv: str = "i6r"
     streaming: bool = False   # --kv-resident: a slot's K/V stays in RAM
     cards: tuple = ("",)
     slots_ok: bool = True     # the engine runs the batch slots with this model
@@ -178,7 +178,7 @@ def read(cfg: dict) -> Machine:
     cpu = "--device" in args and str(_arg(args, "--device")).strip() == "cpu"
     slots_ok = not cfg.get("vision") and cfg.get("family") not in ("glm53", "gigachat4") and not cpu
     return Machine(vram=tuple(vram), free=tuple(free), ram=ram, model=model, experts=experts,
-                   ctx=int(_arg(args, "--max-context", 4096)), kv=str(_arg(args, "--kv", "fp16")),
+                   ctx=int(_arg(args, "--max-context", 4096)), kv=str(_arg(args, "--kv", "i6r")),
                    streaming="--kv-resident" in args, cards=cards, slots_ok=slots_ok, why=why)
 
 

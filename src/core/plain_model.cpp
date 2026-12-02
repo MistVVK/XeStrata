@@ -2033,9 +2033,31 @@ bool PlainModel::moe_top_k_check(std::string& err) {
 template <typename Fits, typename KvRow>
 void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
     if (!(opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8)) return;
+    const ModelSpec& s = spec_;
+    const int hd = (int) s.key_length;
+    // i6r is the default K/V where the model takes the rotated midrise codes (kv_i4r.hpp): head_dim 128 or 256, no
+    // sliding-window ring, and not an architecture with its own cache (MLA's latent, ERNIE-5.5's fp8, Inkling-2-Mini /
+    // PLaMo 3's window, NemotronH's hybrid).  Anything else keeps the FP16 / int8 / trellis pick below.  The row bytes
+    // are computed here (not through kv_row, whose MoE form has no i4r term) so both the dense and MoE fits agree.
+    const bool rot_ok = (hd == 128 || hd == 256) && s.swa_window == 0 &&
+        s.arch != ModelArch::Glm5Next && s.arch != ModelArch::GigaChat4 && s.arch != ModelArch::DeepseekV2 &&
+        s.arch != ModelArch::Ernie55 && s.arch != ModelArch::Inkling2Loop && s.arch != ModelArch::Plamo3 &&
+        s.arch != ModelArch::NemotronH;
+    if (rot_ok) {
+        // tight VRAM prefers the smaller i4r to keep expert headroom; otherwise i6r (the default) first
+        const int order[2] = {tight_vram_ ? 4 : 6, tight_vram_ ? 6 : 4};
+        for (int bits : order) {
+            if (fits(2 * k::kv_i4r_bytes_per_head(hd, bits), nullptr) == nl) {
+                opt_.kv_i4r = bits;
+                std::fprintf(stderr, "xestrata plain: the K/V cache in i%dr (rotated %d-bit; --kv fp16 keeps 16-bit%s)\n",
+                             bits, bits, bits == 4 ? ", tight VRAM" : "");
+                return;
+            }
+        }
+        // neither rotated form holds every block: fall through to the int8 / trellis pick (and the caller's streaming)
+    }
     const int64_t f16 = fits(kv_row(false, 0, 0), nullptr);
     if (f16 >= nl) return;   // FP16 holds every block: keep it
-    const ModelSpec& s = spec_;
     // (a streamed cache takes no trellis code: it has no host copy)
     const bool tc_ok = s.key_length == 256 && s.arch != ModelArch::Plamo3 && kv_stream_slots_ == 0;
     struct Pick { bool i8; int tcq; const char* name; };
