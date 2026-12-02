@@ -34,6 +34,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_tier.hpp"
 #include "strata/core/auto_pick.hpp"
+#include "strata/program/batch_prefill.hpp"
 #include "strata/program/done_line.hpp"
 #include "strata/program/gen_keys.hpp"
 #include "strata/program/id_list.hpp"
@@ -10757,8 +10758,6 @@ int main(int argc, char** argv) {
         // QUIT, so what it touches is shared with it, never main's locals (upstream 6339e861).
         strata::core::StdinLines in;
         std::atomic<bool>& stop_req = in.stop();
-        std::mutex& in_mu = in.mu();
-        std::deque<std::string>& in_lines = in.lines();
         sp.should_stop = [&] { return stop_req.load(); };
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
         const bool trace = strata::env_get("TRACE") != nullptr;
@@ -11425,6 +11424,15 @@ int main(int argc, char** argv) {
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        auto transfer_batch_kv = [](const strata::core::QsaState& from, const strata::core::QsaState& to,
+                                    const strata::core::ModelGeometry& g0, int64_t upto, bool index, std::string& e) {
+            if (from.kv_mode == 0 && to.kv_mode == 0 && (!index || to.twindex == nullptr))
+                return strata::core::conversation_kv_copy_resident(from, to, g0, upto, index, e);
+            // Streaming and ring pools have their own authoritative copies and mapping repair on restore.
+            strata::core::ConversationKv img;
+            return strata::core::conversation_kv_save(img, from, g0, upto, index, e) &&
+                   strata::gpu::device_sync() && strata::core::conversation_kv_restore(img, to, g0, upto, index, e);
+        };
         // the session a request just left behind (its prompt and first token) -> slot b's session
         // (a layer split: each GPU's session -> its own slot session, on that GPU; LAYER SPLIT, same process only)
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
@@ -11432,18 +11440,9 @@ int main(int argc, char** argv) {
             auto one = [&](int dev, strata::core::SessionState& from, strata::core::SessionState& to) -> bool {
                 const strata::core::OnDevice on(dev);
                 if (!strata::gpu::device_sync()) { e = "batch admission: device sync failed"; return false; }
-                strata::core::ConversationCheckpoint ck;
-                ck.ids = ids;
-                const bool moved = strata::core::conversation_checkpoint_save(ck, from, g, e) &&
-                                   strata::core::conversation_checkpoint_restore(ck, to, g, e);
-                strata::core::conversation_checkpoint_join(ck.gdn.data());   // (STRATA_CKPT_ASYNC: before `ck` goes)
-                if (!moved) return false;
-                for (int64_t j = from.qsa_ord0; j < from.qsa_ord0 + from.qsa_alloc; ++j) {   // the owned layers
-                    strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[j], g, upto, true, e)) return false;
-                    if (!strata::gpu::device_sync()) { e = "batch admission: device sync failed"; return false; }
-                    if (!strata::core::conversation_kv_restore(img, to.qsa_states[j], g, upto, true, e)) return false;
-                }
+                if (!strata::core::conversation_checkpoint_copy(from, to, g, ids.size(), e)) return false;
+                for (int64_t j = from.qsa_ord0; j < from.qsa_ord0 + from.qsa_alloc; ++j)
+                    if (!transfer_batch_kv(from.qsa_states[j], to.qsa_states[j], g, upto, true, e)) return false;
                 if (!strata::gpu::device_sync()) { e = "batch admission: device sync failed"; return false; }
                 return true;
             };
@@ -11452,11 +11451,8 @@ int main(int argc, char** argv) {
                 if (!one(stp->dev, stp->ss, *stp->bslots[(size_t) b])) return false;
             if (batch_mtp) {   // the prompt read built the main drafter's K/V: the slot's drafter continues from it
                 const strata::core::OnDevice on_mtp(mtp.device());   // both drafters' K/V (the last stage's GPU)
-                strata::core::ConversationKv image;
                 if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(), draft_geometry, upto,
-                                                           false, e) ||
+                    !transfer_batch_kv(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(), draft_geometry, upto, false, e) ||
                     !strata::gpu::device_sync())
                     return false;
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
@@ -11472,30 +11468,19 @@ int main(int argc, char** argv) {
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             strata::core::SessionState& from = *bslot_ss[(size_t) b];
             if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
+            for (int64_t j = from.qsa_ord0; j < from.qsa_ord0 + from.qsa_alloc; ++j)
+                if (!transfer_batch_kv(from.qsa_states[j], ss.qsa_states[j], g, upto, true, e)) return false;
+            // Rebuild the moving indexer row after copying the slot's later K/V and pooled rows.
             if (at != nullptr) {
                 if (!strata::core::conversation_checkpoint_restore(*at, ss, g, e)) return false;
-            } else {
-                strata::core::ConversationCheckpoint ck;
-                ck.ids = bs[(size_t) b].ids;
-                const bool moved = strata::core::conversation_checkpoint_save(ck, from, g, e) &&
-                                   strata::core::conversation_checkpoint_restore(ck, ss, g, e);
-                strata::core::conversation_checkpoint_join(ck.gdn.data());   // (STRATA_CKPT_ASYNC: before `ck` goes)
-                if (!moved) return false;
-            }
-            for (int64_t j = from.qsa_ord0; j < from.qsa_ord0 + from.qsa_alloc; ++j) {
-                strata::core::ConversationKv img;
-                if (!strata::core::conversation_kv_save(img, from.qsa_states[j], g, upto, true, e)) return false;
-                if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
-                if (!strata::core::conversation_kv_restore(img, ss.qsa_states[j], g, upto, true, e)) return false;
+            } else if (!strata::core::conversation_checkpoint_copy(from, ss, g, (size_t) upto, e)) {
+                return false;
             }
             if (!strata::gpu::device_sync()) { e = "batch slot restore: device sync failed"; return false; }
             if (batch_mtp) {   // a returning request resumes from its slot's draft K/V
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
                 if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(), draft_geometry, upto,
-                                                        false, e) ||
-                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                    !transfer_batch_kv(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(), draft_geometry, upto, false, e) ||
                     !strata::gpu::device_sync())
                     return false;
                 mtp.set_prompt_len(upto);
@@ -11511,7 +11496,7 @@ int main(int argc, char** argv) {
         // overwritten as before; nothing here ends the request.
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
-            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+            if (!conversations.enabled() || sl.active || !sl.cached || sl.partial || sl.img || sl.ids.empty()) return;
             if (!conv_stages.empty() || (size_t) b >= bslot_ss.size()) return;   // a slot is one session on one GPU
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
@@ -12358,7 +12343,7 @@ int main(int argc, char** argv) {
                 }
                 admit_slot = (int) b;
                 admit_max_new = mn;
-                line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
+                line.replace(0, (size_t) (e2 - line.c_str()), bimg ? "GENI 1" : "GEN 1");
             }
             // #477: every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&
@@ -13858,10 +13843,6 @@ int main(int argc, char** argv) {
             // decode for a share of the time the chunk took (STRATA_BATCH_DECODE_SHARE, default 0.5), so a long
             // prompt does not stop the others.  The slots' windows then see the cache without the slots this prompt
             // borrowed (marked missing: those experts run on the CPU), never a prompt buffer (#465).
-            static const double decode_share = [] {
-                const char* v = strata::env_get("BATCH_DECODE_SHARE");
-                return v != nullptr ? std::max(0.0, std::strtod(v, nullptr)) : 0.5;
-            }();
             bool batch_fatal = false;
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
             double il_ms = 0;
@@ -13976,31 +13957,21 @@ int main(int argc, char** argv) {
                     if (!run_ok) return false;
                     q = r;
                     if (q >= b0) continue;
-                    int ys = -1;
-                    {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read
-                        std::lock_guard<std::mutex> lk(in_mu);
-                        for (auto it = in_lines.begin(); it != in_lines.end();) {
-                            if (it->rfind("BSTOP ", 0) == 0) {
-                                const int b = (int) std::strtol(it->c_str() + 6, nullptr, 10);
-                                if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-                                it = in_lines.erase(it);
-                            } else if (it->rfind("BYIELD ", 0) == 0) {
-                                ys = (int) std::strtol(it->c_str() + 7, nullptr, 10);
-                                it = in_lines.erase(it);
-                            } else {
-                                ++it;
-                            }
-                        }
-                    }
+                    if (stop_req.load()) { e = "cancelled"; return false; }
+                    const int ys = strata::program::batch_prefill_controls(in, [&](int slot) {
+                        if (slot < (int) bs.size() && bs[(size_t) slot].active) bs[(size_t) slot].stop = true;
+                    });
                     if (ys >= 0) {
                         // only where the rest is read the same way after it (more than a chunk and more than a short
                         // read left), text only, and into a slot that is not decoding
                         const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                          (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
+                                         !multi_gpu && !split_same &&
                                          b0 - q > std::max<int64_t>(C, o.short_read);
                         std::string ye;
                         const auto ty = Clock::now();
-                        std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
+                        std::vector<int32_t> pre;
+                        if (can) pre.assign(ids.begin(), ids.begin() + q);
                         if (can) park_slot(ys);   // the conversation the slot holds, before this read overwrites it
                         if (can && copy_to_slot(ys, pre, ye)) {
                             BSlot& sl = bs[(size_t) ys];
@@ -14012,8 +13983,11 @@ int main(int argc, char** argv) {
                             sl.cvec = cvec_cached;
                             for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                                 if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
-                                        [](int32_t xa, int64_t yb) { return (int64_t) xa == yb; }))
+                                        [](int32_t xa, int64_t yb) { return (int64_t) xa == yb; })) {
+                                    // With the legacy checkpoint storage the host bytes cannot be cloned in flight.
+                                    strata::core::conversation_checkpoint_join(c.gdn.data());
                                     sl.checks.push_back(c);
+                                }
                             yielded_at = q;
                             yielded_slot = ys;
                             std::fprintf(stderr, "xestrata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
@@ -14026,21 +14000,23 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "xestrata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                      (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     }
-                    if (decode_share <= 0.0 || !batch_on()) continue;
-                    const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    if (!batch_on()) continue;
                     const auto td = Clock::now();
                     in_prompt_read = true;
-                    do {
-                        if (!batch_step()) {
-                            in_prompt_read = false;
-                            batch_fatal = true;
-                            e = "a batch window failed";
-                            return false;
-                        }
-                    } while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
+                    bool ran_window = false;
+                    const bool decoded = strata::program::batch_prefill_decode(td - tq, [&] {
+                        return !stop_req.load() && batch_on();
+                    }, [&] { ran_window = true; return batch_step(); });
                     in_prompt_read = false;
+                    if (!decoded) {
+                        batch_fatal = true;
+                        e = "a batch window failed";
+                        return false;
+                    }
+                    const auto elapsed = Clock::now() - td;
+                    if (!ran_window) continue;
                     ++il_parts;
-                    il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                    il_ms += std::chrono::duration<double, std::milli>(elapsed).count();
                     if (trace) {
                         std::fprintf(stderr, "xestrata trace: prompt chunk to %lld, then the slots decoded %.0f ms\n",
                                      (long long) q, std::chrono::duration<double, std::milli>(Clock::now() - td).count());
@@ -16152,7 +16128,10 @@ int main(int argc, char** argv) {
                         if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
                             std::equal(c.ids.begin(), c.ids.end(), live.begin()))
                             best = &c;
-                    if (best != nullptr && !sl.img) sl.checks.push_back(*best);
+                    if (best != nullptr && !sl.img) {
+                        strata::core::conversation_checkpoint_join(best->gdn.data());
+                        sl.checks.push_back(*best);
+                    }
                     std::fprintf(stderr, "xestrata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
                                  (long long) live.size(),
                                  std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());

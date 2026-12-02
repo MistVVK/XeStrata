@@ -897,17 +897,19 @@ inline Df2Seg df2_pick(const Df2Segs& segs, int row_g) {
 
 template <int WARPS, int R, int NC, bool Q4>
 void gemm_sg32_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
-                      const float* xd) {
+                      const float* xd, int tiles) {
     constexpr int SUBS = 8 / R;
     const int nb = n_in / 32, steps = nb / 16;
     const size_t total_warps = (size_t) (total_rows / 8) * SUBS;
     const size_t groups = (total_warps + WARPS - 1) / WARPS;
-    qu.parallel_for(sycl::nd_range<1>(groups * (size_t) WARPS * WARP, (size_t) WARPS * WARP),
+    qu.parallel_for(sycl::nd_range<1>(groups * (size_t) tiles * (size_t) WARPS * WARP, (size_t) WARPS * WARP),
                     [=](nd_item<1> it) [[sycl::reqd_work_group_size(WARPS * WARP), sycl::reqd_sub_group_size(32)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int tid = (int) it.get_local_id(0);
         const int warp = tid >> 5, lane = tid & 31;
-        const int wi = (int) it.get_group(0) * WARPS + warp;
+        const size_t group = it.get_group(0);
+        const size_t col0 = NC == 8 && tiles > 1 ? group / groups * NC : 0;
+        const int wi = (int) (col0 == 0 ? group : group % groups) * WARPS + warp;
         const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
         if (row_g >= total_rows) return;
         const Df2Seg sgm = df2_pick(segs, row_g);
@@ -938,8 +940,8 @@ void gemm_sg32_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int 
                 }
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
-                    const sycl::int4 x = xv[(size_t) c * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
-                    const float xs = xd[(size_t) c * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
+                    const sycl::int4 x = xv[(col0 + (size_t) c) * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
+                    const float xs = xd[(col0 + (size_t) c) * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
                         int isum = xe::dp4a(w[r][0], x.x(), 0);
@@ -964,8 +966,8 @@ void gemm_sg32_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int 
                 }
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
-                    const sycl::int4 x = xv[(size_t) c * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
-                    const float xs = xd[(size_t) c * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
+                    const sycl::int4 x = xv[(col0 + (size_t) c) * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
+                    const float xs = xd[(col0 + (size_t) c) * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
                         int isum = xe::dp4a(w[r].x(), x.x(), 0);
@@ -983,26 +985,28 @@ void gemm_sg32_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int 
             for (int c = 0; c < NC; ++c) {
                 float v = acc[r][c];
                 for (int o = 16; o > 0; o >>= 1) v += xorf(sg, v, o);
-                if (lane == 0) sgm.y[(size_t) c * sgm.n_out + (size_t) row0 + (size_t) sub * R + r] = v;
+                if (lane == 0) sgm.y[(col0 + (size_t) c) * sgm.n_out + (size_t) row0 + (size_t) sub * R + r] = v;
             }
     });
 }
 
 template <int PAIRS, int R, int NC>
 void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
-                           const float* xd) {
+                           const float* xd, int tiles) {
     constexpr int SUBS = 8 / R;
     const int nb = n_in / 32, steps = nb / 16;
     const size_t total_pairs = (size_t) (total_rows / 8) * SUBS;
     const size_t groups = (total_pairs + PAIRS - 1) / PAIRS;
     qu.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> halves((size_t) PAIRS * R * NC * 16, h);
-        h.parallel_for(sycl::nd_range<1>(groups * (size_t) PAIRS * WARP, (size_t) PAIRS * WARP),
+        h.parallel_for(sycl::nd_range<1>(groups * (size_t) tiles * (size_t) PAIRS * WARP, (size_t) PAIRS * WARP),
                        [=](nd_item<1> it) [[sycl::reqd_work_group_size(PAIRS * WARP)]] DF2_GEMM_SG(true) {
             const sycl::sub_group sg = it.get_sub_group();
             const int tid = (int) it.get_local_id(0);
             const int pair = tid >> 5, lane = tid & 31, half = lane >> 4, l16 = lane & 15;
-            const int pi = (int) it.get_group(0) * PAIRS + pair;
+            const size_t group = it.get_group(0);
+            const size_t col0 = NC == 8 && tiles > 1 ? group / groups * NC : 0;
+            const int pi = (int) (col0 == 0 ? group : group % groups) * PAIRS + pair;
             const int row_g = (pi / SUBS) * 8, sub = pi % SUBS;
             const bool active = row_g < total_rows;
             float acc[R][NC];
@@ -1035,8 +1039,8 @@ void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows,
                     }
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
-                        const sycl::int4 x = xv[(size_t) c * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
-                        const float xs = xd[(size_t) c * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
+                        const sycl::int4 x = xv[(col0 + (size_t) c) * (n_in / 16) + static_cast<size_t>(st * 32 + lane)];
+                        const float xs = xd[(col0 + (size_t) c) * nb + static_cast<size_t>(st * 16) + (lane >> 1)];
 #pragma unroll
                         for (int r = 0; r < R; ++r) {
                             int isum = xe::dp4a(w[r][0], x.x(), 0);
@@ -1062,7 +1066,7 @@ void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows,
                     for (int c = 0; c < NC; ++c) {
                         float v = acc[r][c] + halves[((pair * R + r) * NC + c) * 16 + l16];
                         for (int o = 8; o > 0; o >>= 1) v += xorf(sg, v, o);
-                        if (l16 == 0) sgm.y[(size_t) c * sgm.n_out + (size_t) row0 + (size_t) sub * R + r] = v;
+                        if (l16 == 0) sgm.y[(col0 + (size_t) c) * sgm.n_out + (size_t) row0 + (size_t) sub * R + r] = v;
                     }
             }
         });
@@ -1071,31 +1075,31 @@ void gemm_pair16_q4_launch(sycl::queue& qu, const Df2Segs& segs, int total_rows,
 
 template <int WARPS, int R, bool Q4>
 void gemm_sg32_nc(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq, const float* xd,
-                  int ncols) {
+                  int ncols, int tiles) {
     switch (ncols) {
-        case 1: gemm_sg32_launch<WARPS, R, 1, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 2: gemm_sg32_launch<WARPS, R, 2, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 3: gemm_sg32_launch<WARPS, R, 3, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 4: gemm_sg32_launch<WARPS, R, 4, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 5: gemm_sg32_launch<WARPS, R, 5, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 6: gemm_sg32_launch<WARPS, R, 6, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 7: gemm_sg32_launch<WARPS, R, 7, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
-        default: gemm_sg32_launch<WARPS, R, 8, Q4>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 1: gemm_sg32_launch<WARPS, R, 1, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 2: gemm_sg32_launch<WARPS, R, 2, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 3: gemm_sg32_launch<WARPS, R, 3, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 4: gemm_sg32_launch<WARPS, R, 4, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 5: gemm_sg32_launch<WARPS, R, 5, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 6: gemm_sg32_launch<WARPS, R, 6, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 7: gemm_sg32_launch<WARPS, R, 7, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        default: gemm_sg32_launch<WARPS, R, 8, Q4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
     }
 }
 
 template <int PAIRS, int R>
 void gemm_pair16_q4_nc(sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
-                       const float* xd, int ncols) {
+                       const float* xd, int ncols, int tiles) {
     switch (ncols) {
-        case 1: gemm_pair16_q4_launch<PAIRS, R, 1>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 2: gemm_pair16_q4_launch<PAIRS, R, 2>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 3: gemm_pair16_q4_launch<PAIRS, R, 3>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 4: gemm_pair16_q4_launch<PAIRS, R, 4>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 5: gemm_pair16_q4_launch<PAIRS, R, 5>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 6: gemm_pair16_q4_launch<PAIRS, R, 6>(qu, segs, total_rows, n_in, xq, xd); break;
-        case 7: gemm_pair16_q4_launch<PAIRS, R, 7>(qu, segs, total_rows, n_in, xq, xd); break;
-        default: gemm_pair16_q4_launch<PAIRS, R, 8>(qu, segs, total_rows, n_in, xq, xd); break;
+        case 1: gemm_pair16_q4_launch<PAIRS, R, 1>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 2: gemm_pair16_q4_launch<PAIRS, R, 2>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 3: gemm_pair16_q4_launch<PAIRS, R, 3>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 4: gemm_pair16_q4_launch<PAIRS, R, 4>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 5: gemm_pair16_q4_launch<PAIRS, R, 5>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 6: gemm_pair16_q4_launch<PAIRS, R, 6>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        case 7: gemm_pair16_q4_launch<PAIRS, R, 7>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
+        default: gemm_pair16_q4_launch<PAIRS, R, 8>(qu, segs, total_rows, n_in, xq, xd, tiles); break;
     }
 }
 
@@ -1116,31 +1120,31 @@ const char* gemm_variant_name(int v) {
 }
 
 void gemm_dispatch(int v, bool q4, sycl::queue& qu, const Df2Segs& segs, int total_rows, int n_in, const int8_t* xq,
-                   const float* xd, int ncols) {
+                   const float* xd, int ncols, int tiles) {
     if (q4) {
         switch (v) {
-            case 0: gemm_sg32_nc<1, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 1: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 2: gemm_sg32_nc<4, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 3: gemm_sg32_nc<4, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 4: gemm_pair16_q4_nc<1, 1>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 5: gemm_pair16_q4_nc<2, 1>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 6: gemm_pair16_q4_nc<2, 2>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            default: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 0: gemm_sg32_nc<1, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 1: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 2: gemm_sg32_nc<4, 1, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 3: gemm_sg32_nc<4, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 4: gemm_pair16_q4_nc<1, 1>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 5: gemm_pair16_q4_nc<2, 1>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 6: gemm_pair16_q4_nc<2, 2>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            default: gemm_sg32_nc<2, 2, true>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
         }
     } else {
         switch (v) {
-            case 0: gemm_sg32_nc<1, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 1: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 2: gemm_sg32_nc<4, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            case 3: gemm_sg32_nc<4, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
-            default: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols); break;
+            case 0: gemm_sg32_nc<1, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 1: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 2: gemm_sg32_nc<4, 1, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            case 3: gemm_sg32_nc<4, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
+            default: gemm_sg32_nc<2, 2, false>(qu, segs, total_rows, n_in, xq, xd, ncols, tiles); break;
         }
     }
 }
 
 void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q4, int n_in, const int8_t* xqp,
-                    const float* xd, int ncols) {
+                    const float* xd, int ncols, int tiles) {
     const char* mode_env = strata::env_get("DF2_GEMM_PAIR16");
     int pair_mode = 0;   // 0 = auto, -1 = sg32 only, 1 = pair16 only
     if (mode_env && *mode_env && std::string(mode_env) != "auto") {
@@ -1178,7 +1182,7 @@ void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q
         trials.reserve(cands.size());
         for (int v : cands) {
             trials.push_back({[&, v] {
-                for (int r = 0; r < 4; ++r) gemm_dispatch(v, q4, qu, segs, total_rows, n_in, xqp, xd, ncols);
+                for (int r = 0; r < 4; ++r) gemm_dispatch(v, q4, qu, segs, total_rows, n_in, xqp, xd, ncols, 1);
                 return true;
             }, 1.0});
         }
@@ -1188,23 +1192,18 @@ void gemm_run_group(sycl::queue& qu, const Df2Segs& segs, int total_rows, bool q
                      q4 ? "Q4" : "Q8", gemm_variant_name(pick), total_rows, n_in, ncols,
                      measured.seconds[(size_t) measured.pick] * 1e6 / 4, measured.seconds[0] * 1e6 / 4);
     }
-    gemm_dispatch(pick, q4, qu, segs, total_rows, n_in, xqp, xd, ncols);
+    gemm_dispatch(pick, q4, qu, segs, total_rows, n_in, xqp, xd, ncols, tiles);
 }
 
 }  // namespace
 
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
-    if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > 16)
+    if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1 || ncols > kDf2ContextRows)
         throw std::invalid_argument("df2_gemm: unsupported shape");
-    if (ncols > 8) {
-        Df2Mat tail[3];
-        for (int i = 0; i < n; ++i)
-            tail[i] = {mats[i].w, mats[i].y + (size_t) 8 * mats[i].n_out, mats[i].n_out, mats[i].q4};
-        df2_gemm(mats, n, xq, xd, n_in, 8, stream);
-        df2_gemm(tail, n, static_cast<const int8_t*>(xq) + (size_t) 8 * n_in, xd + (size_t) 8 * (n_in / 32), n_in,
-                 ncols - 8, stream);
-        return;
-    }
+    // A work-group still computes at most 8 columns. Pack the full tiles into one launch per weight format;
+    // the remainder uses the existing narrow kernel, with the same reductions and no extra scratch.
+    const int tiles = std::max(1, ncols / 8);
+    const int width = std::min(ncols, 8);
     sycl::queue& qu = Q(stream);
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     // Fuse contiguous matrices that share the same weight format (q4 vs q8) into one Df2Segs launch.
@@ -1221,7 +1220,14 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             total_rows += mats[i].n_out;
             ++i;
         }
-        gemm_run_group(qu, segs, total_rows, q4, n_in, xqp, xd, ncols);
+        gemm_run_group(qu, segs, total_rows, q4, n_in, xqp, xd, width, tiles);
+    }
+    const int done = width * tiles;
+    if (done < ncols) {
+        Df2Mat tail[3];
+        for (int i = 0; i < n; ++i)
+            tail[i] = {mats[i].w, mats[i].y + (size_t) done * mats[i].n_out, mats[i].n_out, mats[i].q4};
+        df2_gemm(tail, n, xqp + (size_t) done * n_in, xd + (size_t) done * (n_in / 32), n_in, ncols - done, stream);
     }
 }
 

@@ -9,6 +9,7 @@
 // drafts, the accepted ones emitted together).  stdout gets one line,
 // `tokens: a,b,c`, the generated ids; --dump-logits writes the logits each generated token was chosen from, n_vocab
 // floats a row.  The report goes to stderr.
+#include "strata/program/batch_prefill.hpp"
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/plain_generate.hpp"
@@ -111,11 +112,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-bool parse_ids(const std::string& text, std::vector<int32_t>& out) {
-    std::vector<int64_t> ids;
-    if (!strata::program::parse_id_list(text, ids, strata::program::IdListForm::Text)) { out.clear(); return false; }
-    out.assign(ids.begin(), ids.end());
-    return true;
+bool parse_ids(std::string_view text, std::vector<int32_t>& out) {
+    return strata::program::parse_id_list(text, out, strata::program::IdListForm::Text);
 }
 
 // The model's architecture, from its first shard's metadata (or .strata v1.1 manifest); empty when it has none.
@@ -935,6 +933,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     // <generated> <finish> <ms>`); BSTOP ends one at its next window.  A slot keeps its conversation when it is done
     // (its state and its turn's checkpoint), and a request that goes on from it copies it back into the live session.
     struct BSlot {
+        bool partial = false, partial_from0 = false;  // a yielded prefill and its original start
         bool active = false, stop = false, held = false;   // decoding; BSTOP; holds a conversation (`ids`)
         int32_t x = -1;                // the token to read next (not in the state yet)
         int32_t d = -1;                // --batch-mtp: the MTP layer's draft after it (-1: none)
@@ -1531,7 +1530,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (b >= 0 && b < (long) bs.size() && bs[(size_t) b].active) bs[(size_t) b].stop = true;
             continue;
         }
-        if (line.rfind("BYIELD", 0) == 0) continue;   // a prompt is read in one piece here (docs/BATCHING.md's limits)
+        if (line.rfind("BYIELD", 0) == 0) continue;   // stale: its prefill has ended
         int admit_slot = -1;
         long long admit_max_new = 0;
         if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
@@ -1547,7 +1546,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             }
             admit_slot = (int) b;
             admit_max_new = mn;
-            line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
+            line.replace(0, (size_t) (e2 - line.c_str()), bimg ? "GENI 1" : "GEN 1");
         }
         // --conversation-save: files past their age go between requests too, not only at the next start
         if (folder.on() && Clock::now() - folder_expired_at >= std::chrono::minutes(10)) {
@@ -2170,7 +2169,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // request goes on from it (as park_live)
         auto park_slot = [&](int b) {
             const BSlot& sl = bs[(size_t) b];
-            if (!sl.held || cache.budget <= 0 ||
+            if (!sl.held || sl.partial || cache.budget <= 0 ||
                 (sl.ids.size() <= live.size() && std::equal(sl.ids.begin(), sl.ids.end(), live.begin())))
                 return;
             int64_t need = (int64_t) model.state_bytes((int64_t) sl.ids.size());
@@ -2203,6 +2202,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // --batch: a slot's conversation that serves more of the request than the live one is copied back into the
         // live session (the slot keeps it), the live one parked first as for another conversation
         int from_slot = -1;
+        bool resumed_from0 = false;
         {
             int slot_ck = -1;
             int64_t slot_r = resume;
@@ -2229,6 +2229,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 } else {
                     std::fprintf(stderr, "xestrata (%s): batch slot %d's conversation: %lld of its %zu tokens\n",
                                  arch.c_str(), from_slot, (long long) slot_r, sl.ids.size());
+                    resumed_from0 = slot_ck < 0 && sl.partial_from0;
                     live = sl.ids;
                     checks = sl.checks;
                     from_check.reset();
@@ -2423,7 +2424,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
               std::equal(cache.head->ids.begin(), cache.head->ids.end(), keys.begin()));
         if (cache.checkpoints > 0) {
             int64_t turn_at = strata::program::last_turn_boundary(ids, resume, cache.turn, cache.tail_role);
-            const int64_t root_at = resume == 0
+            const int64_t root_at = resume == 0 || resumed_from0
                 ? strata::program::root_turn_boundary(ids, turn_at, cache.turn, cache.root) : -1;
             int64_t pin_at = -1;
             if (req_pin > 0) {
@@ -2579,44 +2580,111 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 dr.note_rows(ids.data() + resume, n - resume, resume);
             }
         }
+        int yielded_slot = -1;
+        bool batch_error = false;
+        const int64_t chunk = std::max<int64_t>(1, model.prompt_chunk());
         for (const Cut& c : cuts) {
             if (stop_req.load()) break;
             if (c.to <= read_to) continue;   // (prefill=1: a cut at the token it leaves out)
-            // a part past token 0 as short as a window (the new turn's header after its checkpoint) goes through
-            // one: the prompt's chunk would borrow the tier's slots and fill them again for it.  The same whether the
-            // state there was just read or put back from a checkpoint, so that both give the same tokens.
+            // Keep the original short-read decision for the entire cut, not just its final slice.
             const int64_t short_read = cache.short_read >= 0 ? cache.short_read : opt.max_t;
             const bool win = windows || (read_to > 0 && c.to - read_to <= short_read);
-            if (!win) {
-                model.set_prompt_progress([&, from = read_to](int64_t read, int64_t) { pp(from + read); });
-                ok = model.prompt(ids.data() + read_to, c.to - read_to, read_to, out.data(),
-                                  lrow.empty() ? nullptr : lrow.data(), err);
-                model.set_prompt_progress(nullptr);
-                next = out[0];
-                if (!ok && err.empty()) ok = windows = true;   // no room for the chunks: through the windows
+            while (read_to < c.to && !stop_req.load()) {
+                const auto start = Clock::now();
+                // Avoid emitting progress and re-entering the scheduler for every tiny decode-shaped prefill window.
+                const int64_t slice = win || windows ? std::max<int64_t>(chunk, opt.max_t * 16LL) : chunk;
+                const int64_t to = bs.empty() ? c.to : std::min(c.to, read_to + slice);
+                if (!win && !windows) {
+                    model.set_prompt_progress([&, from = read_to](int64_t read, int64_t) { pp(from + read); });
+                    ok = model.prompt(ids.data() + read_to, to - read_to, read_to, out.data(),
+                                      to < n_end || lrow.empty() ? nullptr : lrow.data(), err);
+                    model.set_prompt_progress(nullptr);
+                    next = out[0];
+                    if (!ok && err.empty()) ok = windows = true;   // no room for the chunks: through the windows
+                }
+                if (win || windows) {   // (--pipeline-windows on a layer split: the windows pipelined over the stages)
+                    const int64_t from = read_to;
+                    ok = model.forward_run(ids.data() + from, to - from, from, out.data(),
+                                           to < n_end || wlog.empty() ? nullptr : wlog.data(), err, [&](int64_t read) {
+                                               if (from + read < n && Clock::now() - told >= std::chrono::seconds(1)) {
+                                                   pp(from + read);   // a window is a few tokens
+                                                   told = Clock::now();
+                                               }
+                                           });
+                    const int w = (int) ((to - from - 1) % opt.max_t) + 1;   // the last window's rows
+                    next = out[(size_t) w - 1];
+                    if (ok && to == n_end && !wlog.empty())   // the last row's logits: the first pick's
+                        std::copy(wlog.begin() + (std::ptrdiff_t) ((size_t) (w - 1) * (size_t) V),
+                                  wlog.begin() + (std::ptrdiff_t) ((size_t) w * (size_t) V), lrow.begin());
+                }
+                if (!ok) break;
+                read_to = to;
+                if (to == c.to) {
+                    if (to < n_end && cache.checkpoints > 0 && (c.root || c.pin || c.tail || !c.head))
+                        checkpoint_at(to, c.root, c.pin, c.tail);
+                    if (c.head) save_head_at(to);
+                }
+                if (bs.empty() || to == n_end || stop_req.load()) continue;
+                pp(to);
+                const int ys = strata::program::batch_prefill_controls(in, [&](int slot) {
+                    if (slot < (int) bs.size() && bs[(size_t) slot].active) bs[(size_t) slot].stop = true;
+                });
+                if (ys >= 0 && ys < (int) bs.size() && !bs[(size_t) ys].active &&
+                    (admit_slot < 0 || ys == admit_slot) && !geni &&
+                    n_end - to > std::max(chunk, short_read)) {
+                    std::string ye;
+                    park_slot(ys);
+                    BSlot& slot = bs[(size_t) ys];
+                    if (model.copy_session(-1, ys, to, false, ye)) {
+                        slot = BSlot{};
+                        slot.held = slot.partial = true;
+                        slot.partial_from0 = resume == 0 || resumed_from0;
+                        slot.ids.assign(keys.begin(), keys.begin() + to);
+                        slot.checks = checks;   // share the checkpoints, not their snapshot bytes
+                        yielded_slot = ys;
+                        break;
+                    }
+                    slot.held = false;   // the copy may have overwritten part of this slot
+                    std::fprintf(stderr, "xestrata (%s): batch yield to slot %d failed: %s\n", arch.c_str(), ys, ye.c_str());
+                }
+                if (!strata::program::batch_prefill_decode(Clock::now() - start, [&] {
+                        return !stop_req.load() && batch_on();
+                    }, [&] { return groups > 1 ? pipe_step(err, false) : batch_step(err); })) {
+                    ok = false;
+                    batch_error = true;
+                    break;
+                }
+                while (!model.pipe_empty()) {
+                    if (pipe_step(err, true)) continue;
+                    ok = false;
+                    batch_error = true;
+                    break;
+                }
+                if (!ok) break;
             }
-            if (win || windows) {   // (--pipeline-windows on a layer split: the windows pipelined over the stages)
-                const int64_t from = read_to;
-                ok = model.forward_run(ids.data() + from, c.to - from, from, out.data(),
-                                       wlog.empty() ? nullptr : wlog.data(), err, [&](int64_t read) {
-                                           if (from + read < n && Clock::now() - told >= std::chrono::seconds(1)) {
-                                               pp(from + read);   // a window is a few tokens
-                                               told = Clock::now();
-                                           }
-                                       });
-                const int w = (int) ((c.to - from - 1) % opt.max_t) + 1;   // the last window's rows
-                next = out[(size_t) w - 1];
-                if (ok && !wlog.empty())   // the last row's logits: the first pick's
-                    std::copy(wlog.begin() + (std::ptrdiff_t) ((size_t) (w - 1) * (size_t) V),
-                              wlog.begin() + (std::ptrdiff_t) ((size_t) w * (size_t) V), lrow.begin());
-            }
-            if (!ok) break;
-            read_to = c.to;
-            if (c.to < n_end && (cache.checkpoints > 0 && (c.root || c.pin || c.tail || !c.head)))
-                checkpoint_at(c.to, c.root, c.pin, c.tail);
-            if (c.head) save_head_at(c.to);
+            if (!ok || yielded_slot >= 0 || stop_req.load()) break;
         }
         model.set_embeddings(nullptr);
+        if (batch_error) {
+            std::printf("FATAL the batch window failed: %s\n", err.c_str());
+            std::fflush(stdout);
+            return 1;
+        }
+        if (ok && (yielded_slot >= 0 || stop_req.load())) {
+            live.clear();   // only the yielded slot and completed checkpoints describe this partial prefill
+            live_prompt = 0;
+            if (yielded_slot >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) read_to);
+            strata::program::DoneLine done;
+            done.prompt = n;
+            done.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            done.finish = "cancel";
+            done.reused = resume;
+            done.read = read_to - resume;
+            strata::program::print_done(done);
+            if (admit_slot >= 0) std::printf("BADM %d 0\n", admit_slot);
+            std::fflush(stdout);
+            continue;
+        }
         if (!ok) {   // the state is the device's, half written: the next request starts over
             model.cancel_frozen_states();
             live.clear();
@@ -2695,12 +2763,6 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             omega.observe_committed(next);
         }
         if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
-        if (ok && spec && req_df2 && !req_prefill && dr.is_block_drafter() && dr.loaded && max_new > 1 &&
-            (int64_t) live.size() + 1 < opt.max_cells && std::find(eos.begin(), eos.end(), next) == eos.end()) {
-            d2_started = Clock::now();
-            if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) ok = false;
-            else d2_have = true;
-        }
         std::vector<int32_t> pend;
         size_t at = 0;
         std::vector<uint32_t> script_rows;   // the script guard's masks for a spec window's rows
@@ -2730,6 +2792,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 continue;
             }
             if (stop_req.load()) { finish = "cancel"; break; }
+            // Bdraft2's first proposal is part of the first verification window, not the first token.
+            if (produced == 1 && spec && req_df2 && dr.is_block_drafter() && dr.loaded &&
+                (int64_t) live.size() + 1 < opt.max_cells) {
+                d2_started = Clock::now();
+                if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) { ok = false; break; }
+                d2_have = true;
+            }
             // --reply-checkpoint-every: the state of a long reply now and then (here, between windows, it is that of
             // `live`), so that a request that leaves the reply near its end reads at most that many tokens again.
             // The server does after a thinking budget's wrap-up: the next pass and the next turn send the reply's text

@@ -66,8 +66,9 @@ void df2_attention_variant(int v);
 /// The drafter's GEMM: up to 3 tiled weight matrices that share the input, times the planar activations.  A matrix
 /// is TILED (df2_q4_tile / df2_q8_tile make it from ggml blocks): the int8 / nibble plane then the fp16 scale plane.
 /// Activations: xq int8 [col][n_in], xd float [col][n_in / 32].  y (matrix i) is [ncols][n_out].  n_in a multiple of
-/// 512, n_out of 16, ncols 1..16 (above 8 is split into two launches).
+/// 512, n_out of 16, ncols 1..256. Full 8-column tiles share a launch; a short tail uses a separate launch.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
+constexpr int kDf2ContextRows = 256;
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
 
 /// Planar quantization of rows x[ncols][K]: per 32-value block d = amax / 127, q = round(x / d).

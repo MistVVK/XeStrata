@@ -215,9 +215,14 @@ class Guard:
         self.table = table                              # the engine's table (it bans and masks itself), or None
         self.seen: frozenset = frozenset()
         if allow_context:
-            self.seen = frozenset().union(*(voc.token_chars[i] for i in set(prompt_ids) if i in voc.token_chars))
-        self.bias = voc.bias if not self.seen else \
-            {i: b for i, b in voc.bias.items() if not voc.token_chars[i] <= self.seen}
+            seen: set[str] = set()
+            for i in voc.token_chars.keys() & set(prompt_ids):
+                seen.update(voc.token_chars[i])
+            self.seen = frozenset(seen)
+        self.bias: dict[int, float] = {}
+        if table is None:
+            self.bias = voc.bias if not self.seen else {
+                i: b for i, b in voc.bias.items() if not voc.token_chars[i] <= self.seen}
         self.active = False
         self.restart = False                            # the pass ended to go on with the bias, or after a rewind
         self.ban_next: int | None = None                # the token the next pass, of one token, must not write
@@ -243,7 +248,7 @@ class Guard:
                 raw = self.voc.partial.get(t)
                 state = begun(state + raw) if raw is not None else b""
             out["strata_script"] = {"table": self.table, "pending": state.hex(),
-                                    "allow": ",".join(f"{ord(c):x}" for c in sorted(self.seen & self.voc.chars))}
+                                    "allow": ",".join(f"{ord(c):x}" for c in sorted(self.seen))}
         bans = self.bias if self.table is None else {}  # (with the table, the engine adds them)
         if self.ban_next is not None:
             bias = {**bias_api.normalize(own), **bans, self.ban_next: BAN}
