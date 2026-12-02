@@ -1559,6 +1559,86 @@ int64_t PlainModel::phys_layer_of(int64_t l) const {
     return spec_.tensor_layer(l);
 }
 
+// Resident GGUF only. Upload into one allocation instead of allocating and copying the individual tensors a
+// second time. Publish the pack and its decode views only after all uploads succeed.
+bool PlainModel::upload_prompt_pack(const GgufModel& m, W& pack,
+                                    std::initializer_list<std::pair<std::string, W*>> parts) {
+    if (prompt_pack_limit_ == 0 || stream_into_ != nullptr || parts.size() < 2 || parts.size() > 3) return false;
+    struct Slice {
+        const void* src;
+        uint64_t bytes;
+        int rows;
+        W* view;
+    };
+    std::array<Slice, 3> slices{};
+    size_t n = 0;
+    W combined;
+    uint64_t bytes = 0;
+    for (const auto& [name, view] : parts) {
+        size_t shard = 0;
+        const TensorInfo* t = m.find(name, &shard);
+        if (!t || t->shape.size() != 2 || !m.in_bounds(*t, shard) || t->shape[0] != (uint64_t) spec_.n_embd ||
+            t->shape[0] == 0 || t->shape[0] > INT_MAX || t->shape[0] % 2 != 0 ||
+            t->shape[1] == 0 || t->shape[1] > (uint64_t) (INT_MAX - combined.n_out) || t->shape[1] % 16 != 0)
+            return false;
+        const int type = (int) t->type;
+        const int block = hdmd_block_ > 0 && hdmd_weights_.count(name) != 0 ? hdmd_block_ : 0;
+        // F16 widens in upload(); float projections and special permutation layouts stay on their existing routes.
+        if (type == kF16 || type == kF32 || (!k::native_mmvq_supported(type) && type != kBF16) ||
+            (n != 0 && (combined.type != type || combined.hdmd_block != block))) return false;
+        if (n == 0) {
+            combined.type = type;
+            combined.n_in = (int) t->shape[0];
+            combined.hdmd_block = block;
+            if (block != 0 && combined.n_in % block != 0) return false;
+            if (block != 0 && !hdmd_dev_signs_.empty()) {
+                const auto it = hdmd_dev_signs_.find(combined.n_in);
+                if (it == hdmd_dev_signs_.end()) return false;
+                combined.hdmd_signs = it->second;
+            }
+        }
+        const uint64_t row_bytes = type == kBF16 ? t->shape[0] * 2 : k::cpu::native_row_bytes(type, combined.n_in);
+        const uint64_t len = tensor_payload_bytes(*t);
+        // Each decode view keeps the alignment of a separately allocated weight.
+        if (row_bytes == 0 || len != row_bytes * t->shape[1] || len > prompt_pack_limit_ - bytes || bytes % 256 != 0)
+            return false;
+        slices[n++] = {m.shard(shard).tensor_data(*t), len, (int) t->shape[1], view};
+        bytes += len;
+        combined.n_out += (int) t->shape[1];
+    }
+    auto* d = static_cast<uint8_t*>(strata::gpu::alloc_device(bytes));
+    if (d == nullptr) return false;
+    uint64_t offset = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!strata::gpu::copy(d + offset, slices[i].src, slices[i].bytes)) {
+            strata::gpu::free(d);
+            return false;
+        }
+        offset += slices[i].bytes;
+    }
+    allocs_.push_back(d);
+    weight_at_.push_back(d);
+    weight_bytes_.push_back(bytes);
+    combined.data = d;
+    if (combined.type == kQ6K && k::native_q6_k_rows_ok(combined.n_in)) {
+        k::native_q6_k_to_rows(d, combined.n_in, combined.n_out, cs_);
+        combined.type = k::kNativeQ6KRows;
+    } else if (combined.type == kQ80 && k::native_q8_0_rows_ok(combined.n_in)) {
+        k::native_q8_0_to_rows(d, combined.n_in, combined.n_out, cs_);
+        combined.type = k::kNativeQ8Rows;
+    }
+    int row = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const Slice& slice = slices[i];
+        *slice.view = row_view(combined, row, row + slice.rows);
+        row += slice.rows;
+        if (k::native_mmvq_supported(combined.type)) tune_wait_.push_back(slice.view);
+        release_mapped_pages(slice.src, slice.bytes);
+    }
+    pack = combined;
+    return true;
+}
+
 bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string& err) {
     const ModelSpec& s = spec_;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
@@ -1674,8 +1754,14 @@ bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string
             for (const W* w : {&b.q, &b.k, &b.v})
                 if (k::native_mmvq_supported(w->type)) tune_wait_.push_back(w);
         }
-        if ((!plamo_ && (!upload(m, p + "attn_q.weight", b.q, err) || !upload(m, p + "attn_k.weight", b.k, err) ||
-                         !upload(m, p + "attn_v.weight", b.v, err))) ||
+        // PLaMo GGUF already has [Q|K|V]. The recurrent GGUF bundle above is [QKV|Z], not these three matrices.
+        if (prompt_pack_limit_ != 0 && !plamo_ && l < s.n_layer && b.attn >= 0 &&
+            (has_gate_ ? 2 : 1) * s.n_head * hd + 2 * nkv * hd <= 2 * s.n_ff)
+            upload_prompt_pack(m, b.prompt_qkv,
+                               {{p + "attn_q.weight", &b.q}, {p + "attn_k.weight", &b.k}, {p + "attn_v.weight", &b.v}});
+        if ((!plamo_ && b.prompt_qkv.data == nullptr &&
+             (!upload(m, p + "attn_q.weight", b.q, err) || !upload(m, p + "attn_k.weight", b.k, err) ||
+              !upload(m, p + "attn_v.weight", b.v, err))) ||
             !upload(m, p + "attn_output.weight", b.o, err) ||
             !upload_f32(m, p + "attn_q_norm.weight", (uint64_t) hd, b.q_norm, err) ||
             !upload_f32(m, p + "attn_k_norm.weight", (uint64_t) hd, b.k_norm, err))
@@ -1710,9 +1796,12 @@ bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string
             b.sh_up = row_view(b.gu_all, s.n_ff, 2 * s.n_ff);
             for (const W* w : {&b.sh_gate, &b.sh_up})
                 if (k::native_mmvq_supported(w->type)) tune_wait_.push_back(w);
-        } else if (!upload(m, p + "ffn_gate.weight", b.sh_gate, err) || !upload(m, p + "ffn_up.weight", b.sh_up, err) ||
-                   !upload(m, p + "ffn_down.weight", b.sh_down, err)) {
-            return false;
+        } else {
+            if (prompt_pack_limit_ != 0 && l < s.n_layer)
+                upload_prompt_pack(m, b.prompt_gu, {{p + "ffn_gate.weight", &b.sh_gate}, {p + "ffn_up.weight", &b.sh_up}});
+            if ((b.prompt_gu.data == nullptr &&
+                 (!upload(m, p + "ffn_gate.weight", b.sh_gate, err) || !upload(m, p + "ffn_up.weight", b.sh_up, err))) ||
+                !upload(m, p + "ffn_down.weight", b.sh_down, err)) return false;
         }
         if (b.sh_gate.n_in != s.n_embd || b.sh_gate.n_out != s.n_ff || b.sh_up.n_in != s.n_embd ||
             b.sh_up.n_out != s.n_ff || b.sh_down.n_in != s.n_ff || b.sh_down.n_out != s.n_embd) {
@@ -2779,6 +2868,20 @@ bool PlainModel::load_qwen(std::string& err) {
     }
 
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
+    // Native .rad [QKV|Z] / [gate|up] already use their IQR paths; safetensors, .yskn and borrowed/streamed
+    // blocks keep their own layouts. GGUF packs replace the original bytes; the corresponding activation slab
+    // below also replaces existing slots, so neither reserves extra prefill VRAM under W0-3.
+    if (dense_ && model_ != nullptr && !rad_ && !yskn_ && !opt_.encoder && !opt_.stream_blocks && !loop_ad_.active &&
+        opt_.prompt_chunk > 0 && s.n_ff > 0 && s.n_ff % 64 == 0 && strata::env_auto("COMBINE_QKV_GU") != 0 &&
+        !prefill::prefill_fp32_ref_enabled() && !k::no_xmx() && k::has_form(k::MatrixForm::f16_grouped)) {
+        const auto b = PrefillVramBudget::for_device(dev_).snapshot();
+        // Preserve the ordinary reserve and draft headroom. The weight pack must fit as ONE allocation.
+        const uint64_t reserve = (opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
+                                                       : core::vram_room(b.total_eff, 1, kTierRoomLeast)) +
+                                 opt_.draft_reserve_bytes;
+        const uint64_t room = b.free_eff > reserve ? b.free_eff - reserve : 0;
+        if (!b.tight && !b.integrated && room >= (1ull << 30)) prompt_pack_limit_ = std::min(room, b.max_alloc_eff);
+    }
     blocks_.resize((size_t) s.n_layer);
     // the attention's K/V heads, the same in every block (checked as the blocks load)
     for (int64_t l = 0; l < s.n_layer && nkv_ == 0; ++l)
@@ -3673,6 +3776,11 @@ void PlainModel::dense_weight_bounds(int64_t& max_elems, int64_t& max_k) const {
                            &bl->ssm_in, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o,
                            &bl->gu_all, &bl->sh_gate, &bl->sh_up, &bl->sh_down})
             scan(w);
+    if (prompt_pack_limit_ != 0)
+        for (const Block* bl : all) {
+            scan(&bl->prompt_qkv);
+            scan(&bl->prompt_gu);
+        }
     auto scan_gblock = [&](const GBlock& g) {
         for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b,
                            &g.gdn_qkv, &g.gdn_z, &g.gdn_alpha, &g.gdn_beta, &g.q_a, &g.q_b, &g.kv_a, &g.attn_gate,
@@ -3813,6 +3921,11 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
             b.sh_up = b.sh_gate != nullptr ? b.sh_gate + U * FS : nullptr;
             take(b.iqr_xq, U * max_in);
             take(b.iqr_xs, U * (max_in / 128) * 4);
+        } else if (prompt_pack_limit_ != 0 && U * 2 * FS * 4 <= prompt_pack_limit_) {
+            // During attention this slab holds [Q|K|V], then [gate|up] or the two old planes during FFN.
+            // Each plane was already a multiple of 256 bytes. Preserve the total arena charge.
+            take(b.sh_gate, U * 2 * FS * 4);
+            b.sh_up = b.sh_gate != nullptr ? b.sh_gate + U * FS : nullptr;
         } else {
             take(b.sh_gate, U * FS * 4);
             take(b.sh_up, U * FS * 4);
@@ -4607,6 +4720,9 @@ bool PlainModel::open_dense(std::string& err) {
     const uint64_t room = free_b > reserve ? free_b - reserve : 0;
     const bool is_uma = integrated_gpu(Runtime::get().device());
     tight_vram_ = tight_vram_ || detect_vram_tier_profile(total_b_, free_b, 0).tight;
+    // After weights and KV are resident, leave the original GEMM and activation layout on a tight budget.
+    // Decode can still use the already uploaded row views, with no extra resident charge.
+    if (tight_vram_ || room < (1ull << 30)) prompt_pack_limit_ = 0;
     PrefillVramBudget& budget = PrefillVramBudget::for_device(dev_);
     budget.configure(room, reserve, tight_vram_, is_uma);
     const bool cuda_blas = Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_cuda &&
