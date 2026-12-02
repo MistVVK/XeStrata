@@ -11,6 +11,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/gpu.hpp"
+#include "strata/core/per_device.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "device_target.hpp"
 #include "cuda_intrinsics.hpp"
 #include "strata/kernels/q8_act.hpp"
@@ -19,6 +22,9 @@
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <mutex>
 #include <chrono>
 #include <cstdlib>
 #include <string>
@@ -182,16 +188,26 @@ private:
     sycl::local_accessor<FusedGrArgs, 1> tab_;
 };
 
-// Candidate 4a (Tamanekokko RDNA4 reference): quantize `lo` in SLM per 32-element block and run gr_up_q8's dot
-// through xe::dp4a (v_dot4_i32_iu8 on RDNA4) instead of FP32 dequantize+FMA.  Opt-in (XESTRATA_GR_UP_DP4A=1):
-// measured 2026-11-28 on B70 (T=1: 25.73 -> 24.06 us, T=8: 80.94 -> 71.90 us) and RTX 4070 (T=1: 19.02 -> 19.86 us,
-// T=8: 55.12 -> 59.67 us, slower on NVIDIA; rel_l1 5.35e-3 vs FP32 lo; RX 9060 XT unverified).
-bool gr_up_dp4a() {
-    static const bool on = [] {
-        const char* v = strata::env_get("GR_UP_DP4A");
-        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
-    }();
-    return on;
+// After the high-bit sums, fold one token bit into the corresponding lane bit at each XOR step.
+// Lane k holds token k's scalar at the end, in the same addition tree as warp_sum.
+template <int P>
+float gr_tsum(const sycl::sub_group& sg, int lane, float (&a)[P]) {
+#pragma unroll
+    for (int o = WARP / 2; o >= P; o >>= 1) {
+#pragma unroll
+        for (int k = 0; k < P; ++k) a[k] += sycl::permute_group_by_xor(sg, a[k], o);
+    }
+#pragma unroll
+    for (int o = P / 2; o > 0; o >>= 1) {
+#pragma unroll
+        for (int k = 0; k < o; ++k) {
+            const bool hi = (lane & o) != 0;
+            const float own = hi ? a[k + o] : a[k];
+            const float sent = hi ? a[k] : a[k + o];
+            a[k] = own + sycl::permute_group_by_xor(sg, sent, o);
+        }
+    }
+    return a[0];
 }
 
 template <int T, int COLS, bool DP4A = false>
@@ -259,28 +275,11 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                 }
                 sycl::group_barrier(it.get_group());
             }
-            const auto& my = tok(m, lane < T ? lane : 0);   // this lane's token, for its epilogue
             for (int r = warp; r < HC * COLS; r += WARPS) {
                 const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
                 const uint8_t* qrow = m.a[0].q8_up + (size_t) i * Q8_ROW_U;
                 const uint16_t* drow = reinterpret_cast<const uint16_t*>(qrow + LR);
-                float4 w[3];
-                uint32_t qw[3];
-                float dw[3];
-                if constexpr (DP4A) {
-#pragma unroll
-                    for (int st = 0; st < 3; ++st) {
-                        const int v = 4 * lane + 128 * st;
-                        qw[st] = v < LR ? *reinterpret_cast<const uint32_t*>(qrow + v) : 0u;
-                        dw[st] = v < LR ? (float) sycl::bit_cast<sycl::half>(drow[v / 32]) : 0.0f;
-                    }
-                } else {
-#pragma unroll
-                    for (int st = 0; st < 3; ++st) {   // lane: values 4 lane + 128 st (the third step: lanes 0-15)
-                        const int v = 4 * lane + 128 * st;
-                        w[st] = v < LR ? q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]) : float4(0.0f);
-                    }
-                }
+                const auto& my = tok(m, lane < T ? lane : 0);
                 float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
                 bool apply = false;
                 if (lane < T) {
@@ -290,19 +289,43 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                     if (apply) { bo = my.bo_prev[d0 + dd]; ip = my.inj_prev[c]; }
                 }
                 float mine = 0.0f;
+                if constexpr (DP4A) {
+                    constexpr int P = (int) std::bit_ceil((unsigned) T);
+                    constexpr int G = 2;   // at most two of the three weight strips live together
+                    float acc[P]{};
 #pragma unroll
-                for (int k = 0; k < T; ++k) {
-                    float acc = 0.0f;
-                    if constexpr (DP4A) {
+                    for (int base = 0; base < 3; base += G) {
+                        uint32_t qw[G];
+                        float dw[G];
 #pragma unroll
-                        for (int st = 0; st < 3; ++st) {
-                            const int v = 4 * lane + 128 * st;
-                            if (v < LR) {
-                                const int dot = xe::dp4a((int) qw[st], (int) lo_q[k * (LR / 4) + v / 4], 0);
-                                acc = sycl::fma((float) dot, dw[st] * lo_d[k * (LR / 32) + v / 32], acc);
+                        for (int j = 0; j < G; ++j) {
+                            const int v = 4 * lane + 128 * (base + j);
+                            qw[j] = v < LR ? *reinterpret_cast<const uint32_t*>(qrow + v) : 0u;
+                            dw[j] = v < LR ? (float) sycl::bit_cast<sycl::half>(drow[v / 32]) : 0.0f;
+                        }
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+#pragma unroll
+                            for (int j = 0; j < G; ++j) {
+                                const int v = 4 * lane + 128 * (base + j);
+                                if (v < LR) {
+                                    const int dot = xe::dp4a((int) qw[j], (int) lo_q[k * (LR / 4) + v / 4], 0);
+                                    acc[k] = sycl::fma((float) dot, dw[j] * lo_d[k * (LR / 32) + v / 32], acc[k]);
+                                }
                             }
                         }
-                    } else {
+                    }
+                    mine = gr_tsum(sg, lane, acc);
+                } else {
+                    float4 w[3];
+#pragma unroll
+                    for (int st = 0; st < 3; ++st) {
+                        const int v = 4 * lane + 128 * st;
+                        w[st] = v < LR ? q8_four(*reinterpret_cast<const uint32_t*>(qrow + v), drow[v / 32]) : float4(0.0f);
+                    }
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        float acc = 0.0f;
 #pragma unroll
                         for (int st = 0; st < 3; ++st) {
                             const int v = 4 * lane + 128 * st;
@@ -312,9 +335,9 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
                                 acc = sycl::fma(w[st].z(), x.z(), acc); acc = sycl::fma(w[st].w(), x.w(), acc);
                             }
                         }
+                        acc = warp_sum(sg, acc);
+                        if (lane == k) mine = acc;
                     }
-                    acc = warp_sum(sg, acc);
-                    if (lane == k) mine = acc;
                 }
                 if (lane < T) {
                     if (apply) {
@@ -345,6 +368,83 @@ sycl::event gr_up_q8(sycl::queue& q, const GrMulti& m, const float* part, const 
             }
         });
     });
+}
+
+// Compare on live dispatches: replaying the up kernel would be invalid when R_out aliases R.
+// Ignore one warm-up per arm and require a margin over the legacy route. Do not wait or profile inside graph capture.
+template <int T, int COLS>
+sycl::event gr_up_q8_select(sycl::queue& q, const GrMulti& m, const float* part, const float* ssg) {
+    const auto legacy = [&] { return gr_up_q8<T, COLS, false>(q, m, part, ssg); };
+    const auto fast = [&] { return gr_up_q8<T, COLS, true>(q, m, part, ssg); };
+    static const int mode = strata::env_auto("GR_UP_DP4A");
+    if (mode == 0) return legacy();
+    const auto device = q.get_device();
+    static core::PerDevice<bool> supported;
+    if (!supported.get(device, [&] {
+            const auto sizes = device.get_info<sycl::info::device::sub_group_sizes>();
+            constexpr size_t slm = kFusedGrMaxT * (sizeof(FusedGrArgs) + 5 * LR +
+                                  sizeof(float) * (LR / 32 + HC + (HC + 1) * COLS));
+            return std::find(sizes.begin(), sizes.end(), WARP) != sizes.end() &&
+                   device.get_info<sycl::info::device::max_work_group_size>() >= THREADS &&
+                   device.get_info<sycl::info::device::local_mem_size>() >= slm;
+        })) return legacy();
+    if (mode == 1) return fast();
+
+    struct Sample { sycl::event begin, end; };
+    struct Tuning {
+        int choice = -1, issued = 0;
+        bool loaded = false;
+        std::array<Sample, 8> samples;
+    };
+    const bool capture = gpu::is_capturing(&q);
+    const bool injects = m.a[0].w_inject != nullptr;
+    const bool applies = m.a[0].apply;
+    struct DeviceTuning { mutable std::array<Tuning, 4> states; };
+    static core::PerDevice<DeviceTuning> per_device;
+    static std::mutex mu;
+    std::lock_guard guard(mu);
+    auto& state = per_device.get(device, [] { return DeviceTuning{}; }).states[2 * injects + applies];
+    constexpr auto domain = "gr.up_q8_tsum_g2";
+    const auto key = [&] { return core::tune_fields({T, COLS, injects, applies}); };
+    if (!capture && !state.loaded) {
+        state.loaded = true;
+        const auto v = core::TuneCache(q).get(domain, key());
+        if (v && (*v == "0" || *v == "1")) state.choice = *v == "1";
+    }
+    if (state.choice >= 0 || capture) return state.choice == 1 ? fast() : legacy();
+
+    const int i = state.issued;
+    if (i < (int) state.samples.size()) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        try { state.samples[i].begin = sx::submit_profiling_tag(q); }
+        catch (const sycl::exception&) { state.choice = 0; state.samples = {}; return legacy(); }
+        auto event = (i & 1) ? fast() : legacy();
+        try { state.samples[i].end = sx::submit_profiling_tag(q); ++state.issued; }
+        catch (const sycl::exception&) { state.choice = 0; state.samples = {}; }
+        return event;
+    }
+    try {
+        for (const auto& sample : state.samples)
+            if (sample.end.template get_info<sycl::info::event::command_execution_status>() !=
+                sycl::info::event_command_status::complete) return legacy();
+        uint64_t ns[2][3]{};
+        for (int j = 2; j < i; ++j) {
+            const auto& sample = state.samples[j];
+            using Time = sycl::info::event_profiling::command_end;
+            const auto begin = sample.begin.template get_profiling_info<Time>(), end = sample.end.template get_profiling_info<Time>();
+            if (end <= begin) { state.choice = 0; state.samples = {}; return legacy(); }
+            ns[j & 1][j / 2 - 1] = end - begin;
+        }
+        for (auto& arm : ns) std::sort(arm, arm + 3);
+        state.choice = 100.0 * ns[1][1] < 97.0 * ns[0][1];
+        core::TuneCache cache(q);
+        cache.put(domain, key(), state.choice ? "1" : "0");
+        cache.flush();
+    } catch (const sycl::exception&) {
+        state.choice = 0;
+    }
+    state.samples = {};
+    return state.choice ? fast() : legacy();
 }
 
 // STRATA_HC_Q8: the read from the Q8_0 projections (see Q8_RPW above); `part` holds T * Q8_NKC * PR partial dots
@@ -450,11 +550,8 @@ sycl::event gr_read_q8(sycl::queue& q, const GrMulti& m, float* part, unsigned l
         gpu_stamp(stamp_buf, stamp_i0, &q);
         gpu_stamp(stamp_buf, stamp_i0 + 1, &q);
     }
-    if (gr_up_dp4a())
-        return m.a[0].q8_mixed != nullptr ? gr_up_q8<T, 32, true>(q, m, part, ssg)
-                                          : gr_up_q8<T, 16, true>(q, m, part, ssg);
-    return m.a[0].q8_mixed != nullptr ? gr_up_q8<T, 32, false>(q, m, part, ssg)
-                                      : gr_up_q8<T, 16, false>(q, m, part, ssg);
+    return m.a[0].q8_mixed != nullptr ? gr_up_q8_select<T, 32>(q, m, part, ssg)
+                                      : gr_up_q8_select<T, 16>(q, m, part, ssg);
 }
 
 // Upstream's latency-hidden up projection (gr_fast): 8 lanes a row instead of a sub-group.  Lane j holds the default
