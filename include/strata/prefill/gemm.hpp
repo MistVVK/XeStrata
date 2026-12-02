@@ -10,6 +10,8 @@
 // (strata/kernels/xmx_gemm.hpp).
 #pragma once
 
+#include "strata/prefill/act_contract.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -79,6 +81,15 @@ public:
     /// where i8_usable or kernels::i8_gemm_ok says yes.
     static bool w8a8(const int8_t* X, const float* sx, const int8_t* W, const float* sw, const float* bias, void* Y,
                      int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream);
+    /// Whether `stream`'s GPU has a hardware-accelerated FP8 E4M3 GEMM path (C4: cuBLASLt sm_89+, oneDNN, or GFX12 WMMA).
+    static bool fp8_usable(void* stream);
+    /// Scaled OCP FP8 E4M3 GEMM (C4): Y[T, N] (BF16 if `bf16_out`, else FP32) = (X . W^T) * sx[t] * sw[n] + bias[n].
+    static bool fp8(const uint8_t* X, const float* sx, const uint8_t* W, const float* sw, const float* bias, void* Y,
+                    int64_t T, int64_t N, int64_t K, int64_t ldy, bool bf16_out, void* stream);
+    /// Grouped MoE FP8 E4M3 GEMM (C4): shared across MoE models where fp8_usable() is true.
+    static bool fp8_groups(const uint8_t* X, const float* sx, const uint8_t* W, const float* sw, int64_t w_stride,
+                           int64_t sw_stride, float* Y, const int32_t* bounds, int G, int64_t N, int64_t K,
+                           void* stream);
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16; `half_sums` as
     /// f16's.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
@@ -91,12 +102,23 @@ public:
     /// the floor of the same binary's runs).  A DiT's products never come here: they take f16 / bf16 / w8a8 directly.
     void native_llm(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
                     int64_t K, bool dense, int64_t ldy = 0, bool half_sums = false);
+    /// W0-2 typed 16-bit dense prompt product (C2/C3/C4): tries W8A8 BF16 (`i8_gemm_bf16`), then FP8 BF16, then FP16
+    /// (`native_half` when `allow_half`). Returns the actual written ActDtype (`BF16` or `FP16`), or `ActDtype::None`
+    /// if nothing was written (caller runs FP32 `native_llm`). Always returns `ActDtype::None` under FP32_REF=1.
+    ActDtype native_llm_16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y16, int64_t T, int64_t N,
+                           int64_t K, bool dense, int64_t ldy = 0, bool allow_half = true);
+    /// Same W0-2 typed 16-bit dispatch for already-dequantized FP16 weights (e.g. `.rad` `proj_iqr_f16` / `.yskn`).
+    ActDtype f16_llm_16(const uint16_t* X, const uint16_t* W, uint16_t* Y16, int64_t T, int64_t N, int64_t K,
+                        bool dense, int64_t ldy = 0, bool allow_half = true);
+    /// Already-FP16 weight variant of `native_llm` writing FP32: tries FP8 E4M3 when `llm_fp8` selects it, else `f16`.
+    void f16_llm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, bool dense,
+                 int64_t ldy = 0, bool half_sums = false, bool accumulate = false);
     /// native with FP16 sums into FP16 rows Y16 (row stride ldy), not widened into FP32: the reader takes them as they
     /// are (prefill::add_h, swiglu_pair_h), a pass over the sums fewer.  Where half_ok says no, the FP32 product
     /// narrowed into Y16 (the same rows, a pass more).
     void native_half(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y16, int64_t T, int64_t N,
                      int64_t K, int64_t ldy = 0);
-    /// Whether `stream`'s GPU takes native_half (oneMath's half GEMM).
+    /// Whether `stream`'s GPU takes native_half (oneMath's half GEMM or cuBLASLt).
     static bool half_ok(void* stream);
     /// The products' warm-up, shared by the models: native() once a shape (type, N x K, ldy) a GPU in the process -
     /// a library's first product of a shape loads its kernels for it (rocBLAS on the RX 9060 XT: 0.5 s for the
@@ -114,9 +136,15 @@ public:
     /// the first prompt, not in it; native_llm calls it too (a GPU the startup did not measure, a layer split's
     /// second one).
     static bool llm_w8a8(void* stream, bool dense);
+    /// Whether 16-bit BF16 W8A8 (`i8_gemm_bf16`, C3) is faster than FP16/native on this GPU for dense prompt products.
+    static bool llm_w8a8_bf16(void* stream, bool dense);
+    /// Whether shared FP8 E4M3 GEMM (C4) is faster than native on this GPU (Dense & MoE; XESTRATA_LLM_FP8=0|1).
+    static bool llm_fp8(void* stream, bool dense);
     /// The fewest rows native_llm takes the W8A8 form at (the comment there): a model whose prompt chunks are
     /// shorter never takes it.
     static constexpr int64_t kLlmW8a8Rows = 1024;
+    /// The fewest rows for shared FP8 E4M3 GEMM (C4).
+    static constexpr int64_t kLlmFp8Rows = 512;
     /// Loads the products' library ahead of the first prompt (oneMath's backend for the current GPU), on a thread of
     /// its own: call once for each GPU at startup.
     static void prepare();
@@ -146,8 +174,16 @@ private:
     /// where it takes their type, else dequant_f16 into the scratch and kernels::rows_i8), X's rows likewise, the
     /// int32 product (w8a8, the reader takes FP32) and the scales back (kernels::i8_scale).  The int8 scratch is
     /// grown on demand (as bf16_through_f16's), beside the prompt region's budget.
-    void native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
+    bool native_w8a8(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
                      int64_t K, int64_t ldy);
+    bool native_w8a8_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y_bf16, int64_t T,
+                          int64_t N, int64_t K, int64_t ldy);
+    bool f16_w8a8_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy);
+    bool native_fp8(const uint16_t* X, int ggml_type, const void* W_blocks, void* Y, bool bf16_out, int64_t T,
+                    int64_t N, int64_t K, int64_t ldy);
+    bool f16_fp8(const uint16_t* X, const uint16_t* W, void* Y, bool bf16_out, int64_t T, int64_t N, int64_t K,
+                 int64_t ldy);
     bool bf16_through_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
 
     void* stream_ = nullptr;
@@ -157,12 +193,6 @@ private:
     uint16_t* tc_w_ = nullptr;   // bf16_through_f16's FP16 images of W and of a slice of X, grown on demand
     uint16_t* tc_x_ = nullptr;
     int64_t tc_w_elems_ = 0, tc_x_elems_ = 0;
-    // native_w8a8's int8 scratch: X's rows and their scales, W's rows and their scales, grown on demand
-    int8_t* w8_x_ = nullptr;
-    float* w8_sx_ = nullptr;
-    int8_t* w8_w_ = nullptr;
-    float* w8_sw_ = nullptr;
-    int64_t w8_x_elems_ = 0, w8_sx_elems_ = 0, w8_w_elems_ = 0, w8_sw_elems_ = 0;
 };
 
 }  // namespace strata::prefill
