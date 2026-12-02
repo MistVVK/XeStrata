@@ -125,9 +125,13 @@ void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t 
 void iq_dequant_expert_f16(int gu_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
                            int d_type, const void* down, uint16_t* d_dst, void* stream);
 
-/// Whether iq_gemm_grouped_f16 takes weights of `ggml_type` in [N, K] matrices: N and K multiples of 128.  Q3_K is
-/// not taken.
+/// Whether iq_gemm_grouped_f16 takes weights of `ggml_type` in [N, K] matrices: N and K multiples of 128.  The
+/// i-quants, Q2_0 and the trellis types, and the legacy and K-quant formats dequant_f16 takes (Q4_0, Q5_0, Q5_1, Q8_0,
+/// Q2_K to Q6_K).
 bool iq_gemm_grouped_ok(int ggml_type, int64_t N, int64_t K) noexcept;
+/// Whether iq_gemm_grouped_f16 decodes `ggml_type` as one of the legacy and K-quant formats (dequant_f16's values):
+/// formats it took only from 2026-12-03, without a bound measured before.
+bool iq_gemm_k_quant(int ggml_type) noexcept;
 /// The most experts one iq_gemm_grouped_f16 takes.
 constexpr int kIqGemmGroup = 32;
 /// The rows of X one work-group of iq_gemm_grouped_f16 takes: each one dequantizes its slice of the weights again, so

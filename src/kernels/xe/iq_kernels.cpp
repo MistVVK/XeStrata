@@ -2096,29 +2096,32 @@ void dq_iq4_nl(const void* vx, int64_t ibs, const Out& o, int tid) {
     o.template put<4>(y, lo);
     o.template put<4>(y + 16, hi);
 }
-// Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
+// Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32.  Q3_K, Q5_K and
+// Q6_K: one of llama.cpp's 64 roles of a piece a call, two a work-item (tid and tid + 32); role tt's values lie in the
+// piece's half tt / 32
+template<typename Out>
+void dq_q3_k_role(const block_q3_K* x, const Out& o, int tt) {
+    const int r = tt / 4, t2 = r / 2, is0 = r % 2;
+    const int l0 = 16 * is0 + 4 * (tt % 4);
+    const int n = t2 / 4, j = t2 - 4 * n;
+    const uint8_t m = (uint8_t) (1 << (4 * n + j));
+    const int is = 8 * n + 2 * j + is0;
+    const int shift = 2 * j;
+    const int8_t us = is < 4  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 8] >> 0) & 3) << 4)) :
+                      is < 8  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 4] >> 2) & 3) << 4)) :
+                      is < 12 ? (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is + 0] >> 4) & 3) << 4)) :
+                                (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is - 4] >> 6) & 3) << 4));
+    const float dl = (float) x->d * (float) (us - 32);
+    const uint8_t* q = x->qs + (size_t) 32 * n;
+    const uint8_t* hm = x->hmask;
+    float v[4];
+    for (int i = 0; i < 4; ++i)
+        v[i] = dl * (float) ((int8_t) ((q[l0 + i] >> shift) & 3) - ((hm[l0 + i] & m) ? 0 : 4));
+    o.template put<4>(128 * n + 32 * j + l0, v);
+}
 template<typename Out>
 void dq_q3_k(const void* vx, int64_t ibs, const Out& o, int tid) {
-    const block_q3_K* x = (const block_q3_K*) vx + ibs;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int r = tt / 4, t2 = r / 2, is0 = r % 2;
-        const int l0 = 16 * is0 + 4 * (tt % 4);
-        const int n = t2 / 4, j = t2 - 4 * n;
-        const uint8_t m = (uint8_t) (1 << (4 * n + j));
-        const int is = 8 * n + 2 * j + is0;
-        const int shift = 2 * j;
-        const int8_t us = is < 4  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 8] >> 0) & 3) << 4)) :
-                          is < 8  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 4] >> 2) & 3) << 4)) :
-                          is < 12 ? (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is + 0] >> 4) & 3) << 4)) :
-                                    (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is - 4] >> 6) & 3) << 4));
-        const float dl = (float) x->d * (float) (us - 32);
-        const uint8_t* q = x->qs + (size_t) 32 * n;
-        const uint8_t* hm = x->hmask;
-        float v[4];
-        for (int l = l0; l < l0 + 4; ++l)
-            v[l - l0] = dl * (float) ((int8_t) ((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
-        o.template put<4>(128 * n + 32 * j + l0, v);
-    }
+    for (int tt = tid; tt < 64; tt += 32) dq_q3_k_role((const block_q3_K*) vx + ibs, o, tt);
 }
 // Q2_K (Ornith-1.5's GSQ-RCO experts): llama.cpp's dequantize_block_q2_K, 8 consecutive values a work-item - value
 // 128 n + 32 k + l is plane k (bits 2k) of qs[32 n + l], under scale byte 8 n + 2 k + l / 16
@@ -2191,28 +2194,29 @@ void dq_q4_k(const void* vx, int64_t ibs, const Out& o, int tid) {
     o.template put<4>(64 * il + 4 * ir + 32, hi);
 }
 template<typename Out>
+void dq_q5_k_role(const block_q5_K* x, const Out& o, int tt) {
+    const int il = tt / 16, ir = tt % 16, is = 2 * il;
+    const float dall = (float) x->dm[0], dmin = (float) x->dm[1];
+    const uint8_t* ql = x->qs + (size_t) (32 * il + 2 * ir);
+    const uint8_t* qh = x->qh + (size_t) (2 * ir);
+    uint8_t sc, m;
+    get_scale_min_k4(is + 0, x->scales, sc, m);
+    const float d1 = dall * (float) sc, m1 = dmin * (float) m;
+    get_scale_min_k4(is + 1, x->scales, sc, m);
+    const float d2 = dall * (float) sc, m2 = dmin * (float) m;
+    uint8_t hm = (uint8_t) (1 << (2 * il));
+    float lo[2], hi[2];
+    lo[0] = d1 * (float) ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1;
+    lo[1] = d1 * (float) ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1;
+    hm = (uint8_t) (hm << 1);
+    hi[0] = d2 * (float) ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2;
+    hi[1] = d2 * (float) ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2;
+    o.template put<2>(64 * il + 2 * ir, lo);
+    o.template put<2>(64 * il + 2 * ir + 32, hi);
+}
+template<typename Out>
 void dq_q5_k(const void* vx, int64_t ibs, const Out& o, int tid) {
-    const block_q5_K* x = (const block_q5_K*) vx + ibs;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int il = tt / 16, ir = tt % 16, is = 2 * il;
-        const float dall = (float) x->dm[0], dmin = (float) x->dm[1];
-        const uint8_t* ql = x->qs + (size_t) (32 * il + 2 * ir);
-        const uint8_t* qh = x->qh + (size_t) (2 * ir);
-        uint8_t sc, m;
-        get_scale_min_k4(is + 0, x->scales, sc, m);
-        const float d1 = dall * (float) sc, m1 = dmin * (float) m;
-        get_scale_min_k4(is + 1, x->scales, sc, m);
-        const float d2 = dall * (float) sc, m2 = dmin * (float) m;
-        uint8_t hm = (uint8_t) (1 << (2 * il));
-        float lo[2], hi[2];
-        lo[0] = d1 * (float) ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1;
-        lo[1] = d1 * (float) ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1;
-        hm = (uint8_t) (hm << 1);
-        hi[0] = d2 * (float) ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2;
-        hi[1] = d2 * (float) ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2;
-        o.template put<2>(64 * il + 2 * ir, lo);
-        o.template put<2>(64 * il + 2 * ir + 32, hi);
-    }
+    for (int tt = tid; tt < 64; tt += 32) dq_q5_k_role((const block_q5_K*) vx + ibs, o, tt);
 }
 template<typename Out>
 void dq_q5_1(const void* vx, int64_t ibs, const Out& o, int tid) {
@@ -2281,20 +2285,21 @@ void dq_q4_1(const void* vx, int64_t ibs, const Out& o, int tid) {
 // llama.cpp's dequantize_q6_K (dequantize.cuh, written for 64 threads) folded onto 32 work-items: each of the 64 roles
 // runs at tid and tid + 32, its four values 32 apart
 template<typename Out>
-void dq_q6_k(const void* vx, int64_t ibs, const Out& o, int tid) {
-    const block_q6_K* x = (const block_q6_K*) vx + ibs;
+void dq_q6_k_role(const block_q6_K* x, const Out& o, int tt) {
     const float d = (float) x->d;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int ip = tt / 32, il = tt - 32 * ip, is = 8 * ip + il / 16;
-        const uint8_t* ql = x->ql + (ptrdiff_t) 64 * ip + il;
-        const uint8_t qh = x->qh[32 * ip + il];
-        const int8_t* sc = x->scales + is;
-        const float v[4] = {d * (float) sc[0] * (float) ((int8_t) ((ql[0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32),
-                            d * (float) sc[2] * (float) ((int8_t) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32),
-                            d * (float) sc[4] * (float) ((int8_t) ((ql[0] >> 4) | (((qh >> 4) & 3) << 4)) - 32),
-                            d * (float) sc[6] * (float) ((int8_t) ((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32)};
-        for (int k = 0; k < 4; ++k) o.template put<1>(128 * ip + il + 32 * k, v + k);
-    }
+    const int ip = tt / 32, il = tt - 32 * ip, is = 8 * ip + il / 16;
+    const uint8_t* ql = x->ql + (ptrdiff_t) 64 * ip + il;
+    const uint8_t qh = x->qh[32 * ip + il];
+    const int8_t* sc = x->scales + is;
+    const float v[4] = {d * (float) sc[0] * (float) ((int8_t) ((ql[0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32),
+                        d * (float) sc[2] * (float) ((int8_t) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32),
+                        d * (float) sc[4] * (float) ((int8_t) ((ql[0] >> 4) | (((qh >> 4) & 3) << 4)) - 32),
+                        d * (float) sc[6] * (float) ((int8_t) ((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32)};
+    for (int k = 0; k < 4; ++k) o.template put<1>(128 * ip + il + 32 * k, v + k);
+}
+template<typename Out>
+void dq_q6_k(const void* vx, int64_t ibs, const Out& o, int tid) {
+    for (int tt = tid; tt < 64; tt += 32) dq_q6_k_role((const block_q6_K*) vx + ibs, o, tt);
 }
 template<typename Out>
 void dq_q8_0(const void* vx, int64_t ibs, const Out& o, int tid) {
@@ -2458,6 +2463,45 @@ inline void dq_one(const void* vx, int64_t ibs, const Out& o, int tid) {
     else static_assert(TYPE == 16, "iq_gemm: type");
 }
 
+// The legacy and K-quant formats into iq_gemm_grouped_f16's tile.  Their dequantizers above (the expressions of
+// dequant_bf16.cpp's group32, so the tile holds the bits dequant_f16 writes) hand a work-item values in both halves of
+// a 256-value piece, or in another order than the i-quants': a unit u < 16 of half h of the piece is the work-items or
+// roles whose 8 values lie in that half (CollectAt keeps each value's offset).
+constexpr bool in_dq8(int t) {
+    return t == 2 || t == 6 || t == 7 || t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14;
+}
+struct CollectAt {
+    float* v;   // [8]
+    int* off;   // [8]: each value's offset in the piece
+    int* n;     // values so far
+    template<int N> void put(int o, const float* x) const {
+        for (int j = 0; j < N; ++j) {
+            v[*n] = x[j];
+            off[*n] = o + j;
+            ++*n;
+        }
+    }
+};
+template<int TYPE>
+inline void dq8_unit(const void* vx, int64_t ibs, const CollectAt& o, int h, int u) {
+    if constexpr (TYPE == 12) dq_q4_k(vx, ibs, o, 16 * h + u);
+    else if constexpr (TYPE == 10) dq_q2_k(vx, ibs, o, 16 * h + u);
+    else if constexpr (TYPE == 2 || TYPE == 6 || TYPE == 7 || TYPE == 8) {
+        const int tid = u / 4 * 8 + 4 * h + u % 4;   // block tid % 8 of the eight, its quarter tid / 8
+        if constexpr (TYPE == 2) dq_q4_0(vx, ibs, o, tid);
+        else if constexpr (TYPE == 6) dq_q5_0(vx, ibs, o, tid);
+        else if constexpr (TYPE == 7) dq_q5_1(vx, ibs, o, tid);
+        else dq_q8_0(vx, ibs, o, tid);
+    } else {
+        for (int r = 0; r < 2; ++r) {
+            const int tt = 32 * h + 2 * u + r;
+            if constexpr (TYPE == 11) dq_q3_k_role((const block_q3_K*) vx + ibs, o, tt);
+            else if constexpr (TYPE == 13) dq_q5_k_role((const block_q5_K*) vx + ibs, o, tt);
+            else dq_q6_k_role((const block_q6_K*) vx + ibs, o, tt);
+        }
+    }
+}
+
 struct IqGemmPtrs { const uint8_t* p[kIqGemmGroup]; };
 
 // IqGemmKernel's TYPE for R1Q2 blobs (bih3_r1q2_gemm_grouped_f16): each expert's gate/up and down K, the layer's p2,
@@ -2471,7 +2515,10 @@ struct Bih3Tile {
 };
 
 // 256 x 128 work-group tiles, K 128 at a time: one tile of rows takes an expert's 80-240 rows, so its weights are
-// dequantized once (128 x 256 tiles dequantized most experts' twice and were 10% slower)
+// dequantized once (128 x 256 tiles dequantized most experts' twice and were 10% slower).  512 x 128 tiles for the
+// experts of more rows (32 sub-groups) decoded the weights half as often, and lost to dequantizing them first at 512
+// rows all the same (B70, IQ3_S/IQ4_XS and Q4_K/Q6_K experts of 2048 x 512; Q4_K/Q5_K's ran 4 times slower;
+// 2026-12-03).
 template<int TYPE>
 struct IqGemmKernel {
     static constexpr int WM = kIqGemmTileRows, WN = 128, KC = 128;
@@ -2531,7 +2578,27 @@ struct IqGemmKernel {
     // a work-item, dequantized at half the speed.
     void dequant(int lid, int64_t ex, int64_t n0, int64_t k0) const {
         if constexpr (TYPE == kBih3Tile) dequant_bih3(lid, ex, n0, k0);
+        else if constexpr (in_dq8(TYPE)) dequant_dq8(lid, W.p[ex], n0, k0);
         else dequant_blocks(lid, W.p[ex], n0, k0);
+    }
+
+    // dequant_blocks for the in_dq8 formats: a work-item a unit's 8 values (dq8_unit) of 4 neighbouring weight rows
+    void dequant_dq8(int lid, const uint8_t* w, int64_t n0, int64_t k0) const {
+        const int piece = (int) (k0 % 256), h = piece / 128;
+        for (int t = lid; t < (WN / 4) * (KC / 8); t += WG) {
+            const int r4 = t % (WN / 4) * 4, u = t / (WN / 4);
+            float v[4][8] = {};
+            int off[8] = {}, n = 0;
+            for (int q = 0; q < 4; ++q) {
+                const int64_t nn = n0 + r4 + q, row = inter ? (nn & 1) * inter + (nn >> 1) : nn;
+                n = 0;
+                dq8_unit<TYPE>(w + (size_t) row * row_bytes, k0 / 256, CollectAt{v[q], off, &n}, h, u);
+            }
+            for (int j = 0; j < 8; ++j)
+                *reinterpret_cast<sycl::vec<sycl::half, 4>*>(&wt[(size_t) (off[j] - piece) * LDN + (size_t) r4]) =
+                    sycl::vec<sycl::half, 4>(sycl::half(v[0][j]), sycl::half(v[1][j]), sycl::half(v[2][j]),
+                                             sycl::half(v[3][j]));
+        }
     }
 
     void dequant_blocks(int lid, const uint8_t* w, int64_t n0, int64_t k0) const {
@@ -3963,8 +4030,10 @@ void iq_dequant_expert_f16(int t, const void* gate, const void* up, int64_t n_ff
     sync_if_needed(stream, e, "iq_dequant_expert_f16");
 }
 
+bool iq_gemm_k_quant(int t) noexcept { return in_dq8(t); }
+
 bool iq_gemm_grouped_ok(int t, int64_t N, int64_t K) noexcept {
-    return in_iq_gemm(t) && N > 0 && N % 128 == 0 && K > 0 && K % 128 == 0;
+    return (in_iq_gemm(t) || in_dq8(t)) && N > 0 && N % 128 == 0 && K > 0 && K % 128 == 0;
 }
 
 void iq_gemm_grouped_f16(int t, const uint16_t* X, const void* const* W, int64_t interleave, float* Y, int64_t ldy,
@@ -3993,6 +4062,15 @@ void iq_gemm_grouped_f16(int t, const uint16_t* X, const void* const* W, int64_t
         case 147: e = launch_iq_gemm<147>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         case 148: e = launch_iq_gemm<148>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         case 149: e = launch_iq_gemm<149>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 2: e = launch_iq_gemm<2>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 6: e = launch_iq_gemm<6>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 7: e = launch_iq_gemm<7>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 8: e = launch_iq_gemm<8>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 10: e = launch_iq_gemm<10>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 11: e = launch_iq_gemm<11>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 12: e = launch_iq_gemm<12>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 13: e = launch_iq_gemm<13>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
+        case 14: e = launch_iq_gemm<14>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
         default: e = launch_iq_gemm<42>(q, x, w, interleave, Y, ldy, bounds, G, max_rows, N, K); break;
     }
     sync_if_needed(stream, e, "iq_gemm_grouped_f16");

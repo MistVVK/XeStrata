@@ -1715,6 +1715,11 @@ const MmqPlan& mmq_plan() {
                 p.fallback = true;   // both kinds of layer: their scratch at one place (moe_set_bytes)
             }
         }
+        // the FP16 path's straight products timed for each layer's format here (mmq::direct_rows_most, kept), not in
+        // the first prompt
+        if (lay.native && !lay.mixed() && !lay_latent(lay))
+            for (int64_t l = 0; l < layers; ++l)
+                (void) mmq::direct_rows_most(lay.fmt[(size_t) l], (size_t) lay.blob_bytes(l));
         return p;
     });
 }
@@ -4378,10 +4383,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         auto gpu_side = [&](int32_t e) { return (on_cpu.empty() || !on_cpu[(size_t) e]) && !helped(e); };
                         // The experts, in id order: resident ones from VRAM, the others through the staging ring.  F8:
-                        // first, out of that order, the resident experts of at most kIqGemmTileRows rows, whose products
-                        // iq_gemm_grouped_f16 takes straight from their GGUF blocks in the cache (dequantized in local
-                        // memory to the same FP16 values: the same bits as dequantizing and multiplying, without writing
-                        // 9.4 MiB an expert; more rows than one work-group's would decode the weights again per group).
+                        // first, out of that order, the resident experts of at most direct_rows_most rows, whose
+                        // products iq_gemm_grouped_f16 takes straight from their GGUF blocks in the cache (dequantized
+                        // in local memory to the same FP16 values: the same bits as dequantizing and multiplying,
+                        // without writing 9.4 MiB an expert; past that bound, this GPU's timing, the weights decoded
+                        // again for each tile of rows cost more than dequantizing them once).
                         // The rows are laid out in this order, so the others' groups stay contiguous.
                         // STRATA_PREFILL_FUSED=0: every expert dequantized.
                         static const bool fused_on = [] {
@@ -4399,8 +4405,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                (!lay.mixed() && ffmt->up_off == (size_t) ffmt->n_ff * ffmt->gu_row &&
                                                 strata::kernels::iq_gemm_grouped_ok(ffmt->gu_type, 2 * ffmt->n_ff, ffmt->n_embd) &&
                                                 strata::kernels::iq_gemm_grouped_ok(ffmt->d_type, ffmt->n_embd, ffmt->n_ff)));
+                        // (a mixed layer's R1Q2 experts: up to one tile of rows, as before direct_rows_most)
+                        const int64_t direct_most =
+                            !fuse_res ? 0
+                            : fuse_bih3 ? strata::kernels::kIqGemmTileRows
+                                        : mmq::direct_rows_most(*ffmt, (size_t) lay.blob_bytes(l));
                         auto fusable = [&](int32_t e) {
-                            return fuse_res && m.cnt[(size_t) e] <= strata::kernels::kIqGemmTileRows &&
+                            return fuse_res && m.cnt[(size_t) e] <= direct_most &&
                                    m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                         };
                         std::vector<int32_t> order;

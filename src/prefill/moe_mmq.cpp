@@ -14,6 +14,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq_mmq.hpp"
+#include "strata/kernels/matrix_report.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include "strata/prefill/gemm.hpp"
@@ -35,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -292,6 +294,181 @@ static int64_t octave_step(double log2_rows) {
     return (int64_t) std::llround(std::exp2(k + 0.25));
 }
 
+// Whether a layer of format `f` can take its FP16 products straight from the experts' blocks (iq_gemm_grouped_f16):
+// gate and up of one type, up's rows right after gate's, no tail scales, no latent column scales or R1Q2 codes.
+static bool direct_layout(const kernels::cpu::NativeFmt& f) {
+    namespace k = strata::kernels;
+    return f.has_gate && f.tail_off == 0 && !f.r1q2 && f.gu_colscale == nullptr && !k::cpu::native_mixed_gu(f) &&
+           f.up_off == (size_t) f.n_ff * f.gu_row && k::iq_gemm_grouped_ok(f.gu_type, 2 * f.n_ff, f.n_embd) &&
+           k::iq_gemm_grouped_ok(f.d_type, f.n_embd, f.n_ff) && k::has_form(k::MatrixForm::f16_from_blocks);
+}
+
+// direct_rows_most's timing: an expert's gate/up and down products at r rows, its weights dequantized into a group's
+// FP16 buffers (8 experts a launch, as PlainModel's prompt) and multiplied there, against straight from its blocks
+// (kIqGemmGroup a launch), from the row count above `floor` up, doubling while the straight products are the faster.
+// They decode an expert's weights again for each kIqGemmTileRows of its rows, and the dequantized path writes and
+// reads them once in FP16: the straight ones lose from some row count on, which this GPU's timing finds.
+static int64_t time_direct_rows(const kernels::cpu::NativeFmt& f, size_t blob, int64_t floor) {
+    namespace k = strata::kernels;
+    using Clock = std::chrono::steady_clock;
+    constexpr int64_t RS[] = {16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+    constexpr int G16 = 8;
+    const int64_t FF = f.n_ff, NE = f.n_embd;
+    // gate and up rows interleaved, dequantized with down in one launch an expert, where the prompts take them so
+    const bool il = NE % 256 == 0;
+    std::vector<void*> owned;
+    struct FreeAll {
+        std::vector<void*>& o;
+        ~FreeAll() { for (void* p : o) strata::gpu::free(p); }
+    } free_all{owned};
+    auto dev = [&](size_t bytes) {
+        void* p = strata::gpu::alloc_device(bytes);
+        if (p != nullptr) owned.push_back(p);
+        return p;
+    };
+    int64_t RMAX = 16384;
+    const auto rows_bytes = [&](int64_t rows) { return (size_t) rows * (size_t) (NE * 6 + FF * 10); };
+    if (void* probe = strata::gpu::alloc_device(rows_bytes(RMAX))) strata::gpu::free(probe);
+    else RMAX = 4096;
+    constexpr int64_t NMAX = 64;
+    const int64_t GW = 32;   // different blobs (more than a GPU's cache holds), the others read them again
+    auto* w = static_cast<uint8_t*>(dev((size_t) GW * blob));
+    auto* dq_gu = static_cast<uint16_t*>(dev((size_t) G16 * 2 * FF * NE * 2));
+    auto* dq_d = static_cast<uint16_t*>(dev((size_t) G16 * NE * FF * 2));
+    auto* x16 = static_cast<uint16_t*>(dev((size_t) RMAX * NE * 2));
+    auto* h16 = static_cast<uint16_t*>(dev((size_t) RMAX * FF * 2));
+    auto* gu = static_cast<float*>(dev((size_t) RMAX * 2 * FF * 4));
+    auto* dn = static_cast<float*>(dev((size_t) RMAX * NE * 4));
+    auto* bounds = static_cast<int32_t*>(dev((size_t) (NMAX + 1) * 4));
+    for (const void* p : {(const void*) w, (const void*) dq_gu, (const void*) dq_d, (const void*) x16,
+                          (const void*) h16, (const void*) gu, (const void*) dn, (const void*) bounds})
+        if (p == nullptr) {
+            std::fprintf(stderr, "xestrata: timing the experts' straight FP16 products: no device memory for it (%s); "
+                                 "up to %lld rows an expert\n", strata::gpu::last_error(), (long long) floor);
+            return floor;
+        }
+    try {
+        void* s = nullptr;   // the compute queue
+        std::vector<const uint8_t*> tab((size_t) NMAX);
+        for (int64_t e = 0; e < NMAX; ++e) tab[(size_t) e] = w + (size_t) (e % GW) * blob;
+        if (!strata::gpu::memset_async(w, 0x11, (size_t) GW * blob, s) ||
+            !strata::gpu::memset_async(x16, 0, (size_t) RMAX * NE * 2, s) ||
+            !strata::gpu::memset_async(h16, 0, (size_t) RMAX * FF * 2, s) || !strata::gpu::stream_sync(s))
+            throw std::runtime_error("its buffers could not be set");
+        std::vector<int32_t> hb;
+        auto run_dq = [&](int64_t r, int64_t n) {
+            for (int64_t e0 = 0; e0 < n; e0 += G16) {
+                const int g = (int) std::min<int64_t>(G16, n - e0);
+                for (int q = 0; q < g; ++q) {
+                    const uint8_t* t = tab[(size_t) (e0 + q)];
+                    uint16_t *gd = dq_gu + (size_t) q * 2 * FF * NE, *dd = dq_d + (size_t) q * NE * FF;
+                    if (il) {
+                        k::iq_dequant_expert_f16(f.gu_type, t, t + f.up_off, FF, NE, gd, f.d_type, t + f.down_off, dd,
+                                                 s);
+                    } else {
+                        k::dequant_f16(f.gu_type, t, 0, 2 * FF, NE, gd, s);
+                        k::dequant_f16(f.d_type, t + f.down_off, 0, NE, FF, dd, s);
+                    }
+                }
+                if (!Gemm::f16_groups(x16, dq_gu, 2 * FF * NE, gu, hb.data() + e0, g, 2 * FF, NE, s))
+                    k::xmx_gemm_grouped(x16, dq_gu, 2 * FF * NE, gu, bounds + e0, g, r, 2 * FF, NE, s);
+                if (!Gemm::f16_groups(h16, dq_d, NE * FF, dn, hb.data() + e0, g, NE, FF, s))
+                    k::xmx_gemm_grouped(h16, dq_d, NE * FF, dn, bounds + e0, g, r, NE, FF, s);
+            }
+        };
+        std::vector<const void*> pg, pd;
+        auto run_direct = [&](int64_t r, int64_t n) {
+            for (int64_t e0 = 0; e0 < n; e0 += k::kIqGemmGroup) {
+                const int g = (int) std::min<int64_t>(k::kIqGemmGroup, n - e0);
+                pg.clear();
+                pd.clear();
+                for (int q = 0; q < g; ++q) {
+                    pg.push_back(tab[(size_t) (e0 + q)]);
+                    pd.push_back(tab[(size_t) (e0 + q)] + f.down_off);
+                }
+                k::iq_gemm_grouped_f16(f.gu_type, x16, pg.data(), il ? FF : 0, gu, 2 * FF, bounds + e0, g, r, 2 * FF,
+                                       NE, s);
+                k::iq_gemm_grouped_f16(f.d_type, h16, pd.data(), 0, dn, NE, bounds + e0, g, r, NE, FF, s);
+            }
+        };
+        auto set_bounds = [&](int64_t r, int64_t n) {
+            hb.assign((size_t) n + 1, 0);
+            for (int64_t e = 0; e <= n; ++e) hb[(size_t) e] = (int32_t) (e * r);
+            if (!strata::gpu::copy(bounds, hb.data(), hb.size() * 4))
+                throw std::runtime_error("its row bounds could not be set");
+        };
+        auto timed = [&](const std::function<void()>& run) {
+            const auto t0 = Clock::now();
+            run();
+            strata::gpu::stream_sync(s);
+            return std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        };
+        // the GPU clocked up before the first timing: both ways at 16 rows for 50 ms at least
+        set_bounds(16, G16);
+        {
+            const auto t0 = Clock::now();
+            do {
+                run_dq(16, G16);
+                run_direct(16, G16);
+                strata::gpu::stream_sync(s);
+            } while (Clock::now() - t0 < std::chrono::milliseconds(50));
+        }
+        int64_t most = floor;
+        std::string said;
+        for (const int64_t r : RS) {
+            if (r <= floor) continue;
+            if (r * G16 > RMAX) break;
+            const int64_t n = std::clamp<int64_t>(RMAX / r, G16, NMAX);
+            set_bounds(r, n);
+            timed([&] { run_dq(r, n); });
+            timed([&] { run_direct(r, n); });
+            double us_dq = 1e30, us_direct = 1e30;
+            for (int t = 0; t < 5; ++t) {
+                us_dq = std::min(us_dq, timed([&] { run_dq(r, n); }));
+                us_direct = std::min(us_direct, timed([&] { run_direct(r, n); }));
+            }
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "%s%lld: %.1f/%.1f", said.empty() ? "" : ", ", (long long) r,
+                          us_dq / (double) n, us_direct / (double) n);
+            said += buf;
+            if (us_direct >= us_dq) break;
+            most = r;
+        }
+        std::fprintf(stderr, "xestrata: the experts' FP16 products straight from their blocks up to %lld rows an "
+                             "expert (us an expert dequantized/straight at rows %s)\n", (long long) most, said.c_str());
+        return most;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: timing the experts' straight FP16 products: %s; up to %lld rows an expert\n",
+                     e.what(), (long long) floor);
+        return floor;
+    }
+}
+
+int64_t direct_rows_most(const kernels::cpu::NativeFmt& f, size_t blob) {
+    namespace k = strata::kernels;
+    if (!direct_layout(f)) return 0;
+    // the bound before the timing: the i-quants' products were taken straight up to one tile of rows (measured when
+    // they were written, bench/results/2026-10-02-iq-gemm); the K-quant and legacy formats were not taken
+    const int64_t floor = k::iq_gemm_k_quant(f.gu_type) || k::iq_gemm_k_quant(f.d_type) ? 0 : k::kIqGemmTileRows;
+    static const bool on = [] {
+        const char* v = strata::env_get("DIRECT_L1_EXPERT_GEMM");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (!on) return floor;
+    struct Kept {
+        std::mutex m;
+        std::map<std::tuple<int, int, int64_t, int64_t, size_t, size_t>, int64_t> of;
+    };
+    static core::PerDevice<std::shared_ptr<Kept>> per_device;
+    Kept& kept = *per_device.get(core::Runtime::get().device(), [] { return std::make_shared<Kept>(); });
+    const auto key = std::make_tuple(f.gu_type, f.d_type, f.n_ff, f.n_embd, f.down_off, blob);
+    std::lock_guard<std::mutex> lock(kept.m);
+    if (const auto it = kept.of.find(key); it != kept.of.end()) return it->second;
+    const int64_t most = time_direct_rows(f, blob, floor);
+    kept.of.emplace(key, most);
+    return most;
+}
+
 // From how many rows an expert the FP16 path beats the int8 products on this GPU, for a layer of format `f` (its types
 // and shape; synthetic blocks: any bits time alike), timed as a chunk's layer runs them: the experts a chunk of 8192
 // routed rows spreads over at 16 to 1024 rows an expert (all of the model's at the fewest rows; a quarter of the rows where the
@@ -319,6 +496,8 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
     // prompt takes them; 2-projection layers (!f.has_gate) run up alone (gu_rows = FF)
     const bool mixed = k::cpu::native_mixed_gu(f);
     const int64_t gu_rows = f.has_gate ? 2 * FF : FF;
+    // the FP16 path as the prompts take it: an expert of at most `direct` rows straight from its blocks
+    const int64_t direct = direct_rows_most(f, blob);
     // the int8 products' forms as the prompt finds them chosen (PlainModel's prompt_warm and Qwen3.8-Flash-Next's
     // mmq_plan choose them for every layer; timed before them, every product took the work-group form)
     if (mixed) {
@@ -434,10 +613,25 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
         };
         // the FP16 side: the rows to FP16, then f16_group experts at a time dequantized and their grouped products
         std::vector<int32_t> hb;
+        std::vector<const void*> pg, pd;
         auto run16 = [&](int64_t r, int64_t n) {
             const int64_t R = n * r;
             gather_rows16(xs16, ident, x16, R, NE, s);
-            for (int64_t e0 = 0; e0 < n; e0 += G16) {
+            for (int64_t e0 = 0; r <= direct && e0 < n; e0 += k::kIqGemmGroup) {   // gate and up rows interleaved
+                const int g = (int) std::min<int64_t>(k::kIqGemmGroup, n - e0);
+                const int64_t r0 = e0 * r, nr = g * r;
+                pg.clear();
+                pd.clear();
+                for (int q = 0; q < g; ++q) {
+                    pg.push_back(tab[(size_t) (e0 + q)]);
+                    pd.push_back(tab[(size_t) (e0 + q)] + f.down_off);
+                }
+                k::iq_gemm_grouped_f16(f.gu_type, x16, pg.data(), FF, gu, 2 * FF, bounds + e0, g, r, 2 * FF, NE, s);
+                swiglu(gu + r0 * 2 * FF, hh + r0 * FF, nr, FF, true, s, false, f.act, f.situ_beta, f.situ_linear_beta);
+                k::f32_to_f16_bulk(hh + r0 * FF, h16 + r0 * FF, nr * FF, s);
+                k::iq_gemm_grouped_f16(f.d_type, h16, pd.data(), 0, dn, NE, bounds + e0, g, r, NE, FF, s);
+            }
+            for (int64_t e0 = 0; r > direct && e0 < n; e0 += G16) {
                 const int g = (int) std::min<int64_t>(G16, n - e0);
                 const int64_t r0 = e0 * r, nr = g * r;
                 for (int q = 0; q < g; ++q) {
