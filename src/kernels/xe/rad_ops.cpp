@@ -12,6 +12,8 @@
 #include "iqr_parts.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_rad_ops
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -457,6 +459,56 @@ struct GatedFwhtF16Kernel {
 #pragma unroll
             for (int j = 0; j < kNv; ++j) {
                 orow[base + j * SG + lane] = static_cast<sycl::half>(v[j] * kInvSqrt128);
+            }
+        }
+    }
+};
+
+template<int SG, bool SRC_BF16>
+struct GatedFwhtF16From16Kernel {
+    static constexpr int kWg = 64;
+    static constexpr int kNv = kBlockK / SG;
+    const uint16_t* gate;
+    const uint16_t* up;
+    sycl::half* out_f16;
+    float* act_out;
+    int M, K;
+
+    [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(xe::kHadamardReqSg<SG>)]]
+    void operator()(sycl::nd_item<1> it) const {
+        if constexpr (!xe::hadamard_sg_enabled<SG>()) {
+            (void) it;
+        } else {
+            const auto sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int64_t gid = static_cast<int64_t>(it.get_group(0)) * (kWg / SG) +
+                                static_cast<int64_t>(sg.get_group_linear_id());
+            const int nblk = K / kBlockK;
+            if (gid >= static_cast<int64_t>(M) * static_cast<int64_t>(nblk)) return;
+            const int m = static_cast<int>(gid / nblk);
+            const int blk = static_cast<int>(gid - static_cast<int64_t>(m) * nblk);
+            const int base = blk * kBlockK;
+            const uint16_t* gr = gate + static_cast<size_t>(m) * static_cast<size_t>(up == nullptr ? 2 * K : K);
+            const uint16_t* ur = up == nullptr ? (gr + static_cast<size_t>(K))
+                                               : (up + static_cast<size_t>(m) * static_cast<size_t>(K));
+            float* arow = act_out != nullptr ? (act_out + static_cast<size_t>(m) * static_cast<size_t>(K)) : nullptr;
+            sycl::half* orow = out_f16 + static_cast<size_t>(m) * static_cast<size_t>(K);
+            float v[kNv];
+#pragma unroll
+            for (int j = 0; j < kNv; ++j) {
+                const int idx = base + j * SG + lane;
+                const float g = SRC_BF16 ? f32_from_bf16(gr[idx]) : f32_from_f16(gr[idx]);
+                const float u = SRC_BF16 ? f32_from_bf16(ur[idx]) : f32_from_f16(ur[idx]);
+                const float y = (g / (1.0f + sycl::exp(-g))) * u;
+                if (arow != nullptr) arow[idx] = y;
+                v[j] = y;
+            }
+            xe::hadamard_sub_group_block<kBlockK, SG>(sg, lane, v);
+#pragma unroll
+            for (int j = 0; j < kNv; ++j) {
+                const float s = v[j] * kInvSqrt128;
+                const float sat = sycl::isnan(s) ? s : sycl::fmin(sycl::fmax(s, -65504.0f), 65504.0f);
+                orow[base + j * SG + lane] = static_cast<sycl::half>(sat);
             }
         }
     }
@@ -1677,6 +1729,36 @@ void gated_fwht_f16(const float* gate, const float* up, int M, int K, uint16_t* 
     else if (sg == 64) ev = go(std::integral_constant<int, 64>{});
     else ev = go(std::integral_constant<int, 32>{});
     finish_launch(stream, ev, "rad_gated_fwht_f16");
+}
+
+void gated_fwht_f16_from_16(const uint16_t* gate, const uint16_t* up, bool bf16, int M, int K, uint16_t* out_f16,
+                            float* act_out, void* stream) {
+    if (M <= 0 || K <= 0 || (K % kBlockK) != 0 || !gate || !out_f16) {
+        throw core::DeviceError("rad_ops::gated_fwht_f16_from_16: invalid arguments");
+    }
+    auto& q = queue_for(stream);
+    auto* oh = reinterpret_cast<sycl::half*>(out_f16);
+    const int sg = pick_fwht_sg(q.get_device());
+    const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(K / kBlockK);
+    auto go = [&](auto sg_tag, auto bf_tag) {
+        constexpr int S = decltype(sg_tag)::value;
+        constexpr bool BF = decltype(bf_tag)::value;
+        using K_t = GatedFwhtF16From16Kernel<S, BF>;
+        constexpr int64_t per_wg = K_t::kWg / S;
+        const size_t groups = static_cast<size_t>((total + per_wg - 1) / per_wg);
+        return q.parallel_for(sycl::nd_range<1>(groups * K_t::kWg, K_t::kWg), K_t{gate, up, oh, act_out, M, K});
+    };
+    sycl::event ev;
+    if (bf16) {
+        if (sg == 16) ev = go(std::integral_constant<int, 16>{}, std::true_type{});
+        else if (sg == 64) ev = go(std::integral_constant<int, 64>{}, std::true_type{});
+        else ev = go(std::integral_constant<int, 32>{}, std::true_type{});
+    } else {
+        if (sg == 16) ev = go(std::integral_constant<int, 16>{}, std::false_type{});
+        else if (sg == 64) ev = go(std::integral_constant<int, 64>{}, std::false_type{});
+        else ev = go(std::integral_constant<int, 32>{}, std::false_type{});
+    }
+    finish_launch(stream, ev, "rad_gated_fwht_f16_from_16");
 }
 
 void fwht_f16_from_f32(const float* x, int64_t ldx, int M, int K, uint16_t* out_f16, void* stream) {

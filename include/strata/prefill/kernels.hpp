@@ -10,6 +10,7 @@
 
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/prefill/act_contract.hpp"
 
 #include <cstdint>
 
@@ -85,8 +86,16 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
                  int64_t ld = 0);
 /// swiglu_pair from FP16 g and u (Gemm::native_half's sums), n rows of `width` each, h16's too.
 void swiglu_pair_h(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int64_t n, void* stream, int64_t width);
+/// swiglu_pair from BF16 g and u (i8_gemm_bf16 / FP8 BF16 outputs), n rows of `width` each -> saturated FP16 h16.
+void swiglu_pair_bf16(const uint16_t* g16, const uint16_t* u16, uint16_t* h16, int64_t n, void* stream, int64_t width);
+/// W0-2 typed dispatch for SwiGLU: reads FP16, BF16, or FP32 `g`/`u` (must share dtype) and writes saturated FP16 `out`.
+void swiglu_pair_16(const ActView& g, const ActView& u, const ActView& out, void* stream);
 /// x[i] += y16[i] for n values, y16 FP16 sums (Gemm::native_half's): the residual's add without widening them first.
 void add_h(float* x, const uint16_t* y16, int64_t n, void* stream);
+/// x[i] += f32_from_bf16(y16[i]) for n values (BF16 residual add in FP32).
+void add_bf16(float* x, const uint16_t* y16, int64_t n, void* stream);
+/// W0-2 typed residual add: adds FP16, BF16, or FP32 `delta` into FP32 `residual_f32`.
+void add_16(const ActView& residual_f32, const ActView& delta, void* stream);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
 /// Gather rows: dst[i, :] = x[src[i], :] (n rows of `width` floats).

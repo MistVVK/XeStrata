@@ -36,6 +36,9 @@ void rmsnorm_fwht_f16(const float* x, const float* norm_w, int M, int K, float e
 /// Fused SwiGLU (`silu(gate) * up`) + orthonormal `(1/sqrt(128)) * fwht128` -> FP16 `[M, K]`. When `up == nullptr`,
 /// `gate` is interleaved `[M, 2*K]` (`[gate(K), up(K)]`). Optionally writes unrotated FP32 `act_out [M, K]`.
 void gated_fwht_f16(const float* gate, const float* up, int M, int K, uint16_t* out_f16, float* act_out, void* stream);
+/// Same as `gated_fwht_f16` reading FP16 (`bf16 == false`) or BF16 (`bf16 == true`) gate/up inputs, saturating output to FP16.
+void gated_fwht_f16_from_16(const uint16_t* gate, const uint16_t* up, bool bf16, int M, int K, uint16_t* out_f16,
+                            float* act_out, void* stream);
 
 /// Orthonormal `(1/sqrt(128)) * fwht128` from FP32 or FP16 rows -> FP16 `[M, K]`.
 void fwht_f16_from_f32(const float* x, int64_t ldx, int M, int K, uint16_t* out_f16, void* stream);

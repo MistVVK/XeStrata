@@ -273,5 +273,9 @@ bool rows_i8_blocks(int type, const void* blocks, int64_t rows, int64_t K, int8_
 /// the bias not scaled.
 void i8_scale(float* y, int64_t T, int64_t N, int64_t ldy, const float* sx, const float* sw, const float* bias,
               const float* col, void* stream);
+/// Scales int32 sums `y_s32 [T][N]` (row stride ldy_in) by `sx[t] * sw[n]` (+ optional bias) into BF16 `y_bf16 [T][N]`
+/// (row stride ldy_out). Must not alias `y_s32` and `y_bf16`.
+void i8_scale_to_bf16(const int32_t* y_s32, uint16_t* y_bf16, int64_t T, int64_t N, int64_t ldy_in, int64_t ldy_out,
+                      const float* sx, const float* sw, const float* bias, void* stream);
 
 }  // namespace strata::kernels
