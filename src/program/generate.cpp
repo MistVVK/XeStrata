@@ -117,6 +117,7 @@
 #include "strata/spec/wide_copy.hpp"
 #include "strata/spec/window_hash.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/flash_loop_adapter.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -626,6 +627,10 @@ struct Options {
     int moe_ced_native_k = 0;              ///< --moe-ced-native-k N (CED-MoE native normalization top-N)
     std::string llkv_path;                 ///< --llkv-path PATH (ignored: no looped core)
     int llkv_min_tokens = 256;             ///< --llkv-min-tokens N (ignored: no looped core)
+    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/flash_loop_adapter.hpp). Opt-in.
+    std::string loop_ckpt;                 ///< --loop-ckpt / --loop-adapter FILE (.safetensors + sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N (1 = identity bypass; default 2 when a ckpt is given)
+    float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (LoopCD-Hidden extrapolation weight, default 0)
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -810,6 +815,10 @@ void usage() {
                  "  --moe-ced-native-k N  CED-MoE native top-N normalization count (also XESTRATA_MOE_CED_NATIVE_K)\n"
                  "  --llkv-path PATH     looped model LLKV+QSA projector (ignored here; also XESTRATA_LLKV_PATH)\n"
                  "  --llkv-min-tokens N  minimum chunk tokens for LLKV (ignored here; also XESTRATA_LLKV_MIN_TOKENS)\n"
+                 "  --loop-ckpt FILE     Looped Qwen3.8-Flash-Next core adapter (.safetensors + sibling .json); also\n"
+                 "                       --loop-adapter.  Runs T passes over the core layers with per-pass LoRA/state\n"
+                 "  --loop-passes N      passes over the recurrent core (1 = identity bypass, 2 = default with a ckpt)\n"
+                 "  --loop-cd-omega F    LoopCD-Hidden extrapolation weight on the core's last pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -3066,6 +3075,9 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::strtod(next("--ple-delay-us"), nullptr);
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
+        else if (a == "--loop-ckpt" || a == "--loop-adapter") o.loop_ckpt = next(a.c_str());
+        else if (a == "--loop-passes") o.loop_passes = (int) std::strtol(next("--loop-passes"), nullptr, 10);
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--kv-resident") o.kv_resident = std::strtoll(next("--kv-resident"), nullptr, 10);
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
@@ -4816,6 +4828,35 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: --llkv-path: this model has no looped core (ignored)\n");
         o.llkv_path.clear();
     }
+    // Looped Flash-Next adapter: loaded before any session sizing (session_bytes counts the extra per-pass slots).
+    if (!o.loop_ckpt.empty()) {
+        if (o.batch > 0) {
+            std::fprintf(stderr, "xestrata generate: --loop-ckpt does not support --batch > 0 yet\n");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        if (passes == 1) {
+            std::fprintf(stderr, "xestrata generate: loop adapter: --loop-passes 1 = identity bypass (the base model, "
+                                 "byte-identical; the checkpoint is not loaded)\n");
+        } else {
+            std::string loop_sum, loop_err;
+            if (!strata::kernels::flash_loop::load(o.loop_ckpt, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                   loop_sum, loop_err)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", loop_err.c_str());
+                return 2;
+            }
+            std::fprintf(stderr, "xestrata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                         o.loop_ckpt.c_str());
+            // the conversation checkpoint machinery walks the base layer carve, not the per-pass state slots
+            if (o.prompt_cache > 0 || !o.conversation_save.empty() || !o.prefix_cache.empty()) {
+                std::fprintf(stderr, "xestrata generate: loop adapter: the conversation cache/save is off (per-pass "
+                                     "state is not checkpointed yet)\n");
+                o.prompt_cache = 0;
+                o.conversation_save.clear();
+                o.prefix_cache.clear();
+            }
+        }
+    }
     if (o.moe_ced_theta > 0.0f || o.moe_ced_native_k > 0) {
         std::fprintf(stderr, "xestrata generate: --moe-ced-* is handled by the plain MoE engine (ignored here)\n");
     }
@@ -5422,6 +5463,20 @@ int main(int argc, char** argv) {
     // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
     // head, made on its device before the host arena is mapped
     std::vector<std::unique_ptr<GpuStage>> stages;
+    if (multi_gpu && strata::kernels::flash_loop::adapter().loaded()) {
+        std::vector<int64_t> stage_begin{0};
+        for (int64_t k : split_at) stage_begin.push_back(k);
+        if (strata::kernels::flash_loop::split_cyclic(stage_begin)) {
+            std::fprintf(stderr, "xestrata generate: --loop-ckpt: a layer-split cut inside the recurrent core "
+                                 "[%d,%d) needs the cyclic itinerary (not wired yet); cut at the core boundaries "
+                                 "(%d / %d) instead\n",
+                         strata::kernels::flash_loop::adapter().core_start,
+                         strata::kernels::flash_loop::adapter().core_end,
+                         strata::kernels::flash_loop::adapter().core_start,
+                         strata::kernels::flash_loop::adapter().core_end);
+            return 2;
+        }
+    }
     for (size_t i = 0; multi_gpu && i < split_devs.size(); ++i) {
         stages.push_back(std::make_unique<GpuStage>());
         GpuStage& st = *stages.back();
@@ -5433,6 +5488,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         const strata::core::OnDevice on(st.dev);
+        if (strata::kernels::flash_loop::adapter().loaded() && !strata::kernels::flash_loop::replicate(err)) {
+            std::fprintf(stderr, "xestrata generate: layer split, CUDA%d loop adapter: %s\n", st.dev, err.c_str());
+            return 1;
+        }
         std::set<std::string> skip_s = skip;
         uint64_t pool_s = pool_bytes;
         if (stage_trim) {
@@ -18132,5 +18191,6 @@ int main(int argc, char** argv) {
     strata::core::session_release(ss);
     strata::gpu::free(sbuf);
     strata::gpu::free(arena);
+    strata::kernels::flash_loop::free();
     return 0;
 }
