@@ -168,7 +168,9 @@ endif()
 set(STRATA_SANITIZE "" CACHE STRING "sanitizers for the project's own host code, e.g. address,undefined (empty: none)")
 if(STRATA_SANITIZE)
   target_compile_options(strata_warnings INTERFACE
-    $<$<COMPILE_LANGUAGE:CXX>:-fsanitize=${STRATA_SANITIZE}> $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>)
+    $<$<COMPILE_LANGUAGE:CXX>:-fsanitize=${STRATA_SANITIZE}> $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
+    # the SYCL device pass ignores -fsanitize (host-only instrumentation); do not let -Werror fail on that notice
+    $<$<COMPILE_LANGUAGE:CXX>:-Wno-error=option-ignored>)
   target_link_options(strata_warnings INTERFACE -fsanitize=${STRATA_SANITIZE})
 endif()
 
@@ -732,6 +734,12 @@ if(STRATA_ENABLE_XE)
   # Inkling-2-Mini's .strata files' manifests are zstd frames (libzstd, free)
   find_library(STRATA_ZSTD_LIB zstd REQUIRED)
   target_link_libraries(strata_engine PRIVATE ${STRATA_ZSTD_LIB})
+  if(WIN32 AND STRATA_ZSTD_LIB)
+    # the Windows cross build keeps libzstd beside the SYCL install (zstd/{include,lib}); its header is not on the
+    # toolchain's system paths, so derive the include from the library's own folder
+    get_filename_component(_strata_zstd_libdir "${STRATA_ZSTD_LIB}" DIRECTORY)
+    target_include_directories(strata_engine PRIVATE "${_strata_zstd_libdir}/../include")
+  endif()
   # the dense Qwen3.5 forward on the CPU (--device cpu): AVX2 throughout, run only after PlainModel's cpu_avx2_ok()
   set_source_files_properties(src/core/plain_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu strata_spec)
