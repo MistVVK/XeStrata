@@ -65,6 +65,9 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& checkpoint, 
                                       const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const SessionState& session,
                                   const ModelGeometry& g, std::string& error);
+// Caller has joined producers on other streams before freezing at this token boundary.
+bool conversation_checkpoint_freeze(ConversationCheckpoint& checkpoint, const SessionState& session,
+                                    const ModelGeometry& g, StateFreezePool& pool, void* stream, std::string& error);
 /// STRATA_CKPT_ASYNC=1 (opt-in): conversation_checkpoint_save (and _stage) copies the GDN state into a VRAM stage and
 /// moves it into the checkpoint's host vector (the staging) on a background thread, so the copy over the link overlaps
 /// what follows (the rest of the prompt, the reply).  This waits for that copy; every reader of a checkpoint's bytes
@@ -101,7 +104,7 @@ size_t conversation_park_vram_release_all();
 /// the background copy could still be filling; a layer that falls back to the host joins for itself).
 void conversation_park_join_for(const SavedConversation& image);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
-                                     const ModelGeometry& g, std::string& error);
+                                     const ModelGeometry& g, std::string& error, void* stream = nullptr);
 /// A checkpoint's save in two steps: `stage` copies the running state into `staging` (pinned host memory of
 /// conversation_checkpoint_staged_bytes; the caller has synchronized the device) as one batch of copies on `stream`
 /// and waits for it, `unstage` later fills `checkpoint` (its ids set) from it on the host, as
@@ -136,7 +139,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 const SessionState& session, const ModelGeometry& g,
                                 const QsaState& draft, std::string& error,
                                 ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
-                                std::vector<ConversationCheckpoint>* moved = nullptr);
+                                std::vector<ConversationCheckpoint>* moved = nullptr,
+                                StateFreezePool* freeze = nullptr, void* stream = nullptr);
 // Disk save without capturing the K/V on the host: `meta` gets everything but the K/V (running state copied,
 // checkpoints as given by the view), `sources` one streamed source per QSA layer then the draft.  Caller has
 // synchronized and must not run the session until the file is written.

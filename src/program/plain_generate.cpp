@@ -429,29 +429,34 @@ bool session_write(const std::string& path, const std::string& model_id, const s
     bytes = 0;
     std::vector<uint8_t> packed;
     auto put_parts = [&](const strata::core::PlainModel::Snapshot& sn) {
-        const uint64_t np = sn.parts.size();
+        uint64_t np = 0;
+        if (!sn.visit_host_parts([&](const auto& parts, const auto&) { np += parts.size(); return true; }, err))
+            return false;
         bool ok = put(&np, 8);
         bytes += 8;
-        for (size_t i = 0; i < sn.parts.size() && ok; ++i) {
-            const auto& part = sn.parts[i];
-            const uint64_t n = part.size();
-            const uint8_t ts = i < sn.typesize.size() ? sn.typesize[i] : 0;
-            // a part that does not shrink is stored as it is
-            const bool z = compress && ts > 0 && n > 0 && strata::core::conversation_compress(part.data(), n, ts, packed) &&
-                           packed.size() < n;
-            const uint8_t codec = z ? kPartBlosc2 : kPartRaw;
-            ok = put(&n, 8) && put(&ts, 1) && put(&codec, 1);
-            bytes += 10;
-            if (z) {
-                const uint64_t stored = packed.size();
-                ok = ok && put(&stored, 8) && put(packed.data(), stored);
-                bytes += 8 + stored;
-            } else {
-                ok = ok && put(part.data(), n);
-                bytes += n;
+        auto write_parts = [&](const auto& parts, const auto& typesize) {
+            for (size_t i = 0; i < parts.size() && ok; ++i) {
+                const auto& part = parts[i];
+                const uint64_t n = part.size();
+                const uint8_t ts = i < typesize.size() ? typesize[i] : 0;
+                // a part that does not shrink is stored as it is
+                const bool z = compress && ts > 0 && n > 0 && strata::core::conversation_compress(part.data(), n, ts, packed) &&
+                               packed.size() < n;
+                const uint8_t codec = z ? kPartBlosc2 : kPartRaw;
+                ok = put(&n, 8) && put(&ts, 1) && put(&codec, 1);
+                bytes += 10;
+                if (z) {
+                    const uint64_t stored = packed.size();
+                    ok = ok && put(&stored, 8) && put(packed.data(), stored);
+                    bytes += 8 + stored;
+                } else {
+                    ok = ok && put(part.data(), n);
+                    bytes += n;
+                }
             }
-        }
-        return ok;
+            return ok;
+        };
+        return ok && sn.visit_host_parts(write_parts, err);
     };
     const uint64_t idn = model_id.size(), nt = ids.size(), tok = (uint64_t) snap.tokens, nc = checks.size();
     bool ok = put(kSessionMagic, 8) && put(&idn, 8) && put(model_id.data(), idn) && put(&tok, 8) && put(&nt, 8) &&
@@ -1876,6 +1881,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 std::fflush(stdout);
                 continue;
             }
+            if (!model.barrier_before_kv_mutate(err)) {
+                std::printf("FATAL %s\n", err.c_str());
+                std::fflush(stdout);
+                return 1;
+            }
             strata::kernels::cvec_set_enabled(req_cvec);
             live.clear();
             checks.clear();
@@ -2081,12 +2091,20 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 return r;
             int64_t best = 0;
             for (size_t i = 0; i < cks.size(); ++i)
-                if (cks[i].len <= r && cks[i].len > best) {
+                if (cks[i].len <= r && cks[i].len > best && (!cks[i].snap || cks[i].snap->usable())) {
                     best = cks[i].len;
                     ck = (int) i;
                 }
             return best;
         };
+        auto drop_failed_checks = [](std::vector<Checkpoint>& cks) {
+            std::erase_if(cks, [](const Checkpoint& c) { return c.snap && !c.snap->usable(); });
+        };
+        drop_failed_checks(checks);
+        for (auto& b : bs) drop_failed_checks(b.checks);
+        for (auto& e : cache.parked) drop_failed_checks(e.checks);
+        std::erase_if(cache.parked, [](const auto& e) { return !e.snap.usable(); });
+        if (cache.head && !cache.head->snap.usable()) cache.head.reset();
         int live_ck = -1;
         int64_t resume = takes_at(live, checks, live_ck);
         // the checkpoint the request starts from, put back once the live conversation is parked (below)
@@ -2142,7 +2160,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 return;
             }
             ConversationCache::Entry e;
-            if (!model.save_state((int64_t) live.size(), e.snap, err)) return;
+            if (!model.freeze_state((int64_t) live.size(), false, e.snap, err)) return;
             e.ids = live;
             e.checks = checks;
             e.checks.insert(e.checks.end(), carried.begin(), carried.end());
@@ -2169,10 +2187,18 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (dropped) strata::core::release_free_heap();
             ConversationCache::Entry e;
             std::string perr;
-            if (!model.save_slot(b, (int64_t) sl.ids.size(), e.snap, perr)) return;
+            if (!model.freeze_state((int64_t) sl.ids.size(), false, e.snap, perr, b)) return;
             e.ids = sl.ids;
             e.checks = sl.checks;
             cache.parked.push_front(std::move(e));
+        };
+        auto rejected_snapshot = [&]() {
+            std::fprintf(stderr, "xestrata (%s): snapshot rejected: %s; reading from token 0\n", arch.c_str(), err.c_str());
+            from_check.reset();
+            live.clear();
+            checks.clear();
+            resume = 0;
+            err.clear();
         };
         // --batch: a slot's conversation that serves more of the request than the live one is copied back into the
         // live session (the slot keeps it), the live one parked first as for another conversation
@@ -2193,19 +2219,21 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 size_t common = 0;
                 while (common < live.size() && common < (size_t) n && live[common] == ids[common]) ++common;
                 if (!live.empty() && (live_prompt <= 0 || (int64_t) common < live_prompt)) park_live(cache.parked.end());
-                const BSlot& sl = bs[(size_t) from_slot];
+                BSlot& sl = bs[(size_t) from_slot];
                 if (!model.copy_session(from_slot, -1, slot_r, false, err) ||
                     (slot_ck >= 0 && !model.restore_recurrent(*sl.checks[(size_t) slot_ck].snap, err))) {
-                    std::printf("FATAL %s\n", err.c_str());
-                    std::fflush(stdout);
-                    return 1;
+                    sl.held = false;
+                    sl.checks.clear();
+                    from_slot = -1;
+                    rejected_snapshot();
+                } else {
+                    std::fprintf(stderr, "xestrata (%s): batch slot %d's conversation: %lld of its %zu tokens\n",
+                                 arch.c_str(), from_slot, (long long) slot_r, sl.ids.size());
+                    live = sl.ids;
+                    checks = sl.checks;
+                    from_check.reset();
+                    resume = slot_r;
                 }
-                std::fprintf(stderr, "xestrata (%s): batch slot %d's conversation: %lld of its %zu tokens\n", arch.c_str(),
-                             from_slot, (long long) slot_r, sl.ids.size());
-                live = sl.ids;
-                checks = sl.checks;
-                from_check.reset();
-                resume = slot_r;
             }
         }
         if (cache.budget > 0) {   // a parked conversation that serves more of it takes the live one's place
@@ -2286,37 +2314,37 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 park_live(cache.parked.end());
                 if (!model.restore_state(cache.head->snap, err) ||
                     (best_ck >= 0 && !model.restore_recurrent(*cache.head->checks[(size_t) best_ck].snap, err))) {
-                    std::printf("FATAL %s\n", err.c_str());
-                    std::fflush(stdout);
-                    return 1;
+                    cache.head.reset();
+                    rejected_snapshot();
+                } else {
+                    from_check.reset();
+                    live = cache.head->ids;
+                    checks = cache.head->checks;
+                    resume = best_r;
+                    std::fprintf(stderr, "xestrata (%s): borrowed protected head snapshot (%lld tokens)\n", arch.c_str(),
+                                 (long long) best_r);
                 }
-                from_check.reset();
-                live = cache.head->ids;
-                checks = cache.head->checks;
-                resume = best_r;
-                std::fprintf(stderr, "xestrata (%s): borrowed protected head snapshot (%lld tokens)\n", arch.c_str(),
-                             (long long) best_r);
             } else if (best != cache.parked.end()) {
-                park_live(best);   // the live conversation first
+                park_live(best);
                 if (!model.restore_state(best->snap, err) ||
                     (best_ck >= 0 && !model.restore_recurrent(*best->checks[(size_t) best_ck].snap, err))) {
-                    std::printf("FATAL %s\n", err.c_str());
-                    std::fflush(stdout);
-                    return 1;
-                }
-                from_check.reset();
-                if (best_ck >= 0) {   // a branch of it: the parked one stays as it is
-                    best->checks[(size_t) best_ck].used = ++check_clock;
-                    live = best->ids;
-                    checks = best->checks;
-                    std::fprintf(stderr, "xestrata (%s): a parked conversation's checkpoint at %lld of its %zu tokens\n",
-                                 arch.c_str(), (long long) best_r, best->ids.size());
-                } else {
-                    live = std::move(best->ids);
-                    checks = std::move(best->checks);
                     cache.parked.erase(best);
+                    rejected_snapshot();
+                } else {
+                    from_check.reset();
+                    if (best_ck >= 0) {   // a branch of it: the parked one stays as it is
+                        best->checks[(size_t) best_ck].used = ++check_clock;
+                        live = best->ids;
+                        checks = best->checks;
+                        std::fprintf(stderr, "xestrata (%s): a parked conversation's checkpoint at %lld of its %zu tokens\n",
+                                     arch.c_str(), (long long) best_r, best->ids.size());
+                    } else {
+                        live = std::move(best->ids);
+                        checks = std::move(best->checks);
+                        cache.parked.erase(best);
+                    }
+                    resume = best_r;
                 }
-                resume = best_r;
             } else if (resume < (int64_t) live.size() && from_slot < 0) {
                 // the request starts another conversation: keep this one.  Not on the next turn of the same one (it
                 // sends the last prompt whole and then the history the client keeps, the reply's thinking dropped):
@@ -2327,13 +2355,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             }
         }
         if (from_check) {   // the live conversation's own checkpoint
-            if (!model.restore_recurrent(*from_check, err)) {
-                std::printf("FATAL %s\n", err.c_str());
-                std::fflush(stdout);
-                return 1;
-            }
-            std::fprintf(stderr, "xestrata (%s): the conversation's checkpoint at %lld of its %zu tokens\n", arch.c_str(),
-                         (long long) resume, live.size());
+            if (!model.restore_recurrent(*from_check, err)) rejected_snapshot();
+            else std::fprintf(stderr, "xestrata (%s): the conversation's checkpoint at %lld of its %zu tokens\n",
+                              arch.c_str(), (long long) resume, live.size());
+        } else if (resume > 0 && resume < (int64_t) live.size() && !model.barrier_before_kv_mutate(err)) {
+            std::printf("FATAL %s\n", err.c_str());
+            std::fflush(stdout);
+            return 1;
         }
         // a prompt read from token 0 starts from a clean state: also after a request that failed half-way (`live` is
         // empty then, and the device holds what it wrote) or a switch of the control vector
@@ -2451,7 +2479,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (need <= 0 || need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) return;
             ConversationCache::Entry he;
             std::string herr;
-            if (!model.save_state(L, he.snap, herr)) return;
+            if (!model.freeze_state(L, false, he.snap, herr)) return;
             he.ids.assign(keys.begin(), keys.begin() + (std::ptrdiff_t) L);
             if (cache.put_head(std::move(he), [&](const ConversationCache::Entry& ev) {
                     to_folder(ev.ids, ev.snap, ev.checks, "evicted");
@@ -2468,7 +2496,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         auto checkpoint_at = [&](int64_t L, bool root, bool pin, bool tail, bool reply = false) {
             auto snap = std::make_shared<strata::core::PlainModel::Snapshot>();
             std::string cerr;
-            if (!model.save_recurrent(L, *snap, cerr)) {
+            if (!model.freeze_state(L, true, *snap, cerr)) {
                 std::fprintf(stderr, "xestrata (%s): checkpoint at %lld skipped: %s\n", arch.c_str(), (long long) L,
                              cerr.c_str());
                 return;
@@ -2552,6 +2580,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             }
         }
         for (const Cut& c : cuts) {
+            if (stop_req.load()) break;
             if (c.to <= read_to) continue;   // (prefill=1: a cut at the token it leaves out)
             // a part past token 0 as short as a window (the new turn's header after its checkpoint) goes through
             // one: the prompt's chunk would borrow the tier's slots and fill them again for it.  The same whether the
@@ -2589,14 +2618,29 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         model.set_embeddings(nullptr);
         if (!ok) {   // the state is the device's, half written: the next request starts over
+            model.cancel_frozen_states();
             live.clear();
             checks.clear();
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
             continue;
         }
+        if (read_to < n_end) {
+            std::string tap_err;
+            if (dr.loaded) model.set_prompt_taps(0, 0, nullptr, tap_err);
+            // A saved recurrent checkpoint can only be used with the matching live KV. Keep that prefix, but
+            // do not treat the partially read state as a complete live prompt.
+            live.assign(keys.begin(), keys.begin() + read_to);
+            live_prompt = 0;
+            const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            strata::program::print_done({0, n, prompt_ms, 0, "cancel", 0, 0, resume, 0, 0, 0, 0, 0.0, read_to - resume, 0, {}});
+            if (admit_slot >= 0) std::printf("BADM %d 0\n", admit_slot);
+            std::fflush(stdout);
+            continue;
+        }
         live.assign(keys.begin(), keys.begin() + n_end);
         const Clock::time_point t1 = Clock::now();
+        if (strata::env_auto("STATE_HASH") == 1) model.log_state_hash(n_end);
         const char* finish = "length";
         long long produced = 0;
         // with drafts: a window emits the accepted drafts and the token after them, sent one by one; the state holds
@@ -3154,6 +3198,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // --pipeline-windows 2: a guessed window ahead of the reply is given back before the state is used again
         if (ok && spec && !model.spec_end(err)) ok = false;
         if (!ok) {
+            model.cancel_frozen_states();
             live.clear();
             checks.clear();
             std::printf("ERR %s\n", err.c_str());
