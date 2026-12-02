@@ -154,7 +154,7 @@ def main() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
     # Build aotriton NOIMAGE from source + unpack GPU kernel images
-    aot_tar = next(deps.glob("aotriton-0.*.tar.*"))
+    aot_tar = next(p for p in sorted(deps.glob("aotriton-*.tar.*")) if "-images-" not in p.name)
     img_tars = sorted(deps.glob("aotriton-*-images-amd-*.tar.gz"))
     aot_root = build_aotriton(aot_tar, img_tars, build, a.rocm_prefix, a.jobs)
 

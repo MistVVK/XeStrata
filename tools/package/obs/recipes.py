@@ -463,7 +463,7 @@ unset CFLAGS CXXFLAGS FFLAGS FCFLAGS LDFLAGS
 export NO_BRP_CHECK_RPATH=true
 pkg_of() {{
   f=$(readlink -f "$(find /usr/lib /usr/lib64 -name "$1" 2>/dev/null | head -n 1)")
-  rpm -qf --qf '%{{NAME}}' "$f"
+  rpm -qf --qf '%%{{NAME}}' "$f"
 }}
 ROCM_PKGS="$(pkg_of libamdhip64.so), $(pkg_of librocblas.so), $(pkg_of libhipblaslt.so)"
 json_list() {{ printf '["%s"]' "$(echo "$1" | sed 's/, */", "/g')"; }}
