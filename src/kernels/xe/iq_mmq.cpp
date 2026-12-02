@@ -363,16 +363,35 @@ bool want_small_wg(sycl::queue& q, int is, int n, int64_t w_rows, int64_t max_ro
     return wg_128 < 2 * cores && wg_64 >= 2 * cores;
 }
 
-// XESTRATA_IQ_MMQ_S4_ESIMD=1 opts in to the Xe2 native s4 ESIMD DPAS path for Q4_0 inside iq_mmq_grouped
-// (kept opt-in unless measured faster than iq_mmq's XMX path on real workloads; automatic iq_mmq fallback).
+// Small-M (M <= 32) predicated-guard SLM Split-K (KS=4, WN=32, 128-GRF) on SG16 matrix engines: eliminates global
+// partial-buffer traffic and the second combine kernel when WN=128 would place fewer than 2 WGs per compute core.
+bool want_slm_splitk(sycl::queue& q, int is, int n, int64_t w_rows, int64_t w_cols, int64_t max_rows) {
+    if (is != 1 || max_rows > 32 || w_rows <= 0 || w_cols < 256) return false;
+    const int64_t cores = core_spread_target(q.get_device(), is);
+    const int64_t wg_128 = (int64_t) std::max(n, 1) * ((w_rows + 127) / 128);
+    return wg_128 < 2 * cores;
+}
+
+// Xe2+ native s4 ESIMD DPAS path for Q4_0 inside iq_mmq_grouped: automatic by default on devices reporting
+// s4_dpas16 for tall-M / wide-N shapes where it beats XMX s8 (B70: 4096x4096 M=256..1024 +12-26%, 10240x2560
+// M=16..512 +9-23%), while small-M narrow-N keeps KernelSlmSplitK.  XESTRATA_IQ_MMQ_S4_ESIMD=0 disables it; =1
+// forces it on every Q4_0 shape for A/B testing.
 bool s4_esimd_try(sycl::queue& q, const void* w, const uint8_t* const* wtab, size_t woff, size_t expert_bytes,
                   int64_t w_rows, int64_t w_cols, int n, const void* xq, int64_t total_rows, const int32_t* bounds,
                   int64_t max_rows, const int32_t* ids, float* dst, int64_t ld_dst, sycl::event& e) {
-    static const bool on = [] {
+    static const int mode = [] {
         const char* v = strata::env_get("IQ_MMQ_S4_ESIMD");
-        return v != nullptr && v[0] == '1';
+        if (v == nullptr || v[0] == '\0') return 2;
+        return v[0] == '0' ? 0 : 1;
     }();
-    if (!on) return false;
+    if (mode == 0) return false;
+    if (mode == 2) {
+        if (want_slm_splitk(q, 1, n, w_rows, w_cols, max_rows)) return false;
+        const int64_t cores = core_spread_target(q.get_device(), 1);
+        const int64_t wg_128 = (int64_t) std::max(n, 1) * ((w_rows + 127) / 128);
+        const int64_t wg_64x128 = (int64_t) std::max(n, 1) * ((max_rows + 63) / 64) * ((w_rows + 127) / 128);
+        if (!((max_rows >= 128 && wg_64x128 >= 2 * cores) || (max_rows >= 16 && wg_128 >= 2 * cores))) return false;
+    }
     const auto* x8 = static_cast<const int8_t*>(xq);
     const auto* xs = reinterpret_cast<const float*>(x8 + total_rows * w_cols);
     return xe::iq_mmq_q4_0_esimd(q, static_cast<const uint8_t*>(w), wtab, woff, expert_bytes, w_rows, w_cols, n, x8,
