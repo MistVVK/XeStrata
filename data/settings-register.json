@@ -2975,6 +2975,11 @@
     "src/kernels/xe/verify_kernels.cpp:1450"
    ]
   },
+  "TP2_PEER": {
+   "reads": [
+    "src/core/peer_link.cpp:11"
+   ]
+  },
   "TQ_ISA": {
    "reads": [
     "src/kernels/cpu/tq_cpu.cpp:271",
