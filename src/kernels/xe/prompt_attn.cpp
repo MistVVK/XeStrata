@@ -190,6 +190,7 @@ uint16_t* scratch(sycl::queue& queue, int slot, size_t n) {
     std::lock_guard<std::mutex> g(of.mu);
     Scratch& sc = of.s[slot];
     if (sc.n >= n) return sc.p;
+    if (queue.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return nullptr;
     size_t free_b = 0, total_b = 0;
     if (!gpu::mem_info(&free_b, &total_b) || n * 2 > total_b / 32 || free_b + sc.n * 2 < n * 2) return nullptr;
     queue.wait();
@@ -290,6 +291,9 @@ bool run_maker(sycl::queue& queue, const float* q, const QsaAttnPools& pools, in
     const auto maker = sdpa_maker(queue, stream, SdpaUse::prompt, true, s.head_dim);
     if (maker == SdpaMaker::none) return false;
 #if STRATA_ONEDNN
+    const bool no_dnn =
+        queue.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording || core::no_onednn_scope();
+    if (maker == SdpaMaker::onednn && no_dnn) return false;
     static const bool force_maker = forced_pick() == kPickMaker;
     if (maker == SdpaMaker::onednn && !onednn_sdpa_prompt_rows(T) && !force_maker) return false;
 #endif

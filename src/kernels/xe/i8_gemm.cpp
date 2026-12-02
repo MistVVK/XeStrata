@@ -273,6 +273,7 @@ const int8_t* kitchen_tiles(sycl::queue& q, const int8_t* X, int64_t T, int64_t 
         std::lock_guard<std::mutex> lock(mu);
         Buf& b = bufs[q.get_device()];
         if (b.bytes < need) {
+            if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return nullptr;
             q.wait();   // the products that read the old buffer
             if (b.p != nullptr) {
                 core::graph_epoch_bump();

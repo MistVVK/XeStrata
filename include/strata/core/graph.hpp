@@ -125,6 +125,155 @@ private:
 uint64_t graph_epoch();
 void graph_epoch_bump();
 
+/// Dynamic per-request metadata for bucketed short-prefill SYCL/HIP/CUDA graphs (W0-4 §2.3).
+/// Lives at a fixed device address and is updated via copy_async immediately before graph replay.
+struct ShortPrefillMeta {
+    int32_t real_T = 0;         ///< Actual token count (1 .. bucket_T)
+    int32_t pos0 = 0;           ///< Starting position (resume offset)
+    int32_t valid_keys = 0;     ///< pos0 + real_T (attention valid key upper bound)
+    int32_t last_row = 0;       ///< real_T - 1 (last token row index)
+    int32_t pad[4] = {};
+};
+
+inline constexpr int32_t kShortPrefillMaxT = 128;
+
+/// Maps an actual token count in [1, 128] to its bucket in {16, 32, 64, 128}; returns 0 outside range.
+inline int32_t short_prefill_bucket(int64_t real_T) noexcept {
+    if (real_T <= 0 || real_T > kShortPrefillMaxT) return 0;
+    if (real_T <= 16) return 16;
+    if (real_T <= 32) return 32;
+    if (real_T <= 64) return 64;
+    return 128;
+}
+
+/// Cache key for short-prefill graph capture/replay (W0-4 §2.3).
+struct ShortPrefillGraphKey {
+    static constexpr uint8_t kFlagQsaOn = 1u << 0;
+    static constexpr uint8_t kFlagQsaBelowBound = 1u << 1;
+    static constexpr uint8_t kFlagCvecOn = 1u << 2;
+    static constexpr uint8_t kFlagSwaActive = 1u << 3;
+    static constexpr uint8_t kFlagHasMtpChunk = 1u << 4;
+    static constexpr uint8_t kFlagDenseHalfSums = 1u << 5;
+    static constexpr uint8_t kFlagRadF16Path = 1u << 6;
+    static constexpr uint8_t kFlagLowp16Path = 1u << 7;
+
+    int32_t bucket_T = 0;           ///< 16 / 32 / 64 / 128
+    int32_t exact_T = 0;            ///< T_real when non-paddable kernels are used, else 0
+    uint8_t resume_class = 0;       ///< 0: pos0==0, 1: pos0>0 (short), 2: pos0>0 (long >= split)
+    uint8_t flags = 0;
+    uint64_t buf_fingerprint = 0;   ///< FNV-1a-64 of all referenced device buffer addresses and sizes
+
+    bool operator==(const ShortPrefillGraphKey& o) const noexcept {
+        return bucket_T == o.bucket_T && exact_T == o.exact_T && resume_class == o.resume_class &&
+               flags == o.flags && buf_fingerprint == o.buf_fingerprint;
+    }
+    bool operator<(const ShortPrefillGraphKey& o) const noexcept {
+        if (bucket_T != o.bucket_T) return bucket_T < o.bucket_T;
+        if (exact_T != o.exact_T) return exact_T < o.exact_T;
+        if (resume_class != o.resume_class) return resume_class < o.resume_class;
+        if (flags != o.flags) return flags < o.flags;
+        return buf_fingerprint < o.buf_fingerprint;
+    }
+};
+
+inline constexpr uint64_t fnv1a64_init() noexcept { return 14695981039346656037ull; }
+
+inline constexpr uint64_t fnv1a64_mix(uint64_t h, uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        h ^= (v >> (i * 8)) & 0xffu;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+inline uint64_t fnv1a64_ptr(uint64_t h, const void* p) noexcept {
+    return fnv1a64_mix(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)));
+}
+
+/// XESTRATA_SHORT_PREFILL_GRAPH=auto|0|1 (-1: auto, 0: force eager, 1: force graph).
+int short_prefill_graph_env() noexcept;
+
+/// Preventive ROCm 10.1.0 guard (W0-4 §2.3 D): disables HIP graph capture when DEBUG_HIP_DYNAMIC_QUEUES=0.
+bool hip_dynamic_queues_guard_blocks(void* stream, bool* logged = nullptr);
+
+/// Thread-local scope that suppresses oneDNN selection so the eager verification reference runs the exact same
+/// graph-recordable kernels (`without_dnn` / own attention) as the captured graph.
+bool no_onednn_scope() noexcept;
+struct ScopedNoOneDnn {
+    ScopedNoOneDnn() noexcept;
+    ~ScopedNoOneDnn() noexcept;
+    ScopedNoOneDnn(const ScopedNoOneDnn&) = delete;
+    ScopedNoOneDnn& operator=(const ScopedNoOneDnn&) = delete;
+};
+
+/// Shared short-prefill graph cache, verification, invalidation, and auto-selection (W0-4 §2.3).
+/// Used by both `PlainModel` (`plain_prompt.cpp`) and `LoopState` (`plain_loop.cpp`).
+class ShortPrefillGraphCache {
+public:
+    static constexpr size_t kMaxEntries = 16;
+
+    struct VerifyHooks {
+        std::function<bool(std::string&)> save_state;
+        std::function<bool(std::string&)> restore_state;
+        std::function<bool(std::vector<float>&, std::string&)> read_output;
+    };
+
+    ShortPrefillGraphCache() = default;
+    ~ShortPrefillGraphCache() { clear(nullptr); }
+    ShortPrefillGraphCache(const ShortPrefillGraphCache&) = delete;
+    ShortPrefillGraphCache& operator=(const ShortPrefillGraphCache&) = delete;
+
+    /// Loads or binds persistent auto-selection from TuneCache ("probe.short_prefill_graph").
+    void init_probe(void* stream, const char* engine, bool dense, int64_t layers, int64_t width, int64_t kv_format);
+
+    /// True if short-prefill graph capture/replay is permitted on `stream`.
+    bool enabled(void* stream);
+
+    int form() const noexcept { return form_; }
+    void select(int form);
+
+    /// Drops all cached graphs (with stream_sync before graph_destroy) if any invalidation epoch advanced.
+    void sync_epochs(void* stream, uint64_t kv_layout_epoch, uint64_t page_table_epoch);
+
+    /// Synchronizes `stream` (if non-null) and destroys all cached graphs.
+    void clear(void* stream);
+
+    /// Verifies finite outputs within `tol` (W0-4 §2.3 C.2: max_abs_diff <= 1e-4 and all finite).
+    static bool verify_f32_outputs(const std::vector<float>& want, const std::vector<float>& got, float tol,
+                                   float& max_diff, size_t& nonfinite_cnt) noexcept;
+
+    /// Executes a short-prefill body eagerly (1st call / disabled / fallback), captures + verifies (2nd call),
+    /// or replays + auto-times (3rd+ calls). `body(for_graph, err)` submits device work onto `stream`.
+    bool run_monolithic(const ShortPrefillGraphKey& key, void* stream, uint64_t kv_layout_epoch,
+                        uint64_t page_table_epoch, const std::function<bool(bool, std::string&)>& body,
+                        const VerifyHooks& verify, const char* who, std::string& err);
+
+private:
+    struct Entry {
+        bool warmed = false;
+        bool verified = false;
+        gpu::Graph* exec = nullptr;
+        uint64_t lru_tick = 0;
+    };
+
+    void evict_lru(void* stream);
+
+    int form_ = -1;                         ///< -1: auto timing, 0: graph, 1: eager
+    bool probe_initialized_ = false;
+    bool hip_guard_logged_ = false;
+    bool fail_logged_ = false;
+    std::function<void(int)> store_probe_;
+    uint64_t cached_graph_epoch_ = 0;
+    uint64_t cached_kv_layout_epoch_ = 0;
+    uint64_t cached_page_table_epoch_ = 0;
+    std::map<ShortPrefillGraphKey, Entry> entries_;
+    uint64_t lru_clock_ = 0;
+    bool has_timing_key_ = false;
+    ShortPrefillGraphKey timing_key_{};
+    int timing_trial_ = 0;                  ///< 0..9: 2 warmup + 4 straight (even) + 4 graph (odd)
+    double timing_ms_[2] = {0.0, 0.0};      ///< [0] graph, [1] straight
+};
+
 /// A step the same every time (what changes per step DATA in device buffers, NOTE 2), run with a recorded graph or
 /// straight onto the stream, whichever is faster on this GPU.  The graph is not always faster (Qwen3.5-9B's decode,
 /// 2026-10-27: the B70 46.9 tok/s with it, 52.7 without; the RTX 4070 79.9 and 77.1, the RX 9060 XT 47.5 and 41.4),
