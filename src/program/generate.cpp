@@ -12349,7 +12349,7 @@ int main(int argc, char** argv) {
                 }
                 admit_slot = (int) b;
                 admit_max_new = mn;
-                line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
+                line.replace(0, (size_t) (e2 - line.c_str()), bimg ? "GENI 1" : "GEN 1");
             }
             // #477: every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
             if (!heat.empty() && line != "QUIT" && o.expert_profile_save_min > 0 &&

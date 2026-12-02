@@ -142,6 +142,7 @@ def bytes_to_unicode() -> dict[int, str]:
 
 
 BYTE_TO_UNICODE = bytes_to_unicode()
+_BYTE_MAP = tuple(BYTE_TO_UNICODE[b] for b in range(256))
 UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 
 # The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
@@ -636,7 +637,7 @@ class Tokenizer:
         for piece in self._re.findall(text):
             got = cache.get(piece)
             if got is None:
-                mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
+                mapped = piece.encode("utf-8").decode("latin-1").translate(_BYTE_MAP)
                 whole = self.ids.get(mapped) if self.ignore_merges else None
                 if whole is not None:
                     got = [whole]

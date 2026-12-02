@@ -111,11 +111,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-bool parse_ids(const std::string& text, std::vector<int32_t>& out) {
-    std::vector<int64_t> ids;
-    if (!strata::program::parse_id_list(text, ids, strata::program::IdListForm::Text)) { out.clear(); return false; }
-    out.assign(ids.begin(), ids.end());
-    return true;
+bool parse_ids(std::string_view text, std::vector<int32_t>& out) {
+    return strata::program::parse_id_list(text, out, strata::program::IdListForm::Text);
 }
 
 // The model's architecture, from its first shard's metadata (or .strata v1.1 manifest); empty when it has none.
@@ -1542,7 +1539,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             }
             admit_slot = (int) b;
             admit_max_new = mn;
-            line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
+            line.replace(0, (size_t) (e2 - line.c_str()), bimg ? "GENI 1" : "GEN 1");
         }
         // --conversation-save: files past their age go between requests too, not only at the next start
         if (folder.on() && Clock::now() - folder_expired_at >= std::chrono::minutes(10)) {

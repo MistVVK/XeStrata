@@ -30,14 +30,23 @@ StdinLines::StdinLines(bool pin_aux) : st_(std::make_shared<Shared>()) {
         // hang in exit() on Linux, and the server would wait for it forever
         std::string l, buf;
         char chunk[4096];
+        size_t scanned = 0;  // a long GEN line can span hundreds of reads
         auto getline_fd = [&](std::string& out) -> bool {
             for (;;) {
-                const size_t nlpos = buf.find('\n');
+                const size_t nlpos = buf.find('\n', scanned);
                 if (nlpos != std::string::npos) {
-                    out.assign(buf, 0, nlpos);
-                    buf.erase(0, nlpos + 1);
+                    if (nlpos + 1 == buf.size()) {
+                        buf.pop_back();
+                        out = std::move(buf);
+                        buf.clear();
+                    } else {
+                        out.assign(buf, 0, nlpos);
+                        buf.erase(0, nlpos + 1);
+                    }
+                    scanned = 0;
                     return true;
                 }
+                scanned = buf.size();
 #if defined(_WIN32)
                 const int n = _read(0, chunk, (unsigned) sizeof chunk);
 #else
@@ -62,7 +71,7 @@ StdinLines::StdinLines(bool pin_aux) : st_(std::make_shared<Shared>()) {
                 continue;
             }
             std::lock_guard<std::mutex> lk(st->mu);
-            st->lines.push_back(l);
+            st->lines.push_back(std::move(l));
             st->cv.notify_all();
         }
         std::lock_guard<std::mutex> lk(st->mu);
