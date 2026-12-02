@@ -717,6 +717,7 @@ if(STRATA_ENABLE_XE)
                                    src/artifact/yskn.cpp
                                    src/core/mtp.cpp src/core/dflash2.cpp src/core/dspark.cpp
                                    src/core/shead.cpp src/core/bdraft2.cpp src/core/bdraft2_runner.cpp
+                                   src/core/rad_dflash2_runner.cpp
                                    src/core/conversation_snapshot.cpp
                                    src/core/conversation_state.cpp
                                    src/core/twindex.cpp

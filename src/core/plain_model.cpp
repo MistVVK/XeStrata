@@ -36,9 +36,12 @@
 #include "strata/core/plain_cpu.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/safetensors_dir.hpp"
 #include "strata/artifact/strata_manifest.hpp"
 #include "strata/image/safetensors.hpp"
+#include "strata/kernels/iqr.hpp"
+#include "strata/kernels/rad_ops.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/link_probe.hpp"
 #include "strata/core/split_predict.hpp"
@@ -677,7 +680,578 @@ bool PlainModel::yskn_scratch(std::string& err) {
     return true;
 }
 
-bool PlainModel::q8_in(const W& w) { return w.type != kBF16 && w.type != kF32 && w.yk == nullptr; }
+namespace {
+
+bool rad_meta_i64(const strata::rad::RadReader& rd, std::initializer_list<const char*> keys, int64_t& out) {
+    for (const char* k : keys) {
+        if (rd.get_i(k, out)) return true;
+        double d = 0.0;
+        if (rd.get_f(k, d)) {
+            out = (int64_t) std::llround(d);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool rad_meta_f64(const strata::rad::RadReader& rd, std::initializer_list<const char*> keys, double& out) {
+    for (const char* k : keys) {
+        if (rd.get_f(k, out)) return true;
+        int64_t iv = 0;
+        if (rd.get_i(k, iv)) {
+            out = (double) iv;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> rad_split_ws(const char* s) {
+    std::vector<std::string> out;
+    if (s == nullptr) return out;
+    std::istringstream iss(s);
+    std::string tok;
+    while (iss >> tok) out.push_back(tok);
+    return out;
+}
+
+bool read_rad_model_spec(const strata::rad::RadReader& rd, ModelSpec& s, bool& zero_centered_norm, std::string& err) {
+    s = ModelSpec{};
+    zero_centered_norm = false;
+    const std::string arch_id(rd.arch_id());
+    const char* mt = rd.get_s("text_config.model_type", rd.get_s("model_type", ""));
+    const std::string mtype = mt != nullptr ? std::string(mt) : std::string();
+
+    int64_t n_exp = 0;
+    rad_meta_i64(rd, {"n_expert", "text_config.num_experts", "num_experts"}, n_exp);
+    if (n_exp > 0) {
+        err = "plain model: .rad MoE container (" + arch_id + ", " + std::to_string(n_exp) +
+              " experts) is not wired to dense PlainModel yet";
+        return false;
+    }
+
+    if (arch_id == "qwen35" || mtype == "qwen3_5" || mtype == "qwen3_5_text") {
+        s.arch = ModelArch::Qwen35;
+        s.arch_name = "qwen35";
+        zero_centered_norm = true;
+    } else if (arch_id == "qwen3" || mtype == "qwen3") {
+        s.arch = ModelArch::Qwen3;
+        s.arch_name = "qwen3";
+        zero_centered_norm = false;
+    } else {
+        err = "plain model: unsupported .rad architecture '" + arch_id + "' (model_type='" + mtype + "')";
+        return false;
+    }
+
+    if (!rad_meta_i64(rd, {"n_layers", "text_config.num_hidden_layers", "num_hidden_layers"}, s.n_layer) ||
+        !rad_meta_i64(rd, {"n_embd", "text_config.hidden_size", "hidden_size"}, s.n_embd) ||
+        !rad_meta_i64(rd, {"n_head", "text_config.num_attention_heads", "num_attention_heads"}, s.n_head) ||
+        !rad_meta_i64(rd, {"n_ff", "text_config.intermediate_size", "intermediate_size"}, s.n_ff) ||
+        s.n_layer <= 0 || s.n_embd <= 0 || s.n_head <= 0 || s.n_ff <= 0) {
+        err = "plain model: .rad metadata is missing required model dimensions";
+        return false;
+    }
+    int64_t nkv = s.n_head;
+    rad_meta_i64(rd, {"n_head_kv", "text_config.num_key_value_heads", "num_key_value_heads"}, nkv);
+    int64_t hd = s.n_embd / s.n_head;
+    rad_meta_i64(rd, {"head_dim", "text_config.head_dim"}, hd);
+    s.key_length = hd;
+    s.value_length = hd;
+
+    s.context_length = 32768;
+    rad_meta_i64(rd, {"n_ctx_train", "text_config.max_position_embeddings", "max_position_embeddings"},
+                 s.context_length);
+    s.rms_eps = 1e-6;
+    rad_meta_f64(rd, {"rms_eps", "text_config.rms_norm_eps", "rms_norm_eps"}, s.rms_eps);
+    s.rope_base = 1000000.0;
+    rad_meta_f64(rd, {"rope_theta", "text_config.rope_parameters.rope_theta", "rope_parameters.rope_theta"},
+                 s.rope_base);
+    double prf = 1.0;
+    rad_meta_f64(rd, {"text_config.partial_rotary_factor", "partial_rotary_factor",
+                      "text_config.rope_parameters.partial_rotary_factor", "rope_parameters.partial_rotary_factor"},
+                 prf);
+    s.rope_dims = (prf > 0.0 && prf < 1.0) ? (int64_t) std::llround((double) hd * prf) : hd;
+
+    if (const char* ms = rd.get_s("text_config.rope_parameters.mrope_section",
+                                  rd.get_s("rope_parameters.mrope_section", nullptr));
+        ms != nullptr) {
+        for (const std::string& tok : rad_split_ws(ms)) {
+            char* end = nullptr;
+            const long long v = std::strtoll(tok.c_str(), &end, 10);
+            if (end != tok.c_str() && v > 0) s.rope_sections.push_back((int64_t) v);
+        }
+    }
+
+    s.n_head_kv.assign((size_t) s.n_layer, nkv);
+    s.swa.assign((size_t) s.n_layer, false);
+    s.recurrent.assign((size_t) s.n_layer, false);
+
+    if (s.arch == ModelArch::Qwen35) {
+        const char* lt = rd.get_s("text_config.layer_types", rd.get_s("layer_types", nullptr));
+        const std::vector<std::string> ltypes = rad_split_ws(lt);
+        int64_t full_iv = 4;
+        rad_meta_i64(rd, {"text_config.full_attention_interval", "full_attention_interval"}, full_iv);
+        s.full_attention_interval = full_iv;
+        for (int64_t l = 0; l < s.n_layer; ++l) {
+            if ((size_t) l < ltypes.size()) {
+                s.recurrent[(size_t) l] = (ltypes[(size_t) l] == "linear_attention");
+            } else {
+                s.recurrent[(size_t) l] = full_iv > 0 ? (((l + 1) % full_iv) != 0) : false;
+            }
+        }
+        s.ssm_d_conv = 4;
+        s.ssm_d_state = 128;
+        s.ssm_n_group = 16;
+        s.ssm_dt_rank = 48;
+        int64_t v_hd = 128;
+        rad_meta_i64(rd, {"text_config.linear_conv_kernel_dim", "linear_conv_kernel_dim"}, s.ssm_d_conv);
+        rad_meta_i64(rd, {"text_config.linear_key_head_dim", "linear_key_head_dim"}, s.ssm_d_state);
+        rad_meta_i64(rd, {"text_config.linear_num_key_heads", "linear_num_key_heads"}, s.ssm_n_group);
+        rad_meta_i64(rd, {"text_config.linear_num_value_heads", "linear_num_value_heads"}, s.ssm_dt_rank);
+        rad_meta_i64(rd, {"text_config.linear_value_head_dim", "linear_value_head_dim"}, v_hd);
+        s.ssm_d_inner = s.ssm_dt_rank * v_hd;
+    }
+    return true;
+}
+
+uint64_t rad_repacked_entry_bytes(const strata::rad::RadReader& rd, const strata::rad::RadFileEntry& e) {
+    const strata::rad::RadEncoding& enc = rd.encoding(e);
+    int64_t rows = 0, cols = 0;
+    strata::rad::rad_enc_view(e.rank, e.shape, rows, cols);
+    if (strata::rad::rad_enc_is(enc, "plain")) {
+        const uint32_t dt = enc.plane[0].dtype;
+        if (dt == strata::rad::kRadBf16 && e.rank >= 2) return (uint64_t) rows * (uint64_t) cols * 2u;
+        return (uint64_t) rows * (uint64_t) cols * 4u;
+    }
+    strata::kernels::iqr::Form f{};
+    if (!strata::kernels::iqr::classify_encoding(enc, f, nullptr)) return e.bytes;
+    return strata::kernels::iqr::repacked_codes_bytes(f, (int) rows, (int) cols) +
+           strata::kernels::iqr::repacked_scale_bytes(f, (int) rows, (int) cols) +
+           strata::kernels::iqr::repacked_scale2_bytes(f, (int) rows, (int) cols) +
+           strata::kernels::iqr::repacked_aux_bytes(f, (int) rows, (int) cols);
+}
+
+}  // namespace
+
+bool PlainModel::open_rad(std::string& err) {
+    rad_ = std::make_unique<strata::rad::RadReader>();
+    if (!rad_->open(opt_.gguf, err)) {
+        rad_.reset();
+        return false;
+    }
+    if (!read_rad_model_spec(*rad_, spec_, rad_zero_centered_norm_, err)) {
+        rad_.reset();
+        return false;
+    }
+    if (opt_.cpu || opt_.encoder) {
+        err = "plain model: a .rad model runs on the GPU as a chat model (no --device cpu or encoder)";
+        rad_.reset();
+        return false;
+    }
+    std::fprintf(stderr, "xestrata plain: .rad v2 container %s (arch=%s, quant=%s, %zu entries)\n", opt_.gguf.c_str(),
+                 std::string(rad_->arch_id()).c_str(), std::string(rad_->quant()).c_str(), rad_->entry_count());
+    return true;
+}
+
+bool PlainModel::upload_rad_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err,
+                                float add_offset, bool neg_exp) {
+    const strata::rad::RadFileEntry* e = rad_->find(name);
+    if (e == nullptr) {
+        err = "plain model: .rad missing tensor " + name;
+        return false;
+    }
+    const strata::rad::RadEncoding& enc = rad_->encoding(*e);
+    if (!strata::rad::rad_enc_is(enc, "plain")) {
+        err = "plain model: .rad tensor " + name + " is not plain (" + strata::rad::rad_enc_format(enc) + ")";
+        return false;
+    }
+    uint64_t count = 1;
+    for (uint32_t d = 0; d < e->rank; ++d) count *= (uint64_t) e->shape[d];
+    if (count != elements) {
+        err = "plain model: .rad tensor " + name + " has " + std::to_string(count) + " elements, expected " +
+              std::to_string(elements);
+        return false;
+    }
+    const uint32_t dt = enc.plane[0].dtype;
+    const uint8_t* raw = rad_->plane_data(*e, 0);
+    std::vector<float> vals((size_t) elements);
+    if (dt == strata::rad::kRadF32) {
+        std::memcpy(vals.data(), raw, (size_t) elements * sizeof(float));
+    } else if (dt == strata::rad::kRadBf16) {
+        const auto* h = reinterpret_cast<const uint16_t*>(raw);
+        for (uint64_t i = 0; i < elements; ++i) vals[(size_t) i] = k::f32_from_bf16(h[i]);
+    } else {
+        err = "plain model: .rad tensor " + name + " has unsupported dtype " + strata::rad::rad_dtype_name(dt);
+        return false;
+    }
+    if (neg_exp) {
+        for (float& v : vals) v = -std::exp(v);
+    } else if (add_offset != 0.0f) {
+        for (float& v : vals) v += add_offset;
+    }
+    void* d = nullptr;
+    if (!strata::gpu::alloc_device(&d, (size_t) elements * sizeof(float))) {
+        err = "plain model: no VRAM for .rad tensor " + name;
+        return false;
+    }
+    allocs_.push_back(d);
+    if (!strata::gpu::copy(d, vals.data(), (size_t) elements * sizeof(float))) {
+        err = "plain model: uploading .rad tensor " + name + " failed";
+        return false;
+    }
+    rad_->drop_cache(e->offset, e->bytes);
+    out = static_cast<const float*>(d);
+    return true;
+}
+
+bool PlainModel::upload_rad(const std::string& name, W& w, std::string& err, bool optional) {
+    const strata::rad::RadFileEntry* e = rad_->find(name);
+    if (e == nullptr) {
+        if (optional) return true;
+        err = "plain model: .rad missing matrix " + name;
+        return false;
+    }
+    const strata::rad::RadEncoding& enc = rad_->encoding(*e);
+    int64_t rows = 0, cols = 0;
+    strata::rad::rad_enc_view(e->rank, e->shape, rows, cols);
+    if (strata::rad::rad_enc_is(enc, "plain")) {
+        const uint32_t dt = enc.plane[0].dtype;
+        const uint8_t* raw = rad_->plane_data(*e, 0);
+        const size_t bytes = (size_t) rad_->plane(*e, 0).bytes;
+        if (dt != strata::rad::kRadBf16 && dt != strata::rad::kRadF32) {
+            err = "plain model: .rad plain matrix " + name + " has unsupported dtype " + strata::rad::rad_dtype_name(dt);
+            return false;
+        }
+        void* d = nullptr;
+        if (!strata::gpu::alloc_device(&d, bytes)) {
+            err = "plain model: no VRAM for .rad matrix " + name;
+            return false;
+        }
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, raw, bytes)) {
+            err = "plain model: uploading .rad matrix " + name + " failed";
+            return false;
+        }
+        rad_->drop_cache(e->offset, e->bytes);
+        w = W{};
+        w.data = d;
+        w.type = dt == strata::rad::kRadBf16 ? kBF16 : kF32;
+        w.n_in = (int) cols;
+        w.n_out = (int) rows;
+        weight_at_.push_back(d);
+        weight_bytes_.push_back(bytes);
+        return true;
+    }
+
+    namespace iq = strata::kernels::iqr;
+    iq::Form form{};
+    int r_i = 0, c_i = 0;
+    iq::CanonicalPlanes src{};
+    if (!iq::extract_canonical_planes(*rad_, *e, form, r_i, c_i, src, &err)) {
+        err = "plain model: .rad " + name + ": " + err;
+        return false;
+    }
+    const size_t cb = iq::repacked_codes_bytes(form, r_i, c_i);
+    const size_t sb = iq::repacked_scale_bytes(form, r_i, c_i);
+    const size_t s2b = (form.scale == iq::ScaleKind::RowF32 && src.col_factor == nullptr)
+                           ? 0u
+                           : iq::repacked_scale2_bytes(form, r_i, c_i);
+    const size_t ab = iq::repacked_aux_bytes(form, r_i, c_i);
+
+    std::vector<uint8_t> h_codes(cb), h_scale(sb), h_scale2(s2b), h_aux(ab);
+    if (!iq::repack_weight(form, r_i, c_i, src, h_codes.data(), cb, h_scale.data(), sb,
+                           s2b > 0 ? h_scale2.data() : nullptr, s2b, ab > 0 ? h_aux.data() : nullptr, ab, &err)) {
+        err = "plain model: .rad repack " + name + ": " + err;
+        return false;
+    }
+    rad_->drop_cache(e->offset, e->bytes);
+
+    auto put = [&](const void* p, size_t n) -> void* {
+        if (n == 0) return nullptr;
+        void* d = strata::gpu::alloc_device(n);
+        if (d == nullptr) return nullptr;
+        allocs_.push_back(d);
+        if (!strata::gpu::copy(d, p, n)) return nullptr;
+        weight_at_.push_back(d);
+        weight_bytes_.push_back(n);
+        return d;
+    };
+
+    auto dev = std::make_unique<iq::WeightDev>();
+    dev->form = form;
+    dev->rows = r_i;
+    dev->cols = c_i;
+    dev->codes = static_cast<const uint8_t*>(put(h_codes.data(), cb));
+    dev->scale = put(h_scale.data(), sb);
+    if (s2b > 0) dev->scale2 = put(h_scale2.data(), s2b);
+    if (ab > 0) {
+        void* da = put(h_aux.data(), ab);
+        if (da == nullptr) {
+            err = "plain model: no VRAM for .rad aux of " + name;
+            return false;
+        }
+        if (form.kind == iq::Kind::Zero) dev->zeros = static_cast<const uint8_t*>(da);
+        else dev->lut = static_cast<const int8_t*>(da);
+    }
+    if (dev->codes == nullptr || dev->scale == nullptr || (s2b > 0 && dev->scale2 == nullptr)) {
+        err = "plain model: no VRAM for .rad matrix " + name + " (" + strata::gpu::last_error() + ")";
+        return false;
+    }
+    if (form.rotated && form.scale == iq::ScaleKind::U8Group256RowBf16) iqr_act_mode_ = 1;
+
+    w = W{};
+    w.data = dev->codes;
+    w.type = -1;
+    w.n_in = c_i;
+    w.n_out = r_i;
+    w.iq = dev.get();
+    iqr_devs_.push_back(std::move(dev));
+    return true;
+}
+
+bool PlainModel::load_rad_embedding(std::string& err) {
+    const strata::rad::RadFileEntry* e = rad_->find("token_embd.weight");
+    if (e == nullptr) {
+        err = "plain model: .rad missing token_embd.weight";
+        return false;
+    }
+    int64_t rows = 0, cols = 0;
+    strata::rad::rad_enc_view(e->rank, e->shape, rows, cols);
+    if (cols != spec_.n_embd || rows <= 0) {
+        err = "plain model: .rad token_embd.weight shape mismatch";
+        return false;
+    }
+    n_vocab_ = rows;
+    const strata::rad::RadEncoding& enc = rad_->encoding(*e);
+    if (strata::rad::rad_enc_is(enc, "plain")) {
+        const uint32_t dt = enc.plane[0].dtype;
+        if (dt == strata::rad::kRadBf16) {
+            emb_type_ = kBF16;
+            emb_row_ = (size_t) spec_.n_embd * 2u;
+        } else if (dt == strata::rad::kRadF32) {
+            emb_type_ = kF32;
+            emb_row_ = (size_t) spec_.n_embd * 4u;
+        } else {
+            err = "plain model: .rad plain token_embd.weight has unsupported dtype";
+            return false;
+        }
+        emb_ = rad_->plane_data(*e, 0);
+        return true;
+    }
+
+    namespace iq = strata::kernels::iqr;
+    iq::Form form{};
+    int r_i = 0, c_i = 0;
+    iq::CanonicalPlanes src{};
+    if (!iq::extract_canonical_planes(*rad_, *e, form, r_i, c_i, src, &err)) {
+        err = "plain model: .rad token_embd.weight: " + err;
+        return false;
+    }
+    rad_emb_ = std::make_unique<iq::WeightDev>();
+    rad_emb_->form = form;
+    rad_emb_->rows = r_i;
+    rad_emb_->cols = c_i;
+    rad_emb_->codes = src.codes;
+    rad_emb_->scale = src.scale;
+    rad_emb_->scale2 = (form.scale == iq::ScaleKind::RowF32) ? static_cast<const void*>(src.col_factor) : src.scale2;
+    rad_emb_->lut = src.table;
+    rad_emb_->zeros = src.zero;
+    emb_ = nullptr;
+    emb_type_ = -1;
+    emb_row_ = 0;
+    return true;
+}
+
+bool PlainModel::load_rad_head(std::string& err) {
+    const float wadd = rad_zero_centered_norm_ ? 1.0f : 0.0f;
+    if (!upload_rad_f32("output_norm.weight", (uint64_t) spec_.n_embd, out_norm_, err, wadd)) return false;
+    if (opt_.encoder) return true;
+
+    namespace iq = strata::kernels::iqr;
+    int n_cls = 0;
+    iq::VheadDev vh{};
+    vh.n_vocab = (int) n_vocab_;
+    vh.vocab_offset = 0;
+    vh.cols = (int) spec_.n_embd;
+    for (int b = 2; b <= 7; ++b) {
+        const std::string wn = "output.k" + std::to_string(b) + ".weight";
+        const std::string in = "output.k" + std::to_string(b) + ".ids";
+        if (rad_->find(wn) == nullptr) continue;
+        W cw{};
+        if (!upload_rad(wn, cw, err)) return false;
+        if (cw.iq == nullptr || cw.n_in != spec_.n_embd) {
+            err = "plain model: .rad vhead class " + wn + " is not IQR or wrong width";
+            return false;
+        }
+        const strata::rad::RadFileEntry* ie = rad_->find(in);
+        if (ie == nullptr || rad_->plane(*ie, 0).bytes != (uint64_t) cw.n_out * sizeof(int32_t)) {
+            err = "plain model: .rad vhead ids " + in + " missing or wrong size";
+            return false;
+        }
+        void* d_ids = strata::gpu::alloc_device((size_t) cw.n_out * sizeof(int32_t));
+        if (d_ids == nullptr || !strata::gpu::copy(d_ids, rad_->plane_data(*ie, 0), (size_t) cw.n_out * sizeof(int32_t))) {
+            err = "plain model: uploading " + in + " failed";
+            return false;
+        }
+        allocs_.push_back(d_ids);
+        rad_->drop_cache(ie->offset, ie->bytes);
+        vh.classes[n_cls].weight = *cw.iq;
+        vh.classes[n_cls].ids = static_cast<const int32_t*>(d_ids);
+        ++n_cls;
+    }
+    if (n_cls > 0) {
+        vh.n_classes = n_cls;
+        if (const strata::rad::RadFileEntry* ve = rad_->find("output.vrow");
+            ve != nullptr && rad_->plane(*ve, 0).bytes == (uint64_t) n_vocab_ * sizeof(int32_t)) {
+            void* d_vrow = strata::gpu::alloc_device((size_t) n_vocab_ * sizeof(int32_t));
+            if (d_vrow == nullptr ||
+                !strata::gpu::copy(d_vrow, rad_->plane_data(*ve, 0), (size_t) n_vocab_ * sizeof(int32_t))) {
+                err = "plain model: uploading output.vrow failed";
+                return false;
+            }
+            allocs_.push_back(d_vrow);
+            rad_->drop_cache(ve->offset, ve->bytes);
+            rad_vrow_ = static_cast<const int32_t*>(d_vrow);
+            vh.vrow = rad_vrow_;
+        }
+        rad_vhead_ = std::make_unique<iq::VheadDev>(vh);
+        head_ = W{};
+        head_.type = -1;
+        head_.n_in = (int) spec_.n_embd;
+        head_.n_out = (int) n_vocab_;
+        return true;
+    }
+
+    if (!upload_rad("output.weight", head_, err)) return false;
+    if (head_.n_in != spec_.n_embd || head_.n_out != n_vocab_) {
+        err = "plain model: .rad output.weight shape mismatch";
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::load_block_rad(int64_t l, Block& b, std::string& err) {
+    const ModelSpec& s = spec_;
+    const uint64_t N = (uint64_t) s.n_embd;
+    const float wadd = rad_zero_centered_norm_ ? 1.0f : 0.0f;
+    const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".";
+    const std::string ffn_norm_name =
+        rad_->find(p + "ffn_norm.weight") != nullptr ? (p + "ffn_norm.weight") : (p + "post_attention_norm.weight");
+    if (!upload_rad_f32(p + "attn_norm.weight", N, b.attn_norm, err, wadd) ||
+        !upload_rad_f32(ffn_norm_name, N, b.post_norm, err, wadd))
+        return false;
+
+    if (b.recurrent) {
+        const uint64_t C = (uint64_t) (2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner);
+        const int64_t HV = s.ssm_dt_rank;
+        if (rad_->find(p + "ssm_inz.weight") != nullptr) {
+            if (!upload_rad(p + "ssm_inz.weight", b.qkv_all, err)) return false;
+            if (b.qkv_all.n_in != s.n_embd || b.qkv_all.n_out != (int64_t) C + s.ssm_d_inner) {
+                err = "plain model: .rad " + p + "ssm_inz.weight shape mismatch";
+                return false;
+            }
+            b.qkv.n_in = (int) s.n_embd;
+            b.qkv.n_out = (int) C;
+            b.z.n_in = (int) s.n_embd;
+            b.z.n_out = (int) s.ssm_d_inner;
+        } else {
+            if (!upload_rad(p + "attn_qkv.weight", b.qkv, err) || !upload_rad(p + "attn_gate.weight", b.z, err))
+                return false;
+        }
+        if (rad_->find(p + "ssm_ab.weight") != nullptr) {
+            if (!upload_rad(p + "ssm_ab.weight", b.beta_alpha_all, err)) return false;
+            if (b.beta_alpha_all.n_in != s.n_embd || b.beta_alpha_all.n_out != 2 * HV ||
+                (b.beta_alpha_all.type != kBF16 && b.beta_alpha_all.type != kF32)) {
+                err = "plain model: .rad " + p + "ssm_ab.weight shape or type mismatch";
+                return false;
+            }
+            b.alpha = row_view(b.beta_alpha_all, 0, HV);
+            b.beta = row_view(b.beta_alpha_all, HV, 2 * HV);
+        } else {
+            if (!upload_rad(p + "ssm_alpha.weight", b.alpha, err) || !upload_rad(p + "ssm_beta.weight", b.beta, err))
+                return false;
+        }
+        const bool has_a_log = rad_->find(p + "ssm_a_log") != nullptr;
+        if (!upload_rad(p + "ssm_out.weight", b.ssm_out, err) ||
+            !upload_rad_f32(p + "ssm_conv1d.weight", C * (uint64_t) s.ssm_d_conv, b.conv, err, 0.0f) ||
+            !upload_rad_f32(p + "ssm_dt.bias", (uint64_t) HV, b.dt, err, 0.0f) ||
+            !upload_rad_f32(has_a_log ? (p + "ssm_a_log") : (p + "ssm_a"), (uint64_t) HV, b.a, err, 0.0f, has_a_log) ||
+            !upload_rad_f32(p + "ssm_norm.weight", (uint64_t) s.ssm_d_state, b.ssm_norm, err, 0.0f))
+            return false;
+        if (b.ssm_out.n_in != s.ssm_d_inner || b.ssm_out.n_out != s.n_embd) {
+            err = "plain model: .rad " + p + "ssm_out.weight shape mismatch";
+            return false;
+        }
+    } else {
+        const int64_t nkv = s.n_head_kv[(size_t) l], hd = s.key_length;
+        const std::string qname =
+            (has_gate_ && rad_->find(p + "attn_qg.weight") != nullptr) ? (p + "attn_qg.weight") : (p + "attn_q.weight");
+        if (!upload_rad(qname, b.q, err) || !upload_rad(p + "attn_k.weight", b.k, err) ||
+            !upload_rad(p + "attn_v.weight", b.v, err) || !upload_rad(p + "attn_output.weight", b.o, err))
+            return false;
+        if (rad_->find(p + "attn_q_norm.weight") != nullptr &&
+            !upload_rad_f32(p + "attn_q_norm.weight", (uint64_t) hd, b.q_norm, err, wadd))
+            return false;
+        if (rad_->find(p + "attn_k_norm.weight") != nullptr &&
+            !upload_rad_f32(p + "attn_k_norm.weight", (uint64_t) hd, b.k_norm, err, wadd))
+            return false;
+        const int64_t expect_q = (has_gate_ ? 2 : 1) * s.n_head * hd;
+        if (b.q.n_out != expect_q || b.k.n_out != nkv * hd || b.v.n_out != nkv * hd || b.o.n_in != s.n_head * hd ||
+            b.o.n_out != s.n_embd) {
+            err = "plain model: .rad block " + std::to_string(l) + " attention projection shape mismatch";
+            return false;
+        }
+        nkv_ = nkv;
+    }
+
+    if (rad_->find(p + "ffn_gate_up.weight") != nullptr) {
+        if (!upload_rad(p + "ffn_gate_up.weight", b.gu_all, err) || !upload_rad(p + "ffn_down.weight", b.sh_down, err))
+            return false;
+        if (b.gu_all.n_in != s.n_embd || b.gu_all.n_out != 2 * s.n_ff || b.sh_down.n_in != s.n_ff ||
+            b.sh_down.n_out != s.n_embd) {
+            err = "plain model: .rad block " + std::to_string(l) + " FFN shape mismatch";
+            return false;
+        }
+        b.sh_gate.n_in = (int) s.n_embd;
+        b.sh_gate.n_out = (int) s.n_ff;
+        b.sh_up.n_in = (int) s.n_embd;
+        b.sh_up.n_out = (int) s.n_ff;
+    } else {
+        if (!upload_rad(p + "ffn_gate.weight", b.sh_gate, err) || !upload_rad(p + "ffn_up.weight", b.sh_up, err) ||
+            !upload_rad(p + "ffn_down.weight", b.sh_down, err))
+            return false;
+    }
+    return true;
+}
+
+bool PlainModel::rad_scratch(std::string& err) {
+    if (rad_ == nullptr) return true;
+    const ModelSpec& s = spec_;
+    const int64_t max_k = std::max<int64_t>({s.n_embd, s.n_ff, s.ssm_d_inner, s.n_head * s.key_length});
+    const int64_t C = 2 * s.ssm_n_group * s.ssm_d_state + s.ssm_d_inner;
+    const size_t xq_b = strata::kernels::iqr::align256((size_t) opt_.max_t * (size_t) max_k);
+    const size_t xs_b = strata::kernels::iqr::align256((size_t) opt_.max_t * (size_t) (max_k / 128) * sizeof(float));
+    const size_t inz_b = C > 0 ? strata::kernels::iqr::align256((size_t) opt_.max_t * (size_t) (C + s.ssm_d_inner) * sizeof(float)) : 0u;
+    const size_t vh_b = rad_vhead_ ? strata::kernels::iqr::logits_vocab_scratch_bytes(opt_.max_t, (int) s.n_embd) : 0u;
+    auto take = [&](size_t b) -> void* {
+        if (b == 0) return nullptr;
+        void* p = strata::gpu::alloc_device(b);
+        if (p != nullptr) allocs_.push_back(p);
+        return p;
+    };
+    iqr_xq_ = static_cast<int8_t*>(take(xq_b));
+    iqr_xs_ = static_cast<float*>(take(xs_b));
+    rad_inz_ = inz_b > 0 ? static_cast<float*>(take(inz_b)) : nullptr;
+    rad_vhead_scratch_ = vh_b > 0 ? take(vh_b) : nullptr;
+    if (iqr_xq_ == nullptr || iqr_xs_ == nullptr || (inz_b > 0 && rad_inz_ == nullptr) ||
+        (vh_b > 0 && rad_vhead_scratch_ == nullptr)) {
+        err = "plain model: no VRAM for .rad IQR decode scratch";
+        return false;
+    }
+    return true;
+}
+
+bool PlainModel::q8_in(const W& w) { return w.type != kBF16 && w.type != kF32 && w.yk == nullptr && w.iq == nullptr; }
 
 bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::string& err, bool f32, bool widen) {
     size_t at = 0;
@@ -794,6 +1368,7 @@ bool PlainModel::tune_uploaded(std::string& err) {
 
 const char* PlainModel::head_name() const {
     if (st_dir_ != nullptr) return "lm_head.weight";
+    if (rad_ != nullptr) return "output.weight";
     size_t at = 0;
     if (yskn_ && yskn_->find_tensor("lm_head") != nullptr) return "output.weight";
     return model_->find("output.weight", &at) != nullptr ? "output.weight" : "token_embd.weight";
@@ -1211,8 +1786,13 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
         }
         return load_ernie(err);
     }
-    // Non-MLA DeepSeek-V2 safetensors directory (e.g. Unlimited-SVG): load config.json + SafeTensorsDir directly.
-    if (is_deepseek_v2_safetensors_dir(opt_.gguf)) {
+    // Generic .rad v2 container: open directly via RadReader without GGUF skeleton.
+    if (strata::rad::RadReader::probe(opt_.gguf)) {
+        if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+            strata::platform::drop_file_cache(opt_.gguf);
+        if (!open_rad(err)) return false;
+        if (!prepare_loop_adapter(err)) return false;
+    } else if (is_deepseek_v2_safetensors_dir(opt_.gguf)) {
         try {
             const std::filesystem::path cfg_path = std::filesystem::path(opt_.gguf) / "config.json";
             std::ifstream cf(cfg_path, std::ios::binary);
@@ -1315,9 +1895,9 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
               "; try --kv int8 / --kv tcq4, --kv-resident auto, shorter --max-cells, or --loop-passes 1)";
         return false;
     }
-    if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl && yskn_) {
-        err = "plain model: a .yskn model's matrices run on the GPU only: every block on it (--gpu-layers, the free "
-              "VRAM)";
+    if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl && (yskn_ || rad_)) {
+        err = "plain model: a .yskn or .rad model's matrices run on the GPU only: every block on it (--gpu-layers, the "
+              "free VRAM)";
         return false;
     }
     if (opt_.gpu_layers >= 0 && opt_.gpu_layers < nl) {
@@ -1386,6 +1966,10 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
     dev_ = dev;
     route_dump_ = root->route_dump_;
     const OnDevice on(dev_);
+    if (strata::rad::RadReader::probe(opt_.gguf)) {
+        if (!open_rad(err)) return false;
+        return load_arch(err);
+    }
     try {
         model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
     } catch (const std::exception& e) {
@@ -1496,20 +2080,34 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     uint64_t head = 0, mtp_weights = 0;
     const bool ext_mtp = !opt_.mtp_safetensors.empty() && opt_.spec >= 2 &&
                          (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop);
-    const bool mtp = ext_mtp || (opt_.spec >= 2 && s.n_nextn == 1 &&
+    const bool mtp = ext_mtp || (model_ != nullptr && opt_.spec >= 2 && s.n_nextn == 1 &&
                                  (s.arch == ModelArch::Qwen35 || s.arch == ModelArch::SenseNovaLoop) &&
                                  model_->find("blk." + std::to_string(phys_nl) + ".nextn.eh_proj.weight") != nullptr);
-    for (size_t i = 0; i < model_->size(); ++i)
-        for (const TensorInfo& ti : model_->shard(i).tensors()) {
-            const uint64_t b = uploaded_bytes(ti);
-            if (ti.name.rfind("blk.", 0) == 0) {
-                const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
-                if (l >= 0 && l < phys_nl) phys_block[(size_t) l] += b;
-                else if (mtp && !ext_mtp && l == phys_nl) mtp_weights += b;
-            } else if (ti.name == head_name() || ti.name == "output_norm.weight") {
-                head += b;
+    if (rad_ != nullptr) {
+        for (size_t i = 0; i < rad_->entry_count(); ++i) {
+            const strata::rad::RadFileEntry& e = rad_->entry(i);
+            const std::string_view nm = rad_->entry_name(e);
+            if (nm.rfind("blk.", 0) == 0) {
+                const int64_t l = std::strtoll(nm.data() + 4, nullptr, 10);
+                if (l >= 0 && l < phys_nl) phys_block[(size_t) l] += rad_repacked_entry_bytes(*rad_, e);
+            } else if (nm == "output_norm.weight" || nm == "output.weight" || nm == "output.vrow" ||
+                       nm.rfind("output.k", 0) == 0) {
+                head += rad_repacked_entry_bytes(*rad_, e);
             }
         }
+    } else if (model_ != nullptr) {
+        for (size_t i = 0; i < model_->size(); ++i)
+            for (const TensorInfo& ti : model_->shard(i).tensors()) {
+                const uint64_t b = uploaded_bytes(ti);
+                if (ti.name.rfind("blk.", 0) == 0) {
+                    const int64_t l = std::strtoll(ti.name.c_str() + 4, nullptr, 10);
+                    if (l >= 0 && l < phys_nl) phys_block[(size_t) l] += b;
+                    else if (mtp && !ext_mtp && l == phys_nl) mtp_weights += b;
+                } else if (ti.name == head_name() || ti.name == "output_norm.weight") {
+                    head += b;
+                }
+            }
+    }
     if (ext_mtp) mtp_weights = file_size_or_zero(opt_.mtp_safetensors);
     if (loop_ad_.active) {
         // Pre-folded WorkspaceEntry, CrossPassMixer and per-pass LoRAs beside base weights
@@ -1579,9 +2177,9 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
             block[(size_t) l] += phys_block[(size_t) pl];
         const bool has_qsa_here =
             !s.recurrent[(size_t) l] && (!qsa_pre_loop || pl < qsa_cut) &&
-            ((qsa_sn && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight") != nullptr) ||
+            ((qsa_sn && model_ != nullptr && model_->find("blk." + std::to_string(l) + ".indexer.q_proj.weight") != nullptr) ||
              qsa_q35_sidecar ||
-             (qsa_q35_gguf && model_->find("blk." + std::to_string(pl) + ".indexer.q_proj.weight") != nullptr));
+             (qsa_q35_gguf && model_ != nullptr && model_->find("blk." + std::to_string(pl) + ".indexer.q_proj.weight") != nullptr));
         if (has_qsa_here)
             block[(size_t) l] += (uint64_t) (opt_.max_cells / 4 + 1) * 128 * 4 +
                                  (uint64_t) (4 + 3 * opt_.max_t) * 128 * 4 + 4;
@@ -1606,7 +2204,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
     // - the device's room, core::vram_room, plus the 1 GiB this stage's windows and prompt path take (a .yskn model
     // counts its prompt scratch in yskn_scratch_b and open_dense shrinks the chunk when a post-load drafter reserves
     // VRAM beside it)
-    const uint64_t prompt_pad = yskn_ && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vp.prompt_pad_bytes;
+    const uint64_t prompt_pad = (yskn_ || rad_) && opt_.draft_reserve_bytes > 0 ? (448ull << 20) : vp.prompt_pad_bytes;
     const uint64_t reserve = (opt_.reserve_mib >= 0
                                   ? (uint64_t) opt_.reserve_mib << 20
                                   : core::vram_room(t, /*parts*/ 1, kTierRoomLeast) + prompt_pad) +
@@ -2076,9 +2674,14 @@ bool PlainModel::load_qwen(std::string& err) {
     if (!rope_scalings(s, opt_, rope_full_, rope_swa_, err)) return false;
     k::rope_scaling_set(rope_full_);
     k::gdn_set_silu_gate(q35);
-    k::gdn_set_grouped_heads(false);
+    k::gdn_set_grouped_heads(rad_ != nullptr && q35);
 
-    if (st_dir_ != nullptr) {
+    if (rad_ != nullptr) {
+        if (!load_rad_embedding(err)) return false;
+        if (last() || cpu_tail_ != nullptr) {
+            if (!load_rad_head(err)) return false;
+        }
+    } else if (st_dir_ != nullptr) {
         try {
             const auto ev = st_dir_->view("model.embed_tokens.weight", "BF16");
             if (ev.shape.size() != 2 || ev.shape[1] != s.n_embd) {
@@ -2146,7 +2749,7 @@ bool PlainModel::load_qwen(std::string& err) {
                     b = blocks_[(size_t) prior];
                     b.gdn = gdn; b.attn = attn;
                 } else {
-                    ok = load_block(*model_, l, b, err);
+                    ok = (rad_ != nullptr) ? load_block_rad(l, b, err) : load_block(*model_, l, b, err);
                 }
             }
         }
@@ -2154,7 +2757,7 @@ bool PlainModel::load_qwen(std::string& err) {
         if (!ok) return false;
     }
     if (st_dir_ == nullptr) {
-        if (!load_qsa_indexers(*model_, n_attn, err)) return false;
+        if (!load_qsa_indexers(model_.get(), n_attn, err)) return false;
         if (loop_ad_.active && !load_loop_adapter(err)) return false;
     }
     if (!setup_taps(err)) return false;
@@ -2164,7 +2767,7 @@ bool PlainModel::load_qwen(std::string& err) {
     {
         const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
         model_mtp_ = st_dir_ == nullptr &&
-                     (ext_mtp || (!tight_omit_mtp_ && opt_.spec >= 2 && q35 && s.n_nextn == 1 &&
+                     (ext_mtp || (model_ != nullptr && !tight_omit_mtp_ && opt_.spec >= 2 && q35 && s.n_nextn == 1 &&
                                   model_->find(p + "eh_proj.weight") != nullptr));
         has_mtp_ = model_mtp_ && last();
     }
@@ -2176,12 +2779,12 @@ bool PlainModel::load_qwen(std::string& err) {
         return true;
     }
     if (has_mtp_) {
-        const GgufModel& m = *model_;
         mtp_allocs_[0] = allocs_.size();   // the layer's own weights (release_mtp)
         mtp_.attn = n_attn++;
         if (ext_mtp) {
             if (!load_mtp_safetensors(err)) return false;
         } else {
+            const GgufModel& m = *model_;
             const std::string p = "blk." + std::to_string(phys_layer_of(s.n_layer)) + ".nextn.";
             if (!load_block(m, s.n_layer, mtp_, err) || !upload(m, p + "eh_proj.weight", mtp_eh_, err) ||
                 !upload_f32(m, p + "enorm.weight", N, mtp_enorm_, err) ||
@@ -2210,7 +2813,7 @@ bool PlainModel::load_qwen(std::string& err) {
               "are " + std::to_string((long long) s.key_length) + " wide";
         return false;
     }
-    if (!tune_uploaded(err) || !yskn_scratch(err)) return false;
+    if (!tune_uploaded(err) || !yskn_scratch(err) || !rad_scratch(err)) return false;
     if (yskn_ != nullptr && !yskn_devs_.empty()) {
         // the decode's matrix form: time its row boundary on the largest body matrix (once a GPU, before any graph)
         const k::YsknDev* big = nullptr;
@@ -2903,7 +3506,8 @@ bool PlainModel::load_qwen(std::string& err) {
         !dev(&vcur_, T * NKV * HD * 4) || !dev(&attn_, T * NH * HD * 4) || !dev(&attn32_, T * NH * HD * 4) ||
         !dev(&attn_scratch_, T * (uint64_t) attn_scratch_floats_ * 4) || !dev(&rlog_, T * E * 4) ||
         !dev(&ids_, T * K * 4) || !dev(&w_, T * K * 4) || !dev(&shared_, T * N * 4) || !dev(&sh_g_, (T + 4) * 4) ||
-        !dev(&sh_gate_, T * FS * 2 * 4) || !dev(&sh_up_, T * FS * 4) || !dev(&moe_out_, T * N * 4) ||
+        !dev(&sh_gate_, T * std::max<uint64_t>(FS * 2, (uint64_t) C + ZV) * 4) || !dev(&sh_up_, T * FS * 4) ||
+        !dev(&moe_out_, T * N * 4) ||
         !dev(&logits_, T * (uint64_t) n_vocab_ * 4) || (has_mtp_ && !dev(&mtp_h_, T * N * 4))) {
         err = "plain model: no VRAM for the window's buffers";
         return false;
@@ -3117,7 +3721,18 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         take(b.loop_rank, U * (uint64_t) loop_ad_.max_rank * 4);
     }
     take(b.rlog, U * E * 4); take(b.ids, TK * 4); take(b.w, TK * 4); take(b.shared, U * N * 4);
-    if (!glm_) { take(b.sh_g, (U + 4) * 4); take(b.sh_gate, U * FS * 4); take(b.sh_up, U * FS * 4); }
+    if (!glm_) {
+        take(b.sh_g, (U + 4) * 4);
+        if (rad_ != nullptr) {
+            take(b.sh_gate, U * std::max<uint64_t>(FS * 2, C + ZV) * 4);
+            b.sh_up = b.sh_gate != nullptr ? b.sh_gate + U * FS : nullptr;
+            take(b.iqr_xq, U * max_in);
+            take(b.iqr_xs, U * (max_in / 128) * 4);
+        } else {
+            take(b.sh_gate, U * FS * 4);
+            take(b.sh_up, U * FS * 4);
+        }
+    }
     // the FP16 path's: the routed rows and the SwiGLU in FP16, kGroup experts' FP16 weights, the down product's rows
     // in grouped order (the int8 one writes them in routing order, straight into parts); beside the int8 products'
     // where a chunk of T tokens reaches int8_below rows an expert spread over every expert.  They are 0.9 GB at 8192
@@ -3137,6 +3752,8 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     if (glm_alias_moe) {
         b.gu = b.g_absT;
         b.hh = b.g_abs;
+    } else if (rad_ != nullptr && dense_ && loop_ad_.active) {
+        take(b.gu, U * FS * 4); take(b.hh, 0);
     } else {
         take(b.gu, TK * (s.moe_has_gate ? 2 : 1) * FF * 4); take(b.hh, TK * FF * 4);
     }
@@ -5214,6 +5831,10 @@ bool PlainModel::embed(int32_t tok, int64_t pos, float* dst, bool mtp) const {
         return true;
     }
     const bool use_mtp = mtp && mtp_emb_ != nullptr;
+    if (!use_mtp && rad_emb_ != nullptr) {
+        strata::kernels::iqr::cpu::embed_lookup(*rad_emb_, &tok, 1, dst, spec_.n_embd);
+        return true;
+    }
     if (!use_mtp && yskn_emb_ != nullptr) {   // decoded on the host, rounded to BF16 as YASAKANI's embedding kernel writes it
         strata::yskn::embedding_row(*yskn_, *yskn_emb_, yskn_emb_extra_, yskn_emb_signs_, tok, dst);
         for (int64_t i = 0; i < spec_.n_embd; ++i) dst[i] = k::f32_from_bf16(k::bf16_from_f32(dst[i]));
@@ -5952,7 +6573,21 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     const int8_t* yskn_si_cur = nullptr;
     const int32_t* yskn_pi_cur = nullptr;
     int yskn_cols_cur = 0, yskn_t_cur = 0;
+    const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+    const float* iqr_x_cur = nullptr;
+    int iqr_k_cur = 0, iqr_t_cur = 0;
     auto proj = [&](const W& w, const float* x, float* y, int ncols, bool quantize) {
+        if (w.iq != nullptr) {
+            const bool reuse = x == iqr_x_cur && w.n_in == iqr_k_cur && ncols == iqr_t_cur;
+            if (!reuse) {
+                k::iqr::had_quant_act_i8(x, w.n_in, ncols, w.n_in, iqr_xq_, iqr_xs_, iqr_mode, cs);
+                iqr_x_cur = x == hn_ ? x : nullptr;
+                iqr_k_cur = w.n_in;
+                iqr_t_cur = ncols;
+            }
+            k::iqr::gemm(*w.iq, iqr_xq_, iqr_xs_, ncols, y, w.n_out, cs);
+            return;
+        }
         if (w.yk != nullptr) {   // a .yskn matrix: from the FP32 rows (its own rotation and int8, reused across shared inputs)
             const k::YsknDev& d = *w.yk;
             if (ncols <= k::kYsknMaxRows || (ncols <= k::kYsknMmaRows && k::yskn_mma_take(ncols, cs))) {
@@ -6036,12 +6671,26 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (s.physical_layer(visit) == s.mhc_start) k::glm5_hc_init(x_, g_hs_, N, T, cs, 2);
         route(b.hc_attn_fn, b.hc_attn_bias);
     }
-    // the norm writes the q8_1 rows the projections read as well (not needed when every matrix is .yskn or BF16/F32)
+    // the norm writes the q8_1 rows the projections read as well (not needed when every matrix is .yskn, .rad or BF16/F32)
     yskn_x_cur = nullptr;
-    const bool attn_no_q8 = yskn_ || (!b.recurrent && !nemotron_ && !sparse_qsa_ && b.qkv_all.data == nullptr &&
-                                      !q8_in(b.q) && !q8_in(b.k) && !q8_in(b.v));
-    if (attn_no_q8) k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
-    else k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    iqr_x_cur = nullptr;
+    const bool iqr_attn = !nemotron_ && (b.recurrent ? (b.qkv_all.iq != nullptr || b.qkv.iq != nullptr) : (b.q.iq != nullptr));
+    const bool attn_no_q8 = yskn_ || rad_ || (!b.recurrent && !nemotron_ && !sparse_qsa_ && b.qkv_all.data == nullptr &&
+                                              !q8_in(b.q) && !q8_in(b.k) && !q8_in(b.v));
+    if (iqr_attn) {
+        const bool need_hn = b.recurrent || lr != nullptr ||
+                             (sparse_qsa_ && (size_t) b.attn < qsa_weights_.size() &&
+                              qsa_weights_[(size_t) b.attn].q.data != nullptr);
+        k::iqr::rmsnorm_had_quant_i8(mhc ? g_y_ : x_, nullptr, b.attn_norm, T, (int) N, eps, 0.0f, iqr_xq_, iqr_xs_,
+                                     need_hn ? hn_ : nullptr, iqr_mode, cs);
+        iqr_x_cur = hn_;
+        iqr_k_cur = (int) N;
+        iqr_t_cur = T;
+    } else if (attn_no_q8) {
+        k::native_qsa_rms_norm_weighted(mhc ? g_y_ : x_, b.attn_norm, hn_, (int) N, T, eps, cs);
+    } else {
+        k::native_qsa_rms_norm_weighted_q8_1(mhc ? g_y_ : x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    }
     if (nemotron_) {
         if (b.kind == BlockKind::Mamba2) {
             proj(b.ssm_in, hn_, m2_proj_, T, false);
@@ -6106,12 +6755,24 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         const bool defer_gdn = !rows && T > 1 && gdn_rec_qkv_ != nullptr && gdn_local_idx_[(size_t) b.gdn] >= 0;
         const int64_t gidx = defer_gdn ? gdn_local_idx_[(size_t) b.gdn] : 0;
         float* qkv_buf = defer_gdn ? gdn_rec_qkv_ + gidx * gdn_qkv_stride_ : qkv_;
+        float* z_buf = z_;
         float* hc_buf = defer_gdn ? gdn_rec_h_ + gidx * gdn_h_stride_ : hc_;
         float* gate_buf = defer_gdn ? gdn_rec_gate_ + gidx * gdn_gb_stride_ : gate_;
         float* beta_buf = defer_gdn ? gdn_rec_beta_ + gidx * gdn_gb_stride_ : beta_;
-        proj(b.qkv, hn_, qkv_buf, T, false);
-        if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
-        proj(b.z, hn_, z_, T, false);
+        if (b.qkv_all.iq != nullptr) {
+            k::iqr::gemm(*b.qkv_all.iq, iqr_xq_, iqr_xs_, T, rad_inz_, C + ZV, cs);
+            if (T == 1 && !defer_gdn && !lr) {
+                qkv_buf = rad_inz_;
+                z_buf = rad_inz_ + C;
+            } else {
+                k::rad_ops::split_rows_f32(rad_inz_, qkv_buf, z_buf, T, C, ZV, cs);
+                if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
+            }
+        } else {
+            proj(b.qkv, hn_, qkv_buf, T, false);
+            if (lr) add_lora(lr->gdn_qkv, hn_, N, qkv_buf, C, N, C);
+            proj(b.z, hn_, z_buf, T, false);
+        }
         // Qwen3.8's verify-window kernels (verify_kernels.hpp), at most kVerifyMaxT rows a launch: alpha/beta with their
         // gates in one; the conv, SiLU and q/k norms of every row in one; the recurrence and the output norm in one,
         // writing ssm_out's q8_1 input as well.  With defer_gdn (T > 1), state and conv history stay untouched during
@@ -6139,7 +6800,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                  n == 1, defer_gdn ? nullptr : &conv_snaps);
             if (n > 1 && !defer_gdn) k::gdn_conv_commit(hist, q, (int) C, counts_ + n, cs);
             k::gdn_step_norm_multi(st, hc_buf + (size_t) t0 * C, (int) C, gate_buf + (size_t) t0 * HV,
-                                   beta_buf + (size_t) t0 * HV, z_ + (size_t) t0 * ZV, b.ssm_norm, eps,
+                                   beta_buf + (size_t) t0 * HV, z_buf + (size_t) t0 * ZV, b.ssm_norm, eps,
                                    y_ + (size_t) t0 * ZV, (int) HK, (int) HV, n, defer_gdn ? nullptr : counts_ + n, cs,
                                    0, q8_out ? (void*) (xq_ + (size_t) t0 * q8_row) : nullptr,
                                    defer_gdn ? nullptr : &st_snaps);
@@ -6173,7 +6834,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                                      hc_buf + (size_t) i * C, (int) C, (int) (2 * HK), eps, 1, cs, 0, true, nullptr);
                 k::gdn_step_norm_multi(tree_gdn_tmp_[(size_t) i], hc_buf + (size_t) i * C, (int) C,
                                        gate_buf + (size_t) i * HV, beta_buf + (size_t) i * HV,
-                                       z_ + (size_t) i * ZV, b.ssm_norm, eps, y_ + (size_t) i * ZV,
+                                       z_buf + (size_t) i * ZV, b.ssm_norm, eps, y_ + (size_t) i * ZV,
                                        (int) HK, (int) HV, 1, counts_ + 1, cs, 0,
                                        q8_out ? (void*) (xq_ + (size_t) i * q8_row) : nullptr, nullptr);
             }
@@ -6231,8 +6892,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             kv_append_cells((size_t) a, -1, step_ + (size_t) t * k::kStepCount, 1,
                             kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, cs);
 
-        const float* hn_last = hn_ + (size_t) t_last * N;
-        proj(b.q, hn_last, qfull_, 1, true);
+        if (b.q.iq != nullptr && iqr_x_cur == hn_ && iqr_k_cur == (int) N && iqr_t_cur == T) {
+            const int64_t s_stride = N / (iqr_act_mode_ == 1 ? 256 : 128);
+            k::iqr::gemm(*b.q.iq, iqr_xq_ + (size_t) t_last * (size_t) N, iqr_xs_ + (size_t) t_last * (size_t) s_stride,
+                         1, qfull_, b.q.n_out, cs);
+        } else {
+            const float* hn_last = hn_ + (size_t) t_last * N;
+            proj(b.q, hn_last, qfull_, 1, true);
+        }
         if (b.q_norm != nullptr)
             k::native_qsa_rms_norm_rope(qfull_, (int) ((has_gate_ ? 2 : 1) * HD), b.q_norm, qcur_, (int) NH, (int) HD,
                                         (int) s.rope_dims, eps, rs, pos_q + (size_t) t_last * NH, cs);
@@ -6488,12 +7155,42 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     };
 
     if (dense_ || b.dense_ffn) {   // qwen35's FFN or a leading dense block: the shared expert's products, from the norm's q8_1 rows where the weights take them
-        const bool hdmd_ffn = b.sh_gate.hdmd_block > 0 && b.sh_gate.hdmd_block == b.sh_up.hdmd_block &&
+        const bool iqr_ffn = (b.gu_all.iq != nullptr || (b.sh_gate.iq != nullptr && b.sh_up.iq != nullptr)) &&
+                             b.sh_down.iq != nullptr;
+        const bool hdmd_ffn = !iqr_ffn && b.sh_gate.hdmd_block > 0 && b.sh_gate.hdmd_block == b.sh_up.hdmd_block &&
                               b.sh_gate.hdmd_signs == b.sh_up.hdmd_signs && q8_in(b.sh_gate) && q8_in(b.sh_up) &&
                               q8_in(b.sh_down);
-        const bool q8 = q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down) && b.sh_gate.hdmd_block == 0 &&
-                        b.sh_up.hdmd_block == 0 && b.sh_down.hdmd_block == 0;
-        if (hdmd_ffn) {
+        const bool q8 = !iqr_ffn && q8_in(b.sh_gate) && q8_in(b.sh_up) && q8_in(b.sh_down) &&
+                        b.sh_gate.hdmd_block == 0 && b.sh_up.hdmd_block == 0 && b.sh_down.hdmd_block == 0;
+        if (iqr_ffn) {
+            const float* fn_in = ffn_add_pending ? mix_ : (mhc ? g_y_ : ffn_x);
+            float* fn_res = ffn_add_pending ? ffn_x : nullptr;
+            k::iqr::rmsnorm_had_quant_i8(fn_in, fn_res, b.post_norm, ffn_t, (int) N, eps, 0.0f, iqr_xq_, iqr_xs_,
+                                         lr ? hn_ : nullptr, iqr_mode, cs);
+            ffn_add_pending = false;
+            const bool has_down_lora = lr != nullptr && lr->mlp_down.a != nullptr;
+            if (b.gu_all.iq != nullptr) {
+                k::iqr::gemm(*b.gu_all.iq, iqr_xq_, iqr_xs_, ffn_t, sh_gate_, 2 * FS, cs);
+                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, hn_, N, sh_gate_ + FS, 2 * FS, N, FS);
+                k::iqr::gated_had_quant_i8(sh_gate_, nullptr, ffn_t, (int) FS, k::iqr::ActMode::SiLU, iqr_xq_, iqr_xs_,
+                                           has_down_lora ? sh_up_ : nullptr, iqr_mode, cs);
+            } else {
+                k::iqr::gemm(*b.sh_gate.iq, iqr_xq_, iqr_xs_, ffn_t, sh_gate_, FS, cs);
+                k::iqr::gemm(*b.sh_up.iq, iqr_xq_, iqr_xs_, ffn_t, sh_up_, FS, cs);
+                if (lr && lr->mlp_up.a) add_lora(lr->mlp_up, hn_, N, sh_up_, FS, N, FS);
+                k::iqr::gated_had_quant_i8(sh_gate_, sh_up_, ffn_t, (int) FS, k::iqr::ActMode::SiLU, iqr_xq_, iqr_xs_,
+                                           has_down_lora ? sh_up_ : nullptr, iqr_mode, cs);
+            }
+            const bool fused_add = !mhc && b.ffn_post == nullptr && !has_down_lora &&
+                                   !k::cvec().covers_block_out(s.physical_layer(visit));
+            k::iqr::gemm(*b.sh_down.iq, iqr_xq_, iqr_xs_, ffn_t, fused_add ? ffn_x : moe_out_, N, cs, fused_add);
+            if (fused_add) {
+                steer(b, ffn_t, ffn_x, cs);
+                if (!tail_cut) tap_block(b, T, cs);
+                return true;
+            }
+            if (has_down_lora) add_lora(lr->mlp_down, sh_up_, FS, moe_out_, N, FS, N);
+        } else if (hdmd_ffn) {
             post_norm(false);
             k::hadamard_rows(hn_, hdmd_buf_, ffn_t, N, b.sh_gate.hdmd_block, b.sh_gate.hdmd_signs, cs);
             k::quantize_q8_1(hdmd_buf_, xq_, (int) N, ffn_t, k::Q81Rule::Decode, cs);
@@ -7039,6 +7736,22 @@ const strata::kernels::YsknDev* PlainModel::yskn_draft_head() const {
     return tail().head_.yk;
 }
 
+const strata::kernels::iqr::VheadDev* PlainModel::rad_vhead() const {
+    return tail().rad_vhead_.get();
+}
+
+const int32_t* PlainModel::rad_vhead_vrow() const {
+    return tail().rad_vrow_;
+}
+
+const strata::kernels::iqr::WeightDev* PlainModel::rad_i8_head() const {
+    const PlainModel& t = tail();
+    return (t.head_.iq != nullptr && t.head_.iq->form.kind == strata::kernels::iqr::Kind::SignedI8 &&
+            !t.head_.iq->form.rotated)
+               ? t.head_.iq
+               : nullptr;
+}
+
 PlainModel::HeadView PlainModel::draft_head_view() const {
     const PlainModel& t = tail();
     HeadView v;
@@ -7171,6 +7884,20 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err,
 }
 
 void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
+    if (rad_vhead_ != nullptr) {
+        k::iqr::logits_vocab(*rad_vhead_, x, head_.n_in, T, logits_, head_.n_out, rad_vhead_scratch_, cs);
+        return;
+    }
+    if (head_.iq != nullptr) {
+        if (head_.iq->form.kind == k::iqr::Kind::SignedI8 && !head_.iq->form.rotated) {
+            k::iqr::logits_i8(*head_.iq, x, head_.n_in, T, logits_, head_.n_out, cs);
+        } else {
+            const auto iqr_mode = iqr_act_mode_ == 1 ? k::iqr::ActScaleMode::Group256 : k::iqr::ActScaleMode::Group128;
+            k::iqr::had_quant_act_i8(x, head_.n_in, T, head_.n_in, iqr_xq_, iqr_xs_, iqr_mode, cs);
+            k::iqr::gemm(*head_.iq, iqr_xq_, iqr_xs_, T, logits_, head_.n_out, cs);
+        }
+        return;
+    }
     if (head_.yk != nullptr) {
         k::yskn_proj(*head_.yk, x, head_.n_in, T, logits_, head_.n_out, yskn_scratch_, cs);
         return;
@@ -7267,6 +7994,10 @@ bool PlainModel::mtp_tail_only_ok(int T) const {
 }
 
 void PlainModel::draft_logits_exact(strata::gpu::Stream cs) {
+    if (mtp_head_.data == nullptr && (rad_vhead_ != nullptr || head_.iq != nullptr || head_.yk != nullptr)) {
+        head_logits(hn_, 1, cs);
+        return;
+    }
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
     const int n_in = hw.n_in;
     const void* rows = dhead_ != nullptr ? dhead_ : hw.data;
@@ -7284,6 +8015,10 @@ void PlainModel::draft_logits_exact(strata::gpu::Stream cs) {
 }
 
 void PlainModel::draft_logits(const int32_t* pos, strata::gpu::Stream cs) {
+    if (mtp_head_.data == nullptr && (rad_vhead_ != nullptr || head_.iq != nullptr || head_.yk != nullptr)) {
+        head_logits(hn_, 1, cs);
+        return;
+    }
     const W& hw = mtp_head_.data != nullptr ? mtp_head_ : head_;
     const int n_in = hw.n_in;
     // the head's own product of n rows in its form (the subset's, the shortlist's, the whole head's, or int2_'s)
@@ -9755,7 +10490,7 @@ bool PlainModel::prepare_loop_adapter(std::string& err) {
     return true;
 }
 
-bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::string& err) {
+bool PlainModel::load_qsa_indexers(const GgufModel* mp, int64_t n_attn, std::string& err) {
     const ModelSpec& s = spec_;
     sparse_qsa_ = false;
     qsa_runtime_on_ = false;
@@ -9783,6 +10518,8 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
     const int64_t pre_loop_cut = loop_ad_.active ? loop_ad_.core_start : 24;
 
     if (s.arch == ModelArch::SenseNovaLoop) {
+        if (mp == nullptr) return true;
+        const GgufModel& m = *mp;
         const char* const names[] = {"q_proj.weight", "k_proj.weight", "q_norm.weight", "k_norm.weight",
                                      "k_block_norm.weight"};
         bool any_indexer = m.meta().get("sensenova_loop.qsa.head_count") != nullptr;
@@ -9850,11 +10587,11 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
     // Qwen35: prefer external sidecar --qsa-indexer (.safetensors), else check embedded GGUF blk.*.indexer.*
     const bool use_sidecar = !opt_.qsa_indexer.empty();
     bool has_gguf_idx = false;
-    if (!use_sidecar) {
+    if (!use_sidecar && mp != nullptr) {
         for (int64_t l = lb_; l < le_ && !has_gguf_idx; ++l) {
             if (blocks_[(size_t) l].recurrent) continue;
             const std::string p = "blk." + std::to_string(phys_layer_of(l)) + ".indexer.q_proj.weight";
-            has_gguf_idx = m.find(p) != nullptr;
+            has_gguf_idx = mp->find(p) != nullptr;
         }
     }
     if (!use_sidecar && !has_gguf_idx) return true;
@@ -9962,6 +10699,7 @@ bool PlainModel::load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::stri
         }
     } else {
         // Embedded GGUF indexers (higa2515 Qwen3.8-27B-QSA-GGUF)
+        const GgufModel& m = *mp;
         twindex_indexer_hash_ = twindex_indexer_sha256_gguf(m);
         const struct { const char* key; uint64_t value; } opt_fields[] = {
             {"head_count", 4}, {"key_length", 128}, {"top_k", 2048}};

@@ -78,8 +78,15 @@ namespace strata::yskn {
 class Container;
 struct TensorDesc;
 }
+namespace strata::rad {
+class RadReader;
+}
 namespace strata::kernels {
 struct YsknDev;
+namespace iqr {
+struct WeightDev;
+struct VheadDev;
+}
 }
 
 namespace strata::core {
@@ -611,6 +618,11 @@ public:
     HeadView draft_head_view() const;
     /// The target's whole yskn head, owned by the model (null for a GGUF head). It outlives an attached drafter.
     const strata::kernels::YsknDev* yskn_draft_head() const;
+    /// The target's .rad vocabulary-weighted head, inverse row map, or unrotated i8 head (null for non-.rad models).
+    const strata::kernels::iqr::VheadDev* rad_vhead() const;
+    const int32_t* rad_vhead_vrow() const;
+    const strata::kernels::iqr::WeightDev* rad_i8_head() const;
+    bool is_rad() const { return rad_ != nullptr; }
     /// After load: room for windows of `drafts` drafts (the recurrent states' copies, the extra ones from the VRAM free
     /// now; fewer than the load made: the extra ones freed).  False with `err`, nothing changed, when they do not fit.
     /// The window graphs are captured again.  One GPU only.
@@ -991,6 +1003,8 @@ private:
         /// a .yskn matrix (open_yskn): its codes in data, read by the yskn kernels from FP32 rows, never by the GGUF
         /// types' kernels
         const strata::kernels::YsknDev* yk = nullptr;
+        /// an IQR-V4 / rotated i8 matrix loaded from a .rad v2 container (open_rad / upload_rad)
+        const strata::kernels::iqr::WeightDev* iq = nullptr;
     };
     /// Whether w's products read the q8_1 rows the norms and kernels write (not BF16, F32 or .yskn matrices)
     static bool q8_in(const W& w);
@@ -1101,7 +1115,7 @@ private:
     int64_t phys_layer_of(int64_t l) const;
     bool prepare_loop_adapter(std::string& err);
     bool load_loop_adapter(std::string& err);
-    bool load_qsa_indexers(const GgufModel& m, int64_t n_attn, std::string& err);
+    bool load_qsa_indexers(const GgufModel* m, int64_t n_attn, std::string& err);
     bool load_mtp_safetensors(std::string& err);
 
     /// stream_blocks: each block's matrices in the mapped file (W::data set as the block is bound), and their source
@@ -1149,6 +1163,15 @@ private:
     /// already holds the same rotated/quantized input from the previous product.
     void prompt_yskn(const W& w, const uint16_t* x16, int64_t ldx, float* y, int64_t T, int64_t ldy,
                      bool reuse_in = false);
+    /// Model-agnostic .rad v2 container loading (open_rad, upload_rad, load_block_rad, rad_scratch).
+    bool open_rad(std::string& err);
+    bool load_rad_embedding(std::string& err);
+    bool load_rad_head(std::string& err);
+    bool upload_rad(const std::string& name, W& w, std::string& err, bool optional = false);
+    bool upload_rad_f32(const std::string& name, uint64_t elements, const float*& out, std::string& err,
+                        float add_offset = 0.0f, bool neg_exp = false);
+    bool load_block_rad(int64_t l, Block& b, std::string& err);
+    bool rad_scratch(std::string& err);
     /// The head's tensor: output.weight, or token_embd.weight where the file ties the two (as llama.cpp reads Qwen3.5's
     /// small models, which have no output.weight)
     const char* head_name() const;
@@ -1325,6 +1348,8 @@ private:
         uint8_t* h_stage = nullptr;        ///< pinned host: the same two halves, a source's assembled blobs bounced
                                            ///< through them (plain_prompt.cpp)
         uint8_t *xq = nullptr, *hq = nullptr;   ///< the int8 products' activations: the routed rows, the SwiGLU's
+        int8_t* iqr_xq = nullptr;               ///< .rad IQR-V4 rotated int8 prompt activations
+        float* iqr_xs = nullptr;                ///< .rad IQR-V4 prompt activation group scales
         uint8_t* xq2 = nullptr;            ///< the routed rows for the up product of a layer whose gate and up
                                            ///< differ in the blocks' repetition (iq_mmq_type_dup); else null
         int32_t* identity = nullptr;       ///< row i is row i (the int8 products' output map)
@@ -1631,6 +1656,18 @@ private:
     float* yskn_yrot_ = nullptr;
     int64_t yskn_prompt_rows_ = kYsknPromptRows;
     int64_t yskn_dequant_rows_ = 64;
+    // .rad v2 container state (generic for any dense IQR-V4 / rotated-i8 / plain-BF16 model)
+    std::unique_ptr<strata::rad::RadReader> rad_;
+    bool rad_zero_centered_norm_ = false;
+    std::vector<std::unique_ptr<strata::kernels::iqr::WeightDev>> iqr_devs_;
+    std::unique_ptr<strata::kernels::iqr::VheadDev> rad_vhead_;
+    const int32_t* rad_vrow_ = nullptr;
+    void* rad_vhead_scratch_ = nullptr;
+    std::unique_ptr<strata::kernels::iqr::WeightDev> rad_emb_;
+    int8_t* iqr_xq_ = nullptr;
+    float* iqr_xs_ = nullptr;
+    float* rad_inz_ = nullptr;
+    int iqr_act_mode_ = 0;   ///< 0: Group128, 1: Group256
     W head_, mtp_head_;
     std::string mtp_head_name_;      ///< tensor name of mtp_head_ (empty: shares head_)
     const float* out_norm_ = nullptr;
