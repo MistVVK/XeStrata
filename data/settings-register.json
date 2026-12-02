@@ -140,6 +140,11 @@
     "src/prefill/prefill.cpp:517"
    ]
   },
+  "AVX512_CODETABLE": {
+   "reads": [
+    "src/kernels/cpu/iq_avx512.cpp:67"
+   ]
+  },
   "BATCH_ATTN_ROWS": {
    "reads": [
     "src/core/verify.cpp:1454",
@@ -754,7 +759,7 @@
   },
   "FORCE_AVX2": {
    "reads": [
-    "src/kernels/cpu/expert_layout.cpp:153",
+    "src/kernels/cpu/expert_layout.cpp:156",
     "src/kernels/cpu/expert_layout.cpp:39",
     "src/quant/sk_codecs.cpp:1869"
    ]
@@ -1142,7 +1147,7 @@
   },
   "IQ256_GATHER": {
    "reads": [
-    "src/kernels/cpu/expert_layout.cpp:219"
+    "src/kernels/cpu/expert_layout.cpp:222"
    ]
   },
   "IQ2S_SLM_OPT": {
@@ -1158,7 +1163,7 @@
   },
   "IQ_GATHER": {
    "reads": [
-    "src/kernels/cpu/iq_avx512.cpp:312"
+    "src/kernels/cpu/iq_avx512.cpp:428"
    ]
   },
   "IQ_MMQ_F16": {
@@ -1734,8 +1739,8 @@
   },
   "NO_AVXVNNI": {
    "reads": [
-    "src/kernels/cpu/expert_layout.cpp:104",
-    "src/kernels/cpu/expert_layout.cpp:175"
+    "src/kernels/cpu/expert_layout.cpp:107",
+    "src/kernels/cpu/expert_layout.cpp:178"
    ]
   },
   "NO_BF16_MMA": {
