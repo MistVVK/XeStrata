@@ -256,7 +256,7 @@ std::string fingerprint(sycl::queue& q, uint64_t scratch_mib, uint64_t ws_mib) {
     for (const char* n : {"NO_BLAS", "BLAS", "MMA", "DENSE_F32", "LLM_W8A8", "PROMPT_ATTN_FLASH", "PROMPT_ATTN_MMA",
                           "PROMPT_ATTN_PICK", "PLAIN_EAGER", "QSA_SPLIT", "WIDE_COPY", "NO_XMX", "NO_BF16_MMA",
                           "NO_INT8_MMA", "RAD_F16_MIN_T", "NO_ONEDNN", "NO_CUDNN", "NO_AOTRITON", "ATTN_FWD_FORM",
-                          "IQ_MMQ_SUB_GROUP", "IQ_MMQ_F16", "IQ_MMQ_FUSE", "IQ_MMQ_FX_SPLIT"}) {
+                          "IQ_MMQ_SUB_GROUP", "IQ_MMQ_F16", "IQ_MMQ_FUSE", "IQ_MMQ_FX_SPLIT", "OTHER_PREFILL_OPT", "PREFILL_FP32_REF"}) {
         if (const char* v = env_get(n)) flags += std::string(n) + '=' + escape(v) + ';';
     }
     add("env_flags", hex64(fnv(flags)));
