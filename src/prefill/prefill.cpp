@@ -896,7 +896,7 @@ struct Prefill::Impl {
             if (cs) strata::gpu::stream_sync(cs);
             if (gpu_res_wtab_cap < total || gpu_res_wtab_dev == nullptr) {
                 if (gpu_res_wtab_dev != nullptr) {
-                    strata::gpu::free(gpu_res_wtab_dev);
+                    strata::gpu::free(static_cast<const void*>(gpu_res_wtab_dev));
                     gpu_res_wtab_dev = nullptr;
                     gpu_res_wtab_cap = 0;
                     strata::core::graph_epoch_bump();
@@ -1407,7 +1407,7 @@ void Prefill::release() {
         }
     }
     if (impl_->gpu_res_wtab_dev != nullptr) {
-        strata::gpu::free(impl_->gpu_res_wtab_dev);
+        strata::gpu::free(static_cast<const void*>(impl_->gpu_res_wtab_dev));
         impl_->gpu_res_wtab_dev = nullptr;
     }
     impl_->gpu_grp_e_cap = impl_->gpu_res_wtab_cap = impl_->gpu_routed_acc_cap = 0;
