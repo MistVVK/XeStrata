@@ -1664,29 +1664,6 @@ void dispatch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf
     const bool pow2 = !sh.is_swa || (sh.kv_stride > 0 && (sh.kv_stride & (sh.kv_stride - 1)) == 0);
     const bool fp32_ref = prefill::prefill_fp32_ref_enabled();
     const int gqa = sh.n_head / sh.n_head_kv;
-    if (!fp32_ref && relpos_flash_enabled() && sel_ids == nullptr && M >= 8 && (int64_t) M * (int64_t) gqa >= 32) {
-        const int p = xe::attn::path(q.get_device());
-        if (p == 0) {
-            dispatch_relpos_flash_path<0, HD>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
-                                              slot_ids, pos_buf, attn_out, M, sh, le16, pow2, stream);
-            return;
-        }
-        if (p == 1) {
-            dispatch_relpos_flash_path<1, HD>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
-                                              slot_ids, pos_buf, attn_out, M, sh, le16, pow2, stream);
-            return;
-        }
-        if (p == 2) {
-            dispatch_relpos_flash_path<2, HD>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
-                                              slot_ids, pos_buf, attn_out, M, sh, le16, pow2, stream);
-            return;
-        }
-        if (p == 3) {
-            dispatch_relpos_flash_path<3, HD>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
-                                              slot_ids, pos_buf, attn_out, M, sh, le16, pow2, stream);
-            return;
-        }
-    }
     if constexpr (HD == 128) {
         if (!fp32_ref && sel_ids == nullptr && le16 && M >= 64) {
             const auto& dev = q.get_device();
@@ -1700,6 +1677,23 @@ void dispatch_relpos_attn(sycl::queue& q, const float* q_buf, const float* r_buf
                 }
                 return;
             }
+        }
+    }
+    // E3b: Matrix-engine FlashAttention for Intel XMX (Path 0/1, where RelPosPrefillTcKernel does not apply).
+    // Measured on Arc Pro B70 (Inkling-2-Mini): RelPosGqaFast is faster for M <= 256 (229.9 vs 242.0 ms), while
+    // RelPosFlashKernel wins from M >= 512 onward (T=1017: 767.5 -> 738.3 ms, T=3562: 2757.9 -> 2578.1 ms, +6.5%)
+    // with exact FP32_REF top-1 parity.
+    if (!fp32_ref && relpos_flash_enabled() && sel_ids == nullptr && M >= 512 && (int64_t) M * (int64_t) gqa >= 32) {
+        const int p = xe::attn::path(q.get_device());
+        if (p == 0) {
+            dispatch_relpos_flash_path<0, HD>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
+                                              slot_ids, pos_buf, attn_out, M, sh, le16, pow2, stream);
+            return;
+        }
+        if (p == 1) {
+            dispatch_relpos_flash_path<1, HD>(q, q_buf, r_buf, rel_proj_pad, sinks_buf, gate_buf, k_cache, v_cache,
+                                              slot_ids, pos_buf, attn_out, M, sh, le16, pow2, stream);
+            return;
         }
     }
     if (sel_ids == nullptr && le16 && (M <= 8 || M >= 32) && gqa >= 1 && gqa <= 4) {

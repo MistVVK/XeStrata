@@ -106,12 +106,14 @@ int64_t dynamic_chunk_cap(int ordinal) {
 }
 
 PromptChunkPlan plan_prompt_chunks(int64_t n, int64_t pos, int64_t capacity, int64_t soft_cap, int64_t stream_floor) {
+    (void) pos;
+    (void) soft_cap;
     PromptChunkPlan p{n, capacity};
     // The B5 Graph owns the shape and padding of short requests. Do not cut them here.
     if (capacity <= 0 || n <= 128) return p;
-    // At long context lengths reduce the attention key span covered by a launch and the concurrently live rows.
-    // Do not add chunks for a tier that would have to load the same experts again.
-    if (soft_cap > 0 && (n >= 8192 || pos >= 8192 - n)) p.cap = std::min(capacity, soft_cap);
+    // Never shrink p.cap below the arena's already-allocated capacity: forcing extra chunks multiplies weight-read
+    // and dequant bandwidth across every layer (measured +41.8% slower at 16K on RX 9060 XT when cu*64 capped 4096
+    // to 1024/2048). Only equalize remainders across the minimum chunk count ceil(n / capacity) to avoid tiny tails.
     if (n <= p.cap) return p;
     const int64_t chunks = 1 + (n - 1) / p.cap;
     const int64_t rows = n / chunks;
@@ -4856,7 +4858,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }();
                         const bool group_gather = group_env && stream_all && use_mmq && !mmq_direct && !stream_ring_direct;
                         int64_t srd_last_k = -1;
-                        size_t srd_k_begin = seq_start[sidx];
+                        size_t srd_k_begin = stream_ring_direct ? seq_start[sidx] : 0;
                         mmq::GatherGroup gg;
                         bool ring_in_place = false;   // a landed window's (stream_window_on): its slots are the walk's
                         int gg_slots[MMQ_GROUP];
