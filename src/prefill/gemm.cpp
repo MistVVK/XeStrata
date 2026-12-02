@@ -1819,6 +1819,100 @@ void Gemm::native_llm(const uint16_t* X, int ggml_type, const void* W_blocks, fl
     native(X, ggml_type, W_blocks, Y, T, N, K, ldy, !prefill_fp32_ref_enabled() && half_sums);
 }
 
+// native_llm_f32's choice, by GPU, then row band, N, K and scratch cap: the own kernels' product converting X in its
+// tiles (kernels::xmx_gemm_f32x) where it was 3% faster or more than converting X first (f32_to_f16_bulk) and the own
+// kernels' product of the FP16 rows, both timed on at most kRepRows rows once the shape's FP16 product took the own
+// kernels (own_first: a library's product of the FP16 rows stays as it is).  The conversion writes T x K FP16 values
+// and the product reads them again; converted in the tiles, X is read in FP32 by each tile of columns instead.
+static core::TimedCache<sycl::device, std::tuple<int64_t, int64_t, int64_t, int64_t>, bool> g_stage;
+bool Gemm::stage_f32(const float* X, uint16_t* x16, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                     int64_t ldy) {
+    static const bool on = [] {
+        const char* v = strata::env_get("GEMM_STAGE_F32");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (!on || T <= strata::kernels::kF32xRows || !strata::kernels::xmx_available(XmxType::f16) ||
+        !strata::kernels::xmx_gemm_ok(X, W, Y, N, K, ldy))
+        return false;
+    sycl::queue& q = core::Runtime::get().stream(stream_);
+    const sycl::device dev = q.get_device();
+    const int64_t rows = rows_bucket(T), mib = tune_scratch_mib();
+    const auto own = g_own.get(dev, std::make_tuple((int) Own::f16, rows, N, K, mib));
+    if (!own || own->pick != Pick::own) return false;
+    const auto key = std::make_tuple(rows, N, K, mib);
+    if (const auto found = g_stage.get(dev, key)) return *found;
+    namespace sx = sycl::ext::oneapi::experimental;
+    if (q.ext_oneapi_get_state() == sx::queue_state::recording || core::timing_depth != 0) return false;
+    const core::TuneCache cache(q, mib);
+    const auto disk_key = core::tune_fields({rows, N, K});
+    int64_t saved[1];
+    if (const auto value = cache.get("gemm.stage_f32", disk_key);
+        value && core::parse_tune_fields(*value, saved) && (saved[0] == 0 || saved[0] == 1))
+        return g_stage.put(dev, key, saved[0] == 1);
+    const int64_t t = std::min(T, kRepRows);
+    std::vector<core::TimedCandidate> runs;
+    runs.push_back({[&] {
+        strata::kernels::f32_to_f16_bulk(X, x16, t * K, stream_);
+        strata::kernels::xmx_gemm(XmxType::f16, x16, W, Y, t, N, K, ldy, stream_);
+        return true;
+    }});
+    runs.push_back({[&] { return strata::kernels::xmx_gemm_f32x(X, W, Y, t, N, K, ldy, stream_); }});
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t prev_ns = g_last_trial_ns.load(std::memory_order_relaxed);
+    const double warm_s = (prev_ns == 0 || (now_ns - prev_ns) > 50'000'000LL) ? 0.10 : 0.015;
+    double conv_s = 0, tile_s = 0;
+    try {
+        const auto measured = core::timed_choice(runs, [&] { q.wait_and_throw(); }, 5, 1.03, warm_s);
+        conv_s = measured.seconds[0];
+        tile_s = measured.seconds[1];
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xestrata: measuring a product of FP32 rows: %s\n", e.what());
+        return false;
+    }
+    g_last_trial_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count(),
+                          std::memory_order_relaxed);
+    if (conv_s <= 0 || tile_s <= 0) return false;
+    const bool pick = tile_s * 1.03 < conv_s;
+    const auto [kept, first] = g_stage.put_first(dev, key, pick, [](const auto&) { return true; });
+    const core::TuneCache settled(q, mib);
+    settled.put("gemm.stage_f32", disk_key, core::tune_fields({kept ? 1 : 0}));
+    settled.flush();
+    if (first || strata::env_get("TRACE") != nullptr)
+        std::fprintf(stderr, "xestrata: dense FP16 products of FP32 rows, measured a shape at a time (%lld x %lld x "
+                             "%lld: converted first %.1f us, in the tiles %.1f: %s)\n", (long long) t, (long long) N,
+                     (long long) K, conv_s * 1e6, tile_s * 1e6, kept ? "in the tiles" : "converted first");
+    return kept;
+}
+
+bool Gemm::native_llm_f32(const float* X, uint16_t* x16, int ggml_type, const void* W_blocks, float* Y, int64_t T,
+                          int64_t N, int64_t K, bool dense, int64_t ldy, bool half_sums) {
+    if (ldy <= 0) ldy = N;
+    auto converted = [&] {
+        strata::kernels::f32_to_f16_bulk(X, x16, T * K, stream_);
+        native_llm(x16, ggml_type, W_blocks, Y, T, N, K, dense, ldy, half_sums);
+        return true;
+    };
+    if (T <= strata::kernels::kF32xRows || W_blocks == nullptr) return converted();
+    // native_llm's FP8 and W8A8 forms read the FP16 rows: their shapes as before
+    if (!prefill_fp32_ref_enabled() && ggml_type != 0 &&
+        ((T >= kLlmFp8Rows && N >= 1024 && K % 32 == 0 && N % 16 == 0 && ldy % 16 == 0 && llm_fp8(stream_, dense)) ||
+         (T >= kLlmW8a8Rows && N >= 1024 && K % strata::kernels::kI8Rotate == 0 && llm_w8a8(stream_, dense))))
+        return converted();
+    const bool use_half = half_sums && !prefill_fp32_ref_enabled();
+    bool have16 = false;
+    with_f16(ggml_type, W_blocks, N, K, [&](const uint16_t* w, int64_t r0, int64_t n) {
+        if (stage_f32(X, x16, w, Y + r0, T, n, K, ldy) &&
+            strata::kernels::xmx_gemm_f32x(X, w, Y + r0, T, n, K, ldy, stream_))
+            return;
+        if (!have16) strata::kernels::f32_to_f16_bulk(X, x16, T * K, stream_);
+        have16 = true;
+        f16(x16, w, Y + r0, T, n, K, ldy, use_half);
+    });
+    return have16;
+}
+
 ActDtype Gemm::native_llm_16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y16, int64_t T,
                              int64_t N, int64_t K, bool dense, int64_t ldy, bool allow_half) {
     if (prefill_fp32_ref_enabled() || T <= 0 || N <= 0) return ActDtype::None;

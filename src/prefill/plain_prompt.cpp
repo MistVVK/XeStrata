@@ -1876,16 +1876,17 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         x16 = {P.x16, rows, cols, cols, ActDtype::FP16};
         yskn_in_x = nullptr;
     };
+    // (x16 without data: P.x16 does not hold the last rows, proj_f32 converted them in its product's tiles)
     auto prep_x16 = [&](const W& w, const float* primal, int64_t rows) {
         if (w.hdmd_block > 0) {
             if (x16.rot == RotState::GgufHadamard && x16.rot_block == w.hdmd_block && x16.rot_signs == w.hdmd_signs &&
                 x16.rows == rows && x16.cols == w.n_in) return;
-            if (x16.rot != RotState::None) f16(primal, rows, w.n_in);
+            if (x16.rot != RotState::None || x16.data == nullptr) f16(primal, rows, w.n_in);
             k::hadamard_rows_f16(P.x16, rows, w.n_in, w.hdmd_block, w.hdmd_signs, cs);
             x16 = {P.x16, rows, w.n_in, w.n_in, ActDtype::FP16, RotState::GgufHadamard,
                    (uint16_t) w.hdmd_block, w.hdmd_signs};
             yskn_in_x = nullptr;
-        } else if (x16.rot != RotState::None) {
+        } else if (x16.rot != RotState::None || x16.data == nullptr) {
             f16(primal, rows, w.n_in);
         }
     };
@@ -1934,6 +1935,18 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             return;
         }
         gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
+    };
+    // proj of float rows x (w.n_in a row) read by this product alone: a GGUF weight unrotated, without the adapters'
+    // hook, through Gemm::native_llm_f32 (X converted in the product's tiles where that was timed faster: P.x16 then
+    // not holding the rows, x16 cleared); false, nothing done, for the others
+    auto proj_f32 = [&](const W& w, const float* x, float* y, int64_t T, bool half_sums) {
+        if (w.yk != nullptr || w.hdmd_block != 0 || hooked) return false;
+        yskn_in_x = nullptr;
+        if (gm.native_llm_f32(x, P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, 0, half_sums))
+            x16 = {P.x16, T, w.n_in, w.n_in, ActDtype::FP16};
+        else
+            x16 = {};
+        return true;
     };
     // the routed experts in their quantized blocks (int8 products, iq_mmq: on the matrix engines, else by dp4a where the
     // FP16 products have none either) where every layer's types are theirs (prompt_int8, decided with the buffers) and
@@ -2392,7 +2405,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                                     attn_scratch_, P.attn + t * NH * HD, nq, cs, window_of(b));
                         }
                         if (opt_.kv_i4r != 0) k::fwht_i4r(P.attn, T * NH, (int) HD, true, cs);
-                        if (!dense(b.o, P.attn, NH * HD, P.mix, T)) {
+                        if (!dense(b.o, P.attn, NH * HD, P.mix, T) &&
+                            !proj_f32(b.o, P.attn, P.mix, T, eff_half_sums)) {
                             f16(P.attn, T, NH * HD);
                             proj(b.o, P.mix, T, 0, eff_half_sums);
                         }
@@ -2416,7 +2430,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         miss_n += rst.miss_n;
                         if (has_shared_) {
                             k::relu2_f32(P.sh_up, P.sh_up, T * FS, cs);
-                            if (!dense(b.sh_down, P.sh_up, FS, P.shared, T)) {
+                            if (!dense(b.sh_down, P.sh_up, FS, P.shared, T) &&
+                                !proj_f32(b.sh_down, P.sh_up, P.shared, T, false)) {
                                 f16(P.sh_up, T, FS);
                                 proj(b.sh_down, P.shared, T);
                             }
@@ -2846,7 +2861,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                             mix_dt = prefill::ActDtype::FP32;
                         }
                     } else {
-                        if (!dense(b.o, ao, NH * HD, P.mix, T)) {
+                        if (!dense(b.o, ao, NH * HD, P.mix, T) && !proj_f32(b.o, ao, P.mix, T, eff_half_sums)) {
                             f16(ao, T, NH * HD);
                             prep_x16(b.o, ao, T);
                             proj(b.o, P.mix, T, 0, eff_half_sums);   // averages of V's rows: in FP16's range as well
