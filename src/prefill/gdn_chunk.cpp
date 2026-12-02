@@ -1428,11 +1428,15 @@ struct GdnChunkScanNv {
     }
 };
 
-// Note: a CK_TC=32 Intel XMX joint_matrix specialization (24 live CooperativeMatrixKHR accumulators +
-// ext_intel_packed B tiles) causes Intel libigc.so.2 (IgcOclTranslationCtx::Translate) to segfault when
-// compiling the SPIR-V module on Arc Pro B70. Intel XMX devices therefore use the verified CK=16
-// GdnChunkScan generic joint_matrix path (which kernels.cpp times against GdnRecLane automatically),
-// while NVIDIA sm_80+ uses GdnChunkScanNv (CK_TC=32 PTX mma.sync) and AMD RDNA4 uses REG_B.
+// Intel XMX devices use the CK=16 GdnChunkScan (kernels.cpp times it against GdnRecLane), NVIDIA sm_80+ uses
+// GdnChunkScanNv (CK_TC=32 PTX mma.sync) and AMD RDNA4 uses REG_B.  No CK_TC=32 XMX scan:
+// - one holding the state in accumulators beside its other tiles (24 live joint_matrix and more, ext_intel_packed B)
+//   crashed IGC 2.41.16's translation (IgcOclTranslationCtx::Translate) on the B70;
+// - one with at most 8 live accumulators (the state in plain registers, written as B tiles through local memory)
+//   builds and runs there, but failed all 36 cases of gdn_chunk_parity (2026-12-02, cause not found; IGC gave it
+//   8,960 bytes of private memory a work-item);
+// - and the B70 takes token by token anyway: 1,024 tokens of Qwen3.8-27B's recurrence, 1,253 us against the CK=16
+//   scan's 2,517 us (2026-12-02), so a CK=32 scan would have to run twice as fast as CK=16 to be taken.
 
 enum class FastKind : uint8_t {
     None = 0,
