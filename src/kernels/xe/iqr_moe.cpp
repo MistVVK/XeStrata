@@ -610,6 +610,7 @@ struct MoeRunMapKernel {
     RunEntry* mma_map;
     uint32_t n_slots;
     uint32_t small_max;
+    uint32_t mid_max;
     uint32_t bm;
     uint32_t cap_small;
     uint32_t cap_mma;
@@ -644,12 +645,13 @@ struct MoeRunMapKernel {
                 if (cnt > 0u) {
                     live = expert_is_live_dev(w, static_cast<int32_t>(e));
                     if (live) {
-                        if (small_max > 0u && cnt <= small_max) {
+                        if (small_max > 0u && cnt <= mid_max) {
+                            // Whole run fits the small/mid map: 1..2 rows -> DP4a dot_run, 3..16 -> M_VAL=16 MMA.
                             ns = 1u;
                             rem_small = cnt;
                         } else {
                             const uint32_t rem = cnt % bm;
-                            if (small_max > 0u && rem >= 1u && rem <= small_max) {
+                            if (small_max > 0u && rem >= 1u && rem <= mid_max) {
                                 rem_small = rem;
                                 main_rows = cnt - rem;
                                 ns = 1u;
@@ -1056,6 +1058,7 @@ struct IqrMoeSmallRunMadKernel {
             if (row0 >= w.N) return;
 
             const RunEntry re = small_map[run_idx];
+            if (re.nrows > 2u) return;  // 3..16-row tiles in this map belong to the M_VAL=16 MMA class
             DevCtx c{};
             if (!resolve_expert_dev(w, static_cast<int32_t>(re.expert), c)) return;
 
@@ -1191,6 +1194,8 @@ struct MoeMmaArgs {
     int64_t ldy = 0;
     uint32_t tok_div = 1;
     bool a_sorted = false;
+    uint32_t count_idx = 1;   ///< which counts[] entry bounds this launch (1 = big-run map, 0 = small/mid map)
+    bool mid_only = false;    ///< true: process only the 3..16-row tiles of the small/mid map (M_VAL=16 class)
 };
 
 template<int BM, int BN, int kLanes>
@@ -1224,13 +1229,12 @@ inline void load_run_tokens(const MoeMmaArgs& a, const RunEntry& re, int lid, in
 
 // ---- 4a. Intel XMX16 (Xe2) and XMX8 (Xe-HPG) Grouped MoE Kernel ----
 
-template<int JN, int B>
+template<int JN, int B, int BM = 32>
 struct IqrMoeXmxKernel {
     static constexpr int IM = 8;
     static constexpr int IK = 32;
     static constexpr int BN = 64;
-    static constexpr int BM = 32;
-    static constexpr int MT = BM / IM;  // 4
+    static constexpr int MT = BM / IM;
     static constexpr int kSgs = BN / JN;
     static constexpr int kLanes = BN;
     static constexpr int kBwLd = kVnniLd<JN>;
@@ -1243,7 +1247,7 @@ struct IqrMoeXmxKernel {
 
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MOE_INTEL
-        const uint32_t n_runs = a.counts[1];
+        const uint32_t n_runs = a.counts[a.count_idx];
         const uint32_t n_tn = (a.w.N + static_cast<uint32_t>(BN) - 1u) / static_cast<uint32_t>(BN);
         const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
         const uint32_t run_idx = gid / n_tn;
@@ -1257,6 +1261,7 @@ struct IqrMoeXmxKernel {
         const int lane = static_cast<int>(sg.get_local_linear_id());
 
         const RunEntry re = a.mma_map[run_idx];
+        if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
         if (re.expert == kTailExpert) {
             zero_tail_tile<BM, BN, kLanes>(a, re, tn, lid);
             return;
@@ -1395,29 +1400,28 @@ struct IqrMoeXmxKernel {
 
 // ---- 4b. AMD RDNA3 / RDNA4 WMMA (16x16x16 int8, BM = 64, BN = 64) ----
 
-template<int B>
+template<int B, int NT = 4>
 struct IqrMoeWmKernel {
     static constexpr int kLanes = 128;  // 4 waves of 32 lanes
     static constexpr int BN = 64;
-    static constexpr int NT = 4;
-    static constexpr int BM = NT * 16;  // 64 rows decoded once!
+    static constexpr int BM = NT * 16;  // 16 * NT rows decoded once
 #if defined(__GFX12__)
     static constexpr int kTrLd = 34;
 #else
     static constexpr int kTrLd = 36;
 #endif
-    static constexpr int kTokBytes = BM * 4;        // 256 B
-    static constexpr int kSaBytes = BM * kBlockK;   // 8192 B
+    static constexpr int kTokBytes = BM * 4;
+    static constexpr int kSaBytes = BM * kBlockK;
     static constexpr int kTrDwords = 16 * kTrLd;
     static constexpr int kTrBytes = 4 * 16 * 36 * 4;  // 9216 B upper bound
-    static constexpr int kLocal = kTokBytes + kSaBytes + kTrBytes;  // 17664 B
+    static constexpr int kLocal = kTokBytes + kSaBytes + kTrBytes;
     MoeMmaArgs a;
     sycl::local_accessor<uint8_t, 1> lm;
 
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MOE_WMMA
-        const uint32_t n_runs = a.counts[1];
+        const uint32_t n_runs = a.counts[a.count_idx];
         const uint32_t n_tn = (a.w.N + static_cast<uint32_t>(BN) - 1u) / static_cast<uint32_t>(BN);
         const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
         const uint32_t run_idx = gid / n_tn;
@@ -1433,6 +1437,7 @@ struct IqrMoeWmKernel {
         const int hi = lane >> 4;
 
         const RunEntry re = a.mma_map[run_idx];
+        if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
         if (re.expert == kTailExpert) {
             zero_tail_tile<BM, BN, kLanes>(a, re, tn, lid);
             return;
@@ -1566,13 +1571,12 @@ struct IqrMoeWmKernel {
 
 // ---- 4c. NVIDIA sm_80+ mma.sync.m16n8k32 (BM = 32, BN = 64, 2-stage cp.async) ----
 
-template<int B>
+template<int B, int NB = 4>
 struct IqrMoeNvKernel {
     static constexpr int kLanes = 128;  // 4 warps
     static constexpr int BN = 64;
-    static constexpr int NB = 4;
-    static constexpr int BM = NB * 8;   // 32 rows
-    static constexpr int kTokBytes = BM * 4;  // 128 B
+    static constexpr int BM = NB * 8;   // 8 * NB rows
+    static constexpr int kTokBytes = BM * 4;
     static constexpr int kTrLd = 36;
     static constexpr int kTrBytes = 4 * 16 * kTrLd * 4;  // 9216 B
     static constexpr int kStageBytes = BM * kBlockK;     // 4096 B
@@ -1583,7 +1587,7 @@ struct IqrMoeNvKernel {
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if STRATA_NV_MMA
-        const uint32_t n_runs = a.counts[1];
+        const uint32_t n_runs = a.counts[a.count_idx];
         const uint32_t n_tn = (a.w.N + static_cast<uint32_t>(BN) - 1u) / static_cast<uint32_t>(BN);
         const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
         const uint32_t run_idx = gid / n_tn;
@@ -1601,6 +1605,7 @@ struct IqrMoeNvKernel {
         const int l_hi = lane >> 4;
 
         const RunEntry re = a.mma_map[run_idx];
+        if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
         if (re.expert == kTailExpert) {
             zero_tail_tile<BM, BN, kLanes>(a, re, tn, lid);
             return;
@@ -1730,12 +1735,11 @@ struct IqrMoeNvKernel {
 
 // ---- 4d. Portable joint_matrix 16x16x16 Grouped MoE Kernel ----
 
-template<int B>
+template<int B, int NT = 2>
 struct IqrMoeJmKernel {
     static constexpr int kLanes = 128;
     static constexpr int BN = 64;
-    static constexpr int NT = 2;
-    static constexpr int BM = NT * 16;  // 32
+    static constexpr int BM = NT * 16;  // 16 * NT rows
     static constexpr int kTokBytes = BM * 4;
     static constexpr int kTrLd = 36;
     static constexpr int kTrDwords = 16 * kTrLd;
@@ -1747,7 +1751,7 @@ struct IqrMoeJmKernel {
     [[sycl::reqd_work_group_size(kLanes), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
 #if IQR_MOE_JOINT
-        const uint32_t n_runs = a.counts[1];
+        const uint32_t n_runs = a.counts[a.count_idx];
         const uint32_t n_tn = (a.w.N + static_cast<uint32_t>(BN) - 1u) / static_cast<uint32_t>(BN);
         const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
         const uint32_t run_idx = gid / n_tn;
@@ -1761,6 +1765,7 @@ struct IqrMoeJmKernel {
         const int lane = static_cast<int>(sg.get_local_linear_id());
 
         const RunEntry re = a.mma_map[run_idx];
+        if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
         if (re.expert == kTailExpert) {
             zero_tail_tile<BM, BN, kLanes>(a, re, tn, lid);
             return;
@@ -1883,7 +1888,7 @@ struct IqrMoeDp4aGroupedMadKernel {
         if constexpr (!xe::hadamard_sg_enabled<SG>()) {
             (void) it;
         } else {
-            const uint32_t n_runs = a.counts[1];
+            const uint32_t n_runs = a.counts[a.count_idx];
             const uint32_t n_tn = (a.w.N + 63u) / 64u;
             const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
             const uint32_t run_idx = gid / n_tn;
@@ -1892,6 +1897,7 @@ struct IqrMoeDp4aGroupedMadKernel {
 
             const int lid = static_cast<int>(it.get_local_id(0));
             const RunEntry re = a.mma_map[run_idx];
+            if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
             if (re.expert == kTailExpert) {
                 zero_tail_tile<32, 64, kWg>(a, re, tn, lid);
                 return;
@@ -2027,7 +2033,7 @@ struct IqrMoeDp4aGroupedI8Kernel {
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
-        const uint32_t n_runs = a.counts[1];
+        const uint32_t n_runs = a.counts[a.count_idx];
         const uint32_t n_rg = (a.w.N + 3u) / 4u;
         const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
         const uint32_t run_idx = gid / n_rg;
@@ -2041,6 +2047,7 @@ struct IqrMoeDp4aGroupedI8Kernel {
         if (r >= a.w.N) return;
 
         const RunEntry re = a.mma_map[run_idx];
+        if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
         if (re.expert == kTailExpert) {
             if (lane == 0) {
                 for (uint32_t m = 0u; m < re.nrows; ++m) store_val(a.y_f32, a.y_bf16, a.ldy, re.rs + m, r, 0.0f);
@@ -2105,7 +2112,7 @@ struct IqrMoeDp4aGroupedLutKernel {
 
     [[sycl::reqd_work_group_size(kWg), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(32))]]
     void operator()(sycl::nd_item<1> it) const {
-        const uint32_t n_runs = a.counts[1];
+        const uint32_t n_runs = a.counts[a.count_idx];
         const uint32_t n_rt = a.w.N / 16u;
         const uint32_t gid = static_cast<uint32_t>(it.get_group(0));
         const uint32_t run_idx = gid / n_rt;
@@ -2115,6 +2122,7 @@ struct IqrMoeDp4aGroupedLutKernel {
         const int tid = static_cast<int>(it.get_local_id(0));
 
         const RunEntry re = a.mma_map[run_idx];
+        if (a.mid_only && (re.nrows < 3u || re.nrows > 16u)) return;
         if (re.expert == kTailExpert) {
             if (tid < 16) {
                 for (uint32_t m = 0u; m < re.nrows; ++m) {
@@ -2843,6 +2851,13 @@ template<int B> using MoeWm = IqrMoeWmKernel<B>;
 template<int B> using MoeNv = IqrMoeNvKernel<B>;
 template<int B> using MoeJm = IqrMoeJmKernel<B>;
 
+// M_VAL=16 row class: the same kernels with a 16-row M tile (fewer accumulator registers, token rows and SLM).
+template<int B> using MoeXmx16Mid = IqrMoeXmxKernel<16, B, 16>;
+template<int B> using MoeXmx8Mid = IqrMoeXmxKernel<8, B, 16>;
+template<int B> using MoeWmMid = IqrMoeWmKernel<B, 1>;
+template<int B> using MoeNvMid = IqrMoeNvKernel<B, 2>;
+template<int B> using MoeJmMid = IqrMoeJmKernel<B, 1>;
+
 template<int B>
 sycl::event dispatch_small_run_mad(sycl::queue& q, const MoeWeightsDev& w, const int8_t* xq, const float* xs,
                                    const int32_t* sorted_slots, const uint32_t* counts, const RunEntry* small_map,
@@ -2932,6 +2947,16 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     // TrellisMad routes tiny runs (<= 2 rows) to the zero-SLM DP4a dot_run bucket so decode/medium batches avoid
     // SLM transpose overhead, while larger runs go to 3-GPU int8 MMA (or grouped DP4a when backend == 0).
     const uint32_t small_max = is_mad ? 2u : 0u;
+    // On a matrix engine, runs of 3..16 rows take a right-sized M_VAL=16 tile (BM=16) instead of a half-empty
+    // BM=32/64 tile: same weight-panel decode, fewer token-staging rows, accumulator registers and SLM.  The tiles
+    // share the small-run map (<= 1 tile/expert), so the scratch layout and the fixed launch caps are unchanged.
+    // The class is gated by batch size because its extra launch must be amortized by enough 3..16-row runs.
+    // With 128 experts and top-8 routing, B70 XMX already benefits at 16 tokens. On RTX 4070 and RX 9060 XT
+    // the extra launch is amortized with at least two slots per expert on average; keep this bound for joint_matrix.
+    const bool mid_always = (backend == 1 || backend == 2);
+    const uint32_t mid_max =
+        (is_mad && backend >= 1 && (mid_always || n_slots >= static_cast<uint32_t>(w.n_expert) * 2u)) ? 16u
+                                                                                                    : small_max;
 
     const uint32_t active = static_cast<uint32_t>(std::min(route.n_slots, w.n_expert));
     const uint32_t cap_small = active + 4u;
@@ -2946,8 +2971,8 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> s_carry(sycl::range<1>(2u), h);
         h.parallel_for(sycl::nd_range<1>(MoeRunMapKernel::kWg, MoeRunMapKernel::kWg),
-                       MoeRunMapKernel{wd, route.expert_off, counts, small_map, mma_map, n_slots, small_max, bm,
-                                       cap_small, cap_mma, route.zero_missing, s_carry});
+                       MoeRunMapKernel{wd, route.expert_off, counts, small_map, mma_map, n_slots, small_max, mid_max,
+                                       bm, cap_small, cap_mma, route.zero_missing, s_carry});
     });
 
     sycl::event ev;
@@ -2997,6 +3022,25 @@ void launch_moe_sorted_impl(const MoeExpertWeights& w, const int8_t* xq, const f
     mma.a_sorted = route.a_sorted;
 
     const int b_code = is_i8 ? 8 : w.mat.form.bits;
+    // Step 3a: medium runs (3..16 rows) through the right-sized M_VAL=16 tile, reading the shared small/mid map.
+    if (mid_max > small_max) {
+        MoeMmaArgs mid = mma;
+        mid.mma_map = small_map;
+        mid.count_idx = 0;
+        mid.mid_only = true;
+        if (backend == 1) {
+            ev = dispatch_moe_mma_b<MoeXmx16Mid>(q, mid, b_code, cap_small);
+        } else if (backend == 2) {
+            ev = dispatch_moe_mma_b<MoeXmx8Mid>(q, mid, b_code, cap_small);
+        } else if (backend == 3) {
+            ev = dispatch_moe_mma_b<MoeWmMid>(q, mid, b_code, cap_small);
+        } else if (backend == 4) {
+            ev = dispatch_moe_mma_b<MoeNvMid>(q, mid, b_code, cap_small);
+        } else if (backend == 5) {
+            ev = dispatch_moe_mma_b<MoeJmMid>(q, mid, b_code, cap_small);
+        }
+    }
+    // Step 3b: remaining runs and tail zeroing through the full BM=32/64 tile.
     if (backend == 1) {
         ev = dispatch_moe_mma_b<MoeXmx16>(q, mma, b_code, cap_mma);
     } else if (backend == 2) {
