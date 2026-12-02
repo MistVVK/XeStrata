@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/act_contract.hpp"
 #include "strata/core/auto_pick.hpp"
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/expert_tier.hpp"
@@ -3358,15 +3359,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               strata::kernels::flash_loop::Target::QsaQ, (int) T, m.cs);
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    kernels::rms_norm_rows(m.Kc, (const float*) wkn->data, 1, m.Kc, nullptr, 256, (int) (T * 2), EPS,
-                                           m.cs);
-                    rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), m.cs);
-                    // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     const bool staged = st.kv_mode == 1 || (st.kv_mode == 2 && st.idx_pooled_rows > 2);
                     // the chunk's cells reach the host copy by DMA from the staging pool, not by the append kernel's stores
                     // over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                     const bool host_by_dma = core::kv_host_dma_use(core::kv_host_dma(), staged, m.stage.present());
+                    const bool fused_i4r = st.kv_i4r != 0 && !prefill_fp32_ref_enabled();
+                    if (!fused_i4r) {
+                        kernels::rms_norm_rows(m.Kc, (const float*) wkn->data, 1, m.Kc, nullptr, 256, (int) (T * 2), EPS,
+                                               m.cs);
+                        rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), m.cs);
+                    }
+                    // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
+                    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
                         strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
@@ -3374,7 +3378,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
                         pt.mark(kPfQsa, cs);
                     }
-                    if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+                    if (fused_i4r) {
+                        strata::kernels::QkNormRopeFwhtKvI4r f3;
+                        if (!kva_state_only) {
+                            f3.q_in = m.Qf; f3.q_out = m.q; f3.q_in_head_stride = 512;
+                            f3.q_norm = (const float*) wqn->data;
+                        }
+                        f3.k_in = m.Kc; f3.v_in = m.Vc; f3.k_norm = (const float*) wkn->data;
+                        f3.eps = EPS; f3.n_rot = 64; f3.rope = strata::kernels::rope_scaling();
+                        f3.pos0 = p0; f3.n_tok = T;
+                        f3.k_i4r = st.k_i4r; f3.v_i4r = st.v_i4r; f3.i4r_bits = st.kv_i4r;
+                        f3.page_table = st.page_table;
+                        f3.host = (!host_by_dma && st.host.present()) ? &st.host : nullptr;
+                        f3.stage = staged ? &m.stage : nullptr;
+                        strata::kernels::qk_norm_rope_fwht_kv_i4r(f3, s, m.cs);
+                    } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
@@ -3419,12 +3437,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                          b1, st.n_slots, s, m.cs);
                     }
                     if (!kva_state_only) {   // KVA: a state-only layer has no queries
-                        split_q(m.Qf, m.q, T, m.cs);
-                        kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
-                                               EPS, m.cs);
-                        rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), m.cs);
-                        if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * 24, (int) s.head_dim, false, m.cs);
-                        else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+                        if (!fused_i4r) {
+                            split_q(m.Qf, m.q, T, m.cs);
+                            kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
+                                                   EPS, m.cs);
+                            rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), m.cs);
+                            if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * 24, (int) s.head_dim, false, m.cs);
+                            else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+                        }
                         kernels::rms_norm_rows(m.q_idx, (const float*) wiqn->data, 1, m.q_idx, nullptr, 128,
                                                (int) (T * 4), EPS, m.cs);
                         rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
@@ -6233,13 +6253,16 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        kernels::rms_norm_rows(m.Kc, (const float*) wkn->data, 1, m.Kc, nullptr, 256, (int) (T * 2),
-                                               EPS, cs);
-                        rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
                         const bool staged = st.kv_mode == 1 || (st.kv_mode == 2 && st.idx_pooled_rows > 2);
                         // the chunk's cells reach the host copy by DMA from the staging pool, not by the append kernel's stores
                         // over the link (core/kv_host_dma.hpp, XESTRATA_KV_HOST_DMA)
                         const bool host_by_dma = core::kv_host_dma_use(core::kv_host_dma(), staged, m.stage.present());
+                        const bool fused_i4r = st.kv_i4r != 0 && !prefill_fp32_ref_enabled();
+                        if (!fused_i4r) {
+                            kernels::rms_norm_rows(m.Kc, (const float*) wkn->data, 1, m.Kc, nullptr, 256, (int) (T * 2),
+                                                   EPS, cs);
+                            rope(m.Kc, T, 2, 256, 512, p0, strata::kernels::rope_scaling(), cs);
+                        }
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
                             strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
@@ -6247,7 +6270,19 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                                                 (p0 + s.page_size - 1) / s.page_size, s, cs);
                             pt.mark(kPfQsa, cs);
                         }
-                        if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+                        if (fused_i4r) {
+                            strata::kernels::QkNormRopeFwhtKvI4r f3;
+                            f3.q_in = m.Qf; f3.q_out = m.q; f3.q_in_head_stride = 512;
+                            f3.q_norm = (const float*) wqn->data;
+                            f3.k_in = m.Kc; f3.v_in = m.Vc; f3.k_norm = (const float*) wkn->data;
+                            f3.eps = EPS; f3.n_rot = 64; f3.rope = strata::kernels::rope_scaling();
+                            f3.pos0 = p0; f3.n_tok = T;
+                            f3.k_i4r = st.k_i4r; f3.v_i4r = st.v_i4r; f3.i4r_bits = st.kv_i4r;
+                            f3.page_table = st.page_table;
+                            f3.host = (!host_by_dma && st.host.present()) ? &st.host : nullptr;
+                            f3.stage = staged ? &m.stage : nullptr;
+                            strata::kernels::qk_norm_rope_fwht_kv_i4r(f3, s, cs);
+                        } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
                             const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
                                                                hv = strata::kernels::kv_hybrid_v_half(st.host),
@@ -6290,12 +6325,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             strata::kernels::kv_ring_restore(core::qsa_attn_pools(st), st.host, core::qsa_kv_format(st),
                                                              b0, b1, st.n_slots, s, cs);
                         }
-                        split_q(m.Qf, m.q, T, cs);
-                        kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
-                                               EPS, cs);
-                        rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), cs);
-                        if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * 24, (int) s.head_dim, false, cs);
-                        else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, cs);
+                        if (!fused_i4r) {
+                            split_q(m.Qf, m.q, T, cs);
+                            kernels::rms_norm_rows(m.q, (const float*) wqn->data, 1, m.q, nullptr, 256, (int) (T * 24),
+                                                   EPS, cs);
+                            rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), cs);
+                            if (st.kv_i4r != 0) strata::kernels::fwht_i4r(m.q, T * 24, (int) s.head_dim, false, cs);
+                            else if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, cs);
+                        }
                         kernels::rms_norm_rows(m.q_idx, (const float*) wiqn->data, 1, m.q_idx, nullptr, 128,
                                                (int) (T * 4), EPS, cs);
                         rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);

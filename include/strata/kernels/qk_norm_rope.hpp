@@ -652,4 +652,29 @@ sycl::event qk_norm_rope_bwd(sycl::queue& q, const Shape& sh, const float* xq, c
     return norm ? go.template operator()<false, false, true>() : go.template operator()<false, false, false>();
 }
 
+/// Register-resident NeoX RoPE on a 32-lane sub-group holding contiguous slices d = lane * VPL + k (VPL = HD / 32,
+/// HALF = n_rot / 2).  Every lane calls permute_group_by_xor uniformly with PARTNER_XOR = HALF / VPL, rotating pairs
+/// (p, p + HALF) in FP32 with zero SLM and leaving tail columns d >= 2 * HALF untouched.
+template <int HD, int VPL, int HALF, class Rot>
+inline void rope_sub_group_neox(const sycl::sub_group& sg, int lane, float (&y)[VPL], const Rot& rot) {
+    static_assert(HD == 32 * VPL && HALF > 0 && (HALF % VPL) == 0 && (HALF / VPL) < 32,
+                  "HALF / VPL must be a sub-group XOR distance in {1, 2, 4, 8, 16}");
+    constexpr int PARTNER_XOR = HALF / VPL;
+    static_assert((PARTNER_XOR & (PARTNER_XOR - 1)) == 0, "PARTNER_XOR must be a power of two");
+    const int d0 = lane * VPL;
+#pragma unroll
+    for (int k = 0; k < VPL; ++k) {
+        const float self = y[k];
+        const float partner = sycl::permute_group_by_xor(sg, self, (size_t) PARTNER_XOR);
+        const int d = d0 + k;
+        if (d < 2 * HALF) {
+            const bool first = d < HALF;
+            const int p = first ? d : (d - HALF);
+            float c, s;
+            rot(p, c, s);
+            y[k] = first ? (self * c - partner * s) : (partner * s + self * c);
+        }
+    }
+}
+
 }  // namespace strata::kernels::qk

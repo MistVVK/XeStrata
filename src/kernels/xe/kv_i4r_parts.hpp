@@ -15,8 +15,8 @@
 
 namespace strata::kernels::i4r {
 
-/// True when bit `d` of kI4rSigns is set (sign flip in D).
-inline bool flip(int d) { return ((kI4rSigns[d >> 5] >> (d & 31)) & 1u) != 0u; }
+/// True when bit `d` of kI4rSigns is set (sign flip in D; masks word index to [0..7] for HD <= 256).
+inline bool flip(int d) { return ((kI4rSigns[(d >> 5) & 7] >> (d & 31)) & 1u) != 0u; }
 
 /// Row stride in bytes for one plane (K or V) of one head: HD * bits / 8 + 4 (always 4-byte aligned).
 inline int row_bytes(int head_dim, int bits) { return head_dim * bits / 8 + 4; }
