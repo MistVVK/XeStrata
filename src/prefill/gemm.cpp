@@ -1405,8 +1405,9 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
         strata::gpu::memset_async(p, 0x3c, bytes, stream);
         return p;
     };
-    double base_s = -1, fp8_s = -1;
+    double base_s = -1, w8_s = -1, fp8_s = -1;
     int64_t timed_rows = T;
+    const bool cmp_w8a8 = Gemm::i8_usable(stream) && strata::env_auto("LLM_W8A8") != 0;
     try {
         auto* x16 = static_cast<uint16_t*>(get((size_t) (T * 6144) * 2));
         auto* w16 = static_cast<uint16_t*>(get((size_t) (10240 * 6144) * 2));
@@ -1415,10 +1416,12 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
         Gemm tg;
         std::string err;
         if (!tg.init(stream, 10240 * 2560, err)) throw std::runtime_error(err);
-        auto pass = [&](int64_t rows, bool use_fp8) {
+        auto pass = [&](int64_t rows, int mode) {
             for (const Shape& sh : shapes) {
-                if (use_fp8) {
+                if (mode == 2) {
                     if (!tg.f16_fp8(x16, w16, reinterpret_cast<uint16_t*>(y), true, rows, sh.N, sh.K, 0)) return false;
+                } else if (mode == 1) {
+                    if (!tg.f16_w8a8_bf16(x16, w16, reinterpret_cast<uint16_t*>(y), rows, sh.N, sh.K, 0)) return false;
                 } else {
                     tg.f16(x16, w16, y, rows, sh.N, sh.K, 0, false);
                 }
@@ -1429,11 +1432,11 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
         constexpr double kPass = 0.25;
         double probe = 0;
         bool fp8_ok = true;
-        for (const bool use_fp8 : {false, true}) {
-            if (!pass(kProbe, use_fp8)) { fp8_ok = false; break; }
+        for (const int mode : {0, 2}) {
+            if (!pass(kProbe, mode)) { fp8_ok = false; break; }
             q.wait_and_throw();
             const auto t0 = std::chrono::steady_clock::now();
-            if (!pass(kProbe, use_fp8)) { fp8_ok = false; break; }
+            if (!pass(kProbe, mode)) { fp8_ok = false; break; }
             q.wait_and_throw();
             probe = std::max(probe, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
@@ -1442,13 +1445,21 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
         if (!fp8_ok || rows < kMinRows) {
             kept.of = 0;
         } else {
-            const auto measured = core::timed_choice(
-                {{[&] { return pass(rows, false); }}, {[&] { return pass(rows, true); }}},
-                [&] { q.wait_and_throw(); }, 5, 1.10, 0.05);
+            // Compare FP8 against both FP16 and W8A8-BF16 so auto FP8 never shadows a faster W8A8 route
+            // (measured on NVIDIA L4: W8A8-BF16 5.06 ms vs FP8 5.85 ms vs FP16 6.62 ms).
+            std::vector<core::TimedCandidate> cands = {
+                {[&] { return pass(rows, 0); }},
+                {[&] { return pass(rows, 2); }},
+            };
+            if (cmp_w8a8) cands.push_back({[&] { return pass(rows, 1); }});
+            const auto measured = core::timed_choice(cands, [&] { q.wait_and_throw(); }, 5, 1.10, 0.05);
             base_s = measured.seconds[0];
             fp8_s = measured.seconds[1];
+            if (cmp_w8a8 && measured.seconds.size() > 2) w8_s = measured.seconds[2];
             timed_rows = rows;
-            kept.of = measured.pick == 1 ? 1 : 0;
+            const bool beats_fp16 = fp8_s > 0 && base_s > 0 && fp8_s * 1.10 < base_s;
+            const bool beats_w8a8 = !cmp_w8a8 || w8_s <= 0 || (fp8_s > 0 && fp8_s * 1.03 < w8_s);
+            kept.of = (beats_fp16 && beats_w8a8) ? 1 : 0;
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xestrata: timing the LLMs' FP8 dense products: %s\n", e.what());
@@ -1457,9 +1468,10 @@ bool Gemm::llm_fp8(void* stream, bool dense) {
     strata::gpu::stream_sync(stream);
     for (void* p : held) strata::gpu::free(p);
     std::fprintf(stderr,
-                 "xestrata: the LLMs' FP8 E4M3 dense products %s (three shapes at %lld rows: FP16 %.2f ms, FP8 %.2f)\n",
+                 "xestrata: the LLMs' FP8 E4M3 dense products %s (three shapes at %lld rows: FP16 %.2f ms, W8A8 %.2f, "
+                 "FP8 %.2f)\n",
                  kept.of == 1 ? "enabled" : "off", (long long) timed_rows, base_s > 0 ? 1e3 * base_s : -1.0,
-                 fp8_s > 0 ? 1e3 * fp8_s : -1.0);
+                 w8_s > 0 ? 1e3 * w8_s : -1.0, fp8_s > 0 ? 1e3 * fp8_s : -1.0);
     return kept.of == 1;
 }
 
