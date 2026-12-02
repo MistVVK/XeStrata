@@ -117,6 +117,8 @@ def main() -> None:
     for name in ("launcher", "nuget", "out"):
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--version", required=True)
+    ap.add_argument("--offline-licenses", type=Path,
+                    help="pre-fetched license texts for http URLs (<slug>-<filename>; offline builds)")
     a = ap.parse_args()
     target = "linux-x64"
     lic = a.out / "licenses"
@@ -133,7 +135,13 @@ def main() -> None:
             if t.startswith("http"):
                 url = t.format(avalonia=versions["avalonia"])
                 dst = lic / f"{slug}-{Path(url).name}"
-                dst.write_bytes(fetch(url))
+                if a.offline_licenses is not None:
+                    cached = a.offline_licenses / dst.name
+                    if not cached.is_file():
+                        sys.exit(f"launcher_notices: {name}: missing offline license {cached}")
+                    shutil.copy2(cached, dst)
+                else:
+                    dst.write_bytes(fetch(url))
             else:
                 pkg, rel = t.removeprefix("nuget:").split("/", 1)
                 src = a.nuget / pkg / nuget_version(a.nuget, pkg, published(a.launcher)) / rel
