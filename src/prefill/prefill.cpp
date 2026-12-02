@@ -69,6 +69,7 @@
 #include "strata/platform/env.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -83,6 +84,38 @@
 #include <vector>
 
 namespace strata::prefill {
+
+int64_t dynamic_chunk_cap(int ordinal) {
+    if (strata::env_auto("DYNAMIC_CHUNK") == 0) return 0;
+    const auto b = core::PrefillVramBudget::for_device(ordinal).snapshot();
+    if (b.total_eff == 0 || b.max_alloc_eff == 0) return 0;
+    const auto cu = core::Runtime::at(ordinal).device().get_info<sycl::info::device::max_compute_units>();
+    if (cu == 0) return 0;
+    // Heuristic, not a timing probe: keep enough rows to fill the GPU, but limit the scratch working set on
+    // low-memory devices. The arena's model-specific actual byte sizing remains the hard bound.
+    constexpr uint64_t GiB = 1ull << 30;
+    const uint64_t memory_rows = std::min(b.total_eff / (4 * GiB), b.max_alloc_eff / GiB) * 1024;
+    const uint64_t compute_rows = (uint64_t) cu * 64;
+    const auto rows = std::clamp<uint64_t>(std::min(memory_rows, compute_rows), 1024, 8192);
+    return static_cast<int64_t>(std::bit_floor(rows));
+}
+
+PromptChunkPlan plan_prompt_chunks(int64_t n, int64_t pos, int64_t capacity, int64_t soft_cap, int64_t stream_floor) {
+    PromptChunkPlan p{n, capacity};
+    // The B5 Graph owns the shape and padding of short requests. Do not cut them here.
+    if (capacity <= 0 || n <= 128) return p;
+    // At long context lengths reduce the attention key span covered by a launch and the concurrently live rows.
+    // Do not add chunks for a tier that would have to load the same experts again.
+    if (soft_cap > 0 && (n >= 8192 || pos >= 8192 - n)) p.cap = std::min(capacity, soft_cap);
+    if (n <= p.cap) return p;
+    const int64_t chunks = 1 + (n - 1) / p.cap;
+    const int64_t rows = n / chunks;
+    if (p.cap >= stream_floor && rows < stream_floor) return p;
+    p.even_rows = rows;
+    p.larger_prefix = (n % chunks) * (rows + 1);
+    return p;
+}
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -695,7 +728,7 @@ struct Prefill::Impl {
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
     const int32_t* host_res = nullptr;
-    int64_t T = 0, T_max = 0, K = kModelK;
+    int64_t T = 0, T_max = 0, K = kModelK, dynamic_chunk_cap = 0;
     bool borrowed = false;
     uint8_t* borrow_base = nullptr;
     strata::gpu::Stream cs = nullptr, copy = nullptr;
@@ -1881,6 +1914,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     m.K = k_use;
     m.device = strata::core::current_device();
+    m.dynamic_chunk_cap = dynamic_chunk_cap(m.device);
     {   // NVFP4 experts carry per-expert scales that only the int8 products apply (mmq::swiglu_tails)
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l)
@@ -2792,8 +2826,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     TwIdxStage tw_stage;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
-    // XESTRATA_PREFILL_EQUAL: the chunks this prompt is read in (equal_step); m.T stays the buffers' size
-    const int64_t step = equal_step(n, m.T, next_ == nullptr && hand_in_ == nullptr && !helper_);
+    const bool single_stage = next_ == nullptr && hand_in_ == nullptr && !helper_;
+    const bool resident = !m.src || (m.cache && !m.borrowed && m.cache->slots() >= (LE - LB) * g.n_expert);
+    // Hand-offs and the layer-major path keep their own chunk grid. The callbacks below still report only
+    // completed chunks, in position order, including when a caller stops at a BYIELD boundary.
+    const PromptChunkPlan chunks = single_stage && strata::env_auto("DYNAMIC_CHUNK") != 0
+        ? plan_prompt_chunks(n, pos0, m.T, resident ? m.dynamic_chunk_cap : 0, resident ? 0 : stream_all_min())
+        : PromptChunkPlan{n, equal_step(n, m.T, single_stage)};
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage, no capture).  Positions [0, kva_frontier) are approximated in the layers at and after the split.
     const KvaConfig& kva = kva_config();
@@ -2863,8 +2902,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / (((uint64_t) 3 * strata::kernels::NG_HC_DIM + (uint64_t) N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, step](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(step, n - c0);
+    auto ple_gather = [&m, &ss, tokens, prev0, chunks](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = chunks.rows_at(c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -2888,7 +2927,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
 
-    for (int64_t c0 = 0; c0 < n; c0 += step) {
+    for (int64_t c0 = 0; c0 < n; c0 += chunks.rows_at(c0)) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (strata::env_get("TRACE")) {   // the stage and the time, one clock for the process (upstream 14d076ee2, 3a2675302)
             static const Clock::time_point t0 = Clock::now();
@@ -2897,7 +2936,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-        const int64_t T = std::min(step, n - c0), p0 = pos0 + c0;
+        const int64_t T = chunks.rows_at(c0), p0 = pos0 + c0;
         // the DFlash2 taps of this chunk: the rows at or after tap_first_ (the ring's window)
         const int64_t tap_t0 = tap_dev_ ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : 0;
         const int64_t tap_rows = tap_dev_ ? T - tap_t0 : 0;
@@ -3031,9 +3070,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // the pageable fallback (no pinned RAM): waited for, as a pageable source can be read out of order
             // (upstream #1996)
             if (!m.ple_pageable[ple_buf].empty()) strata::gpu::stream_sync(m.cs);
-            if (c0 + step < n) {
+            if (c0 + T < n) {
                 strata::gpu::event_sync(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + step, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + T, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
                 });
@@ -5040,7 +5079,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             for (float v : h) { c += !std::isfinite(v); if (std::isfinite(v)) mx = std::max(mx, (double) std::fabs(v)); }
             std::fprintf(stderr, " %lld non-finite (max |x| %.3g)", (long long) c, mx);
         };
-        const int64_t last = (n - 1) % step;
+        const int64_t last = chunks.last_rows() - 1;
         std::fprintf(stderr, "xestrata dbg: prompt end: last residual row");
         bad(m.R + last * D, D);
         if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM); }
@@ -5082,7 +5121,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              "in %lld of %lld chunks, mode %s%s%s\n",
                      kva_run ? "on" : "off (capture)", (long long) kva_split, (long long) kva_suffix,
                      (long long) kva_positions, (long long) n, (long long) kva_chunks,
-                     (long long) (n > 0 && step > 0 ? (n + step - 1) / step : 0), mode, only,
+                     (long long) chunks.chunk_count(), mode, only,
                      kva.capture ? ", capturing the late layers' inputs" : "");
         if (kva_positions > 0) {
             // What a later turn does with this state (serve): it continues from the live session or a checkpoint of

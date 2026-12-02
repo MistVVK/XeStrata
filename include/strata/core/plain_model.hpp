@@ -1423,6 +1423,7 @@ private:
     /// The pieces for chunks of `T` tokens (prompt_dev_, not yet in allocs_) when they take at most `room` bytes;
     /// false, nothing held, when they do not or an allocation fails.
     bool alloc_prompt_dev(int64_t T, uint64_t room);
+    int64_t dynamic_chunk_cap_ = 0;       ///< C10 soft ceiling; prompt arenas keep their original hard bound
     int64_t gemm_scratch_cap_elems_ = 0;   ///< C1 dynamic cap from PrefillVramBudget (0: plan on demand)
     PromptBufs pb_;
     void* prompt_host_ = nullptr;

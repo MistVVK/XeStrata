@@ -1830,9 +1830,16 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         }
         if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
-        for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
+        // Stay inside the caller's cut (checkpoint / batch yield). Hand-offs and special layer-major paths
+        // retain their own shape and scratch layout; encoders must keep the full attention span.
+        const int64_t count = c_last - c_begin;
+        const auto chunks = first() && last() && c_begin == 0 && c_end == n && !opt_.encoder && !ernie_ &&
+                                    strata::env_auto("DYNAMIC_CHUNK") != 0
+            ? prefill::plan_prompt_chunks(count, pos, P.T, dynamic_chunk_cap_)
+            : prefill::PromptChunkPlan{count, P.T};
+        for (int64_t c0 = c_begin; c0 < c_last; c0 += chunks.rows_at(c0 - c_begin)) {
             enc_row0_ = c0;   // the chunk's first row (block_hook_)
-            const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
+            const int64_t T = chunks.rows_at(c0 - c_begin), p0 = pos + c0;
             float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * hand_w_ : nullptr;
             // the staging buffers are pinned host memory the last chunk's copies read: written again only once those
             // copies ran (a dense model's chunk has nothing else that waits on the host, and its next inputs went

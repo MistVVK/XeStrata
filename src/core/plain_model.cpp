@@ -3603,6 +3603,8 @@ bool PlainModel::load_qwen(std::string& err) {
     }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
+    if (opt_.prompt_chunk > 0 && first() && last() && (dense_ || tier_whole_))
+        dynamic_chunk_cap_ = prefill::dynamic_chunk_cap(dev_);
     init_exec_slots();
     if (dyn_scratch_ && !ensure_batch_scratch(init_cap, err)) return false;
     return true;
