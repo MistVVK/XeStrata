@@ -337,7 +337,7 @@ struct IqrXmx16SmallKernel {
     static constexpr int kBwLd = kVnniLd<JN>;
     static constexpr int kBwBytes = 32 * kBwLd * 4;
     static constexpr int kAlRows = TWO_RT ? 16 : 8;
-    static constexpr int kAlBytes = kAlRows * IK * (VHEAD ? 2 : 1);
+    static constexpr int kAlBytes = kAlRows * kBlockK * (VHEAD ? 2 : 1);
     static constexpr int kSgBytes = kBwBytes + kAlBytes;
     static constexpr int kLocal = KW * kSgBytes;
     MmaArgs a;
@@ -357,22 +357,30 @@ struct IqrXmx16SmallKernel {
         auto bl = local_as<int8_t>(sg_mem);
         auto* bw_sg = reinterpret_cast<uint32_t*>(sg_mem.get());
         auto al_hi = local_as<int8_t>(sg_mem + kBwBytes);
-        auto al_lo = local_as<int8_t>(sg_mem + kBwBytes + (VHEAD ? (kAlRows * IK) : 0));
+        auto al_lo = local_as<int8_t>(sg_mem + kBwBytes + (VHEAD ? (kAlRows * kBlockK) : 0));
 
         float acc0[IM] = {};
         float acc1[IM] = {};
 
-        auto load_a_slice = [&](auto dst, const int8_t* src_x, int t0, uint32_t kb, int p) {
+        auto load_a_block = [&](auto dst, const int8_t* src_x, int t0, uint32_t kb) {
             const int rr = lane >> 1;
-            const int cc = (lane & 1) * 16;
+            const int c_half = (lane & 1) * 16;
             const int tr = t0 + rr;
-            const u32x4 val = (tr < a.M)
-                                  ? *reinterpret_cast<const u32x4*>(src_x +
-                                                                    static_cast<size_t>(tr) * static_cast<size_t>(a.c.K) +
-                                                                    static_cast<size_t>(kb) * kBlockK +
-                                                                    static_cast<size_t>(p * IK + cc))
-                                  : u32x4{0u, 0u, 0u, 0u};
-            *reinterpret_cast<u32x4*>(dst.get() + static_cast<size_t>(rr * IK + cc)) = val;
+            const size_t base_k = static_cast<size_t>(kb) * kBlockK + static_cast<size_t>(c_half);
+            if (tr < a.M) {
+                const int8_t* row_p = src_x + static_cast<size_t>(tr) * static_cast<size_t>(a.c.K) + base_k;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const u32x4 val = *reinterpret_cast<const u32x4*>(row_p + static_cast<size_t>(p * IK));
+                    *reinterpret_cast<u32x4*>(dst.get() + static_cast<size_t>(rr * kBlockK + p * IK + c_half)) = val;
+                }
+            } else {
+                const u32x4 z{0u, 0u, 0u, 0u};
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    *reinterpret_cast<u32x4*>(dst.get() + static_cast<size_t>(rr * kBlockK + p * IK + c_half)) = z;
+                }
+            }
         };
 
         [[maybe_unused]] RawUnit<(B < 8 ? B : 2), true> cur_r[2];
@@ -400,6 +408,12 @@ struct IqrXmx16SmallKernel {
             } else {
                 decode_unit_to_vnni<JN, B>(a.c, rt, kb, lane, 0, bw_sg);
             }
+            load_a_block(al_hi, a.xq, 0, kb);
+            if constexpr (TWO_RT) load_a_block(al_hi + ptrdiff_t{IM} * kBlockK, a.xq, IM, kb);
+            if constexpr (VHEAD) {
+                load_a_block(al_lo, a.xq_lo, 0, kb);
+                if constexpr (TWO_RT) load_a_block(al_lo + ptrdiff_t{IM} * kBlockK, a.xq_lo, IM, kb);
+            }
             sycl::group_barrier(sg);
 
             mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, IM, JN> ci0, ci1;
@@ -413,33 +427,26 @@ struct IqrXmx16SmallKernel {
 
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                load_a_slice(al_hi, a.xq, 0, kb, p);
-                if constexpr (TWO_RT) load_a_slice(al_hi + ptrdiff_t{IM} * IK, a.xq, IM, kb, p);
-                if constexpr (VHEAD) {
-                    load_a_slice(al_lo, a.xq_lo, 0, kb, p);
-                    if constexpr (TWO_RT) load_a_slice(al_lo + ptrdiff_t{IM} * IK, a.xq_lo, IM, kb, p);
-                }
-                sycl::group_barrier(sg);
-
+                const ptrdiff_t p_ik = static_cast<ptrdiff_t>(p) * IK;
                 mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, IK, JN, mx::layout::ext_intel_packed> bm;
                 mx::joint_matrix_load(sg, bm, bl + static_cast<ptrdiff_t>(p) * 8 * kBwLd * 4, size_t{kBwLd} * 4u);
                 mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, IM, IK, mx::layout::row_major> am;
-                mx::joint_matrix_load(sg, am, al_hi, IK);
+                mx::joint_matrix_load(sg, am, al_hi + p_ik, kBlockK);
                 mx::joint_matrix_mad(sg, ci0, am, bm, ci0);
                 if constexpr (TWO_RT) {
-                    mx::joint_matrix_load(sg, am, al_hi + ptrdiff_t{IM} * IK, IK);
+                    mx::joint_matrix_load(sg, am, al_hi + ptrdiff_t{IM} * kBlockK + p_ik, kBlockK);
                     mx::joint_matrix_mad(sg, ci1, am, bm, ci1);
                 }
                 if constexpr (VHEAD) {
-                    mx::joint_matrix_load(sg, am, al_lo, IK);
+                    mx::joint_matrix_load(sg, am, al_lo + p_ik, kBlockK);
                     mx::joint_matrix_mad(sg, cil0, am, bm, cil0);
                     if constexpr (TWO_RT) {
-                        mx::joint_matrix_load(sg, am, al_lo + ptrdiff_t{IM} * IK, IK);
+                        mx::joint_matrix_load(sg, am, al_lo + ptrdiff_t{IM} * kBlockK + p_ik, kBlockK);
                         mx::joint_matrix_mad(sg, cil1, am, bm, cil1);
                     }
                 }
-                sycl::group_barrier(sg);
             }
+            sycl::group_barrier(sg);
 
             const float ws = (r < a.c.N) ? eval_fold_scale_dyn(a.c, r, kb) : 0.0f;
             {
@@ -516,7 +523,8 @@ struct IqrXmx16SmallKernel {
     }
 
     auto get(syclex::properties_tag) const {
-        return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(JN)>};
+        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
+                                  syclex::sub_group_size<STRATA_SUB_GROUP(JN)>};
     }
 };
 
@@ -2146,8 +2154,9 @@ int detect_backend(sycl::queue& q) {
             return (lmem >= static_cast<size_t>(WmPref64<3>::kLocal) && wgm >= 256u && builds<WmPref32<3>>(q)) ? 3 : 0;
         }
         const auto combos = matrix_combinations(d);
-        const size_t xmx16_lmem =
-            std::max<size_t>(static_cast<size_t>(Xmx16Pref32<3>::kLocal), static_cast<size_t>(Xmx16Small16<3>::kLocal));
+        const size_t xmx16_lmem = std::max<size_t>(
+            static_cast<size_t>(Xmx16Pref32<3>::kLocal),
+            std::max<size_t>(static_cast<size_t>(Xmx16Small16<3>::kLocal), static_cast<size_t>(Xmx16Small16Vh<3>::kLocal)));
         if (lmem >= xmx16_lmem && wgm >= 256u && xe::has_sub_group(d, 16) && reported_i8(combos, 8, 16, 32) &&
             builds<Xmx16Pref32<3>>(q)) {
             return 1;

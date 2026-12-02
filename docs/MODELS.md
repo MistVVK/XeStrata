@@ -154,11 +154,13 @@ standard first-install order; setup picks the size from RAM and VRAM. Its licens
 Qwen's 27B dense model (64 layers: 48 GatedDeltaNet + 16 full attention, 24 Q / 4 KV heads of 256).
 It reads text and images (**`[Vision]`**, Unsloth's `mmproj-BF16.gguf`) and takes a 256K context under Apache-2.0.
 
-Under `qwen3.8-27b` in `xestrata --setup`, three sources — **YASAKANI** (`.yskn`), **Unsloth** (GGUF) and
-**ConceptCountry** (weight-edited GGUF) — are offered across four branches (`original`, `qsa`, `loop`, `loop-qsa`),
-sharing the same base file without duplicate downloads (old HauhauCS and huihui-ai GGUF families are retired with
-compatibility aliases preserved).
-Every branch enables **MTP**, **Twindex `.twx`**
+Under `qwen3.8-27b` in `xestrata --setup`, four sources — **YASAKANI** (`.yskn`), **IQR-V4** (`.rad` v2, all 15 sizes
+`iq2r-v4` to `iq8r-v4` from `StillDeadcode/qwen3.8-27b-iqr-v4` with embedded BF16 vision tower and DFlash 2 drafter),
+**Unsloth** (GGUF) and **ConceptCountry** (weight-edited GGUF) — are offered across four branches (`original`, `qsa`,
+`loop`, `loop-qsa`), sharing the same base file without duplicate downloads (old HauhauCS and huihui-ai GGUF families
+are retired with compatibility aliases preserved).
+Every branch enables **MTP** (or the bundled / dedicated DFlash 2 drafter on plain and QSA IQR-V4 / YASAKANI),
+**Twindex `.twx`**
 ([MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)) and refusal-direction
 removal ([MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal), recommended
 scale `:1.3`) by default.
@@ -166,7 +168,7 @@ scale `:1.3`) by default.
 
 | Branch | Mode | Sidecars | Summary |
 | --- | --- | --- | --- |
-| **original** | Stock 64-layer dense model | None | Dense baseline (MTP, or `bdraft2_k8` DFlash 2 on YASAKANI) |
+| **original** | Stock 64-layer dense model | None | Dense baseline (MTP, `bdraft2_k8` DFlash 2 on YASAKANI, or `.rad`-embedded DFlash 2 on IQR-V4) |
 | **qsa** | Block-sparse QSA on 16 full-attention layers | `qsa-indexers.safetensors` (~210 MB) | Faster long-context prefill and decode (higa2515 external indexers) |
 | **loop** | 3-pass looped core (layers 24..39) | `ckpt_200.safetensors` + `model-mtp.safetensors` | Looped-Qwen3.8-27B adapter and calibrated MTP (sliderforthewin) |
 | **loop-qsa** | Combined 3-pass Looped + QSA (recommended default) | Both of the above | Independent per-pass KV, GDN, and QSA index caches + Twindex `.twx` |
@@ -198,6 +200,7 @@ All can be chosen with `xestrata --setup`. Whether they read images is also list
 | --- | --- | ---: | --- |
 | **Qwen3.8-27B** | 27B (dense) | 8 GB (VRAM 16-32 GB) | a 27B dense model that reads images; QSA, Looped, and Looped + QSA share one base |
 | **Qwen3.8-27B (YASAKANI)** | 27B (dense) | 8 GB (VRAM 12-32 GB) | reads images too; `.yskn` trellis quantization (`lightweight` 8.4 GB, `fastest` 10.3 GB, `quality` 12.4 GB, `max-quality` 15.7 GB); `Loop QSA` is #2 in first-install order |
+| **Qwen3.8-27B (IQR-V4)** | 27B (dense) | 8 GB (VRAM 12-32 GB) | single-file `.rad` container (all 15 sizes from `iq2r-v4` 10.9 GB to `iq8r-v4` 29.6 GB) with embedded tokenizer, BF16 vision and DFlash 2 drafter; supports QSA, Looped, and `cvec` |
 | **Ornith-1.5** | 35B (3B a token) | 21-80 GB | reads images too; a PC with less RAM |
 | **llm-jp-4.1** | 32B (3B a token) | 30-73 GB | a thinking model for Japanese and English |
 | **Qwen3.6-35B-A3B** | 35B (3B a token) | 31-46 GB | a thinking model that reads images; a PC with less RAM |

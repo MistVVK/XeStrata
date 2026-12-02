@@ -851,9 +851,21 @@ const uint8_t* RadReader::find_plane(const RadFileEntry& e, std::string_view rol
 
 bool RadReader::get_i(std::string_view key, int64_t& out) const noexcept {
     for (const auto& kv : meta_) {
-        if (kv.type == kRadKvInt && key == str(kv.key)) {
+        if (key != str(kv.key)) continue;
+        if (kv.type == kRadKvInt) {
             out = kv.v.i;
             return true;
+        }
+        if (kv.type == kRadKvStr) {
+            const char* s = str(kv.v.s);
+            if (s != nullptr && *s != '\0') {
+                char* end = nullptr;
+                const long long v = std::strtoll(s, &end, 10);
+                if (end != s && *end == '\0') {
+                    out = static_cast<int64_t>(v);
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -861,14 +873,24 @@ bool RadReader::get_i(std::string_view key, int64_t& out) const noexcept {
 
 bool RadReader::get_f(std::string_view key, double& out) const noexcept {
     for (const auto& kv : meta_) {
-        if (key == str(kv.key)) {
-            if (kv.type == kRadKvF64) {
-                out = kv.v.f;
-                return true;
-            }
-            if (kv.type == kRadKvInt) {
-                out = static_cast<double>(kv.v.i);
-                return true;
+        if (key != str(kv.key)) continue;
+        if (kv.type == kRadKvF64) {
+            out = kv.v.f;
+            return true;
+        }
+        if (kv.type == kRadKvInt) {
+            out = static_cast<double>(kv.v.i);
+            return true;
+        }
+        if (kv.type == kRadKvStr) {
+            const char* s = str(kv.v.s);
+            if (s != nullptr && *s != '\0') {
+                char* end = nullptr;
+                const double v = std::strtod(s, &end);
+                if (end != s && *end == '\0') {
+                    out = v;
+                    return true;
+                }
             }
         }
     }

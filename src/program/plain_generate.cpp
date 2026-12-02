@@ -22,6 +22,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/strata_manifest.hpp"
+#include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/yskn.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_cache.hpp"
@@ -37,6 +38,7 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/dflash2.hpp"
 #include "strata/core/bdraft2_runner.hpp"
+#include "strata/core/rad_dflash2_runner.hpp"
 #include "strata/core/window_rows.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/core/auto_pick.hpp"
@@ -131,6 +133,16 @@ std::string architecture(const std::string& path) {
         return man.arch;
     }
     if (strata::artifact::is_yskn_text_file(path)) return "inkling2_loop";   // a .yskn v2 Inkling-2-Mini text model
+    if (strata::rad::RadReader::probe(path)) {
+        strata::rad::RadReader rd;
+        std::string err;
+        if (!rd.open(path, err)) throw std::runtime_error(err);
+        std::string a(rd.arch_id());
+        if (a.empty()) {
+            if (const char* s = rd.get_s("general.architecture")) a = s;
+        }
+        return a == "inkling2" ? std::string("inkling2_loop") : a;
+    }
     const GgufModel m = GgufModel::open(path);
     const MetaValue* a = m.meta().get("general.architecture");
     if (a == nullptr || a->type != MetaType::STRING) return std::string();
@@ -146,7 +158,7 @@ bool is_ernie_arch(const std::string& arch) {
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
     if (arch.empty() || is_ernie_arch(arch) || strata::artifact::is_strata_file(path) ||
-        strata::artifact::is_yskn_text_file(path))
+        strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path))
         return false;
     try {
         const GgufModel m = GgufModel::open(path);
@@ -192,6 +204,18 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
         ids.erase(std::remove(ids.begin(), ids.end(), -1), ids.end());
         return ids;
     }
+    if (strata::rad::RadReader::probe(path)) {
+        strata::rad::RadReader rd;
+        std::string err;
+        if (rd.open(path, err) && rd.vocab()) {
+            const auto& vh = *rd.vocab().hdr;
+            if (vh.eos >= 0 && static_cast<uint32_t>(vh.eos) < vh.n_tokens) ids.push_back(vh.eos);
+            if (vh.eot >= 0 && static_cast<uint32_t>(vh.eot) < vh.n_tokens &&
+                std::find(ids.begin(), ids.end(), vh.eot) == ids.end())
+                ids.push_back(vh.eot);
+        }
+        return ids;
+    }
     try {
         const GgufModel m = GgufModel::open(path);
         for (const char* key :
@@ -210,6 +234,17 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
     if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
+    if (strata::rad::RadReader::probe(path)) {
+        strata::rad::RadReader rd;
+        std::string err;
+        if (!rd.open(path, err) || !rd.vocab() || text == nullptr) return -1;
+        const auto& v = rd.vocab();
+        const std::string_view needle(text);
+        for (uint32_t i = 0; i < v.hdr->n_tokens; ++i) {
+            if (std::string_view(rd.str(v.tok_text[i])) == needle) return static_cast<int32_t>(i);
+        }
+        return -1;
+    }
     try {
         return (int32_t) GgufModel::open(path).meta().string_index("tokenizer.ggml.tokens", text);
     } catch (const std::exception&) {
@@ -273,7 +308,8 @@ bool wants_wide_window(const strata::core::PlainOptions& opt, bool serve) {
     if (!serve || (opt.draft != "auto" && opt.draft != "dflash2") || opt.draft_model.empty() ||
         !opt.split_at.empty() || opt.split_auto || opt.batch_slots != 0 || opt.cpu || opt.pipeline_windows >= 2 ||
         !strata::spec::probe_enabled() ||
-        std::filesystem::path(opt.draft_model).extension() == ".yskn")
+        std::filesystem::path(opt.draft_model).extension() == ".yskn" ||
+        strata::rad::RadReader::probe(opt.draft_model))
         return false;
     strata::core::Dflash2Drafter::PackShape shape;
     std::string err;
@@ -697,13 +733,16 @@ constexpr int64_t kProbeFreeMib = 160;
 struct PlainDrafters {
     strata::core::Dflash2Drafter df2;
     strata::core::Bdraft2Runner bdraft;
+    strata::core::RadDflash2Runner rad_df2;
     bool is_bdraft = false;
+    bool is_rad_df2 = false;
     strata::core::Dflash2Drafter::PackShape shape;
     std::string pack;
     bool deferred = false;   ///< auto: loaded at the end of the --serve start, to be measured
     bool loaded = false;
     bool borrowed = false;   ///< the expert tier gave up room for the 16-row windows' copies (give_back)
     int window = strata::core::Dflash2Drafter::kRows;   ///< the anchor and its drafts, as far as the model's copies allow
+    bool is_block_drafter() const { return is_bdraft || is_rad_df2; }
 
     /// The pack must be the model's (its hidden size, its vocabulary, its taps inside the layers); then loaded on
     /// the model's GPU, bound to its embedding (a row at a time on the host) and its head (the drafts' subset, or the
@@ -720,6 +759,17 @@ struct PlainDrafters {
             err = "the model's windows hold no DFlash2 taps (its layers " + std::to_string(model.n_taps()) + " of " +
                   std::to_string(shape.taps.size()) + ")";
             return false;
+        }
+        if (is_rad_df2) {
+            if (!rad_df2.load(pack, model, 0, err, keep_free)) return false;
+            if (!model.set_window_drafts(rad_df2.block_size() - 1, err)) { rad_df2.release(); return false; }
+            window = std::min(rad_df2.block_size(), model.window_drafts() + 1);
+            if (window < 2) { err = "rad dflash2: no verification window"; release(model); return false; }
+            loaded = true;
+            std::fprintf(stderr, "xestrata (%s): embedded DFlash2 drafter %s: window %d, %.0f MiB of VRAM%s\n",
+                         arch.c_str(), pack.c_str(), window, (double) rad_df2.bytes() / 1048576.0,
+                         rad_df2.uses_u2_head() ? " (u2 + rescore)" : " (full head)");
+            return true;
         }
         if (is_bdraft) {
             const auto head = std::filesystem::path(pack).parent_path() / "bdraft2_k8.shead";
@@ -800,22 +850,32 @@ struct PlainDrafters {
         return true;
     }
     bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold, std::string& err) {
+        if (is_rad_df2) return rad_df2.begin_request(ids, n, resume, cold, err);
         return is_bdraft ? bdraft.begin_request(ids, n, resume, cold, err) : df2.begin_request(ids, n, resume, cold);
     }
     bool context(const float* taps, int64_t rows, int64_t pos, std::string& err) {
+        if (is_rad_df2) return rad_df2.context(taps, rows, pos, err);
         return is_bdraft ? bdraft.context(taps, rows, pos, err) : df2.context(taps, rows, pos, err);
     }
     bool draft(const float* taps, int rows, int64_t pos, int32_t anchor, int32_t* out, float* prob, std::string& err) {
+        if (is_rad_df2) return rad_df2.draft(taps, rows, pos, anchor, out, prob, err);
         return is_bdraft ? bdraft.draft(taps, rows, pos, anchor, out, prob, err)
                          : df2.draft(taps, rows, pos, anchor, out, prob, err);
     }
+    bool draft_after_prompt(int32_t anchor, int64_t pos, int32_t* out, float* prob, std::string& err) {
+        if (is_rad_df2) return rad_df2.draft(anchor, pos, out, prob, err);
+        return bdraft.draft(anchor, pos, out, prob, err);
+    }
     void note_rows(const int32_t* ids, int64_t n, int64_t pos) {
-        if (is_bdraft) bdraft.note_rows(ids, n, pos); else df2.note_rows(ids, n, pos);
+        if (is_rad_df2) rad_df2.note_rows(ids, n, pos);
+        else if (is_bdraft) bdraft.note_rows(ids, n, pos);
+        else df2.note_rows(ids, n, pos);
     }
     /// Released from VRAM and RAM, the model's taps off and its windows' extra copies freed (as without the pack)
     void release(strata::core::PlainModel& model) {
         df2.release();
         bdraft.release();
+        rad_df2.release();
         loaded = deferred = false;
         model.taps_off();
         std::string e;
@@ -1239,7 +1299,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (v.measured && static_mode < 0) static_selected = v.df2_static;
         if (v.measured && strata::core::wide_window() == strata::core::WideWindow::Auto) block_selected = v.df2_block;
         const strata::spec::Drafter df2_kind =
-            dr.is_bdraft ? strata::spec::Drafter::Bdraft2 : strata::spec::Drafter::Df2;
+            dr.is_block_drafter() ? strata::spec::Drafter::Bdraft2 : strata::spec::Drafter::Df2;
         strata::spec::Drafter keep = v.measured ? v.keep : model.drafts() > 0 ? strata::spec::Drafter::Mtp : df2_kind;
         // DFlash2 kept only where the VRAM it took from the reserve leaves the reserve the start had (a long prompt's
         // buffers come out of it).  Not --draft dflash2's: it was loaded before the tier, which was sized around it, so
@@ -1273,7 +1333,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // the 8-row window measured faster: the 16-row window's recurrent copies go back, and the expert tier that
         // gave up their room grows back into it; no VRAM is kept for windows that are not taken (RX 9060 XT,
         // Qwen3.6-35B-A3B, 32K: 8 rows 66.6 tok/s, 16 rows 63.8, 2026-11-15)
-        if (dr.loaded && !dr.is_bdraft && v.measured && block_selected == 0 &&
+        if (dr.loaded && !dr.is_block_drafter() && v.measured && block_selected == 0 &&
             dr.window > strata::core::Dflash2Drafter::kRows) {
             const long long f0 = free_mib();
             const int64_t slots0 = model.slots();
@@ -1297,8 +1357,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::fprintf(stderr, "xestrata (%s): drafting: %s; VRAM free %lld MiB before the measurement, %lld with every "
                              "drafter loaded, %lld now\n", arch.c_str(),
                      dr.loaded
-                         ? (dr.is_bdraft ? (dr.bdraft.uses_shead() ? "bdraft2 (SHEAD 512)" : "bdraft2 (full head)")
-                                         : "DFlash2")
+                         ? (dr.is_bdraft
+                                ? (dr.bdraft.uses_shead() ? "bdraft2 (SHEAD 512)" : "bdraft2 (full head)")
+                                : dr.is_rad_df2
+                                      ? (dr.rad_df2.uses_u2_head() ? "dflash2 (.rad u2+rescore)"
+                                                                   : "dflash2 (.rad full head)")
+                                      : "DFlash2")
                      : drafting_off    ? "no drafter"
                                        : ("the MTP layer, window " + std::to_string(model.drafts() + 1)).c_str(),
                      (long long) (probe_free0 >> 20), free_during, free_mib());
@@ -1314,8 +1378,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         const bool want_arms = probe_ok && (((opt.draft == "auto" || opt.spec_auto) &&
                                               (model.drafts() > 0 || dr.deferred)) ||
                                              (dr.loaded && dr.is_bdraft && dr.bdraft.head_auto()) ||
-                                             (dr.loaded && !dr.is_bdraft && static_mode < 0 && static_drafter.loaded()) ||
-                                             (dr.loaded && !dr.is_bdraft && dr.window >= strata::kernels::kWindowMaxT &&
+                                             (dr.loaded && !dr.is_block_drafter() && static_mode < 0 && static_drafter.loaded()) ||
+                                             (dr.loaded && !dr.is_block_drafter() && dr.window >= strata::kernels::kWindowMaxT &&
                                               strata::core::wide_window() == strata::core::WideWindow::Auto));
         size_t fb = 0, tb = 0;
         strata::gpu::mem_info(&fb, &tb);
@@ -1329,7 +1393,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 dr.release(model);
             } else {
             // the pack, its buffers and logits (about), and the 8-row window's recurrent copies
-            const int64_t need = (int64_t) dr.shape.bytes + (dr.is_bdraft ? (128ll << 20) : (256ll << 20)) +
+            const int64_t need = (int64_t) dr.shape.bytes + (dr.is_block_drafter() ? (128ll << 20) : (256ll << 20)) +
                                  (int64_t) model.window_drafts_bytes(strata::core::Dflash2Drafter::kDrafts);
             // measured only where it could stay: the reserve still free beside it (probe_finish's rule); GLM-5.3-Flash on
             // the B70 left 230 MiB beside it, was measured for 128 s and could not stay
@@ -1363,21 +1427,33 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             dr.release(model);
         }
         if (want_arms) {
-            probe_arms = strata::spec::DraftProbe::arms(model.drafts() > 0, dr.loaded && !dr.is_bdraft,
+            probe_arms = strata::spec::DraftProbe::arms(model.drafts() > 0, dr.loaded && !dr.is_block_drafter(),
                 opt.draft == "auto", model.drafts() + 1, opt.spec_auto, dr.window,
                 static_mode < 0 && static_drafter.loaded(),
                 dr.window < strata::kernels::kWindowMaxT ? 0 : strata::core::wide_window() == strata::core::WideWindow::On ? 1
                     : strata::core::wide_window() == strata::core::WideWindow::Auto ? 2 : 0,
                 static_mode == 1, /*dspark=*/false, /*dspark_spec=*/8,
-                dr.loaded && dr.is_bdraft, dr.window,
+                dr.loaded && dr.is_block_drafter(), dr.window,
                 dr.loaded && dr.is_bdraft && dr.bdraft.head_auto());
         }
         std::vector<int32_t> prompt;
         if (probe_arms.size() >= 2 && !strata::artifact::is_strata_file(opt.gguf) &&
             !strata::artifact::is_yskn_text_file(opt.gguf)) {
             try {
-                const strata::GgufFile vf(opt.gguf);
-                prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                if (strata::rad::RadReader::probe(opt.gguf)) {
+                    strata::rad::RadReader rd;
+                    std::string rerr;
+                    if (rd.open(opt.gguf, rerr) && rd.vocab()) {
+                        const auto& v = rd.vocab();
+                        std::vector<std::string> toks;
+                        toks.reserve(v.hdr->n_tokens);
+                        for (uint32_t i = 0; i < v.hdr->n_tokens; ++i) toks.emplace_back(rd.str(v.tok_text[i]));
+                        prompt = strata::spec::probe_prompt(toks);
+                    }
+                } else {
+                    const strata::GgufFile vf(opt.gguf);
+                    prompt = strata::spec::probe_prompt(vf.string_array("tokenizer.ggml.tokens"));
+                }
             } catch (const std::exception& ex) {
                 std::fprintf(stderr, "xestrata (%s): the drafters are not measured (the vocabulary: %s)\n", arch.c_str(),
                              ex.what());
@@ -1755,7 +1831,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (arm.drafter == strata::spec::Drafter::Bdraft2) dr.bdraft.set_probe_shead(arm.shead);
         }
         const int64_t df2_short0 = dr.df2.rounds_short, df2_wide0 = dr.df2.rounds_wide;
-        const bool req_static = req_df2 && !dr.is_bdraft && (probe_running && req_probe >= -1
+        const bool req_static = req_df2 && !dr.is_block_drafter() && (probe_running && req_probe >= -1
             ? probe_arms[(size_t) std::max(req_probe, 0)].static_table : static_selected);
         const int req_block = probe_running && req_probe >= -1
             ? probe_arms[(size_t) std::max(req_probe, 0)].block : block_selected;
@@ -2575,10 +2651,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             omega.observe_committed(next);
         }
         if (spec && !req_prefill && !model.spec_start(next, (int64_t) live.size(), err, req_df2 || model.drafts() == 0)) ok = false;
-        if (ok && spec && req_df2 && !req_prefill && dr.is_bdraft && dr.loaded && max_new > 1 &&
+        if (ok && spec && req_df2 && !req_prefill && dr.is_block_drafter() && dr.loaded && max_new > 1 &&
             (int64_t) live.size() + 1 < opt.max_cells && std::find(eos.begin(), eos.end(), next) == eos.end()) {
             d2_started = Clock::now();
-            if (!dr.bdraft.draft(next, (int64_t) live.size(), d2, d2p, err)) ok = false;
+            if (!dr.draft_after_prompt(next, (int64_t) live.size(), d2, d2p, err)) ok = false;
             else d2_have = true;
         }
         std::vector<int32_t> pend;
@@ -2654,8 +2730,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         !ce.tokens.empty() && (ce.is_edit || ce.match_len > copy_prop.match_len);
                     if (copy_prop.n > 0 && !ce_stronger) {
                         strata::spec::HybridDraftController::Request hreq;
-                        hreq.neural_kind = dr.is_bdraft ? strata::spec::DrafterKind::BDraft2
-                                                        : strata::spec::DrafterKind::DFlash2;
+                        hreq.neural_kind = dr.is_block_drafter() ? strata::spec::DrafterKind::BDraft2
+                                                                 : strata::spec::DrafterKind::DFlash2;
                         hreq.neural_t = n_ext + 1;
                         hreq.neural_draft_ms = last_d2_ms;
                         hreq.copy_k = copy_prop.n;
@@ -2799,8 +2875,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
                     if (next_cp.n >= df2_cap - 1 && next_cp.contiguous && next_cp.match_len >= 24) {
                         strata::spec::HybridDraftController::Request nreq;
-                        nreq.neural_kind = dr.is_bdraft ? strata::spec::DrafterKind::BDraft2
-                                                        : strata::spec::DrafterKind::DFlash2;
+                        nreq.neural_kind = dr.is_block_drafter() ? strata::spec::DrafterKind::BDraft2
+                                                                 : strata::spec::DrafterKind::DFlash2;
                         nreq.neural_t = df2_cap;
                         nreq.neural_expected_toks = d2_acc_ema;
                         nreq.neural_draft_ms = last_d2_ms;
@@ -2829,7 +2905,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                     const bool wide = dr.window >= strata::kernels::kWindowMaxT &&
                         (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                     d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
-                    if (!dr.is_bdraft) dr.df2.set_block_rows(d2_width);
+                    if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
                     d2_started = Clock::now();
                     if (!dr.draft(model.tap_dev(), last_sub_emit, last_sub_p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                         ok = false;
@@ -3035,7 +3111,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         const bool wide = dr.window >= strata::kernels::kWindowMaxT &&
                             (req_block == 1 || (req_block == 2 && block_policy.choose(0, 0, true) == strata::spec::DrafterPolicy::Df2));
                         d2_width = wide ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
-                        if (!dr.is_bdraft) dr.df2.set_block_rows(d2_width);
+                        if (!dr.is_block_drafter()) dr.df2.set_block_rows(d2_width);
                         d2_started = Clock::now();
                         if (!dr.draft(model.tap_dev(), n_emit, p0, out[(size_t) n_emit - 1], d2, d2p, err)) {
                             ok = false;
@@ -3095,7 +3171,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                      (double) (model.file_read_bytes() - file_bytes0) / 1e6, (int64_t) (n_end - resume),
                                      (int64_t) (model.offloaded() - offload0), ""});
         std::fflush(stdout);
-        if (req_df2 && !dr.is_bdraft && strata::env_auto("DF2_BLOCK_LOG") == 1)
+        if (req_df2 && !dr.is_block_drafter() && strata::env_auto("DF2_BLOCK_LOG") == 1)
             std::fprintf(stderr, "xestrata dflash2: block rounds 8=%lld 16=%lld static=%d\n",
                          (long long) (dr.df2.rounds_short - df2_short0), (long long) (dr.df2.rounds_wide - df2_wide0),
                          (int) req_static);
@@ -4005,21 +4081,43 @@ int plain_main(int argc, char** argv) {
     // alone and stays so when the MTP wins.  auto without --serve: the MTP.
     PlainDrafters dr;
     {
+        const std::string draft_path =
+            !opt.draft_model.empty()
+                ? opt.draft_model
+                : (strata::core::RadDflash2Runner::has_drafter(opt.gguf) ? opt.gguf : std::string());
         const bool is_ink2_drafter =
-            !opt.draft_model.empty() && strata::yskn::probe_kind(opt.draft_model) == strata::yskn::ModelKind::Inkling2Drafter;
+            !draft_path.empty() && strata::yskn::probe_kind(draft_path) == strata::yskn::ModelKind::Inkling2Drafter;
         const bool want = !is_ernie_arch(arch) && !is_ink2_drafter && (opt.draft == "dflash2" || opt.draft == "auto") &&
-                          !opt.draft_model.empty() && opt.split_at.empty() && !opt.split_auto &&
+                          !draft_path.empty() && opt.split_at.empty() && !opt.split_auto &&
                           opt.batch_slots == 0 && !opt.cpu;
         if (opt.draft == "dflash2" && (!want || !serve)) {
-            std::fprintf(stderr, "xestrata (%s): --draft dflash2 needs --serve, --draft-model PACK, one GPU and no "
-                                 "--batch\n", arch.c_str());
+            std::fprintf(stderr, "xestrata (%s): --draft dflash2 needs --serve, --draft-model PACK (or a .rad model "
+                                 "with an embedded drafter), one GPU and no --batch\n", arch.c_str());
             return 2;
         }
-        dr.is_bdraft = want && std::filesystem::path(opt.draft_model).extension() == ".yskn";
+        dr.is_bdraft = want && std::filesystem::path(draft_path).extension() == ".yskn";
+        dr.is_rad_df2 = want && !dr.is_bdraft && strata::rad::RadReader::probe(draft_path) &&
+                        strata::core::RadDflash2Runner::has_drafter(draft_path);
         bool shape_ok = true;
-        if (want && dr.is_bdraft) {
+        if (want && dr.is_rad_df2) {
             try {
-                const strata::yskn::Container c(opt.draft_model);
+                strata::rad::RadReader r;
+                if (!r.open(draft_path, err)) throw std::runtime_error(err);
+                if (!strata::core::RadDflash2Runner::taps(draft_path, dr.shape.taps, err))
+                    throw std::runtime_error(err);
+                int64_t h = 0, v = 0;
+                if (!r.get_i("draft.hidden_size", h) || h <= 0)
+                    throw std::runtime_error("rad dflash2: missing draft.hidden_size");
+                if (!r.get_i("vocab_size", v) || v <= 0) {
+                    if (const auto* e = r.find("dflash.sel_pred")) v = e->shape[0];
+                }
+                dr.shape.hidden = static_cast<int>(h);
+                dr.shape.vocab = static_cast<int>(v);
+                dr.shape.bytes = strata::core::RadDflash2Runner::estimate_bytes(draft_path);
+            } catch (const std::exception& e) { err = e.what(); shape_ok = false; }
+        } else if (want && dr.is_bdraft) {
+            try {
+                const strata::yskn::Container c(draft_path);
                 const auto& d = c.model();
                 if (d.arch != "bdraft2" || d.target_layers.size() != 5)
                     throw std::runtime_error("bdraft2: invalid draft model");
@@ -4029,12 +4127,12 @@ int plain_main(int argc, char** argv) {
                 dr.shape.bytes = c.size();
                 const char* sh_env = strata::env_get("BDRAFT_SHEAD");
                 if (sh_env != nullptr && (std::strcmp(sh_env, "on") == 0 || std::strcmp(sh_env, "1") == 0)) {
-                    const auto head = std::filesystem::path(opt.draft_model).parent_path() / "bdraft2_k8.shead";
+                    const auto head = std::filesystem::path(draft_path).parent_path() / "bdraft2_k8.shead";
                     if (std::filesystem::is_regular_file(head)) dr.shape.bytes += std::filesystem::file_size(head);
                 }
             } catch (const std::exception& e) { err = e.what(); shape_ok = false; }
         } else if (want) {
-            shape_ok = strata::core::Dflash2Drafter::read_shape(opt.draft_model, dr.shape, err);
+            shape_ok = strata::core::Dflash2Drafter::read_shape(draft_path, dr.shape, err);
         }
         if (want && !shape_ok) {
             std::fprintf(stderr, "xestrata (%s): %s%s\n", arch.c_str(), err.c_str(),
@@ -4044,8 +4142,8 @@ int plain_main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata (%s): --draft auto without --serve: the MTP layer drafts (--serve measures "
                                  "the drafters at its start)\n", arch.c_str());
         } else if (want) {
-            dr.pack = opt.draft_model;
-            if (!dr.is_bdraft)
+            dr.pack = draft_path;
+            if (!dr.is_block_drafter())
                 dr.df2.set_capacity_rows(opt.max_t > strata::kernels::kVerifyNarrowT &&
                                          strata::core::window_rows_cap() >= strata::kernels::kWindowMaxT
                                              ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT);
@@ -4075,9 +4173,9 @@ int plain_main(int argc, char** argv) {
         // the 8-row window's copies before the tier; the 16-row window's where it is asked for (--wide-window on) or,
         // under auto, where the tier cannot give up their room while they are measured (not elastic); an elastic tier
         // gives it up then and keeps it only where they are faster
-        opt.draft_windows = !dr.is_bdraft && strata::core::wide_window() == strata::core::WideWindow::On
+        opt.draft_windows = !dr.is_block_drafter() && strata::core::wide_window() == strata::core::WideWindow::On
                                 ? dr.df2.capacity_rows() - 1 : strata::core::Dflash2Drafter::kDrafts;
-        if (dr.is_bdraft) {
+        if (dr.is_block_drafter()) {
             opt.draft_reserve_bytes = dr.shape.bytes + (128ull << 20);
         } else {
             // (a tier that cannot give their room up later leaves it in the load: PlainOptions::draft_windows_wide)
@@ -4092,7 +4190,7 @@ int plain_main(int argc, char** argv) {
             }
         }
     }
-    if (opt.draft == "auto" && dr.is_bdraft && !dr.pack.empty() && opt.draft_reserve_bytes == 0)
+    if (opt.draft == "auto" && dr.is_block_drafter() && !dr.pack.empty() && opt.draft_reserve_bytes == 0)
         opt.draft_reserve_bytes = dr.shape.bytes + (192ull << 20);
     if (opt.ngram_chain > 0) {
         const int want_win = std::min(strata::kernels::kVerifyNarrowT, std::max(2, opt.spec) + opt.ngram_chain);

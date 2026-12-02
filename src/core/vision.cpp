@@ -20,6 +20,7 @@
 #include "strata/image/qi_gguf.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/artifact/yskn.hpp"
 #include "strata/core/gpu.hpp"
@@ -601,10 +602,161 @@ void Vision::build_inkling_vit(const std::unordered_map<std::string, VitTensor>&
     if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
 }
 
+// Reads the embedded Qwen3-VL / Qwen3.5 ViT weights (`v.*`) and `vision_config.*` metadata from a .rad v2 container.
+bool Vision::read_rad(const std::string& path, std::string& err) {
+    try {
+        rad::RadReader r;
+        if (!r.open(path, err)) return false;
+        if (r.find("v.patch.weight") == nullptr) {
+            err = "vision: " + path + " has no embedded vision tower (v.patch.weight)";
+            return false;
+        }
+        has_cls_ = false;
+        neox_rope_ = true;
+        align_corners_ = true;
+        gelu_erf_mlp_ = false;
+        if (const char* act = r.get_s("vision_config.hidden_act");
+            act != nullptr && std::strcmp(act, "gelu") == 0) {
+            gelu_erf_mlp_ = true;
+        }
+        auto get_i = [&](const char* k, int64_t def) -> int64_t {
+            int64_t v = 0;
+            return (r.get_i(k, v) && v > 0) ? v : def;
+        };
+        C_ = get_i("vision_config.hidden_size", 1152);
+        heads_ = get_i("vision_config.num_heads", 16);
+        ffn_ = get_i("vision_config.intermediate_size", 4304);
+        patch_ = get_i("vision_config.patch_size", 16);
+        merge_ = get_i("vision_config.spatial_merge_size", 2);
+        out_dim_ = get_i("vision_config.out_hidden_size", 4096);
+        const int64_t layers = get_i("vision_config.depth", 27);
+        const int64_t temporal = get_i("vision_config.temporal_patch_size", 2);
+        double eps_d = 1e-6;
+        if (r.get_f("vision_config.layer_norm_eps", eps_d) && eps_d > 0.0) eps_ = (float) eps_d;
+        else eps_ = 1e-6f;
+        if (C_ <= 0 || heads_ <= 0 || patch_ <= 0 || merge_ <= 0 || layers <= 0)
+            throw std::runtime_error("vision: bad vision_config in " + path);
+        hd_ = C_ / heads_;
+        if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+
+        auto read_f32 = [&](const std::string& name, std::vector<int64_t>* shape_out = nullptr) -> std::vector<float> {
+            const auto* e = r.find(name);
+            if (e == nullptr) throw std::runtime_error("vision: missing .rad tensor " + name);
+            uint64_t total = 1;
+            if (shape_out) shape_out->clear();
+            for (uint32_t d = 0; d < e->rank; ++d) {
+                total *= (uint64_t) e->shape[d];
+                if (shape_out) shape_out->push_back(e->shape[d]);
+            }
+            const rad::RadFilePlane* pc = nullptr;
+            const rad::RadEncPlane* ec = nullptr;
+            const uint8_t* ptr = r.find_plane(*e, "codes", &pc, &ec);
+            if (!ptr) throw std::runtime_error("vision: missing codes plane for " + name);
+            int gtype = -1;
+            if (ec->dtype == rad::kRadF32) gtype = kTypeF32;
+            else if (ec->dtype == rad::kRadBf16) gtype = kTypeBF16;
+            else if (ec->dtype == rad::kRadF16) gtype = kTypeF16;
+            else throw std::runtime_error("vision: unsupported .rad dtype for " + name);
+            std::vector<float> out((size_t) total);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = weight_at(ptr, gtype, i);
+            return out;
+        };
+
+        auto rad_norm = [&](const std::string& name) -> Norm {
+            const std::vector<float> w = read_f32(name + ".weight");
+            const std::vector<float> b = read_f32(name + ".bias");
+            if ((int64_t) w.size() != C_ || (int64_t) b.size() != C_)
+                throw std::runtime_error("vision: bad norm size for " + name);
+            return {upload_f32(w.data(), C_), upload_f32(b.data(), C_)};
+        };
+
+        auto rad_lin = [&](const std::string& name) -> W {
+            std::vector<int64_t> sh;
+            const std::vector<float> w = read_f32(name + ".weight", &sh);
+            if (sh.size() != 2) throw std::runtime_error("vision: expected 2D weight " + name);
+            const int64_t n = sh[0], k = sh[1];
+            std::vector<float> b;
+            const float* bp = nullptr;
+            if (r.find(name + ".bias") != nullptr) {
+                b = read_f32(name + ".bias");
+                if ((int64_t) b.size() != n) throw std::runtime_error("vision: bad bias size for " + name);
+                bp = b.data();
+            }
+            return linear_from_f32(n, k, w.data(), bp);
+        };
+
+        // Patch embedding: v.patch.weight [C, 3, temporal, patch, patch] (sum temporal frames) + v.patch.bias [C].
+        std::vector<int64_t> psh;
+        const std::vector<float> pw_raw = read_f32("v.patch.weight", &psh);
+        const std::vector<float> pb = read_f32("v.patch.bias");
+        const int64_t pk = 3 * patch_ * patch_;
+        if ((int64_t) pb.size() != C_) throw std::runtime_error("vision: v.patch.bias size mismatch");
+        std::vector<float> pw((size_t) (C_ * pk), 0.0f);
+        if (psh.size() == 5 && psh[0] == C_ && psh[1] == 3 && psh[2] == temporal && psh[3] == patch_ && psh[4] == patch_) {
+            const int64_t pp = patch_ * patch_;
+            for (int64_t o = 0; o < C_; ++o)
+                for (int64_t c = 0; c < 3; ++c)
+                    for (int64_t t = 0; t < temporal; ++t) {
+                        const float* src = pw_raw.data() + ((o * 3 + c) * temporal + t) * pp;
+                        float* dst = pw.data() + (o * 3 + c) * pp;
+                        for (int64_t i = 0; i < pp; ++i) dst[i] += src[i];
+                    }
+        } else if ((int64_t) pw_raw.size() == C_ * pk) {
+            pw = pw_raw;
+        } else {
+            throw std::runtime_error("vision: unexpected v.patch.weight shape in " + path);
+        }
+        if (pool_) {
+            patch16_ = linear_from_f32(C_, pk, pw.data(), pb.data());
+        } else {
+            weight_bytes_ += (uint64_t) (C_ * pk) * 2 + (uint64_t) C_ * 4;
+            if (!dry_) {
+                std::vector<uint16_t> h((size_t) (C_ * pk));
+                for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw[i]);
+                uint16_t* d = image::alloc<uint16_t>(allocs_, (int64_t) h.size(), "vision");
+                put(d, h.data(), h.size() * 2);
+                patch_w_ = d;
+                patch_b_ = upload_f32(pb.data(), C_);
+                weight_bytes_ -= (uint64_t) C_ * 4;   // upload_f32 already accounted for bias
+            }
+        }
+
+        // Learned position embeddings: v.pos.weight [grid*grid, C].
+        std::vector<int64_t> pos_sh;
+        pos_ = read_f32("v.pos.weight", &pos_sh);
+        if (pos_sh.size() != 2 || pos_sh[1] != C_)
+            throw std::runtime_error("vision: unexpected v.pos.weight shape in " + path);
+        grid_ = (int64_t) std::lround(std::sqrt((double) pos_sh[0]));
+        if (grid_ * grid_ != pos_sh[0]) throw std::runtime_error("vision: non-square v.pos.weight in " + path);
+
+        layers_.clear();
+        layers_.reserve((size_t) layers);
+        for (int64_t i = 0; i < layers; ++i) {
+            const std::string p = "v.blk." + std::to_string(i) + ".";
+            Layer l;
+            l.ln1 = rad_norm(p + "norm1");
+            l.ln2 = rad_norm(p + "norm2");
+            l.qkv = rad_lin(p + "qkv");
+            l.o = rad_lin(p + "proj");
+            l.up = rad_lin(p + "fc1");
+            l.down = rad_lin(p + "fc2");
+            layers_.push_back(std::move(l));
+        }
+        final_ = {rad_norm("v.merger.norm"), rad_lin("v.merger.fc1"), rad_lin("v.merger.fc2")};
+        if (final_.fc1.k != C_ * merge_ * merge_) throw std::runtime_error("vision: merger fc1 input mismatch");
+        if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: merger fc2 output mismatch");
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 // The file's shape and weights, each placed where the encoder runs (open: the GPU, open_cpu: the host, int8)
 bool Vision::read(const std::string& path, std::string& err) {
     if (is_strata_file(path)) return read_strata(path, err);
     if (is_yskn_file(path)) return read_yskn(path, err);
+    if (rad::RadReader::probe(path)) return read_rad(path, err);
     try {
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* pt = g_->get("clip.vision.projector_type");

@@ -124,13 +124,13 @@ SenseNova の 9B dense モデルです。32 層を 2 筋の mHC で 56 回通し
 Qwen の 27B 密モデル（64 層: GatedDeltaNet 48 層 + 全注意 16 層、24 Q / 4 KV ヘッド、head_dim 256）です。
 文章と画像（**`[画像入力対応]`**、Unsloth の `mmproj-BF16.gguf`）を読み、256K の文脈を受けます。ライセンスは Apache-2.0 です。
 
-`xestrata --setup` の `qwen3.8-27b` の下で、**YASAKANI**（`.yskn`）・**Unsloth**（GGUF）・**ConceptCountry**（重み編集 GGUF）の 3 配布元 × 4 系統（`original` / `qsa` / `loop` / `loop-qsa`）を選べ、同じベースファイルを重複ダウンロードせずに共有します（旧 HauhauCS・huihui-ai の GGUF ファミリーは廃止し互換エイリアスを維持）。
-全系統で **MTP**・**Twindex `.twx`**（[MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal)、推奨スケール `:1.3`）が既定で有効になります。
+`xestrata --setup` の `qwen3.8-27b` の下で、**YASAKANI**（`.yskn`）・**IQR-V4**（`.rad` v2、`StillDeadcode/qwen3.8-27b-iqr-v4` の全 15 サイズ：`iq2r-v4`〜`iq8r-v4`、BF16 ビジョンタワーと DFlash 2 下書き同梱）・**Unsloth**（GGUF）・**ConceptCountry**（重み編集 GGUF）の 4 配布元 × 4 系統（`original` / `qsa` / `loop` / `loop-qsa`）を選べ、同じベースファイルを重複ダウンロードせずに共有します（旧 HauhauCS・huihui-ai の GGUF ファミリーは廃止し互換エイリアスを維持）。
+全系統で **MTP**（IQR-V4 / YASAKANI の素・QSA 系では同梱または専用 DFlash 2 下書き）・**Twindex `.twx`**（[MistVVK/Qwen3.8-27B-QSA-Twindex](https://huggingface.co/MistVVK/Qwen3.8-27B-QSA-Twindex)）・拒否の方向の除去ベクトル（[MistVVK/Qwen3.8-27B-Refusal-Removal](https://huggingface.co/MistVVK/Qwen3.8-27B-Refusal-Removal)、推奨スケール `:1.3`）が既定で有効になります。
 **Qwen3.8-27B YASAKANI Loop QSA**（`qwen38-yasakani-loop-qsa`）は通常の初回おすすめ 2 位です。
 
 | 系統 | 構成 | 追加ファイル | 特徴 |
 | --- | --- | --- | --- |
-| **original** | 通常の 64 層密モデル | なし | ベースライン（MTP / YASAKANI では `bdraft2_k8` DFlash 2 を使用可） |
+| **original** | 通常の 64 層密モデル | なし | ベースライン（MTP / YASAKANI は `bdraft2_k8`、IQR-V4 は `.rad` 同梱 DFlash 2 を使用可） |
 | **qsa** | 全注意 16 層に QSA を適用 | `qsa-indexers.safetensors`（約 210 MB） | 長文の prefill / decode を高速化（higa2515 の外部 indexer） |
 | **loop** | 核の 16 層（24..39）を 3 周実行 | `ckpt_200.safetensors` + `model-mtp.safetensors` | Looped-Qwen3.8-27B アダプター + 較正済み MTP 層（sliderforthewin） |
 | **loop-qsa** | Looped（3 周）と QSA の併用（既定おすすめ） | 上の両方 | pass 独立の KV・GDN・QSA インデクサ状態 + Twindex `.twx` で併用 |
@@ -159,6 +159,7 @@ Baidu の **ERNIE-5.5**（`ERNIE-5.5-Flash-Preview`）は、手動選択専用�
 | --- | --- | ---: | --- |
 | **Qwen3.8-27B** | 270 億（密） | 8 GB（VRAM は 16〜32 GB） | 画像も読む 27B 密モデル。QSA・Looped・Looped + QSA を同一ベースで切替可能 |
 | **Qwen3.8-27B（YASAKANI）** | 270 億（密） | 8 GB（VRAM は 12〜32 GB） | 画像も読む `.yskn` トレリス量子化（`lightweight` 8.4 GB・`fastest` 10.3 GB・`quality` 12.4 GB・`max-quality` 15.7 GB）。`Loop QSA` は初回おすすめ 2 位 |
+| **Qwen3.8-27B（IQR-V4）** | 270 億（密） | 8 GB（VRAM は 12〜32 GB） | 単一 `.rad` コンテナ（`iq2r-v4` 10.9 GB〜`iq8r-v4` 29.6 GB の全 15 サイズ）。トークナイザ・BF16 ビジョン・DFlash 2 下書き同梱、QSA / Looped / `cvec` 併用可 |
 | **Ornith-1.5** | 350 億（1 トークンで 30 億） | 21〜80 GB | 画像も読む。RAM の少ない PC 向け |
 | **llm-jp-4.1** | 320 億（1 トークンで 30 億） | 30〜73 GB | 日本語と英語の思考するモデル |
 | **Qwen3.6-35B-A3B** | 350 億（1 トークンで 30 億） | 31〜46 GB | 画像も読む思考するモデル。RAM の少ない PC 向け |

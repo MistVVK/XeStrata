@@ -17,6 +17,7 @@
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
+#include "strata/artifact/rad_reader.hpp"
 #include "strata/core/ernie5_5_layout.hpp"
 #include "strata/core/kv_elastic.hpp"
 #include "strata/core/kv_grow_hold.hpp"
@@ -2005,6 +2006,22 @@ int check_model(const std::string& gguf) {
     if (std::filesystem::is_directory(gguf) && strata::core::ernie5_5::is_ernie5_5_dir(gguf)) {
         std::printf("{\"ok\":true,\"arch\":\"ernie5_5_moe\",\"experts\":[{\"types\":\"MXFP4/MXFP4/MXFP4\","
                     "\"blocks\":[1]}],\"ple\":\"\",\"problems\":[]}\n");
+        return 0;
+    }
+    if (strata::rad::RadReader::probe(gguf)) {
+        strata::rad::RadReader rd;
+        std::string rerr;
+        if (!rd.open(gguf, rerr)) {
+            std::printf("{\"ok\":false,\"arch\":\"\",\"experts\":[],\"ple\":\"\",\"problems\":[%s]}\n",
+                        quote(rerr).c_str());
+            return 0;
+        }
+        std::string rarch(rd.arch_id());
+        if (rarch.empty()) {
+            if (const char* s = rd.get_s("general.architecture")) rarch = s;
+        }
+        std::printf("{\"ok\":true,\"arch\":%s,\"experts\":[],\"ple\":\"\",\"problems\":[]}\n",
+                    quote(rarch).c_str());
         return 0;
     }
     try {
