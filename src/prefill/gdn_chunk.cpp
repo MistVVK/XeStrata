@@ -1585,6 +1585,37 @@ struct GdnChunkPrepXmx {
     }
 };
 
+// Compile-time struct pack of joint_matrix registers + fold-expression unroller.
+// Intel IGC rejects __spirv_AccessChain on pointers to CooperativeMatrixKHR arrays when Clang declines to unroll
+// a loop over a C array of joint_matrix; distinct struct members indexed by compile-time I guarantee SSA registers.
+template<typename T, int N>
+struct MatPack {
+    T head;
+    MatPack<T, N - 1> tail;
+    template<int I>
+    T& get() {
+        if constexpr (I == 0) return head;
+        else return tail.template get<I - 1>();
+    }
+};
+template<typename T>
+struct MatPack<T, 1> {
+    T head;
+    template<int I>
+    T& get() {
+        static_assert(I == 0);
+        return head;
+    }
+};
+template<typename F, size_t... Is>
+inline void unroll_seq(F&& f, std::index_sequence<Is...>) {
+    (f(std::integral_constant<int, (int) Is>{}), ...);
+}
+template<int N, typename F>
+inline void unroll_c(F&& f) {
+    unroll_seq(f, std::make_index_sequence<(size_t) N>{});
+}
+
 // Fast CK_TC=32 Intel XMX scan (P=0 Xe2 8x16x16 / P=1 Xe1 8x8x16, probe-verified col-linear layout: lane holds column
 // `lane`, rows 0..7). Uses VNNI-packed ext_intel_packed B tiles written via coalesced 32-bit half2 stores (avoiding
 // joint_matrix_apply on use::b, which loses the B70: iq_mmq_kernels.hpp), skips upper-triangular T/P blocks, reads V
@@ -1645,12 +1676,13 @@ struct GdnChunkScanXmx {
             const int c0 = cg * CPW + g * TN, col = c0 + lane;
             float* scol = state + (size_t) vh * S + (size_t) col;
 
-            typename Ops::C sacc[RT];
-#pragma unroll
-            for (int j = 0; j < RT; ++j) {
-                Ops::zero(sg, sacc[j]);
-                each(sg, sacc[j], [&](float& x, int i) { x = scol[(size_t) (j * TM + i) * RS]; });
-            }
+            MatPack<typename Ops::C, RT> sacc;
+            unroll_c<RT>([&](auto jc) {
+                constexpr int j = jc.value;
+                auto& s = sacc.template get<j>();
+                Ops::zero(sg, s);
+                each(sg, s, [&](float& x, int i) { x = scol[(size_t) (j * TM + i) * RS]; });
+            });
 
             const size_t o_sg = H_WG + (size_t) g * H_SG;
             const auto bw_hi = local_as<uint32_t>(at(lh, o_sg));
@@ -1705,51 +1737,48 @@ struct GdnChunkScanXmx {
                 sycl::group_barrier(it.get_group());   // (1) chunk staged
 
                 // (a) X = K S0 and Q S0: each state VNNI-packed B slice feeds all MT=4 A tiles (2x reuse vs CK=16)
-                typename Ops::C qs[MT], x[MT];
-#pragma unroll
-                for (int m = 0; m < MT; ++m) {
-                    Ops::zero(sg, x[m]);
-                    Ops::zero(sg, qs[m]);
-                }
-#pragma unroll
-                for (int kk = 0; kk < KT; ++kk) {
+                MatPack<typename Ops::C, MT> qs, x;
+                unroll_c<MT>([&](auto mc) {
+                    constexpr int m = mc.value;
+                    Ops::zero(sg, x.template get<m>());
+                    Ops::zero(sg, qs.template get<m>());
+                });
+                unroll_c<KT>([&](auto kkc) {
+                    constexpr int kk = kkc.value;
                     float sv[16];
-                    each(sg, sacc[2 * kk], [&](float& v, int i) { sv[i] = v; });
-                    each(sg, sacc[2 * kk + 1], [&](float& v, int i) { sv[8 + i] = v; });
+                    each(sg, sacc.template get<2 * kk>(), [&](float& v, int i) { sv[i] = v; });
+                    each(sg, sacc.template get<2 * kk + 1>(), [&](float& v, int i) { sv[8 + i] = v; });
                     pack_store_b(sv, true);
                     sycl::group_barrier(sg);
                     Bp bhi, blo;
                     mx::joint_matrix_load(sg, bhi, at(lh, o_sg), (size_t) (2 * TN));
                     mx::joint_matrix_load(sg, blo, at(lh, o_sg + (size_t) TK * TN), (size_t) (2 * TN));
-#pragma unroll
-                    for (int m = 0; m < MT; ++m) {
+                    unroll_c<MT>([&](auto mc) {
+                        constexpr int m = mc.value;
                         typename Ops::A a;
                         Ops::load(sg, a, at(lh, O_SK + (size_t) (m * TM * KP + kk * TK)), KP);
-                        Ops::mad(sg, x[m], a, bhi);
-                        Ops::mad(sg, x[m], a, blo);
+                        Ops::mad(sg, x.template get<m>(), a, bhi);
+                        Ops::mad(sg, x.template get<m>(), a, blo);
                         Ops::load(sg, a, at(lh, O_SQ + (size_t) (m * TM * KP + kk * TK)), KP);
-                        Ops::mad(sg, qs[m], a, bhi);
-                    }
+                        Ops::mad(sg, qs.template get<m>(), a, bhi);
+                    });
                     sycl::group_barrier(sg);
-                }
+                });
 
                 // (b)-(c) Y = beta (V - e X) -> D = T Y (3-product hi/lo; lower-triangular T skips T_{01} = 0).
-                // Keep all joint_matrix array subscripts compile-time constants (no runtime-indexed lambda),
-                // because Intel IGC rejects __spirv_AccessChain on pointers to CooperativeMatrixKHR arrays.
-                typename Ops::C d[MT];
-#pragma unroll
-                for (int m = 0; m < MT; ++m) Ops::zero(sg, d[m]);
-#pragma unroll
-                for (int blk = 0; blk < 2; ++blk) {
+                MatPack<typename Ops::C, MT> d;
+                unroll_c<MT>([&](auto mc) { Ops::zero(sg, d.template get<mc.value>()); });
+                unroll_c<2>([&](auto blkc) {
+                    constexpr int blk = blkc.value;
                     float yv[16];
-                    const int tbase = blk * 16;
-                    each(sg, x[2 * blk], [&](float& v, int i) {
+                    constexpr int tbase = blk * 16;
+                    each(sg, x.template get<2 * blk>(), [&](float& v, int i) {
                         const int t = tbase + i;
                         const float vv =
                             t < n ? h[(size_t) (tb + t) * C + (size_t) (2 * HK * S + vh * S + col)] : 0.0f;
                         yv[i] = lf[O_SB + (size_t) t] * (vv - lf[O_SE + (size_t) t] * v);
                     });
-                    each(sg, x[2 * blk + 1], [&](float& v, int i) {
+                    each(sg, x.template get<2 * blk + 1>(), [&](float& v, int i) {
                         const int t = tbase + 8 + i;
                         const float vv =
                             t < n ? h[(size_t) (tb + t) * C + (size_t) (2 * HK * S + vh * S + col)] : 0.0f;
@@ -1760,48 +1789,49 @@ struct GdnChunkScanXmx {
                     Bp bhi, blo;
                     mx::joint_matrix_load(sg, bhi, at(lh, o_sg), (size_t) (2 * TN));
                     mx::joint_matrix_load(sg, blo, at(lh, o_sg + (size_t) TK * TN), (size_t) (2 * TN));
-#pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (m >= blk * 2) {
+                    unroll_c<MT>([&](auto mc) {
+                        constexpr int m = mc.value;
+                        if constexpr (m >= blk * 2) {
                             typename Ops::A ahi, a_lo;
                             Ops::load(sg, ahi, at(lh, O_ST + (size_t) (m * TM * KTP_T + blk * 16)), KTP_T);
                             Ops::load(sg, a_lo, at(lh, O_STL + (size_t) (m * TM * KTP_T + blk * 16)), KTP_T);
-                            Ops::mad(sg, d[m], ahi, bhi);
-                            Ops::mad(sg, d[m], ahi, blo);
-                            Ops::mad(sg, d[m], a_lo, bhi);
+                            Ops::mad(sg, d.template get<m>(), ahi, bhi);
+                            Ops::mad(sg, d.template get<m>(), ahi, blo);
+                            Ops::mad(sg, d.template get<m>(), a_lo, bhi);
                         }
-                    }
+                    });
                     sycl::group_barrier(sg);
-                }
+                });
 
                 // (d)-(e) O = e Q S0 + P D (lower-triangular P skips P_{01} = 0)
-#pragma unroll
-                for (int m = 0; m < MT; ++m)
-                    each(sg, qs[m], [&](float& v, int i) { v *= lf[O_SE + (size_t) (m * TM + i)]; });
-#pragma unroll
-                for (int blk = 0; blk < 2; ++blk) {
+                unroll_c<MT>([&](auto mc) {
+                    constexpr int m = mc.value;
+                    each(sg, qs.template get<m>(), [&](float& v, int i) { v *= lf[O_SE + (size_t) (m * TM + i)]; });
+                });
+                unroll_c<2>([&](auto blkc) {
+                    constexpr int blk = blkc.value;
                     float dv[16];
-                    each(sg, d[2 * blk], [&](float& v, int i) { dv[i] = v; });
-                    each(sg, d[2 * blk + 1], [&](float& v, int i) { dv[8 + i] = v; });
+                    each(sg, d.template get<2 * blk>(), [&](float& v, int i) { dv[i] = v; });
+                    each(sg, d.template get<2 * blk + 1>(), [&](float& v, int i) { dv[8 + i] = v; });
                     pack_store_b(dv, false);
                     sycl::group_barrier(sg);
                     Bp b;
                     mx::joint_matrix_load(sg, b, at(lh, o_sg), (size_t) (2 * TN));
-#pragma unroll
-                    for (int m = 0; m < MT; ++m) {
-                        if (m >= blk * 2) {
+                    unroll_c<MT>([&](auto mc) {
+                        constexpr int m = mc.value;
+                        if constexpr (m >= blk * 2) {
                             typename Ops::A a;
                             Ops::load(sg, a, at(lh, O_SP + (size_t) (m * TM * KTP_T + blk * 16)), KTP_T);
-                            Ops::mad(sg, qs[m], a, b);
+                            Ops::mad(sg, qs.template get<m>(), a, b);
                         }
-                    }
+                    });
                     sycl::group_barrier(sg);
-                }
+                });
 
                 [[maybe_unused]] float ov[CK_TC];
-#pragma unroll
-                for (int m = 0; m < MT; ++m)
-                    each(sg, qs[m], [&](float& v, int i) {
+                unroll_c<MT>([&](auto mc) {
+                    constexpr int m = mc.value;
+                    each(sg, qs.template get<m>(), [&](float& v, int i) {
                         const int t = m * TM + i;
                         const float o = v * osc;
                         if constexpr (NORM) {
@@ -1812,35 +1842,38 @@ struct GdnChunkScanXmx {
                             y[(size_t) (tb + t) * RS + (size_t) vh * S + (size_t) col] = o;
                         }
                     });
+                });
 
                 // (f)-(g) S = e_L S + K^T (f D)
                 {
                     const float el = lf[O_SE + CK_TC - 1];
-#pragma unroll
-                    for (int j = 0; j < RT; ++j) each(sg, sacc[j], [&](float& v, int) { v *= el; });
-#pragma unroll
-                    for (int blk = 0; blk < 2; ++blk) {
+                    unroll_c<RT>([&](auto jc) {
+                        each(sg, sacc.template get<jc.value>(), [&](float& v, int) { v *= el; });
+                    });
+                    unroll_c<2>([&](auto blkc) {
+                        constexpr int blk = blkc.value;
                         float fdv[16];
-                        const int tbase = blk * 16;
-                        each(sg, d[2 * blk], [&](float& v, int i) { fdv[i] = v * lf[O_SF + (size_t) (tbase + i)]; });
-                        each(sg, d[2 * blk + 1],
+                        constexpr int tbase = blk * 16;
+                        each(sg, d.template get<2 * blk>(),
+                             [&](float& v, int i) { fdv[i] = v * lf[O_SF + (size_t) (tbase + i)]; });
+                        each(sg, d.template get<2 * blk + 1>(),
                              [&](float& v, int i) { fdv[8 + i] = v * lf[O_SF + (size_t) (tbase + 8 + i)]; });
                         pack_store_b(fdv, true);
                         sycl::group_barrier(sg);
                         Bp bhi, blo;
                         mx::joint_matrix_load(sg, bhi, at(lh, o_sg), (size_t) (2 * TN));
                         mx::joint_matrix_load(sg, blo, at(lh, o_sg + (size_t) TK * TN), (size_t) (2 * TN));
-#pragma unroll
-                        for (int j = 0; j < RT; ++j) {
+                        unroll_c<RT>([&](auto jc) {
+                            constexpr int j = jc.value;
                             typename Ops::A ahi, a_lo;
                             Ops::load(sg, ahi, at(lh, O_SKT + (size_t) (j * TM * KTP_TC + tbase)), KTP_TC);
                             Ops::load(sg, a_lo, at(lh, O_SKTL + (size_t) (j * TM * KTP_TC + tbase)), KTP_TC);
-                            Ops::mad(sg, sacc[j], ahi, bhi);
-                            Ops::mad(sg, sacc[j], ahi, blo);
-                            Ops::mad(sg, sacc[j], a_lo, bhi);
-                        }
+                            Ops::mad(sg, sacc.template get<j>(), ahi, bhi);
+                            Ops::mad(sg, sacc.template get<j>(), ahi, blo);
+                            Ops::mad(sg, sacc.template get<j>(), a_lo, bhi);
+                        });
                         sycl::group_barrier(sg);
-                    }
+                    });
                 }
                 sycl::group_barrier(it.get_group());   // (2) shared memory reads done and O_SN visible
 
@@ -1858,9 +1891,10 @@ struct GdnChunkScanXmx {
                 }
             }
 
-#pragma unroll
-            for (int j = 0; j < RT; ++j)
-                each(sg, sacc[j], [&](float& x, int i) { scol[(size_t) (j * TM + i) * RS] = x; });
+            unroll_c<RT>([&](auto jc) {
+                constexpr int j = jc.value;
+                each(sg, sacc.template get<j>(), [&](float& x, int i) { scol[(size_t) (j * TM + i) * RS] = x; });
+            });
         }
 #else
         (void) it;
