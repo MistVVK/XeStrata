@@ -1073,7 +1073,8 @@ void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mi
 
 bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std::vector<int32_t>& shadow,
                               std::string& err) {
-    constexpr size_t kMaxUpdates = 64;
+    // 128 * 8 = 1024 B keeps the kernel argument block under Level Zero's 2048 B limit.
+    constexpr size_t kMaxUpdates = 128;
     struct Update { uint32_t index; int32_t slot; };
     std::array<Update, kMaxUpdates> patch{};
     if (shadow.size() == res.size() && res.size() <= std::numeric_limits<uint32_t>::max()) {
@@ -1195,7 +1196,7 @@ int fetch_groups_fixed() {
     static const int fixed = [] {
         const char* v = strata::env_get("FETCH_GROUPS");
         const long f = v == nullptr ? 0 : std::strtol(v, nullptr, 10);
-        return f > 0 ? (int) f : 0;
+        return f > 0 ? (int) std::min(f, 4096L) : 0;
     }();
     return fixed;
 }
@@ -1203,17 +1204,23 @@ int fetch_groups_default(sycl::queue& q) {
     return std::max(16, 2 * (int) q.get_device().get_info<sycl::info::device::max_compute_units>());
 }
 sycl::event fetch_blobs_on(sycl::queue& q, const unsigned long long* src, const int32_t* n, uint8_t* dst, long long per,
-                           size_t groups) {
+                           int cap, size_t groups, const unsigned long long* dst_slots = nullptr) {
     // a 16-byte clang vector: through sycl::uint4, NVPTX moved each 16 bytes as two 8-byte loads, and these loads
     // cross PCIe (RTX 4070: 858 us a call against upstream's 801)
     using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
     auto* d = reinterpret_cast<u32x4*>(dst);
     const size_t items = groups * 256;
+    const long long limit = (long long) cap;
     return q.parallel_for(sycl::nd_range<1>(items, 256), [=](sycl::nd_item<1> it) {
-        const long long total = (long long) *n * per;
-        for (long long i = (long long) it.get_global_id(0); i < total; i += (long long) items) {
+        const long long nb = (long long) *n < limit ? (long long) *n : limit;
+        const long long total = nb * per;
+        const long long stride = (long long) it.get_global_range(0);
+        for (long long i = (long long) it.get_global_id(0); i < total; i += stride) {
             const long long k = i / per, off = i - k * per;
-            d[i] = reinterpret_cast<const u32x4*>(src[k])[off];
+            if (k < 0 || k >= limit) break;
+            const unsigned long long ad = dst_slots != nullptr ? dst_slots[k] : 0ull;
+            u32x4* out_k = ad != 0ull ? reinterpret_cast<u32x4*>(ad) : (d + k * per);
+            out_k[off] = reinterpret_cast<const u32x4*>(src[k])[off];
         }
     });
 }
@@ -1248,7 +1255,7 @@ void fetch_blobs_tune(void* stream) {
         for (int round = 0; round < 5; ++round)
             for (size_t c = 0; c < counts.size(); ++c) {
                 const auto t0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < 8; ++i) fetch_blobs_on(q, src, n, dst, per, (size_t) counts[c]);
+                for (int i = 0; i < 8; ++i) fetch_blobs_on(q, src, n, dst, per, nb, (size_t) counts[c]);
                 q.wait();
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 if (round > 0 && (t_min[c] == 0.0 || us < t_min[c])) t_min[c] = us;
@@ -1264,13 +1271,15 @@ void fetch_blobs_tune(void* stream) {
     });
 }
 
-void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                 const unsigned long long* dst_slots) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) fail("fetch_blobs: blob size must be a multiple of 16");
     auto& q = Q(stream);
     const int fixed = fetch_groups_fixed();
     const int groups = fixed > 0 ? fixed : fetch_groups().get(q.get_device(), [&] { return fetch_groups_default(q); });
-    done(stream, fetch_blobs_on(q, src, n, dst, (long long) (blob_bytes / 16), (size_t) groups), "fetch_blobs");
+    done(stream, fetch_blobs_on(q, src, n, dst, (long long) (blob_bytes / 16), cap, (size_t) groups, dst_slots),
+         "fetch_blobs");
 }
 
 void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8_t* dst, int64_t stride, int cap,
@@ -1304,12 +1313,16 @@ void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8
     done(stream, event, "fetch_r1q2_blobs");
 }
 
-void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
+void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
+                 const unsigned long long* dst_slots) {
     const unsigned long long b = (unsigned long long) base;
     const long long bytes = (long long) blob_bytes;
     const auto e = Q(stream).parallel_for(sycl::range<1>(128), [=](sycl::id<1> id) {
         const int k = (int) id[0];
-        if (k < *n) ptr[k] = b + (unsigned long long) k * (unsigned long long) bytes;
+        if (k < *n) {
+            const unsigned long long ad = dst_slots != nullptr ? dst_slots[k] : 0ull;
+            ptr[k] = ad != 0ull ? ad : b + (unsigned long long) k * (unsigned long long) bytes;
+        }
     });
     done(stream, e, "rebase_ptrs");
 }

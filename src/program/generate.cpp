@@ -2382,6 +2382,43 @@ bool pcie_move_if_pays(strata::core::ExpertDispatch& d, bool overlap, const stra
     return true;
 }
 
+// XESTRATA_ADAPT_FETCH (0 = off, 1 = alongside adaptive tier, 2 = replace tier copies on covered layers, auto/unset =
+// 2 on single-GPU miss-heavy cards holding < 70% of the model's experts with kernel-readable pinned RAM): PCIe-fetched
+// hot misses copy straight into evicted VRAM cache slots instead of staging, avoiding redundant tier copies.
+void setup_adapt_fetch(strata::core::ExpertDispatch& d, std::vector<int32_t>& host_res, int64_t n_layers,
+                       int64_t n_expert, int64_t cache_slots, const strata::core::GpuPlanSink* sink, bool can_fetch,
+                       const char* who) {
+    d.fetch_admit = 0;
+    d.res_mut = nullptr;
+    d.fetch_avail.clear();
+    d.res_dirty = false;
+    d.fetch_admitted = 0;
+    const int64_t total_experts = n_layers * n_expert;
+    const char* ev = strata::env_get("ADAPT_FETCH");
+    int want = -1;
+    if (ev != nullptr && *ev != '\0' && std::strcmp(ev, "auto") != 0)
+        want = std::clamp((int) std::strtol(ev, nullptr, 10), 0, 2);
+    const bool ok = can_fetch && !host_res.empty() && !d.usage.empty() && sink != nullptr && sink->dst2 != nullptr &&
+                    sink->pcie_mode == 2 && d.src != nullptr && d.src->pcie_layer(0) && d.pcie_num > 0 &&
+                    d.remote_count == 0 && !strata::kernels::cpu::expert_layout().mixed();
+    const int mode = want >= 0 ? (ok ? want : 0)
+                               : (ok && cache_slots > 0 && total_experts > 0 && cache_slots * 100 < total_experts * 70 ? 2 : 0);
+    if (mode <= 0) return;
+    d.fetch_admit = mode;
+    d.res_mut = host_res.data();
+    d.fetch_avail.assign((size_t) n_layers, 0);
+    if (const char* v = strata::env_get("ADAPT_FETCH_MIN"); v != nullptr && *v != '\0')
+        d.fetch_min = std::max(0.0f, (float) std::strtod(v, nullptr));
+    if (const char* v = strata::env_get("ADAPT_FETCH_MARGIN"); v != nullptr && *v != '\0')
+        d.fetch_margin = std::max(0.0f, (float) std::strtod(v, nullptr));
+    if (const char* v = strata::env_get("ADAPT_FETCH_CAP"); v != nullptr && *v != '\0')
+        d.fetch_admit_cap = std::clamp((int) std::strtol(v, nullptr, 10), 1, 16);
+    std::fprintf(stderr, "%s: XESTRATA_ADAPT_FETCH=%d: the PCIe share admits up to %d hot misses/layer (routed >= %.2f "
+                         "and +%.2f over victim) straight into VRAM%s\n",
+                 who, d.fetch_admit, d.fetch_admit_cap, (double) d.fetch_min, (double) d.fetch_margin,
+                 d.fetch_admit == 2 ? "; the tier's own copies are off on covered layers" : "");
+}
+
 // The adaptive tier's period when --adapt-every is not given: core/expert_tier's auto_adapt_period, by the CPU pool's
 // share of the verify windows (the other models' engine gives it its own windows' share).
 using strata::core::kAdaptDecideAt;
@@ -10238,6 +10275,9 @@ int main(int argc, char** argv) {
                              strata::core::tail_skip_rank());
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        setup_adapt_fetch(drive.d, host_res, g.n_layers, g.n_expert, xcache.slots(), ver.plan_sink(),
+                          !multi_gpu && !pipe && !o.adapt_async && o.batch <= 0 && !src.complement_ready(),
+                          "xestrata serve");
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -10328,6 +10368,11 @@ int main(int argc, char** argv) {
                           drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
                           [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
                           lay.mixed(), swap_fits, swap_cap);
+            if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
+                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+                    return (size_t) s.layer < drive.d.fetch_avail.size() && drive.d.fetch_avail[(size_t) s.layer] != 0;
+                }), swaps.end());
+            }
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -15534,6 +15579,13 @@ int main(int argc, char** argv) {
                         drive.d.layers = 0;
                         drive.d.experts = 0;
                         drive.d.failed = false;
+                        if (drive.d.fetch_admit > 0) {
+                            drive.d.res_mut = pending.empty() ? host_res.data() : nullptr;
+                            if (drive.d.res_dirty) {
+                                res_upload();
+                                drive.d.res_dirty = false;
+                            }
+                        }
                         if (!from_sfx && !first_window && cur_mtp && mtp.coupled() && mtp.n_draft_dists() > 0)
                             ver.set_draft_dists(mtp.draft_dists(), mtp.n_draft_dists());
                         else
@@ -17266,6 +17318,8 @@ int main(int argc, char** argv) {
         pcie_move_if_pays(drive.d, ver.fetch_branch(), saved_prefill_stats, host_res, o.spec);
         const int64_t pcie0 = drive.d.pcie_experts;
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        setup_adapt_fetch(drive.d, host_res, g.n_layers, g.n_expert, xcache.slots(), ver.plan_sink(),
+                          !multi_gpu && !src.complement_ready(), "xestrata generate");
         {
             std::vector<int64_t> seen;   // the whole prompt
             seed_usage_from_prompt(drive.d.usage, saved_prefill_stats, seen, g.n_expert, 4 * (int64_t) o.adapt_every, o.adapt_decay);
@@ -17360,6 +17414,11 @@ int main(int argc, char** argv) {
                           drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_min_gain,
                           [](int64_t) { return 0; }, [&](int64_t l, int32_t e) { return helper_holds(drive.d, l, e); },
                           lay.mixed(), swap_fits, swap_cap);
+            if (drive.d.fetch_admit == 2 && !drive.d.fetch_avail.empty()) {
+                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+                    return (size_t) s.layer < drive.d.fetch_avail.size() && drive.d.fetch_avail[(size_t) s.layer] != 0;
+                }), swaps.end());
+            }
             if (const int64_t cap = adapt_round_cap(o.adapt_swaps, o.adapt_every, o.adapt_mib_per_token);
                 (int64_t) swaps.size() > cap)
                 swaps.resize((size_t) cap);
@@ -17711,6 +17770,13 @@ int main(int argc, char** argv) {
                 const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - lag0).count();
                 strata::core::adapt_lag_window(wait_ms + (lag_now > 1 ? (double) (lag_now - 1) * (double) n_swaps *
                                                                            per_expert_ms : 0.0));
+            }
+            if (drive.d.fetch_admit > 0) {
+                drive.d.res_mut = pending.empty() ? host_res.data() : nullptr;
+                if (drive.d.res_dirty) {
+                    if (d_res != nullptr && !upload_residency()) return 1;
+                    drive.d.res_dirty = false;
+                }
             }
             bool ran_tree = false;
             strata::spec::SpecTree omega_tree;
@@ -18229,6 +18295,9 @@ int main(int argc, char** argv) {
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %lld tokens, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, (long long) adapt_period, ms_adapt / (double) rounds);
+        if (rounds > 0 && drive.d.fetch_admitted > 0)
+            std::printf("%-24s %lld experts admitted from the PCIe share (%.2f a round)\n", "fetch admission",
+                        (long long) drive.d.fetch_admitted, (double) drive.d.fetch_admitted / (double) rounds);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),

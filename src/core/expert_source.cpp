@@ -4529,6 +4529,13 @@ bool measure_cpu_expert_one_ms(ExpertDispatch& d, int64_t n_layers, double& c, i
     return true;
 }
 
+bool ExpertDispatch::fetch_can(int64_t layer) const {
+    return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->dst2 != nullptr &&
+           plan->pcie_mode == 2 && src != nullptr && src->pcie_layer(layer) && remote_count == 0 &&
+           cache_base != nullptr && (cache_blob > 0 || cache_slot_off != nullptr) &&
+           !strata::kernels::cpu::expert_layout().mixed();
+}
+
 int pcie_split_m(const PcieSplitTimes& t, bool overlap, int f, int h) {
     if (f <= 0) return 0;
     const double hits = h > 0 ? t.q0 + t.q * h : 0.0;
@@ -4942,6 +4949,54 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const uint8_t* dma_src[64];
         size_t dma_bytes[64];
         int64_t pcie_i0[64];
+        // XESTRATA_ADAPT_FETCH: select the layer's hottest misses and copy admission-qualified ones straight into
+        // evicted VRAM cache slots (dst2) while computing them on the GPU, avoiding redundant adaptive-tier copies.
+        const bool fetch_on = pcie_ok && d.fetch_can(d.layers);
+        const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+        const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+        bool pick[kMaxWindowEntries];
+        int32_t admit_vic[kMaxWindowEntries];
+        if (fetch_on) {
+            if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
+            int mq[kMaxWindowEntries], nm = 0;
+            for (int q = 0; q < nd; ++q) {
+                pick[q] = false;
+                admit_vic[q] = -1;
+                const int32_t e = ids[distinct[q]];
+                if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[lb + (size_t) e] < 0 &&
+                    d.src->pinned(d.layers, e))
+                    mq[nm++] = q;
+            }
+            std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+            const int cap_a = std::min<int>({d.fetch_admit_cap, nm, (int) P.staging_cap, 64});
+            int32_t vic[64];
+            int nv = 0;
+            if (cap_a > 0) {
+                for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
+                    if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0) continue;
+                    if (nv < cap_a) vic[nv++] = e;
+                    else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
+                    else continue;
+                    for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
+                }
+            }
+            int admit_n = 0;
+            for (int j = 0; j < cap_a && j < nv; ++j) {
+                const int q = mq[j];
+                const int32_t e = ids[distinct[q]], v = vic[j];
+                if (use[e] < d.fetch_min || use[e] < use[v] + d.fetch_margin) break;
+                admit_vic[q] = v;
+                ++admit_n;
+            }
+            const int m_eff = std::max(m, admit_n);
+            for (int j = 0; j < m_eff && j < nm; ++j) pick[mq[j]] = true;
+            for (int64_t i = 0; i < n; ++i)
+                if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
+            if ((size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
+        }
+        int32_t pcie_vic[64];
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -4965,7 +5020,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;   // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
+                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         // pinned() first: blob() is a file read with the GGUF in place (upstream cacffa9)
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
@@ -4973,6 +5028,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             dma_src[fetches] = src;
                             dma_bytes[fetches] = (size_t) lay.blob_bytes(d.layers, e);
                             pcie_i0[fetches] = i0;
+                            pcie_vic[fetches] = fetch_on ? admit_vic[q] : -1;
                             ++fetches;
                         }
                     }
@@ -5008,6 +5064,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++entries;
                 }
             ++d.pcie_experts;
+        }
+        if (P.dst2 != nullptr) {
+            for (int q = 0; q < fetches; ++q) {
+                P.dst2[q] = 0ull;
+                if (fetch_on && pcie_vic[q] >= 0) {
+                    const int32_t v = pcie_vic[q];
+                    const int32_t e = ids[pcie_i0[q]];
+                    const int32_t slot = d.res_mut[lb + (size_t) v];
+                    if (slot >= 0) {
+                        P.dst2[q] = (unsigned long long) (d.cache_base +
+                                                          (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                            : (size_t) slot * (size_t) d.cache_blob));
+                        d.res_mut[lb + (size_t) v] = -1;
+                        d.res_mut[lb + (size_t) e] = slot;
+                        ++d.fetch_admitted;
+                        d.res_dirty = true;
+                    }
+                }
+            }
         }
         P.start2[fetches] = entries;
         P.counts[0] = groups;

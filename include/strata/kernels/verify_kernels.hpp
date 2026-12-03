@@ -132,9 +132,10 @@ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_t
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream);
 
 /// Plan v0.3 P6: copy *n (device memory) blobs of `blob_bytes` from mapped host memory (src[k], device aliases)
-/// into dst + k * blob_bytes with coalesced 16-byte loads - the PCIe share of a layer's missed experts, staged
-/// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
-void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+/// into `dst_slots[k]` when `dst_slots != nullptr && dst_slots[k] != 0`, else dst + k * blob_bytes with coalesced
+/// 16-byte loads - the PCIe share of a layer's missed experts, staged or admitted straight into VRAM.
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                 const unsigned long long* dst_slots = nullptr);
 /// R1Q2: copy each expert's exact size, derived from its K pair, into slots stride bytes apart.
 void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8_t* dst, int64_t stride, int cap,
                       const int32_t* starts, const int32_t* entries, const int32_t* route_ids, const uint8_t* k_pairs,
@@ -142,8 +143,9 @@ void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8
 /// Measures once per device how many work-groups fetch_blobs needs to fill the link (the fewest within 2% of the
 /// fastest), so the VRAM hits beside it keep the rest of the GPU.  Before it fetch_blobs runs two a compute unit.
 void fetch_blobs_tune(void* stream);
-/// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
-void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
+/// ptr[k] = dst_slots[k] (when non-zero), else base + k * blob_bytes for k < *n (the staged/admitted copies).
+void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
+                 const unsigned long long* dst_slots = nullptr);
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).

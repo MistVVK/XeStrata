@@ -350,6 +350,9 @@ struct GpuPlanSink {
     /// copy engine.  counts[0] = VRAM groups, counts[1] = all entries, counts[2] = PCIe groups.
     unsigned long long* ptr2 = nullptr;
     int32_t* start2 = nullptr;
+    /// XESTRATA_ADAPT_FETCH (pcie_mode 2): per PCIe group, the VRAM cache slot address its blob is copied into
+    /// instead of staging (0 = staging).
+    unsigned long long* dst2 = nullptr;
     unsigned long long staging = 0;
     int64_t staging_cap = 0;
     int64_t cap = 0;
@@ -515,6 +518,18 @@ struct ExpertDispatch {
         int updates = 0;
     } split_refine;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
+    /// XESTRATA_ADAPT_FETCH (1 = alongside adaptive tier, 2 = replace tier's own copies on covered layers): PCIe
+    /// fetched misses copy directly into evicted VRAM cache slots (`dst2`) and become resident immediately.
+    int fetch_admit = 0;
+    float fetch_min = 1.0f;
+    float fetch_margin = 0.5f;
+    int fetch_admit_cap = 2;
+    int32_t* res_mut = nullptr;
+    std::vector<uint8_t> fetch_avail;
+    std::vector<uint8_t> fetch_mark;
+    bool res_dirty = false;
+    int64_t fetch_admitted = 0;
+    bool fetch_can(int64_t layer) const;
     /// STRATA_ROUTE_TAIL_SKIP=R: entries skipped (a missed expert every token of the window routes only at rank >= R)
     /// and the distinct experts behind them (neither copied nor computed)
     int64_t tail_skipped = 0;

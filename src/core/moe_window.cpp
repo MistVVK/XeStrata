@@ -53,8 +53,9 @@ bool mapped(size_t bytes, void** h, void** d) {
 }
 
 // the plan's layout for `cap` entries: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) |
-// ptr2(cap u64) | start2(cap+1)
+// ptr2(cap u64) | start2(cap+1) | pad | dst2(cap u64)
 int64_t plan_ptr_off(int64_t cap) { return ((4 + (cap + 1) + 2 * cap) + 1) & ~1ll; }
+int64_t plan_dst2_off(int64_t cap) { return ((plan_ptr_off(cap) + 4 * cap + (cap + 1) + 1) & ~1ll); }
 
 }  // namespace
 
@@ -242,7 +243,7 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
     if (!ok) { err = "moe window: mapped staging allocation failed"; return false; }
     {   // a plan for each of the two token groups a window may be cut into
         const int64_t cap = (int64_t) (T * K);
-        plan_i32_ = plan_ptr_off(cap) + 4 * cap + (cap + 1) + 1;
+        plan_i32_ = plan_dst2_off(cap) + 2 * cap;
         if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
             err = "moe window: mapped plan allocation failed";
             return false;
@@ -456,6 +457,7 @@ void MoeWindow::set_plan_slot(int grp, int groups) {
     sink_.ptr = reinterpret_cast<unsigned long long*>(base + ptr_off);
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
+    sink_.dst2 = reinterpret_cast<unsigned long long*>(base + plan_dst2_off(cap));
     const int64_t per = groups == 2 ? staging_blobs_ / 2 : staging_blobs_;   // a split window's groups halve staging
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.staging_cap = per;
@@ -722,6 +724,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
     const auto* p_ptr = reinterpret_cast<const unsigned long long*>(pl + ptr_off);
     const unsigned long long* p_ptr2 = p_ptr + capx;
     const int32_t* p_start2 = pl + ptr_off + 4 * capx;
+    const auto* p_dst2 = reinterpret_cast<const unsigned long long*>(pl + plan_dst2_off(capx));
     float* parts = parts_ + (size_t) tb * K * N;
     float* hit_out = hit_out_ + (size_t) tb * K * N;
     const float* ymiss = m_ymiss_ + (size_t) tb * K * N;
@@ -780,9 +783,9 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int groups, int t
                                   bih3_types_ + (size_t) layer * (size_t) lay.n_expert * 2,
                                   (int) f.n_embd, (int) f.n_ff, on);
             } else {
-                fetch_blobs(p_ptr2, p_counts + 2, stage, stride, (int) per, on);
+                fetch_blobs(p_ptr2, p_counts + 2, stage, stride, (int) per, on, p_dst2);
             }
-            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, stride, on);
+            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, stride, on, p_dst2);
         }
     };
     // ---- the latent MoE: A reads the D stage's q8_1 rows (row = token*G + label), U projects each route back
