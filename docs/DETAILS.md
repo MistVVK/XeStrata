@@ -22,15 +22,38 @@ The Japanese version ([DETAILS.ja.md](DETAILS.ja.md)) is the original; this is i
 
 ## Speed (measured)
 
-Every number here was measured on an Arc Pro B70 (32 GB).
+The earlier speed tables were measured on an Arc Pro B70 (32 GB).
 The machine: an i7-14700 (AVX2, no AVX-512), DDR4-3200 in two channels (about 35.5 GB/s read), the B70 at PCIe Gen5 x16,
 and the model files on a CPU-attached Gen4 x4 NVMe.
 The RTX numbers in Strata's (CUDA) README do not apply to XeStrata.
 
-The tables below are commit `58dbbe5` with the settings setup writes (images off), one code-agent prompt per length and 256 generated tokens.
+The earlier speed tables use commit `58dbbe5` with the settings setup writes (images off), one code-agent prompt per length and 256 generated tokens.
 MTP speculative decoding is on.
 "262K" is the model's full context window (a 259,942-token prompt).
 One run per cell.
+
+### Prefill and decode optimizations
+
+- **Prefill**: The engine sizes chunks from available VRAM and the workspace budget. It measures dense and quantized expert products on each GPU and uses kernels that unpack weights inside a multiply tile where supported. It groups MoE inputs on the GPU and keeps the rows for each expert in token order. Supported GPUs can replay a graph for short, fixed-shape prefill.
+- **Attention and GDN**: Paged i4r/i6r KV expands inside attention tiles instead of expanding the entire cache to FP16. Sparse attention (QSA) on supported Intel GPUs reads the union of pages selected by four queries. GDN uses a chunk scan when the GPU's matrix operations and workspace allow it.
+- **Decode and conversation resume**: MTP reuses committed KV and commits the GDN state by replaying a batch at the accepted length. Expert cache replacement uses decaying access counts. With HIP virtual memory, `XESTRATA_VMM_HOME_PIN` can keep expert physical chunks from being lent out as KV grows.
+- **Multiple GPUs and images**: For a layer split, two host buffers registered on both GPUs pass rows between stages and overlap transfers with compute (see [Multiple GPUs](MULTIGPU.md)). Image conversations keep the cache and slot ownership when they branch, and the image reader does not inherit unrelated file descriptors.
+
+### Prefill measurements by GPU
+
+The engine stayed resident and each request started without conversation reuse. Times are in ms. Warm is the second request at the same length; cold is the first request after startup, excluding startup time. Flash-Next uses the native IQ3_XXS pack, Qwen3.6-35B-A3B uses UD-Q4_K_XL, and Qwen3.8-27B and Inkling-2-Mini use `.rad` files.
+
+| GPU and model | prefill | Time (ms) |
+| --- | --- | ---: |
+| Arc Pro B70 · Flash-Next | 256 / 1K / 4K / 16K / 32K warm | 1,583.7 / 1,506.7 / 2,829.5 / 8,256.0 / 16,540.4 |
+| Arc Pro B70 · Qwen3.6-35B-A3B | 32K warm + 96 decode | 7,950.3 |
+| Arc Pro B70 · Qwen3.8-27B | 1K cold / 4K warm | 1,800.8 / 1,756.6 |
+| Arc Pro B70 · Inkling-2-Mini | 3,562 warm | 2,570.0 |
+| RX 9060 XT · Flash-Next | 32K warm | 24,161.5 |
+| RX 9060 XT · Qwen3.8-27B | 1K cold / 4K warm | 3,329.9 / 3,097.5 |
+| RX 9060 XT · Inkling-2-Mini | 3,562 warm | 3,624.4 |
+
+On the RX 9060 XT, Flash-Next with `--kv-grow` read 32K → 1K → 32K. The last 32K took 21,750.6–21,783.7 ms with `XESTRATA_VMM_HOME_PIN=0` and 21,755.4–21,759.7 ms with `=1`. All four output tokens matched for each request; expert slots were moved and returned only with `=0`.
 
 ### Prefill (tokens/s)
 

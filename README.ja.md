@@ -347,6 +347,8 @@ Intel の XMX、AMD の WMMA、NVIDIA の Tensor Core を使い、ない GPU で
 実行時ドライバからのレジスタスピル検査（`--spill-scan`）と GPU ハング保護（GPU フェイルセーフ）も 3 社の GPU で共通です。
 詳しくは [DETAILS](docs/DETAILS.ja.md#しくみ) と [XE](docs/XE.ja.md) にあります。
 
+長い入力の prefill では、空き VRAM に合わせてチャンクを決め、GPU 上でエキスパートを振り分けます。i4r/i6r のページ付き KV キャッシュは圧縮したまま読み、対応する GPU では複数のクエリで選択したページをまとめて読みます。詳しくは [prefill と decode の最適化](docs/DETAILS.ja.md#prefill-と-decode-の最適化) を参照してください。
+
 ## 開発する人へ
 
 報告やプルリクエストを送る前に、[CONTRIBUTING.ja.md](CONTRIBUTING.ja.md)（機器に依存しないこと、ライセンス、
@@ -357,7 +359,7 @@ GPL 第 7 条の追加の許可、取り込む変更の条件、報告の仕方�
 - **モデルの情報**: 版・大きさ・勧め方は [docs/MODELS.ja.md](docs/MODELS.ja.md) に集めています。
 - **速さの測り方**: `xestrata --bench`、upstream 追従の計測、リリースの表は [docs/BENCH.ja.md](docs/BENCH.ja.md) にあります。
 - **守ること**: 機器に依存しないこと、リント（`tools/lint/run.sh`）、試験、ライセンスの表示は [AGENTS.md](AGENTS.md) にあります。
-  プルリクエストには、ビルドした方式と動かした GPU・CPU を書き、確かめていないことには `unverified` と付けてください。
+  プルリクエストには、ビルドした方式と動かした GPU・CPU、確認の範囲を書いてください。
 - **upstream の取り込み**: Strata 0.2.23 までの変更を移しています。
   速くするための経路は、B70・RTX 4070・RX 9060 XT で測って速くなったものを移します
   （[docs/XE.ja.md](docs/XE.ja.md#strata-0220-の取り込み)）。

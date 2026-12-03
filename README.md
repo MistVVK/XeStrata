@@ -389,6 +389,8 @@ GPU vendors.
 Every part is explained in [docs/DETAILS.md](docs/DETAILS.md#how-it-works), and how it is done on Intel GPUs
 in [docs/XE.md](docs/XE.md).
 
+For long inputs, prefill sizes chunks to the GPU memory available and groups expert inputs on the GPU. Paged i4r/i6r KV blocks are read in compressed form; supported GPUs can read the pages selected by several queries together. See [Prefill and decode optimizations](docs/DETAILS.md#prefill-and-decode-optimizations) for details.
+
 ## For developers
 
 Before sending a report or a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md) (no dependence on the model
@@ -402,7 +404,7 @@ number, the licenses, the additional permission under GPL section 7, what goes i
   [docs/BENCH.md](docs/BENCH.md).
 - **Rules:** [AGENTS.md](AGENTS.md) covers hardware independence, the lints (`tools/lint/run.sh`), the tests and
   the license notices. A pull request says which modes it was built in and on which GPUs and CPUs it ran,
-  and marks what was not checked `unverified`.
+  and states what the checks covered.
 - **Upstream integration:** the changes of Strata up to 0.2.23 are carried over.
   Of the paths meant to be faster, those measured faster on the B70, the RTX 4070 or the RX 9060 XT are carried
   ([docs/XE.md](docs/XE.md#integration-through-strata-0220)).
