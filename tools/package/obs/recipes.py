@@ -548,6 +548,15 @@ STAGE := $(CURDIR)/debian/xestrata-free
 %:
 \tdh $@
 
+override_dh_auto_clean:
+\ttrue
+
+override_dh_auto_configure:
+\ttrue
+
+override_dh_auto_test:
+\ttrue
+
 override_dh_auto_build:
 \tset -e; \\
 \tunset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; \\
