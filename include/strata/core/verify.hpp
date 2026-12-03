@@ -303,7 +303,7 @@ public:
     /// verifier's layers) by the last window's first `rows` rows, the rows whose input was the text's (the last
     /// accepted token and the accepted drafts).  The rejected rows' routing is not counted, and neither is a row
     /// counted twice: the counts follow the text, not how it was cut into windows (window-invariant output, #152).
-    void add_routing(float* usage, int64_t n_expert, int rows, ExpertTinyLfu& tiny, const int32_t* res) const;
+    void add_routing(float* usage, int64_t n_expert, int rows) const;
     /// Record every layer's routed ids for add_routing (off: no copies).  Before the first window is captured.
     void set_route_record(bool on) { route_rec_ = on; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on

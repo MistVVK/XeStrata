@@ -534,7 +534,6 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
-    ExpertTinyLfu tiny_lfu;   ///< actual routing samples for L1 admission, independent of decayed usage
     /// The decode loop counts `usage` itself from the windows' accepted rows (Verifier::add_routing): the dispatch
     /// then leaves it alone.
     bool usage_by_window = false;

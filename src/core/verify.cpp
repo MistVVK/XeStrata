@@ -2879,7 +2879,7 @@ bool Verifier::commit_tree(const strata::spec::SpecTree& tree, const strata::spe
     return true;
 }
 
-void Verifier::add_routing(float* usage, int64_t n_expert, int rows, ExpertTinyLfu& tiny, const int32_t* res) const {
+void Verifier::add_routing(float* usage, int64_t n_expert, int rows) const {
     if (h_route_ == nullptr || !route_rec_) return;
     const int64_t K = ss_->k;
     rows = std::min(rows, last_t_);
@@ -2888,11 +2888,7 @@ void Verifier::add_routing(float* usage, int64_t n_expert, int rows, ExpertTinyL
             const volatile int32_t* ids = h_route_ + ((size_t) l * (size_t) max_t_ + (size_t) t) * (size_t) K;
             for (int64_t j = 0; j < K; ++j) {
                 const int32_t e = ids[j];
-                if (e >= 0 && e < n_expert) {
-                    const size_t key = (size_t) (l * n_expert + e);
-                    usage[key] += 1.0f;
-                    if (tiny.active()) tiny.record(key, res[key] >= 0);
-                }
+                if (e >= 0 && e < n_expert) usage[(size_t) l * (size_t) n_expert + (size_t) e] += 1.0f;
             }
         }
 }

@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -168,51 +167,6 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
-}
-
-void ExpertTinyLfu::init(size_t pairs) {
-    static const bool enabled = [] {
-        const char* v = strata::env_get("EXPERT_TINYLFU");
-        return v == nullptr || std::strcmp(v, "0") != 0;
-    }();
-    if (pairs == 0 || !enabled) return;
-    width_ = std::bit_ceil(std::max<size_t>(2, 2 * pairs));
-    sketch_.assign(width_ * 2, 0);
-    touched_.assign(pairs, 0);
-    samples_ = 0;
-    clock_ = 0;
-}
-
-static size_t sketch_counter(size_t key, size_t row, size_t width) {
-    uint64_t k = (uint64_t) key + (row + 1) * 0x9e3779b97f4a7c15ull;
-    k = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9ull;
-    k = (k ^ (k >> 27)) * 0x94d049bb133111ebull;
-    return row * width + ((k ^ (k >> 31)) & (width - 1));
-}
-
-void ExpertTinyLfu::record(size_t key, bool hit) {
-    if (!active()) return;
-    ++clock_;
-    if (hit) touched_[key] = clock_;
-    if (++samples_ == touched_.size()) {
-        for (auto& b : sketch_) b = (uint8_t) ((b >> 1) & 0x77);
-        samples_ = 0;
-    }
-    for (size_t row = 0; row < 4; ++row) {
-        const size_t i = sketch_counter(key, row, width_);
-        const unsigned shift = (i & 1) * 4;
-        auto& b = sketch_[i / 2];
-        if (((b >> shift) & 15) < 15) b = (uint8_t) (b + (1 << shift));
-    }
-}
-
-int ExpertTinyLfu::estimate(size_t key) const {
-    int n = 15;
-    for (size_t row = 0; row < 4; ++row) {
-        const size_t i = sketch_counter(key, row, width_);
-        n = std::min(n, (sketch_[i / 2] >> ((i & 1) * 4)) & 15);
-    }
-    return n;
 }
 
 bool lend_prompt_refill_enabled() {
