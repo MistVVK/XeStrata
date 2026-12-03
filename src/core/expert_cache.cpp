@@ -13,12 +13,10 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
-#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <numeric>
-#include <queue>
 #include <thread>
 #include <utility>
 #include <cstring>
@@ -26,8 +24,7 @@
 namespace strata::core {
 
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err, std::vector<uint32_t>* frequency) {
-    if (frequency != nullptr) frequency->clear();
+                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         err = "read_expert_profile: cannot open " + path;
@@ -78,16 +75,6 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         std::fclose(f);
         err = "read_expert_profile: the ranked list is truncated";
         return false;
-    }
-    if (frequency != nullptr) {
-        const size_t n = (size_t) nl * ne;
-        // The rank table is retained in the format for old readers; skip it to reach the optional trailer.
-        char tag[4];
-        if (n <= (size_t) LONG_MAX / sizeof(int32_t) && std::fseek(f, (long) (n * sizeof(int32_t)), SEEK_CUR) == 0 &&
-            std::fread(tag, 1, sizeof tag, f) == sizeof tag && std::memcmp(tag, "FREQ", sizeof tag) == 0) {
-            frequency->resize(n);
-            if (std::fread(frequency->data(), sizeof(uint32_t), n, f) != n) frequency->clear();
-        }
     }
     std::fclose(f);
     for (uint32_t i = 0; i < n_ranked; ++i) {
@@ -180,63 +167,6 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         err = "write_expert_profile: cannot write " + path;
         return false;
     }
-    return true;
-}
-
-bool profile_cov_quota_enabled() {
-    static const bool enabled = [] {
-        const char* v = strata::env_get("PROFILE_COV_QUOTA");
-        // Equal coverage and maximum total hits are different objectives. On the B70 (32768-token prefill,
-        // 96-token decode), the rank proxy fell from 93.42% to 89.68% L1 hits and 74.76 to 70.18 tok/s.
-        // Keep the measured ranking by default; equalization is opt-in and requires measured frequencies.
-        return v != nullptr && std::strcmp(v, "1") == 0;
-    }();
-    return enabled;
-}
-
-bool equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
-                               const std::vector<uint32_t>& frequency) {
-    if (ranked.empty() || !profile_cov_quota_enabled() || frequency.size() < (size_t) (layers * experts)) return false;
-    using Pair = std::pair<int32_t, int32_t>;
-    std::vector<std::vector<size_t>> by_layer((size_t) layers);
-    std::vector<double> total((size_t) layers, 0.0), weight(ranked.size());
-    for (int64_t l = 0; l < layers; ++l)
-        total[(size_t) l] = std::accumulate(frequency.data() + l * experts,
-                                          frequency.data() + (l + 1) * experts, 0.0);
-    std::vector<size_t> observed;
-    for (size_t r = 0; r < ranked.size(); ++r) {
-        const auto [l, e] = ranked[r];
-        if (total[(size_t) l] == 0.0) continue;
-        by_layer[(size_t) l].push_back(r);
-        observed.push_back(r);
-        weight[r] = frequency[(size_t) (l * experts + e)] / total[(size_t) l];
-    }
-    if (observed.empty()) return false;
-    // Incomplete traces can omit some layers (e.g. the drafter's). Leave their ranking positions unchanged.
-    for (auto& row : by_layer)
-        std::stable_sort(row.begin(), row.end(), [&](size_t a, size_t b) { return weight[a] > weight[b]; });
-    struct Head { double covered; size_t rank, next; };
-    auto lower = [](const Head& a, const Head& b) {
-        return a.covered != b.covered ? a.covered > b.covered : a.rank > b.rank;
-    };
-    std::priority_queue<Head, std::vector<Head>, decltype(lower)> heads(lower);
-    for (const auto& row : by_layer)
-        if (!row.empty() && weight[row[0]] > 0.0) heads.push({0.0, row[0], 1});
-    if (heads.empty()) return false;
-    std::vector<Pair> order;
-    order.reserve(observed.size());
-    while (!heads.empty()) {
-        const Head head = heads.top();
-        heads.pop();
-        const Pair pair = ranked[head.rank];
-        order.push_back(pair);
-        const auto& row = by_layer[(size_t) pair.first];
-        if (head.next < row.size() && weight[row[head.next]] > 0.0)
-            heads.push({head.covered + weight[head.rank], row[head.next], head.next + 1});
-    }
-    for (size_t r : observed)
-        if (weight[r] == 0.0) order.push_back(ranked[r]);
-    for (size_t i = 0; i < observed.size(); ++i) ranked[observed[i]] = order[i];
     return true;
 }
 

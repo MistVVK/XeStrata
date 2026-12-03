@@ -59,10 +59,9 @@ inline constexpr int32_t kNotResident = -1;
 /// 4 ms of drain.  The point of reading it from a file is that a profile built on ONE prompt can be scored on
 /// ANOTHER, which is the only way to know whether it transfers.
 ///
-/// Read the optional routing histogram when `frequency` is supplied.
+/// Only the ranking determines placement, including in files with a routing histogram.
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err,
-                         std::vector<uint32_t>* frequency = nullptr);
+                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err);
 
 /// #477 (--expert-profile-save): what the adaptive tier learned, as a profile ranking EVERY (layer, expert) pair -
 /// the experts resident in VRAM now first (where the swaps left the cache), then the rest; within each, by `heat`
@@ -77,16 +76,12 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 
 /// #477: writes `ranked` in tools/make_profile.py's format, byte for byte: `STRP`, `1, n_layers, n_expert,
 /// n_ranked, n_ranked` (uint32), the pairs (uint16 layer, uint16 expert), then the n_layers x n_expert int32 table
-/// of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,
+/// of each pair's rank (-1: not ranked). With `heat`, append the optional `FREQ` histogram for offline use.
+/// Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,
 /// so a reader (the next start) never sees half a file.  False with `err` when it could not be written.
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err,
                           const std::vector<double>* heat = nullptr);
-
-bool profile_cov_quota_enabled();
-/// Interleave layers with routing measurements toward equal cumulative coverage. False leaves the profile intact.
-bool equalize_profile_coverage(std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t layers, int64_t experts,
-                               const std::vector<uint32_t>& frequency);
 
 /// Decayed TinyLFU for an adaptive L1. Routing updates the sketch on hits and misses, and touches only hits.
 class ExpertTinyLfu {
