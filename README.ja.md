@@ -7,301 +7,134 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 [English](README.md) | 日本語
 
-**XeStrata は ChatGPT の置き換えを目指しています。** チャット、コーディングエージェントの API、
-画像の読み取りと生成、動画の拡大、翻訳を、GPU 1 枚と普通の PC 1 台にまとめます。
+**XeStrata は、自分の PC 1 台で ChatGPT 級の体験を完結させるローカル AI プラットフォームです。**
+チャット、コーディングエージェント向け API、画像の読み取り・生成・編集・SVG ベクター化、動画の拡大・物体追跡、
+翻訳、LoRA 学習を、Intel Arc・AMD Radeon（RDNA2 以降）・NVIDIA の GPU 1 枚（または複数枚）にまとめます。
 
-XeStrata は、サーバーで動かす 1,250 億パラメーターの
-**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** を中心に、
-ほかの文章のモデルと画像のモデルも自分の PC で動かすソフトウェアです。
-GPU は Intel Arc、AMD Radeon（RDNA2 以降）、NVIDIA から 1 枚以上、OS は Linux か Windows を使います。
-`xestrata --setup` を 1 回実行すると、モデル、ブラウザの画面、API がそろいます。
-Linux（NVIDIA GPU なし）では OBS リポジトリから自由ソフトウェア版（`xestrata-free`、10 ディストリビューション対応）を入れられ、
-NVIDIA GPU や OBS 非対象ディストリビューションには Podman と GitHub Releases の `contrib-llvm` パッケージ、Windows には 7z があります。
-自由ソフトウェアで、Intel と AMD の GPU なら自由ソフトウェアだけでもビルドして動かせます。
+中心になるのは 1,250 億パラメーターの **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** で、
+ほかにも Qwen3.8-27B、Inkling-2-Mini、SenseNova-Loop-9B、ERNIE-5.5 などのテキストモデルと、
+Qwen-Image-2.1、Mage-Flow、HunyuanImage 3.0、P-H3-Image などの画像モデルが同じサーバーで動きます。
 上流の [Strata](https://github.com/Niko1221/Strata) 0.2.23 までの変更を取り込んでいます。
 
-> **目次:** [All in One](#all-in-one) · [XeStrata とは](#xestrata-とは) · [必要なもの](#必要なもの) ·
-> [モデルの選び方](#モデルの選び方) · [モデルの一覧](docs/MODELS.ja.md) ·
-> [インストール](#インストール) · [インストールガイド](docs/INSTALL.ja.md) · [使い方](#使い方) · [困ったとき](#困ったとき) · [しくみ](#しくみ) ·
-> [開発する人へ](#開発する人へ) · [詳しい説明](docs/DETAILS.ja.md) · [画像の生成](docs/IMAGE.ja.md) · [翻訳](docs/TRANSLATE.ja.md)
+> **目次:** [できること](#できること) · [必要な環境](#必要な環境) · [モデルの選び方](#モデルの選び方) ·
+> [インストール](#インストール) · [使い方](#使い方) · [困ったとき](#困ったとき) · [しくみ](#しくみ) ·
+> [ドキュメント一覧](#ドキュメント一覧) · [ライセンスとクレジット](#ライセンスとクレジット)
 
-## All in One
+## できること
 
-- **1 回の導入で全部**: `xestrata --setup`（GUI では導入の画面）が、PC に合う文章のモデルを尋ね、画像を読むかどうかと
-  画像のモデルを選ばせ、まとめてダウンロードします。画像のモデルは、Enter で Mage-Flow-Turbo、
-  Qwen-Image-2.1-Turbo、MOSS-Image の 3 つが選ばれます。文章のモデルを入れずに画像生成・道具・動画だけを使う
-  `image-only`（画像生成専用・LLM なし）モードも選べます。入れたものはすべて
-  `http://127.0.0.1:8095` で使えます。
-- **同じ GPU で文章と画像**: 文章のモデルと画像のモデルは VRAM を分け合います。既定の `gpu_policy auto` が、
-  画像に要る VRAM と空きを見て、モデルを残す (`keep`)、一時的に空ける (`shrink`)、層を RAM から流す、
-  いったん外す (`unload`) を要求ごとに選びます（[GPU のメモリの分け合い](docs/IMAGE.ja.md#gpu-のメモリの分け合い)）。
-- **空いている GPU には画像を回す**: 既定の `--image-gpu auto` は、文章のモデルが使っていない、
-  CPU 内蔵でない GPU のうち VRAM の最も大きいものを画像用に選びます。画像を作る間もチャットは答えます
-  （[複数 GPU](docs/MULTIGPU.ja.md)）。
-- **画面と API**: ブラウザには Chat、Images、Tools（拡大・修復・マスク・背景除去・SVG ベクター化の 5 道具）、Video、Translate、Monitor、About の 7 つのタブがあります。
-  端末の会話、OpenAI 互換と Anthropic 互換の API、画像・SVG ベクター化・動画の API（vLLM-Omni 互換）、
-  DeepL・LibreTranslate 互換の翻訳 API も同じアドレスで使えます（[使い方](#使い方)）。
-- **道具としても使う**: 同梱のスキルはチャットの `load_skill` と `GET /v1/skills` で読み、
-  MCP のツールも呼べます。Web 検索、LoRA の学習、動画の中の物体の追跡も同じサーバーで動きます
-  （[API](docs/DETAILS.ja.md#api)、[スキルを外から読む](docs/IMAGE.ja.md#スキルを外から読むget-v1skills)）。
+- **1 回の導入ですべて揃う**: `xestrata --setup`（GUI では導入画面）で Enter を押すだけで、PC に合うテキストモデル・画像モデル・翻訳モデルを選び、ダウンロードから起動まで完了します。テキストモデルを入れずに画像・動画・道具だけを使う `image-only` モードも選べます。
+- **1 つのアドレスで 7 タブ＋各種 API**: `http://127.0.0.1:8095` に **Chat / Images / Tools（拡大・修復・マスク・背景除去・Unlimited-SVG）/ Video / Translate / Monitor / About** の 7 タブがあり、OpenAI 互換・Responses API・Anthropic 互換・画像/動画 API（vLLM-Omni 互換）・DeepL/LibreTranslate 互換の翻訳 API を同時に提供します。
+- **文章と画像で GPU を賢く共有**: 1 枚の GPU では `gpu_policy auto` が空き VRAM に応じて `keep` / `shrink` / 層ストリーミング / `unload` を自動選択します。複数 GPU では `--image-gpu auto` が空き GPU に画像生成を回し、画像生成中もチャットを止めません（[MULTIGPU](docs/MULTIGPU.ja.md)）。
+- **スキル・MCP・LoRA 学習**: 内蔵スキル（`load_skill` / `GET /v1/skills`）、MCP クライアント・サーバー連携、SearXNG 連携の Web 検索、ブラウザからの LoRA 学習（[LORA_TRAIN](docs/LORA_TRAIN.ja.md)）を標準で備えます。
+- **1 つの SYCL コードベースで 3 社 GPU に対応**: Intel（XMX / DP4a）・AMD（WMMA / DP4a）・NVIDIA（Tensor Core / DP4a）を単一の SYCL 実装で動かします。自由ソフトウェアだけで構成した `xestrata-free`（Intel・AMD・CPU）は OBS リポジトリで 10 ディストリビューション向けに配布しています。
 
-## XeStrata とは
+## 必要な環境
 
-CUDA で書いたソフトウェアは NVIDIA の GPU でしか動きません。XeStrata は、オープンな標準の SYCL で書いた
-1 つのコードを、Intel・AMD・NVIDIA の GPU にコンパイルします。
-[Strata](https://github.com/Niko1221/Strata) を Intel の GPU に移したもので、GPU の計算を
-CUDA から SYCL と Level Zero に書き直しました。モデル、導入の流れ、画面、API は Strata とほぼ同じです。
-
-文章のエンジンは Qwen3.8-Flash-Next 系統と、ほかのモデルのための plain エンジンの 2 つですが、
-注意・行列積・エキスパートの配分などの部品は共通です。あるモデルで速くした道は、ほかのモデルにも届きます
-（[MULTIGPU](docs/MULTIGPU.ja.md)、[DETAILS](docs/DETAILS.ja.md#しくみ)）。
-
-- **自由ソフトウェアだけでも動きます**（`xestrata-free`、Debian main に入れられる程度に自由な構成。
-  OBS リポジトリで 10 ディストリビューション向けに配布しており、[ソースからも作れます](docs/BUILD.ja.md#deb-と-rpm-のパッケージ)）。
-  GitHub Releases で配っている `contrib-llvm` 版は、自由ソフトウェアでない Intel の oneMKL と NVIDIA の cuBLAS・cuDNN を、
-  入っていれば使います。
-- **GPU は 1 枚が基本**ですが、層を分けたり、助け合わせたり、複数枚で壊すこともできます。
-  メーカーの違う GPU も組み合わせられます（NVIDIA を含むときは contrib-llvm のビルド）。
-
-## 必要なもの
-
-| | |
+| 項目 | 要件・目安 |
 | --- | --- |
-| GPU | Intel Arc（A シリーズ、B シリーズ）、AMD Radeon（RDNA2 以降、[AMD の GPU](#amd-の-gpu)）か、NVIDIA の GPU（Pascal 以降。Tensor Core のない Pascal は遅い経路で動きます）。VRAM は 12 GB 以上を勧めます（それより少なくても動きますが、遅くなります）。 |
-| CPU | x86-64 で AVX2 があるもの。AVX-512（F、BW、VL、VNNI、VBMI）があれば、CPU の計算に AVX-512 を使います。 |
-| RAM | ふつうは 32〜62 GB。[モデルの一覧](docs/MODELS.ja.md)を参照してください。小さな Sync-XS は 24 GiB、大きな版は 100 GB 以上です。 |
-| ディスク | モデルに 60〜110 GB ほど（大きな版は 190 GB まで）、ほかに MTP 層に約 5 GB。SSD（NVMe）を強く勧めます。 |
-| OS | Linux（OBS パッケージは Ubuntu 24.04 / 26.04 / 26.10・Debian 13・Fedora 44 / 45・openSUSE Leap 16.1 / Slowroll / Tumbleweed・Arch Linux 向け。NVIDIA GPU やほかのディストリビューションでは [Podman](docs/INSTALL.ja.md#podman)・GitHub Releases の `contrib-llvm` パッケージ、または[ソースから](docs/BUILD.ja.md#ソースから入れる)）、Windows 10 と 11（x64、[Windows](docs/INSTALL.ja.md#3-windows7z)）。WSL 2 は動くかもしれません。 |
-| BIOS | 単体の GPU では Above 4G Decoding と Re-Size BAR を有効にし、CSM を無効にします。 |
+| **GPU** | Intel Arc（A / B シリーズ）、AMD Radeon（RDNA2 以降、[AMD の GPU](#amd-の-gpu)）、または NVIDIA（Pascal 以降。Tensor Core のない Pascal は低速経路）。VRAM 12 GB 以上を推奨（それ未満でも動作） |
+| **CPU** | x86-64 + AVX2（AVX-512F/BW/VL/VNNI/VBMI があれば CPU 計算で自動使用） |
+| **RAM** | 目安 32〜62 GB（Sync-XS は 24 GiB から、大規模量子化は 100 GB 以上。[モデル一覧](docs/MODELS.ja.md)） |
+| **ディスク** | モデル本体 60〜110 GB（最大 190 GB）＋ MTP 層約 5 GB。NVMe SSD を強く推奨 |
+| **OS** | Linux（OBS パッケージは 10 ディストリビューション対応。NVIDIA GPU やその他環境は [Podman](docs/INSTALL.ja.md#podman)・GitHub Releases・[ソースビルド](docs/BUILD.ja.md#ソースから入れる)）、Windows 10 / 11（x64、[Windows 7z](docs/INSTALL.ja.md#3-windows7z)） |
+| **BIOS** | 単体 GPU では Above 4G Decoding と Resizable BAR を有効、CSM を無効 |
 
-- **行列エンジン**: Intel の XMX、AMD の WMMA（RDNA3 以降）、NVIDIA の Tensor Core を使い、ない GPU では DP4a などの
-  整数の内積の命令で計算します。どれを使うかは、GPU が報告する能力で決めます。行列エンジンがなくても動きます。
-- **確かめた GPU**: 開発と確認は Arc Pro B70（Xe2、32 GB）で行っています。NVIDIA は RTX 4070 と RTX 3070、
-  AMD は RX 9060 XT（RDNA4）で確かめています。Arc A380 では計算の正しさだけを確かめ、
-  Windows は RTX 3050 Laptop（4 GB）で確かめています。小さな GPU は、B70 で使えるメモリと XMX を制限して確かめています。
-- **GPU の表示名**: `xestrata --check` と Monitor は、udev の PCI のデータベースにある製品名を表示します
-  （見つからないときは PCI ID の名前）。型番だけの名前は出ません。
-- **CPU 内蔵のグラフィックス**: 起動と prefill までを確かめています。メモリが RAM と共有で、
-  XMX のないものが多いので、遅くなります。
+- **動作確認済みの GPU**: Intel Arc Pro B70（32 GB、主開発機）、Arc A380（計算検証）、NVIDIA RTX 4070 / RTX 3070 / RTX 3050 Laptop（Windows）、AMD RX 9060 XT（RDNA4）。小容量 GPU は B70 の VRAM 上限・XMX 無効構成で検証しています。CPU 内蔵 GPU は起動と prefill まで確認済みです。
 
 ### AMD の GPU
 
-AMD の GPU では、prefill の密な行列積をディストリビューションの ROCm の rocBLAS と hipBLASLt で計算します。
-そのため、XeStrata が動くのは、ディストリビューションの rocBLAS がコードを持っている GPU だけです。
-AMD 自身の ROCm（amdrocm のパッケージ、`/opt/rocm/core-<版>`）が入っていて、エンジンのリンクする 3 つのライブラリと使う GPU のコードが揃っていれば、setup はディストリビューションの ROCm を求めずにそちらを使います（エンジンのライブラリの道をそちらに向けます）。
+AMD GPU の prefill 密行列積は ROCm の rocBLAS / hipBLASLt を使うため、ディストリビューションの rocBLAS（または AMD 公式の `/opt/rocm/core-<版>`）がコードを持つ GPU で動作します。自分の GPU の `gfx` は `xestrata --check` で確認できます。
 
-| GPU | gfx | Ubuntu 26.04 | Fedora 44・45 と Windows |
+| GPU | gfx | Ubuntu 26.04 | Fedora 44・45 / Windows |
 | --- | --- | :-: | :-: |
-| RX 6800 / 6900 | gfx1030 | ○ | ○ |
-| RX 6700 | gfx1031 | × | ○ |
-| Ryzen の内蔵 GPU（RDNA2） | gfx1035、gfx1036 | × | ○ |
-| RX 7900 | gfx1100 | ○ | ○ |
-| RX 7800 / 7700 | gfx1101 | ○ | ○ |
-| RX 7600 | gfx1102 | × | ○ |
-| Ryzen の内蔵 GPU（780M など） | gfx1103 | × | ○ |
-| Ryzen AI の内蔵 GPU | gfx1150 | × | ○ |
-| Ryzen AI Max の内蔵 GPU | gfx1151 | ○ | ○ |
-| RX 9060 | gfx1200 | ○ | ○ |
-| RX 9070 | gfx1201 | ○ | ○ |
+| RX 6800 / 6900 | `gfx1030` | ○ | ○ |
+| RX 6700 | `gfx1031` | × | ○ |
+| Ryzen 内蔵 GPU（RDNA2） | `gfx1035`, `gfx1036` | × | ○ |
+| RX 7900 | `gfx1100` | ○ | ○ |
+| RX 7800 / 7700 | `gfx1101` | ○ | ○ |
+| RX 7600 | `gfx1102` | × | ○ |
+| Ryzen 内蔵 GPU（780M など） | `gfx1103` | × | ○ |
+| Ryzen AI 内蔵 GPU | `gfx1150` | × | ○ |
+| Ryzen AI Max 内蔵 GPU | `gfx1151` | ○ | ○ |
+| RX 9060 | `gfx1200` | ○ | ○ |
+| RX 9070 | `gfx1201` | ○ | ○ |
 
-- **RX 6700 と RX 7600 では Fedora 44 か 45 を使ってください。** Ubuntu 26.04 の rocBLAS には、これらの GPU のコードがありません。
-- RX 6600（gfx1032）と RX 6500 / 6400（gfx1034）は、どちらのディストリビューションの rocBLAS にもコードがないので動きません。
-- gfx1152 と gfx1153（Ryzen AI の一部の内蔵 GPU）は、Fedora の rocBLAS（44・45）にはコードがありますが、XeStrata が使う intel/llvm にそのターゲットがないので動きません。
-- 自分の GPU の gfx は、`xestrata --check` が GPU の名前の後ろに出します。
-- 表は、Ubuntu 26.04 の ROCm 7.1 と Fedora 44 の 7.1・45 の 7.2 の rocBLAS のものです。確かめたのは RX 9060 XT（gfx1200）だけです。
+- RX 6700 / RX 7600 では Fedora 44 / 45 または Podman（ROCm 10.1）を使ってください。
+- RX 6600（`gfx1032`）、RX 6500 / 6400（`gfx1034`）、`gfx1152` / `gfx1153` は対象外です。
 
 ## モデルの選び方
 
-**迷ったら `xestrata --setup` の質問で Enter を押してください。** 複数 GPU 構成（2 枚以上で収容可能なとき）は
-**SC117 Swift**（`IQ3_S` / `IQ3_XXS`）を最優先し、通常の構成ではこの PC で動く最初のものを
-Sync → Qwen3.8-27B YASAKANI Loop QSA → SenseNova-Loop-9B（QSA） → Qwen3.5-2B の順に選びます。
-Hugging Face が 401 を返す系統は飛ばして次を勧めます。適用可能なモデルでは、QSA・Loop・LLKV・拒否の方向の除去（`--refusal-removal`）・Twindex（`.twx`）の自動調整がいずれも既定で有効になります。
-大きさは品質で選びます（GSQ-RCO の版は入れば **IQ3_S**、次に **IQ3_XXS**、どちらも入らなければ入るうちで品質の高いもの）。
-setup のモデル一覧は **`[画像入力対応]`** / **`[テキスト専用]`** / **`[画像生成専用・LLMなし]`** の 3 バッジで対応を示し、モデル、版、量子化、大きさの順に尋ねます（[尋ね方の決まり](docs/DETAILS.ja.md#setup-の尋ね方と勧め方)）。
-文章のモデルを使わずに画像生成・道具・動画だけを使う **`image-only`**（`[画像生成専用・LLMなし]`）も選べます。
-すべての版と大きさ、手動選択モデル（Signal-2-Flash-Next、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Usuzumi-Inkling-2-Mini-A2.5B (v2)）は [モデルの一覧](docs/MODELS.ja.md) にあります。
+**迷ったら `xestrata --setup` でそのまま Enter を押してください。**
+複数 GPU 構成（2 枚以上で収容可能なとき）は **SC117 Swift**（`IQ3_S` / `IQ3_XXS`）を最優先し、通常構成では PC に収まる最初のモデルを次の順で勧めます。
 
-| 勧めの順 | モデル | パラメーター | 目安 |
+| 優先順 | モデル | パラメーター | 目安 |
 | --- | --- | --- | --- |
-| 複数 GPU 最優先 | **SC117 Swift** | 1,250 億 | GPU 2 枚以上で収容可能なとき。IQ3_S が入ればそれを、次に IQ3_XXS |
-| 1 | **Sync**（XS / S / M） | 1,250 億 | RAM 24 GiB から（例: VRAM 12 GB + RAM 64 GB で Sync-M）。bih3 の混合ビット pack |
-| 2 | **Qwen3.8-27B YASAKANI Loop QSA** | 270 億（密・3 周ループ + QSA） | VRAM 12〜32 GB、RAM 8 GB 以上。画像入力・MTP・拒否除去 `cvec` 既定 ON |
-| 3 | **SenseNova-Loop-9B (QSA)** | 90 億（密） | 画像入力対応。20 GB のカードで Q5_K_M |
-| 4 | **Qwen3.5-2B** | 20 億（密） | 小さな GPU か GPU のない PC（CPU だけでも動く） |
+| 複数 GPU 最優先 | **SC117 Swift** | 125B（MoE） | 2 枚以上の GPU で収容可能なとき（`IQ3_S` → `IQ3_XXS`） |
+| 1 | **Sync**（XS / S / M） | 125B（MoE） | RAM 24 GiB〜（例: VRAM 12 GB + RAM 64 GB で Sync-M） |
+| 2 | **Qwen3.8-27B YASAKANI Loop QSA** | 27B（密・3 周ループ + QSA） | VRAM 12〜32 GB、RAM 8 GB 以上。画像入力・MTP・拒否除去既定 ON |
+| 3 | **SenseNova-Loop-9B (QSA)** | 9B（密） | 画像入力対応。20 GB GPU で Q5_K_M |
+| 4 | **Qwen3.5-2B** | 2B（密） | 小容量 GPU・CPU 専用環境向け |
 
-ほかに Inkling-2-Mini（YASAKANI `.yskn` v2・Unsloth・ISTA-DASLab・公式 `.strata`）、Usuzumi-Inkling-2-Mini-A2.5B (v2)（Apache-2.0、CED-MoE・LLKV + QSA v3）、ERNIE-5.5（Maya-XS/S/M・IndrasMirror・公式 MXFP4）、GigaChat 4 37B-A4B、Edge0、Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5-9B・0.8B、GLM-5.3-Flash も選べます
-（[一覧](docs/MODELS.ja.md#そのほかの文章のモデル)）。手元の GGUF は
-`xestrata --setup --gguf <ファイル> --name <名前>` で入れられます
-（[DETAILS](docs/DETAILS.ja.md#手元の-gguf-から入れる--gguf)）。RAM が足りないときの省 RAM モードも
-[DETAILS](docs/DETAILS.ja.md#ram-がモデルより少ないとき省-ram-モード) にあります。
+ほかに Inkling-2-Mini、Usuzumi-Inkling-2-Mini-A2.5B (v2)、ERNIE-5.5、GigaChat 4 37B-A4B、Edge0、Ornith-1.5、llm-jp-4.1、Qwen3.6-35B-A3B、Qwen3.5-9B/0.8B、GLM-5.3-Flash、手元の GGUF（`--gguf`）、およびテキストモデルなしの `image-only` モードを選べます。全モデルのスペック表は **[docs/MODELS.ja.md](docs/MODELS.ja.md)** を参照してください。
 
-### 画像の生成（任意）
-
-文章のモデルと一緒に（または `image-only` モードで単独で）、Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、P-H3-Image（Mode C 既定 ON）、Nemotron-Labs-Image-30B-A3B（英語特化・NVIDIA 非商用ライセンス）から画像のモデルを入れられます。`xestrata --setup` で選ぶか、`xestrata --setup --images qwen-image-turbo` のように指定します。
-画像のモデルには文章のモデルとは別に 16〜20 GB の RAM が要ります（HunyuanImage 3.0 は約 50 GB）。
-Tools タブの 5 番目の道具として、画像を編集可能な SVG へ変換する **Unlimited-SVG**（MIT、`POST /v1/images/vectorize`、内蔵スキル `vectorize-image`）も使えます。
-LoRA の学習もブラウザからできます（[LORA_TRAIN](docs/LORA_TRAIN.ja.md#ブラウザからの作成)）。
-既定の組み合わせは -uncensored 版です。
-選び方、使い方、API、内蔵スキル（`p-h3-image`・`nemotron-labs-image`・`vectorize-image` 等）は [docs/IMAGE.ja.md](docs/IMAGE.ja.md) にあります。
-
-### 翻訳（任意）
-
-PLaMo 3 Translate の 2B・0.8B・8B を入れると、DeepL と LibreTranslate の API、OpenAI 互換の API、
-Web の Translate タブで訳します。既定は RAM に合わせて 2B か 0.8B です（[docs/TRANSLATE.ja.md](docs/TRANSLATE.ja.md)）。
+- **画像生成・編集・SVG（任意）**: Qwen-Image-2.1、Mage-Flow、MageTrail、HunyuanImage 3.0、MOSS-Image、Anima、P-H3-Image、Nemotron-Labs-Image-30B-A3B、Tools タブの **Unlimited-SVG**（[docs/IMAGE.ja.md](docs/IMAGE.ja.md)）。
+- **翻訳（任意）**: PLaMo 3 Translate（2B / 0.8B / 8B、既定は RAM に応じて自動選択。[docs/TRANSLATE.ja.md](docs/TRANSLATE.ja.md)）。
 
 ## インストール
 
-詳しい手順（ディストリビューションごとのリポジトリ登録コマンド、初回セットアップ、常駐、更新、削除）は
-**[docs/INSTALL.ja.md](docs/INSTALL.ja.md)** にまとめています。環境に合わせて次の 3 系統から選びます。
+ディストリビューションごとのコマンド、初回セットアップ、常駐、更新、削除の完全な手順は **[docs/INSTALL.ja.md](docs/INSTALL.ja.md)** にあります。
 
-1. **Linux（NVIDIA GPU なし：OBS リポジトリ）** — Intel Arc、AMD Radeon（RDNA2 以降）、CPU 実行向け。
-   openSUSE Build Service（`home:MistVVKs:xestrata`）から自由ソフトウェア版 **`xestrata-free`**
-   （Ubuntu 24.04 / 26.04 / 26.10、Debian 13、Fedora 44 / 45、openSUSE Leap 16.1 / Slowroll / Tumbleweed、Arch Linux の 10 ディストリビューション対応）を入れます。
-   GUI も使う場合は **`xestrata-gui`** を一緒に入れます（Ubuntu 24.04 / 26.04 / 26.10、Fedora 44 / 45、Arch Linux 対応）。
-   入れたあと `xestrata --setup` を実行します（[手順](docs/INSTALL.ja.md#1-linuxnvidia-gpu-なしobs)）。
-1. **Linux（NVIDIA GPU あり・OBS 非対象ディストリビューション）** — NVIDIA GPU を使う場合や、OBS 非対象のディストリビューションでは
-   **[Podman](docs/INSTALL.ja.md#podman)**（推奨）または [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) の
-   **`contrib-llvm` パッケージ**（Ubuntu 26.04、Fedora 44 / 45）を使います
-   （[手順](docs/INSTALL.ja.md#2-linuxnvidia-gpu-ありobs-非対象ディストリビューション)）。
-1. **Windows（7z）** — [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) から
-   `XeStrata-<版>-windows-x64.7z` を展開し、`xestrata.exe` を起動します（端末からは `xestrata-cli.exe`）。
-   Intel・NVIDIA（Pascal 以降）・AMD（RDNA2 以降）に対応します（[手順](docs/INSTALL.ja.md#3-windows7z)）。
+1. **Linux（NVIDIA GPU なし：OBS リポジトリ）** — Intel Arc・AMD Radeon（RDNA2 以降）・CPU 向け。
+   OBS（`home:MistVVKs:xestrata`）から自由ソフトウェア版 **`xestrata-free`**（Ubuntu 24.04 / 26.04 / 26.10、Debian 13、Fedora 44 / 45、openSUSE Leap 16.1 / Slowroll / Tumbleweed、Arch Linux の 10 系統）を入れます。GUI も使う場合は **`xestrata-gui`** を一緒に入れます（Ubuntu 24.04 / 26.04 / 26.10、Fedora 44 / 45、Arch Linux）。入れたあと `xestrata --setup` を実行します（[手順](docs/INSTALL.ja.md#1-linuxnvidia-gpu-なしobs)）。
+1. **Linux（NVIDIA GPU あり・OBS 非対象ディストリビューション）** — **[Podman](docs/INSTALL.ja.md#podman)**（推奨）または [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) の **`contrib-llvm` パッケージ**（Ubuntu 26.04、Fedora 44 / 45）を使います（[手順](docs/INSTALL.ja.md#2-linuxnvidia-gpu-ありobs-非対象ディストリビューション)）。
+1. **Windows（7z）** — [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) の `XeStrata-<版>-windows-x64.7z` を展開し、`xestrata.exe` を起動します（端末からは `xestrata-cli.exe`。[手順](docs/INSTALL.ja.md#3-windows7z)）。
 
-- **初回セットアップ**: `xestrata --setup`（Windows や `xestrata-gui` では GUI の導入画面）で Enter を押すだけでおすすめのモデルが入り、
-  ブラウザで `http://127.0.0.1:8095` が開きます。次からは `xestrata` で起動します。
-- **ソースから入れる**: `./setup.sh` による導入とビルド手順は [docs/BUILD.ja.md](docs/BUILD.ja.md#ソースから入れる) にあります。
+ソースから `./setup.sh` で導入・ビルドする手順は [docs/BUILD.ja.md](docs/BUILD.ja.md#ソースから入れる) を参照してください。
 
 ## 使い方
 
-- **ブラウザ**: `http://127.0.0.1:8095`（モデルが起動すると自動で開きます）。**Chat**（会話）、**Images**（画像）、
-  **Tools**（道具）、**Video**（動画）、**Translate**（翻訳）、**Monitor**（モデルと GPU・CPU・RAM の様子）、
-  **About**（設定とアドレス）の 7 つのタブがあります。
-- **端末で会話**: `xestrata chat`。`/think low` で思考の深さを、`/image <パス>` で画像を渡せます。
-- **アプリやコーディングエージェント**: OpenAI 互換のベース URL に **`http://127.0.0.1:8095/v1`** を指定します。
-  API キーとモデル名は任意です。Responses API（`/v1/responses`）と Anthropic 互換（`/v1/messages`）もあります。
-- **画像・動画・翻訳**: `/v1/images/generations`、`/v1/images/vectorize`、`/v1/videos`、`/v2/translate` のほか、LoRA の学習は
-  `/v1/lora/jobs` から使えます（[IMAGE](docs/IMAGE.ja.md#api)、[TRANSLATE](docs/TRANSLATE.ja.md)、
-  [LORA_TRAIN](docs/LORA_TRAIN.ja.md)）。
-- **スキルと MCP**: 同梱のスキル（`p-h3-image`・`nemotron-labs-image`・`vectorize-image` 等を含む）は `GET /v1/skills`、`GET /v1/skills/<name>` で外から読み、
-  XeStrata は MCP のツールを呼び、MCP サーバーとしても動きます（[DETAILS](docs/DETAILS.ja.md#api)）。
-- **思考の深さ**: **Off、Low、Medium、High** から選びます。Off がいちばん速く、難しい質問には High が向きます。
-- **スマートフォンや別の PC から**: `xestrata --host 0.0.0.0 --api-key <秘密の文字列>` を実行し、
-  サーバーに出るアドレスを開きます（[DETAILS](docs/DETAILS.ja.md#ストリーミングと接続)）。
-
-**知っておくと良いこと**: 要求は 1 つずつ処理します（複数をまとめて decode するには `"parallel": N`、
-[BATCHING](docs/BATCHING.ja.md)）。会話の最初のメッセージはすべて読み、あとは足された部分だけを読むので、
-続きの返事はすぐに始まります。SearXNG 互換の検索サーバーを設定すると Web を検索できます
-（[Web 検索](docs/DETAILS.ja.md#web-検索)）。llama-swap との組み合わせは
-[LLAMA_SWAP](docs/LLAMA_SWAP.ja.md) にあります。
+- **ブラウザ**: `http://127.0.0.1:8095`（起動時に自動で開きます）。Chat / Images / Tools / Video / Translate / Monitor / About の 7 タブがあります。
+- **端末チャット**: `xestrata chat`（`/think low` で思考量調整、`/image <パス>` で画像添付）。
+- **OpenAI / Anthropic 互換 API**: ベース URL に `http://127.0.0.1:8095/v1` を指定します（API キー・モデル名は任意）。`/v1/responses`、`/v1/messages`、`/v1/images/generations`、`/v1/images/vectorize`、`/v1/videos`、`/v2/translate`、`/v1/lora/jobs`、`/v1/skills` を提供します。
+- **外部端末からの接続**: `xestrata --host 0.0.0.0 --api-key <秘密文字列>` で LAN 内のスマートフォンや別 PC から接続できます。
+- **常駐**: `systemctl --user enable --now xestrata` でログイン中バックグラウンド起動できます。
 
 ## 困ったとき
 
-**最初の起動で PC が固まった、とても遅くなった**
-モデルを RAM に読み込み、GPU に置くエキスパートの量を決めているところです。ウィンドウを閉じずに待ってください。
-10 分たっても固まったままなら、PC を再起動し、ほかのプログラムを閉じてからやり直してください。
-何度も起きるなら、小さい大きさ（Q2_0 か IQ2_XS）を選んでください。
-
-**ダウンロードやインストールの途中で止まった**
-`xestrata` をもう一度実行してください。止まったところから続きます。
-
-**GPU が見つからない、使えないと言われた**
-`xestrata --setup` を実行して、足りないものと入れるコマンドを確かめてください。
-
-- NVIDIA の GPU は contrib-llvm の版でだけ使えます。AMD の GPU は[対応する GPU](#amd-の-gpu)かどうかも確かめてください。
-- 自分のユーザーで GPU のデバイス（`/dev/dri/renderD*`、AMD の GPU では `/dev/kfd` も）を開けるか確かめてください（`render` グループ）。
-- 表示名は製品名です。型番が出ないときは `xestrata --check` の PCI のアドレスで確かめられます。
-- 単体の GPU が OS から見えないときは、BIOS の Above 4G Decoding と Re-Size BAR を確かめてください。
-
-**Ubuntu のカーネルが SVM の壊れた版のとき**
-Ubuntu 26.04 の 7.0.0 ABI 40 以降のカーネルと xe ドライバーの組み合わせには、GPU のページが壊れる不具合があります。
-該当すると、起動のログと About に知らせが出ます。Ubuntu 26.04 の HWE カーネル（`linux-hwe-7.3`）に切り替えるか、Fedora 44 か 45、または誤りのないカーネル（7.0.0-38 以前）を使ってください。
-コンテナはホストのカーネルを使うので、Podman では避けられません。
-
-**setup がドライバーや IGC が古いと言う / VRAM の確保が拒否された**
-Intel の GPU のドライバーや IGC の版によっては、VRAM の確保が断られたり遅くなります。
-setup が示す方法（Intel の graphics PPA、Fedora 44 か 45、Podman）で新しいものにしてください。
-確保が拒否されたときは、エンジンは小分けにしてやり直します。状態が戻らないときは PC を再起動します。
-
-**XMX が使えない、とても遅くディスクのランプが点きっぱなし**
-XMX なしでも動きますが prefill は約 1.6 倍時間がかかります。ディスクのランプが点きっぱなしのときは RAM が足りません。
-ほかのプログラムを閉じるか、小さい大きさを選んでください。
-
-**答えの途中で「the engine stopped unexpectedly」と出た**
-たいていは RAM 不足です。同じメッセージをもう一度送れば、エンジンは起動し直します。
-何度も起きるなら、ほかのプログラムを閉じてください。
-
-**ポート 8095 はすでに使われている / プロンプトが文脈の長さを超える**
-前者は XeStrata がすでに動いていることが多いのでウィンドウを探してください。別のプログラムなら
-`xestrata --port 8081` を使います。後者は新しい会話を始めるか、`--setup` で長い文脈を選び直してください。
-
-**解決しないとき**
-[詳しい対処の表](docs/DETAILS.ja.md#困ったとき)と、画像なら [IMAGE](docs/IMAGE.ja.md#困ったとき) を見てください。
-端末を操作できる LLM エージェントには、[復旧と原因調査の指示書](docs/DIAGNOSE.ja.md)と症状を渡せます。
-開発者の対応が必要なら、秘密を除いた報告を添えて [issue](https://github.com/MistVVK/XeStrata/issues) を立ててください。
+- **初回起動で PC が重くなる**: 23〜50 GB を RAM に読み込み、GPU カーネルを初回コンパイルしています。1〜3 分待っても改善しない場合は、より小さい量子化を選んでください。
+- **ダウンロードが途中で止まった**: `xestrata` を再実行すると途中から再開します。
+- **GPU が見つからない**: `xestrata --setup` で不足ドライバー・`render` グループを確認してください。NVIDIA GPU には `contrib-llvm` 版が必要です。
+- **Ubuntu 26.04 カーネル 7.0.0 ABI 40 以降（Intel Arc）**: `drm/pagemap` 不具合により SVM が壊れることがあります。HWE カーネル（`linux-hwe-7.3`）、Fedora 44 / 45、または 7.0.0-38 以前を使ってください（コンテナでは回避できません）。
+- **IGC 2.27〜2.30 / 古い compute-runtime（Intel GPU）**: `xestrata --setup` の案内に従い、Fedora 44 / 45・Podman・または HWE カーネル + Intel graphics PPA を使ってください。
+- **さらに調べる**: [トラブルシューティング網羅表](docs/DETAILS.ja.md#困ったとき)・[画像のトラブル](docs/IMAGE.ja.md#困ったとき)・[LLM エージェント向け診断手順](docs/DIAGNOSE.ja.md)を参照してください。
 
 ## しくみ
 
-このようなモデルは、ふつう数百 GB の GPU のメモリを持つサーバーで動かします。XeStrata は、
-**PC 全体で仕事を分け合う**ことで 1 枚の GPU に収めます。
+XeStrata は **GPU・RAM・CPU・SSD で計算と記憶を分担** し、125B クラスの MoE モデルを 1 枚の GPU に収めます。
 
-- **モデルは 24,576 個の小さな専門家（エキスパート）の集まり**で、1 語を書くのに使うのはそのうち 10 個だけです。
-- **GPU** はどの語にも必要な計算と、よく使われる数千個のエキスパートを受け持ちます。
-- **RAM** にはすべてのエキスパートを置き、GPU にないものは **CPU** が計算するか PCIe で GPU に運びます。
-- **SSD** には大きな表を置き、1 語ごとにその数行だけを読みます。
-- **推測してから確かめる**: 小さな助手が次の数語を推測し、大きなモデルがまとめて確かめます。
-  決めるのは大きなモデルなので、答えの品質は変わりません。
-- **長い文章は大きな塊で読みます**（一度に最大 32,768 トークン）。
+- **GPU**: 全トークン共通の注意・密計算と、よく使われる数千個のエキスパートを保持。
+- **RAM / CPU**: 残りのエキスパートを保持し、未配置分を CPU（AVX2 / AVX-512）で計算するか PCIe 経由で GPU へ転送。
+- **SSD**: 大容量埋め込み表を保持し、トークンごとに必要行だけを読み込み。
+- **投機デコード（MTP / DFlash 2 / DSpark）**: 小さな助手が複数トークンを下書きし、本体が一括検証して品質を保ったまま高速化。
+- **共通計算エンジン**: 2 つの LLM エンジン（Qwen3.8-Flash-Next 系・plain エンジン）と画像 DiT / VAE / 拡大モデルが、行列積・注意（XeFlash）・Walsh-Hadamard 変換・KV 圧縮・VRAM 予算管理を共有しています。
 
-文章の 2 つのエンジンも、画像の DiT や VAE も、行列積・注意（XeFlash 共有 KV 復号）・レジスタ完結の Walsh-Hadamard 変換・エキスパートの配分・64 行適応 Copy+Hybrid 推測などの部品を共通しています。
-Intel の XMX、AMD の WMMA、NVIDIA の Tensor Core を使い、ない GPU では DP4a などの整数の内積を使います。
-実行時ドライバからのレジスタスピル検査（`--spill-scan`）と GPU ハング保護（GPU フェイルセーフ）も 3 社の GPU で共通です。
-詳しくは [DETAILS](docs/DETAILS.ja.md#しくみ) と [XE](docs/XE.ja.md) にあります。
+詳しくは [docs/DETAILS.ja.md](docs/DETAILS.ja.md) と [docs/XE.ja.md](docs/XE.ja.md) を参照してください。
 
-長い入力の prefill では、空き VRAM に合わせてチャンクを決め、GPU 上でエキスパートを振り分けます。i4r/i6r のページ付き KV キャッシュは圧縮したまま読み、対応する GPU では複数のクエリで選択したページをまとめて読みます。詳しくは [prefill と decode の最適化](docs/DETAILS.ja.md#prefill-と-decode-の最適化) を参照してください。
+## ドキュメント一覧
 
-## 開発する人へ
+| 分類 | ドキュメント | 内容 |
+| --- | --- | --- |
+| 導入・モデル | [INSTALL](docs/INSTALL.ja.md) · [MODELS](docs/MODELS.ja.md) | 3 系統インストール手順、全モデル一覧とスペック |
+| 機能ガイド | [IMAGE](docs/IMAGE.ja.md) · [LORA_TRAIN](docs/LORA_TRAIN.ja.md) · [TRANSLATE](docs/TRANSLATE.ja.md) · [LLAMA_SWAP](docs/LLAMA_SWAP.ja.md) | 画像・動画・SVG、LoRA 学習、翻訳、llama-swap 連携 |
+| 高度な運用 | [MULTIGPU](docs/MULTIGPU.ja.md) · [BATCHING](docs/BATCHING.ja.md) · [KVA](docs/KVA.ja.md) · [DETAILS](docs/DETAILS.ja.md) | 複数 GPU、同時処理、長文近似、API・オプション・トラブル網羅 |
+| 開発・計測 | [BUILD](docs/BUILD.ja.md) · [DEVTOOLS](docs/DEVTOOLS.ja.md) · [BENCH](docs/BENCH.ja.md) · [DIAGNOSE](docs/DIAGNOSE.ja.md) · [XE](docs/XE.ja.md) | ビルド・OBS/Podman パッケージ、開発ツール、ベンチマーク、診断、SYCL 実装詳細 |
+| 貢献 | [CONTRIBUTING](CONTRIBUTING.ja.md) · [AGENTS.md](AGENTS.md) | 報告方法、プルリクエスト要件、開発規約 |
 
-報告やプルリクエストを送る前に、[CONTRIBUTING.ja.md](CONTRIBUTING.ja.md)（機器に依存しないこと、ライセンス、
-GPL 第 7 条の追加の許可、取り込む変更の条件、報告の仕方）を読んでください。
+## ライセンスとクレジット
 
-- **ビルド**: 2 つの方式（free、contrib-llvm）、setup の振る舞い、deb・rpm と Windows の 7z の作り方は
-  [docs/BUILD.ja.md](docs/BUILD.ja.md) に、開発に使う道具は [docs/DEVTOOLS.ja.md](docs/DEVTOOLS.ja.md) にあります。
-- **モデルの情報**: 版・大きさ・勧め方は [docs/MODELS.ja.md](docs/MODELS.ja.md) に集めています。
-- **速さの測り方**: `xestrata --bench`、upstream 追従の計測、リリースの表は [docs/BENCH.ja.md](docs/BENCH.ja.md) にあります。
-- **守ること**: 機器に依存しないこと、リント（`tools/lint/run.sh`）、試験、ライセンスの表示は [AGENTS.md](AGENTS.md) にあります。
-  プルリクエストには、ビルドした方式と動かした GPU・CPU、確認の範囲を書いてください。
-- **upstream の取り込み**: Strata 0.2.23 までの変更を移しています。
-  速くするための経路は、B70・RTX 4070・RX 9060 XT で測って速くなったものを移します
-  （[docs/XE.ja.md](docs/XE.ja.md#strata-0220-の取り込み)）。
-- **README と docs**: 日本語版（README.ja.md、docs/*.ja.md）を先に書き、英語版はその訳です。
-
-## クレジット
-
-- **元のソフトウェア**: Niko1221 と Strata の貢献者による [Strata](https://github.com/Niko1221/Strata)。
-- **モデル**: Qwen チームの Qwen3.8-Flash-Next・Qwen3.8-27B と Qwen3.5 系、ISTA-DASLab、UkisAI、Unsloth、agentionai、
-  hiruhiru2005、SC117、yasakani-dev、Thinking Machines、shibadogcap（Usuzumi）、Edge0、Baidu（ERNIE-5.5・Unlimited-SVG）、
-  SaluteDevices（GigaChat 4 37B-A4B）、Ornith AI、LLM-jp、SenseNova、Z.ai、Preferred Networks、
-  alesha-pro の Looped-Qwen3.8-Flash-Next、sliderforthewin の Looped-Qwen3.8-27B、higa2515・tamanekokoro の QSA indexer、
-  Qwen・Microsoft・Tencent・OpenMOSS・CircleStone Labs・PrunaAI・NVIDIA ほかの画像のモデルの作者。
-  個別の名前とライセンスは [モデルの一覧](docs/MODELS.ja.md) と
-  [DETAILS のクレジット](docs/DETAILS.ja.md#クレジットとライセンス) にあります。
-- **部品**: llama.cpp / ggml、oneMath、intel/llvm、YASAKANI、Sync-Strata、Edge0、radiance、vllm-hf-int4-g16-xpu、
-  SageAttention、ai-toolkit、vLLM-Omni、jasontitus の loopedqwen（ループモデルの基盤アイデア）など。
-  一覧は [third_party/main/README.md](third_party/main/README.md)、
-  ライセンスと経緯は [NOTICE](NOTICE) と [DETAILS](docs/DETAILS.ja.md#クレジットとライセンス) にあります。
-- モデルのファイルには、それぞれのライセンスが適用されます。
-
-## ライセンス
-
-XeStrata は自由ソフトウェアです。MistVVK と XeStrata の貢献者が XeStrata のために書いたコードは
-[GNU Lesser General Public License の第 3 版以降](COPYING.LESSER)（`COPYING.LESSER` と `COPYING`）で、
-XeStrata 全体も同じライセンスで配布します。Strata と ggml / llama.cpp から来たコード（MIT）と
-下に挙げる部品は、元のライセンスのままです。
-
-- GPU・CPU のメーカーの計算ライブラリと OS の C・C++ の実行時ライブラリとリンクしたものも配布できます。
-  GPL 第 3 版の第 7 条による追加の許可の文面は [NOTICE](NOTICE) にあります。
-- `third_party/` の intel/llvm へのパッチ、oneMath・oneDNN への変更、AOTriton のパッチ、
-  変えていない写し、フォントや数式描画の部品は、それぞれ元のライセンスのままです。
-  `third_party/nonfree/` は省略できます。なくても XeStrata はビルドでき、動きます。
-- パッケージに入っている実行時とライブラリのライセンス文書は、各パッケージに添えています。
-  モデルはこのリポジトリには含みません。
+XeStrata は自由ソフトウェアです。MistVVK と XeStrata 貢献者の独自コードおよび結合著作物全体は
+[GNU LGPL v3 以降](COPYING.LESSER)（`COPYING.LESSER` / `COPYING`）で配布します。
+上流の [Strata](https://github.com/Niko1221/Strata) および ggml / llama.cpp 由来コード（MIT）や
+`third_party/` 以下の部品（[third_party/main/README.md](third_party/main/README.md)）は元のライセンスを保持します。
+GPU・CPU メーカーの計算ライブラリおよび OS ランタイムとのリンクに関する GPL 第 3 版第 7 条の追加許可は [NOTICE](NOTICE) に記載しています。
+各モデルの重みにはそれぞれのライセンスが適用されます（[クレジットとライセンス](docs/DETAILS.ja.md#クレジットとライセンス)）。
