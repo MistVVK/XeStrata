@@ -260,6 +260,7 @@ public:
     /// #340: the streamed ring's slot count for chunks that stream every expert, instead of the pinned-share rule
     /// (0 = that rule). Set before any `bytes_needed`/`init` (both count the ring); STRATA_PREFILL_RING still wins.
     static void set_ring_override(int slots);
+    static int ring_override();
 
     /// Experts a grouped product takes (1-64, default 16): each holds 9.4 MiB of dequantized FP16 weights in the
     /// region; more of them make fewer, fuller launches.  Set before bytes_needed.

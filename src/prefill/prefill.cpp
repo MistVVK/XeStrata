@@ -2878,6 +2878,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     return true;
 }
 void Prefill::set_ring_override(int slots) { g_ring_override = std::clamp(slots,0,RING_MAX); }
+int Prefill::ring_override() { return g_ring_override; }
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
 void Prefill::set_group_cap(bool on) { g_group_cap = on; }
 void Prefill::set_share_blocked(bool blocked) { g_share_blocked.store(blocked, std::memory_order_release); }
