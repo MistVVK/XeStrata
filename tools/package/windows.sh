@@ -175,7 +175,7 @@ sed -i 's|^#if defined(_MSC_VER) && defined(_M_AMD64)$|#if 0  /* xestrata: the c
 grep -q 'xestrata: the contrib clang has no _umul128' "$cu128" || {
   echo "cutlass uint128.h: the MSVC guard is not where this script expects it" >&2; exit 1; }
 
-targets="strata strata-device strata-image strata-vision onemath_backend_libs"   # CMake's targets keep upstream's names
+targets="strata strata-device strata-image strata-vision strata-image-qi-train strata-image-mf-train strata-image-mf-pre strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train onemath_backend_libs"   # CMake's targets keep upstream's names
 # shellcheck disable=SC2086
 cmake --build /build/engine --target $targets -j "$jobs"
 lap engine

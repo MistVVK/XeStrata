@@ -596,6 +596,8 @@ override_dh_shlibdeps:
 \tENG=$$(find "$(STAGE)" -type d -path '*/xestrata/engine' | head -n 1); \\
 \tdpkg-shlibdeps --ignore-missing-info -Tdebian/xestrata-free.substvars -l"$$ENG/lib" \\
 \t  "$$ENG"/xestrata-engine "$$ENG"/xestrata-device "$$ENG"/xestrata-image "$$ENG"/xestrata-vision \\
+\t  "$$ENG"/xestrata-image-qi-train "$$ENG"/xestrata-image-mf-train "$$ENG"/xestrata-image-mf-pre \\
+\t  "$$ENG"/xestrata-image-moss-train "$$ENG"/xestrata-image-anima-train "$$ENG"/xestrata-image-p-h3-image-train \\
 \t  $$(find "$$ENG/lib" -type f \\( -name 'libsycl.so*' -o -name 'libumf.so*' \\
 \t    -o -name 'libur_adapter_level_zero*' -o -name 'libonemath.so*' \\)); \\
 \tDISTRO=ubuntu; \\

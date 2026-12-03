@@ -52,8 +52,11 @@ set(_pkg_engine ${CMAKE_INSTALL_LIBDIR}/xestrata/engine)
 set(_pkg_engine_abs ${CMAKE_INSTALL_FULL_LIBDIR}/xestrata/engine)
 
 # ---- the engine
-set_target_properties(strata strata-device strata-image strata-vision PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
-install(TARGETS strata strata-device strata-image strata-vision RUNTIME DESTINATION ${_pkg_engine})
+set(_pkg_programs strata strata-device strata-image strata-vision
+                  strata-image-qi-train strata-image-mf-train strata-image-mf-pre
+                  strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train)
+set_target_properties(${_pkg_programs} PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
+install(TARGETS ${_pkg_programs} RUNTIME DESTINATION ${_pkg_engine})
 # The device targets are declared after this file is included. Give them their installed RUNPATH here,
 # as this deferred rule runs after the other libraries' patchelf install rule.
 function(strata_install_device_libraries)
@@ -69,7 +72,7 @@ cmake_language(DEFER CALL strata_install_device_libraries)
 if(NOT CMAKE_OBJCOPY)
   message(FATAL_ERROR "STRATA_PACKAGE: no objcopy (CMAKE_OBJCOPY) to remove the programs' .tgtsym")
 endif()
-foreach(program strata strata-device strata-image strata-vision)
+foreach(program ${_pkg_programs})
   install(CODE "
     execute_process(COMMAND \"${CMAKE_OBJCOPY}\" --remove-section=.tgtsym
                     \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_pkg_engine}/$<TARGET_FILE_NAME:${program}>\"
