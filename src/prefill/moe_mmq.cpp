@@ -716,8 +716,7 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                 strata::gpu::stream_sync(s);
             } while (Clock::now() - t0 < std::chrono::milliseconds(50));
         }
-        int64_t won = 0;
-        double won_ratio = 0;
+        std::vector<std::pair<int64_t, double>> pts;
         std::string said;
         for (const int64_t r : RS) {
             if (r * G16 > RMAX) break;
@@ -743,18 +742,23 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
             std::snprintf(buf, sizeof buf, "%s%lld: %.1f/%.1f", said.empty() ? "" : ", ", (long long) r, us8, us16);
             said += buf;
             const double ratio = us8 / (us16 * 1.05);   // above 1: FP16 wins this count
-            if (ratio > 1.0) {
-                int64_t below = 0;
-                if (won > 0) {   // where the two lines cross between won and r (log of the rows, log of the ratio)
-                    const double t = -std::log(won_ratio) / (std::log(ratio) - std::log(won_ratio));
-                    below = octave_step(std::log2((double) won) + t * std::log2((double) r / (double) won));
-                }
-                std::fprintf(stderr, "xestrata: the experts' prompt products: int8 below %lld rows an expert, FP16 from "
-                                     "there (us an expert int8/FP16 at rows %s)\n", (long long) below, said.c_str());
-                return below;
+            pts.emplace_back(r, ratio);
+        }
+        // Only hand large chunks over to dequantized FP16 when FP16 stays faster through the largest tested row count;
+        // run8 itself can switch into its own fused FP16 WMMA form (kF16FirstClass) at larger row counts.
+        if (!pts.empty() && pts.back().second > 1.0) {
+            size_t loss_i = pts.size() - 1;
+            while (loss_i > 0 && pts[loss_i - 1].second > 1.0) --loss_i;
+            int64_t below = 0;
+            if (loss_i > 0) {
+                const auto [won, won_ratio] = pts[loss_i - 1];
+                const auto [r, ratio] = pts[loss_i];
+                const double t = -std::log(won_ratio) / (std::log(ratio) - std::log(won_ratio));
+                below = octave_step(std::log2((double) won) + t * std::log2((double) r / (double) won));
             }
-            won = r;
-            won_ratio = ratio;
+            std::fprintf(stderr, "xestrata: the experts' prompt products: int8 below %lld rows an expert, FP16 from "
+                                 "there (us an expert int8/FP16 at rows %s)\n", (long long) below, said.c_str());
+            return below;
         }
         std::fprintf(stderr, "xestrata: the experts' prompt products: int8 at every size (us an expert int8/FP16 at rows %s)\n",
                      said.c_str());

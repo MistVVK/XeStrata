@@ -2758,9 +2758,9 @@ struct ToNK {
     template<int N> void put(int off, const float* v) const { store<N>(row + (off - piece), v); }
 };
 
-template<int TYPE, int SGM>
+template<int TYPE, int NSGM, int SGM>
 struct IqWmmaKernel {
-    static constexpr int NSGM = 2, NSGN = 4, SGN = 2, T16 = 16, SG = 32, NSG = NSGM * NSGN, WG = NSG * SG;
+    static constexpr int NSGN = 4, SGN = 2, T16 = 16, SG = 32, NSG = NSGM * NSGN, WG = NSG * SG;
     static constexpr int WM = NSGM * SGM * T16, WN = NSGN * SGN * T16, KC = 64;
     static constexpr int LD = KC + 8;          // a row's stride in the tile (16-byte rows, other banks)
     static constexpr int LOCAL = (WM + WN) * LD;
@@ -2839,9 +2839,9 @@ struct IqWmmaKernel {
     auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>}; }
 };
 
-template<int TYPE, int SGM>
-sycl::event launch_iq_wmma(sycl::queue& q, IqWmmaKernel<TYPE, SGM> k, int G, int64_t max_rows, int64_t N) {
-    using Kn = IqWmmaKernel<TYPE, SGM>;
+template<int TYPE, int NSGM, int SGM>
+sycl::event launch_iq_wmma(sycl::queue& q, IqWmmaKernel<TYPE, NSGM, SGM> k, int G, int64_t max_rows, int64_t N) {
+    using Kn = IqWmmaKernel<TYPE, NSGM, SGM>;
     k.tiles_m = (max_rows + Kn::WM - 1) / Kn::WM;
     k.nN = N / Kn::WN;
     k.row_bytes = iq_row_bytes(TYPE, k.K);
@@ -2851,8 +2851,20 @@ sycl::event launch_iq_wmma(sycl::queue& q, IqWmmaKernel<TYPE, SGM> k, int G, int
     });
 }
 
+// Whether the device's local memory and work-group size fit the 256-row (16-wave, 54 KiB LDS) tile, which doubles
+// occupancy and halves weight dequantization traffic on large expert batches (max_rows > 128).
+bool iq_wmma_tall_ok(sycl::queue& q) {
+    static core::PerDevice<bool> per_device;
+    return per_device.get(q.get_device(), [&q] {
+        const sycl::device d = q.get_device();
+        using Big = IqWmmaKernel<16, 4, 4>;
+        return d.get_info<sycl::info::device::local_mem_size>() >= (size_t) Big::LOCAL * sizeof(sycl::half) &&
+               d.get_info<sycl::info::device::max_work_group_size>() >= (size_t) Big::WG;
+    });
+}
+
 // The launch's arguments; the tile's rows by the most rows an expert has: one 32-row tile up to 32 rows, 64 up to
-// 64, else 128 a work-group
+// 64, 128 up to 128, else 256 a work-group where local memory and work-group size allow it.
 struct IqWmmaArgs {
     const int8_t* x8 = nullptr;
     const float* xs = nullptr;
@@ -2866,13 +2878,16 @@ struct IqWmmaArgs {
 };
 template<int TYPE>
 sycl::event launch_iq_gemm_wmma(sycl::queue& q, const IqWmmaArgs& a, int G, int64_t max_rows) {
-    const auto kn = [&](auto sgm) {
+    const auto kn = [&](auto nsgm, auto sgm) {
+        constexpr int NM = decltype(nsgm)::value;
         constexpr int S = decltype(sgm)::value;
-        return IqWmmaKernel<TYPE, S>{a.x8, a.xs, a.w8, a.wtab, a.woff, a.expert_bytes, a.ids, a.Y, a.bounds, 0, a.ldy, 0, 0, a.K, {}};
+        return IqWmmaKernel<TYPE, NM, S>{a.x8, a.xs, a.w8, a.wtab, a.woff, a.expert_bytes, a.ids, a.Y, a.bounds, 0, a.ldy, 0, 0, a.K, {}};
     };
-    if (max_rows <= 32) return launch_iq_wmma(q, kn(std::integral_constant<int, 1>{}), G, max_rows, a.N);
-    if (max_rows <= 64) return launch_iq_wmma(q, kn(std::integral_constant<int, 2>{}), G, max_rows, a.N);
-    return launch_iq_wmma(q, kn(std::integral_constant<int, 4>{}), G, max_rows, a.N);
+    if (max_rows <= 32) return launch_iq_wmma(q, kn(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{}), G, max_rows, a.N);
+    if (max_rows <= 64) return launch_iq_wmma(q, kn(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}), G, max_rows, a.N);
+    if (max_rows > 128 && iq_wmma_tall_ok(q))
+        return launch_iq_wmma(q, kn(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}), G, max_rows, a.N);
+    return launch_iq_wmma(q, kn(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}), G, max_rows, a.N);
 }
 
 sycl::event iq_wmma_by_type(int t, sycl::queue& q, const IqWmmaArgs& a, int G, int64_t max_rows) {
@@ -4130,7 +4145,7 @@ bool iq_mmq_f16_ok(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols) {
     return per_device.get(q.get_device(), [&q] {
         const sycl::device d = q.get_device();
         return has_form(d, MatrixForm::f16_from_int8) && d.get_info<sycl::info::device::local_mem_size>() >=
-                                                    (size_t) IqWmmaKernel<16, 4>::LOCAL * sizeof(sycl::half);
+                                                    (size_t) IqWmmaKernel<16, 2, 4>::LOCAL * sizeof(sycl::half);
     });
 }
 

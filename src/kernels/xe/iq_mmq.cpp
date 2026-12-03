@@ -196,7 +196,7 @@ bool timed_first(sycl::queue& q, int ty, int64_t mean_rows, int n, int64_t N, in
     if (a_s > 0 && b_s > 0) c.picks[key] = pick;
     return pick;
 }
-constexpr int kF16TopClass = 10, kF16FirstClass = 9;
+constexpr int kF16TopClass = 10, kF16FirstClass = 8;
 constexpr int kTallKey = 1 << 30;
 constexpr int kEpF16Key = 1 << 29;
 
@@ -757,9 +757,9 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
         const int masks[] = {0, kTallKey, kEpF16Key};
         return std::make_tuple(t ^ masks[b / kClasses], b % kClasses + 3, n == 1, w_rows, cols);
     };
-    const int64_t allowed = intel ? 0x3f : 0xf0 | (0xf0 << kClasses) | (0xc0 << (2 * kClasses));
+    const int64_t allowed = intel ? 0x3f : 0xf0 | (0xf0 << kClasses) | (0xe0 << (2 * kClasses));
     int64_t saved[1];
-    if (const auto value = cache.get("moe.mmq_form", disk_key);
+    if (const auto value = cache.get("moe.mmq_form_v2", disk_key);
         value && core::parse_tune_fields(*value, saved) && saved[0] > 0 && (saved[0] >> (2 * kBits)) == 0 &&
         ((saved[0] & kMask) & ~allowed) == 0 && ((saved[0] >> kBits) & ~(saved[0] & kMask)) == 0) {
         SgChoice& c = sg_choice(q);
@@ -868,7 +868,7 @@ void iq_mmq_choose_forms(sycl::queue& q, int t, int64_t w_rows, int64_t w_cols, 
         }
     }
     if (bits != 0) {
-        cache.put("moe.mmq_form", disk_key, core::tune_fields({bits}));
+        cache.put("moe.mmq_form_v2", disk_key, core::tune_fields({bits}));
         cache.flush();
     }
 }

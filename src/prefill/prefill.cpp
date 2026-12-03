@@ -1614,12 +1614,18 @@ inline bool mmq_tab_on() {
     return on;
 }
 struct MmqPlan {
-    bool any = false, fallback = true;
+    bool any = false, fallback = true, layer_fallback = true;
     bool canon = false;                        // a layer takes the fixed-point products (canon_prefill_layer)
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
     int64_t int8_below = INT64_MAX;            // a layer of a chunk takes MMQ while its experts average fewer rows
 };
+inline bool chunk_needs_fallback(size_t T, int64_t n_expert, const MmqPlan& mp) {
+    if (!mp.fallback) return false;
+    if (mp.layer_fallback || !mp.any || mp.int8_below <= 0) return true;
+    if (mp.int8_below == INT64_MAX) return false;
+    return (int64_t) T * kModelK >= mp.int8_below * std::max<int64_t>(n_expert, 1);
+}
 // STRATA_PREFILL_MMQ: 0 the FP16 path, 1 the int8 products in every layer that takes them; unset, each chunk's layer
 // by its experts' rows against what this GPU measured (int8_rows_below).
 int mmq_env() {
@@ -1661,6 +1667,7 @@ const MmqPlan& mmq_plan() {
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fallback = !on || layers <= 0;
+        p.layer_fallback = p.fallback;
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.fmt[(size_t) l].gu_type, dt = lay.fmt[(size_t) l].d_type;
             // and gate's rows right before up's (the products read them as one matrix)
@@ -1672,6 +1679,7 @@ const MmqPlan& mmq_plan() {
                 lay.fmt[(size_t) l].up_off != mmq::matrix_bytes(gt, 640, ew) ||
                 lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d) {
                 p.fallback = true;
+                p.layer_fallback = true;
                 continue;
             }
             p.layer[(size_t) l] = 1;
@@ -1790,22 +1798,24 @@ size_t bih3_meta_ints(size_t T, int64_t k, int64_t n_expert) { return (size_t) (
 // latent products) are dead before the fused combine writes the next half's HC rows.
 Alloc moe_front_layout(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
+    const bool fb = chunk_needs_fallback(T, n_expert, mp);
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * kModelK, ok); a.take<int32_t>(T * kModelK, ok); a.take<int32_t>(T * kModelK, ok);
     a.take<int32_t>(T * kModelK, ok);
-    const size_t GR = mp.any && !mp.fallback ? (size_t) mmq_group_rows_cap(T) : T * kModelK;   // as carve()
+    const size_t GR = mp.any && !fb ? (size_t) mmq_group_rows_cap(T) : T * kModelK;   // as carve()
     a.take<float>(GR * 1280, ok);
     a.take<float>(T * kModelK * N, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     return a;
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
-    const size_t GR = mp.any && !mp.fallback ? (size_t) mmq_group_rows_cap(T) : T * kModelK;
+    const bool fb = chunk_needs_fallback(T, n_expert, mp);
+    const size_t GR = mp.any && !fb ? (size_t) mmq_group_rows_cap(T) : T * kModelK;
     Alloc a = moe_front_layout(T, n_expert);
     bool ok = true;
     a.take<float>(T * 640, ok); a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok);
     Alloc q8 = a;
-    if (mp.fallback) {
+    if (fb) {
         if (!xs_in_dm()) a.take<uint16_t>(T * kModelK * N, ok);
         a.take<uint16_t>(T * kModelK * 640, ok);
     }
@@ -1863,12 +1873,12 @@ uint64_t scratch_region_bytes(size_t T, const core::ModelGeometry& g, int64_t ca
                      moe_set_bytes(T, g.n_expert), hc});
 }
 
-uint64_t expert_group_bytes(size_t T) {
+uint64_t expert_group_bytes(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
     Alloc dq, q8;
     dq.count_only = q8.count_only = true;
     bool ok = true;
-    if (mp.fallback) {
+    if (chunk_needs_fallback(T, n_expert, mp)) {
         dq.take<uint16_t>((size_t) (g_expert_group * GU_ELEMS), ok);
         dq.take<uint16_t>((size_t) (g_expert_group * D_ELEMS), ok);
     }
@@ -2524,15 +2534,16 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * kModelK, ok); m.ids = c.take<int32_t>(T * kModelK, ok);
         m.slot_dev = c.take<int32_t>(T * kModelK, ok); m.src_dev = c.take<int32_t>(T * kModelK, ok);
         const MmqPlan& mp = mmq_plan();
+        const bool fb = chunk_needs_fallback(T, m.g->n_expert, mp);
         // GU, H and Hq: one group's rows where every layer takes the int8 products (mmq_group_rows_cap); the chunk's
         // where some layer's FP16 products write GU by the chunk's rows
-        const size_t GR = mp.any && !mp.fallback ? (size_t) mmq_group_rows_cap(T) : T * kModelK;
+        const size_t GR = mp.any && !fb ? (size_t) mmq_group_rows_cap(T) : T * kModelK;
         // XESTRATA_MMQ_GROUP_CAP: once per chunk layout, say that the int8 group scratch took effect (the rows it
         // holds), and once why it is ignored where the layout cannot use it
         if (!o.count_only) {
             static int64_t said_chunk = -1;
             static bool said_ignored = false;
-            const bool mmq_only = mp.any && !mp.fallback;
+            const bool mmq_only = mp.any && !fb;
             const char* v = strata::env_get("MMQ_GROUP_CAP");
             const bool forced = v != nullptr && std::strtol(v, nullptr, 10) != 0;
             if (mmq_only && (int64_t) GR < (int64_t) T * kModelK && (int64_t) T != said_chunk) {
@@ -2559,9 +2570,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         // the experts' rows: FP16 (Xs, Hh) or int8 (Xq, H, Hq), at the same place (see moe_set_bytes)
         Alloc q8 = c;
         // the upper half of Dm's T*kModelK rows of N floats holds the T*kModelK rows of N halves
-        m.Xs = !mp.fallback ? nullptr : xs_in_dm() && m.Dm ? reinterpret_cast<uint16_t*>(m.Dm) + T * kModelK * N
-                                                            : c.take<uint16_t>(T * kModelK * N, ok);
-        m.Hh = mp.fallback ? c.take<uint16_t>(T * kModelK * 640, ok) : nullptr;
+        m.Xs = !fb ? nullptr : xs_in_dm() && m.Dm ? reinterpret_cast<uint16_t*>(m.Dm) + T * kModelK * N
+                                                  : c.take<uint16_t>(T * kModelK * N, ok);
+        m.Hh = fb ? c.take<uint16_t>(T * kModelK * 640, ok) : nullptr;
         if (mp.any) {
             m.Xq = q8.take<uint8_t>(mmq::q8_bytes((int64_t) (T * kModelK), N), ok);
             m.H = q8.take<float>(GR * 640, ok);
@@ -2610,13 +2621,13 @@ bool Prefill::carve(size_t T, void* alloc) {
     // the experts' group: FP16 (dq_gu, dq_d) and int8 (grp_gu, grp_d) at one place (see expert_group_bytes)
     m.dq_gu = m.dq_d = nullptr;
     m.grp_gu = m.grp_d = m.mring = nullptr;
-    if (const uint64_t group_bytes = expert_group_bytes(T)) {
+    if (const uint64_t group_bytes = expert_group_bytes(T, m.g->n_expert)) {
         uint8_t* group = o.take<uint8_t>((size_t) group_bytes, ok);
         Alloc dq, q8;
         dq.base = q8.base = group;
         dq.cap = q8.cap = group_bytes;
         if (group == nullptr) ok = false;
-        if (ok && mmq_plan().fallback) {
+        if (ok && chunk_needs_fallback(T, m.g->n_expert, mmq_plan())) {
             m.dq_gu = dq.take<uint16_t>((size_t) (g_expert_group * GU_ELEMS), ok);
             m.dq_d = dq.take<uint16_t>((size_t) (g_expert_group * D_ELEMS), ok);
         }
@@ -2898,7 +2909,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) scratch_region_bytes(T, g, cap, max_blocks, 256, 32, s), ok);
-    if (const uint64_t group_bytes = expert_group_bytes(T)) o.take<uint8_t>((size_t) group_bytes, ok);
+    if (const uint64_t group_bytes = expert_group_bytes(T, g.n_expert)) o.take<uint8_t>((size_t) group_bytes, ok);
     o.take<int32_t>((size_t) g.n_expert + 1, ok);
     if (mmq_plan().any) {
         o.take<int32_t>(T * kModelK, ok);
@@ -4395,7 +4406,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                              mmq_plan().layer[(size_t) l] && canon_prefill_layer(lay.fmt[(size_t) l]);
                         const bool use_mmq =
                             canon_l || (mmq_plan().any && mmq_plan().layer[(size_t) l] &&
-                                        (below == INT64_MAX || T * K < below * std::max<int64_t>(routed, 1)));
+                                        (below == INT64_MAX || m.Xs == nullptr || m.dq_gu == nullptr ||
+                                         T * K < below * std::max<int64_t>(routed, 1)));
                         // set_helper: the experts the helper GPU computes this layer, the ones it holds that this GPU
                         // would stream and at most max_rows tokens route to (their rows last, after the CPU's)
                         std::vector<char> on_help;
@@ -6103,7 +6115,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         if (!lay_chk.mixed() && !had && mp.layer[(size_t) l]) ++n_mmq;
     }
     if (n_mmq > 0 && (!m.Xq || !m.H || !m.Hq || !m.ids_identity || !m.mmq_ctx)) { why = "the int8 products' buffers are missing"; return 0; }
-    if ((n_mmq < g.n_layers || mp.int8_below != INT64_MAX) && (!m.Xs || !m.Hh || !m.dq_gu || !m.dq_d)) {
+    if ((n_mmq < g.n_layers || chunk_needs_fallback((size_t) m.T, g.n_expert, mp)) &&
+        (!m.Xs || !m.Hh || !m.dq_gu || !m.dq_d)) {
         why = "the FP16 expert path's buffers are missing";
         return 0;
     }
@@ -6548,7 +6561,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         const MmqPlan& mp = mmq_plan();
         const int64_t below = mp.int8_below;
         const bool use_mmq = !lay.mixed() && !had_gu && !had_d && mp.any && mp.layer[(size_t) l] &&
-                             (below == INT64_MAX || rows < below * std::max<int64_t>((int64_t) uniq.size(), 1));
+                             (below == INT64_MAX || m.Xs == nullptr || m.dq_gu == nullptr ||
+                              rows < below * std::max<int64_t>((int64_t) uniq.size(), 1));
         const bool fp16_l = !use_mmq;
         // the stager was started with every streamed expert of the layer when its attention halves began (the
         // prefetch); an expert the routing skipped is never waited for (a later job's pass covers its buffer)
