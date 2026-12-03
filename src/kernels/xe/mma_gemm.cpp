@@ -185,6 +185,7 @@ struct Kernel {
     // layout (in the groups' layout the 2-byte stores were faster on the A380: 6.8 ms against 7.1)
     static constexpr bool FR = PACKED && TK == 16, WIDE = FR && !GROUPED;
     static constexpr Layout L = GROUPED ? kShapes[S].grouped : kShapes[S].dense;
+    static constexpr bool GRF = L.grf;
     static constexpr int NSGM = L.wgm, NSGN = L.wgn, NSG = NSGM * NSGN;
     static constexpr int SGM = L.sgm, SGN = L.sgn;   // tiles a sub-group
     static constexpr int WM = NSGM * SGM * TM, WN = NSGN * SGN * TN;
@@ -282,7 +283,7 @@ struct Kernel {
         }
     }
 
-    void operator()(sycl::nd_item<1> it) const {
+    void body(sycl::nd_item<1> it) const {
         // BF16 on NVIDIA's tensor cores from sm_80 on, FP16 from sm_70 on (device_target.hpp)
         constexpr bool arch_ok = STRATA_NV_ARCH == 0 || STRATA_NV_ARCH >= (std::is_same_v<E, bf16_t> ? 800 : 700);
         if constexpr (!built<S>() || !arch_ok) {
@@ -530,18 +531,21 @@ struct Kernel {
                 }
         }
     }
-    auto get(syclex::properties_tag) const {
-        if constexpr (L.grf)
-            return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>,
-                                      sycl::ext::intel::experimental::grf_size<256>};
-        else return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
+    // intel/llvm v7.2.x bounds an AMD wave's registers from reqd_work_group_size only (not kernel properties; without
+    // it WMMA kernels compile as 1024-lane work-groups and spill VGPRs). Keep properties for Intel's grf_size<256>.
+    [[sycl::reqd_work_group_size(NSG * SG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<1> it) const requires(!GRF) { body(it); }
+    void operator()(sycl::nd_item<1> it) const requires(GRF) { body(it); }
+    auto get(syclex::properties_tag) const requires(GRF) {
+        return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>,
+                                  sycl::ext::intel::experimental::grf_size<256>};
     }
 };
 
 // Target ~512 rows of X per L2/last-level-cache strip when both M and N span multiple tiles, keeping X resident
-// across N sweeps at large K (e.g. K=12288..17408) while sharing each W tile across `gm` concurrent workgroups.
+// across N sweeps at large K (e.g. hc_down N=320 / tiles_n=3, K=10240 where X is 320 MB and M-first re-reads X 3x).
 int64_t strip_height(int64_t tiles_m, int64_t tiles_n, int wm, bool grouped) {
-    if (grouped || tiles_n < 4 || tiles_m <= 1) return 1;
+    if (grouped || tiles_n < 2 || tiles_m <= 1) return 1;
     const int64_t want = wm >= 128 ? 4 : 8;
     return std::min(want, tiles_m);
 }

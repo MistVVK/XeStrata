@@ -2776,6 +2776,8 @@ struct IqWmmaKernel {
     int64_t ldy, tiles_m, nN, K;
     sycl::local_accessor<sycl::half, 1> lm;    // [WM][LD] of X, then [WN][LD] of the weights
 
+    // Explicit work-group size attribute prevents intel/llvm v7.2.x from assuming 1024 lanes on AMD WMMA targets.
+    [[sycl::reqd_work_group_size(WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
     void operator()(sycl::nd_item<1> it) const {
 #if STRATA_AMD_WMMA
         const int64_t g = (int64_t) it.get_group(0);
@@ -2836,7 +2838,6 @@ struct IqWmmaKernel {
         (void) it;
 #endif
     }
-    auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>}; }
 };
 
 template<int TYPE, int NSGM, int SGM>

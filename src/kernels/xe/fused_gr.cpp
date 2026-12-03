@@ -1198,15 +1198,7 @@ struct FusedGrUpMixKernel {
     int64_t T;
     sycl::local_accessor<sycl::vec<uint32_t, 4>, 1> smem;
 
-    auto get(syclex::properties_tag) const {
-        if constexpr (P == 0)
-            return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
-                                      syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
-        else
-            return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
-    }
-
-    void operator()(sycl::nd_item<2> it) const {
+    void body(sycl::nd_item<2> it) const {
 #if defined(__SYCL_DEVICE_ONLY__)
         if constexpr (!built_bf16_path(P)) {
             (void) it;
@@ -1342,6 +1334,15 @@ struct FusedGrUpMixKernel {
 #else
         (void) it;
 #endif
+    }
+
+    // Explicit work-group size attribute for non-GRF paths so intel/llvm v7.2.x does not cap AMD WMMA VGPRs at 1024 lanes.
+    [[sycl::reqd_work_group_size(1, WG), sycl::reqd_sub_group_size(STRATA_SUB_GROUP(SG))]]
+    void operator()(sycl::nd_item<2> it) const requires(P != 0) { body(it); }
+    void operator()(sycl::nd_item<2> it) const requires(P == 0) { body(it); }
+    auto get(syclex::properties_tag) const requires(P == 0) {
+        return syclex::properties{sycl::ext::intel::experimental::grf_size<256>,
+                                  syclex::sub_group_size<STRATA_SUB_GROUP(SG)>};
     }
 };
 

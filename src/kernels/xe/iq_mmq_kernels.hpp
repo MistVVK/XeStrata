@@ -965,14 +965,28 @@ struct Kernel {
                          SG_LOCAL = (HALF ? 2 : 1) * 32 * ISG + (IS == 1 ? 0 : WM * 32),
                          // FX: the rows' and the outputs' tops (fx_tops) past what the body uses (FXH: the d's
                          // in the min's slot)
-                         FX_OFF = FXH ? up128(WM_OFF + NB * WN * 4) : XU_OFF,
-                         RAW_BODY_LOCAL = REG ? WN / ISG * SG_LOCAL : MIN ? up128(WM_OFF + NB * WN * 4)
-                                          : FX ? up128(FX_OFF + (WM + WN) * 4) : XU_OFF,
-                         BODY_LOCAL = ST_ALIAS ? (RAW_BODY_LOCAL > NSG * TM * TN * 4 ? RAW_BODY_LOCAL
-                                                                                     : NSG * TM * TN * 4)
-                                               : RAW_BODY_LOCAL,
+                         FX_OFF = FXH ? up128(WM_OFF + NB * WN * 4) : XU_OFF;
+                         // Double-buffered 64-K layout for RDNA WMMA (!FX): decoded weights + scales in two LDS
+                         // buffers while activations stream straight from global memory into lane registers.
+                         static constexpr int WMMA_KC = 64, WMMA_NB = WMMA_KC / 32, WMMA_LDB = WMMA_KC + 16;
+                         static constexpr int WMMA_BL_SZ = up128(WN * WMMA_LDB);
+                         static constexpr int WMMA_WSL_SZ = up128(2 * WMMA_NB * WN * 4);
+                         static constexpr int WMMA_XSL_SZ = up128(WMMA_NB * WM * 4);
+                         static constexpr int WMMA_WML_SZ = MIN ? up128(WMMA_NB * WN * 4) : 0;
+                         static constexpr int WMMA_XUL_SZ = MIN ? up128(WMMA_NB * WM * 4) : 0;
+                         static constexpr int WMMA_BUF_SZ =
+                             WMMA_BL_SZ + WMMA_WSL_SZ + WMMA_XSL_SZ + WMMA_WML_SZ + WMMA_XUL_SZ;
+                         static constexpr int WMMA_DB_LOCAL = (!DP4A && IS == 0 && !FX && WM >= 64) ? 2 * WMMA_BUF_SZ : 0;
+                         static constexpr int RAW_BODY_LOCAL =
+                             REG ? WN / ISG * SG_LOCAL : MIN ? up128(WM_OFF + NB * WN * 4)
+                                 : FX ? up128(FX_OFF + (WM + WN) * 4) : XU_OFF;
+                         static constexpr int BODY_BASE =
+                             RAW_BODY_LOCAL > WMMA_DB_LOCAL ? RAW_BODY_LOCAL : WMMA_DB_LOCAL;
+                         static constexpr int BODY_LOCAL =
+                             ST_ALIAS ? (BODY_BASE > NSG * TM * TN * 4 ? BODY_BASE : NSG * TM * TN * 4) : BODY_BASE;
                          // EP: the tile's FP32 outputs over the start of local memory
-                         LOCAL = EP ? (BODY_LOCAL > WM * WN * 4 ? BODY_LOCAL : WM * WN * 4) : BODY_LOCAL;
+                         static constexpr int LOCAL =
+                             EP ? (BODY_LOCAL > WM * WN * 4 ? BODY_LOCAL : WM * WN * 4) : BODY_LOCAL;
     static_assert(!EP || !FX, "the fixed-point sums take no last step in the kernel");
     static_assert(!EP || WN == 128, "EP: 64 gate/up pairs a tile (wrow, split_up)");
     // the joint_matrix body stages its tiles out at ST_OFF, past the EP tile (the 128-row tile, NSGM 4, is WMMA's alone:
@@ -1831,12 +1845,12 @@ struct Kernel {
             const int ms = sgid / NSGN * SGM * TM, ns = sgid % NSGN * SGN * TN;
             const uint8_t* wx = wtab != nullptr ? wtab[e] + woff : w + (size_t) e * expert_bytes;
             const auto base = lm.template get_multi_ptr<sycl::access::decorated::no>();
-            int8_t* al = local_as<int8_t>(base + A_OFF).get();
-            int8_t* bl = local_as<int8_t>(base + B_OFF).get();
-            float* xsl = local_as<float>(base + XS_OFF).get();
+            [[maybe_unused]] int8_t* al = local_as<int8_t>(base + A_OFF).get();
+            [[maybe_unused]] int8_t* bl = local_as<int8_t>(base + B_OFF).get();
+            [[maybe_unused]] float* xsl = local_as<float>(base + XS_OFF).get();
             [[maybe_unused]] float* xul = local_as<float>(base + XU_OFF).get();
             [[maybe_unused]] float* wml = local_as<float>(base + WM_OFF).get();
-            float* wsl = local_as<float>(base + WS_OFF).get();
+            [[maybe_unused]] float* wsl = local_as<float>(base + WS_OFF).get();
             using i8v = xe::wmma::iv8;     // amd_wmma.hpp's int8 operands and layouts
             using frag = xe::wmma::s8f;
             constexpr int KOFF = xe::wmma::KOFF;   // bytes of K a lane holds past its half's start
@@ -1861,6 +1875,121 @@ struct Kernel {
             }
 
             const int64_t kb = K / 32;   // activation scales a row
+            if constexpr (!FX && WM >= 64) {
+                // Double-buffered 64-K LDS for decoded weights & scales (1 barrier/step) + direct global->register
+                // loads of activations with single-tile int32 accumulator (keeps live VGPRs under RDNA's 128-VGPR
+                // 2-wave threshold to eliminate WM=64 register spills).
+                auto stage_buf = [&](int64_t k0, int buf) {
+                    const auto bbase = base + buf * WMMA_BUF_SZ;
+                    int8_t* bl_b = local_as<int8_t>(bbase).get();
+                    float* wsl_b = local_as<float>(bbase + WMMA_BL_SZ).get();
+                    float* xsl_b = local_as<float>(bbase + WMMA_BL_SZ + WMMA_WSL_SZ).get();
+                    [[maybe_unused]] float* wml_b =
+                        local_as<float>(bbase + WMMA_BL_SZ + WMMA_WSL_SZ + WMMA_XSL_SZ).get();
+                    [[maybe_unused]] float* xul_b =
+                        local_as<float>(bbase + WMMA_BL_SZ + WMMA_WSL_SZ + WMMA_XSL_SZ + WMMA_WML_SZ).get();
+                    const bool last = TAIL && k0 + WMMA_KC > K;
+                    for (int v = lid; v < WM * WMMA_NB; v += lanes) {
+                        const int b = v / WM, rr = v % WM;
+                        const int64_t row = m0 + rr;
+                        const bool ok = row < rows && (!last || k0 / 32 + b < kb);
+                        xsl_b[v] = ok ? xs[(row0 + row) * kb + k0 / 32 + b] : 0.0f;
+                        if constexpr (MIN) xul_b[v] = ok ? xu[(row0 + row) * kb + k0 / 32 + b] : 0.0f;
+                    }
+                    for (int v = lid; v < WN * WMMA_NB; v += lanes) {
+                        const int nn = v / WMMA_NB, b = v % WMMA_NB;
+                        const int64_t wr = wrow(n0, nn);
+                        const bool in_n = !ntail || wr < n_out;
+                        const Sub d = in_n && (!last || k0 / 32 + b < kb)
+                                          ? decode(dec_at<TY>(wx, wr, row_bytes), (int) (k0 / 32) + b)
+                                          : Sub{{}, 0.0f, 0.0f, 0.0f};
+                        u32x4* o = reinterpret_cast<u32x4*>(bl_b + nn * WMMA_LDB + b * 32);
+                        o[0] = u32x4{d.v[0], d.v[1], d.v[2], d.v[3]};
+                        o[1] = u32x4{d.v[4], d.v[5], d.v[6], d.v[7]};
+                        wsl_b[(2 * b) * WN + nn] = d.s0;
+                        wsl_b[(2 * b + 1) * WN + nn] = d.s1;
+                        if constexpr (MIN) wml_b[b * WN + nn] = d.m;
+                    }
+                };
+                const int8_t* xrow_ptr[SGM];
+                bool xrow_ok[SGM];
+#pragma unroll
+                for (int i = 0; i < SGM; ++i) {
+                    const int64_t row = m0 + ms + (int64_t) i * TM + lo;
+                    xrow_ok[i] = row < rows;
+                    xrow_ptr[i] = xq + (row0 + (xrow_ok[i] ? row : 0)) * K;
+                }
+                const int64_t k_begin = ks * kspan;
+                const int64_t k_end = sycl::min(K, (ks + 1) * kspan);
+                if (k_begin < k_end) stage_buf(k_begin, 0);
+                int buf = 0;
+                for (int64_t k0 = k_begin; k0 < k_end; k0 += WMMA_KC) {
+                    sycl::group_barrier(it.get_group());
+                    const int64_t kn = k0 + WMMA_KC;
+                    const bool more = kn < k_end;
+                    const int nb = buf ^ 1;
+                    if (more) stage_buf(kn, nb);
+                    const auto bbase = base + buf * WMMA_BUF_SZ;
+                    const int8_t* bl_b = local_as<int8_t>(bbase).get();
+                    const float* wsl_b = local_as<float>(bbase + WMMA_BL_SZ).get();
+                    const float* xsl_b = local_as<float>(bbase + WMMA_BL_SZ + WMMA_WSL_SZ).get();
+                    [[maybe_unused]] const float* wml_b =
+                        local_as<float>(bbase + WMMA_BL_SZ + WMMA_WSL_SZ + WMMA_XSL_SZ).get();
+                    [[maybe_unused]] const float* xul_b =
+                        local_as<float>(bbase + WMMA_BL_SZ + WMMA_WSL_SZ + WMMA_XSL_SZ + WMMA_WML_SZ).get();
+                    const bool last = TAIL && k0 + WMMA_KC > K;
+#pragma unroll
+                    for (int b = 0; b < WMMA_NB; ++b) {
+                        frag af[SGM][2];
+#pragma unroll
+                        for (int i = 0; i < SGM; ++i) {
+                            const int8_t* xp = xrow_ptr[i] + k0 + b * 32;
+#pragma unroll
+                            for (int h = 0; h < 2; ++h) {
+                                const int off = h * 16 + hi * KOFF;
+                                af[i][h] = (xrow_ok[i] && (!last || k0 + b * 32 + off < K))
+                                               ? *reinterpret_cast<const frag*>(xp + off)
+                                               : frag{};
+                            }
+                        }
+#pragma unroll
+                        for (int h = 0; h < (HALF ? 2 : 1); ++h) {
+#pragma unroll
+                            for (int j = 0; j < SGN; ++j) {
+                                const float ws = wsl_b[(2 * b + h) * WN + ns + j * TN + lo];
+                                const int8_t* bp = bl_b + (ns + j * TN + lo) * WMMA_LDB + b * 32 + hi * KOFF;
+                                const frag b0 = *reinterpret_cast<const frag*>(bp + (HALF ? h * 16 : 0));
+                                [[maybe_unused]] const frag b1 =
+                                    HALF ? frag{} : *reinterpret_cast<const frag*>(bp + 16);
+#pragma unroll
+                                for (int i = 0; i < SGM; ++i) {
+                                    i8v ci = i8v{0, 0, 0, 0, 0, 0, 0, 0};
+                                    ci = xe::wmma::mad_s8(af[i][HALF ? h : 0], b0, ci);
+                                    if constexpr (!HALF) ci = xe::wmma::mad_s8(af[i][1], b1, ci);
+#pragma unroll
+                                    for (int el = 0; el < 8; ++el) {
+                                        const float xs_v = xsl_b[b * WM + ms + i * TM + row_of(el)];
+                                        acc[i][j][el] = sycl::fma(
+                                            ws * xs_v, HALF ? exact_float(ci[el]) : (float) ci[el], acc[i][j][el]);
+                                    }
+                                }
+                            }
+                        }
+                        if constexpr (MIN)
+#pragma unroll
+                            for (int j = 0; j < SGN; ++j) {
+                                const float wm = wml_b[b * WN + ns + j * TN + lo];
+#pragma unroll
+                                for (int i = 0; i < SGM; ++i)
+#pragma unroll
+                                    for (int el = 0; el < 8; ++el)
+                                        acc[i][j][el] = sycl::fma(
+                                            -wm, xul_b[b * WM + ms + i * TM + row_of(el)], acc[i][j][el]);
+                            }
+                    }
+                    buf = nb;
+                }
+            } else
             for (int64_t k0 = ks * kspan; k0 < sycl::min(K, (ks + 1) * kspan); k0 += KC) {
                 sycl::group_barrier(it.get_group());   // the last step's tiles are read
                 const bool last = TAIL && k0 + KC > K;   // TAIL: a last step past K, zeros past it
