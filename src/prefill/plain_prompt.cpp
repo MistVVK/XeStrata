@@ -39,6 +39,7 @@
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/glm5.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/iqr.hpp"
@@ -582,6 +583,42 @@ bool PlainModel::prompt_warm_products(std::string& err) {
         if (has_mtp_) {
             all.push_back(&mtp_);
             warm(mtp_eh_, P.x);
+        }
+        if (k::onednn_dense_ok(cs_)) {
+            std::vector<k::DenseWarmShape> dnn_shapes;
+            auto add_dnn = [&](const W& w, int64_t = 0) {
+                if (!w.iq && !w.yk && w.data != nullptr && w.n_out > 0 && w.n_in > 0)
+                    dnn_shapes.push_back({false, w.n_out, w.n_in});
+            };
+            if (has_mtp_) add_dnn(mtp_eh_);
+            for (const Block* bp : all) {
+                const Block& b = *bp;
+                if (nemotron_) {
+                    if (b.kind == BlockKind::Mamba2) { add_dnn(b.ssm_in); add_dnn(b.ssm_out); }
+                    else if (b.kind == BlockKind::Attention) { add_dnn(b.q); add_dnn(b.k); add_dnn(b.v); add_dnn(b.o); }
+                    else if (has_shared_) { add_dnn(b.sh_up); add_dnn(b.sh_down); }
+                    continue;
+                }
+                if (b.recurrent) {
+                    if (!b.qkv_all.iq) { add_dnn(b.qkv); add_dnn(b.z); }
+                    add_dnn(b.alpha, 2 * HV);
+                    add_dnn(b.beta, 2 * HV);
+                    add_dnn(b.ssm_out);
+                } else {
+                    add_dnn(b.q); add_dnn(b.k); add_dnn(b.v); add_dnn(b.o);
+                }
+                if (has_shared_ || dense_ || b.dense_ffn) {
+                    if (!b.gu_all.iq) { add_dnn(b.sh_gate); add_dnn(b.sh_up); }
+                    add_dnn(b.sh_down);
+                }
+            }
+            if (!dnn_shapes.empty()) {
+                k::onednn_dense_warm_async(
+                    dnn_shapes, {std::min<int64_t>(T, 16), std::min<int64_t>(T, 128), std::min<int64_t>(T, 512),
+                                 std::min<int64_t>(T, 1024), T},
+                    cs_);
+                k::onednn_dense_warm_wait();
+            }
         }
         for (const Block* bp : all) {
             const Block& b = *bp;
@@ -1950,7 +1987,9 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             }
             return;
         }
-        gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, dense_, ldy, half_sums);
+        const int64_t T_gemm =
+            (T >= 32 && ((T + 7) & ~int64_t(7)) <= P.T && k::onednn_dense_ok(cs)) ? ((T + 7) & ~int64_t(7)) : T;
+        gm.native_llm(P.x16, w.type, w.data, y, T_gemm, w.n_out, w.n_in, dense_, ldy, half_sums);
     };
     // the routed experts in their quantized blocks (int8 products, iq_mmq: on the matrix engines, else by dp4a where the
     // FP16 products have none either) where every layer's types are theirs (prompt_int8, decided with the buffers) and
@@ -3830,7 +3869,9 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
             }
             return;
         }
-        gm.native_llm(P.x16, w.type, w.data, y, T, w.n_out, w.n_in, false, ldy, half_sums);
+        const int64_t T_gemm =
+            (T >= 32 && ((T + 7) & ~int64_t(7)) <= P.T && k::onednn_dense_ok(cs)) ? ((T + 7) & ~int64_t(7)) : T;
+        gm.native_llm(P.x16, w.type, w.data, y, T_gemm, w.n_out, w.n_in, false, ldy, half_sums);
     };
 
     struct Staged {

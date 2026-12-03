@@ -20,6 +20,8 @@
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/core/timed_choice.hpp"
+#include "strata/core/tune_cache.hpp"
 #include "strata/core/vram_budget.hpp"
 #include "strata/core/vram_profile.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -34,6 +36,7 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/canon_expert.hpp"
@@ -2931,6 +2934,63 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     return true;
 }
 
+// Rounds full-chunk row counts up to a multiple of 8 when oneDNN is active and the chunk buffers have capacity `cap`:
+// oneDNN's jit:gemm specializes on M alignment, so odd prompt lengths (e.g. 3561, 31565) otherwise miss the pre-warmed
+// aligned kernels and compile tail-masked variants synchronously. Rows [0, T) are mathematically independent of [T, T_pad).
+int64_t dense_gemm_rows(int64_t T, int64_t cap, strata::gpu::Stream cs) {
+    const int64_t padded = (T + 7) & ~int64_t{7};
+    return (T >= 32 && padded != T && padded <= cap && strata::kernels::onednn_dense_ok(cs)) ? padded : T;
+}
+
+// Decides once per GPU whether fused_gr_up_mix_bf16 beats bf16_proj + gr_mix_xn16 by at least 5% (XESTRATA_HC_PREFILL_FUSE=1
+// forces it on, =0 disables E4 completely). On B70, warmed oneDNN BF16 + gr_mix_xn16 beats fused_gr_up_mix_bf16 at all
+// prompt lengths (1K / 4K / 32K) while keeping gr_norm_rs_inj + gr_mix_xn16 active.
+bool hc_up_fuse_pick(Gemm& gm, const core::WeightRef* wuv, const uint16_t* lo16, const uint16_t* xn16, float* gated,
+                     float* mixed, uint16_t* mixed_bf, uint16_t* mixed_h, uint16_t* mixed_bf_lo, int64_t T,
+                     int64_t T_gemm, strata::gpu::Stream cs) {
+    if (wuv == nullptr || wuv->kind != core::WeightKind::Bf16InF32 || wuv->data == nullptr) return false;
+    const int env = strata::env_auto("HC_PREFILL_FUSE");
+    if (env == 0) return false;
+    if (env == 1) return true;
+    static core::PerDevice<std::shared_ptr<std::atomic<int>>> per_dev;
+    auto& slot = *per_dev.get(core::Runtime::get().device(), [] { return std::make_shared<std::atomic<int>>(-1); });
+    const int cur = slot.load(std::memory_order_relaxed);
+    if (cur >= 0) return cur != 0;
+    if (T < 256 || core::timing_depth != 0) return false;
+    const core::TuneCache cache(core::Runtime::get().stream(cs));
+    int64_t saved[1];
+    if (const auto value = cache.get("prefill.hc_up_fuse", "v1");
+        value && core::parse_tune_fields(*value, saved) && (saved[0] == 0 || saved[0] == 1)) {
+        slot.store((int) saved[0], std::memory_order_relaxed);
+        return saved[0] != 0;
+    }
+    const int64_t t_tr = std::min<int64_t>(T, 1024);
+    const int64_t t_tr_g = ((t_tr + 7) & ~int64_t{7}) <= T_gemm ? ((t_tr + 7) & ~int64_t{7}) : t_tr;
+    // Resolve dense GEMM backend choice outside timed_choice so candidate 0 measures the actual steady-state GEMM.
+    gm.bf16(lo16, (const uint16_t*) wuv->data, gated, t_tr_g, wuv->ne1 > 0 ? wuv->ne1 : 1, wuv->ne0);
+    strata::gpu::stream_sync(cs);
+    std::vector<core::TimedCandidate> cands;
+    cands.push_back({[&] {
+        gm.bf16(lo16, (const uint16_t*) wuv->data, gated, t_tr_g, wuv->ne1 > 0 ? wuv->ne1 : 1, wuv->ne0);
+        gr_mix_xn16(xn16, gated, mixed, mixed_bf, t_tr, cs, mixed_h, mixed_bf_lo);
+        return true;
+    }});
+    cands.push_back({[&] {
+        return strata::kernels::fused_gr_up_mix_bf16(lo16, (const uint16_t*) wuv->data, xn16, mixed, mixed_bf, t_tr,
+                                                     cs, mixed_h, mixed_bf_lo);
+    }});
+    int pick = 0;
+    try {
+        const auto m = core::timed_choice(cands, [&] { strata::gpu::stream_sync(cs); }, 3, 1.05, 0.0);
+        pick = m.pick == 1 ? 1 : 0;
+        cache.put("prefill.hc_up_fuse", "v1", core::tune_fields({pick}));
+    } catch (const std::exception&) {
+        pick = 0;
+    }
+    slot.store(pick, std::memory_order_relaxed);
+    return pick != 0;
+}
+
 }  // namespace
 
 std::string experts_path() {
@@ -3620,30 +3680,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const strata::kernels::PleWeights& pw = ss.ple.w;
                 constexpr int64_t HD = strata::kernels::NG_HC_DIM;
                 const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2() ? 4 : 2) + 4096;
-                const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+                const int64_t sb_cap = (int64_t) (m.region_bytes / per_token);
+                const int64_t SB = std::min<int64_t>(T, sb_cap > 8 ? (sb_cap & ~int64_t{7}) : sb_cap);
                 for (int64_t s0 = 0; s0 < T; s0 += SB) {
                     const int64_t nb = std::min(SB, T - s0);
+                    const int64_t nb_g = dense_gemm_rows(nb, sb_cap, m.cs);
                     uint8_t* q = m.region;
                     auto carve_f = [&](size_t n) { float* p = reinterpret_cast<float*>(q); q += (n * 4 + 255) & ~(size_t) 255; return p; };
-                    float* key = carve_f((size_t) nb * HD);
+                    float* key = carve_f((size_t) nb_g * HD);
                     float* qn = carve_f((size_t) nb * HD);
                     float* gated = carve_f((size_t) nb * HD);
-                    float* val = carve_f((size_t) nb * N);
+                    float* val = carve_f((size_t) nb_g * N);
                     float* gate = carve_f((size_t) nb * 4);
-                    uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
-                    uint16_t* e16_lo = bf16x2() ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
+                    uint16_t* e16 = (uint16_t*) carve_f((size_t) nb_g * N / 2);
+                    uint16_t* e16_lo = bf16x2() ? (uint16_t*) carve_f((size_t) nb_g * N / 2) : nullptr;
                     const float* emb = m.ple_emb + s0 * N;
                     if (pw.key_bf16 != nullptr) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
-                        m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
-                        if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, true);
+                        m.gemm.bf16(e16, pw.key_bf16, key, nb_g, HD, N);
+                        if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb_g, HD, N, 0, true);
                     } else {
                         kernels::f32_to_f16_bulk(emb, e16, nb * N, m.cs);
-                        m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
+                        m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb_g, HD, N);
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                     }
-                    m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                    if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, true);
+                    m.gemm.bf16(e16, pw.value_bf16, val, nb_g, N, N);
+                    if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb_g, N, N, 0, true);
                     try {
                         strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                                   gate, (int) nb, m.cs);
@@ -3719,6 +3781,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 core::WeightRef wdv = *wd, wuv = *wu;
                 if (wd->data == nullptr) wdv.data = core::hc_bf16_view(wd, 0, m.cs);
                 if (wu->data == nullptr) wuv.data = core::hc_bf16_view(wu, 1, m.cs);
+                const int64_t T_gemm = dense_gemm_rows(T, m.T, m.cs);
                 if (hc_fuse) {
                     const bool wi_ok = (wi->kind == core::WeightKind::Bf16InF32 && wi->data != nullptr);
                     if (!normed) {
@@ -3728,20 +3791,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     normed = false;
                     pt.mark(kPfHcDown, cs);
-                    if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T, sd, err, 0, nullptr)) return false;
+                    if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T_gemm, sd, err, 0, nullptr)) return false;
                     gr_silu(m.lo, m.lo16, T, m.cs, nullptr);
                     if (!inj_ready) {
                         pt.mark(kPfHcInj, cs);
-                        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, nullptr)) return false;
+                        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T_gemm, si, err, 0, nullptr)) return false;
                     }
                     inj_ready = false;
                     pt.mark(kPfHcUp, cs);
                     const bool up_fused =
-                        (wuv.kind == core::WeightKind::Bf16InF32 && wuv.data != nullptr) &&
+                        hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, m.mixed, m.mixed_bf, m.mixed_h,
+                                        m.mixed_bf_lo, T, T_gemm, m.cs) &&
                         strata::kernels::fused_gr_up_mix_bf16(m.lo16, (const uint16_t*) wuv.data, m.xn16, m.mixed,
                                                               m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                     if (!up_fused) {
-                        if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T, su, err, 0, nullptr)) return false;
+                        if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T_gemm, su, err, 0, nullptr)) return false;
                         pt.mark(kPfHcMix, cs);
                         gr_mix_xn16(m.xn16, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                     }
@@ -3752,12 +3816,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     normed = false;
                     inj_ready = false;
                     pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines
-                    if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo)) return false;
+                    if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T_gemm, sd, err, 0, m.xn16_lo)) return false;
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                     pt.mark(kPfHcUp, cs);
-                    if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T, su, err, 0, m.lo16_lo)) return false;
+                    if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T_gemm, su, err, 0, m.lo16_lo)) return false;
                     pt.mark(kPfHcInj, cs);
-                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo)) return false;
+                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T_gemm, si, err, 0, m.xn16_lo)) return false;
                     pt.mark(kPfHcMix, cs);
                     gr_mix_r(m.R, m.xn, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
@@ -3776,7 +3840,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool has_gdn_l = loop_on && la.has_gdn_lora(pass, l);
                     float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T_gemm, v.name("attn_qkv.weight"), err)) return false;
                     if (has_gdn_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l,
                                                                           strata::kernels::flash_loop::Target::GdnQkv, (int) T, m.cs);
                     // KVA: the gate projection feeds only the output normalization, which a state-only layer skips
@@ -3786,14 +3850,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         return e != nullptr && (int) std::strtol(e, nullptr, 10) != 0;
                     }();
                     if ((!kva_state_only || kva_gdn_norm) &&
-                        !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                        !native_proj(m.gemm, wg, m.mixed_h, m.z, T_gemm, v.name("attn_gate.weight"), err)) return false;
                     if (has_gdn_l && (!kva_state_only || kva_gdn_norm))
                         strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l,
                                                               strata::kernels::flash_loop::Target::GdnZ, (int) T, m.cs);
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T_gemm, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (has_gdn_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.ab, (int) (2 * HV), pass, l,
                                                                           strata::kernels::flash_loop::Target::GdnA, (int) T, m.cs);
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T_gemm, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (has_gdn_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l,
                                                                           strata::kernels::flash_loop::Target::GdnB, (int) T, m.cs);
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
@@ -3813,7 +3877,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs);
                     pt.mark(kPfGdnOut, cs);
                     // KVA: the out projection feeds only the residual write and the MoE half
-                    if (!kva_state_only && !native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+                    if (!kva_state_only && !native_proj(m.gemm, wo, m.y_h, m.bo, T_gemm, v.name("ssm_out.weight"), err)) return false;
                     if (has_gdn_l && !kva_state_only)
                         strata::kernels::flash_loop::lora_add_f16(m.y_h, (int) ZV, m.bo, (int) N, pass, l,
                                                                   strata::kernels::flash_loop::Target::GdnOut, (int) T, m.cs);
@@ -3844,19 +3908,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T_gemm, v.name("attn_k.weight"), err)) return false;
                     if (has_qsa_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.Kc, 512, pass, l,
                                                                           strata::kernels::flash_loop::Target::QsaK, (int) T, m.cs);
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T_gemm, v.name("attn_v.weight"), err)) return false;
                     if (has_qsa_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.Vc, 512, pass, l,
                                                                           strata::kernels::flash_loop::Target::QsaV, (int) T, m.cs);
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T_gemm, v.name("attn_q.weight"), err)) return false;
                     if (has_qsa_l && !kva_state_only)
                         strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.Qf, 12288, pass, l,
                                                               strata::kernels::flash_loop::Target::QsaQ, (int) T, m.cs);
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T_gemm, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T_gemm, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     const bool staged = staged_kv(st);
                     const auto* kv_plane = &m.stage;
                     // the chunk's cells reach the host copy by DMA from the staging pool, not by the append kernel's stores
@@ -4103,7 +4167,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                   T, m.attn_batch, st.kv_rot || st.kv_hybrid, m.cs);
                     pt.mark(kPfQsa, cs);
                     kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * 24), 256, m.cs, m.attn_h);
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) return false;
                     if (has_qsa_l) strata::kernels::flash_loop::lora_add_f16(m.attn_h, (int) ZV, m.bo, (int) N,
                                                                               pass, l, strata::kernels::flash_loop::Target::QsaO, (int) T, m.cs);
                     ++qsa_index;
@@ -4118,24 +4182,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfRouter, cs);
                     const bool has_gate_l = loop_on && la.has_lora(pass, l, strata::kernels::flash_loop::Target::MoeGate);
                     const bool has_sh_l = loop_on && la.has_sh_lora(pass, l);
-                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T_gemm, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (has_gate_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert,
                                                                            pass, l, strata::kernels::flash_loop::Target::MoeGate, (int) T, m.cs);
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs, (int) K);
                     // the shared expert and its scalar gate
-                    if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T_gemm, v.name("ffn_gate_shexp.weight"), err)) return false;
                     if (has_sh_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.sgate, 640, pass, l,
                                                                          strata::kernels::flash_loop::Target::ShGate, (int) T, m.cs);
-                    if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T_gemm, v.name("ffn_up_shexp.weight"), err)) return false;
                     if (has_sh_l) strata::kernels::flash_loop::lora_add(m.mixed, (int) N, m.sup, 640, pass, l,
                                                                          strata::kernels::flash_loop::Target::ShUp, (int) T, m.cs);
                     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-                    if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T_gemm, v.name("ffn_down_shexp.weight"), err)) return false;
                     if (has_sh_l) strata::kernels::flash_loop::lora_add_f16(m.sh_h, 640, m.shared, (int) N, pass, l,
                                                                              strata::kernels::flash_loop::Target::ShDown, (int) T, m.cs);
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                    m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
-                    if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, true);
+                    m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T_gemm, 1, N);
+                    if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T_gemm, 1, N, 0, true);
                     // group the (token, k) pairs by expert (E1 GPU grouping when enabled, else host grouping)
                     pt.mark(kPfHostGroup, cs);
                     const auto t_route = Clock::now();
@@ -6998,6 +7062,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     core::WeightRef wdv = *wd, wuv = *wu;
                     if (wd->data == nullptr) wdv.data = core::hc_bf16_view(wd, 0, cs);
                     if (wu->data == nullptr) wuv.data = core::hc_bf16_view(wu, 1, cs);
+                    const int64_t T_gemm = dense_gemm_rows(T, m.T, cs);
                     if (lm_hc_fuse) {
                         const bool wi_ok = (wi->kind == core::WeightKind::Bf16InF32 && wi->data != nullptr);
                         if (half == 0) {
@@ -7006,20 +7071,21 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                             lm_inj_ready = wi_ok;
                         }
                         pt.mark(kPfHcDown, cs);
-                        if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T, sd, err, 0, nullptr)) return false;
+                        if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T_gemm, sd, err, 0, nullptr)) return false;
                         gr_silu(m.lo, m.lo16, T, cs, nullptr);
                         if (!lm_inj_ready) {
                             pt.mark(kPfHcInj, cs);
-                            if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, nullptr)) return false;
+                            if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T_gemm, si, err, 0, nullptr)) return false;
                         }
                         lm_inj_ready = false;
                         pt.mark(kPfHcUp, cs);
                         const bool up_fused =
-                            (wuv.kind == core::WeightKind::Bf16InF32 && wuv.data != nullptr) &&
+                            hc_up_fuse_pick(m.gemm, &wuv, m.lo16, m.xn16, m.gated, m.mixed, m.mixed_bf, m.mixed_h,
+                                            m.mixed_bf_lo, T, T_gemm, cs) &&
                             strata::kernels::fused_gr_up_mix_bf16(m.lo16, (const uint16_t*) wuv.data, m.xn16, m.mixed,
                                                                   m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                         if (!up_fused) {
-                            if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T, su, err, 0, nullptr)) return false;
+                            if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T_gemm, su, err, 0, nullptr)) return false;
                             pt.mark(kPfHcMix, cs);
                             gr_mix_xn16(m.xn16, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                         }
@@ -7027,12 +7093,12 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         // (the FFN half's norm ran with the attention half's write: gr_write_norm_rs below)
                         if (half == 0) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                         pt.mark(kPfHcDown, cs);   // (as the default path: the hyper-connection read's parts on their own lines)
-                        if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo)) return false;
+                        if (!bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T_gemm, sd, err, 0, m.xn16_lo)) return false;
                         gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
                         pt.mark(kPfHcUp, cs);
-                        if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T, su, err, 0, m.lo16_lo)) return false;
+                        if (!bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T_gemm, su, err, 0, m.lo16_lo)) return false;
                         pt.mark(kPfHcInj, cs);
-                        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo)) return false;
+                        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T_gemm, si, err, 0, m.xn16_lo)) return false;
                         pt.mark(kPfHcMix, cs);
                         gr_mix_r(m.R, m.xn, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                  m.mixed_bf_lo);
@@ -7218,7 +7284,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                                       T, m.attn_batch, st.kv_rot || st.kv_hybrid, cs);
                         pt.mark(kPfQsa, cs);
                         kernels::native_qsa_gate_apply(m.attn, m.Qf, nullptr, (int) (T * 24), 256, cs, m.attn_h);
-                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T_gemm, v.name("attn_output.weight"), err)) return false;
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========

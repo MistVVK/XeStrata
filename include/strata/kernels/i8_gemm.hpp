@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -39,6 +40,21 @@ bool onednn_dense(bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int
                   int64_t ldy, bool accumulate, void* stream);
 /// Whether onednn_dense takes `stream`'s GPU (an Intel GPU, in a build with oneDNN).
 bool onednn_dense_ok(void* stream);
+
+/// One dense GEMM shape `(bf16, N, K)` to pre-populate oneDNN's in-process GPU kernel cache (`jit:gemm:any`).
+struct DenseWarmShape {
+    bool bf16 = false;
+    int64_t N = 0;
+    int64_t K = 0;
+};
+
+/// Pre-compiles oneDNN's `jit:gemm:any` kernels for `shapes` x `rows` on background CPU threads (no VRAM or GPU
+/// execution) so the first prompt avoids per-shape synchronous kernel generation.  No-op when oneDNN is unavailable.
+void onednn_dense_warm_async(const std::vector<DenseWarmShape>& shapes, const std::vector<int64_t>& rows,
+                             void* stream = nullptr);
+
+/// Waits for any in-flight `onednn_dense_warm_async` background job to finish.
+void onednn_dense_warm_wait();
 
 /// Batched / transposed form of onednn_dense (prefill::Gemm::f16_batch and f16_batch_ex):
 /// Y [batch][T][N] (FP32, stride sy, row stride ldy) = op(X) . op(W) + beta * Y, where X is [T][K] (!x_t, row stride
