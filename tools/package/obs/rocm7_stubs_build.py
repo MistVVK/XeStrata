@@ -156,6 +156,21 @@ def write_hip_version_header(inc: Path) -> None:
     )
 
 
+def write_hip_version_markers(prefix: Path) -> None:
+    """Write share/hip/version and bin/.hipVersion so clang++ -x hip --rocm-path=<prefix>
+    detects ROCm 7.2 and auto-includes __clang_hip_runtime_wrapper.h (__device__, etc.)."""
+    body = (
+        f"HIP_VERSION_MAJOR={HIP_MAJOR}\n"
+        f"HIP_VERSION_MINOR={HIP_MINOR}\n"
+        f"HIP_VERSION_PATCH={HIP_PATCH}\n"
+        f"HIP_VERSION_GITHASH=rocm-{ROCM_VERSION}\n"
+    )
+    for rel in ("share/hip/version", "bin/.hipVersion"):
+        p = prefix / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+
 def write_rocblas_generated_headers(inc: Path) -> None:
     maj, mn, pat = ROCBLAS_VERSION
     rdir = inc / "rocblas" / "internal"
@@ -323,6 +338,7 @@ def main() -> None:
     copy_tree(src / "hipblaslt" / "library" / "include" / "hipblaslt", inc / "hipblaslt")
     copy_tree(src / "hipblas-common" / "library" / "include" / "hipblas-common", inc / "hipblas-common")
     write_hip_version_header(inc)
+    write_hip_version_markers(prefix)
     write_rocblas_generated_headers(inc)
     write_hipblaslt_generated_headers(inc)
 
