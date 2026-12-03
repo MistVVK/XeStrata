@@ -238,7 +238,7 @@ int g_share_nt = 0;          // 0: the pool's MAXT
 inline int64_t stream_all_min() {
     const int mode = strata::core::cpu_share_staged_3k_mode();
     const int64_t base = cpu_share_env() != 0.0 && mode != 0 ? std::max<int64_t>(3073, g_share_limit + 1) : 2048;
-    // Short-turn lazy prestage (<4096 rows by default, XESTRATA_LAZY_PRESTAGE_MAX_ROWS): keep turns under the
+    // Short-turn lazy prestage (<3072 rows by default, XESTRATA_LAZY_PRESTAGE_MAX_ROWS): keep turns under the
     // threshold on the routed-only staged path so unrouted experts are never eagerly expanded/streamed.
     const int64_t lazy_min = strata::core::lazy_prestage_max_rows();
     return lazy_min > 0 ? std::max(base, lazy_min) : base;

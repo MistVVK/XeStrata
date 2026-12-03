@@ -235,16 +235,20 @@ AsyncSnapshotHandle StateFreezePool::freeze_async(int64_t tokens, const std::vec
         return sync_save();
 
     // Prefer an idle slot (even if the oldest is still busy); otherwise wait for just the oldest one.
+    // When VRAM is tight and only one slot is allocated, prefer the already-sized slot if idle.
     auto idle = [](const auto& s) {
         return !s || !s->record || s->record->worker_done.load();
     };
     auto it = std::min_element(impl_->slots.begin(), impl_->slots.end(), [&](const auto& a, const auto& b) {
         if (idle(a) != idle(b)) return idle(a);
+        const bool a_fit = a && a->capacity >= need;
+        const bool b_fit = b && b->capacity >= need;
+        if (a_fit != b_fit) return a_fit;
         return (a ? a->issued : 0) < (b ? b->issued : 0);
     });
     if (!*it) *it = std::make_shared<FreezeSlot>();
-    FreezeSlot& slot = **it;
-    if (slot.worker.joinable()) slot.worker.join();
+    std::shared_ptr<FreezeSlot>* chosen = &*it;
+    if ((*chosen)->worker.joinable()) (*chosen)->worker.join();
     const auto fallback = [&]() {
         if (!impl_->warned) {
             std::fprintf(stderr, "xestrata: checkpoint staging is unavailable; saving synchronously\n");
@@ -252,23 +256,40 @@ AsyncSnapshotHandle StateFreezePool::freeze_async(int64_t tokens, const std::vec
         }
         return sync_save();
     };
-    if (slot.capacity < need) {
-        // Leave room for the other slot and the runtime's usual headroom. Free-memory accounting includes the model's
-        // allocations and its effective VRAM limit, including simulations of smaller devices.
-        const auto& other = impl_->slots[(size_t) (it - impl_->slots.begin()) ^ 1u];
-        const size_t other_bytes = other ? other->capacity : 0;
+    if ((*chosen)->capacity < need) {
+        // Leave room for the runtime's headroom (capped at 256 MiB so large-VRAM cards running close to full
+        // expert-cache capacity still stage asynchronously). If a second slot does not fit, reuse the already
+        // allocated slot instead of falling back to blocking pageable D2H copies.
+        auto& other = impl_->slots[(size_t) (it - impl_->slots.begin()) ^ 1u];
         size_t free = 0, total = 0;
-        if (!gpu::mem_info(&free, &total) || need > max_alloc_bytes()) return fallback();
-        const size_t headroom = total / 32;
-        const size_t second = need > other_bytes ? need - other_bytes : 0;
-        if (headroom > free || need > free - headroom || second > free - headroom - need) return fallback();
-        slot.tag = 0;
-        gpu::free(slot.stage);
-        slot.stage = nullptr;
-        slot.capacity = 0;
-        if (!gpu::alloc_device(&slot.stage, need)) return fallback();
-        slot.capacity = need;
+        const bool have_info = gpu::mem_info(&free, &total) && need <= max_alloc_bytes();
+        const size_t headroom = std::min<size_t>(total / 32, 256u << 20);
+        const bool can_alloc = have_info && headroom <= free && need <= free - headroom;
+        if (!can_alloc) {
+            if (other && other->capacity >= need) {
+                chosen = &other;
+                if ((*chosen)->worker.joinable()) (*chosen)->worker.join();
+            } else {
+                return fallback();
+            }
+        } else {
+            (*chosen)->tag = 0;
+            gpu::free((*chosen)->stage);
+            (*chosen)->stage = nullptr;
+            (*chosen)->capacity = 0;
+            if (!gpu::alloc_device(&(*chosen)->stage, need)) {
+                if (other && other->capacity >= need) {
+                    chosen = &other;
+                    if ((*chosen)->worker.joinable()) (*chosen)->worker.join();
+                } else {
+                    return fallback();
+                }
+            } else {
+                (*chosen)->capacity = need;
+            }
+        }
     }
+    FreezeSlot& slot = **chosen;
     if (slot.copy == nullptr) slot.copy = gpu::stream_create_copy();
     if (slot.copy == nullptr || (slot.frozen == nullptr && !gpu::event_create(&slot.frozen)) ||
         (slot.bounce == nullptr && !gpu::alloc_host(&slot.bounce, kCopyPiece))) return fallback();
@@ -296,7 +317,7 @@ AsyncSnapshotHandle StateFreezePool::freeze_async(int64_t tokens, const std::vec
     }
     slot.tag = slot.issued = ++impl_->sequence;
     rec.tag = slot.tag;
-    rec.slot = *it;
+    rec.slot = *chosen;
     slot.record = h.rec_;
     rec.publish(FreezeState::FrozenInVram);
     auto run = [record = h.rec_, &slot, device = impl_->device]() {

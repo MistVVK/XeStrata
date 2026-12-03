@@ -6,7 +6,7 @@
 // plain_prompt.cpp).
 //
 // Two cooperating mechanisms:
-//   1. Lazy short-turn prestage (<4096 rows by default, XESTRATA_LAZY_PRESTAGE_MAX_ROWS):
+//   1. Lazy short-turn prestage (<3072 rows by default, XESTRATA_LAZY_PRESTAGE_MAX_ROWS):
 //      Short prompt turns (e.g. tool outputs, follow-up user messages) route first and prestage/expand ONLY routed
 //      experts instead of eagerly streaming all non-resident experts across every layer.
 //   2. Conversation-adaptive NVMe<->RAM swap during --serve tool-execution gaps (XESTRATA_CONV_ARENA=1/0,
@@ -25,9 +25,9 @@
 namespace strata::core {
 
 /// Default row threshold below which prompt turns use lazy routed-only expert prestage.
-inline constexpr int64_t kLazyPrestageDefaultMaxRows = 4096;
+inline constexpr int64_t kLazyPrestageDefaultMaxRows = 3072;
 
-/// Configured short-turn lazy prestage row threshold from XESTRATA_LAZY_PRESTAGE_MAX_ROWS (0 disables; unset = 4096).
+/// Configured short-turn lazy prestage row threshold from XESTRATA_LAZY_PRESTAGE_MAX_ROWS (0 disables; unset = 3072).
 int64_t lazy_prestage_max_rows() noexcept;
 
 /// True when a prompt chunk of `rows` rows should use routed-only lazy expert prestage (`rows < threshold`).
