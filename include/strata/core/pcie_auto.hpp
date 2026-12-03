@@ -20,7 +20,7 @@ namespace strata::core {
 struct PcieAutoEntry {
     std::string key;
     double share = -1.0;       ///< settled EMA PCIe share in [0, 1]
-    double cpu_scale = 1.0;    ///< settled CPU time scale relative to startup probe [0.125, 8.0]
+    double cpu_scale = 1.0;    ///< settled CPU time scale relative to startup probe [0.5, 2.0]
     int decode_pcie = -1;      ///< PlainModel decode PCIe A/B outcome (-1 unknown, 0 off, 1 on)
     int64_t time = 0;          ///< unix timestamp (seconds)
 };
@@ -83,6 +83,7 @@ private:
     bool warm_started_ = false;
     bool dirty_ = false;
     bool has_base_ = false;
+    bool low_link_ = false;
 
     double lo_ = 0.0;
     double hi_ = 1.0;
@@ -95,11 +96,13 @@ private:
     int decisions_ = 0;
     int win_count_ = 0;
     double sum_gap_ms_ = 0.0;
+    double sum_round_ms_ = 0.0;
     int64_t sum_cpu_exp_ = 0;
     int64_t sum_pcie_exp_ = 0;
 
     double prev_share_ = -1.0;
     double prev_gap_ms_ = 0.0;
+    double prev_round_ms_ = 0.0;
     int prev_dec_ = -100;
 
     double avg_share_ = -1.0;

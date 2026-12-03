@@ -4574,7 +4574,7 @@ void refine_split(ExpertDispatch& d, bool both, int experts, double ms) {
     ++r.updates;
     r = ExpertDispatch::SplitRefine{0.0, 0.0, 0, 0, r.updates};
     if (!(ratio > 0.0) || (ratio >= 1.0 / 1.15 && ratio <= 1.15)) return;
-    const double f = std::min(8.0, std::max(0.125, ratio));
+    const double f = std::min(2.5, std::max(0.25, ratio));
     t.c0 *= f;
     t.c *= f;
     t.cb0 *= f;

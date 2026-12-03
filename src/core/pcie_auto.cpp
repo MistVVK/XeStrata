@@ -25,6 +25,23 @@ namespace {
 
 constexpr size_t kMaxStateBytes = 64u << 10;
 constexpr size_t kMaxEntries = 16;
+constexpr int kStateVersion = 2;
+constexpr double kMinCpuScale = 0.5;
+constexpr double kMaxCpuScale = 2.0;
+
+// True when startup measurements show PCIe decode fetch is slower than CPU even at 1.5x CPU contention.
+bool split_is_low_link(const PcieSplitTimes& base) {
+    if (base.c <= 0.0 || base.cb <= 0.0 || base.pb <= 0.0) return false;
+    PcieSplitTimes probe = base;
+    probe.c0 *= 1.5;
+    probe.c *= 1.5;
+    probe.cb0 *= 1.5;
+    probe.cb *= 1.5;
+    for (int f = 1; f <= 16; ++f) {
+        if (pcie_split_m(probe, false, f, f) > 0 || pcie_split_m(probe, true, f, f) > 0) return false;
+    }
+    return true;
+}
 
 std::string sanitize_key_part(const std::string& in) {
     std::string out;
@@ -169,6 +186,11 @@ bool pcie_auto_read_state(const std::string& path, std::vector<PcieAutoEntry>& o
         val = std::strtod(s.c_str() + j, &stop);
         return stop != s.c_str() + j && stop <= s.c_str() + end && std::isfinite(val);
     };
+    double version = 0.0;
+    if (!read_num("\"version\"", 0, s.size(), version) || static_cast<int>(version) < kStateVersion) {
+        why = "stale state version";
+        return false;
+    }
     for (size_t pos = 0; (pos = s.find("\"key\"", pos)) != npos;) {
         size_t i = skip_ws(pos + 5);
         pos += 5;
@@ -181,7 +203,8 @@ bool pcie_auto_read_state(const std::string& path, std::vector<PcieAutoEntry>& o
         double share = -1.0, scale = 1.0, dp = -1.0, ts = 0.0;
         if (read_num("\"share\"", i, end, share) && share >= 0.0 && share <= 1.0 && !e.key.empty()) {
             e.share = share;
-            if (read_num("\"cpu_scale\"", i, end, scale) && scale >= 0.125 && scale <= 8.0) e.cpu_scale = scale;
+            if (read_num("\"cpu_scale\"", i, end, scale) && scale >= kMinCpuScale && scale <= kMaxCpuScale)
+                e.cpu_scale = scale;
             if (read_num("\"decode_pcie\"", i, end, dp)) e.decode_pcie = dp < 0.0 ? -1 : (dp >= 0.5 ? 1 : 0);
             if (read_num("\"time\"", i, end, ts) && ts > 0.0) e.time = static_cast<int64_t>(ts);
             out.push_back(std::move(e));
@@ -214,7 +237,7 @@ bool pcie_auto_write_state(const std::string& path, const std::vector<PcieAutoEn
         why = "could not open temp file";
         return false;
     }
-    std::fprintf(f, "{\n  \"version\": 1,\n  \"entries\": [\n");
+    std::fprintf(f, "{\n  \"version\": %d,\n  \"entries\": [\n", kStateVersion);
     const size_t count = std::min(entries.size(), kMaxEntries);
     for (size_t i = 0; i < count; ++i) {
         const PcieAutoEntry& e = entries[i];
@@ -266,16 +289,19 @@ void PcieAutoTuner::init(const std::string& model_id, const std::string& gpu_nam
     state_key_ = pcie_auto_make_key(model_id, gpu_name, cpu_workers, pcie_mode);
     has_base_ = split_base != nullptr && split_base->c > 0.0;
     if (has_base_) split_base_ = *split_base;
+    low_link_ = has_base_ && split_is_low_link(split_base_);
 
     warm_started_ = false;
     dirty_ = false;
     decisions_ = 0;
     win_count_ = 0;
     sum_gap_ms_ = 0.0;
+    sum_round_ms_ = 0.0;
     sum_cpu_exp_ = 0;
     sum_pcie_exp_ = 0;
     prev_share_ = -1.0;
     prev_gap_ms_ = 0.0;
+    prev_round_ms_ = 0.0;
     prev_dec_ = -100;
     avg_share_ = -1.0;
     saved_share_ = -1.0;
@@ -286,6 +312,7 @@ void PcieAutoTuner::init(const std::string& model_id, const std::string& gpu_nam
 
     if (!on_) return;
 
+    const double max_scale = low_link_ ? 1.0 : kMaxCpuScale;
     if (!state_path_.empty()) {
         std::vector<PcieAutoEntry> entries;
         std::string why;
@@ -295,7 +322,7 @@ void PcieAutoTuner::init(const std::string& model_id, const std::string& gpu_nam
                 warm_started_ = true;
                 avg_share_ = std::clamp(e.share, lo_, hi_);
                 saved_share_ = avg_share_;
-                cpu_scale_ = std::clamp(e.cpu_scale, 0.125, 8.0);
+                cpu_scale_ = std::clamp(e.cpu_scale, kMinCpuScale, max_scale);
                 saved_scale_ = cpu_scale_;
                 decode_pcie_ = e.decode_pcie;
                 saved_decode_pcie_ = e.decode_pcie;
@@ -310,8 +337,9 @@ void PcieAutoTuner::init(const std::string& model_id, const std::string& gpu_nam
                                             static_cast<int>(std::lround(hi_ * 256.0)));
                 }
                 std::fprintf(stderr,
-                             "%s: PCIe auto warm-start from %s: share=%.3f cpu_scale=%.2fx decode_pcie=%d\n",
-                             who_.c_str(), state_path_.c_str(), avg_share_, cpu_scale_, decode_pcie_);
+                             "%s: PCIe auto warm-start from %s: share=%.3f cpu_scale=%.2fx decode_pcie=%d%s\n",
+                             who_.c_str(), state_path_.c_str(), avg_share_, cpu_scale_, decode_pcie_,
+                             low_link_ ? " (low-bandwidth link cap)" : "");
                 break;
             }
         }
@@ -341,6 +369,7 @@ void PcieAutoTuner::observe_window(double cpu_ms, double gpu_wait_ms, int64_t cp
     if (total_miss <= 0) return;
     // Positive gap => CPU spent more wall time than GPU/PCIe wait => move more misses toward PCIe.
     sum_gap_ms_ += (cpu_ms - gpu_wait_ms);
+    sum_round_ms_ += (cpu_ms + gpu_wait_ms);
     sum_cpu_exp_ += cpu_experts;
     sum_pcie_exp_ += pcie_experts;
     ++win_count_;
@@ -349,6 +378,8 @@ void PcieAutoTuner::observe_window(double cpu_ms, double gpu_wait_ms, int64_t cp
     if (win_count_ < cadence) return;
 
     const double gap = sum_gap_ms_ / static_cast<double>(win_count_);
+    const double round_ms = sum_round_ms_ / static_cast<double>(win_count_);
+    const int64_t pcie_sum = sum_pcie_exp_;
     const int64_t miss_sum = sum_cpu_exp_ + sum_pcie_exp_;
     const double cur_share = d.pcie_split != nullptr
                                  ? (miss_sum > 0 ? static_cast<double>(sum_pcie_exp_) / static_cast<double>(miss_sum)
@@ -356,15 +387,65 @@ void PcieAutoTuner::observe_window(double cpu_ms, double gpu_wait_ms, int64_t cp
                                  : static_cast<double>(d.pcie_num) / 256.0;
 
     sum_gap_ms_ = 0.0;
+    sum_round_ms_ = 0.0;
     sum_cpu_exp_ = 0;
     sum_pcie_exp_ = 0;
     win_count_ = 0;
 
     avg_share_ = avg_share_ < 0.0 ? cur_share : avg_share_ + (cur_share - avg_share_) / 8.0;
 
+    const double max_scale = low_link_ ? 1.0 : kMaxCpuScale;
+    if (d.pcie_split != nullptr && has_base_) {
+        // Keep in sync with expert_source.cpp's measured refine_split() instead of overwriting it, and never inflate
+        // cpu_scale on zero-PCIe traffic where gpu_wait_ms reflects non-PCIe GPU work rather than link wait.
+        if (split_base_.c > 0.0 && d.pcie_split->c > 0.0) {
+            cpu_scale_ = std::clamp(d.pcie_split->c / split_base_.c, kMinCpuScale, max_scale);
+        }
+        double new_share = cur_share;
+        const bool worsened = prev_round_ms_ > 0.0 && cur_share > prev_share_ + (1.0 / 256.0) &&
+                              round_ms > prev_round_ms_ * 1.05;
+        if (pcie_sum > 0 && (gap < -band_ms_ || worsened)) {
+            const double backoff =
+                worsened ? 0.75 : std::clamp(std::exp(std::max(-0.5, gap / (8.0 * band_ms_))), 0.65, 0.95);
+            cpu_scale_ = std::clamp(cpu_scale_ * backoff, kMinCpuScale, max_scale);
+            new_share = std::max(lo_, cur_share * backoff);
+        } else if (pcie_sum > 0 && !low_link_ && gap > band_ms_ &&
+                   !(prev_round_ms_ > 0.0 && round_ms > prev_round_ms_ * 1.05)) {
+            const double steps = std::clamp(gap / band_ms_, 1.0, 2.0);
+            const double factor = std::clamp(std::exp(steps / 16.0), 1.0, 1.15);
+            cpu_scale_ = std::clamp(cpu_scale_ * factor, kMinCpuScale, max_scale);
+            new_share = std::min(hi_, cur_share + steps / 32.0);
+        }
+        d.pcie_split->c0 = split_base_.c0 * cpu_scale_;
+        d.pcie_split->c = split_base_.c * cpu_scale_;
+        d.pcie_split->cb0 = split_base_.cb0 * cpu_scale_;
+        d.pcie_split->cb = split_base_.cb * cpu_scale_;
+
+        prev_share_ = cur_share;
+        prev_gap_ms_ = gap;
+        prev_round_ms_ = round_ms;
+        prev_dec_ = decisions_;
+        ++decisions_;
+
+        if (saved_share_ < 0.0 || std::abs(avg_share_ - saved_share_) >= 0.01 ||
+            std::abs(cpu_scale_ - saved_scale_) >= 0.05) {
+            dirty_ = true;
+        }
+        if (verbose_) {
+            std::fprintf(stderr,
+                         "%s: PCIe auto #%d: gap=%+.2f ms round=%.2f ms share %.3f -> %.3f (avg=%.3f, scale=%.2fx)\n",
+                         who_.c_str(), decisions_, gap, round_ms, cur_share, new_share, avg_share_, cpu_scale_);
+        }
+        return;
+    }
+
     double new_share = cur_share;
     bool used_secant = false;
-    if (std::abs(gap) > band_ms_) {
+    const bool worsened = prev_round_ms_ > 0.0 && cur_share > prev_share_ + (1.0 / 256.0) &&
+                          round_ms > prev_round_ms_ * 1.05;
+    if (worsened) {
+        new_share = std::clamp(prev_share_, lo_, hi_);
+    } else if (std::abs(gap) > band_ms_) {
         double jump = 0.0;
         const bool can_secant = secant_ && prev_share_ >= 0.0 && (decisions_ - prev_dec_) <= 4 &&
                                 std::abs(cur_share - prev_share_) >= (1.0 / 256.0) &&
@@ -391,24 +472,15 @@ void PcieAutoTuner::observe_window(double cpu_ms, double gpu_wait_ms, int64_t cp
 
     prev_share_ = cur_share;
     prev_gap_ms_ = gap;
+    prev_round_ms_ = round_ms;
     prev_dec_ = decisions_;
     ++decisions_;
 
     const double delta = new_share - cur_share;
-    if (std::abs(delta) >= (1.0 / 512.0)) {
-        if (d.pcie_split != nullptr && has_base_) {
-            // Scale CPU expert model times smoothly so pcie_split_m tracks the 2-point measured balance.
-            const double factor = std::clamp(std::exp(2.0 * delta), 0.5, 2.0);
-            cpu_scale_ = std::clamp(cpu_scale_ * factor, 0.125, 8.0);
-            d.pcie_split->c0 = split_base_.c0 * cpu_scale_;
-            d.pcie_split->c = split_base_.c * cpu_scale_;
-            d.pcie_split->cb0 = split_base_.cb0 * cpu_scale_;
-            d.pcie_split->cb = split_base_.cb * cpu_scale_;
-        } else if (d.pcie_split == nullptr) {
-            const int lo256 = static_cast<int>(std::lround(lo_ * 256.0));
-            const int hi256 = static_cast<int>(std::lround(hi_ * 256.0));
-            d.pcie_num = std::clamp(static_cast<int>(std::lround(new_share * 256.0)), lo256, hi256);
-        }
+    if (std::abs(delta) >= (1.0 / 512.0) && d.pcie_split == nullptr) {
+        const int lo256 = static_cast<int>(std::lround(lo_ * 256.0));
+        const int hi256 = static_cast<int>(std::lround(hi_ * 256.0));
+        d.pcie_num = std::clamp(static_cast<int>(std::lround(new_share * 256.0)), lo256, hi256);
     }
 
     if (saved_share_ < 0.0 || std::abs(avg_share_ - saved_share_) >= 0.01 ||
@@ -418,9 +490,9 @@ void PcieAutoTuner::observe_window(double cpu_ms, double gpu_wait_ms, int64_t cp
 
     if (verbose_) {
         std::fprintf(stderr,
-                     "%s: PCIe auto #%d: gap=%+.2f ms share %.3f -> %.3f (avg=%.3f, scale=%.2fx, %s)\n",
-                     who_.c_str(), decisions_, gap, cur_share, new_share, avg_share_, cpu_scale_,
-                     used_secant ? "secant" : (std::abs(gap) <= band_ms_ ? "hold" : "step"));
+                     "%s: PCIe auto #%d: gap=%+.2f ms round=%.2f ms share %.3f -> %.3f (avg=%.3f, scale=%.2fx, %s)\n",
+                     who_.c_str(), decisions_, gap, round_ms, cur_share, new_share, avg_share_, cpu_scale_,
+                     worsened ? "revert" : (used_secant ? "secant" : (std::abs(gap) <= band_ms_ ? "hold" : "step")));
     }
 }
 
@@ -449,7 +521,7 @@ void PcieAutoTuner::flush() {
     PcieAutoEntry cur;
     cur.key = state_key_;
     cur.share = std::clamp(avg_share_ >= 0.0 ? avg_share_ : (decode_pcie_ == 1 ? 0.5 : 0.0), 0.0, 1.0);
-    cur.cpu_scale = std::clamp(cpu_scale_, 0.125, 8.0);
+    cur.cpu_scale = std::clamp(cpu_scale_, kMinCpuScale, low_link_ ? 1.0 : kMaxCpuScale);
     cur.decode_pcie = decode_pcie_;
     cur.time = static_cast<int64_t>(std::time(nullptr));
     entries.insert(entries.begin(), std::move(cur));
