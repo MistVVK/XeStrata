@@ -58,6 +58,7 @@ DITS = {"qwen-image-turbo": ({"int8": "qwen_image_2.1_turbo_int8_convrot.safeten
         "p-h3-image": ({"w4a8": "p-image-oss_w4a8.safetensors",
                         "int8": "p-image-oss_int8_convrot.safetensors",
                         "bf16": "p-image-oss_bf16.safetensors"}, 8)}
+QWEN_SIGMAS = "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0"
 PH3_SIGMAS = "1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0"
 PH3_TEXT = {"w4a8": "p-image-oss_text_encoder_w4a8.safetensors",
             "int8": "p-image-oss_text_encoder_int8_convrot.safetensors",
@@ -112,12 +113,19 @@ def graph(weights: str, dit: str, prompt: str, seed: int, prefix: str) -> dict:
                   "inputs": {"clip_name": "qwen3vl_8b_int8_convrot.safetensors", "type": "qwen_image",
                              "device": "default"}},
             "3": {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_2.1_vae_bf16.safetensors"}},
-            "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
-            "9": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": ""}},
-            "10": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
-            "5": {"class_type": "KSampler",
-                  "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["9", 0],
-                             "latent_image": ["10", 0], **sampler}},
+            "8": {"class_type": "QwenImage21Cache",
+                  "inputs": {"model": ["1", 0], "device": "auto", "dtype": "default"}},
+            "4": {"class_type": "TextEncodeQwenImage21",
+                  "inputs": {"clip": ["2", 0], "prompt": prompt, "negative_prompt": "", "vae": ["3", 0],
+                             "resolution": 1024}},
+            "20": {"class_type": "ManualSigmas", "inputs": {"sigmas": QWEN_SIGMAS}},
+            "21": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+            "22": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+            "23": {"class_type": "CFGGuider",
+                   "inputs": {"model": ["8", 0], "positive": ["4", 0], "negative": ["4", 1], "cfg": 1.0}},
+            "5": {"class_type": "SamplerCustomAdvanced",
+                  "inputs": {"noise": ["22", 0], "guider": ["23", 0], "sampler": ["21", 0], "sigmas": ["20", 0],
+                             "latent_image": ["4", 2]}},
             "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["3", 0]}},
             "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": prefix}}}
 
