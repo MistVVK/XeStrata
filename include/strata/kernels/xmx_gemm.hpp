@@ -49,16 +49,6 @@ bool xmx_gemm_ok(const void* X, const void* W, const float* Y, int64_t N, int64_
 void xmx_gemm(XmxType t, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
               void* stream, bool accumulate = false);
 
-/// The fewest rows xmx_gemm_f32x takes plus one: from there xmx_gemm splits no product's K (its sums' order is
-/// xmx_gemm_f32x's).
-constexpr int64_t kF32xRows = 256;
-/// xmx_gemm in FP16 with X in FP32 rows (K values a row, 64-byte aligned): each tile of X converted to FP16 (to nearest
-/// even, as f32_to_f16_bulk converts) in local memory as the product reads it, so that Y is xmx_gemm's of the converted
-/// rows (the same bits) without them written and read back.  Only on xmx_gemm's own XMX kernels (not mma_gemm's) and
-/// at more than kF32xRows rows; false, nothing queued, elsewhere.
-bool xmx_gemm_f32x(const float* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                   void* stream);
-
 /// The products of G experts in one launch (FP16): expert e multiplies rows bounds[e] .. bounds[e + 1] of X (and
 /// writes them in Y, ldy = N) by its weights at W + e * w_stride.  `bounds` is on the device; `max_rows` bounds every
 /// expert's row count (it sizes the launch).

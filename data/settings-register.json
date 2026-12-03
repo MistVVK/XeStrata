@@ -613,7 +613,7 @@
   },
   "DYNAMIC_CHUNK": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:2054",
+    "src/prefill/plain_prompt.cpp:2041",
     "src/prefill/prefill.cpp:3137",
     "src/prefill/prefill.cpp:94"
    ]
@@ -839,11 +839,6 @@
   "GDN_STEP": {
    "reads": [
     "src/kernels/xe/verify_kernels.cpp:665"
-   ]
-  },
-  "GEMM_STAGE_F32": {
-   "reads": [
-    "src/prefill/gemm.cpp:1831"
    ]
   },
   "GGUF_PY": {
@@ -1651,7 +1646,7 @@
     "src/kernels/xe/iq_mmq.cpp:351",
     "src/kernels/xe/iqr_moe.cpp:2920",
     "src/kernels/xe/mma_gemm.cpp:687",
-    "src/kernels/xe/xmx_gemm.cpp:637"
+    "src/kernels/xe/xmx_gemm.cpp:488"
    ]
   },
   "MOE_TOPK": {
@@ -2048,7 +2043,7 @@
   },
   "PLAIN_CPU_SHARE": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:1976",
+    "src/prefill/plain_prompt.cpp:1963",
     "src/prefill/plain_prompt_glm5.cpp:171"
    ]
   },
@@ -2078,8 +2073,8 @@
   },
   "PLAIN_PROMPT_ATTN": {
    "reads": [
-    "src/prefill/plain_prompt.cpp:1983",
-    "src/prefill/plain_prompt.cpp:3773"
+    "src/prefill/plain_prompt.cpp:1970",
+    "src/prefill/plain_prompt.cpp:3758"
    ]
   },
   "PLAIN_RING": {
@@ -2415,7 +2410,7 @@
     "src/core/plain_loop.cpp:4475",
     "src/core/plain_model_ernie.cpp:4514",
     "src/prefill/plain_prompt.cpp:1835",
-    "src/prefill/plain_prompt.cpp:1995",
+    "src/prefill/plain_prompt.cpp:1982",
     "src/prefill/plain_prompt_glm5.cpp:177",
     "src/program/plain_generate.cpp:4879"
    ]
@@ -3049,7 +3044,6 @@
   "TRACE": {
    "reads": [
     "src/core/device.cpp:1026",
-    "src/prefill/gemm.cpp:1882",
     "src/prefill/gemm.cpp:390",
     "src/prefill/gemm.cpp:466",
     "src/prefill/prefill.cpp:3240",
