@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # .claude/skills/release/scripts/bench.sh - a release's speed table on one GPU: the release and upstream's latest
-# release, IQ3_XXS, the four tiers (1K, 4K, 32K, 64K; 128K/262K remain selectable via TIERS) with what setup writes for
+# release, IQ3_XXS, the four tiers (1K, 4K, 32K, 262K; 64K/128K remain selectable via TIERS) with what setup writes for
 # each context on this machine (images off; KV streaming only where the RAM holds it, from 2026-10-12), 256 greedy
 # tokens, each run a new process.  Both engines follow the same continuation of each prompt (--spec-follow
 # IDS/TIER.follow, follow.sh beside this script, from 2026-10-16): each engine's own greedy text splits from the
@@ -26,7 +26,7 @@ set -u
 out=$1; gpu=$2
 : "${XE:?}" "${UP:?}" "${DATA:?}" "${IDS:?}" "${XE_PROFILE:?}" "${UP_PROFILE:?}"
 rounds=${ROUNDS:-2}
-tiers=${TIERS:-1k 4k 32k 64k}
+tiers=${TIERS:-1k 4k 32k 262k}
 slow=${SLOW:-10}
 P=$DATA/packs/qwen-iq3_xxs
 G=$DATA/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS
