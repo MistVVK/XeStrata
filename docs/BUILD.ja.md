@@ -495,16 +495,33 @@ xe0.1.43.1-1 は `0.1.43.1-1`（rpm は Version が 0.1.43.1、Release が 1 に
 - Python はビルドのときにバイトコンパイルし、`xestrata` は `PYTHONDONTWRITEBYTECODE=1` で動かします。`/usr` に後から何も書かず、
   `/etc` にも何も置かないので、パッケージを消せば何も残りません。
 
+### OBS のパッケージ（`tools/package/obs/`）
+
+自由ソフトウェア版（`xestrata-free`）と GUI パッケージ（`xestrata-gui`）は、openSUSE Build Service（OBS）の
+`home:MistVVKs:xestrata` プロジェクトで 10 ディストリビューション向けにビルド・公開しています
+（入れ方は [INSTALL.ja.md](INSTALL.ja.md#1-linuxnvidia-gpu-なしobs)）。
+
+- **対象ディストリビューション（10 系統・`x86_64`）**:
+  Debian 13、Ubuntu 24.04 / 26.04 / 26.10、Fedora 44 / 45、openSUSE Leap 16.1 / Slowroll / Tumbleweed、Arch Linux。
+  `xestrata-gui` は公式に .NET 10 パッケージを持つ 6 系統（Ubuntu 24.04 / 26.04 / 26.10、Fedora 44 / 45、Arch Linux）で公開します。
+- **4 パッケージ分割**:
+  OBS のビルダーはネットワークなし（オフライン）で動くため、依存を 4 パッケージに分けています。
+  `xestrata-rocm7-stubs`（Debian 13・Ubuntu 24.04 向け ROCm 7.2 スタブ、非公開）と
+  `xestrata-intel-llvm`（全 10 系統向け `intel/llvm` コンパイラー、非公開）をビルド専用にし、
+  `xestrata-free` と `xestrata-gui` のみを公開します。
+- **ソース生成**: `python3 tools/package/obs/prepare.py --ref <git-ref>` が、固定した上流アーカイブ・AOTriton の MIT 共有ライブラリ・NuGet キャッシュ・各形式のレシピ（`.spec` / `debian.*` / `PKGBUILD`）を `build/obs/` 以下に生成します。
+
 ### 対象にしていないディストリビューション
 
-- **Debian 13（trixie）**: アーカイブに Intel の GPU の Level Zero のドライバー（`intel-compute-runtime`）がありません
-  （2026-10-06。forky と sid には 26.27 があります）。
-- **openSUSE Leap 16.0**: compute-runtime が 25.18 で、Arc Pro B70 を列挙しません。openSUSE の OBS にも Leap 16 向けの新しい版はありません
-  （2026-10-06）。
+- **openSUSE Leap 16.0**: compute-runtime が 25.18 で、Arc Pro B70 を列挙しません。openSUSE の OBS にも Leap 16.0 向けの新しい版はありません
+  （2026-10-06）。OBS では openSUSE Leap 16.1 を対象にしています。
+- **Debian 13（trixie）での Intel GPU**: OBS で `xestrata-free` を提供していますが、Debian 13 のアーカイブには
+  `intel-compute-runtime` がありません（forky と sid には 26.27 があります）。Debian 13 で Intel GPU を使う場合は
+  [Podman](INSTALL.ja.md#podman) を使います。
 
 ## Podman
 
-`container/` の Containerfile と compose のファイルで、XeStrata を rootless の Podman のコンテナで動かします（使い方は [README](../README.ja.md#podman)）。
+`container/` の Containerfile と compose のファイルで、XeStrata を rootless の Podman のコンテナで動かします（使い方は [INSTALL.ja.md](INSTALL.ja.md#podman)）。
 イメージは使う人の PC で作り、配布しません。contrib の版のイメージには、自由ソフトウェアでない cuBLAS と oneMKL が入るためです。
 
 - **中身**: `tools/package/build.sh` と同じ Fedora 45 のイメージ（ダイジェストで固定）に、Releases の rpm を `SHA256SUMS` で確かめて入れます。
@@ -525,7 +542,7 @@ xe0.1.43.1-1 は `0.1.43.1-1`（rpm は Version が 0.1.43.1、Release が 1 に
 | `XESTRATA_ROCM` | `10.1` | AMD の GPU の ROCm の版（AMD のリポジトリのもの、いまは `10.1` だけ）。`fedora` で Fedora のもの（7.2）を入れます。ROCm はどちらも自由ソフトウェアで、`XESTRATA_NONFREE=0` でも入れます |
 
 - **手元の rpm**: `container/rpm/` に rpm を 1 つ置くと、Releases から取らずにそれを入れます。
-  Releases にない `xestrata-free` は、`tools/package/build.sh fedora45 free` で作ってここに置きます。
+  `xestrata-free` は OBS で公開していますが、コンテナで使う場合は `tools/package/build.sh fedora45 free` で作ってここに置きます。
 - **GPU**: `/dev/dri` を渡し、`userns_mode: keep-id` と `group_add: keep-groups` で、ホストのユーザーの uid と render グループの権限のまま開きます
   （`keep-groups` には crun のランタイムが要ります）。AMD は `compose.amd.yaml` が `/dev/kfd` を足します。
   NVIDIA は `compose.nvidia.yaml` が CDI の `nvidia.com/gpu=all` を渡すので、ホストに NVIDIA Container Toolkit（`nvidia-container-toolkit`、NVIDIA のリポジトリにあります）を入れて、一度 CDI の設定を作ります。

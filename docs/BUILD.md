@@ -509,16 +509,34 @@ xe0.1.43.1-1 is `0.1.43.1-1` (for rpm, Version 0.1.43.1 and Release 1).
 - The Python files are compiled when the package is built, and `xestrata` runs with `PYTHONDONTWRITEBYTECODE=1`: nothing is written
   under `/usr` later and nothing goes in `/etc`, so removing the packages leaves nothing behind.
 
+### OBS packages (`tools/package/obs/`)
+
+The free-software package (`xestrata-free`) and the optional GUI package (`xestrata-gui`) are built and published for
+10 Linux distributions on openSUSE Build Service (`home:MistVVKs:xestrata`; installation instructions are in
+[INSTALL.md](INSTALL.md#1-linux-without-an-nvidia-gpu-obs)).
+
+- **Target distributions (10, `x86_64`):** Debian 13, Ubuntu 24.04 / 26.04 / 26.10, Fedora 44 / 45, openSUSE Leap
+  16.1 / Slowroll / Tumbleweed, and Arch Linux. `xestrata-gui` is published for the six distributions with official
+  .NET 10 packages (Ubuntu 24.04 / 26.04 / 26.10, Fedora 44 / 45, and Arch Linux).
+- **Four-package split:** because OBS workers build offline, the project splits into four packages:
+  `xestrata-rocm7-stubs` (ROCm 7.2 stubs for Debian 13 and Ubuntu 24.04, unpublished) and `xestrata-intel-llvm` (the
+  `intel/llvm` toolchain for all 10 distributions, unpublished) are build-only; only `xestrata-free` and `xestrata-gui`
+  are published.
+- **Preparing sources:** `python3 tools/package/obs/prepare.py --ref <git-ref>` stages pinned upstream archives, the
+  MIT AOTriton shared library, offline NuGet caches, and packaging recipes (`.spec`, `debian.*`, `PKGBUILD`) under
+  `build/obs/`.
+
 ### Distributions not covered
 
-- **Debian 13 (trixie)**: its archive has no Level Zero driver for Intel GPUs (`intel-compute-runtime`)
-  (2026-10-06; forky and sid have 26.27).
-- **openSUSE Leap 16.0**: its compute-runtime is 25.18, which does not list the Arc Pro B70, and openSUSE's OBS has no newer one
-  for Leap 16 (2026-10-06).
+- **openSUSE Leap 16.0**: its compute-runtime is 25.18, which does not list the Arc Pro B70, and openSUSE's OBS has no
+  newer one for Leap 16.0 (2026-10-06). OBS targets openSUSE Leap 16.1 instead.
+- **Intel GPUs on Debian 13 (trixie)**: `xestrata-free` is published on OBS for Debian 13, but Debian 13's archive has
+  no `intel-compute-runtime` (forky and sid have 26.27). For an Intel GPU on Debian 13, use
+  [Podman](INSTALL.md#podman).
 
 ## Podman
 
-The Containerfile and the compose files in `container/` run XeStrata in a rootless Podman container (how to use it: [README](../README.md#podman)).
+The Containerfile and the compose files in `container/` run XeStrata in a rootless Podman container (how to use it: [INSTALL.md](INSTALL.md#podman)).
 The image is built on the user's PC and not distributed: the contrib packages' image holds cuBLAS and oneMKL, which are not free software.
 
 - **What it holds**: the Fedora 45 image `tools/package/build.sh` uses (pinned by digest), with the release's rpm, checked against `SHA256SUMS`.
@@ -539,7 +557,7 @@ The image is built on the user's PC and not distributed: the contrib packages' i
 | `XESTRATA_ROCM` | `10.1` | the ROCm version for AMD GPUs (AMD's repository's; `10.1` for now); `fedora` installs Fedora's (7.2). Both are free software, installed with `XESTRATA_NONFREE=0` as well |
 
 - **A local rpm**: one rpm in `container/rpm/` is installed instead of the release's.
-  `xestrata-free`, which the Releases do not have, is made with `tools/package/build.sh fedora45 free` and put there.
+  `xestrata-free` is published on OBS; to use it in the container, build it with `tools/package/build.sh fedora45 free` and put it there.
 - **GPU**: `/dev/dri` is passed, and `userns_mode: keep-id` with `group_add: keep-groups` opens it as the host's user, with its uid and render group
   (`keep-groups` needs the crun runtime). For AMD, `compose.amd.yaml` adds `/dev/kfd`.
   For NVIDIA, `compose.nvidia.yaml` passes CDI's `nvidia.com/gpu=all`: install the NVIDIA Container Toolkit (`nvidia-container-toolkit`, in NVIDIA's repository) on the host and make its CDI specification once.

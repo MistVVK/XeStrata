@@ -14,19 +14,21 @@ At its centre is **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flas
 model that normally runs on a server; other text models and image models run here too.
 It uses one or more Intel Arc, AMD Radeon (RDNA2 or later) or NVIDIA GPUs, on Linux or Windows.
 One run of `xestrata --setup` gives you the models, the browser app and the API.
-Ubuntu 26.04 and Fedora 44 and 45 have deb and rpm packages, Windows a 7z, and it runs in Podman as well.
+On Linux without an NVIDIA GPU, the free-software package (`xestrata-free`) is published on OBS for 10 distributions;
+for NVIDIA GPUs or distributions not on OBS there are Podman and the `contrib-llvm` packages on GitHub Releases, and
+Windows has a 7z archive.
 It is free software, and on an Intel or AMD GPU it also builds and runs with free software only.
 The changes of upstream [Strata](https://github.com/Niko1221/Strata) up to 0.2.23 are carried over.
 
 > **Contents:** [All in One](#all-in-one) · [About XeStrata](#about-xestrata) · [What you need](#what-you-need) ·
 > [Choosing a model](#choosing-a-model) · [The models in full](docs/MODELS.md) ·
-> [Install](#install) · [Using it](#using-it) · [When something goes wrong](#when-something-goes-wrong) ·
+> [Install](#install) · [Install guide](docs/INSTALL.md) · [Using it](#using-it) · [When something goes wrong](#when-something-goes-wrong) ·
 > [How it works](#how-it-works) · [For developers](#for-developers) · [All the details](docs/DETAILS.md) ·
 > [Image generation](docs/IMAGE.md) · [Translation](docs/TRANSLATE.md)
 
 ## All in One
 
-- **Everything in one install:** `xestrata --setup` (the install screen in the window) asks for a text model that
+- **Everything in one install:** `xestrata --setup` (the install screen in the GUI) asks for a text model that
   fits this PC, whether it should read pictures and which image models to install, then downloads them together.
   Pressing Enter picks Mage-Flow-Turbo, Qwen-Image-2.1-Turbo and MOSS-Image for the images. An `image-only` mode
   (image generation, tools and video with no LLM) can also be chosen. Everything installed
@@ -58,9 +60,10 @@ There are two text engines, one for the Qwen3.8-Flash-Next family and a plain en
 attention, matrix products and expert placement are shared parts. Making one model faster reaches the others
 ([MULTIGPU](docs/MULTIGPU.md), [DETAILS](docs/DETAILS.md#how-it-works)).
 
-- **Runs with free software only, too** (the free build, free enough for Debian main;
-  [made from the source](docs/BUILD.md#the-deb-and-rpm-packages)). The contrib-llvm packages use Intel's oneMKL
-  and NVIDIA's cuBLAS and cuDNN, which are not free software, when they are installed.
+- **Runs with free software only, too** (`xestrata-free`, free enough for Debian main; published on OBS for 10 Linux
+  distributions, and also [buildable from source](docs/BUILD.md#the-deb-and-rpm-packages)). The `contrib-llvm` packages
+  on GitHub Releases use Intel's oneMKL and NVIDIA's cuBLAS and cuDNN, which are not free software, when they are
+  installed.
 - **One GPU, as a rule,** but the layers can be spread over several GPUs, which can also help each other or run
   replicas. GPUs of different makers can be combined (with NVIDIA, in the contrib-llvm build).
 
@@ -72,7 +75,7 @@ attention, matrix products and expert placement are shared parts. Making one mod
 | CPU | x86-64 with AVX2. With AVX-512 (F, BW, VL, VNNI, VBMI) the CPU's part runs on AVX-512. |
 | RAM | Usually 32-62 GB; see [the models in full](docs/MODELS.md). The small Sync-XS needs 24 GiB; the largest sizes 100 GB or more. |
 | Disk | About 60-110 GB for the model (up to 190 GB for the largest sizes), and about 5 GB for the MTP layer. An SSD (NVMe) is strongly recommended. |
-| OS | Linux (the packages are for Ubuntu 26.04 and Fedora 44 and 45; on other distributions, [Podman](#podman) or [from the source](docs/BUILD.md#installing-from-the-source)), Windows 10 and 11 (x64, [Windows](#windows)). WSL 2 may work. |
+| OS | Linux (OBS packages for Ubuntu 24.04 / 26.04 / 26.10, Debian 13, Fedora 44 / 45, openSUSE Leap 16.1 / Slowroll / Tumbleweed and Arch Linux; for NVIDIA GPUs or other distributions, [Podman](docs/INSTALL.md#podman), the `contrib-llvm` packages on GitHub Releases, or [from the source](docs/BUILD.md#installing-from-the-source)), Windows 10 and 11 (x64, [Windows](docs/INSTALL.md#3-windows-7z)). WSL 2 may work. |
 | BIOS | For a discrete GPU: Above 4G Decoding and Re-Size BAR on, CSM off. |
 
 - **Matrix engines:** Intel's XMX, AMD's WMMA (RDNA3 or later) and NVIDIA's tensor cores are used; a GPU without
@@ -169,126 +172,27 @@ the OpenAI-compatible API and the web page's Translate tab. The default is the 2
 
 ## Install
 
-### Podman
+Full instructions (per-distribution repository setup commands, first-time setup, background service, updating, and
+removal) are in **[docs/INSTALL.md](docs/INSTALL.md)**. Pick one of the three paths for your setup:
 
-Only Podman and podman-compose go on the host. XeStrata goes into a Fedora 45 container, from the release's rpm (rootless).
+1. **Linux without an NVIDIA GPU (OBS repository)** — for Intel Arc, AMD Radeon (RDNA2 or later), and CPU-only systems.
+   Install the free-software package **`xestrata-free`** from openSUSE Build Service (`home:MistVVKs:xestrata`,
+   supporting 10 distributions: Ubuntu 24.04 / 26.04 / 26.10, Debian 13, Fedora 44 / 45, openSUSE Leap 16.1 / Slowroll /
+   Tumbleweed, and Arch Linux). To use the GUI as well, install **`xestrata-gui`** alongside it (Ubuntu 24.04 / 26.04 /
+   26.10, Fedora 44 / 45, and Arch Linux). Then run `xestrata --setup`
+   ([instructions](docs/INSTALL.md#1-linux-without-an-nvidia-gpu-obs)).
+1. **Linux with an NVIDIA GPU or a distribution not on OBS** — use **[Podman](docs/INSTALL.md#podman)** (recommended)
+   or the **`contrib-llvm` packages** on [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) (Ubuntu 26.04,
+   Fedora 44 / 45) ([instructions](docs/INSTALL.md#2-linux-with-an-nvidia-gpu-or-a-distribution-not-on-obs)).
+1. **Windows (7z)** — extract `XeStrata-<version>-windows-x64.7z` from
+   [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) and start `xestrata.exe` (or `xestrata-cli.exe` in a
+   terminal). Supports Intel, NVIDIA (Pascal or later), and AMD (RDNA2 or later)
+   ([instructions](docs/INSTALL.md#3-windows-7z)).
 
-```bash
-git clone https://github.com/MistVVK/XeStrata && cd XeStrata/container
-mkdir -p ~/.config/xestrata ~/.local/state/xestrata ~/.local/share/xestrata
-export PODMAN_COMPOSE_PROVIDER=podman-compose
-podman compose build                         # the image, with the latest release and the GPU libraries
-podman compose run --rm xestrata --setup     # answer the questions; it downloads the model
-podman compose up -d                         # http://127.0.0.1:8095 (podman compose down stops it)
-```
-
-- **podman-compose**: `PODMAN_COMPOSE_PROVIDER` makes `podman compose` run podman-compose. Where Docker's compose plugin
-  is installed too, it is taken otherwise, and stops unless Podman's API socket runs.
-- **GPU**: Intel's as it is. For AMD add `-f compose.yaml -f compose.amd.yaml` after `podman compose`, for NVIDIA
-  `-f compose.yaml -f compose.nvidia.yaml` (or `export COMPOSE_FILE=compose.yaml:compose.nvidia.yaml`). With NVIDIA's, an Intel GPU can be used as well.
-  NVIDIA needs the NVIDIA Container Toolkit's CDI specification on the host ([docs/BUILD.md](docs/BUILD.md#podman)).
-  The container has cuda13.4, so Pascal and Volta (P100, P40, the GTX 10 series, V100) are not used.
-- **What the host needs**: the GPU's driver, and your user in the render group (`sudo usermod -aG render $USER`).
-- **Where things go**: the settings, logs and model files are the host's own (the same places as the packages below), so the packages and the container can take each other's place and keep them.
-- **Other commands**: what follows `xestrata`, as in `podman compose run --rm xestrata --bench` or `chat`.
-- **Updating**: `podman compose build --pull --no-cache` installs the latest release again, and `podman compose up -d` restarts it.
-
-### The deb and rpm packages
-
-1. Pick the package for your GPU from the table below and download it from [GitHub's Releases](https://github.com/MistVVK/XeStrata/releases) (with `SHA256SUMS`).
-1. Check it: `sha256sum -c SHA256SUMS --ignore-missing`.
-1. Install it: `sudo apt install ./xestrata-contrib-cuda13.1_*.deb` (Ubuntu) or `sudo dnf install ./xestrata-contrib-cuda13.*-*.rpm` (Fedora).
-1. Run `xestrata --setup` in a terminal. If a GPU library or the render group is missing, it prints the command that installs it and stops; run that command, then `xestrata --setup` again.
-
-> [!NOTE]
-> Without an NVIDIA GPU, either CUDA version works the same.
-
-| GPU | Ubuntu 26.04 | Fedora 44 / 45 |
-| --- | --- | --- |
-| **Recommended**: Intel, AMD (RDNA2 or later), NVIDIA (Turing or later) | `xestrata-contrib-cuda13.1` | `xestrata-contrib-cuda13.4` (44) / `cuda13.5` (45) |
-| Intel, AMD (RDNA2 or later), NVIDIA Pascal and Volta (P100, P40, GTX 10 series, V100 and others) | `xestrata-contrib-cuda12.4` | none ([from the source](docs/BUILD.md#installing-from-the-source)) |
-
-- One package is installed at a time. The CUDA 13 packages have no code for Pascal and Volta, and NVIDIA's drivers for them end with the 580 series (CUDA 12.4 works with it).
-- The package with free software only (`xestrata-free`, Intel and AMD GPUs) is not on Releases. Make it as [docs/BUILD.md](docs/BUILD.md#the-deb-and-rpm-packages) describes (`tools/package/build.sh ubuntu26.04 free`, for example).
-
-`xestrata --setup` checks the GPU, the RAM and the CPU, then asks. Pressing Enter takes the recommended choice.
-
-- **The model and its size:** see [Choosing a model](#choosing-a-model).
-- **The context:** how much text it can keep in mind at once. It suggests one for your GPU.
-- **Images:** whether it should also read pictures. Detail is chosen with `--vision-detail low|high|xhigh` (defaults to `high` from 128K context and `low` below; the Web UI and API can lower detail per image below the model's default; see [details](docs/DETAILS.md#images)).
-- **Image models:** which models that make images to install: three models by default (about 60 GB to download together), none for none ([Image generation](docs/IMAGE.md)).
-- **Translation model:** auto by default (PLaMo 3 Translate's 2B or 0.8B, by the RAM), no for none ([Translation](docs/TRANSLATE.md)).
-- **Refusal-direction removal (`--refusal-removal`):** ON by default for supported non-abliterated models
-  (Qwen3.8-Flash-Next, Edge0, Qwen3.8-27B and Inkling-2-Mini). Setup automatically fetches the matching control vector
-  from Hugging Face with a pinned revision and SHA-256 verification, and a 4-layer guard prevents double application on
-  already-uncensored models ([details](docs/DETAILS.md#refusal-direction-removal---refusal-removal)).
-
-When the driver is old, or something that makes it faster can be installed (oneMKL, cuBLAS, cuDNN), setup says so and shows the command.
-Then it downloads the model and starts it, and your browser opens `http://127.0.0.1:8095`.
-
-- **Time:** the first time, the download (60-110 GB) takes a while. If you stop it, the next run continues where it
-  stopped. The driver compiles the GPU code the first time it is used, so it ends by running the model once to get
-  that done.
-- **The PC is slow while the model starts:** it reads 23-50 GB into RAM. The first start takes longest, and the PC
-  can respond slowly for 1-3 minutes. Don't close the window; wait.
-- **Where things go:** the model files in `~/.local/share/xestrata` (`--data-dir` chooses another place), the settings
-  in `~/.config/xestrata`, the logs in `~/.local/state/xestrata`.
-
-**Next time**, run `xestrata`: it starts right away. Close its window to stop the model.
-
-**Running it while you are logged in:** `systemctl --user enable --now xestrata` keeps the model set up last running
-(no browser opens). Set it up with `xestrata` once first.
-Starting that model again (`xestrata`, the window's Start) starts no second server: it connects to the one running.
-
-**The window (optional):** the window that installs, starts and sets up the models is a package of its own,
-`xestrata-gui` (Ubuntu 26.04 and Fedora 44 and 45; it goes with every variant).
-`sudo apt install ./xestrata-gui_*.deb` or `sudo dnf install ./xestrata-gui-*.rpm` installs it, with the distribution's
-.NET 10 runtime.
-`xestrata gui` or XeStrata in the menu opens it.
-Without it everything is there through `xestrata` in a terminal and the browser; only the window needs .NET.
-A distribution without an official .NET 10 package (Debian, for example) has no window: `xestrata gui` says so and
-stops.
-
-**Updating:** when a new release is out, XeStrata says so in its window and on the chat page's About tab (it checks
-at the start and every six hours while it runs; `xestrata --check-update` checks now). Download the new package from
-[Releases](https://github.com/MistVVK/XeStrata/releases) and install it as before, with `sudo apt install ./<file>.deb`
-or `sudo dnf install ./<file>.rpm`. The model's settings are updated at the next start.
-
-**Fitting it to your PC:** the engine and setup fit the settings to this PC from what they measure, so usually
-nothing is needed. `xestrata --calibrate` measures some of the engine's settings on this PC again and keeps the
-fastest (about 15-30 minutes, longer on a slow card; it asks first whether to measure anyway).
-
-**Measuring its speed:** `xestrata --bench` measures the speed on this PC and where the time goes, and writes a record to the data folder's `records/` (about 40 minutes; stop a running xestrata first).
-The record is not sent anywhere. What it measures and what the record holds: [docs/BENCH.md](docs/BENCH.md).
-
-**Changing the package:** on Ubuntu, `sudo apt install` the other one and it replaces the first.
-On Fedora, name the installed one and the new one, for example `sudo dnf swap xestrata-contrib-cuda13.4 ./xestrata-free-*.rpm`.
-
-**Removing it:** delete the model files, settings and logs with `xestrata --remove-data` (it shows their sizes and asks),
-then remove the packages.
-
-```bash
-xestrata --remove-data
-sudo apt purge xestrata-contrib-cuda13.1     # Ubuntu (the package you installed)
-sudo dnf remove xestrata-contrib-cuda13.4    # Fedora (the same)
-```
-
-Removed without `xestrata --remove-data`, the packages leave the model files and settings in your home folder.
-
-Installing from the source with `./setup.sh` is in [docs/BUILD.md](docs/BUILD.md#installing-from-the-source).
-
-### Windows
-
-1. Download `XeStrata-<version>-windows-x64.7z` from [GitHub's Releases](https://github.com/MistVVK/XeStrata/releases) (with `SHA256SUMS`) and unpack it into a folder of your choice.
-1. Start `xestrata.exe`. It takes you through the install (the GPU and the model, the download) and the start on screen. Setup's questions and options, tuning, measuring the speed and removing the data are on screen too. Installing from your own GGUF files (`--gguf`) is "Install from files on this PC". The window is in Windows' display language (English, German, French, Spanish, Japanese, Korean, Portuguese, Russian or Chinese; English for the others), or the one `xestrata.exe --lang ja` names; setup's steps and the models' descriptions are in English. On the console, `xestrata-cli.exe` (used as `xestrata` on Linux, `xestrata-cli chat`, `xestrata-cli images` and `xestrata-cli gui` included).
-
-- **What it needs:** the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0), the [Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and the GPU's driver.
-  Without the Visual C++ Redistributable, `xestrata.exe` says so and stops.
-- **GPUs:** Intel, NVIDIA (from Pascal on, the code of the cuda12.4 package) and AMD (RDNA2 and later, the gfx of the "Fedora 44 / 45 and Windows" column [above](#amd-gpus)). AMD needs Adrenalin 26.5.1 or a later driver (`amdhip64_7.dll`).
-- **Math libraries:** Intel's oneMKL, NVIDIA's cuBLAS and cuDNN, and AMD's rocBLAS and hipBLASLt are not in the 7z.
-  Where they are missing, setup asks whether to install them and, on a y, installs them into the 7z's Python with `pip install`. With `--check`, and where the 7z's folder cannot be written, it only shows the command. Without them XeStrata's own kernels do the work.
-- **Where things go:** the only things written into the 7z's folder are the math libraries above (in the 7z's `python\`). The settings go to `%APPDATA%\xestrata`, the logs and the rest to `%LOCALAPPDATA%\xestrata`, the models to the data folder (by default `%LOCALAPPDATA%\xestrata\data`). When the window stops on an unexpected error, it leaves why in `%LOCALAPPDATA%\xestrata\state\launcher.log`. When the window closes and leaves nothing there, start it from a Command Prompt with `xestrata.exe --software-render`: it is then drawn without the GPU.
-- **Updates:** unpack the new 7z into a folder of its own and start its `xestrata.exe`. The settings and the models carry over. The math libraries are not in the new 7z's Python, so setup asks again whether to install them.
+- **First-time setup:** run `xestrata --setup` (or use the install screen in Windows / `xestrata-gui`), press Enter for
+  the recommended choices, and your browser opens `http://127.0.0.1:8095`. Next time, run `xestrata`.
+- **Installing from source:** see [docs/BUILD.md](docs/BUILD.md#installing-from-the-source) for `./setup.sh` and
+  building from source.
 
 ## Using it
 

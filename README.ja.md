@@ -15,18 +15,19 @@ XeStrata は、サーバーで動かす 1,250 億パラメーターの
 ほかの文章のモデルと画像のモデルも自分の PC で動かすソフトウェアです。
 GPU は Intel Arc、AMD Radeon（RDNA2 以降）、NVIDIA から 1 枚以上、OS は Linux か Windows を使います。
 `xestrata --setup` を 1 回実行すると、モデル、ブラウザの画面、API がそろいます。
-Ubuntu 26.04 と Fedora 44・45 には deb と rpm のパッケージ、Windows には 7z があり、Podman でも動きます。
+Linux（NVIDIA GPU なし）では OBS リポジトリから自由ソフトウェア版（`xestrata-free`、10 ディストリビューション対応）を入れられ、
+NVIDIA GPU や OBS 非対象ディストリビューションには Podman と GitHub Releases の `contrib-llvm` パッケージ、Windows には 7z があります。
 自由ソフトウェアで、Intel と AMD の GPU なら自由ソフトウェアだけでもビルドして動かせます。
 上流の [Strata](https://github.com/Niko1221/Strata) 0.2.23 までの変更を取り込んでいます。
 
 > **目次:** [All in One](#all-in-one) · [XeStrata とは](#xestrata-とは) · [必要なもの](#必要なもの) ·
 > [モデルの選び方](#モデルの選び方) · [モデルの一覧](docs/MODELS.ja.md) ·
-> [インストール](#インストール) · [使い方](#使い方) · [困ったとき](#困ったとき) · [しくみ](#しくみ) ·
+> [インストール](#インストール) · [インストールガイド](docs/INSTALL.ja.md) · [使い方](#使い方) · [困ったとき](#困ったとき) · [しくみ](#しくみ) ·
 > [開発する人へ](#開発する人へ) · [詳しい説明](docs/DETAILS.ja.md) · [画像の生成](docs/IMAGE.ja.md) · [翻訳](docs/TRANSLATE.ja.md)
 
 ## All in One
 
-- **1 回の導入で全部**: `xestrata --setup`（窓では導入の画面）が、PC に合う文章のモデルを尋ね、画像を読むかどうかと
+- **1 回の導入で全部**: `xestrata --setup`（GUI では導入の画面）が、PC に合う文章のモデルを尋ね、画像を読むかどうかと
   画像のモデルを選ばせ、まとめてダウンロードします。画像のモデルは、Enter で Mage-Flow-Turbo、
   Qwen-Image-2.1-Turbo、MOSS-Image の 3 つが選ばれます。文章のモデルを入れずに画像生成・道具・動画だけを使う
   `image-only`（画像生成専用・LLM なし）モードも選べます。入れたものはすべて
@@ -55,9 +56,9 @@ CUDA から SYCL と Level Zero に書き直しました。モデル、導入の
 注意・行列積・エキスパートの配分などの部品は共通です。あるモデルで速くした道は、ほかのモデルにも届きます
 （[MULTIGPU](docs/MULTIGPU.ja.md)、[DETAILS](docs/DETAILS.ja.md#しくみ)）。
 
-- **自由ソフトウェアだけでも動きます**（free のビルド、Debian main に入れられる程度に自由な構成。
-  [ソースから作ります](docs/BUILD.ja.md#deb-と-rpm-のパッケージ)）。
-  配っている contrib-llvm の版は、自由ソフトウェアでない Intel の oneMKL と NVIDIA の cuBLAS・cuDNN を、
+- **自由ソフトウェアだけでも動きます**（`xestrata-free`、Debian main に入れられる程度に自由な構成。
+  OBS リポジトリで 10 ディストリビューション向けに配布しており、[ソースからも作れます](docs/BUILD.ja.md#deb-と-rpm-のパッケージ)）。
+  GitHub Releases で配っている `contrib-llvm` 版は、自由ソフトウェアでない Intel の oneMKL と NVIDIA の cuBLAS・cuDNN を、
   入っていれば使います。
 - **GPU は 1 枚が基本**ですが、層を分けたり、助け合わせたり、複数枚で壊すこともできます。
   メーカーの違う GPU も組み合わせられます（NVIDIA を含むときは contrib-llvm のビルド）。
@@ -70,7 +71,7 @@ CUDA から SYCL と Level Zero に書き直しました。モデル、導入の
 | CPU | x86-64 で AVX2 があるもの。AVX-512（F、BW、VL、VNNI、VBMI）があれば、CPU の計算に AVX-512 を使います。 |
 | RAM | ふつうは 32〜62 GB。[モデルの一覧](docs/MODELS.ja.md)を参照してください。小さな Sync-XS は 24 GiB、大きな版は 100 GB 以上です。 |
 | ディスク | モデルに 60〜110 GB ほど（大きな版は 190 GB まで）、ほかに MTP 層に約 5 GB。SSD（NVMe）を強く勧めます。 |
-| OS | Linux（パッケージは Ubuntu 26.04 と Fedora 44・45 向け。ほかのディストリビューションでは [Podman](#podman) か[ソースから](docs/BUILD.ja.md#ソースから入れる)）、Windows 10 と 11（x64、[Windows](#windows)）。WSL 2 は動くかもしれません。 |
+| OS | Linux（OBS パッケージは Ubuntu 24.04 / 26.04 / 26.10・Debian 13・Fedora 44 / 45・openSUSE Leap 16.1 / Slowroll / Tumbleweed・Arch Linux 向け。NVIDIA GPU やほかのディストリビューションでは [Podman](docs/INSTALL.ja.md#podman)・GitHub Releases の `contrib-llvm` パッケージ、または[ソースから](docs/BUILD.ja.md#ソースから入れる)）、Windows 10 と 11（x64、[Windows](docs/INSTALL.ja.md#3-windows7z)）。WSL 2 は動くかもしれません。 |
 | BIOS | 単体の GPU では Above 4G Decoding と Re-Size BAR を有効にし、CSM を無効にします。 |
 
 - **行列エンジン**: Intel の XMX、AMD の WMMA（RDNA3 以降）、NVIDIA の Tensor Core を使い、ない GPU では DP4a などの
@@ -150,116 +151,25 @@ Web の Translate タブで訳します。既定は RAM に合わせて 2B か 0
 
 ## インストール
 
-### Podman
+詳しい手順（ディストリビューションごとのリポジトリ登録コマンド、初回セットアップ、常駐、更新、削除）は
+**[docs/INSTALL.ja.md](docs/INSTALL.ja.md)** にまとめています。環境に合わせて次の 3 系統から選びます。
 
-ホストに入れるのは Podman と podman-compose だけです。XeStrata は Fedora 45 のコンテナの中に、Releases の rpm から入ります（rootless）。
+1. **Linux（NVIDIA GPU なし：OBS リポジトリ）** — Intel Arc、AMD Radeon（RDNA2 以降）、CPU 実行向け。
+   openSUSE Build Service（`home:MistVVKs:xestrata`）から自由ソフトウェア版 **`xestrata-free`**
+   （Ubuntu 24.04 / 26.04 / 26.10、Debian 13、Fedora 44 / 45、openSUSE Leap 16.1 / Slowroll / Tumbleweed、Arch Linux の 10 ディストリビューション対応）を入れます。
+   GUI も使う場合は **`xestrata-gui`** を一緒に入れます（Ubuntu 24.04 / 26.04 / 26.10、Fedora 44 / 45、Arch Linux 対応）。
+   入れたあと `xestrata --setup` を実行します（[手順](docs/INSTALL.ja.md#1-linuxnvidia-gpu-なしobs)）。
+1. **Linux（NVIDIA GPU あり・OBS 非対象ディストリビューション）** — NVIDIA GPU を使う場合や、OBS 非対象のディストリビューションでは
+   **[Podman](docs/INSTALL.ja.md#podman)**（推奨）または [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) の
+   **`contrib-llvm` パッケージ**（Ubuntu 26.04、Fedora 44 / 45）を使います
+   （[手順](docs/INSTALL.ja.md#2-linuxnvidia-gpu-ありobs-非対象ディストリビューション)）。
+1. **Windows（7z）** — [GitHub Releases](https://github.com/MistVVK/XeStrata/releases) から
+   `XeStrata-<版>-windows-x64.7z` を展開し、`xestrata.exe` を起動します（端末からは `xestrata-cli.exe`）。
+   Intel・NVIDIA（Pascal 以降）・AMD（RDNA2 以降）に対応します（[手順](docs/INSTALL.ja.md#3-windows7z)）。
 
-```bash
-git clone https://github.com/MistVVK/XeStrata && cd XeStrata/container
-mkdir -p ~/.config/xestrata ~/.local/state/xestrata ~/.local/share/xestrata
-export PODMAN_COMPOSE_PROVIDER=podman-compose
-podman compose build                         # 最新のリリースと GPU のライブラリを入れたイメージを作ります
-podman compose run --rm xestrata --setup     # 質問に答えてモデルを取ってきます
-podman compose up -d                         # http://127.0.0.1:8095（止めるときは podman compose down）
-```
-
-- **podman-compose**: `PODMAN_COMPOSE_PROVIDER` で、`podman compose` に podman-compose を使わせます。Docker の compose プラグインも
-  入った PC では、指定しないとそちらが選ばれ、Podman の API のソケットが動いていないと止まります。
-- **GPU**: Intel はこのままです。AMD は `-f compose.yaml -f compose.amd.yaml`、NVIDIA は `-f compose.yaml -f compose.nvidia.yaml` を
-  `podman compose` の後に付けます（`export COMPOSE_FILE=compose.yaml:compose.nvidia.yaml` でも同じです）。NVIDIA の指定でも、Intel の GPU は一緒に使えます。
-  NVIDIA はホストに NVIDIA Container Toolkit の CDI の設定が要ります（[docs/BUILD.ja.md](docs/BUILD.ja.md#podman)）。
-  コンテナの中は cuda13.4 なので、Pascal と Volta（P100、P40、GTX 10 シリーズ、V100 など）は使えません。
-- **ホストに要るもの**: GPU のドライバーと、自分が render グループに入っていること（`sudo usermod -aG render $USER`）です。
-- **置き場所**: 設定・ログ・モデルのファイルはホストの同じ場所（下のパッケージと同じ）を使うので、パッケージ版とコンテナを入れ替えても、そのまま使えます。
-- **ほかのコマンド**: `podman compose run --rm xestrata --bench`、`chat` のように、`xestrata` の後に付けるものを並べます。
-- **更新**: `podman compose build --pull --no-cache` で最新のリリースを入れ直し、`podman compose up -d` で起動し直します。
-
-### deb と rpm のパッケージ
-
-1. GPU に合うパッケージを下の表から選んで、[GitHub の Releases](https://github.com/MistVVK/XeStrata/releases) から取ってきます（`SHA256SUMS` も一緒に）。
-1. `sha256sum -c SHA256SUMS --ignore-missing` で確かめます。
-1. 入れます: `sudo apt install ./xestrata-contrib-cuda13.1_*.deb`（Ubuntu）か `sudo dnf install ./xestrata-contrib-cuda13.4-*.rpm`（Fedora）。
-1. 端末で `xestrata --setup` を実行します。足りない GPU のライブラリと render グループは、入れるコマンドを表示して止まるので、それを実行してからもう一度 `xestrata --setup` を実行します。
-
-> [!NOTE]
-> NVIDIA の GPU を使わない場合は、どちらの CUDA のバージョンを使っても変わりありません。
-
-| GPU | Ubuntu 26.04 | Fedora 44 / 45 |
-| --- | --- | --- |
-| **おすすめ**: Intel、AMD（RDNA2 以降）、NVIDIA（Turing 以降） | `xestrata-contrib-cuda13.1` | `xestrata-contrib-cuda13.4`（44）/ `cuda13.5`（45） |
-| Intel、AMD（RDNA2 以降）、NVIDIA の Pascal と Volta（P100、P40、GTX 10 シリーズ、V100 など） | `xestrata-contrib-cuda12.4` | なし（[ソースから](docs/BUILD.ja.md#ソースから入れる)） |
-
-- パッケージは一度に 1 つだけ入ります。CUDA 13 の版には Pascal と Volta のコードがなく、これらを扱う NVIDIA のドライバーも 580 の系列（CUDA 12.4 に対応）までです。
-- 自由ソフトウェアだけで動かす版（`xestrata-free`、Intel と AMD の GPU）は Releases にはありません。[docs/BUILD.ja.md](docs/BUILD.ja.md#deb-と-rpm-のパッケージ) の手順で作れます（`tools/package/build.sh ubuntu26.04 free` など）。
-
-`xestrata --setup` は GPU と RAM と CPU を確かめてから尋ねます。Enter を押せばおすすめの選択になります。
-
-- **モデルと大きさ**: [モデルの選び方](#モデルの選び方)を見てください。
-- **文脈の長さ**: 一度に覚えておける文章の量です。GPU に合った長さを勧めます。
-- **画像**: 画像も読ませるかどうか。精細さは `--vision-detail low|high|xhigh` で選べます（既定は文脈 128K 以上で `high`、それ以外は `low`。既定以下なら Web UI や API で画像ごとに下げられます。[詳細](docs/DETAILS.ja.md#画像)）。
-- **画像を作るモデル**: どのモデルを入れるか。既定は 3 つ（ダウンロードは合わせて約 60 GB）で、none で入れません（[画像の生成](docs/IMAGE.ja.md)）。
-- **翻訳のモデル**: 既定は auto（RAM に合わせて PLaMo 3 Translate の 2B か 0.8B）で、no で入れません（[翻訳](docs/TRANSLATE.ja.md)）。
-- **拒否の方向の除去（`--refusal-removal`）**: 適用可能な非検閲未済のモデル（Qwen3.8-Flash-Next・Edge0・Qwen3.8-27B・Inkling-2-Mini）では既定で有効になり、対応する制御ベクトルを Hugging Face からリビジョン固定・SHA-256 検証付きで自動取得します。すでに非検閲済みのモデルでは 4 層ガードで二重適用を自動防止します（[説明](docs/DETAILS.ja.md#拒否の方向の除去--refusal-removal)）。
-
-ドライバーが古いときや、速くするために入れられるもの（oneMKL、cuBLAS、cuDNN）があるときは、setup がそのことと入れるコマンドを示します。
-そのあとモデルをダウンロードして起動し、ブラウザで `http://127.0.0.1:8095` が開きます。
-
-- **時間**: 初回はダウンロード（60〜110 GB）に時間がかかります。途中で止めても、次は続きから始まります。
-  GPU のコードは初めて使うときにドライバーがコンパイルするので、最後にモデルを一度動かしてそれを済ませます。
-- **起動中は PC が重くなります**: モデルを起動すると、RAM に 23〜50 GB を読み込みます。初回はとくに時間がかかり、
-  1〜3 分ほど PC の反応が遅くなることがあります。ウィンドウを閉じずに待ってください。
-- **置き場所**: モデルのファイルは `~/.local/share/xestrata`（`--data-dir` で変えられます）、設定は `~/.config/xestrata`、
-  ログは `~/.local/state/xestrata` に置きます。
-
-**次からは** `xestrata` を実行すると、すぐに起動します。止めるときはそのウィンドウを閉じます。
-
-**ログインしている間ずっと動かす**: `systemctl --user enable --now xestrata` で、最後に設定したモデルを起動しておきます
-（ブラウザは開きません）。先に `xestrata` で一度設定しておきます。
-そのモデルをもう一度起動すると（`xestrata`、窓の「Start」）、2 つ目のサーバーは立てずに、動いているものにつなぎます。
-
-**窓（任意）**: 導入・起動・設定を画面で行う窓は、別のパッケージ `xestrata-gui` です（Ubuntu 26.04 と Fedora 44・45。どの版のパッケージにも合います）。
-`sudo apt install ./xestrata-gui_*.deb` か `sudo dnf install ./xestrata-gui-*.rpm` で入れると、ディストリビューションの .NET 10 のランタイムも一緒に入ります。
-`xestrata gui` かメニューの XeStrata で開きます。
-窓がなくても、端末の `xestrata` とブラウザで全部使えます。.NET を要るのは窓だけです。
-.NET 10 の公式のパッケージがないディストリビューション（Debian など）では窓は使えず、`xestrata gui` はそう言って止まります。
-
-**更新**: 新しいリリースが出ると、起動したときと、動いている間は 6 時間ごとに調べて、端末とチャットのページの About に表示します（`xestrata --check-update` でも調べられます）。
-新しいパッケージを [Releases](https://github.com/MistVVK/XeStrata/releases) から取ってきて、インストールと同じく `sudo apt install ./<ファイル>.deb` か `sudo dnf install ./<ファイル>.rpm` で入れます。
-モデルの設定は次の起動で更新します。
-
-**自分の PC に合わせる**: エンジンと setup が、この PC で測った値から設定を合わせるので、ふつうは何もしなくて大丈夫です。
-`xestrata --calibrate` は、エンジンの設定のいくつかをこの PC で測り直し、速いものを残します（15〜30 分ほど、遅いカードではもっと。始める前に、それでも測るかを聞きます）。
-
-**速さを測る**: `xestrata --bench` は、この PC での速さと、どこに時間がかかっているかを測り、データフォルダの `records/` に記録を書きます（40 分ほど。動いている xestrata は先に止めます）。
-記録はどこにも送りません。測るものと記録の中身は [docs/BENCH.ja.md](docs/BENCH.ja.md) にあります。
-
-**別のパッケージに替える**: Ubuntu では入れたい方を `sudo apt install` すると入れ替わります。
-Fedora では `sudo dnf swap xestrata-contrib-cuda13.4 ./xestrata-free-*.rpm` のように、入っているものと入れたいものを指定します。
-
-**消す**: `xestrata --remove-data` でモデルのファイル・設定・ログを消してから（大きさを見せて確かめます）、パッケージを消します。
-
-```bash
-xestrata --remove-data
-sudo apt purge xestrata-contrib-cuda13.1     # Ubuntu（入れたパッケージの名前）
-sudo dnf remove xestrata-contrib-cuda13.4    # Fedora（同じ）
-```
-
-`xestrata --remove-data` をせずにパッケージを消すと、ホームのモデルのファイルと設定は残ります。
-
-ソースから `./setup.sh` で入れる方法は [docs/BUILD.ja.md](docs/BUILD.ja.md#ソースから入れる) にあります。
-
-### Windows
-
-1. [GitHub の Releases](https://github.com/MistVVK/XeStrata/releases) から `XeStrata-<版>-windows-x64.7z` を取ってきて（`SHA256SUMS` も一緒に）、好きなフォルダーに展開します。
-1. `xestrata.exe` を起動します。導入（GPU とモデルの選択、ダウンロード）と起動を画面で進めます。setup の質問とオプション、較正、速さの計測、データの削除も画面から使えます。手元の GGUF からの導入（`--gguf`）は「Install from files on this PC」です。画面は Windows の表示言語（英語・ドイツ語・フランス語・スペイン語・日本語・韓国語・ポルトガル語・ロシア語・中国語。ほかは英語）で出し、`xestrata.exe --lang ja` のように言語を選べます。setup が出す手順やモデルの説明は英語です。端末で使うときは `xestrata-cli.exe`（Linux の `xestrata` と同じ使い方で、`xestrata-cli chat`・`xestrata-cli images`・`xestrata-cli gui` も）です。
-
-- **要るもの**: [.NET 10 のランタイム](https://dotnet.microsoft.com/download/dotnet/10.0)と [Visual C++ の再頒布可能パッケージ](https://aka.ms/vs/17/release/vc_redist.x64.exe)、GPU のドライバー。
-  Visual C++ の再頒布可能パッケージがなければ、`xestrata.exe` が知らせて止まります。
-- **GPU**: Intel、NVIDIA（Pascal 以降、cuda12.4 のパッケージと同じコード）、AMD（RDNA2 以降、[上の表](#amd-の-gpu)の Fedora 44・45 と Windows の列の gfx）です。AMD は Adrenalin 26.5.1 以降のドライバーが要ります（`amdhip64_7.dll`）。
-- **計算ライブラリ**: Intel の oneMKL、NVIDIA の cuBLAS と cuDNN、AMD の rocBLAS と hipBLASLt は 7z に入っていません。
-  入っていなければ、setup が入れるかを聞き、答えが y なら 7z の Python に `pip install` で入れます。`--check` のときと 7z のフォルダーに書き込めないときは、入れるコマンドを示すだけです。なくても XeStrata 自身のカーネルで動きます。
-- **置き場所**: 7z のフォルダーに書き込むのは、上の計算ライブラリ（7z の `python\`）だけです。設定は `%APPDATA%\xestrata`、ログなどは `%LOCALAPPDATA%\xestrata`、モデルはデータのフォルダー（既定は `%LOCALAPPDATA%\xestrata\data`）に置きます。ウィンドウが思わぬエラーで止まったときは、理由を `%LOCALAPPDATA%\xestrata\state\launcher.log` に残します。そこに何も残らずにウィンドウが落ちるときは、コマンドプロンプトから `xestrata.exe --software-render` で起動すると、GPU を使わずに描きます。
-- **更新**: 新しい 7z を別のフォルダーに展開して、そちらの `xestrata.exe` を起動します。設定とモデルはそのまま使います。計算ライブラリは新しい 7z の Python にはないので、setup がまた入れるかを聞きます。
+- **初回セットアップ**: `xestrata --setup`（Windows や `xestrata-gui` では GUI の導入画面）で Enter を押すだけでおすすめのモデルが入り、
+  ブラウザで `http://127.0.0.1:8095` が開きます。次からは `xestrata` で起動します。
+- **ソースから入れる**: `./setup.sh` による導入とビルド手順は [docs/BUILD.ja.md](docs/BUILD.ja.md#ソースから入れる) にあります。
 
 ## 使い方
 
