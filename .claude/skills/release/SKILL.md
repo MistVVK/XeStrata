@@ -1,15 +1,15 @@
 ---
 name: release
-description: Make a GitHub release of XeStrata in stages - the version, main fast-forwarded to dev, the tag (xe and the version, e.g. xe0.1.39); first the four contrib-llvm packages, the window's xestrata-gui deb and rpms and the Windows 7z published with the notes (English then Japanese) and the older releases marked as old, then a speed table against upstream on Intel, NVIDIA and AMD GPUs. Only when the user asks for a release (/release).
+description: Make a GitHub release (and OBS free-package update) of XeStrata in stages - the version, main fast-forwarded to dev, the tag (xe and the version, e.g. xe0.1.39); first the four contrib-llvm packages, the xestrata-gui deb and rpms and the Windows 7z published on GitHub Releases alongside OBS xestrata-free / xestrata-gui updates with the notes (English then Japanese) and the older releases marked as old, then a speed table against upstream on Intel, NVIDIA and AMD GPUs. Only when the user asks for a release (/release).
 disable-model-invocation: true
 argument-hint: "[VERSION, e.g. 0.1.39 or 0.1.39.1]"
 ---
 
 # Releasing XeStrata
 
-A release is the annotated tag `xe<VERSION>` on `main`, pushed to origin, and a published GitHub release on it, made in two stages:
+A release is the annotated tag `xe<VERSION>` on `main`, pushed to origin, a published GitHub release on it, and an OBS (`home:MistVVKs:xestrata`) update for the free packages, made in two stages:
 
-- the preliminary release (先行報): the four contrib-llvm packages, the window's `xestrata-gui` deb and rpms, the Windows 7z, `SHA256SUMS` and the notes;
+- the preliminary release (先行報): the four contrib-llvm packages, the `xestrata-gui` deb and rpms, the Windows 7z, `SHA256SUMS` and the notes on GitHub Releases, plus `xestrata-free` and `xestrata-gui` updated on OBS (`home:MistVVKs:xestrata`);
 - the final release (確定報): the speed table against upstream on an Intel, an NVIDIA and an AMD GPU added to the notes.
 
 Rules for the whole run:
@@ -19,7 +19,7 @@ Rules for the whole run:
 - `gh` only as `gh release ...` (the one exception to "git commands only" in the user's global instructions); everything else with git.
   Every `gh release` names `--repo MistVVK/XeStrata`: without it gh takes the `upstream` remote (Niko1221/Strata).
   Never print or read gh's token (`gh auth status` shows the account; leave its token lines out).
-- A release ships the contrib-llvm packages (the user's decision, 2026-10-09), the Windows 7z, a contrib-llvm build for Windows (the user's decision, 2026-10-14), and the Linux window's `xestrata-gui` for Ubuntu 26.04 and Fedora 44 and 45 (the user's decision, 2026-11-09; one package for every variant, free included; no Ubuntu 24.04 package). The free packages are built only when the user asks (`build-packages.sh xe<VERSION> free`), and not attached otherwise.
+- GitHub Releases ships the contrib-llvm packages (the user's decision, 2026-10-09), the Windows 7z, a contrib-llvm build for Windows (the user's decision, 2026-10-14), and the Linux GUI `xestrata-gui` for Ubuntu 26.04 and Fedora 44 and 45 (the user's decision, 2026-11-09; one package for every variant, free included). The free Linux packages (`xestrata-free` across 10 distributions and `xestrata-gui` across the 6 .NET 10 distributions) are published on openSUSE Build Service (`home:MistVVKs:xestrata`), not attached to GitHub Releases unless the user explicitly asks (`build-packages.sh xe<VERSION> free`).
 - The check of the packages and the 7z is their build alone (the user's decision, 2026-10-07): no CTest, no incus run, no Windows run, unless the user asks for them.
 - Work and commits are on `dev` (Japanese commit messages, one logical change per commit, `git add` and `git commit` joined with `&&`). `dev` itself is never pushed; `main` is.
 - A tag that has been pushed is never moved or deleted. A mistake after the push is fixed by a new version (the fourth number).
@@ -76,9 +76,11 @@ Steps 5 and 6 are done while it builds.
 Write `build/release/xe<VERSION>/NOTES.md`: the English section first, then the same content in Japanese (the user's decision, 2026-10-12), under a first line linking the two: `[English](#english) | [日本語](#日本語)`.
 
 - What changed for users since the previous release tag (`git log --no-merges <previous>..xe<VERSION>`; for the first release, since `origin/main`), grouped by what a user notices, not a list of commits.
-- How to install: README's install section, as it is there (the user's decision, 2026-10-11). On Linux two ways, in this order (the user's decision, 2026-10-19): `#### 1. Podman` (README's Podman part: the commands, `export PODMAN_COMPOSE_PROVIDER=podman-compose` among them, then its podman-compose, GPU and host lines), then `#### 2. apt / dnf`: the four numbered steps (download from the table with `SHA256SUMS`, `sha256sum -c SHA256SUMS --ignore-missing`, `sudo apt install ./…deb` or `sudo dnf install ./…rpm` with the release's file names, `xestrata --setup`, which shows the GPU makers' packages that are missing and the command that installs them: AGENTS.md, "Packages and versions", the notes do not list them), then the `> [!NOTE]` that without an NVIDIA GPU either CUDA version works the same, then the package table (Intel, AMD (RDNA2 or later), NVIDIA (Turing or later): `xestrata-contrib-cuda13.1`, `cuda13.4` on Fedora 44 and `cuda13.5` on Fedora 45; Intel, AMD (RDNA2 or later), NVIDIA Pascal and Volta: `xestrata-contrib-cuda12.4`), then the window's part (`xestrata-gui`: an extra, installed with `sudo apt install ./xestrata-gui_…deb` or `sudo dnf install ./xestrata-gui-…rpm` beside the main package, the distribution's .NET 10 runtime coming with it; `xestrata gui` opens it), then its Windows part (download `XeStrata-<VERSION>-windows-x64.7z`, start `xestrata.exe`; what it needs, the GPUs, where things go). A change to one goes into the other.
+- How to install: aligned with `docs/INSTALL.md` / `docs/INSTALL.ja.md` and README's install section (the user's decision, 2026-12-02), in this three-way order (a change to one goes into the other):
+  1. **Linux without an NVIDIA GPU (OBS — `xestrata-free` + optional GUI `xestrata-gui`)**: openSUSE Build Service repository (`https://download.opensuse.org/repositories/home:/MistVVKs:/xestrata/`) for Debian 13, Ubuntu 24.04 / 26.04 / 26.10, Fedora 44 / 45, openSUSE Leap 16.1 / Slowroll / Tumbleweed and Arch Linux. Install `xestrata-free` (and `xestrata-gui` as well when using the GUI: in Japanese, 「GUI も使う場合は `xestrata-gui` を一緒に入れます」 — use "GUI", not 「窓」), then run `xestrata --setup`. Point to `docs/INSTALL.md` / `docs/INSTALL.ja.md` for each distribution's repository registration commands.
+  1. **Linux with an NVIDIA GPU or a distribution not on OBS**: first **Podman** (recommended for NVIDIA GPUs and distributions not on OBS: the Podman commands, `export PODMAN_COMPOSE_PROVIDER=podman-compose` among them, then its podman-compose, GPU and host lines; do not add a note recommending Podman/contrib-llvm for Intel oneMKL), then **apt / dnf (GitHub Releases `contrib-llvm` direct packages)** (the four numbered steps: download from the table with `SHA256SUMS`, `sha256sum -c SHA256SUMS --ignore-missing`, `sudo apt install ./…deb` or `sudo dnf install ./…rpm` with the release's file names, `xestrata --setup`, which shows the GPU makers' packages that are missing and the command that installs them: AGENTS.md, "Packages and versions", the notes do not list them; then the package table: Intel, AMD (RDNA2 or later), NVIDIA (Turing or later): `xestrata-contrib-cuda13.1`, `cuda13.4` on Fedora 44 and `cuda13.5` on Fedora 45; Intel, AMD (RDNA2 or later), NVIDIA Pascal and Volta: `xestrata-contrib-cuda12.4`; then the optional GUI `xestrata-gui`: installed with `sudo apt install ./xestrata-gui_…deb` or `sudo dnf install ./xestrata-gui-…rpm` beside the main package, the distribution's .NET 10 runtime coming with it; `xestrata gui` opens it).
+  1. **Windows**: download `XeStrata-<VERSION>-windows-x64.7z`, start `xestrata.exe`; what it needs, the GPUs, where things go.
 - When the version changed: saved conversations from another version are not read.
-- That the release has no free packages: a free build is made from the source (docs/BUILD.md).
 
 Shape the notes with the user's `i-have-adhd` skill (the user's decision, 2026-10-09): read its `SKILL.md` in the user's skills folder (`~/.claude/skills/i-have-adhd/` or `~/.codex/skills/i-have-adhd/`; it cannot be invoked as a tool) and follow its rules for the reader of the notes.
 In short, for when it is not there:
@@ -156,6 +158,25 @@ gh release list --repo MistVVK/XeStrata --limit 1000 --json tagName,isLatest -q 
 ```
 
 `mark-old.sh` puts a warning at the top of a release's notes, in English and Japanese, that sends the reader to the latest release (`releases/latest`, so a note put in before stays right); a release that has it already is left as it is, so in practice only the previous release changes.
+
+### OBS (`xestrata-free` and `xestrata-gui`)
+
+Update the OBS project `home:MistVVKs:xestrata` from the release tag `xe<VERSION>` so all 10 Linux distributions publish the new `xestrata-free` and `xestrata-gui` packages (`xestrata-intel-llvm` and `xestrata-rocm7-stubs` stay untouched unless `tools/intel_llvm_build.py` or `third_party/main/intel-llvm/patches/` changed; both keep `<publish><disable/></publish>`):
+
+```sh
+python3 tools/package/obs/prepare.py --ref xe<VERSION> --only free gui
+for pkg in xestrata-gui xestrata-free; do
+  co="build/obs/osc-checkout/$pkg"
+  rm -rf "$co"
+  osc co -o "$co" home:MistVVKs:xestrata "$pkg"
+  find "$co" -maxdepth 1 -type f ! -name '.*' -delete
+  for f in "build/obs/$pkg"/*; do [ "$(basename "$f")" = "_meta" ] && continue; cp -a "$f" "$co/"; done
+  (cd "$co" && osc addremove && osc commit -m "$pkg <VERSION>")
+done
+osc results home:MistVVKs:xestrata
+```
+
+Keep all `osc` checkouts under `build/obs/` (ignored by git), never read or display `~/.config/osc/oscrc`, and verify no non-public e-mail address appears in the generated `.spec`, `.dsc`, `debian.changelog` or `PKGBUILD`.
 
 ## 9. The speed table
 
