@@ -540,7 +540,7 @@
   },
   "DOWN_WS": {
    "reads": [
-    "src/kernels/xe/iq_kernels.cpp:1996"
+    "src/kernels/xe/iq_kernels.cpp:1957"
    ]
   },
   "DRAFT_COSTS_DIR": {
@@ -719,7 +719,7 @@
   },
   "EXP_MODE": {
    "reads": [
-    "src/kernels/xe/iq_kernels.cpp:1977"
+    "src/kernels/xe/iq_kernels.cpp:1938"
    ]
   },
   "FETCH_BRANCH": {
@@ -729,7 +729,7 @@
   },
   "FETCH_GROUPS": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1201"
+    "src/kernels/xe/verify_kernels.cpp:1196"
    ]
   },
   "FETCH_THREADS": {
@@ -1173,7 +1173,7 @@
   },
   "IQ2S_SLM_OPT": {
    "reads": [
-    "src/kernels/xe/iq_kernels.cpp:1866",
+    "src/kernels/xe/iq_kernels.cpp:1832",
     "src/kernels/xe/iq_mmq_kernels.hpp:2231"
    ]
   },
@@ -1392,12 +1392,12 @@
   },
   "LATENT_A_ENTRIES": {
    "reads": [
-    "src/kernels/xe/iq_kernels.cpp:1700"
+    "src/kernels/xe/iq_kernels.cpp:1672"
    ]
   },
   "LATENT_A_LPR": {
    "reads": [
-    "src/kernels/xe/iq_kernels.cpp:1699"
+    "src/kernels/xe/iq_kernels.cpp:1671"
    ]
   },
   "LATENT_A_MODE8": {
@@ -2021,7 +2021,7 @@
   },
   "PIPELINE_DEBUG": {
    "reads": [
-    "src/core/plain_model.cpp:10696",
+    "src/core/plain_model.cpp:10695",
     "src/program/generate.cpp:221"
    ]
   },
@@ -2037,7 +2037,7 @@
   },
   "PIPELINE_THETA": {
    "reads": [
-    "src/core/plain_model.cpp:10697"
+    "src/core/plain_model.cpp:10696"
    ]
   },
   "PIPE_ADAPT_EVERY": {
@@ -2458,7 +2458,7 @@
   },
   "QSA_MODE": {
    "reads": [
-    "src/core/plain_model.cpp:11275",
+    "src/core/plain_model.cpp:11274",
     "src/core/plain_model.cpp:2347"
    ]
   },
@@ -2510,7 +2510,7 @@
   },
   "RAM_ADAPT": {
    "reads": [
-    "src/core/plain_model.cpp:9884",
+    "src/core/plain_model.cpp:9883",
     "src/program/generate.cpp:15416"
    ]
   },
@@ -2696,7 +2696,7 @@
   },
   "SENSENOVA_QSA_DENSE": {
    "reads": [
-    "src/core/plain_model.cpp:11286",
+    "src/core/plain_model.cpp:11285",
     "src/core/plain_model.cpp:2351"
    ]
   },
@@ -3032,7 +3032,7 @@
   },
   "TOP_PROB_SPLIT": {
    "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1496"
+    "src/kernels/xe/verify_kernels.cpp:1491"
    ]
   },
   "TP2_PEER": {
@@ -3102,7 +3102,7 @@
   },
   "TUNE_CACHE": {
    "reads": [
-    "src/core/plain_model.cpp:10662",
+    "src/core/plain_model.cpp:10661",
     "src/core/tune_cache.cpp:476",
     "src/program/generate.cpp:10998"
    ]
@@ -3191,11 +3191,6 @@
   "USAGE_SEED": {
    "reads": [
     "include/strata/core/expert_tier.hpp:483"
-   ]
-  },
-  "VERIFY_COMPACT_REUSE": {
-   "reads": [
-    "src/kernels/xe/verify_kernels.cpp:1075"
    ]
   },
   "VERIFY_DEBUG": {

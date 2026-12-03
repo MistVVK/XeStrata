@@ -1071,17 +1071,12 @@ void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mi
     g_mirror_table = mirror_table;
 }
 
-bool verify_compact_reuse_on() noexcept {
-    static const bool on = strata::env_auto("VERIFY_COMPACT_REUSE") != 0;
-    return on;
-}
-
 bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std::vector<int32_t>& shadow,
                               std::string& err) {
     constexpr size_t kMaxUpdates = 64;
     struct Update { uint32_t index; int32_t slot; };
     std::array<Update, kMaxUpdates> patch{};
-    if (shadow.size() == res.size() && verify_compact_reuse_on() && res.size() <= std::numeric_limits<uint32_t>::max()) {
+    if (shadow.size() == res.size() && res.size() <= std::numeric_limits<uint32_t>::max()) {
         size_t n = 0;
         for (size_t i = 0; i < res.size(); ++i) {
             if (res[i] == shadow[i]) continue;
@@ -1111,7 +1106,7 @@ bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std
         shadow.clear();
         return false;
     }
-    if (verify_compact_reuse_on()) shadow = res;
+    shadow = res;
     return true;
 }
 

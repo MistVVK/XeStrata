@@ -9117,7 +9117,6 @@ bool PlainModel::all_resident(int64_t rings, const int64_t* layers, std::string&
             err = "plain model: the residency table: " + err;
             return false;
         }
-        if (!k::verify_compact_reuse_on()) res_shadow_ = res_;
     }
     const int64_t E = spec_.n_expert;
     for (int64_t r = 0; r < rings; ++r)
