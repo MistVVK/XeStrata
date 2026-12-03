@@ -96,7 +96,7 @@ XeStrata に入る変更は、この追加の許可を含めた条件で入り�
 ## 報告の仕方
 
 [issue](https://github.com/MistVVK/XeStrata/issues) に書いてください。
-どの報告でも、XeStrata の版、入れ方（ソース版か deb/rpm 版か）、ビルドの方式、GPU と CPU を書いてください。
+どの報告でも、XeStrata の版、入れ方（ソース版・OBS / GitHub Releases のパッケージ版・Podman・Windows 7z のどれか）、ビルドの方式、GPU と CPU を書いてください。
 ユーザー名、個人のパス、ホスト名、IP アドレス、キーは消してから貼ってください。
 
 ### 不具合

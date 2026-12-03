@@ -7,7 +7,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 English | [日本語](DIAGNOSE.ja.md)
 
 Give this document to an LLM agent that can use your terminal, along with what you tried to do and what failed.
-It covers source installations such as git clones and deb/rpm installations through apt/dnf and similar tools.
+It covers source installations such as git clones and package installations (deb/rpm/Arch) from OBS or GitHub Releases through apt, dnf, zypper, pacman and similar tools.
 The following instructions are for the agent.
 
 ## Goal and working procedure
@@ -47,7 +47,7 @@ Mark unknown items as unknown, and investigate what you can before asking.
 | Symptom | Expected behavior, actual behavior, first failing stage, exact error and surrounding log lines |
 | Reproduction conditions | Command, working directory, launch method, input, date/time and timezone, first start or after a restart |
 | Frequency | Consistent or intermittent, attempts made, last working version or conditions, subsequent changes |
-| Executed installation | Source or deb/rpm, executable used, binary version, corresponding source version |
+| Executed installation | Source or package (deb/rpm/Arch), executable used, binary version, corresponding source version |
 | Model | Distributor, downloaded revision, name, quantization, names and sizes of all GGUF shards, presence of pack and MTP |
 | Request and settings | Selected GPUs, layer split, context, KV, CPU threads, low-RAM settings, speculative decoding, images, concurrency, projection and other relevant options |
 
@@ -87,19 +87,25 @@ Record the Git commit, build metadata and running binary version separately.
 Setup's `BUILD.json` field `src` is a source fingerprint, not a Git commit ID.
 Include only secret-free diffs of relevant local changes in the report.
 
-### deb/rpm installation
+### Package installation (deb / rpm / Arch)
 
 First locate the launch command with `command -v xestrata`.
-For deb, query the packages actually installed, for example:
+For deb (Ubuntu / Debian), query the packages actually installed, for example:
 
 ```bash
 dpkg-query -W -f '${binary:Package} ${Version} ${Architecture}\n' 'xestrata*'
 ```
 
-For rpm:
+For rpm (Fedora / openSUSE):
 
 ```bash
 rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' | rg '^xestrata'
+```
+
+For Arch Linux:
+
+```bash
+pacman -Qs '^xestrata'
 ```
 
 If `rg` is unavailable, use an available tool for the same filter.
@@ -133,7 +139,7 @@ Actual configuration and launch methods take precedence when XDG variables or cu
 
 | Installation | Model configuration | Engine log |
 | --- | --- | --- |
-| setup (source and deb/rpm) | `xestrata-<model>.json` in `$XDG_CONFIG_HOME/xestrata` (default `~/.config/xestrata`) | `xestrata-<model>.log` in `$XDG_STATE_HOME/xestrata` (default `~/.local/state/xestrata`) |
+| setup (source and package) | `xestrata-<model>.json` in `$XDG_CONFIG_HOME/xestrata` (default `~/.config/xestrata`) | `xestrata-<model>.log` in `$XDG_STATE_HOME/xestrata` (default `~/.local/state/xestrata`) |
 | Manual launch | Configuration specified by the command | Configuration's `log` or the actual stderr destination |
 
 Extract `exe`, `cwd`, `log`, `lib_dirs` and needed engine arguments without displaying the whole configuration.
@@ -230,7 +236,7 @@ If the model name or version cannot be confirmed, mark it as unknown rather than
 
 ## Execution conditions
 
-- Source / deb / rpm and installation method:
+- Source / deb / rpm / Arch / Podman / Windows 7z and installation method:
 - Git commit and local changes, or package name and version:
 - Launch command, working directory, executable and binary version:
 - Corresponding source version and how the match was checked:

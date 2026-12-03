@@ -236,6 +236,8 @@ Rootless, it needs neither sudo nor a group with root's power, and the container
 The containers get no GPU, so nothing extra for GPUs (such as nvidia-container-toolkit) is needed.
 A build makes intel/llvm too; for Fedora 44's free packages the container grew to 6.8 GB at most (measured every minute; the cuda variants add the CUDA toolkit). The container is removed at the end. The images and containers are kept in `~/.local/share/containers`.
 
+For OBS (`home:MistVVKs:xestrata`), use `osc` (`sudo apt install osc`, etc.) and `python3 tools/package/obs/prepare.py` ([BUILD.md](BUILD.md#obs-packages-toolspackageobs)). Keep all `osc` checkouts and staged archives under `build/obs/`.
+
 ## Windows cross build
 
 The Windows engine and tests are built on Linux, up to the link (`cmake/toolchain-windows-msvc.cmake`).

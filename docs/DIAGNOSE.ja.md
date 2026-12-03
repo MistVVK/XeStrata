@@ -7,7 +7,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 [English](DIAGNOSE.md) | 日本語
 
 端末を操作できる LLM エージェントに、この文書と「何をしようとして、どう動かなかったか」を渡してください。
-git clone などで導入したソース版と、apt/dnf などで導入した deb/rpm 版を対象にしています。
+git clone などで導入したソース版と、OBS や GitHub Releases から apt/dnf/zypper/pacman などで導入したパッケージ版（deb/rpm/Arch）を対象にしています。
 以下はエージェントへの指示です。
 
 ## 目標と作業の進め方
@@ -47,7 +47,7 @@ API キー、認証情報ストア、環境ファイル、私的な会話をそ�
 | 症状 | 期待した動作、実際の動作、最初に失敗した段階、エラー原文と前後のログ |
 | 再現条件 | 実行コマンド、作業ディレクトリ、起動方法、入力、発生日時とタイムゾーン、初回か再起動後か |
 | 頻度 | 毎回か間欠的か、試した回数、直前に成功した版や条件、その後に変えたもの |
-| 実行対象 | ソース版か deb/rpm 版か、起動する実行ファイル、実行バイナリの版、対応するソースの版 |
+| 実行対象 | ソース版かパッケージ版（deb/rpm/Arch）か、起動する実行ファイル、実行バイナリの版、対応するソースの版 |
 | モデル | 配布元、取得した版、モデル名、量子化形式、GGUF の全分割ファイルの名前とサイズ、pack と MTP の有無 |
 | 要求と設定 | 選んだ GPU、複数 GPU の分割、文脈長、KV、CPU スレッド数、省 RAM の設定、推測デコード、画像、並列数、射影など症状に関係する項目 |
 
@@ -87,19 +87,25 @@ Git のコミット、ビルド情報、実行バイナリの版を別々に記�
 setup の `BUILD.json` の `src` はソースの指紋であり、Git のコミット ID ではありません。
 変更された関係箇所は、秘密を含まない差分だけを報告に添えてください。
 
-### deb/rpm 版
+### パッケージ版（deb / rpm / Arch）
 
 まず `command -v xestrata` で起動コマンドを特定してください。
-deb 版では次のように、実際に入っているパッケージを確認します。
+deb 版（Ubuntu / Debian）では次のように、実際に入っているパッケージを確認します。
 
 ```bash
 dpkg-query -W -f '${binary:Package} ${Version} ${Architecture}\n' 'xestrata*'
 ```
 
-rpm 版では次を使います。
+rpm 版（Fedora / openSUSE）では次を使います。
 
 ```bash
 rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' | rg '^xestrata'
+```
+
+Arch Linux 版では次を使います。
+
+```bash
+pacman -Qs '^xestrata'
 ```
 
 `rg` がなければ、同じ絞り込みを使える道具で行ってください。
@@ -133,7 +139,7 @@ XDG の環境変数や独自の配置がある場合は、実際の設定と起�
 
 | 導入方法 | モデルの設定 | エンジンのログ |
 | --- | --- | --- |
-| setup（ソース版と deb/rpm 版） | `$XDG_CONFIG_HOME/xestrata`（既定 `~/.config/xestrata`）の `xestrata-<model>.json` | `$XDG_STATE_HOME/xestrata`（既定 `~/.local/state/xestrata`）の `xestrata-<model>.log` |
+| setup（ソース版とパッケージ版） | `$XDG_CONFIG_HOME/xestrata`（既定 `~/.config/xestrata`）の `xestrata-<model>.json` | `$XDG_STATE_HOME/xestrata`（既定 `~/.local/state/xestrata`）の `xestrata-<model>.log` |
 | 手動起動 | 起動コマンドで指定された設定 | 設定の `log`、または実際の標準エラーの出力先 |
 
 設定は全体を表示せず、`exe`、`cwd`、`log`、`lib_dirs` と必要なエンジン引数を抽出してください。
@@ -230,7 +236,7 @@ API の確認は実際のポートと認証方法を使い、接続と要求に�
 
 ## 実行条件
 
-- ソース版／deb／rpm、導入方法:
+- ソース版／deb／rpm／Arch／Podman／Windows 7z、導入方法:
 - Git のコミットと変更の有無、またはパッケージ名と版:
 - 起動コマンド、作業ディレクトリ、実行ファイル、バイナリの版:
 - 対応するソースの版と、一致を確認した方法:

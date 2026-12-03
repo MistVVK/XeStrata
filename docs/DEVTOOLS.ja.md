@@ -236,6 +236,8 @@ rootless なので sudo も特別なグループも要らず、コンテナの r
 コンテナには GPU を渡さないので、GPU のための追加の道具（nvidia-container-toolkit など）は要りません。
 1 回のビルドで intel/llvm も作り、Fedora 44 の free でコンテナは最大 6.8 GB になりました（1 分ごとに測った値。cuda の版は CUDA ツールキットの分だけ増えます）。コンテナは終わると消えます。イメージとコンテナは `~/.local/share/containers` に置かれます。
 
+OBS（`home:MistVVKs:xestrata`）のソース生成と投入には `osc`（`sudo apt install osc` など）と `python3 tools/package/obs/prepare.py` を使います（[BUILD.ja.md](BUILD.ja.md#obs-のパッケージtoolspackageobs)）。`osc` のチェックアウトや生成物は `build/obs/` 以下に置きます。
+
 ## Windows 向けのクロスビルド
 
 Windows 版のエンジンとテストを、Linux の上でリンクまでビルドします（`cmake/toolchain-windows-msvc.cmake`）。

@@ -97,7 +97,7 @@ Before committing, run `tools/lint/run.sh` and the existing tests the change can
 ## Reports
 
 Open an [issue](https://github.com/MistVVK/XeStrata/issues).
-Every report names the XeStrata version, how it was installed (from the source or the deb/rpm package), the build mode,
+Every report names the XeStrata version, how it was installed (from source, an OBS or GitHub Releases package, Podman, or the Windows 7z), the build mode,
 and the GPUs and CPU.
 Remove user names, personal paths, host names, IP addresses and keys before pasting anything.
 

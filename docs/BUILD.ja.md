@@ -6,8 +6,8 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 
 [English](BUILD.md) | 日本語
 
-XeStrata をソースから入れる方法、エンジンのビルドの方式、setup の振る舞いと要るパッケージ、deb と rpm のパッケージの作り方、Podman のコンテナをまとめます。
-パッケージから入れて使う方法は [README](../README.ja.md) にあります。
+XeStrata をソースから入れる方法、エンジンのビルドの方式、setup の振る舞いと要るパッケージ、deb・rpm・OBS パッケージの作り方、Podman のコンテナをまとめます。
+パッケージから入れて使う方法は [INSTALL.ja.md](INSTALL.ja.md) と [README](../README.ja.md) にあります。
 
 ## ソースから入れる
 
@@ -16,7 +16,7 @@ XeStrata をソースから入れる方法、エンジンのビルドの方式�
 1. [このプロジェクトをダウンロード](https://github.com/MistVVK/XeStrata/archive/refs/heads/main.zip)して展開します
    （`git clone` でも構いません）。
 1. [パッケージ](#パッケージ)の表にあるものを入れます。setup は OS のパッケージを入れません。
-1. 端末で **`./setup.sh`** を実行し、質問に答えます。質問は [README](../README.ja.md#インストール) と同じです。
+1. 端末で **`./setup.sh`** を実行し、質問に答えます。質問は [INSTALL.ja.md](INSTALL.ja.md#xestrata---setup-の流れ) と同じです。
 
 setup は、GPU と RAM と CPU を確かめ、SYCL のコンパイラを選んでエンジンをビルドし（[setup](#setup)）、モデルをダウンロードして起動します。
 
@@ -440,9 +440,9 @@ tools/package/build.sh windows cuda12.4      # XeStrata-<版>-windows-x64.7z
   `THIRD-PARTY-NOTICES.md` に部品・版・ライセンス・入手元を書き、`licenses/` にライセンスの全文を置きます。
 - 出てくるものは `build/pkg/windows-cuda12.4/` の 7z と `BUILDINFO` です。
 
-### 窓のパッケージ（xestrata-gui）
+### GUI のパッケージ（xestrata-gui）
 
-Linux の窓（`launcher/`）も、同じ `tools/package/build.sh` で、そのディストリビューションの使い捨てのコンテナの中で作ります（`tools/package/gui.sh`）。
+Linux の GUI（`launcher/`）も、同じ `tools/package/build.sh` で、そのディストリビューションの使い捨てのコンテナの中で作ります（`tools/package/gui.sh`）。OBS では公式に .NET 10 パッケージを持つ 6 ディストリビューション（Ubuntu 24.04 / 26.04 / 26.10、Fedora 44 / 45、Arch Linux）向けに `xestrata-gui` をビルド・公開しています。
 
 ```bash
 tools/package/build.sh ubuntu26.04 gui   # xestrata-gui_<版>_amd64.deb
@@ -450,14 +450,14 @@ tools/package/build.sh fedora44 gui      # xestrata-gui-<版>-<Release>.fc44.x86
 tools/package/build.sh fedora45 gui      # xestrata-gui-<版>-<Release>.fc45.x86_64.rpm
 ```
 
-- ディストリビューションの `dotnet-sdk-10.0`（Ubuntu はアーカイブ、Fedora は updates）で、窓を linux-x64 のフレームワーク依存で publish します。
+- ディストリビューションの `dotnet-sdk-10.0`（Ubuntu はアーカイブ、Fedora は updates）で、GUI をフレームワーク依存で publish します。
   .NET のランタイムは同梱せず、ディストリビューションの `dotnet-runtime-10.0` に依存します。.NET に依存するのはこのパッケージだけです。
 - NuGet の部品は nuget.org からだけ取り（`launcher/nuget.config`）、版とハッシュは各プロジェクトの `packages.lock.json` で固定します。
   パッケージと Windows の 7z は `RestoreLockedMode` で復元し、ロックにない部品は取りません。版を変えたら `dotnet restore launcher/Tests --force-evaluate` でロックを作り直します。
   取った部品は `build/pkg-cache/<distro>/nuget/` に残します。
-- 中身は `/usr/lib/xestrata/launcher/`（`xestrata-gui` と dll、`libSkiaSharp.so`・`libHarfBuzzSharp.so`）、メニューのエントリーとアイコン、`/usr/share/doc/xestrata-gui/` の `THIRD-PARTY-NOTICES.md` と `licenses/`（`tools/package/launcher_notices.py`。窓のフォルダーのライブラリがどの部品にも入っていなければ止まります）です。
-- 窓は setup の `--describe` から欄を描くので、同じ版の本体に依存します。本体の各版は `xestrata-engine` を版つきで提供し、`xestrata-gui` はそれに依存します。
-  本体は `xestrata-gui` を提案（Suggests）するだけで、.NET にも窓にも依存しません。
+- 中身は `/usr/lib/xestrata/launcher/`（`xestrata-gui` と dll、`libSkiaSharp.so`・`libHarfBuzzSharp.so`）、メニューのエントリーとアイコン、`/usr/share/doc/xestrata-gui/` の `THIRD-PARTY-NOTICES.md` と `licenses/`（`tools/package/launcher_notices.py`。GUI フォルダーのライブラリがどの部品にも入っていなければ止まります）です。
+- GUI は setup の `--describe` から欄を描くので、同じ版の本体に依存します。本体の各版は `xestrata-engine` を版つきで提供し、`xestrata-gui` はそれに依存します。
+  本体は `xestrata-gui` を提案（Suggests）するだけで、.NET にも GUI にも依存しません。
 - 部品はどれも自由ソフトウェアなので（libSkiaSharp.so に入る Adobe の DNG SDK はコードだけで、条項が自由でない文書は入れません）、free と contrib-llvm の本体のどちらにも同じ 1 つのパッケージです。
 
 ### パッケージの中身
@@ -473,7 +473,7 @@ xe0.1.43.1-1 は `0.1.43.1-1`（rpm は Version が 0.1.43.1、Release が 1 に
 | エンジン（`xestrata-engine`）、画像のエンコーダー、intel/llvm の SYCL の実行時（`libsycl.so.9`、UR のローダーと Level Zero と HIP（AMD）のアダプター、cuda の版では CUDA のアダプターも、`libumf`）、oneMath（rocBLAS の後端、cuda の版では oneMKL と cuBLAS の後端も） | `<libdir>/xestrata/engine` |
 
 - パッケージは `xestrata-engine` を版つきで提供し、互いに衝突します。一度に 1 つだけ入り、別のものを入れると入れ替わります。
-  窓のパッケージ `xestrata-gui` は提案（Suggests）だけです（[窓のパッケージ](#窓のパッケージxestrata-gui)）。
+  GUI のパッケージ `xestrata-gui` は提案（Suggests）だけです（[GUI のパッケージ](#gui-のパッケージxestrata-gui)）。
 - libsycl 9 は Ubuntu 26.04（`dpclang` 6 まで）にも Fedora（44・45）にもないので、パッケージに同梱します。
   intel/llvm の `libsycl-jit`（157 MB）は、ソースからカーネルをコンパイルするときだけ開かれ、エンジンはそれをしないので入れません。
 - 依存は、ディストリビューションにあるものを使います。

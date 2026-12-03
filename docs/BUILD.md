@@ -6,8 +6,8 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 
 English | [日本語](BUILD.ja.md)
 
-How to install XeStrata from the source, the engine's build modes, what setup does and the packages it needs, how the deb and rpm packages are made, and the Podman container.
-How to install the packages and use XeStrata is in the [README](../README.md).
+How to install XeStrata from the source, the engine's build modes, what setup does and the packages it needs, how the deb, rpm and OBS packages are made, and the Podman container.
+How to install the packages and use XeStrata is in [INSTALL.md](INSTALL.md) and the [README](../README.md).
 The Japanese version ([BUILD.ja.md](BUILD.ja.md)) is the original; this is its translation.
 
 ## Installing from the source
@@ -17,7 +17,7 @@ On a distribution without the packages, or for development, install from the rep
 1. [Download this project](https://github.com/MistVVK/XeStrata/archive/refs/heads/main.zip) and unpack it
    (`git clone` works too).
 1. Install the packages in the [table](#packages): setup installs no system packages.
-1. Run **`./setup.sh`** in a terminal and answer its questions, the same as in the [README](../README.md#install).
+1. Run **`./setup.sh`** in a terminal and answer its questions, the same as in [INSTALL.md](INSTALL.md#running-xestrata---setup).
 
 setup checks the GPU, RAM and CPU, chooses a SYCL compiler and builds the engine ([Setup](#setup)), downloads the model and starts it.
 
@@ -443,10 +443,11 @@ tools/package/build.sh windows cuda12.4      # XeStrata-<version>-windows-x64.7z
   `THIRD-PARTY-NOTICES.md` names each component, its version, license and source, and `licenses/` holds the license texts.
 - What comes out: the 7z and `BUILDINFO` in `build/pkg/windows-cuda12.4/`.
 
-### The window's package (xestrata-gui)
+### The GUI package (xestrata-gui)
 
-Linux's window (`launcher/`) is built with the same `tools/package/build.sh`, in a throwaway container of the
-distribution (`tools/package/gui.sh`).
+Linux's GUI (`launcher/`) is built with the same `tools/package/build.sh`, in a throwaway container of the
+distribution (`tools/package/gui.sh`). On OBS, `xestrata-gui` is built and published for the six distributions that
+ship official .NET 10 packages (Ubuntu 24.04 / 26.04 / 26.10, Fedora 44 / 45, and Arch Linux).
 
 ```bash
 tools/package/build.sh ubuntu26.04 gui   # xestrata-gui_<version>_amd64.deb
@@ -454,8 +455,7 @@ tools/package/build.sh fedora44 gui      # xestrata-gui-<version>-<release>.fc44
 tools/package/build.sh fedora45 gui      # xestrata-gui-<version>-<release>.fc45.x86_64.rpm
 ```
 
-- The distribution's `dotnet-sdk-10.0` (Ubuntu's archive, Fedora's updates) publishes the window for linux-x64,
-  framework-dependent.
+- The distribution's `dotnet-sdk-10.0` (Ubuntu's archive, Fedora's updates) publishes the GUI framework-dependent.
   The .NET runtime is not bundled: the package depends on the distribution's `dotnet-runtime-10.0`, and it is the only
   package that depends on .NET.
 - The NuGet packages come from nuget.org only (`launcher/nuget.config`), their versions and hashes fixed in each
@@ -465,10 +465,10 @@ tools/package/build.sh fedora45 gui      # xestrata-gui-<version>-<release>.fc45
   The packages fetched are kept in `build/pkg-cache/<distro>/nuget/`.
 - It holds `/usr/lib/xestrata/launcher/` (`xestrata-gui` and its DLLs, `libSkiaSharp.so`, `libHarfBuzzSharp.so`), the
   menu's entry and icon, and `THIRD-PARTY-NOTICES.md` and `licenses/` in `/usr/share/doc/xestrata-gui/`
-  (`tools/package/launcher_notices.py`, which stops on a library of the window's folder that is in no component).
-- The window draws its fields from setup's `--describe`, so it depends on the main package of the same version: each
+  (`tools/package/launcher_notices.py`, which stops on a library of the GUI folder that is in no component).
+- The GUI draws its fields from setup's `--describe`, so it depends on the main package of the same version: each
   variant provides `xestrata-engine` at its version, and `xestrata-gui` depends on that.
-  The main package only suggests `xestrata-gui`, and depends neither on .NET nor on the window.
+  The main package only suggests `xestrata-gui`, and depends neither on .NET nor on the GUI.
 - Its parts are all free software (of Adobe's DNG SDK in libSkiaSharp.so the code only, none of its documentation,
   whose terms are not free), so the same one package goes with the free and the contrib-llvm main packages.
 
@@ -485,7 +485,7 @@ xe0.1.43.1-1 is `0.1.43.1-1` (for rpm, Version 0.1.43.1 and Release 1).
 
 - The packages provide `xestrata-engine` at their version and conflict with it: one is installed at a time, and
   installing another replaces it.
-  They only suggest the window's package `xestrata-gui` ([the window's package](#the-windows-package-xestrata-gui)).
+  They only suggest the GUI package `xestrata-gui` ([the GUI package](#the-gui-package-xestrata-gui)).
 - Neither Ubuntu 26.04 (`dpclang` up to 6) nor Fedora (44 and 45) has libsycl 9, so the packages carry it.
   intel/llvm's `libsycl-jit` (157 MB) is opened only to compile kernels from source, which the engine does not: it is left out.
 - The dependencies are the distribution's.
