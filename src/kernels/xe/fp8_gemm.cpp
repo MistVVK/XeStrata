@@ -375,7 +375,9 @@ bool onednn_fp8_exec(sycl::queue& q, const uint8_t* X, const float* sx, const ui
 bool onednn_fp8_ok(sycl::queue& q) {
     if (no_xmx()) return false;
     const sycl::device dev = q.get_device();
-    if (!dev.is_gpu() || dev.get_info<sycl::info::device::vendor_id>() != 0x8086) return false;
+    // oneDNN's GPU engine runs on the Level Zero and OpenCL backends; the trial product below decides the rest
+    const sycl::backend be = dev.get_backend();
+    if (!dev.is_gpu() || (be != sycl::backend::ext_oneapi_level_zero && be != sycl::backend::opencl)) return false;
     {
         std::lock_guard<std::mutex> lock(g_dnnl_fp8_mu);
         const DnnlFp8& d = g_dnnl_fp8[dev];
