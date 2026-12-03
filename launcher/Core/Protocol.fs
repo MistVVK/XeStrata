@@ -174,6 +174,9 @@ type Describe =
       Cpu: Cpu
       /// the GPU setup takes by default, or null when none can be used
       Gpu: Nullable<int>
+      /// Windows' hardware-accelerated GPU scheduling on that GPU: "disabled" (supported, off), "pending_reboot" (on,
+      /// waiting for a restart of Windows), or null (on, not supported, or not Windows)
+      Hags: string
       Gpus: Gpu[]
       DataDir: string
       Families: Family[]

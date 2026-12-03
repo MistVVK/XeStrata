@@ -493,6 +493,13 @@ type MainWindow(setup: Setup.Access) as this =
                         yield coloured warnBrush (sprintf "%s: %s" g.Name g.Problem)
                 for w in checkWarnings do
                     yield coloured warnBrush ("⚠ " + w)
+                match d.Hags with
+                | "disabled" ->
+                    yield coloured warnBrush ("⚠ " + tr "hags.disabled" "The GPU supports Windows' hardware-accelerated GPU scheduling, but it is off. Turn it on in Settings > System > Display > Graphics > Default graphics settings, then restart Windows.")
+                    yield row 8.0 [ button (tr "hags.openSettings" "Open Windows' graphics settings") (fun () -> openUrl "ms-settings:display-advancedgraphics") ] :> Control
+                | "pending_reboot" ->
+                    yield coloured warnBrush ("⚠ " + tr "hags.pendingReboot" "Hardware-accelerated GPU scheduling is turned on in Windows' settings, but it takes effect only after Windows restarts.")
+                | _ -> ()
                 yield text (trf "home.ram" "RAM: {ram}" [ "ram", box (gb d.RamGb) ])
                 yield
                     text (

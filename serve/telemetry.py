@@ -596,7 +596,9 @@ class _KmtPerf(ctypes.Structure):                 # D3DKMT_ADAPTER_PERFDATA
 
 
 # KMTQUERYADAPTERINFOTYPE (d3dkmthk.h)
-KMT_SEGMENT_SIZE, KMT_ADDRESS, KMT_REGISTRY, KMT_PERF = 3, 6, 8, 62
+KMT_SEGMENT_SIZE, KMT_ADDRESS, KMT_REGISTRY, KMT_PERF, KMT_WDDM_2_7_CAPS = 3, 6, 8, 62, 70
+# D3DKMT_WDDM_2_7_CAPS (d3dkmdt.h), one UINT of bits
+HWSCH_SUPPORTED, HWSCH_ENABLED, HWSCH_ENABLED_BY_DEFAULT = 1, 2, 4
 
 
 def _kmt_query(gdi, handle, kind, out):
@@ -635,6 +637,50 @@ def _kmt_adapters():
                       "pci": f"0000:{addr.BusNumber:02x}:{addr.DeviceNumber:02x}.{addr.FunctionNumber:x}",
                       "vram": seg.DedicatedVideoMemorySize, "gdi": gdi})
     return found
+
+
+def _hw_sch_mode():
+    """Windows' setting of hardware-accelerated GPU scheduling, the value Settings writes (HwSchMode: 2 on, 1 off), None
+    where it is not set or not readable.  A standard user may read the key."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers") as k:
+            value, kind = winreg.QueryValueEx(k, "HwSchMode")
+    except (ImportError, OSError):
+        return None
+    return value if kind == winreg.REG_DWORD else None
+
+
+def hags(pcis=None):
+    """Whether a GPU at `pcis` (the engine's addresses; None or empty: every GPU with a PCI address) runs without
+    Windows' hardware-accelerated GPU scheduling although its driver supports it, as the graphics kernel reports it
+    now (WDDM 2.7's caps): "pending_reboot" when the setting already asks for it (on, or not set where the driver's
+    default is on), which takes effect at the next start of Windows; "disabled" when it is off.  None: on, not
+    supported, not Windows, or not readable (a Windows before WDDM 2.7 does not answer the query).  Only said: the
+    setting is the user's, and it needs an administrator and a restart."""
+    if not WIN:
+        return None
+    want = {str(p).lower() for p in pcis or () if p}
+    off = None
+    for a in _kmt_adapters():
+        caps = ctypes.c_uint32()
+        if (want and a["pci"] not in want) or not _kmt_query(a["gdi"], a["handle"], KMT_WDDM_2_7_CAPS, caps):
+            continue
+        if caps.value & HWSCH_SUPPORTED and not caps.value & HWSCH_ENABLED:
+            off = (off or 0) | caps.value
+    if off is None:
+        return None
+    mode = _hw_sch_mode()
+    return "pending_reboot" if mode == 2 or (mode is None and off & HWSCH_ENABLED_BY_DEFAULT) else "disabled"
+
+
+def hags_text(state):
+    """setup's and the server's words for hags()'s state."""
+    if state == "pending_reboot":
+        return "Windows' hardware-accelerated GPU scheduling is turned on but not yet in use: restart Windows"
+    return ("Windows' hardware-accelerated GPU scheduling is off although the GPU supports it: turn on "
+            "\"Hardware-accelerated GPU scheduling\" in Settings > System > Display > Graphics > Default graphics "
+            "settings (ms-settings:display-advancedgraphics), then restart Windows")
 
 
 class _PdhValue(ctypes.Structure):                # PDH_FMT_COUNTERVALUE, read as a double

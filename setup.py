@@ -81,6 +81,7 @@ from serve import download as download_core
 from serve import envvars, ernie5_5_models, gpu_select, hardware, kernel_check, model_terms, places, release_check
 from serve import settings
 from serve import sync_models
+from serve import telemetry
 from serve import autotune
 from serve import option_values as OV
 from serve.model_terms import _qimage
@@ -4577,6 +4578,16 @@ def check_iommu(pcis: list) -> None:
     for line in IOMMU_PT.get(distro_family(), IOMMU_PT["arch"]):
         say(f"  {line}")
     say("  and restart the PC")
+
+
+def check_hags(pcis: list) -> None:
+    """Windows: says, without stopping, when a chosen GPU supports hardware-accelerated GPU scheduling and runs
+    without it (serve/telemetry.py's hags: the graphics kernel's answer, then the setting), with where to turn it on,
+    or that the setting waits for a restart.  The setting is never changed here: it needs an administrator and a
+    restart."""
+    state = telemetry.hags(pcis)
+    if state is not None:
+        warn(telemetry.hags_text(state))
 
 
 def io_uring_blocked_errno() -> int:
@@ -12397,6 +12408,8 @@ def describe() -> dict:
     return {"type": "describe", "version": source_version(), "packaged": bool(PACKAGED),
             "ram_gb": round(ram_gb(), 1), "cpu": dict(zip(("name", "avx2", "avx512"), cpu_info())),
             "gpu": gpu["index"] if gpu else None,
+            # Windows' hardware-accelerated GPU scheduling on that GPU: "disabled", "pending_reboot", None (check_hags)
+            "hags": telemetry.hags([gpu.get("pci")]) if gpu else None,
             "gpus": [{"index": g["index"], "name": g["name"], "vendor": g.get("vendor"),
                       "vram_gb": round(g["vram_gb"], 1), "integrated": bool(g.get("integrated")), "pci": g.get("pci"),
                       "problem": gpu_problem(g)} for g in found],
@@ -13226,7 +13239,9 @@ def main() -> int:
                  "add yourself to the render group (sudo usermod -aG render $USER), log out and in, and run it again")
         makers = {x["vendor"] for x in chosen} | {gpu_info(i)["vendor"] for i in sel[1:]}
         amd_gfx = {x.get("gfx") for x in [*chosen, *(gpu_info(i) for i in sel[1:])] if x["vendor"] == "amd"}
-        check_iommu([x["pci"] for x in [*chosen, *(gpu_info(i) for i in sel[1:])] if x.get("pci")])
+        pcis = [x["pci"] for x in [*chosen, *(gpu_info(i) for i in sel[1:])] if x.get("pci")]
+        check_iommu(pcis)
+        check_hags(pcis)
         check_compaction(makers)
         if PACKAGED:                                       # the GPU makers' packages the package only suggests
             check_runtime(makers, amd_gfx, data, a.yes, a.old_driver, install=not a.check)
