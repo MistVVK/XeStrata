@@ -17,7 +17,7 @@ import sys
 
 out = pathlib.Path(sys.argv[1])
 NAMES = {"xe": sys.argv[2], "up": sys.argv[3]}
-TIERS = ["1k", "4k", "32k", "64k", "128k", "262k"]
+BASE_TIERS = ["1k", "4k", "32k", "64k"]
 
 
 def grab(pat, text, cast=float):
@@ -46,6 +46,7 @@ for f in sorted((out / "runs").glob("*.txt")):
     if stopped == "output" and pp and pp[-1][0] == pp[-1][1]:   # stopped after the prompt: its rate from PP
         rows[-1]["prefill_tok_s"] = float(pp[-1][2])
 (out / "matrix.json").write_text(json.dumps(rows, indent=1) + "\n")
+TIERS = BASE_TIERS + [t for t in ("128k", "262k") if any(r["tier"] == t for r in rows)]
 
 for gpu in sorted({r["gpu"] for r in rows}):
     for key, title, fmt in (("prefill_tok_s", "Prefill (tokens/s)", "{:,.0f}"),

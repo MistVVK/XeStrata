@@ -159,8 +159,9 @@ gh release list --repo MistVVK/XeStrata --limit 1000 --json tagName,isLatest -q 
 
 ## 9. The speed table
 
-The release against upstream's newest release tag, IQ3_XXS, on each maker's GPU, on Linux (the Windows 7z is not measured): the Intel Arc Pro B70 and the RTX 4070 in the development machine, the RX 9060 XT in the AMD machine (step 6).
-The six tiers and the settings of the 2026-10-04-speed-matrix record (1K to 262K, what setup writes for each context, 256 greedy tokens), with one change (the user's decision of 2026-10-12): KV streaming (`--kv-resident`) only where setup writes it on the machine, from 64K when the RAM holds the KV cache beside the model, so a machine short of that RAM (the AMD machine: `LOCAL.md`) does not compare at those lengths with the releases up to xe0.1.42; its `prompts.py`, now `.claude/skills/release/scripts/prompts.py`, writes the prompts (`python .claude/skills/release/scripts/prompts.py <pack> <ids folder>`).
+The release against upstream's newest release tag at release time (even for a revision release whose integrated upstream version did not change), IQ3_XXS, on each maker's GPU, on Linux (the Windows 7z is not measured): the Intel Arc Pro B70 and the RTX 4070 in the development machine, the RX 9060 XT in the AMD machine (step 6).
+If upstream's newest release tag is the same tag already measured under the same container and script conditions in a previous release record, upstream's recorded medians (from its raw logs) may be reused and only XeStrata measured (`UP=true` for `bench.sh`, `UP=none` / `UP_ROOT=none` for the Python scripts).
+The four tiers (`1K`, `4K`, `32K`, `64K`, unified across all three models by the user's decision of 2026-12-03) and the settings of the 2026-10-04-speed-matrix record (what setup writes for each context, 256 greedy tokens), with one change (the user's decision of 2026-10-12): KV streaming (`--kv-resident`) only where setup writes it on the machine, from 64K when the RAM holds the KV cache beside the model; its `prompts.py`, now `.claude/skills/release/scripts/prompts.py`, writes the prompts (`python .claude/skills/release/scripts/prompts.py <pack> <ids folder>`).
 From 2026-10-16 (the user's decision) both engines follow the same continuation of each prompt (`--spec-follow <ids folder>/<tier>.follow`): an engine's own greedy text splits from another's within tens of tokens, and the drafts' acceptance on the text it splits into moved decode by up to 20%, so a table of each engine's own text measured which text it fell into.
 The continuations are written once, with the prompts, by `scripts/follow.sh` (`XE=... DATA=<data> IDS=<ids folder> XE_PROFILE=... follow.sh`: XeStrata's 256 greedy tokens with the BF16 hyper-connection read) and kept, so every release compares on the same text; copy them with the prompts to the AMD machine. `bench.sh` refuses to run without them.
 The tables of releases before xe0.1.44.1 timed each engine's own text and do not compare with later ones in decode. The serve and everyday tables below keep each engine's own text (`--spec-follow` is not for `--serve`).
@@ -226,20 +227,20 @@ python $u/sync_collect.py $o/serve xe<VERSION> <upstream tag>                 # 
 
 ### Sync-M
 
-And one more on the same GPUs and engines (replacing Gyro-M, the user's decision of 2026-12-03): Qwen3.8-Flash-Next Sync-M (`<data>/models/sync/sync-m` with `<data>/models/sync/sync-shared/native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf` and `mtp-rt`), generate at 32K and 1K by the upstream merge's `bench_generate.py`, two rounds, the engines alternating and both following one text (`--spec-follow`, upstream's own first run; XeStrata alone if upstream does not support the pack or on a machine without Sync-M stored).
+And one more on the same three GPUs (replacing Gyro-M, the user's decision of 2026-12-03; `<data>/models/sync/{sync-m,sync-shared}` is kept permanently on both the development machine and the AMD machine): Qwen3.8-Flash-Next Sync-M (`<data>/models/sync/sync-m` with `<data>/models/sync/sync-shared/native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf` and `mtp-rt`), generate at `1K`, `4K`, `32K` and `64K` by the upstream merge's `bench_generate.py`, two rounds (alternating with upstream if upstream supports the pack, otherwise XeStrata alone).
 
 ```sh
 S=<data>/models/sync/sync-shared/native-gguf/Qwen3.8-Flash-Next-Sync-common.gguf
 $r XE=... UP=... XE_PROFILE=... UP_PROFILE=... DATA=<data> \
   IDS=<ids-serve> PACK=<data>/models/sync/sync-m NATIVE=$S PLE=$S EXTRA="--mtp <data>/models/sync/sync-shared/mtp-rt" \
-  TIERS="32k 1k" ROUNDS=2 python3 $u/bench_generate.py $o/sync-m <GPU>
+  TIERS="1k 4k 32k 64k" ROUNDS=2 python3 $u/bench_generate.py $o/sync-m <GPU>
 python $u/sync_collect.py $o/sync-m xe<VERSION> <upstream tag>                  # matrix.json, the tables
 ```
 
 ### Qwen3.8-27B YASAKANI + Loop + QSA
 
-And one more on the same GPUs (the user's decision of 2026-12-03; image generation benchmarks are no longer included in the release notes): Qwen3.8-27B YASAKANI (`.yskn`) with both the Looped-Qwen3.8-27B adapter (`v3.1/ckpt_200.safetensors`, `--loop-passes 3`, `model-mtp.safetensors`) and the QSA indexer (`qsa-indexers.safetensors`, `--qsa on`), XeStrata alone (not in upstream).
-Run `qwen38_27b_quality.yskn` on cards with 16 GB or more VRAM and `qwen38_27b_light.yskn` on 12 GB cards (e.g. RTX 4070; fallback to `light` if `quality` does not fit), at 1K, 4K and 32K (`<ids>/1k.ids`, `4k.ids`, `32k.ids`), 256 greedy tokens, warm-up then two rounds (median), into `$o/qwen38-27b-yskn-loop-qsa/`.
+And one more on the same three GPUs (the user's decision of 2026-12-03; image generation benchmarks are no longer included in the release notes): Qwen3.8-27B YASAKANI (`.yskn`) with both the Looped-Qwen3.8-27B adapter (`v3.1/ckpt_200.safetensors`, `--loop-passes 3`, `model-mtp.safetensors`) and the QSA indexer (`qsa-indexers.safetensors`, `--qsa on`), XeStrata alone (not in upstream).
+Run `qwen38_27b_quality.yskn` on cards with 16 GB or more VRAM and `qwen38_27b_light.yskn` on 12 GB cards (e.g. RTX 4070; fallback to `light` if `quality` does not fit), at `1K`, `4K`, `32K` and `64K` (`<ids>/1k.ids`, `4k.ids`, `32k.ids`, `64k.ids`), 256 greedy tokens, warm-up then two rounds (median; any tier that does not fit stays `-` with the reason in the record), into `$o/qwen38-27b-yskn-loop-qsa/`.
 
 The record goes into `$o/`, in the data folder and never into git (XeStrata's own measurements are not shared, the user's decision of 2026-10-11): a README (the machines, the container (its Fedora 45 and the versions of the GPU libraries in it: the IGC, the compute-runtime, ROCm, the CUDA toolkit), the two engines' commits and builds, the method, the tables and what the numbers say), `matrix.json`, `serve/` (its `matrix-serve.json`, `matrix-usage.json` and runs), `sync-m/` (its `matrix.json` and runs), `qwen38-27b-yskn-loop-qsa/` (its summary and runs), and the logs in `runs/` with this PC's paths written as `<repo>` and `<data>` (as the speed-matrix record does).
 It is not committed; the release notes carry the tables.
@@ -257,7 +258,7 @@ The final release is reached a GPU at a time (the user's decision, 2026-10-11): 
 The tables:
 
 The notes' table is one per GPU, from `bench-collect.py`'s medians (the record's README keeps `bench-collect.py`'s own tables): a row per tier, named by the model's weight type and the length (`IQ3_XXS 1K`), and for prefill and then decode three columns (the LLM terms, in both languages; the user's decision, 2026-10-11): XeStrata's value, upstream's, and the difference (the value columns named with the engine and its version, `XeStrata xe0.1.43.1-1`, `upstream v0.1.41`), marked ✅ where XeStrata is faster and ❌ where it is slower: prefill as a ratio (`✅ 2.1 倍`, `✅ ×2.1`), decode as a percentage (`✅ +14%`; slower: `❌ −3%`).
-Sync-M's rows, from `sync-m/`'s medians, come after IQ3_XXS's in the same generate table (`Sync-M 32K`, `Sync-M 1K`).
+Sync-M's rows, from `sync-m/`'s medians, come after IQ3_XXS's in the same generate table (`Sync-M 1K`, `Sync-M 4K`, `Sync-M 32K`, `Sync-M 64K`).
 Within ±1% (either way) the two count as equal: `≒ 同等（−0.1%）` / `≈ equal (−0.1%)`, for prefill as well.
 A value upstream was stopped in is 計測不能（低速） / not measurable (too slow), its difference `✅`, with the line saying upstream was stopped at 10 tok/s or less; a value that does not fit stays `-`.
 Above each GPU's tables: the GPU (and its memory) and which build of upstream it ran (`sycl/`, CUDA, HIP).
@@ -291,7 +292,7 @@ Equal there is the upstream merge's check (`judge.py`): prefill within ±1%, the
 | agent decode (tok/s) | 46.2 | 45.0 | ≒ 同等（+3%） |
 ```
 
-Below that, its Qwen3.8-27B YASAKANI + Loop + QSA table from `qwen38-27b-yskn-loop-qsa/`'s medians (1K, 4K, 32K; naming whether `quality` or `light` was run):
+Below that, its Qwen3.8-27B YASAKANI + Loop + QSA table from `qwen38-27b-yskn-loop-qsa/`'s medians (`1K`, `4K`, `32K`, `64K`; naming whether `quality` or `light` was run):
 
 ```markdown
 **Qwen3.8-27B YASAKANI + Loop + QSA**（温度 0、トークン/秒、XeStrata 単独）
@@ -301,6 +302,7 @@ Below that, its Qwen3.8-27B YASAKANI + Loop + QSA table from `qwen38-27b-yskn-lo
 | quality 1K | 1,200 | 35.0 |
 | quality 4K | 1,800 | 34.0 |
 | quality 32K | 2,100 | 30.0 |
+| quality 64K | 1,900 | 26.0 |
 ```
 
 Right after the section's opening lines, once (not repeated for each GPU), one note in each language section, with the temperatures and what counts as equal:
