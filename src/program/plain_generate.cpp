@@ -4688,7 +4688,9 @@ int plain_main(int argc, char** argv) {
             const auto round_t0 = Clock::now();
             int n_emit = 0;
             const size_t at = produced.size();   // the continuation's tokens after the pending one
-            const bool forced = !follow.empty() && at + (size_t) model.drafts() + 1 <= follow.size();
+            // every window, the last ones too: n_new ends with the continuation and a window emits at most rem rows,
+            // so the window's picks always have the continuation's tokens to stand in for them
+            const bool forced = !follow.empty();
             const int64_t rem = n_new - (int64_t) produced.size();
             const int room_rows = (int) std::min<int64_t>(rem, opt.max_cells - pos);
             const int wd = std::min(model.window_drafts(), std::max(0, opt.max_t - 1));
