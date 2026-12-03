@@ -12363,10 +12363,11 @@ int main(int argc, char** argv) {
                         if (i < host_res.size() && host_res[i] >= 0) items.push_back({l, x, host_res[i]});
                     }
                 if (!items.empty() && !fill_slots_staged(cache, items, srcp, fill_tmp, e)) return false;
-                if (int32_t* table = stage ? stage->d_res : d_res;
-                    table && !strata::gpu::copy(table, host_res.data(), host_res.size() * sizeof(int32_t))) {
-                    e = strata::gpu::last_error();
-                    return false;
+                if (int32_t* table = stage ? stage->d_res : d_res; table) {
+                    // the whole table again, and its shadow with it: later uploads send only changes
+                    std::vector<int32_t>& shadow = stage ? stage->res_shadow : res_shadow;
+                    shadow.clear();
+                    if (!strata::kernels::refresh_verify_residency(table, host_res, shadow, e)) return false;
                 }
                 repaired += items.size();
             }

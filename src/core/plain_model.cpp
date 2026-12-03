@@ -8546,10 +8546,8 @@ bool PlainModel::repair_nonfinite(std::string& err) {
             if (!st->cache_.fill_slot_blocking(slot, st->fill_tmp_, err,
                     (int64_t) k::cpu::expert_layout().blob_bytes(l, e))) return false;
         }
-        if (st->res_d_ && !strata::gpu::copy(st->res_d_, st->res_.data(), st->res_.size() * sizeof(int32_t))) {
-            err = strata::gpu::last_error();
-            return false;
-        }
+        st->res_shadow_.clear();   // the whole table again, and the shadow with it: later windows send only changes
+        if (st->res_d_ && !k::refresh_verify_residency(st->res_d_, st->res_, st->res_shadow_, err)) return false;
     }
     return reset(err);
 }
