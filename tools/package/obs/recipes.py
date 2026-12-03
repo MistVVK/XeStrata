@@ -22,7 +22,7 @@ OBS_REPOS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("xUbuntu_26.10", (("Ubuntu:26.10", "update"), ("Ubuntu:26.10", "universe-update"))),
     ("Fedora_44", (("Fedora:44", "update"),)),
     ("Fedora_45", (("Fedora:45", "update"),)),
-    ("openSUSE_Leap_16.1", (("openSUSE:Leap:16.1", "standard"), ("science:GPU:ROCm", "16.1"))),
+    ("openSUSE_Leap_16.1", (("Archiving", "16.1"), ("openSUSE:Leap:16.1", "standard"), ("science:GPU:ROCm", "16.1"))),
     ("openSUSE_Slowroll", (("openSUSE:Slowroll", "standard"),)),
     ("openSUSE_Tumbleweed", (("openSUSE:Factory", "snapshot"),)),
     ("Arch_Extra", (("Arch:Extra", "standard"),)),
