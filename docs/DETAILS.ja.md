@@ -45,7 +45,7 @@ MTP の推測デコードはオンです。
 
 | GPU とモデル | prefill | 時間（ms） |
 | --- | --- | ---: |
-| Arc Pro B70 · Flash-Next | 256 / 1K / 4K / 16K / 32K warm | 1,583.7 / 1,506.7 / 2,829.5 / 8,256.0 / 16,540.4 |
+| Arc Pro B70 · Flash-Next | 256 / 1K / 4K / 16K / 32K warm | 371.2 / 799.3 / 2,292.9 / 7,232.8 / 14,029.0 |
 | Arc Pro B70 · Qwen3.6-35B-A3B | 32K warm + 96 decode | 7,950.3 |
 | Arc Pro B70 · Qwen3.8-27B | 1K cold / 4K warm | 1,800.8 / 1,756.6 |
 | Arc Pro B70 · Inkling-2-Mini | 3,562 warm | 2,570.0 |
