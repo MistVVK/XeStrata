@@ -40,6 +40,9 @@ class VerifyReleaseAssetsTests(unittest.TestCase):
         if include_78:
             eng_bytes += b"\x00".join(s.encode("utf-8") for s in vra.REQUIRED_ENGINE_STRINGS)
         (eng_dir / "xestrata-engine").write_bytes(eng_bytes)
+        for exe in vra.REQUIRED_ENGINE_EXES:
+            if exe != "xestrata-engine":
+                (eng_dir / exe).write_bytes(b"\x7fELF")
         setup_text = "# setup\n"
         if include_41:
             setup_text += "\n".join(vra.REQUIRED_SETUP_STRINGS) + "\n"
@@ -83,6 +86,27 @@ class VerifyReleaseAssetsTests(unittest.TestCase):
                 engine_strings=vra.REQUIRED_ENGINE_STRINGS + ("missing-marker",),
             )
             self.assertTrue(any("missing-marker" in e for e in bad.errors), bad.errors)
+
+    def test_missing_packaged_exe_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_tree(root)
+            (root / "usr" / "lib64" / "xestrata" / "engine" / "xestrata-device").unlink()
+            (root / "usr" / "lib64" / "xestrata" / "engine" / "xestrata-image-mf-train").unlink()
+            res = vra.inspect_extracted(Path("missing.deb"), root)
+            self.assertIn("missing xestrata-device", res.errors)
+            self.assertIn("missing xestrata-image-mf-train", res.errors)
+
+    def test_archive_members_checks_win_exes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_tree(root)
+            members = [f"XeStrata-0.2.23/app/engine/{exe}.exe" for exe in vra.REQUIRED_ENGINE_EXES]
+            ok = vra.inspect_extracted(Path("ok.7z"), root, archive_members=members)
+            self.assertEqual(ok.errors, [])
+            members.remove("XeStrata-0.2.23/app/engine/xestrata-device.exe")
+            bad = vra.inspect_extracted(Path("bad.7z"), root, archive_members=members)
+            self.assertIn("missing xestrata-device", bad.errors)
 
 
 if __name__ == "__main__":
