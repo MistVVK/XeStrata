@@ -212,12 +212,17 @@ BudgetGrant PrefillVramBudget::acquire(BudgetSlot slot, uint64_t want_bytes, uin
     query_device_locked(free_eff, total_eff, max_alloc_eff, tight, integrated);
 
     const uint64_t reserve = configured_ ? reserve_eff_ : vram_room(total_eff, 1, 192ull * kMiB);
-    const uint64_t live_free_pool = free_eff > reserve ? (free_eff - reserve) : 0;
+    // Small runtime workspaces (GDN chunk scan, Split-K, cublasLt) are bounded by slot_cap_locked and should not be
+    // starved when cache sizing already left 128+ MiB of real driver headroom inside the outer VRAM reserve.
+    const bool small_ws = slot == BudgetSlot::AuxGdnChunk || slot == BudgetSlot::SplitKWorkspace ||
+                          slot == BudgetSlot::CublasLtWorkspace;
+    const uint64_t eff_reserve = small_ws ? std::min<uint64_t>(reserve, 128ull * kMiB) : reserve;
+    const uint64_t live_free_pool = free_eff > eff_reserve ? (free_eff - eff_reserve) : 0;
     const uint64_t other_reserved = reserved_sum_locked(static_cast<int>(idx));
 
     // Bound by BOTH the configured pool (minus other slots) and real current device free memory (+ our old owned bytes).
     uint64_t pool_rem = live_free_pool + (st.owned ? st.bytes : 0);
-    if (configured_) {
+    if (configured_ && !small_ws) {
         const uint64_t cfg_rem = pool_bytes_ > other_reserved ? (pool_bytes_ - other_reserved) : 0;
         // Live free memory already reflects external allocations (PromptBufs) and other owned slots.
         pool_rem = std::min(pool_rem, cfg_rem);

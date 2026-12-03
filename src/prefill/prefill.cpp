@@ -2373,7 +2373,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         const int dev = core::Runtime::of_queue(core::Runtime::get().stream(stream)).ordinal();
         size_t fb = 0, tb = 0;
         if (strata::gpu::mem_info(&fb, &tb)) {
-            const uint64_t reserve = core::vram_room(tb, 1, 700ull << 20);
+            // When prefill borrows expert-cache slots, cache sizing already left the main VRAM reserve for the runtime;
+            // keep a lighter 128-256 MiB live floor here so small temporary scratch (AuxGdnChunk, SplitK) is not starved.
+            const uint64_t reserve = borrow != nullptr
+                                         ? core::vram_room(tb, 4, 128ull << 20, 256ull << 20)
+                                         : core::vram_room(tb, 1, 700ull << 20);
             const uint64_t pool = fb > reserve ? (fb - reserve) : 0;
             const bool is_uma = core::integrated_gpu(core::Runtime::at(dev).device());
             const bool tight = core::detect_vram_tier_profile(tb, fb, 0).tight;

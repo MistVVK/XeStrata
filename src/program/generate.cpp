@@ -8047,18 +8047,23 @@ int main(int argc, char** argv) {
         }
         strata::core::VmmRange& r = *xcache.vmm_range();
         const bool pinned = r.home_pinned();
-        if (pinned && release <= 0) {
-            // Grow in separate allocations while the expert homes fit. Under pressure evict a tail instead of
-            // moving it, and never detach a physical allocation just to map it into the K/V and back again.
-            auto fresh = [&]() -> strata::core::VmmChunk { ++kvg.fresh; return 0; };
-            bool grown = strata::core::qsa_kv_elastic_grow(target, fresh);
-            if (!grown && strata::core::conversation_park_vram_release_all() > 0)
-                grown = strata::core::qsa_kv_elastic_grow(target, fresh);
-            kvg.cells = strata::core::qsa_kv_elastic_cells();
-            if (grown) { ++kvg.grows; return true; }
-            need = strata::core::qsa_kv_elastic_need(target);
-        }
         const uint64_t G = strata::core::vmm_granularity();
+        if (pinned && release <= 0) {
+            // Grow in separate allocations only while enough free VRAM remains above the runtime reserve; otherwise
+            // discard cold expert home chunks first so KV growth never drains driver headroom needed for graphs/decode.
+            size_t fb_now = 0, tb_now = 0;
+            const uint64_t keep_free = std::max<uint64_t>((uint64_t) std::max(o.vram_reserve_mib, 0) << 20, 256ull << 20);
+            const uint64_t need_bytes = (uint64_t) need * G;
+            if (strata::gpu::mem_info(&fb_now, &tb_now) && fb_now >= need_bytes + keep_free) {
+                auto fresh = [&]() -> strata::core::VmmChunk { ++kvg.fresh; return 0; };
+                bool grown = strata::core::qsa_kv_elastic_grow(target, fresh);
+                if (!grown && strata::core::conversation_park_vram_release_all() > 0)
+                    grown = strata::core::qsa_kv_elastic_grow(target, fresh);
+                kvg.cells = strata::core::qsa_kv_elastic_cells();
+                if (grown) { ++kvg.grows; return true; }
+                need = strata::core::qsa_kv_elastic_need(target);
+            }
+        }
         std::vector<int32_t> owner;   // slot -> residency index
         // The slots given up are the ones just below the prompt path's loan, and the loan is most of the cache: they
         // hold experts of middling heat.  So an expert there that is hotter than the coldest one in the loan region
@@ -8084,21 +8089,19 @@ int main(int argc, char** argv) {
                 owner.assign((size_t) xcache.slots(), -1);
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
-                if (!pinned) {
-                    rank.assign(host_res.size(), (int32_t) profile.size());
-                    for (size_t q = 0; q < profile.size(); ++q)
-                        rank[(size_t) profile[q].first * (size_t) g.n_expert + (size_t) profile[q].second] = (int32_t) q;
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
-                    std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                }
+                rank.assign(host_res.size(), (int32_t) profile.size());
+                for (size_t q = 0; q < profile.size(); ++q)
+                    rank[(size_t) profile[q].first * (size_t) g.n_expert + (size_t) profile[q].second] = (int32_t) q;
+                for (size_t i = 0; i < host_res.size(); ++i)
+                    if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
+                std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             }
             --kvg.lo;
             ++gave;
             if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                 const int64_t layer = oi / g.n_expert;
                 int32_t vi = -1;
-                if (!pinned && !cold.empty() && cold.back().first < heat(oi)) {
+                if (!cold.empty() && cold.back().first < heat(oi)) {
                     vi = cold.back().second;
                     const int32_t vs = host_res[(size_t) vi];
                     if (xcache.slot_capacity(vs) < lay.blob_bytes(layer, oi % g.n_expert) ||
@@ -8220,9 +8223,24 @@ int main(int argc, char** argv) {
         if (xcache.vmm_range()->home_pinned()) {
             strata::core::qsa_kv_elastic_shrink(target, strata::core::vmm_chunk_free);
             kvg.cells = strata::core::qsa_kv_elastic_cells();
-            ++kvg.trims;
-            return true;
-        }
+            if (kvg.vram_out > 0 && kvg.lo < kvg.top) {
+                strata::core::VmmRange& r = *xcache.vmm_range();
+                const uint64_t G = strata::core::vmm_granularity();
+                const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
+                const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
+                int64_t cend = c0, rem = kvg.vram_out, mapped_new = 0;
+                while (cend < c1 && rem > 0) rem -= r.mapped(cend++) ? 0 : 1;
+                const bool mapped_ok = r.map_range(c0, cend, [&]() -> strata::core::VmmChunk {
+                    const strata::core::VmmChunk h = strata::core::vmm_chunk_new();
+                    if (h != 0) ++mapped_new;
+                    return h;
+                });
+                if (mapped_ok || mapped_new > 0) {
+                    kvg.vram_out = std::max<int64_t>(0, kvg.vram_out - mapped_new);
+                }
+            }
+            if (kvg.lo >= kvg.top) { ++kvg.trims; return true; }
+        } else {
         if (kvg.lo >= kvg.top) return true;
         strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
         kvg.cells = strata::core::qsa_kv_elastic_cells();
@@ -8240,6 +8258,7 @@ int main(int argc, char** argv) {
                     return h;
                 }))
                 std::fprintf(stderr, "xestrata: the expert cache could not take its VRAM back from the K/V\n");
+        }
         }
         }
         strata::core::VmmRange& r = *xcache.vmm_range();
