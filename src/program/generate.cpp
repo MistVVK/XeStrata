@@ -15960,7 +15960,8 @@ int main(int argc, char** argv) {
                 }
                 const Clock::time_point tj0 = Clock::now();
                 if (adapt_thr.joinable()) adapt_thr.join();
-                dt_join += std::chrono::duration<double, std::milli>(Clock::now() - tj0).count();
+                const double adapt_join_ms = std::chrono::duration<double, std::milli>(Clock::now() - tj0).count();
+                dt_join += adapt_join_ms;
                 if (mtp_chain_pending) {
                     drafted = mtp.draft_chain_collect(drafts.data(), dprob.data(), nullptr, err);
                 }
@@ -15985,17 +15986,20 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 const double round_ms_now = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                // Exclude blocking adaptive-swap join time from window cost pricing: periodic token-count triggers fire
+                // disproportionately on wider windows (e.g. T4 vs T3), biasing cost_[4] upward and collapsing to T3.
+                const double policy_ms_now = std::max(0.1, round_ms_now - adapt_join_ms);
                 if (timed_round && !eos && chain_n == 0) {
                     if (req_copy_hybrid) {
                         hdec.use_copy = from_sfx;
                         hdec.window_rows = hybrid_total_rows;
                         hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0,
-                                            round_ms_now, skip_neural_next ? 0.0 : last_neural_draft_ms);
+                                            policy_ms_now, skip_neural_next ? 0.0 : last_neural_draft_ms);
                     } else {
-                        policy.observe(from_sfx, T, a, sfx_match, round_ms_now);
+                        policy.observe(from_sfx, T, a, sfx_match, policy_ms_now);
                     }
                 } else if (timed_round && !eos) {   // a chained window: its MTP part, its chain, its cost
-                    policy.observe_chain(T_mtp, chain_n, a, cm, round_ms_now);
+                    policy.observe_chain(T_mtp, chain_n, a, cm, policy_ms_now);
                 }
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) { finish = "cancel"; break; }
@@ -18066,7 +18070,9 @@ int main(int argc, char** argv) {
             } else if (!drafted) {
                 drafted = true;   // no drafter: the next window is the anchor alone (a lookup may fill it)
             }
+            const Clock::time_point tj0 = Clock::now();
             if (adapt_thr.joinable()) adapt_thr.join();
+            const double adapt_join_ms = std::chrono::duration<double, std::milli>(Clock::now() - tj0).count();
             if (mtp_chain_pending) {
                 drafted = mtp.draft_chain_collect(drafts.data(), dprob.data(), nullptr, err);
             }
@@ -18085,6 +18091,8 @@ int main(int argc, char** argv) {
             p = strata::core::coupled_window_next_pos(p, a);
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
+            // Exclude blocking adaptive-swap join time from window cost pricing (same as serve loop above).
+            const double policy_ms = std::max(0.1, round_ms - adapt_join_ms);
             // A round that captured its window's graph is not the window's cost: on the RX 9060 XT (Gyro-M, 1K) the
             // first 3-token round priced T3 above T4, and the 5- and 6-token windows, scaled from it, were never tried
             // (upstream took them 12 times)
@@ -18093,13 +18101,13 @@ int main(int argc, char** argv) {
                 if (copy_hybrid_on) {
                     hdec.use_copy = from_sfx;
                     hdec.window_rows = hybrid_total_rows;
-                    hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0, round_ms,
+                    hybrid_ctrl.observe(policy, hdec, hybrid_total_accepted, from_sfx ? sfx_match : 0, policy_ms,
                                         skip_neural_next ? 0.0 : last_neural_draft_ms);
                 } else {
-                    policy.observe(from_sfx, T, a, sfx_match, round_ms);
+                    policy.observe(from_sfx, T, a, sfx_match, policy_ms);
                 }
             } else if (timed) {
-                policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
+                policy.observe_chain(T_mtp, chain_n, a, cm, policy_ms);
             }
             if (timed)   // the switch the windows choose (auto_pick.hpp)
                 strata::core::disjoint_adapt_window(round_ms, T, drive.d.remote_count > 0);

@@ -29,14 +29,15 @@ constexpr int kStateVersion = 2;
 constexpr double kMinCpuScale = 0.5;
 constexpr double kMaxCpuScale = 2.0;
 
-// True when startup measurements show PCIe decode fetch is slower than CPU even at 1.5x CPU contention.
+// True when startup measurements show PCIe decode fetch is slower than CPU even at 2.0x CPU contention (e.g. a 6 GB/s
+// PCH x4 link at >4x CPU time, while preserving ~28 GB/s x16 links where decode CPU contention reaches ~1.7x).
 bool split_is_low_link(const PcieSplitTimes& base) {
     if (base.c <= 0.0 || base.cb <= 0.0 || base.pb <= 0.0) return false;
     PcieSplitTimes probe = base;
-    probe.c0 *= 1.5;
-    probe.c *= 1.5;
-    probe.cb0 *= 1.5;
-    probe.cb *= 1.5;
+    probe.c0 *= 2.0;
+    probe.c *= 2.0;
+    probe.cb0 *= 2.0;
+    probe.cb *= 2.0;
     for (int f = 1; f <= 16; ++f) {
         if (pcie_split_m(probe, false, f, f) > 0 || pcie_split_m(probe, true, f, f) > 0) return false;
     }
